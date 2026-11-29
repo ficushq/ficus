@@ -822,6 +822,17 @@ describe('work-streams routes', () => {
   })
 
   describe('GET /api/workstreams', () => {
+    it.each([
+      'limit=1&taskId=task',
+      'limit=1&status=oops',
+      'limit=1&statuses=done,oops',
+      'limit=1&status=done&cursor=invalid',
+      'cursor=invalid',
+    ])('rejects an unsupported page query: %s', async (query) => {
+      const response = await apiFetch(`/api/workstreams?squadId=${testSquadId}&${query}`)
+      expect(response.status).toBe(400)
+    })
+
     async function walkPagedIds(
       path: string,
       limit: number,
@@ -1222,7 +1233,7 @@ describe('work-streams routes', () => {
         .set({ metadata: { completion: { completedAt: '2026-01-02T00:00:00.000Z' } } })
         .where(eq(workStreams.id, newer.id))
 
-      for (const filter of ['', '&statuses=active,done']) {
+      for (const filter of ['', '&statuses=active,done&annotations=full']) {
         const first = await (await apiFetch(`/api/workstreams?squadId=${testSquadId}&limit=1${filter}`)).json()
         expect(first.items.map((row: { id: string }) => row.id)).toEqual([active.id])
         expect(first.hasMore).toBe(true)
@@ -1231,6 +1242,7 @@ describe('work-streams routes', () => {
           await apiFetch(`/api/workstreams?squadId=${testSquadId}&limit=1${filter}&cursor=${first.nextCursor}`)
         ).json()
         expect(second.items.map((row: { id: string }) => row.id)).toEqual([newer.id])
+        if (filter.includes('annotations=full')) expect(second.items[0].derivedState).toEqual(expect.any(String))
         expect(second.hasMore).toBe(true)
         const third = await (
           await apiFetch(`/api/workstreams?squadId=${testSquadId}&limit=1${filter}&cursor=${second.nextCursor}`)

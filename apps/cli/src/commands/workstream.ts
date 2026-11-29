@@ -463,6 +463,8 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('-t, --task <taskId>', 'Filter by task ID')
     .option('-s, --status <status>', 'Only this status: queued, active, done or canceled')
     .option('--all', 'Include done and canceled work streams (history is fetched page by page)')
+    .option('--limit <n>', 'Return one page of 1 to 200 work streams')
+    .option('--cursor <token>', 'Continue with the same filters (defaults to 50 rows without --limit)')
     .option('--json', 'Output in JSON format')
     .option('--no-truncate', 'Show full table values without shortening titles')
     .action(async (options) => {
@@ -475,11 +477,33 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
         // History grows without bound (a busy squad has a thousand done streams, megabytes
         // each time), and most callers want the open work, so that is the default.
         else if (!options.all) params.set('statuses', OPEN_WORK_STREAM_STATUSES.join(','))
-        const query = params.toString()
-
-        // Core caps the history in one answer and links the next page; follow it to the end.
-        const streams = await apiGetList<WorkStream>(`/api/workstreams${query ? `?${query}` : ''}`)
-
+        const paged = options.limit !== undefined || options.cursor !== undefined
+        if (paged) {
+          const limit = options.limit ?? '50'
+          if (!/^\d+$/.test(limit) || Number(limit) < 1 || Number(limit) > 200)
+            throw new Error('--limit must be an integer from 1 to 200')
+          if (options.cursor !== undefined && !options.cursor.trim()) throw new Error('--cursor must not be empty')
+          if (options.task !== undefined) throw new Error('--task is not supported with pagination')
+          params.set('limit', limit)
+          params.set('annotations', 'full')
+          if (options.cursor) params.set('cursor', options.cursor)
+        }
+        const path = `/api/workstreams${params.size ? `?${params}` : ''}`
+        let streams: WorkStream[]
+        let nextCursor: string | null = null
+        if (paged) {
+          const page = await apiGet<{
+            items: WorkStream[]
+            hasMore: boolean
+            nextCursor: string | null
+            totalCount: number
+          }>(path)
+          if (isJsonMode()) return output(page)
+          streams = page.items
+          nextCursor = page.nextCursor
+        } else {
+          streams = await apiGetList<WorkStream>(path)
+        }
         if (isJsonMode()) {
           output(streams)
         } else {
@@ -504,6 +528,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
             })),
             ['ID', 'Title', 'Status', 'Priority', 'Pos', 'Squad', 'Deps']
           )
+          if (nextCursor) console.log(`Next page: repeat with the same filters and --cursor ${nextCursor}`)
         }
       } catch (error) {
         outputError(error as Error)

@@ -354,6 +354,51 @@ describe('workstream CLI commands', () => {
   })
 
   describe('list', () => {
+    it('reads exactly one requested history page and preserves filters on continuation', async () => {
+      const page = { items: [{ id: 'first' }], hasMore: true, nextCursor: 'a+b', totalCount: 2 }
+      ;(isJsonMode as ReturnType<typeof mock>).mockReturnValue(true)
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue(page)
+      const args = ['ws', 'list', '--squad', 'squad-1', '--status', 'done', '--limit', '1']
+      const path = '/api/workstreams?squadId=squad-1&status=done&limit=1&annotations=full'
+      await run(args)
+      expect(apiGet).toHaveBeenCalledTimes(1)
+      expect(apiGet).toHaveBeenLastCalledWith(path)
+      expect(output).toHaveBeenLastCalledWith(page)
+      await run([...args, '--cursor', page.nextCursor])
+      expect(apiGet).toHaveBeenLastCalledWith(`${path}&cursor=a%2Bb`)
+      expect(apiGetList).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['--limit', '0'],
+      ['--limit', '201'],
+      ['--limit', '1x'],
+      ['--cursor', ''],
+      ['--task', 't', '--limit', '1'],
+    ])('rejects invalid page options %s %s', async (...args) => {
+      await run(['ws', 'list', ...args])
+      expect(outputError).toHaveBeenCalled()
+      expect(apiGet).not.toHaveBeenCalled()
+      expect(apiGetList).not.toHaveBeenCalled()
+    })
+
+    it('shows a continuation hint for an open page requested by cursor alone', async () => {
+      const item = { id: 'w', title: 'Current work', status: 'active', squadId: 'squad-1', dependsOn: [] }
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({
+        items: [item],
+        nextCursor: 'next',
+        hasMore: true,
+        totalCount: 2,
+      })
+      const log = spyOn(console, 'log').mockImplementation(() => {})
+      await run(['ws', 'list', '--cursor', 'previous'])
+      expect(apiGet).toHaveBeenLastCalledWith(
+        '/api/workstreams?statuses=queued%2Cactive&limit=50&annotations=full&cursor=previous'
+      )
+      expect(outputTable).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('--cursor next'))
+    })
+
     it('asks for open streams by default, and history only with --status or --all', async () => {
       const get = apiGetList as ReturnType<typeof mock>
       get.mockResolvedValue([])
