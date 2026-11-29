@@ -710,15 +710,11 @@ export const workStreamsRouter = new Hono()
 
     // Filters accept BOTH the current vocabulary and the legacy one
     // (pending→queued, in_progress/blocked/review→active) for one release.
+    const mappedStatuses = statusesParam?.split(',').map((s) => mapLegacyWorkStreamStatus(s.trim()))
+    if (limitParam !== undefined && mappedStatuses?.some((s) => !s || !ALL_STATUSES.includes(s)))
+      return c.json({ error: 'Invalid statuses' }, 400)
     const statuses = statusesParam
-      ? [
-          ...new Set(
-            statusesParam
-              .split(',')
-              .map((s) => mapLegacyWorkStreamStatus(s.trim()))
-              .filter((s): s is WorkStreamStatus => s !== undefined)
-          ),
-        ]
+      ? [...new Set(mappedStatuses!.filter((s): s is WorkStreamStatus => s !== undefined))]
       : undefined
 
     if (statusesParam !== undefined && statuses?.length === 0) {
@@ -746,7 +742,12 @@ export const workStreamsRouter = new Hono()
       if (!allowed) return c.json({ error: 'Forbidden' }, 403)
     }
 
+    if (cursor !== undefined && limitParam === undefined) return c.json({ error: 'cursor requires limit' }, 400)
     if (limitParam !== undefined) {
+      if (c.req.query('taskId') !== undefined) return c.json({ error: 'taskId is not supported with pagination' }, 400)
+      if (cursor !== undefined && !cursor.trim()) return c.json({ error: 'Invalid work-stream cursor' }, 400)
+      if (rawStatus !== undefined && (!status || !ALL_STATUSES.includes(status)))
+        return c.json({ error: 'Invalid status' }, 400)
       const limit = Math.min(Math.max(parseInt(limitParam, 10) || 50, 1), 200)
       const requestedStatuses = statuses ?? (status ? [status] : ALL_STATUSES)
       const terminalStatuses = requestedStatuses.filter((value) => TERMINAL_STATUSES.has(value))
@@ -782,6 +783,7 @@ export const workStreamsRouter = new Hono()
 
       if (terminalOnly) {
         const decodedCursor = decodeTerminalCursor(cursor)
+        if (cursor && !decodedCursor) return c.json({ error: 'Invalid work-stream cursor' }, 400)
         const page = await WorkStream.listTerminalPage({
           squadId,
           squadIds: accessibleSquadIds,
@@ -931,7 +933,11 @@ export const workStreamsRouter = new Hono()
           : { items: [], totalCount: snapshot.terminalTotalCount, hasMore: false }
         const consumedTerminalRows = mayEnterTerminal && capacity > 0 ? terminalPage.items.slice(0, capacity) : []
         const terminalItems =
-          consumedTerminalRows.length > 0 ? await serializeTerminalWorkStreams(consumedTerminalRows) : []
+          consumedTerminalRows.length === 0
+            ? []
+            : fullAnnotations
+              ? await annotateWorkStreams(consumedTerminalRows, identity)
+              : await serializeTerminalWorkStreams(consumedTerminalRows)
         const terminalPending = mayEnterTerminal
           ? capacity === 0
             ? snapshot.terminalTotalCount > 0
@@ -962,12 +968,7 @@ export const workStreamsRouter = new Hono()
         })
       }
 
-      let streams = await WorkStream.list({ squadId, status: statuses ? undefined : status, statuses })
-      if (accessibleSquadIds) {
-        const accessibleSet = new Set(accessibleSquadIds)
-        streams = streams.filter((stream) => accessibleSet.has(stream.squadId))
-      }
-      return c.json(completeVolatilePage(rows(await serializeCanonicalWorkStreams(streams, identity))))
+      return c.json({ error: 'No pageable statuses requested' }, 400)
     }
 
     // No `limit`: the plain array. Open work (queued and active) comes whole; terminal history,

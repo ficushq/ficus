@@ -205,9 +205,15 @@ ficus workstream list [options]
 | Option                  | Description                                                                    |
 | ----------------------- | ------------------------------------------------------------------------------ |
 | `-q, --squad <squadId>` | Filter by squad ID                                                             |
-| `-t, --task <taskId>`   | Filter by task ID                                                              |
+| `-t, --task <taskId>`   | Legacy option; not supported with pagination                                   |
 | `-s, --status <status>` | Only this status: `queued`, `active`, `done` or `canceled` (wins over `--all`) |
 | `--all`                 | Include done and canceled streams, fetched page by page                        |
+| `--limit <n>`           | Return one page of 1–200 rows instead of fetching the whole list               |
+| `--cursor <token>`      | Continue with the same filters; page size defaults to 50 if omitted            |
+
+With either pagination flag, `--json` returns `{ items, hasMore, nextCursor, totalCount }` instead
+of the usual array. Open streams come first in scheduler order; history follows newest completion
+first, not newest creation first. To read only finished work, select a terminal status.
 
 A squad's history grows without bound: on a squad with about a thousand done streams, the
 whole history is megabytes and seconds of server time, against a fraction of a second for
@@ -233,8 +239,11 @@ ficus workstream list --squad abc123 --all
 # List only done work streams
 ficus ws list --squad abc123 --status done
 
-# List work streams for a task
-ficus ws list --task task-456
+# Read at most 100 done streams and request another page only if one exists
+page=$(ficus ws list --squad abc123 --status done --limit 100 --json)
+if cursor=$(jq -er '.nextCursor // empty' <<<"$page"); then
+  ficus ws list --squad abc123 --status done --limit 100 --cursor "$cursor" --json
+fi
 ```
 
 ---

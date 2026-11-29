@@ -144,9 +144,10 @@ Four things keep reads bounded, and a fifth keeps slow writes from losing their 
   `nextCursor` until it is `null`. The link asks for `annotations=full`, which gives a
   terminal page the same row annotations (derived state, priority, step) as the unpaged
   list, so a list continued from the link has one row shape throughout. A request with `respectAttention` is capped the same way but gets no `Link`,
-  because paginated requests refuse that filter. Requests that already send `limit` are
-  unchanged. The CLI follows the link (`apiGetList`), so `--all` and `--status done` fetch
-  the history page by page.
+  because paginated requests refuse that filter. For one bounded page, send `limit` (1–200), then repeat the request with the same filters
+  and the opaque `cursor` from `nextCursor`. `taskId` is not supported with pagination.
+  Open rows come first in scheduler order, followed by terminal rows in descending completion
+  order. Without explicit pagination flags the CLI still follows history links automatically.
 - **Read deadline.** Core's listener runs `Bun.serve({ idleTimeout: 30 })`, and Bun's
   idle timer closes a request without a body (a `GET`, or a `POST` without one) about 32
   seconds after it arrives if nothing has been sent, while the handler keeps running. The
