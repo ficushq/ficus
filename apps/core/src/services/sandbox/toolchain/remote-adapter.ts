@@ -3,6 +3,14 @@ import { type BashResponse, SandboxClient, SandboxHttpError, SandboxTransportErr
 import { ToolchainAdapterError } from './provision'
 import { withNixCacheMaintenance } from '../../machines/nix-cache-maintenance'
 import { createLogger } from '../../../lib/infra/logger'
+import type { SandboxPressure } from '@ficus/shared'
+import {
+  describePressure,
+  OVERLOAD_BACKOFF_LOG_TAG,
+  OverloadBackoff,
+  readPressureWithTimeout,
+  type OverloadBackoffPolicy,
+} from '../overload-backoff'
 
 const log = createLogger('toolchain')
 
@@ -33,15 +41,73 @@ async function run(
   })
 }
 
+/**
+ * While the box reports overload, a failed or timed-out readiness check is
+ * retried up to three times (after 15s, 30s and 60s) and for at most three
+ * minutes from the first deferral, instead of failing the toolchain at once.
+ * Only the readiness check reruns, never the install. Once the budget runs out
+ * the failure is recorded as usual, so a broken toolchain still surfaces.
+ */
+export const TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy = {
+  maxDeferrals: 3,
+  maxDeferralWindowMs: 3 * 60_000,
+  baseDelayMs: 15_000,
+  maxDelayMs: 60_000,
+}
+
+export interface RemoteToolchainOptions {
+  /** The box's current pressure; defaults to its `/healthz` reading. */
+  readPressure?: () => Promise<SandboxPressure | null | undefined>
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+  readinessBackoffPolicy?: OverloadBackoffPolicy
+}
+
 async function runReadiness(
   client: SandboxClient,
   dir: string,
   workRoot: string,
-  checks: ManagedToolchainRequest['readiness']
+  checks: ManagedToolchainRequest['readiness'],
+  options: RemoteToolchainOptions
 ): Promise<void> {
+  const backoff = new OverloadBackoff(
+    options.readinessBackoffPolicy ?? TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY,
+    options.now
+  )
+  const readPressure = options.readPressure ?? (async () => (await client.health()).pressure)
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms))
   for (const check of checks ?? []) {
     const command = `set -o pipefail; ${check.command} | grep -F -- ${quote(check.expectedSubstring)}`
-    await run(client, `devbox run -c ${quote(dir)} -- bash -lc ${quote(command)}`, workRoot, 'readiness_failed')
+    for (;;) {
+      try {
+        await run(client, `devbox run -c ${quote(dir)} -- bash -lc ${quote(command)}`, workRoot, 'readiness_failed')
+        break
+      } catch (error) {
+        if (
+          !(error instanceof ToolchainAdapterError) ||
+          (error.code !== 'readiness_failed' && error.code !== 'timeout')
+        )
+          throw error
+        const pressure = await readPressureWithTimeout(readPressure)
+        const decision = backoff.decide(check.id, pressure)
+        if (!decision.defer) {
+          if (decision.reason === 'budget_exhausted') {
+            log.warn(
+              `${OVERLOAD_BACKOFF_LOG_TAG} Toolchain readiness check ${check.id} in ${dir} still failing after ` +
+                `${decision.deferrals} overload deferrals (${describePressure(pressure)}); recording the failure.`
+            )
+            error.overloadDeferrals = decision.deferrals
+          }
+          throw error
+        }
+        log.warn(
+          `${OVERLOAD_BACKOFF_LOG_TAG} Deferring toolchain readiness failure (${error.code}) of check ${check.id} in ${dir} ` +
+            `because the box is overloaded (${describePressure(pressure)}); deferral ${decision.deferral} of ` +
+            `${decision.maxDeferrals}, retrying in ${Math.round(decision.delayMs / 1000)}s. This is not a recorded toolchain failure.`
+        )
+        await sleep(decision.delayMs)
+      }
+    }
   }
 }
 
@@ -127,7 +193,8 @@ export async function reconcileRemoteToolchain(
   dir: string,
   workRoot: string,
   request: ManagedToolchainRequest,
-  trackSetupWork: <T>(operation: () => Promise<T>) => Promise<T> = (operation) => operation()
+  trackSetupWork: <T>(operation: () => Promise<T>) => Promise<T> = (operation) => operation(),
+  options: RemoteToolchainOptions = {}
 ): Promise<'unchanged' | 'applied' | 'cleared'> {
   if (!request.config || !request.fingerprint || !request.devboxJson) {
     return trackSetupWork(async () => {
@@ -142,7 +209,7 @@ export async function reconcileRemoteToolchain(
   const devboxJson = request.devboxJson
 
   if ((await readMarker(client, dir)) === fingerprint) {
-    await runReadiness(client, dir, workRoot, request.readiness)
+    await runReadiness(client, dir, workRoot, request.readiness, options)
     await signalToolchainReady(client, true, fingerprint)
     return 'unchanged'
   }
@@ -159,7 +226,7 @@ export async function reconcileRemoteToolchain(
       await request.reportStage('running_setup')
       await run(client, `devbox run -c ${quote(dir)} -- bash ${quote(`${dir}/setup.sh`)}`, workRoot, 'setup_failed')
     }
-    await runReadiness(client, dir, workRoot, request.readiness)
+    await runReadiness(client, dir, workRoot, request.readiness, options)
     await signalToolchainReady(client, true, fingerprint)
     await write(client, `${dir}/.ready`, `${fingerprint}\n`)
     if (installed.resolvedLock !== undefined && request.recordResolvedLock) {

@@ -515,6 +515,18 @@ box has a toolchain to fall back to:
     report it, or any runtime that cannot tell, including Docker): the ensure
     waits for the install, and a failed install fails the ensure, as it did
     before. Agents never start work without the squad's declared packages.
+- A readiness check that fails or times out while the box reports overload
+  (host load at least twice the CPU count, box memory reclaim or quota
+  throttling, or less than 5% of host memory available) is not recorded as a
+  failure at once. Only that check reruns, after 15, 30 and then 60 seconds, for
+  at most three deferrals and three minutes; nothing is reinstalled. Each
+  deferral is logged with the `[overload-backoff]` marker. If the check still
+  fails once the budget is spent, the failure is recorded as usual (its log line
+  says how many overload deferrals preceded it), so a broken toolchain still
+  surfaces. A box that is not overloaded, or that reports no pressure, fails at
+  once as before. The deferrals count against the ensure's wait like any other
+  reconcile time, so a box with no previous toolchain waits up to that much
+  longer before its ensure fails.
 - Concurrent ensures share one follow-up reconcile instead of queuing one each.
 - A failed install is recorded in the toolchain status (`sandbox_status` reports
   `toolchain failed (<reason>)`), and the squad manager receives one system

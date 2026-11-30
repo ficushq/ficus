@@ -386,3 +386,106 @@ describe('remote managed toolchain adapter', () => {
     })
   })
 })
+
+describe('toolchain readiness under overload', () => {
+  const calm = { cpus: 8, load: [1, 1, 1] as [number, number, number], memTotalMb: 32_000, memAvailableMb: 16_000 }
+  const overloaded = { ...calm, load: [27, 20, 12] as [number, number, number] }
+  const policy = { maxDeferrals: 3, maxDeferralWindowMs: 60_000, baseDelayMs: 1_000, maxDelayMs: 4_000 }
+
+  /** Readiness outcomes in order: an exit code, or 'timeout' for a command that timed out. */
+  function readinessHarness(outcomes: Array<number | 'timeout'>) {
+    const calls: string[] = []
+    const client = {
+      read: async ({ path }: { path: string }) => ({
+        content: Buffer.from(path.endsWith('.ready') ? 'fingerprint' : '').toString('base64'),
+      }),
+      write: async () => {},
+      bash: ({ command }: { command: string }) => {
+        const readiness = command.includes('ntn --version')
+        if (readiness) calls.push('readiness')
+        const outcome = readiness ? (outcomes.shift() ?? 0) : 0
+        const stream = new EventTarget() as any
+        queueMicrotask(() => {
+          stream.dispatchEvent(
+            new MessageEvent('data', {
+              data: outcome === 'timeout' ? { exitCode: 124, error: 'Command timed out' } : { exitCode: outcome },
+            })
+          )
+          stream.dispatchEvent(new Event('end'))
+        })
+        stream.on = (event: string, listener: (value?: unknown) => void) => {
+          stream.addEventListener(event, (value: MessageEvent) => listener(value.data))
+          return stream
+        }
+        stream.cancel = () => {}
+        return stream
+      },
+      toolchainReady: async () => void calls.push('activate'),
+    }
+    return { client: client as any, calls }
+  }
+
+  const request = {
+    config: { packages: ['nodejs@24.12.0'] },
+    fingerprint: 'fingerprint',
+    devboxJson: '{}',
+    readiness: [{ id: 'notion-cli', command: 'ntn --version', expectedSubstring: '0.23.25' }],
+    reportStage: async () => {},
+  }
+
+  function reconcile(
+    client: any,
+    readings: Array<typeof calm | undefined>,
+    sleeps: number[]
+  ): Promise<'unchanged' | 'applied' | 'cleared'> {
+    return reconcileRemoteToolchain(client, '/toolchain', '/workspace', request, undefined, {
+      readPressure: async () => readings.shift(),
+      sleep: async (ms) => void sleeps.push(ms),
+      now: () => 0,
+      readinessBackoffPolicy: policy,
+    })
+  }
+
+  it('fails at once on a box that is not overloaded', async () => {
+    const { client, calls } = readinessHarness(['timeout'])
+    const sleeps: number[] = []
+    await expect(reconcile(client, [calm], sleeps)).rejects.toMatchObject({ code: 'timeout' })
+    expect(calls).toEqual(['readiness'])
+    expect(sleeps).toEqual([])
+  })
+
+  it('fails at once when there is no pressure reading', async () => {
+    const { client, calls } = readinessHarness([1])
+    const sleeps: number[] = []
+    await expect(reconcile(client, [undefined], sleeps)).rejects.toMatchObject({ code: 'readiness_failed' })
+    expect(calls).toEqual(['readiness'])
+    expect(sleeps).toEqual([])
+  })
+
+  it('reruns only the readiness check after a backoff while overloaded, and recovers', async () => {
+    const { client, calls } = readinessHarness(['timeout', 1, 0])
+    const sleeps: number[] = []
+    await expect(reconcile(client, [overloaded, overloaded], sleeps)).resolves.toBe('unchanged')
+    expect(calls).toEqual(['readiness', 'readiness', 'readiness', 'activate'])
+    expect(sleeps).toEqual([1_000, 2_000])
+  })
+
+  it('records the failure once the bounded backoff is exhausted under persistent overload', async () => {
+    const { client, calls } = readinessHarness(['timeout', 'timeout', 'timeout', 'timeout', 0])
+    const sleeps: number[] = []
+    const failure = await reconcile(client, Array(10).fill(overloaded), sleeps).catch((error) => error)
+    expect(failure).toMatchObject({ code: 'timeout', overloadDeferrals: 3 })
+    expect(calls).toEqual(['readiness', 'readiness', 'readiness', 'readiness'])
+    expect(sleeps).toEqual([1_000, 2_000, 4_000])
+  })
+
+  it('fails without further deferral when the box recovers but the check still fails', async () => {
+    const { client, calls } = readinessHarness([1, 1, 0])
+    const sleeps: number[] = []
+    const failure = await reconcile(client, [overloaded, calm], sleeps).catch((error) => error)
+    expect(failure).toMatchObject({ code: 'readiness_failed' })
+    expect(failure.overloadDeferrals).toBeUndefined()
+    expect(calls).toEqual(['readiness', 'readiness'])
+    expect(sleeps).toEqual([1_000])
+  })
+})

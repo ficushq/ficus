@@ -33,6 +33,12 @@ const SAFE_MESSAGES: Record<ToolchainErrorCode, string> = {
 }
 
 export class ToolchainAdapterError extends Error {
+  /**
+   * Set when this failure was first deferred because the box was overloaded
+   * and is recorded only because the bounded overload backoff ran out.
+   */
+  overloadDeferrals?: number
+
   constructor(
     readonly code: ToolchainErrorCode,
     readonly exitCode?: number,
@@ -242,7 +248,13 @@ async function reconcileLocked(
       error instanceof ToolchainAdapterError ? error : new ToolchainAdapterError('unknown', undefined, error)
     // The recorded state keeps only a safe code; the cause is what an operator
     // needs to tell an overloaded box from a broken toolchain.
-    log.warn(`Toolchain provisioning failed for ${sandboxId} (${classified.code})`, classified.cause ?? error)
+    const afterBackoff = classified.overloadDeferrals
+      ? ` after ${classified.overloadDeferrals} overload deferrals while the box stayed overloaded`
+      : ''
+    log.warn(
+      `Toolchain provisioning failed for ${sandboxId} (${classified.code})${afterBackoff}`,
+      classified.cause ?? error
+    )
     await deps.markFailed({ ...stateKey, errorCode: classified.code, exitCode: classified.exitCode })
     if (configured) {
       // An install that fails in the background no longer fails anyone's turn,

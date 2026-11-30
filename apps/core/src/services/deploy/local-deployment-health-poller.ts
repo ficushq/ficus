@@ -9,6 +9,14 @@ import {
   stopLocalDeploymentReadinessChecks,
 } from './local-deployment-health'
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
+import type { SandboxPressure } from '@ficus/shared'
+import {
+  describePressure,
+  OVERLOAD_BACKOFF_LOG_TAG,
+  OverloadBackoff,
+  readSandboxPressure,
+  type OverloadBackoffPolicy,
+} from '../sandbox/overload-backoff'
 
 const log = createLogger('local-deployment-health-poller')
 /**
@@ -28,16 +36,67 @@ const recoveries = new Map<string, Promise<void>>()
 const MAX_PENDING_RECOVERIES = 2
 const lastRestartAttempts = new Map<string, number>()
 
+/**
+ * While the app's box reports overload, an automatic restart is deferred up to
+ * four times (retrying after 30s, 60s, 120s, then 240s) and for at
+ * most ten minutes from the first deferral. After that the restart goes ahead
+ * even if the overload persists, so a dead app still gets recovered and its
+ * failure surfaces. A healthy observation or a restart ends the episode.
+ */
+export const LOCAL_APP_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy = {
+  maxDeferrals: 4,
+  maxDeferralWindowMs: 10 * 60_000,
+  baseDelayMs: 30_000,
+  maxDelayMs: 4 * 60_000,
+}
+/** Restart cooldown and overload backoff clock; tests replace it. */
+let clockNow: () => number = Date.now
+let overloadBackoff = new OverloadBackoff(LOCAL_APP_OVERLOAD_BACKOFF_POLICY)
+/** Earliest time an overload-deferred deployment may be considered for restart again. */
+const deferredUntil = new Map<string, number>()
+
+/** What the poller decided about one restartable deployment; returned for logs and tests. */
+export type LocalDeploymentRecoveryDecision =
+  | { kind: 'restart'; afterOverloadDeferrals?: number }
+  | { kind: 'overload_backoff'; deferral: number; maxDeferrals: number; retryAfterMs: number }
+  | { kind: 'restart_failed' }
+
+const recoveryDecisionListeners = new Set<(id: string, decision: LocalDeploymentRecoveryDecision) => void>()
+
+/** Observe recovery decisions (tests). Returns an unsubscribe function. */
+export function onLocalDeploymentRecoveryDecision(
+  listener: (id: string, decision: LocalDeploymentRecoveryDecision) => void
+): () => void {
+  recoveryDecisionListeners.add(listener)
+  return () => recoveryDecisionListeners.delete(listener)
+}
+
+function recordDecision(id: string, decision: LocalDeploymentRecoveryDecision): void {
+  for (const listener of recoveryDecisionListeners) listener(id, decision)
+}
+
+/** Tests replace the clock and policy; production uses the defaults. */
+export function configureLocalDeploymentOverloadBackoff(
+  options: { policy?: OverloadBackoffPolicy; now?: () => number } = {}
+): void {
+  overloadBackoff = new OverloadBackoff(options.policy ?? LOCAL_APP_OVERLOAD_BACKOFF_POLICY, options.now)
+  clockNow = options.now ?? Date.now
+  deferredUntil.clear()
+}
+
 export interface LocalDeploymentHealthReconcileDeps {
   listLiveLocalDeployments: typeof listLiveLocalDeployments
   refreshLocalDeploymentHealth: typeof refreshLocalDeploymentHealth
   restartManagedLocalDeployment: typeof restartManagedLocalDeployment
+  /** The box's current load and memory; undefined when it cannot be read. */
+  readSandboxPressure?: (sandboxId: string) => Promise<SandboxPressure | undefined>
 }
 
 const defaultDeps: LocalDeploymentHealthReconcileDeps = {
   listLiveLocalDeployments,
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
+  readSandboxPressure,
 }
 
 export async function reconcileLocalDeploymentHealth(
@@ -47,11 +106,14 @@ export async function reconcileLocalDeploymentHealth(
   const liveIds = new Set(localDeployments.map((deployment) => deployment.id))
   for (const id of lastRestartAttempts.keys())
     if (!liveIds.has(id) && !recoveries.has(id)) lastRestartAttempts.delete(id)
+  for (const id of deferredUntil.keys()) if (!liveIds.has(id) && !recoveries.has(id)) deferredUntil.delete(id)
+  overloadBackoff.retain(new Set([...liveIds, ...recoveries.keys()]))
   for (const localDeployment of localDeployments) {
     try {
       // Hand the row we just listed to the refresh instead of its id: the
       // re-read it would otherwise do returns the same row we already have.
       const refreshed = await deps.refreshLocalDeploymentHealth(localDeployment)
+      if (refreshed.status === 'running') endOverloadEpisode(refreshed.id)
       if (RESTARTABLE_STATUSES.has(refreshed.status as 'crashed' | 'unhealthy')) scheduleRecovery(refreshed, deps)
     } catch (err) {
       if (err instanceof LocalDeploymentHealthUnavailableError) scheduleRecovery(localDeployment, deps)
@@ -75,18 +137,70 @@ function scheduleRecovery(
   )
     return
   if (!RESTARTABLE_STATUSES.has(deployment.status as 'crashed' | 'unhealthy') && deployment.status !== 'running') return
-  lastRestartAttempts.set(deployment.id, Date.now())
+  if ((deferredUntil.get(deployment.id) ?? 0) > clockNow()) return
+  lastRestartAttempts.set(deployment.id, clockNow())
   // Own, do not race or abandon, mutating ensure/start. At most two such jobs
   // may be pending; health observation and future ticks never wait on them.
   const recovery = shareAcrossRequests(() =>
-    Promise.resolve().then(() => deps.restartManagedLocalDeployment(deployment.id, { onlyIfNeeded: true }))
+    Promise.resolve().then(async () => {
+      if (await deferForOverload(deployment, deps)) return
+      await deps.restartManagedLocalDeployment(deployment.id, { onlyIfNeeded: true })
+    })
   )
     .then(
       () => {},
-      (error) => log.warn(`Managed localDeployment ${deployment.id} recovery failed:`, error)
+      (error) => {
+        recordDecision(deployment.id, { kind: 'restart_failed' })
+        log.warn(`Managed localDeployment ${deployment.id} recovery failed:`, error)
+      }
     )
     .finally(() => recoveries.delete(deployment.id))
   recoveries.set(deployment.id, recovery)
+}
+
+/**
+ * Decide whether to hold off restarting because the box is overloaded. The
+ * pressure read happens inside the recovery job, so a slow box never holds the
+ * poller tick open, and only for deployments that are about to be restarted.
+ * Returns true when the restart was deferred.
+ */
+async function deferForOverload(
+  deployment: Awaited<ReturnType<typeof listLiveLocalDeployments>>[number],
+  deps: LocalDeploymentHealthReconcileDeps
+): Promise<boolean> {
+  const pressure = await (deps.readSandboxPressure ?? readSandboxPressure)(deployment.sandboxId).catch(() => undefined)
+  const decision = overloadBackoff.decide(deployment.id, pressure)
+  if (decision.defer) {
+    deferredUntil.set(deployment.id, clockNow() + decision.delayMs)
+    recordDecision(deployment.id, {
+      kind: 'overload_backoff',
+      deferral: decision.deferral,
+      maxDeferrals: decision.maxDeferrals,
+      retryAfterMs: decision.delayMs,
+    })
+    log.warn(
+      `${OVERLOAD_BACKOFF_LOG_TAG} Deferring restart of managed localDeployment ${deployment.id} (status ${deployment.status}) ` +
+        `because box ${deployment.sandboxId} is overloaded (${describePressure(pressure)}); ` +
+        `deferral ${decision.deferral} of ${decision.maxDeferrals}, retrying in ${Math.round(decision.delayMs / 1000)}s. ` +
+        'This is not a recorded app failure.'
+    )
+    return true
+  }
+  const afterOverloadDeferrals = decision.reason === 'budget_exhausted' ? decision.deferrals : undefined
+  if (afterOverloadDeferrals)
+    log.warn(
+      `${OVERLOAD_BACKOFF_LOG_TAG} Overload backoff for managed localDeployment ${deployment.id} is exhausted ` +
+        `after ${afterOverloadDeferrals} deferrals; box ${deployment.sandboxId} is still overloaded ` +
+        `(${describePressure(pressure)}), restarting anyway.`
+    )
+  endOverloadEpisode(deployment.id)
+  recordDecision(deployment.id, { kind: 'restart', ...(afterOverloadDeferrals ? { afterOverloadDeferrals } : {}) })
+  return false
+}
+
+function endOverloadEpisode(localDeploymentId: string): void {
+  overloadBackoff.reset(localDeploymentId)
+  deferredUntil.delete(localDeploymentId)
 }
 
 /** Shutdown/tests must drain owned mutation jobs before disposing fixtures. */
@@ -96,7 +210,7 @@ export async function drainLocalDeploymentRecoveries(): Promise<void> {
 
 function shouldAttemptRestart(localDeploymentId: string): boolean {
   const lastAttempt = lastRestartAttempts.get(localDeploymentId) ?? 0
-  return Date.now() - lastAttempt >= LOCAL_APP_RESTART_COOLDOWN_MS
+  return clockNow() - lastAttempt >= LOCAL_APP_RESTART_COOLDOWN_MS
 }
 
 export function startLocalDeploymentHealthPoller(): void {
@@ -117,4 +231,6 @@ export async function stopLocalDeploymentHealthPoller(): Promise<void> {
   await stopLocalDeploymentReadinessChecks()
   await drainLocalDeploymentHealthObservations()
   lastRestartAttempts.clear()
+  overloadBackoff.clear()
+  deferredUntil.clear()
 }
