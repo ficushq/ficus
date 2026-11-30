@@ -1143,6 +1143,47 @@ export type LocalDeploymentMode = 'managed' | 'attached'
 export type LocalDeploymentStatus = 'starting' | 'running' | 'restarting' | 'unhealthy' | 'crashed' | 'stopped'
 export type LocalDeploymentRestartPolicy = 'always' | 'never'
 
+/**
+ * Why a managed local app last stopped:
+ * - `oom_kernel` / `oom_systemd`: killed for memory (the kernel OOM killer, or
+ *   systemd-oomd under sustained memory pressure);
+ * - `exited`: the app's command exited on its own;
+ * - `signal`: ended by a signal from outside Ficus, with no memory kill recorded;
+ * - `manual_stop`, `restart`, `health_check_restart`, `archived`, `migration`:
+ *   Ficus stopped it (SIGTERM, then SIGKILL after a grace period);
+ * - `session_lost`: the app and its launcher ended together, so nothing was recorded.
+ */
+export type LocalDeploymentStopReason =
+  | 'oom_kernel'
+  | 'oom_systemd'
+  | 'exited'
+  | 'signal'
+  | 'manual_stop'
+  | 'restart'
+  | 'health_check_restart'
+  | 'archived'
+  | 'migration'
+  | 'session_lost'
+
+export interface LocalDeploymentLastStop {
+  reason: LocalDeploymentStopReason
+  /** One sentence for people: what stopped the app and how it ended. */
+  detail: string
+  /** The app command's exit status, when its launcher recorded one. */
+  exitCode: number | null
+  at: string
+}
+
+/**
+ * Whether the app's last launch ran in its own memory group (a workload cgroup
+ * leaf), so a memory kill stops only this app and its reason is recorded.
+ * `unavailable` carries the reason it could not be set up in `detail`.
+ */
+export interface LocalDeploymentMemoryGroup {
+  state: 'isolated' | 'unavailable'
+  detail: string | null
+}
+
 export interface LocalDeployment {
   id: string
   squadId: string
@@ -1171,6 +1212,10 @@ export interface LocalDeployment {
   processId?: string | null
   restartPolicy: LocalDeploymentRestartPolicy
   restartCount: number
+  /** How the app last stopped; null when it has not stopped yet (or older servers). */
+  lastStop?: LocalDeploymentLastStop | null
+  /** Managed apps: the memory group of the last launch; null before the launcher reported it. */
+  memoryGroup?: LocalDeploymentMemoryGroup | null
   createdByAgentId?: string | null
   createdAt: string
   updatedAt: string

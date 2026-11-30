@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock } from 'bun:test'
+import type { LocalDeploymentLastStop } from '@ficus/shared'
 import { Hono } from 'hono'
 import { eq, like } from 'drizzle-orm'
 import { existsSync } from 'fs'
@@ -36,6 +37,7 @@ describe('deployments routes', () => {
   let testPrefix: string
   const supervisorStarts: any[] = []
   const supervisorStops: any[] = []
+  let supervisorStopResult: LocalDeploymentLastStop | null = null
   const ensureSquadSandbox = mock(async () => '/workspace')
   let adminUser: TestUser
 
@@ -45,8 +47,9 @@ describe('deployments routes', () => {
         supervisorStarts.push(args)
         return { processId: `tau-local-deployment-${args.localDeploymentId.slice(0, 8)}` }
       },
-      stopLocalDeployment: async (sandboxId: string, processId: string) => {
-        supervisorStops.push({ sandboxId, processId })
+      stopLocalDeployment: async (sandboxId: string, processId: string, options?: any) => {
+        supervisorStops.push({ sandboxId, processId, ...(options ? { options } : {}) })
+        return supervisorStopResult
       },
       tailLogs: async () => ['line 1', 'line 2'],
       streamLogs: () => ({ cancel: () => {} }),
@@ -68,6 +71,7 @@ describe('deployments routes', () => {
     testPrefix = `deploy-route-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     supervisorStarts.length = 0
     supervisorStops.length = 0
+    supervisorStopResult = null
     ensureSquadSandbox.mockClear()
     configureDeploymentsRouteDependencies({
       ensureSquadSandbox,
@@ -805,7 +809,14 @@ describe('deployments routes', () => {
     expect(archived.status).toBe('stopped')
     expect(archived.keepSandboxAlive).toBe(false)
     expect(archived.archivedAt).toBeTruthy()
-    expect(supervisorStops).toEqual([{ sandboxId: squad.sandboxId, processId: localDeployment.processId }])
+    expect(archived.lastStop).toMatchObject({ reason: 'archived' })
+    expect(supervisorStops).toEqual([
+      {
+        sandboxId: squad.sandboxId,
+        processId: localDeployment.processId,
+        options: { localDeploymentId: localDeployment.id, request: 'archive' },
+      },
+    ])
     expect(
       (
         await app.request(`/api/local-deployments/${localDeployment.id}`, {
@@ -879,6 +890,7 @@ describe('deployments routes', () => {
         stopLocalDeployment: async () => {
           cleanupAttempts.push('stop')
           if (cleanupAttempts.length === 1) throw new Error(`Sandbox not found: ${squad.sandboxId}`)
+          return null
         },
         tailLogs: async () => [],
         streamLogs: () => ({ cancel: () => {} }),
@@ -987,7 +999,40 @@ describe('deployments routes', () => {
     const stopped = await res.json()
     expect(stopped.status).toBe('stopped')
     expect(stopped.keepSandboxAlive).toBe(false)
-    expect(supervisorStops).toEqual([{ sandboxId: squad.sandboxId, processId: localDeployment.processId }])
+    expect(supervisorStops).toEqual([
+      {
+        sandboxId: squad.sandboxId,
+        processId: localDeployment.processId,
+        options: { localDeploymentId: localDeployment.id, request: 'manual-stop' },
+      },
+    ])
+    expect(stopped.lastStop).toMatchObject({ reason: 'manual_stop', detail: 'Stopped on request.' })
+  })
+
+  it("POST /api/local-deployments/:localDeploymentId/stop records the launcher's account of the stop", async () => {
+    const squad = await createTestSquad()
+    const createRes = await app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) },
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'bun run dev' }),
+    })
+    const localDeployment = await createRes.json()
+    supervisorStopResult = {
+      reason: 'manual_stop',
+      detail: 'Stopped on request. It did not exit within 30 seconds of SIGTERM, so it was force-killed.',
+      exitCode: 137,
+      at: '2026-11-30T03:00:00.000Z',
+    }
+
+    const res = await app.request(`/api/local-deployments/${localDeployment.id}/stop`, {
+      method: 'POST',
+      headers: authHeaders(adminUser.token),
+    })
+
+    expect(res.status).toBe(200)
+    const stopped = await res.json()
+    expect(stopped.status).toBe('stopped')
+    expect(stopped.lastStop).toEqual(supervisorStopResult)
   })
   for (const operation of ['stop', 'archive'] as const) {
     it(`persists ${operation} intent before transport cleanup can race automatic recovery`, async () => {

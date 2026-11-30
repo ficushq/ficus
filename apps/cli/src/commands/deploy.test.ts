@@ -210,6 +210,38 @@ describe('deploy CLI commands', () => {
     }
   })
 
+  it('local stop shows why the app last stopped and its memory group', async () => {
+    ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({
+      id: 'local-1',
+      name: 'web',
+      status: 'crashed',
+      urlPathOrHost: '/api/app/local-1/',
+      port: 5173,
+      mode: 'managed',
+      visibility: 'private',
+      lastStop: {
+        reason: 'oom_systemd',
+        detail:
+          'Killed by systemd-oomd: the box was under sustained memory pressure and this app was using the most memory.',
+        exitCode: 137,
+        at: '2026-11-30T02:32:46.000Z',
+      },
+      memoryGroup: { state: 'unavailable', detail: 'could not create the memory group /sys/fs/cgroup/x' },
+    })
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await run(['deploy', 'local', 'stop', 'local-1'])
+      expect(log).toHaveBeenCalledWith(
+        '  Last stop: Killed by systemd-oomd: the box was under sustained memory pressure and this app was using the most memory. (oom_systemd, 2026-11-30T02:32:46.000Z)'
+      )
+      expect(log).toHaveBeenCalledWith(
+        '  Memory group: unavailable (could not create the memory group /sys/fs/cgroup/x)'
+      )
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it('local restart fails instead of printing a stale status when no new run started', async () => {
     ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({ id: 'local-1', name: 'web', status: 'stopped' })
     await run(['deploy', 'local', 'restart', 'local-1'])

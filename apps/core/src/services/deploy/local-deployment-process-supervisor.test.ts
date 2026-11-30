@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { IPty } from 'bun-pty'
@@ -193,6 +193,7 @@ describe('LocalDeploymentProcessSupervisor', () => {
           "FICUS_LOCAL_DEPLOYMENT_CWD='/workspace/1/my app'",
           "FICUS_LOCAL_DEPLOYMENT_DIR='/workspace/1/.ficus/local-deployments/abcdef12-1234-4234-8234-123456789abc'",
           `FICUS_LOCAL_DEPLOYMENT_COMMAND='bun run dev -- --title '"'"'Ficus app'"'"''`,
+          "FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS='30'",
           "bash '/workspace/1/.ficus/local-deployments/abcdef12-1234-4234-8234-123456789abc/run.sh'",
         ].join(' ')
       )
@@ -265,7 +266,7 @@ describe('LocalDeploymentProcessSupervisor', () => {
       'mkdir -p /workspace/1/.ficus/local-deployments/12345678-1234-4234-8234-123456789abc/logs'
     )
     expect(command).toContain('cat > /workspace/1/.ficus/local-deployments/12345678-1234-4234-8234-123456789abc/run.sh')
-    expect(command).toContain('FICUS_LOCAL_DEPLOYMENT_DIR/logs/current.log')
+    expect(command).toContain('exec >>"$dir/logs/current.log" 2>&1\n')
   })
 
   it('captures exit status even when localDeployment command fails', async () => {
@@ -281,14 +282,14 @@ describe('LocalDeploymentProcessSupervisor', () => {
 
     const command = manager.execCalls[0].args.join(' ')
     const disableExitOnError = command.indexOf('set +e')
-    const localDeploymentPipeline = command.indexOf('} 2>&1 | tee -a "$FICUS_LOCAL_DEPLOYMENT_DIR/logs/current.log"')
-    const statusCapture = command.indexOf('status=${PIPESTATUS[0]}')
+    const appJob = command.indexOf('job=$!')
+    const statusCapture = command.indexOf('wait "$job"\nstatus=$?')
     expect(disableExitOnError).toBeGreaterThan(-1)
-    expect(localDeploymentPipeline).toBeGreaterThan(disableExitOnError)
-    expect(statusCapture).toBeGreaterThan(localDeploymentPipeline)
+    expect(appJob).toBeGreaterThan(disableExitOnError)
+    expect(statusCapture).toBeGreaterThan(appJob)
   })
 
-  it('waits for an old tmux session to exit before starting managed localDeployments', async () => {
+  it('stops an old tmux session gracefully and waits for it to exit before starting managed localDeployments', async () => {
     const manager = new FakeSandboxManager()
     const supervisor = new LocalDeploymentProcessSupervisor(manager)
 
@@ -300,7 +301,9 @@ describe('LocalDeploymentProcessSupervisor', () => {
     })
 
     const command = manager.execCalls[0].args[2]
-    const kill = command.indexOf("ficus_tmux_kill 'ficus-local-deployment-abcdef12' || ficus_tmux_unreachable")
+    const kill = command.indexOf(
+      "\nficus_app_stop_and_report 'ficus-local-deployment-abcdef12' '/workspace/1/.ficus/local-deployments/abcdef12-1234-4234-8234-123456789abc' 'restart' 30\n"
+    )
     const wait = command.indexOf("ficus_tmux_has 'ficus-local-deployment-abcdef12' || ficus_tmux_status=$?")
     const start = command.indexOf("ficus_tmux_new 'ficus-local-deployment-abcdef12'")
     expect(kill).toBeGreaterThan(-1)
@@ -358,7 +361,7 @@ describe('LocalDeploymentProcessSupervisor', () => {
     })
     expect(result.processId).toBe(processId)
     const command = manager.execCalls[0].args.join(' ')
-    expect(command).toContain(`ficus_tmux_kill '${processId}'`)
+    expect(command).toContain(`ficus_app_stop_and_report '${processId}'`)
     expect(command).toContain(`ficus_tmux_new '${processId}'`)
     expect(command).not.toContain('ficus-local-deployment-abcdef12')
   })
@@ -371,7 +374,7 @@ describe('LocalDeploymentProcessSupervisor', () => {
 
     expect(manager.execCalls[0].sandboxId).toBe('squad_1')
     expect(manager.execCalls[0].args[2]).toEndWith(
-      "\nficus_tmux_kill 'tau-local-deployment-abcdef12' || ficus_tmux_unreachable"
+      "\nficus_app_stop_and_report 'tau-local-deployment-abcdef12' '' 'manual-stop' 30"
     )
   })
 
@@ -596,6 +599,7 @@ describe('LocalDeploymentProcessSupervisor with the pinned tmux', () => {
   let systemTmux: string
   let prevRuntime: string | undefined
   let prevHome: string | undefined
+  let selfCgroup: string
 
   class BashSandboxManager extends FakeSandboxManager {
     private env() {
@@ -603,6 +607,9 @@ describe('LocalDeploymentProcessSupervisor with the pinned tmux', () => {
         PATH: `${join(root, 'devbox-bin')}:${join(root, 'user-bin')}:/usr/bin:/bin`,
         HOME: root,
         FAKE_TMUX_STATE: box.state,
+        // Never the test runner's own cgroup: by default a box without workload cgroups.
+        FICUS_WORKLOAD_SELF_CGROUP: selfCgroup,
+        FICUS_WORKLOAD_CGROUP_FS: join(root, 'cgroup'),
       }
     }
     private run(args: string[]) {
@@ -630,6 +637,8 @@ describe('LocalDeploymentProcessSupervisor with the pinned tmux', () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'ficus-pinned-tmux-'))
+    selfCgroup = join(root, 'self-cgroup')
+    writeFileSync(selfCgroup, '0::/user.slice/user-1001.slice/session-1.scope\n')
     box = createFakeTmuxBox(root)
     systemTmux = box.install(join(root, 'system-bin', 'tmux'), '3.4')
     box.install(join(root, 'devbox-bin', 'tmux'), '3.7')
@@ -665,7 +674,12 @@ describe('LocalDeploymentProcessSupervisor with the pinned tmux', () => {
 
   it('launches, observes and stops with the pinned tmux; the app still gets the caller PATH', async () => {
     const supervisor = new LocalDeploymentProcessSupervisor(new BashSandboxManager())
-    expect(await start(supervisor)).toEqual({ processId: SESSION })
+    // The fake box runs commands in no workload cgroup: the launcher says so.
+    expect(await start(supervisor)).toEqual({
+      processId: SESSION,
+      memoryGroup: { state: 'unavailable', detail: expect.stringContaining('workload memory groups') },
+      previousStop: null,
+    })
     expect(box.hasSession('ficus', SESSION)).toBe(true)
     expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(true)
     expect(await supervisor.hasSession(SANDBOX, SESSION, new AbortController().signal)).toBe(true)
@@ -717,5 +731,233 @@ describe('LocalDeploymentProcessSupervisor with the pinned tmux', () => {
     expect(box.hasSession('default', SESSION)).toBe(false)
     // The new session runs on Ficus's own server, started by the pinned binary.
     expect(box.serverVersion('ficus')).toBe('3.4')
+  })
+})
+
+/**
+ * Start, stop and crash read-back against a fake tmux that runs each session's
+ * command in the background (like a real tmux server), so the real launcher
+ * handles Ficus's SIGTERM, its grace period and its records. Cgroups are a
+ * fixture under a temporary directory; the box command starts in its
+ * `workload/inv-1` leaf, as on a squad box.
+ */
+describe('LocalDeploymentProcessSupervisor stopping and recording real launchers', () => {
+  const SQUAD = '0f0e0d0c-1111-4222-8333-444455556666'
+  const SANDBOX = `squad_${SQUAD}`
+  const ID = 'abcdef12-1234-4234-8234-123456789abc'
+  const SESSION = 'ficus-local-deployment-abcdef12'
+  const UNIT = '/user.slice/user-1001.slice/user@1001.service/app.slice/ficus-sandbox-server.service'
+  let root: string
+  let workload: string
+  let selfCgroup: string
+  let prevRuntime: string | undefined
+  let prevHome: string | undefined
+
+  // Sessions are `<state>/<name>.pid`; a session lives while its command does.
+  const BACKGROUND_TMUX = `#!/bin/bash
+state="$FAKE_TMUX_STATE"
+[ "$1" = -L ] && shift 2
+cmd=$1; shift
+target=''; format=''; name=''; command=''; session_env=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t) target=$2; shift 2 ;;
+    -s) name=$2; shift 2 ;;
+    -e) session_env+=("$2"); shift 2 ;;
+    -d|-p) shift ;;
+    *) if [ "$cmd" = display-message ]; then format=$1; else command=$1; fi; shift ;;
+  esac
+done
+alive() { [ -f "$state/$1.pid" ] && kill -0 "$(cat "$state/$1.pid")" 2>/dev/null; }
+case "$cmd" in
+  new-session)
+    alive "$name" && { echo "duplicate session: $name" >&2; exit 1; }
+    env -i HOME="$HOME" PATH=/usr/bin:/bin FICUS_WORKLOAD_SELF_CGROUP="$FICUS_WORKLOAD_SCOPE_CGROUP" FICUS_WORKLOAD_CGROUP_FS="$FICUS_WORKLOAD_CGROUP_FS" "\${session_env[@]}" \\
+      bash -c "$command" </dev/null >/dev/null 2>&1 &
+    echo $! > "$state/$name.pid"
+    exit 0 ;;
+  has-session) alive "$target" && exit 0; echo "can't find session: $target" >&2; exit 1 ;;
+  kill-session)
+    alive "$target" || { echo "can't find session: $target" >&2; exit 1; }
+    kill -HUP "$(cat "$state/$target.pid")"; rm -f "$state/$target.pid"; exit 0 ;;
+  display-message)
+    if [ -n "$target" ]; then alive "$target" || exit 1; [ "$format" = '#{pane_pid}' ] && cat "$state/$target.pid" && exit 0; fi
+    echo 4242; exit 0 ;;
+esac
+exit 1
+`
+
+  class BoxManager extends FakeSandboxManager {
+    private run(args: string[]) {
+      return Bun.spawnSync(['/bin/bash', ...args.slice(1)], {
+        env: {
+          PATH: '/usr/bin:/bin',
+          HOME: root,
+          FAKE_TMUX_STATE: join(root, 'tmux-state'),
+          FICUS_WORKLOAD_SELF_CGROUP: selfCgroup,
+          FICUS_WORKLOAD_CGROUP_FS: join(root, 'cgroup'),
+          // Where tmux puts each pane on a squad box: a systemd scope outside the unit.
+          FICUS_WORKLOAD_SCOPE_CGROUP: join(root, 'scope-cgroup'),
+        },
+      })
+    }
+    override async exec(_sandboxId: string, args: string[]): Promise<Buffer> {
+      const result = this.run(args)
+      const out = result.stdout.toString() + result.stderr.toString()
+      if (result.exitCode !== 0) throw new Error(`Command failed with exit code ${result.exitCode}: ${out}`)
+      return Buffer.from(out)
+    }
+    override async execStatus(_sandboxId: string, args: string[]): Promise<number> {
+      return this.run(args).exitCode
+    }
+  }
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'ficus-app-stop-'))
+    workload = join(root, 'cgroup', UNIT, 'workload')
+    mkdirSync(join(workload, 'inv-1'), { recursive: true })
+    mkdirSync(join(root, 'tmux-state'))
+    selfCgroup = join(root, 'self-cgroup')
+    writeFileSync(selfCgroup, `0::${UNIT}/workload/inv-1\n`)
+    writeFileSync(
+      join(root, 'scope-cgroup'),
+      '0::/user.slice/user-1001.slice/user@1001.service/app.slice/tmux-spawn-1.scope\n'
+    )
+    const tmux = join(root, 'bin', 'tmux')
+    mkdirSync(join(root, 'bin'))
+    writeFileSync(tmux, BACKGROUND_TMUX)
+    chmodSync(tmux, 0o755)
+    setTmuxCandidatesForTesting([tmux])
+    prevRuntime = process.env.FICUS_SANDBOX_RUNTIME
+    prevHome = process.env.HOME_DIR
+    process.env.FICUS_SANDBOX_RUNTIME = 'host'
+    process.env.HOME_DIR = root
+  })
+
+  afterEach(async () => {
+    // Never leave a fake session's app running: SIGTERM each live launcher,
+    // which stops its app's process group within the 1-second grace, and
+    // SIGKILL a launcher that is somehow still there after that.
+    const launchers = readdirSync(join(root, 'tmux-state')).map((file) =>
+      Number(readFileSync(join(root, 'tmux-state', file), 'utf8'))
+    )
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch {
+        return false
+      }
+    }
+    for (const pid of launchers.filter(alive)) process.kill(pid, 'SIGTERM')
+    const deadline = Date.now() + 5_000
+    while (launchers.some(alive) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50))
+    for (const pid of launchers.filter(alive)) process.kill(pid, 'SIGKILL')
+    setTmuxCandidatesForTesting(null)
+    if (prevRuntime === undefined) delete process.env.FICUS_SANDBOX_RUNTIME
+    else process.env.FICUS_SANDBOX_RUNTIME = prevRuntime
+    if (prevHome === undefined) delete process.env.HOME_DIR
+    else process.env.HOME_DIR = prevHome
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const deploymentDir = () => join(root, 'workspaces', 'squads', SQUAD, '.ficus', 'local-deployments', ID)
+  const logText = () => {
+    try {
+      return readFileSync(join(deploymentDir(), 'logs', 'current.log'), 'utf8')
+    } catch {
+      return ''
+    }
+  }
+  async function waitForLog(text: string) {
+    const deadline = Date.now() + 10_000
+    while (!logText().includes(text)) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for "${text}" in the app log`)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  }
+  const start = (supervisor: LocalDeploymentProcessSupervisor, command: string) =>
+    supervisor.startManagedLocalDeployment({ localDeploymentId: ID, sandboxId: SANDBOX, command, port: 5173 })
+  const SERVE = `trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done`
+
+  it("creates the memory group from inside tmux's systemd scope and reports it at launch", async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    const launched = await start(supervisor, SERVE)
+    expect(launched.memoryGroup).toEqual({ state: 'isolated', detail: null })
+    expect(launched.previousStop).toBeNull()
+    await waitForLog('ready')
+    expect(existsSync(join(workload, 'app-abcdef12-1234-4234-8234-123456789abc', 'cgroup.procs'))).toBe(true)
+  })
+
+  it('stops gracefully with SIGTERM and returns how the app ended', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    await start(supervisor, SERVE)
+    await waitForLog('ready')
+    const stop = await supervisor.stopLocalDeployment(SANDBOX, SESSION, {
+      localDeploymentId: ID,
+      request: 'manual-stop',
+    })
+    expect(stop).toMatchObject({ reason: 'manual_stop', exitCode: 0 })
+    expect(stop!.detail).toBe('Stopped on request. It exited after SIGTERM.')
+    expect(logText()).toContain('got-term')
+    expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(false)
+  })
+
+  it('force-kills after the grace period when the app ignores SIGTERM', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    await start(supervisor, `trap '' TERM; echo ready; while :; do sleep 0.1; done`)
+    await waitForLog('ready')
+    const startedAt = Date.now()
+    const stop = await supervisor.stopLocalDeployment(SANDBOX, SESSION, {
+      localDeploymentId: ID,
+      request: 'manual-stop',
+    })
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_000)
+    expect(stop).toMatchObject({ reason: 'manual_stop', exitCode: 137 })
+    expect(stop!.detail).toBe('Stopped on request. It did not exit within 1 second of SIGTERM, so it was force-killed.')
+  })
+
+  it('records a health-check restart of a live app as the previous stop', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    await start(supervisor, SERVE)
+    await waitForLog('ready')
+    const relaunched = await supervisor.startManagedLocalDeployment({
+      localDeploymentId: ID,
+      sandboxId: SANDBOX,
+      command: SERVE,
+      port: 5173,
+      stopRequest: 'health-check-restart',
+    })
+    expect(relaunched.previousStop).toMatchObject({ reason: 'health_check_restart', exitCode: 0 })
+    expect(relaunched.memoryGroup).toEqual({ state: 'isolated', detail: null })
+  })
+
+  it('reads back a kernel OOM kill of a crashed app, and reports it again at the next launch', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    const leaf = join(workload, `app-${ID}`)
+    await start(supervisor, `echo ready; printf 'oom 1\\noom_kill 1\\n' > '${leaf}/memory.events'; kill -KILL $$`)
+    const deadline = Date.now() + 10_000
+    while (!existsSync(join(deploymentDir(), 'stopRecord'))) {
+      if (Date.now() > deadline) throw new Error('the launcher wrote no stop record')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    const state = await supervisor.readLocalDeploymentState(SANDBOX, ID)
+    expect(state.lastStop).toMatchObject({ reason: 'oom_kernel', exitCode: 137 })
+    expect(state.memoryGroup).toEqual({ state: 'isolated', detail: null })
+    const relaunched = await start(supervisor, SERVE)
+    expect(relaunched.previousStop).toMatchObject({ reason: 'oom_kernel' })
+    // The new launch's files start clean.
+    await waitForLog('ready')
+    expect(existsSync(join(deploymentDir(), 'stopRecord'))).toBe(false)
+  })
+
+  it('reports the memory group as unavailable, with the reason, on a box without workload cgroups', async () => {
+    writeFileSync(selfCgroup, `0::${UNIT}\n`)
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    const launched = await start(supervisor, SERVE)
+    expect(launched.memoryGroup).toEqual({
+      state: 'unavailable',
+      detail: expect.stringContaining('this sandbox does not run commands in workload memory groups'),
+    })
   })
 })

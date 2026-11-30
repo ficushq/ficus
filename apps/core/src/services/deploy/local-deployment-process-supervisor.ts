@@ -2,7 +2,9 @@ import type { SandboxClient, BashResponse } from '../sandbox/client/http-client'
 import type { ISandboxManager } from '../sandbox'
 import { getSandboxManager } from '../sandbox'
 import { loadLaunchPathLines, recordLaunchPathCommand, runWithLaunchPath } from '../sandbox/launch-path'
+import type { LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
 import {
+  FICUS_TMUX_SOCKET,
   TMUX_UNREACHABLE_EXIT_CODE,
   TmuxServerUnreachableError,
   tmuxShellFunctions,
@@ -19,7 +21,21 @@ import {
   shellQuote,
 } from './local-deployment-log-path'
 import { getHostedAppsDomain } from './local-deployment-service'
-import { WORKLOAD_LEAF_SHELL_FUNCTIONS } from '../sandbox/workload-leaf'
+import { TMUX_SERVER_WORKLOAD_LEAF, WORKLOAD_DIR_ENV, WORKLOAD_LEAF_SHELL_FUNCTIONS } from '../sandbox/workload-leaf'
+import {
+  LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS,
+  MEMORY_BASELINE_FILE,
+  MEMORY_GROUP_FILE,
+  MEMORY_GROUP_MARKER,
+  STOP_RECORD_FILE,
+  STOP_RECORD_MARKER,
+  STOP_REQUEST_FILE,
+  lastStopFromRecord,
+  parseMemoryGroupOutput,
+  parseStopRecordOutput,
+  requestedStop,
+  type LocalDeploymentStopRequest,
+} from './local-deployment-stop-reason'
 
 /** The executor reported a terminal, nonzero launch exit (not a lost stream). */
 export class LocalDeploymentLaunchFailedError extends Error {
@@ -36,6 +52,38 @@ export interface StartManagedLocalDeploymentArgs {
   port: number
   /** Preserve the recorded session identity when restarting an existing app. */
   processId?: string
+  /** Why a still-running session is being replaced; recorded with its stop. Default `restart`. */
+  stopRequest?: LocalDeploymentStopRequest
+}
+
+export interface StartManagedLocalDeploymentResult {
+  processId: string
+  /** The new launch's memory group; null or absent when its launcher did not report one in time. */
+  memoryGroup?: LocalDeploymentMemoryGroup | null
+  /** How the previous run ended (stopped by this start, or earlier); null or absent when nothing is known. */
+  previousStop?: LocalDeploymentLastStop | null
+}
+
+/** Session state markers printed by the start and stop commands. */
+const SESSION_STOPPED_MARKER = 'FICUS_SESSION_STOPPED'
+/** Longest wait for a new launcher to report its memory group, in tenths of a second. */
+const MEMORY_GROUP_WAIT_TENTHS = 30
+
+const STATE_FILES = [
+  STOP_RECORD_FILE,
+  STOP_REQUEST_FILE,
+  MEMORY_GROUP_FILE,
+  MEMORY_BASELINE_FILE,
+  'exitCode',
+  'exitedAt',
+]
+
+/** How a stopped run ended, from a start or stop command's output. */
+function stopFromOutput(output: string, request: LocalDeploymentStopRequest): LocalDeploymentLastStop | null {
+  const record = parseStopRecordOutput(output)
+  if (record) return lastStopFromRecord(record, { request })
+  // A launcher from before stop records, or one killed outright: Ficus's request is all that is known.
+  return output.split('\n').includes(SESSION_STOPPED_MARKER) ? requestedStop(request) : null
 }
 
 export function managedLocalDeploymentSessionName(localDeploymentId: string): string {
@@ -60,29 +108,188 @@ function localDeploymentDir(sandboxId: string, localDeploymentId: string): strin
  */
 const TIMESTAMP = `date -u '+%Y-%m-%dT%H:%M:%SZ'`
 
+/**
+ * The launcher a managed app's tmux session runs: it runs the app, records how
+ * it ended, and stops it gracefully when Ficus asks.
+ *
+ * Memory group: the launcher moves itself into the tmux server's workload leaf
+ * (never an oomd candidate) and the app job into its own `app-<id>` leaf
+ * (workload-leaf.ts), so a memory kill stops only that app, never the launcher
+ * or another app. Whether that worked is written to {@link MEMORY_GROUP_FILE}
+ * (`isolated`, or `unavailable<TAB><reason>`) and logged, never skipped silently.
+ *
+ * Process group: `set -m` puts the app job (its subshell, its command and
+ * everything they start) in a new process group whose id is the job's pid.
+ * Signals go to that group, so they never reach the launcher, the tmux server
+ * or other sessions. Without job control only the job's pid is signalled.
+ *
+ * Graceful stop: on SIGTERM (Ficus's stop and restart, after writing the
+ * request to {@link STOP_REQUEST_FILE}), SIGHUP (`tmux kill-session`) or SIGINT
+ * the launcher sends SIGTERM to the app's group, allows
+ * `FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS` (default
+ * {@link LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS}), then SIGKILLs what is left.
+ * Frameworks that save caches on SIGTERM (Next.js, Turbopack) get to finish.
+ *
+ * Record: when the app has ended the launcher writes {@link STOP_RECORD_FILE}
+ * (`reason` stopped, oom-kernel, oom-systemd, signal or exited; `exitCode`;
+ * `request`; `forced`; `grace`; `at`) and a `[ficus]` line to the log, then `exitCode`.
+ *
+ * Its own output goes to the log file, never to the pane: tmux closes the pane
+ * as soon as a session is killed, and a write to a closed pane would end it.
+ * Its stdin stays on the pane, though: tmux also closes a pane (and HUPs it)
+ * once no process holds the pane's terminal open.
+ */
 export const LAUNCHER_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail
 ${WORKLOAD_LEAF_SHELL_FUNCTIONS}
-mkdir -p "$FICUS_LOCAL_DEPLOYMENT_DIR/logs"
-${TIMESTAMP} > "$FICUS_LOCAL_DEPLOYMENT_DIR/startedAt" || true
+dir="$FICUS_LOCAL_DEPLOYMENT_DIR"
+mkdir -p "$dir/logs"
+# Output to the log only. Stdin stays on the pane, which tmux closes (ending
+# the session) once no process holds it; the launcher never reads it.
+exec >>"$dir/logs/current.log" 2>&1
+${TIMESTAMP} > "$dir/startedAt" || true
 ${loadLaunchPathLines('FICUS_LOCAL_DEPLOYMENT_DIR')}
-cd "$FICUS_LOCAL_DEPLOYMENT_CWD"
 set +e
-{
-  # The app (not this launcher) gets its own workload cgroup leaf: a memory
-  # kill stops only this app, and the launcher still records why it ended.
-  ficus_workload_leaf "app-$FICUS_LOCAL_DEPLOYMENT_ID"
+leaf="app-$FICUS_LOCAL_DEPLOYMENT_ID"
+grace="\${FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS:-${LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS}}"
+case "$grace" in ''|*[!0-9]*) grace=${LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS} ;; esac
+# Out of tmux's systemd scope and out of the app's leaf: a kill of the app never takes this launcher.
+ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$$"
+job=''
+job_group=0
+stopping=0
+forced=0
+job_alive() {
+  [ -n "$job" ] || return 1
+  if [ "$job_group" = 1 ]; then kill -0 -- -"$job" 2>/dev/null; else kill -0 "$job" 2>/dev/null; fi
+}
+signal_job() {
+  [ -n "$job" ] || return 0
+  if [ "$job_group" = 1 ]; then kill -"$1" -- -"$job" 2>/dev/null; else kill -"$1" "$job" 2>/dev/null; fi
+  return 0
+}
+# SIGTERM the app, then SIGKILL whatever of it is left after the grace period.
+stop_job() {
+  local waited=0
+  signal_job TERM
+  while [ "$waited" -lt $(( grace * 10 )) ] && job_alive; do
+    sleep 0.1
+    waited=$(( waited + 1 ))
+  done
+  if job_alive; then
+    forced=1
+    signal_job KILL
+  fi
+  return 0
+}
+request_stop() {
+  trap '' HUP INT TERM
+  stopping=1
+  stop_job
+}
+trap request_stop HUP INT TERM
+set -m
+(
+  set +m
+  if ficus_workload_place "$leaf"; then
+    printf 'isolated\\n' > "$dir/${MEMORY_GROUP_FILE}"
+  else
+    printf 'unavailable\\t%s\\n' "$ficus_workload_error" > "$dir/${MEMORY_GROUP_FILE}"
+    echo "[ficus] This app has no memory group of its own: $ficus_workload_error. A memory kill can then also stop its launcher, and why it stopped cannot be recorded."
+  fi
+  ficus_workload_oom_kills "$leaf" > "$dir/${MEMORY_BASELINE_FILE}"
+  unset ${WORKLOAD_DIR_ENV}
   echo "[ficus] starting localDeployment $FICUS_LOCAL_DEPLOYMENT_ID on port $FICUS_LOCAL_DEPLOYMENT_PORT"
-  ${runWithLaunchPath('FICUS_LOCAL_DEPLOYMENT_COMMAND')}
-} 2>&1 | tee -a "$FICUS_LOCAL_DEPLOYMENT_DIR/logs/current.log"
-status=\${PIPESTATUS[0]}
-ficus_workload_kill_reason "app-$FICUS_LOCAL_DEPLOYMENT_ID" | tee -a "$FICUS_LOCAL_DEPLOYMENT_DIR/logs/current.log"
-rmdir "$(ficus_workload_leaf_dir "app-$FICUS_LOCAL_DEPLOYMENT_ID")" 2>/dev/null || true
+  cd "$FICUS_LOCAL_DEPLOYMENT_CWD" && exec ${runWithLaunchPath('FICUS_LOCAL_DEPLOYMENT_COMMAND')}
+) </dev/null &
+job=$!
+kill -0 -- -"$job" 2>/dev/null && job_group=1
+set +m
+wait "$job"
+status=$?
+if [ "$stopping" = 1 ]; then
+  # The stop signal interrupted the wait; the handler has ended the app since.
+  wait "$job" 2>/dev/null
+  final=$?
+  [ "$final" = 127 ] || status=$final
+elif [ "$job_group" = 1 ]; then
+  # What a closing pane used to do to anything the app left running.
+  signal_job HUP
+fi
+trap - HUP INT TERM
+kind=$(ficus_workload_kill_kind "$leaf" "$(cat "$dir/${MEMORY_BASELINE_FILE}" 2>/dev/null)" "$status")
+request=''
+if [ "$stopping" = 1 ]; then
+  reason=stopped
+  request=$(head -c 64 "$dir/${STOP_REQUEST_FILE}" 2>/dev/null | tr -cd 'a-z-')
+  if [ "$forced" = 1 ]; then
+    echo "[ficus] Stopped\${request:+ ($request)}: the app did not exit within $grace seconds of SIGTERM, so it was force-killed."
+  else
+    echo "[ficus] Stopped\${request:+ ($request)}: the app exited after SIGTERM."
+  fi
+elif [ -n "$kind" ]; then
+  reason=$kind
+  ficus_workload_kill_reason "$leaf" "$(cat "$dir/${MEMORY_BASELINE_FILE}" 2>/dev/null)" "$status"
+elif [ "$status" -gt 128 ]; then
+  reason=signal
+  echo "[ficus] The app was ended by signal $(( status - 128 )) from outside Ficus; no memory kill was recorded for it."
+else
+  reason=exited
+  echo "[ficus] The app exited with status $status."
+fi
+printf 'reason=%s\\nexitCode=%s\\nrequest=%s\\nforced=%s\\ngrace=%s\\nat=%s\\n' "$reason" "$status" "$request" "$forced" "$grace" "$(${TIMESTAMP})" > "$dir/${STOP_RECORD_FILE}.tmp" && mv -f "$dir/${STOP_RECORD_FILE}.tmp" "$dir/${STOP_RECORD_FILE}"
+rmdir "$(ficus_workload_leaf_dir "$leaf")" 2>/dev/null || true
 set -e
-echo "$status" > "$FICUS_LOCAL_DEPLOYMENT_DIR/exitCode"
-${TIMESTAMP} > "$FICUS_LOCAL_DEPLOYMENT_DIR/exitedAt" || true
+echo "$status" > "$dir/exitCode"
+${TIMESTAMP} > "$dir/exitedAt" || true
 exit "$status"
 `
+
+/**
+ * Bash functions for the start and stop commands (after {@link tmuxShellFunctions}):
+ * - `ficus_app_stop SESSION DIR REQUEST GRACE`: stop the session's app the way
+ *   the launcher expects: write REQUEST to the stop request file (when DIR is
+ *   given), SIGTERM the launcher (the pane's process), wait up to GRACE + 5
+ *   seconds for it to finish (its session gone and its stop record written),
+ *   then kill the session. Exits through
+ *   `ficus_tmux_unreachable` when a tmux server cannot be reached.
+ * - `ficus_app_print_state DIR`: print the launcher's stop record and memory
+ *   group with their output markers.
+ */
+const APP_SHELL_FUNCTIONS = `ficus_app_stop() {
+  local pane='' waited=0 status
+  pane=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) || pane=''
+  case "$pane" in ''|*[!0-9]*) pane='' ;; esac
+  if [ -n "$pane" ]; then
+    [ -z "$2" ] || printf '%s\\n' "$3" > "$2/${STOP_REQUEST_FILE}" 2>/dev/null || true
+    kill -TERM "$pane" 2>/dev/null || true
+    # Until the session is gone and, for a launcher that reported a memory
+    # group (this version), until it has also written how the app ended: the
+    # pane can close before a launcher that runs under a shell finishes.
+    while [ "$waited" -lt $(( ($4 + 5) * 10 )) ]; do
+      status=0; ficus_tmux_has "$1" || status=$?
+      if [ "$status" != 0 ]; then
+        [ -n "$2" ] && [ -f "$2/${MEMORY_GROUP_FILE}" ] && [ ! -f "$2/${STOP_RECORD_FILE}" ] || break
+      fi
+      sleep 0.1
+      waited=$(( waited + 1 ))
+    done
+  fi
+  ficus_tmux_kill "$1" || ficus_tmux_unreachable
+}
+ficus_app_stop_and_report() {
+  local status=0
+  ficus_tmux_has "$1" || status=$?
+  [ "$status" = 2 ] && ficus_tmux_unreachable
+  [ "$status" = 0 ] && echo ${SESSION_STOPPED_MARKER}
+  ficus_app_stop "$@"
+  [ -z "$2" ] || ficus_app_print_state "$2"
+}
+ficus_app_print_state() {
+  [ -f "$1/${STOP_RECORD_FILE}" ] && sed 's/^/${STOP_RECORD_MARKER} /' "$1/${STOP_RECORD_FILE}"
+  [ -f "$1/${MEMORY_GROUP_FILE}" ] && sed -n '1s/^/${MEMORY_GROUP_MARKER} /p' "$1/${MEMORY_GROUP_FILE}"
+  return 0
+}`
 
 /** Exits 0 alive (either socket), 1 missing, {@link TMUX_UNREACHABLE_EXIT_CODE} unknown. */
 function hasSessionCommand(processId: string): string {
@@ -100,9 +307,17 @@ function sessionStatus(exitCode: number): boolean {
 }
 
 export class LocalDeploymentProcessSupervisor {
-  constructor(private manager: ISandboxManager = getSandboxManager()) {}
+  private readonly stopGraceSeconds: number
 
-  async startManagedLocalDeployment(args: StartManagedLocalDeploymentArgs): Promise<{ processId: string }> {
+  constructor(
+    private manager: ISandboxManager = getSandboxManager(),
+    options: { stopGraceSeconds?: number } = {}
+  ) {
+    this.stopGraceSeconds = options.stopGraceSeconds ?? LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS
+  }
+
+  async startManagedLocalDeployment(args: StartManagedLocalDeploymentArgs): Promise<StartManagedLocalDeploymentResult> {
+    const stopRequest = args.stopRequest ?? 'restart'
     const processId = args.processId ?? managedLocalDeploymentSessionName(args.localDeploymentId)
     const squadId = args.sandboxId.replace(/^squad_/, '')
     const { workspaceMount } = resolveWorkspaceLayout({ squadId })
@@ -125,6 +340,7 @@ export class LocalDeploymentProcessSupervisor {
       FICUS_LOCAL_DEPLOYMENT_CWD: cwd,
       FICUS_LOCAL_DEPLOYMENT_DIR: dir,
       FICUS_LOCAL_DEPLOYMENT_COMMAND: args.command,
+      FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS: String(this.stopGraceSeconds),
     }
     const launchCommand = [
       ...Object.entries(appEnv).map(([key, value]) => `${key}=${shellQuote(value)}`),
@@ -141,15 +357,24 @@ export class LocalDeploymentProcessSupervisor {
       // the previous session may still be running: stop rather than start a
       // second copy, and report it as unreachable, not as a failed launch.
       tmuxShellFunctions(),
-      `ficus_tmux_kill ${shellQuote(processId)} || ficus_tmux_unreachable`,
+      APP_SHELL_FUNCTIONS,
+      // A running app gets SIGTERM and its grace period; how it ended is printed
+      // for Core, then cleared so the new launch reports only its own state.
+      `ficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(stopRequest)} ${this.stopGraceSeconds}`,
+      `rm -f ${STATE_FILES.map((file) => shellQuote(`${dir}/${file}`)).join(' ')}`,
       `for _ in {1..20}; do ficus_tmux_status=0; ficus_tmux_has ${shellQuote(processId)} || ficus_tmux_status=$?; [ "$ficus_tmux_status" = 1 ] && break; [ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable; sleep 0.1; done`,
       `ficus_tmux_status=0; ficus_tmux_new ${shellQuote(processId)} ${shellQuote(launchCommand)} || ficus_tmux_status=$?`,
       `[ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable`,
-      `exit "$ficus_tmux_status"`,
+      `[ "$ficus_tmux_status" = 0 ] || exit "$ficus_tmux_status"`,
+      // The launcher reports its memory group as it starts the app.
+      `for _ in $(seq 1 ${MEMORY_GROUP_WAIT_TENTHS}); do [ -s ${shellQuote(`${dir}/${MEMORY_GROUP_FILE}`)} ] && break; sleep 0.1; done`,
+      `sed -n '1s/^/${MEMORY_GROUP_MARKER} /p' ${shellQuote(`${dir}/${MEMORY_GROUP_FILE}`)} 2>/dev/null || true`,
+      'exit 0',
     ].join('\n')
 
+    let output: string
     try {
-      await this.manager.exec(args.sandboxId, ['bash', '-lc', command])
+      output = (await this.manager.exec(args.sandboxId, ['bash', '-lc', command])).toString()
     } catch (error) {
       if (error instanceof Error) {
         const unreachable = tmuxUnreachableFromOutput(error.message)
@@ -161,24 +386,62 @@ export class LocalDeploymentProcessSupervisor {
         throw new LocalDeploymentLaunchFailedError()
       throw error
     }
-    return { processId }
+    return {
+      processId,
+      memoryGroup: parseMemoryGroupOutput(output),
+      previousStop: stopFromOutput(output, stopRequest),
+    }
   }
 
   /**
-   * Kill the session on both the Ficus and the legacy socket. Throws
+   * Stop the app gracefully (SIGTERM to its launcher, which allows the app its
+   * grace period before SIGKILL), then kill the session on both the Ficus and
+   * the legacy socket. With `localDeploymentId` the request is recorded by the
+   * launcher, and how the app ended is returned. Throws
    * {@link TmuxServerUnreachableError} when a server cannot be reached, since
    * the app may then still be running.
    */
-  async stopLocalDeployment(sandboxId: string, processId: string): Promise<void> {
+  async stopLocalDeployment(
+    sandboxId: string,
+    processId: string,
+    options: { localDeploymentId?: string; request?: LocalDeploymentStopRequest } = {}
+  ): Promise<LocalDeploymentLastStop | null> {
+    const request = options.request ?? 'manual-stop'
+    const dir = options.localDeploymentId ? localDeploymentDir(sandboxId, options.localDeploymentId) : ''
+    let output: string
     try {
-      await this.manager.exec(sandboxId, [
-        'bash',
-        '-lc',
-        `${tmuxShellFunctions()}\nficus_tmux_kill ${shellQuote(processId)} || ficus_tmux_unreachable`,
-      ])
+      output = (
+        await this.manager.exec(sandboxId, [
+          'bash',
+          '-lc',
+          `${tmuxShellFunctions()}\n${APP_SHELL_FUNCTIONS}\nficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(request)} ${this.stopGraceSeconds}`,
+        ])
+      ).toString()
     } catch (error) {
       throw (error instanceof Error && tmuxUnreachableFromOutput(error.message)) || error
     }
+    return stopFromOutput(output, request)
+  }
+
+  /**
+   * How a managed app's last run ended and its memory group, as its launcher
+   * recorded them on the box. For a session found gone; null fields when the
+   * launcher left no record.
+   */
+  async readLocalDeploymentState(
+    sandboxId: string,
+    localDeploymentId: string
+  ): Promise<{ lastStop: LocalDeploymentLastStop | null; memoryGroup: LocalDeploymentMemoryGroup | null }> {
+    const dir = localDeploymentDir(sandboxId, localDeploymentId)
+    const output = (
+      await this.manager.exec(sandboxId, [
+        'bash',
+        '-lc',
+        `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${shellQuote(dir)}`,
+      ])
+    ).toString()
+    const record = parseStopRecordOutput(output)
+    return { lastStop: record ? lastStopFromRecord(record) : null, memoryGroup: parseMemoryGroupOutput(output) }
   }
 
   /**

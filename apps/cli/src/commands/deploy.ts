@@ -41,6 +41,10 @@ interface LocalDeployment {
   visibility: string
   logPath?: string | null
   archivedAt?: string | null
+  /** How the app last stopped (older servers omit it). */
+  lastStop?: { reason: string; detail: string; exitCode: number | null; at: string } | null
+  /** Managed apps: whether the last launch ran in its own memory group. */
+  memoryGroup?: { state: 'isolated' | 'unavailable'; detail: string | null } | null
 }
 
 interface LocalDeploymentLogs {
@@ -223,7 +227,8 @@ function registerLocalCommands(deploy: Command): void {
         const runs = await apiGet<LocalDeployment[]>(`/api/squads/${squadId}/local-deployments${query}`)
         if (isJsonMode()) output(runs)
         else if (runs.length === 0) console.log('No local app runs found')
-        else outputTable(runs.map(toLocalRow), ['id', 'name', 'status', 'url', 'port', 'mode', 'visibility'])
+        else
+          outputTable(runs.map(toLocalRow), ['id', 'name', 'status', 'lastStop', 'url', 'port', 'mode', 'visibility'])
       } catch (error) {
         outputError(error as Error)
       }
@@ -397,6 +402,7 @@ function toLocalRow(run: LocalDeployment) {
     id: run.id,
     name: run.name,
     status: run.status,
+    lastStop: run.lastStop?.reason ?? '',
     url: run.urlPathOrHost,
     port: run.port,
     mode: run.mode,
@@ -418,6 +424,10 @@ function printLocal(run: LocalDeployment, heading = `Local app ${run.name} ${run
   console.log(`  Mode: ${run.mode}`)
   if (run.logPath) console.log(`  Log path: ${run.logPath}`)
   console.log(`  Visibility: ${run.visibility}`)
+  if (run.lastStop) console.log(`  Last stop: ${run.lastStop.detail} (${run.lastStop.reason}, ${run.lastStop.at})`)
+  if (run.memoryGroup?.state === 'isolated') console.log('  Memory group: isolated')
+  else if (run.memoryGroup?.state === 'unavailable')
+    console.log(`  Memory group: unavailable (${run.memoryGroup.detail ?? 'no reason reported'})`)
 }
 
 function collect(value: string, previous: string[]): string[] {

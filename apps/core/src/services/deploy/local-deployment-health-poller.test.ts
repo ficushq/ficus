@@ -111,6 +111,7 @@ describe('local deployment health poller', () => {
         },
         stopLocalDeployment: async () => {
           sessionAlive = false
+          return null
         },
       },
     })
@@ -160,6 +161,7 @@ describe('local deployment health poller', () => {
         },
         stopLocalDeployment: async () => {
           stops++
+          return null
         },
       },
     })
@@ -224,6 +226,7 @@ describe('local deployment health poller', () => {
           },
           stopLocalDeployment: async () => {
             sessionAlive = false
+            return null
           },
         },
       })
@@ -284,7 +287,7 @@ describe('local deployment health poller', () => {
           starts++
           return { processId: 'fixture-session' }
         },
-        stopLocalDeployment: async () => {},
+        stopLocalDeployment: async () => null,
       },
       isBoxMigrating: async () => false,
       probeLocalDeploymentHttp: async () => true,
@@ -354,7 +357,7 @@ describe('local deployment health poller', () => {
           sessions.add(processId)
           return { processId }
         },
-        stopLocalDeployment: async () => {},
+        stopLocalDeployment: async () => null,
       },
       probeLocalDeploymentHttp: async () => true,
       resolveLocalDeploymentTarget: async () => ({ host: 'localhost', port: 5173 }),

@@ -3,15 +3,17 @@ import http from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 import { sql } from 'drizzle-orm'
 import { withDedicatedDbTransaction } from '../../db'
-import type { LocalDeployment } from '@ficus/shared'
+import type { LocalDeployment, LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
 import { createLogger } from '../../lib/infra/logger'
 import {
   getLocalDeployment,
   listRestartableManagedLocalDeploymentsForSandbox,
   listSandboxIdsWithLiveManagedLocalDeployments,
   markLocalDeploymentsStoppedForSandbox,
+  recordLocalDeploymentStop,
   updateLocalDeploymentRecord,
 } from './local-deployment-service'
+import { lostSessionStop, requestedStop } from './local-deployment-stop-reason'
 import { ensureSquadSandbox } from '../sandbox/ensure'
 import { TmuxServerUnreachableError } from '../sandbox/tmux'
 import { isBoxMigrating } from '../machines/queries'
@@ -39,7 +41,8 @@ interface LocalDeploymentHealthDependencies {
   supervisor: Pick<
     LocalDeploymentProcessSupervisor,
     'hasSession' | 'startManagedLocalDeployment' | 'stopLocalDeployment'
-  >
+  > &
+    Partial<Pick<LocalDeploymentProcessSupervisor, 'readLocalDeploymentState'>>
   resolveLocalDeploymentTarget: typeof resolveLocalDeploymentTarget
   /** Reads the box's migration fence (`machine_boxes.migrating`) — the SAME
    *  fence box-migrate.ts's fenceBoxForMigration sets. Consulted by
@@ -165,8 +168,10 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
   }
   const initialGrace =
     localDeployment.status === 'starting' && Date.now() - new Date(localDeployment.createdAt).getTime() < 10_000
-  if (observed.missingSession)
-    return initialGrace ? update({ status: 'starting' }) : update({ status: 'crashed', keepSandboxAlive: false })
+  if (observed.missingSession) {
+    if (initialGrace) return update({ status: 'starting' })
+    return update({ status: 'crashed', keepSandboxAlive: false, ...(await readCrashState(localDeployment, deps)) })
+  }
   if (observed.healthy)
     return update({
       status: 'running',
@@ -176,6 +181,28 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
         : {}),
     })
   return update({ status: initialGrace ? 'starting' : 'unhealthy' })
+}
+
+/**
+ * How a managed app whose session is gone ended, from its launcher's record on
+ * the box. No record means the launcher died with the app. Best effort: a box
+ * that cannot be read leaves the last stop as it was.
+ */
+async function readCrashState(
+  localDeployment: LocalDeployment,
+  deps: LocalDeploymentHealthDependencies
+): Promise<{ lastStop?: LocalDeploymentLastStop; memoryGroup?: LocalDeploymentMemoryGroup }> {
+  if (localDeployment.mode !== 'managed' || !deps.supervisor.readLocalDeploymentState) return {}
+  try {
+    const state = await deps.supervisor.readLocalDeploymentState(localDeployment.sandboxId, localDeployment.id)
+    return {
+      lastStop: state.lastStop ?? lostSessionStop(),
+      ...(state.memoryGroup ? { memoryGroup: state.memoryGroup } : {}),
+    }
+  } catch (error) {
+    log.warn(`Could not read how localDeployment ${localDeployment.id} ended:`, error)
+    return {}
+  }
 }
 
 const readinessChecks = new Map<string, { controller: AbortController; settled: Promise<void> }>()
@@ -414,16 +441,18 @@ async function restartManagedLocalDeploymentOnce(
         return observed
     }
 
-    let processId: string
+    let launched: Awaited<ReturnType<typeof supervisor.startManagedLocalDeployment>>
     try {
-      ;({ processId } = await supervisor.startManagedLocalDeployment({
+      launched = await supervisor.startManagedLocalDeployment({
         localDeploymentId: current.id,
         sandboxId: current.sandboxId,
         command: current.command!,
         cwd: current.cwd,
         port: current.port,
         processId: current.processId ?? undefined,
-      }))
+        // Automatic recovery replaces a live session only when it stopped answering its health check.
+        stopRequest: opts.explicit ? 'restart' : 'health-check-restart',
+      })
     } catch (error) {
       const confirmedFailure = error instanceof LocalDeploymentLaunchFailedError
       let recorded = await updateLocalDeploymentRecord(
@@ -457,7 +486,8 @@ async function restartManagedLocalDeploymentOnce(
         try {
           await supervisor.stopLocalDeployment(
             current.sandboxId,
-            current.processId ?? managedLocalDeploymentSessionName(current.id)
+            current.processId ?? managedLocalDeploymentSessionName(current.id),
+            { localDeploymentId: current.id, request: recorded.archivedAt ? 'archive' : 'manual-stop' }
           )
         } catch {
           log.warn(`LocalDeployment ${current.id}: stop cleanup unverified; check box connectivity`)
@@ -474,6 +504,7 @@ async function restartManagedLocalDeploymentOnce(
       )
     }
 
+    const { processId } = launched
     const restarted = await updateLocalDeploymentRecord(
       current.id,
       {
@@ -481,6 +512,8 @@ async function restartManagedLocalDeploymentOnce(
         keepSandboxAlive: true,
         processId,
         restartCount: current.restartCount + (opts.initial ? 0 : 1),
+        ...(launched.previousStop ? { lastStop: launched.previousStop } : {}),
+        ...(launched.memoryGroup ? { memoryGroup: launched.memoryGroup } : {}),
       },
       explicitlyRestartingStopped ? { expectedRecord: current } : { onlyLive: true }
     )
@@ -488,7 +521,10 @@ async function restartManagedLocalDeploymentOnce(
     // A stop/archive that won during launch is authoritative. The session name
     // is stable; explicitly reap the process the losing restart just created.
     if (restarted.status === 'stopped' || restarted.archivedAt) {
-      await supervisor.stopLocalDeployment(current.sandboxId, processId)
+      await supervisor.stopLocalDeployment(current.sandboxId, processId, {
+        localDeploymentId: current.id,
+        request: restarted.archivedAt ? 'archive' : 'manual-stop',
+      })
       return restarted
     }
     if (!opts.initial) startReadinessCheck(current.id)
@@ -550,12 +586,18 @@ export async function restartManagedLocalDeploymentsForSandbox(
 export async function stopLocalDeploymentsForSandbox(sandboxId: string): Promise<void> {
   const supervisor = new LocalDeploymentProcessSupervisor()
   const live = await listRestartableManagedLocalDeploymentsForSandbox(sandboxId)
+  const stops = new Map<string, LocalDeploymentLastStop>()
   for (const localDeployment of live) {
     if (localDeployment.processId) {
-      await supervisor.stopLocalDeployment(sandboxId, localDeployment.processId)
+      const stop = await supervisor.stopLocalDeployment(sandboxId, localDeployment.processId, {
+        localDeploymentId: localDeployment.id,
+        request: 'migration',
+      })
+      stops.set(localDeployment.id, stop ?? requestedStop('migration'))
     }
   }
   await markLocalDeploymentsStoppedForSandbox(sandboxId)
+  for (const [id, lastStop] of stops) await recordLocalDeploymentStop(id, { lastStop })
 }
 
 async function requireLocalDeployment(localDeploymentId: string): Promise<LocalDeployment> {

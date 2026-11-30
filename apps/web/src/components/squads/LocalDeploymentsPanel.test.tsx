@@ -137,6 +137,33 @@ describe('LocalDeploymentsPanel', () => {
     expect(running).toBeLessThan(html.indexOf('docmost'))
     expect(html.indexOf('docmost')).toBeLessThan(html.indexOf('everynoise-supervisor'))
   })
+
+  test('shows why an app last stopped and warns when it has no memory group of its own', () => {
+    const html = renderPanel([
+      localDeployment({
+        mode: 'managed',
+        status: 'crashed',
+        lastStop: {
+          reason: 'oom_kernel',
+          detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+          exitCode: 137,
+          at: '2026-11-30T02:32:46.000Z',
+        },
+        memoryGroup: {
+          state: 'unavailable',
+          detail: 'this sandbox does not run commands in workload memory groups',
+        },
+      }),
+    ])
+    expect(html).toContain('Killed by the kernel OOM killer: the box reached its memory limit.')
+    expect(html).toContain('local-deployment-last-stop')
+    expect(html).toContain('No memory group of its own: this sandbox does not run commands in workload memory groups.')
+
+    // An isolated app that never stopped shows neither note.
+    const quiet = renderPanel([localDeployment({ mode: 'managed', memoryGroup: { state: 'isolated', detail: null } })])
+    expect(quiet).not.toContain('local-deployment-last-stop')
+    expect(quiet).not.toContain('local-deployment-memory-group')
+  })
 })
 
 describe('alias host helpers', () => {

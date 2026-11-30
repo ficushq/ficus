@@ -1158,6 +1158,18 @@ export const localDeployments = pgTable(
     processId: varchar('process_id', { length: 255 }),
     restartPolicy: localDeploymentRestartPolicyEnum('restart_policy').notNull().default('always'),
     restartCount: integer('restart_count').notNull().default(0),
+    /**
+     * How the app last stopped (LocalDeploymentStopReason, a sentence, the
+     * command's exit status and when), from its launcher's record on the box
+     * or from the stop Ficus requested (local-deployment-stop-reason.ts).
+     */
+    lastStopReason: varchar('last_stop_reason', { length: 32 }),
+    lastStopDetail: text('last_stop_detail'),
+    lastExitCode: integer('last_exit_code'),
+    lastStoppedAt: timestamp('last_stopped_at'),
+    /** Managed apps: `isolated` or `unavailable` (with the reason) for the last launch's memory group. */
+    memoryGroup: varchar('memory_group', { length: 16 }),
+    memoryGroupDetail: text('memory_group_detail'),
     createdByAgentId: uuid('created_by_agent_id').references(() => agents.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at').notNull().defaultNow(),
     updatedAt: timestamp('updated_at').notNull().defaultNow(),

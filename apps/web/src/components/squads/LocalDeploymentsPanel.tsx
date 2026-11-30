@@ -36,6 +36,40 @@ interface LocalDeploymentsPanelProps {
   squadId: string
 }
 
+const MEMORY_KILL_REASONS = new Set(['oom_kernel', 'oom_systemd', 'session_lost'])
+
+/** How the app last stopped, and a warning when it runs without a memory group of its own. */
+function LocalDeploymentStopNotes({ localDeployment }: { localDeployment: LocalDeployment }) {
+  const { lastStop, memoryGroup } = localDeployment
+  if (!lastStop && memoryGroup?.state !== 'unavailable') return null
+  return (
+    <>
+      {lastStop && (
+        <div
+          className={clsx(
+            'mt-0.5 text-xs wrap-break-word',
+            MEMORY_KILL_REASONS.has(lastStop.reason)
+              ? 'text-status-danger-600 dark:text-status-danger-400'
+              : 'text-muted'
+          )}
+          data-testid="local-deployment-last-stop"
+        >
+          Last stop ({new Date(lastStop.at).toLocaleString()}): {lastStop.detail}
+        </div>
+      )}
+      {memoryGroup?.state === 'unavailable' && (
+        <div
+          className="mt-0.5 text-xs text-status-warning-700 dark:text-status-warning-300 wrap-break-word"
+          data-testid="local-deployment-memory-group"
+        >
+          No memory group of its own{memoryGroup.detail ? `: ${memoryGroup.detail}` : ''}. A memory kill can also stop
+          its launcher, and its reason may not be recorded.
+        </div>
+      )}
+    </>
+  )
+}
+
 type LocalDeploymentStatusFilter = 'all' | LocalDeploymentStatus
 
 const STATUS_COLORS: Record<LocalDeployment['status'], BadgeColor> = {
@@ -368,6 +402,7 @@ function LocalDeploymentRows({
                   · port {localDeployment.port} · {localDeployment.visibility.toLowerCase()} · restarts{' '}
                   {localDeployment.restartCount} · updated {new Date(localDeployment.updatedAt).toLocaleString()}
                 </div>
+                <LocalDeploymentStopNotes localDeployment={localDeployment} />
               </div>
 
               {!archived && (

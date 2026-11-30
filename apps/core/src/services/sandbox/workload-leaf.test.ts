@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { LAUNCHER_SCRIPT as APP_LAUNCHER_SCRIPT } from '../deploy/local-deployment-process-supervisor'
@@ -82,6 +83,48 @@ describe('workload leaf shell helpers', () => {
   })
 })
 
+describe('workload leaf placement', () => {
+  // What tmux does on a squad box: the pane lands in a systemd scope of the box
+  // user's manager, outside the sandbox server's workload subtree.
+  const TMUX_SCOPE = '/user.slice/user-1001.slice/user@1001.service/app.slice/tmux-spawn-0f3b0fd8.scope'
+
+  it('uses the workload directory handed to the session when its own cgroup is a tmux scope', () => {
+    writeFileSync(selfCgroup, `0::${TMUX_SCOPE}\n`)
+    const r = bash('( ficus_workload_place app-x && echo "placed $BASHPID" )', { FICUS_WORKLOAD_DIR: workload })
+    expect(r.code).toBe(0)
+    const pid = r.stdout.trim().replace('placed ', '')
+    expect(readFileSync(join(workload, 'app-x', 'cgroup.procs'), 'utf8').trim()).toBe(pid)
+  })
+
+  it('says why there is no memory group outside workload cgroups, instead of failing silently', () => {
+    writeFileSync(selfCgroup, `0::${TMUX_SCOPE}\n`)
+    const r = bash('ficus_workload_place app-x || echo "unavailable: $ficus_workload_error"')
+    expect(r.stdout).toStartWith('unavailable: this sandbox does not run commands in workload memory groups')
+    expect(existsSync(join(workload, 'app-x'))).toBe(false)
+  })
+
+  it('says so when the memory group cannot be created', () => {
+    chmodSync(workload, 0o555)
+    try {
+      const r = bash('ficus_workload_place app-x || echo "unavailable: $ficus_workload_error"')
+      expect(r.stdout).toBe(`unavailable: could not create the memory group ${join(workload, 'app-x')}\n`)
+    } finally {
+      chmodSync(workload, 0o755)
+    }
+  })
+
+  it('names only kills since the baseline, and blames systemd-oomd only for a SIGKILL', () => {
+    mkdirSync(join(workload, 'app-x'))
+    writeFileSync(join(workload, 'app-x', 'memory.events'), 'oom 2\noom_kill 2\n')
+    expect(bash('ficus_workload_oom_kills app-x').stdout).toBe('2\n')
+    expect(bash('ficus_workload_kill_kind app-x 2 137').stdout).toBe('')
+    expect(bash('ficus_workload_kill_kind app-x 1 137').stdout).toBe('oom-kernel\n')
+    writeFileSync(join(workload, 'app-x', 'memory.pressure'), 'full avg10=62.50 avg60=0 avg300=0 total=1\n')
+    expect(bash('ficus_workload_kill_kind app-x 2 137').stdout).toBe('oom-systemd\n')
+    expect(bash('ficus_workload_kill_kind app-x 2 0').stdout).toBe('')
+  })
+})
+
 describe('tmux server isolation', () => {
   it('moves the tmux server into its own leaf after creating a session', () => {
     const tmux = join(root, 'tmux')
@@ -101,42 +144,195 @@ describe('tmux server isolation', () => {
     expect(bash(`${tmuxShellFunctions()}\nficus_tmux_new app 'sleep 1'`).code).toBe(0)
     expect(existsSync(join(workload, TMUX_SERVER_WORKLOAD_LEAF))).toBe(false)
   })
+
+  it("hands the session the workload directory and moves its launcher out of tmux's systemd scope", () => {
+    const tmux = join(root, 'tmux')
+    writeFileSync(
+      tmux,
+      [
+        '#!/bin/bash',
+        `printf '%s\\n' "$*" >> ${join(root, 'tmux-calls')}`,
+        'case " $* " in',
+        '  *" display-message "*\'#{pane_pid}\'*) echo 5151 ;;',
+        '  *" display-message "*) echo 4242 ;;',
+        'esac',
+        'exit 0',
+        '',
+      ].join('\n')
+    )
+    chmodSync(tmux, 0o755)
+    setTmuxCandidatesForTesting([tmux])
+    const r = bash(`${tmuxShellFunctions()}\nficus_tmux_new app 'sleep 1'`)
+    expect(r.code).toBe(0)
+    const calls = readFileSync(join(root, 'tmux-calls'), 'utf8')
+    expect(calls).toContain(`new-session -d -e FICUS_WORKLOAD_DIR=${workload} -s app sleep 1`)
+    // The server was moved first, then the session's launcher (the fixture keeps the last write).
+    expect(calls.indexOf('display-message -p #{pid}')).toBeLessThan(calls.indexOf('#{pane_pid}'))
+    expect(readFileSync(join(workload, TMUX_SERVER_WORKLOAD_LEAF, 'cgroup.procs'), 'utf8').trim()).toBe('5151')
+  })
+
+  it('hands no workload directory on a box without workload cgroups', () => {
+    writeFileSync(selfCgroup, `0::${UNIT}\n`)
+    const tmux = join(root, 'tmux')
+    writeFileSync(tmux, `#!/bin/bash\nprintf '%s\\n' "$*" >> ${join(root, 'tmux-calls')}\nexit 0\n`)
+    chmodSync(tmux, 0o755)
+    setTmuxCandidatesForTesting([tmux])
+    expect(bash(`${tmuxShellFunctions()}\nficus_tmux_new app 'sleep 1'`).code).toBe(0)
+    expect(readFileSync(join(root, 'tmux-calls'), 'utf8')).toContain('new-session -d -s app sleep 1\n')
+  })
 })
 
-describe('managed app launcher in a workload cgroup', () => {
-  // A memory kill takes only the app (in app-<id>): the launcher survives,
-  // records the exit, and logs why the app ended.
-  it('runs the app in its own leaf and logs a systemd-oomd kill', () => {
-    const dir = join(root, 'deployment')
+describe('managed app launcher', () => {
+  // The launcher is the pane's command. On a squad box tmux has moved it into a
+  // systemd scope, so it finds the workload directory only through the session
+  // environment that ficus_tmux_new set.
+  const TMUX_SCOPE = '/user.slice/user-1001.slice/user@1001.service/app.slice/tmux-spawn-0f3b0fd8.scope'
+  const ID = 'abcdef12'
+  let dir: string
+
+  beforeEach(() => {
+    dir = join(root, 'deployment')
     mkdirSync(dir)
-    mkdirSync(join(workload, 'app-abcdef12'))
+    writeFileSync(join(dir, 'run.sh'), APP_LAUNCHER_SCRIPT)
+    writeFileSync(selfCgroup, `0::${TMUX_SCOPE}\n`)
+  })
+
+  function launcherEnv(command: string, env: Record<string, string> = {}) {
+    return {
+      PATH: '/usr/bin:/bin',
+      HOME: root,
+      FICUS_WORKLOAD_SELF_CGROUP: selfCgroup,
+      FICUS_WORKLOAD_CGROUP_FS: fs,
+      FICUS_WORKLOAD_DIR: workload,
+      FICUS_LOCAL_DEPLOYMENT_ID: ID,
+      FICUS_LOCAL_DEPLOYMENT_PORT: '5173',
+      FICUS_LOCAL_DEPLOYMENT_CWD: root,
+      FICUS_LOCAL_DEPLOYMENT_DIR: dir,
+      FICUS_LOCAL_DEPLOYMENT_COMMAND: command,
+      ...env,
+    }
+  }
+  const runLauncher = (command: string, env: Record<string, string> = {}) =>
+    Bun.spawnSync(['/bin/bash', join(dir, 'run.sh')], { env: launcherEnv(command, env) })
+  const read = (file: string) => readFileSync(join(dir, file), 'utf8')
+  const record = () =>
+    Object.fromEntries(
+      read('stopRecord')
+        .trim()
+        .split('\n')
+        .map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])
+    )
+
+  async function waitFor(check: () => boolean, what: string, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs
+    while (!check()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`)
+      await delay(25)
+    }
+  }
+
+  it('creates the app memory group, keeps itself out of it, and records a systemd-oomd kill', () => {
+    // What systemd-oomd leaves behind: the leaf under heavy pressure, the app SIGKILLed.
+    mkdirSync(join(workload, `app-${ID}`))
     writeFileSync(
-      join(workload, 'app-abcdef12', 'memory.pressure'),
+      join(workload, `app-${ID}`, 'memory.pressure'),
       'some avg10=90.00 avg60=0 avg300=0 total=1\nfull avg10=71.00 avg60=0 avg300=0 total=1\n'
     )
-    writeFileSync(join(dir, 'run.sh'), APP_LAUNCHER_SCRIPT)
-    const result = Bun.spawnSync(['/bin/bash', join(dir, 'run.sh')], {
-      env: {
-        PATH: '/usr/bin:/bin',
-        HOME: root,
-        FICUS_WORKLOAD_SELF_CGROUP: selfCgroup,
-        FICUS_WORKLOAD_CGROUP_FS: fs,
-        FICUS_LOCAL_DEPLOYMENT_ID: 'abcdef12',
-        FICUS_LOCAL_DEPLOYMENT_PORT: '5173',
-        FICUS_LOCAL_DEPLOYMENT_CWD: root,
-        FICUS_LOCAL_DEPLOYMENT_DIR: dir,
-        // What systemd-oomd does to the leaf: SIGKILL the app.
-        FICUS_LOCAL_DEPLOYMENT_COMMAND: 'echo serving; kill -KILL $$',
-      },
-    })
+    const result = runLauncher('echo serving; kill -KILL $$')
     expect(result.exitCode).toBe(137)
-    expect(readFileSync(join(dir, 'exitCode'), 'utf8').trim()).toBe('137')
-    const log = readFileSync(join(dir, 'logs', 'current.log'), 'utf8')
+    expect(read('exitCode').trim()).toBe('137')
+    expect(read('memoryGroup')).toBe('isolated\n')
+    expect(record()).toMatchObject({ reason: 'oom-systemd', exitCode: '137', request: '', forced: '0' })
+    const log = read('logs/current.log')
     expect(log).toContain('serving\n')
     expect(log).toContain('[ficus] Killed by systemd-oomd: this box was under sustained memory pressure')
-    // The app's subshell moved itself; the launcher (this script) did not.
-    const moved = readFileSync(join(workload, 'app-abcdef12', 'cgroup.procs'), 'utf8').trim()
+    // The launcher sits in the tmux server's leaf (never an oomd candidate), the app in its own.
+    expect(readFileSync(join(workload, TMUX_SERVER_WORKLOAD_LEAF, 'cgroup.procs'), 'utf8').trim()).toBe(
+      String(result.pid)
+    )
+    const moved = readFileSync(join(workload, `app-${ID}`, 'cgroup.procs'), 'utf8').trim()
     expect(moved).not.toBe('')
     expect(moved).not.toBe(String(result.pid))
+  })
+
+  it('records a kernel OOM kill of the app, counted from its own launch', () => {
+    // The kernel counts kills in the leaf; this app's run takes one.
+    const result = runLauncher(
+      `printf 'oom 1\\noom_kill 1\\n' > "${join(workload, `app-${ID}`, 'memory.events')}"; kill -KILL $$`
+    )
+    expect(result.exitCode).toBe(137)
+    expect(read('memoryBaseline').trim()).toBe('0')
+    expect(record()).toMatchObject({ reason: 'oom-kernel', exitCode: '137' })
+    expect(read('logs/current.log')).toContain('[ficus] Killed by the kernel OOM killer')
+  })
+
+  it('reports an unavailable memory group in its status file and log, and still runs the app', () => {
+    const result = runLauncher('echo serving; exit 3', { FICUS_WORKLOAD_DIR: '' })
+    expect(result.exitCode).toBe(3)
+    expect(read('memoryGroup')).toStartWith('unavailable\tthis sandbox does not run commands in workload memory groups')
+    const log = read('logs/current.log')
+    expect(log).toContain('[ficus] This app has no memory group of its own: this sandbox does not run commands')
+    expect(log).toContain('serving\n')
+    expect(log).toContain('[ficus] The app exited with status 3.')
+    expect(record()).toMatchObject({ reason: 'exited', exitCode: '3' })
+  })
+
+  it('records a kill from outside Ficus that left no memory evidence as a signal', () => {
+    expect(runLauncher('kill -KILL $$').exitCode).toBe(137)
+    expect(record()).toMatchObject({ reason: 'signal', exitCode: '137' })
+  })
+
+  it('stops the app gracefully on SIGTERM and records the stop Ficus asked for', async () => {
+    const launcher = Bun.spawn(['/bin/bash', join(dir, 'run.sh')], {
+      env: launcherEnv(`trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done`, {
+        FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS: '10',
+      }),
+    })
+    await waitFor(
+      () => existsSync(join(dir, 'logs/current.log')) && read('logs/current.log').includes('ready'),
+      'ready'
+    )
+    writeFileSync(join(dir, 'stopRequest'), 'manual-stop\n')
+    const stoppedAt = Date.now()
+    launcher.kill('SIGTERM')
+    expect(await launcher.exited).toBe(0)
+    expect(Date.now() - stoppedAt).toBeLessThan(5_000)
+    expect(record()).toMatchObject({ reason: 'stopped', request: 'manual-stop', forced: '0', exitCode: '0' })
+    const log = read('logs/current.log')
+    expect(log).toContain('got-term')
+    expect(log).toContain('[ficus] Stopped (manual-stop): the app exited after SIGTERM.')
+  })
+
+  it('force-kills an app that ignores SIGTERM once the grace period is over', async () => {
+    const launcher = Bun.spawn(['/bin/bash', join(dir, 'run.sh')], {
+      env: launcherEnv(`trap '' TERM; echo ready; while :; do sleep 0.1; done`, {
+        FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS: '1',
+      }),
+    })
+    await waitFor(
+      () => existsSync(join(dir, 'logs/current.log')) && read('logs/current.log').includes('ready'),
+      'ready'
+    )
+    writeFileSync(join(dir, 'stopRequest'), 'health-check-restart\n')
+    const stoppedAt = Date.now()
+    launcher.kill('SIGTERM')
+    expect(await launcher.exited).toBe(137)
+    expect(Date.now() - stoppedAt).toBeGreaterThanOrEqual(1_000)
+    expect(record()).toMatchObject({ reason: 'stopped', request: 'health-check-restart', forced: '1' })
+    expect(read('logs/current.log')).toContain('did not exit within 1 seconds of SIGTERM, so it was force-killed.')
+  })
+
+  it('treats the SIGHUP of tmux kill-session as a stop too', async () => {
+    const launcher = Bun.spawn(['/bin/bash', join(dir, 'run.sh')], {
+      env: launcherEnv(`trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done`),
+    })
+    await waitFor(
+      () => existsSync(join(dir, 'logs/current.log')) && read('logs/current.log').includes('ready'),
+      'ready'
+    )
+    launcher.kill('SIGHUP')
+    expect(await launcher.exited).toBe(0)
+    expect(read('logs/current.log')).toContain('got-term')
+    expect(record()).toMatchObject({ reason: 'stopped', request: '', forced: '0' })
   })
 })

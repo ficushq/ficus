@@ -6,7 +6,8 @@
  *
  * `new-session` runs the session command synchronously in a bare environment
  * (only system dirs on PATH, as a tmux server started elsewhere hands a new
- * session), then keeps the session "alive" until it is killed.
+ * session, plus any `-e` variables), then keeps the session "alive" until it
+ * is killed.
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -27,11 +28,23 @@ case "$cmd" in
     [ "$cmd" = kill-session ] && rm -f "$srv/sessions/$2"
     exit 0 ;;
   new-session)
-    name=$3; command=$4
+    name=''; command=''; session_env=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -d) shift ;;
+        -e) session_env+=("$2"); shift 2 ;;
+        -s) name=$2; shift 2 ;;
+        *) command=$1; shift ;;
+      esac
+    done
     mkdir -p "$srv/sessions"; echo "$v" > "$srv/version"
     [ -f "$srv/sessions/$name" ] && { echo "duplicate session: $name" >&2; exit 1; }
     : > "$srv/sessions/$name"
-    env -i HOME="$HOME" PATH=/usr/bin:/bin bash -c "$command" > /dev/null 2>&1
+    # Tests' cgroup fixture (workload-leaf.ts) reaches the session like the real cgroup would.
+    for var in FICUS_WORKLOAD_SELF_CGROUP FICUS_WORKLOAD_CGROUP_FS; do
+      [ -n "\${!var:-}" ] && session_env+=("$var=\${!var}")
+    done
+    env -i HOME="$HOME" PATH=/usr/bin:/bin "\${session_env[@]}" bash -c "$command" > /dev/null 2>&1
     exit 0 ;;
 esac
 echo "unknown command: $cmd" >&2
