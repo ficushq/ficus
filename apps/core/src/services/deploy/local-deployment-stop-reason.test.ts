@@ -35,7 +35,13 @@ describe('local app stop records', () => {
       exitCode: 137,
       at: '2026-11-30T02:32:46.000Z',
     })
-    expect(lastStopFromRecord({ reason: 'oom-systemd', exitCode: '137' }).reason).toBe('oom_systemd')
+    for (const reason of ['oom-systemd', 'oom-systemd-inferred']) {
+      expect(lastStopFromRecord({ reason, exitCode: '137' }).detail).toContain('inferred from memory pressure')
+    }
+    expect(lastStopFromRecord({ reason: 'oom-systemd-confirmed', exitCode: '137' })).toMatchObject({
+      reason: 'oom_systemd',
+      detail: 'Killed by systemd-oomd: the memory group recorded a kill.',
+    })
     expect(lastStopFromRecord({ reason: 'signal', exitCode: '137' }).detail).toContain('SIGKILL (signal 9)')
     expect(lastStopFromRecord({ reason: 'exited', exitCode: '1' }).detail).toBe(
       'The app exited on its own with status 1.'

@@ -343,6 +343,19 @@ export class WorkloadCgroups {
     return (await this.backend.readdir(this.workloadDir)).filter((name) => /^[A-Za-z0-9_-]+$/.test(name))
   }
 
+  /** ENODATA means no kills yet; a failed read is not evidence of zero kills. */
+  launcherOomdCount(name: string): number | undefined {
+    if (!/^(app|monitor)-[a-zA-Z0-9_-]{1,128}$/.test(name)) return undefined
+    try {
+      const raw = this.backend.getXattr(`${this.workloadDir}/${name}`, OOMD_KILL_COUNT_XATTR)
+      if (raw === undefined) return 0
+      const value = raw.replace(/\0+$/, '').trim()
+      return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   private async readKills(name: string): Promise<WorkloadKills> {
     const dir = `${this.workloadDir}/${name}`
     let oomd: number

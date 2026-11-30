@@ -99,11 +99,15 @@ export function lastStopFromRecord(
         exitCode,
         at,
       }
-    case 'oom-systemd':
+    case 'oom-systemd': // Older launchers used pressure alone.
+    case 'oom-systemd-inferred':
+    case 'oom-systemd-confirmed':
       return {
         reason: 'oom_systemd',
         detail:
-          'Killed by systemd-oomd: the box was under sustained memory pressure and this app was using the most memory.',
+          fields.reason === 'oom-systemd-confirmed'
+            ? 'Killed by systemd-oomd: the memory group recorded a kill.'
+            : 'Possible systemd-oomd kill: inferred from memory pressure because the kill count was unavailable.',
         exitCode,
         at,
       }

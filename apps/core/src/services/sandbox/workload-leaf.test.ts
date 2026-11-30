@@ -3,6 +3,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { serveLauncherCounts } from '../../../../../packages/sandbox-server/src/services/launcher-counts'
+import { WorkloadCgroups } from '../../../../../packages/sandbox-server/src/services/workload-cgroup'
+import { fakeCgroupBackend } from '../../../../../packages/sandbox-server/src/test-fixtures/fake-cgroup'
+import { LAUNCHER_SCRIPT as MONITOR_SCRIPT } from '../monitors/launcher'
 import { LAUNCHER_SCRIPT as APP_LAUNCHER_SCRIPT } from '../deploy/local-deployment-process-supervisor'
 import { setTmuxCandidatesForTesting, tmuxShellFunctions } from './tmux'
 import { TMUX_SERVER_WORKLOAD_LEAF, WORKLOAD_LEAF_SHELL_FUNCTIONS } from './workload-leaf'
@@ -74,7 +78,7 @@ describe('workload leaf shell helpers', () => {
       join(workload, 'app-x', 'memory.pressure'),
       'some avg10=80.00 avg60=0 avg300=0 total=1\nfull avg10=62.50 avg60=0 avg300=0 total=1\n'
     )
-    expect(bash('ficus_workload_kill_reason app-x').stdout).toStartWith('[ficus] Killed by systemd-oomd:')
+    expect(bash('ficus_workload_kill_reason app-x').stdout).toStartWith('[ficus] Possible systemd-oomd kill:')
     writeFileSync(
       join(workload, 'app-x', 'memory.pressure'),
       'some avg10=1.00 avg60=0 avg300=0 total=1\nfull avg10=0.50 avg60=0 avg300=0 total=1\n'
@@ -120,7 +124,7 @@ describe('workload leaf placement', () => {
     expect(bash('ficus_workload_kill_kind app-x 2 137').stdout).toBe('')
     expect(bash('ficus_workload_kill_kind app-x 1 137').stdout).toBe('oom-kernel\n')
     writeFileSync(join(workload, 'app-x', 'memory.pressure'), 'full avg10=62.50 avg60=0 avg300=0 total=1\n')
-    expect(bash('ficus_workload_kill_kind app-x 2 137').stdout).toBe('oom-systemd\n')
+    expect(bash('ficus_workload_kill_kind app-x 2 137').stdout).toBe('oom-systemd-inferred\n')
     expect(bash('ficus_workload_kill_kind app-x 2 0').stdout).toBe('')
   })
 })
@@ -231,7 +235,7 @@ describe('managed app launcher', () => {
     }
   }
 
-  it('creates the app memory group, keeps itself out of it, and records a systemd-oomd kill', () => {
+  it('creates the app memory group, keeps itself out of it, and records an inferred kill without a counter', () => {
     // What systemd-oomd leaves behind: the leaf under heavy pressure, the app SIGKILLed.
     mkdirSync(join(workload, `app-${ID}`))
     writeFileSync(
@@ -242,10 +246,10 @@ describe('managed app launcher', () => {
     expect(result.exitCode).toBe(137)
     expect(read('exitCode').trim()).toBe('137')
     expect(read('memoryGroup')).toBe('isolated\n')
-    expect(record()).toMatchObject({ reason: 'oom-systemd', exitCode: '137', request: '', forced: '0' })
+    expect(record()).toMatchObject({ reason: 'oom-systemd-inferred', exitCode: '137', request: '', forced: '0' })
     const log = read('logs/current.log')
     expect(log).toContain('serving\n')
-    expect(log).toContain('[ficus] Killed by systemd-oomd: this box was under sustained memory pressure')
+    expect(log).toContain('[ficus] Possible systemd-oomd kill: inferred from memory pressure')
     // The launcher sits in the tmux server's leaf (never an oomd candidate), the app in its own.
     expect(readFileSync(join(workload, TMUX_SERVER_WORKLOAD_LEAF, 'cgroup.procs'), 'utf8').trim()).toBe(
       String(result.pid)
@@ -255,13 +259,48 @@ describe('managed app launcher', () => {
     expect(moved).not.toBe(String(result.pid))
   })
 
+  for (const kind of ['app', 'monitor']) {
+    for (const increment of [false, true]) {
+      it(`${kind}: ${increment ? 'records a confirmed kill' : 'does not blame oomd under pressure'} from the counter delta`, async () => {
+        const backend = fakeCgroupBackend(fs, `${UNIT}/supervisor`)
+        const groups = (await WorkloadCgroups.initialize({ backend, platform: 'linux', log: () => {} }))!
+        const server = await serveLauncherCounts(root, groups)
+        try {
+          const leaf = join(workload, `${kind}-${ID}`)
+          mkdirSync(leaf)
+          const counter = join(leaf, 'xattr.user.oomd_ooms')
+          writeFileSync(counter, '3') // a previous run used this leaf
+          if (!increment) writeFileSync(join(leaf, 'memory.pressure'), 'full avg10=71.00')
+          const cmd = `echo ${increment ? 4 : 3} > "${counter}"; kill -KILL $$`
+          if (kind === 'monitor') writeFileSync(join(dir, 'run.sh'), MONITOR_SCRIPT)
+          const proc = Bun.spawn(['/bin/bash', join(dir, 'run.sh')], {
+            env: launcherEnv(cmd, {
+              FICUS_MONITOR_ID: ID,
+              FICUS_MONITOR_DIR: dir,
+              FICUS_MONITOR_CWD: root,
+              FICUS_MONITOR_COMMAND: cmd,
+            }),
+          })
+          expect(await proc.exited).toBe(137)
+          expect(read('memoryBaseline')).toBe('0:3')
+          if (kind === 'app') expect(record().reason).toBe(increment ? 'oom-systemd-confirmed' : 'signal')
+          if (increment)
+            expect(read('logs/current.log')).toContain('Killed by systemd-oomd: the memory group recorded a kill.')
+          else expect(read('logs/current.log')).not.toContain('systemd-oomd')
+        } finally {
+          await server.stop(true)
+        }
+      })
+    }
+  }
+
   it('records a kernel OOM kill of the app, counted from its own launch', () => {
     // The kernel counts kills in the leaf; this app's run takes one.
     const result = runLauncher(
       `printf 'oom 1\\noom_kill 1\\n' > "${join(workload, `app-${ID}`, 'memory.events')}"; kill -KILL $$`
     )
     expect(result.exitCode).toBe(137)
-    expect(read('memoryBaseline').trim()).toBe('0')
+    expect(read('memoryBaseline').trim()).toBe('0:')
     expect(record()).toMatchObject({ reason: 'oom-kernel', exitCode: '137' })
     expect(read('logs/current.log')).toContain('[ficus] Killed by the kernel OOM killer')
   })

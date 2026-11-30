@@ -36,6 +36,7 @@ import {
   setWorkloadCgroups,
   terminateAllBashInvocations,
 } from './services/bash'
+import { serveLauncherCounts } from './services/launcher-counts'
 import { WorkloadCgroups } from './services/workload-cgroup'
 import { LeftoverSelectorError, parseLeftoverSelector, parseLeftoverStopReason } from './services/leftover-processes'
 import {
@@ -203,7 +204,16 @@ async function main(): Promise<void> {
   // Commands run in their own workload cgroups when the unit delegates them
   // (workload-cgroup.ts); set up before the first command is admitted.
   const workloadsReady = SERVICE_CGROUP_MANAGED
-    ? WorkloadCgroups.initialize({ log }).then(setWorkloadCgroups)
+    ? WorkloadCgroups.initialize({ log }).then(async (workloads) => {
+        setWorkloadCgroups(workloads)
+        if (workloads && process.env.FICUS_BOX_HOME) {
+          try {
+            await serveLauncherCounts(process.env.FICUS_BOX_HOME, workloads)
+          } catch (error) {
+            log(`WARN: launcher oomd counts unavailable: ${error}`)
+          }
+        }
+      })
     : Promise.resolve()
   const bashReady = Promise.all([reconcileBashInvocations(), workloadsReady])
     .then(([report]) => {
