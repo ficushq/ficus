@@ -205,6 +205,11 @@ reply without the flag is still delivered and shown; it just leaves the tracked 
 The standing guidance lives in `config/agent-types/shared/assistant-task-reporting.md` and is
 included by the User Assistant and consultant types.
 
+The Assistant presents itself to the user as Ficus, but anything it or its background worker
+sends to another agent arrives under the user's account. `config/agent-types/shared/assistant-agent-messages.md`,
+included by `assistant` and `assistant-worker`, tells both not to introduce themselves or call
+themselves Ficus there, and to attribute the user's decisions and label their own findings instead.
+
 ## Processed versus seen
 
 Updates retain separate delivery, summary, and visibility facts:
