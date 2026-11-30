@@ -49,7 +49,11 @@ class FakeSupervisor {
 
   stops: string[] = []
 
-  async stopLocalDeployment(_sandboxId: string, processId: string): Promise<LocalDeploymentLastStop | null> {
+  async stopLocalDeployment(
+    _sandboxId: string,
+    processId: string,
+    _options?: { localDeploymentId?: string; request?: string }
+  ): Promise<LocalDeploymentLastStop | null> {
     this.stops.push(processId)
     return null
   }
