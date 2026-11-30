@@ -57,6 +57,17 @@ describe('OverloadBackoff', () => {
     expect(backoff.decide('app', cpuOverloaded)).toEqual({ defer: false, reason: 'budget_exhausted', deferrals: 1 })
   })
 
+  it('refuses a deferral whose retry would land outside the window, and reports the time left', () => {
+    let now = 0
+    const backoff = new OverloadBackoff({ ...policy, maxDeferralWindowMs: 25_000 }, () => now)
+    expect(backoff.remainingWindowMs('app')).toBe(25_000)
+    expect(backoff.decide('app', cpuOverloaded)).toMatchObject({ defer: true, delayMs: 10_000 })
+    now = 10_000
+    expect(backoff.remainingWindowMs('app')).toBe(15_000)
+    // The next delay is 20s: its retry would start at 30s, past the 25s window.
+    expect(backoff.decide('app', cpuOverloaded)).toEqual({ defer: false, reason: 'budget_exhausted', deferrals: 1 })
+  })
+
   it('starts a fresh episode after reset, and keys are independent', () => {
     const backoff = new OverloadBackoff({ ...policy, maxDeferrals: 1 }, () => 0)
     expect(backoff.decide('a', cpuOverloaded).defer).toBe(true)

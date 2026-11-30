@@ -1,4 +1,5 @@
 import { hasSandboxPressureWarning, type SandboxPressure } from '@ficus/shared'
+import { defaultGetClient } from './processes'
 
 /**
  * Bounded backoff for recovery decisions while a machine is overloaded.
@@ -84,16 +85,22 @@ export class OverloadBackoff {
     const episode = this.episodes.get(key)
     if (!isOverloaded(pressure)) return { defer: false, reason: 'not_overloaded' }
     const now = this.now()
-    if (
-      episode &&
-      (episode.deferrals >= this.policy.maxDeferrals || now - episode.startedAt >= this.policy.maxDeferralWindowMs)
-    )
-      return { defer: false, reason: 'budget_exhausted', deferrals: episode.deferrals }
-    const current = episode ?? { startedAt: now, deferrals: 0 }
-    current.deferrals++
-    this.episodes.set(key, current)
-    const delayMs = Math.min(this.policy.maxDelayMs, this.policy.baseDelayMs * 2 ** (current.deferrals - 1))
-    return { defer: true, deferral: current.deferrals, maxDeferrals: this.policy.maxDeferrals, delayMs }
+    const startedAt = episode?.startedAt ?? now
+    const deferrals = episode?.deferrals ?? 0
+    const delayMs = Math.min(this.policy.maxDelayMs, this.policy.baseDelayMs * 2 ** deferrals)
+    // A deferral whose retry would land outside the window is not granted:
+    // the window bounds when the last retry starts, not only when it is decided.
+    if (deferrals >= this.policy.maxDeferrals || now + delayMs >= startedAt + this.policy.maxDeferralWindowMs)
+      return { defer: false, reason: 'budget_exhausted', deferrals }
+    this.episodes.set(key, { startedAt, deferrals: deferrals + 1 })
+    return { defer: true, deferral: deferrals + 1, maxDeferrals: this.policy.maxDeferrals, delayMs }
+  }
+
+  /** Time left in the key's open episode window; the full window when there is none. */
+  remainingWindowMs(key: string): number {
+    const episode = this.episodes.get(key)
+    if (!episode) return this.policy.maxDeferralWindowMs
+    return Math.max(0, episode.startedAt + this.policy.maxDeferralWindowMs - this.now())
   }
 
   /** Deferrals recorded in the key's open episode; 0 when there is none. */
@@ -144,11 +151,7 @@ export async function readPressureWithTimeout(
 /** The pressure a sandbox reports, read through its attached client; undefined when none is available. */
 export async function readSandboxPressure(sandboxId: string): Promise<SandboxPressure | undefined> {
   return readPressureWithTimeout(async () => {
-    const { getSandboxManager } = await import('./factory')
-    const manager = getSandboxManager() as unknown as {
-      getOrAttachClient?: (id: string) => Promise<{ health(): Promise<{ pressure?: SandboxPressure }> } | null>
-    }
-    const client = await manager.getOrAttachClient?.(sandboxId)
+    const client = await defaultGetClient(sandboxId)
     if (!client) return undefined
     return (await client.health()).pressure
   })

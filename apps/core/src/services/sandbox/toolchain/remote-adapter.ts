@@ -18,16 +18,20 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`
 }
 
+/** Box-side limit on one toolchain command. */
+const COMMAND_TIMEOUT_SECONDS = 600
+
 async function run(
   client: SandboxClient,
   command: string,
   cwd: string,
-  failure: 'install_failed' | 'setup_failed' | 'activation_failed' | 'readiness_failed'
+  failure: 'install_failed' | 'setup_failed' | 'activation_failed' | 'readiness_failed',
+  timeoutSeconds = COMMAND_TIMEOUT_SECONDS
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let exitCode: number | undefined
     let timedOut = false
-    const stream = client.bash({ command, cwd, timeoutSeconds: 600, sourceEnv: true, activateDevbox: false })
+    const stream = client.bash({ command, cwd, timeoutSeconds, sourceEnv: true, activateDevbox: false })
     stream.on('data', (response: BashResponse) => {
       if (response.exitCode !== undefined) exitCode = response.exitCode
       if (response.error && /timed? out|timeout/i.test(response.error)) timedOut = true
@@ -43,10 +47,14 @@ async function run(
 
 /**
  * While the box reports overload, a failed or timed-out readiness check is
- * retried up to three times (after 15s, 30s and 60s) and for at most three
- * minutes from the first deferral, instead of failing the toolchain at once.
- * Only the readiness check reruns, never the install. Once the budget runs out
- * the failure is recorded as usual, so a broken toolchain still surfaces.
+ * rerun after 15s, 30s and 60s instead of failing the toolchain at once. The
+ * budget covers the whole readiness run, not each check: at most three
+ * deferrals in total, inside a three-minute window that starts at the first
+ * deferral. A rerun's own timeout is cut to what is left of that window, so no
+ * rerun outlasts it. The worst case is therefore the first, normal run of the
+ * failing check (up to its 600s command timeout) plus three minutes. Only the
+ * readiness check reruns, never the install. Once the budget runs out the
+ * failure is recorded as usual, so a broken toolchain still surfaces.
  */
 export const TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy = {
   maxDeferrals: 3,
@@ -76,11 +84,20 @@ async function runReadiness(
   )
   const readPressure = options.readPressure ?? (async () => (await client.health()).pressure)
   const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms))
+  // One episode for the whole run, so every check shares the same budget.
+  const episode = 'readiness'
   for (const check of checks ?? []) {
     const command = `set -o pipefail; ${check.command} | grep -F -- ${quote(check.expectedSubstring)}`
+    let timeoutSeconds = COMMAND_TIMEOUT_SECONDS
     for (;;) {
       try {
-        await run(client, `devbox run -c ${quote(dir)} -- bash -lc ${quote(command)}`, workRoot, 'readiness_failed')
+        await run(
+          client,
+          `devbox run -c ${quote(dir)} -- bash -lc ${quote(command)}`,
+          workRoot,
+          'readiness_failed',
+          timeoutSeconds
+        )
         break
       } catch (error) {
         if (
@@ -89,12 +106,12 @@ async function runReadiness(
         )
           throw error
         const pressure = await readPressureWithTimeout(readPressure)
-        const decision = backoff.decide(check.id, pressure)
+        const decision = backoff.decide(episode, pressure)
         if (!decision.defer) {
           if (decision.reason === 'budget_exhausted') {
             log.warn(
               `${OVERLOAD_BACKOFF_LOG_TAG} Toolchain readiness check ${check.id} in ${dir} still failing after ` +
-                `${decision.deferrals} overload deferrals (${describePressure(pressure)}); recording the failure.`
+                `${decision.deferrals} overload deferrals in this readiness run (${describePressure(pressure)}); recording the failure.`
             )
             error.overloadDeferrals = decision.deferrals
           }
@@ -106,6 +123,11 @@ async function runReadiness(
             `${decision.maxDeferrals}, retrying in ${Math.round(decision.delayMs / 1000)}s. This is not a recorded toolchain failure.`
         )
         await sleep(decision.delayMs)
+        // A rerun after a deferral may not run past the episode window.
+        timeoutSeconds = Math.max(
+          1,
+          Math.min(COMMAND_TIMEOUT_SECONDS, Math.floor(backoff.remainingWindowMs(episode) / 1000))
+        )
       }
     }
   }

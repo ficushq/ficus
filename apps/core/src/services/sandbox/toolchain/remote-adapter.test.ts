@@ -395,14 +395,18 @@ describe('toolchain readiness under overload', () => {
   /** Readiness outcomes in order: an exit code, or 'timeout' for a command that timed out. */
   function readinessHarness(outcomes: Array<number | 'timeout'>) {
     const calls: string[] = []
+    const timeouts: number[] = []
     const client = {
       read: async ({ path }: { path: string }) => ({
         content: Buffer.from(path.endsWith('.ready') ? 'fingerprint' : '').toString('base64'),
       }),
       write: async () => {},
-      bash: ({ command }: { command: string }) => {
-        const readiness = command.includes('ntn --version')
-        if (readiness) calls.push('readiness')
+      bash: ({ command, timeoutSeconds }: { command: string; timeoutSeconds: number }) => {
+        const readiness = command.includes('ntn --version') || command.includes('gh --version')
+        if (readiness) {
+          calls.push(command.includes('gh --version') ? 'readiness:gh' : 'readiness')
+          timeouts.push(timeoutSeconds)
+        }
         const outcome = readiness ? (outcomes.shift() ?? 0) : 0
         const stream = new EventTarget() as any
         queueMicrotask(() => {
@@ -422,7 +426,7 @@ describe('toolchain readiness under overload', () => {
       },
       toolchainReady: async () => void calls.push('activate'),
     }
-    return { client: client as any, calls }
+    return { client: client as any, calls, timeouts }
   }
 
   const request = {
@@ -487,5 +491,54 @@ describe('toolchain readiness under overload', () => {
     expect(failure.overloadDeferrals).toBeUndefined()
     expect(calls).toEqual(['readiness', 'readiness'])
     expect(sleeps).toEqual([1_000])
+  })
+
+  it('shares one budget across every readiness check in the run', async () => {
+    // ntn fails twice then passes; gh then fails until the shared budget of three is spent.
+    const { client, calls } = readinessHarness([1, 1, 0, 1, 1, 0])
+    const sleeps: number[] = []
+    const failure = await reconcileRemoteToolchain(
+      client,
+      '/toolchain',
+      '/workspace',
+      {
+        ...request,
+        readiness: [
+          { id: 'notion-cli', command: 'ntn --version', expectedSubstring: '0.23.25' },
+          { id: 'github-cli', command: 'gh --version', expectedSubstring: '2.' },
+        ],
+      },
+      undefined,
+      {
+        readPressure: async () => overloaded,
+        sleep: async (ms) => void sleeps.push(ms),
+        now: () => 0,
+        readinessBackoffPolicy: policy,
+      }
+    ).catch((error) => error)
+    expect(failure).toMatchObject({ code: 'readiness_failed', overloadDeferrals: 3 })
+    expect(calls).toEqual(['readiness', 'readiness', 'readiness', 'readiness:gh', 'readiness:gh'])
+    expect(sleeps).toEqual([1_000, 2_000, 4_000])
+  })
+
+  it('cuts each rerun timeout to the rest of the window and stops before the window ends', async () => {
+    const { client, timeouts } = readinessHarness(['timeout', 'timeout', 'timeout', 'timeout', 0])
+    let now = 0
+    const sleeps: number[] = []
+    const failure = await reconcileRemoteToolchain(client, '/toolchain', '/workspace', request, undefined, {
+      readPressure: async () => overloaded,
+      // Only the waits advance the clock; the fake reruns time out instantly.
+      sleep: async (ms) => {
+        sleeps.push(ms)
+        now += ms
+      },
+      now: () => now,
+      readinessBackoffPolicy: { maxDeferrals: 5, maxDeferralWindowMs: 20_000, baseDelayMs: 4_000, maxDelayMs: 8_000 },
+    }).catch((error) => error)
+    // 600s for the normal run, then the rest of the 20s window after each 4s and 8s wait.
+    expect(timeouts).toEqual([600, 16, 8])
+    // A third wait of 8s would start its rerun at 20s, the end of the window: not granted.
+    expect(sleeps).toEqual([4_000, 8_000])
+    expect(failure).toMatchObject({ code: 'timeout', overloadDeferrals: 2 })
   })
 })
