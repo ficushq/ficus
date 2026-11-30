@@ -48,6 +48,34 @@ describe('inbound tool-output redaction', () => {
     expect(JSON.stringify(result)).not.toContain(canary)
   })
 
+  // Machine hosts now keep hours of each box's journal (docs/wiki/machines/journal-retention.md),
+  // so an agent reading it gets far older lines than before. Every one of them still
+  // passes the same boundary: a secret logged at the start of the window is redacted too.
+  test('redacts a stored secret anywhere in a multi-hour journalctl read', async () => {
+    const canary = `CANARY_SECRET_${randomUUID()}`
+    const safety = ContentSafety.fromSecretEntries([{ key: 'APP_TOKEN', value: canary }])
+    const start = Date.parse('2026-11-30T00:00:00Z')
+    const lines = Array.from({ length: 4 * 60 }, (_, minute) => {
+      const at = new Date(start + minute * 60_000).toISOString().replace('.000Z', '+00:00')
+      const message = minute === 0 || minute === 239 ? `app env APP_TOKEN=${canary}` : `app tick ${minute}`
+      return `${at} box systemd[1273]: ${message}`
+    })
+    const wrapped = wrapToolWithOutputRedaction(
+      tool('bash', { content: [{ type: 'text', text: lines.join('\n') }], details: { exitCode: 0 } }),
+      safety
+    )
+
+    const result = await (wrapped as never as { execute: () => Promise<{ content: { text: string }[] }> }).execute()
+    const shown = result.content[0]!.text.split('\n')
+
+    expect(JSON.stringify(result)).not.toContain(canary)
+    expect(shown).toHaveLength(240)
+    expect(shown[0]).toBe('2026-11-30T00:00:00+00:00 box systemd[1273]: app env [REDACTED_SECRET_ENV:APP_TOKEN]')
+    expect(shown[239]).toContain('2026-11-30T03:59:00+00:00')
+    expect(shown[239]).toContain('[REDACTED_SECRET_ENV:APP_TOKEN]')
+    expect(shown[1]).toBe(lines[1])
+  })
+
   test('completes the tool call rather than failing it', async () => {
     const canary = `CANARY_SECRET_${randomUUID()}`
     const safety = ContentSafety.fromSecretEntries([{ key: 'K', value: canary }])
