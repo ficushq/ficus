@@ -93,6 +93,45 @@ runs its **own rootless dockerd** instead (spec §5):
   exhaustion. Missing target convergence or after-state data remains an open
   verification requirement, not something a dry-run fixture can satisfy.
 
+- **Recovery after a killed daemon.** systemd-oomd (or any abrupt kill) can
+  end `docker.service` (rootlesskit, dockerd, containerd and the shims) while
+  the container payloads live on in their own `docker-<id>.scope` cgroups. The
+  user manager restarts the service (`Restart=always`) into a new rootlesskit
+  user namespace. That namespace has no capability over the old one, so the
+  new containerd's `runc delete --force` cannot stop an orphan that runs as a
+  non-root container user, and runc keeps its state under
+  `/run/user/<uid>/docker/runtime-runc/moby/<id>`. Every later start of that
+  container then fails with `container with given ID already exists`.
+  Containers running as root recover, because the box UID still matches. This
+  was reproduced on 2026-11-30 with a private second rootless daemon: killing
+  only its service left three container scopes alive, and the two non-root
+  ones could not start again. Killing the service and the container scopes
+  together recovers without help.
+
+  The Docker drop-in therefore runs
+  `ExecStartPre=-/bin/bash /opt/ficus/bin/box-provision.sh --unix-user <user> --recover-docker-state`
+  as the box user before every daemon start. It does nothing while this box's
+  dockerd still owns `docker.pid`. For each runc state dir, it signals the
+  init only when that exact process (PID and start time from `state.json`) is
+  still alive inside that container's own `docker-<id>.scope`. It uses the
+  container's configured stop signal (SIGTERM by default) and allows a
+  10-second grace, like `docker stop`, then writes the scope's `cgroup.kill`.
+  The user manager's namespace owns every rootless namespace, so the box user
+  can do what the new daemon cannot. It then removes the state dirs whose init
+  is gone (dead, zombie or a reused PID) and keeps any whose init is alive
+  somewhere else. It never touches images, volumes, container configs or the
+  data root, and it starts nothing. Docker's own restart policies decide what
+  comes back. The hook is left out of the launch-config fingerprint, so adding
+  it reloads the user manager without restarting a running daemon. It takes
+  effect at that box's next Docker start.
+
+  What stays with the workload owner: only containers with a restart policy
+  (`restart: unless-stopped` or `always` in Compose, `--restart` for
+  `docker run`) come back by themselves after a daemon restart. Others stay
+  `Exited` until the owner runs `docker start` or `docker compose up -d`, which
+  now succeeds. A user `daemon.json` that moves `exec-root` or `data-root`
+  hides that daemon's state from the hook, so it does nothing there.
+
 - **Shared-host scheduling and bounded startup.** Squads and private agent boxes
   share host CPUs. Their kernel `CPUQuota=max(100%, nproc*50%)` values are
   **ceilings, not exclusive CPU reservations**; adding these ceilings together

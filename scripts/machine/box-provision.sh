@@ -26,7 +26,8 @@
 #
 # Target OS : Ubuntu 24.04 LTS ONLY (systemd 255, bash 5.2).
 # Privilege : provisioning/publication require root or a passwordless sudoer.
-#             --prepare-nix-cache runs unprivileged as the box user.
+#             --prepare-nix-cache and --recover-docker-state run unprivileged
+#             as the box user.
 # Idempotent: safe to re-run — user creation, dirs, unit install, and linger all
 #             check-then-act; --remove on an absent user is a no-op success.
 # No secrets: embeds NO credentials. The server config/secrets arrive out-of-band
@@ -58,6 +59,9 @@
 #     box-provision.sh --unix-user <user> --prepare-nix-cache [--keep-private-nix-objects]
 #     box-provision.sh --sandbox-id devbox-prewarm-<role>-<machine> \
 #                      --unix-user <user> --publish-nix-cache
+#
+#   Rootless Docker recovery (docker.service ExecStartPre, port unused):
+#     box-provision.sh --unix-user <user> --recover-docker-state
 #
 # --port <port>
 #            --port is required for provisioning only. Restore and removal do
@@ -176,6 +180,7 @@ PRINT_SLICE_LIMITS=false
 PRINT_UNITS=false
 PRINT_PORT_GUARD=false
 PREPARE_NIX_CACHE=false
+RECOVER_DOCKER_STATE=false
 KEEP_PRIVATE_NIX_OBJECTS=false
 PUBLISH_NIX_CACHE=false
 MEMTOTAL_KB_OVERRIDE=""
@@ -255,6 +260,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --prepare-nix-cache)
       PREPARE_NIX_CACHE=true
+      shift
+      ;;
+    --recover-docker-state)
+      # docker.service's ExecStartPre: clear what a killed rootless daemon left
+      # behind (see recover_docker_state). Unprivileged, never provisions.
+      RECOVER_DOCKER_STATE=true
       shift
       ;;
     --keep-private-nix-objects)
@@ -1002,7 +1013,7 @@ fi
 # `Environment=FICUS_BOX_PORT=` into the unit. Removal and restore modes do not
 # use a port, so omission is safe there. If a caller does supply --port in any
 # mode, validate it consistently rather than silently accepting malformed input.
-if [ "${REMOVE}" != true ] && [ "${RESTORE}" != true ] && [ "${RESTORE_STREAM}" != true ] && [ "${PORT_SUPPLIED}" != true ] && [ "${PREPARE_NIX_CACHE}" != true ] && [ "${PUBLISH_NIX_CACHE}" != true ]; then
+if [ "${REMOVE}" != true ] && [ "${RESTORE}" != true ] && [ "${RESTORE_STREAM}" != true ] && [ "${PORT_SUPPLIED}" != true ] && [ "${PREPARE_NIX_CACHE}" != true ] && [ "${PUBLISH_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; then
   echo "box-provision.sh: --port is required for provisioning" >&2
   exit 2
 fi
@@ -1329,13 +1340,17 @@ ensure_subid_range() {
 # unit plus our drop-in. Compared before/after provision_docker rewrites them to
 # tell whether the running daemon (if any) was launched from a different config.
 # A missing file contributes nothing, so a never-installed box hashes as "empty".
+#
+# ExecStartPre lines are left out: they run only when the daemon next starts,
+# so adding or changing the recovery hook must not bounce a running daemon and
+# every container on it.
 docker_unit_fingerprint() {
   local unit_dir
   unit_dir="$(user_home)/.config/systemd/user"
   {
     run_as_box cat "${unit_dir}/docker.service" 2>/dev/null || true
     printf '\n--drop-in--\n'
-    run_as_box cat "${unit_dir}/docker.service.d/override.conf" 2>/dev/null || true
+    { run_as_box cat "${unit_dir}/docker.service.d/override.conf" 2>/dev/null || true; } | grep -v '^ExecStartPre=' || true
   } | sha256sum | cut -d' ' -f1
 }
 
@@ -1463,8 +1478,184 @@ render_docker_override() {
     "Environment=XDG_CACHE_HOME=${home}/.cache" \
     "Environment=DOCKER_CONFIG=${home}/.docker" \
     "Environment=DOCKER_HOST=unix:///run/user/${uid}/docker.sock" \
-    "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus"
+    "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${uid}/bus" \
+    "ExecStartPre=-/bin/bash ${FICUS_ROOT}/bin/box-provision.sh --unix-user ${UNIX_USER} --recover-docker-state"
 }
+
+# --- Rootless Docker recovery after an abrupt kill ----------------------------
+#
+# systemd-oomd watches ficus-docker.slice and SIGKILLs the cgroup below it that
+# reclaims the most. When that is docker.service (rootlesskit, dockerd,
+# containerd and every shim), the container payloads live on in their own
+# docker-<id>.scope siblings: orphans no daemon manages, cut off from the
+# network that died with rootlesskit. systemd restarts the service into a NEW
+# rootlesskit user namespace. Its containerd cleans up the dead shims by
+# running `runc delete --force`, which cannot signal an orphan running as a
+# non-root container user: that process belongs to the OLD namespace, and the
+# new one holds no capability over it. runc then keeps the container's state
+# under the exec root, and every later start of that container fails with
+# "container with given ID already exists" (2026-11-30: after systemd-oomd
+# killed a squad's Docker service, two of its three compose containers failed
+# this way). Root-running containers recover, because the box UID still
+# matches; a private rootless daemon reproduces both outcomes.
+#
+# This runs as docker.service's ExecStartPre, as the box user, BEFORE the new
+# daemon exists. The user manager's own namespace owns every rootless
+# namespace, so the box user can stop what the new daemon cannot. For each runc
+# state dir it finds, it stops the container's init only when that exact
+# process (PID and start time from state.json) is still alive in the
+# container's own docker-<id>.scope: first with the image's stop signal (as
+# `docker stop` would), then SIGKILL for the whole scope after a grace period.
+# Then it deletes the state dirs whose init is gone. Docker's own restart
+# policies decide what starts again; nothing here starts a container, and
+# nothing touches images, volumes, container configs or the data root. It is
+# bounded, never fails the unit (ExecStartPre=-), and does nothing while a
+# daemon of this box is still running.
+DOCKER_RECOVERY_GRACE_SECONDS="${FICUS_DOCKER_RECOVERY_GRACE_SECONDS:-10}"
+DOCKER_RECOVERY_KILL_WAIT_SECONDS=5
+
+docker_recovery_log() {
+  echo "box-provision.sh: docker recovery: $*" >&2
+}
+
+# Prints field 22 of /proc/<pid>/stat (start time in clock ticks) of a live
+# process; a zombie (Z) or dead (X) one counts as gone. The command name may
+# contain spaces or parentheses, so fields count from the last ')'.
+proc_start_time() {
+  local stat
+  stat="$(cat "${FICUS_HOST_ROOT}/proc/$1/stat" 2>/dev/null)" || return 1
+  stat="${stat##*) }"
+  # shellcheck disable=SC2086 # word splitting into fields is the point
+  set -- ${stat}
+  [ "$#" -ge 20 ] || return 1
+  case "$1" in Z | X) return 1 ;; esac
+  printf '%s' "${20}"
+}
+
+# Returns 0 while state.json's init PID is still the process runc started
+# (same start time) and prints "<pid> <cgroup>", the cgroup relative to the
+# cgroup root. A gone or reused PID, or a missing or unreadable state file,
+# returns 1: that container is not running.
+docker_container_init() {
+  local state="$1" id="$2" pid start actual cgroup
+  pid="$(grep -o '"init_process_pid":[0-9]*' "${state}" 2>/dev/null | head -n1 | cut -d: -f2)" || return 1
+  start="$(grep -o '"init_process_start":"\{0,1\}[0-9]*' "${state}" 2>/dev/null | head -n1 | cut -d: -f2 | tr -d '"')" || return 1
+  [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ] && [[ "${start}" =~ ^[0-9]+$ ]] || return 1
+  actual="$(proc_start_time "${pid}")" || return 1
+  [ "${actual}" = "${start}" ] || return 1
+  cgroup="$(sed -n 's/^0:://p' "${FICUS_HOST_ROOT}/proc/${pid}/cgroup" 2>/dev/null)" || cgroup=""
+  printf '%s %s' "${pid}" "${cgroup:-unknown}"
+}
+
+# True for a container init's cgroup that is that container's own systemd scope:
+# the only processes this recovery ever signals.
+in_container_scope() { # CGROUP ID
+  case "$1" in
+    */docker-"$2".scope) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The container's configured stop signal (Dockerfile STOPSIGNAL or --stop-signal),
+# SIGTERM when unset or not a plain signal name/number.
+docker_container_stop_signal() {
+  local config="$1" signal
+  signal="$(grep -o '"StopSignal":"[^"]*"' "${config}" 2>/dev/null | head -n1 | cut -d'"' -f4)" || signal=""
+  if [[ "${signal}" =~ ^(SIG)?[A-Z0-9+]+$ ]] && kill -l "${signal#SIG}" >/dev/null 2>&1; then
+    printf '%s' "${signal#SIG}"
+  elif [[ "${signal}" =~ ^[0-9]+$ ]] && kill -l "${signal}" >/dev/null 2>&1; then
+    printf '%s' "${signal}"
+  else
+    printf 'TERM'
+  fi
+}
+
+# Waits up to $1 seconds for every listed state dir's init to be gone.
+docker_recovery_wait() {
+  local seconds="$1" deadline id
+  shift
+  deadline=$((SECONDS + seconds))
+  while :; do
+    local alive=0
+    for id in "$@"; do
+      if docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}" >/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    [ "${alive}" = 1 ] || return 0
+    [ "${SECONDS}" -lt "${deadline}" ] || return 1
+    sleep 0.2
+  done
+}
+
+recover_docker_state() (
+  set -uo pipefail
+  local uid home run pidfile daemon_pid dir id state config found pid cgroup signal
+  local -a orphans=() ids=()
+  uid="$(box_uid)" || exit 0
+  home="$(user_home)"
+  run="${FICUS_HOST_ROOT}/run/user/${uid}"
+  # Docker's rootless defaults: exec root $XDG_RUNTIME_DIR/docker, whose runc
+  # root is runtime-runc/<containerd namespace>; data root ~/.local/share/docker.
+  STATE_ROOT="${run}/docker/runtime-runc/moby"
+  [ -d "${STATE_ROOT}" ] && [ ! -L "${STATE_ROOT}" ] || exit 0
+
+  # Never touch the state of a daemon that is running: this box's dockerd
+  # still owns its pidfile's PID.
+  pidfile="${run}/docker.pid"
+  daemon_pid="$(cat "${pidfile}" 2>/dev/null)" || daemon_pid=""
+  if [[ "${daemon_pid}" =~ ^[0-9]+$ ]] \
+    && [ "$(cat "${FICUS_HOST_ROOT}/proc/${daemon_pid}/comm" 2>/dev/null)" = dockerd ] \
+    && [ "$(stat -c %u "${FICUS_HOST_ROOT}/proc/${daemon_pid}" 2>/dev/null)" = "${uid}" ]; then
+    docker_recovery_log "dockerd ${daemon_pid} is still running; leaving its state alone"
+    exit 0
+  fi
+
+  for dir in "${STATE_ROOT}"/*; do
+    id="$(basename "${dir}")"
+    [[ "${id}" =~ ^[0-9a-f]{64}$ ]] && [ -d "${dir}" ] && [ ! -L "${dir}" ] || continue
+    ids+=("${id}")
+    state="${dir}/state.json"
+    found="$(docker_container_init "${state}" "${id}")" || continue
+    read -r pid cgroup <<<"${found}"
+    if ! in_container_scope "${cgroup}" "${id}"; then
+      docker_recovery_log "container ${id:0:12} init ${pid} runs outside its scope (${cgroup}); leaving it alone"
+      continue
+    fi
+    config="${home}/.local/share/docker/containers/${id}/config.v2.json"
+    signal="$(docker_container_stop_signal "${config}")"
+    docker_recovery_log "stopping orphaned container ${id:0:12} (init ${pid}, SIG${signal#SIG}) left by a killed daemon"
+    kill -s "${signal}" "${pid}" 2>/dev/null || true
+    orphans+=("${id}")
+  done
+  [ "${#ids[@]}" -gt 0 ] || exit 0
+
+  if [ "${#orphans[@]}" -gt 0 ] && ! docker_recovery_wait "${DOCKER_RECOVERY_GRACE_SECONDS}" "${orphans[@]}"; then
+    for id in "${orphans[@]}"; do
+      found="$(docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}")" || continue
+      read -r pid cgroup <<<"${found}"
+      in_container_scope "${cgroup}" "${id}" || continue
+      docker_recovery_log "container ${id:0:12} did not stop within ${DOCKER_RECOVERY_GRACE_SECONDS}s; killing it"
+      # cgroup.kill ends every process in the scope, not only the init.
+      echo 1 >"${FICUS_HOST_ROOT}/sys/fs/cgroup${cgroup}/cgroup.kill" 2>/dev/null || true
+      kill -s KILL "${pid}" 2>/dev/null || true
+    done
+    docker_recovery_wait "${DOCKER_RECOVERY_KILL_WAIT_SECONDS}" "${orphans[@]}" || true
+  fi
+
+  # Only runc's runtime record goes; containerd and dockerd rebuild theirs.
+  for id in "${ids[@]}"; do
+    if docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}" >/dev/null; then
+      docker_recovery_log "container ${id:0:12} is still running; keeping its runtime state"
+      continue
+    fi
+    if rm -rf -- "${STATE_ROOT:?}/${id}"; then
+      docker_recovery_log "removed stale runtime state of container ${id:0:12}"
+    fi
+  done
+  exit 0
+)
 
 # Provision the box user's OWN rootless dockerd (a systemd --user service). NEVER
 # starts a shared rootful daemon (bootstrap.sh masks the system one) — closing
@@ -2488,10 +2679,11 @@ acquire_box_lock() {
   printf '%s\n' "$$" >&200
 }
 
-# ExecStartPre cache preparation is unprivileged and does not provision; it
-# must not wait for provisioning, which may itself start a service invoking it.
-# Publication retains its existing root-only guard (never elevate a box user).
-if [ "${PREPARE_NIX_CACHE}" != true ]; then
+# ExecStartPre cache preparation and Docker recovery are unprivileged and do
+# not provision; they must not wait for provisioning, which may itself start a
+# service invoking them. Publication retains its existing root-only guard
+# (never elevate a box user).
+if [ "${PREPARE_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; then
   if [ "${REMOVE}" = true ]; then
     validate_box_target remove || exit $?
   elif [ "${RESTORE}" = true ] || [ "${RESTORE_STREAM}" = true ]; then
@@ -2516,6 +2708,14 @@ fi
 
 if [ "${PREPARE_NIX_CACHE}" = true ]; then
   prepare_nix_cache
+elif [ "${RECOVER_DOCKER_STATE}" = true ]; then
+  # An operator run drops to the box user, like cache preparation: the
+  # recovery never needs, and must never use, more than the box's own rights.
+  if [ "$(id -un)" != "${UNIX_USER}" ]; then
+    run_as_box bash "${FICUS_ROOT}/bin/box-provision.sh" --unix-user "${UNIX_USER}" --recover-docker-state
+  else
+    recover_docker_state
+  fi
 elif [ "${PUBLISH_NIX_CACHE}" = true ]; then
   publish_nix_cache
 elif [ "${REMOVE}" = true ]; then
