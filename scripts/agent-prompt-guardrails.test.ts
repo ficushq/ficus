@@ -58,9 +58,9 @@ const STATIC_PROMPT_BYTE_BUDGETS: Record<string, number> = {
   engineer: 29_000,
   general: 25_500,
   'system-manager': 20_500,
-  'assistant-worker': 19_500,
+  'assistant-worker': 20_000,
   'artifact-builder-default': 9_000,
-  assistant: 7_500,
+  assistant: 8_000,
   subagent: 6_000,
 }
 
