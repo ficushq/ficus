@@ -8,7 +8,12 @@ import type {
   LocalDeploymentStatus,
   LocalDeploymentStopReason,
 } from '@ficus/shared'
-import { lastStopColumns, memoryGroupColumns } from './local-deployment-stop-reason'
+import {
+  lastStopColumns,
+  memoryGroupColumns,
+  requestedStop,
+  type SandboxStopRequest,
+} from './local-deployment-stop-reason'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { db, localDeploymentAliasReleases, localDeployments } from '../../db'
 import { getPostgresError } from '../../db/errors'
@@ -181,6 +186,8 @@ const STOP_REASONS = new Set<string>([
   'health_check_restart',
   'archived',
   'migration',
+  'sandbox_stop',
+  'sandbox_restart',
   'session_lost',
 ] satisfies LocalDeploymentStopReason[])
 
@@ -505,37 +512,39 @@ export async function hasActiveLocalDeployments(sandboxId: string): Promise<bool
   return Boolean(row)
 }
 
-export async function markLocalDeploymentsStoppedForSandbox(sandboxId: string): Promise<void> {
-  const now = new Date()
-  const stoppedRows = await db
-    .update(localDeployments)
-    .set({ status: 'stopped', keepSandboxAlive: false, processId: null, updatedAt: now })
+export async function listLiveLocalDeploymentsForSandbox(sandboxId: string): Promise<LocalDeployment[]> {
+  const rows = await db
+    .select()
+    .from(localDeployments)
     .where(
       and(
         eq(localDeployments.sandboxId, sandboxId),
         isNull(localDeployments.archivedAt),
-        ne(localDeployments.mode, 'managed')
-      )
-    )
-    .returning()
-  // Announced like every other stop: it is also what closes the app's open WebSockets.
-  for (const row of stoppedRows) emitLocalDeploymentUpdated(toLocalDeployment(row))
-
-  const managedRows = await db
-    .update(localDeployments)
-    .set({ status: 'crashed', keepSandboxAlive: false, processId: null, updatedAt: now })
-    .where(
-      and(
-        eq(localDeployments.sandboxId, sandboxId),
-        isNull(localDeployments.archivedAt),
-        eq(localDeployments.mode, 'managed'),
-        eq(localDeployments.restartPolicy, 'always'),
         ne(localDeployments.status, 'stopped')
       )
     )
-    .returning()
+  return rows.map(toLocalDeployment)
+}
 
-  for (const row of managedRows) emitLocalDeploymentUpdated(toLocalDeployment(row))
+export async function markLocalDeploymentsStoppedForSandbox(
+  sandboxId: string,
+  request: SandboxStopRequest = 'sandbox-stop',
+  stops: ReadonlyMap<string, LocalDeploymentLastStop> = new Map()
+): Promise<void> {
+  const fallback = requestedStop(request)
+  for (const app of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
+    const lastStop = stops.get(app.id) ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback
+    await updateLocalDeploymentRecord(
+      app.id,
+      {
+        status: app.mode === 'managed' && app.restartPolicy === 'always' ? 'crashed' : 'stopped',
+        keepSandboxAlive: false,
+        processId: null,
+        lastStop,
+      },
+      { expectedRecord: app, onlyLive: true }
+    )
+  }
 }
 
 export interface UpdateLocalDeploymentRecordInput {

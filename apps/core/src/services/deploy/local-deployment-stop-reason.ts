@@ -16,7 +16,9 @@ import type { LocalDeploymentLastStop, LocalDeploymentMemoryGroup, LocalDeployme
 export const LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS = 30
 
 /** What Ficus asked for when it stopped a session; the launcher records it as `request`. */
-export type LocalDeploymentStopRequest = 'manual-stop' | 'restart' | 'health-check-restart' | 'archive' | 'migration'
+export type SandboxStopRequest = 'sandbox-stop' | 'sandbox-restart' | 'migration'
+export type LocalDeploymentStopRequest =
+  'manual-stop' | 'restart' | 'health-check-restart' | 'archive' | SandboxStopRequest
 
 /** Launcher file names, in the app's directory on the box. */
 export const STOP_REQUEST_FILE = 'stopRequest'
@@ -34,6 +36,8 @@ const REQUEST_REASONS: Record<LocalDeploymentStopRequest, LocalDeploymentStopRea
   'health-check-restart': 'health_check_restart',
   archive: 'archived',
   migration: 'migration',
+  'sandbox-stop': 'sandbox_stop',
+  'sandbox-restart': 'sandbox_restart',
 }
 
 const SIGNAL_NAMES: Record<number, string> = { 1: 'SIGHUP', 2: 'SIGINT', 9: 'SIGKILL', 15: 'SIGTERM' }
@@ -175,6 +179,10 @@ function requestSentence(request: LocalDeploymentStopRequest | undefined): strin
       return 'Restarted by Ficus because it stopped answering its health check.'
     case 'archive':
       return 'Stopped because the app was archived.'
+    case 'sandbox-stop':
+      return 'Stopped because its sandbox was stopped.'
+    case 'sandbox-restart':
+      return 'Stopped to restart its sandbox.'
     case 'migration':
       return 'Stopped to move its box to another machine.'
     default:

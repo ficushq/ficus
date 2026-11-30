@@ -1163,6 +1163,8 @@ export type LocalDeploymentStopReason =
   | 'health_check_restart'
   | 'archived'
   | 'migration'
+  | 'sandbox_stop'
+  | 'sandbox_restart'
   | 'session_lost'
 
 export interface LocalDeploymentLastStop {

@@ -10,10 +10,10 @@ import {
   listRestartableManagedLocalDeploymentsForSandbox,
   listSandboxIdsWithLiveManagedLocalDeployments,
   markLocalDeploymentsStoppedForSandbox,
-  recordLocalDeploymentStop,
+  listLiveLocalDeploymentsForSandbox,
   updateLocalDeploymentRecord,
 } from './local-deployment-service'
-import { lostSessionStop, requestedStop } from './local-deployment-stop-reason'
+import { lostSessionStop, type SandboxStopRequest } from './local-deployment-stop-reason'
 import { ensureSquadSandbox } from '../sandbox/ensure'
 import { TmuxServerUnreachableError } from '../sandbox/tmux'
 import { isBoxMigrating } from '../machines/queries'
@@ -196,7 +196,11 @@ async function readCrashState(
   try {
     const state = await deps.supervisor.readLocalDeploymentState(localDeployment.sandboxId, localDeployment.id)
     return {
-      lastStop: state.lastStop ?? lostSessionStop(),
+      lastStop:
+        state.lastStop ??
+        (localDeployment.status === 'crashed' && !localDeployment.processId && localDeployment.lastStop
+          ? localDeployment.lastStop
+          : lostSessionStop()),
       ...(state.memoryGroup ? { memoryGroup: state.memoryGroup } : {}),
     }
   } catch (error) {
@@ -584,20 +588,34 @@ export async function restartManagedLocalDeploymentsForSandbox(
  * rather than tar a live tree.
  */
 export async function stopLocalDeploymentsForSandbox(sandboxId: string): Promise<void> {
+  const stops = await stopLocalDeploymentSessions(sandboxId, 'migration')
+  await markLocalDeploymentsStoppedForSandbox(sandboxId, 'migration', stops)
+}
+
+/** Attempt graceful shutdown while the old box is still reachable. A broken exec
+ * transport must not prevent explicit sandbox removal; archive migration, on
+ * the other hand, requires proof that the workspace has been quiesced. */
+export async function stopLocalDeploymentSessions(sandboxId: string, request: SandboxStopRequest) {
   const supervisor = new LocalDeploymentProcessSupervisor()
-  const live = await listRestartableManagedLocalDeploymentsForSandbox(sandboxId)
   const stops = new Map<string, LocalDeploymentLastStop>()
-  for (const localDeployment of live) {
-    if (localDeployment.processId) {
-      const stop = await supervisor.stopLocalDeployment(sandboxId, localDeployment.processId, {
-        localDeploymentId: localDeployment.id,
-        request: 'migration',
-      })
-      stops.set(localDeployment.id, stop ?? requestedStop('migration'))
+  for (const app of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
+    if (app.mode !== 'managed' || (app.status === 'crashed' && !app.processId)) continue
+    try {
+      const stop = await supervisor.stopLocalDeployment(
+        sandboxId,
+        app.processId ?? managedLocalDeploymentSessionName(app.id),
+        {
+          localDeploymentId: app.id,
+          request,
+        }
+      )
+      if (stop) stops.set(app.id, stop)
+    } catch (error) {
+      if (request === 'migration') throw error
+      log.warn(`Could not gracefully stop app ${app.id} before ${request}:`, error)
     }
   }
-  await markLocalDeploymentsStoppedForSandbox(sandboxId)
-  for (const [id, lastStop] of stops) await recordLocalDeploymentStop(id, { lastStop })
+  return stops
 }
 
 async function requireLocalDeployment(localDeploymentId: string): Promise<LocalDeployment> {

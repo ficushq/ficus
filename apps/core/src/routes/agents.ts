@@ -48,6 +48,7 @@ import type { K8sSandboxManager } from '../services/sandbox/k8s'
 import { hostRuntimeGuard } from './host-runtime-guard'
 import { ensureAgentSandbox } from '../services/sandbox/agent-warmup'
 import { assertMachinePinReady, MachinePinError } from '../services/machines/pin'
+import { stopLocalDeploymentSessions } from '../services/deploy/local-deployment-health'
 import { markLocalDeploymentsStoppedForSandbox } from '../services/deploy/local-deployment-service'
 import { ensureSquadMemoryPath } from '../services/memory/paths'
 import { parseTodoMarkdown, createFileTodoStorage } from '../tools/todo'
@@ -1377,8 +1378,9 @@ export const agentsRouter = new Hono()
 
       try {
         const manager = getSandboxManager()
+        const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-stop')
         await manager.removeSandbox(sandboxId)
-        await markLocalDeploymentsStoppedForSandbox(sandboxId)
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-stop', stops)
         await failActiveSessionForStoppedSandbox(agent, sandboxId)
         return c.json({ ok: true })
       } catch (err) {
@@ -1445,10 +1447,13 @@ export const agentsRouter = new Hono()
 
       try {
         const manager = getSandboxManager()
-        if (isK8sRuntime()) {
+        const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-restart')
+        const recreateOnEnsure = isK8sRuntime()
+        if (recreateOnEnsure) {
           ;(manager as K8sSandboxManager).requestRecreateOnNextEnsure(sandboxId)
         } else {
           await manager.removeSandbox(sandboxId)
+          await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
         }
         // Bring a fresh box up now via the single source of truth for "warm this
         // agent's box" — the SAME squad-vs-solo mounts + skills the runners use.
@@ -1456,7 +1461,7 @@ export const agentsRouter = new Hono()
         // member's box comes back SOLO, missing /workspace/<squadId> and
         // /memory/<squadId> (the squad workspace shows up empty in its bash).
         await ensureAgentSandbox(agent)
-        await markLocalDeploymentsStoppedForSandbox(sandboxId)
+        if (recreateOnEnsure) await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
         await failActiveSessionForStoppedSandbox(agent, sandboxId)
         return c.json({ ok: true })
       } catch (err) {
