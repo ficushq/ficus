@@ -1020,6 +1020,38 @@ test('updates exist durably without any browser consumer', async () => {
   expect(conversation.inboxConsumerId).toBeNull()
 })
 
+test('only actionable reports push, and their push names the conversation, task and update', async () => {
+  const { buildNotificationEvent } = await import('../services/notifications/event-builders')
+  const f = await activityFixture()
+  const receipt = await f.start()
+  const events: Record<string, unknown>[] = []
+  const off = eventEmitter.on('inbox.messageReceived', (data) => {
+    if (data.recipientType === 'voice_assistant') events.push(data)
+  })
+  try {
+    const progress = await f.update(receipt.id, 'Research has started.', 'working')
+    const question = await f.update(receipt.id, 'Should I refund order 4417?', 'needs-input')
+    const [routine, actionable] = events
+    expect(routine).toMatchObject({ messageId: progress.id })
+    expect(routine.assistantPush).toBeUndefined()
+    expect(routine.assistantTaskId).toBeUndefined()
+    expect(actionable).toMatchObject({ messageId: question.id, assistantPush: true, assistantTaskId: receipt.taskId })
+    const event = await buildNotificationEvent('inbox.messageReceived', actionable)
+    expect(event).toMatchObject({
+      messageId: question.id,
+      assistantDestination: {
+        destination: 'assistant',
+        destinationVersion: 1,
+        assistantConversationId: f.id,
+        assistantTaskId: receipt.taskId,
+      },
+    })
+    expect(JSON.stringify(event)).not.toContain('4417')
+  } finally {
+    off()
+  }
+})
+
 test('idempotent request retries and update retries never duplicate task state', async () => {
   const f = await activityFixture()
   const body = { clientId: randomUUID(), request: 'Compare the options', agentId: f.agent.id, label: 'Compare' }

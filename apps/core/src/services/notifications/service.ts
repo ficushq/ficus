@@ -10,6 +10,7 @@ import { requireAllowedChannel } from '../channel-policy'
 import { getVapidContactSubject } from '../push/vapid'
 import { getSettingsStore } from '../settings'
 import { pushRelayConfig, sendRelayAlert } from '../push/relay'
+import type { RelayReceiver } from '../push/routing'
 import * as webpush from 'web-push'
 import { parseAssistantInboxConversationId, parseWorkspaceVoiceUserId } from '@ficus/shared'
 import { assistantInboxOwner } from '../assistant-inbox'
@@ -37,6 +38,13 @@ import { buildNotificationEvent, getAppOrigin } from './event-builders'
 import { listAgentQuestionNotifyUserIds } from '../agents/questions'
 
 const log = createLogger('notify')
+
+/**
+ * Relays validate routing with a strict schema, so an older relay rejects a whole send that names
+ * the Assistant destination. Relay sends keep the legacy shape until every receiving relay
+ * (self-hosted and managed) is verified on the updated schema; direct APNs is unaffected.
+ */
+const RELAY_RECEIVER: RelayReceiver = 'legacy-receiver'
 
 export class NotificationService {
   private config: NotificationConfig | null = null
@@ -358,19 +366,24 @@ export class NotificationService {
         const alert = pushAlertText(presentation)
         if (pushRelayConfig()) {
           if (!device.relayBindingToken) return
-          const result = await sendRelayAlert(device.relayBindingToken, {
-            ...presentation,
-            collapseKey: event.collapseKey,
-            threadKey: event.threadKey,
-            interruptionLevel: event.interruptionLevel,
-            squadId: event.squadId,
-            agentId: event.agentId,
-            workStreamId: event.workStreamId,
-            waitId: event.waitId,
-            questionId: event.questionId,
-            messageId: event.messageId,
-            actionId: event.actionId,
-          })
+          const result = await sendRelayAlert(
+            device.relayBindingToken,
+            {
+              ...presentation,
+              collapseKey: event.collapseKey,
+              threadKey: event.threadKey,
+              interruptionLevel: event.interruptionLevel,
+              squadId: event.squadId,
+              agentId: event.agentId,
+              workStreamId: event.workStreamId,
+              waitId: event.waitId,
+              questionId: event.questionId,
+              messageId: event.messageId,
+              actionId: event.actionId,
+              ...event.assistantDestination,
+            },
+            { receiver: RELAY_RECEIVER }
+          )
           if (!result.accepted) log.warn(`Push relay declined notification: ${result.reason}`)
           return
         }
@@ -393,7 +406,9 @@ export class NotificationService {
               questionId: event.questionId,
               messageId: event.messageId,
               actionId: event.actionId,
+              ...event.assistantDestination,
             },
+            receiver: RELAY_RECEIVER,
           })
           if (result.status === 410 || result.reason === 'Unregistered') await deleteApnsDeviceByToken(device.apnsToken)
           return
@@ -421,6 +436,8 @@ export class NotificationService {
               questionId: event.questionId,
               messageId: event.messageId,
               actionId: event.actionId,
+              // Typed Assistant destination: native prefers it over the generic messageId route.
+              ...event.assistantDestination,
               ...(origin ? { origin } : {}),
             },
           },
