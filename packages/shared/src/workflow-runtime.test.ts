@@ -356,6 +356,69 @@ describe('dynamic flow execution', () => {
     expect(lastCompleted.stepId).toBe('implement')
     expect(lastCompleted.participant).toEqual(state.definition.participants.engineer)
   })
+  test('a delegation that has returned cannot run again through its outcome or a return', async () => {
+    let state = await run('solo-coding')
+    for (let index = 0; index < 2; index++) {
+      state = advanceWorkflowRun(state, {
+        expectedVersion: state.version,
+        attemptId: state.activeAttemptId,
+        action: 'delegate',
+        participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+        task: 'Diagnose the failing build. Do not edit files.',
+      })
+      state = complete(state)
+    }
+    expect(active(state)).toBe('implement')
+    expect(state.delegationCount).toBe(2)
+    const attempts = state.attempts.length
+    for (const outcome of ['delegation-1', 'delegation-2'])
+      expect(() => complete(state, outcome)).toThrow(`Delegation '${outcome}' has already run and cannot be repeated`)
+    expect(() =>
+      advanceWorkflowRun(state, {
+        expectedVersion: state.version,
+        attemptId: state.activeAttemptId,
+        action: 'return',
+        targetStepId: 'delegation-1',
+        resumeAt: 'implement',
+        feedback: 'Look again.',
+      })
+    ).toThrow("Delegation 'delegation-1' has already run")
+    expect(state.attempts).toHaveLength(attempts)
+    expect(complete(state).status).toBe('completion-ready')
+  })
+  test('a later reviewer cannot send work back to a returned delegation', async () => {
+    let state = await run('reviewed-coding')
+    state = advanceWorkflowRun(state, {
+      expectedVersion: state.version,
+      attemptId: state.activeAttemptId,
+      action: 'delegate',
+      participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+      task: 'Diagnose the failing build. Do not edit files.',
+    })
+    state = complete(complete(state))
+    expect(active(state)).toBe('review')
+    // reviewed-coding allows returns to earlier steps, and the delegation step precedes implement.
+    expect(() => returnTo(state, 'delegation-1')).toThrow("Delegation 'delegation-1' has already run")
+    expect(active(returnTo(state, 'implement'))).toBe('implement')
+  })
+  test('a delegate may delegate again and still resumes when the nested result returns', async () => {
+    let state = await run('solo-coding')
+    const delegate = (current: WorkflowRun) =>
+      advanceWorkflowRun(current, {
+        expectedVersion: current.version,
+        attemptId: current.activeAttemptId,
+        action: 'delegate',
+        participant: { agentTypeId: 'architect', session: 'fresh-per-attempt' },
+        task: 'Diagnose. Do not edit files.',
+      })
+    state = delegate(delegate(state))
+    expect(active(state)).toBe('delegation-2')
+    state = complete(state)
+    expect(active(state)).toBe('delegation-1')
+    state = complete(state)
+    expect(active(state)).toBe('implement')
+    expect(state.delegationCount).toBe(2)
+  })
   test('a flow without an allow-list still delegates to any agent type and tier', async () => {
     let state = await run('builder-reviewer')
     state.definition.routing.delegation = 'allowed'

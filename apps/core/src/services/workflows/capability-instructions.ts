@@ -8,6 +8,7 @@ import {
   activeWorkflowAttempts,
   describeWorkflowDelegates,
   workflowDelegationRequester,
+  workflowDelegationHasRun,
   type WorkflowAttempt,
   type WorkflowRun,
 } from '@ficus/shared'
@@ -69,13 +70,16 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
   const remaining = Math.max(0, definition.limits.maxDelegations - (state.delegationCount ?? 0))
   const lines = [
     'Outcomes:\n',
-    ...Object.entries(step.outcomes).map(([name, target]) =>
-      'next' in target
-        ? `- ${name}: ${target.next === 'finish' ? 'delivery policy' : target.next}`
-        : 'parallel' in target
-          ? `- ${name}: ${target.parallel.join(' + ')} in parallel${target.join ? `, then join at ${target.join}` : ''}`
-          : `- ${name}: revise ${target.returnTo}, then ${target.afterRework === 'return-to-requester' ? `return directly to ${step.id}` : 'follow that step’s normal arrows'}`
-    ),
+    // A delegation's return outcome stays on the requester for history but cannot run again.
+    ...Object.entries(step.outcomes)
+      .filter(([name]) => !workflowDelegationHasRun(state, name))
+      .map(([name, target]) =>
+        'next' in target
+          ? `- ${name}: ${target.next === 'finish' ? 'delivery policy' : target.next}`
+          : 'parallel' in target
+            ? `- ${name}: ${target.parallel.join(' + ')} in parallel${target.join ? `, then join at ${target.join}` : ''}`
+            : `- ${name}: revise ${target.returnTo}, then ${target.afterRework === 'return-to-requester' ? `return directly to ${step.id}` : 'follow that step’s normal arrows'}`
+      ),
   ]
   lines.push(...deliveryOwnershipInstructions(state, attempt))
   if (step.kind === 'agent') {
@@ -167,7 +171,10 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
       Object.values(step.outcomes).flatMap((target) => ('returnTo' in target ? [target.returnTo] : []))
     )
     const earlier = definition.steps.filter(
-      (entry) => !declaredReturns.has(entry.id) && isEarlierWorkflowStep(state, entry.id, step.id)
+      (entry) =>
+        !declaredReturns.has(entry.id) &&
+        !workflowDelegationHasRun(state, entry.id) &&
+        isEarlierWorkflowStep(state, entry.id, step.id)
     )
     if (earlier.length)
       lines.push(
@@ -183,7 +190,7 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
     const permitted = definition.routing.delegates
     lines.push(
       `Delegation: enabled, ${remaining} of ${definition.limits.maxDelegations} specialist assignments remain across the whole flow.`,
-      'When to delegate: nothing else will notice for you that you are stuck, so watch for it yourself. Keep count of your attempts at the same failure; after about three failed attempts at the same problem, stop retrying and delegate a diagnosis instead. Also delegate before asking the owner a technical question a delegate could answer. Delegation is for getting unstuck, not for splitting up ordinary work.',
+      'When to delegate: nothing else will notice for you that you are stuck, so watch for it yourself. Keep count of your attempts at the same failure; after about three failed attempts at the same problem, stop retrying and delegate a diagnosis instead. Also delegate before asking the owner a technical question a delegate could answer; product, scope and authorization questions still go to the owner. Delegation is for getting unstuck, not for splitting up ordinary work.',
       permitted
         ? `Permitted delegates: ${describeWorkflowDelegates(permitted)}. Set participant.agentTypeId to one of them and omit tier unless a tier override is listed; any other agent type or tier is rejected.`
         : 'Use a worker agent type from ficus agent-type list (exclude systemOnly or disabled types). Set agentTypeId to its agent-type ID.',

@@ -566,6 +566,26 @@ export function isEarlierWorkflowStep(state: WorkflowRun, target: string, curren
   return false
 }
 
+/**
+ * A delegated step runs once per delegate action, which is what `maxDelegations` counts. Its
+ * return outcome stays on the requester for history, so completing that outcome again, or
+ * returning to the step, would re-run the delegate without counting; both are refused.
+ */
+function assertDelegationNotRerun(state: WorkflowRun, targetStepId: string): void {
+  if (workflowDelegationHasRun(state, targetStepId))
+    throw new Error(
+      `Delegation '${targetStepId}' has already run and cannot be repeated; use action delegate for another delegation, which counts against the limit`
+    )
+}
+
+/** Whether `stepId` is a tracked delegation step that has already had an attempt. */
+export function workflowDelegationHasRun(state: WorkflowRun, stepId: string): boolean {
+  return (
+    workflowDelegationRequester(state.definition, stepId) !== undefined &&
+    state.attempts.some((attempt) => attempt.stepId === stepId)
+  )
+}
+
 function requestReturn(
   state: WorkflowRun,
   attempt: WorkflowAttempt,
@@ -575,6 +595,7 @@ function requestReturn(
   direct = false
 ): void {
   if (stepById(state, targetStepId).kind === 'decision') throw new Error('A decision step cannot do revisions')
+  assertDelegationNotRerun(state, targetStepId)
   stepById(state, resumeAt)
   if (targetStepId === resumeAt) throw new Error('Rework and return destinations must be different steps')
   const parent = activeReturn(state, attempt.branch)
@@ -1057,6 +1078,7 @@ function applyCompletionRoute(
       requestReturn(state, attempt, transition.returnTo, step.id, evidence, true)
     } else {
       attempt.status = 'returned'
+      assertDelegationNotRerun(state, transition.returnTo)
       attempt.feedback = evidence
       startAttempt(state, transition.returnTo, attempt.branch, false, [attempt.id])
     }

@@ -209,6 +209,23 @@ export function workflowDelegateRejection(
   return `${what}. Permitted delegates: ${describeWorkflowDelegates(permitted)}.`
 }
 
+/**
+ * Whether `next` permits a delegation that `previous` refused: the allow-list was removed, or an
+ * agent type or tier override was added. Narrowing or keeping the list is not widening; without
+ * a previous list every delegate was already permitted.
+ */
+export function workflowDelegatesWidened(
+  previous: Pick<z.infer<typeof workflowRoutingSchema>, 'delegates'>,
+  next: Pick<z.infer<typeof workflowRoutingSchema>, 'delegates'>
+): boolean {
+  if (!previous.delegates) return false
+  if (!next.delegates) return true
+  return next.delegates.some((delegate) => {
+    const before = previous.delegates!.find((entry) => entry.agentTypeId === delegate.agentTypeId)
+    return !before || (delegate.tiers ?? []).some((tier) => !before.tiers?.includes(tier))
+  })
+}
+
 /** A readable list of permitted delegates, such as "architect (no tier override)". */
 export function describeWorkflowDelegates(delegates: readonly WorkflowDelegate[]): string {
   return delegates

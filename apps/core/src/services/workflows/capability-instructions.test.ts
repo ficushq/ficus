@@ -106,6 +106,35 @@ describe('delegation in the coding presets', () => {
     const engineerMessage = flowCapabilityInstructions(resumed, engineer)
     expect(engineerMessage).toContain('you are the delivery participant')
     expect(engineerMessage).toContain('Delegation: enabled, 1 of 2 specialist assignments remain')
+    // The returned delegation's outcome cannot run again, so it is not offered.
+    expect(engineerMessage).not.toContain('delegation-1')
+    expect(engineerMessage).toContain('product, scope and authorization questions still go to the owner')
+  })
+
+  test('a later step is not offered a returned delegation as a return target', async () => {
+    let run = await presetRun('reviewed-coding')
+    run = advanceWorkflowRun(run, {
+      expectedVersion: run.version,
+      attemptId: run.activeAttemptId!,
+      action: 'delegate',
+      participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+      task: 'Diagnose. Do not edit files.',
+    })
+    for (let index = 0; index < 2; index++)
+      run = advanceWorkflowRun(run, {
+        expectedVersion: run.version,
+        attemptId: run.activeAttemptId!,
+        action: 'complete',
+        outcome: 'completed',
+        evidence: 'Done.',
+        resume: false,
+      })
+    const review = run.attempts.find((attempt) => attempt.id === run.activeAttemptId)!
+    expect(review.stepId).toBe('review')
+    const message = flowCapabilityInstructions(run, review)
+    // implement is already a declared return; the delegation step is the only other earlier step.
+    expect(message).not.toContain('Additional return targets')
+    expect(message).not.toContain('delegation-1')
   })
 })
 

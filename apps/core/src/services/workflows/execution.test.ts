@@ -2817,6 +2817,45 @@ describe('live outcome binding', () => {
     expect((await getFlow(id))!.state.attempts[0]!.effectiveOutcomes).toBeUndefined()
   })
 
+  test('limited adaptive workers cannot remove or widen the delegation allow-list but may narrow it', async () => {
+    const definition = structuredClone(flow)
+    definition.routing = {
+      mode: 'adaptive',
+      returnTo: definition.routing.returnTo,
+      delegation: 'allowed',
+      delegates: [{ agentTypeId: 'architect' }, { agentTypeId: 'general', tiers: ['deep'] }],
+    }
+    definition.limits.maxDelegations = 2
+    const id = await create('active', definition)
+    const agentId = (await getFlow(id))!.attemptAgents['1']!
+    const worker = { type: 'agent', agentId, squadId } as const
+    const revise = (routing: typeof definition.routing) =>
+      advanceFlow(
+        id,
+        {
+          action: 'revise',
+          expectedVersion: 0,
+          attemptId: 1,
+          active: 'keep',
+          reason: 'Change who may help',
+          operations: [{ op: 'set-routing', routing }],
+        },
+        randomUUID(),
+        worker
+      )
+    const { delegates: _dropped, ...unrestricted } = definition.routing
+    for (const routing of [
+      unrestricted,
+      { ...definition.routing, delegates: [...definition.routing.delegates!, { agentTypeId: 'reviewer' }] },
+      { ...definition.routing, delegates: [{ agentTypeId: 'architect', tiers: ['exhaustive'] }] },
+      { ...definition.routing, delegates: [{ agentTypeId: 'general', tiers: ['deep', 'exhaustive'] }] },
+    ])
+      await expect(revise(routing)).rejects.toThrow('delegation policy')
+    expect((await getFlow(id))!.version).toBe(0)
+    await revise({ ...definition.routing, delegates: [{ agentTypeId: 'architect' }] })
+    expect((await getFlow(id))!.state.definition.routing.delegates).toEqual([{ agentTypeId: 'architect' }])
+  })
+
   test('outcome keep preserves waits and human gates; restart explicitly replaces the session and stale token', async () => {
     const id = await create()
     const initial = (await getFlow(id))!

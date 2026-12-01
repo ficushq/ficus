@@ -4,6 +4,7 @@ import { resolve } from 'node:path'
 import {
   resolveWorkflow,
   applyWorkflowCustomizations,
+  workflowDelegatesWidened,
   type WorkflowCustomization,
   workflowStepSchema,
   workflowParticipantSchema,
@@ -316,6 +317,24 @@ describe('delegation allow-list', () => {
     const result = applyWorkflowCustomizations(definition, [{ op: 'set-routing', routing: old }])
     expect(result.routing).toEqual(old)
     expect(result.limits.maxDelegations).toBe(2)
+  })
+
+  test('widening is removing the list or adding an agent type or tier override', () => {
+    const architect = { delegates: [{ agentTypeId: 'architect' }] }
+    expect(workflowDelegatesWidened({}, {})).toBe(false)
+    expect(workflowDelegatesWidened({}, architect)).toBe(false)
+    expect(workflowDelegatesWidened(architect, architect)).toBe(false)
+    expect(workflowDelegatesWidened(architect, {})).toBe(true)
+    expect(
+      workflowDelegatesWidened(architect, { delegates: [...architect.delegates, { agentTypeId: 'general' }] })
+    ).toBe(true)
+    expect(workflowDelegatesWidened(architect, { delegates: [{ agentTypeId: 'architect', tiers: ['deep'] }] })).toBe(
+      true
+    )
+    const tiered = { delegates: [{ agentTypeId: 'architect', tiers: ['deep', 'exhaustive'] }] }
+    expect(workflowDelegatesWidened(tiered, { delegates: [{ agentTypeId: 'architect', tiers: ['deep'] }] })).toBe(false)
+    expect(workflowDelegatesWidened(tiered, architect)).toBe(false)
+    expect(workflowDelegatesWidened(tiered, { delegates: [{ agentTypeId: 'architect', tiers: ['fast'] }] })).toBe(true)
   })
 
   test('an explicit routing and limits batch that contradicts itself is still rejected', async () => {
