@@ -532,18 +532,29 @@ export async function markLocalDeploymentsStoppedForSandbox(
   stops: ReadonlyMap<string, LocalDeploymentLastStop> = new Map()
 ): Promise<void> {
   const fallback = requestedStop(request)
-  for (const app of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
-    const lastStop = stops.get(app.id) ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback
-    await updateLocalDeploymentRecord(
-      app.id,
-      {
-        status: app.mode === 'managed' && app.restartPolicy === 'always' ? 'crashed' : 'stopped',
-        keepSandboxAlive: false,
-        processId: null,
-        lastStop,
-      },
-      { expectedRecord: app, onlyLive: true }
-    )
+  for (const listed of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
+    // Guarded by the listed record, so a concurrent write (the health poller's)
+    // is never overwritten blindly; on losing that race, retry once on a fresh read.
+    let app: LocalDeployment | null = listed
+    for (let attempt = 0; app && attempt < 2; attempt++) {
+      if (app.status === 'stopped' || app.archivedAt) break
+      const status = app.mode === 'managed' && app.restartPolicy === 'always' ? 'crashed' : 'stopped'
+      const lastStop = stops.get(app.id) ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback
+      const updated = await updateLocalDeploymentRecord(
+        app.id,
+        { status, keepSandboxAlive: false, processId: null, lastStop },
+        { expectedRecord: app, onlyLive: true }
+      )
+      if (
+        updated.status === status &&
+        updated.processId === null &&
+        !updated.keepSandboxAlive &&
+        updated.lastStop?.reason === lastStop.reason &&
+        updated.lastStop.at === new Date(lastStop.at).toISOString()
+      )
+        break
+      app = await getLocalDeployment(app.id)
+    }
   }
 }
 

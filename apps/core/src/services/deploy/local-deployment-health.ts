@@ -13,7 +13,11 @@ import {
   listLiveLocalDeploymentsForSandbox,
   updateLocalDeploymentRecord,
 } from './local-deployment-service'
-import { lostSessionStop, type SandboxStopRequest } from './local-deployment-stop-reason'
+import {
+  LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS,
+  lostSessionStop,
+  type SandboxStopRequest,
+} from './local-deployment-stop-reason'
 import { ensureSquadSandbox } from '../sandbox/ensure'
 import { TmuxServerUnreachableError } from '../sandbox/tmux'
 import { isBoxMigrating } from '../machines/queries'
@@ -600,30 +604,70 @@ export async function stopLocalDeploymentsForSandbox(sandboxId: string): Promise
   await markLocalDeploymentsStoppedForSandbox(sandboxId, 'migration', stops)
 }
 
-/** Attempt graceful shutdown while the old box is still reachable. A broken exec
- * transport must not prevent explicit sandbox removal; archive migration, on
- * the other hand, requires proof that the workspace has been quiesced. */
-export async function stopLocalDeploymentSessions(sandboxId: string, request: SandboxStopRequest) {
-  const supervisor = new LocalDeploymentProcessSupervisor()
+/**
+ * Longest the graceful phase of a sandbox stop, restart or migration may take:
+ * an app's grace period, the stop command's own five seconds, and a margin.
+ * The apps stop together, so this bounds the whole phase, however many there are.
+ */
+export function sandboxStopDeadlineMs(): number {
+  return Number(process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS) || (LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS + 10) * 1000
+}
+
+/**
+ * Stop a box's managed apps gracefully, together, before the box goes away,
+ * and return how each one ended as its launcher reported it. The phase is
+ * bounded by {@link sandboxStopDeadlineMs}: stop commands still running then are
+ * cancelled, and their apps are left out of the result (they get the sandbox
+ * reason). A box that cannot be reached or does not answer must never keep
+ * the user's stop or restart from removing it. A migration, which must prove
+ * the workspace is quiet before archiving it, fails instead.
+ */
+export async function stopLocalDeploymentSessions(
+  sandboxId: string,
+  request: SandboxStopRequest
+): Promise<Map<string, LocalDeploymentLastStop>> {
+  const apps = (await listLiveLocalDeploymentsForSandbox(sandboxId)).filter(
+    (app) => app.mode === 'managed' && !(app.status === 'crashed' && !app.processId)
+  )
   const stops = new Map<string, LocalDeploymentLastStop>()
-  for (const app of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
-    if (app.mode !== 'managed' || (app.status === 'crashed' && !app.processId)) continue
-    try {
-      const stop = await supervisor.stopLocalDeployment(
-        sandboxId,
-        app.processId ?? managedLocalDeploymentSessionName(app.id),
-        {
-          localDeploymentId: app.id,
-          request,
-        }
-      )
-      if (stop) stops.set(app.id, stop)
-    } catch (error) {
-      if (request === 'migration') throw error
-      log.warn(`Could not gracefully stop app ${app.id} before ${request}:`, error)
-    }
+  if (apps.length === 0) return stops
+  const supervisor = new LocalDeploymentProcessSupervisor()
+  const controller = new AbortController()
+  const failures: unknown[] = []
+  const settled = Promise.allSettled(
+    apps.map(async (app) => {
+      try {
+        const stop = await supervisor.stopLocalDeployment(
+          sandboxId,
+          app.processId ?? managedLocalDeploymentSessionName(app.id),
+          { localDeploymentId: app.id, request, signal: controller.signal }
+        )
+        if (stop && !controller.signal.aborted) stops.set(app.id, stop)
+      } catch (error) {
+        failures.push(error)
+        if (!controller.signal.aborted) log.warn(`Could not gracefully stop app ${app.id} before ${request}:`, error)
+      }
+    })
+  )
+  const deadlineMs = sandboxStopDeadlineMs()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  // Raced rather than trusted to the abort: an exec that ignores its signal
+  // still cannot hold the phase past the deadline.
+  const timedOut = await Promise.race([
+    settled.then(() => false),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), deadlineMs)
+    }),
+  ])
+  clearTimeout(timer)
+  if (timedOut) {
+    const reason = new Error(`Local apps on ${sandboxId} did not finish stopping within ${deadlineMs} ms`)
+    controller.abort(reason)
+    log.warn(`${reason.message}; continuing with the ${request} without them`)
+    if (request === 'migration') throw reason
   }
-  return stops
+  if (request === 'migration' && failures.length > 0) throw failures[0]
+  return new Map(stops)
 }
 
 async function requireLocalDeployment(localDeploymentId: string): Promise<LocalDeployment> {

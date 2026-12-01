@@ -1627,6 +1627,51 @@ describe('squads routes', () => {
       }
     })
 
+    it('removes the sandbox when app stops never answer, and marks the apps with the sandbox reason', async () => {
+      const squad = await Squad.create({ name: `${testPrefix} hung stop`, purpose: 'test' })
+      const always = await createLocalDeployment(squad, { name: 'web', command: 'bun start' })
+      const never = await createLocalDeployment(squad, { name: 'api', command: 'bun api', restartPolicy: 'never' })
+      let removed = false
+      let execs = 0
+      const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+      process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '200'
+      const manager = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
+        removeSandbox: async () => {
+          removed = true
+        },
+        // A wedged box: the stop command never returns, and ignores its abort signal.
+        exec: () => {
+          execs++
+          return new Promise<Buffer>(() => {})
+        },
+      } as never)
+      try {
+        const started = Date.now()
+        const response = await app.request(`/api/squads/${squad.id}/sandbox/stop`, {
+          method: 'POST',
+          headers: authHeaders(admin.token),
+        })
+        expect(response.status).toBe(200)
+        expect(Date.now() - started).toBeLessThan(5_000)
+        expect(execs).toBe(2)
+        expect(removed).toBe(true)
+        expect(await getLocalDeployment(always.id)).toMatchObject({
+          status: 'crashed',
+          processId: null,
+          keepSandboxAlive: false,
+          lastStop: { reason: 'sandbox_stop', exitCode: null },
+        })
+        expect(await getLocalDeployment(never.id)).toMatchObject({
+          status: 'stopped',
+          lastStop: { reason: 'sandbox_stop' },
+        })
+      } finally {
+        manager.mockRestore()
+        if (deadline === undefined) delete process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+        else process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = deadline
+      }
+    })
+
     it('returns 404 for non-existent squad', async () => {
       const res = await app.request('/api/squads/00000000-0000-0000-0000-000000000000/sandbox/stop', {
         method: 'POST',
