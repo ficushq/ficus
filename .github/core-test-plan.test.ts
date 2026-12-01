@@ -220,6 +220,8 @@ test('CI deadline environment reaches the real entrypoint before any isolated fi
     expect(stdout).toContain('Lane deadline exceeded')
     expect(stdout).not.toContain('PASSED')
     expect(stdout).not.toContain('INCOMPLETE')
+    // The lane compares measured times with shard weights (warning only).
+    expect(stdout).toContain('Shard weights: no passing file differs from its weight')
     const listed = await runner('--list', '--subprocess', '--subprocess-shard', '1/3')
     expect(
       stdout
@@ -235,6 +237,24 @@ test('CI deadline environment reaches the real entrypoint before any isolated fi
         .sort()
     )
     expect(stderr).not.toContain('Connected to test database')
+  } finally {
+    child.kill('SIGKILL')
+    await child.exited
+  }
+})
+
+test('focused isolated runs do not compare against the CI shard weights', async () => {
+  const child = Bun.spawn([process.execPath, resolve(repoRoot, 'scripts/run-core-tests.ts'), 'src/lib/paths.test.ts'], {
+    cwd: coreRoot,
+    env: { ...process.env, FICUS_TEST_DEADLINE_MS: '1', GITHUB_STEP_SUMMARY: undefined },
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  try {
+    const [exit, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()])
+    expect(exit).toBe(1)
+    expect(stdout).toContain('UNSTARTED 0.000s ./src/lib/paths.test.ts')
+    expect(stdout).not.toContain('Shard weights')
   } finally {
     child.kill('SIGKILL')
     await child.exited

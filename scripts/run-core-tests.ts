@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { discoverTests, runTests } from './test-runner'
 import { ownTestDb, sweepStaleTestDbs } from '../packages/shared/src/testDbLifecycle'
 import { DEFAULT_SUBPROCESS_FILE_SECONDS, SUBPROCESS_FILE_SECONDS } from './subprocess-shard-seconds'
+import { subprocessWeightDrift, weightDriftReport } from './subprocess-weight-drift'
 
 /** CI's `subprocess-shards` matrix size; the workflow passes `--subprocess-shard <k>/3`. */
 export const SUBPROCESS_SHARD_COUNT = 3
@@ -273,6 +274,9 @@ if (import.meta.main) {
         cacheSchema: true,
         args,
         deadline,
+        // The weights are CI lane measurements, so only the CI lane compares
+        // against them. Advisory: drift warns in the summary, never fails.
+        ...(subprocessOnly ? { timingNotes: (timings) => weightDriftReport(subprocessWeightDrift(timings)) } : {}),
       })
   } finally {
     session?.release()
