@@ -131,18 +131,41 @@ failure still fails the job.
 ## Real-subprocess lane
 
 `subprocess-tests` remains the required, fail-closed aggregate check. It depends
-on both `subprocess-shards` matrix jobs (`1` and `2`); failure, cancellation or a
-skipped matrix blocks it. Matrix fail-fast is disabled so one shard cannot hide
-the other's diagnostics. No branch-protection check rename is needed.
+on all three `subprocess-shards` matrix jobs (`1`, `2` and `3`); failure,
+cancellation or a skipped matrix blocks it. Matrix fail-fast is disabled so one
+shard cannot hide another's diagnostics. No branch-protection check rename is
+needed, but anything that lists the individual shard jobs by name must include
+`subprocess-shards (3)`.
 
 The file list in the workflow's **Run real-subprocess tests** step remains the
 canonical subprocess inventory. `scripts/run-core-tests.ts` adds every Core
 `mock.module` test to the isolated inventory, then partitions that entire list
-into two disjoint file lists. The four long-running files are paired across
-shards; all other files are assigned alternately in sorted order, including new
-files. Membership, completion and plan gates prove that no file is omitted or
-duplicated. Every file still runs in a fresh Bun process, sequentially within
-its shard, with the existing schema cache and completion assertions.
+into three disjoint file lists balanced by measured time. Each file's weight is
+its p90 seconds on recent main runs, kept in
+`scripts/subprocess-shard-seconds.ts`. Files go, slowest first, to the shard
+with the least weight so far (ties broken by path), so every shard job computes
+the same split. A file without a measurement still runs, with a default weight
+of 10 seconds. The weights only balance the shards; they never decide whether a
+file runs and are not timeouts. Membership, completion and plan gates prove that
+no file is omitted or duplicated. Every file still runs in a fresh Bun process,
+sequentially within its shard, with the existing schema cache and completion
+assertions.
+
+`.github/core-test-plan.test.ts` fails when a weighted shard exceeds 320
+seconds (the 540-second deadline minus 110 seconds for the slowest setup seen
+and 110 seconds of headroom), or when the table names a file that is no longer
+in the inventory. When the inventory outgrows that, add a shard; do not raise
+the deadline. To refresh the weights, take the `Per-file timing` block from the
+logs of recent passing `subprocess-shards` jobs on main, and record each file's
+p90 seconds, rounded up.
+
+The third shard was added in December 2026. Replaying 77 complete main runs
+(2026-11-27 to 2026-12-01) against both splits, the slowest shard ran 356
+seconds of tests at the median and 443 at p90 with two shards, and 245 and 265
+with three. Setup (checkout, image pull, install and fixtures) took 49 seconds
+at the median and up to 109. Both deadline failures in that window paired about
+440 seconds of tests with a slow setup: a stalled image pull in one run and a
+62-second `bun install` in the other.
 
 The target is **under 10 minutes per shard**, measured from job start through
 setup, checkout, dependency installation, tests and reporting/post actions, not
@@ -169,8 +192,9 @@ that the end-to-end target was met.
 For inventory inspection without starting a database:
 
 ```sh
-bun scripts/run-core-tests.ts --subprocess --subprocess-shard 1/2 --list
-bun scripts/run-core-tests.ts --subprocess --subprocess-shard 2/2 --list
+bun scripts/run-core-tests.ts --subprocess --subprocess-shard 1/3 --list
+bun scripts/run-core-tests.ts --subprocess --subprocess-shard 2/3 --list
+bun scripts/run-core-tests.ts --subprocess --subprocess-shard 3/3 --list
 ```
 
 Omitting `--subprocess-shard` keeps the full local isolated lane. Sharding is

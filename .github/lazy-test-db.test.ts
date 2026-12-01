@@ -227,7 +227,7 @@ exit 0
 test('an already-expired full-lane deadline never acquires DB ownership or capacity', () => {
   const f = fixture()
   try {
-    const result = f.run(['run', 'scripts/run-core-tests.ts', '--subprocess', '--subprocess-shard', '1/2'], root, {
+    const result = f.run(['run', 'scripts/run-core-tests.ts', '--subprocess', '--subprocess-shard', '1/3'], root, {
       FICUS_TEST_DEADLINE_MS: '1',
     })
     expect(result.commands).toBe('')

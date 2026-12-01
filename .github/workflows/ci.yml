@@ -1000,7 +1000,7 @@ jobs:
         run: bun .github/lane-gate.ts verify-result
 
   # The required check keeps its original name; a skipped/cancelled shard is
-  # not success. Matrix fail-fast is disabled so both inventories get diagnostics.
+  # not success. Matrix fail-fast is disabled so every inventory gets diagnostics.
   subprocess-tests:
     if: always()
     needs: [subprocess-shards]
@@ -1022,7 +1022,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        # Three time-balanced file lists (scripts/run-core-tests.ts): with two,
+        # the slower shard ran 443s of tests at p90 on main and twice hit the
+        # 540s deadline when setup was also slow. Three replay at 265s p90.
+        shard: [1, 2, 3]
 
     steps:
       - name: Start lane clock
@@ -1069,8 +1072,11 @@ jobs:
       # 1-minute limit. Across 216 recent shard runs this step took 16s at the
       # median and 45s at the slowest success. A new attempt keeps the layers
       # already pulled and asks for the stalled one again; three 50s attempts
-      # fit the 3-minute limit. Shard jobs finish in about 370-520s, so one
-      # retry still fits the 600s lane budget.
+      # fit the 3-minute limit. The pull stays inside the lane clock, so a
+      # stall shows up in the wall time. With three shards (at most 284s of
+      # tests on recent main runs), three stalled attempts (about 170s) plus
+      # normal setup and the slowest recorded tests still end near 490s,
+      # before the 540s test deadline.
       #
       # The image is deliberately not pinned to a digest: the `test-core` job,
       # docker-compose.test.yml and the shipped CLI (apps/cli POSTGRES_IMAGE)
@@ -1158,7 +1164,7 @@ jobs:
       - name: Run real-subprocess tests
         id: subprocess
         run: >-
-          bun ../../scripts/run-core-tests.ts --subprocess --subprocess-shard ${{ matrix.shard }}/2
+          bun ../../scripts/run-core-tests.ts --subprocess --subprocess-shard ${{ matrix.shard }}/3
           src/routes/inbox.participant-export.test.ts
           src/services/work-streams/repository-setup.test.ts
           src/services/work-streams/dependency-stacking.git.test.ts
@@ -1231,11 +1237,11 @@ jobs:
         run: |
           if [ "$TEST_OUTCOME" = skipped ] && command -v bun >/dev/null && [ -f scripts/run-core-tests.ts ]; then
             echo 'Setup failed; per-file inventory (all unstarted):' | tee -a "$GITHUB_STEP_SUMMARY"
-            bun scripts/run-core-tests.ts --subprocess --subprocess-shard ${{ matrix.shard }}/2 --list \
+            bun scripts/run-core-tests.ts --subprocess --subprocess-shard ${{ matrix.shard }}/3 --list \
               | sed 's/^isolated /UNSTARTED 0.000s /' | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           elapsed=$(( $(date +%s) - FICUS_TEST_LANE_STARTED ))
-          echo "Subprocess shard ${{ matrix.shard }}/2: ${elapsed}s including checkout/setup/dependencies/tests/reporting (post actions follow)." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Subprocess shard ${{ matrix.shard }}/3: ${elapsed}s including checkout/setup/dependencies/tests/reporting (post actions follow)." | tee -a "$GITHUB_STEP_SUMMARY"
           if ! (( elapsed < 600 )); then
             echo "::error::Subprocess lane exceeded its 600s end-to-end budget"
             exit 1

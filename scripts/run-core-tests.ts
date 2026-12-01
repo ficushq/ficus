@@ -3,6 +3,10 @@ import { existsSync, readFileSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { discoverTests, runTests } from './test-runner'
 import { ownTestDb, sweepStaleTestDbs } from '../packages/shared/src/testDbLifecycle'
+import { DEFAULT_SUBPROCESS_FILE_SECONDS, SUBPROCESS_FILE_SECONDS } from './subprocess-shard-seconds'
+
+/** CI's `subprocess-shards` matrix size; the workflow passes `--subprocess-shard <k>/3`. */
+export const SUBPROCESS_SHARD_COUNT = 3
 
 const repoRoot = resolve(import.meta.dir, '..')
 const coreRoot = resolve(repoRoot, 'apps/core')
@@ -23,7 +27,8 @@ Options:
   --reverse                        Run files in reverse order
   --subprocess                     Run the full isolated lane only (CI subprocess job; any
                                    paths must be exactly the CI subprocess inventory)
-  --subprocess-shard <1/2|2/2>      Run one of two disjoint file lists (requires --subprocess)
+  --subprocess-shard <k/3>         Run one of three disjoint, time-balanced file lists
+                                   (k is 1, 2 or 3; requires --subprocess)
   -h, --help                       Show this help
 
 Examples:
@@ -59,7 +64,7 @@ export type CoreTestOptions =
       reverse: boolean
       subprocessOnly: boolean
       testNamePattern?: string
-      subprocessShard?: 1 | 2
+      subprocessShard?: number
     }
 
 /** Parses runner arguments; throws on anything it cannot honor instead of falling back to the full suite. */
@@ -69,7 +74,7 @@ export function parseCoreTestArgs(args: string[]): CoreTestOptions {
   let reverse = false
   let subprocessOnly = false
   let testNamePattern: string | undefined
-  let subprocessShard: 1 | 2 | undefined
+  let subprocessShard: number | undefined
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!
     if (arg === '-h' || arg === '--help') return { help: true }
@@ -77,10 +82,18 @@ export function parseCoreTestArgs(args: string[]): CoreTestOptions {
     else if (arg === '--reverse') reverse = true
     else if (arg === '--subprocess') subprocessOnly = true
     else if (arg === '--subprocess-shard') {
-      const shard = args[++index]
-      if (subprocessShard !== undefined || (shard !== '1/2' && shard !== '2/2'))
-        throw new Error('--subprocess-shard must be exactly 1/2 or 2/2, given once')
-      subprocessShard = shard === '1/2' ? 1 : 2
+      const match = args[++index]?.match(/^([1-9]\d*)\/([1-9]\d*)$/)
+      const shard = Number(match?.[1])
+      if (
+        subprocessShard !== undefined ||
+        !match ||
+        Number(match[2]) !== SUBPROCESS_SHARD_COUNT ||
+        shard > SUBPROCESS_SHARD_COUNT
+      )
+        throw new Error(
+          `--subprocess-shard must be k/${SUBPROCESS_SHARD_COUNT} with k from 1 to ${SUBPROCESS_SHARD_COUNT}, given once`
+        )
+      subprocessShard = shard
     } else if (arg === '-t' || arg === '--test-name-pattern' || arg.startsWith('--test-name-pattern=')) {
       if (testNamePattern !== undefined) throw new Error('Test name pattern given more than once')
       testNamePattern = arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : args[++index]
@@ -126,27 +139,35 @@ export function selectSubprocessLane(
   return { shared: [], isolated: plan.isolated }
 }
 
-/** Balance the six measured long poles, then alternate all remaining files.
- * Selection uses the FULL isolated inventory, including auto-detected module mocks.
- * Never use timing data as a membership filter: new files are assigned automatically.
+/**
+ * Partitions the FULL isolated inventory (including auto-detected module mocks)
+ * into `count` disjoint lists with near-equal measured time: files go, slowest
+ * first, to the list with the least time so far (ties: lower path, lower list).
+ * The result depends only on the file list and the weight table, so every
+ * shard job computes the same split. Timing data never filters membership: a
+ * file without a measurement still runs, weighted DEFAULT_SUBPROCESS_FILE_SECONDS.
  */
-export function subprocessShardFiles(files: string[], shard: 1 | 2): string[] {
-  const heavy = [
-    [
-      './src/services/integrations/github/feedback-routing.test.ts',
-      './src/services/execution/pickup.test.ts',
-      './src/services/sandbox/vm/provision-flight-process.test.ts',
-    ],
-    [
-      './src/services/integrations/outputs/runtime.test.ts',
-      './src/services/amtp/node-conformance.test.ts',
-      './src/services/machines/installed-machine-bundles.test.ts',
-    ],
-  ]
-  const assigned = new Map(heavy.flatMap((group, index) => group.map((file) => [file, index + 1] as const)))
-  const rest = [...files].sort().filter((file) => !assigned.has(file))
-  rest.forEach((file, index) => assigned.set(file, (index % 2) + 1))
-  return files.filter((file) => assigned.get(file) === shard)
+export function subprocessShards(
+  files: string[],
+  count = SUBPROCESS_SHARD_COUNT,
+  seconds: Readonly<Record<string, number>> = SUBPROCESS_FILE_SECONDS
+): string[][] {
+  const weight = (file: string) => seconds[file] ?? DEFAULT_SUBPROCESS_FILE_SECONDS
+  const totals = Array.from({ length: count }, () => 0)
+  const assigned = new Map<string, number>()
+  const ordered = [...new Set(files)].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : a > b ? 1 : 0))
+  for (const file of ordered) {
+    const target = totals.indexOf(Math.min(...totals))
+    assigned.set(file, target)
+    totals[target]! += weight(file)
+  }
+  return totals.map((_, index) => files.filter((file) => assigned.get(file) === index))
+}
+
+/** One shard's files, in inventory order. `shard` is 1-based. */
+export function subprocessShardFiles(files: string[], shard: number, count = SUBPROCESS_SHARD_COUNT): string[] {
+  if (!Number.isInteger(shard) || shard < 1 || shard > count) throw new Error(`No subprocess shard ${shard}/${count}`)
+  return subprocessShards(files, count)[shard - 1]!
 }
 
 /** Resolves path arguments to discovered Core test files, keeping each file's normal lane. */
