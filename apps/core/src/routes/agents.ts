@@ -1448,20 +1448,21 @@ export const agentsRouter = new Hono()
       try {
         const manager = getSandboxManager()
         const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-restart')
-        const recreateOnEnsure = isK8sRuntime()
-        if (recreateOnEnsure) {
+        if (isK8sRuntime()) {
           ;(manager as K8sSandboxManager).requestRecreateOnNextEnsure(sandboxId)
         } else {
           await manager.removeSandbox(sandboxId)
-          await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
         }
+        // Before the ensure, never after it: on Kubernetes the old pod lives
+        // until the ensure recreates it, and marking after the ensure would
+        // stamp an app the fresh box had just relaunched as crashed.
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
         // Bring a fresh box up now via the single source of truth for "warm this
         // agent's box" — the SAME squad-vs-solo mounts + skills the runners use.
         // A bare ensureWorkspaceSandbox({ sandboxId }) omits squadId, so a squad
         // member's box comes back SOLO, missing /workspace/<squadId> and
         // /memory/<squadId> (the squad workspace shows up empty in its bash).
         await ensureAgentSandbox(agent)
-        if (recreateOnEnsure) await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
         await failActiveSessionForStoppedSandbox(agent, sandboxId)
         return c.json({ ok: true })
       } catch (err) {
