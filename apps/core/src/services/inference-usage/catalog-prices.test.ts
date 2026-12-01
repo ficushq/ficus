@@ -13,7 +13,8 @@ import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
  *
  * Gemini 4 Carbon: the bundled catalog still carries the introductory 2 in / 10 out / 0.10 cached
  * price that ended on 2026-11-30. Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
- * and on Vertex AI (global), and batch at half that.
+ * and on Vertex AI (global), and batch at half that. GitHub Copilot, OpenCode Console, OpenRouter
+ * and Vercel AI Gateway each publish that same 4 / 20 / 0.20 price for Carbon from 2026-12-01.
  */
 
 const lookupCatalog: ModelLookup = (provider, model) =>
@@ -39,6 +40,9 @@ const carbonIds = [
   ['google-vertex', 'gemini-4-carbon', carbon],
   ['openrouter', 'google/gemini-4-carbon', carbon],
   ['openrouter', 'google/gemini-4-carbon:batch', carbonBatch],
+  ['github-copilot', 'gemini-4-carbon', carbon],
+  ['opencode', 'gemini-4-carbon', carbon],
+  ['vercel-ai-gateway', 'google/gemini-4-carbon', carbon],
 ] as const
 
 describe('Gemini 4 Carbon list price', () => {
@@ -77,12 +81,13 @@ describe('Gemini 4 Carbon list price', () => {
   })
 
   test('the ledger prices a Carbon call without a cost at the corrected list price', () => {
-    for (const provider of ['google', 'google-vertex'] as const) {
+    for (const [provider, model, price] of carbonIds) {
+      if (price !== carbon) continue
       const priced = priceUsage(
         {
           feature: 'agent-turn',
           provider,
-          model: 'gemini-4-carbon',
+          model,
           billing: 'api',
           tokens: { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 },
         },
@@ -94,7 +99,7 @@ describe('Gemini 4 Carbon list price', () => {
   })
 
   test('Gemini 4 Neon and Hydrogen keep the catalog price, which already matches Google', () => {
-    for (const provider of ['google', 'google-vertex'] as const) {
+    for (const provider of ['google', 'google-vertex', 'github-copilot', 'opencode'] as const) {
       expect(lookupCatalog(provider, 'gemini-4-neon')?.cost).toMatchObject({ input: 3, output: 15, cacheRead: 0.15 })
       expect(lookupCatalog(provider, 'gemini-4-hydrogen')?.cost).toMatchObject({
         input: 1.5,
@@ -104,5 +109,10 @@ describe('Gemini 4 Carbon list price', () => {
     }
     expect(lookupCatalog('openrouter', 'google/gemini-4-neon')?.cost).toMatchObject({ input: 3, output: 15 })
     expect(lookupCatalog('openrouter', 'google/gemini-4-hydrogen')?.cost).toMatchObject({ input: 1.5, output: 7.5 })
+    expect(lookupCatalog('vercel-ai-gateway', 'google/gemini-4-neon')?.cost).toMatchObject({ input: 3, output: 15 })
+    expect(lookupCatalog('vercel-ai-gateway', 'google/gemini-4-hydrogen')?.cost).toMatchObject({
+      input: 1.5,
+      output: 7.5,
+    })
   })
 })
