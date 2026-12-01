@@ -119,7 +119,13 @@ runs its **own rootless dockerd** instead (spec §5):
   The user manager's namespace owns every rootless namespace, so the box user
   can do what the new daemon cannot. It then removes the state dirs whose init
   is gone (dead, zombie or a reused PID) and keeps any whose init is alive
-  somewhere else. It never touches images, volumes, container configs or the
+  somewhere else. Before removing one, it also checks that the container's
+  `docker-<id>.scope` under the box's `ficus-docker.slice` has no processes
+  left (an empty `cgroup.procs`, or no scope at all). If processes remain, or
+  the slice or the scope's `cgroup.procs` cannot be read, it keeps the state
+  and logs why. So a `state.json` that cannot be read or parsed never frees
+  the ID of a container still running beside its volumes; the next Docker
+  start retries. It never touches images, volumes, container configs or the
   data root, and it starts nothing. Docker's own restart policies decide what
   comes back. The hook is left out of the launch-config fingerprint, so adding
   it reloads the user manager without restarting a running daemon. It takes

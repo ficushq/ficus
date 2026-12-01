@@ -893,10 +893,13 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   }
   # NAME PID CGROUP [START_OFFSET] [STOP_SIGNAL]: a runc state dir for container
   # NAME whose init is PID, as runc records it, plus the init's fake /proc entry.
+  # CGROUP gets an empty cgroup.procs: what the kernel shows once the payload
+  # is gone (the fake processes are not really in these cgroups).
   container() {
     local id pid=$2 start
     id=$(cid "$1")
     mkdir -p "${ST}/${id}" "${R}/proc/${pid}" "${R}/sys/fs/cgroup$3" "${DATA}/containers/${id}"
+    [ -e "${R}/sys/fs/cgroup$3/cgroup.procs" ] || : >"${R}/sys/fs/cgroup$3/cgroup.procs"
     ln -sfn "/proc/${pid}/stat" "${R}/proc/${pid}/stat"
     printf '0::%s\n' "$3" >"${R}/proc/${pid}/cgroup"
     start=$(awk '{ sub(/.*\) /, ""); print $20 }' "/proc/${pid}/stat" 2>/dev/null || echo 1)
@@ -1000,6 +1003,69 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'docker recovery rerun: only the kept container is reported' \
     "$(grep -c 'docker recovery:' "${R}/stderr.log" || true)" 2
   for pid in "${FIXTURE_PIDS[@]}"; do kill -9 "${pid}" 2>/dev/null || true; done
+
+  # A state.json that cannot be read or parsed says nothing about the init, so
+  # the container's own scope decides: state goes only when that scope has no
+  # processes. NAME STATE_JSON: a runc state dir with that raw content (none
+  # when empty), with no scope yet.
+  broken_state() {
+    mkdir -p "${ST}/$(cid "$1")"
+    [ -z "$2" ] || printf '%s' "$2" >"${ST}/$(cid "$1")/state.json"
+  }
+  scope_dir() { printf '%s' "${R}/sys/fs/cgroup${SCOPES}/docker-$(cid "$1").scope"; }
+  broken_state populated '{"id":"truncat'
+  mkdir -p "$(scope_dir populated)"
+  printf '4242\n4243\n' >"$(scope_dir populated)/cgroup.procs"
+  broken_state empty 'not json'
+  mkdir -p "$(scope_dir empty)"
+  : >"$(scope_dir empty)/cgroup.procs"
+  broken_state noscope '{"init_process_pid":"garbage"}'
+  broken_state nostatefile ''
+  # A scope whose process list cannot be read cannot vouch for anything.
+  broken_state unreadable '{}'
+  mkdir -p "$(scope_dir unreadable)"
+  # The same guard holds for a readable state whose init is gone.
+  spawn 'exit 0'
+  while [ "$(alive "${LAST_PID}")" = yes ]; do sleep 0.05; done
+  container lingering "${LAST_PID}" "${SCOPES}/docker-$(cid lingering).scope"
+  printf '4244\n' >"$(scope_dir lingering)/cgroup.procs"
+  recover
+  expect_eq 'docker recovery, unreadable state: exits cleanly' "${RECOVER_RC}" 0
+  expect_eq 'docker recovery, unreadable state: kept while processes remain in its scope' \
+    "$(has_state populated)" yes
+  expect_eq 'docker recovery, unreadable state: a populated scope is left alone' \
+    "$(cat "$(scope_dir populated)/cgroup.procs"; [ -e "$(scope_dir populated)/cgroup.kill" ] && echo killed)" \
+    "$(printf '4242\n4243')"
+  expect_eq 'docker recovery, unreadable state: says why it keeps a populated scope' \
+    "$(grep -c "$(cid populated | cut -c1-12) has no live init in its runtime state, but 2 process(es) remain in its scope; keeping" \
+      "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery, unreadable state: removed once its scope is empty' "$(has_state empty)" no
+  expect_eq 'docker recovery, unreadable state: removed once its scope is gone' \
+    "$(has_state noscope) $(has_state nostatefile)" 'no no'
+  expect_eq 'docker recovery: a dead init'\''s state is kept while processes remain in its scope' \
+    "$(has_state lingering)" yes
+  expect_eq 'docker recovery, unreadable state: kept when its scope cannot be checked' \
+    "$(has_state unreadable)" yes
+  expect_eq 'docker recovery, unreadable state: says why it cannot check the scope' \
+    "$(grep -c "$(cid unreadable | cut -c1-12) has no live init .*/cgroup.procs is unreadable); keeping" \
+      "${R}/stderr.log" || true)" 1
+
+  # Once the populated scope empties, the next run removes its state.
+  : >"$(scope_dir populated)/cgroup.procs"
+  recover
+  expect_eq 'docker recovery, unreadable state: removed after its scope empties' \
+    "${RECOVER_RC} $(has_state populated)" '0 no'
+
+  # Without the box's ficus-docker.slice there is no scope to check at all.
+  broken_state noslice 'not json'
+  mv "${R}/sys/fs/cgroup${SCOPES}" "${R}/sys/fs/cgroup${SCOPES}.gone"
+  recover
+  expect_eq 'docker recovery, unreadable state: kept when the slice is missing' \
+    "${RECOVER_RC} $(has_state noslice)" '0 yes'
+  expect_eq 'docker recovery, unreadable state: says the slice is missing' \
+    "$(grep -c "$(cid noslice | cut -c1-12) has no live init .*ficus-docker.slice is missing); keeping" \
+      "${R}/stderr.log" || true)" 1
+  mv "${R}/sys/fs/cgroup${SCOPES}.gone" "${R}/sys/fs/cgroup${SCOPES}"
 
   # Without any runtime state (a fresh box, or a clean stop) it is a no-op.
   rm -rf "${R}/run"
