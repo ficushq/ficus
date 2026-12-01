@@ -178,12 +178,30 @@ describe('monitor command credentials', () => {
     expect(existsSync(handOff())).toBe(false)
   })
 
-  it('without a usable $HOME nothing is written and the launch still runs the command', async () => {
-    const result = await launch(SECRET, { HOME: undefined })
+  it('with an empty $HOME nothing is written and the launch still runs the command', async () => {
+    // Empty, not unset: the command's login shell then looks for its profiles
+    // at /.bash_profile and the like, so nothing from this machine's account leaks in.
+    const result = await launch(SECRET, { HOME: '' })
     expect(result).toMatchObject({ kind: 'exited', code: 0 })
+    expect(result.stderr).toContain('launch-env:unset')
     expect(readFileSync(join(dir, 'logs', 'current.log'), 'utf8')).toBe(
       `token=none api=http://core.test:3000 squad=${SQUAD} context=none\n`
     )
+    expect(filesHoldingToken(root)).toEqual([])
+  })
+
+  it('without $HOME nothing is written and the launch still runs the command', async () => {
+    // The command runs under `bash -lc`. With $HOME unset, bash resolves
+    // ~/.bash_profile, ~/.bash_login and ~/.profile through the password
+    // database, so the login profile of whoever runs the tests (a developer's
+    // Mac, say) runs too and may print or export anything. Assert only what
+    // that profile cannot fake: the command ran, and never saw this token.
+    const result = await launch(SECRET, { HOME: undefined })
+    expect(result).toMatchObject({ kind: 'exited', code: 0 })
+    expect(result.stderr).toContain('launch-env:unset')
+    const log = readFileSync(join(dir, 'logs', 'current.log'), 'utf8')
+    expect(log).toMatch(/^token=\S* api=\S* squad=\S* context=\S*$/m)
+    expect(log).not.toContain([...SECRET].reverse().join(''))
     expect(filesHoldingToken(root)).toEqual([])
   })
 })
