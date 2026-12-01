@@ -83,6 +83,40 @@ function pushEnvArgs(args: string[], env: Record<string, string | undefined>): v
   for (const [key, value] of Object.entries(env)) if (value !== undefined) args.push('-e', `${key}=${value}`)
 }
 
+/**
+ * Run a `docker exec` client until it exits or `signal` aborts. On abort the
+ * client is killed and the call rejects with the signal's reason once it has
+ * exited. Docker cannot end an exec from the client side, so the command in the
+ * container may still finish there; only the caller stops waiting for it.
+ */
+async function spawnAbortable(
+  argv: string[],
+  options: { env?: Record<string, string | undefined> },
+  signal: AbortSignal
+): Promise<{ exitCode: number | null; stdout: Buffer; stderr: Buffer }> {
+  const proc = Bun.spawn(argv, { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', ...options })
+  const finished = Promise.all([
+    new Response(proc.stdout).arrayBuffer(),
+    new Response(proc.stderr).arrayBuffer(),
+    proc.exited,
+  ]).then(([stdout, stderr, exitCode]) => ({ exitCode, stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) }))
+  let onAbort = () => {}
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => {
+      proc.kill('SIGKILL')
+      void proc.exited.finally(() => reject(sandboxExecAbortReason(signal)))
+    }
+  })
+  signal.addEventListener('abort', onAbort, { once: true })
+  if (signal.aborted) onAbort()
+  try {
+    return await Promise.race([finished, aborted])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    finished.catch(() => {}) // Read after an abort: never an unhandled rejection.
+  }
+}
+
 /** The interactive terminal's `docker exec` env flags: the live Core URL. */
 export function terminalApiUrlArgs(apiUrl: string): string {
   const args: string[] = []
@@ -1846,22 +1880,21 @@ export class DockerSandboxManager implements ISandboxManager {
   async exec(sandboxId: string, args: string[], options?: SandboxExecOptions): Promise<Buffer> {
     const sandbox = this.sandboxes.get(sandboxId)
     if (!sandbox) throw new Error(`No sandbox found for ${sandboxId}`)
-    // Synchronous, so an abort can only stop a command that has not started.
-    if (options?.signal?.aborted) throw sandboxExecAbortReason(options.signal)
+    const signal = options?.signal
+    if (signal?.aborted) throw sandboxExecAbortReason(signal)
 
     const userArgs = this.getSandboxUserArgs(sandbox.containerId)
     const env = options?.env ?? {}
     // `-e NAME` without `=value` makes the Docker CLI forward NAME from its own
     // environment, so values never appear in the host process listing.
     const envArgs = Object.keys(env).flatMap((name) => ['-e', name])
-    const result = Bun.spawnSync(
-      ['docker', 'exec', ...userArgs, ...envArgs, '-w', sandbox.workspaceMount, sandbox.containerId, ...args],
-      {
-        stdout: 'pipe',
-        stderr: 'pipe',
-        ...(envArgs.length ? { env: { ...process.env, ...env } } : {}),
-      }
-    )
+    const argv = ['docker', 'exec', ...userArgs, ...envArgs, '-w', sandbox.workspaceMount, sandbox.containerId, ...args]
+    const spawnEnv = envArgs.length ? { env: { ...process.env, ...env } } : {}
+    // With a signal, run it asynchronously so an abort ends the wait while it runs
+    // (a stalled Docker daemon must not hold up the caller).
+    const result = signal
+      ? await spawnAbortable(argv, spawnEnv, signal)
+      : Bun.spawnSync(argv, { stdout: 'pipe', stderr: 'pipe', ...spawnEnv })
 
     if (result.exitCode !== 0) {
       const stderr = result.stderr.toString().trim()
