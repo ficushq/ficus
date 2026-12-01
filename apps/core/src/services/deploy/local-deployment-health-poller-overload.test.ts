@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import type { LocalDeployment, SandboxPressure } from '@ficus/shared'
+import { LocalDeploymentHealthUnavailableError } from './local-deployment-health'
 import {
   configureLocalDeploymentOverloadBackoff,
   drainLocalDeploymentRecoveries,
@@ -52,20 +53,33 @@ describe('local deployment health poller overload backoff', () => {
     configureLocalDeploymentOverloadBackoff()
   })
 
-  function harness(statuses: () => LocalDeployment['status'], pressure: () => SandboxPressure | undefined) {
+  function harness(
+    statuses: () => LocalDeployment['status'],
+    pressure: () => SandboxPressure | undefined,
+    options: {
+      readMs?: number
+      healthUnavailable?: boolean
+      shape?: (app: LocalDeployment) => LocalDeployment
+    } = {}
+  ) {
     const restarts: string[] = []
     const pressureReads: string[] = []
     const tick = async () => {
-      const current = deployment(statuses())
+      const current = (options.shape ?? ((app) => app))(deployment(statuses()))
       await reconcileLocalDeploymentHealth({
         listLiveLocalDeployments: async () => [current],
-        refreshLocalDeploymentHealth: async () => current,
+        refreshLocalDeploymentHealth: async () => {
+          if (options.healthUnavailable) throw new LocalDeploymentHealthUnavailableError()
+          return current
+        },
         restartManagedLocalDeployment: async (id) => {
           restarts.push(id)
           return current
         },
         readSandboxPressure: async (sandboxId) => {
           pressureReads.push(sandboxId)
+          // A real read takes time; the deferral must still land on the tick it is due.
+          now += options.readMs ?? 0
           return pressure()
         },
       })
@@ -112,12 +126,13 @@ describe('local deployment health poller overload backoff', () => {
     expect(h.restarts).toEqual([])
     expect(decisions.at(-1)).toEqual({ kind: 'overload_backoff', deferral: 2, maxDeferrals: 2, retryAfterMs: 120_000 })
 
-    now += 119_000
+    // A tick before the 120s deferral is due does not probe again.
+    now += 90_000
     await h.tick()
     expect(h.pressureReads).toHaveLength(2)
 
     // Still overloaded, but the bounded budget is spent: a dead app is recovered anyway.
-    now += 1_000
+    now += 30_000
     await h.tick()
     expect(h.restarts).toEqual(['app-1'])
     expect(decisions.at(-1)).toEqual({ kind: 'restart', afterOverloadDeferrals: 2 })
@@ -164,5 +179,66 @@ describe('local deployment health poller overload backoff', () => {
     await h.tick()
     expect(h.restarts).toEqual([])
     expect(decisions).toEqual([{ kind: 'overload_backoff', deferral: 1, maxDeferrals: 2, retryAfterMs: 60_000 }])
+  })
+
+  it('with the production policy and 30s ticks, retries on the due ticks and restarts 7.5 minutes after the first deferral', async () => {
+    configureLocalDeploymentOverloadBackoff({ now: () => now })
+    const h = harness(
+      () => 'unhealthy',
+      () => overloaded,
+      { readMs: 100 }
+    )
+    const start = now
+    const attempts: number[] = []
+    for (let elapsed = 0; elapsed <= 600_000 && h.restarts.length === 0; elapsed += 30_000) {
+      // Ticks drift a little either way: the poll interval is not exact.
+      now = start + elapsed + (elapsed % 60_000 === 0 ? 400 : -400)
+      const reads = h.pressureReads.length
+      await h.tick()
+      if (h.pressureReads.length > reads) attempts.push(Math.round(elapsed / 1000))
+    }
+    expect(attempts).toEqual([0, 30, 90, 210, 450])
+    expect(decisions.at(-1)).toEqual({ kind: 'restart', afterOverloadDeferrals: 4 })
+  })
+
+  it('defers a crashed app the same way as an unhealthy one', async () => {
+    const h = harness(
+      () => 'crashed',
+      () => overloaded
+    )
+    await h.tick()
+    expect(h.restarts).toEqual([])
+    expect(decisions).toEqual([{ kind: 'overload_backoff', deferral: 1, maxDeferrals: 2, retryAfterMs: 60_000 }])
+  })
+
+  it('defers when the health observation itself is unavailable on an overloaded box', async () => {
+    const h = harness(
+      () => 'running',
+      () => overloaded,
+      { healthUnavailable: true }
+    )
+    await h.tick()
+    expect(h.restarts).toEqual([])
+    expect(decisions.at(-1)?.kind).toBe('overload_backoff')
+  })
+
+  it('ends the episode when the app leaves automatic recovery, so a later overload gets a full budget', async () => {
+    let policy: LocalDeployment['restartPolicy'] = 'always'
+    const h = harness(
+      () => 'unhealthy',
+      () => overloaded,
+      { shape: (app) => ({ ...app, restartPolicy: policy }) }
+    )
+    await h.tick()
+    now += 60_000
+    await h.tick()
+    expect(decisions.at(-1)).toMatchObject({ kind: 'overload_backoff', deferral: 2 })
+    policy = 'never'
+    now += 120_000
+    await h.tick()
+    policy = 'always'
+    now += 30_000
+    await h.tick()
+    expect(decisions.at(-1)).toEqual({ kind: 'overload_backoff', deferral: 1, maxDeferrals: 2, retryAfterMs: 60_000 })
   })
 })

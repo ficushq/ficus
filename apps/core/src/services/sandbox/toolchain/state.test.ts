@@ -219,6 +219,26 @@ describe('sandbox toolchain provision state', () => {
     expect(events).toEqual([retryId])
   })
 
+  it('records overload deferrals with a failure and clears them when desired again', async () => {
+    const overloadId = `squad_overload_${squadId}`
+    const key = { sandboxId: overloadId, squadId, desiredFingerprint: fingerprint }
+    await markDesired(key)
+    await markFailed({ ...key, errorCode: 'timeout', overloadDeferrals: 3 })
+    expect(await getProvisionState(overloadId, fingerprint)).toMatchObject({
+      status: 'failed',
+      overloadDeferrals: 3,
+      reason:
+        'Toolchain provisioning timed out; the sandbox may be overloaded after 3 overload deferrals while the box stayed overloaded',
+    })
+    await markDesired(key)
+    expect((await getProvisionState(overloadId, fingerprint))?.overloadDeferrals).toBeUndefined()
+    await markFailed({ ...key, errorCode: 'readiness_failed' })
+    expect(await getProvisionState(overloadId, fingerprint)).toMatchObject({
+      reason: 'Toolchain readiness check failed',
+    })
+    expect((await getProvisionState(overloadId, fingerprint))?.overloadDeferrals).toBeUndefined()
+  })
+
   it('persists a safe failure code when failure is the first write', async () => {
     const firstFailureId = `agent_${squadId}`
     await markFailed({

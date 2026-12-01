@@ -38,7 +38,8 @@ const lastRestartAttempts = new Map<string, number>()
 
 /**
  * While the app's box reports overload, an automatic restart is deferred up to
- * four times (retrying after 30s, 60s, 120s, then 240s) and for at
+ * four times (retrying 30s, 60s, 120s, then 240s after each deferred attempt,
+ * on the poll tick due then) and for at
  * most ten minutes from the first deferral. After that the restart goes ahead
  * even if the overload persists, so a dead app still gets recovered and its
  * failure surfaces. A healthy observation or a restart ends the episode.
@@ -52,8 +53,15 @@ export const LOCAL_APP_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy = {
 /** Restart cooldown and overload backoff clock; tests replace it. */
 let clockNow: () => number = Date.now
 let overloadBackoff = new OverloadBackoff(LOCAL_APP_OVERLOAD_BACKOFF_POLICY)
-/** Earliest time an overload-deferred deployment may be considered for restart again. */
+/**
+ * When an overload-deferred deployment may be considered for restart again,
+ * measured from the poll tick that made the deferred attempt. A tick within
+ * half a poll interval of that time counts as due: the pressure read and the
+ * health observations make each tick's scheduling time drift a little, and
+ * without this slack every delay would gain a whole tick.
+ */
 const deferredUntil = new Map<string, number>()
+const DEFERRAL_TICK_SLACK_MS = LOCAL_APP_HEALTH_POLL_INTERVAL_MS / 2
 
 /** What the poller decided about one restartable deployment; returned for logs and tests. */
 export type LocalDeploymentRecoveryDecision =
@@ -113,7 +121,10 @@ export async function reconcileLocalDeploymentHealth(
       // Hand the row we just listed to the refresh instead of its id: the
       // re-read it would otherwise do returns the same row we already have.
       const refreshed = await deps.refreshLocalDeploymentHealth(localDeployment)
-      if (refreshed.status === 'running') endOverloadEpisode(refreshed.id)
+      // An app that is healthy again, or no longer automatically restarted,
+      // ends its episode, so a later overload starts with a full budget.
+      if (refreshed.status === 'running' || refreshed.mode !== 'managed' || refreshed.restartPolicy !== 'always')
+        endOverloadEpisode(refreshed.id)
       if (RESTARTABLE_STATUSES.has(refreshed.status as 'crashed' | 'unhealthy')) scheduleRecovery(refreshed, deps)
     } catch (err) {
       if (err instanceof LocalDeploymentHealthUnavailableError) scheduleRecovery(localDeployment, deps)
@@ -132,18 +143,22 @@ function scheduleRecovery(
     deployment.status === 'stopped' ||
     deployment.archivedAt ||
     recoveries.has(deployment.id) ||
-    recoveries.size >= MAX_PENDING_RECOVERIES ||
-    !shouldAttemptRestart(deployment.id)
+    recoveries.size >= MAX_PENDING_RECOVERIES
   )
     return
   if (!RESTARTABLE_STATUSES.has(deployment.status as 'crashed' | 'unhealthy') && deployment.status !== 'running') return
-  if ((deferredUntil.get(deployment.id) ?? 0) > clockNow()) return
-  lastRestartAttempts.set(deployment.id, clockNow())
+  const attemptedAt = clockNow()
+  // A deferred deployment waits for its deferral, which replaces the cooldown
+  // (every deferral is at least as long, and tolerates tick drift).
+  const deferred = deferredUntil.get(deployment.id)
+  if (deferred !== undefined ? deferred - DEFERRAL_TICK_SLACK_MS > attemptedAt : !shouldAttemptRestart(deployment.id))
+    return
+  lastRestartAttempts.set(deployment.id, attemptedAt)
   // Own, do not race or abandon, mutating ensure/start. At most two such jobs
   // may be pending; health observation and future ticks never wait on them.
   const recovery = shareAcrossRequests(() =>
     Promise.resolve().then(async () => {
-      if (await deferForOverload(deployment, deps)) return
+      if (await deferForOverload(deployment, deps, attemptedAt)) return
       await deps.restartManagedLocalDeployment(deployment.id, { onlyIfNeeded: true })
     })
   )
@@ -166,12 +181,14 @@ function scheduleRecovery(
  */
 async function deferForOverload(
   deployment: Awaited<ReturnType<typeof listLiveLocalDeployments>>[number],
-  deps: LocalDeploymentHealthReconcileDeps
+  deps: LocalDeploymentHealthReconcileDeps,
+  attemptedAt: number
 ): Promise<boolean> {
   const pressure = await (deps.readSandboxPressure ?? readSandboxPressure)(deployment.sandboxId).catch(() => undefined)
   const decision = overloadBackoff.decide(deployment.id, pressure)
   if (decision.defer) {
-    deferredUntil.set(deployment.id, clockNow() + decision.delayMs)
+    // From the attempt, not from after the pressure read, so the retry lands on the tick it is due.
+    deferredUntil.set(deployment.id, attemptedAt + decision.delayMs)
     recordDecision(deployment.id, {
       kind: 'overload_backoff',
       deferral: decision.deferral,

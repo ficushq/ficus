@@ -129,6 +129,14 @@ export interface ManagedToolchainRequest {
   devboxJson?: string
   initHooks?: readonly string[]
   readiness?: readonly { id: string; command: string; expectedSubstring: string }[]
+  /** Box-side timeout for each readiness command; the runtime's default when absent. */
+  readinessTimeoutSeconds?: number
+  /**
+   * This reconcile retries readiness after an overload deferral. A runtime
+   * whose install and setup already finished for this fingerprint runs only
+   * readiness and activation instead of installing again.
+   */
+  resumeAfterOverloadDeferral?: boolean
   reportStage(status: Extract<SandboxToolchainStatus, 'installing' | 'running_setup'>): Promise<void>
   /**
    * Load the squad's validated `devbox.lock` for this fingerprint, if any.
