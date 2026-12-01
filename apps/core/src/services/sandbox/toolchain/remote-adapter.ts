@@ -213,9 +213,17 @@ export async function reconcileRemoteToolchain(
     }
     // Install and setup are done; a readiness retry after an overload deferral may resume here.
     await write(client, `${dir}/.installed`, `${fingerprint}\n`)
-    await runReadiness(client, dir, workRoot, request, options)
-    await signalToolchainReady(client, true, fingerprint)
-    await write(client, `${dir}/.ready`, `${fingerprint}\n`)
+    try {
+      await runReadiness(client, dir, workRoot, request, options)
+      await signalToolchainReady(client, true, fingerprint)
+      await write(client, `${dir}/.ready`, `${fingerprint}\n`)
+    } catch (error) {
+      // A retry after an overload deferral resumes past the install and has no
+      // lock to report, so hand it to the provisioner with the failure.
+      if (error instanceof ToolchainAdapterError && installed.resolvedLock !== undefined)
+        error.resolvedLock = { lock: installed.resolvedLock, unrealizable: installed.unrealizable }
+      throw error
+    }
     if (installed.resolvedLock !== undefined && request.recordResolvedLock) {
       await request
         .recordResolvedLock(installed.resolvedLock, { unrealizable: installed.unrealizable })

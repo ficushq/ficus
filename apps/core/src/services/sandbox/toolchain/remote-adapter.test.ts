@@ -290,6 +290,23 @@ describe('remote managed toolchain adapter', () => {
       return { client: client as any, calls, files, recorded, request, loads: () => loads }
     }
 
+    it('hands a fresh resolution to the provisioner when a later step fails, without recording it', async () => {
+      // A deferred readiness retry skips the install, so the provisioner records this lock if that retry succeeds.
+      for (const [pinned, lock] of [
+        [undefined, { lock: 'fresh', unrealizable: false }],
+        ['pinned', undefined],
+      ] as const) {
+        const h = pinHarness()
+        h.client.toolchainReady = async () => Promise.reject(new SandboxHttpError('gateway timeout', 504))
+        const failure = await reconcileRemoteToolchain(h.client, '/toolchain', '/workspace', h.request(pinned)).catch(
+          (error: unknown) => error
+        )
+        expect(failure).toMatchObject({ code: 'timeout' })
+        expect((failure as { resolvedLock?: unknown }).resolvedLock).toEqual(lock)
+        expect(h.recorded).toEqual([])
+      }
+    })
+
     it('installs from the pin and records nothing', async () => {
       const h = pinHarness()
       await expect(reconcileRemoteToolchain(h.client, '/toolchain', '/workspace', h.request('pinned'))).resolves.toBe(

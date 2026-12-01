@@ -68,11 +68,23 @@ describe('toolchain failure notice', () => {
   it('says how many overload deferrals preceded the failure, in the text and the metadata', async () => {
     const overloaded = { ...input, errorCode: 'timeout' as const, overloadDeferrals: 3 }
     expect(renderToolchainFailureNotice(overloaded)).toContain(
-      '(timeout) after 3 overload deferrals while the box stayed overloaded.'
+      '(timeout) after 3 overload deferrals (it first failed while the box was overloaded).'
+    )
+    expect(renderToolchainFailureNotice({ ...overloaded, overloadDeferrals: 1 })).toContain(
+      'after 1 overload deferral ('
     )
     expect(renderToolchainFailureNotice(input)).not.toContain('overload deferral')
     const { deps, sent } = fakeDeps('manager-agent')
     await notifyToolchainFailure(overloaded, deps)
     expect(sent[0]?.input.metadata).toMatchObject({ errorCode: 'timeout', overloadDeferrals: 3 })
+  })
+
+  it('stays true when the box recovered before the last retry failed', () => {
+    // The count is kept when a later retry fails on a calm box, so neither the
+    // reason nor the advice may claim the box was still overloaded.
+    const text = renderToolchainFailureNotice({ ...input, errorCode: 'readiness_failed', overloadDeferrals: 1 })
+    expect(text).not.toMatch(/stayed overloaded|was overloaded when this check failed/)
+    expect(text).toContain('first failed while the box was overloaded')
+    expect(text).toContain('whether or not the box was still overloaded')
   })
 })

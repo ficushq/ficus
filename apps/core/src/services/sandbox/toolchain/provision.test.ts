@@ -576,7 +576,7 @@ describe('toolchain readiness under overload', () => {
   }
 
   /** Each reconcile pops one outcome: a readiness failure, or success when the list is empty. */
-  function overloadHarness(outcomes: ToolchainAdapterError[]) {
+  function overloadHarness(outcomes: ToolchainAdapterError[], onSleep?: () => void) {
     const h = harness({ config, provision: undefined, activation: undefined })
     const requests: ManagedToolchainRequest[] = []
     const failures: Array<{ errorCode: string; overloadDeferrals?: number }> = []
@@ -611,10 +611,12 @@ describe('toolchain readiness under overload', () => {
         h.calls.push(`sleep:${ms}`)
         sleeps.push(ms)
         now += ms
+        onSleep?.()
       },
     })
     const reconcile = () => provisioner(h.manager, 'squad_one', opts, squadId, h.deps)
-    return { ...h, requests, failures, notices, sleeps, reconcile }
+    const advance = (ms: number) => void (now += ms)
+    return { ...h, requests, failures, notices, sleeps, reconcile, advance }
   }
 
   it('records the failure at once on a box that is not overloaded', async () => {
@@ -678,5 +680,181 @@ describe('toolchain readiness under overload', () => {
     const h = overloadHarness([install])
     await expect(h.reconcile()).rejects.toMatchObject({ code: 'install_failed' })
     expect(h.sleeps).toEqual([])
+  })
+
+  describe('ends the episode with the run, however it ends', () => {
+    // A run that ended without a result must not leave its episode behind: a
+    // later calm failure would be recorded with deferrals it never took, and a
+    // later overload past the stale window would get no deferral at all.
+    async function expectFreshEpisode(h: ReturnType<typeof overloadHarness>, outcomes: ToolchainAdapterError[]) {
+      h.advance(120_000)
+      h.failures.length = 0
+      h.sleeps.length = 0
+      outcomes.push(readinessFailure('timeout', calm))
+      await expect(h.reconcile()).rejects.toMatchObject({ code: 'timeout' })
+      expect(h.failures).toEqual([{ errorCode: 'timeout', overloadDeferrals: undefined }])
+
+      outcomes.push(readinessFailure('timeout', overloaded))
+      await h.reconcile()
+      expect(h.sleeps).toEqual([1_000])
+      expect(h.failures).toHaveLength(1)
+    }
+
+    it('when the toolchain is removed during the wait', async () => {
+      const outcomes = [readinessFailure('timeout', overloaded)]
+      let removed = false
+      const h = overloadHarness(outcomes, () => {
+        if (removed) return
+        removed = true
+        h.setSnapshot({ config: undefined, provision: undefined, activation: undefined })
+      })
+      await h.reconcile()
+      expect(h.requests).toHaveLength(1)
+      h.setSnapshot({ config, provision: undefined, activation: undefined })
+      await expectFreshEpisode(h, outcomes)
+    })
+
+    it('when the retry cannot read its snapshot', async () => {
+      const outcomes = [readinessFailure('timeout', overloaded)]
+      const h = overloadHarness(outcomes)
+      const read = h.deps.readSnapshot
+      let reads = 0
+      h.deps.readSnapshot = async (...args) => {
+        // The run's preflight read, the first locked read, then the retry's locked read.
+        if (++reads === 3) throw new Error('database unavailable')
+        return read(...args)
+      }
+      await expect(h.reconcile()).rejects.toThrow('database unavailable')
+      await expectFreshEpisode(h, outcomes)
+    })
+
+    it('when the retry cannot take the lease', async () => {
+      const outcomes = [readinessFailure('timeout', overloaded)]
+      const h = overloadHarness(outcomes)
+      const lease = h.deps.withLease
+      let leases = 0
+      h.deps.withLease = async (sandboxId, reconcile) => {
+        if (++leases === 2) throw new Error('no connection slot')
+        return lease(sandboxId, reconcile)
+      }
+      await expect(h.reconcile()).rejects.toThrow('no connection slot')
+      await expectFreshEpisode(h, outcomes)
+    })
+  })
+
+  it('treats a toolchain changed during the wait as a new install, with the normal timeout and a fresh budget', async () => {
+    const changed = { ...config, packages: ['python3@latest', 'jq@latest'] }
+    const outcomes = [readinessFailure('timeout', overloaded), readinessFailure('timeout', overloaded)]
+    let sleeps = 0
+    const h = overloadHarness(outcomes, () => {
+      if (++sleeps === 1) h.setSnapshot({ config: changed, provision: undefined, activation: undefined })
+    })
+    await h.reconcile()
+    expect(h.requests.map((request) => request.config?.packages.length)).toEqual([1, 2, 2])
+    expect(h.requests.map((request) => request.resumeAfterOverloadDeferral ?? false)).toEqual([false, false, true])
+    // Only a retry of the same toolchain is cut to its episode window.
+    expect(h.requests.map((request) => request.readinessTimeoutSeconds)).toEqual([undefined, undefined, 59])
+    // The new toolchain's first deferral starts its own budget at the base delay.
+    expect(h.sleeps).toEqual([1_000, 1_000])
+    expect(h.failures).toEqual([])
+  })
+
+  describe('a fresh resolution deferred at readiness', () => {
+    function lockHarness(stored: string | null) {
+      const deferred = readinessFailure('timeout', overloaded)
+      deferred.resolvedLock = { lock: devboxLock(), unrealizable: false }
+      const outcomes = [deferred]
+      const h = overloadHarness(outcomes)
+      const stores: Array<{ fingerprint: string; lock: string }> = []
+      h.deps.readLockPin = async () => stored
+      h.deps.verifyLock = async (captured) => ({ ok: true, lock: `verified:${captured}` })
+      h.deps.storeLockPin = async (_squad, fingerprint, lock) => void stores.push({ fingerprint, lock })
+      return { ...h, outcomes, stores }
+    }
+
+    it('stores its pin once the retry that skipped the install succeeds', async () => {
+      const h = lockHarness(null)
+      await h.reconcile()
+      expect(h.stores).toEqual([{ fingerprint: fingerprintToolchain(config), lock: `verified:${devboxLock()}` }])
+      expect(h.calls.at(-1)).toBe('ready')
+    })
+
+    it('keeps it through a second deferral and drops it when the check finally fails', async () => {
+      const h = lockHarness(null)
+      h.outcomes.push(readinessFailure('timeout', overloaded))
+      await h.reconcile()
+      expect(h.sleeps).toEqual([1_000, 2_000])
+      expect(h.stores).toHaveLength(1)
+
+      const failed = lockHarness(null)
+      failed.outcomes.push(readinessFailure('readiness_failed', calm))
+      await expect(failed.reconcile()).rejects.toMatchObject({ code: 'readiness_failed' })
+      expect(failed.stores).toEqual([])
+    })
+
+    it('leaves a valid pin stored meanwhile in place', async () => {
+      const h = lockHarness(devboxLock('346dd96ad74dc4457a9db9de4f4f57dab2e5731d'))
+      await h.reconcile()
+      expect(h.stores).toEqual([])
+    })
+
+    it('records only what the runtime reports when the retry had to reinstall', async () => {
+      const h = lockHarness(null)
+      const runtime = h.manager.reconcileToolchain!
+      let attempts = 0
+      h.manager.reconcileToolchain = async (id, options, request) => {
+        if (++attempts === 2) {
+          await request.recordResolvedLock?.(devboxLock('346dd96ad74dc4457a9db9de4f4f57dab2e5731d'), {
+            unrealizable: false,
+          })
+        }
+        return runtime(id, options, request)
+      }
+      await h.reconcile()
+      expect(h.stores.map((store) => store.lock)).toEqual([
+        `verified:${devboxLock('346dd96ad74dc4457a9db9de4f4f57dab2e5731d')}`,
+      ])
+    })
+
+    it('never fails the retry when recording the pin fails', async () => {
+      const h = lockHarness(null)
+      h.deps.storeLockPin = async () => Promise.reject(new Error('db down'))
+      await h.reconcile()
+      expect(h.calls.at(-1)).toBe('ready')
+    })
+  })
+
+  it('resumes a toolchain another reconcile left unfinished instead of reinstalling, with the normal timeout', async () => {
+    // Another Core process deferred this toolchain's readiness and is waiting
+    // outside the lease, or a reconcile was cut short: the row for this
+    // fingerprint is neither ready nor failed.
+    const provision = {
+      sandboxId: 'squad_one',
+      squadId,
+      desiredFingerprint: fingerprintToolchain(config),
+      updatedAt: new Date(),
+    }
+    const expectations = [
+      ['running_setup', true],
+      ['pending', true],
+      ['installing', true],
+      ['failed', false],
+      ['ready', false],
+    ] as const
+    for (const [status, resume] of expectations) {
+      const h = overloadHarness([])
+      h.setSnapshot({ config, provision: { ...provision, status }, activation: undefined })
+      await h.reconcile()
+      expect(h.requests[0]?.resumeAfterOverloadDeferral ?? false).toBe(resume)
+      expect(h.requests[0]?.readinessTimeoutSeconds).toBeUndefined()
+    }
+    const other = overloadHarness([])
+    other.setSnapshot({
+      config,
+      provision: { ...provision, desiredFingerprint: 'another', status: 'running_setup' },
+      activation: undefined,
+    })
+    await other.reconcile()
+    expect(other.requests[0]?.resumeAfterOverloadDeferral).toBeUndefined()
   })
 })
