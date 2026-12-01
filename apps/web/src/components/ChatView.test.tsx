@@ -3962,7 +3962,7 @@ describe('ChatView editing the latest message', () => {
     persisted(assistantMsg('latest-reply', 'latest answer')),
   ]
   // The signed-in viewer; the conversation says their latest message is editable.
-  const signedIn = () => ({ ...usePermissionsMock(), identity: { type: 'user' as const, userId: 'user-me' } })
+  const useSignedIn = () => ({ ...usePermissionsMock(), identity: { type: 'user' as const, userId: 'user-me' } })
   const editableFor = (userId: string | null | undefined) => (userId === 'user-me' ? 'latest' : null)
   // Bubbles with images read their sources through React Query.
   async function renderChatView(element: React.ReactElement) {
@@ -3970,13 +3970,13 @@ describe('ChatView editing the latest message', () => {
     const { root } = dom.createRoot()
     const injected = {
       ...element,
-      props: { ...element.props, dependencies: { ...chatViewDependencies, usePermissionsHook: signedIn } },
+      props: { ...element.props, dependencies: { ...chatViewDependencies, usePermissionsHook: useSignedIn } },
     }
     await dom.act(async () => {
       root.render(
         <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
           <MemoryRouter initialEntries={['/squads/ficus/agents?agent=agent-1']}>
-            <PermissionsProvider usePermissions={signedIn}>{injected}</PermissionsProvider>
+            <PermissionsProvider usePermissions={useSignedIn}>{injected}</PermissionsProvider>
           </MemoryRouter>
         </QueryClientProvider>
       )
