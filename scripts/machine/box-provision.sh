@@ -1506,7 +1506,11 @@ render_docker_override() {
 # process (PID and start time from state.json) is still alive in the
 # container's own docker-<id>.scope: first with the image's stop signal (as
 # `docker stop` would), then SIGKILL for the whole scope after a grace period.
-# Then it deletes the state dirs whose init is gone. Docker's own restart
+# Then it deletes the state dirs whose init is gone, but only while that
+# container's scope provably has no processes left: a state.json that cannot be
+# read or parsed never frees the ID of a container still running beside its
+# volumes. (Once a container's init, its PID namespace's init, is seen gone,
+# the kernel has already reaped the rest of that namespace.) Docker's own restart
 # policies decide what starts again; nothing here starts a container, and
 # nothing touches images, volumes, container configs or the data root. It is
 # bounded, never fails the unit (ExecStartPre=-), and does nothing while a
@@ -1556,6 +1560,30 @@ in_container_scope() { # CGROUP ID
   esac
 }
 
+# Returns 0 only when the container's own docker-<id>.scope under this box's
+# ficus-docker.slice provably has no processes: its cgroup.procs is readable
+# and empty, or the scope is gone while the slice is there (systemd removes a
+# scope once it empties). Otherwise prints why and returns 1: processes remain,
+# or the slice or the scope's process list cannot be read. A state dir is only
+# ever removed after this check, so even an unreadable or unparsable state.json
+# never frees the ID of a container that still runs beside its volumes.
+docker_scope_empty() { # ID
+  local scope procs
+  if [ ! -d "${SLICE_ROOT}" ] || [ -L "${SLICE_ROOT}" ]; then
+    printf 'its scope cannot be checked (%s is missing)' "${SLICE_ROOT#"${FICUS_HOST_ROOT}"}"
+    return 1
+  fi
+  scope="${SLICE_ROOT}/docker-$1.scope"
+  [ -e "${scope}" ] || [ -L "${scope}" ] || return 0
+  if [ -L "${scope}" ] || ! procs="$(cat "${scope}/cgroup.procs" 2>/dev/null)"; then
+    printf 'its scope cannot be checked (%s/cgroup.procs is unreadable)' "${scope#"${FICUS_HOST_ROOT}"}"
+    return 1
+  fi
+  [ -n "${procs//[[:space:]]/}" ] || return 0
+  printf '%s process(es) remain in its scope' "$(wc -w <<<"${procs}" | tr -d ' ')"
+  return 1
+}
+
 # The container's configured stop signal (Dockerfile STOPSIGNAL or --stop-signal),
 # SIGTERM when unset or not a plain signal name/number.
 docker_container_stop_signal() {
@@ -1591,11 +1619,14 @@ docker_recovery_wait() {
 
 recover_docker_state() (
   set -uo pipefail
-  local uid home run pidfile daemon_pid dir id state config found pid cgroup signal
+  local uid home run pidfile daemon_pid dir id state config found pid cgroup signal why
   local -a orphans=() ids=()
   uid="$(box_uid)" || exit 0
   home="$(user_home)"
   run="${FICUS_HOST_ROOT}/run/user/${uid}"
+  # Where systemd puts every container scope of this box's daemon (see
+  # verify_docker_cgroup).
+  SLICE_ROOT="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/ficus.slice/ficus-docker.slice"
   # Docker's rootless defaults: exec root $XDG_RUNTIME_DIR/docker, whose runc
   # root is runtime-runc/<containerd namespace>; data root ~/.local/share/docker.
   STATE_ROOT="${run}/docker/runtime-runc/moby"
@@ -1648,6 +1679,10 @@ recover_docker_state() (
   for id in "${ids[@]}"; do
     if docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}" >/dev/null; then
       docker_recovery_log "container ${id:0:12} is still running; keeping its runtime state"
+      continue
+    fi
+    if ! why="$(docker_scope_empty "${id}")"; then
+      docker_recovery_log "container ${id:0:12} has no live init in its runtime state, but ${why}; keeping its runtime state"
       continue
     fi
     if rm -rf -- "${STATE_ROOT:?}/${id}"; then
