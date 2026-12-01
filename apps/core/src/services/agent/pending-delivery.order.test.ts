@@ -4,6 +4,7 @@ import { db } from '../../db'
 import { agents, agentTypes, messages, chatSendReceipts } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { AgentType } from '../../entities/AgentType'
+import { messageSortAt, type MessageMetadata } from '@ficus/shared'
 import { PENDING_CLAIM_LOCK_NAMESPACE } from './pending-delivery'
 
 const tiedAt = new Date('2026-08-10T12:00:00.000Z')
@@ -159,6 +160,22 @@ describe('pending delivery FIFO', () => {
         }))
       )
     expect(drained.map((row) => row.id)).toEqual(inserted.toReversed().map((row) => row.id))
+  })
+
+  it('stamps a delivered batch in enqueue order so chat keeps it even when ids sort the other way', async () => {
+    const inserted = await insertTiedSteers()
+    const owner = { generation: crypto.randomUUID(), executionId: crypto.randomUUID() }
+    const claimed = await agent.claimInitialPendingMessagesForSessionDelivery(owner)
+    const deliveryId = claimed[0]!.metadata!.sessionDelivery!.id
+    await agent.confirmSessionDelivery(deliveryId, owner, 'entry', {
+      executionId: owner.executionId,
+      streamGroupId: 'group',
+    })
+    const delivered = await db.select().from(messages).where(eq(messages.agentId, agent.id))
+    const chatOrder = delivered
+      .map((row) => ({ id: row.id, sortAt: messageSortAt({ ...row, metadata: row.metadata as MessageMetadata }) }))
+      .sort((a, b) => a.sortAt - b.sortAt || a.id.localeCompare(b.id))
+    expect(chatOrder.map((row) => row.id)).toEqual(inserted.map((row) => row.id))
   })
 
   it('serializes concurrent initial claims without duplicate delivery', async () => {

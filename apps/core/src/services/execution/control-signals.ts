@@ -1,6 +1,7 @@
 import {
   cancelClaimedUserMessages,
   updateClaimedMessage,
+  withdrawClaimedInterrupts,
   type PendingMessageOperation,
   type PendingMessageResult,
 } from '../agent/pending-message-control'
@@ -41,6 +42,8 @@ export async function handleControlSignal(payload: {
   requestId?: string
   expiresAt?: number
   operation?: PendingMessageOperation
+  /** Stop from Send now: the queued interrupts open the next turn, after the interrupt notice. */
+  releaseQueuedInterrupts?: boolean
 }): Promise<void> {
   const active = getSession(payload.agentId)
 
@@ -164,6 +167,19 @@ export async function handleControlSignal(payload: {
       // Active session found — abort it and set up a fallback timeout. The runner's settled-run handler
       // should complete the transition, but if it doesn't (e.g., SDK bug, race
       // condition), the timeout ensures we don't stay stuck in the transitional state.
+      if (payload.releaseQueuedInterrupts) {
+        try {
+          const withdrawn = await withdrawClaimedInterrupts({
+            agentId: payload.agentId,
+            executionId: active.executionId,
+            session: active.session,
+          })
+          if (withdrawn > 0) log.info(`stop: Withdrew ${withdrawn} queued interrupt(s) for agent ${payload.agentId}`)
+        } catch (error) {
+          // Delivery order is cosmetic next to the stop itself: abort regardless.
+          log.error(`stop: Could not withdraw queued interrupts for agent ${payload.agentId}`, error)
+        }
+      }
       log.info(`stop: Aborting session for agent ${payload.agentId}`)
       if (active.session.pi.isBashRunning) {
         active.session.pi.abortBash()
