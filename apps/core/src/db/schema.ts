@@ -530,6 +530,12 @@ export const messages = pgTable(
   (table) => [
     uniqueIndex('idx_messages_enqueue_order_unique').on(table.enqueueOrder).concurrently(),
     index('idx_messages_agent_id_created_at').on(table.agentId, table.createdAt),
+    // History reads and their first-page count skip rows an edit replaced (notReplacedMessageSql), so
+    // the count stays an index-only scan instead of reading every row's metadata.
+    index('idx_messages_agent_visible')
+      .on(table.agentId, table.createdAt)
+      .concurrently()
+      .where(sql`(${table.metadata}->>'replacedAt') IS NULL`),
     index('idx_messages_agent_id_role_created_at').on(table.agentId, table.role, table.createdAt),
     index('idx_messages_pending_uninjected')
       .on(table.agentId, table.createdAt)

@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_messages_agent_visible" ON "messages" USING btree ("agent_id","created_at") WHERE ("messages"."metadata"->>'replacedAt') IS NULL;

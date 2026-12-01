@@ -65,6 +65,7 @@ import { logMessageSearch, messageSearchCondition } from '../services/agent/mess
 import * as lifecycle from '../services/agent/lifecycle'
 import { withoutDelta } from '../services/execution/usage-delta'
 import { mapMessage } from './message-mapper'
+import { notReplacedMessageSql } from './message-time'
 import { databaseClockNow } from '../db/clock'
 import { messageEventData } from './message-event'
 import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
@@ -1014,7 +1015,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const startedAt = performance.now()
     const conditions: SQL[] = [eq(messages.agentId, this.id)]
     // An edit of the latest message hides the original and its reply; they stay stored.
-    if (!options?.includeReplaced) conditions.push(sql`(${messages.metadata}->>'replacedAt') IS NULL`)
+    if (!options?.includeReplaced) conditions.push(notReplacedMessageSql)
 
     if (options?.role) {
       conditions.push(eq(messages.role, options.role))
