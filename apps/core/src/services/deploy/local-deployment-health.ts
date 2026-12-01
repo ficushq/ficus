@@ -631,7 +631,7 @@ export async function stopLocalDeploymentSessions(
   )
   const stops = new Map<string, LocalDeploymentLastStop>()
   if (apps.length === 0) return stops
-  const supervisor = new LocalDeploymentProcessSupervisor()
+  const { supervisor } = getDependencies()
   const controller = new AbortController()
   const failures: unknown[] = []
   const settled = Promise.allSettled(

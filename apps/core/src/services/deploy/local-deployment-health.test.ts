@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { eq, like, sql } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
@@ -21,7 +21,6 @@ import {
   restartManagedLocalDeploymentsForSandbox,
   stopLocalDeploymentsForSandbox,
 } from './local-deployment-health'
-import * as sandboxFactory from '../sandbox/factory'
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
 import { LocalDeploymentLaunchFailedError } from './local-deployment-process-supervisor'
 import { TmuxServerUnreachableError } from '../sandbox/tmux'
@@ -988,17 +987,17 @@ describe('localDeployment health', () => {
     const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
     process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '100'
     let aborted = false
-    const manager = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
-      exec: (_id: string, _args: string[], options?: { signal?: AbortSignal }) =>
-        new Promise<Buffer>(() => options?.signal?.addEventListener('abort', () => (aborted = true))),
-    } as never)
+    // A wedged box: the stop command never returns until it is cancelled.
+    supervisor.stopLocalDeployment = (_sandboxId, _processId, options?: { signal?: AbortSignal }) =>
+      new Promise<LocalDeploymentLastStop | null>(() =>
+        options?.signal?.addEventListener('abort', () => (aborted = true))
+      )
     try {
       await expect(stopLocalDeploymentsForSandbox(squad.sandboxId)).rejects.toThrow('did not finish stopping')
       // The stop command is cancelled, and the app is left as it was: the migration did not happen.
       expect(aborted).toBe(true)
       expect((await getLocalDeployment(deployment.id))?.status).toBe('running')
     } finally {
-      manager.mockRestore()
       if (deadline === undefined) delete process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
       else process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = deadline
     }
