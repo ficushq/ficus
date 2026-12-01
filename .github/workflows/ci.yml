@@ -1295,6 +1295,7 @@ jobs:
             exit "$status"
           fi
           grep -Fxq '5 real rootless containment phases passed' <<<"$out"
+          grep -Fxq '1 killed-daemon recovery phase passed' <<<"$out"
 
   # Managed BigBrain containment on a DISPOSABLE runner (never a shared or production host):
   # real toolkit install, root launcher, two vaults with their own accounts, loop mounts,

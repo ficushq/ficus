@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
+  ASSISTANT_DESTINATION_ROUTING_KEYS,
+  assistantPushDestination,
   PUSH_RELAY_BASE_URL,
   pushAlertText,
   relayBindingTokenSchema,
@@ -61,6 +63,44 @@ describe('relay routing presentation keys', () => {
       body: 'Open Ficus to see details.',
     })
     expect(pushAlertText({ eventType: 'done' }).title).toBe('Work completed')
+  })
+})
+
+describe('Assistant push destination', () => {
+  const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
+  const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
+  const messageId = '0f8fad5b-d9cb-469f-a165-70867728950e'
+  const rejects = (value: unknown) => relayRoutingSchema.safeParse(value).success === false
+
+  test('builds a versioned destination and omits a missing task', () => {
+    expect(assistantPushDestination(conversationId, taskId)).toEqual({
+      destination: 'assistant',
+      destinationVersion: 1,
+      assistantConversationId: conversationId,
+      assistantTaskId: taskId,
+    })
+    expect(assistantPushDestination(conversationId, null)).toEqual({
+      destination: 'assistant',
+      destinationVersion: 1,
+      assistantConversationId: conversationId,
+    })
+    expect(Object.keys(assistantPushDestination(conversationId, taskId)).sort()).toEqual(
+      [...ASSISTANT_DESTINATION_ROUTING_KEYS].sort()
+    )
+  })
+
+  test('the relay schema accepts the destination beside the update messageId', () => {
+    const routing = { eventType: 'message' as const, messageId, ...assistantPushDestination(conversationId, taskId) }
+    expect(relayRoutingSchema.parse(routing)).toEqual(routing)
+  })
+
+  test('the destination fields are identifiers and a closed version, never content', () => {
+    expect(rejects({ destination: 'webapp' })).toBe(true)
+    expect(rejects({ destinationVersion: 2 })).toBe(true)
+    expect(rejects({ destinationVersion: '1' })).toBe(true)
+    expect(rejects({ assistantConversationId: 'not-a-uuid' })).toBe(true)
+    expect(rejects({ assistantTaskId: 'please approve the refund' })).toBe(true)
+    expect(rejects({ assistantTaskId: 42 })).toBe(true)
   })
 })
 

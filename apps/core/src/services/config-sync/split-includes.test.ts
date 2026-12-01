@@ -112,7 +112,7 @@ describe('split include migration', () => {
       await upgradeSync()
 
       const assistant = await AgentType.mustFind('assistant')
-      expect(assistant.includes).toEqual(['entity-references', 'readable-text'])
+      expect(assistant.includes).toEqual(['entity-references', 'readable-text', 'assistant-agent-messages'])
       expect(assistant.yamlFieldOverrides).toEqual([])
       const subagent = await AgentType.mustFind('subagent')
       expect(subagent.includes).toEqual(['entity-references', 'readable-text', 'rules'])

@@ -176,3 +176,21 @@ test('Android admission drops a rejected routing field the same way', async () =
   expect(f.requests[0]).toMatchObject({ routing: { eventType: 'blocked' } })
   expect(JSON.stringify(f.requests[0])).not.toContain('not-a-uuid')
 })
+
+test('managed admission keeps the legacy routing shape unless the receiver is explicitly updated', async () => {
+  const destination = {
+    destination: 'assistant' as const,
+    destinationVersion: 1 as const,
+    assistantConversationId: '507a9ac0-164e-4f49-9441-e57522bdc52b',
+    assistantTaskId: '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
+  }
+  const routing = { eventType: 'message' as const, messageId: '0f8fad5b-d9cb-469f-a165-70867728950e', ...destination }
+  for (const platform of ['ios', 'android'] as const) {
+    const f = fixture({ accepted: true, notification: { type: 'open', origin: 'https://cloud.ficus.sh' } })
+    await sendManagedCloudAlert({ ...input, platform, routing }, f.deps)
+    await sendManagedCloudAlert({ ...input, platform, routing, receiver: 'assistant-destination-v1' }, f.deps)
+    const [legacy, updated] = f.requests as Array<{ routing: Record<string, unknown> }>
+    expect(legacy.routing).toEqual({ eventType: 'message', messageId: routing.messageId })
+    expect(updated.routing).toEqual(routing)
+  }
+})

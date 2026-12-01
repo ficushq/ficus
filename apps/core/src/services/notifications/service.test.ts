@@ -48,6 +48,7 @@ type TestEvent = {
   collapseKey?: string
   threadKey?: string
   interruptionLevel?: 'passive' | 'active' | 'time-sensitive'
+  assistantDestination?: import('@ficus/shared/push-relay').AssistantPushDestination
 }
 
 async function callResolveEnabledPushUserIds(service: NotificationService, data: unknown, eventType: string) {
@@ -1125,6 +1126,58 @@ describe('NotificationService', () => {
         })
       } finally {
         sendSpy.mockRestore()
+      }
+    })
+
+    test('direct APNs carries the Assistant destination; relay sends keep the legacy receiver shape', async () => {
+      await registerApnsDevice({
+        userId: user.id,
+        apnsToken: 'assistant-destination-token',
+        platform: 'ios',
+        environment: 'production',
+      })
+      const destination = {
+        destination: 'assistant' as const,
+        destinationVersion: 1 as const,
+        assistantConversationId: '507a9ac0-164e-4f49-9441-e57522bdc52b',
+        assistantTaskId: '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
+      }
+      const event: TestEvent = {
+        type: 'inbox.messageReceived',
+        title: 'Assistant update',
+        body: 'A task has an update. Open Assistant to view it.',
+        url: `/?chat=open&assistantConversation=${destination.assistantConversationId}`,
+        messageId: '0f8fad5b-d9cb-469f-a165-70867728950e',
+        assistantDestination: destination,
+      }
+      const sendSpy = spyOn(apnsModule, 'sendApnsNotification').mockResolvedValue({ ok: true, status: 200 })
+      try {
+        await callSendApnsPush(service, [user.id], event)
+        expect(sendSpy.mock.calls[0][1].data).toMatchObject({
+          type: 'open',
+          url: event.url,
+          messageId: event.messageId,
+          ...destination,
+        })
+      } finally {
+        sendSpy.mockRestore()
+      }
+
+      await db.update(apnsDevices).set({ relayBindingToken: 'ficus_prd_test' }).where(eq(apnsDevices.userId, user.id))
+      const relay = spyOn(relayModule, 'sendRelayAlert').mockResolvedValue({ accepted: true, reason: undefined })
+      const config = spyOn(relayModule, 'pushRelayConfig').mockReturnValue({
+        token: 'fixture',
+        instanceId: 'fixture',
+        baseUrl: 'https://example.invalid',
+      })
+      try {
+        await callSendApnsPush(service, [user.id], event)
+        expect(relay.mock.calls[0][1]).toMatchObject({ messageId: event.messageId, ...destination })
+        // The relay sanitizer strips the destination for this receiver (see push/routing.test.ts).
+        expect(relay.mock.calls[0][2]).toEqual({ receiver: 'legacy-receiver' })
+      } finally {
+        config.mockRestore()
+        relay.mockRestore()
       }
     })
 

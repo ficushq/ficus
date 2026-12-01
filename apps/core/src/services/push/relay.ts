@@ -4,7 +4,7 @@ import { getSecretStore } from '../secrets'
 import { createHash, randomUUID } from 'node:crypto'
 import { createLogger } from '../../lib/infra/logger'
 import { PUSH_RELAY_BASE_URL, relayInstanceTokenPattern } from '@ficus/shared/push-relay'
-import { sanitizeRelayRouting } from './routing'
+import { sanitizeRelayRouting, type RelayReceiver } from './routing'
 
 const log = createLogger('push-relay')
 
@@ -93,11 +93,13 @@ export async function sendRelayAlert(
   deps: {
     fetch?: (url: string, init: RequestInit) => Promise<Response>
     config?: ReturnType<typeof pushRelayConfig>
+    /** Schema the receiving relay validates with; defaults to the legacy shape. */
+    receiver?: RelayReceiver
   } = {}
 ) {
   const config = deps.config === undefined ? pushRelayConfig() : deps.config
   if (!config) return { accepted: false, reason: 'not_configured' }
-  const allowed = sanitizeRelayRouting(routing)
+  const allowed = sanitizeRelayRouting(routing, deps.receiver)
   try {
     const response = await (deps.fetch ?? fetch)(`${config.baseUrl}/api/push-relay/send`, {
       method: 'POST',

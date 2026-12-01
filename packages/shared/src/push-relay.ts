@@ -28,6 +28,40 @@ export const relayPairingSchema = z
     environment: z.enum(['production', 'sandbox']),
   })
   .superRefine(validatePushDestination)
+/**
+ * Typed Assistant destination (version 1). A push for a saved Assistant task update names the
+ * conversation, optionally the task, and (through the routing's own `messageId`) the update, so a
+ * native client can open that thread instead of the generic inbox route `messageId` implies.
+ * The IDs are hints: clients authorize and refetch after switching to the instance, and the
+ * payload never carries question or report text.
+ */
+export const ASSISTANT_PUSH_DESTINATION = 'assistant' as const
+export const ASSISTANT_PUSH_DESTINATION_VERSION = 1 as const
+export interface AssistantPushDestination {
+  destination: typeof ASSISTANT_PUSH_DESTINATION
+  destinationVersion: typeof ASSISTANT_PUSH_DESTINATION_VERSION
+  assistantConversationId: string
+  assistantTaskId?: string
+}
+export function assistantPushDestination(conversationId: string, taskId?: string | null): AssistantPushDestination {
+  return {
+    destination: ASSISTANT_PUSH_DESTINATION,
+    destinationVersion: ASSISTANT_PUSH_DESTINATION_VERSION,
+    assistantConversationId: conversationId,
+    ...(taskId ? { assistantTaskId: taskId } : {}),
+  }
+}
+/**
+ * Routing keys added with the Assistant destination. A relay built before them rejects a whole
+ * send that carries any of them (the schema is strict), so senders strip them for legacy receivers.
+ */
+export const ASSISTANT_DESTINATION_ROUTING_KEYS = [
+  'destination',
+  'destinationVersion',
+  'assistantConversationId',
+  'assistantTaskId',
+] as const
+
 // No arbitrary aps keys or caller-chosen origin/URL. Content previews are opt-in;
 // otherwise only event type and a numeric work reference describe the update.
 // Grouping (threadKey), replacement (collapseKey), and urgency (interruptionLevel) are
@@ -47,6 +81,11 @@ export const relayRoutingSchema = z.strictObject({
   waitId: z.uuid().optional(),
   questionId: z.uuid().optional(),
   messageId: z.uuid().optional(),
+  // Assistant destination (see ASSISTANT_PUSH_DESTINATION). Identifiers only.
+  destination: z.enum([ASSISTANT_PUSH_DESTINATION]).optional(),
+  destinationVersion: z.literal(ASSISTANT_PUSH_DESTINATION_VERSION).optional(),
+  assistantConversationId: z.uuid().optional(),
+  assistantTaskId: z.uuid().optional(),
   // The Action Center item's id, which is composite (`agent-question:<id>`,
   // `workstream-blocked:<workStreamId>:<waitId>`), never a bare UUID. Kept to an
   // identifier's characters so it can carry no content into the push payload.
