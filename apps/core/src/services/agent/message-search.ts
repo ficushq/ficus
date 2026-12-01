@@ -7,6 +7,7 @@ import type {
   MessageSearchSnippet,
 } from '@ficus/shared'
 import { db, messages } from '../../db'
+import { notReplacedMessageSql } from '../../entities/message-time'
 import { decodeMessageCursor, encodeMessageCursor } from './message-cursor'
 import { buildMessageSnippet, containsQuery } from './message-snippet'
 import { createLogger } from '../../lib/infra/logger'
@@ -149,7 +150,12 @@ export async function searchAgentMessages(agentId: string, input: MessageSearchQ
     after: input.after,
     scope,
   }
-  const conditions: SQL[] = [eq(messages.agentId, agentId), messageSearchCondition(query, scope)]
+  const conditions: SQL[] = [
+    eq(messages.agentId, agentId),
+    messageSearchCondition(query, scope),
+    // Rows an edit replaced are hidden from history, so search does not surface them either.
+    notReplacedMessageSql,
+  ]
   if (input.role) conditions.push(eq(messages.role, input.role))
   if (input.before) conditions.push(lt(messages.createdAt, new Date(input.before)))
   if (input.after) conditions.push(gt(messages.createdAt, new Date(input.after)))

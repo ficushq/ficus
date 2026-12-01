@@ -6,6 +6,7 @@ import { consultantSandboxSquadId, consultantScratchPath } from '../../services/
 import { resolveWorkspaceLayout } from '../../services/sandbox/workspace-layout'
 import { messageTextForModel } from '../../services/chat/message-context'
 import { readSessionDeliveryReceipts } from '../../services/agent/session-delivery-receipts'
+import { applyMessageEditToSession } from '../../services/agent/message-edit-session'
 import { existsSync, readFileSync } from 'fs'
 import { markExecutionStartupFailure } from '../../services/execution/startup-retry'
 import { join, resolve } from 'path'
@@ -1303,6 +1304,8 @@ export abstract class AgentRunner {
     await this.agent.recordMessage({
       role: 'assistant',
       content: '[System] Agent was interrupted.',
+      // Ties the notice to the reply it cut off, so an edit of that turn's message replaces it too.
+      metadata: { systemMessageKey: `interrupted:${this.persistence.currentStreamGroupId}` },
     })
     this.buffer.push({
       type: 'done',
@@ -1617,6 +1620,25 @@ export abstract class AgentRunner {
   }
 
   /**
+   * Rewind the session to just before the message an edit replaces, so the edited text is appended
+   * in its place. If the session cannot be rewound (it was reset, or other input followed the
+   * original), the edited text is still delivered, as an ordinary new message.
+   */
+  private async applyMessageEdit(messageId: string, editOf: NonNullable<MessageMetadata['editOf']>): Promise<void> {
+    try {
+      const result = await applyMessageEditToSession(this.session.pi, messageId, editOf)
+      if (result === 'applied' || result === 'already-applied')
+        log.info(`Execution ${this.execution.id} rewound the session for edited message ${messageId} (${result})`)
+      else
+        log.warn(
+          `Execution ${this.execution.id} could not rewind the session for edited message ${messageId} (${result}); delivering it as a new message`
+        )
+    } catch (error) {
+      log.error(`Execution ${this.execution.id} failed to rewind the session for edited message ${messageId}:`, error)
+    }
+  }
+
+  /**
    * Claim pending human rows first, then use the claimed content as the initial
    * SDK prompt. The running-session drain is started only after prompt dispatch
    * begins so later pending rows use steer/follow-up without racing ahead of the
@@ -1633,6 +1655,9 @@ export abstract class AgentRunner {
     }
     if (getSession(this.agent.id)?.session !== this.session) return
     const claimed = await this.agent.claimInitialPendingMessagesForSessionDelivery(this.deliveryOwner)
+    // An edited message leads its batch; rewind the session past the message it replaces first.
+    const edited = claimed.find((message) => message.metadata?.editOf)
+    if (edited?.metadata?.editOf) await this.applyMessageEdit(edited.id, edited.metadata.editOf)
     this.noteHumanSenders(claimed)
     const prepared = claimed.length > 0 ? await this.prepareMessagesForModel(claimed) : claimed
     const initialText = prepared.length > 0 ? this.buildInitialPromptText(prepared) : await this.unclaimedPromptText()

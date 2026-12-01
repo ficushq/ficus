@@ -4931,3 +4931,138 @@ describe('a turn-starting send keeps the working indicator until its execution i
     }
   })
 })
+
+describe('editing the latest message', () => {
+  const me = 'user-me'
+  const at = (seconds: number) => new Date(Date.parse('2026-12-01T12:00:00Z') + seconds * 1000)
+  const original: Message = {
+    id: 'm-original',
+    agentId: 'a1',
+    role: 'human',
+    content: 'original question',
+    pending: false,
+    createdAt: at(1),
+    metadata: {
+      source: 'user_chat',
+      sender: { userId: me, name: 'Me' },
+      executionId: 'e1',
+      sessionEntryId: 'entry-1',
+      consumedAt: at(1).toISOString(),
+      streamGroupId: 'e1:session:entry-1:0',
+    },
+  }
+  const reply: Message = {
+    id: 'm-reply',
+    agentId: 'a1',
+    role: 'assistant',
+    content: 'original answer',
+    pending: false,
+    createdAt: at(2),
+    metadata: { executionId: 'e1', streamGroupId: 'e1:session:entry-1:1' },
+  }
+  const edited: Message = {
+    id: 'm-edited',
+    agentId: 'a1',
+    role: 'human',
+    content: 'edited question',
+    pending: true,
+    queued: false,
+    createdAt: at(10),
+    metadata: { source: 'user_chat', sender: { userId: me, name: 'Me' }, executionId: 'e2' },
+  }
+  const replaced = (message: Message): Message => ({
+    ...message,
+    metadata: { ...message.metadata, replacedAt: at(10).toISOString(), replacedByMessageId: edited.id },
+  })
+  const rendered = (items: unknown) => JSON.stringify(items)
+
+  test('offers the latest message for editing only to its sender', async () => {
+    const mock = makeMockClient({ messages: [original, reply] })
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
+      wrapper: wrap(mock.client),
+    })
+    await waitFor(() => expect(result.current.editableMessageIdFor(me)).toBe(original.id))
+    expect(result.current.editableMessageIdFor('someone-else')).toBeNull()
+    expect(result.current.editableMessageIdFor(null)).toBeNull()
+  })
+
+  test('replaces the original and its reply, including what is still streaming, and replay cannot bring it back', async () => {
+    const mock = makeMockClient({
+      messages: [original, reply],
+      activeExecution: { active: true, status: 'running', executionId: 'e1' },
+    })
+    const edits: Array<{ messageId: string; content: string }> = []
+    ;(mock.client.agents as unknown as Record<string, unknown>).editMessage = async (
+      _agentId: string,
+      messageId: string,
+      edit: { content: string }
+    ) => {
+      edits.push({ messageId, content: edit.content })
+      mock.setMessages([edited])
+      mock.setActiveExecution({ active: true, status: 'queued', executionId: 'e2' })
+      return {
+        message: edited,
+        executionId: 'e2',
+        replacedMessageIds: [original.id, reply.id],
+        replacedStreamGroupIds: ['e1:session:entry-1:1'],
+      }
+    }
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
+      wrapper: wrap(mock.client),
+    })
+    await waitFor(() => expect(rendered(result.current.items)).toContain('original answer'))
+    await act(async () => {
+      mock.emit({ type: 'agent', agentId: 'a1' })
+      mock.emit({ type: 'text', text: ' and more still streaming', streamGroupId: 'e1:session:entry-1:1' })
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(rendered(result.current.items)).toContain('still streaming'))
+
+    await act(async () => {
+      await result.current.editMessage(original.id, { content: 'edited question' })
+    })
+    expect(edits).toEqual([{ messageId: original.id, content: 'edited question' }])
+    await waitFor(() => expect(rendered(result.current.items)).toContain('edited question'))
+    const after = rendered(result.current.items)
+    expect(after).not.toContain('original question')
+    expect(after).not.toContain('original answer')
+    expect(after).not.toContain('still streaming')
+
+    // A late replay of the replaced reply (a reconnect mid-edit) stays retired.
+    await act(async () => {
+      mock.emitCatchup([{ type: 'text', text: 'replayed reply', streamGroupId: 'e1:session:entry-1:1' }])
+      mock.emit({ type: 'text', text: ' late delta', streamGroupId: 'e1:session:entry-1:1' })
+      await Promise.resolve()
+    })
+    expect(rendered(result.current.items)).not.toContain('replayed reply')
+    expect(rendered(result.current.items)).not.toContain('late delta')
+  })
+
+  test('another open view drops the replaced turn when its rows arrive marked replaced', async () => {
+    const mock = makeMockClient({
+      messages: [original, reply],
+      durableMessages: { [original.id]: replaced(original), [reply.id]: replaced(reply), [edited.id]: edited },
+    })
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
+      wrapper: wrapLive(mock),
+    })
+    await waitFor(() => expect(rendered(result.current.items)).toContain('original answer'))
+    await act(async () => {
+      mock.emit({ type: 'agent', agentId: 'a1' })
+      mock.emit({ type: 'text', text: ' streaming in the other view', streamGroupId: 'e1:session:entry-1:1' })
+      await Promise.resolve()
+    })
+    mock.setMessages([edited])
+    await act(async () => {
+      mock.emitAgentEvent('a1', 'message.updated', { agentId: 'a1', messageId: original.id })
+      mock.emitAgentEvent('a1', 'message.updated', { agentId: 'a1', messageId: reply.id })
+      mock.emitAgentEvent('a1', 'message.created', { agentId: 'a1', messageId: edited.id })
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(rendered(result.current.items)).toContain('edited question'))
+    const after = rendered(result.current.items)
+    expect(after).not.toContain('original question')
+    expect(after).not.toContain('original answer')
+    expect(after).not.toContain('streaming in the other view')
+  })
+})

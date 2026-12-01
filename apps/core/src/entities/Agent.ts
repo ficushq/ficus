@@ -65,6 +65,7 @@ import { logMessageSearch, messageSearchCondition } from '../services/agent/mess
 import * as lifecycle from '../services/agent/lifecycle'
 import { withoutDelta } from '../services/execution/usage-delta'
 import { mapMessage } from './message-mapper'
+import { notReplacedMessageSql } from './message-time'
 import { databaseClockNow } from '../db/clock'
 import { messageEventData } from './message-event'
 import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
@@ -225,6 +226,8 @@ export interface ListMessagesOptions {
   search?: string
   /** Where `search` looks: message text (default), tool calls and results, or both. */
   searchIn?: MessageSearchScope
+  /** Include rows an edit of the latest message replaced. They are hidden from history by default. */
+  includeReplaced?: boolean
   /** Skip the totalCount query on the first page (totalCount is then 0, as on later pages). */
   skipCount?: boolean
   /** Filter by role */
@@ -1011,6 +1014,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
   async listMessages(options?: ListMessagesOptions): Promise<ListMessagesResult> {
     const startedAt = performance.now()
     const conditions: SQL[] = [eq(messages.agentId, this.id)]
+    // An edit of the latest message hides the original and its reply; they stay stored.
+    if (!options?.includeReplaced) conditions.push(notReplacedMessageSql)
 
     if (options?.role) {
       conditions.push(eq(messages.role, options.role))
@@ -1206,7 +1211,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     return mapMessage(messageRow)
   }
 
-  private async validateFileAttachmentReferences(content: string): Promise<void> {
+  async validateFileAttachmentReferences(content: string): Promise<void> {
     const references = extractAgentAttachmentReferences(content)
     const uniqueIds = [...new Set(references.map(({ id }) => id))]
     if (!uniqueIds.length) return

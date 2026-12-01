@@ -1947,6 +1947,13 @@
       "when": 1796107312823,
       "tag": "0277_local_deployment_stop_reason",
       "breakpoints": true
+    },
+    {
+      "idx": 278,
+      "version": "7",
+      "when": 1796167157661,
+      "tag": "0278_messages_agent_visible_index",
+      "breakpoints": true
     }
   ]
 }

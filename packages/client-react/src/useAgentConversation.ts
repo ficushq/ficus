@@ -2,8 +2,11 @@ import {
   StreamGroupStore,
   combine,
   completedGroupIds,
+  editableMessageId as findEditableMessageId,
   groupPersisted,
+  isReplacedMessage,
   queryKeys,
+  type MessageEditResponse,
   type CombineSession,
   type CompactionState,
   type PendingItem,
@@ -17,6 +20,7 @@ import type {
   DeliveryMode,
   ExecutionStatus,
   Message,
+  MessageEditRequest,
   MessageMetadata,
   SessionUsage,
 } from '@ficus/shared'
@@ -113,6 +117,17 @@ export interface UseAgentConversationResult {
   cancelAllPending: () => Promise<void>
   /** Stop the running turn and deliver every queued interrupt in a new one. */
   sendQueuedNow: () => Promise<void>
+  /**
+   * The message `userId` may edit: their latest message the agent has received, when only the
+   * agent's reply followed it. Null when nothing is editable.
+   */
+  editableMessageIdFor: (userId: string | null | undefined) => string | null
+  /**
+   * Edit that message. On success the original and its reply leave the conversation (including
+   * anything of the reply still streaming) and the edited message takes their place. Rejects with
+   * the API error on a refusal; nothing changes then.
+   */
+  editMessage: (messageId: string, edit: MessageEditRequest) => Promise<MessageEditResponse>
   refresh: () => void
   stop: () => void
   abortTool: () => void
@@ -881,17 +896,40 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
     void drain()
   }, [liveMessageState.capEvictionEpoch, queryClient, resolvedAgentId])
 
+  // Rows an edit replaced, hidden here until history no longer returns them. A point read of a
+  // replaced row (another view's edit) carries the marker itself.
+  const [locallyReplaced, setLocallyReplaced] = useState<{ agentId?: string; ids: ReadonlySet<string> }>({
+    ids: new Set(),
+  })
   const persistedMessages = useMemo(() => {
     const byId = new Map(queriedMessages.map((message) => [message.id, message]))
     for (const message of liveMessages.values()) byId.set(message.id, message)
-    return [...byId.values()].map((message) => {
+    const hidden = locallyReplaced.agentId === resolvedAgentId ? locallyReplaced.ids : undefined
+    const visible = [...byId.values()].filter((message) => !isReplacedMessage(message) && !hidden?.has(message.id))
+    return visible.map((message) => {
       const queued = message.metadata?.clientId ? sendQueueStates.get(message.metadata.clientId) : undefined
       return queued !== undefined && message.queued === undefined
         ? { ...message, queued: message.pending && queued }
         : message
     })
-  }, [queriedMessages, liveMessages, sendQueueStates])
+  }, [queriedMessages, liveMessages, sendQueueStates, locallyReplaced, resolvedAgentId])
   const history = useMemo(() => groupPersisted(persistedMessages), [persistedMessages])
+  const editableMessageIdFor = useCallback(
+    (userId: string | null | undefined) => findEditableMessageId(persistedMessages, userId),
+    [persistedMessages]
+  )
+  // A reply an edit replaced must not stay on screen, or come back from a stream replay: retire its
+  // stream group whenever a replaced row of it is seen (another view's edit arrives as point reads).
+  useEffect(() => {
+    let retired = false
+    for (const message of [...queriedMessages, ...liveMessages.values()]) {
+      const group = message.metadata?.streamGroupId
+      if (!group || !isReplacedMessage(message)) continue
+      if (storeRef.current!.snapshot().some((candidate) => candidate.streamGroupId === group)) retired = true
+      storeRef.current!.clear(group)
+    }
+    if (retired) bumpTick()
+  }, [queriedMessages, liveMessages])
   const persistedPagePath = useMemo(
     () =>
       [...persistedMessages]
@@ -1507,6 +1545,32 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
     }
   }, [resolvedAgentId, client, queryClient])
 
+  const editMessage = useCallback(
+    async (messageId: string, edit: MessageEditRequest) => {
+      if (!resolvedAgentId) throw new Error('Wait for the conversation to load.')
+      const agentId = resolvedAgentId
+      const result = await client.agents.editMessage(agentId, messageId, edit)
+      if (conversationIdentityRef.current.resolved === agentId) {
+        for (const group of result.replacedStreamGroupIds) storeRef.current!.clear(group)
+        dispatchLiveMessage({ type: 'retire', messageIds: result.replacedMessageIds })
+        setLocallyReplaced((previous) => ({
+          agentId,
+          ids: new Set([...(previous.agentId === agentId ? previous.ids : []), ...result.replacedMessageIds]),
+        }))
+        // Like an event's point read: a later history read may supersede this copy.
+        liveMessageCollectionGenerationsRef.current.set(result.message.id, collectionRequestGenerationRef.current)
+        dispatchLiveMessage({ type: 'upsert', message: result.message })
+        bumpTick()
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.messages(agentId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.activeExecution(agentId) }),
+      ])
+      return result
+    },
+    [resolvedAgentId, client, queryClient]
+  )
+
   const updatePendingMessage = useCallback(
     async (messageId: string, operation: 'cancel' | DeliveryMode) => {
       if (!resolvedAgentId) throw new Error('Wait for the message to finish sending.')
@@ -1666,6 +1730,8 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
     cancelAllPending,
     sendQueuedNow,
     updatePendingMessage,
+    editableMessageIdFor: identityReady ? editableMessageIdFor : () => null,
+    editMessage,
     refresh,
     stop,
     abortTool,

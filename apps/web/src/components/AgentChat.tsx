@@ -295,6 +295,15 @@ export function AgentChat({
     delivery.reset()
   }
 
+  // Editing the latest message: the composer saves the edited text and its full image set.
+  const handleEditMessage = async (messageId: string, content: string, imageIds: string[]) => {
+    await conv.editMessage(messageId, {
+      content,
+      ...(imageIds.length ? { imageIds } : {}),
+      clientId: crypto.randomUUID(),
+    })
+  }
+
   // Composer visibility
   const shouldHideComposer = hideComposer || isTerminated || readOnly || (isWaitingInput && agent?.questionData != null)
 
@@ -445,6 +454,8 @@ export function AgentChat({
       onCancelQueue={inputDisabled ? undefined : conv.cancelAllPending}
       onSendQueuedNow={inputDisabled ? undefined : conv.sendQueuedNow}
       onUpdatePendingMessage={inputDisabled ? undefined : conv.updatePendingMessage}
+      editableMessageIdFor={conv.editableMessageIdFor}
+      onEditMessage={inputDisabled || isReview || readOnly ? undefined : handleEditMessage}
       onLoadOlder={conv.fetchOlder}
       hasOlderMessages={conv.hasOlder}
       isLoadingOlder={conv.isFetchingOlder}

@@ -1,0 +1,497 @@
+/**
+ * Editing the latest message a person sent in an agent chat.
+ *
+ * The edit replaces the original turn: the reply is stopped if it is still running, the original
+ * message and every row of its reply are marked replaced (kept, but hidden from history), and the
+ * edited text starts a new turn. The runner rewinds the agent's session to just before the
+ * original message before it delivers the edited text (`message-edit-session.ts`), so the
+ * agent answers the edited text as if the original had never been sent. Queued messages are not
+ * touched: they keep their place and are delivered after the edited message.
+ */
+import { and, eq, gt, gte, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import type { Message, MessageMetadata } from '@ficus/shared'
+import { db, executions, messages } from '../../db'
+import { jsonbObjectRecovered } from '../../db/jsonb'
+import type { Agent } from '../../entities/Agent'
+import { mapMessage } from '../../entities/message-mapper'
+import { notReplacedMessageSql } from '../../entities/message-time'
+import { messageEventData } from '../../entities/message-event'
+import { eventEmitter } from '../../lib/infra/event-emitter'
+import { createLogger } from '../../lib/infra/logger'
+import { acquireAgentQueueLock } from '../execution/agent-admission'
+import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
+import { maintenanceStore } from '../maintenance/store'
+import { resolveAttachmentScope } from '../attachments/agent-scope'
+import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
+import { sessionDeliveryStreamGroup } from './pending-delivery'
+
+const log = createLogger('message-edit')
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+type DbExecutor = typeof db | DbTransaction
+
+/** A second edit of the same message within this window is refused while the first is applied. */
+export const MESSAGE_EDIT_IN_PROGRESS_MS = 60_000
+
+export type MessageEditErrorCode =
+  'not_found' | 'not_sender' | 'not_editable' | 'edit_in_progress' | 'stop_timeout' | 'agent_busy'
+
+const STATUS: Record<MessageEditErrorCode, 400 | 403 | 404 | 409 | 503> = {
+  not_found: 404,
+  not_sender: 403,
+  not_editable: 409,
+  edit_in_progress: 409,
+  stop_timeout: 503,
+  agent_busy: 409,
+}
+
+export class MessageEditError extends Error {
+  readonly status: 400 | 403 | 404 | 409 | 503
+  constructor(
+    readonly code: MessageEditErrorCode,
+    message: string
+  ) {
+    super(message)
+    this.name = 'MessageEditError'
+    this.status = STATUS[code]
+  }
+}
+
+export interface EditLatestMessageInput {
+  /** The person editing; only the original sender may edit. */
+  userId: string
+  content: string
+  /** The edited message's images: kept originals plus new uploads. Omitted means none. */
+  imageIds?: string[]
+  /** Optimistic-send idempotency key for the edited message. */
+  clientId?: string
+  /** Display name stamped as the sender, as on a normal send. */
+  senderName: string
+  pagePath?: string
+}
+
+export interface EditLatestMessageResult {
+  /** The edited message that replaces the original. */
+  message: Message
+  executionId: string
+  /** The original message and every reply row of its turn, now hidden. */
+  replacedMessageIds: string[]
+  /** Stream groups of the replaced reply, so clients can retire anything still on screen. */
+  replacedStreamGroupIds: string[]
+}
+
+/** The response groups a turn delivered through `sessionEntryId` uses: `<execution>:session:<entry>:<n>`. */
+function replyGroupPrefix(executionId: string, sessionEntryId: string): string {
+  return sessionDeliveryStreamGroup(executionId, sessionEntryId, 0).replace(/0$/, '')
+}
+
+function likePrefix(prefix: string): string {
+  return `${prefix.replace(/[\\%_]/g, (match) => `\\${match}`)}%`
+}
+
+// Plain metadata accessors, so the planner can use the message indexes. The edit writes its markers
+// with `||`, which stores an object, so no legacy string-encoded row ever carries them.
+const notReplaced = notReplacedMessageSql
+
+/** Notices the runner keys to the reply group they belong to: a compaction, or the stop notice. */
+const REPLY_NOTICE_KINDS = ['compaction', 'interrupted'] as const
+
+/** Same-agent rows whose metadata places them in a reply group, or a notice keyed to it. */
+function inReplyGroup(prefix: string) {
+  return or(
+    sql`(${messages.metadata}->>'streamGroupId') LIKE ${likePrefix(prefix)}`,
+    ...REPLY_NOTICE_KINDS.map(
+      (kind) => sql`(${messages.metadata}->>'systemMessageKey') LIKE ${likePrefix(`${kind}:${prefix}`)}`
+    )
+  )!
+}
+
+interface EditTarget {
+  row: Message
+  executionId: string
+  sessionEntryId: string
+  consumedAt: string
+}
+
+/**
+ * Why `row` cannot be edited by `userId` now, or the facts the edit needs.
+ * Editable means: the caller's own chat message, received by the agent (not queued), not already
+ * replaced, delivered on its own (not in one session entry with other messages), and nothing but the
+ * agent's own reply entered the session after it. No turn other than the one it opened may be active.
+ */
+async function checkEditable(executor: DbExecutor, agentId: string, row: Message, userId: string): Promise<EditTarget> {
+  const metadata = (row.metadata ?? {}) as MessageMetadata
+  if (row.agentId !== agentId || row.role !== 'human') throw new MessageEditError('not_found', 'Message not found')
+  if (metadata.replacedAt) throw new MessageEditError('not_editable', 'This message was already replaced by an edit.')
+  if (metadata.source !== 'user_chat' || !metadata.sender?.userId)
+    throw new MessageEditError('not_editable', 'Only messages a person sent in this chat can be edited.')
+  if (metadata.sender.userId !== userId)
+    throw new MessageEditError('not_sender', 'Only the person who sent this message can edit it.')
+  const { executionId, sessionEntryId, consumedAt } = metadata
+  if (row.pending || !executionId || !sessionEntryId || !consumedAt)
+    throw new MessageEditError(
+      'not_editable',
+      'This message has not reached the agent yet. Queued messages can be canceled or switched instead.'
+    )
+
+  // Messages delivered in one batch share a session entry: rewinding to before it would drop the
+  // others from the agent's session (another person's message, or interrupts that joined an edit).
+  const [sharedEntry] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        ne(messages.id, row.id),
+        notReplaced,
+        sql`(${messages.metadata}->>'sessionEntryId') = ${sessionEntryId}`
+      )
+    )
+    .limit(1)
+  if (sharedEntry)
+    throw new MessageEditError(
+      'not_editable',
+      'This message reached the agent together with other messages, so editing it would remove them too.'
+    )
+
+  const prefix = replyGroupPrefix(executionId, sessionEntryId)
+  // Any other input that reached (or is reaching) the session after this message: a later message of
+  // anyone's, an inbox or monitor delivery, or a system notice. Queued rows (pending, unclaimed) are fine.
+  const [laterInput] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        ne(messages.id, row.id),
+        notReplaced,
+        or(
+          and(eq(messages.pending, false), gt(messages.createdAt, new Date(row.createdAt))),
+          and(
+            eq(messages.pending, false),
+            sql`(${messages.metadata}->>'consumedAt')::timestamptz > ${consumedAt}::timestamptz`
+          ),
+          and(eq(messages.pending, true), isNotNull(messages.injectedAt))
+        )
+      )
+    )
+    .limit(1)
+  if (laterInput)
+    throw new MessageEditError(
+      'not_editable',
+      'Only the latest message can be edited, and only before anything else reaches the agent.'
+    )
+  // Agent-side rows after this message that are not part of its reply (a restart notice and the
+  // resumed turn, a reset, a compaction outside the turn) mean the session holds more than the reply.
+  const [laterOther] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'assistant'),
+        notReplaced,
+        // Everything after its delivery was also written after it was sent: lets the index bound the scan.
+        gte(messages.createdAt, new Date(row.createdAt)),
+        sql`${messages.createdAt}::timestamptz > ${consumedAt}::timestamptz`,
+        // Ungrouped rows have NULL group metadata; without COALESCE the NOT would hide them.
+        sql`NOT COALESCE(${inReplyGroup(prefix)}, false)`
+      )
+    )
+    .limit(1)
+  if (laterOther)
+    throw new MessageEditError(
+      'not_editable',
+      'Something else reached the agent after this message, so it can no longer be edited.'
+    )
+  // Only the turn this message opened (or was delivered into) may be stopped for the edit. Another
+  // active turn (a scheduled or continued one, or one a newer message started) is not the edit's to stop.
+  const [otherTurn] = await executor
+    .select({ id: executions.id })
+    .from(executions)
+    .where(
+      and(
+        eq(executions.agentId, agentId),
+        inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
+        ne(executions.id, executionId)
+      )
+    )
+    .limit(1)
+  if (otherTurn)
+    throw new MessageEditError(
+      'agent_busy',
+      'The agent has started other work since this message, so it can no longer be edited.'
+    )
+  return { row, executionId, sessionEntryId, consumedAt }
+}
+
+async function loadTarget(executor: DbExecutor, agentId: string, messageId: string, lock = false) {
+  const query = executor
+    .select()
+    .from(messages)
+    .where(and(eq(messages.id, messageId), eq(messages.agentId, agentId)))
+    .limit(1)
+  const [row] = lock ? await query.for('update') : await query
+  if (!row) throw new MessageEditError('not_found', 'Message not found')
+  return mapMessage(row)
+}
+
+/**
+ * The result of an edit of `messageId` already accepted with `clientId`, so a retry after a lost
+ * response (a reconnect mid-edit) reports it instead of being refused as an edit of a replaced row.
+ */
+async function acceptedEdit(
+  agentId: string,
+  messageId: string,
+  clientId: string
+): Promise<EditLatestMessageResult | null> {
+  const [edited] = await db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        // Matches idx_messages_agent_client_id_unique.
+        sql`(${messages.metadata}->>'clientId') = ${clientId}`,
+        sql`(${messages.metadata}->'editOf'->>'messageId') = ${messageId}`
+      )
+    )
+    .limit(1)
+  const executionId = (edited?.metadata as MessageMetadata | null)?.executionId
+  if (!edited || !executionId) return null
+  const replaced = (
+    await db
+      .select()
+      .from(messages)
+      .where(
+        and(
+          eq(messages.agentId, agentId),
+          gte(messages.createdAt, new Date(edited.createdAt.getTime() - 24 * 60 * 60_000)),
+          sql`(${messages.metadata}->>'replacedByMessageId') = ${edited.id}`
+        )
+      )
+  ).map(mapMessage)
+  return {
+    message: mapMessage(edited),
+    executionId,
+    replacedMessageIds: replaced.map((message) => message.id),
+    replacedStreamGroupIds: [
+      ...new Set(
+        replaced.flatMap((message) => (message.metadata?.streamGroupId ? [message.metadata.streamGroupId] : []))
+      ),
+    ],
+  }
+}
+
+/** Claim the edit on the target row, or refuse a second edit still being applied. */
+async function beginEdit(agent: Agent, messageId: string, userId: string, token: string): Promise<EditTarget> {
+  return db.transaction(async (tx) => {
+    await acquireAgentQueueLock(tx, agent.id)
+    const row = await loadTarget(tx, agent.id, messageId, true)
+    // Every refusal that can be decided now is decided before anything is stopped. The sender check
+    // comes first, so nobody else learns that an edit is under way.
+    const target = await checkEditable(tx, agent.id, row, userId)
+    const inProgress = (row.metadata as MessageMetadata | null)?.editInProgress
+    if (inProgress && Date.now() - Date.parse(inProgress.startedAt) < MESSAGE_EDIT_IN_PROGRESS_MS)
+      throw new MessageEditError('edit_in_progress', 'This message is already being edited. Try again in a moment.')
+    await tx
+      .update(messages)
+      .set({
+        metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} || ${JSON.stringify({
+          editInProgress: { token, startedAt: new Date().toISOString() },
+        })}::jsonb`,
+      })
+      .where(eq(messages.id, row.id))
+    return target
+  })
+}
+
+async function abandonEdit(agentId: string, messageId: string, token: string): Promise<void> {
+  await db
+    .update(messages)
+    .set({ metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} - 'editInProgress'` })
+    .where(
+      and(
+        eq(messages.id, messageId),
+        eq(messages.agentId, agentId),
+        sql`${jsonbObjectRecovered(messages.metadata)}->'editInProgress'->>'token' = ${token}`
+      )
+    )
+    .catch((error) => log.warn(`Could not release the edit claim on message ${messageId}`, error))
+}
+
+/**
+ * Stop the turn the message opened, if it is still active, and wait for it to settle, as Send now
+ * does. Queued interrupts are taken back first, so the stop does not deliver them into the turn being
+ * replaced. Returns whether a turn was stopped. Any other active turn was refused before this.
+ */
+async function settleTargetTurn(
+  agent: Agent,
+  executionId: string,
+  settleTimeoutMs: number,
+  pollMs: number
+): Promise<boolean> {
+  const active = await agent.getActiveExecution()
+  if (!active || active.id !== executionId) return false
+  await active.requestStopWithSignal({ releaseQueuedInterrupts: true })
+  const deadline = Date.now() + settleTimeoutMs
+  await active.reload()
+  while (!active.isTerminal) {
+    if (Date.now() >= deadline)
+      throw new MessageEditError(
+        'stop_timeout',
+        'The reply was stopped, but the agent has not finished stopping yet, so the edit was not saved. Try the edit again in a moment.'
+      )
+    await new Promise((resolve) => setTimeout(resolve, pollMs))
+    await active.reload()
+  }
+  return true
+}
+
+/**
+ * Edit the latest message `input.userId` sent to `agent`.
+ * Serialized with execution admission: the edit is claimed under the agent's queue lock, the
+ * running reply is stopped, and the replacement commits under the same lock together with the new
+ * turn, so it cannot race a new execution, a queued delivery or a stop.
+ */
+export async function editLatestMessage(
+  agent: Agent,
+  messageId: string,
+  input: EditLatestMessageInput,
+  options: { settleTimeoutMs?: number; pollMs?: number } = {}
+): Promise<EditLatestMessageResult> {
+  if (input.clientId) {
+    const replay = await acceptedEdit(agent.id, messageId, input.clientId)
+    if (replay) {
+      if (replay.message.metadata?.sender?.userId !== input.userId)
+        throw new MessageEditError('not_sender', 'Only the person who sent this message can edit it.')
+      const sameImages =
+        JSON.stringify(replay.message.metadata?.imageIds ?? []) === JSON.stringify(input.imageIds ?? [])
+      // A retry must repeat the accepted request; different text under the same client ID is a conflict.
+      if (replay.message.content !== input.content || !sameImages) throw new ChatIdempotencyConflictError()
+      return replay
+    }
+  }
+  const token = crypto.randomUUID()
+  const claimed = await beginEdit(agent, messageId, input.userId, token)
+  let stopped = false
+  try {
+    stopped = await settleTargetTurn(
+      agent,
+      claimed.executionId,
+      options.settleTimeoutMs ?? 15_000,
+      options.pollMs ?? 250
+    )
+    await agent.validateFileAttachmentReferences(input.content)
+    const attachmentScope = input.imageIds?.length ? await resolveAttachmentScope(agent) : undefined
+    const afterCommit: Array<() => void | Promise<void>> = []
+
+    const result = await db.transaction(async (tx) => {
+      await maintenanceStore.readLocked(tx)
+      await acquireAgentQueueLock(tx, agent.id)
+      const row = await loadTarget(tx, agent.id, messageId, true)
+      if ((row.metadata as MessageMetadata | null)?.editInProgress?.token !== token)
+        throw new MessageEditError('edit_in_progress', 'This message is already being edited. Try again in a moment.')
+      const target = await checkEditable(tx, agent.id, row, input.userId)
+      const [active] = await tx
+        .select({ id: executions.id })
+        .from(executions)
+        .where(and(eq(executions.agentId, agent.id), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
+        .limit(1)
+      if (active) throw new MessageEditError('agent_busy', 'The agent started another turn, so the edit was not saved.')
+
+      const editOf = {
+        messageId: row.id,
+        sessionEntryId: target.sessionEntryId,
+        executionId: target.executionId,
+      }
+      const execution = await agent.queueExecutionInTransaction(
+        tx,
+        {
+          message: input.content,
+          imageIds: input.imageIds?.length ? input.imageIds : undefined,
+          metadata: {
+            source: 'user_chat',
+            sender: { userId: input.userId, name: input.senderName },
+            deliveryMode: 'steer',
+            editOf,
+            ...(input.clientId ? { clientId: input.clientId } : {}),
+            ...(input.pagePath ? { pagePath: input.pagePath } : {}),
+          },
+          attachmentActorUserId: input.userId,
+          attachmentScope,
+        },
+        afterCommit
+      )
+      const [edited] = await tx
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.agentId, agent.id),
+            eq(messages.role, 'human'),
+            // The new turn's opening row is pending and unclaimed: idx_messages_pending_uninjected.
+            eq(messages.pending, true),
+            isNull(messages.injectedAt),
+            sql`(${messages.metadata}->>'executionId') = ${execution.id}`
+          )
+        )
+        .limit(1)
+      if (!edited) throw new Error(`Edited message for execution ${execution.id} was not recorded`)
+      const edit = (edited.metadata as MessageMetadata | null)?.editOf
+      if (edit?.messageId !== row.id)
+        // An accepted retry of an earlier edit with this client ID: report it, change nothing.
+        throw new MessageEditError('not_editable', 'This client ID was already used for a different message.')
+
+      const prefix = replyGroupPrefix(target.executionId, target.sessionEntryId)
+      const replacement = JSON.stringify({ replacedAt: new Date().toISOString(), replacedByMessageId: edited.id })
+      const replaced = await tx
+        .update(messages)
+        .set({
+          metadata: sql<MessageMetadata>`(${jsonbObjectRecovered(messages.metadata)} - 'editInProgress') || ${replacement}::jsonb`,
+        })
+        .where(
+          and(
+            eq(messages.agentId, agent.id),
+            notReplaced,
+            or(
+              eq(messages.id, row.id),
+              and(
+                eq(messages.role, 'assistant'),
+                gte(messages.createdAt, new Date(row.createdAt)),
+                inReplyGroup(prefix)
+              )
+            )
+          )
+        )
+        .returning()
+      const replacedMessages = replaced.map(mapMessage)
+      afterCommit.push(() => {
+        for (const message of replacedMessages) eventEmitter.emit('message.updated', messageEventData(message))
+      })
+      const groups = new Set<string>()
+      for (const message of replacedMessages) {
+        const group = (message.metadata as MessageMetadata | null)?.streamGroupId
+        if (message.role === 'assistant' && group) groups.add(group)
+      }
+      if (target.row.metadata?.streamGroupId) groups.add(target.row.metadata.streamGroupId)
+      return {
+        message: mapMessage(edited),
+        executionId: execution.id,
+        replacedMessageIds: replacedMessages.map((message) => message.id),
+        replacedStreamGroupIds: [...groups],
+      }
+    })
+    for (const emit of afterCommit) await emit()
+    return result
+  } catch (error) {
+    await abandonEdit(agent.id, messageId, token)
+    // Say what already happened: the reply is stopped even though the edit was not saved.
+    if (stopped && error instanceof MessageEditError && (error.code === 'not_editable' || error.code === 'agent_busy'))
+      throw new MessageEditError(error.code, `The reply was stopped, but the edit was not saved. ${error.message}`)
+    throw error
+  }
+}

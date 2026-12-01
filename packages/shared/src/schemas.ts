@@ -63,6 +63,18 @@ export const chatRequestSchema = z
     message: 'Message content or an image attachment is required',
   })
 
+/**
+ * `POST /api/agents/:id/messages/:messageId/edit`: the edited text and the edited message's images
+ * (originals the person kept plus new uploads). The original's attachments are not re-uploaded.
+ */
+export const messageEditRequestSchema = z.object({
+  content: z.string(),
+  imageIds: z.array(z.uuid()).max(MAX_IMAGE_ATTACHMENTS_PER_MESSAGE).optional(),
+  clientId: z.string().max(128).optional(),
+  pagePath: chatPagePathSchema.optional(),
+})
+export type MessageEditRequest = z.infer<typeof messageEditRequestSchema>
+
 // Squad schemas
 export const squadStatusSchema = z.enum(['active', 'paused', 'archived'])
 

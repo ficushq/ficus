@@ -260,6 +260,20 @@ export interface MessageMetadata {
   clientId?: string
   /** ISO timestamp of when the agent run consumed this human message (stopped being pending). */
   consumedAt?: string
+  /**
+   * Server-owned. Set when an edit of the latest message replaced this row: the original message and
+   * every reply row of its turn. Replaced rows stay stored but are hidden from chat history.
+   */
+  replacedAt?: string
+  /** Server-owned: the edited message that replaced this row. */
+  replacedByMessageId?: string
+  /**
+   * Server-owned, on an edited message: the message it replaces and where that message entered the
+   * agent's session. The runner rewinds the session to just before that entry before delivering it.
+   */
+  editOf?: { messageId: string; sessionEntryId: string; executionId: string }
+  /** Server-owned claim while an edit of this message is being applied; a second edit is refused. */
+  editInProgress?: { token: string; startedAt: string }
 }
 
 export type StreamEvent =

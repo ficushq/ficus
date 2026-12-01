@@ -8,6 +8,7 @@ import type {
   DeliverySuggestion,
   ExecutionStatus,
   Message,
+  MessageEditRequest,
   MessageSearchResponse,
   MessageSearchScope,
 } from '@ficus/shared'
@@ -23,6 +24,16 @@ export interface MessagesResponse {
     newestId?: string
     nextCursor?: string
   }
+}
+
+export interface MessageEditResponse {
+  /** The edited message, shown in place of the original. */
+  message: Message
+  executionId: string
+  /** The original message and every reply row of its turn, now hidden from history. */
+  replacedMessageIds: string[]
+  /** Stream groups of the replaced reply; retire them so nothing of it stays on screen. */
+  replacedStreamGroupIds: string[]
 }
 
 export type AgentStreamCallbacks = SSECallbacks & { onReconnect?: () => void; onDisconnect?: () => void }
@@ -285,6 +296,15 @@ export function agentsResource(t: Transport) {
       operation: 'cancel' | DeliveryMode
     ): Promise<{ success: boolean }> =>
       t.request(`/agents/${agentId}/messages/${messageId}/queue`, { method: 'POST', body: { operation } }),
+    /**
+     * Edit the caller's latest message: stops its reply if it is still running, hides the original
+     * and its reply, and answers the edited text in a new turn. Queued messages are untouched.
+     * `imageIds` is the edited message's full image set (kept originals plus new uploads).
+     * Refusals throw with the API's `code`: `not_editable`, `not_sender`, `edit_in_progress`,
+     * `stop_timeout` or `agent_busy`.
+     */
+    editMessage: (agentId: string, messageId: string, edit: MessageEditRequest): Promise<MessageEditResponse> =>
+      t.request(`/agents/${agentId}/messages/${messageId}/edit`, { method: 'POST', body: edit }),
     // Stop the running turn and deliver every queued interrupt in a new one.
     sendQueuedNow: (agentId: string): Promise<{ success: boolean; code: 'started' | 'already_starting' }> =>
       t.request(`/agents/${agentId}/send-now`, { method: 'POST' }),

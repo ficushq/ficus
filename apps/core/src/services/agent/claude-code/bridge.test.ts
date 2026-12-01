@@ -549,6 +549,61 @@ test('a history Claude Code never saw starts a fresh session seeded with the tra
   expect((await out.result()).stopReason).toBe('stop')
 })
 
+describe('an edited latest message', () => {
+  // pi rewinds its session to before the original message, so the conversation no longer ends with
+  // the reply Claude Code last gave. That is not a continuation: Claude Code must start over from
+  // pi's transcript, or it would still hold the original message and its reply.
+  async function originalTurn(
+    stream: ReturnType<typeof harness>['stream'],
+    processes: FakeClaude[],
+    sessionId: string
+  ) {
+    const first = stream(model, context([user('hi')]), { sessionId })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...textResponse('msg_1', 'hello'))
+    const reply = (await first.result()) as AssistantMessage
+    const second = stream(model, context([user('hi'), reply, user('original question')]), { sessionId })
+    await processes[0]!.nextPrompt(2)
+    processes[0]!.emit(...textResponse('msg_2', 'original answer'))
+    await second.result()
+    return reply
+  }
+
+  test('re-seeds a fresh Claude Code session without the original turn', async () => {
+    const { stream, processes } = harness()
+    const reply = await originalTurn(stream, processes, 's-edit')
+
+    const edited = stream(model, context([user('hi'), reply, user('edited question')]), { sessionId: 's-edit' })
+    expect(processes).toHaveLength(2)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).toContain('<user>\nhi\n</user>')
+    expect(transcript.text).toContain('<assistant>\nhello\n</assistant>')
+    expect(transcript.text).not.toContain('original')
+    expect(latest).toEqual({ type: 'text', text: 'edited question' })
+    claude.emit(...textResponse('msg_3', 'edited answer'))
+    expect((await edited.result()).stopReason).toBe('stop')
+  })
+
+  test('does not resume the saved session after a restart either', async () => {
+    const before = harness()
+    const reply = await originalTurn(before.stream, before.processes, 's-edit-restart')
+
+    const after = harness(before.stateDir)
+    const edited = after.stream(model, context([user('hi'), reply, user('edited question')]), {
+      sessionId: 's-edit-restart',
+    })
+    const claude = after.processes[0]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).not.toContain('original')
+    expect(latest).toEqual({ type: 'text', text: 'edited question' })
+    claude.emit(...textResponse('msg_3', 'edited answer'))
+    expect((await edited.result()).stopReason).toBe('stop')
+  })
+})
+
 test('abort interrupts Claude Code and ends the turn as aborted', async () => {
   const { stream, processes } = harness()
   const controller = new AbortController()
