@@ -556,7 +556,10 @@ export class InboxMessage
       senderAgentId: input.senderId ?? null,
       ...(fleetAlert ? { source: 'fleet-alert' as const, ...(fleetSquadId ? { squadId: fleetSquadId } : {}) } : {}),
       ...(assistantActivity?.update && shouldPushAssistantUpdate(assistantActivity.update)
-        ? { assistantPush: true as const }
+        ? {
+            assistantPush: true as const,
+            ...(assistantActivity.taskId ? { assistantTaskId: assistantActivity.taskId } : {}),
+          }
         : {}),
     })
     if (assistantActivity)

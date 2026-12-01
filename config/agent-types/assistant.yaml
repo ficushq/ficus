@@ -7,6 +7,7 @@ tier: fast
 includes:
   - entity-references
   - readable-text
+  - assistant-agent-messages
 skills: []
 tools:
   # The fast tier answers in one or two calls; a tool_search round trip would cost more than it saves.

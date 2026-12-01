@@ -774,6 +774,9 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'docker service environment: removes inherited caller context/TLS selectors' \
     "$(grep '^UnsetEnvironment=' "${DU}/docker.service.d/override.conf" || true)" \
     'UnsetEnvironment=DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH'
+  expect_eq 'docker first create: the daemon recovers a killed predecessor before it starts' \
+    "$(grep '^ExecStartPre=' "${DU}/docker.service.d/override.conf" || true)" \
+    "ExecStartPre=-/bin/bash /opt/ficus/bin/box-provision.sh --unix-user ${BOX} --recover-docker-state"
   expect_eq 'docker first create: docker.service is enabled' \
     "$(is_link_to "${DU}/default.target.wants/docker.service" "${DU}/docker.service")" yes
   expect_eq 'docker first create: the auto-started daemon is restarted onto the drop-in' "$(docker_verbs restart)" 1
@@ -813,6 +816,16 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   printf '[Service]\nExecStart=\nExecStart=/usr/bin/dockerd-rootless.sh --experimental\n' >"${DU}/docker.service.d/override.conf"
   docker_provision
   expect_eq 'docker legacy drop-in: converges and restarts once' "$(docker_verbs restart)" 1
+  # A box provisioned before the recovery hook existed gains it without a
+  # bounce: it only runs at the next daemon start.
+  sed -i '/^ExecStartPre=/d' "${DU}/docker.service.d/override.conf"
+  docker_provision
+  expect_eq 'docker recovery hook added: provision succeeds' "$PROV_RC" 0
+  expect_eq 'docker recovery hook added: running daemon is not restarted' "$(docker_verbs restart)" 0
+  expect_eq 'docker recovery hook added: hook is installed' \
+    "$(grep -c '^ExecStartPre=.*--recover-docker-state$' "${DU}/docker.service.d/override.conf")" 1
+  expect_eq 'docker recovery hook added: the manager reloads the drop-in' \
+    "$(grep -c "^systemctl --machine=${BOX}@.host --user daemon-reload$" "${R}/calls.log" || true)" 2
   expect_eq 'docker containment: persistent cap reload precedes linger/autostart' \
     "$(grep -E '^systemctl daemon-reload$|^loginctl enable-linger|^setuptool' "${R}/calls.log" | head -n1)" \
     'systemctl daemon-reload'
@@ -852,6 +865,147 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
     "$(( $(docker_verbs stop) + $(docker_verbs disable) ))" 0
   expect_eq 'docker reload disconnect: daemon still running' \
     "$([[ -f ${R}/fakedb/active-docker.service ]] && echo yes || echo no)" yes
+  rm -rf "${R}"
+
+  # -- rootless Docker recovery after a killed daemon -------------------------
+  # docker.service's ExecStartPre, run as the box user, against real processes
+  # standing in for container inits. /proc and the cgroup tree are fixtures
+  # under FICUS_HOST_ROOT: each fake /proc/<pid>/stat links to the real one, so
+  # a process that exits disappears from both.
+  make_host
+  RU=$(/usr/bin/id -u)
+  H="${R}/home/${BOX}"
+  printf '%s:x:%s:%s::%s:/bin/bash\n' "${BOX}" "${RU}" "${RU}" "${H}" >>"${R}/fakedb/passwd"
+  ST="${R}/run/user/${RU}/docker/runtime-runc/moby"
+  DATA="${H}/.local/share/docker"
+  SCOPES="/user.slice/user-${RU}.slice/user@${RU}.service/ficus.slice/ficus-docker.slice"
+  mkdir -p "${ST}" "${DATA}/volumes/db/_data" "${DATA}/image/overlay2" "${DATA}/containers"
+  printf 'rows\n' >"${DATA}/volumes/db/_data/table"
+  printf 'layers\n' >"${DATA}/image/overlay2/repositories.json"
+  FIXTURE_PIDS=()
+  cid() { printf '%s' "$1" | sha256sum | cut -c1-64; }
+  spawn() { # BASH_BODY → pid of a detached process running it
+    bash -c "$1" </dev/null >/dev/null 2>&1 &
+    LAST_PID=$!
+    # Not a job: the shell still reaps it, without a "Killed" notice.
+    disown "${LAST_PID}"
+    FIXTURE_PIDS+=("${LAST_PID}")
+  }
+  # NAME PID CGROUP [START_OFFSET] [STOP_SIGNAL]: a runc state dir for container
+  # NAME whose init is PID, as runc records it, plus the init's fake /proc entry.
+  container() {
+    local id pid=$2 start
+    id=$(cid "$1")
+    mkdir -p "${ST}/${id}" "${R}/proc/${pid}" "${R}/sys/fs/cgroup$3" "${DATA}/containers/${id}"
+    ln -sfn "/proc/${pid}/stat" "${R}/proc/${pid}/stat"
+    printf '0::%s\n' "$3" >"${R}/proc/${pid}/cgroup"
+    start=$(awk '{ sub(/.*\) /, ""); print $20 }' "/proc/${pid}/stat" 2>/dev/null || echo 1)
+    printf '{"id":"%s","init_process_pid":%s,"init_process_start":%s,"created":"2026-11-30T02:00:00Z"}' \
+      "${id}" "${pid}" "$((start + ${4:-0}))" >"${ST}/${id}/state.json"
+    printf '{"ID":"%s","Config":{"StopSignal":"%s"},"State":{"Running":true}}' \
+      "${id}" "${5:-}" >"${DATA}/containers/${id}/config.v2.json"
+  }
+  alive() { # PID → yes while it runs (a zombie has exited)
+    local st
+    st=$(awk '{ sub(/.*\) /, ""); print $1 }' "/proc/$1/stat" 2>/dev/null) || st=''
+    [ -n "${st}" ] && [ "${st}" != Z ] && echo yes || echo no
+  }
+  has_state() { [ -e "${ST}/$(cid "$1")" ] && echo yes || echo no; }
+  recover() {
+    RECOVER_RC=0
+    : >"${R}/calls.log"
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" STUB_CALLER_UID="${RU}" \
+      STUB_CALLER_NAME="${BOX}" FICUS_DOCKER_RECOVERY_GRACE_SECONDS=1 \
+      bash "${TARGET}" --unix-user "${BOX}" --recover-docker-state \
+      >"${R}/stdout.log" 2>"${R}/stderr.log" || RECOVER_RC=$?
+  }
+  data_snapshot() { (cd "${DATA}" && find . -type f -exec sha256sum {} + | sort -k2); }
+
+  # An orphan that stops on SIGTERM, like most services.
+  spawn 'trap "exit 0" TERM; while :; do sleep 0.05; done'
+  polite=${LAST_PID}
+  container polite "${polite}" "${SCOPES}/docker-$(cid polite).scope"
+  # One that ignores SIGTERM and has to be killed.
+  spawn 'trap "" TERM; while :; do sleep 0.05; done'
+  stubborn=${LAST_PID}
+  container stubborn "${stubborn}" "${SCOPES}/docker-$(cid stubborn).scope"
+  # One whose image names its own stop signal (postgres uses SIGINT; a
+  # background test process cannot trap SIGINT, so this uses SIGUSR1).
+  spawn 'trap "" TERM; trap "exit 0" USR1; while :; do sleep 0.05; done'
+  custom=${LAST_PID}
+  container custom "${custom}" "${SCOPES}/docker-$(cid custom).scope" 0 SIGUSR1
+  # A container that died with the daemon: only its state is left.
+  spawn 'exit 0'
+  dead=${LAST_PID}
+  while [ "$(alive "${dead}")" = yes ]; do sleep 0.05; done
+  container dead "${dead}" "${SCOPES}/docker-$(cid dead).scope"
+  # The recorded PID now belongs to an unrelated process (start time differs).
+  spawn 'trap "exit 0" TERM; while :; do sleep 0.05; done'
+  reused=${LAST_PID}
+  container reused "${reused}" "${SCOPES}/docker-$(cid reused).scope" 7
+  # The recorded process is alive but not in that container's scope.
+  spawn 'trap "exit 0" TERM; while :; do sleep 0.05; done'
+  foreign=${LAST_PID}
+  container foreign "${foreign}" "${SCOPES}/docker-$(cid other).scope"
+  # Entries that are not a container's state dir are not ours.
+  mkdir -p "${ST}/not-a-container" "${R}/elsewhere"
+  printf 'keep\n' >"${R}/elsewhere/state.json"
+  ln -s "${R}/elsewhere" "${ST}/$(cid linked)"
+  before_data=$(data_snapshot)
+
+  # A daemon of this box still running: nothing is touched.
+  spawn 'trap "exit 0" TERM; while :; do sleep 0.05; done'
+  daemon=${LAST_PID}
+  mkdir -p "${R}/proc/${daemon}"
+  printf 'dockerd\n' >"${R}/proc/${daemon}/comm"
+  printf '%s\n' "${daemon}" >"${R}/run/user/${RU}/docker.pid"
+  recover
+  expect_eq 'docker recovery with a live daemon: exits cleanly' "${RECOVER_RC}" 0
+  expect_eq 'docker recovery with a live daemon: no container is signalled' \
+    "$(alive "${polite}") $(alive "${stubborn}") $(alive "${custom}")" 'yes yes yes'
+  expect_eq 'docker recovery with a live daemon: all runtime state kept' \
+    "$(has_state polite) $(has_state dead) $(has_state reused)" 'yes yes yes'
+  expect_eq 'docker recovery with a live daemon: says why' \
+    "$(grep -c "dockerd ${daemon} is still running" "${R}/stderr.log" || true)" 1
+
+  # The daemon was killed: its pidfile names a dead process.
+  kill "${daemon}" 2>/dev/null || true
+  while [ "$(alive "${daemon}")" = yes ]; do sleep 0.05; done
+  rm -rf "${R}/proc/${daemon}"
+  recover
+  expect_eq 'docker recovery: exits cleanly' "${RECOVER_RC}" 0
+  expect_eq 'docker recovery: orphan stopped with SIGTERM' "$(alive "${polite}")" no
+  expect_eq 'docker recovery: orphan ignoring SIGTERM is killed after the grace period' "$(alive "${stubborn}")" no
+  expect_eq 'docker recovery: the whole scope is killed, not only its init' \
+    "$(cat "${R}/sys/fs/cgroup${SCOPES}/docker-$(cid stubborn).scope/cgroup.kill" 2>/dev/null)" 1
+  expect_eq 'docker recovery: orphan stopped with its configured stop signal' "$(alive "${custom}")" no
+  expect_eq 'docker recovery: a configured stop signal is used, not SIGTERM' \
+    "$(grep -c "$(cid custom | cut -c1-12) (init ${custom}, SIGUSR1)" "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery: a stopped orphan is not killed' \
+    "$([ -e "${R}/sys/fs/cgroup${SCOPES}/docker-$(cid polite).scope/cgroup.kill" ] && echo yes || echo no)" no
+  expect_eq 'docker recovery: a reused PID is never signalled' "$(alive "${reused}")" yes
+  expect_eq 'docker recovery: a process outside the container scope is never signalled' "$(alive "${foreign}")" yes
+  expect_eq 'docker recovery: stale state of stopped, dead and reused containers removed' \
+    "$(has_state polite) $(has_state stubborn) $(has_state custom) $(has_state dead) $(has_state reused)" \
+    'no no no no no'
+  expect_eq 'docker recovery: state of a live process outside its scope is kept' "$(has_state foreign)" yes
+  expect_eq 'docker recovery: unrelated entries and symlink targets untouched' \
+    "$([ -d "${ST}/not-a-container" ] && [ -L "${ST}/$(cid linked)" ] && cat "${R}/elsewhere/state.json")" keep
+  expect_eq 'docker recovery: images, volumes and container configs untouched' "$(data_snapshot)" "${before_data}"
+  expect_eq 'docker recovery: starts nothing and calls no service manager' "$(cat "${R}/calls.log")" ''
+
+  # A second run (the next restart) finds nothing more to do.
+  recover
+  expect_eq 'docker recovery rerun: exits cleanly' "${RECOVER_RC}" 0
+  expect_eq 'docker recovery rerun: only the kept container is reported' \
+    "$(grep -c 'docker recovery:' "${R}/stderr.log" || true)" 2
+  for pid in "${FIXTURE_PIDS[@]}"; do kill -9 "${pid}" 2>/dev/null || true; done
+
+  # Without any runtime state (a fresh box, or a clean stop) it is a no-op.
+  rm -rf "${R}/run"
+  recover
+  expect_eq 'docker recovery without state: exits cleanly and silently' \
+    "${RECOVER_RC} $(wc -c <"${R}/stderr.log" | tr -d ' ')" '0 0'
   rm -rf "${R}"
 
   # Negative cases exercise the real provision path against fake readbacks.

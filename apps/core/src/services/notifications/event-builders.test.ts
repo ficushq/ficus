@@ -385,6 +385,12 @@ describe('notification event builders', () => {
     expect(event).toEqual({
       type: 'inbox.messageReceived',
       messageId: 'm-assistant',
+      // No attributed task: the destination still names the conversation.
+      assistantDestination: {
+        destination: 'assistant',
+        destinationVersion: 1,
+        assistantConversationId: conversationId,
+      },
       title: 'Assistant update',
       body: 'A task has an update. Open Assistant to view it.',
       url: `https://ficus.example/app/?chat=open&assistantConversation=${conversationId}`,
@@ -393,6 +399,100 @@ describe('notification event builders', () => {
     expect(JSON.stringify(event)).not.toContain('sk-not-really')
     expect(event?.agentId).toBeUndefined()
     expect(event?.squadId).toBeUndefined()
+  })
+
+  test('needs-input, completed and failed Assistant pushes name the conversation, task and update, never the text', async () => {
+    process.env.APP_URL = 'https://ficus.example'
+    const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
+    const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
+    const messageId = '0f8fad5b-d9cb-469f-a165-70867728950e'
+    for (const status of ['needs-input', 'completed', 'failed'] as const) {
+      const find = spyOn(InboxMessage, 'find').mockResolvedValue({
+        id: messageId,
+        recipientType: 'voice_assistant',
+        recipientId: `assistant:${conversationId}`,
+        senderType: 'agent',
+        senderId: 'a1',
+        subject: 'Private subject',
+        content: 'Should I refund order 4417 to the card ending 0042?',
+        metadata: { sender: { squadId: 's1' }, inReplyTo: 'r1', assistantTaskStatus: status },
+      } as any)
+      try {
+        // The projection that decided the push carries the task in the event data.
+        const event = await buildNotificationEvent('inbox.messageReceived', {
+          messageId,
+          recipientType: 'voice_assistant',
+          recipientId: `assistant:${conversationId}`,
+          assistantPush: true,
+          assistantTaskId: taskId,
+        })
+        expect(event).toMatchObject({
+          messageId,
+          assistantDestination: {
+            destination: 'assistant',
+            destinationVersion: 1,
+            assistantConversationId: conversationId,
+            assistantTaskId: taskId,
+          },
+          title: 'Assistant update',
+          body: 'A task has an update. Open Assistant to view it.',
+          // Older app builds keep using the conversation URL.
+          url: `https://ficus.example/?chat=open&assistantConversation=${conversationId}`,
+        })
+        const serialized = JSON.stringify(event)
+        for (const text of ['refund', '4417', '0042', 'Private subject']) expect(serialized).not.toContain(text)
+      } finally {
+        find.mockRestore()
+      }
+    }
+  })
+
+  test('the Assistant task falls back to server-owned metadata and ignores a malformed task id', async () => {
+    const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
+    const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
+    const message = (metadata: Record<string, unknown>) =>
+      ({
+        id: 'm-system',
+        recipientType: 'voice_assistant',
+        recipientId: `assistant:${conversationId}`,
+        senderType: 'system',
+        senderId: null,
+        subject: 'Task cancelled',
+        content: 'Squad archived',
+        metadata,
+      }) as any
+    track(spyOn(InboxMessage, 'find').mockResolvedValueOnce(message({ assistantTaskId: taskId })))
+    expect(
+      (await buildNotificationEvent('inbox.messageReceived', { messageId: 'm-system' }))?.assistantDestination
+    ).toEqual({
+      destination: 'assistant',
+      destinationVersion: 1,
+      assistantConversationId: conversationId,
+      assistantTaskId: taskId,
+    })
+    spies.pop()?.mockRestore()
+    track(spyOn(InboxMessage, 'find').mockResolvedValueOnce(message({ assistantTaskId: 'not a task' })))
+    expect(
+      (await buildNotificationEvent('inbox.messageReceived', { messageId: 'm-system', assistantTaskId: 'nope' }))
+        ?.assistantDestination
+    ).toEqual({ destination: 'assistant', destinationVersion: 1, assistantConversationId: conversationId })
+  })
+
+  test('inbox pushes outside saved Assistant conversations carry no Assistant destination', async () => {
+    track(
+      spyOn(InboxMessage, 'find').mockResolvedValue({
+        id: 'm-user',
+        recipientType: 'user',
+        recipientId: 'u1',
+        senderType: 'agent',
+        senderId: 'a1',
+        subject: 'Hi',
+        content: 'Hello',
+        metadata: { sender: { squadId: 's1' } },
+      } as any)
+    )
+    const event = await buildNotificationEvent('inbox.messageReceived', { messageId: 'm-user' })
+    expect(event?.assistantDestination).toBeUndefined()
   })
 
   test('copies exact Action Center targets only from trusted system inbox metadata', async () => {

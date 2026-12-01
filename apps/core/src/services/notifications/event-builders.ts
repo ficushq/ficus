@@ -8,6 +8,9 @@ import {
   typeFirstAgentLabel,
   workStreamTitle,
 } from '@ficus/shared'
+import { assistantPushDestination } from '@ficus/shared/push-relay'
+import { z } from 'zod'
+import { ASSISTANT_TASK_ID_KEY } from '../assistant-activity/project'
 import { eq } from 'drizzle-orm'
 import { agentQuestionWorkStreamOrigins } from '../../db/schema'
 import type { NotificationEvent } from '../../channels/provider'
@@ -308,9 +311,15 @@ export const eventBuilders: Record<string, EventBuilder> = {
     const assistantConversationId =
       message.recipientType === 'voice_assistant' ? parseAssistantInboxConversationId(message.recipientId) : null
     if (assistantConversationId) {
+      // The task comes from the projection that decided this push (event data), or from
+      // server-owned metadata on system-authored updates. Identifiers only, never content.
+      const taskId = [data.assistantTaskId, message.metadata?.[ASSISTANT_TASK_ID_KEY]].find(
+        (value): value is string => z.uuid().safeParse(value).success
+      )
       return {
         type: 'inbox.messageReceived',
         messageId: message.id,
+        assistantDestination: assistantPushDestination(assistantConversationId, taskId),
         title: 'Assistant update',
         body: 'A task has an update. Open Assistant to view it.',
         url: buildUrl(assistantConversationPath(assistantConversationId)),
