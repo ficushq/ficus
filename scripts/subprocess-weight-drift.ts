@@ -14,6 +14,19 @@ import type { FileTiming } from './test-runner'
 export const WEIGHT_DRIFT_MIN_SECONDS = 15
 export const WEIGHT_DRIFT_MIN_RATIO = 2
 
+/**
+ * A passing file is also flagged, whatever the ratio, when it runs at least this
+ * many seconds OVER its weight. The ratio alone lets a heavy file get far slower
+ * before warning (feedback-routing, weighted 103s, would need 206s: nearly all
+ * of the 110s headroom the 320s shard gate keeps). Weights are p90s, so in
+ * 5,408 passing per-file samples from 80 main runs (2026-11-27 to 2026-12-01)
+ * the largest excess was 10s (feedback-routing at 113s); 30s leaves three times
+ * that margin and still warns while about 80s of the headroom remains. Only the
+ * slower direction: an overweighted file wastes headroom but cannot hit the
+ * deadline.
+ */
+export const WEIGHT_DRIFT_MAX_SLOWER_SECONDS = 30
+
 const WEIGHT_TABLE = 'scripts/subprocess-shard-seconds.ts'
 
 export type WeightDrift = {
@@ -43,8 +56,9 @@ export function subprocessWeightDrift(
     const measuredSeconds = timing.durationMs / 1000
     const larger = Math.max(weightSeconds, measuredSeconds)
     const smaller = Math.min(weightSeconds, measuredSeconds)
-    if (larger - smaller >= WEIGHT_DRIFT_MIN_SECONDS && larger >= smaller * WEIGHT_DRIFT_MIN_RATIO)
-      drifts.push({ file, weightSeconds, measuredSeconds, listed })
+    const farApart = larger - smaller >= WEIGHT_DRIFT_MIN_SECONDS && larger >= smaller * WEIGHT_DRIFT_MIN_RATIO
+    const muchSlower = measuredSeconds - weightSeconds >= WEIGHT_DRIFT_MAX_SLOWER_SECONDS
+    if (farApart || muchSlower) drifts.push({ file, weightSeconds, measuredSeconds, listed })
   }
   return drifts.sort(
     (a, b) =>
@@ -68,13 +82,21 @@ function describe({ file, weightSeconds, measuredSeconds, listed }: WeightDrift)
  * balance the shards, and a stale weight is fixed by updating the table.
  */
 export function weightDriftReport(drifts: readonly WeightDrift[]): { lines: string[]; annotations: string[] } {
-  const rule = `${WEIGHT_DRIFT_MIN_SECONDS}s and ${WEIGHT_DRIFT_MIN_RATIO}x`
+  const ratioRule = `${WEIGHT_DRIFT_MIN_SECONDS}s and ${WEIGHT_DRIFT_MIN_RATIO}x`
+  const slowerRule = `${WEIGHT_DRIFT_MAX_SLOWER_SECONDS}s`
   if (drifts.length === 0)
-    return { lines: ['', `Shard weights: no passing file differs from its weight by ${rule}.`], annotations: [] }
+    return {
+      lines: [
+        '',
+        `Shard weights: no passing file differs from its weight by ${ratioRule} or runs ${slowerRule} over it.`,
+      ],
+      annotations: [],
+    }
   return {
     lines: [
       '',
-      `WARNING: shard weight drift (warning only; flags passing files whose time and weight differ by ${rule})`,
+      `WARNING: shard weight drift (warning only; flags passing files whose time and weight differ by ${ratioRule}, ` +
+        `or that run ${slowerRule} over their weight)`,
       ...drifts.map((drift) => `WARNING ${describe(drift)}`),
     ],
     annotations: drifts.map(

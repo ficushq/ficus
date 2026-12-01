@@ -168,7 +168,18 @@ job shows a matching warning annotation. A new file left at the default warns
 once it takes 25 seconds. The rule is in `scripts/subprocess-weight-drift.ts`;
 replaying 1,617 passing per-file samples from 25 main runs (2026-12-01), it
 flagged none, while a factor of 1.5 already flagged routine variance in the
-slowest file. The warning never fails the lane. If a file keeps warning on main,
+slowest file.
+
+The ratio alone lets a heavy file get much slower before it warns: the
+103-second `feedback-routing.test.ts` would need 206 seconds, nearly all of the
+110 seconds of headroom. So a passing file also warns, whatever the ratio, when
+it runs at least 30 seconds over its weight. This rule only looks at the slower
+direction, because an overweighted file wastes headroom but cannot push a shard
+past the deadline. The weights are p90s, so across 5,408 passing per-file
+samples from 80 main runs (2026-11-27 to 2026-12-01) no file ran more than 10
+seconds over its weight (`feedback-routing.test.ts` at 113 seconds); 30 seconds
+keeps three times that margin and still warns with about 80 seconds of headroom
+left. The warning never fails the lane. If a file keeps warning on main,
 refresh its weight as above; the 320-second headroom gate then checks the new split.
 
 The third shard was added in December 2026. Replaying 77 complete main runs
