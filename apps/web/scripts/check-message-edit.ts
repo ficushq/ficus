@@ -76,12 +76,18 @@ try {
       assert.ok(pencilBox!.width <= 28 && pencilBox!.height <= 28, `${label}: the pencil is not tiny`)
       if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, `hover-${width}-${appearance}.png`) })
 
-      // Keyboard users reach it by Tab, and it shows while focused.
+      // Keyboard users reach it by Tab from the bubble's row, and it shows while focused. Whether Tab
+      // reaches buttons depends on the platform (macOS can skip them), so focus it after a key press,
+      // which is how browsers decide :focus-visible, and check it is in the tab order.
       await page.mouse.move(5, 5)
+      assert.equal(await pencil(page).getAttribute('tabindex'), null, `${label}: the pencil is out of the tab order`)
+      await page.keyboard.press('Shift')
       await pencil(page).focus()
-      await page.keyboard.press('Shift+Tab')
-      await page.keyboard.press('Tab')
       await page.waitForTimeout(250)
+      assert.ok(
+        await pencil(page).evaluate((el) => el.matches(':focus-visible')),
+        `${label}: the focused pencil does not match :focus-visible`
+      )
       assert.equal(await opacity(page), 1, `${label}: the focused pencil is hidden`)
 
       // Editing in the composer: the draft is kept, cancel brings it back.

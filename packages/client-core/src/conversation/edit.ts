@@ -5,7 +5,7 @@
  * The server is the authority (`POST /api/agents/:id/messages/:messageId/edit` refuses anything
  * else); these helpers decide only where the edit control is shown.
  */
-import type { Message, MessageEditRequest } from '@ficus/shared'
+import { messageSortAt, type Message, type MessageEditRequest } from '@ficus/shared'
 
 /** Whether an edit replaced `message`. Replaced rows stay stored but are hidden from chat history. */
 export function isReplacedMessage(message: Pick<Message, 'metadata'>): boolean {
@@ -19,10 +19,14 @@ function replyGroupPrefix(message: Pick<Message, 'metadata'>): string | null {
   return executionId && entryId ? `${executionId}:session:${entryId}:` : null
 }
 
+/** Notices the runner keys to the reply group they belong to: a compaction, or the stop notice. */
+const REPLY_NOTICE_KINDS = ['compaction', 'interrupted']
+
 function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
+  const key = message.metadata?.systemMessageKey
   return Boolean(
     message.metadata?.streamGroupId?.startsWith(prefix) ||
-    message.metadata?.systemMessageKey?.startsWith(`compaction:${prefix}`)
+    (key && REPLY_NOTICE_KINDS.some((kind) => key.startsWith(`${kind}:${prefix}`)))
   )
 }
 
@@ -30,15 +34,17 @@ function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
  * The ID of the message `userId` may edit in this conversation, or null.
  *
  * Editable is the latest message the agent has received (queued messages do not count), when the
- * user sent it in this chat and nothing but the agent's own reply followed it: no other person's
- * message, inbox or monitor delivery, or system notice. `messages` is the loaded history in any
- * order; replaced rows are ignored.
+ * user sent it in this chat, it reached the agent on its own (not in one delivery with other
+ * messages), and nothing but the agent's own reply followed it: no other person's message, inbox or
+ * monitor delivery, or system notice. `messages` is the loaded history in any order; replaced rows
+ * are ignored. Mirrors the server's rules, which decide.
  */
 export function editableMessageId(messages: readonly Message[], userId: string | null | undefined): string | null {
   if (!userId) return null
   const visible = messages
     .filter((message) => !isReplacedMessage(message))
-    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+    // Chat order: delivered messages sort by when the agent received them.
+    .sort((a, b) => messageSortAt(a) - messageSortAt(b))
   let latest: Message | undefined
   for (let index = visible.length - 1; index >= 0; index--) {
     const message = visible[index]!
@@ -52,10 +58,17 @@ export function editableMessageId(messages: readonly Message[], userId: string |
   }
   if (!latest) return null
   if (latest.metadata?.source !== 'user_chat' || latest.metadata.sender?.userId !== userId) return null
-  if (!latest.metadata.consumedAt) return null
+  const consumedAt = latest.metadata.consumedAt
+  if (!consumedAt) return null
   const prefix = replyGroupPrefix(latest)
   if (!prefix) return null
-  const after = new Date(latest.createdAt).getTime()
+  const entry = latest.metadata.sessionEntryId
+  const sharedEntry = visible.some(
+    (message) => message.id !== latest.id && message.role === 'human' && message.metadata?.sessionEntryId === entry
+  )
+  if (sharedEntry) return null
+  // Like the server: anything the agent wrote after it received the message that is not its reply.
+  const after = Date.parse(consumedAt)
   const otherOutput = visible.some(
     (message) =>
       message.role === 'assistant' && new Date(message.createdAt).getTime() > after && !inReply(message, prefix)

@@ -101,6 +101,46 @@ describe('editableMessageId', () => {
     expect(editableMessageId([...first, ...second], me)).toBe('human-second')
   })
 
+  test('counts the stop notice of its reply as part of the reply', () => {
+    const [question, reply] = turn('question')
+    const notice = message('assistant', '[System] Agent was interrupted.', {
+      systemMessageKey: `interrupted:${reply!.metadata!.streamGroupId!.replace(/1$/, '')}1`,
+    })
+    expect(editableMessageId([question!, reply!, notice], me)).toBe('human-question')
+  })
+
+  test('is nothing when it reached the agent in one delivery with another message', () => {
+    const [mine, reply] = turn('mine')
+    const theirs = message('human', 'theirs', {
+      ...mine!.metadata,
+      sender: { userId: 'user-other', name: 'Other' },
+    })
+    expect(editableMessageId([mine!, theirs, reply!], me)).toBeNull()
+  })
+
+  test('is editable when it was sent during a running turn and delivered later', () => {
+    // Sent while the previous reply was still running: written before that reply's last row, but
+    // received after it. The reply that came before it is not "after" it.
+    const [first, firstReply] = turn('first')
+    const sentEarly = message('human', 'sent early', {
+      source: 'user_chat',
+      sender: { userId: me, name: 'Me' },
+      executionId: 'exec-first',
+      sessionEntryId: 'entry-early',
+      streamGroupId: 'exec-first:session:entry-early:0',
+    })
+    const lateReplyRow = message('assistant', 'more of the first reply', {
+      executionId: 'exec-first',
+      streamGroupId: 'exec-first:session:entry-first:1',
+    })
+    sentEarly.metadata!.consumedAt = new Date(clock + 500).toISOString()
+    const answer = message('assistant', 'answer to sent early', {
+      executionId: 'exec-first',
+      streamGroupId: 'exec-first:session:entry-early:1',
+    })
+    expect(editableMessageId([first!, firstReply!, sentEarly, lateReplyRow, answer], me)).toBe('human-sent early')
+  })
+
   test('skips replaced rows, so the edited message becomes editable again', () => {
     const [original, reply] = turn('original')
     const replaced = [original!, reply!].map((row) => ({
