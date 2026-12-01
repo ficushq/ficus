@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import * as yaml from 'js-yaml'
-import { getModels } from '@earendil-works/pi-ai/compat'
+import { getModel, getModels, getSupportedThinkingLevels } from '@earendil-works/pi-ai/compat'
 import { MONOREPO_ROOT } from '../../lib/paths'
 
 interface TierYaml {
@@ -34,13 +34,28 @@ describe('the shipped Lite tier', () => {
     expect(lite.sortOrder).toBeLessThan(readTier('fast').sortOrder)
   })
 
-  test('tries Haiku, then GPT-6 Luna, then a zai model, all without thinking', () => {
-    expect(entries.map(({ provider, modelId }) => `${provider}:${modelId}`).slice(0, 2)).toEqual([
+  test('tries Haiku, then GPT-6 Luna, then a zai model without thinking, then Gemini 4 Hydrogen', () => {
+    expect(entries.map(({ provider, modelId }) => `${provider}:${modelId}`)).toEqual([
       'anthropic:claude-haiku-5-5',
       'openai-codex:gpt-6-luna',
+      expect.stringMatching(/^zai:/),
+      'google:gemini-4-hydrogen',
     ])
-    expect(entries[2].provider).toBe('zai')
-    for (const entry of entries) expect(entry.thinkingLevel).toBe('off')
+    for (const entry of entries.slice(0, 3)) expect(entry.thinkingLevel).toBe('off')
+  })
+
+  test('its Gemini model thinks at the lowest level it supports, since it cannot turn thinking off', () => {
+    const { provider, modelId, thinkingLevel } = entries[3]
+    const levels = getSupportedThinkingLevels(getModel(provider as never, modelId as never))
+    expect(levels).not.toContain('off')
+    expect(thinkingLevel).toBe(levels[0])
+  })
+
+  test('its Gemini model is the cheapest Gemini 4 model in the catalog', () => {
+    const gemini4 = (getModels('google' as never) as Array<{ id: string; cost: { input: number; output: number } }>)
+      .filter((model) => model.id.startsWith('gemini-4-'))
+      .sort((a, b) => a.cost.input + a.cost.output - (b.cost.input + b.cost.output))
+    expect(entries[3].modelId).toBe(gemini4[0].id)
   })
 
   test('every model exists in the catalog', () => {

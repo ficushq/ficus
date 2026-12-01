@@ -146,6 +146,20 @@ describe('light completions through the model runtime', () => {
     expect(fake.apiCalls).toEqual(['claude-haiku-4-5'])
   })
 
+  test('a Gemini 4 candidate asks the provider API at its own thinking level, never off', async () => {
+    const fake = fakeRuntime({ google: apiKeyAuth })
+    const options: Array<{ reasoning?: string; maxTokens?: number }> = []
+    const runtime = await fake.deps.runtime!()
+    const completeSimple = runtime.completeSimple
+    ;(runtime as any).completeSimple = (model: unknown, context: unknown, opts: { reasoning?: string }) => {
+      options.push(opts)
+      return (completeSimple as any)(model, context, opts)
+    }
+    expect(await completeWithRuntime('google:gemini-4-hydrogen:low', call(), fake.deps)).toBe('from the API')
+    expect(fake.apiCalls).toEqual(['gemini-4-hydrogen'])
+    expect(options).toEqual([expect.objectContaining({ reasoning: 'low', maxTokens: 200 })])
+  })
+
   test('only a Claude Code candidate gets the longer wait', async () => {
     const fake = fakeRuntime({ anthropic: claudeCodeAuth, 'openai-codex': apiKeyAuth })
     expect(await candidateTimeoutWithRuntime(HAIKU, 6_000, fake.deps)).toBe(CLAUDE_CODE_LIGHT_COMPLETION_TIMEOUT_MS)
