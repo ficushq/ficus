@@ -6,8 +6,11 @@ import {
   parseCoreTestArgs,
   selectCoreTests,
   selectSubprocessLane,
+  SUBPROCESS_SHARD_COUNT,
   subprocessShardFiles,
+  subprocessShards,
 } from '../scripts/run-core-tests'
+import { DEFAULT_SUBPROCESS_FILE_SECONDS, SUBPROCESS_FILE_SECONDS } from '../scripts/subprocess-shard-seconds'
 
 const repoRoot = resolve(import.meta.dir, '..')
 const coreRoot = resolve(repoRoot, 'apps/core')
@@ -111,7 +114,10 @@ const ciSubprocessArgs = (() => {
     jobs: Record<string, { steps: Array<{ name?: string; run?: string }> }>
   }
   const run = workflow.jobs['subprocess-shards']!.steps.find((step) => step.name === 'Run real-subprocess tests')!.run!
-  const words = run.replace('--subprocess-shard ${{ matrix.shard }}/2', '').trim().split(/\s+/)
+  const words = run
+    .replace(`--subprocess-shard ${'${{ matrix.shard }}'}/${SUBPROCESS_SHARD_COUNT}`, '')
+    .trim()
+    .split(/\s+/)
   expect(words.slice(0, 2)).toEqual(['bun', '../../scripts/run-core-tests.ts'])
   return words.slice(2)
 })()
@@ -163,31 +169,35 @@ test('the runner entrypoint lists only requested files and rejects bad arguments
   expect((await runner('--help')).stdout).toContain('Usage: bun run test')
 })
 
-test('two CI file-list shards cover every isolated file exactly once, including module mocks', async () => {
-  const first = await runner('--list', '--subprocess', '--subprocess-shard', '1/2')
-  const second = await runner('--list', '--subprocess', '--subprocess-shard', '2/2')
-  expect(first.exitCode).toBe(0)
-  expect(second.exitCode).toBe(0)
-  const files = [first, second].flatMap((result) =>
+test('the CI file-list shards cover every isolated file exactly once, including module mocks', async () => {
+  const listed = await Promise.all(
+    Array.from({ length: SUBPROCESS_SHARD_COUNT }, (_, index) =>
+      runner('--list', '--subprocess', '--subprocess-shard', `${index + 1}/${SUBPROCESS_SHARD_COUNT}`)
+    )
+  )
+  for (const result of listed) expect(result.exitCode).toBe(0)
+  const perShard = listed.map((result) =>
     result.stdout
       .trim()
       .split('\n')
       .map((line) => line.slice(9))
   )
+  for (const files of perShard) expect(files.length).toBeGreaterThan(0)
+  const files = perShard.flat()
   expect(files.sort()).toEqual(plan.isolated)
   expect(new Set(files).size).toBe(plan.isolated.length)
-  expect(first.stdout).toContain('integrations/github/feedback-routing.test.ts')
-  expect(first.stdout).toContain('execution/pickup.test.ts')
-  expect(second.stdout).toContain('integrations/outputs/runtime.test.ts')
-  expect(second.stdout).toContain('amtp/node-conformance.test.ts')
-  for (const shard of ['0/2', '3/2', '1/3', '1', ''])
+  expect(perShard).toEqual(subprocessShards(plan.isolated))
+  for (const shard of ['0/3', '4/3', '1/2', '2/2', '1/4', '01/3', '1/3/3', '1', ''])
     expect((await runner('--list', '--subprocess', '--subprocess-shard', shard)).exitCode).toBe(2)
-  expect((await runner('--list', '--subprocess-shard', '1/2')).exitCode).toBe(2)
+  expect(
+    (await runner('--list', '--subprocess', '--subprocess-shard', '1/3', '--subprocess-shard', '2/3')).exitCode
+  ).toBe(2)
+  expect((await runner('--list', '--subprocess-shard', '1/3')).exitCode).toBe(2)
 })
 
 test('CI deadline environment reaches the real entrypoint before any isolated file starts', async () => {
   const child = Bun.spawn(
-    [process.execPath, resolve(repoRoot, 'scripts/run-core-tests.ts'), '--subprocess', '--subprocess-shard', '1/2'],
+    [process.execPath, resolve(repoRoot, 'scripts/run-core-tests.ts'), '--subprocess', '--subprocess-shard', '1/3'],
     {
       cwd: coreRoot,
       env: {
@@ -210,7 +220,7 @@ test('CI deadline environment reaches the real entrypoint before any isolated fi
     expect(stdout).toContain('Lane deadline exceeded')
     expect(stdout).not.toContain('PASSED')
     expect(stdout).not.toContain('INCOMPLETE')
-    const listed = await runner('--list', '--subprocess', '--subprocess-shard', '1/2')
+    const listed = await runner('--list', '--subprocess', '--subprocess-shard', '1/3')
     expect(
       stdout
         .split('\n')
@@ -231,25 +241,55 @@ test('CI deadline environment reaches the real entrypoint before any isolated fi
   }
 })
 
-test('keeps the measured slow subprocess tests balanced as the inventory grows', () => {
-  // Seconds from CI run 40921381941: the installed-bundle and provision-flight
-  // additions both fell into shard 1, exhausting its deadline while shard 2
-  // had finished. These are scheduling weights, never pass/fail timeouts.
-  const seconds = new Map([
-    ['./src/services/integrations/github/feedback-routing.test.ts', 109],
-    ['./src/services/execution/pickup.test.ts', 71],
-    ['./src/services/sandbox/vm/provision-flight-process.test.ts', 55],
-    ['./src/services/integrations/outputs/runtime.test.ts', 81],
-    ['./src/services/amtp/node-conformance.test.ts', 73],
-    ['./src/services/machines/installed-machine-bundles.test.ts', 94],
-  ])
-  for (const files of [plan.isolated, [...plan.isolated, './src/new-isolated.test.ts']]) {
-    const shards = [subprocessShardFiles(files, 1), subprocessShardFiles(files, 2)]
-    expect(shards.flat().sort()).toEqual([...files].sort())
-    for (const file of seconds.keys()) expect(shards.flat().filter((entry) => entry === file)).toHaveLength(1)
-    const totals = shards.map((shard) => shard.reduce((sum, file) => sum + (seconds.get(file) ?? 0), 0))
-    expect(Math.abs(totals[0]! - totals[1]!)).toBeLessThan(30)
+test('measured weights split the subprocess lane into shards with headroom under the lane deadline', () => {
+  // Each weight is a file's p90 seconds on recent main runs. The 540s test
+  // deadline must also absorb setup, which took up to 109s on those runs
+  // (a stalled image pull or a slow install). Keep at least 110s spare on
+  // top of that; when the inventory outgrows this, add a shard rather than
+  // raising the deadline.
+  const deadline = 540
+  const slowestSetup = 110
+  const headroom = 110
+  const weight = (file: string) => SUBPROCESS_FILE_SECONDS[file] ?? DEFAULT_SUBPROCESS_FILE_SECONDS
+  const shards = subprocessShards(plan.isolated)
+  expect(shards).toHaveLength(SUBPROCESS_SHARD_COUNT)
+  for (const shard of shards) {
+    expect(shard.length).toBeGreaterThan(0)
+    expect(shard.reduce((sum, file) => sum + weight(file), 0)).toBeLessThanOrEqual(deadline - slowestSetup - headroom)
   }
+  // A renamed or deleted file must take its weight with it, or the split
+  // silently drifts back to guesses.
+  expect(Object.keys(SUBPROCESS_FILE_SECONDS).filter((file) => !plan.isolated.includes(file))).toEqual([])
+  for (const seconds of Object.values(SUBPROCESS_FILE_SECONDS)) expect(seconds).toBeGreaterThan(0)
+})
+
+test('subprocess sharding is deterministic and never drops or repeats a file', () => {
+  const unmeasured = ['./src/new-isolated.test.ts', './src/another-new.process.test.ts']
+  for (const files of [plan.isolated, [...plan.isolated, ...unmeasured]]) {
+    const shards = subprocessShards(files)
+    expect(shards.flat().sort()).toEqual([...files].sort())
+    expect(new Set(shards.flat()).size).toBe(files.length)
+    // Shard jobs compute the split independently: membership must not depend
+    // on input order, and each list keeps inventory order.
+    const reversed = subprocessShards([...files].reverse())
+    expect(reversed.map((shard) => [...shard].sort())).toEqual(shards.map((shard) => [...shard].sort()))
+    shards.forEach((shard, index) => {
+      expect(subprocessShardFiles(files, index + 1)).toEqual(shard)
+      expect(shard).toEqual(files.filter((file) => shard.includes(file)))
+    })
+  }
+  // The slowest measured files never share a shard while there are more
+  // shards than such files.
+  const slowest = Object.entries(SUBPROCESS_FILE_SECONDS)
+    .sort(([, a], [, b]) => b - a)
+    .slice(0, SUBPROCESS_SHARD_COUNT)
+    .map(([file]) => file)
+  const shards = subprocessShards(plan.isolated)
+  expect(slowest.map((file) => shards.findIndex((shard) => shard.includes(file))).sort()).toEqual(
+    Array.from({ length: SUBPROCESS_SHARD_COUNT }, (_, index) => index)
+  )
+  expect(() => subprocessShardFiles(plan.isolated, 0)).toThrow('No subprocess shard')
+  expect(() => subprocessShardFiles(plan.isolated, SUBPROCESS_SHARD_COUNT + 1)).toThrow('No subprocess shard')
 })
 
 test('voice derivation real socket regression is isolated', () => {

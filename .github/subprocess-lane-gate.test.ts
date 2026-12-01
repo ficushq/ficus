@@ -15,7 +15,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { coreTestPlan, subprocessShardFiles } from '../scripts/run-core-tests'
+import { coreTestPlan, SUBPROCESS_SHARD_COUNT, subprocessShardFiles } from '../scripts/run-core-tests'
 
 /**
  * Keeps the `subprocess-tests` lane's membership honest.
@@ -162,16 +162,18 @@ describe('spawnsRealBun', () => {
   })
 })
 
-test('two shards preserve the required aggregate and reserve time for deadline diagnostics', () => {
+test('the shard matrix preserves the required aggregate and reserves time for deadline diagnostics', () => {
   const { jobs } = Bun.YAML.parse(readFileSync(WORKFLOW, 'utf8')) as any
   const shards = jobs['subprocess-shards']
   expect(shards).toBeDefined()
-  expect(shards.strategy).toEqual({ 'fail-fast': false, matrix: { shard: [1, 2] } })
+  const shardNumbers = Array.from({ length: SUBPROCESS_SHARD_COUNT }, (_, index) => index + 1)
+  expect(SUBPROCESS_SHARD_COUNT).toBe(3)
+  expect(shards.strategy).toEqual({ 'fail-fast': false, matrix: { shard: shardNumbers } })
   expect(shards['runs-on']).toBe('ubuntu-24.04')
   expect(shards['timeout-minutes']).toBe(20)
   expect(shards.steps[0].run).toContain('FICUS_TEST_DEADLINE_MS=$(( (started + 540) * 1000 ))')
   const run = shards.steps.find((step: any) => step.name === 'Run real-subprocess tests')
-  expect(run.run).toContain('--subprocess-shard ${{ matrix.shard }}/2')
+  expect(run.run).toContain('--subprocess-shard ${{ matrix.shard }}/3')
   expect(run.if).toBeUndefined()
   expect(run['continue-on-error']).toBeUndefined()
   const setup = shards.steps.slice(1, shards.steps.indexOf(run))
@@ -187,6 +189,8 @@ test('two shards preserve the required aggregate and reserve time for deadline d
   expect(report.if).toBe('always()')
   expect(report.run).toContain('elapsed < 600')
   expect(report.run).toContain('UNSTARTED 0.000s')
+  expect(report.run).toContain('--subprocess-shard ${{ matrix.shard }}/3 --list')
+  expect(report.run).toContain('Subprocess shard ${{ matrix.shard }}/3:')
   expect(report.env.TEST_OUTCOME).toBe('${{ steps.subprocess.outcome }}')
   expect(jobs['subprocess-tests'].needs).toEqual(['subprocess-shards'])
   expect(jobs['subprocess-tests'].if).toBe('always()')
@@ -198,7 +202,11 @@ test('shard union equals the canonical lane plus every automatically isolated mo
   const plan = coreTestPlan()
   expect(plan.subprocess.map((file) => file.slice(2)).sort()).toEqual(laneMembers().sort())
   expect(new Set(laneMembers()).size).toBe(laneMembers().length)
-  const union = [1, 2].flatMap((shard) => subprocessShardFiles(plan.isolated, shard as 1 | 2))
+  const shards = Array.from({ length: SUBPROCESS_SHARD_COUNT }, (_, index) =>
+    subprocessShardFiles(plan.isolated, index + 1)
+  )
+  for (const shard of shards) expect(shard.length).toBeGreaterThan(0)
+  const union = shards.flat()
   expect(union.sort()).toEqual(plan.isolated)
   expect(new Set(union).size).toBe(plan.isolated.length)
 })
@@ -257,7 +265,7 @@ test('setup-failure inventory lists unstarted files without installed dependenci
 
   const report = workflowStep('subprocess-shards', 'Report lane wall time')
   const plan = coreTestPlan()
-  for (const shard of [1, 2] as const) {
+  for (let shard = 1; shard <= SUBPROCESS_SHARD_COUNT; shard++) {
     // A checkout with no node_modules anywhere on the resolution path: only
     // the script's import closure is copied; apps/ and the workflow are linked.
     const root = mkdtempSync(join(tmpdir(), 'subprocess-inventory-'))
@@ -296,7 +304,7 @@ test('setup-failure inventory lists unstarted files without installed dependenci
       rmSync(root, { recursive: true, force: true })
     }
   }
-}, 30000) // Discovers and reads the full Core test inventory once per shard.
+}, 45000) // Discovers and reads the full Core test inventory once per shard.
 
 describe('subprocess lane PostgreSQL pull retry', () => {
   /** Runs the step with stub `docker`, `timeout` and `sleep`; pulls fail `failures` times. */
