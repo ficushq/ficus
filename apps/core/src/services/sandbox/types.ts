@@ -166,8 +166,9 @@ export interface SandboxExecOptions {
   env?: Record<string, string>
   /**
    * Stops the command when aborted: exec rejects with the signal's reason and the
-   * process is cancelled in the box (vm, k8s) or killed (host). Docker exec runs
-   * synchronously, so it only checks the signal before starting.
+   * process is cancelled in the box (vm, k8s) or killed (host). On Docker the
+   * `docker exec` client is killed; the daemon may still finish the command in
+   * the container, but the caller no longer waits for it.
    */
   signal?: AbortSignal
 }

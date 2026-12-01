@@ -1532,6 +1532,67 @@ describe('docker-sandbox-manager', () => {
     })
   })
 
+  describe('exec with an abort signal', () => {
+    const sandboxId = 'exec-abort-test'
+    let bin: string
+    let spawn: { mockRestore(): void }
+    let originalUserArgs: unknown
+
+    beforeEach(() => {
+      // A `docker` client that answers only after a long stall, as against a stuck daemon.
+      bin = fs.mkdtempSync(path.join(os.tmpdir(), 'docker-exec-abort-'))
+      fs.writeFileSync(
+        path.join(bin, 'docker'),
+        `#!/bin/sh\necho $$ > "${bin}/pid"\n[ -f "${bin}/stall" ] && exec sleep 30\necho "ran: $*"\n`
+      )
+      fs.chmodSync(path.join(bin, 'docker'), 0o755)
+      // Bun resolves `docker` from the PATH it started with, so point the call at the fake.
+      const realSpawn = Bun.spawn
+      spawn = spyOn(Bun, 'spawn').mockImplementation(((argv: string[], options: any) =>
+        realSpawn([path.join(bin, 'docker'), ...argv.slice(1)], options)) as any)
+      ;(manager as any).sandboxes.set(sandboxId, {
+        containerId: 'fake-container',
+        workspacePath: bin,
+        sandboxId,
+        runtime: 'docker-socket',
+        workspaceMount: '/workspace',
+      })
+      originalUserArgs = (manager as any).getSandboxUserArgs
+      ;(manager as any).getSandboxUserArgs = () => []
+    })
+
+    afterEach(() => {
+      spawn.mockRestore()
+      ;(manager as any).getSandboxUserArgs = originalUserArgs
+      ;(manager as any).sandboxes.delete(sandboxId)
+      fs.rmSync(bin, { recursive: true, force: true })
+    })
+
+    it('stops waiting for a stalled docker exec once the signal aborts, and kills the client', async () => {
+      fs.writeFileSync(path.join(bin, 'stall'), '')
+      const startedAt = Date.now()
+      const error = await manager
+        .exec(sandboxId, ['true'], { signal: AbortSignal.timeout(200) })
+        .catch((caught: unknown) => caught)
+      expect((error as Error).name).toBe('TimeoutError')
+      expect(Date.now() - startedAt).toBeLessThan(5_000)
+      const pid = Number(fs.readFileSync(path.join(bin, 'pid'), 'utf8'))
+      expect(() => process.kill(pid, 0)).toThrow()
+    })
+
+    it('returns the output of a docker exec that finishes before the signal aborts', async () => {
+      const output = await manager.exec(sandboxId, ['echo', 'hi'], { signal: new AbortController().signal })
+      expect(output.toString()).toBe('ran: exec -w /workspace fake-container echo hi\n')
+    })
+
+    it('rejects with the signal reason without running docker when already aborted', async () => {
+      const controller = new AbortController()
+      controller.abort(new Error('poll cancelled'))
+      await expect(manager.exec(sandboxId, ['true'], { signal: controller.signal })).rejects.toThrow('poll cancelled')
+      expect(fs.existsSync(path.join(bin, 'pid'))).toBe(false)
+    })
+  })
+
   describe('parseDockerExitCode', () => {
     it('parses integer exit codes', () => {
       expect(parseDockerExitCode('137\n')).toBe(137)

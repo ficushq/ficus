@@ -1,5 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { IPty } from 'bun-pty'
@@ -753,10 +763,11 @@ describe('LocalDeploymentProcessSupervisor stopping and recording real launchers
   let prevRuntime: string | undefined
   let prevHome: string | undefined
 
-  // Sessions are `<state>/<name>.pid`; a session lives while its command does.
+  // Sessions are `<state>/<name>@<socket>.pid`; a session lives while its command does.
   const BACKGROUND_TMUX = `#!/bin/bash
 state="$FAKE_TMUX_STATE"
-[ "$1" = -L ] && shift 2
+socket=default
+[ "$1" = -L ] && { socket=$2; shift 2; }
 cmd=$1; shift
 target=''; format=''; name=''; command=''; session_env=()
 while [ $# -gt 0 ]; do
@@ -768,20 +779,22 @@ while [ $# -gt 0 ]; do
     *) if [ "$cmd" = display-message ]; then format=$1; else command=$1; fi; shift ;;
   esac
 done
-alive() { [ -f "$state/$1.pid" ] && kill -0 "$(cat "$state/$1.pid")" 2>/dev/null; }
+pidfile() { printf '%s/%s@%s.pid' "$state" "$1" "$socket"; }
+alive() { [ -f "$(pidfile "$1")" ] && kill -0 "$(cat "$(pidfile "$1")")" 2>/dev/null; }
 case "$cmd" in
   new-session)
     alive "$name" && { echo "duplicate session: $name" >&2; exit 1; }
+    [ -f "$state.no-new-session" ] && exit 1
     env -i HOME="$HOME" PATH=/usr/bin:/bin FICUS_WORKLOAD_SELF_CGROUP="$FICUS_WORKLOAD_SCOPE_CGROUP" FICUS_WORKLOAD_CGROUP_FS="$FICUS_WORKLOAD_CGROUP_FS" "\${session_env[@]}" \\
       bash -c "$command" </dev/null >/dev/null 2>&1 &
-    echo $! > "$state/$name.pid"
+    echo $! > "$(pidfile "$name")"
     exit 0 ;;
   has-session) alive "$target" && exit 0; echo "can't find session: $target" >&2; exit 1 ;;
   kill-session)
     alive "$target" || { echo "can't find session: $target" >&2; exit 1; }
-    kill -HUP "$(cat "$state/$target.pid")"; rm -f "$state/$target.pid"; exit 0 ;;
+    kill -HUP "$(cat "$(pidfile "$target")")"; rm -f "$(pidfile "$target")"; exit 0 ;;
   display-message)
-    if [ -n "$target" ]; then alive "$target" || exit 1; [ "$format" = '#{pane_pid}' ] && cat "$state/$target.pid" && exit 0; fi
+    if [ -n "$target" ]; then alive "$target" || { echo "can't find session: $target" >&2; exit 1; }; [ "$format" = '#{pane_pid}' ] && cat "$(pidfile "$target")" && exit 0; fi
     echo 4242; exit 0 ;;
 esac
 exit 1
@@ -904,6 +917,28 @@ exit 1
     expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(false)
   })
 
+  it('stops a session on the legacy default socket gracefully, as the stop Ficus asked for', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
+    await start(supervisor, SERVE)
+    await waitForLog('ready')
+    // A session created before Ficus had its own socket: the same launcher, on the default server.
+    const sessions = join(root, 'tmux-state')
+    renameSync(join(sessions, `${SESSION}@ficus.pid`), join(sessions, `${SESSION}@default.pid`))
+    expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(true)
+    const stop = await supervisor.stopLocalDeployment(SANDBOX, SESSION, {
+      localDeploymentId: ID,
+      request: 'manual-stop',
+    })
+    // SIGTERM to its launcher, not the SIGHUP of kill-session, and recorded as this request.
+    expect(stop).toMatchObject({ reason: 'manual_stop', exitCode: 0 })
+    expect(stop!.detail).toBe('Stopped on request. It exited after SIGTERM.')
+    expect(readFileSync(join(deploymentDir(), 'stopRecord'), 'utf8')).toContain(
+      'reason=stopped\nexitCode=0\nrequest=manual-stop\nsignal=TERM\n'
+    )
+    expect(logText()).toContain('got-term')
+    expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(false)
+  })
+
   it('force-kills after the grace period when the app ignores SIGTERM', async () => {
     const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })
     await start(supervisor, `trap '' TERM; echo ready; while :; do sleep 0.1; done`)
@@ -950,6 +985,38 @@ exit 1
     // The new launch's files start clean.
     await waitForLog('ready')
     expect(existsSync(join(deploymentDir(), 'stopRecord'))).toBe(false)
+  })
+
+  it('keeps how the last run ended when a relaunch is lost before its session exists', async () => {
+    // The start command's stream drops after it cleared the launch state, before tmux created the new session.
+    class DroppingBoxManager extends BoxManager {
+      override async exec(sandboxId: string, args: string[]): Promise<Buffer> {
+        try {
+          return await super.exec(sandboxId, args)
+        } catch {
+          throw new Error('executor stream closed before the command reported an exit code')
+        }
+      }
+    }
+    const supervisor = new LocalDeploymentProcessSupervisor(new DroppingBoxManager(), { stopGraceSeconds: 1 })
+    const leaf = join(workload, `app-${ID}`)
+    await start(supervisor, `echo ready; printf 'oom 1\\noom_kill 1\\n' > '${leaf}/memory.events'; kill -KILL $$`)
+    const deadline = Date.now() + 10_000
+    while (!existsSync(join(deploymentDir(), 'stopRecord'))) {
+      if (Date.now() > deadline) throw new Error('the launcher wrote no stop record')
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    // Beside the session files, never among them: cleanup reads every one as a launcher pid.
+    writeFileSync(join(root, 'tmux-state.no-new-session'), '')
+    const failure = await start(supervisor, SERVE).catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure).not.toBeInstanceOf(LocalDeploymentLaunchFailedError)
+    expect(await supervisor.hasSession(SANDBOX, SESSION)).toBe(false)
+    // The launch state is cleared, but the next health check still reads the OOM kill, not a lost session.
+    expect(existsSync(join(deploymentDir(), 'memoryGroup'))).toBe(false)
+    const state = await supervisor.readLocalDeploymentState(SANDBOX, ID)
+    expect(state.lastStop).toMatchObject({ reason: 'oom_kernel', exitCode: 137 })
+    expect(state.memoryGroup).toBeNull()
   })
 
   it('reports the memory group as unavailable, with the reason, on a box without workload cgroups', async () => {
