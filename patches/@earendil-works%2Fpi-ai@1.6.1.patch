@@ -1,8 +1,8 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index 5b9ef8eb316345a5af018d6d65d69a97b814b23c..c3af70061ab50ce5690a585935f1ef54d034ab8e 100644
+index e54a4db070ccad890d530adf8fcda5e8acc31cd9..aab2a39b53e4c9bb92b47f21c0796218ef2c08d2 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
-@@ -960,8 +960,10 @@ export const streamSimple = (model, context, options) => {
+@@ -871,8 +871,10 @@ export const streamSimple = (model, context, options) => {
          thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
      });
  };
@@ -16,7 +16,7 @@ index 5b9ef8eb316345a5af018d6d65d69a97b814b23c..c3af70061ab50ce5690a585935f1ef54
  function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity) {
      // Copilot: Bearer auth.
 diff --git a/dist/api/openai-codex-responses.js b/dist/api/openai-codex-responses.js
-index 532ea262fa273964aebb3889770672e1193e23f7..1fc2c252f772fc5818e85d3f52eb6e843a7cd603 100644
+index 255f14d32f3330797bd17eb65718174426930ad1..f131f0b349594f433121946b6b8e93bd5a522ce2 100644
 --- a/dist/api/openai-codex-responses.js
 +++ b/dist/api/openai-codex-responses.js
 @@ -1,3 +1,4 @@
@@ -24,7 +24,7 @@ index 532ea262fa273964aebb3889770672e1193e23f7..1fc2c252f772fc5818e85d3f52eb6e84
  import { clampThinkingLevel } from "../models.js";
  import { registerSessionResourceCleanup } from "../session-resources.js";
  import { combineAbortSignals } from "../utils/abort-signals.js";
-@@ -53,9 +54,10 @@ function assertSuccessfulOutput(output) {
+@@ -52,9 +53,10 @@ function assertSuccessfulOutput(output) {
  // Retry Helpers
  // ============================================================================
  function isTerminalRateLimitError(errorText) {
@@ -36,7 +36,7 @@ index 532ea262fa273964aebb3889770672e1193e23f7..1fc2c252f772fc5818e85d3f52eb6e84
      if (status === 429 && isTerminalRateLimitError(errorText)) {
          return false;
      }
-@@ -323,6 +325,7 @@ export const stream = (model, context, options) => {
+@@ -322,6 +324,7 @@ export const stream = (model, context, options) => {
                      // Network errors are retryable
                      if (attempt < maxRetries &&
                          !(lastError instanceof RetryDelayExceededError) &&
@@ -127,7 +127,7 @@ index f59c2eca472e81072afe7eddf87c5823cffe50eb..78a6bb0413e32f9ce77dd4047281668f
  /**
   * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
 diff --git a/dist/utils/retry.js b/dist/utils/retry.js
-index a5ade342625bef6c0c871a752f218b9cb0e5818f..1aa2d173cd9f8b8f5a5c7cfc707824a75e718d4d 100644
+index a2b1fd3a5375e77cb49ecbcfc44f326233fabfcc..1585b3d5772cde894e8dd4236f6037fe9cc4a778 100644
 --- a/dist/utils/retry.js
 +++ b/dist/utils/retry.js
 @@ -1,3 +1,13 @@
@@ -160,7 +160,7 @@ index a5ade342625bef6c0c871a752f218b9cb0e5818f..1aa2d173cd9f8b8f5a5c7cfc707824a7
      // Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
      // workspace admin. Only the admin can raise it.
      "subscription_sharing_workplace_individual_usage_limit_exceeded",
-@@ -220,7 +239,7 @@ export function isRetryableAssistantError(message) {
+@@ -255,7 +274,7 @@ export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
      const errorMessage = message.errorMessage;

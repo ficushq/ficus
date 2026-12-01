@@ -432,7 +432,7 @@ jobs:
       - name: Verify deterministic Pi patch regeneration has no drift
         run: |
           git clone --quiet https://github.com/earendil-works/pi.git "$RUNNER_TEMP/pi-mono"
-          git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach faac585884ae2c013a6b1400f3e9e77f10b34bac
+          git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe
           PI_MONO_DIR="$RUNNER_TEMP/pi-mono" bash scripts/regenerate-pi-coding-agent-patch.sh
 
       - name: Validate macOS portability gate
