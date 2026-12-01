@@ -98,7 +98,7 @@ describe('model-selection account-aware environment wiring', () => {
     )
     for (const [direct, fallback] of [
       ['deepseek:deepseek-v4-flash', 'openrouter:deepseek/deepseek-v4-flash'],
-      ['xiaomi:mimo-v2.5-pro', 'openrouter:xiaomi/mimo-v2.5-pro'],
+      ['xiaomi:mimo-v2.6-pro', 'openrouter:xiaomi/mimo-v2.6-pro'],
     ] as const) {
       expect(selectModelSpecForCurrentEnv(direct).selected).toBe(fallback)
     }

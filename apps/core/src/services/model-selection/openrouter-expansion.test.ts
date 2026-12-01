@@ -23,11 +23,11 @@ describe('OpenRouter tier-chain expansion', () => {
 
   test('validates explicit endpoint mappings for every mechanically intersecting direct family', () => {
     expect(
-      inspectOpenRouterFallbacks('google:gemini-2.5-pro:high,deepseek:deepseek-v4-flash,xiaomi:mimo-v2.5-pro').fallbacks
+      inspectOpenRouterFallbacks('google:gemini-2.5-pro:high,deepseek:deepseek-v4-flash,xiaomi:mimo-v2.6-pro').fallbacks
     ).toEqual([
       'openrouter:google/gemini-2.5-pro:high',
       'openrouter:deepseek/deepseek-v4-flash',
-      'openrouter:xiaomi/mimo-v2.5-pro',
+      'openrouter:xiaomi/mimo-v2.6-pro',
     ])
   })
 
