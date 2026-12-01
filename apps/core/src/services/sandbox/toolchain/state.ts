@@ -57,6 +57,8 @@ export interface ProvisionState {
   status: SandboxToolchainStatus
   errorCode?: ToolchainErrorCode
   exitCode?: number
+  /** Overload backoff deferrals that preceded this failure, when there were any. */
+  overloadDeferrals?: number
   reason?: string
   updatedAt: Date
 }
@@ -140,6 +142,7 @@ export async function markDesired(input: ProvisionKey): Promise<void> {
         status: 'pending',
         errorCode: null,
         exitCode: null,
+        overloadDeferrals: null,
         completedAt: null,
         updatedAt: now,
       },
@@ -180,6 +183,7 @@ export async function markStage(input: ProvisionKey & { status: 'installing' | '
       status: input.status,
       errorCode: null,
       exitCode: null,
+      overloadDeferrals: null,
       startedAt: now,
       updatedAt: now,
       completedAt: null,
@@ -220,6 +224,7 @@ export async function markReady(input: ProvisionKey): Promise<void> {
               status: 'ready',
               errorCode: null,
               exitCode: null,
+              overloadDeferrals: null,
               updatedAt: now,
               completedAt: now,
             })
@@ -253,9 +258,10 @@ export async function markReady(input: ProvisionKey): Promise<void> {
 }
 
 export async function markFailed(
-  input: ProvisionKey & { errorCode: ToolchainErrorCode; exitCode?: number }
+  input: ProvisionKey & { errorCode: ToolchainErrorCode; exitCode?: number; overloadDeferrals?: number }
 ): Promise<void> {
   const now = new Date()
+  const overloadDeferrals = input.overloadDeferrals || null
   const inserted = await db
     .insert(sandboxToolchainProvisions)
     .values({
@@ -263,6 +269,7 @@ export async function markFailed(
       status: 'failed',
       errorCode: input.errorCode,
       exitCode: input.exitCode ?? null,
+      overloadDeferrals,
       updatedAt: now,
       completedAt: now,
     })
@@ -274,9 +281,19 @@ export async function markFailed(
       status: 'failed',
       errorCode: input.errorCode,
       exitCode: input.exitCode ?? null,
+      overloadDeferrals,
       updatedAt: now,
       completedAt: now,
     })
+}
+
+/**
+ * Names the overload backoff that preceded a recorded failure, so it is not
+ * read as a plain failure on a calm box.
+ */
+export function overloadSuffix(overloadDeferrals: number | null | undefined): string {
+  if (!overloadDeferrals) return ''
+  return ` after ${overloadDeferrals} overload ${overloadDeferrals === 1 ? 'deferral' : 'deferrals'} while the box stayed overloaded`
 }
 
 function mapProvisionState(row: typeof sandboxToolchainProvisions.$inferSelect): ProvisionState {
@@ -286,7 +303,8 @@ function mapProvisionState(row: typeof sandboxToolchainProvisions.$inferSelect):
     appliedFingerprint: row.appliedFingerprint ?? undefined,
     errorCode: errorCode ?? undefined,
     exitCode: row.exitCode ?? undefined,
-    reason: errorCode ? SAFE_REASONS[errorCode] : undefined,
+    overloadDeferrals: row.overloadDeferrals ?? undefined,
+    reason: errorCode ? SAFE_REASONS[errorCode] + overloadSuffix(row.overloadDeferrals) : undefined,
   }
 }
 
