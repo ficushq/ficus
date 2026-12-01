@@ -1,0 +1,108 @@
+import { describe, expect, test } from 'bun:test'
+import { calculateCost, type Credential, type CredentialInfo, type CredentialStore } from '@earendil-works/pi-ai'
+import { getModel } from '@earendil-works/pi-ai/compat'
+import { ModelRuntime } from '@earendil-works/pi-coding-agent'
+import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
+
+/**
+ * Guards the list-price corrections in the Ficus patch to the pi catalog
+ * (patches/@earendil-works%2Fpi-ai@1.6.1.patch, dist/model-catalog.js). The ledger reads prices
+ * from that catalog in two ways: pi's own `usage.cost.total` (pi runs `calculateCost` with the
+ * catalog model at stream time) and `runtime.getModel` for calls without a cost. Both must see
+ * the corrected price.
+ *
+ * Gemini 4 Carbon: the bundled catalog still carries the introductory 2 in / 10 out / 0.10 cached
+ * price that ended on 2026-11-30. Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
+ * and on Vertex AI (global), and batch at half that.
+ */
+
+const lookupCatalog: ModelLookup = (provider, model) =>
+  (getModel as (provider: string, model: string) => PricedModel | undefined)(provider, model)
+
+class EmptyCredentialStore implements CredentialStore {
+  async read(): Promise<Credential | undefined> {
+    return undefined
+  }
+  async list(): Promise<readonly CredentialInfo[]> {
+    return []
+  }
+  async modify(): Promise<Credential | undefined> {
+    return undefined
+  }
+  async delete(): Promise<void> {}
+}
+
+const carbon = { input: 4, output: 20, cacheRead: 0.2 }
+const carbonBatch = { input: 2, output: 10, cacheRead: 0.1 }
+const carbonIds = [
+  ['google', 'gemini-4-carbon', carbon],
+  ['google-vertex', 'gemini-4-carbon', carbon],
+  ['openrouter', 'google/gemini-4-carbon', carbon],
+  ['openrouter', 'google/gemini-4-carbon:batch', carbonBatch],
+] as const
+
+describe('Gemini 4 Carbon list price', () => {
+  test.each(carbonIds)('%s %s uses the corrected price', (provider, model, price) => {
+    expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
+  })
+
+  test('fields the correction does not name keep the catalog value', () => {
+    // OpenRouter lists its own cache-write price; the correction only changes input, output and cache reads.
+    expect(lookupCatalog('openrouter', 'google/gemini-4-carbon')?.cost.cacheWrite).toBe(0.1875)
+    expect(lookupCatalog('google', 'gemini-4-carbon')?.cost.cacheWrite).toBe(0)
+  })
+
+  test('the model runtime Core prices with sees the corrected price', async () => {
+    const runtime = await ModelRuntime.create({
+      credentials: new EmptyCredentialStore(),
+      modelsPath: null,
+      allowModelNetwork: false,
+    })
+    for (const [provider, model, price] of carbonIds) {
+      expect(runtime.getModel(provider, model)?.cost).toMatchObject(price)
+    }
+  })
+
+  test("pi's per-call cost (usage.cost.total) uses the corrected price", () => {
+    const model = lookupCatalog('google', 'gemini-4-carbon')!
+    const usage = {
+      input: 1_000_000,
+      output: 1_000_000,
+      cacheRead: 1_000_000,
+      cacheWrite: 0,
+      totalTokens: 3_000_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }
+    expect(calculateCost(model, usage).total).toBeCloseTo(24.2, 9)
+  })
+
+  test('the ledger prices a Carbon call without a cost at the corrected list price', () => {
+    for (const provider of ['google', 'google-vertex'] as const) {
+      const priced = priceUsage(
+        {
+          feature: 'agent-turn',
+          provider,
+          model: 'gemini-4-carbon',
+          billing: 'api',
+          tokens: { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 },
+        },
+        { lookupModel: lookupCatalog }
+      )
+      expect(priced.listCostNanodollars).toBe(24_200_000_000)
+      expect(priced.costNanodollars).toBe(24_200_000_000)
+    }
+  })
+
+  test('Gemini 4 Neon and Hydrogen keep the catalog price, which already matches Google', () => {
+    for (const provider of ['google', 'google-vertex'] as const) {
+      expect(lookupCatalog(provider, 'gemini-4-neon')?.cost).toMatchObject({ input: 3, output: 15, cacheRead: 0.15 })
+      expect(lookupCatalog(provider, 'gemini-4-hydrogen')?.cost).toMatchObject({
+        input: 1.5,
+        output: 7.5,
+        cacheRead: 0.075,
+      })
+    }
+    expect(lookupCatalog('openrouter', 'google/gemini-4-neon')?.cost).toMatchObject({ input: 3, output: 15 })
+    expect(lookupCatalog('openrouter', 'google/gemini-4-hydrogen')?.cost).toMatchObject({ input: 1.5, output: 7.5 })
+  })
+})
