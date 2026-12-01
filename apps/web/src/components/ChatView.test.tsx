@@ -4048,7 +4048,7 @@ describe('ChatView editing the latest message', () => {
     await flushReact()
     expect(textarea(window).value).toBe('latest question')
     expect(window.document.querySelector('[data-testid="composer-message-edit"]')?.textContent).toContain(
-      'Editing message'
+      'Editing your message'
     )
     expect(window.document.querySelectorAll('button[aria-label="Remove image"]')).toHaveLength(2)
     expect(submit(window)).not.toBeNull()

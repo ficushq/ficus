@@ -2948,9 +2948,7 @@ export function ChatView({
                   data-testid="composer-message-edit"
                 >
                   <PencilIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
-                  <span className="min-w-0 flex-1 truncate">
-                    Editing message. The agent answers the edited text instead.
-                  </span>
+                  <span className="min-w-0 flex-1 truncate">Editing your message</span>
                   <button
                     type="button"
                     onClick={cancelMessageEdit}
