@@ -64,8 +64,8 @@ const log = createLogger('execution')
 /**
  * Attempts a non-start transition transaction gets when Postgres picks it as a
  * deadlock victim. A victim is rolled back in full, so running it again is the
- * same transition, still fenced by its own CAS predicates. Settlement takes the
- * agent queue lock to stay out of the known agent-row-first cycles; this covers
+ * same transition, still fenced by its own CAS predicates. Settlement kinds take
+ * the agent queue lock to stay out of the known agent-row-first cycles; this covers
  * one that some other path still forms, and logs each retry so it stays visible.
  */
 export const TRANSITION_DEADLOCK_ATTEMPTS = 3
@@ -534,19 +534,24 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
           const settlesAdmission =
             outcome.kind === 'requeued' ||
             ['completed', 'failed', 'stopped', 'force-stopped', 'superseded'].includes(outcome.kind)
-          if (settlesAdmission)
+          if (settlesAdmission) {
             await tx.execute(sql`SELECT id FROM instance_maintenance_state WHERE id = 'global' FOR SHARE`)
-          // Every producer (message send, inbox and CI delivery, resume, pickup)
-          // takes this lock before it locks the agent row and then this
-          // execution's admission reservation. Settlement locks the execution
-          // and the reservation before the agent row, so without the lock the
-          // two orders deadlock and Postgres aborts one side; when settlement
-          // is the victim, a finished turn fails on its final idle write.
-          // 'started' takes it inside pickup's startGuard, after maintenance.
-          if (outcome.kind !== 'started') await acquireAgentQueueLock(tx, this.agentId)
+            // Every producer (message send, inbox and CI delivery, resume, pickup)
+            // takes this lock before it locks the agent row and then this
+            // execution's admission reservation. These kinds lock the execution
+            // and the reservation before the agent row, so without the lock the
+            // two orders deadlock and Postgres aborts one side; when settlement
+            // is the victim, a finished turn fails on its final idle write.
+            // Only these kinds: the sandbox-recovery kinds never hold the
+            // reservation, and 'waiting-sandbox' takes KEY SHARE on the work
+            // stream row, which pause and flow delivery lock before this lock.
+            // 'started' takes it inside pickup's startGuard, after maintenance.
+            await acquireAgentQueueLock(tx, this.agentId)
+          }
 
           if (outcome.kind === 'waiting-sandbox') {
-            // Execution is always the first lock/CAS in every recovery transition.
+            // Execution is the first row lock/CAS in every recovery transition
+            // (recovery kinds take no maintenance or agent queue lock first).
             const [suspended] = await tx
               .update(executions)
               .set({ status: 'waiting-sandbox' })

@@ -17,6 +17,8 @@ import {
   instanceMaintenanceState,
   k8sProvisionAttempts,
   sandboxProvisionRecoveries,
+  squads,
+  workStreams,
 } from '../db/schema'
 import { AgentType } from './AgentType'
 import { Agent } from './Agent'
@@ -25,6 +27,7 @@ import { VmProvisionFailedError } from '../services/sandbox/vm/provision-flight'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { concurrencyLimiter } from '../services/execution/concurrency-limiter-instance'
 import { createPostgresConnection, getConnectionString } from '../db/connection'
+import { AGENT_QUEUE_LOCK_NAMESPACE } from '../services/execution/agent-admission'
 
 describe('Execution.transitionTo', () => {
   let testPrefix: string
@@ -1101,6 +1104,80 @@ describe('Execution.transitionTo', () => {
         .from(executions)
         .where(and(eq(executions.agentId, testAgentId), eq(executions.status, 'queued')))
       expect(queued).toHaveLength(1)
+    }, 20_000)
+
+    // Pausing a work stream (and flow inbox delivery) locks the stream row and then
+    // the agent queue lock. 'waiting-sandbox' records the stream on its recovery
+    // row, which takes KEY SHARE on that stream row, so it must not hold the agent
+    // queue lock while it does.
+    it('does not take the agent queue lock for waiting-sandbox, which a stream-first pause would deadlock with', async () => {
+      const squadId = crypto.randomUUID()
+      const streamId = crypto.randomUUID()
+      await db
+        .insert(squads)
+        .values({ id: squadId, name: `${testPrefix}-squad`, purpose: 'lock order', status: 'active' })
+      await db.insert(workStreams).values({
+        id: streamId,
+        squadId,
+        title: `${testPrefix}-stream`,
+        status: 'active',
+        assigneeAgentId: testAgentId,
+      })
+      const queueHolder = createPostgresConnection(getConnectionString(), { max: 1, onnotice: () => {} })
+      try {
+        const execution = await runningExecution()
+        const streamLocked = gate()
+        const askForQueueLock = gate()
+        const queueLockHeld = gate()
+        const releaseQueueLock = gate()
+
+        // The pause's order: the stream row, then the agent queue lock.
+        const streamFirst = outside.begin(async (tx) => {
+          await tx`select id from work_streams where id = ${streamId} for update`
+          streamLocked.open()
+          await askForQueueLock.opened
+          await tx`select pg_advisory_xact_lock(${AGENT_QUEUE_LOCK_NAMESPACE}, hashtext(${testAgentId}))`
+        })
+        await streamLocked.opened
+        // Holds the queue lock so both sides line up behind it in a known order.
+        const holder = queueHolder.begin(async (tx) => {
+          await tx`select pg_advisory_xact_lock(${AGENT_QUEUE_LOCK_NAMESPACE}, hashtext(${testAgentId}))`
+          queueLockHeld.open()
+          await releaseQueueLock.opened
+        })
+        await queueLockHeld.opened
+
+        const suspend = execution.transitionTo({
+          kind: 'waiting-sandbox',
+          recovery: {
+            scope: 'scope',
+            sandboxKey: 'box',
+            circuitVersion: 3,
+            refusalId: crypto.randomUUID(),
+            errorCode: 'SANDBOX_PROVISION_UNAVAILABLE',
+            reasonCode: 'unschedulable_capacity',
+            workStreamId: streamId,
+          },
+        })
+        await waitForLockWaiters(1)
+        askForQueueLock.open()
+        await waitForLockWaiters(2)
+        releaseQueueLock.open()
+        await holder
+
+        // Had the transition taken the queue lock, it would get it first, then wait
+        // for the stream row while the pause waits for the queue lock, and Postgres
+        // would abort the pause (the longer waiter) with 40P01.
+        const [paused] = await Promise.allSettled([streamFirst, suspend])
+        expect(paused.status).toBe('fulfilled')
+        expect(await suspend).toBe(true)
+        expect((await Execution.mustFind(execution.id)).status).toBe('waiting-sandbox')
+      } finally {
+        await queueHolder.end({ timeout: 5 })
+        await db.delete(sandboxProvisionRecoveries).where(eq(sandboxProvisionRecoveries.workStreamId, streamId))
+        await db.delete(workStreams).where(eq(workStreams.id, streamId))
+        await db.delete(squads).where(eq(squads.id, squadId))
+      }
     }, 20_000)
   })
 })

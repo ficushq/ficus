@@ -102,6 +102,7 @@ test('names constraints, unknown SQLSTATEs and transport codes, and nothing else
   expect(describeFailure(new DrizzleQueryError('q', ['v'], teardown))).toBe(
     'Database query failed (driver CONNECTION_DESTROYED)'
   )
+  expect(describeDatabaseError(new Error('outer', { cause: { code: 'EPIPE' } }))).toBe('driver EPIPE')
   expect(describeDatabaseError({ code: 'private-code' })).toBeUndefined()
   expect(describeDatabaseError(new Error('plain'))).toBeUndefined()
   expect(describeFailure(new Error('Controlled error'))).toBe('Controlled error')

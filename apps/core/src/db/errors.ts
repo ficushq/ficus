@@ -73,6 +73,9 @@ const SQLSTATE_NAMES: Record<string, string> = {
   '53300': 'too_many_connections',
 }
 
+/** A SQLSTATE: five upper-case letters or digits, at least one of them a digit. */
+const SQLSTATE = /^(?=.*[0-9])[0-9A-Z]{5}$/
+
 /** Transport-level codes postgres.js and the socket layer put on a driver error. */
 const DRIVER_CODE = /^(?:CONNECTION_[A-Z_]+|E[A-Z]{3,15})$/
 
@@ -84,16 +87,17 @@ const DRIVER_CODE = /^(?:CONNECTION_[A-Z_]+|E[A-Z]{3,15})$/
  * Undefined when the cause chain holds no such code.
  */
 export function describeDatabaseError(error: unknown): string | undefined {
-  const postgres = getPostgresError(error)
-  if (postgres) {
-    const name = SQLSTATE_NAMES[postgres.code]
-    return [`SQLSTATE ${postgres.code}`, name, postgres.constraint && `constraint ${postgres.constraint}`]
-      .filter(Boolean)
-      .join(' ')
-  }
   for (const node of errorChain(error)) {
     const code = ownData(node, 'code')
-    if (typeof code === 'string' && DRIVER_CODE.test(code)) return `driver ${code}`
+    if (typeof code !== 'string') continue
+    // Every SQLSTATE has a digit; a five-letter errno such as EPIPE does not.
+    if (SQLSTATE.test(code)) {
+      const constraint = ownData(node, 'constraint_name')
+      return [`SQLSTATE ${code}`, SQLSTATE_NAMES[code], typeof constraint === 'string' && `constraint ${constraint}`]
+        .filter(Boolean)
+        .join(' ')
+    }
+    if (DRIVER_CODE.test(code)) return `driver ${code}`
   }
   return undefined
 }
