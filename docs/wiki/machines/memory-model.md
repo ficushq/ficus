@@ -185,7 +185,10 @@ an earlier command of yours in this box (...)` notice naming the command that
 - **A managed app or monitor:** its launcher survives the kill, records exit
   status 137 as usual, and appends `[ficus] Killed by systemd-oomd: ...` (or the
   kernel OOM killer line) to the app's or monitor's log, judged from the killed
-  leaf's `memory.events` and memory pressure.
+  leaf's `memory.events` and `user.oomd_ooms` counters since launch. The sandbox
+  server reads the xattr on demand through a box-local socket. An unchanged count
+  rules out an oomd kill even under high pressure. If the count is unavailable,
+  the launcher labels a pressure-based inference as a possible kill instead.
 
 ## Background processes after the work ends
 

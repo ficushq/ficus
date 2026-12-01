@@ -77,6 +77,24 @@ describe('WorkloadCgroups.initialize', () => {
 })
 
 describe('WorkloadCgroups placement and kill reporting', () => {
+  it('serves a current count only for launcher leaves, distinguishing unset from unreadable', async () => {
+    const { workloads, backend } = await setUp()
+    for (const name of ['app-1', 'monitor-2']) {
+      const leaf = join(workloads.workloadDir, name)
+      mkdirSync(leaf)
+      expect(workloads.launcherOomdCount(name)).toBe(0)
+      backend.setXattr(leaf, OOMD_KILL_COUNT_XATTR, '7\0')
+      expect(workloads.launcherOomdCount(name)).toBe(7)
+      backend.setXattr(leaf, OOMD_KILL_COUNT_XATTR, 'bad')
+      expect(workloads.launcherOomdCount(name)).toBeUndefined()
+    }
+    expect(workloads.launcherOomdCount('app-1/../../supervisor')).toBeUndefined()
+    backend.getXattr = () => {
+      throw new Error('EACCES')
+    }
+    expect(workloads.launcherOomdCount('app-1')).toBeUndefined()
+  })
+
   it('moves an invocation into its own leaf', async () => {
     const { workloads, unit } = await setUp()
     expect(await workloads.place(4242, 'abc-123', 'next dev --port 3000')).toBe(true)

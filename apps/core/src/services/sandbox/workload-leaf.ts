@@ -42,14 +42,15 @@ export const WORKLOAD_DIR_ENV = 'FICUS_WORKLOAD_DIR'
 
 /**
  * The full avg10 memory pressure (percent) of a killed leaf above which its
- * SIGKILL is attributed to systemd-oomd, which acts at 50% sustained for 20s.
+ * SIGKILL suggests systemd-oomd when the kill count is unavailable.
  * Read right after the kill, while the 10-second average still shows it.
  */
 const OOMD_PRESSURE_EVIDENCE = 30
 
 /** `ficus_workload_kill_kind` answers. */
 export const WORKLOAD_KILL_KERNEL = 'oom-kernel'
-export const WORKLOAD_KILL_OOMD = 'oom-systemd'
+export const WORKLOAD_KILL_OOMD = 'oom-systemd-confirmed'
+const WORKLOAD_KILL_OOMD_INFERRED = 'oom-systemd-inferred'
 
 /**
  * Bash function definitions:
@@ -63,9 +64,11 @@ export const WORKLOAD_KILL_OOMD = 'oom-systemd'
  *   in `ficus_workload_error`. Works in bash 3.2 (macOS), which has no $BASHPID.
  * - `ficus_workload_oom_kills NAME`: print the leaf's kernel OOM kill count (0
  *   when unknown), the baseline for `ficus_workload_kill_kind`.
+ * - `ficus_workload_baseline NAME`: print kernel:oomd counts, leaving oomd empty if unavailable.
  * - `ficus_workload_kill_kind NAME [BASELINE [STATUS]]`: print
  *   {@link WORKLOAD_KILL_KERNEL} or {@link WORKLOAD_KILL_OOMD} when leaf NAME's
- *   processes were killed for memory since BASELINE, or nothing. With STATUS,
+ *   processes were killed for memory since BASELINE, or nothing. A pressure-only guess is labeled
+ *   oom-systemd-inferred when the counter cannot be compared. With STATUS,
  *   only a SIGKILL exit (137) is attributed to systemd-oomd.
  * - `ficus_workload_kill_reason NAME [BASELINE [STATUS]]`: print one sentence
  *   naming that kill, or nothing.
@@ -127,9 +130,21 @@ ficus_workload_oom_kills() {
   kills=$(sed -n 's/^oom_kill //p' "$dir/memory.events" 2>/dev/null)
   case "$kills" in ''|*[!0-9]*) echo 0 ;; *) echo "$kills" ;; esac
 }
+ficus_workload_oomd_count() {
+  local socket="\${FICUS_BOX_HOME:-\${HOME:-}}/.ficus/runtime/launcher-counts/counts.sock" count
+  [ -S "$socket" ] || return 1
+  count=$(curl -q -fsS --max-time 1 --noproxy '*' --unix-socket "$socket" "http://localhost/$1" 2>/dev/null) || return 1
+  case "$count" in ''|*[!0-9]*) return 1 ;; *) echo "$count" ;; esac
+}
+ficus_workload_baseline() {
+  printf '%s:%s' "$(ficus_workload_oom_kills "$1")" "$(ficus_workload_oomd_count "$1")"
+}
 ficus_workload_kill_kind() {
   local dir kills full base="\${2:-0}" status="\${3:-}"
+  [ "$base" != unplaced ] || return 0
   dir=$(ficus_workload_leaf_dir "$1") || return 0
+  local before='' after
+  case "$base" in *:*) before=\${base#*:}; base=\${base%%:*} ;; esac
   kills=$(ficus_workload_oom_kills "$1")
   case "$base" in ''|*[!0-9]*) base=0 ;; esac
   if [ "$kills" -gt "$base" ]; then
@@ -137,16 +152,27 @@ ficus_workload_kill_kind() {
     return 0
   fi
   [ -z "$status" ] || [ "$status" = 137 ] || return 0
+  if after=$(ficus_workload_oomd_count "$1"); then
+    [ "$after" != 0 ] || return 0
+    case "$before" in ''|*[!0-9]*) ;; *)
+      [ "$after" -gt "$before" ] && echo ${WORKLOAD_KILL_OOMD}
+      return 0 ;;
+    esac
+  fi
   full=$(sed -n 's/^full avg10=\\([0-9]*\\).*/\\1/p' "$dir/memory.pressure" 2>/dev/null)
   if [ "\${full:-0}" -ge ${OOMD_PRESSURE_EVIDENCE} ] 2>/dev/null; then
-    echo ${WORKLOAD_KILL_OOMD}
+    echo ${WORKLOAD_KILL_OOMD_INFERRED}
   fi
   return 0
 }
-ficus_workload_kill_reason() {
-  case "$(ficus_workload_kill_kind "$@")" in
+ficus_workload_kill_message() {
+  case "$1" in
     ${WORKLOAD_KILL_KERNEL}) echo "[ficus] Killed by the kernel OOM killer: this box reached its memory limit." ;;
-    ${WORKLOAD_KILL_OOMD}) echo "[ficus] Killed by systemd-oomd: this box was under sustained memory pressure and this command was using the most memory." ;;
+    ${WORKLOAD_KILL_OOMD}) echo "[ficus] Killed by systemd-oomd: the memory group recorded a kill." ;;
+    ${WORKLOAD_KILL_OOMD_INFERRED}) echo "[ficus] Possible systemd-oomd kill: inferred from memory pressure because the kill count was unavailable." ;;
   esac
   return 0
+}
+ficus_workload_kill_reason() {
+  ficus_workload_kill_message "$(ficus_workload_kill_kind "$@")"
 }`

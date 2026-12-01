@@ -200,8 +200,11 @@ trap "trap '' HUP INT TERM; stop_watchdog; stop_job; exit 129" HUP INT TERM
 # Run directory setup inside the captured pipeline too: a failed cd is a normal
 # command failure, with diagnostics and exitCode, not unexplained process loss.
 set -m
+leaf="monitor-\${FICUS_MONITOR_ID:-unnamed}"
 # The command (not this launcher) runs in its own workload cgroup leaf.
-( set +m; ( ficus_workload_leaf "monitor-\${FICUS_MONITOR_ID:-unnamed}"; ${COMMAND_IDENTITY}; cd "$FICUS_MONITOR_CWD" && ${runWithLaunchPath('FICUS_MONITOR_COMMAND')} ) 2>&1 | tee -a "$FICUS_MONITOR_DIR/logs/current.log"; exit "\${PIPESTATUS[0]}" ) </dev/null &
+( set +m; (
+  if ficus_workload_place "$leaf"; then ficus_workload_baseline "$leaf"; else echo unplaced; fi > "$FICUS_MONITOR_DIR/memoryBaseline"
+  ${COMMAND_IDENTITY}; cd "$FICUS_MONITOR_CWD" && ${runWithLaunchPath('FICUS_MONITOR_COMMAND')} ) 2>&1 | tee -a "$FICUS_MONITOR_DIR/logs/current.log"; exit "\${PIPESTATUS[0]}" ) </dev/null &
 job=$!
 kill -0 -- -"$job" 2>/dev/null && job_group=1
 if [ -n "$deadline" ]; then
@@ -237,8 +240,8 @@ elif [ "$job_group" = 1 ]; then
   signal_job HUP
 fi
 trap - HUP INT TERM
-ficus_workload_kill_reason "monitor-\${FICUS_MONITOR_ID:-unnamed}" >> "$FICUS_MONITOR_DIR/logs/current.log"
-rmdir "$(ficus_workload_leaf_dir "monitor-\${FICUS_MONITOR_ID:-unnamed}")" 2>/dev/null || true
+ficus_workload_kill_reason "$leaf" "$(cat "$FICUS_MONITOR_DIR/memoryBaseline" 2>/dev/null)" "$status" >> "$FICUS_MONITOR_DIR/logs/current.log"
+rmdir "$(ficus_workload_leaf_dir "$leaf")" 2>/dev/null || true
 set -e
 echo "$status" > "$FICUS_MONITOR_DIR/exitCode"
 ${TIMESTAMP} > "$FICUS_MONITOR_DIR/exitedAt" || true

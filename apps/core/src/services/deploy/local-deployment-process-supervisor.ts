@@ -131,8 +131,9 @@ const TIMESTAMP = `date -u '+%Y-%m-%dT%H:%M:%SZ'`
  * Frameworks that save caches on SIGTERM (Next.js, Turbopack) get to finish.
  *
  * Record: when the app has ended the launcher writes {@link STOP_RECORD_FILE}
- * (`reason` stopped, stopped-unrequested, oom-kernel, oom-systemd, signal or
- * exited; `exitCode`; `request`; `signal`; `forced`; `grace`; `at`) and a `[ficus]` line to the log, then `exitCode`.
+ * (`reason` stopped, stopped-unrequested, oom-kernel, oom-systemd-confirmed,
+ * oom-systemd-inferred, signal or exited; `exitCode`; `request`; `signal`;
+ * `forced`; `grace`; `at`) and a `[ficus]` line to the log, then `exitCode`.
  *
  * Its own output goes to the log file, never to the pane: tmux closes the pane
  * as soon as a session is killed, and a write to a closed pane would end it.
@@ -196,12 +197,13 @@ set -m
 (
   set +m
   if ficus_workload_place "$leaf"; then
+    ficus_workload_baseline "$leaf" > "$dir/${MEMORY_BASELINE_FILE}"
     printf 'isolated\\n' > "$dir/${MEMORY_GROUP_FILE}"
   else
+    echo unplaced > "$dir/${MEMORY_BASELINE_FILE}"
     printf 'unavailable\\t%s\\n' "$ficus_workload_error" > "$dir/${MEMORY_GROUP_FILE}"
     echo "[ficus] This app has no memory group of its own: $ficus_workload_error. Why a memory kill stopped it may not be recorded."
   fi
-  ficus_workload_oom_kills "$leaf" > "$dir/${MEMORY_BASELINE_FILE}"
   unset ${WORKLOAD_DIR_ENV}
   echo "[ficus] starting localDeployment $FICUS_LOCAL_DEPLOYMENT_ID on port $FICUS_LOCAL_DEPLOYMENT_PORT"
   cd "$FICUS_LOCAL_DEPLOYMENT_CWD" && exec ${runWithLaunchPath('FICUS_LOCAL_DEPLOYMENT_COMMAND')}
@@ -241,7 +243,7 @@ if [ "$stopping" = 1 ]; then
   fi
 elif [ -n "$kind" ]; then
   reason=$kind
-  ficus_workload_kill_reason "$leaf" "$(cat "$dir/${MEMORY_BASELINE_FILE}" 2>/dev/null)" "$status"
+  ficus_workload_kill_message "$kind"
 elif [ "$status" -gt 128 ]; then
   reason=signal
   echo "[ficus] The app was ended by signal $(( status - 128 )) from outside Ficus; no memory kill was recorded for it."
