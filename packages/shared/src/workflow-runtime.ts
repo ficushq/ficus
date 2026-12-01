@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { workflowDecisionBriefSchema } from './workflow-decision-brief'
 import {
   workflowDefinitionSchema,
+  workflowDelegateRejection,
   workflowParticipantSchema,
   workflowCustomizationSchema,
   resolveWorkflow,
@@ -565,6 +566,26 @@ export function isEarlierWorkflowStep(state: WorkflowRun, target: string, curren
   return false
 }
 
+/**
+ * A delegated step runs once per delegate action, which is what `maxDelegations` counts. Its
+ * return outcome stays on the requester for history, so completing that outcome again, or
+ * returning to the step, would re-run the delegate without counting; both are refused.
+ */
+function assertDelegationNotRerun(state: WorkflowRun, targetStepId: string): void {
+  if (workflowDelegationHasRun(state, targetStepId))
+    throw new Error(
+      `Delegation '${targetStepId}' has already run and cannot be repeated; use action delegate for another delegation, which counts against the limit`
+    )
+}
+
+/** Whether `stepId` is a tracked delegation step that has already had an attempt. */
+export function workflowDelegationHasRun(state: WorkflowRun, stepId: string): boolean {
+  return (
+    workflowDelegationRequester(state.definition, stepId) !== undefined &&
+    state.attempts.some((attempt) => attempt.stepId === stepId)
+  )
+}
+
 function requestReturn(
   state: WorkflowRun,
   attempt: WorkflowAttempt,
@@ -574,6 +595,7 @@ function requestReturn(
   direct = false
 ): void {
   if (stepById(state, targetStepId).kind === 'decision') throw new Error('A decision step cannot do revisions')
+  assertDelegationNotRerun(state, targetStepId)
   stepById(state, resumeAt)
   if (targetStepId === resumeAt) throw new Error('Rework and return destinations must be different steps')
   const parent = activeReturn(state, attempt.branch)
@@ -823,6 +845,8 @@ export function advanceWorkflowRun(previous: WorkflowRun, input: unknown): Workf
 
   if (command.action === 'delegate') {
     if (state.definition.routing.delegation === 'disabled') throw new Error('Delegation is disabled for this workflow')
+    const rejection = workflowDelegateRejection(state.definition.routing, command.participant)
+    if (rejection) throw new Error(rejection)
     const count = (state.delegationCount ?? 0) + 1
     if (count > state.definition.limits.maxDelegations)
       throw new Error('Delegation limit reached; request an authorized revision')
@@ -869,6 +893,24 @@ export function advanceWorkflowRun(previous: WorkflowRun, input: unknown): Workf
   recordDecisionBrief(state, previous, attempt, command)
   applyCompletionRoute(state, attempt, step, transition, command.resume, command.evidence)
   return finishState(state)
+}
+
+/**
+ * The step that requested a tracked delegation, when `stepId` is a step the delegate action
+ * added (`delegation-N`, run by its own participant and named by a return outcome on the
+ * requester); undefined for every other step.
+ */
+export function workflowDelegationRequester(
+  definition: Pick<WorkflowDefinition, 'steps'>,
+  stepId: string
+): string | undefined {
+  if (!/^delegation-\d+$/.test(stepId)) return undefined
+  const step = definition.steps.find((entry) => entry.id === stepId)
+  if (step?.kind !== 'agent' || step.participant !== stepId) return undefined
+  return definition.steps.find((entry) => {
+    const outcome = Object.hasOwn(entry.outcomes, stepId) ? entry.outcomes[stepId] : undefined
+    return !!outcome && 'returnTo' in outcome && outcome.returnTo === stepId
+  })?.id
 }
 
 type WorkflowBriefCommand = Extract<WorkflowCommand, { action: 'complete' | 'return' }>
@@ -1036,6 +1078,7 @@ function applyCompletionRoute(
       requestReturn(state, attempt, transition.returnTo, step.id, evidence, true)
     } else {
       attempt.status = 'returned'
+      assertDelegationNotRerun(state, transition.returnTo)
       attempt.feedback = evidence
       startAttempt(state, transition.returnTo, attempt.branch, false, [attempt.id])
     }

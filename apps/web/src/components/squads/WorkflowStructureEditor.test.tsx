@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { useState } from 'react'
-import { createBlankWorkflow, workflowDefinitionSchema } from '@ficus/shared'
+import { createBlankWorkflow, workflowDefinitionSchema, workflowRevisionOperations } from '@ficus/shared'
 import { acquireDomHarness } from '../../test/domHarness'
 import { WorkflowStructureEditor } from './WorkflowStructureEditor'
 
@@ -93,6 +93,67 @@ test('the delegation limit enables specialist help, zero disables it, and guided
     expect(definition.limits.maxDelegations).toBe(0)
     expect(control('Delegation limit').disabled).toBe(true)
     expect(workflowDefinitionSchema.safeParse(definition).success).toBe(true)
+  } finally {
+    await dom.cleanup()
+  }
+})
+
+test('editing routing and the delegation limit keeps the delegation allow-list and shows it', async () => {
+  const dom = await acquireDomHarness({ url: 'http://localhost/edit-flow' })
+  const base = createBlankWorkflow()
+  base.routing = {
+    mode: 'flexible',
+    returnTo: 'declared-only',
+    delegation: 'allowed',
+    delegates: [{ agentTypeId: 'architect' }],
+  }
+  base.limits.maxDelegations = 2
+  let definition = workflowDefinitionSchema.parse(base)
+  function Editor() {
+    const [value, setValue] = useState(definition)
+    return (
+      <WorkflowStructureEditor
+        mode="settings"
+        definition={value}
+        onChange={(next) => {
+          definition = next
+          setValue(next)
+        }}
+      />
+    )
+  }
+  const { root } = dom.createRoot()
+  const control = (label: string) =>
+    [...document.querySelectorAll('label')]
+      .find((node) => node.textContent?.trim().startsWith(label))!
+      .querySelector('input,select') as HTMLInputElement | HTMLSelectElement
+  try {
+    await dom.act(async () => root.render(<Editor />))
+    expect(document.querySelector('[data-testid="workflow-delegates"]')?.textContent).toContain(
+      'architect (no tier override)'
+    )
+    await dom.act(async () => {
+      const input = control('Delegation limit')
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, '4')
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    })
+    await dom.act(async () => {
+      const select = control('Routing')
+      select.value = 'adaptive'
+      select.dispatchEvent(new dom.window.Event('change', { bubbles: true }))
+    })
+    expect(definition.routing).toEqual({
+      mode: 'adaptive',
+      returnTo: 'declared-only',
+      delegation: 'allowed',
+      delegates: [{ agentTypeId: 'architect' }],
+    })
+    expect(definition.limits.maxDelegations).toBe(4)
+    // Saving sends the whole routing, allow-list included.
+    expect(workflowRevisionOperations(base, definition)).toContainEqual({
+      op: 'set-routing',
+      routing: definition.routing,
+    })
   } finally {
     await dom.cleanup()
   }

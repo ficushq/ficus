@@ -180,6 +180,7 @@ Define both `security` and `qa` to continue to `consolidate`, and give `consolid
 | `mode`       | `guided`, `flexible`, or `adaptive`. |
 | `returnTo`   | `declared-only` or `earlier-steps`.  |
 | `delegation` | `disabled` or `allowed`.             |
+| `delegates`  | Optional delegation allow-list.      |
 
 **Guided** allows declared paths only and requires `returnTo: declared-only` and `delegation: disabled`.
 
@@ -190,6 +191,22 @@ Workers receive the allowed handoffs and remaining delegation budget in each ste
 **Adaptive** also lets an active participant propose a runtime revision through the flow command interface. Without management permission, it must preserve active work, existing steps and their agent types/instructions, delivery mode, and delegation policy, and cannot raise limits. More extensive changes require `workstreams:revise-flow`. Adaptive does not grant unrestricted configuration or publishing access.
 
 Delegation inserts tracked specialist work with a return to the requesting step. It is separate from declaring another participant or parallel branch in the original definition. If enabled, `maxDelegations` must be positive.
+
+`delegates` restricts which participants a worker may delegate to. Each entry names an `agentTypeId` and optionally `tiers`, the tier overrides allowed for it; without `tiers`, the delegate runs on its own tier and any override is rejected. A delegation outside the list fails with an error naming the permitted delegates, and the assignment lists them instead of pointing at `ficus agent-type list`. Omit `delegates` to allow any worker agent type and tier. The built-in coding presets (Solo Coding, Reviewed Coding, Planned Coding, Engineering with design approval) allow two delegations to `architect` with no tier override. Solo Coding's routing and limits are below; the other three use the same delegation settings with `returnTo: earlier-steps`:
+
+```yaml
+routing:
+  mode: flexible
+  returnTo: declared-only
+  delegation: allowed
+  delegates:
+    - agentTypeId: architect
+limits:
+  maxDelegations: 2
+  onLimit: request-owner-input
+```
+
+Delegation is for a worker that is stuck (about three failed attempts at the same problem) or that would otherwise ask the owner a technical question; the runtime tells workers this and how to brief the delegate, so step instructions need not repeat it. Each delegation runs once: its `delegation-N` outcome stays on the requesting step for history, but completing it again or returning to the delegation step is refused, so every run of a delegate counts against `maxDelegations`. The requester's attempt ends when it delegates and a new attempt resumes it, so a delegation also uses one of the requester's `maxStepAttempts`. In an adaptive flow, a worker without flow-management permission cannot remove `delegates` or add an agent type or tier to it.
 
 ## Limits
 

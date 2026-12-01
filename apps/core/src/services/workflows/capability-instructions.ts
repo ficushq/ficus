@@ -6,6 +6,9 @@ import {
   effectiveWorkflowStep,
   isEarlierWorkflowStep,
   activeWorkflowAttempts,
+  describeWorkflowDelegates,
+  workflowDelegationRequester,
+  workflowDelegationHasRun,
   type WorkflowAttempt,
   type WorkflowRun,
 } from '@ficus/shared'
@@ -67,13 +70,16 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
   const remaining = Math.max(0, definition.limits.maxDelegations - (state.delegationCount ?? 0))
   const lines = [
     'Outcomes:\n',
-    ...Object.entries(step.outcomes).map(([name, target]) =>
-      'next' in target
-        ? `- ${name}: ${target.next === 'finish' ? 'delivery policy' : target.next}`
-        : 'parallel' in target
-          ? `- ${name}: ${target.parallel.join(' + ')} in parallel${target.join ? `, then join at ${target.join}` : ''}`
-          : `- ${name}: revise ${target.returnTo}, then ${target.afterRework === 'return-to-requester' ? `return directly to ${step.id}` : 'follow that step’s normal arrows'}`
-    ),
+    // A delegation's return outcome stays on the requester for history but cannot run again.
+    ...Object.entries(step.outcomes)
+      .filter(([name]) => !workflowDelegationHasRun(state, name))
+      .map(([name, target]) =>
+        'next' in target
+          ? `- ${name}: ${target.next === 'finish' ? 'delivery policy' : target.next}`
+          : 'parallel' in target
+            ? `- ${name}: ${target.parallel.join(' + ')} in parallel${target.join ? `, then join at ${target.join}` : ''}`
+            : `- ${name}: revise ${target.returnTo}, then ${target.afterRework === 'return-to-requester' ? `return directly to ${step.id}` : 'follow that step’s normal arrows'}`
+      ),
   ]
   lines.push(...deliveryOwnershipInstructions(state, attempt))
   if (step.kind === 'agent') {
@@ -165,18 +171,31 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
       Object.values(step.outcomes).flatMap((target) => ('returnTo' in target ? [target.returnTo] : []))
     )
     const earlier = definition.steps.filter(
-      (entry) => !declaredReturns.has(entry.id) && isEarlierWorkflowStep(state, entry.id, step.id)
+      (entry) =>
+        !declaredReturns.has(entry.id) &&
+        !workflowDelegationHasRun(state, entry.id) &&
+        isEarlierWorkflowStep(state, entry.id, step.id)
     )
     if (earlier.length)
       lines.push(
         `Additional return targets: ${earlier.map((step) => step.id).join(', ')}. Use action=return, targetStepId, resumeAt=${step.id}, and feedback.`
       )
   }
-  if (definition.routing.delegation === 'allowed' && remaining > 0) {
+  const requester = workflowDelegationRequester(definition, step.id)
+  if (requester)
+    lines.push(
+      `Delegated assignment: step '${requester}' asked for this help through tracked delegation. You advise that step: do what the task asks and return your findings, diagnosis and recommendation as evidence; your result goes back to '${requester}', whose agent stays responsible for the work and for delivering it. You share its worktree, so do not edit files unless the task explicitly asks you to, and do not delegate further.`
+    )
+  else if (definition.routing.delegation === 'allowed' && remaining > 0) {
+    const permitted = definition.routing.delegates
     lines.push(
       `Delegation: enabled, ${remaining} of ${definition.limits.maxDelegations} specialist assignments remain across the whole flow.`,
-      'Use a worker agent type from ficus agent-type list (exclude systemOnly or disabled types). Set agentTypeId to its agent-type ID. A new participant starts on demand; its result returns to this step. Do not manually spawn an untracked helper.',
-      'Prefer --content with single-quoted JSON for short commands, or --stdin with a quoted heredoc for longer JSON/YAML; no temporary file is needed. Replace STREAM_ID with this work stream ID, agentTypeId with the chosen worker type, and task with a self-contained request:',
+      'When to delegate: nothing else will notice for you that you are stuck, so watch for it yourself. Keep count of your attempts at the same failure; after about three failed attempts at the same problem, stop retrying and delegate a diagnosis instead. Also delegate before asking the owner a technical question a delegate could answer; product, scope and authorization questions still go to the owner. Delegation is for getting unstuck, not for splitting up ordinary work.',
+      permitted
+        ? `Permitted delegates: ${describeWorkflowDelegates(permitted)}. Set participant.agentTypeId to one of them and omit tier unless a tier override is listed; any other agent type or tier is rejected.`
+        : 'Use a worker agent type from ficus agent-type list (exclude systemOnly or disabled types). Set agentTypeId to its agent-type ID.',
+      'How to brief: the delegate is a full worker in this same worktree and sees only your task, so make it self-contained. State the failure, what you tried and the evidence, ask it to diagnose and recommend, and tell it not to edit files. A new participant starts on demand and its result returns to this step. You stay responsible for the work and for this step’s final result. Do not manually spawn an untracked helper.',
+      `Prefer --content with single-quoted JSON for short commands, or --stdin with a quoted heredoc for longer JSON/YAML; no temporary file is needed. Replace STREAM_ID with this work stream ID${permitted ? '' : ', agentTypeId with the chosen worker type'}, and task with your brief:`,
       '```bash',
       "ficus workstream advance STREAM_ID --stdin <<'FICUS_COMMAND'",
       JSON.stringify(
@@ -184,8 +203,8 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
           expectedVersion: version,
           attemptId: attempt.id,
           action: 'delegate',
-          participant: { agentTypeId: 'general', session: 'reuse-within-stream' },
-          task: 'Investigate the specific question and return findings with evidence.',
+          participant: { agentTypeId: permitted?.[0]?.agentTypeId ?? 'general', session: 'reuse-within-stream' },
+          task: 'Failure: <what fails and how>. Tried: <each attempt and its result>. Evidence: <errors, logs, paths>. Diagnose the cause and recommend a fix with evidence. Do not edit files; you share this worktree with the requesting step.',
         },
         null,
         2

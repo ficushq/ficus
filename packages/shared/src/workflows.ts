@@ -161,11 +161,80 @@ export function workflowDecisionStepIssues(
   return issues
 }
 
+const tierSchema = workflowParticipantSchema.shape.tier.unwrap()
+
+/** One agent type a worker may delegate to, and the tier overrides it may request for it. */
+export const workflowDelegateSchema = z.strictObject({
+  agentTypeId: workflowParticipantSchema.shape.agentTypeId,
+  tiers: z
+    .array(tierSchema)
+    .min(1)
+    .max(16)
+    .refine((tiers) => new Set(tiers).size === tiers.length, 'List each tier once')
+    .optional()
+    .describe('Tier overrides a delegation may request; omit to allow no override (the type runs on its own tier).'),
+})
+export type WorkflowDelegate = z.infer<typeof workflowDelegateSchema>
+
 export const workflowRoutingSchema = z.strictObject({
   mode: z.enum(['guided', 'flexible', 'adaptive']),
   returnTo: z.enum(['declared-only', 'earlier-steps']),
   delegation: z.enum(['disabled', 'allowed']),
+  delegates: z
+    .array(workflowDelegateSchema)
+    .min(1)
+    .max(32)
+    .refine(
+      (delegates) => new Set(delegates.map((entry) => entry.agentTypeId)).size === delegates.length,
+      'List each agent type once'
+    )
+    .optional()
+    .describe(
+      'Allow-list for delegation: each entry names an agentTypeId a worker may delegate to and, optionally, tiers (the tier overrides it may request; without tiers no override is allowed). Omit delegates to allow any worker agent type and tier.'
+    ),
 })
+
+/** Why a delegation participant is outside the flow's allow-list, or undefined when it is permitted. */
+export function workflowDelegateRejection(
+  routing: Pick<z.infer<typeof workflowRoutingSchema>, 'delegates'>,
+  participant: Pick<WorkflowParticipant, 'agentTypeId' | 'tier'>
+): string | undefined {
+  const permitted = routing.delegates
+  if (!permitted) return undefined
+  const entry = permitted.find((delegate) => delegate.agentTypeId === participant.agentTypeId)
+  if (entry && (participant.tier === undefined || entry.tiers?.includes(participant.tier))) return undefined
+  const what = entry
+    ? `Tier '${participant.tier}' is not permitted for delegation to '${participant.agentTypeId}'`
+    : `Delegation to agent type '${participant.agentTypeId}' is not permitted in this workflow`
+  return `${what}. Permitted delegates: ${describeWorkflowDelegates(permitted)}.`
+}
+
+/**
+ * Whether `next` permits a delegation that `previous` refused: the allow-list was removed, or an
+ * agent type or tier override was added. Narrowing or keeping the list is not widening; without
+ * a previous list every delegate was already permitted.
+ */
+export function workflowDelegatesWidened(
+  previous: Pick<z.infer<typeof workflowRoutingSchema>, 'delegates'>,
+  next: Pick<z.infer<typeof workflowRoutingSchema>, 'delegates'>
+): boolean {
+  if (!previous.delegates) return false
+  if (!next.delegates) return true
+  return next.delegates.some((delegate) => {
+    const before = previous.delegates!.find((entry) => entry.agentTypeId === delegate.agentTypeId)
+    return !before || (delegate.tiers ?? []).some((tier) => !before.tiers?.includes(tier))
+  })
+}
+
+/** A readable list of permitted delegates, such as "architect (no tier override)". */
+export function describeWorkflowDelegates(delegates: readonly WorkflowDelegate[]): string {
+  return delegates
+    .map(
+      (delegate) =>
+        `${delegate.agentTypeId} (${delegate.tiers ? `tier override: ${delegate.tiers.join(', ')}, or none` : 'no tier override'})`
+    )
+    .join('; ')
+}
 
 export const workflowLimitsSchema = z.strictObject({
   maxStepAttempts: z.int().min(1).max(100).optional(),
@@ -624,6 +693,18 @@ export function applyWorkflowCustomizations(base: WorkflowDefinition, operations
     }
     definition.steps = finalStepOrder.map((id) => steps.get(id)!)
   }
+  // Limits saved against a preset that had delegation disabled carry maxDelegations: 0. When the
+  // preset later allows delegation, that saved zero is the squad's own budget, so it turns
+  // delegation off rather than making the customized flow invalid.
+  const setsLimits = changes.some((change) => change.op === 'set-limits')
+  const setsRouting = changes.some((change) => change.op === 'set-routing')
+  if (
+    setsLimits &&
+    !setsRouting &&
+    definition.routing.delegation === 'allowed' &&
+    definition.limits.maxDelegations === 0
+  )
+    definition.routing = { ...definition.routing, delegation: 'disabled' }
   return workflowDefinitionSchema.parse(definition)
 }
 

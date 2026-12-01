@@ -21,6 +21,12 @@ test('draft storage isolates users and retains incomplete editable fields and gr
     definition.steps[0]!.instructions = ''
     definition.steps[0]!.outcomes.completed = { next: 'missing-step' }
     definition.limits.maxStepAttempts = 0
+    definition.routing = {
+      mode: 'flexible',
+      returnTo: 'declared-only',
+      delegation: 'allowed',
+      delegates: [{ agentTypeId: 'architect' }, { agentTypeId: 'researcher', tiers: ['deep'] }],
+    }
     const draft = {
       version: 1,
       id: 'unfinished',

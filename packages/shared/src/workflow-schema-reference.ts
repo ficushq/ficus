@@ -3,6 +3,8 @@ import { discriminatorLiteral, unwrapZodSchema } from './union-issues'
 import {
   WORKFLOW_RESERVED_IDS,
   workflowIdentifierSchema,
+  workflowLimitsSchema,
+  workflowRoutingSchema,
   workflowStepSchema,
   workflowTransitionSchema,
 } from './workflows'
@@ -34,6 +36,10 @@ export interface WorkflowSchemaOverview {
   id: string
   /** The shapes an outcome's `transition` can take. */
   transitions: string[]
+  /** The definition's `routing` fields, including the delegation allow-list. */
+  routing: WorkflowSchemaField[]
+  /** The definition's `limits` fields. */
+  limits: WorkflowSchemaField[]
 }
 
 function range(min: number | undefined, max: number | undefined, unit: string) {
@@ -182,7 +188,20 @@ export function workflowSchemaOverview(): WorkflowSchemaOverview {
     transitions: (workflowTransitionSchema.options as readonly z.ZodType[]).map((option) =>
       describeObjectKeys(unwrapZodSchema(option) as z.ZodObject, 0, true)
     ),
+    routing: objectFields(workflowRoutingSchema),
+    limits: objectFields(workflowLimitsSchema),
   }
+}
+
+/** One field entry per key of an object schema, in schema order; optional fields end with `?`. */
+function objectFields(schema: z.ZodObject): WorkflowSchemaField[] {
+  return Object.entries(schema.shape).map(([key, field]) => {
+    const value = field as z.ZodType
+    const entry: WorkflowSchemaField = { name: value.isOptional() ? `${key}?` : key, type: describeZodType(value) }
+    const description = descriptionOf(value)
+    if (description) entry.description = description
+    return entry
+  })
 }
 
 /** Fields of one step kind, or undefined for an unknown kind. */
@@ -230,6 +249,12 @@ export function formatWorkflowSchemaReference(kind?: string): string {
       ...overview.kinds.map((entry) => `  ${entry.kind.padEnd(width)}  ${entry.description ?? ''}`.trimEnd()),
       '',
       ...sharedTypeLines(overview),
+      '',
+      'routing (definition.routing):',
+      ...fieldLines(overview.routing),
+      '',
+      'limits (definition.limits):',
+      ...fieldLines(overview.limits),
       '',
       'Run ficus workflow schema <kind> for its required and optional fields.',
     ].join('\n')
