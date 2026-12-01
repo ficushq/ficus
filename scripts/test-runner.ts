@@ -54,6 +54,9 @@ export function assertTestCompletion(
     throw new Error('Test process did not report exactly one zero-failure aggregate')
 }
 
+/** One batch's result in the runner's timing report; isolated batches hold one file. */
+export type FileTiming = { files: readonly string[]; status: string; durationMs: number }
+
 export async function runTests(options: {
   cwd: string
   roots: string[]
@@ -67,6 +70,12 @@ export async function runTests(options: {
   deadline?: number
   /** Extra `bun test` arguments placed before the files, such as a test name pattern. */
   args?: string[]
+  /**
+   * Adds lines to the timing report (stdout and the Actions summary) and
+   * GitHub workflow annotations (stdout only) from the final timings. Advisory:
+   * an error here is reported and never changes the run's result.
+   */
+  timingNotes?: (timings: readonly FileTiming[]) => { lines: string[]; annotations: string[] }
 }) {
   const { cwd, roots, isolated = false, concurrency = 1, reverse = false, args = [] } = options
   if (options.cacheSchema && (!isolated || concurrency !== 1))
@@ -84,7 +93,7 @@ export async function runTests(options: {
   const batches = isolated ? files.map((file) => [file]) : [files]
   const scratch = mkdtempSync(join(tmpdir(), 'ficus-tests-'))
   const children = new Set<ReturnType<typeof Bun.spawn>>()
-  const timings = batches.map((batch) => ({ files: batch, status: 'UNSTARTED', durationMs: 0 }))
+  const timings: FileTiming[] = batches.map((batch) => ({ files: batch, status: 'UNSTARTED', durationMs: 0 }))
   let deadlineExceeded = false
   let next = 0
   let failed = false
@@ -189,18 +198,29 @@ export async function runTests(options: {
     const rows = [...timings]
       .sort((a, b) => b.durationMs - a.durationMs || a.files[0]!.localeCompare(b.files[0]!))
       .map(({ status, durationMs, files }) => `${status} ${(durationMs / 1000).toFixed(3)}s ${files.join(', ')}`)
+    let notes: { lines: string[]; annotations: string[] } = { lines: [], annotations: [] }
+    try {
+      if (options.timingNotes) notes = options.timingNotes(timings)
+    } catch (error) {
+      notes = {
+        lines: ['', `Timing notes failed: ${error instanceof Error ? error.message : String(error)}`],
+        annotations: [],
+      }
+    }
     const report = [
       'Per-file timing (slowest first; shared batches report combined wall time)',
       deadlineExceeded ? 'Lane deadline exceeded — FAIL' : failed ? 'Test suite failed' : 'Test suite passed',
       `Runner wall time: ${((performance.now() - started) / 1000).toFixed(3)}s`,
       ...rows,
+      ...notes.lines,
       '',
     ].join('\n')
+    const annotations = notes.annotations.map((line) => `${line}\n`).join('')
     // Flush even on failure before an entrypoint can exit. Persist the same
     // complete inventory to the Actions summary, not just the slowest N files.
     try {
       await new Promise<void>((resolve, reject) => {
-        process.stdout.write(report, (error) => (error ? reject(error) : resolve()))
+        process.stdout.write(report + annotations, (error) => (error ? reject(error) : resolve()))
       })
       if (process.env.GITHUB_STEP_SUMMARY)
         appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n### Test runner\n\n\`\`\`text\n${report}\`\`\`\n`)

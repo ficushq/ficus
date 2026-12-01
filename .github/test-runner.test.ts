@@ -136,7 +136,8 @@ test('cancellation escalates a TERM-resistant test child and returns without a s
   }
 })
 
-async function budgetRun(files: Record<string, string>, budgetMs: number, reportDelayMs = 0) {
+/** `options` is extra runTests option source, such as a timingNotes callback. */
+async function budgetRun(files: Record<string, string>, budgetMs: number, reportDelayMs = 0, options = '') {
   const cwd = await fixture(files)
   const entry = join(cwd, 'run.ts')
   const report = join(cwd, 'summary.md')
@@ -148,7 +149,7 @@ console.log = (...args) => {
   log(...args);
   if (String(args[0]).startsWith('PASS ')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${reportDelayMs});
 };
-try { await runTests({cwd:${JSON.stringify(cwd)},roots:['src'],isolated:true,deadline:Date.now()+${budgetMs},stopGraceMs:100}) }
+try { await runTests({cwd:${JSON.stringify(cwd)},roots:['src'],isolated:true,deadline:Date.now()+${budgetMs},stopGraceMs:100,${options}}) }
 catch { process.exitCode=1 }`
   )
   const child = Bun.spawn([process.execPath, entry], {
@@ -254,4 +255,33 @@ test('deadline crossed after the last passing file still makes the runner fail',
   expect(result.stdout).toContain('PASSED')
   expect(result.stdout).toContain('Lane deadline exceeded')
   expect(result.summary).toContain('Lane deadline exceeded')
+})
+
+test('timing notes reach the report and summary, annotations reach stdout only', async () => {
+  const result = await budgetRun(
+    {
+      'src/a.test.ts': 'import {test} from "bun:test"; test("pass",()=>{})',
+      'src/b.test.ts': 'import {test,expect} from "bun:test"; test("fail",()=>expect(1).toBe(2))',
+    },
+    3000,
+    0,
+    `timingNotes:(timings)=>({lines:['NOTE '+timings.map((t)=>t.status+' '+t.files.join('+')).join(', ')],annotations:['::warning::drift']})`
+  )
+  expect(result.exit).toBe(1)
+  expect(result.stdout).toContain('NOTE PASSED ./src/a.test.ts, FAILED ./src/b.test.ts')
+  expect(result.summary).toContain('NOTE PASSED ./src/a.test.ts, FAILED ./src/b.test.ts')
+  expect(result.stdout.split('\n')).toContain('::warning::drift')
+  expect(result.summary).not.toContain('::warning')
+})
+
+test('a failing timing note is reported and never changes the result', async () => {
+  const result = await budgetRun(
+    { 'src/a.test.ts': 'import {test} from "bun:test"; test("pass",()=>{})' },
+    3000,
+    0,
+    `timingNotes:()=>{throw new Error('notes broke')}`
+  )
+  expect(result.exit).toBe(0)
+  expect(result.stdout).toContain('Test suite passed')
+  expect(result.summary).toContain('Timing notes failed: notes broke')
 })

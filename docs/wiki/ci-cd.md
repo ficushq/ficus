@@ -159,6 +159,18 @@ the deadline. To refresh the weights, take the `Per-file timing` block from the
 logs of recent passing `subprocess-shards` jobs on main, and record each file's
 p90 seconds, rounded up.
 
+The weight gate only sees the table, so each shard also compares every passing
+file's measured time with its weight. When the two are at least 15 seconds apart
+and one is at least twice the other, the `Per-file timing` block in the log and
+job summary ends with a `WARNING` line naming the file, its weight (or the
+10-second default when it is not in the table) and its measured time, and the
+job shows a matching warning annotation. A new file left at the default warns
+once it takes 25 seconds. The rule is in `scripts/subprocess-weight-drift.ts`;
+replaying 1,617 passing per-file samples from 25 main runs (2026-12-01), it
+flagged none, while a factor of 1.5 already flagged routine variance in the
+slowest file. The warning never fails the lane. If a file keeps warning on main,
+refresh its weight as above; the 320-second headroom gate then checks the new split.
+
 The third shard was added in December 2026. Replaying 77 complete main runs
 (2026-11-27 to 2026-12-01) against both splits, the slowest shard ran 356
 seconds of tests at the median and 443 at p90 with two shards, and 245 and 265
