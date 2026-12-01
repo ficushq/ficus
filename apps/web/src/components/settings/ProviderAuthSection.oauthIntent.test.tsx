@@ -246,12 +246,13 @@ async function renderOnboardingProviders(
     dom: Awaited<ReturnType<typeof acquireDomHarness>>
     container: HTMLElement
     calls: FetchCall[]
-  }) => Promise<void>
+  }) => Promise<void>,
+  { onboarding = true, stored = [] }: { onboarding?: boolean; stored?: ProviderAuthEntry[] } = {}
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   // Saving a key invalidates these, so the stubbed server answers with the same data.
   const responses: Record<string, unknown> = {
-    '/provider-auth': [],
+    '/provider-auth': stored,
     '/provider-auth/catalog': [{ id: 'zai', label: 'Z.ai', modelCount: 12, oauthAvailable: false, disabled: false }],
     '/provider-auth/oauth/providers': [{ id: 'openai-codex', name: 'OpenAI' }],
     '/provider-auth/openrouter/routing': {},
@@ -276,7 +277,7 @@ async function renderOnboardingProviders(
     await dom.act(async () =>
       root.render(
         <QueryClientProvider client={client}>
-          <ProviderAuthSection onboarding />
+          <ProviderAuthSection onboarding={onboarding} />
         </QueryClientProvider>
       )
     )
@@ -315,14 +316,7 @@ test('onboarding providers chosen from More providers drive the same setup as be
     await openMore()
     const names = listed().map((button) => button.querySelector('.font-medium')!.textContent)
     // Everything the old <select> offered besides the two cards, in the same (common-first) order.
-    expect(names).toEqual([
-      'OpenRouter',
-      'Z.ai',
-      'GitHub Copilot',
-      'Google',
-      'Google Antigravity',
-      'Local or custom provider',
-    ])
+    expect(names).toEqual(['OpenRouter', 'Z.ai', 'GitHub Copilot', 'Google', 'Local or custom provider'])
 
     await dom.act(async () =>
       fireEvent.change(dialog()!.querySelector('input[type="search"]')!, { target: { value: 'z.a' } })
@@ -350,6 +344,61 @@ test('onboarding providers chosen from More providers drive the same setup as be
     expect(container.querySelector('[aria-label="Custom server URL"]')).not.toBeNull()
     expect(container.textContent).not.toContain('Account label')
   })
+})
+
+test('credentials left under retired Google login ids stay visible and removable', async () => {
+  const retired = (provider: string, accountId: string): ProviderAuthEntry => ({
+    provider,
+    type: 'oauth',
+    hasCredential: true,
+    configured: true,
+    disabled: false,
+    accounts: [{ id: accountId, label: `${provider} login`, enabled: true, type: 'oauth', health: 'available' }],
+  })
+  const stored = [retired('google-antigravity', 'acc_ANTIGRAVITY'), retired('gemini-cli', 'acc_GEMINI_CLI')]
+  await renderOnboardingProviders(
+    async ({ dom, container, calls }) => {
+      const cards = () => [...container.querySelectorAll('article')]
+      const card = (name: string) => cards().find((article) => article.querySelector('h4')?.textContent === name)!
+      // Neither retired id is offered as a built-in card any more; the Google card is API key only.
+      expect(cards().some((article) => article.textContent?.includes('Google Antigravity'))).toBe(false)
+      expect(card('Google').textContent).toContain('Gemini models')
+      await dom.act(async () => card('Google').querySelector<HTMLButtonElement>('button[aria-expanded]')!.click())
+      expect(card('Google').textContent).not.toContain('Login with')
+
+      for (const [provider, accountId] of [
+        ['google-antigravity', 'acc_ANTIGRAVITY'],
+        ['gemini-cli', 'acc_GEMINI_CLI'],
+      ] as const) {
+        expect(card(provider).textContent).toContain('Custom provider')
+        await dom.act(async () => card(provider).querySelector<HTMLButtonElement>('button[aria-expanded]')!.click())
+        const options = `Account options for ${provider} login`
+        await dom.act(async () =>
+          card(provider).querySelector<HTMLButtonElement>(`button[aria-label="${options}"]`)!.click()
+        )
+        const menu = dom.window.document.querySelector(`[role="menu"][aria-label="${options}"]`)!
+        const remove = [...menu.querySelectorAll<HTMLButtonElement>('button')].find(
+          (button) => button.textContent === 'Delete'
+        )!
+        // The row asks before deleting; accept it.
+        const originalConfirm = globalThis.confirm
+        globalThis.confirm = () => true
+        try {
+          await dom.act(async () => {
+            remove.click()
+            await waitFor(() =>
+              expect(calls.some((call) => call.method === 'DELETE' && call.url.includes(provider))).toBe(true)
+            )
+          })
+        } finally {
+          globalThis.confirm = originalConfirm
+        }
+        const deleted = calls.find((call) => call.method === 'DELETE' && call.url.includes(provider))!
+        expect(deleted.url).toEndWith(`/provider-auth/${provider}/accounts/${accountId}`)
+      }
+    },
+    { onboarding: false, stored }
+  )
 })
 
 test('device login stays visible through delayed startup and code preparation', async () => {
