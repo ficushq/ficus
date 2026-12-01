@@ -882,6 +882,38 @@ describe('localDeployment health', () => {
     expect(restarted.lastStop?.reason).toBe('oom_systemd')
   })
 
+  it('takes off an overload deferral note when a relaunch finds no session to stop', async () => {
+    const squad = await createTestSquad('deferral-note-relaunch')
+    const oom = {
+      reason: 'oom_systemd' as const,
+      detail: 'Killed by systemd-oomd.',
+      exitCode: 137,
+      at: '2026-11-30T02:32:46.000Z',
+    }
+    const noted = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(noted.id, {
+      status: 'crashed',
+      lastStop: {
+        ...oom,
+        detail: `Restart deferred: box overloaded (deferral 2 of 4); next try in about 60 seconds. ${oom.detail}`,
+      },
+    })
+    expect((await restartManagedLocalDeployment(noted.id, { explicit: true })).lastStop).toEqual(oom)
+
+    // A note that stood alone is cleared.
+    const alone = await createLocalDeployment(squad, { name: 'api', port: 5174, command: 'bun run api' })
+    await updateLocalDeploymentRecord(alone.id, {
+      status: 'crashed',
+      lastStop: {
+        reason: 'restart_deferred',
+        detail: 'Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds.',
+        exitCode: null,
+        at: '2026-12-01T08:00:00.000Z',
+      },
+    })
+    expect((await restartManagedLocalDeployment(alone.id, { explicit: true })).lastStop).toBeNull()
+  })
+
   it("clears the previous launch's memory group when the new launch did not report one", async () => {
     const squad = await createTestSquad('memory-group-cleared')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })

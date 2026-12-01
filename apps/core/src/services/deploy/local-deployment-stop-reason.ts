@@ -213,6 +213,59 @@ function requestSentence(request: LocalDeploymentStopRequest | undefined): strin
   }
 }
 
+/** One automatic restart the health poller is holding off because the app's box is overloaded. */
+export interface LocalDeploymentRestartDeferral {
+  deferral: number
+  maxDeferrals: number
+  retryAfterMs: number
+}
+
+/** The note a deferral puts in front of the last stop's sentence; {@link withoutRestartDeferral} removes it. */
+const RESTART_DEFERRAL_NOTE = /^Restart deferred: box overloaded \(deferral \d+ of \d+\)[^.]*\. ?/
+
+function restartDeferralSentence(deferral: LocalDeploymentRestartDeferral): string {
+  const seconds = Math.max(1, Math.round(deferral.retryAfterMs / 1000))
+  const wait = seconds < 120 ? `${seconds} seconds` : `${Math.round(seconds / 60)} minutes`
+  return `Restart deferred: box overloaded (deferral ${deferral.deferral} of ${deferral.maxDeferrals}); next try in about ${wait}.`
+}
+
+/**
+ * The last stop while an automatic restart is deferred for overload. The
+ * deferral is a note in front of the recorded stop's sentence, so the real
+ * cause (often a memory kill) keeps its reason, exit status and time. An app
+ * with no recorded stop gets a `restart_deferred` entry that only carries the
+ * note. `status` words that entry; `at` is when the deferral was decided.
+ */
+export function withRestartDeferral(
+  stop: LocalDeploymentLastStop | null,
+  deferral: LocalDeploymentRestartDeferral,
+  status: string,
+  at: Date = new Date()
+): LocalDeploymentLastStop {
+  const base = withoutRestartDeferral(stop)
+  const note = restartDeferralSentence(deferral)
+  if (base) return { ...base, detail: base.detail ? `${note} ${base.detail}` : note }
+  const state =
+    status === 'crashed'
+      ? 'Its session is gone, and how it ended was not recorded.'
+      : 'No stop was recorded; it is not answering its health check.'
+  return { reason: 'restart_deferred', detail: `${note} ${state}`, exitCode: null, at: at.toISOString() }
+}
+
+/** The last stop without a restart deferral note: the recorded stop as it was, or null for a note-only entry. */
+export function withoutRestartDeferral(
+  stop: LocalDeploymentLastStop | null | undefined
+): LocalDeploymentLastStop | null {
+  if (!stop || stop.reason === 'restart_deferred') return null
+  const detail = stop.detail.replace(RESTART_DEFERRAL_NOTE, '')
+  return detail === stop.detail ? stop : { ...stop, detail }
+}
+
+/** Whether the last stop carries a restart deferral note. */
+export function hasRestartDeferral(stop: LocalDeploymentLastStop | null | undefined): boolean {
+  return !!stop && (stop.reason === 'restart_deferred' || RESTART_DEFERRAL_NOTE.test(stop.detail))
+}
+
 /** Columns of `local_deployments` that hold a {@link LocalDeploymentLastStop}. */
 export function lastStopColumns(stop: LocalDeploymentLastStop) {
   return {

@@ -242,6 +242,33 @@ describe('deploy CLI commands', () => {
     }
   })
 
+  it('labels a restart deferred for overload as recovery, not as a stop', async () => {
+    ;(apiPatch as ReturnType<typeof mock>).mockResolvedValue({
+      id: 'local-1',
+      name: 'web',
+      status: 'unhealthy',
+      urlPathOrHost: '/api/app/local-1/',
+      port: 5173,
+      mode: 'managed',
+      visibility: 'private',
+      lastStop: {
+        reason: 'restart_deferred',
+        detail: 'Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds.',
+        exitCode: null,
+        at: '2026-12-01T08:00:00.000Z',
+      },
+    })
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      await run(['deploy', 'local', 'alias', 'local-1', '--clear'])
+      expect(log).toHaveBeenCalledWith(
+        '  Recovery: Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds. (restart_deferred, 2026-12-01T08:00:00.000Z)'
+      )
+    } finally {
+      log.mockRestore()
+    }
+  })
+
   it('local restart fails instead of printing a stale status when no new run started', async () => {
     ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({ id: 'local-1', name: 'web', status: 'stopped' })
     await run(['deploy', 'local', 'restart', 'local-1'])

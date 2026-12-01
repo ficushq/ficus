@@ -1,7 +1,13 @@
 import { shareAcrossRequests } from '../../db/query-cancellation'
 import { createPeriodicRunner, type PeriodicRunner } from '../../lib/infra/PeriodicRunner'
 import { createLogger } from '../../lib/infra/logger'
-import { listLiveLocalDeployments } from './local-deployment-service'
+import { listLiveLocalDeployments, rewriteLocalDeploymentLastStop } from './local-deployment-service'
+import {
+  hasRestartDeferral,
+  withRestartDeferral,
+  withoutRestartDeferral,
+  type LocalDeploymentRestartDeferral,
+} from './local-deployment-stop-reason'
 import {
   LocalDeploymentHealthUnavailableError,
   refreshLocalDeploymentHealth,
@@ -9,7 +15,7 @@ import {
   stopLocalDeploymentReadinessChecks,
 } from './local-deployment-health'
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
-import type { SandboxPressure } from '@ficus/shared'
+import type { LocalDeployment, SandboxPressure } from '@ficus/shared'
 import {
   describePressure,
   OVERLOAD_BACKOFF_LOG_TAG,
@@ -61,6 +67,8 @@ let overloadBackoff = new OverloadBackoff(LOCAL_APP_OVERLOAD_BACKOFF_POLICY)
  * without this slack every delay would gain a whole tick.
  */
 const deferredUntil = new Map<string, number>()
+/** Deployments this process put a restart deferral note on; the note is also recognised in the row itself. */
+const deferralNoted = new Set<string>()
 const DEFERRAL_TICK_SLACK_MS = LOCAL_APP_HEALTH_POLL_INTERVAL_MS / 2
 
 /** What the poller decided about one restartable deployment; returned for logs and tests. */
@@ -90,6 +98,7 @@ export function configureLocalDeploymentOverloadBackoff(
   overloadBackoff = new OverloadBackoff(options.policy ?? LOCAL_APP_OVERLOAD_BACKOFF_POLICY, options.now)
   clockNow = options.now ?? Date.now
   deferredUntil.clear()
+  deferralNoted.clear()
 }
 
 export interface LocalDeploymentHealthReconcileDeps {
@@ -98,6 +107,27 @@ export interface LocalDeploymentHealthReconcileDeps {
   restartManagedLocalDeployment: typeof restartManagedLocalDeployment
   /** The box's current load and memory; undefined when it cannot be read. */
   readSandboxPressure?: (sandboxId: string) => Promise<SandboxPressure | undefined>
+  /**
+   * Show (or, with null, remove) a deferred restart on the app's last stop.
+   * Best effort: it never fails the recovery.
+   */
+  recordRestartDeferral?: (
+    deployment: LocalDeployment,
+    deferral: LocalDeploymentRestartDeferral | null
+  ) => Promise<void>
+}
+
+async function recordRestartDeferral(
+  deployment: LocalDeployment,
+  deferral: LocalDeploymentRestartDeferral | null
+): Promise<void> {
+  if (deferral)
+    await rewriteLocalDeploymentLastStop(
+      deployment.id,
+      (stop) => withRestartDeferral(stop, deferral, deployment.status),
+      { onlyLive: true }
+    )
+  else await rewriteLocalDeploymentLastStop(deployment.id, withoutRestartDeferral)
 }
 
 const defaultDeps: LocalDeploymentHealthReconcileDeps = {
@@ -105,6 +135,7 @@ const defaultDeps: LocalDeploymentHealthReconcileDeps = {
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
   readSandboxPressure,
+  recordRestartDeferral,
 }
 
 export async function reconcileLocalDeploymentHealth(
@@ -115,6 +146,8 @@ export async function reconcileLocalDeploymentHealth(
   for (const id of lastRestartAttempts.keys())
     if (!liveIds.has(id) && !recoveries.has(id)) lastRestartAttempts.delete(id)
   for (const id of deferredUntil.keys()) if (!liveIds.has(id) && !recoveries.has(id)) deferredUntil.delete(id)
+  // A stopped or archived app's stop replaced any note it had.
+  for (const id of deferralNoted) if (!liveIds.has(id) && !recoveries.has(id)) deferralNoted.delete(id)
   overloadBackoff.retain(new Set([...liveIds, ...recoveries.keys()]))
   for (const localDeployment of localDeployments) {
     try {
@@ -124,7 +157,7 @@ export async function reconcileLocalDeploymentHealth(
       // An app that is healthy again, or no longer automatically restarted,
       // ends its episode, so a later overload starts with a full budget.
       if (refreshed.status === 'running' || refreshed.mode !== 'managed' || refreshed.restartPolicy !== 'always')
-        endOverloadEpisode(refreshed.id)
+        await endOverloadEpisode(refreshed, deps)
       if (RESTARTABLE_STATUSES.has(refreshed.status as 'crashed' | 'unhealthy')) scheduleRecovery(refreshed, deps)
     } catch (err) {
       if (err instanceof LocalDeploymentHealthUnavailableError) scheduleRecovery(localDeployment, deps)
@@ -133,10 +166,7 @@ export async function reconcileLocalDeploymentHealth(
   }
 }
 
-function scheduleRecovery(
-  deployment: Awaited<ReturnType<typeof listLiveLocalDeployments>>[number],
-  deps: LocalDeploymentHealthReconcileDeps
-): void {
+function scheduleRecovery(deployment: LocalDeployment, deps: LocalDeploymentHealthReconcileDeps): void {
   if (
     deployment.mode !== 'managed' ||
     deployment.restartPolicy !== 'always' ||
@@ -180,7 +210,7 @@ function scheduleRecovery(
  * Returns true when the restart was deferred.
  */
 async function deferForOverload(
-  deployment: Awaited<ReturnType<typeof listLiveLocalDeployments>>[number],
+  deployment: LocalDeployment,
   deps: LocalDeploymentHealthReconcileDeps,
   attemptedAt: number
 ): Promise<boolean> {
@@ -189,12 +219,15 @@ async function deferForOverload(
   if (decision.defer) {
     // From the attempt, not from after the pressure read, so the retry lands on the tick it is due.
     deferredUntil.set(deployment.id, attemptedAt + decision.delayMs)
-    recordDecision(deployment.id, {
-      kind: 'overload_backoff',
+    const deferral = {
       deferral: decision.deferral,
       maxDeferrals: decision.maxDeferrals,
       retryAfterMs: decision.delayMs,
-    })
+    }
+    recordDecision(deployment.id, { kind: 'overload_backoff', ...deferral })
+    // Shown on the app itself, so a deferred app is not just unhealthy or crashed with no reason.
+    deferralNoted.add(deployment.id)
+    await (deps.recordRestartDeferral ?? recordRestartDeferral)(deployment, deferral)
     log.warn(
       `${OVERLOAD_BACKOFF_LOG_TAG} Deferring restart of managed localDeployment ${deployment.id} (status ${deployment.status}) ` +
         `because box ${deployment.sandboxId} is overloaded (${describePressure(pressure)}); ` +
@@ -210,14 +243,21 @@ async function deferForOverload(
         `after ${afterOverloadDeferrals} deferrals; box ${deployment.sandboxId} is still overloaded ` +
         `(${describePressure(pressure)}), restarting anyway.`
     )
-  endOverloadEpisode(deployment.id)
+  await endOverloadEpisode(deployment, deps)
   recordDecision(deployment.id, { kind: 'restart', ...(afterOverloadDeferrals ? { afterOverloadDeferrals } : {}) })
   return false
 }
 
-function endOverloadEpisode(localDeploymentId: string): void {
-  overloadBackoff.reset(localDeploymentId)
-  deferredUntil.delete(localDeploymentId)
+/** End the app's overload episode, and remove its deferral note if it has one. */
+async function endOverloadEpisode(
+  deployment: LocalDeployment,
+  deps: LocalDeploymentHealthReconcileDeps
+): Promise<void> {
+  overloadBackoff.reset(deployment.id)
+  deferredUntil.delete(deployment.id)
+  // The row is checked too, so a note left by an earlier Core process is still removed.
+  if (!deferralNoted.delete(deployment.id) && !hasRestartDeferral(deployment.lastStop)) return
+  await (deps.recordRestartDeferral ?? recordRestartDeferral)(deployment, null)
 }
 
 /** Shutdown/tests must drain owned mutation jobs before disposing fixtures. */
@@ -250,4 +290,5 @@ export async function stopLocalDeploymentHealthPoller(): Promise<void> {
   lastRestartAttempts.clear()
   overloadBackoff.clear()
   deferredUntil.clear()
+  deferralNoted.clear()
 }

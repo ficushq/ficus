@@ -2,10 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { eq, like } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
-import type { LocalDeployment } from '@ficus/shared'
-import { db, squads, localDeployments } from '../../db'
+import type { LocalDeployment, SandboxPressure } from '@ficus/shared'
+import { db, squads, localDeployments, withDedicatedDbTransaction } from '../../db'
 import { Squad } from '../../entities/Squad'
-import { createLocalDeployment, getLocalDeployment, updateLocalDeploymentRecord } from './local-deployment-service'
+import {
+  createLocalDeployment,
+  getLocalDeployment,
+  rewriteLocalDeploymentLastStop,
+  updateLocalDeploymentRecord,
+} from './local-deployment-service'
 import {
   configureLocalDeploymentHealthDependencies,
   refreshLocalDeploymentHealth,
@@ -84,6 +89,104 @@ describe('local deployment health poller', () => {
     await drainLocalDeploymentRecoveries()
     expect(restarts).toEqual([crashed.id])
   })
+  it('shows an overload-deferred restart on the app and removes it when the episode ends', async () => {
+    const squad = await createTestSquad('deferral')
+    const created = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    const oom = {
+      reason: 'oom_kernel' as const,
+      detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+      exitCode: 137,
+      at: '2026-11-30T02:32:46.000Z',
+    }
+    const other = await createLocalDeployment(squad, { name: 'api', port: 5174, command: 'bun run api' })
+    await updateLocalDeploymentRecord(created.id, { status: 'crashed', lastStop: oom })
+    await updateLocalDeploymentRecord(other.id, { status: 'unhealthy' })
+    const restarts: string[] = []
+    let pressure: SandboxPressure = {
+      cpus: 8,
+      load: [27, 22, 14],
+      memTotalMb: 32_000,
+      memAvailableMb: 16_000,
+    }
+    const tick = async () => {
+      const rows = [(await getLocalDeployment(created.id))!, (await getLocalDeployment(other.id))!]
+      await reconcileLocalDeploymentHealth({
+        listLiveLocalDeployments: async () => rows,
+        refreshLocalDeploymentHealth: async (target) => target as LocalDeployment,
+        restartManagedLocalDeployment: async (id) => {
+          restarts.push(id)
+          return (await getLocalDeployment(id))!
+        },
+        readSandboxPressure: async () => pressure,
+      })
+      await drainLocalDeploymentRecoveries()
+    }
+
+    await tick()
+    expect(restarts).toEqual([])
+    // The recorded memory kill keeps its reason and time; the deferral is a note in front of it.
+    const deferred = await getLocalDeployment(created.id)
+    expect(deferred?.status).toBe('crashed')
+    expect(deferred?.lastStop).toEqual({
+      ...oom,
+      detail: `Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds. ${oom.detail}`,
+    })
+    // An app with no recorded stop gets a note-only entry.
+    expect((await getLocalDeployment(other.id))?.lastStop).toMatchObject({
+      reason: 'restart_deferred',
+      detail:
+        'Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds. ' +
+        'No stop was recorded; it is not answering its health check.',
+    })
+
+    // Core restarts (forgetting the episode and the restart cooldown) and the box recovers: the
+    // notes are recognised in the rows, come off, and the restarts go ahead.
+    pressure = { ...pressure, load: [2, 2, 2] }
+    await stopLocalDeploymentHealthPoller()
+    await tick()
+    expect(restarts.sort()).toEqual([created.id, other.id].sort())
+    expect((await getLocalDeployment(created.id))?.lastStop).toEqual(oom)
+    expect((await getLocalDeployment(other.id))?.lastStop).toBeNull()
+  })
+
+  it('never writes a deferral note over a newer stop, even one with the same reason and sentence', async () => {
+    const squad = await createTestSquad('deferral-cas')
+    const created = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    const older = {
+      reason: 'oom_kernel' as const,
+      detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+      exitCode: 137,
+      at: '2026-11-30T02:32:46.000Z',
+    }
+    await updateLocalDeploymentRecord(created.id, { status: 'crashed', lastStop: older })
+    const newerAt = '2026-11-30T03:00:00.000Z'
+    // The app is killed again, the same way, between the rewrite's read and its write: an
+    // uncommitted newer stop holds the row, and commits once the rewrite has read the older one.
+    let locked!: () => void
+    let readOlder!: () => void
+    const lockHeld = new Promise<void>((resolve) => (locked = resolve))
+    const olderRead = new Promise<void>((resolve) => (readOlder = resolve))
+    const newerStop = withDedicatedDbTransaction(async (tx) => {
+      await tx
+        .update(localDeployments)
+        .set({ lastStoppedAt: new Date(newerAt) })
+        .where(eq(localDeployments.id, created.id))
+      locked()
+      await olderRead
+    })
+    await lockHeld
+    const seen: string[] = []
+    await rewriteLocalDeploymentLastStop(created.id, (stop) => {
+      seen.push(stop!.at)
+      readOlder()
+      return { ...stop!, detail: `Restart deferred: box overloaded (deferral 1 of 4). ${stop!.detail}` }
+    })
+    await newerStop
+    // The first write lost to the newer stop and was redone on top of it, keeping its time.
+    expect(seen).toEqual([older.at, newerAt])
+    expect((await getLocalDeployment(created.id))?.lastStop?.at).toBe(newerAt)
+  })
+
   it('automatically recovers after box loss and reconnect without an operator restart', async () => {
     const squad = await createTestSquad('reconnect')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })

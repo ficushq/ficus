@@ -189,6 +189,7 @@ const STOP_REASONS = new Set<string>([
   'sandbox_stop',
   'sandbox_restart',
   'session_lost',
+  'restart_deferred',
 ] satisfies LocalDeploymentStopReason[])
 
 function toLastStop(row: LocalDeploymentRow): LocalDeploymentLastStop | null {
@@ -563,7 +564,8 @@ export interface UpdateLocalDeploymentRecordInput {
   keepSandboxAlive?: boolean
   processId?: string | null
   restartCount?: number
-  lastStop?: LocalDeploymentLastStop
+  /** null clears it (a launch removing a restart deferral note that stood alone). */
+  lastStop?: LocalDeploymentLastStop | null
   /** null clears it (a launch that did not report its memory group in time). */
   memoryGroup?: LocalDeploymentMemoryGroup | null
 }
@@ -591,6 +593,65 @@ export async function recordLocalDeploymentStop(
     if (row) emitLocalDeploymentUpdated(toLocalDeployment(row))
   } catch (error) {
     log.warn(`Could not record how localDeployment ${id} stopped:`, error)
+  }
+}
+
+const CLEARED_LAST_STOP = { lastStopReason: null, lastStopDetail: null, lastExitCode: null, lastStoppedAt: null }
+
+/**
+ * Rewrite the app's last stop from its current value (the health poller's
+ * restart deferral note), without touching its lifecycle. The write only lands
+ * if the stop is still the one read, so a stop recorded meanwhile is never
+ * overwritten: the transform is reapplied to it, up to three times. A note is
+ * only added to a live app; null clears the stop. Never fails the caller.
+ */
+export async function rewriteLocalDeploymentLastStop(
+  id: string,
+  transform: (current: LocalDeploymentLastStop | null) => LocalDeploymentLastStop | null,
+  options: { onlyLive?: boolean } = {}
+): Promise<void> {
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const [current] = await db.select().from(localDeployments).where(eq(localDeployments.id, id)).limit(1)
+      if (!current) return
+      if (options.onlyLive && (current.status === 'stopped' || current.archivedAt)) return
+      const before = toLastStop(current)
+      const next = transform(before)
+      if (JSON.stringify(next) === JSON.stringify(before)) return
+      const [row] = await db
+        .update(localDeployments)
+        .set({
+          ...(next ? lastStopColumns(next) : CLEARED_LAST_STOP),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(localDeployments.id, id),
+            current.lastStopReason === null
+              ? isNull(localDeployments.lastStopReason)
+              : eq(localDeployments.lastStopReason, current.lastStopReason),
+            current.lastStopDetail === null
+              ? isNull(localDeployments.lastStopDetail)
+              : eq(localDeployments.lastStopDetail, current.lastStopDetail),
+            // The time too: a newer stop can repeat the reason and sentence of the one read.
+            current.lastStoppedAt === null
+              ? isNull(localDeployments.lastStoppedAt)
+              : and(
+                  gte(localDeployments.lastStoppedAt, current.lastStoppedAt),
+                  lt(localDeployments.lastStoppedAt, new Date(current.lastStoppedAt.getTime() + 1))
+                ),
+            ...(options.onlyLive ? [ne(localDeployments.status, 'stopped'), isNull(localDeployments.archivedAt)] : [])
+          )
+        )
+        .returning()
+      if (row) {
+        emitLocalDeploymentUpdated(toLocalDeployment(row))
+        return
+      }
+    }
+    log.warn(`Gave up rewriting the last stop of localDeployment ${id}: it kept changing`)
+  } catch (error) {
+    log.warn(`Could not rewrite the last stop of localDeployment ${id}:`, error)
   }
 }
 
@@ -629,6 +690,7 @@ export async function updateLocalDeploymentRecord(
     .set({
       ...lifecycle,
       ...(lastStop ? lastStopColumns(lastStop) : {}),
+      ...(lastStop === null ? CLEARED_LAST_STOP : {}),
       ...(memoryGroup ? memoryGroupColumns(memoryGroup) : {}),
       ...(memoryGroup === null ? { memoryGroup: null, memoryGroupDetail: null } : {}),
       updatedAt: new Date(),

@@ -45,6 +45,8 @@ function LocalDeploymentStopNotes({ localDeployment }: { localDeployment: LocalD
   if (!lastStop && memoryGroup?.state !== 'unavailable') return null
   // While the app runs again, its last stop is history, not its current state.
   const previous = RUNNING_STATUSES.has(localDeployment.status)
+  // A restart deferred for overload with no earlier stop recorded is not a stop.
+  const stopLabel = lastStop?.reason === 'restart_deferred' ? 'Recovery' : previous ? 'Previous stop' : 'Last stop'
   return (
     <>
       {lastStop && (
@@ -57,7 +59,7 @@ function LocalDeploymentStopNotes({ localDeployment }: { localDeployment: LocalD
           )}
           data-testid="local-deployment-last-stop"
         >
-          {previous ? 'Previous stop' : 'Last stop'} ({new Date(lastStop.at).toLocaleString()}): {lastStop.detail}
+          {stopLabel} ({new Date(lastStop.at).toLocaleString()}): {lastStop.detail}
         </div>
       )}
       {memoryGroup?.state === 'unavailable' && (
