@@ -22,6 +22,25 @@ remove only that project's old API and worker containers before starting the
 new definitions; otherwise the old API may retain port 3000. Keep the
 PostgreSQL and Core data volumes. Do not use `down --volumes` for this change.
 
+## CLI connection failures
+
+The CLI streams over `GET /ws/system/logs`. Bun's WebSocket client only reports a rejected handshake as "Expected 101 status code", so when the socket fails before it opens, `ficus system logs` repeats the request once as a plain GET with the same URL and credentials (no upgrade, no redirects followed, 10-second limit) and reports what it learns:
+
+| Answer to the plain GET             | Reported reason                                                                                                      |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| HTTP 401                            | The server did not accept the credentials; sign in again or check `FICUS_TOKEN`.                                     |
+| HTTP 403                            | The identity lacks `system:logs`; an admin grants it to an agent with `ficus agent scope grant <agent> system:logs`. |
+| HTTP 5xx                            | The API or a proxy in front of it failed; the status, and any reason the body adds, are shown.                       |
+| HTTP 3xx                            | The API URL redirects; set `FICUS_API_URL` to the final address.                                                     |
+| Any other status (Core answers 404) | Credentials and `system:logs` passed, so something between the CLI and Core does not forward WebSocket upgrades.     |
+| No answer or no connection          | The API at `FICUS_API_URL` is unreachable (with the error code) or did not answer in time.                           |
+
+A stream that opens and then closes with a code other than 1000 is reported with its close code, reason, and the server's last error frame. The credential never appears in these messages.
+
+Agent shells reach Core through the box's reverse tunnel at `http://127.0.0.1:50080`, which is a TCP forward and carries the upgrade unchanged. Default manager and worker roles do not include `system:logs`, so an agent sees the 403 reason until an admin grants the scope.
+
+## Credentials
+
 Query bearer tokens remain compatibility-only. First-party CLI connections send an Authorization header; browsers use a single-use ticket or HttpOnly session cookie. Use TLS and ensure proxy logs redact `token` and `ticket`.
 
 ## Web viewer

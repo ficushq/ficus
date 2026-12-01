@@ -414,6 +414,8 @@ ficus system logs             # Stream Ficus system logs (API and worker)
 ficus system logs -c api -t 50 --no-follow
 ```
 
+`ficus system logs` requires `system:logs`. A failed connection names its reason (401 credentials, 403 missing `system:logs`, a server or proxy error, a proxy that drops WebSocket upgrades, or an unreachable API) instead of a bare connection error; see [system logs](../system-logs.md#cli-connection-failures).
+
 ## Sandbox Usage
 
 Ficus injects a scoped `FICUS_TOKEN`, the instance `FICUS_API_URL`, and `FICUS_AGENT_CONTEXT=1` into agent shells. The CLI authenticates as that agent and resolves credentials only from the injected environment. It does not read the operator’s saved backend, `.env` password, or `/etc/ficus/password` in agent context. The mounted-password fallback remains a legacy option for non-agent CLI use.

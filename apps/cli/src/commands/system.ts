@@ -3,35 +3,12 @@ import type { StorageSnapshot } from '@ficus/shared'
 import { apiGet, apiPost, apiPut } from '../client'
 import { config } from '../config'
 import { output, outputError } from '../output'
+import { streamSystemLogs, type SystemLogsComponent } from './system-logs'
 
-export interface SystemLogsWsUrlOptions {
-  apiUrl: string
-  token: string
-  component: 'api' | 'worker' | 'all'
-  tail: number
-  follow: boolean
-}
+export { buildSystemLogsWsRequest, buildSystemLogsWsUrl } from './system-logs'
+export type { SystemLogsWsUrlOptions } from './system-logs'
 
-export function buildSystemLogsWsUrl(opts: Omit<SystemLogsWsUrlOptions, 'token'>): string {
-  const wsBase = opts.apiUrl
-    .replace(/^https:/, 'wss:')
-    .replace(/^http:/, 'ws:')
-    .replace(/\/$/, '')
-  const params = new URLSearchParams()
-  params.set('component', opts.component)
-  params.set('tailLines', String(Math.min(Math.max(opts.tail, 1), 5000)))
-  if (!opts.follow) params.set('follow', 'false')
-  return `${wsBase}/ws/system/logs?${params}`
-}
-
-export function buildSystemLogsWsRequest(opts: SystemLogsWsUrlOptions): {
-  url: string
-  headers: Record<string, string>
-} {
-  return { url: buildSystemLogsWsUrl(opts), headers: { Authorization: `Bearer ${opts.token}` } }
-}
-
-function parseComponent(raw: string): 'api' | 'worker' | 'all' {
+function parseComponent(raw: string): SystemLogsComponent {
   if (raw === 'api' || raw === 'worker' || raw === 'all') return raw
   throw new Error(`Invalid component: ${raw}. Must be api, worker, or all.`)
 }
@@ -40,66 +17,6 @@ function parseTail(raw: string): number {
   const tail = Number.parseInt(raw, 10)
   if (!Number.isFinite(tail) || tail < 1) throw new Error(`Invalid tail value: ${raw}`)
   return tail
-}
-
-async function streamSystemLogs(options: { component: string; tail: string; follow: boolean }): Promise<void> {
-  const component = parseComponent(options.component)
-  const tail = parseTail(options.tail)
-  const request = buildSystemLogsWsRequest({
-    apiUrl: config.apiUrl,
-    token: config.password || '',
-    component,
-    tail,
-    follow: options.follow,
-  })
-
-  await new Promise<void>((resolve, reject) => {
-    const ws = new WebSocket(request.url, { headers: request.headers } as never)
-    ws.binaryType = 'arraybuffer'
-
-    const cleanup = () => {
-      process.off('SIGINT', onSigint)
-      process.off('SIGTERM', onSigterm)
-    }
-    const close = () => {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) ws.close(1000, 'client')
-    }
-    const onSigint = () => close()
-    const onSigterm = () => close()
-    process.once('SIGINT', onSigint)
-    process.once('SIGTERM', onSigterm)
-
-    ws.onmessage = (event) => {
-      if (event.data instanceof ArrayBuffer) {
-        process.stdout.write(Buffer.from(event.data))
-        return
-      }
-      if (Buffer.isBuffer(event.data)) {
-        process.stdout.write(event.data)
-        return
-      }
-      if (typeof event.data === 'string') {
-        try {
-          const msg = JSON.parse(event.data) as { type?: string; message?: string }
-          if (msg.type === 'error') process.stderr.write(`\x1b[31m[${msg.message ?? 'error'}]\x1b[0m\n`)
-          else if (msg.type === 'info') process.stderr.write(`\x1b[33m[${msg.message ?? 'info'}]\x1b[0m\n`)
-        } catch {
-          process.stdout.write(event.data)
-        }
-      }
-    }
-
-    ws.onerror = () => {
-      cleanup()
-      reject(new Error('Connection error'))
-    }
-
-    ws.onclose = (event) => {
-      cleanup()
-      if (event.code === 1000) resolve()
-      else reject(new Error(`Connection closed (code: ${event.code})`))
-    }
-  })
 }
 
 export function registerSystemCommands(program: Command) {
@@ -187,9 +104,21 @@ export function registerSystemCommands(program: Command) {
     .option('-t, --tail <n>', 'Number of recent lines', '500')
     .option('-f, --follow', 'Follow live logs', true)
     .option('--no-follow', 'Disable following (one-shot tail)')
-    .action(async (options) => {
+    .addHelpText(
+      'after',
+      '\nRequires the system:logs permission. When the connection fails, the error names the reason:\n' +
+        'missing credentials (401), missing system:logs (403), a server or proxy error, a proxy that\n' +
+        'does not forward WebSocket upgrades, or an unreachable API.'
+    )
+    .action(async (options: { component: string; tail: string; follow: boolean }) => {
       try {
-        await streamSystemLogs(options)
+        await streamSystemLogs({
+          apiUrl: config.apiUrl,
+          token: config.password || '',
+          component: parseComponent(options.component),
+          tail: parseTail(options.tail),
+          follow: options.follow,
+        })
       } catch (error) {
         outputError(error as Error)
       }
