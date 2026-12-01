@@ -40,11 +40,23 @@ const SAFE_MESSAGES: Record<ToolchainErrorCode, string> = {
   unknown: 'Toolchain provisioning failed',
 }
 
+/** A lock a fresh resolution produced, and whether a pinned install was tried and failed first. */
+export interface ResolvedToolchainLock {
+  lock: string
+  unrealizable: boolean
+}
+
 export class ToolchainAdapterError extends Error {
   /** The readiness check that failed, for readiness failures and timeouts. */
   readinessCheckId?: string
   /** The box's pressure when a readiness check failed; undefined when it could not be read. */
   pressure?: SandboxPressure
+  /**
+   * The lock a fresh resolution produced, when install and setup finished but
+   * a later step failed. A retry after an overload deferral never reinstalls,
+   * so the provisioner records this lock itself once that retry succeeds.
+   */
+  resolvedLock?: ResolvedToolchainLock
 
   constructor(
     readonly code: ToolchainErrorCode,
@@ -201,6 +213,24 @@ async function reconcileLocked(
   const fingerprint = configured ? fingerprintToolchain(normalized) : undefined
   const stateKey = { sandboxId, squadId, desiredFingerprint: fingerprint ?? '' }
 
+  // A retry continues the deferral episode only for the toolchain it
+  // deferred. A declaration that changed during the wait is a new install:
+  // it gets a fresh budget and the normal readiness timeout.
+  const resuming = fingerprint !== undefined && overload.deferred?.fingerprint === fingerprint
+  if (!resuming) overload.backoff.reset(sandboxId)
+  // Only a reconcile writes this row, under this lease, and every reconcile
+  // that reaches a result marks it ready or failed. A row for this toolchain
+  // in any other status was left by a reconcile that ended without a result:
+  // a readiness check deferred for overload (possibly by another Core
+  // process, which is now waiting outside the lease) or a reconcile cut short.
+  // Resume it instead of reinstalling on what may be an overloaded box; the
+  // runtime still installs when install and setup did not finish.
+  const unfinished =
+    fingerprint !== undefined &&
+    snapshot.provision?.desiredFingerprint === fingerprint &&
+    snapshot.provision.status !== 'ready' &&
+    snapshot.provision.status !== 'failed'
+
   if (!manager.reconcileToolchain) {
     if (!configured) return
     await deps.markDesired(stateKey)
@@ -221,7 +251,9 @@ async function reconcileLocked(
     pin = await loadLockPin(squadId, fingerprint, packages, deps)
     return pin.pinned
   }
+  let recordedResolvedLock = false
   const recordResolvedLock = async (lockContent: string, outcome: { unrealizable: boolean }) => {
+    recordedResolvedLock = true
     if (!fingerprint) return
     // A box can make any install fail, so a failed pinned install never moves
     // a verified pin: that box resolved afresh and the pin stays. An operator
@@ -250,15 +282,23 @@ async function reconcileLocked(
         deps.markStage({ ...stateKey, status }),
       loadPinnedLock,
       recordResolvedLock,
-      ...(overload.resuming
-        ? {
-            resumeAfterOverloadDeferral: true,
-            // A rerun after a deferral may not run past the episode window.
-            readinessTimeoutSeconds: Math.max(1, Math.floor(overload.backoff.remainingWindowMs(sandboxId) / 1000)),
-          }
+      ...(resuming || unfinished ? { resumeAfterOverloadDeferral: true } : {}),
+      // A rerun after this process's own deferral may not run past the episode window.
+      ...(resuming
+        ? { readinessTimeoutSeconds: Math.max(1, Math.floor(overload.backoff.remainingWindowMs(sandboxId) / 1000)) }
         : {}),
     })
-    overload.backoff.reset(sandboxId)
+    const pendingLock = resuming ? overload.deferred?.resolvedLock : undefined
+    if (pendingLock && !recordedResolvedLock) {
+      // The install that resolved this lock was deferred at readiness, and the
+      // retry skipped the install, so the runtime had nothing to record.
+      // Best-effort, like the runtime's own call; a valid pin stored since wins.
+      try {
+        if ((await loadPinnedLock()) === undefined) await recordResolvedLock(pendingLock.lock, pendingLock)
+      } catch (error) {
+        log.warn(`Recording the resolved toolchain lock failed for ${sandboxId}`, error)
+      }
+    }
     if (configured) await deps.markReady(stateKey)
     else await deps.clearState(sandboxId, squadId)
   } catch (error) {
@@ -277,11 +317,13 @@ async function reconcileLocked(
             `(${describePressure(classified.pressure)}); deferral ${decision.deferral} of ${decision.maxDeferrals}, ` +
             `retrying in ${Math.round(decision.delayMs / 1000)}s. This is not a recorded toolchain failure.`
         )
-        throw new ToolchainReadinessDeferredError(decision.delayMs)
+        throw new ToolchainReadinessDeferredError(decision.delayMs, {
+          fingerprint: stateKey.desiredFingerprint,
+          resolvedLock: classified.resolvedLock ?? (resuming ? overload.deferred?.resolvedLock : undefined),
+        })
       }
       if (decision.reason === 'budget_exhausted') overloadDeferrals = decision.deferrals
     }
-    overload.backoff.reset(sandboxId)
     const afterBackoff = overloadSuffix(overloadDeferrals)
     // The recorded state keeps only a safe code; the cause is what an operator
     // needs to tell an overloaded box from a broken toolchain.
@@ -325,13 +367,24 @@ export const TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy 
 
 interface ReadinessOverload {
   backoff: OverloadBackoff
-  /** Whether this reconcile retries readiness after a deferral. */
-  resuming: boolean
+  /** The deferral this reconcile retries; undefined for a first attempt. */
+  deferred?: DeferredReadiness
+}
+
+/** What a retry after a readiness deferral needs to know about the attempt it resumes. */
+interface DeferredReadiness {
+  /** The toolchain whose readiness was deferred. */
+  fingerprint: string
+  /** A fresh resolution's lock that the deferred attempt could not record yet. */
+  resolvedLock?: ResolvedToolchainLock
 }
 
 /** A readiness failure deferred for overload; the caller retries after `delayMs`, outside the lease. */
 export class ToolchainReadinessDeferredError extends Error {
-  constructor(readonly delayMs: number) {
+  constructor(
+    readonly delayMs: number,
+    readonly deferred: DeferredReadiness
+  ) {
     super('Toolchain readiness deferred while the sandbox is overloaded')
   }
 }
@@ -447,21 +500,31 @@ export function createToolchainProvisioner(options: ToolchainProvisionerOptions 
         // Another process may already be installing under the lease; callers
         // that only want to settle should not wait for it.
         if (preflight.provision && INSTALLING_STATUSES.has(preflight.provision.status)) noteInstalling(sandboxId)
-        for (let resuming = false; ; resuming = true) {
-          try {
-            await deps.withLease(sandboxId, async () => {
-              const locked = await deps.readSnapshot(squadId, sandboxId)
-              await reconcileLocked(manager, sandboxId, opts, squadId, locked, observed, {
-                backoff: readinessBackoff,
-                resuming,
+        let deferred: DeferredReadiness | undefined
+        try {
+          for (;;) {
+            try {
+              await deps.withLease(sandboxId, async () => {
+                const locked = await deps.readSnapshot(squadId, sandboxId)
+                await reconcileLocked(manager, sandboxId, opts, squadId, locked, observed, {
+                  backoff: readinessBackoff,
+                  deferred,
+                })
               })
-            })
-            return
-          } catch (error) {
-            if (!(error instanceof ToolchainReadinessDeferredError)) throw error
-            // Wait with the lease (and its dedicated database connection) released.
-            await sleep(error.delayMs)
+              return
+            } catch (error) {
+              if (!(error instanceof ToolchainReadinessDeferredError)) throw error
+              deferred = error.deferred
+              // Wait with the lease (and its dedicated database connection) released.
+              await sleep(error.delayMs)
+            }
           }
+        } finally {
+          // The episode belongs to this run. However the run ends (a result,
+          // the toolchain removed during the wait, a failed snapshot read or
+          // lease), the next run starts with a full budget and never records
+          // deferrals it did not take.
+          readinessBackoff.reset(sandboxId)
         }
       } finally {
         installing.delete(sandboxId)

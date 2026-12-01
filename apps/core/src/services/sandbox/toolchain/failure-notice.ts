@@ -40,7 +40,7 @@ export function renderToolchainFailureNotice(input: ToolchainFailureNoticeInput)
     ...(input.overloadDeferrals
       ? [
           '',
-          'The box was overloaded when this check failed, so Ficus retried it before recording the failure. If the toolchain works once the box is quieter, find and stop what is overloading it, then apply the toolchain again.',
+          'The box was overloaded when this check first failed, so Ficus retried it before recording the failure. The last retry failed too, whether or not the box was still overloaded by then. If the box is still overloaded, find and stop what is overloading it, then apply the toolchain again; if it is not, the check itself fails, so fix its cause as described below.',
         ]
       : []),
     '',

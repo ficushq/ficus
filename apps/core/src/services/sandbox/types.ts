@@ -132,9 +132,11 @@ export interface ManagedToolchainRequest {
   /** Box-side timeout for each readiness command; the runtime's default when absent. */
   readinessTimeoutSeconds?: number
   /**
-   * This reconcile retries readiness after an overload deferral. A runtime
-   * whose install and setup already finished for this fingerprint runs only
-   * readiness and activation instead of installing again.
+   * This reconcile retries readiness after an overload deferral, or follows
+   * one that ended without a result (deferred by another Core process that is
+   * still waiting, or cut short). A runtime whose install and setup already
+   * finished for this fingerprint runs only readiness and activation instead
+   * of installing again.
    */
   resumeAfterOverloadDeferral?: boolean
   reportStage(status: Extract<SandboxToolchainStatus, 'installing' | 'running_setup'>): Promise<void>

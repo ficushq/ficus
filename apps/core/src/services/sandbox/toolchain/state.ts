@@ -289,11 +289,14 @@ export async function markFailed(
 
 /**
  * Names the overload backoff that preceded a recorded failure, so it is not
- * read as a plain failure on a calm box.
+ * read as a plain failure on a calm box. It says nothing about the box at the
+ * final attempt: the budget may have run out while the box stayed overloaded,
+ * or the box may have recovered and the check still failed.
  */
 export function overloadSuffix(overloadDeferrals: number | null | undefined): string {
   if (!overloadDeferrals) return ''
-  return ` after ${overloadDeferrals} overload ${overloadDeferrals === 1 ? 'deferral' : 'deferrals'} while the box stayed overloaded`
+  const deferrals = overloadDeferrals === 1 ? 'deferral' : 'deferrals'
+  return ` after ${overloadDeferrals} overload ${deferrals} (it first failed while the box was overloaded)`
 }
 
 function mapProvisionState(row: typeof sandboxToolchainProvisions.$inferSelect): ProvisionState {

@@ -524,17 +524,26 @@ box has a toolchain to fall back to:
   seconds it reconciles again. A retry runs only readiness and activation: the
   box keeps an install marker once install and setup have finished for the
   declared fingerprint, so nothing is reinstalled and the setup script does not
-  rerun. The budget covers all of a sandbox's checks together: at most three
-  deferrals, inside a three-minute window that starts at the first deferral. A
-  deferral whose retry would start after the window is not granted, and a
-  retry's readiness timeout is cut to what is left of the window. Each deferral
-  is logged with the `[overload-backoff]` marker. If the check still fails once
-  the budget is spent, or fails on a box that is no longer overloaded, the
-  failure is recorded as usual and says how many overload deferrals preceded
-  it: the toolchain status reason (`sandbox_status`) and the manager's failure
-  notice both end with "after N overload deferrals while the box stayed
-  overloaded", so a broken toolchain still surfaces and reads differently from
-  one that failed on a calm box. A box that is not overloaded, or that reports
+  rerun. If that install resolved packages afresh, Core stores the squad's
+  lock pin from it once a retry succeeds, as an install that passed readiness
+  the first time would have. Another Core process that takes the lease during
+  the wait finds this toolchain's provision row neither ready nor failed and
+  resumes the same way instead of reinstalling, with its own budget and the
+  normal readiness timeout. The budget covers all of a sandbox's checks
+  together: at most three deferrals, inside a three-minute window that starts
+  at the first deferral. A deferral whose retry would start after the window is
+  not granted, and a retry's readiness timeout is cut to what is left of the
+  window. The episode ends with the reconcile run however it ends, so a later
+  failure never inherits its deferrals. A declaration that changes during the
+  wait is a new install: its retry gets the normal timeout and a fresh budget.
+  Each deferral is logged with the `[overload-backoff]` marker. If the check
+  still fails once the budget is spent, or fails on a box that is no longer
+  overloaded, the failure is recorded as usual and says how many overload
+  deferrals preceded it: the toolchain status reason (`sandbox_status`) and the
+  manager's failure notice both end with "after N overload deferrals (it first
+  failed while the box was overloaded)", so a broken toolchain still surfaces
+  and reads differently from one that failed on a calm box. The text says
+  nothing about the box at the last attempt, which may have recovered. A box that is not overloaded, or that reports
   no pressure, fails at once as before. The worst case is the first, normal run
   of the failing check (up to its 600-second command timeout) plus three
   minutes. Those minutes count against the ensure's wait like any other

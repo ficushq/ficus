@@ -228,7 +228,7 @@ describe('sandbox toolchain provision state', () => {
       status: 'failed',
       overloadDeferrals: 3,
       reason:
-        'Toolchain provisioning timed out; the sandbox may be overloaded after 3 overload deferrals while the box stayed overloaded',
+        'Toolchain provisioning timed out; the sandbox may be overloaded after 3 overload deferrals (it first failed while the box was overloaded)',
     })
     await markDesired(key)
     expect((await getProvisionState(overloadId, fingerprint))?.overloadDeferrals).toBeUndefined()
