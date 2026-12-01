@@ -31,6 +31,10 @@ saved fragment.
   deletion. No response text is retained in that retirement set. Persisted-only
   updates, collection/point-read ordering and confirmed queue clears retain their
   existing authority rules.
+- An edit of the latest message replaces a turn: its rows come back from point reads marked
+  `metadata.replacedAt` and are no longer in history. The hook drops marked rows and retires their
+  stream groups (and those listed in the edit response), so a replaced reply cannot reappear from a
+  live group, catchup or replay. See [agents-and-executions.md](agents-and-executions.md#editing-the-latest-message).
 - Cancellation owns the SSE reader as well as fetch abort. Dispatch checks the
   signal after reads/yields and during fallback catchup iteration. Hook callbacks
   additionally check subscription generation and conversation identity. First-create
