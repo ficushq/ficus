@@ -153,6 +153,11 @@ export interface NotificationEvent {
   questionId?: string
   /** Inbox message to deep-link to (Feed/inbox). */
   messageId?: string
+  /**
+   * Typed Assistant destination for saved Assistant task updates; native clients prefer it over
+   * the generic `messageId` route. Push-only; external channels ignore it.
+   */
+  assistantDestination?: import('@ficus/shared/push-relay').AssistantPushDestination
   title: string
   body: string
   /** Complete Markdown source for push conversion before clipping; other channels keep title/body. */

@@ -2345,6 +2345,46 @@ ensure_oomd() {
   fi
 }
 
+# journald retention for the system journal and every box's user journal. Each
+# box user gets its own active user-UID.journal, and journald counts ACTIVE
+# files against SystemMaxFiles (default 100) while it only ever deletes
+# ARCHIVED ones. A host with more than ~100 boxes is therefore always over the
+# cap, so every vacuum deleted every archive. Because one journal needing
+# rotation makes journald rotate them all, each box's history (and the system
+# journal's) only reached back to the last rotation anywhere on the host; on
+# 2026-11-30 that lost the start of a 19-minute incident. The file cap is now far
+# above the box count, and size and age bound retention instead. Empty archives
+# (idle boxes) are always deleted, so the cap only counts files with entries.
+# Only limits change: per-uid split, storage and forwarding stay at the distro
+# defaults, so a box still reads only its own journal. See
+# docs/wiki/machines/journal-retention.md.
+JOURNAL_RETENTION_DROPIN="${FICUS_HOST_ROOT}/etc/systemd/journald.conf.d/50-ficus-retention.conf"
+JOURNAL_MAX_USE=4G
+JOURNAL_MAX_FILES=10000
+JOURNAL_MAX_RETENTION=7day
+
+render_journal_retention_dropin() {
+  printf '%s\n' \
+    '# Ficus machine host: see docs/wiki/machines/journal-retention.md' \
+    '[Journal]' \
+    "SystemMaxUse=${JOURNAL_MAX_USE}" \
+    "SystemMaxFiles=${JOURNAL_MAX_FILES}" \
+    "RuntimeMaxFiles=${JOURNAL_MAX_FILES}" \
+    "MaxRetentionSec=${JOURNAL_MAX_RETENTION}"
+}
+
+# journald 255 has no configuration reload, so a changed drop-in takes effect
+# through a restart. journald keeps its clients' stream connections across a
+# restart, and a converged host is not restarted at all.
+ensure_journal_retention() {
+  if [ "$(cat "${JOURNAL_RETENTION_DROPIN}" 2>/dev/null)" = "$(render_journal_retention_dropin)" ]; then
+    return 0
+  fi
+  "${SUDO[@]}" install -d -m 0755 "$(dirname "${JOURNAL_RETENTION_DROPIN}")" || return 1
+  render_journal_retention_dropin | "${SUDO[@]}" install -m 0644 /dev/stdin "${JOURNAL_RETENTION_DROPIN}" || return 1
+  "${SUDO[@]}" timeout --kill-after=5s 60s systemctl restart systemd-journald.service
+}
+
 # Dead per-user managers stay loaded as failed units until reset, and every
 # loaded unit slows each daemon-reload (1,107 of them on one host,
 # 2026-11-16). box-provision.sh now stops box managers cleanly on removal and
@@ -2453,6 +2493,8 @@ main() {
     echo 'bootstrap.sh: WARNING could not update the swap share of existing boxes; they converge on their next provision' >&2
   ensure_oomd ||
     echo 'bootstrap.sh: WARNING systemd-oomd is not running; a box thrashing under memory pressure will not be stopped' >&2
+  ensure_journal_retention ||
+    echo 'bootstrap.sh: WARNING could not apply the journald retention limits; box and system journals may keep only minutes of history' >&2
   reset_failed_user_managers
   # Per-boot too: keep the kernel from auto-assigning Ficus's loopback ports
   # (see ensure_box_port_reservation). Never fails bootstrap. box-provision.sh

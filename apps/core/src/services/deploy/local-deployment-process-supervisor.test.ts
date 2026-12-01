@@ -816,6 +816,7 @@ exit 1
     root = mkdtempSync(join(tmpdir(), 'ficus-app-stop-'))
     workload = join(root, 'cgroup', UNIT, 'workload')
     mkdirSync(join(workload, 'inv-1'), { recursive: true })
+    writeFileSync(join(workload, 'cgroup.subtree_control'), 'memory pids\n')
     mkdirSync(join(root, 'tmux-state'))
     selfCgroup = join(root, 'self-cgroup')
     writeFileSync(selfCgroup, `0::${UNIT}/workload/inv-1\n`)

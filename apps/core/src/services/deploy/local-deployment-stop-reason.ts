@@ -81,8 +81,10 @@ function signalDescription(exitCode: number | null): string {
 }
 
 /**
- * The stop to store for a launcher record. `request` is what this caller asked
- * for, used when the record names none (a launcher from before this change).
+ * The stop to store for a launcher record. A stop the record names no Ficus
+ * request for is reported as a signal from elsewhere, never as a Ficus stop.
+ * `fallback.request` (what this caller asked for) is used only for a record
+ * this version cannot read.
  */
 export function lastStopFromRecord(
   fields: Record<string, string>,
@@ -128,21 +130,38 @@ export function lastStopFromRecord(
         exitCode,
         at,
       }
-    case 'stopped': {
-      const request = isStopRequest(fields.request) ? fields.request : fallback.request
+    case 'stopped':
+    case 'stopped-unrequested': {
+      const ending = forced
+        ? `It did not exit within ${grace} ${grace === 1 ? 'second' : 'seconds'} of SIGTERM, so it was force-killed.`
+        : 'It exited after SIGTERM.'
+      // Ficus always writes its request before it signals the launcher. A stop
+      // without one came from elsewhere: never report it as a Ficus action.
+      if (fields.reason === 'stopped' && isStopRequest(fields.request)) {
+        return {
+          reason: stopReasonForRequest(fields.request),
+          detail: `${requestSentence(fields.request)} ${ending}`,
+          exitCode,
+          at,
+        }
+      }
+      const signal = /^[A-Z]{2,8}$/.test(fields.signal ?? '') ? `SIG${fields.signal}` : 'a signal'
       return {
-        reason: request ? stopReasonForRequest(request) : 'manual_stop',
-        detail: `${requestSentence(request)} ${
-          forced
-            ? `It did not exit within ${grace} ${grace === 1 ? 'second' : 'seconds'} of SIGTERM, so it was force-killed.`
-            : 'It exited after SIGTERM.'
-        }`,
+        reason: 'signal',
+        detail: `Its launcher received ${signal}, which Ficus did not send (for example tmux kill-server, or the box stopping), and stopped the app. ${ending}`,
         exitCode,
         at,
       }
     }
     default:
-      return requestedStop(fallback.request ?? 'manual-stop', fallback.at)
+      // A record this version does not know: only a stop this caller made is certain.
+      if (fallback.request) return requestedStop(fallback.request, fallback.at)
+      return {
+        reason: 'session_lost',
+        detail: 'The app ended, but its launcher left a record Ficus could not read.',
+        exitCode,
+        at,
+      }
   }
 }
 
@@ -161,7 +180,7 @@ export function lostSessionStop(at: Date = new Date()): LocalDeploymentLastStop 
   return {
     reason: 'session_lost',
     detail:
-      'The app and its launcher ended together without recording why: they were killed at once (for example by a memory kill outside its memory group, or a box restart).',
+      'The app and its launcher ended together without recording why: they were killed at once (for example by a memory kill outside its memory group, or a box restart). The time is when Ficus found it gone.',
     exitCode: null,
     at: at.toISOString(),
   }

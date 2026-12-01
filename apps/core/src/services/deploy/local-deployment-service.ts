@@ -553,7 +553,8 @@ export interface UpdateLocalDeploymentRecordInput {
   processId?: string | null
   restartCount?: number
   lastStop?: LocalDeploymentLastStop
-  memoryGroup?: LocalDeploymentMemoryGroup
+  /** null clears it (a launch that did not report its memory group in time). */
+  memoryGroup?: LocalDeploymentMemoryGroup | null
 }
 
 /**
@@ -618,6 +619,7 @@ export async function updateLocalDeploymentRecord(
       ...lifecycle,
       ...(lastStop ? lastStopColumns(lastStop) : {}),
       ...(memoryGroup ? memoryGroupColumns(memoryGroup) : {}),
+      ...(memoryGroup === null ? { memoryGroup: null, memoryGroupDetail: null } : {}),
       updatedAt: new Date(),
     })
     .where(and(...conditions))

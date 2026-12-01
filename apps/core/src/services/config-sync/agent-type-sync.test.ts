@@ -255,6 +255,24 @@ describe('AgentTypeSync', () => {
     expect(promptFor('system-manager')).not.toContain('offer a\nconcrete next step')
   })
 
+  test('the Assistant and its worker stay Ficus to the user but do not call themselves Ficus to agents', async () => {
+    const parsed = await loadComposed()
+    const promptFor = (id: string) => parsed.find((item) => item.id === id)!.systemPrompt.replace(/\s+/g, ' ')
+    expect(promptFor('assistant')).toContain("You are Ficus, the user's personal assistant.")
+    for (const id of ['assistant', 'assistant-worker']) {
+      const prompt = promptFor(id)
+      expect(prompt.split('### Writing to other agents')).toHaveLength(2)
+      expect(prompt).toContain('do not introduce yourself, call yourself Ficus, or write as though the user typed it')
+      expect(prompt).toContain('quote or attribute the user')
+      expect(prompt).toContain('label your own results as findings')
+    }
+    // Public text is unchanged for the worker, and agents with their own identity get no such section.
+    expect(promptFor('assistant-worker')).toContain('Speak as Ficus in the first person')
+    for (const id of ['engineer', 'manager', 'consultant', 'system-manager']) {
+      expect(promptFor(id)).not.toContain('### Writing to other agents')
+    }
+  })
+
   test('squad rules send workers to a blocking ask_human for human decisions, not manual waits', async () => {
     const parsed = await loadComposed()
     for (const id of ['engineer', 'sysops', 'reviewer']) {

@@ -170,7 +170,10 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
     localDeployment.status === 'starting' && Date.now() - new Date(localDeployment.createdAt).getTime() < 10_000
   if (observed.missingSession) {
     if (initialGrace) return update({ status: 'starting' })
-    return update({ status: 'crashed', keepSandboxAlive: false, ...(await readCrashState(localDeployment, deps)) })
+    // Read how it ended once, when it is first found gone: later ticks of a
+    // crashed app add no box command and never restamp or replace the record.
+    const crash = localDeployment.status === 'crashed' ? {} : await readCrashState(localDeployment, deps)
+    return update({ status: 'crashed', keepSandboxAlive: false, ...crash })
   }
   if (observed.healthy)
     return update({
@@ -183,10 +186,14 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
   return update({ status: initialGrace ? 'starting' : 'unhealthy' })
 }
 
+/** Longest wait for a crashed app's record, so a stalled box cannot hold up the poller's other apps. */
+export const CRASH_STATE_READ_TIMEOUT_MS = 3_000
+
 /**
  * How a managed app whose session is gone ended, from its launcher's record on
- * the box. No record means the launcher died with the app. Best effort: a box
- * that cannot be read leaves the last stop as it was.
+ * the box. No record means the launcher died with the app. Best effort and
+ * bounded by {@link CRASH_STATE_READ_TIMEOUT_MS}: a box that cannot be read in
+ * time leaves the last stop as it was.
  */
 async function readCrashState(
   localDeployment: LocalDeployment,
@@ -194,13 +201,13 @@ async function readCrashState(
 ): Promise<{ lastStop?: LocalDeploymentLastStop; memoryGroup?: LocalDeploymentMemoryGroup }> {
   if (localDeployment.mode !== 'managed' || !deps.supervisor.readLocalDeploymentState) return {}
   try {
-    const state = await deps.supervisor.readLocalDeploymentState(localDeployment.sandboxId, localDeployment.id)
+    const state = await deps.supervisor.readLocalDeploymentState(
+      localDeployment.sandboxId,
+      localDeployment.id,
+      AbortSignal.timeout(CRASH_STATE_READ_TIMEOUT_MS)
+    )
     return {
-      lastStop:
-        state.lastStop ??
-        (localDeployment.status === 'crashed' && !localDeployment.processId && localDeployment.lastStop
-          ? localDeployment.lastStop
-          : lostSessionStop()),
+      lastStop: state.lastStop ?? lostSessionStop(),
       ...(state.memoryGroup ? { memoryGroup: state.memoryGroup } : {}),
     }
   } catch (error) {
@@ -517,7 +524,8 @@ async function restartManagedLocalDeploymentOnce(
         processId,
         restartCount: current.restartCount + (opts.initial ? 0 : 1),
         ...(launched.previousStop ? { lastStop: launched.previousStop } : {}),
-        ...(launched.memoryGroup ? { memoryGroup: launched.memoryGroup } : {}),
+        // Not reported in time: clear the previous launch's, so it is never shown for this one.
+        memoryGroup: launched.memoryGroup ?? null,
       },
       explicitlyRestartingStopped ? { expectedRecord: current } : { onlyLive: true }
     )
