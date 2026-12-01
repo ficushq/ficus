@@ -4978,16 +4978,12 @@ describe('editing the latest message', () => {
 
   test('offers the latest message for editing only to its sender', async () => {
     const mock = makeMockClient({ messages: [original, reply] })
-    const mine = await renderHook(() => useAgentConversation({ agentId: 'a1', currentUserId: me }), {
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
       wrapper: wrap(mock.client),
     })
-    await waitFor(() => expect(mine.result.current.editableMessageId).toBe(original.id))
-    mine.unmount()
-    const theirs = await renderHook(() => useAgentConversation({ agentId: 'a1', currentUserId: 'someone-else' }), {
-      wrapper: wrap(mock.client),
-    })
-    await waitFor(() => expect(rendered(theirs.result.current.items)).toContain('original answer'))
-    expect(theirs.result.current.editableMessageId).toBeNull()
+    await waitFor(() => expect(result.current.editableMessageIdFor(me)).toBe(original.id))
+    expect(result.current.editableMessageIdFor('someone-else')).toBeNull()
+    expect(result.current.editableMessageIdFor(null)).toBeNull()
   })
 
   test('replaces the original and its reply, including what is still streaming, and replay cannot bring it back', async () => {
@@ -5011,7 +5007,7 @@ describe('editing the latest message', () => {
         replacedStreamGroupIds: ['e1:session:entry-1:1'],
       }
     }
-    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1', currentUserId: me }), {
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
       wrapper: wrap(mock.client),
     })
     await waitFor(() => expect(rendered(result.current.items)).toContain('original answer'))
@@ -5047,7 +5043,7 @@ describe('editing the latest message', () => {
       messages: [original, reply],
       durableMessages: { [original.id]: replaced(original), [reply.id]: replaced(reply), [edited.id]: edited },
     })
-    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1', currentUserId: me }), {
+    const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
       wrapper: wrapLive(mock),
     })
     await waitFor(() => expect(rendered(result.current.items)).toContain('original answer'))

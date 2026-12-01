@@ -60,8 +60,6 @@ export interface UseAgentConversationOptions {
   scope?: ChatScope
   initialPending?: { content: string; imageIds?: string[] }
   onDone?: (response: string, metadata: MessageMetadata | null, messageId?: string) => void
-  /** The signed-in user, so the hook can tell which of their messages may be edited. */
-  currentUserId?: string | null
 }
 
 export interface SendAcceptanceHandle {
@@ -120,10 +118,10 @@ export interface UseAgentConversationResult {
   /** Stop the running turn and deliver every queued interrupt in a new one. */
   sendQueuedNow: () => Promise<void>
   /**
-   * The message `currentUserId` may edit: their latest message the agent has received, when only
-   * the agent's reply followed it. Null when nothing is editable.
+   * The message `userId` may edit: their latest message the agent has received, when only the
+   * agent's reply followed it. Null when nothing is editable.
    */
-  editableMessageId: string | null
+  editableMessageIdFor: (userId: string | null | undefined) => string | null
   /**
    * Edit that message. On success the original and its reply leave the conversation (including
    * anything of the reply still streaming) and the edited message takes their place. Rejects with
@@ -916,9 +914,9 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
     })
   }, [queriedMessages, liveMessages, sendQueueStates, locallyReplaced, resolvedAgentId])
   const history = useMemo(() => groupPersisted(persistedMessages), [persistedMessages])
-  const editableMessageId = useMemo(
-    () => findEditableMessageId(persistedMessages, options.currentUserId),
-    [persistedMessages, options.currentUserId]
+  const editableMessageIdFor = useCallback(
+    (userId: string | null | undefined) => findEditableMessageId(persistedMessages, userId),
+    [persistedMessages]
   )
   // A reply an edit replaced must not stay on screen, or come back from a stream replay: retire its
   // stream group whenever a replaced row of it is seen (another view's edit arrives as point reads).
@@ -1732,7 +1730,7 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
     cancelAllPending,
     sendQueuedNow,
     updatePendingMessage,
-    editableMessageId: identityReady ? editableMessageId : null,
+    editableMessageIdFor: identityReady ? editableMessageIdFor : () => null,
     editMessage,
     refresh,
     stop,

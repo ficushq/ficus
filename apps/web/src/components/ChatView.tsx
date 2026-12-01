@@ -38,6 +38,7 @@ import {
   MicIcon,
   MinimizeIcon,
   MoreIcon,
+  PencilIcon,
   SendIcon,
   SparklesIcon,
   SpeakerOffIcon,
@@ -72,7 +73,14 @@ import {
 import { openExternalUrl, openLocalApp } from '../lib/openToolInlineTarget'
 import { ToolFirewallBadge } from './ToolFirewallBadge'
 import { MAX_OLDER_PAGE_SIZE, type RenderItem, type StreamingContentBlock } from '@ficus/client-react'
-import { lastBlocksSegmentIndex, segmentAtNotices, type RenderedContentBlock } from '@ficus/client-core'
+import {
+  beginComposerMessageEdit,
+  cancelComposerMessageEdit,
+  lastBlocksSegmentIndex,
+  segmentAtNotices,
+  type ComposerMessageEdit,
+  type RenderedContentBlock,
+} from '@ficus/client-core'
 import { useVoiceRecorder } from '../hooks/useVoiceRecorder'
 import { useVoiceEnabled } from '../hooks/useVoiceEnabled'
 import { useVoiceKeyboardShortcuts } from '../hooks/useVoiceKeyboardShortcuts'
@@ -172,6 +180,16 @@ interface ChatViewProps {
   onStop?: () => void
   onAbortTool?: () => void
   onUpdatePendingMessage?: (messageId: string, operation: 'cancel' | DeliveryMode) => Promise<void>
+  /**
+   * The message a user may edit (their latest one the agent received), or null. Called with the
+   * signed-in user; a pencil shows beside that message.
+   */
+  editableMessageIdFor?: (userId: string | null | undefined) => string | null
+  /**
+   * Save an edit of `messageId` with the composer's text and its full image set. The composer holds
+   * the edit until this resolves; a rejection keeps it there with the error.
+   */
+  onEditMessage?: (messageId: string, content: string, imageIds: string[]) => Promise<void>
   onCancelQueue?: () => void | Promise<void>
   /** Stop the running turn and deliver every queued interrupt in a new one. */
   onSendQueuedNow?: () => Promise<void>
@@ -317,8 +335,14 @@ function HumanMessageRow({
   time,
   showRaw,
   agentId,
+  onEdit,
+  editing,
 }: {
   agentId?: string
+  /** Shown only on the viewer's editable message: a pencil left of the bubble starts the edit. */
+  onEdit?: () => void
+  /** The composer is editing this message. */
+  editing?: boolean
   message: { id: string; role: string; content: string; metadata?: MessageMetadata | null }
   viewingUserId?: string
   showSenderLabel?: boolean
@@ -339,11 +363,27 @@ function HumanMessageRow({
           {time && <MessageTime at={time} />}
         </span>
       )}
-      <div className={clsx('flex', 'justify-end')}>
+      <div className={clsx('flex justify-end', onEdit && 'group/edit items-center gap-1')}>
+        {onEdit && !editing && (
+          <button
+            type="button"
+            onClick={onEdit}
+            aria-label="Edit message"
+            title="Edit message"
+            className={clsx(
+              'ficus-button ficus-button-ghost shrink-0 rounded-full p-1 text-muted transition-opacity hover:text-primary',
+              // Hidden until the row is hovered or the button has keyboard focus; always shown without hover.
+              'opacity-0 group-hover/edit:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100'
+            )}
+          >
+            <PencilIcon className="h-3.5 w-3.5" />
+          </button>
+        )}
         <div
           className={clsx(
             'max-w-[90%] md:max-w-[80%] rounded-lg',
-            auto ? 'wrap-break-word' : 'px-3 md:px-4 py-2 md:py-3 bg-accent text-on-accent wrap-break-word'
+            auto ? 'wrap-break-word' : 'px-3 md:px-4 py-2 md:py-3 bg-accent text-on-accent wrap-break-word',
+            editing && 'ring-2 ring-accent ring-offset-2 ring-offset-surface'
           )}
         >
           <HumanMessageContent
@@ -635,6 +675,8 @@ export function ChatView({
   onCancelQueue,
   onSendQueuedNow,
   onUpdatePendingMessage,
+  editableMessageIdFor,
+  onEditMessage,
   deliveryMode,
   onDeliveryModeChange,
   suggestedDelivery,
@@ -838,6 +880,9 @@ export function ChatView({
     [pinTranscriptToBottom]
   )
   const { can, isLoading: permissionsLoading, identity } = usePermissionsHook(squadId)
+  // Only the sender may edit their latest message.
+  const editableMessageId =
+    onEditMessage && identity?.type === 'user' ? (editableMessageIdFor?.(identity.userId) ?? null) : null
   const teammateTyping = useAgentChatTyping(showTeammateTyping ? agentId : undefined, {
     selfUserId: identity?.type === 'user' ? identity.userId : null,
   })
@@ -1306,6 +1351,70 @@ export function ChatView({
   )
 
   // Canceled queued messages return to the composer so nothing typed is lost.
+  // An image already stored on the server, as a composer attachment: shown, never uploaded again.
+  const storedPendingImage = useCallback(
+    (id: string): PendingImage => ({
+      id: `restored-${id}`,
+      file: new File([], 'restored'),
+      preview: pendingImageSrcs[id] ?? apiUrl(`/images/${id}`),
+      data: '',
+      mimeType: 'image/png',
+      status: 'done',
+      progress: 100,
+      uploadedId: id,
+    }),
+    [pendingImageSrcs]
+  )
+
+  // Editing the latest message happens in this composer: it takes the message's text and stored
+  // images, keeps the draft it held, and puts that draft back on cancel or after saving.
+  const [messageEdit, setMessageEdit] = useState<ComposerMessageEdit<PendingImage> | null>(null)
+  const messageEditRef = useStableRef(messageEdit)
+  const pendingImagesRef = useStableRef(pendingImages)
+  const replaceComposer = useCallback(
+    (text: string, images: PendingImage[]) => {
+      setInputValue(text)
+      noteComposerInput(text)
+      setPendingImages(images)
+      setSendError(null)
+      setImageError(null)
+      setTimeout(() => textareaRef.current?.focus(), 0)
+    },
+    [setInputValue, noteComposerInput]
+  )
+  const startMessageEdit = useCallback(
+    (message: { id: string; content: string; metadata?: MessageMetadata | null }) => {
+      const current = messageEditRef.current
+      // Switching from one edit to another keeps the draft from before the first.
+      const base = current
+        ? cancelComposerMessageEdit(current)
+        : { text: inputRef.current, attachments: pendingImagesRef.current }
+      const { edit, draft } = beginComposerMessageEdit(
+        base,
+        { ...message, metadata: message.metadata ?? null },
+        storedPendingImage
+      )
+      setMessageEdit(edit)
+      replaceComposer(draft.text, draft.attachments)
+    },
+    [storedPendingImage, replaceComposer, messageEditRef, pendingImagesRef]
+  )
+  const finishMessageEdit = useCallback(
+    (edit: ComposerMessageEdit<PendingImage>) => {
+      const kept = new Set(edit.previousDraft.attachments.map((image) => image.id))
+      for (const image of pendingImagesRef.current)
+        if (!kept.has(image.id) && image.preview.startsWith('blob:')) URL.revokeObjectURL(image.preview)
+      const draft = cancelComposerMessageEdit(edit)
+      setMessageEdit(null)
+      saveDraft(draft.text)
+      replaceComposer(draft.text, draft.attachments)
+    },
+    [replaceComposer, saveDraft, pendingImagesRef]
+  )
+  const cancelMessageEdit = useCallback(() => {
+    if (messageEditRef.current) finishMessageEdit(messageEditRef.current)
+  }, [finishMessageEdit, messageEditRef])
+
   const restoreToComposer = useCallback(
     (restoredText: string, restoredImageIds: string[]) => {
       const prev = inputRef.current
@@ -1316,22 +1425,10 @@ export function ChatView({
       // Focus after restoring text; setInputValue already resized the textarea.
       setTimeout(() => textareaRef.current?.focus(), 0)
       if (restoredImageIds.length > 0) {
-        setPendingImages((prev) => [
-          ...prev,
-          ...restoredImageIds.map((id) => ({
-            id: `restored-${id}`,
-            file: new File([], 'restored'),
-            preview: pendingImageSrcs[id] ?? apiUrl(`/images/${id}`),
-            data: '',
-            mimeType: 'image/png',
-            status: 'done' as ImageUploadStatus,
-            progress: 100,
-            uploadedId: id,
-          })),
-        ])
+        setPendingImages((prev) => [...prev, ...restoredImageIds.map(storedPendingImage)])
       }
     },
-    [pendingImageSrcs, saveDraft, setInputValue, noteComposerInput]
+    [storedPendingImage, saveDraft, setInputValue, noteComposerInput]
   )
 
   const handleCancelQueue = useCallback(async () => {
@@ -1881,6 +1978,22 @@ export function ChatView({
 
     // Sent: teammates stop seeing this person type straight away, not once the send is accepted.
     teammateTyping.stopTyping()
+    const edit = messageEditRef.current
+    if (edit && onEditMessage) {
+      try {
+        await onEditMessage(edit.messageId, messageToSend, allImageIds)
+        agentFiles.clearFiles()
+        finishMessageEdit(edit)
+        flushDraft()
+      } catch (error) {
+        // The edit stays in the composer with the reason it was refused.
+        setSendError(error instanceof Error ? error.message : 'Could not edit the message')
+      } finally {
+        isSubmittingRef.current = false
+        setIsSubmitting(false)
+      }
+      return
+    }
     try {
       // Send message with image IDs - await if it returns a Promise
       await onSend(messageToSend, allImageIds.length > 0 ? allImageIds : undefined)
@@ -2409,6 +2522,12 @@ export function ChatView({
                     time={time}
                     showRaw={showRawText}
                     agentId={agentId}
+                    onEdit={
+                      onEditMessage && !disabled && !shouldHideComposer && m.id === editableMessageId
+                        ? () => startMessageEdit(m)
+                        : undefined
+                    }
+                    editing={messageEdit?.messageId === m.id}
                   />
                 )
               }
@@ -2822,6 +2941,26 @@ export function ChatView({
                 </div>
               )}
 
+              {messageEdit && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 px-2 pb-1.5 text-xs text-secondary"
+                  data-testid="composer-message-edit"
+                >
+                  <PencilIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate">
+                    Editing message. The agent answers the edited text instead.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={cancelMessageEdit}
+                    disabled={isSubmitting}
+                    className="ficus-button ficus-button-ghost rounded px-1.5 py-0.5 text-xs disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
               <form onSubmit={handleSubmit} className="chat-composer md:space-y-1.5">
                 {inputDisabledReason ? (
                   <p
@@ -2846,7 +2985,8 @@ export function ChatView({
                     inputRef.current = val
                     setHasInput(!!val.trim())
                     onDraftChangeRef.current?.(val)
-                    saveDraft(val)
+                    // The saved draft is the one an edit puts back; the edit's text is not saved over it.
+                    if (!messageEditRef.current) saveDraft(val)
                     noteComposerInput(val)
                     resizeTextarea(e.currentTarget)
                     // Check for @ mention trigger
@@ -2866,6 +3006,11 @@ export function ChatView({
                       }
                     }
                     if (e.key === 'Escape') {
+                      if (messageEditRef.current) {
+                        e.preventDefault()
+                        cancelMessageEdit()
+                        return
+                      }
                       textareaRef.current?.blur()
                       return
                     }
@@ -3100,7 +3245,7 @@ export function ChatView({
                         Stop
                       </button>
                     )}
-                    {deliveryMode && onDeliveryModeChange && (agentBusy || isStreaming) ? (
+                    {deliveryMode && onDeliveryModeChange && (agentBusy || isStreaming) && !messageEdit ? (
                       <div
                         className={clsx(
                           // One split button: the main part sends in the chosen mode, the chevron picks the mode.
@@ -3185,8 +3330,12 @@ export function ChatView({
                             : isUploading
                               ? 'Uploading...'
                               : isSubmitting
-                                ? 'Sending...'
-                                : sendLabel
+                                ? messageEdit
+                                  ? 'Saving...'
+                                  : 'Sending...'
+                                : messageEdit
+                                  ? 'Save edit'
+                                  : sendLabel
                         }
                         disabled={
                           disabled ||
@@ -3211,8 +3360,12 @@ export function ChatView({
                             : isUploading
                               ? 'Uploading...'
                               : isSubmitting
-                                ? 'Sending...'
-                                : sendLabel}
+                                ? messageEdit
+                                  ? 'Saving...'
+                                  : 'Sending...'
+                                : messageEdit
+                                  ? 'Save edit'
+                                  : sendLabel}
                         </span>
                       </button>
                     )}

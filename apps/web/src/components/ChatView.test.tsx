@@ -12,6 +12,8 @@ import type { ToolInlineAction } from '../lib/tool-inline-actions'
 import type { ToolInlineActionModalProps } from './ToolInlineActionModal'
 import type { AgentConversation } from './AgentConversationBody'
 import { MemoryRouter } from 'react-router'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ApiRoutes } from '../test/apiMock'
 
 const useImageSrcsFixture = () => ({})
 
@@ -106,12 +108,12 @@ function trackingFileReader(Base: typeof FileReader): typeof FileReader {
 }
 
 /** `innerWidth` sets the viewport media queries see (Happy DOM's default is a desktop width). */
-async function installDom({ innerWidth }: { innerWidth?: number } = {}) {
+async function installDom({ innerWidth, api }: { innerWidth?: number; api?: ApiRoutes } = {}) {
   return (activeDom = await acquireDomHarness({
     url: 'http://localhost/squads/ficus/agents',
     windowOptions: innerWidth === undefined ? undefined : { innerWidth },
     // The screenshot review card lists squads to file a screenshot under.
-    api: { '/api/squads': [] },
+    api: { '/api/squads': [], ...api },
     afterUnmount: restoreFileReader,
     configureWindow(window) {
       // A read left unfinished by an earlier test belongs to its closed window and never ends.
@@ -3942,5 +3944,165 @@ describe('ChatView queued message controls', () => {
     )!
     await dom.act(async () => interrupt.click())
     expect(onUpdatePendingMessage).toHaveBeenCalledWith('inbox-1', 'steer')
+  })
+})
+
+describe('ChatView editing the latest message', () => {
+  const persisted = (message: Message): RenderItem => ({
+    kind: 'persisted',
+    id: message.id,
+    message,
+    mergedFrom: [message],
+    blocks: [],
+  })
+  const items = [
+    persisted(humanMsg('older', 'older question')),
+    persisted(assistantMsg('older-reply', 'older answer')),
+    persisted(humanMsg('latest', 'latest question', { imageIds: ['img-1', 'img-2'] })),
+    persisted(assistantMsg('latest-reply', 'latest answer')),
+  ]
+  // The signed-in viewer; the conversation says their latest message is editable.
+  const signedIn = () => ({ ...usePermissionsMock(), identity: { type: 'user' as const, userId: 'user-me' } })
+  const editableFor = (userId: string | null | undefined) => (userId === 'user-me' ? 'latest' : null)
+  // Bubbles with images read their sources through React Query.
+  async function renderChatView(element: React.ReactElement) {
+    const dom = await installDom({ api: { 'POST /api/images/sign-urls': { urls: {} } } })
+    const { root } = dom.createRoot()
+    const injected = {
+      ...element,
+      props: { ...element.props, dependencies: { ...chatViewDependencies, usePermissionsHook: signedIn } },
+    }
+    await dom.act(async () => {
+      root.render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter initialEntries={['/squads/ficus/agents?agent=agent-1']}>
+            <PermissionsProvider usePermissions={signedIn}>{injected}</PermissionsProvider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      )
+    })
+    await flushReact()
+    return { dom, root, window: dom.window }
+  }
+  const pencils = (window: Awaited<ReturnType<typeof renderChatView>>['window']) => [
+    ...window.document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit message"]'),
+  ]
+  const textarea = (window: Awaited<ReturnType<typeof renderChatView>>['window']) =>
+    window.document.querySelector('textarea') as HTMLTextAreaElement
+  async function type(
+    dom: Awaited<ReturnType<typeof renderChatView>>['dom'],
+    area: HTMLTextAreaElement,
+    value: string
+  ) {
+    area.value = value
+    ;(area as HTMLTextAreaElement & { _valueTracker?: { setValue(value: string): void } })._valueTracker?.setValue('')
+    await dom.act(async () => area.dispatchEvent(new dom.window.Event('input', { bubbles: true })))
+  }
+  const submit = (window: Awaited<ReturnType<typeof renderChatView>>['window']) =>
+    window.document.querySelector<HTMLButtonElement>('button[type="submit"][aria-label="Save edit"]')
+
+  test('shows a labelled pencil only beside the editable message', async () => {
+    const { window } = await renderChatView(
+      <ChatView
+        items={items}
+        onSend={() => {}}
+        editableMessageIdFor={editableFor}
+        onEditMessage={mock(async () => {})}
+      />
+    )
+    expect(pencils(window)).toHaveLength(1)
+    const row = pencils(window)[0]!.closest('[data-message-id]')
+    expect(row?.getAttribute('data-message-id')?.split(' ')).toContain('latest')
+    expect(row?.getAttribute('data-message-id')).not.toContain('older')
+    // A real button: reachable by keyboard, and shown on focus.
+    expect(pencils(window)[0]!.getAttribute('type')).toBe('button')
+    expect(pencils(window)[0]!.className).toContain('focus-visible:opacity-100')
+  })
+
+  test('shows no pencil without an edit handler', async () => {
+    const { window } = await renderChatView(
+      <ChatView items={items} onSend={() => {}} editableMessageIdFor={editableFor} />
+    )
+    expect(pencils(window)).toHaveLength(0)
+  })
+
+  test('shows no pencil to someone else', async () => {
+    const { window } = await renderChatView(
+      <ChatView
+        items={items}
+        onSend={() => {}}
+        editableMessageIdFor={(userId) => (userId === 'user-other' ? 'latest' : null)}
+        onEditMessage={mock(async () => {})}
+      />
+    )
+    expect(pencils(window)).toHaveLength(0)
+  })
+
+  test('edits in the composer with the original text and images, and cancel restores the draft', async () => {
+    const onSend = mock(() => {})
+    const { dom, window } = await renderChatView(
+      <ChatView items={items} onSend={onSend} editableMessageIdFor={editableFor} onEditMessage={mock(async () => {})} />
+    )
+    await type(dom, textarea(window), 'a half-written draft')
+    await dom.act(async () => pencils(window)[0]!.click())
+    await flushReact()
+    expect(textarea(window).value).toBe('latest question')
+    expect(window.document.querySelector('[data-testid="composer-message-edit"]')?.textContent).toContain(
+      'Editing message'
+    )
+    expect(window.document.querySelectorAll('button[aria-label="Remove image"]')).toHaveLength(2)
+    expect(submit(window)).not.toBeNull()
+
+    const cancel = [...window.document.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')!
+    await dom.act(async () => cancel.click())
+    await flushReact()
+    expect(textarea(window).value).toBe('a half-written draft')
+    expect(window.document.querySelectorAll('button[aria-label="Remove image"]')).toHaveLength(0)
+    expect(window.document.querySelector('[data-testid="composer-message-edit"]')).toBeNull()
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  test('saving sends the edit with the kept images, not a new message, then puts the draft back', async () => {
+    const onSend = mock(() => {})
+    const onEditMessage = mock(async (_id: string, _content: string, _imageIds: string[]) => {})
+    const { dom, window } = await renderChatView(
+      <ChatView items={items} onSend={onSend} editableMessageIdFor={editableFor} onEditMessage={onEditMessage} />
+    )
+    await type(dom, textarea(window), 'draft to keep')
+    await dom.act(async () => pencils(window)[0]!.click())
+    await flushReact()
+    await type(dom, textarea(window), 'the corrected question')
+    await dom.act(async () =>
+      window.document.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove image"]')[1]!.click()
+    )
+    await dom.act(async () => submit(window)!.click())
+    await flushReact()
+
+    expect(onEditMessage).toHaveBeenCalledWith('latest', 'the corrected question', ['img-1'])
+    expect(onSend).not.toHaveBeenCalled()
+    expect(textarea(window).value).toBe('draft to keep')
+    expect(window.document.querySelector('[data-testid="composer-message-edit"]')).toBeNull()
+  })
+
+  test('a refused edit stays in the composer and says why, and Escape cancels it', async () => {
+    const onEditMessage = mock(async () => {
+      throw new Error('Only the latest message can be edited, and only before anything else reaches the agent.')
+    })
+    const { dom, window } = await renderChatView(
+      <ChatView items={items} onSend={() => {}} editableMessageIdFor={editableFor} onEditMessage={onEditMessage} />
+    )
+    await dom.act(async () => pencils(window)[0]!.click())
+    await flushReact()
+    await dom.act(async () => submit(window)!.click())
+    await flushReact()
+    expect(window.document.body.textContent).toContain('Only the latest message can be edited')
+    expect(textarea(window).value).toBe('latest question')
+
+    await dom.act(async () => {
+      textarea(window).dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    await flushReact()
+    expect(window.document.querySelector('[data-testid="composer-message-edit"]')).toBeNull()
+    expect(textarea(window).value).toBe('')
   })
 })
