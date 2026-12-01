@@ -83,6 +83,7 @@ import { createLogger } from '../lib/infra/logger'
 import { getSandboxProvisionErrorResponse } from './sandbox-provision-error'
 import { WriteService } from '../services/memory'
 import { ensureSquadMemoryPath, toFilesystemPath, validateMemoryPath } from '../services/memory/paths'
+import { stopLocalDeploymentSessions } from '../services/deploy/local-deployment-health'
 import { markLocalDeploymentsStoppedForSandbox } from '../services/deploy/local-deployment-service'
 import { assertMachinePinReady, MachinePinError } from '../services/machines/pin'
 import { SquadSourceConfig } from '../entities/SquadSourceConfig'
@@ -1333,8 +1334,9 @@ export const squadsRouter = new Hono()
 
     try {
       const manager = getSandboxManager()
+      const stops = await stopLocalDeploymentSessions(squad.sandboxId, 'sandbox-stop')
       await manager.removeSandbox(squad.sandboxId)
-      await markLocalDeploymentsStoppedForSandbox(squad.sandboxId)
+      await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'sandbox-stop', stops)
       return c.json({ ok: true })
     } catch (err) {
       log.error(`Failed to stop sandbox for squad ${squad.id}:`, err)
@@ -1389,8 +1391,9 @@ export const squadsRouter = new Hono()
         ? (await (manager as K8sSandboxManager).getSandboxStatus(squad.sandboxId)).status !== 'not_found'
         : manager.hasSandbox(squad.sandboxId)
       if (live) {
+        const stops = await stopLocalDeploymentSessions(squad.sandboxId, 'migration')
         await manager.removeSandbox(squad.sandboxId)
-        await markLocalDeploymentsStoppedForSandbox(squad.sandboxId)
+        await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'migration', stops)
         const { ensureSquadSandbox } = await import('../services/sandbox/ensure')
         await ensureSquadSandbox(squad)
       }

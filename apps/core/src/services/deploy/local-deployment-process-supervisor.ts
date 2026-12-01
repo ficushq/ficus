@@ -413,23 +413,26 @@ export class LocalDeploymentProcessSupervisor {
    * the legacy socket. With `localDeploymentId` the request is recorded by the
    * launcher, and how the app ended is returned. Throws
    * {@link TmuxServerUnreachableError} when a server cannot be reached, since
-   * the app may then still be running.
+   * the app may then still be running. `signal` cancels the stop command.
    */
   async stopLocalDeployment(
     sandboxId: string,
     processId: string,
-    options: { localDeploymentId?: string; request?: LocalDeploymentStopRequest } = {}
+    options: { localDeploymentId?: string; request?: LocalDeploymentStopRequest; signal?: AbortSignal } = {}
   ): Promise<LocalDeploymentLastStop | null> {
     const request = options.request ?? 'manual-stop'
     const dir = options.localDeploymentId ? localDeploymentDir(sandboxId, options.localDeploymentId) : ''
+    const command = [
+      'bash',
+      '-lc',
+      `${tmuxShellFunctions()}\n${APP_SHELL_FUNCTIONS}\nficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(request)} ${this.stopGraceSeconds}`,
+    ]
     let output: string
     try {
       output = (
-        await this.manager.exec(sandboxId, [
-          'bash',
-          '-lc',
-          `${tmuxShellFunctions()}\n${APP_SHELL_FUNCTIONS}\nficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(request)} ${this.stopGraceSeconds}`,
-        ])
+        await (options.signal
+          ? this.manager.exec(sandboxId, command, { signal: options.signal })
+          : this.manager.exec(sandboxId, command))
       ).toString()
     } catch (error) {
       throw (error instanceof Error && tmuxUnreachableFromOutput(error.message)) || error

@@ -1588,7 +1588,88 @@ describe('squads routes', () => {
       expect(res.status).toBe(200)
       const stopped = await getLocalDeployment(localDeployment.id)
       expect(stopped?.status).toBe('stopped')
+      expect(stopped?.lastStop?.reason).toBe('sandbox_stop')
       expect(stopped?.keepSandboxAlive).toBe(false)
+    })
+
+    it('waits for the managed session before removal and stores the launcher result for never-restart apps', async () => {
+      const squad = await Squad.create({ name: `${testPrefix} graceful stop`, purpose: 'test' })
+      const appRecord = await createLocalDeployment(squad, {
+        name: 'preview',
+        command: 'bun start',
+        restartPolicy: 'never',
+      })
+      let removed = false
+      const manager = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
+        removeSandbox: async () => {
+          removed = true
+        },
+        exec: async () => {
+          if (removed) throw new Error('Box already removed')
+          return Buffer.from(
+            'FICUS_STOP_RECORD reason=stopped\nFICUS_STOP_RECORD request=sandbox-stop\nFICUS_STOP_RECORD exitCode=143\n'
+          )
+        },
+      } as never)
+      try {
+        const response = await app.request(`/api/squads/${squad.id}/sandbox/stop`, {
+          method: 'POST',
+          headers: authHeaders(admin.token),
+        })
+        expect(response.status).toBe(200)
+        expect(removed).toBe(true)
+        expect(await getLocalDeployment(appRecord.id)).toMatchObject({
+          status: 'stopped',
+          lastStop: { reason: 'sandbox_stop', exitCode: 143, detail: expect.stringContaining('SIGTERM') },
+        })
+      } finally {
+        manager.mockRestore()
+      }
+    })
+
+    it('removes the sandbox when app stops never answer, and marks the apps with the sandbox reason', async () => {
+      const squad = await Squad.create({ name: `${testPrefix} hung stop`, purpose: 'test' })
+      const always = await createLocalDeployment(squad, { name: 'web', command: 'bun start' })
+      const never = await createLocalDeployment(squad, { name: 'api', command: 'bun api', restartPolicy: 'never' })
+      let removed = false
+      let execs = 0
+      const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+      process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '200'
+      const manager = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
+        removeSandbox: async () => {
+          removed = true
+        },
+        // A wedged box: the stop command never returns, and ignores its abort signal.
+        exec: () => {
+          execs++
+          return new Promise<Buffer>(() => {})
+        },
+      } as never)
+      try {
+        const started = Date.now()
+        const response = await app.request(`/api/squads/${squad.id}/sandbox/stop`, {
+          method: 'POST',
+          headers: authHeaders(admin.token),
+        })
+        expect(response.status).toBe(200)
+        expect(Date.now() - started).toBeLessThan(5_000)
+        expect(execs).toBe(2)
+        expect(removed).toBe(true)
+        expect(await getLocalDeployment(always.id)).toMatchObject({
+          status: 'crashed',
+          processId: null,
+          keepSandboxAlive: false,
+          lastStop: { reason: 'sandbox_stop', exitCode: null },
+        })
+        expect(await getLocalDeployment(never.id)).toMatchObject({
+          status: 'stopped',
+          lastStop: { reason: 'sandbox_stop' },
+        })
+      } finally {
+        manager.mockRestore()
+        if (deadline === undefined) delete process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+        else process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = deadline
+      }
     })
 
     it('returns 404 for non-existent squad', async () => {

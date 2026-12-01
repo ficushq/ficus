@@ -19,6 +19,7 @@ import {
   restartManagedLocalDeployment,
   stopLocalDeploymentReadinessChecks,
   restartManagedLocalDeploymentsForSandbox,
+  stopLocalDeploymentsForSandbox,
 } from './local-deployment-health'
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
 import { LocalDeploymentLaunchFailedError } from './local-deployment-process-supervisor'
@@ -53,7 +54,7 @@ class FakeSupervisor {
   async stopLocalDeployment(
     _sandboxId: string,
     processId: string,
-    _options?: { localDeploymentId?: string; request?: string }
+    _options?: { localDeploymentId?: string; request?: string; signal?: AbortSignal }
   ): Promise<LocalDeploymentLastStop | null> {
     this.stops.push(processId)
     return null
@@ -977,6 +978,29 @@ describe('localDeployment health', () => {
     const unchanged = (await getLocalDeployment(attached.id)) as LocalDeployment
     expect(unchanged.status).toBe('starting')
     expect(supervisor.starts).toHaveLength(0)
+  })
+
+  it('fails a migration whose app stops do not finish by the deadline, instead of hanging it', async () => {
+    const squad = await createTestSquad('migration-deadline')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'fixture-session' })
+    const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+    process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '100'
+    let aborted = false
+    // A wedged box: the stop command never returns until it is cancelled.
+    supervisor.stopLocalDeployment = (_sandboxId, _processId, options) =>
+      new Promise<LocalDeploymentLastStop | null>(() =>
+        options?.signal?.addEventListener('abort', () => (aborted = true))
+      )
+    try {
+      await expect(stopLocalDeploymentsForSandbox(squad.sandboxId)).rejects.toThrow('did not finish stopping')
+      // The stop command is cancelled, and the app is left as it was: the migration did not happen.
+      expect(aborted).toBe(true)
+      expect((await getLocalDeployment(deployment.id))?.status).toBe('running')
+    } finally {
+      if (deadline === undefined) delete process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
+      else process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = deadline
+    }
   })
 })
 

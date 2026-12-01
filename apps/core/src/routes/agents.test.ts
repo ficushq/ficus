@@ -10,6 +10,7 @@ import { createHash } from 'crypto'
 import { and, eq, gte, inArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { setDatabaseQueryObserverForTest, withDedicatedDbTransaction } from '../db'
+import { createLocalDeployment, getLocalDeployment } from '../services/deploy/local-deployment-service'
 import { agentsRouter } from './agents'
 import * as sandboxFactory from '../services/sandbox/factory'
 import { AgentType } from '../entities/AgentType'
@@ -23,6 +24,7 @@ import {
   executionAdmissionReservations,
   inbox,
   messages as messagesTable,
+  localDeployments,
   modelTiers,
   squads,
   sandboxProvisionRecoveries,
@@ -2065,6 +2067,14 @@ describe('agent sandbox stop/restart', () => {
     // /workspace/<squadId> and /memory/<squadId> mounts. It must go through
     // ensureAgentSandbox(agent), the single source of truth that applies the same
     // squad-vs-solo mounts + skills the runners use.
+    const deployment = await createLocalDeployment((await Squad.find(squadId))!, {
+      name: 'preview',
+      command: 'bun start',
+    })
+    await db
+      .update(localDeployments)
+      .set({ sandboxId: await squadAgent.getSandboxId() })
+      .where(eq(localDeployments.id, deployment.id))
     const spy = spyOn(agentWarmup, 'ensureAgentSandbox').mockResolvedValue('ensured')
     try {
       const res = await app.request(`/api/agents/${squadAgent.id}/sandbox/restart`, {
@@ -2072,6 +2082,7 @@ describe('agent sandbox stop/restart', () => {
         headers: authHeaders(admin.token),
       })
       expect(res.status).toBe(200)
+      expect((await getLocalDeployment(deployment.id))?.lastStop?.reason).toBe('sandbox_restart')
       expect(spy).toHaveBeenCalledTimes(1)
       // The agent passed through carries the squadId, so squad mounts are provisioned.
       const passedAgent = spy.mock.calls[0][0] as Agent

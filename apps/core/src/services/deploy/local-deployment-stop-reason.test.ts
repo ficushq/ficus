@@ -91,4 +91,18 @@ describe('local app stop records', () => {
     ).toEqual({ state: 'unavailable', detail: 'could not create the memory group /sys/fs/cgroup/a' })
     expect(parseMemoryGroupOutput('')).toBeNull()
   })
+
+  it('names a sandbox stop or restart, and never reports one without a request as a Ficus stop', () => {
+    for (const [request, reason] of [
+      ['sandbox-stop', 'sandbox_stop'],
+      ['sandbox-restart', 'sandbox_restart'],
+    ] as const) {
+      const stop = lastStopFromRecord({ reason: 'stopped', request, exitCode: '143', forced: '0' })
+      expect(stop.reason).toBe(reason)
+      expect(stop.exitCode).toBe(143)
+      expect(stop.detail).toContain('It exited after SIGTERM.')
+      expect(requestedStop(request).reason).toBe(reason)
+    }
+    expect(lastStopFromRecord({ reason: 'stopped-unrequested', signal: 'TERM', exitCode: '143' }).reason).toBe('signal')
+  })
 })
