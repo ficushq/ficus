@@ -680,6 +680,7 @@ function WorkStreamRow({
 
 interface WorkStreamListProps {
   feedLayout?: boolean
+  /** Replaces the done section's count; shown at once, even while its rows are still loading. */
   doneCountLabel?: ReactNode
   doneTitle?: string
   doneFooter?: ReactNode
@@ -1070,10 +1071,11 @@ export function WorkStreamList({
                   title={doneTitle}
                   feedLayout={feedLayout}
                   count={
-                    donePending ? (
-                      <SkeletonText className="w-5" />
-                    ) : doneCountLabel !== undefined ? (
+                    // A fixed label is known before the rows load, so it never waits behind a skeleton.
+                    doneCountLabel !== undefined ? (
                       doneCountLabel
+                    ) : donePending ? (
+                      <SkeletonText className="w-5" />
                     ) : pagedDone ? (
                       (doneTotalCount ?? doneStreams.length)
                     ) : (

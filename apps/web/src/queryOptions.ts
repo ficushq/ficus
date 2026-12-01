@@ -1410,13 +1410,6 @@ export const feedQueries = {
       queryFn: () => getSettledActivity(since, squadIds),
       staleTime: 60_000,
     }),
-  recent: (after: string, squadIds: readonly string[]) =>
-    queryOptions({
-      queryKey: feedQueryKeys.recent(after, squadIds),
-      queryFn: () =>
-        listDoneWorkStreams({ completedAfter: after, squadIds, statuses: ['done'], limit: 5, omitDescription: true }),
-      staleTime: 30_000,
-    }),
 }
 
 import { githubFeedbackQueryKeys, githubIdentityQueryKeys, linearIdentityQueryKeys } from './queryKeys'
