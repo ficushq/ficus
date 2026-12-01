@@ -190,18 +190,26 @@ the visit. When more pages remain, the header uses the first page's server
 completion rows currently loaded in the displayed list (including every fetched page,
 offscreen rows and a collapsed section), saves their exact-revision receipts, then
 hides Updates for the visit. Unfetched pages, filtered-out rows, Action Center items,
-and Assistant unread pointers are untouched. Assistant pointers are hidden with the
-section, not marked read. Writes are sequential and share in-flight receipts with
+and Assistant unread state are untouched. Assistant pointers shown at Dismiss are
+hidden for the rest of the visit, not marked read: each is kept with the tab's visit
+(session storage) at the latest update sequence it had, so it stays hidden across a
+refresh or navigation and shows again only after a newer update, or in a new visit.
+Writes are sequential and share in-flight receipts with
 automatic exposure; switching accounts cancels the remaining queue. A failure keeps
 the section visible with its error, and retry skips successful or terminal-conflict
 revisions rather than falsely claiming the whole dismissal succeeded.
 
 The hidden section reopens when a completion newer than its newest loaded completion
-arrives, including a new completion revision of a reopened stream. This frontier is
+arrives, including a new completion revision of a reopened stream, and then shows only
+the completions newer than that frontier: rows dismissed earlier stay hidden, and
+dismissing again moves the frontier to the newest loaded row. This frontier is
 only visit-local presentation state, never a server seen watermark: older or equal-time
-unfetched rows pulled into a refetch do not reopen it or get acknowledged. A newer
-completion arriving while Dismiss is saving is not part of that snapshot and keeps
-the section visible. A fresh visit still fetches all remaining unseen completions.
+unfetched rows pulled into a refetch are not shown or acknowledged, and **Show more
+updates** is dropped once the loaded pages reach it. While a frontier is set the header
+counts only the rows it shows. A newer completion arriving while Dismiss is saving is
+not part of that snapshot and keeps the section visible. A remounted Feed leaves
+dismissed rows out because their receipts are saved; a fresh visit still fetches all
+remaining unseen completions.
 
 The optional **New** indicator for Action Center actions is deferred. Those actions
 retain their existing pending counts and response semantics; this completion-receipt
@@ -212,7 +220,8 @@ Core's `routes/feed-updates.test.ts`. For a DB-free real-browser check, run
 `bun scripts/check-feed-updates.ts` from `apps/web` (optionally set `CHROMIUM_PATH`
 and `SCREENSHOT_DIR`). It renders the real Feed/Updates, mobile dock and fixed
 screenshot controls with synthetic data at 320, 390 and 768 pixels in both themes.
-It checks two loaded pages, dismissal, unfetched refresh, live arrivals, layout
+It checks two loaded pages, dismissal, unfetched refresh, live arrivals (only the new
+completion shows after a dismissal), layout
 separation, timestamps and browser errors. Action content and active work rows are
 fixtures; it is not a full authenticated end-to-end or native-app test.
 

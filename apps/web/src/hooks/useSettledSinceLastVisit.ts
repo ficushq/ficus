@@ -27,6 +27,21 @@ export interface SessionFeedVisit extends FeedVisit {
   startedAt: number
   /** The latest time recorded as this visit's end, or null before the first record. */
   recordedThrough: string | null
+  /**
+   * Assistant conversations dismissed from Updates during this visit, each with the latest update
+   * sequence it had then. A conversation shows again only after a newer update.
+   */
+  dismissedConversations?: DismissedConversations
+}
+
+/** Conversation id to the latest update sequence dismissed for it. */
+export type DismissedConversations = Readonly<Record<string, number>>
+const NO_DISMISSED_CONVERSATIONS: DismissedConversations = {}
+
+function parseDismissedConversations(value: unknown): DismissedConversations | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const entries = Object.entries(value).filter(([, sequence]) => typeof sequence === 'number')
+  return entries.length ? Object.fromEntries(entries) : undefined
 }
 
 function sessionStore(): Storage | null {
@@ -64,11 +79,13 @@ function parseSessionFeedVisit(raw: string | null): SessionFeedVisit | null {
     (value.recordedThrough !== null && typeof value.recordedThrough !== 'string')
   )
     return null
+  const dismissedConversations = parseDismissedConversations(value.dismissedConversations)
   return {
     lastVisitedAt: value.lastVisitedAt,
     observedAt: value.observedAt,
     startedAt: value.startedAt,
     recordedThrough: value.recordedThrough,
+    ...(dismissedConversations && { dismissedConversations }),
   }
 }
 
@@ -162,7 +179,9 @@ function trackTimeAway(doc: Document) {
  * visit's start, less the same margin the counts keep (ACTIVITY_SETTLED_MARGIN_MS), is recorded as
  * the first watermark.
  *
- * Dismissing a line advances only this tab’s counting period to the displayed end.
+ * Dismissing a line advances only this tab’s counting period to the displayed end. Dismissed Assistant
+ * conversations are kept with the visit too, so they stay hidden until a newer update, and a new visit
+ * shows every unread conversation again.
  *
  * The watermark belongs to the account, so only an unfiltered Feed records it. With a squad filter
  * on, the counts (and their `through`) cover only the filtered squads; recording them would move the
@@ -265,21 +284,35 @@ export function useSettledSinceLastVisit(
     { onMount: true }
   )
   const displayed = settledForVisit ? current : previous
-  // Snapshot the displayed end, not the time the receipts finish. Keep the original visit age
-  // and account acknowledgement independent of this tab's new counting period.
-  function dismissSettled() {
+  // Dismissed conversations last for this visit on this mount even when the visit cannot be stored
+  // (or has not loaded yet); a new visit starts with none.
+  const [dismissedConversations, setDismissedConversations] = useState(
+    () => visit.stored?.dismissedConversations ?? NO_DISMISSED_CONVERSATIONS
+  )
+  useAdjustOnChange([visit.generation], () => setDismissedConversations(NO_DISMISSED_CONVERSATIONS))
+  /**
+   * Dismiss the displayed line (when `settled`) and the given Assistant conversations for this visit.
+   * Snapshot the displayed end, not the time the receipts finish. Keep the original visit age and
+   * account acknowledgement independent of this tab's new counting period.
+   */
+  function dismissVisit({ settled: line, conversations }: { settled: boolean; conversations: DismissedConversations }) {
+    const lineEnd = line ? displayed?.through : undefined
+    const hasConversations = Object.keys(conversations).length > 0
+    const merged = { ...dismissedConversations, ...conversations }
+    if (hasConversations) setDismissedConversations(merged)
     const start = started.current
-    if (!displayed || !observedAt || start?.observedAt !== observedAt) return
+    if ((!lineEnd && !hasConversations) || !observedAt || start?.observedAt !== observedAt) return
     const stored = readSessionFeedVisit(userId)
-    const next = {
+    const next: SessionFeedVisit = {
       observedAt,
       startedAt: start.at,
       recordedThrough: stored?.recordedThrough ?? storedThrough,
-      lastVisitedAt: displayed.through,
+      lastVisitedAt: lineEnd ?? lastVisitedAt,
+      ...(Object.keys(merged).length > 0 ? { dismissedConversations: merged } : {}),
     }
     writeSessionFeedVisit(userId, next)
-    setPrevious(null)
+    if (lineEnd) setPrevious(null)
     setVisit((current) => (current.generation === visit.generation ? { ...current, stored: next } : current))
   }
-  return { settled: displayed, dismissSettled }
+  return { settled: displayed, dismissedConversations, dismissVisit }
 }
