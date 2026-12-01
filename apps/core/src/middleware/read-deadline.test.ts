@@ -134,13 +134,17 @@ describe('readDeadline', () => {
     const guarded = Bun.serve({ port: 0, idleTimeout: 1, fetch: (request, server) => app.fetch(request, server) })
     const unguarded = Bun.serve({ port: 0, idleTimeout: 1, fetch: (request, server) => bare.fetch(request, server) })
     try {
-      const answered = await fetch(`http://127.0.0.1:${guarded.port}/slow`)
-      expect(answered.status).toBe(503)
-      expect(((await answered.json()) as { code: string }).code).toBe(READ_DEADLINE_CODE)
       // Without the middleware the same listener drops the read.
       const dropped = await fetch(`http://127.0.0.1:${unguarded.port}/unguarded`).catch((error: unknown) => error)
       expect(dropped).toBeInstanceOf(Error)
       expect((dropped as { code?: string }).code).toBe('ECONNRESET')
+      // Bun checks idle sockets on one 4 s tick for the whole event loop, and at idleTimeout 1
+      // it closes a silent read at the next tick: anywhere from 0 to 4 s after the request.
+      // The drop above was such a tick, so the next is 4 s away and the 0.5 s deadline is
+      // never raced. Sent at an arbitrary moment instead, the read can land just before a tick.
+      const answered = await fetch(`http://127.0.0.1:${guarded.port}/slow`)
+      expect(answered.status).toBe(503)
+      expect(((await answered.json()) as { code: string }).code).toBe(READ_DEADLINE_CODE)
     } finally {
       release()
       await Promise.all([guarded.stop(true), unguarded.stop(true)])

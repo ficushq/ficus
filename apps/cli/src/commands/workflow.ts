@@ -193,7 +193,9 @@ export function registerWorkflowCommands(program: Command, deps: WorkflowDepende
   // A separate command (not resolve --explain) because it needs no input, squad or server.
   command
     .command('schema [step-kind]')
-    .description("List workflow step kinds, or a kind's required and optional fields with allowed values")
+    .description(
+      "List workflow step kinds with the routing (including the delegation allow-list) and limits fields, or a kind's required and optional fields with allowed values"
+    )
     .action((kind: string | undefined) =>
       run(async () => {
         const text = formatWorkflowSchemaReference(kind)

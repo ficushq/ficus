@@ -3536,11 +3536,15 @@ describe('agents service', () => {
       const running = await agent.queueExecution({ message: 'running turn' })
       await running.start()
       await agent.recordMessage({ role: 'human', content: 'now', pending: true, metadata: { deliveryMode: 'steer' } })
+      const stop = spyOn(Execution.prototype, 'requestStopWithSignal')
 
       const result = agent.sendQueuedNow({ pollMs: 10 })
       await new Promise((resolve) => setTimeout(resolve, 30))
       await running.reload()
       expect(running.status).toBe('stopping')
+      // The worker withdraws the queued interrupts so they follow the interrupt notice.
+      expect(stop).toHaveBeenCalledWith({ releaseQueuedInterrupts: true })
+      stop.mockRestore()
       // The worker settles the stop.
       await running.stop()
 

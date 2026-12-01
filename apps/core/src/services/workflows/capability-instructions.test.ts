@@ -34,10 +34,108 @@ test('adaptive assignments explain their remaining budget and include a valid ve
   expect(message).toContain("ficus workstream advance STREAM_ID --stdin <<'FICUS_COMMAND'")
   const example = JSON.parse(message.match(/<<'FICUS_COMMAND'\n([\s\S]*?)\nFICUS_COMMAND/)![1]!)
   expect(workflowCommandSchema.parse(example)).toMatchObject({ action: 'delegate', expectedVersion: 7, attemptId: 1 })
+  // Without an allow-list any worker type may be chosen, as before.
+  expect(message).toContain('Use a worker agent type from ficus agent-type list')
+  expect(example.participant.agentTypeId).toBe('general')
+  expect(message).not.toContain('Permitted delegates')
   run.delegationCount = 3
   const exhausted = flowCapabilityInstructions(run, run.attempts[0]!)
   expect(exhausted).toContain('Delegation: budget exhausted')
   expect(exhausted).not.toContain('"action": "delegate"')
+})
+
+async function presetRun(id: string): Promise<WorkflowRun> {
+  const file = resolve(import.meta.dir, `../../../../../config/workflows/${id}.yaml`)
+  return createWorkflowRun(workflowPresetSchema.parse(Bun.YAML.parse(await Bun.file(file).text())).definition)
+}
+
+describe('delegation in the coding presets', () => {
+  for (const id of ['solo-coding', 'reviewed-coding', 'engineering', 'engineering-design-approval'])
+    test(`${id} lists the permitted delegate, when to delegate and how to brief`, async () => {
+      const run = await presetRun(id)
+      const message = flowCapabilityInstructions(run, run.attempts[0]!)
+      expect(message).toContain('Delegation: enabled, 2 of 2 specialist assignments remain across the whole flow.')
+      expect(message).toContain('Permitted delegates: architect (no tier override).')
+      expect(message).not.toContain('ficus agent-type list')
+      expect(message).toContain('watch for it yourself')
+      expect(message).toContain('Keep count of your attempts at the same failure')
+      expect(message).toContain('stop retrying and delegate a diagnosis instead')
+      expect(message).toContain('before asking the owner a technical question')
+      expect(message).toContain('not for splitting up ordinary work')
+      expect(message).toContain('full worker in this same worktree')
+      expect(message).toContain('ask it to diagnose and recommend, and tell it not to edit files')
+      expect(message).toContain('You stay responsible for the work')
+      const example = JSON.parse(message.match(/<<'FICUS_COMMAND'\n([\s\S]*?)\nFICUS_COMMAND/)![1]!)
+      expect(example.participant).toEqual({ agentTypeId: 'architect', session: 'reuse-within-stream' })
+      // The example is a command the runtime accepts once its placeholders are filled in.
+      expect(advanceWorkflowRun(run, workflowCommandSchema.parse(example)).delegationCount).toBe(1)
+    })
+
+  test('the delegate is told it advises the requesting step and does not deliver', async () => {
+    const initial = await presetRun('solo-coding')
+    const run = advanceWorkflowRun(initial, {
+      expectedVersion: initial.version,
+      attemptId: initial.activeAttemptId!,
+      action: 'delegate',
+      participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+      task: 'Diagnose the failing build. Do not edit files.',
+    })
+    const delegate = run.attempts.find((attempt) => attempt.id === run.activeAttemptId)!
+    expect(delegate.stepId).toBe('delegation-1')
+    const message = flowCapabilityInstructions(run, delegate)
+    expect(message).toContain(
+      "Delegated assignment: step 'implement' asked for this help through tracked delegation. You advise that step"
+    )
+    expect(message).toContain('return your findings, diagnosis and recommendation as evidence')
+    expect(message).toContain('whose agent stays responsible for the work and for delivering it')
+    expect(message).toContain('do not delegate further')
+    expect(message).not.toContain('Delegation: enabled')
+    expect(message).not.toContain('you are the delivery participant')
+    expect(message).toContain('- completed: implement')
+    // The engineer's own assignment after the round trip still makes it the delivery participant.
+    const resumed = advanceWorkflowRun(run, {
+      expectedVersion: run.version,
+      attemptId: delegate.id,
+      action: 'complete',
+      outcome: 'completed',
+      evidence: 'The build fails because the lockfile is stale; regenerate it.',
+      resume: false,
+    })
+    const engineer = resumed.attempts.find((attempt) => attempt.id === resumed.activeAttemptId)!
+    expect(engineer.stepId).toBe('implement')
+    const engineerMessage = flowCapabilityInstructions(resumed, engineer)
+    expect(engineerMessage).toContain('you are the delivery participant')
+    expect(engineerMessage).toContain('Delegation: enabled, 1 of 2 specialist assignments remain')
+    // The returned delegation's outcome cannot run again, so it is not offered.
+    expect(engineerMessage).not.toContain('delegation-1')
+    expect(engineerMessage).toContain('product, scope and authorization questions still go to the owner')
+  })
+
+  test('a later step is not offered a returned delegation as a return target', async () => {
+    let run = await presetRun('reviewed-coding')
+    run = advanceWorkflowRun(run, {
+      expectedVersion: run.version,
+      attemptId: run.activeAttemptId!,
+      action: 'delegate',
+      participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+      task: 'Diagnose. Do not edit files.',
+    })
+    for (let index = 0; index < 2; index++)
+      run = advanceWorkflowRun(run, {
+        expectedVersion: run.version,
+        attemptId: run.activeAttemptId!,
+        action: 'complete',
+        outcome: 'completed',
+        evidence: 'Done.',
+        resume: false,
+      })
+    const review = run.attempts.find((attempt) => attempt.id === run.activeAttemptId)!
+    expect(review.stepId).toBe('review')
+    const message = flowCapabilityInstructions(run, review)
+    // implement is already a declared return; the delegation step is the only other earlier step.
+    expect(message).not.toContain('Additional return targets')
+    expect(message).not.toContain('delegation-1')
+  })
 })
 
 test('handoff guidance uses the current attempt snapshot when future routing has been revised', () => {

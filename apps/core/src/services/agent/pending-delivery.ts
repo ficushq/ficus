@@ -90,6 +90,26 @@ async function acknowledgeSessionDelivery(
   recovering: boolean
 ): Promise<Message[]> {
   if (!deliveryId || !entryId || identity.executionId !== owner.executionId) return []
+  const acknowledged = and(
+    eq(messages.agentId, agentId),
+    eq(messages.role, 'human'),
+    eq(messages.pending, true),
+    recovering ? undefined : isNotNull(messages.injectedAt),
+    claimFence(deliveryId, owner)
+  )
+  // One delivery can carry several messages (a turn's opening prompt claims every queued
+  // interrupt). Chat orders delivered messages by consumedAt at millisecond precision, so one
+  // shared stamp would leave their order to random ids: space them a millisecond apart in FIFO order.
+  const batch = db
+    .select({
+      id: messages.id,
+      position: sql<number>`row_number() OVER (ORDER BY ${messages.createdAt}, ${messages.enqueueOrder}) - 1`.as(
+        'position'
+      ),
+    })
+    .from(messages)
+    .where(acknowledged)
+    .as('batch')
   const updated = await db
     .update(messages)
     .set({
@@ -98,18 +118,11 @@ async function acknowledgeSessionDelivery(
         executionId: identity.executionId,
         streamGroupId: identity.streamGroupId,
         sessionEntryId: entryId,
-      })}::jsonb || jsonb_build_object('consumedAt', statement_timestamp())`,
+      })}::jsonb || jsonb_build_object('consumedAt', statement_timestamp() + ${batch.position} * interval '1 millisecond')`,
     })
-    .where(
-      and(
-        eq(messages.agentId, agentId),
-        eq(messages.role, 'human'),
-        eq(messages.pending, true),
-        recovering ? undefined : isNotNull(messages.injectedAt),
-        claimFence(deliveryId, owner)
-      )
-    )
-    .returning()
+    .from(batch)
+    .where(and(eq(messages.id, batch.id), acknowledged))
+    .returning(getTableColumns(messages))
   const confirmed = updated.map(mapMessage)
   for (const message of confirmed) eventEmitter.emit('message.updated', messageEventData(message))
   await markDeliveredImagesUsed(agentId, confirmed)

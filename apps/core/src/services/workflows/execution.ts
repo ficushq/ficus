@@ -42,6 +42,7 @@ import {
   workflowReviewDecisionRefusal,
   workflowReworkAttempt,
   workflowReworkReference,
+  workflowDelegatesWidened,
 } from '@ficus/shared'
 import {
   db,
@@ -748,10 +749,11 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         (state.definition.limits.maxStepAttempts ?? Infinity) > (previous.limits.maxStepAttempts ?? Infinity) ||
         state.definition.limits.maxDelegations > previous.limits.maxDelegations ||
         (state.definition.limits.maxParallelAttempts ?? Infinity) > (previous.limits.maxParallelAttempts ?? Infinity) ||
-        state.definition.routing.delegation !== previous.routing.delegation
+        state.definition.routing.delegation !== previous.routing.delegation ||
+        workflowDelegatesWidened(previous.routing, state.definition.routing)
       )
         throw new WorkflowError(
-          'Changing existing steps, active work, limits, or delivery policy requires flow management permission',
+          'Changing existing steps, active work, limits, delegation policy, or delivery policy requires flow management permission',
           403
         )
     }

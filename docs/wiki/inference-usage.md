@@ -71,6 +71,8 @@ Agent sessions record the account their requests authenticate with: the account 
 
 `cost_nanodollars` is what was billed and `list_cost_nanodollars` is the same call at list price. Claude Code is priced as Anthropic's model of the same name, so its list price is real even though the bridge reports $0.
 
+Model list prices come from pi's bundled model catalog, which both pi's `usage.cost.total` and the registry lookup read. When that catalog lags a provider's published price, the Ficus patch to pi-ai corrects it at load time (`FICUS_CHAT_PRICE_CORRECTIONS` in `dist/model-catalog.js`, guarded by `catalog-prices.test.ts`). It currently moves Gemini 4 Carbon to Google's list price from 2026-12-01 (4 USD in, 20 USD out, 0.20 USD cached input per million tokens) for `google`, `google-vertex`, `openrouter`, `github-copilot`, `opencode` and `vercel-ai-gateway`; each gateway's entry follows the price that gateway publishes, so add one only after checking the gateway's own pricing page. Vertex prices are the global endpoint's; regional (non-global) Vertex endpoints cost 10% more and are under-reported by that much. A correction applies to calls recorded after the deploy that ships it; recorded rows keep the price they were stored with. Drop a correction once a pi upgrade carries the same price.
+
 ## Subscriptions
 
 A subscription account's calls bill $0. Its monthly fee shows as its own line item in the period's total, so a month's total is what was actually paid.
