@@ -177,6 +177,42 @@ describe('LocalDeploymentsPanel', () => {
     expect(recovered).toContain('wrap-break-word text-muted" data-testid="local-deployment-last-stop"')
     expect(html).toContain('Last stop')
 
+    // A restart deferred for overload is shown in front of the recorded stop, which keeps its reason.
+    const deferred = renderPanel([
+      localDeployment({
+        mode: 'managed',
+        status: 'crashed',
+        lastStop: {
+          reason: 'oom_kernel',
+          detail:
+            'Restart deferred: box overloaded (deferral 1 of 4); next try in about 30 seconds. Killed by the kernel OOM killer: the box reached its memory limit.',
+          exitCode: 137,
+          at: '2026-11-30T02:32:46.000Z',
+        },
+      }),
+    ])
+    expect(deferred).toContain('Last stop')
+    expect(deferred).toContain('Restart deferred: box overloaded (deferral 1 of 4)')
+    expect(deferred).toContain('text-status-danger-600')
+
+    // With no stop recorded, the deferral alone is shown, and not labelled as a stop.
+    const deferredOnly = renderPanel([
+      localDeployment({
+        mode: 'managed',
+        status: 'unhealthy',
+        lastStop: {
+          reason: 'restart_deferred',
+          detail:
+            'Restart deferred: box overloaded (deferral 2 of 4); next try in about 60 seconds. No stop was recorded; it is not answering its health check.',
+          exitCode: null,
+          at: '2026-12-01T08:00:00.000Z',
+        },
+      }),
+    ])
+    expect(deferredOnly).toContain('Recovery')
+    expect(deferredOnly).not.toContain('Last stop')
+    expect(deferredOnly).toContain('Restart deferred: box overloaded (deferral 2 of 4)')
+
     // An isolated app that never stopped shows neither note.
     const quiet = renderPanel([localDeployment({ mode: 'managed', memoryGroup: { state: 'isolated', detail: null } })])
     expect(quiet).not.toContain('local-deployment-last-stop')

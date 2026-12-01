@@ -425,7 +425,13 @@ function printLocal(run: LocalDeployment, heading = `Local app ${run.name} ${run
   if (run.logPath) console.log(`  Log path: ${run.logPath}`)
   console.log(`  Visibility: ${run.visibility}`)
   if (run.lastStop) {
-    const label = ['starting', 'running', 'restarting'].includes(run.status) ? 'Previous stop' : 'Last stop'
+    // A deferred restart with no earlier stop is not a stop.
+    const label =
+      run.lastStop.reason === 'restart_deferred'
+        ? 'Recovery'
+        : ['starting', 'running', 'restarting'].includes(run.status)
+          ? 'Previous stop'
+          : 'Last stop'
     console.log(`  ${label}: ${run.lastStop.detail} (${run.lastStop.reason}, ${run.lastStop.at})`)
   }
   if (run.memoryGroup?.state === 'isolated') console.log('  Memory group: isolated')

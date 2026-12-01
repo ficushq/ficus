@@ -1151,7 +1151,10 @@ export type LocalDeploymentRestartPolicy = 'always' | 'never'
  * - `signal`: ended by a signal from outside Ficus, with no memory kill recorded;
  * - `manual_stop`, `restart`, `health_check_restart`, `archived`, `migration`:
  *   Ficus stopped it (SIGTERM, then SIGKILL after a grace period);
- * - `session_lost`: the app and its launcher ended together, so nothing was recorded.
+ * - `session_lost`: the app and its launcher ended together, so nothing was recorded;
+ * - `restart_deferred`: not a stop. Its automatic restart is being held off
+ *   because its box is overloaded, and no earlier stop was recorded to carry
+ *   that note. Removed when the overload episode ends.
  */
 export type LocalDeploymentStopReason =
   | 'oom_kernel'
@@ -1166,6 +1169,7 @@ export type LocalDeploymentStopReason =
   | 'sandbox_stop'
   | 'sandbox_restart'
   | 'session_lost'
+  | 'restart_deferred'
 
 export interface LocalDeploymentLastStop {
   reason: LocalDeploymentStopReason
