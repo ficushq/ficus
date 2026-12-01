@@ -70,8 +70,6 @@ const PROVIDER_REGISTRY: readonly ProviderDefinition[] = [
     id: 'google',
     name: 'Google',
     description: 'Gemini models',
-    oauthId: 'gemini-cli',
-    oauthLabel: 'Google Cloud',
   },
   {
     id: 'github-copilot',
@@ -79,13 +77,6 @@ const PROVIDER_REGISTRY: readonly ProviderDefinition[] = [
     description: 'GitHub Copilot subscription models',
     oauthId: 'github-copilot',
     oauthLabel: 'GitHub Copilot',
-  },
-  {
-    id: 'google-antigravity',
-    name: 'Google Antigravity',
-    description: 'Claude, GPT, Gemini via Google Cloud',
-    oauthId: 'google-antigravity',
-    oauthLabel: 'Antigravity',
   },
 ]
 
@@ -574,7 +565,7 @@ export function ProviderRow({
   entry?: ProviderAuthEntry
   /**
    * Auth entry for the provider's separate OAuth backend provider id (e.g.
-   * openai-codex, gemini-cli) when it differs from the primary id. Rendered on
+   * openai-codex) when it differs from the primary id. Rendered on
    * the same card as `entry`; the two are independently manageable.
    */
   oauthEntry?: ProviderAuthEntry

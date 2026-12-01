@@ -61,14 +61,18 @@ Connect agent-model accounts via API key or supported subscription OAuth. Provid
 > api + worker. There is no file-based alternative.
 
 Built-in subscription providers include (Anthropic is API key only; Anthropic
-does not permit third-party products to use Claude Pro/Max logins):
+does not permit third-party products to use Claude Pro/Max logins. Google is
+also API key only for Gemini models; Google's terms do not permit third-party
+products to use Antigravity logins):
 
-| Provider           | OAuth Login      | Description                          |
-| ------------------ | ---------------- | ------------------------------------ |
-| OpenAI             | ChatGPT Plus/Pro | GPT and o-series models              |
-| Google             | Google Cloud     | Gemini models                        |
-| GitHub Copilot     | GitHub Copilot   | GitHub Copilot subscription models   |
-| Google Antigravity | Antigravity      | Claude, GPT, Gemini via Google Cloud |
+| Provider       | OAuth Login      | Description                        |
+| -------------- | ---------------- | ---------------------------------- |
+| OpenAI         | ChatGPT Plus/Pro | GPT and o-series models            |
+| GitHub Copilot | GitHub Copilot   | GitHub Copilot subscription models |
+
+Credentials stored under a provider that is no longer built in (for example the
+retired `google-antigravity` and `gemini-cli` logins) still appear as custom
+provider cards, where they can be removed.
 
 **Actions per provider:**
 
