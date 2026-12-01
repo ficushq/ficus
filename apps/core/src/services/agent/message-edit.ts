@@ -187,6 +187,52 @@ async function loadTarget(executor: DbExecutor, agentId: string, messageId: stri
   return mapMessage(row)
 }
 
+/**
+ * The result of an edit of `messageId` already accepted with `clientId`, so a retry after a lost
+ * response (a reconnect mid-edit) reports it instead of being refused as an edit of a replaced row.
+ */
+async function acceptedEdit(
+  agentId: string,
+  messageId: string,
+  clientId: string
+): Promise<EditLatestMessageResult | null> {
+  const [edited] = await db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        sql`${jsonbObjectRecovered(messages.metadata)}->>'clientId' = ${clientId}`,
+        sql`${jsonbObjectRecovered(messages.metadata)}->'editOf'->>'messageId' = ${messageId}`
+      )
+    )
+    .limit(1)
+  const executionId = (edited?.metadata as MessageMetadata | null)?.executionId
+  if (!edited || !executionId) return null
+  const replaced = (
+    await db
+      .select()
+      .from(messages)
+      .where(
+        and(
+          eq(messages.agentId, agentId),
+          sql`${jsonbObjectRecovered(messages.metadata)}->>'replacedByMessageId' = ${edited.id}`
+        )
+      )
+  ).map(mapMessage)
+  return {
+    message: mapMessage(edited),
+    executionId,
+    replacedMessageIds: replaced.map((message) => message.id),
+    replacedStreamGroupIds: [
+      ...new Set(
+        replaced.flatMap((message) => (message.metadata?.streamGroupId ? [message.metadata.streamGroupId] : []))
+      ),
+    ],
+  }
+}
+
 /** Claim the edit on the target row, or refuse a second edit still being applied. */
 async function beginEdit(agent: Agent, messageId: string, userId: string, token: string): Promise<EditTarget> {
   return db.transaction(async (tx) => {
@@ -252,6 +298,14 @@ export async function editLatestMessage(
   input: EditLatestMessageInput,
   options: { settleTimeoutMs?: number; pollMs?: number } = {}
 ): Promise<EditLatestMessageResult> {
+  if (input.clientId) {
+    const replay = await acceptedEdit(agent.id, messageId, input.clientId)
+    if (replay) {
+      if (replay.message.metadata?.sender?.userId !== input.userId)
+        throw new MessageEditError('not_sender', 'Only the person who sent this message can edit it.')
+      return replay
+    }
+  }
   const token = crypto.randomUUID()
   await beginEdit(agent, messageId, input.userId, token)
   try {

@@ -247,6 +247,18 @@ describe('editLatestMessage', () => {
     expect(await refusal(edit(latest.messageId, 'third edit'))).toBe('not_editable')
   })
 
+  it('answers a retry of an accepted edit with the same result instead of refusing it', async () => {
+    const latest = await finished(await deliveredTurn('question'))
+    const first = await edit(latest.messageId, 'edited', { clientId: 'edit-retry' })
+    const retry = await edit(latest.messageId, 'edited', { clientId: 'edit-retry' })
+    expect(retry.message.id).toBe(first.message.id)
+    expect(retry.executionId).toBe(first.executionId)
+    expect(retry.replacedMessageIds.sort()).toEqual(first.replacedMessageIds.sort())
+    expect((await agent.listMessages()).messages.map((message) => message.id)).toEqual([first.message.id])
+    // A new client ID is a new edit of a replaced message.
+    expect(await refusal(edit(latest.messageId, 'edited', { clientId: 'edit-new' }))).toBe('not_editable')
+  })
+
   it('reports a reply that does not stop in time and changes nothing', async () => {
     const latest = await deliveredTurn('question')
     const result = editLatestMessage(
