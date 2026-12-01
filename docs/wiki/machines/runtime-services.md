@@ -117,15 +117,20 @@ runs its **own rootless dockerd** instead (spec §5):
   container's configured stop signal (SIGTERM by default) and allows a
   10-second grace, like `docker stop`, then writes the scope's `cgroup.kill`.
   The user manager's namespace owns every rootless namespace, so the box user
-  can do what the new daemon cannot. It then removes the state dirs whose init
-  is gone (dead, zombie or a reused PID) and keeps any whose init is alive
-  somewhere else. Before removing one, it also checks that the container's
-  `docker-<id>.scope` under the box's `ficus-docker.slice` has no processes
-  left (an empty `cgroup.procs`, or no scope at all). If processes remain, or
-  the slice or the scope's `cgroup.procs` cannot be read, it keeps the state
-  and logs why. So a `state.json` that cannot be read or parsed never frees
-  the ID of a container still running beside its volumes; the next Docker
-  start retries. It never touches images, volumes, container configs or the
+  can do what the new daemon cannot. When the init is gone (dead, zombie or a
+  reused PID) or `state.json` cannot be read, but the container's own
+  `docker-<id>.scope` under the box's `ficus-docker.slice` still lists
+  processes, it stops that scope the same way: the stop signal to each listed
+  process whose `/proc/<pid>/cgroup` still names that scope, then the scope's
+  `cgroup.kill` after the grace period. It never signals anything outside that
+  one scope. It then removes the state dirs whose init is gone and keeps any
+  whose init is alive somewhere else. Before removing one, it checks that the
+  container's scope has no processes left (an empty `cgroup.procs`, or no
+  scope at all). If processes remain even after `cgroup.kill`, `cgroup.kill`
+  cannot be written, or the slice or the scope's `cgroup.procs` cannot be
+  read, it keeps the state and logs why. So a `state.json` that cannot be
+  read or parsed never frees the ID of a container still running beside its
+  volumes; the next Docker start retries. It never touches images, volumes, container configs or the
   data root, and it starts nothing. Docker's own restart policies decide what
   comes back. The hook is left out of the launch-config fingerprint, so adding
   it reloads the user manager without restarting a running daemon. It takes

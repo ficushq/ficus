@@ -1506,11 +1506,16 @@ render_docker_override() {
 # process (PID and start time from state.json) is still alive in the
 # container's own docker-<id>.scope: first with the image's stop signal (as
 # `docker stop` would), then SIGKILL for the whole scope after a grace period.
+# A state dir whose init is gone (or whose state.json cannot be read) while
+# processes still remain in that container's own docker-<id>.scope under this
+# box's ficus-docker.slice gets the same treatment: the stop signal to each
+# process that provably sits in that scope, then the scope's cgroup.kill after
+# the grace period. Nothing outside that one scope is ever signalled.
 # Then it deletes the state dirs whose init is gone, but only while that
 # container's scope provably has no processes left: a state.json that cannot be
 # read or parsed never frees the ID of a container still running beside its
-# volumes. (Once a container's init, its PID namespace's init, is seen gone,
-# the kernel has already reaped the rest of that namespace.) Docker's own restart
+# volumes, and a scope that cannot be read or does not empty keeps its state
+# (logged) for the next start to retry. Docker's own restart
 # policies decide what starts again; nothing here starts a container, and
 # nothing touches images, volumes, container configs or the data root. It is
 # bounded, never fails the unit (ExecStartPre=-), and does nothing while a
@@ -1563,10 +1568,11 @@ in_container_scope() { # CGROUP ID
 # Returns 0 only when the container's own docker-<id>.scope under this box's
 # ficus-docker.slice provably has no processes: its cgroup.procs is readable
 # and empty, or the scope is gone while the slice is there (systemd removes a
-# scope once it empties). Otherwise prints why and returns 1: processes remain,
-# or the slice or the scope's process list cannot be read. A state dir is only
-# ever removed after this check, so even an unreadable or unparsable state.json
-# never frees the ID of a container that still runs beside its volumes.
+# scope once it empties). Otherwise prints why and returns 2 when processes
+# remain, or 1 when the slice or the scope's process list cannot be read. A
+# state dir is only ever removed after this check, so even an unreadable or
+# unparsable state.json never frees the ID of a container that still runs
+# beside its volumes.
 docker_scope_empty() { # ID
   local scope procs
   if [ ! -d "${SLICE_ROOT}" ] || [ -L "${SLICE_ROOT}" ]; then
@@ -1581,7 +1587,47 @@ docker_scope_empty() { # ID
   fi
   [ -n "${procs//[[:space:]]/}" ] || return 0
   printf '%s process(es) remain in its scope' "$(wc -w <<<"${procs}" | tr -d ' ')"
-  return 1
+  return 2
+}
+
+# True while processes remain in the container's own scope (see
+# docker_scope_empty); false when it is empty or cannot be read.
+docker_scope_populated() { # ID
+  local rc=0
+  docker_scope_empty "$1" >/dev/null || rc=$?
+  [ "${rc}" = 2 ]
+}
+
+# Prints, one per line, the PIDs listed in the container's own scope whose
+# /proc/<pid>/cgroup still names that scope (or a cgroup below it): the only
+# processes a leftover scope's stop signal goes to. A PID that has exited or
+# moved since the list was read is skipped.
+docker_scope_members() { # ID
+  local scope="${SLICE_ROOT}/docker-$1.scope" rel pid cgroup procs
+  rel="${scope#"${FICUS_HOST_ROOT}/sys/fs/cgroup"}"
+  [ -d "${scope}" ] && [ ! -L "${scope}" ] || return 0
+  procs="$(cat "${scope}/cgroup.procs" 2>/dev/null)" || return 0
+  for pid in ${procs}; do
+    [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ] || continue
+    cgroup="$(sed -n 's/^0:://p' "${FICUS_HOST_ROOT}/proc/${pid}/cgroup" 2>/dev/null)" || continue
+    case "${cgroup}" in
+      "${rel}" | "${rel}"/*) printf '%s\n' "${pid}" ;;
+    esac
+  done
+}
+
+# Ends every process left in the container's own scope (cgroup.kill also
+# reaches cgroups below it). Prints why and returns 1 when it cannot.
+docker_scope_kill() { # ID
+  local scope="${SLICE_ROOT}/docker-$1.scope"
+  if [ ! -d "${scope}" ] || [ -L "${scope}" ]; then
+    printf '%s is not a cgroup directory' "${scope#"${FICUS_HOST_ROOT}"}"
+    return 1
+  fi
+  if ! { echo 1 >"${scope}/cgroup.kill"; } 2>/dev/null; then
+    printf '%s/cgroup.kill cannot be written' "${scope#"${FICUS_HOST_ROOT}"}"
+    return 1
+  fi
 }
 
 # The container's configured stop signal (Dockerfile STOPSIGNAL or --stop-signal),
@@ -1598,7 +1644,13 @@ docker_container_stop_signal() {
   fi
 }
 
-# Waits up to $1 seconds for every listed state dir's init to be gone.
+# True while the container still runs: its state dir's init is alive, or
+# processes remain in its own scope.
+docker_container_running() { # ID
+  docker_container_init "${STATE_ROOT}/$1/state.json" "$1" >/dev/null || docker_scope_populated "$1"
+}
+
+# Waits up to $1 seconds for every listed container to stop running.
 docker_recovery_wait() {
   local seconds="$1" deadline id
   shift
@@ -1606,7 +1658,7 @@ docker_recovery_wait() {
   while :; do
     local alive=0
     for id in "$@"; do
-      if docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}" >/dev/null; then
+      if docker_container_running "${id}"; then
         alive=1
         break
       fi
@@ -1619,8 +1671,10 @@ docker_recovery_wait() {
 
 recover_docker_state() (
   set -uo pipefail
-  local uid home run pidfile daemon_pid dir id state config found pid cgroup signal why
+  local uid home run pidfile daemon_pid dir id state config found pid cgroup signal why rc count
   local -a orphans=() ids=()
+  # IDs whose leftover scope (no live init) this run tried to stop.
+  local strays=' '
   uid="$(box_uid)" || exit 0
   home="$(user_home)"
   run="${FICUS_HOST_ROOT}/run/user/${uid}"
@@ -1648,14 +1702,26 @@ recover_docker_state() (
     [[ "${id}" =~ ^[0-9a-f]{64}$ ]] && [ -d "${dir}" ] && [ ! -L "${dir}" ] || continue
     ids+=("${id}")
     state="${dir}/state.json"
-    found="$(docker_container_init "${state}" "${id}")" || continue
+    config="${home}/.local/share/docker/containers/${id}/config.v2.json"
+    signal="$(docker_container_stop_signal "${config}")"
+    if ! found="$(docker_container_init "${state}" "${id}")"; then
+      # No live init (or no readable state), yet the container's own scope
+      # still holds processes: stop that scope, never anything else.
+      docker_scope_populated "${id}" || continue
+      count=0
+      for pid in $(docker_scope_members "${id}"); do
+        kill -s "${signal}" "${pid}" 2>/dev/null && count=$((count + 1))
+      done
+      docker_recovery_log "container ${id:0:12} has no live init in its runtime state, but its scope still has processes; stopping them (SIG${signal#SIG} to ${count})"
+      strays+="${id} "
+      orphans+=("${id}")
+      continue
+    fi
     read -r pid cgroup <<<"${found}"
     if ! in_container_scope "${cgroup}" "${id}"; then
       docker_recovery_log "container ${id:0:12} init ${pid} runs outside its scope (${cgroup}); leaving it alone"
       continue
     fi
-    config="${home}/.local/share/docker/containers/${id}/config.v2.json"
-    signal="$(docker_container_stop_signal "${config}")"
     docker_recovery_log "stopping orphaned container ${id:0:12} (init ${pid}, SIG${signal#SIG}) left by a killed daemon"
     kill -s "${signal}" "${pid}" 2>/dev/null || true
     orphans+=("${id}")
@@ -1664,7 +1730,13 @@ recover_docker_state() (
 
   if [ "${#orphans[@]}" -gt 0 ] && ! docker_recovery_wait "${DOCKER_RECOVERY_GRACE_SECONDS}" "${orphans[@]}"; then
     for id in "${orphans[@]}"; do
-      found="$(docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}")" || continue
+      if ! found="$(docker_container_init "${STATE_ROOT}/${id}/state.json" "${id}")"; then
+        docker_scope_populated "${id}" || continue
+        docker_recovery_log "the scope of container ${id:0:12} did not empty within ${DOCKER_RECOVERY_GRACE_SECONDS}s; killing it"
+        why="$(docker_scope_kill "${id}")" \
+          || docker_recovery_log "cannot kill the scope of container ${id:0:12}: ${why}"
+        continue
+      fi
       read -r pid cgroup <<<"${found}"
       in_container_scope "${cgroup}" "${id}" || continue
       docker_recovery_log "container ${id:0:12} did not stop within ${DOCKER_RECOVERY_GRACE_SECONDS}s; killing it"
@@ -1681,7 +1753,12 @@ recover_docker_state() (
       docker_recovery_log "container ${id:0:12} is still running; keeping its runtime state"
       continue
     fi
-    if ! why="$(docker_scope_empty "${id}")"; then
+    rc=0
+    why="$(docker_scope_empty "${id}")" || rc=$?
+    if [ "${rc}" != 0 ]; then
+      case "${strays}" in
+        *" ${id} "*) why="${why} after it was stopped" ;;
+      esac
       docker_recovery_log "container ${id:0:12} has no live init in its runtime state, but ${why}; keeping its runtime state"
       continue
     fi

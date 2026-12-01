@@ -1005,16 +1005,52 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   for pid in "${FIXTURE_PIDS[@]}"; do kill -9 "${pid}" 2>/dev/null || true; done
 
   # A state.json that cannot be read or parsed says nothing about the init, so
-  # the container's own scope decides: state goes only when that scope has no
-  # processes. NAME STATE_JSON: a runc state dir with that raw content (none
-  # when empty), with no scope yet.
+  # the container's own scope decides: processes left there are stopped like
+  # an orphan, and state goes only once that scope has no processes. NAME
+  # STATE_JSON [STOP_SIGNAL]: a runc state dir with that raw content (none when
+  # empty) and the container's config, with no scope yet.
   broken_state() {
-    mkdir -p "${ST}/$(cid "$1")"
+    mkdir -p "${ST}/$(cid "$1")" "${DATA}/containers/$(cid "$1")"
     [ -z "$2" ] || printf '%s' "$2" >"${ST}/$(cid "$1")/state.json"
+    printf '{"ID":"%s","Config":{"StopSignal":"%s"}}' \
+      "$(cid "$1")" "${3:-}" >"${DATA}/containers/$(cid "$1")/config.v2.json"
   }
   scope_dir() { printf '%s' "${R}/sys/fs/cgroup${SCOPES}/docker-$(cid "$1").scope"; }
+  # NAME CGROUP_NAME PID...: lists real processes in NAME's scope fixture, each
+  # with a fake /proc/<pid>/cgroup naming CGROUP_NAME's scope.
+  in_scope() {
+    local name=$1 owner=$2 pid
+    shift 2
+    mkdir -p "$(scope_dir "${name}")"
+    for pid in "$@"; do
+      mkdir -p "${R}/proc/${pid}"
+      printf '0::%s/docker-%s.scope\n' "${SCOPES}" "$(cid "${owner}")" >"${R}/proc/${pid}/cgroup"
+      printf '%s\n' "${pid}" >>"$(scope_dir "${name}")/cgroup.procs"
+    done
+  }
+  # SCOPE_DIR...: stands in for the kernel on these scope fixtures only. An
+  # exited process leaves cgroup.procs, and cgroup.kill ends every listed one.
+  fake_kernel() {
+    local s p live
+    set +e
+    while :; do
+      for s in "$@"; do
+        if [ "$(cat "$s/cgroup.kill" 2>/dev/null)" = 1 ]; then
+          while read -r p; do kill -9 "$p" 2>/dev/null; done <"$s/cgroup.procs"
+        fi
+        live=''
+        while read -r p; do
+          [ "$(alive "$p")" = no ] || live+="$p"$'\n'
+        done <"$s/cgroup.procs"
+        printf '%s' "${live}" >"$s/cgroup.procs.new" && mv "$s/cgroup.procs.new" "$s/cgroup.procs"
+      done
+      sleep 0.05
+    done
+  }
+  # Processes the kernel cannot list for us: never signalled one by one, and
+  # a scope whose cgroup.kill cannot be written is not stopped at all.
   broken_state populated '{"id":"truncat'
-  mkdir -p "$(scope_dir populated)"
+  mkdir -p "$(scope_dir populated)/cgroup.kill"
   printf '4242\n4243\n' >"$(scope_dir populated)/cgroup.procs"
   broken_state empty 'not json'
   mkdir -p "$(scope_dir empty)"
@@ -1029,16 +1065,69 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   while [ "$(alive "${LAST_PID}")" = yes ]; do sleep 0.05; done
   container lingering "${LAST_PID}" "${SCOPES}/docker-$(cid lingering).scope"
   printf '4244\n' >"$(scope_dir lingering)/cgroup.procs"
+  # A populated scope with an unparsable state.json, whose processes honour
+  # the image's stop signal (SIGUSR1 here) but not SIGTERM.
+  broken_state strayterm '{"init_process_pid":' SIGUSR1
+  spawn 'trap "" TERM; trap "exit 0" USR1; while :; do sleep 0.05; done'
+  strayterm1=${LAST_PID}
+  spawn 'trap "" TERM; trap "exit 0" USR1; while :; do sleep 0.05; done'
+  strayterm2=${LAST_PID}
+  in_scope strayterm strayterm "${strayterm1}" "${strayterm2}"
+  # A populated scope whose recorded init is dead, holding a process that
+  # ignores the stop signal, so only cgroup.kill ends it.
+  spawn 'exit 0'
+  while [ "$(alive "${LAST_PID}")" = yes ]; do sleep 0.05; done
+  container straykill "${LAST_PID}" "${SCOPES}/docker-$(cid straykill).scope"
+  spawn 'trap "" TERM; while :; do sleep 0.05; done'
+  straykill=${LAST_PID}
+  in_scope straykill straykill "${straykill}"
+  # A scope that refuses to empty: cgroup.kill is written but the (fake)
+  # kernel never ends its process. Its list also names a process that has
+  # since moved to another scope, which must not be signalled.
+  broken_state refusing 'not json'
+  spawn 'trap "" TERM; while :; do sleep 0.05; done'
+  refusing=${LAST_PID}
+  spawn 'trap "exit 0" TERM; while :; do sleep 0.05; done'
+  moved=${LAST_PID}
+  in_scope refusing refusing "${refusing}"
+  in_scope refusing other "${moved}"
+  ( fake_kernel "$(scope_dir strayterm)" "$(scope_dir straykill)" ) </dev/null >/dev/null 2>&1 &
+  kernel=$!
+  disown "${kernel}"
   recover
+  kill -9 "${kernel}" 2>/dev/null || true
   expect_eq 'docker recovery, unreadable state: exits cleanly' "${RECOVER_RC}" 0
+  expect_eq 'docker recovery, unreadable state: processes left in its scope get the stop signal' \
+    "$(alive "${strayterm1}") $(alive "${strayterm2}")" 'no no'
+  expect_eq 'docker recovery, unreadable state: a scope that stops in time is not killed' \
+    "$([ -e "$(scope_dir strayterm)/cgroup.kill" ] && echo yes || echo no)" no
+  expect_eq 'docker recovery, unreadable state: says it stops the scope with the configured signal' \
+    "$(grep -c "$(cid strayterm | cut -c1-12) has no live init in its runtime state, but its scope still has processes; stopping them (SIGUSR1 to 2)" \
+      "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery, unreadable state: removed once its stopped scope is empty' \
+    "$(has_state strayterm)" no
+  expect_eq 'docker recovery, dead init: a scope ignoring the stop signal is killed after the grace period' \
+    "$(cat "$(scope_dir straykill)/cgroup.kill" 2>/dev/null) $(alive "${straykill}")" '1 no'
+  expect_eq 'docker recovery, dead init: removed once its killed scope is empty' "$(has_state straykill)" no
+  expect_eq 'docker recovery: a scope that refuses to empty is killed but its state kept' \
+    "$(cat "$(scope_dir refusing)/cgroup.kill" 2>/dev/null) $(has_state refusing)" '1 yes'
+  expect_eq 'docker recovery: says why it keeps a scope that refuses to empty' \
+    "$(grep -c "$(cid refusing | cut -c1-12) has no live init in its runtime state, but 2 process(es) remain in its scope after it was stopped; keeping" \
+      "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery: a process that left the scope is never signalled' "$(alive "${moved}")" yes
   expect_eq 'docker recovery, unreadable state: kept while processes remain in its scope' \
     "$(has_state populated)" yes
-  expect_eq 'docker recovery, unreadable state: a populated scope is left alone' \
-    "$(cat "$(scope_dir populated)/cgroup.procs"; [ -e "$(scope_dir populated)/cgroup.kill" ] && echo killed)" \
-    "$(printf '4242\n4243')"
-  expect_eq 'docker recovery, unreadable state: says why it keeps a populated scope' \
-    "$(grep -c "$(cid populated | cut -c1-12) has no live init in its runtime state, but 2 process(es) remain in its scope; keeping" \
+  expect_eq 'docker recovery, unreadable state: processes it cannot attribute are not signalled' \
+    "$(grep -c "$(cid populated | cut -c1-12) has no live init in its runtime state, but its scope still has processes; stopping them (SIGTERM to 0)" \
       "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery, unreadable state: says why it cannot kill a scope' \
+    "$(grep -c "cannot kill the scope of container $(cid populated | cut -c1-12): .*/cgroup.kill cannot be written" \
+      "${R}/stderr.log" || true)" 1
+  expect_eq 'docker recovery, unreadable state: says why it keeps a populated scope' \
+    "$(grep -c "$(cid populated | cut -c1-12) has no live init in its runtime state, but 2 process(es) remain in its scope after it was stopped; keeping" \
+      "${R}/stderr.log" || true)" 1
+  for pid in "${FIXTURE_PIDS[@]}"; do kill -9 "${pid}" 2>/dev/null || true; done
+  : >"$(scope_dir refusing)/cgroup.procs"
   expect_eq 'docker recovery, unreadable state: removed once its scope is empty' "$(has_state empty)" no
   expect_eq 'docker recovery, unreadable state: removed once its scope is gone' \
     "$(has_state noscope) $(has_state nostatefile)" 'no no'
