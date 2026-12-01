@@ -62,37 +62,51 @@ diff --git a/dist/model-catalog.js b/dist/model-catalog.js
 index 4f60fc355a4df8441975357168b92de11427e141..a5430273e41d9988d85060595661f3b95b79eedc 100644
 --- a/dist/model-catalog.js
 +++ b/dist/model-catalog.js
-@@ -4,8 +4,46 @@ function flattenModelCatalog(groups, type) {
+@@ -4,8 +4,60 @@ function flattenModelCatalog(groups, type) {
          .filter((model) => model.type === type)
          .map((model) => [model.id, model]));
  }
 -export function flattenChatModelCatalog(_provider, groups) {
 -    return flattenModelCatalog(groups, "chat");
 +// Ficus: list-price corrections the bundled catalog has not picked up yet, in USD per million
-+// tokens, keyed by provider then model id. Gemini 4 Carbon's introductory 2/10 price ended on
-+// 2026-11-30; Google lists 4 in, 20 out and 0.20 cached input from 2026-12-01 (batch is half).
-+// Only the listed fields change; cacheWrite and any tiers stay as the catalog has them.
-+// Gateway entries follow each gateway's own published Carbon price; on 2026-12-01 GitHub Copilot,
-+// OpenCode Console, OpenRouter and Vercel AI Gateway all list Google's price.
++// tokens, keyed by provider then model id. The introductory 2/10 price of Gemini 4 Carbon and
++// Gemini 4 Argon ended on 2026-11-30; Google lists both at 4 in, 20 out and 0.20 cached input
++// from 2026-12-01 (batch is half). Only the listed fields change; cacheWrite and any tiers stay
++// as the catalog has them. Gateway entries follow each gateway's own published price; on
++// 2026-12-01 GitHub Copilot, OpenCode Console, OpenRouter and Vercel AI Gateway list Google's
++// price for Carbon, and OpenCode Console, OpenCode Go, OpenRouter, Radius and Vercel AI Gateway
++// list it for Argon. GitHub Copilot has not published an Argon price after its promotion yet.
 +const FICUS_CHAT_PRICE_CORRECTIONS = {
 +    google: {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +    "google-vertex": {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +    openrouter: {
 +        "google/gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
 +        "google/gemini-4-carbon:batch": { input: 2, output: 10, cacheRead: 0.1 },
++        "google/gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
++        "google/gemini-4-argon:batch": { input: 2, output: 10, cacheRead: 0.1 },
 +    },
 +    "github-copilot": {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +    opencode: {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
++    },
++    "opencode-go": {
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
++    },
++    radius: {
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +    "vercel-ai-gateway": {
 +        "google/gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "google/gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +};
 +function correctChatPrices(provider, models) {
