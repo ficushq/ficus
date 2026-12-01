@@ -1304,6 +1304,8 @@ export abstract class AgentRunner {
     await this.agent.recordMessage({
       role: 'assistant',
       content: '[System] Agent was interrupted.',
+      // Ties the notice to the reply it cut off, so an edit of that turn's message replaces it too.
+      metadata: { systemMessageKey: `interrupted:${this.persistence.currentStreamGroupId}` },
     })
     this.buffer.push({
       type: 'done',

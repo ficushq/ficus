@@ -103,9 +103,11 @@ async function acknowledgeSessionDelivery(
   const batch = db
     .select({
       id: messages.id,
-      position: sql<number>`row_number() OVER (ORDER BY ${messages.createdAt}, ${messages.enqueueOrder}) - 1`.as(
-        'position'
-      ),
+      // An edited message leads the batch it was claimed in (see the initial claim), so it is stamped first.
+      position:
+        sql<number>`row_number() OVER (ORDER BY (${messages.metadata} ? 'editOf') DESC, ${messages.createdAt}, ${messages.enqueueOrder}) - 1`.as(
+          'position'
+        ),
     })
     .from(messages)
     .where(acknowledged)

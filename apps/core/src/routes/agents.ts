@@ -1076,8 +1076,8 @@ export const agentsRouter = new Hono()
     async (c) => {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.req.param('messageId')))
         return c.json({ error: 'Invalid message ID' }, 400)
-      const body = await c.req.json().catch(() => null)
-      const parsed = messageEditRequestSchema.safeParse(body)
+      // Malformed JSON goes to the shared JSON body error boundary.
+      const parsed = messageEditRequestSchema.safeParse(await c.req.json())
       if (!parsed.success)
         return c.json({ error: 'Invalid edit: content must be text and imageIds a list of IDs' }, 400)
       const { content, imageIds, clientId, pagePath } = parsed.data
