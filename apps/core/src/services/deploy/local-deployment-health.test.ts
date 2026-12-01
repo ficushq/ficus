@@ -54,7 +54,7 @@ class FakeSupervisor {
   async stopLocalDeployment(
     _sandboxId: string,
     processId: string,
-    _options?: { localDeploymentId?: string; request?: string }
+    _options?: { localDeploymentId?: string; request?: string; signal?: AbortSignal }
   ): Promise<LocalDeploymentLastStop | null> {
     this.stops.push(processId)
     return null
@@ -988,7 +988,7 @@ describe('localDeployment health', () => {
     process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '100'
     let aborted = false
     // A wedged box: the stop command never returns until it is cancelled.
-    supervisor.stopLocalDeployment = (_sandboxId, _processId, options?: { signal?: AbortSignal }) =>
+    supervisor.stopLocalDeployment = (_sandboxId, _processId, options) =>
       new Promise<LocalDeploymentLastStop | null>(() =>
         options?.signal?.addEventListener('abort', () => (aborted = true))
       )
