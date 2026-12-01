@@ -355,7 +355,9 @@ export async function listPendingHumanMessages(agentId: string): Promise<Message
  *
  * Selection follows the SDK queue semantics: claim every immediate/steer row
  * first (including normal user rows without an explicit deliveryMode). If no
- * such rows are available, claim exactly the first follow-up row. The CTE uses
+ * such rows are available, claim exactly the first follow-up row. An edited
+ * message (metadata.editOf) leads its batch: it takes the place of the message it
+ * replaces, so interrupts queued meanwhile still follow it. The CTE uses
  * row locks plus the injectedAt CAS marker so two workers cannot deliver the
  * same pending row.
  */
@@ -369,18 +371,19 @@ export async function claimInitialPendingMessagesForSessionDelivery(
       SELECT pg_advisory_xact_lock(${PENDING_CLAIM_LOCK_NAMESPACE}, hashtext(${agentId}))
     ),
     steer_rows AS (
-      SELECT id, created_at, enqueue_order, 0 AS delivery_priority
+      SELECT id, created_at, enqueue_order, 0 AS delivery_priority,
+        CASE WHEN ${messages.metadata} ? 'editOf' THEN 0 ELSE 1 END AS edit_priority
       FROM ${messages}, agent_lock
       WHERE ${messages.agentId} = ${agentId}
         AND ${messages.role} = 'human'
         AND ${messages.pending} = true
         AND ${messages.injectedAt} IS NULL
         AND COALESCE(${messages.metadata}->>'deliveryMode', 'steer') <> 'follow-up'
-      ORDER BY created_at ASC, enqueue_order ASC
+      ORDER BY edit_priority ASC, created_at ASC, enqueue_order ASC
       FOR UPDATE SKIP LOCKED
     ),
     follow_up_row AS (
-      SELECT id, created_at, enqueue_order, 1 AS delivery_priority
+      SELECT id, created_at, enqueue_order, 1 AS delivery_priority, 1 AS edit_priority
       FROM ${messages}
       WHERE ${messages.agentId} = ${agentId}
         AND ${messages.role} = 'human'
@@ -424,7 +427,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         lpad(COALESCE(updated.enqueue_order, 0)::text, 20, '0') AS "deliveryOrder"
     FROM updated
     JOIN selected ON selected.id = updated.id
-    ORDER BY selected.delivery_priority ASC, selected.created_at ASC, selected.enqueue_order ASC
+    ORDER BY selected.delivery_priority ASC, selected.edit_priority ASC, selected.created_at ASC, selected.enqueue_order ASC
   `)) as unknown as Array<typeof messages.$inferSelect & { deliveryOrder: string }>
 
   const claimed = rows.map((row) =>

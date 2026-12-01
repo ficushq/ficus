@@ -1,6 +1,7 @@
 import { readSandboxHostCapacity } from '../services/machines/host-admission'
 import { ReviewConsultationError, resolveReviewConsultation } from '../services/workflows/review-consultation'
 import { updatePendingMessage } from '../services/agent/pending-message-control'
+import { editLatestMessage, MessageEditError } from '../services/agent/message-edit'
 import { getExposureCleanupStatusForDisplay } from '../services/sandbox/exposure-cleanup'
 import { getPostgresError, publicErrorMessage } from '../db/errors'
 import { sentAssistantRouting } from '../services/routing/assistant-routing-preview'
@@ -12,6 +13,7 @@ import {
   chatRequestSchema,
   manualWaitDecisionSchema,
   MESSAGE_SEARCH_MAX_QUERY_LENGTH,
+  messageEditRequestSchema,
   messageSearchQuerySchema,
   messageSearchScopeSchema,
   messageSearchTextSchema,
@@ -1062,6 +1064,53 @@ export const agentsRouter = new Hono()
           409
         )
       return c.json({ error: 'Could not confirm the queue update. Refresh and try again.', code: result }, 503)
+    }
+  )
+  // POST /api/agents/:id/messages/:messageId/edit — edit the caller's latest message: stop its reply,
+  // hide the original turn and answer the edited text in a new one. Queued messages are untouched.
+  .post(
+    '/:id/messages/:messageId/edit',
+    requireEntityPermission('agents:run', async (c) => agentSquadId(routeParam(c, 'id')), {
+      loadOwnerUserId: async (c) => agentOwnerUserId(routeParam(c, 'id')),
+    }),
+    async (c) => {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.req.param('messageId')))
+        return c.json({ error: 'Invalid message ID' }, 400)
+      const body = await c.req.json().catch(() => null)
+      const parsed = messageEditRequestSchema.safeParse(body)
+      if (!parsed.success)
+        return c.json({ error: 'Invalid edit: content must be text and imageIds a list of IDs' }, 400)
+      const { content, imageIds, clientId, pagePath } = parsed.data
+      if (!content.trim() && !imageIds?.length)
+        return c.json({ error: 'Message content or an image attachment is required' }, 400)
+      const identity = c.get('identity') as Identity | undefined
+      if (identity?.type !== 'user')
+        return c.json({ error: 'Only the person who sent a message can edit it.', code: 'not_sender' }, 403)
+      const agent = await Agent.find(c.req.param('id'))
+      if (!agent) return c.json({ error: 'Agent not found' }, 404)
+      if (!isAllowedMessageTarget(agent))
+        return c.json({ error: 'Messages to this agent cannot be edited.', code: 'not_editable' }, 409)
+      const imageError = imageIds?.length ? validateAgentImageInput(agent, imageIds) : null
+      if (imageError) return c.json({ error: imageError }, 400)
+      const user = await User.findById(identity.userId).catch(() => null)
+      try {
+        const result = await editLatestMessage(agent, c.req.param('messageId'), {
+          userId: identity.userId,
+          senderName: user?.displayName || user?.email || 'a user',
+          content,
+          imageIds,
+          clientId,
+          pagePath,
+        })
+        const [message] = await withChatQueueState(agent.id, [result.message])
+        return c.json({ ...result, message })
+      } catch (error) {
+        if (error instanceof MessageEditError) return c.json({ error: error.message, code: error.code }, error.status)
+        if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+        if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
+        if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
+        return c.json({ error: `Failed to edit message: ${publicErrorMessage(error)}` }, 500)
+      }
     }
   )
   // POST /api/agents/:id/send-now — stop the running turn and deliver queued interrupts in a new one

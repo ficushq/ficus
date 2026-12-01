@@ -886,6 +886,61 @@ describe('deprecated inline message routes', () => {
     expect((await request(monitor.id, 'follow-up')).status).toBe(409)
   })
 
+  it("edits the sender's latest message and refuses anyone else", async () => {
+    const other = await createTestUser({ prefix: rbacPrefix })
+    const execution = await testAgent.queueExecution({
+      message: 'original question',
+      metadata: { source: 'user_chat', sender: { userId: admin.id, name: 'Admin' }, deliveryMode: 'steer' },
+    })
+    await execution.start()
+    const owner = { generation: crypto.randomUUID(), executionId: execution.id }
+    const [claimed] = await testAgent.claimInitialPendingMessagesForSessionDelivery(owner)
+    await testAgent.confirmSessionDelivery(claimed!.metadata!.sessionDelivery!.id, owner, 'entry-1', {
+      executionId: execution.id,
+      streamGroupId: `${execution.id}:session:entry-1:0`,
+    })
+    const reply = await testAgent.recordMessage({
+      role: 'assistant',
+      content: 'reply',
+      metadata: { executionId: execution.id, streamGroupId: `${execution.id}:session:entry-1:1` },
+    })
+    await execution.stop()
+    const request = (token: string | undefined, body: unknown, id = claimed!.id) =>
+      app.request(`/api/agents/${testAgent.id}/messages/${id}/edit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? authHeaders(token) : {}) },
+        body: JSON.stringify(body),
+      })
+
+    expect((await request(undefined, { content: 'x' })).status).toBe(401)
+    expect((await request(admin.token, { content: 3 })).status).toBe(400)
+    expect((await request(admin.token, { content: ' ' })).status).toBe(400)
+    expect((await request(admin.token, { content: 'x' }, 'not-a-uuid')).status).toBe(400)
+    expect((await request(admin.token, { content: 'x' }, crypto.randomUUID())).status).toBe(404)
+    const runRole = await createTestRole({ prefix: rbacPrefix, permissions: ['agents:run', 'agents:read'] })
+    await assignRole({ userId: other.id, roleId: runRole.id, scope: 'system' })
+    const notSender = await request(other.token, { content: 'not mine' })
+    expect(notSender.status).toBe(403)
+    expect(await notSender.json()).toMatchObject({ code: 'not_sender' })
+
+    const edited = await request(admin.token, { content: 'edited question', clientId: 'edit-route-1' })
+    expect(edited.status).toBe(200)
+    const body = await edited.json()
+    expect(body.message).toMatchObject({ content: 'edited question', queued: false })
+    expect(body.replacedMessageIds.sort()).toEqual([claimed!.id, reply.id].sort())
+
+    const history = await app.request(`/api/agents/${testAgent.id}/messages`, { headers: authHeaders(admin.token) })
+    expect((await history.json()).messages.map((message: { id: string }) => message.id)).toEqual([body.message.id])
+    // The original is still readable by ID, marked replaced, so a client holding it can drop it.
+    const original = await app.request(`/api/agents/${testAgent.id}/messages/${claimed!.id}`, {
+      headers: authHeaders(admin.token),
+    })
+    expect((await original.json()).metadata.replacedByMessageId).toBe(body.message.id)
+    const again = await request(admin.token, { content: 'edited twice' })
+    expect(again.status).toBe(409)
+    expect(await again.json()).toMatchObject({ code: 'not_editable' })
+  })
+
   it('send-now starts a turn for queued interrupts and explains when there are none', async () => {
     const request = (headers = authHeaders(admin.token)) =>
       app.request(`/api/agents/${testAgent.id}/send-now`, { method: 'POST', headers })
