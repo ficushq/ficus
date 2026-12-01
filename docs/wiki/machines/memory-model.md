@@ -130,7 +130,10 @@ What can be killed, and what never is:
   that app or monitor.
 - **A user-mode box's rootless Docker:** `ficus-docker.slice` (dockerd and
   every container scope) is monitored the same way through
-  `/etc/systemd/user/ficus-docker.slice.d/50-ficus-oomd.conf`.
+  `/etc/systemd/user/ficus-docker.slice.d/50-ficus-oomd.conf`. When the kill
+  picks `docker.service` itself, its containers can outlive it. The restarted
+  daemon clears those orphans and their stale runtime state before it starts
+  (see [Recovery after a killed daemon](runtime-services.md#per-box-rootless-docker)).
 - **Never the sandbox server.** The server marks `supervisor` with the
   `user.oomd_omit` xattr, which oomd honors because the candidate and the
   monitored unit are owned by the same (box) user. The server keeps answering,
