@@ -162,7 +162,7 @@ describe('model-spec', () => {
       for (const [spec, endpoint] of [
         ['openrouter:google/gemini-2.5-pro:high', 'google-ai-studio'],
         ['openrouter:deepseek/deepseek-v4-flash', 'streamlake'],
-        ['openrouter:xiaomi/mimo-v2.5-pro', 'xiaomi'],
+        ['openrouter:xiaomi/mimo-v2.6-pro', 'xiaomi'],
       ] as const) {
         const { model } = resolveAgentModelSpec(spec)
         expect((model.compat as any)?.openRouterRouting).toEqual({

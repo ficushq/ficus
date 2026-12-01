@@ -206,14 +206,19 @@ describe('sandboxed bash output beyond the display limit', () => {
       const text = result.content[0].text as string
       expect(text.endsWith('\n\n[Showing lines 1001-3000 of 3000.]')).toBe(true)
       expect(text).not.toContain('Full output')
+      // Pi 1.6.1 reports a failed full output file; with no file there is no failure to report either.
+      expect(text).not.toContain('Could not save the full output')
       expect(result.details.truncation.truncated).toBe(true)
       expect(result.details.fullOutputPath).toBeUndefined()
+      expect(result.details).not.toHaveProperty('fullOutputError')
       expect(updates.some((update) => update.details?.truncation)).toBe(true)
       expect(updates.every((update) => update.details?.fullOutputPath === undefined)).toBe(true)
+      expect(updates.every((update) => update.details?.fullOutputError === undefined)).toBe(true)
       // The structured output still carries all of it, from memory.
       expect(result.structuredContent.output).toBe(lines.join('\n'))
       expect(result.structuredContent.truncated).toBe(false)
       expect(result.structuredContent).not.toHaveProperty('full_output_path')
+      expect(result.structuredContent).not.toHaveProperty('full_output_error')
     })
   })
 
@@ -231,10 +236,12 @@ describe('sandboxed bash output beyond the display limit', () => {
       const total = head.length + middle.length + tail.length
       expect(result.structuredContent.truncated).toBe(true)
       expect(result.structuredContent).not.toHaveProperty('full_output_path')
+      expect(result.structuredContent).not.toHaveProperty('full_output_error')
       expect(result.structuredContent.output).toBe(
         `${head}\n\n[... ${total - 2 * half} bytes omitted ...]\n\n${tail.slice(tail.length - half)}`
       )
       expect(result.content[0].text).not.toContain('Full output')
+      expect(result.content[0].text).not.toContain('Could not save the full output')
     })
   })
 })
