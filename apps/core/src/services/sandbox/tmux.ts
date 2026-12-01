@@ -84,9 +84,11 @@ const MISMATCH_PATTERNS = ['server exited unexpectedly', 'protocol version misma
  * below, resolving the pinned binary from `candidates` in order.
  *
  * - `ficus_tmux_try ARGS…`: run tmux, falling back across binaries on a version
- *   mismatch. Returns 0 on success, 1 when tmux says there is no such
- *   server/session, 2 when the server cannot be reached.
+ *   mismatch. Returns 0 on success (its output in `ficus_tmux_out`), 1 when tmux
+ *   says there is no such server/session, 2 when the server cannot be reached.
  * - `ficus_tmux_has NAME`: 0 alive on either socket, 1 missing on both, 2 unknown.
+ * - `ficus_tmux_pane_pid NAME`: print the pid of the session's pane (its
+ *   command) from either socket; 1 when no server that can be reached has it.
  * - `ficus_tmux_kill NAME`: kill on both sockets; 0 unless a server is unreachable.
  * - `ficus_tmux_new NAME CMD`: create on the Ficus socket with the pinned binary,
  *   handing the session the box's workload directory, then move the tmux server
@@ -104,11 +106,12 @@ done
 if [ "\${#ficus_tmux_bins[@]}" = 0 ] && ficus_tmux_c=$(command -v tmux 2>/dev/null); then ficus_tmux_bins+=("$ficus_tmux_c"); fi
 FICUS_TMUX="\${ficus_tmux_bins[0]:-}"
 ficus_tmux_error=''
+ficus_tmux_out=''
 ficus_tmux_try() {
   local bin out
   if [ -z "$FICUS_TMUX" ]; then ficus_tmux_error='tmux is not installed on this box'; return 2; fi
   for bin in "\${ficus_tmux_bins[@]}"; do
-    if out=$("$bin" "$@" 2>&1); then return 0; fi
+    if out=$("$bin" "$@" 2>&1); then ficus_tmux_out=$out; return 0; fi
     ficus_tmux_error="$bin: $out"
     case "$out" in
       ${mismatch}) continue ;;
@@ -126,6 +129,14 @@ ficus_tmux_has() {
   ficus_tmux_try -L ${LEGACY_TMUX_SOCKET} has-session -t "$1" || legacy=$?
   [ "$legacy" = 0 ] && return 0
   if [ "$status" = 2 ] || [ "$legacy" = 2 ]; then return 2; fi
+  return 1
+}
+ficus_tmux_pane_pid() {
+  local socket
+  for socket in ${FICUS_TMUX_SOCKET} ${LEGACY_TMUX_SOCKET}; do
+    ficus_tmux_try -L "$socket" display-message -p -t "$1" '#{pane_pid}' || continue
+    case "$ficus_tmux_out" in ''|*[!0-9]*) ;; *) printf '%s\\n' "$ficus_tmux_out"; return 0 ;; esac
+  done
   return 1
 }
 ficus_tmux_kill() {

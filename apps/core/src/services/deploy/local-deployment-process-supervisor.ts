@@ -4,7 +4,6 @@ import { getSandboxManager } from '../sandbox'
 import { loadLaunchPathLines, recordLaunchPathCommand, runWithLaunchPath } from '../sandbox/launch-path'
 import type { LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
 import {
-  FICUS_TMUX_SOCKET,
   TMUX_UNREACHABLE_EXIT_CODE,
   TmuxServerUnreachableError,
   tmuxShellFunctions,
@@ -69,14 +68,15 @@ const SESSION_STOPPED_MARKER = 'FICUS_SESSION_STOPPED'
 /** Longest wait for a new launcher to report its memory group, in tenths of a second. */
 const MEMORY_GROUP_WAIT_TENTHS = 30
 
-const STATE_FILES = [
-  STOP_RECORD_FILE,
-  STOP_REQUEST_FILE,
-  MEMORY_GROUP_FILE,
-  MEMORY_BASELINE_FILE,
-  'exitCode',
-  'exitedAt',
-]
+/** Launch state the start command clears before it creates the new session. */
+const LAUNCH_STATE_FILES = [STOP_REQUEST_FILE, MEMORY_GROUP_FILE, MEMORY_BASELINE_FILE]
+/**
+ * How the previous run ended. Only the new launcher clears these, as its first
+ * step: a start whose stream drops before the new session exists leaves them
+ * on the box, so the next health check still reads how that run ended instead
+ * of reporting the session lost.
+ */
+const OUTCOME_FILES = [STOP_RECORD_FILE, 'exitCode', 'exitedAt']
 
 /** How a stopped run ended, from a start or stop command's output. */
 function stopFromOutput(output: string, request: LocalDeploymentStopRequest): LocalDeploymentLastStop | null {
@@ -144,6 +144,8 @@ export const LAUNCHER_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail
 ${WORKLOAD_LEAF_SHELL_FUNCTIONS}
 dir="$FICUS_LOCAL_DEPLOYMENT_DIR"
+# The previous run's outcome, kept until this session exists (see OUTCOME_FILES).
+rm -f ${OUTCOME_FILES.map((file) => `"$dir/${file}"`).join(' ')}
 mkdir -p "$dir/logs"
 # Output to the log only. Stdin stays on the pane, which tmux closes (ending
 # the session) once no process holds it; the launcher never reads it.
@@ -263,18 +265,22 @@ exit "$status"
  * Bash functions for the start and stop commands (after {@link tmuxShellFunctions}):
  * - `ficus_app_stop SESSION DIR REQUEST GRACE`: stop the session's app the way
  *   the launcher expects: write REQUEST to the stop request file (when DIR is
- *   given), SIGTERM the launcher (the pane's process), wait up to GRACE + 5
- *   seconds for it to finish (its session gone and its stop record written),
- *   then kill the session. Exits through
- *   `ficus_tmux_unreachable` when a tmux server cannot be reached.
+ *   given), SIGTERM the launcher (the pane's process, on either socket), wait
+ *   up to GRACE + 5 seconds for it to finish (its session gone and its stop
+ *   record written), then kill the session. A live session whose pane cannot
+ *   be read still gets the request before the kill, whose SIGHUP the launcher
+ *   then records as this stop. Exits through `ficus_tmux_unreachable` when a
+ *   tmux server cannot be reached.
  * - `ficus_app_print_state DIR`: print the launcher's stop record and memory
  *   group with their output markers.
  */
 const APP_SHELL_FUNCTIONS = `ficus_app_stop() {
   local pane='' waited=0 status
-  pane=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) || pane=''
-  case "$pane" in ''|*[!0-9]*) pane='' ;; esac
-  if [ -n "$pane" ]; then
+  pane=$(ficus_tmux_pane_pid "$1") || pane=''
+  if [ -z "$pane" ]; then
+    status=0; ficus_tmux_has "$1" || status=$?
+    [ "$status" != 0 ] || [ -z "$2" ] || printf '%s\\n' "$3" > "$2/${STOP_REQUEST_FILE}" 2>/dev/null || true
+  else
     [ -z "$2" ] || printf '%s\\n' "$3" > "$2/${STOP_REQUEST_FILE}" 2>/dev/null || true
     kill -TERM "$pane" 2>/dev/null || true
     # Until the session is gone and, for a launcher that reported a memory
@@ -373,9 +379,10 @@ export class LocalDeploymentProcessSupervisor {
       tmuxShellFunctions(),
       APP_SHELL_FUNCTIONS,
       // A running app gets SIGTERM and its grace period; how it ended is printed
-      // for Core, then cleared so the new launch reports only its own state.
+      // for Core. The launch state is cleared so the new launch reports only its
+      // own; the new launcher clears the previous outcome once it runs.
       `ficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(stopRequest)} ${this.stopGraceSeconds}`,
-      `rm -f ${STATE_FILES.map((file) => shellQuote(`${dir}/${file}`)).join(' ')}`,
+      `rm -f ${LAUNCH_STATE_FILES.map((file) => shellQuote(`${dir}/${file}`)).join(' ')}`,
       `for _ in {1..20}; do ficus_tmux_status=0; ficus_tmux_has ${shellQuote(processId)} || ficus_tmux_status=$?; [ "$ficus_tmux_status" = 1 ] && break; [ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable; sleep 0.1; done`,
       `ficus_tmux_status=0; ficus_tmux_new ${shellQuote(processId)} ${shellQuote(launchCommand)} || ficus_tmux_status=$?`,
       `[ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable`,
