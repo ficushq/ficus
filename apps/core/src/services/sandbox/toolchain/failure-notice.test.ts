@@ -64,4 +64,15 @@ describe('toolchain failure notice', () => {
     await notifyToolchainFailure(input, deps)
     expect(sent).toEqual([])
   })
+
+  it('says how many overload deferrals preceded the failure, in the text and the metadata', async () => {
+    const overloaded = { ...input, errorCode: 'timeout' as const, overloadDeferrals: 3 }
+    expect(renderToolchainFailureNotice(overloaded)).toContain(
+      '(timeout) after 3 overload deferrals while the box stayed overloaded.'
+    )
+    expect(renderToolchainFailureNotice(input)).not.toContain('overload deferral')
+    const { deps, sent } = fakeDeps('manager-agent')
+    await notifyToolchainFailure(overloaded, deps)
+    expect(sent[0]?.input.metadata).toMatchObject({ errorCode: 'timeout', overloadDeferrals: 3 })
+  })
 })

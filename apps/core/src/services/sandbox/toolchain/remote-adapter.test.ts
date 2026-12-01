@@ -117,6 +117,7 @@ describe('remote managed toolchain adapter', () => {
       'clear-marker',
       'install',
       'setup',
+      'write:.installed',
       'activate',
       'write:.ready',
     ])
@@ -300,6 +301,7 @@ describe('remote managed toolchain adapter', () => {
         'remove-setup',
         'write:devbox.lock',
         'install:pinned',
+        'write:.installed',
         'activate',
         'write:.ready',
       ])
@@ -318,6 +320,7 @@ describe('remote managed toolchain adapter', () => {
         'remove-lock',
         'install:fresh',
         'setup',
+        'write:.installed',
         'activate',
         'write:.ready',
       ])
@@ -337,6 +340,7 @@ describe('remote managed toolchain adapter', () => {
         'install:pinned',
         'remove-lock',
         'install:fresh',
+        'write:.installed',
         'activate',
         'write:.ready',
       ])
@@ -384,5 +388,106 @@ describe('remote managed toolchain adapter', () => {
       )
       expect(h.loads()).toBe(0)
     })
+  })
+})
+
+describe('toolchain readiness under overload', () => {
+  const overloaded = {
+    cpus: 8,
+    load: [27, 20, 12] as [number, number, number],
+    memTotalMb: 32_000,
+    memAvailableMb: 16_000,
+  }
+
+  /** marker: the .ready content; installed: the .installed content; readiness exit codes in order. */
+  function readinessHarness(marker: string, installed: string, outcomes: Array<number | 'timeout'>) {
+    const calls: string[] = []
+    const timeouts: number[] = []
+    const client = {
+      read: async ({ path }: { path: string }) => ({
+        content: Buffer.from(path.endsWith('.ready') ? marker : path.endsWith('.installed') ? installed : '').toString(
+          'base64'
+        ),
+      }),
+      write: async ({ path }: { path: string }) => void calls.push(`write:${path.split('/').pop()}`),
+      bash: ({ command, timeoutSeconds }: { command: string; timeoutSeconds: number }) => {
+        const readiness = command.includes('ntn --version')
+        calls.push(readiness ? 'readiness' : command.includes('devbox install') ? 'install' : 'other')
+        if (readiness) timeouts.push(timeoutSeconds)
+        const outcome = readiness ? (outcomes.shift() ?? 0) : 0
+        const stream = new EventTarget() as any
+        queueMicrotask(() => {
+          stream.dispatchEvent(
+            new MessageEvent('data', {
+              data: outcome === 'timeout' ? { exitCode: 124, error: 'Command timed out' } : { exitCode: outcome },
+            })
+          )
+          stream.dispatchEvent(new Event('end'))
+        })
+        stream.on = (event: string, listener: (value?: unknown) => void) => {
+          stream.addEventListener(event, (value: MessageEvent) => listener(value.data))
+          return stream
+        }
+        stream.cancel = () => {}
+        return stream
+      },
+      toolchainReady: async () => void calls.push('activate'),
+    }
+    return { client: client as any, calls, timeouts }
+  }
+
+  const request = {
+    config: { packages: ['nodejs@24.12.0'] },
+    fingerprint: 'fingerprint',
+    devboxJson: '{}',
+    readiness: [{ id: 'notion-cli', command: 'ntn --version', expectedSubstring: '0.23.25' }],
+    reportStage: async () => {},
+  }
+
+  it('returns a failed check at once with the check id and the box pressure, without waiting', async () => {
+    const { client, calls } = readinessHarness('fingerprint', '', ['timeout'])
+    const failure = await reconcileRemoteToolchain(client, '/toolchain', '/workspace', request, undefined, {
+      readPressure: async () => overloaded,
+    }).catch((error) => error)
+    expect(failure).toMatchObject({ code: 'timeout', readinessCheckId: 'notion-cli', pressure: overloaded })
+    expect(calls).toEqual(['readiness'])
+  })
+
+  it('uses the requested readiness timeout, and the normal one otherwise', async () => {
+    const h = readinessHarness('fingerprint', '', [0, 0])
+    await reconcileRemoteToolchain(h.client, '/toolchain', '/workspace', request)
+    await reconcileRemoteToolchain(h.client, '/toolchain', '/workspace', { ...request, readinessTimeoutSeconds: 42 })
+    expect(h.timeouts).toEqual([600, 42])
+  })
+
+  it('marks install and setup done before readiness, so a deferred retry need not reinstall', async () => {
+    const { client, calls } = readinessHarness('', '', [1])
+    await reconcileRemoteToolchain(client, '/toolchain', '/workspace', request, undefined, {
+      readPressure: async () => overloaded,
+    }).catch(() => undefined)
+    expect(calls.indexOf('write:.installed')).toBeGreaterThan(calls.indexOf('install'))
+    expect(calls.indexOf('write:.installed')).toBeLessThan(calls.indexOf('readiness'))
+  })
+
+  it('resumes after a deferral with readiness and activation only', async () => {
+    const { client, calls } = readinessHarness('', 'fingerprint', [0])
+    await expect(
+      reconcileRemoteToolchain(client, '/toolchain', '/workspace', { ...request, resumeAfterOverloadDeferral: true })
+    ).resolves.toBe('applied')
+    expect(calls).toEqual(['readiness', 'activate', 'write:.ready'])
+  })
+
+  it('installs as usual when not resuming, or when the install marker is for another fingerprint', async () => {
+    for (const [resume, installed] of [
+      [false, 'fingerprint'],
+      [true, 'older'],
+    ] as const) {
+      const { client, calls } = readinessHarness('', installed, [0])
+      await reconcileRemoteToolchain(client, '/toolchain', '/workspace', {
+        ...request,
+        resumeAfterOverloadDeferral: resume,
+      })
+      expect(calls).toContain('install')
+    }
   })
 })
