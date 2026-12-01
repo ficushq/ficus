@@ -1,0 +1,217 @@
+/**
+ * Why a managed local app stopped, and whether it ran in its own memory group.
+ *
+ * The launcher (local-deployment-process-supervisor.ts) writes both facts to
+ * small files in the app's directory on the box:
+ *   - `memoryGroup`: `isolated`, or `unavailable<TAB><reason>`;
+ *   - `stopRecord`: `key=value` lines (`reason`, `exitCode`, `request`,
+ *     `forced`, `grace`, `at`) written once the app has ended.
+ * Core reads them back (the start and stop commands print them with a marker,
+ * and a crashed app's are read when its session is found gone) and stores the
+ * result on the deployment, so every place that shows the app's status shows it.
+ */
+import type { LocalDeploymentLastStop, LocalDeploymentMemoryGroup, LocalDeploymentStopReason } from '@ficus/shared'
+
+/** Seconds between SIGTERM and SIGKILL when Ficus stops or restarts an app. */
+export const LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS = 30
+
+/** What Ficus asked for when it stopped a session; the launcher records it as `request`. */
+export type LocalDeploymentStopRequest = 'manual-stop' | 'restart' | 'health-check-restart' | 'archive' | 'migration'
+
+/** Launcher file names, in the app's directory on the box. */
+export const STOP_REQUEST_FILE = 'stopRequest'
+export const STOP_RECORD_FILE = 'stopRecord'
+export const MEMORY_GROUP_FILE = 'memoryGroup'
+export const MEMORY_BASELINE_FILE = 'memoryBaseline'
+
+/** Output markers of the box commands that print these files. */
+export const STOP_RECORD_MARKER = 'FICUS_STOP_RECORD'
+export const MEMORY_GROUP_MARKER = 'FICUS_MEMORY_GROUP'
+
+const REQUEST_REASONS: Record<LocalDeploymentStopRequest, LocalDeploymentStopReason> = {
+  'manual-stop': 'manual_stop',
+  restart: 'restart',
+  'health-check-restart': 'health_check_restart',
+  archive: 'archived',
+  migration: 'migration',
+}
+
+const SIGNAL_NAMES: Record<number, string> = { 1: 'SIGHUP', 2: 'SIGINT', 9: 'SIGKILL', 15: 'SIGTERM' }
+
+export function stopReasonForRequest(request: LocalDeploymentStopRequest): LocalDeploymentStopReason {
+  return REQUEST_REASONS[request]
+}
+
+/** The launcher's stop record as printed by a box command, or null when none was printed. */
+export function parseStopRecordOutput(output: string): Record<string, string> | null {
+  const fields: Record<string, string> = {}
+  let found = false
+  for (const line of output.split('\n')) {
+    if (!line.startsWith(`${STOP_RECORD_MARKER} `)) continue
+    const entry = line.slice(STOP_RECORD_MARKER.length + 1)
+    const separator = entry.indexOf('=')
+    if (separator <= 0) continue
+    fields[entry.slice(0, separator)] = entry.slice(separator + 1).trim()
+    found = true
+  }
+  return found ? fields : null
+}
+
+/** The memory group state as printed by a box command, or null when the launcher has not reported one. */
+export function parseMemoryGroupOutput(output: string): LocalDeploymentMemoryGroup | null {
+  const line = output.split('\n').find((candidate) => candidate.startsWith(`${MEMORY_GROUP_MARKER} `))
+  if (!line) return null
+  const [state, ...rest] = line.slice(MEMORY_GROUP_MARKER.length + 1).split('\t')
+  if (state?.trim() === 'isolated') return { state: 'isolated', detail: null }
+  if (state?.trim() === 'unavailable') {
+    const reason = rest.join('\t').trim().slice(0, 500)
+    return { state: 'unavailable', detail: reason || 'the memory group could not be set up' }
+  }
+  return null
+}
+
+function signalDescription(exitCode: number | null): string {
+  if (exitCode === null || exitCode <= 128) return 'a signal'
+  const signal = exitCode - 128
+  return SIGNAL_NAMES[signal] ? `${SIGNAL_NAMES[signal]} (signal ${signal})` : `signal ${signal}`
+}
+
+/**
+ * The stop to store for a launcher record. A stop the record names no Ficus
+ * request for is reported as a signal from elsewhere, never as a Ficus stop.
+ * `fallback.request` (what this caller asked for) is used only for a record
+ * this version cannot read.
+ */
+export function lastStopFromRecord(
+  fields: Record<string, string>,
+  fallback: { request?: LocalDeploymentStopRequest; at?: Date } = {}
+): LocalDeploymentLastStop {
+  const parsedExit = Number.parseInt(fields.exitCode ?? '', 10)
+  const exitCode = Number.isSafeInteger(parsedExit) ? parsedExit : null
+  const parsedAt = fields.at ? new Date(fields.at) : null
+  const at = (parsedAt && !Number.isNaN(parsedAt.getTime()) ? parsedAt : (fallback.at ?? new Date())).toISOString()
+  const forced = fields.forced === '1'
+  const parsedGrace = Number.parseInt(fields.grace ?? '', 10)
+  const grace = Number.isSafeInteger(parsedGrace) ? parsedGrace : LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS
+  switch (fields.reason) {
+    case 'oom-kernel':
+      return {
+        reason: 'oom_kernel',
+        detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+        exitCode,
+        at,
+      }
+    case 'oom-systemd':
+      return {
+        reason: 'oom_systemd',
+        detail:
+          'Killed by systemd-oomd: the box was under sustained memory pressure and this app was using the most memory.',
+        exitCode,
+        at,
+      }
+    case 'signal':
+      return {
+        reason: 'signal',
+        detail: `Ended by ${signalDescription(exitCode)}, sent from outside Ficus; no memory kill was recorded for its memory group.`,
+        exitCode,
+        at,
+      }
+    case 'exited':
+      return {
+        reason: 'exited',
+        detail:
+          exitCode === 0
+            ? 'The app exited on its own (status 0).'
+            : `The app exited on its own with status ${exitCode ?? 'unknown'}.`,
+        exitCode,
+        at,
+      }
+    case 'stopped':
+    case 'stopped-unrequested': {
+      const ending = forced
+        ? `It did not exit within ${grace} ${grace === 1 ? 'second' : 'seconds'} of SIGTERM, so it was force-killed.`
+        : 'It exited after SIGTERM.'
+      // Ficus always writes its request before it signals the launcher. A stop
+      // without one came from elsewhere: never report it as a Ficus action.
+      if (fields.reason === 'stopped' && isStopRequest(fields.request)) {
+        return {
+          reason: stopReasonForRequest(fields.request),
+          detail: `${requestSentence(fields.request)} ${ending}`,
+          exitCode,
+          at,
+        }
+      }
+      const signal = /^[A-Z]{2,8}$/.test(fields.signal ?? '') ? `SIG${fields.signal}` : 'a signal'
+      return {
+        reason: 'signal',
+        detail: `Its launcher received ${signal}, which Ficus did not send (for example tmux kill-server, or the box stopping), and stopped the app. ${ending}`,
+        exitCode,
+        at,
+      }
+    }
+    default:
+      // A record this version does not know: only a stop this caller made is certain.
+      if (fallback.request) return requestedStop(fallback.request, fallback.at)
+      return {
+        reason: 'session_lost',
+        detail: 'The app ended, but its launcher left a record Ficus could not read.',
+        exitCode,
+        at,
+      }
+  }
+}
+
+/** A stop Ficus requested, before (or without) the launcher's own record. */
+export function requestedStop(request: LocalDeploymentStopRequest, at: Date = new Date()): LocalDeploymentLastStop {
+  return {
+    reason: stopReasonForRequest(request),
+    detail: requestSentence(request),
+    exitCode: null,
+    at: at.toISOString(),
+  }
+}
+
+/** A session found gone with no record from its launcher. */
+export function lostSessionStop(at: Date = new Date()): LocalDeploymentLastStop {
+  return {
+    reason: 'session_lost',
+    detail:
+      'The app and its launcher ended together without recording why: they were killed at once (for example by a memory kill outside its memory group, or a box restart). The time is when Ficus found it gone.',
+    exitCode: null,
+    at: at.toISOString(),
+  }
+}
+
+function isStopRequest(value: string | undefined): value is LocalDeploymentStopRequest {
+  return value !== undefined && Object.hasOwn(REQUEST_REASONS, value)
+}
+
+function requestSentence(request: LocalDeploymentStopRequest | undefined): string {
+  switch (request) {
+    case 'restart':
+      return 'Restarted on request.'
+    case 'health-check-restart':
+      return 'Restarted by Ficus because it stopped answering its health check.'
+    case 'archive':
+      return 'Stopped because the app was archived.'
+    case 'migration':
+      return 'Stopped to move its box to another machine.'
+    default:
+      return 'Stopped on request.'
+  }
+}
+
+/** Columns of `local_deployments` that hold a {@link LocalDeploymentLastStop}. */
+export function lastStopColumns(stop: LocalDeploymentLastStop) {
+  return {
+    lastStopReason: stop.reason,
+    lastStopDetail: stop.detail,
+    lastExitCode: stop.exitCode,
+    lastStoppedAt: new Date(stop.at),
+  }
+}
+
+/** Columns of `local_deployments` that hold a {@link LocalDeploymentMemoryGroup}. */
+export function memoryGroupColumns(group: LocalDeploymentMemoryGroup) {
+  return { memoryGroup: group.state, memoryGroupDetail: group.detail }
+}

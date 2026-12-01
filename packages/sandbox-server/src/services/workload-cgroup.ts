@@ -57,6 +57,11 @@ export const OOMD_OMIT_XATTR = 'user.oomd_omit'
 /** The xattr systemd-oomd increments on every cgroup it kills. */
 export const OOMD_KILL_COUNT_XATTR = 'user.oomd_ooms'
 const WORKLOAD_CONTROLLERS = ['memory', 'pids'] as const
+/**
+ * How long a launcher's emptied leaf (`app-<id>`, `monitor-<id>`) is left for
+ * its launcher to read and remove before the sweep removes it.
+ */
+export const LAUNCHER_LEAF_EMPTY_GRACE_MS = 60_000
 /** Longest command excerpt carried into a kill notice. */
 const COMMAND_SUMMARY_LENGTH = 120
 
@@ -132,12 +137,15 @@ interface TrackedLeaf {
 export class WorkloadCgroups {
   private readonly tracked = new Map<string, TrackedLeaf>()
   private readonly pendingNotices = new Map<string, string[]>()
+  /** Launcher leaves (`app-`, `monitor-`) seen empty, and since when. */
+  private readonly emptySince = new Map<string, number>()
 
   private constructor(
     private readonly backend: WorkloadCgroupBackend,
     /** The workload subgroup's directory on the cgroup2 mount. */
     readonly workloadDir: string,
-    private readonly log: (message: string) => void
+    private readonly log: (message: string) => void,
+    private readonly now: () => number
   ) {}
 
   /**
@@ -149,6 +157,7 @@ export class WorkloadCgroups {
       backend?: WorkloadCgroupBackend
       platform?: NodeJS.Platform
       log?: (message: string) => void
+      now?: () => number
     } = {}
   ): Promise<WorkloadCgroups | null> {
     const log = options.log ?? ((message: string) => console.log(`[sandbox] ${message}`))
@@ -183,7 +192,7 @@ export class WorkloadCgroups {
         log(`WARN: could not mark the tmux server cgroup ${OOMD_OMIT_XATTR}: ${errorMessage(error)}`)
       }
       log(`Workload cgroups: on (${controllers.join(', ') || 'no controllers'}; server omitted from systemd-oomd)`)
-      return new WorkloadCgroups(backend, workloadDir, log)
+      return new WorkloadCgroups(backend, workloadDir, log, options.now ?? Date.now)
     } catch (error) {
       log(`WARN: workload cgroups unavailable; commands share the server cgroup: ${errorMessage(error)}`)
       return null
@@ -235,19 +244,33 @@ export class WorkloadCgroups {
   /**
    * Notices for kills of `owner`'s earlier invocations (background processes
    * the agent is no longer attached to), queued per owner so each reaches only
-   * the agent whose command started it. Also removes empty leaves (except the
-   * tmux server's). Returns and clears `owner`'s queue; a request without an
-   * owner gets nothing.
+   * the agent whose command started it. Also removes empty leaves, except the
+   * tmux server's. An `app-`/`monitor-` leaf is its launcher's: the launcher
+   * reads a killed command's memory counters from the emptied leaf and removes
+   * it itself, so it is removed here only once it has stayed empty for
+   * {@link LAUNCHER_LEAF_EMPTY_GRACE_MS} (its launcher died with it). Returns
+   * and clears `owner`'s queue; a request without an owner gets nothing.
    */
   async takeNotices(owner?: string): Promise<string[]> {
-    for (const name of await this.leafNames().catch(() => [] as string[])) {
+    const names = await this.leafNames().catch(() => [] as string[])
+    for (const name of this.emptySince.keys()) if (!names.includes(name)) this.emptySince.delete(name)
+    for (const name of names) {
       if (name === TMUX_SERVER_LEAF) continue
       if (name.startsWith('inv-')) await this.collectKills(name)
       const entry = this.tracked.get(name)
-      if (entry?.attached || (await this.populated(name))) continue
+      if (entry?.attached || (await this.populated(name))) {
+        this.emptySince.delete(name)
+        continue
+      }
+      if (!name.startsWith('inv-')) {
+        const since = this.emptySince.get(name)
+        if (since === undefined) this.emptySince.set(name, this.now())
+        if (since === undefined || this.now() - since < LAUNCHER_LEAF_EMPTY_GRACE_MS) continue
+      }
       try {
         await this.backend.rmdir(`${this.workloadDir}/${name}`)
         this.tracked.delete(name)
+        this.emptySince.delete(name)
       } catch {
         // A process joined or the leaf is already gone; the next sweep retries.
       }

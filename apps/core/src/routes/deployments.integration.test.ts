@@ -61,6 +61,7 @@ describe('deployments localDeployment integration', () => {
           localDeploymentProcess?.kill()
           await localDeploymentProcess?.exited.catch(() => {})
           localDeploymentProcess = null
+          return null
         },
         tailLogs: async () => [],
         streamLogs: () => ({ cancel: () => {} }),

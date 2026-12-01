@@ -1,6 +1,14 @@
 import { timingSafeEqual } from 'crypto'
 import { and, desc, eq, gt, gte, inArray, isNull, lt, ne } from 'drizzle-orm'
-import type { CreateLocalDeploymentInput, LocalDeployment, LocalDeploymentStatus } from '@ficus/shared'
+import type {
+  CreateLocalDeploymentInput,
+  LocalDeployment,
+  LocalDeploymentLastStop,
+  LocalDeploymentMemoryGroup,
+  LocalDeploymentStatus,
+  LocalDeploymentStopReason,
+} from '@ficus/shared'
+import { lastStopColumns, memoryGroupColumns } from './local-deployment-stop-reason'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { db, localDeploymentAliasReleases, localDeployments } from '../../db'
 import { getPostgresError } from '../../db/errors'
@@ -153,12 +161,42 @@ export function toLocalDeployment(row: LocalDeploymentRow): LocalDeployment {
     processId: row.processId,
     restartPolicy: row.restartPolicy,
     restartCount: row.restartCount,
+    lastStop: toLastStop(row),
+    memoryGroup: toMemoryGroup(row),
     createdByAgentId: row.createdByAgentId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     archivedAt: row.archivedAt?.toISOString() ?? null,
     expiresAt: row.expiresAt?.toISOString() ?? null,
   }
+}
+
+const STOP_REASONS = new Set<string>([
+  'oom_kernel',
+  'oom_systemd',
+  'exited',
+  'signal',
+  'manual_stop',
+  'restart',
+  'health_check_restart',
+  'archived',
+  'migration',
+  'session_lost',
+] satisfies LocalDeploymentStopReason[])
+
+function toLastStop(row: LocalDeploymentRow): LocalDeploymentLastStop | null {
+  if (!row.lastStopReason || !STOP_REASONS.has(row.lastStopReason) || !row.lastStoppedAt) return null
+  return {
+    reason: row.lastStopReason as LocalDeploymentStopReason,
+    detail: row.lastStopDetail ?? '',
+    exitCode: row.lastExitCode,
+    at: row.lastStoppedAt.toISOString(),
+  }
+}
+
+function toMemoryGroup(row: LocalDeploymentRow): LocalDeploymentMemoryGroup | null {
+  const state = row.memoryGroup === 'isolated' ? 'isolated' : row.memoryGroup === 'unavailable' ? 'unavailable' : null
+  return state ? { state, detail: row.memoryGroupDetail } : null
 }
 
 export async function createLocalDeployment(squad: Squad, input: CreateLocalDeploymentInput): Promise<LocalDeployment> {
@@ -386,7 +424,10 @@ function emitLocalDeploymentUpdated(localDeployment: LocalDeployment): void {
   })
 }
 
-export async function archiveLocalDeploymentRecord(id: string): Promise<LocalDeployment> {
+export async function archiveLocalDeploymentRecord(
+  id: string,
+  lastStop: LocalDeploymentLastStop | null = null
+): Promise<LocalDeployment> {
   const now = new Date()
   // An archived app gives up its alias (into the cooldown), so its host stops
   // resolving and the name can later serve another app.
@@ -406,6 +447,7 @@ export async function archiveLocalDeploymentRecord(id: string): Promise<LocalDep
         alias: null,
         archivedAt: now,
         updatedAt: now,
+        ...(lastStop ? lastStopColumns(lastStop) : {}),
       })
       .where(eq(localDeployments.id, id))
       .returning()
@@ -422,10 +464,18 @@ export async function archiveLocalDeploymentRecord(id: string): Promise<LocalDep
   return localDeployment
 }
 
-export async function stopLocalDeploymentRecord(id: string): Promise<LocalDeployment> {
+export async function stopLocalDeploymentRecord(
+  id: string,
+  lastStop: LocalDeploymentLastStop | null = null
+): Promise<LocalDeployment> {
   const [row] = await db
     .update(localDeployments)
-    .set({ status: 'stopped', keepSandboxAlive: false, updatedAt: new Date() })
+    .set({
+      status: 'stopped',
+      keepSandboxAlive: false,
+      updatedAt: new Date(),
+      ...(lastStop ? lastStopColumns(lastStop) : {}),
+    })
     .where(eq(localDeployments.id, id))
     .returning()
 
@@ -493,6 +543,35 @@ export interface UpdateLocalDeploymentRecordInput {
   keepSandboxAlive?: boolean
   processId?: string | null
   restartCount?: number
+  lastStop?: LocalDeploymentLastStop
+  /** null clears it (a launch that did not report its memory group in time). */
+  memoryGroup?: LocalDeploymentMemoryGroup | null
+}
+
+/**
+ * Record how the app last stopped (and its memory group) without touching its
+ * lifecycle: the launcher's own record of a stop Ficus already wrote down, read
+ * back once the stop completed. Never fails the caller's stop.
+ */
+export async function recordLocalDeploymentStop(
+  id: string,
+  input: { lastStop?: LocalDeploymentLastStop | null; memoryGroup?: LocalDeploymentMemoryGroup | null }
+): Promise<void> {
+  const set = {
+    ...(input.lastStop ? lastStopColumns(input.lastStop) : {}),
+    ...(input.memoryGroup ? memoryGroupColumns(input.memoryGroup) : {}),
+  }
+  if (Object.keys(set).length === 0) return
+  try {
+    const [row] = await db
+      .update(localDeployments)
+      .set({ ...set, updatedAt: new Date() })
+      .where(eq(localDeployments.id, id))
+      .returning()
+    if (row) emitLocalDeploymentUpdated(toLocalDeployment(row))
+  } catch (error) {
+    log.warn(`Could not record how localDeployment ${id} stopped:`, error)
+  }
 }
 
 export async function updateLocalDeploymentRecord(
@@ -524,9 +603,16 @@ export async function updateLocalDeploymentRecord(
     )
   }
   if (guard.onlyLive) conditions.push(ne(localDeployments.status, 'stopped'), isNull(localDeployments.archivedAt))
+  const { lastStop, memoryGroup, ...lifecycle } = input
   const [row] = await db
     .update(localDeployments)
-    .set({ ...input, updatedAt: new Date() })
+    .set({
+      ...lifecycle,
+      ...(lastStop ? lastStopColumns(lastStop) : {}),
+      ...(memoryGroup ? memoryGroupColumns(memoryGroup) : {}),
+      ...(memoryGroup === null ? { memoryGroup: null, memoryGroupDetail: null } : {}),
+      updatedAt: new Date(),
+    })
     .where(and(...conditions))
     .returning()
 

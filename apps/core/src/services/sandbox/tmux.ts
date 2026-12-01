@@ -36,7 +36,7 @@
  * {@link TmuxServerUnreachableError}, never as "session gone".
  */
 
-import { TMUX_SERVER_WORKLOAD_LEAF, WORKLOAD_LEAF_SHELL_FUNCTIONS } from './workload-leaf'
+import { TMUX_SERVER_WORKLOAD_LEAF, WORKLOAD_DIR_ENV, WORKLOAD_LEAF_SHELL_FUNCTIONS } from './workload-leaf'
 
 /** Ficus's own tmux socket name (`tmux -L ficus`). */
 export const FICUS_TMUX_SOCKET = 'ficus'
@@ -89,7 +89,9 @@ const MISMATCH_PATTERNS = ['server exited unexpectedly', 'protocol version misma
  * - `ficus_tmux_has NAME`: 0 alive on either socket, 1 missing on both, 2 unknown.
  * - `ficus_tmux_kill NAME`: kill on both sockets; 0 unless a server is unreachable.
  * - `ficus_tmux_new NAME CMD`: create on the Ficus socket with the pinned binary,
- *   then move the tmux server into its own workload cgroup leaf (workload-leaf.ts).
+ *   handing the session the box's workload directory, then move the tmux server
+ *   and the session's command into the tmux server's workload cgroup leaf
+ *   (workload-leaf.ts).
  * - `ficus_tmux_unreachable`: print the marker and exit with its status.
  */
 export function tmuxShellFunctions(candidates: readonly string[] = candidatesOverride ?? TMUX_CANDIDATES): string {
@@ -134,14 +136,22 @@ ficus_tmux_kill() {
   return 0
 }
 ficus_tmux_new() {
-  local out
+  local out workload_dir
+  local -a session_env=()
   if [ -z "$FICUS_TMUX" ]; then ficus_tmux_error='tmux is not installed on this box'; return 2; fi
-  if out=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} new-session -d -s "$1" "$2" 2>&1); then
+  # Resolved here, in the creating command's own workload leaf: inside the
+  # session it cannot be (tmux may move the pane into a systemd scope).
+  if workload_dir=$(ficus_workload_dir); then session_env=(-e "${WORKLOAD_DIR_ENV}=$workload_dir"); fi
+  if out=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} new-session -d \${session_env[@]+"\${session_env[@]}"} -s "$1" "$2" 2>&1); then
     # Out of the creating command's leaf, so an oomd kill of that command
     # cannot end every session. Sessions' commands move to their own leaves.
-    local server_pid
+    local server_pid pane_pid
     server_pid=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p '#{pid}' 2>/dev/null) || server_pid=''
     case "$server_pid" in ''|*[!0-9]*) ;; *) ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$server_pid" ;; esac
+    # The session's launcher: back from the creating command's leaf or from the
+    # systemd scope tmux moved it into (which new-session has finished by now).
+    pane_pid=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) || pane_pid=''
+    case "$pane_pid" in ''|*[!0-9]*) ;; *) ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$pane_pid" ;; esac
     return 0
   fi
   ficus_tmux_error="$FICUS_TMUX: $out"

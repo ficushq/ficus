@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { eq, like, sql } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
-import type { LocalDeployment } from '@ficus/shared'
+import type { LocalDeployment, LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
 import { db, squads, localDeployments, withDedicatedDbTransaction } from '../../db'
 import { Squad } from '../../entities/Squad'
 import {
@@ -13,6 +13,7 @@ import {
 } from './local-deployment-service'
 import {
   probeLocalDeploymentHttp,
+  CRASH_STATE_READ_TIMEOUT_MS,
   configureLocalDeploymentHealthDependencies,
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
@@ -49,8 +50,13 @@ class FakeSupervisor {
 
   stops: string[] = []
 
-  async stopLocalDeployment(_sandboxId: string, processId: string): Promise<void> {
+  async stopLocalDeployment(
+    _sandboxId: string,
+    processId: string,
+    _options?: { localDeploymentId?: string; request?: string }
+  ): Promise<LocalDeploymentLastStop | null> {
     this.stops.push(processId)
+    return null
   }
 
   async startManagedLocalDeployment(args: {
@@ -60,10 +66,41 @@ class FakeSupervisor {
     cwd?: string | null
     port: number
     processId?: string
-  }): Promise<{ processId: string }> {
+    stopRequest?: string
+  }): Promise<{
+    processId: string
+    memoryGroup: LocalDeploymentMemoryGroup | null
+    previousStop: LocalDeploymentLastStop | null
+  }> {
     this.starts.push(args)
     if (this.failStartsFor.has(args.localDeploymentId)) throw new LocalDeploymentLaunchFailedError()
-    return { processId: args.processId ?? `ficus-local-deployment-${args.localDeploymentId.slice(0, 8)}` }
+    return {
+      processId: args.processId ?? `ficus-local-deployment-${args.localDeploymentId.slice(0, 8)}`,
+      memoryGroup: this.memoryGroup,
+      previousStop: this.previousStop,
+    }
+  }
+
+  memoryGroup: LocalDeploymentMemoryGroup | null = null
+  previousStop: LocalDeploymentLastStop | null = null
+  /** What the box's launcher recorded; `undefined` makes the read fail. */
+  boxState: { lastStop: LocalDeploymentLastStop | null; memoryGroup: LocalDeploymentMemoryGroup | null } | undefined = {
+    lastStop: null,
+    memoryGroup: null,
+  }
+
+  stateReads: Array<AbortSignal | undefined> = []
+  /** Never answers until aborted, like a command on a stalled box. */
+  stallStateRead = false
+
+  async readLocalDeploymentState(_sandboxId: string, _id: string, signal?: AbortSignal) {
+    this.stateReads.push(signal)
+    if (this.stallStateRead)
+      return new Promise<never>((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      )
+    if (!this.boxState) throw new Error('box unreachable')
+    return this.boxState
   }
 }
 
@@ -143,6 +180,73 @@ describe('localDeployment health', () => {
 
     expect(refreshed.status).toBe('crashed')
     expect(refreshed.keepSandboxAlive).toBe(false)
+  })
+
+  it('records the kill its launcher wrote down when a crashed app is found', async () => {
+    const squad = await createTestSquad('oom')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    supervisor.boxState = {
+      lastStop: {
+        reason: 'oom_kernel',
+        detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+        exitCode: 137,
+        at: '2026-11-30T02:32:46.000Z',
+      },
+      memoryGroup: { state: 'isolated', detail: null },
+    }
+    const refreshed = await refreshLocalDeploymentHealth(deployment.id)
+    expect(refreshed.status).toBe('crashed')
+    expect(refreshed.lastStop).toEqual(supervisor.boxState.lastStop)
+    expect(refreshed.memoryGroup).toEqual({ state: 'isolated', detail: null })
+    // It is stored, so every view of the app shows it.
+    expect((await getLocalDeployment(deployment.id))?.lastStop?.reason).toBe('oom_kernel')
+  })
+
+  it('says the launcher died with the app when a crashed app left no record', async () => {
+    const squad = await createTestSquad('lost')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    const refreshed = await refreshLocalDeploymentHealth(deployment.id)
+    expect(refreshed.status).toBe('crashed')
+    expect(refreshed.lastStop).toMatchObject({ reason: 'session_lost', exitCode: null })
+  })
+
+  it('reads how a crashed app ended once, and never restamps or replaces it on later ticks', async () => {
+    const squad = await createTestSquad('read-once')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    const first = await refreshLocalDeploymentHealth(deployment.id)
+    expect(first.lastStop?.reason).toBe('session_lost')
+    expect(supervisor.stateReads).toHaveLength(1)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = await refreshLocalDeploymentHealth(deployment.id)
+    expect(second.status).toBe('crashed')
+    expect(supervisor.stateReads).toHaveLength(1)
+    expect(second.lastStop).toEqual(first.lastStop)
+  })
+
+  it('bounds the read of a crashed app on a stalled box and still records the crash', async () => {
+    const squad = await createTestSquad('stalled')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    supervisor.stallStateRead = true
+    const startedAt = Date.now()
+    const refreshed = await refreshLocalDeploymentHealth(deployment.id)
+    expect(Date.now() - startedAt).toBeLessThan(CRASH_STATE_READ_TIMEOUT_MS + 2_000)
+    expect(supervisor.stateReads[0]?.aborted).toBe(true)
+    expect(refreshed.status).toBe('crashed')
+    expect(refreshed.lastStop).toBeNull()
+  })
+
+  it('still marks the app crashed when its record cannot be read', async () => {
+    const squad = await createTestSquad('unreadable')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    supervisor.boxState = undefined
+    const refreshed = await refreshLocalDeploymentHealth(deployment.id)
+    expect(refreshed.status).toBe('crashed')
+    expect(refreshed.lastStop).toBeNull()
   })
 
   it('does not treat an accepting forward with no upstream as app readiness', async () => {
@@ -741,6 +845,52 @@ describe('localDeployment health', () => {
       sandboxId: squad.sandboxId,
       command: 'bun run dev',
     })
+  })
+
+  it('restarts an unhealthy app as a health-check restart and records how it ended and its memory group', async () => {
+    const squad = await createTestSquad('health-restart')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'unhealthy', processId: 'live-session' })
+    supervisor.previousStop = {
+      reason: 'health_check_restart',
+      detail: 'Restarted by Ficus because it stopped answering its health check. It exited after SIGTERM.',
+      exitCode: 0,
+      at: '2026-11-30T02:14:09.000Z',
+    }
+    supervisor.memoryGroup = { state: 'unavailable', detail: 'could not create the memory group /sys/fs/cgroup/x' }
+    const restarted = await restartManagedLocalDeployment(deployment.id)
+    expect(supervisor.starts[0]).toMatchObject({ stopRequest: 'health-check-restart' })
+    expect(restarted.lastStop).toEqual(supervisor.previousStop)
+    expect(restarted.memoryGroup).toEqual(supervisor.memoryGroup)
+  })
+
+  it('asks for an operator restart when the restart is explicit, and keeps the last stop when nothing ended', async () => {
+    const squad = await createTestSquad('explicit-restart')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      status: 'crashed',
+      lastStop: {
+        reason: 'oom_systemd',
+        detail: 'Killed by systemd-oomd.',
+        exitCode: 137,
+        at: '2026-11-30T02:32:46.000Z',
+      },
+    })
+    const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
+    expect(supervisor.starts[0]).toMatchObject({ stopRequest: 'restart' })
+    expect(restarted.lastStop?.reason).toBe('oom_systemd')
+  })
+
+  it("clears the previous launch's memory group when the new launch did not report one", async () => {
+    const squad = await createTestSquad('memory-group-cleared')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      status: 'crashed',
+      memoryGroup: { state: 'isolated', detail: null },
+    })
+    supervisor.memoryGroup = null
+    const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
+    expect(restarted.memoryGroup).toBeNull()
   })
 
   it('preserves the recorded session identity when restarting an existing deployment', async () => {

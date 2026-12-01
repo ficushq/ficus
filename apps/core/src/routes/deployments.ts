@@ -24,7 +24,9 @@ import {
   setLocalDeploymentAlias,
   getHostedAppsDomain,
   stopLocalDeploymentRecord,
+  recordLocalDeploymentStop,
 } from '../services/deploy/local-deployment-service'
+import { requestedStop } from '../services/deploy/local-deployment-stop-reason'
 import { LocalDeploymentAliasError } from '../services/deploy/local-deployment-alias'
 import { LocalDeploymentProcessSupervisor } from '../services/deploy/local-deployment-process-supervisor'
 import { LocalDeploymentLogPathOutsideWorkspaceError } from '../services/deploy/local-deployment-log-path'
@@ -544,16 +546,26 @@ export const deploymentsRouter = new Hono()
       const localDeployment = await getLocalDeployment(c.req.param('localDeploymentId'))
       if (!localDeployment) return c.json({ error: 'Local deployment not found' }, 404)
 
-      const archived = await archiveLocalDeploymentRecord(localDeployment.id)
+      const live = localDeployment.status !== 'stopped' && !localDeployment.archivedAt
+      const archived = await archiveLocalDeploymentRecord(localDeployment.id, live ? requestedStop('archive') : null)
       const deps = getDependencies()
       if (localDeployment.mode === 'managed' && localDeployment.processId) {
+        const stopOptions = { localDeploymentId: localDeployment.id, request: 'archive' as const }
+        const stopSession = async () => {
+          const stop = await deps.supervisor.stopLocalDeployment(
+            localDeployment.sandboxId,
+            localDeployment.processId!,
+            stopOptions
+          )
+          if (stop && live) await recordLocalDeploymentStop(localDeployment.id, { lastStop: stop })
+        }
         try {
-          await deps.supervisor.stopLocalDeployment(localDeployment.sandboxId, localDeployment.processId)
+          await stopSession()
         } catch (err) {
           if ((err as Error).message.includes('Sandbox not found')) {
             try {
               await deps.ensureSquadSandbox(localDeployment.squadId, { restartManagedLocalDeployments: false })
-              await deps.supervisor.stopLocalDeployment(localDeployment.sandboxId, localDeployment.processId)
+              await stopSession()
             } catch (retryErr) {
               log.warn(`Failed to stop localDeployment process while archiving ${localDeployment.id}:`, retryErr)
             }
@@ -573,11 +585,20 @@ export const deploymentsRouter = new Hono()
       const localDeployment = await getLocalDeployment(c.req.param('localDeploymentId'))
       if (!localDeployment) return c.json({ error: 'Local deployment not found' }, 404)
 
-      const stopped = await stopLocalDeploymentRecord(localDeployment.id)
+      const wasLive = localDeployment.status !== 'stopped'
+      const stopped = await stopLocalDeploymentRecord(localDeployment.id, wasLive ? requestedStop('manual-stop') : null)
       const deps = getDependencies()
       await deps.ensureSquadSandbox(localDeployment.squadId, { restartManagedLocalDeployments: false })
       if (localDeployment.mode === 'managed' && localDeployment.processId) {
-        await deps.supervisor.stopLocalDeployment(localDeployment.sandboxId, localDeployment.processId)
+        const stop = await deps.supervisor.stopLocalDeployment(localDeployment.sandboxId, localDeployment.processId, {
+          localDeploymentId: localDeployment.id,
+          request: 'manual-stop',
+        })
+        // The launcher's own account (exited after SIGTERM, or force-killed) replaces the request.
+        if (stop && wasLive) {
+          await recordLocalDeploymentStop(localDeployment.id, { lastStop: stop })
+          return c.json((await getLocalDeployment(localDeployment.id)) ?? stopped)
+        }
       }
 
       return c.json(stopped)

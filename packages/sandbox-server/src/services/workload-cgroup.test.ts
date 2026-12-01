@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fakeCgroupBackend } from '../test-fixtures/fake-cgroup'
 import {
+  LAUNCHER_LEAF_EMPTY_GRACE_MS,
   OOMD_KILL_COUNT_XATTR,
   OOMD_OMIT_XATTR,
   summarizeCommand,
@@ -145,8 +146,11 @@ describe('WorkloadCgroups placement and kill reporting', () => {
     expect(await workloads.takeNotices('agent-a')).toEqual([])
   })
 
-  it('removes empty app and monitor leaves but never the tmux server leaf', async () => {
-    const { workloads, unit } = await setUp()
+  it('removes empty app and monitor leaves only after their launchers had time to read them, never the tmux server leaf', async () => {
+    let now = 1_000_000
+    const backend = fakeCgroupBackend(root, `${UNIT}/supervisor`)
+    const workloads = (await WorkloadCgroups.initialize({ backend, platform: 'linux', log, now: () => now }))!
+    const unit = join(root, UNIT)
     for (const name of ['app-1', 'monitor-2']) {
       mkdirSync(join(unit, 'workload', name))
       writeFileSync(join(unit, 'workload', name, 'cgroup.events'), 'populated 0\n')
@@ -154,11 +158,36 @@ describe('WorkloadCgroups placement and kill reporting', () => {
     mkdirSync(join(unit, 'workload', 'app-busy'))
     writeFileSync(join(unit, 'workload', 'app-busy', 'cgroup.events'), 'populated 1\n')
     writeFileSync(join(unit, 'workload', 'tmux-server', 'cgroup.events'), 'populated 0\n')
+    // Just emptied: the launcher is about to read why its command ended.
+    await workloads.takeNotices('agent-a')
+    now += LAUNCHER_LEAF_EMPTY_GRACE_MS - 1
+    await workloads.takeNotices('agent-a')
+    expect(existsSync(join(unit, 'workload', 'app-1'))).toBe(true)
+    expect(existsSync(join(unit, 'workload', 'monitor-2'))).toBe(true)
+    // Still empty a minute later: its launcher is gone.
+    now += 1
     await workloads.takeNotices('agent-a')
     expect(existsSync(join(unit, 'workload', 'app-1'))).toBe(false)
     expect(existsSync(join(unit, 'workload', 'monitor-2'))).toBe(false)
     expect(existsSync(join(unit, 'workload', 'app-busy'))).toBe(true)
     expect(existsSync(join(unit, 'workload', 'tmux-server'))).toBe(true)
+  })
+
+  it('restarts the wait when a launcher leaf fills again', async () => {
+    let now = 1_000_000
+    const backend = fakeCgroupBackend(root, `${UNIT}/supervisor`)
+    const workloads = (await WorkloadCgroups.initialize({ backend, platform: 'linux', log, now: () => now }))!
+    const leaf = join(root, UNIT, 'workload', 'app-1')
+    mkdirSync(leaf)
+    writeFileSync(join(leaf, 'cgroup.events'), 'populated 0\n')
+    await workloads.takeNotices()
+    writeFileSync(join(leaf, 'cgroup.events'), 'populated 1\n')
+    now += LAUNCHER_LEAF_EMPTY_GRACE_MS
+    await workloads.takeNotices()
+    writeFileSync(join(leaf, 'cgroup.events'), 'populated 0\n')
+    now += 1
+    await workloads.takeNotices()
+    expect(existsSync(leaf)).toBe(true)
   })
 
   it('leaves a running attached invocation to report its own kill', async () => {

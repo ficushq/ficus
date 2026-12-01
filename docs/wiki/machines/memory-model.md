@@ -27,19 +27,19 @@ Each box's slice (`user-<uid>.slice` in user mode, `ficus-box-<user>.slice` in
 system mode) gets a root-owned drop-in, `50-ficus-box.conf`, with caps that scale
 with host size: a percentage on large hosts, most of the host on small ones.
 
-| Quantity | Formula | Constant(s) |
-| --- | --- | --- |
-| Host reserve R | max(512 MiB, 10% of MemTotal) | `SLICE_HOST_RESERVE_FLOOR_KB`, `SLICE_HOST_RESERVE_PCT` |
-| `MemoryMax` (hard cap; the kernel OOM-kills inside the box above it) | min(MemTotal - R, max(40% of MemTotal, 3 GiB)) | `SLICE_MEMORY_MAX_PCT`, `SLICE_MEMORY_MAX_FLOOR_KB` |
+| Quantity                                                             | Formula                                                   | Constant(s)                                                                            |
+| -------------------------------------------------------------------- | --------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Host reserve R                                                       | max(512 MiB, 10% of MemTotal)                             | `SLICE_HOST_RESERVE_FLOOR_KB`, `SLICE_HOST_RESERVE_PCT`                                |
+| `MemoryMax` (hard cap; the kernel OOM-kills inside the box above it) | min(MemTotal - R, max(40% of MemTotal, 3 GiB))            | `SLICE_MEMORY_MAX_PCT`, `SLICE_MEMORY_MAX_FLOOR_KB`                                    |
 | `MemoryHigh` (soft cap; the box is throttled and reclaimed above it) | min(`MemoryMax` - 256 MiB, max(30% of MemTotal, 2.5 GiB)) | `SLICE_MEMORY_HIGH_PCT`, `SLICE_MEMORY_HIGH_FLOOR_KB`, `SLICE_MEMORY_HIGH_HEADROOM_KB` |
 
-| Host | `MemoryMax` | `MemoryHigh` |
-| --- | --- | --- |
-| 2 GiB | 1.5 GiB | 1.25 GiB |
-| 4 GiB | 3 GiB | 2.5 GiB |
-| 8 GiB | 3.2 GiB | 2.5 GiB |
-| 16 GiB | 6.4 GiB | 4.8 GiB |
-| 32 GiB | 12.8 GiB | 9.6 GiB |
+| Host   | `MemoryMax` | `MemoryHigh` |
+| ------ | ----------- | ------------ |
+| 2 GiB  | 1.5 GiB     | 1.25 GiB     |
+| 4 GiB  | 3 GiB       | 2.5 GiB      |
+| 8 GiB  | 3.2 GiB     | 2.5 GiB      |
+| 16 GiB | 6.4 GiB     | 4.8 GiB      |
+| 32 GiB | 12.8 GiB    | 9.6 GiB      |
 
 Every box role gets the same caps. (Before this model, caps were a flat 35% /
 50%, and 45% / 50% for Docker-capable squads.) On small hosts the cap is not
@@ -122,12 +122,24 @@ What can be killed, and what never is:
   admission, so a dev server, build or test run is a separate kill candidate,
   together with everything it started.
 - **Managed apps and monitors, one at a time.** They run under the box's single
-  tmux server. `ficus_tmux_new` moves the tmux server into `workload/tmux-server`,
-  which the server creates marked `user.oomd_omit` (it holds only tmux and the
-  small launchers, and killing it would end every session). Each launcher moves
-  its command, not itself, into `app-<id>` or `monitor-<id>`
+  tmux server. `ficus_tmux_new` moves the tmux server and each new session's
+  launcher into `workload/tmux-server`, which the server creates marked
+  `user.oomd_omit` (it holds only tmux and the small launchers, and killing it
+  would end every session). Each launcher moves its command, not itself, into
+  `app-<id>` or `monitor-<id>`
   (`apps/core/src/services/sandbox/workload-leaf.ts`), so a kill stops only
-  that app or monitor.
+  that app or monitor, and the launcher records why it ended.
+  The tmux on these boxes is built with systemd support: it moves every new
+  pane into a transient `app.slice/tmux-spawn-<uuid>.scope` of the box user's
+  manager, outside the server's unit, on every box with a user bus (all squad
+  boxes). A launcher therefore cannot find `workload/` from its own cgroup, so
+  `ficus_tmux_new` resolves it in the creating command (still in its
+  `inv-<id>` leaf), passes it to the session as `FICUS_WORKLOAD_DIR`, and
+  moves the pane back. Before this, every squad box ran its apps' launchers
+  and commands together in tmux's scope with no leaf, so one memory kill took
+  both and nothing was recorded. A managed app reports whether its leaf was
+  created (`memoryGroup` on the app: `isolated`, or `unavailable` with the
+  reason) instead of skipping it silently.
 - **A user-mode box's rootless Docker:** `ficus-docker.slice` (dockerd and
   every container scope) is monitored the same way through
   `/etc/systemd/user/ficus-docker.slice.d/50-ficus-oomd.conf`. When the kill
@@ -157,8 +169,8 @@ before (the server logs `Workload cgroups: off`).
 ## How the agent hears about it
 
 - **A command that was running:** its result is the error `Killed by
-  systemd-oomd: this box was under sustained memory pressure ...` (or `Killed by
-  the kernel OOM killer: this box reached its memory limit ...`) with exit status
+systemd-oomd: this box was under sustained memory pressure ...` (or `Killed by
+the kernel OOM killer: this box reached its memory limit ...`) with exit status
   137, instead of a bare signal. The server reads the kill counters on the
   command's own leaf: oomd's `user.oomd_ooms` xattr and the kernel's `oom_kill`
   count in `memory.events`
@@ -166,7 +178,7 @@ before (the server logs `Workload cgroups: off`).
 - **A background process started by an earlier command** (a dev server, a test
   database started with `&`): the next command run in that box by the SAME agent
   starts its output with a `[ficus] systemd-oomd killed the processes started by
-  an earlier command of yours in this box (...)` notice naming the command that
+an earlier command of yours in this box (...)` notice naming the command that
   started it. Core sends each agent's id with its bash and squad bash commands
   (the request's `owner`); other agents sharing a squad box, and Core's own
   housekeeping commands, never receive another agent's notices.
