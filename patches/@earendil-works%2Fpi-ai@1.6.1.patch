@@ -58,6 +58,48 @@ index cf5c45f435e643c5487c90509ce8938fc1bbec18..a4edeaf0be53fef1c0bc76a4ad3f4257
      }
      // Qwen Token Plan: the per-plan variable first, then the region variable both plans used to share.
      const envMap = {
+diff --git a/dist/model-catalog.js b/dist/model-catalog.js
+index 4f60fc355a4df8441975357168b92de11427e141..a5430273e41d9988d85060595661f3b95b79eedc 100644
+--- a/dist/model-catalog.js
++++ b/dist/model-catalog.js
+@@ -4,8 +4,35 @@ function flattenModelCatalog(groups, type) {
+         .filter((model) => model.type === type)
+         .map((model) => [model.id, model]));
+ }
+-export function flattenChatModelCatalog(_provider, groups) {
+-    return flattenModelCatalog(groups, "chat");
++// Ficus: list-price corrections the bundled catalog has not picked up yet, in USD per million
++// tokens, keyed by provider then model id. Gemini 4 Carbon's introductory 2/10 price ended on
++// 2026-11-30; Google lists 4 in, 20 out and 0.20 cached input from 2026-12-01 (batch is half).
++// Only the listed fields change; cacheWrite and any tiers stay as the catalog has them.
++const FICUS_CHAT_PRICE_CORRECTIONS = {
++    google: {
++        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++    },
++    "google-vertex": {
++        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++    },
++    openrouter: {
++        "google/gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "google/gemini-4-carbon:batch": { input: 2, output: 10, cacheRead: 0.1 },
++    },
++};
++function correctChatPrices(provider, models) {
++    const corrections = FICUS_CHAT_PRICE_CORRECTIONS[provider];
++    if (!corrections)
++        return models;
++    for (const [id, price] of Object.entries(corrections)) {
++        const model = models[id];
++        if (model?.cost)
++            models[id] = { ...model, cost: { ...model.cost, ...price } };
++    }
++    return models;
++}
++export function flattenChatModelCatalog(provider, groups) {
++    return correctChatPrices(provider, flattenModelCatalog(groups, "chat"));
+ }
+ export function flattenImageModelCatalog(_provider, groups) {
+     return flattenModelCatalog(groups, "image");
 diff --git a/dist/providers/anthropic.js b/dist/providers/anthropic.js
 index 320e78ada2c1fbd8a24ce74e0c26116925077b57..5321cdbde7dd350716dcbe494de358c7e6c45a45 100644
 --- a/dist/providers/anthropic.js
