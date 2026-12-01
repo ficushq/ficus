@@ -11,6 +11,7 @@ import { and, eq, gte, inArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { setDatabaseQueryObserverForTest, withDedicatedDbTransaction } from '../db'
 import { createLocalDeployment, getLocalDeployment } from '../services/deploy/local-deployment-service'
+import { configureLocalDeploymentHealthDependencies } from '../services/deploy/local-deployment-health'
 import { agentsRouter } from './agents'
 import * as sandboxFactory from '../services/sandbox/factory'
 import { AgentType } from '../entities/AgentType'
@@ -2090,6 +2091,78 @@ describe('agent sandbox stop/restart', () => {
       expect(passedAgent.squadId).toBe(squadId)
     } finally {
       spy.mockRestore()
+    }
+  })
+
+  it('on Kubernetes marks apps stopped before the ensure that recreates the pod', async () => {
+    // The old pod lives until the ensure recreates it. Marking after the ensure
+    // would stamp an app the fresh pod had just relaunched as crashed.
+    const sandboxId = await squadAgent.getSandboxId()
+    const deployment = await createLocalDeployment((await Squad.find(squadId))!, {
+      name: 'preview',
+      command: 'bun start',
+    })
+    await db
+      .update(localDeployments)
+      .set({ sandboxId, status: 'running', processId: 'old-session' })
+      .where(eq(localDeployments.id, deployment.id))
+
+    const calls: string[] = []
+    const sessionStops: string[] = []
+    configureLocalDeploymentHealthDependencies({
+      supervisor: {
+        hasSession: async () => false,
+        startManagedLocalDeployment: async () => {
+          throw new Error('not expected')
+        },
+        stopLocalDeployment: async (_sandboxId, processId) => {
+          sessionStops.push(processId)
+          return null
+        },
+      },
+    })
+    const k8sSpy = spyOn(sandboxFactory, 'isK8sRuntime').mockReturnValue(true)
+    const managerSpy = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
+      requestRecreateOnNextEnsure: (id: string) => calls.push(`recreate:${id}`),
+      removeSandbox: async (id: string) => {
+        calls.push(`remove:${id}`)
+      },
+    } as any)
+    let atEnsure: Awaited<ReturnType<typeof getLocalDeployment>> = null
+    const ensureSpy = spyOn(agentWarmup, 'ensureAgentSandbox').mockImplementation(async () => {
+      calls.push('ensure')
+      atEnsure = await getLocalDeployment(deployment.id)
+      // The recreated pod relaunches the app.
+      await db
+        .update(localDeployments)
+        .set({ status: 'running', processId: 'new-session' })
+        .where(eq(localDeployments.id, deployment.id))
+      return 'ensured'
+    })
+    try {
+      const res = await app.request(`/api/agents/${squadAgent.id}/sandbox/restart`, {
+        method: 'POST',
+        headers: authHeaders(admin.token),
+      })
+      expect(res.status).toBe(200)
+      expect(calls).toEqual([`recreate:${sandboxId}`, 'ensure'])
+      expect(sessionStops).toEqual(['old-session'])
+      // Marked before the ensure, with the restart as its reason.
+      expect(atEnsure).toMatchObject({
+        status: 'crashed',
+        processId: null,
+        lastStop: { reason: 'sandbox_restart' },
+      })
+      // The relaunched app is left running.
+      expect(await getLocalDeployment(deployment.id)).toMatchObject({
+        status: 'running',
+        processId: 'new-session',
+      })
+    } finally {
+      ensureSpy.mockRestore()
+      managerSpy.mockRestore()
+      k8sSpy.mockRestore()
+      configureLocalDeploymentHealthDependencies()
     }
   })
 
