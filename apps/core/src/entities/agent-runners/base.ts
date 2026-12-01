@@ -1,3 +1,4 @@
+import { describeFailure } from '../../db/errors'
 import { providerRequestValidationError } from '../../services/execution/provider-request-validation'
 import { interruptedResumeNotice, restartResumeNotice } from '@ficus/shared/restart-context'
 import { interruptionNoticePending, recordInterruptedToolCalls } from '../../services/agent/interrupted-tool-calls'
@@ -798,7 +799,9 @@ export abstract class AgentRunner {
     if (active) removeSessionIfCurrent(this.agent.id, active.session)
     this.execution
       .fail(error, this.admissionLease ?? undefined, failure)
-      .catch(() => {})
+      .catch((failError) =>
+        log.error(`Could not record the failure of execution ${this.execution.id}: ${describeFailure(failError)}`)
+      )
       .finally(() => clearExecutionSettling(this.agent.id, this.execution.id))
   }
 
@@ -1219,13 +1222,14 @@ export abstract class AgentRunner {
       // owner's exact lease no longer authorizes settlement. Fail durably
       // (fenced by the lease, under the settling hold) so the row never sits
       // `running` and unheld for the abandoned-lease sweep to re-queue.
-      log.error(`Failed to complete execution ${this.execution.id}:`, error)
-      this.buffer.push({
-        type: 'error',
-        message: error instanceof Error ? error.message : String(error),
-      })
+      // A query error's own message carries its SQL and parameters, and the
+      // log boundary reduces it to "Database query failed" without the cause:
+      // describe the driver error (SQLSTATE or transport code) instead.
+      const failureText = describeFailure(error)
+      log.error(`Failed to complete execution ${this.execution.id}: ${failureText}`, error)
+      this.buffer.push({ type: 'error', message: failureText })
       this.buffer.fail()
-      this.onError(error instanceof Error ? error.message : String(error), classifySettlementFailure(error))
+      this.onError(failureText, classifySettlementFailure(error))
     }
   }
 

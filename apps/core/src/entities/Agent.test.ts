@@ -1083,7 +1083,10 @@ describe('agents service', () => {
       const releaseSettlement = Promise.withResolvers<void>()
       const dormancyAtExecutionBoundary = Promise.withResolvers<void>()
       const releaseDormancy = Promise.withResolvers<void>()
+      let settlementReleased = false
+      let dormancyReachedBoundaryWhileSettling = false
       setMakeDormantBeforeExecutionLockHookForTest(async () => {
+        dormancyReachedBoundaryWhileSettling = !settlementReleased
         dormancyAtExecutionBoundary.resolve()
         await releaseDormancy.promise
       })
@@ -1099,8 +1102,26 @@ describe('agents service', () => {
       try {
         await settlementLocked.promise
         const dormancy = makeDormant(await Agent.mustFind(agent.id))
-        await dormancyAtExecutionBoundary.promise
+        // Settlement holds the agent queue lock, so dormancy queues on it before
+        // its execution boundary instead of interleaving with settlement.
+        const deadline = Date.now() + 5_000
+        while (
+          Number(
+            [
+              ...(await db.execute<{ waiting: number }>(
+                sql`select count(*)::int as waiting from pg_stat_activity
+                    where datname = current_database() and wait_event_type = 'Lock'`
+              )),
+            ][0]?.waiting ?? 0
+          ) < 1
+        ) {
+          if (Date.now() > deadline) throw new Error('dormancy never queued behind settlement')
+          await Bun.sleep(20)
+        }
+        settlementReleased = true
         releaseSettlement.resolve()
+        await dormancyAtExecutionBoundary.promise
+        expect(dormancyReachedBoundaryWhileSettling).toBe(false)
         releaseDormancy.resolve()
         await Promise.race([
           Promise.all([settlement, dormancy]),
