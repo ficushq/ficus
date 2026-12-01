@@ -180,6 +180,43 @@ export async function cancelClaimedUserMessages(input: {
   return canceled
 }
 
+/**
+ * Send now: take this execution's queued interrupts out of its SDK queue just before the stop
+ * aborts it. Pi appends steers still queued when an aborted tool call returns, so without this they
+ * were consumed (and shown) ahead of the interrupt notice, and the next turn had nothing to open
+ * with. Their DB claims stay: the stopped turn's delivery reconciliation finds no session entry for
+ * them and releases them, and the turn Send now starts claims them as its opening prompt. A message
+ * the session already consumed is left alone. Follow-ups never drain on abort, so they stay queued.
+ * @returns The number of messages withdrawn from the SDK queue.
+ */
+export async function withdrawClaimedInterrupts(input: {
+  agentId: string
+  executionId: string
+  session: AgentSession
+}): Promise<number> {
+  const claimed = await db
+    .select({ id: messages.id, metadata: messages.metadata })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, input.agentId),
+        eq(messages.role, 'human'),
+        eq(messages.pending, true),
+        isNotNull(messages.injectedAt),
+        sql`(${messages.metadata}->>'deliveryMode') IS DISTINCT FROM 'follow-up'`,
+        sql`${messages.metadata}->'sessionDelivery'->>'executionId' = ${input.executionId}`
+      )
+    )
+    .orderBy(messages.createdAt, messages.enqueueOrder)
+  let withdrawn = 0
+  for (const row of claimed) {
+    const deliveryId = (row.metadata as MessageMetadata | null)?.sessionDelivery?.id
+    if (!deliveryId) continue
+    if (await input.session.pi.updateQueuedMessage(deliveryId, 'cancel', async () => {})) withdrawn++
+  }
+  return withdrawn
+}
+
 export async function updatePendingMessage(
   agentId: string,
   messageId: string,

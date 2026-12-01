@@ -1319,8 +1319,10 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
   /**
    * Stop an execution. Handles queued and running states.
    * Returns false if execution cannot be stopped.
+   * @param options.releaseQueuedInterrupts - Send now: the worker takes the queued interrupts out of
+   * the session before aborting, so the next turn delivers them after the interrupt notice.
    */
-  async requestStopWithSignal(): Promise<boolean> {
+  async requestStopWithSignal(options: { releaseQueuedInterrupts?: boolean } = {}): Promise<boolean> {
     if (!isActiveExecutionStatus(this.status)) {
       return false
     }
@@ -1336,7 +1338,15 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     }
 
     const { notify } = await import('../lib/infra/local-events')
-    await notify('agent_control', JSON.stringify({ action: 'stop', agentId: this.agentId, executionId: this.id }))
+    await notify(
+      'agent_control',
+      JSON.stringify({
+        action: 'stop',
+        agentId: this.agentId,
+        executionId: this.id,
+        ...(options.releaseQueuedInterrupts ? { releaseQueuedInterrupts: true } : {}),
+      })
+    )
     return true
   }
 

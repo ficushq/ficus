@@ -1490,7 +1490,8 @@ export interface SendQueuedNowResult {
 /**
  * Deliver queued interrupts now: stop the running turn, wait for it to settle, then start a
  * turn with no new message. Its opening prompt claims every queued interrupt together, and
- * follow-ups stay queued for after it. With no running turn it just starts one, so a retry
+ * follow-ups stay queued for after it. The stop withdraws the interrupts the running session
+ * already queued, so they are delivered after its interrupt notice rather than ahead of it. With no running turn it just starts one, so a retry
  * after a restart mid-wait still delivers.
  */
 export async function sendQueuedNow(
@@ -1506,7 +1507,7 @@ export async function sendQueuedNow(
   if (active && active.status !== 'running' && active.status !== 'stopping')
     return { ok: true, code: 'already_starting' }
   if (active) {
-    if (active.status === 'running') await active.requestStopWithSignal()
+    if (active.status === 'running') await active.requestStopWithSignal({ releaseQueuedInterrupts: true })
     const deadline = Date.now() + (options.settleTimeoutMs ?? 15_000)
     await active.reload()
     while (!active.isTerminal) {
