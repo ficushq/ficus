@@ -48,7 +48,9 @@ function bash(script: string, env: Record<string, string> = {}) {
 
 describe('workload leaf shell helpers', () => {
   it('moves the calling subshell into its own leaf next to the caller', () => {
-    const r = bash('( ficus_workload_leaf app-x; echo "$BASHPID" )')
+    // bash 3.2 (macOS) has no $BASHPID. As in the helper, the command substitution's
+    // child execs sh, whose parent is the subshell.
+    const r = bash('( ficus_workload_leaf app-x; pid=$(exec sh -c \'echo $PPID\'); echo "$pid" )')
     expect(r.code).toBe(0)
     expect(readFileSync(join(workload, 'app-x', 'cgroup.procs'), 'utf8').trim()).toBe(r.stdout.trim())
   })
@@ -96,9 +98,12 @@ describe('workload leaf placement', () => {
 
   it('uses the workload directory handed to the session when its own cgroup is a tmux scope', () => {
     writeFileSync(selfCgroup, `0::${TMUX_SCOPE}\n`)
-    const r = bash('( ficus_workload_place app-x && echo "placed $BASHPID" )', { FICUS_WORKLOAD_DIR: workload })
+    const r = bash('( ficus_workload_place app-x && pid=$(exec sh -c \'echo $PPID\') && echo "$pid" )', {
+      FICUS_WORKLOAD_DIR: workload,
+    })
     expect(r.code).toBe(0)
-    const pid = r.stdout.trim().replace('placed ', '')
+    const pid = r.stdout.trim()
+    expect(pid).toMatch(/^[0-9]+$/)
     expect(readFileSync(join(workload, 'app-x', 'cgroup.procs'), 'utf8').trim()).toBe(pid)
   })
 
@@ -286,7 +291,10 @@ describe('managed app launcher', () => {
       it(`${kind}: ${increment ? 'records a confirmed kill' : 'does not blame oomd under pressure'} from the counter delta`, async () => {
         const backend = fakeCgroupBackend(fs, `${UNIT}/supervisor`)
         const groups = (await WorkloadCgroups.initialize({ backend, platform: 'linux', log: () => {} }))!
-        const server = await serveLauncherCounts(root, groups)
+        // A Unix socket path is limited to 104 bytes on macOS, and its temp directory
+        // alone is about 50, so the box home holding the socket lives under /tmp.
+        const boxHome = mkdtempSync('/tmp/fwl-')
+        const server = await serveLauncherCounts(boxHome, groups)
         try {
           const leaf = join(workload, `${kind}-${ID}`)
           mkdirSync(leaf)
@@ -301,6 +309,7 @@ describe('managed app launcher', () => {
               FICUS_MONITOR_DIR: dir,
               FICUS_MONITOR_CWD: root,
               FICUS_MONITOR_COMMAND: cmd,
+              FICUS_BOX_HOME: boxHome,
             }),
           })
           expect(await proc.exited).toBe(137)
@@ -311,6 +320,7 @@ describe('managed app launcher', () => {
           else expect(read('logs/current.log')).not.toContain('systemd-oomd')
         } finally {
           await server.stop(true)
+          rmSync(boxHome, { recursive: true, force: true })
         }
       })
     }
