@@ -515,6 +515,31 @@ box has a toolchain to fall back to:
     report it, or any runtime that cannot tell, including Docker): the ensure
     waits for the install, and a failed install fails the ensure, as it did
     before. Agents never start work without the squad's declared packages.
+- A readiness check that fails or times out while the box reports overload
+  (host load at least twice the CPU count, box memory reclaim or quota
+  throttling, or less than 5% of host memory available) is not recorded as a
+  failure at once. The reconcile ends without a recorded failure and releases
+  its provisioning lease, which holds one of a Core process's two dedicated
+  database connections, so the wait never ties one up. After 15, 30 and then 60
+  seconds it reconciles again. A retry runs only readiness and activation: the
+  box keeps an install marker once install and setup have finished for the
+  declared fingerprint, so nothing is reinstalled and the setup script does not
+  rerun. The budget covers all of a sandbox's checks together: at most three
+  deferrals, inside a three-minute window that starts at the first deferral. A
+  deferral whose retry would start after the window is not granted, and a
+  retry's readiness timeout is cut to what is left of the window. Each deferral
+  is logged with the `[overload-backoff]` marker. If the check still fails once
+  the budget is spent, or fails on a box that is no longer overloaded, the
+  failure is recorded as usual and says how many overload deferrals preceded
+  it: the toolchain status reason (`sandbox_status`) and the manager's failure
+  notice both end with "after N overload deferrals while the box stayed
+  overloaded", so a broken toolchain still surfaces and reads differently from
+  one that failed on a calm box. A box that is not overloaded, or that reports
+  no pressure, fails at once as before. The worst case is the first, normal run
+  of the failing check (up to its 600-second command timeout) plus three
+  minutes. Those minutes count against the ensure's wait like any other
+  reconcile time, so a box with no previous toolchain waits up to three minutes
+  longer before its ensure fails.
 - Concurrent ensures share one follow-up reconcile instead of queuing one each.
 - A failed install is recorded in the toolchain status (`sandbox_status` reports
   `toolchain failed (<reason>)`), and the squad manager receives one system

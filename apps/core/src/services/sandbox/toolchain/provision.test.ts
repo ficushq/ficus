@@ -562,3 +562,121 @@ describe('settling the toolchain without blocking the sandbox', () => {
     expect(fresh.calls).toContain('ready')
   })
 })
+
+describe('toolchain readiness under overload', () => {
+  const calm = { cpus: 8, load: [1, 1, 1] as [number, number, number], memTotalMb: 32_000, memAvailableMb: 16_000 }
+  const overloaded = { ...calm, load: [27, 20, 12] as [number, number, number] }
+  const policy = { maxDeferrals: 3, maxDeferralWindowMs: 60_000, baseDelayMs: 1_000, maxDelayMs: 4_000 }
+
+  function readinessFailure(code: 'readiness_failed' | 'timeout', pressure: typeof calm | undefined) {
+    const error = new ToolchainAdapterError(code)
+    error.readinessCheckId = 'notion-cli'
+    error.pressure = pressure
+    return error
+  }
+
+  /** Each reconcile pops one outcome: a readiness failure, or success when the list is empty. */
+  function overloadHarness(outcomes: ToolchainAdapterError[]) {
+    const h = harness({ config, provision: undefined, activation: undefined })
+    const requests: ManagedToolchainRequest[] = []
+    const failures: Array<{ errorCode: string; overloadDeferrals?: number }> = []
+    const notices: Array<{ errorCode: string; overloadDeferrals?: number }> = []
+    const sleeps: number[] = []
+    let leaseHeld = false
+    let now = 0
+    h.manager.reconcileToolchain = async (_id, _opts, request) => {
+      requests.push(request)
+      const outcome = outcomes.shift()
+      if (outcome) throw outcome
+      return 'unchanged' as const
+    }
+    h.deps.withLease = async (_sandboxId, reconcile) => {
+      h.calls.push('lease')
+      leaseHeld = true
+      try {
+        return await reconcile()
+      } finally {
+        leaseHeld = false
+      }
+    }
+    h.deps.markFailed = async ({ errorCode, overloadDeferrals }) => void failures.push({ errorCode, overloadDeferrals })
+    h.deps.notifyFailure = async ({ errorCode, overloadDeferrals }) =>
+      void notices.push({ errorCode, overloadDeferrals })
+    const provisioner = createToolchainProvisioner({
+      readinessBackoffPolicy: policy,
+      now: () => now,
+      sleep: async (ms) => {
+        // The wait must never hold the provisioning lease (a dedicated DB connection).
+        expect(leaseHeld).toBe(false)
+        h.calls.push(`sleep:${ms}`)
+        sleeps.push(ms)
+        now += ms
+      },
+    })
+    const reconcile = () => provisioner(h.manager, 'squad_one', opts, squadId, h.deps)
+    return { ...h, requests, failures, notices, sleeps, reconcile }
+  }
+
+  it('records the failure at once on a box that is not overloaded', async () => {
+    const h = overloadHarness([readinessFailure('timeout', calm)])
+    await expect(h.reconcile()).rejects.toMatchObject({ code: 'timeout' })
+    expect(h.sleeps).toEqual([])
+    expect(h.failures).toEqual([{ errorCode: 'timeout', overloadDeferrals: undefined }])
+  })
+
+  it('records the failure at once when there is no pressure reading', async () => {
+    const h = overloadHarness([readinessFailure('readiness_failed', undefined)])
+    await expect(h.reconcile()).rejects.toMatchObject({ code: 'readiness_failed' })
+    expect(h.sleeps).toEqual([])
+  })
+
+  it('waits outside the lease and retries readiness only, then recovers without a recorded failure', async () => {
+    const h = overloadHarness([
+      readinessFailure('timeout', overloaded),
+      readinessFailure('readiness_failed', overloaded),
+    ])
+    await h.reconcile()
+    expect(h.calls.filter((call) => call === 'lease' || call.startsWith('sleep') || call === 'ready')).toEqual([
+      'lease',
+      'sleep:1000',
+      'lease',
+      'sleep:2000',
+      'lease',
+      'ready',
+    ])
+    expect(h.failures).toEqual([])
+    expect(h.requests.map((request) => request.resumeAfterOverloadDeferral ?? false)).toEqual([false, true, true])
+    // Retries are cut to what is left of the 60s window.
+    expect(h.requests.map((request) => request.readinessTimeoutSeconds)).toEqual([undefined, 59, 57])
+  })
+
+  it('records the failure with its deferral count, in the state and the notice, once the budget is spent', async () => {
+    const h = overloadHarness(Array.from({ length: 6 }, () => readinessFailure('timeout', overloaded)))
+    await expect(h.reconcile()).rejects.toBeInstanceOf(ToolchainProvisioningError)
+    expect(h.sleeps).toEqual([1_000, 2_000, 4_000])
+    expect(h.failures).toEqual([{ errorCode: 'timeout', overloadDeferrals: 3 }])
+    expect(h.notices).toEqual([{ errorCode: 'timeout', overloadDeferrals: 3 }])
+  })
+
+  it('records earlier deferrals when the box recovers but the check still fails, then starts afresh', async () => {
+    const h = overloadHarness([
+      readinessFailure('readiness_failed', overloaded),
+      readinessFailure('readiness_failed', calm),
+    ])
+    await expect(h.reconcile()).rejects.toMatchObject({ code: 'readiness_failed' })
+    expect(h.sleeps).toEqual([1_000])
+    expect(h.failures).toEqual([{ errorCode: 'readiness_failed', overloadDeferrals: 1 }])
+    // The episode ended with the recorded failure: the next overload gets a full budget.
+    h.requests.length = 0
+    await expect(h.reconcile().catch(() => undefined)).resolves.toBeUndefined()
+    expect(h.requests[0]?.resumeAfterOverloadDeferral).toBeUndefined()
+  })
+
+  it('never defers a failure that is not a readiness check', async () => {
+    const install = new ToolchainAdapterError('install_failed')
+    install.pressure = overloaded
+    const h = overloadHarness([install])
+    await expect(h.reconcile()).rejects.toMatchObject({ code: 'install_failed' })
+    expect(h.sleeps).toEqual([])
+  })
+})
