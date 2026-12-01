@@ -18,6 +18,7 @@ const stream = (id: string, squadId = 's1') => ({ id, title: id, squadId, comple
 
 async function setup() {
   dom = await acquireDomHarness({ url: 'http://localhost/' })
+  dom.window.sessionStorage.clear()
   Object.defineProperty(dom.window, 'IntersectionObserver', {
     configurable: true,
     value: class {
@@ -47,6 +48,8 @@ async function setup() {
   let hasNextPage = false
   let fetched = true
   let totalCount = 42
+  let mount = 0
+  let assistantSequence = 1
   let pending: Promise<void> | undefined
   const keys: unknown[][] = []
   const hooks = {
@@ -92,6 +95,7 @@ async function setup() {
           id: 'chat',
           title: 'Assistant pointer',
           unreadUpdates: 1,
+          latestUpdateSequence: assistantSequence,
           latestUpdate: { createdAt: at, preview: 'Still unread' },
         },
       ],
@@ -103,7 +107,7 @@ async function setup() {
         <MemoryRouter initialEntries={['/?squad=s1']}>
           <ReactQueryHooksProvider hooks={hooks}>
             <AccountFeedVisit
-              key={userId}
+              key={`${userId}:${mount}`}
               userId={userId}
               squadIds={squadIds}
               acknowledge={acknowledge}
@@ -132,6 +136,15 @@ async function setup() {
     })
   return {
     render,
+    /** The Feed opens again in the same visit, as after navigating away and back. */
+    remount: async () => {
+      mount++
+      await render()
+    },
+    /** The Assistant conversation gets a newer unread update. */
+    assistantUpdate: () => {
+      assistantSequence++
+    },
     expose,
     visibility,
     saved,
@@ -476,7 +489,12 @@ const click = async (label: string) => {
   expect(button).toBeDefined()
   await dom!.act(async () => button!.click())
 }
-const newer = (id: string) => ({ ...stream(id), completedAt: '2026-10-29T12:00:00.000Z' }) as WorkStream
+const newer = (id: string, squadId = 's1') =>
+  ({ ...stream(id, squadId), completedAt: '2026-10-29T12:00:00.000Z' }) as WorkStream
+const completionIds = () =>
+  [...dom!.window.document.querySelectorAll('[data-completion-id]')].map((row) =>
+    row.getAttribute('data-completion-id')
+  )
 
 test('Dismiss uses a compact ghost control while preserving its pending state and event handling', async () => {
   const view = await setup()
@@ -558,7 +576,69 @@ test('Dismiss explicitly receipts all loaded pages including offscreen rows but 
   expect(text()).toContain('Updates')
   expect(text()).toContain('actual-new')
   expect(view.saved).not.toContain('actual-new')
-  expect(text()).toContain('1 unread update') // Dismiss never consumes Assistant pointers.
+  // Only the new completion shows: neither the dismissed rows nor the older unfetched ones return.
+  expect(completionIds()).toEqual(['actual-new'])
+  expect(text()).toContain('1 completed')
+  expect(text()).not.toContain('Assistant pointer')
+  // A later page could still hold newer rows; once one reaches the boundary, nothing older shows.
+  await click('Show more updates')
+  expect(completionIds()).toEqual(['actual-new'])
+  expect(text()).not.toContain('Show more updates')
+})
+
+test('a newer completion after Dismiss shows alone; dismissing it again hides it across a remount', async () => {
+  const view = await setup()
+  view.setRows([stream('done-1'), stream('done-2'), stream('done-3')])
+  await view.render()
+  expect(text()).toContain('Assistant pointer')
+  await click('Dismiss')
+  expect(view.saved.sort()).toEqual(['done-1', 'done-2', 'done-3'])
+  expect(text()).not.toContain('Updates')
+  // The server leaves receipted completions out, so a refetch returns only the new one.
+  view.setRows([newer('arrived')])
+  await view.render()
+  expect(completionIds()).toEqual(['arrived'])
+  expect(text()).toContain('1 completed')
+  expect(text()).not.toContain('Assistant pointer') // dismissed and unchanged since
+  expect(text()).not.toContain('Assistant update')
+  await click('Dismiss')
+  expect(view.saved).toContain('arrived')
+  expect(text()).not.toContain('Updates')
+  view.setRows([])
+  await view.remount()
+  expect(dom!.window.document.querySelector('[data-testid="feed-visit-summary"]')).toBeNull()
+  expect(text()).not.toContain('Assistant pointer')
+})
+
+test('a dismissed Assistant pointer returns only with a newer update, still unread', async () => {
+  const view = await setup()
+  await view.render()
+  await click('Dismiss')
+  expect(text()).not.toContain('Updates')
+  view.setRows([newer('arrived')])
+  await view.render()
+  expect(text()).not.toContain('Assistant pointer')
+  view.assistantUpdate()
+  await view.render()
+  expect(text()).toContain('Assistant pointer')
+  expect(text()).toContain('1 unread update')
+  expect(text()).toContain('1 completed · 1 Assistant update')
+})
+
+test('rows dismissed while filtered stay hidden when the filter is cleared and a newer completion arrives', async () => {
+  const view = await setup()
+  view.setRows([stream('s1-done'), stream('s2-done', 's2')])
+  await view.render()
+  await click('Dismiss')
+  expect(view.saved.sort()).toEqual(['s1-done', 's2-done'])
+  view.setSquads(['s2'])
+  view.setRows([newer('s2-new', 's2')])
+  await view.render()
+  expect(completionIds()).toEqual(['s2-new'])
+  view.setSquads([])
+  view.setRows([newer('s2-new', 's2')])
+  await view.render()
+  expect(completionIds()).toEqual(['s2-new'])
 })
 
 test('Dismiss failures remain visible and retry without resending successful receipts', async () => {

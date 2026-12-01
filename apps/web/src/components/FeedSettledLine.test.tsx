@@ -1,6 +1,6 @@
 import { MemoryRouter } from 'react-router'
 import { afterEach, describe, expect, setSystemTime, test } from 'bun:test'
-import { ACTIVITY_SETTLED_MARGIN_MS, type ActivitySettledSummary } from '@ficus/shared'
+import { ACTIVITY_SETTLED_MARGIN_MS, type ActivitySettledSummary, type WorkStream } from '@ficus/shared'
 import { acquireDomHarness } from '../test/domHarness'
 import { ReactQueryHooksProvider } from '../reactQueryHooks'
 import { AccountFeedVisit } from './FeedVisitSummary'
@@ -75,6 +75,8 @@ async function renderVisit(options: {
   failCounts?: boolean
   squadIds?: string[]
   now?: number
+  /** Unseen completions the Feed's Updates list returns. */
+  completions?: WorkStream[]
 }) {
   setSystemTime(new Date(options.now ?? T0 + 3 * HOUR))
   dom = await acquireDomHarness({ url: 'http://localhost/' })
@@ -94,6 +96,7 @@ async function renderVisit(options: {
     ),
   }
   let squadIds = options.squadIds ?? []
+  let completions = options.completions ?? []
   const recorded: string[] = []
   const settledRequests: unknown[][] = []
   const visitReads: unknown[][] = []
@@ -135,7 +138,7 @@ async function renderVisit(options: {
     useInfiniteQuery: (() => ({
       isSuccess: true,
       isFetchedAfterMount: true,
-      data: { pages: [{ items: [], totalCount: 0 }] },
+      data: { pages: [{ items: completions, totalCount: completions.length }] },
       hasNextPage: false,
     })) as never,
   }
@@ -176,6 +179,12 @@ async function renderVisit(options: {
     render,
     line: () => document.querySelector('[data-testid="feed-settled-line"]')?.textContent ?? null,
     settle: (at: number, squadId = 's1') => account.settledAt.push({ at, squadId }),
+    /** The Updates list now returns these unseen completions. */
+    complete: (rows: WorkStream[]) => {
+      completions = rows
+    },
+    completionIds: () =>
+      [...document.querySelectorAll('[data-completion-id]')].map((row) => row.getAttribute('data-completion-id')),
     /** The account's Feed watermark as Core holds it now. */
     watermark: () => account.watermark,
     /** The person changes the Feed's squad filter (none for every squad); the Feed stays mounted. */
@@ -258,6 +267,34 @@ describe('Feed Updates with the settled line', () => {
     await view.refetchCounts()
     expect(view.line()).toMatch(/: 1 question settled by agents$/)
     expect(view.settledRequests.at(-1)?.[3]).toBe(end)
+  })
+
+  test('after Dismiss, a newer completion and a later settlement show only what came after the boundary', async () => {
+    const completion = (id: string, at: number) =>
+      ({ id, title: id, squadId: 's1', completedAt: iso(at) }) as WorkStream
+    const view = await renderVisit({
+      lastVisitedAt: since,
+      settledAt: [T0 + HOUR, T0 + 2 * HOUR],
+      completions: [completion('done-1', T0 + HOUR), completion('done-2', T0 + 2 * HOUR)],
+    })
+    expect(view.line()).toMatch(/: 2 questions settled by agents$/)
+    expect(view.completionIds()).toEqual(['done-1', 'done-2'])
+    const end = endAt(Date.now())
+    await view.dismiss()
+    expect(view.document.querySelector('[data-testid="feed-visit-summary"]')).toBeNull()
+    // A stream completes and a question settles after the dismissed end.
+    view.advance(HOUR)
+    view.settle(T0 + 3.5 * HOUR)
+    view.complete([completion('arrived', T0 + 3.5 * HOUR)])
+    await view.refetchCounts()
+    expect(view.completionIds()).toEqual(['arrived'])
+    expect(view.line()).toBe(`${settledPeriodLabel(end)}: 1 question settled by agents`)
+    expect(view.settledRequests.at(-1)?.[3]).toBe(end)
+    // Opening the Feed again in the same visit counts from the same boundary.
+    view.complete([])
+    await view.render()
+    expect(view.line()).toBe(`${settledPeriodLabel(end)}: 1 question settled by agents`)
+    expect(view.completionIds()).toEqual([])
   })
 
   test('a failed visit write does not undo Dismiss, but a new visit reads the older watermark', async () => {

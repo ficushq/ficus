@@ -25,6 +25,7 @@ import { useSettledSinceLastVisit } from '../hooks/useSettledSinceLastVisit'
 
 const ALL_SQUADS: readonly string[] = []
 const completionKey = (stream: WorkStream) => `${stream.id}:${stream.completedAt}`
+const completionTime = (stream: WorkStream) => new Date(stream.completedAt!).getTime()
 
 type FeedProps = { squadIds?: readonly string[] }
 
@@ -187,7 +188,12 @@ export function AccountFeedVisit({
   // Separate cache per mount/account: an old query page must not replay a saved receipt on refresh.
   const [visitId] = useState(() => crypto.randomUUID())
   const completed = useInfiniteQuery(feedQueries.updates(userId, visitId, squadIds))
-  const { settled, dismissSettled } = useSettledSinceLastVisit(userId, visitId, squadIds, acknowledgeVisit)
+  const { settled, dismissedConversations, dismissVisit } = useSettledSinceLastVisit(
+    userId,
+    visitId,
+    squadIds,
+    acknowledgeVisit
+  )
   const hasSettledLine = settledLineParts(settled).length > 0
   const { receipts, save, active } = useCompletionReceipts(acknowledge)
   const [dismissing, setDismissing] = useState(false)
@@ -211,9 +217,6 @@ export function AccountFeedVisit({
     if (added.length) setRetained([...retained, ...added])
   }
   useEffect(() => {
-    if (retained.length && section.current && section.current.getBoundingClientRect().top < 0) setNewAbove(true)
-  }, [retained])
-  useEffect(() => {
     const heading = section.current?.querySelector('summary')
     if (!newAbove || !heading || !window.IntersectionObserver) return
     const observer = new window.IntersectionObserver((entries) => {
@@ -227,20 +230,45 @@ export function AccountFeedVisit({
     return () => observer.disconnect()
   }, [newAbove])
   const streams = retained.filter((stream) => squadIds.length === 0 || squadIds.includes(stream.squadId))
-  // Only a completion newer than the loaded newest-first frontier reopens the section.
-  // Refetching unseen older pages after receipts were saved is NOT a new arrival.
-  // This is visit-local presentation state, never a persisted seen watermark.
-  const newestCompletion = Math.max(0, ...streams.map((stream) => new Date(stream.completedAt!).getTime()))
-  const dismissed = dismissedThrough !== null && newestCompletion <= dismissedThrough
+  // Dismiss hides every row up to the loaded newest-first frontier; only a completion newer than it
+  // shows, and the rows dismissed before it stay hidden. Refetching unseen older pages after
+  // receipts were saved is NOT a new arrival. This is visit-local presentation state, never a
+  // persisted seen watermark: the saved receipts keep dismissed rows out of a remounted Feed.
+  const newestCompletion = Math.max(0, ...streams.map(completionTime))
+  const visibleStreams =
+    dismissedThrough === null ? streams : streams.filter((stream) => completionTime(stream) > dismissedThrough)
+  const dismissed = dismissedThrough !== null && !visibleStreams.length
+  // Later pages are older, so once the loaded pages reach the dismissed boundary they hold nothing to show.
+  const lastLoaded = completed.data?.pages.flatMap((page) => page.items).at(-1)
+  const pagesReachDismissed =
+    dismissedThrough !== null && !!lastLoaded && completionTime(lastLoaded) <= dismissedThrough
+  const visibleKeys = visibleStreams.map(completionKey).join(' ')
+  useEffect(() => {
+    if (visibleKeys && section.current && section.current.getBoundingClientRect().top < 0) setNewAbove(true)
+  }, [visibleKeys])
   useAdjustOnChange([dismissed], () => {
     if (dismissed) setNewAbove(false)
   })
-  const visibleStreams = dismissed ? [] : streams
+  // These remain useful pointers into domain-unread Assistant conversations. Feed exposure and
+  // Dismiss do not consume their unread state; they are not labeled as new Feed completions. A
+  // dismissed conversation stays hidden for this visit until it has a newer update.
+  const activity = useActivity()
+  const unreadConversations =
+    squadIds.length > 0 || activity.ownerId !== userId
+      ? []
+      : (activity.activity?.conversations ?? []).filter(
+          (row) =>
+            row.unreadUpdates > 0 &&
+            !(row.id in dismissedConversations && row.latestUpdateSequence <= dismissedConversations[row.id]!)
+        )
   const dismiss = async () => {
     if (dismissingRef.current) return
     dismissingRef.current = true
     setDismissing(true)
-    const frontier = newestCompletion
+    const frontier = Math.max(newestCompletion, dismissedThrough ?? 0)
+    const conversations = Object.fromEntries(
+      unreadConversations.map((conversation) => [conversation.id, conversation.latestUpdateSequence])
+    )
     let allSeen = true
     // Snapshot only loaded rows in this list. Sequential writes bound request pressure and
     // let an account switch cancel the remaining queue without using the next user's session.
@@ -251,24 +279,17 @@ export function AccountFeedVisit({
     }
     if (!active.current) return
     if (allSeen) {
-      if (hasSettledLine) dismissSettled()
+      dismissVisit({ settled: hasSettledLine, conversations })
       setDismissedThrough(frontier)
     }
     dismissingRef.current = false
     setDismissing(false)
   }
-  // These remain useful pointers into domain-unread Assistant conversations. Feed exposure does
-  // not consume their unread state; they are not labeled as new Feed completions.
-  const activity = useActivity()
-  const unreadConversations =
-    dismissed || squadIds.length > 0 || activity.ownerId !== userId
-      ? []
-      : (activity.activity?.conversations ?? []).filter((row) => row.unreadUpdates > 0)
   if (!hasSettledLine && !visibleStreams.length && !unreadConversations.length && (dismissed || !completed.isError))
     return null
   const parts = [
     visibleStreams.length
-      ? `${completed.hasNextPage ? (completed.data?.pages[0]?.totalCount ?? visibleStreams.length) : visibleStreams.length} completed`
+      ? `${completed.hasNextPage && dismissedThrough === null ? (completed.data?.pages[0]?.totalCount ?? visibleStreams.length) : visibleStreams.length} completed`
       : '',
     unreadConversations.length
       ? `${unreadConversations.length} Assistant ${unreadConversations.length === 1 ? 'update' : 'updates'}`
@@ -423,7 +444,7 @@ export function AccountFeedVisit({
               })}
             </ul>
           )}
-          {!dismissed && completed.hasNextPage && (
+          {!dismissed && completed.hasNextPage && !pagesReachDismissed && (
             <button
               type="button"
               className="ficus-button ficus-button-ghost ml-1 px-2 py-1 text-xs sm:ml-7"

@@ -193,9 +193,19 @@ try {
         await page.screenshot({ path: `${screenshots}/feed-jump-${width}-${dark ? 'dark' : 'light'}.png` })
       await jump.click()
       await page.getByText('Actually new completion', { exact: false }).waitFor()
+      // Only the new completion shows: the dismissed rows, the older unfetched row and the dismissed
+      // Assistant pointer stay hidden.
+      assert.deepEqual(
+        await page
+          .locator('[data-completion-id]')
+          .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-completion-id'))),
+        ['new-completion']
+      )
+      assert.match(await page.locator('[data-testid="feed-visit-summary"] summary').innerText(), /1 completed/)
+      assert.equal(await page.getByText('Assistant pointer').count(), 0)
       assert.equal(errors.length, 0, errors.join('\n'))
       console.log(
-        `PASS ${width}px ${dark ? 'dark' : 'light'}: 40 loaded receipts, unfetched untouched, pending action retained, real narrow controls non-overlapping`
+        `PASS ${width}px ${dark ? 'dark' : 'light'}: 40 loaded receipts, unfetched untouched, dismissed rows stay hidden after a new arrival, pending action retained, real narrow controls non-overlapping`
       )
       await page.close()
     }
