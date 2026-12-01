@@ -1187,6 +1187,94 @@ describe('bootstrap.sh host memory protection (stubbed host)', () => {
     }
   })
 
+  const journalDropin = (root: string) => join(root, 'etc/systemd/journald.conf.d/50-ficus-retention.conf')
+  const journalSettings = (text: string) =>
+    Object.fromEntries(
+      text
+        .split('\n')
+        .filter((line) => /^[A-Za-z]+=/.test(line))
+        .map((line) => line.split('=', 2) as [string, string])
+    )
+
+  // journald counts every box's ACTIVE user journal against SystemMaxFiles but
+  // only deletes archives, so with more boxes than the cap each vacuum deleted
+  // every archive. Size and age must be the bound, never the file count.
+  it('bounds journald retention by size and age, with a file cap far above the box count', async () => {
+    const root = makeHost()
+    try {
+      const r = await run(root, 'ensure_journal_retention')
+      expect(r.exitCode).toBe(0)
+      expect(r.calls).toEqual(['systemctl restart systemd-journald.service'])
+      const text = readFileSync(journalDropin(root), 'utf8')
+      expect(text).toBe(
+        '# Ficus machine host: see docs/wiki/machines/journal-retention.md\n' +
+          '[Journal]\nSystemMaxUse=4G\nSystemMaxFiles=10000\nRuntimeMaxFiles=10000\nMaxRetentionSec=7day\n'
+      )
+      expect(statSync(journalDropin(root)).mode & 0o777).toBe(0o644)
+      const settings = journalSettings(text)
+      // The file cap must leave room for archives beyond one active journal
+      // per box: machines run well over a hundred boxes.
+      expect(Number(settings.SystemMaxFiles)).toBeGreaterThanOrEqual(5000)
+      expect(Number(settings.RuntimeMaxFiles)).toBeGreaterThanOrEqual(5000)
+      // A bounded total size and a bounded age, both long enough for a
+      // multi-hour incident window.
+      expect(settings.SystemMaxUse).toMatch(/^[1-9]\d*G$/)
+      expect(settings.MaxRetentionSec).toMatch(/^[1-9]\d*day$/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // Retention must not widen who can read a journal or where entries go:
+  // writers redact secrets before journald sees them, and each box reads only
+  // its own per-uid journal. Only limits may appear in the drop-in.
+  it('changes only retention limits, keeping per-box journal isolation and forwarding as they were', async () => {
+    const root = makeHost()
+    try {
+      expect((await run(root, 'ensure_journal_retention')).exitCode).toBe(0)
+      const keys = Object.keys(journalSettings(readFileSync(journalDropin(root), 'utf8'))).sort()
+      expect(keys).toEqual(['MaxRetentionSec', 'RuntimeMaxFiles', 'SystemMaxFiles', 'SystemMaxUse'])
+      for (const forbidden of ['SplitMode', 'Storage', 'Seal', 'ForwardToSyslog', 'ForwardToWall', 'MaxLevelStore'])
+        expect(keys).not.toContain(forbidden)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a converged journald host is left alone, and an outdated drop-in is rewritten and applied', async () => {
+    const root = makeHost()
+    try {
+      expect((await run(root, 'ensure_journal_retention')).exitCode).toBe(0)
+      rmSync(join(root, 'calls'))
+      const again = await run(root, 'ensure_journal_retention')
+      expect(again.exitCode).toBe(0)
+      expect(again.calls).toEqual([])
+
+      writeFileSync(journalDropin(root), '[Journal]\nSystemMaxFiles=100\n')
+      const outdated = await run(root, 'ensure_journal_retention')
+      expect(outdated.exitCode).toBe(0)
+      expect(outdated.calls).toEqual(['systemctl restart systemd-journald.service'])
+      expect(journalSettings(readFileSync(journalDropin(root), 'utf8')).SystemMaxFiles).toBe('10000')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reports a failed journald restart so bootstrap can warn', async () => {
+    const root = makeHost()
+    try {
+      writeFileSync(
+        join(root, 'stubbin/systemctl'),
+        '#!/bin/bash\necho "systemctl $*" >> "$HOST_ROOT/calls"\n[ "$1" = restart ] && exit 1\nexit 0\n',
+        { mode: 0o755 }
+      )
+      const r = await run(root, 'ensure_journal_retention || echo warned')
+      expect(r.stdout).toContain('warned')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a converged oomd host only makes sure it runs (no reload, no apt, no restart)', async () => {
     const root = makeHost({ oomd: true })
     try {
@@ -1320,6 +1408,7 @@ describe('bootstrap.sh host memory protection (stubbed host)', () => {
       afterManifest.indexOf('ensure_machine_swap ||')
     )
     expect(afterManifest).toContain('ensure_oomd ||')
+    expect(afterManifest).toContain('ensure_journal_retention ||')
     expect(afterManifest).toContain('reset_failed_user_managers')
     expect(main.indexOf('  write_manifest')).toBeGreaterThan(main.indexOf('install_browser || true'))
   })

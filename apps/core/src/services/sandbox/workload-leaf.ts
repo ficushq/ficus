@@ -60,7 +60,8 @@ const WORKLOAD_KILL_OOMD_INFERRED = 'oom-systemd-inferred'
  * - `ficus_workload_leaf NAME [PID]`: move PID (default: the calling
  *   (sub)shell) into leaf NAME. Never fails.
  * - `ficus_workload_place NAME [PID]`: the same, verified. Returns 0 when PID
- *   is in the leaf, else 1 with the reason in `ficus_workload_error`.
+ *   is in the leaf and the leaf has memory accounting, else 1 with the reason
+ *   in `ficus_workload_error`. Works in bash 3.2 (macOS), which has no $BASHPID.
  * - `ficus_workload_oom_kills NAME`: print the leaf's kernel OOM kill count (0
  *   when unknown), the baseline for `ficus_workload_kill_kind`.
  * - `ficus_workload_baseline NAME`: print kernel:oomd counts, leaving oomd empty if unavailable.
@@ -93,12 +94,17 @@ ficus_workload_leaf() {
 }
 ficus_workload_error=''
 ficus_workload_place() {
-  local dir pid="\${2:-$BASHPID}"
+  local dir pid
   ficus_workload_error=''
   if ! dir=$(ficus_workload_leaf_dir "$1"); then
     ficus_workload_error='this sandbox does not run commands in workload memory groups (a box provisioned before them, or a Docker, Kubernetes or host-runtime sandbox)'
     return 1
   fi
+  # The calling (sub)shell's pid. Not $BASHPID: bash 3.2 (macOS /bin/bash) has
+  # none, and under set -u reading it would end the caller. The command
+  # substitution's child execs sh, whose parent is the calling shell.
+  pid="\${2:-}"
+  [ -n "$pid" ] || pid=$(exec sh -c 'echo "$PPID"')
   if ! mkdir -p "$dir" 2>/dev/null; then
     ficus_workload_error="could not create the memory group $dir"
     return 1
@@ -109,6 +115,11 @@ ficus_workload_place() {
   fi
   if ! grep -qx "$pid" "$dir/cgroup.procs" 2>/dev/null; then
     ficus_workload_error="the process did not stay in the memory group $dir"
+    return 1
+  fi
+  # Placed, but without memory accounting a memory kill cannot be attributed to it.
+  if ! grep -qw memory "\${dir%/*}/cgroup.subtree_control" 2>/dev/null; then
+    ficus_workload_error="the memory controller is not enabled for workload memory groups, so a memory kill of this process cannot be told apart"
     return 1
   fi
   return 0

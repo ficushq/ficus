@@ -424,7 +424,10 @@ function printLocal(run: LocalDeployment, heading = `Local app ${run.name} ${run
   console.log(`  Mode: ${run.mode}`)
   if (run.logPath) console.log(`  Log path: ${run.logPath}`)
   console.log(`  Visibility: ${run.visibility}`)
-  if (run.lastStop) console.log(`  Last stop: ${run.lastStop.detail} (${run.lastStop.reason}, ${run.lastStop.at})`)
+  if (run.lastStop) {
+    const label = ['starting', 'running', 'restarting'].includes(run.status) ? 'Previous stop' : 'Last stop'
+    console.log(`  ${label}: ${run.lastStop.detail} (${run.lastStop.reason}, ${run.lastStop.at})`)
+  }
   if (run.memoryGroup?.state === 'isolated') console.log('  Memory group: isolated')
   else if (run.memoryGroup?.state === 'unavailable')
     console.log(`  Memory group: unavailable (${run.memoryGroup.detail ?? 'no reason reported'})`)

@@ -131,8 +131,9 @@ const TIMESTAMP = `date -u '+%Y-%m-%dT%H:%M:%SZ'`
  * Frameworks that save caches on SIGTERM (Next.js, Turbopack) get to finish.
  *
  * Record: when the app has ended the launcher writes {@link STOP_RECORD_FILE}
- * (`reason` stopped, oom-kernel, oom-systemd-confirmed, oom-systemd-inferred, signal or exited; `exitCode`;
- * `request`; `forced`; `grace`; `at`) and a `[ficus]` line to the log, then `exitCode`.
+ * (`reason` stopped, stopped-unrequested, oom-kernel, oom-systemd-confirmed,
+ * oom-systemd-inferred, signal or exited; `exitCode`; `request`; `signal`;
+ * `forced`; `grace`; `at`) and a `[ficus]` line to the log, then `exitCode`.
  *
  * Its own output goes to the log file, never to the pane: tmux closes the pane
  * as soon as a session is killed, and a write to a closed pane would end it.
@@ -158,6 +159,7 @@ ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$$"
 job=''
 job_group=0
 stopping=0
+stop_signal=''
 forced=0
 job_alive() {
   [ -n "$job" ] || return 1
@@ -185,9 +187,12 @@ stop_job() {
 request_stop() {
   trap '' HUP INT TERM
   stopping=1
+  stop_signal=$1
   stop_job
 }
-trap request_stop HUP INT TERM
+trap 'request_stop HUP' HUP
+trap 'request_stop INT' INT
+trap 'request_stop TERM' TERM
 set -m
 (
   set +m
@@ -197,7 +202,7 @@ set -m
   else
     echo unplaced > "$dir/${MEMORY_BASELINE_FILE}"
     printf 'unavailable\\t%s\\n' "$ficus_workload_error" > "$dir/${MEMORY_GROUP_FILE}"
-    echo "[ficus] This app has no memory group of its own: $ficus_workload_error. A memory kill can then also stop its launcher, and why it stopped cannot be recorded."
+    echo "[ficus] This app has no memory group of its own: $ficus_workload_error. Why a memory kill stopped it may not be recorded."
   fi
   unset ${WORKLOAD_DIR_ENV}
   echo "[ficus] starting localDeployment $FICUS_LOCAL_DEPLOYMENT_ID on port $FICUS_LOCAL_DEPLOYMENT_PORT"
@@ -221,12 +226,20 @@ trap - HUP INT TERM
 kind=$(ficus_workload_kill_kind "$leaf" "$(cat "$dir/${MEMORY_BASELINE_FILE}" 2>/dev/null)" "$status")
 request=''
 if [ "$stopping" = 1 ]; then
-  reason=stopped
   request=$(head -c 64 "$dir/${STOP_REQUEST_FILE}" 2>/dev/null | tr -cd 'a-z-')
-  if [ "$forced" = 1 ]; then
-    echo "[ficus] Stopped\${request:+ ($request)}: the app did not exit within $grace seconds of SIGTERM, so it was force-killed."
+  if [ -n "$request" ]; then
+    reason=stopped
+    what="Stopped ($request)"
   else
-    echo "[ficus] Stopped\${request:+ ($request)}: the app exited after SIGTERM."
+    # Ficus writes its request before it signals: this SIG$stop_signal came from
+    # elsewhere (tmux kill-server, the box stopping, the tmux server ending).
+    reason=stopped-unrequested
+    what="Stopped by SIG$stop_signal, which Ficus did not send"
+  fi
+  if [ "$forced" = 1 ]; then
+    echo "[ficus] $what: the app did not exit within $grace seconds of SIGTERM, so it was force-killed."
+  else
+    echo "[ficus] $what: the app exited after SIGTERM."
   fi
 elif [ -n "$kind" ]; then
   reason=$kind
@@ -238,7 +251,7 @@ else
   reason=exited
   echo "[ficus] The app exited with status $status."
 fi
-printf 'reason=%s\\nexitCode=%s\\nrequest=%s\\nforced=%s\\ngrace=%s\\nat=%s\\n' "$reason" "$status" "$request" "$forced" "$grace" "$(${TIMESTAMP})" > "$dir/${STOP_RECORD_FILE}.tmp" && mv -f "$dir/${STOP_RECORD_FILE}.tmp" "$dir/${STOP_RECORD_FILE}"
+printf 'reason=%s\\nexitCode=%s\\nrequest=%s\\nsignal=%s\\nforced=%s\\ngrace=%s\\nat=%s\\n' "$reason" "$status" "$request" "$stop_signal" "$forced" "$grace" "$(${TIMESTAMP})" > "$dir/${STOP_RECORD_FILE}.tmp" && mv -f "$dir/${STOP_RECORD_FILE}.tmp" "$dir/${STOP_RECORD_FILE}"
 rmdir "$(ficus_workload_leaf_dir "$leaf")" 2>/dev/null || true
 set -e
 echo "$status" > "$dir/exitCode"
@@ -427,19 +440,20 @@ export class LocalDeploymentProcessSupervisor {
   /**
    * How a managed app's last run ended and its memory group, as its launcher
    * recorded them on the box. For a session found gone; null fields when the
-   * launcher left no record.
+   * launcher left no record. `signal` stops the box command (it bounds the read).
    */
   async readLocalDeploymentState(
     sandboxId: string,
-    localDeploymentId: string
+    localDeploymentId: string,
+    signal?: AbortSignal
   ): Promise<{ lastStop: LocalDeploymentLastStop | null; memoryGroup: LocalDeploymentMemoryGroup | null }> {
     const dir = localDeploymentDir(sandboxId, localDeploymentId)
     const output = (
-      await this.manager.exec(sandboxId, [
-        'bash',
-        '-lc',
-        `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${shellQuote(dir)}`,
-      ])
+      await this.manager.exec(
+        sandboxId,
+        ['bash', '-lc', `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${shellQuote(dir)}`],
+        signal ? { signal } : undefined
+      )
     ).toString()
     const record = parseStopRecordOutput(output)
     return { lastStop: record ? lastStopFromRecord(record) : null, memoryGroup: parseMemoryGroupOutput(output) }

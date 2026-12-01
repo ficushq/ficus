@@ -205,6 +205,11 @@ reply without the flag is still delivered and shown; it just leaves the tracked 
 The standing guidance lives in `config/agent-types/shared/assistant-task-reporting.md` and is
 included by the User Assistant and consultant types.
 
+The Assistant presents itself to the user as Ficus, but anything it or its background worker
+sends to another agent arrives under the user's account. `config/agent-types/shared/assistant-agent-messages.md`,
+included by `assistant` and `assistant-worker`, tells both not to introduce themselves or call
+themselves Ficus there, and to attribute the user's decisions and label their own findings instead.
+
 ## Processed versus seen
 
 Updates retain separate delivery, summary, and visibility facts:
@@ -262,7 +267,10 @@ pagination by sequence, plus `pendingInputs` for current unanswered task questio
 `assistant.activityChanged` WebSocket event (identifiers only) is delivered to the conversation
 owner alone, including on the collection topic. Push notifications go only to the owner and only
 for status-changing `needs-input`, `completed`, and `failed` reports on the current request; routine
-progress refreshes badges without a push. See [notifications](notifications.md).
+progress refreshes badges without a push. Direct APNs pushes carry a typed destination with the
+conversation ID, update message ID, and task ID when available. Managed and self-hosted relay
+pushes still carry the update message ID without the typed destination. See
+[Assistant push destination](notifications.md#assistant-push-destination).
 
 ## Upgrade behavior
 

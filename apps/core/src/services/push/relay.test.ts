@@ -153,3 +153,38 @@ test('sendRelayAlert posts to the resolved base URL, not the built-in default', 
   await sendRelayAlert(`ficus_prd_${'b'.repeat(43)}`, {}, { config: overriddenConfig, fetch: fetcher })
   expect(requestedUrl).toBe('https://relay.example/api/push-relay/send')
 })
+
+test('relay sends keep the legacy routing shape unless the receiver is explicitly updated', async () => {
+  const { assistantPushDestination, relayRoutingSchema, relaySendSchema } = await import('@ficus/shared/push-relay')
+  // What a relay deployed before the Assistant destination validates with (strict, like today's).
+  const legacyRoutingSchema = relayRoutingSchema.omit({
+    destination: true,
+    destinationVersion: true,
+    assistantConversationId: true,
+    assistantTaskId: true,
+  })
+  const legacySendSchema = relaySendSchema.extend({ routing: legacyRoutingSchema })
+  const bodies: unknown[] = []
+  const fetcher = (async (_url, init) => {
+    bodies.push(JSON.parse(String(init.body)))
+    return Response.json({ accepted: true })
+  }) as (url: string, init: RequestInit) => Promise<Response>
+  const messageId = randomUUID()
+  const destination = assistantPushDestination(randomUUID(), randomUUID())
+  const routing = { eventType: 'message', messageId, ...destination }
+
+  await sendRelayAlert(`ficus_prd_${'b'.repeat(43)}`, routing, { config, fetch: fetcher })
+  await sendRelayAlert(`ficus_prd_${'b'.repeat(43)}`, routing, {
+    config,
+    fetch: fetcher,
+    receiver: 'assistant-destination-v1',
+  })
+
+  const [legacy, updated] = bodies as Array<{ routing: Record<string, unknown> }>
+  expect(legacy.routing).toEqual({ eventType: 'message', messageId })
+  expect(legacySendSchema.safeParse(legacy).success).toBe(true)
+  expect(relaySendSchema.safeParse(legacy).success).toBe(true)
+  expect(updated.routing).toEqual({ eventType: 'message', messageId, ...destination })
+  expect(relaySendSchema.safeParse(updated).success).toBe(true)
+  expect(legacySendSchema.safeParse(updated).success).toBe(false)
+})

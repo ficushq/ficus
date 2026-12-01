@@ -257,6 +257,55 @@ PY
   echo "PASS delegated workload cgroups: $manager manager"
 }
 
+# systemd-oomd can kill docker.service alone: its cgroup holds rootlesskit,
+# dockerd, containerd and the shims, while payloads live in sibling scopes and
+# survive. The user manager restarts Docker into a new rootless namespace that
+# cannot stop a payload running as a non-root container user, and without the
+# provisioned ExecStartPre recovery its next start fails with "container with
+# given ID already exists" (2026-11-30). Kill exactly that cgroup, as oomd
+# does, and require Docker's own restart policy to bring the container back.
+assert_killed_daemon_recovery() {
+  local kept idle kept_pid idle_pid daemon daemon_cg state
+  # The hook runs the installed copy, as bootstrap.sh installs it on a host.
+  install -D -m 0755 "$TARGET" /opt/ficus/bin/box-provision.sh
+  # Tiny sleeping payloads with no network and a hard lifetime; one keeps a
+  # restart policy, the other has none and must stay stopped.
+  kept="$(docker_box run -d --name killed-daemon-kept --network=none --restart=unless-stopped \
+    --user 65534:65534 busybox:1.37.0 sleep 300)"
+  idle="$(docker_box run -d --name killed-daemon-idle --network=none --restart=no \
+    --user 65534:65534 busybox:1.37.0 sleep 300)"
+  kept_pid="$(docker_box inspect -f '{{.State.Pid}}' "$kept")"
+  idle_pid="$(docker_box inspect -f '{{.State.Pid}}' "$idle")"
+  daemon="$(userctl show -p MainPID --value docker.service)"
+  daemon_cg="$(userctl show -p ControlGroup --value docker.service)"
+  check 'Docker service cgroup is in the box Docker slice' \
+    "$daemon_cg" "$parent/user@$uid.service/ficus.slice/ficus-docker.slice/docker.service"
+  printf 1 >"/sys/fs/cgroup$daemon_cg/cgroup.kill"
+  # The orphan state this phase is about: daemon gone, payloads still alive.
+  check 'payload outlives the killed daemon' "$(kill -0 "$kept_pid" 2>/dev/null && echo alive)" alive
+  for _ in $(seq 1 120); do
+    if [ "$(userctl show -p ActiveState --value docker.service)" = active ] &&
+      [ "$(userctl show -p MainPID --value docker.service)" != "$daemon" ] &&
+      [ "$(docker_box inspect -f '{{.State.Running}}' "$kept" 2>/dev/null)" = true ]; then
+      break
+    fi
+    sleep 1
+  done
+  check 'Docker restarted after the kill' "$(userctl show -p ActiveState --value docker.service)" active
+  state="$(docker_box inspect -f '{{.State.Running}} {{.State.Error}}' "$kept")"
+  check 'restart-policy container runs again' "$state" 'true '
+  check 'its orphaned predecessor was stopped' "$(kill -0 "$kept_pid" 2>/dev/null && echo alive || echo gone)" gone
+  check 'no restart policy: orphan stopped too' "$(kill -0 "$idle_pid" 2>/dev/null && echo alive || echo gone)" gone
+  check 'no restart policy: not started by recovery' "$(docker_box inspect -f '{{.State.Running}}' "$idle")" false
+  docker_box start "$idle" >/dev/null
+  check 'no restart policy: starts again on request' "$(docker_box inspect -f '{{.State.Running}}' "$idle")" true
+  check 'recovery stopped both orphans' \
+    "$(timeout --kill-after=2s 5s journalctl --no-pager --boot --output=cat "_UID=$uid" _SYSTEMD_USER_UNIT=docker.service |
+      grep -c 'docker recovery: stopping orphaned container')" 2
+  docker_box rm --force "$kept" "$idle" >/dev/null
+  echo 'PASS killed-daemon recovery'
+}
+
 provision
 assert_delegated_workloads system
 assert_delegated_workloads user
@@ -284,5 +333,7 @@ timeout --kill-after=5s 20s loginctl disable-linger "$BOX"
 timeout --kill-after=5s 20s systemctl stop "user@$uid.service"
 provision
 assert_workload manager-recreation
+assert_killed_daemon_recovery
 printf '2 delegated workload phases passed\n'
+printf '1 killed-daemon recovery phase passed\n'
 printf '5 real rootless containment phases passed\n'

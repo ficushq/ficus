@@ -304,6 +304,8 @@ export type EventMap = {
     squadId?: string
     /** Server-derived: a saved Assistant update that is push-eligible (actionable, current, status-changing). */
     assistantPush?: true
+    /** Server-derived, only beside `assistantPush`: the task the update was attributed to. */
+    assistantTaskId?: string
   }
   'inbox.messageRead': { messageId: string; recipientType: InboxRecipientType; recipientId: string }
   'inbox.allRead': { recipientType: InboxRecipientType; recipientId: string }

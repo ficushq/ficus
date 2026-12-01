@@ -18,6 +18,7 @@ test('rootless box runtime proof runs on a disposable systemd VM in normal PR CI
   expect(run).toContain('scripts/machine/box-cgroup.integration.sh')
   expect(run).toContain('timeout --kill-after=90s 10m')
   expect(run).toContain("grep -Fxq '5 real rootless containment phases passed'")
+  expect(run).toContain("grep -Fxq '1 killed-daemon recovery phase passed'")
   expect(run.slice(run.indexOf('out=$(sudo'), run.indexOf('|| status=$?'))).not.toContain('GITHUB_STEP_SUMMARY')
   expect(run).not.toMatch(/sysctl.*(?:unprivileged_userns|apparmor)|continue-on-error|workflow_dispatch/)
 })
@@ -125,6 +126,22 @@ test('real provision keeps bounded tracing and original five-phase acceptance', 
     expect(fixture).toContain(`assert_workload ${phase}`)
   }
   expect(fixture).toContain("printf '5 real rootless containment phases passed\\n'")
+})
+
+test('real provision proves recovery after only the Docker service is killed', () => {
+  const fixture = readFileSync(resolve(root, 'scripts/machine/box-cgroup.integration.sh'), 'utf8')
+  const phase = fixture.slice(fixture.indexOf('assert_killed_daemon_recovery() {'), fixture.indexOf('\nprovision\n'))
+  // The kill hits exactly docker.service's cgroup, as systemd-oomd does, while
+  // the non-root payloads survive in their scopes.
+  expect(phase).toContain('printf 1 >"/sys/fs/cgroup$daemon_cg/cgroup.kill"')
+  expect(phase).toContain('--user 65534:65534')
+  expect(phase).toContain("check 'payload outlives the killed daemon'")
+  expect(phase).toContain("check 'restart-policy container runs again'")
+  expect(phase).toContain("check 'no restart policy: not started by recovery'")
+  expect(phase).toContain('install -D -m 0755 "$TARGET" /opt/ficus/bin/box-provision.sh')
+  expect(phase).toContain('docker_box rm --force "$kept" "$idle"')
+  expect(fixture).toContain('\nassert_killed_daemon_recovery\n')
+  expect(fixture).toContain("printf '1 killed-daemon recovery phase passed\\n'")
 })
 
 for (const failure of ['lock', 'timeout'] as const) {

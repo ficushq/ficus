@@ -42,6 +42,8 @@ export interface AssistantActivityInvalidation {
   recipientId: string
   /** Present only for incoming updates; outgoing requests never push. */
   update?: AssistantNotificationDecision
+  /** Task an incoming update was attributed to, when any; a push destination hint. */
+  taskId?: string | null
 }
 
 type InboxRow = typeof inbox.$inferSelect
@@ -239,5 +241,5 @@ async function projectIncomingUpdate(tx: AssistantActivityTransaction, message: 
     processedAt: isRoutineAssistantUpdate({ taskId, reportedStatus }) ? message.createdAt : null,
     createdAt: message.createdAt,
   })
-  return { row: message, invalidation: { conversationId, recipientId: message.recipientId, update: decision } }
+  return { row: message, invalidation: { conversationId, recipientId: message.recipientId, update: decision, taskId } }
 }

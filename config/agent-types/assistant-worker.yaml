@@ -9,6 +9,7 @@ includes:
   - readable-text
   - rules
   - public-text
+  - assistant-agent-messages
   - recovery-waits
   - subagents
   - assistant-task-reporting
