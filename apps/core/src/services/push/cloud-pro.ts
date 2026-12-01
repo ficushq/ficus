@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { relayRoutingSchema, pushAlertText, type RelayRouting } from '@ficus/shared/push-relay'
-import { sanitizeRelayRouting } from './routing'
+import { sanitizeRelayRouting, type RelayReceiver } from './routing'
 import { platformRequest } from '../platform/instance-client'
 import { isPlatformManaged } from '../secrets/managed'
 import { sendApnsNotification, type ApnsEnvironment } from './apns'
@@ -63,6 +63,8 @@ export async function sendManagedCloudAlert(
     environment: ApnsEnvironment
     platform?: 'ios' | 'android'
     routing: RelayRouting
+    /** Schema the managed relay validates with; defaults to the legacy shape. */
+    receiver?: RelayReceiver
   },
   deps = { request: platformRequest, send: sendApnsNotification }
 ) {
@@ -76,7 +78,7 @@ export async function sendManagedCloudAlert(
       bindingToken: input.bindingToken,
       eventId: randomUUID(),
       // Field by field, like the relay path: one rejected field must not drop the whole alert.
-      routing: sanitizeRelayRouting(input.routing),
+      routing: sanitizeRelayRouting(input.routing, input.receiver),
     },
     schema: admissionSchema,
   })

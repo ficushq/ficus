@@ -267,7 +267,10 @@ pagination by sequence, plus `pendingInputs` for current unanswered task questio
 `assistant.activityChanged` WebSocket event (identifiers only) is delivered to the conversation
 owner alone, including on the collection topic. Push notifications go only to the owner and only
 for status-changing `needs-input`, `completed`, and `failed` reports on the current request; routine
-progress refreshes badges without a push. See [notifications](notifications.md).
+progress refreshes badges without a push. Direct APNs pushes carry a typed destination with the
+conversation ID, update message ID, and task ID when available. Managed and self-hosted relay
+pushes still carry the update message ID without the typed destination. See
+[Assistant push destination](notifications.md#assistant-push-destination).
 
 ## Upgrade behavior
 
