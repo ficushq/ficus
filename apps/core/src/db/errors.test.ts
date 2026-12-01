@@ -1,6 +1,13 @@
 import { expect, test } from 'bun:test'
 import { DrizzleQueryError } from 'drizzle-orm/errors'
-import { getPostgresError, hasErrorCode, publicErrorMessage } from './errors'
+import {
+  describeDatabaseError,
+  describeFailure,
+  getPostgresError,
+  hasErrorCode,
+  isDeadlockError,
+  publicErrorMessage,
+} from './errors'
 
 test('reads only bounded PostgreSQL codes and constraint names from driver causes', () => {
   const driver = Object.assign(new Error('private'), { code: '23505', constraint_name: 'machines_name_unique' })
@@ -69,4 +76,33 @@ test('non-Error query strings and copied error records are safe without changing
 
 test('keeps an empty ordinary Error message unchanged', () => {
   expect(publicErrorMessage(new Error())).toBe('')
+})
+
+test('describes the driver cause behind a query wrapper without its SQL, parameters or server text', () => {
+  const driver = Object.assign(new Error('deadlock detected PRIVATE_SERVER_TEXT'), {
+    code: '40P01',
+    detail: 'Process 1 waits for ShareLock PRIVATE_DETAIL',
+  })
+  const query = new DrizzleQueryError('update "agents" set PRIVATE_SQL', ['PRIVATE_PARAM'], driver)
+  expect(describeDatabaseError(query)).toBe('SQLSTATE 40P01 deadlock_detected')
+  const text = describeFailure(new Error('outer', { cause: query }))
+  expect(text).toBe('Database query failed (SQLSTATE 40P01 deadlock_detected)')
+  expect(text).not.toContain('PRIVATE')
+  expect(isDeadlockError(query)).toBe(true)
+  expect(isDeadlockError(new DrizzleQueryError('q', [], Object.assign(new Error('x'), { code: '23505' })))).toBe(false)
+})
+
+test('names constraints, unknown SQLSTATEs and transport codes, and nothing else', () => {
+  const unique = Object.assign(new Error('private'), { code: '23505', constraint_name: 'agents_pkey' })
+  expect(describeDatabaseError(new DrizzleQueryError('q', ['v'], unique))).toBe(
+    'SQLSTATE 23505 unique_violation constraint agents_pkey'
+  )
+  expect(describeDatabaseError({ code: 'XX000' })).toBe('SQLSTATE XX000')
+  const teardown = Object.assign(new Error('private'), { code: 'CONNECTION_DESTROYED' })
+  expect(describeFailure(new DrizzleQueryError('q', ['v'], teardown))).toBe(
+    'Database query failed (driver CONNECTION_DESTROYED)'
+  )
+  expect(describeDatabaseError({ code: 'private-code' })).toBeUndefined()
+  expect(describeDatabaseError(new Error('plain'))).toBeUndefined()
+  expect(describeFailure(new Error('Controlled error'))).toBe('Controlled error')
 })

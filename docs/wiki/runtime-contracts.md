@@ -48,6 +48,14 @@ Platform callers renew their lease, verify returned ownership and expiry, and fa
 
 Source: [maintenance store](../../apps/core/src/services/maintenance/store.ts), [pickup](../../apps/core/src/services/execution/pickup.ts), [worker controller](../../apps/core/src/services/maintenance/worker-controller.ts), platform lease helper. The original pause handoff predates the current database singleton and admission machinery; its suggested settings-table implementation is historical.
 
+## Execution settlement lock order
+
+Every execution transition except the pickup claim takes the per-agent queue lock (`acquireAgentQueueLock`) right after the maintenance lock and before it writes the execution row, its admission reservation and finally the agent row. Producers (message sends, inbox and CI delivery, resume, pickup, dormancy) take the same lock before they lock the agent row, and some of them then lock the reservation, so the queue lock is what keeps settlement out of that reverse order. Without it a message sent to an agent as its turn ended deadlocked with the turn's settlement, and Postgres aborted the settlement on its final `update "agents" set "status" = 'idle'`. A transition the database still aborts as a deadlock victim (SQLSTATE 40P01, rolled back in full) is retried up to three attempts, with a warning per retry; any other database error fails the transition as before. Code that holds the queue lock in an open transaction must not call an execution transition, which opens its own transaction and would wait on that lock.
+
+Failure text recorded on an execution and shown in chat never includes a query's SQL or parameters. `describeFailure` in `apps/core/src/db/errors.ts` gives `Database query failed` plus the SQLSTATE and its condition name, a constraint name, or the driver's transport code.
+
+Source: [Execution.transitionTo](../../apps/core/src/entities/Execution.ts), [agent admission](../../apps/core/src/services/execution/agent-admission.ts), [database errors](../../apps/core/src/db/errors.ts).
+
 ## Updating the control plane
 
 Build and preflight the candidate before draining or restarting the service that supplies the operator's UI. A failed build/preflight must leave the active release untouched. Freeze the target SHA, persist attempt state, and run update reconciliation through the independent update runner so a service restart does not erase the operation.

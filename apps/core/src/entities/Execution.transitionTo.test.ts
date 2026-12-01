@@ -6,7 +6,7 @@ maintenanceBeforeAll(async () => (releaseMaintenanceIsolation = await acquireMai
 maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 
 import { describe, it, expect, beforeEach, afterEach, setSystemTime, spyOn } from 'bun:test'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { AgentStatus } from '@ficus/shared'
 import { db } from '../db'
 import {
@@ -24,6 +24,7 @@ import { Execution } from './Execution'
 import { VmProvisionFailedError } from '../services/sandbox/vm/provision-flight'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { concurrencyLimiter } from '../services/execution/concurrency-limiter-instance'
+import { createPostgresConnection, getConnectionString } from '../db/connection'
 
 describe('Execution.transitionTo', () => {
   let testPrefix: string
@@ -986,5 +987,120 @@ describe('Execution.transitionTo', () => {
       unsub()
       expect(events.length).toBe(1)
     })
+  })
+
+  // The production failure: a finished turn's settlement (execution row, then its
+  // admission reservation, then the agent row) deadlocked with a transaction that
+  // locks the agent row and then that reservation, as Agent.sendMessage does for
+  // a running agent. Postgres aborted settlement on its last statement,
+  // `update "agents" set "status" = 'idle'`, and the turn was reported failed.
+  describe('settlement against agent-row-first transactions', () => {
+    /** Backends of this test database that are waiting for a lock. */
+    const lockWaiters = async () => {
+      const result = await db.execute<{ waiting: number }>(
+        sql`select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`
+      )
+      return Number([...result][0]?.waiting ?? 0)
+    }
+    const waitForLockWaiters = async (count: number) => {
+      const deadline = Date.now() + 10_000
+      while ((await lockWaiters()) < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} lock waiter(s)`)
+        await Bun.sleep(20)
+      }
+    }
+    /** A gate the test opens to let a parked transaction continue. */
+    const gate = () => {
+      let open!: () => void
+      const opened = new Promise<void>((resolve) => (open = resolve))
+      return { open, opened }
+    }
+
+    let outside: ReturnType<typeof createPostgresConnection>
+    beforeEach(() => {
+      // Its own connection: the main test pool has 4, and settlement, the
+      // producer and the lock-wait probe need theirs.
+      outside = createPostgresConnection(getConnectionString(), { max: 1, onnotice: () => {} })
+    })
+    afterEach(async () => {
+      await db.delete(executionAdmissionReservations).where(eq(executionAdmissionReservations.agentId, testAgentId))
+      await outside.end({ timeout: 5 })
+    })
+
+    const runningExecution = async () => {
+      const execution = await testAgent.queueExecution({ message: 'finish the turn' })
+      expect(await execution.start()).toBe(true)
+      await testAgent.reload()
+      expect(testAgent.status).toBe('active')
+      return execution
+    }
+
+    it('retries a settlement that Postgres aborts as a deadlock victim on the final agent idle write', async () => {
+      const execution = await runningExecution()
+      const agentLocked = gate()
+      const settlementWaiting = gate()
+
+      // Holds the agent row, then asks for the reservation settlement holds.
+      const agentFirst = outside.begin(async (tx) => {
+        await tx`select id from agents where id = ${testAgentId} for update`
+        agentLocked.open()
+        await settlementWaiting.opened
+        await tx`select execution_id from execution_admission_reservations where execution_id = ${execution.id} for update`
+      })
+      await agentLocked.opened
+
+      // Settlement locks the execution and reservation, then waits for the agent row.
+      const settlement = execution.complete()
+      await waitForLockWaiters(1)
+      // Close the cycle. Settlement has waited longest, so its deadlock check runs
+      // first and Postgres aborts it on `update "agents" set "status" = 'idle'`.
+      settlementWaiting.open()
+
+      await agentFirst
+      await settlement
+
+      // Without the retry settlement rejects with SQLSTATE 40P01. The agent-first
+      // transaction only gets the reservation once settlement has rolled back, so
+      // its success shows the deadlock happened and settlement was the victim.
+      const after = await Execution.mustFind(execution.id)
+      expect(after.status).toBe('completed')
+      expect((await Agent.mustFind(testAgentId)).status).toBe('idle')
+    }, 20_000)
+
+    it('serializes a message send to the running agent behind its settlement instead of deadlocking', async () => {
+      const execution = await runningExecution()
+      const reservationHeld = gate()
+      const release = gate()
+
+      // Parks the reservation so settlement and the send both queue on their locks.
+      const holder = outside.begin(async (tx) => {
+        await tx`select execution_id from execution_admission_reservations where execution_id = ${execution.id} for update`
+        reservationHeld.open()
+        await release.opened
+      })
+      await reservationHeld.opened
+
+      const settlement = execution.complete()
+      await waitForLockWaiters(1)
+      const send = testAgent.sendMessage('a message that arrives as the turn ends', { deliveryMode: 'follow-up' })
+      await waitForLockWaiters(2)
+      release.open()
+      await holder
+
+      // Before settlement took the agent queue lock, the send held the agent row
+      // while waiting for the reservation, settlement then waited for the agent
+      // row, and Postgres aborted the send (the longer waiter) with 40P01.
+      const [sent] = await Promise.allSettled([send, settlement])
+      expect(sent.status).toBe('fulfilled')
+      await settlement
+      expect((await Execution.mustFind(execution.id)).status).toBe('completed')
+      // Settlement committed first, so the send found no running execution and queued a new one.
+      const queued = await db
+        .select({ status: executions.status })
+        .from(executions)
+        .where(and(eq(executions.agentId, testAgentId), eq(executions.status, 'queued')))
+      expect(queued).toHaveLength(1)
+    }, 20_000)
   })
 })

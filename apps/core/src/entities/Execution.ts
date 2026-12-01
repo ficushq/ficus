@@ -51,7 +51,8 @@ import {
   capacityRefusalDetails,
   capacityWaitFailureNotice,
 } from '../services/execution/startup-retry'
-import { restoreQueueOwnedAdmission } from '../services/execution/agent-admission'
+import { acquireAgentQueueLock, restoreQueueOwnedAdmission } from '../services/execution/agent-admission'
+import { describeDatabaseError, isDeadlockError } from '../db/errors'
 import { maintenanceStore } from '../services/maintenance/store'
 import {
   computeProvisionRecoveryTiming,
@@ -59,6 +60,15 @@ import {
 } from '../services/sandbox/k8s/provision-recovery-store'
 
 const log = createLogger('execution')
+
+/**
+ * Attempts a non-start transition transaction gets when Postgres picks it as a
+ * deadlock victim. A victim is rolled back in full, so running it again is the
+ * same transition, still fenced by its own CAS predicates. Settlement takes the
+ * agent queue lock to stay out of the known agent-row-first cycles; this covers
+ * one that some other path still forms, and logs each retry so it stays visible.
+ */
+export const TRANSITION_DEADLOCK_ATTEMPTS = 3
 
 // Forward declaration to avoid circular import at module load time
 import type { Agent } from './Agent'
@@ -518,14 +528,22 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
 
     let result: ExecutionRow | typeof GUARD_REFUSED | typeof IDEMPOTENT_SUCCESS | null
     try {
-      result = await db.transaction(
-        async (tx): Promise<ExecutionRow | typeof GUARD_REFUSED | typeof IDEMPOTENT_SUCCESS | null> => {
+      result = await this.retryTransitionOnDeadlock(outcome.kind, () =>
+        db.transaction(async (tx): Promise<ExecutionRow | typeof GUARD_REFUSED | typeof IDEMPOTENT_SUCCESS | null> => {
           let row: ExecutionRow | undefined
           const settlesAdmission =
             outcome.kind === 'requeued' ||
             ['completed', 'failed', 'stopped', 'force-stopped', 'superseded'].includes(outcome.kind)
           if (settlesAdmission)
             await tx.execute(sql`SELECT id FROM instance_maintenance_state WHERE id = 'global' FOR SHARE`)
+          // Every producer (message send, inbox and CI delivery, resume, pickup)
+          // takes this lock before it locks the agent row and then this
+          // execution's admission reservation. Settlement locks the execution
+          // and the reservation before the agent row, so without the lock the
+          // two orders deadlock and Postgres aborts one side; when settlement
+          // is the victim, a finished turn fails on its final idle write.
+          // 'started' takes it inside pickup's startGuard, after maintenance.
+          if (outcome.kind !== 'started') await acquireAgentQueueLock(tx, this.agentId)
 
           if (outcome.kind === 'waiting-sandbox') {
             // Execution is always the first lock/CAS in every recovery transition.
@@ -938,7 +956,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
           }
 
           return row
-        }
+        })
       )
     } catch (error) {
       if (
@@ -1019,6 +1037,25 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     if (SLOT_RELEASING_KINDS.has(outcome.kind)) await releaseProviderSlot(this.id)
 
     return true
+  }
+
+  /**
+   * Run one transition transaction, again when Postgres aborts it as a deadlock
+   * victim (up to {@link TRANSITION_DEADLOCK_ATTEMPTS} attempts). 'started' is
+   * never retried: its caller's startGuard and afterStarted record state outside
+   * the transaction.
+   */
+  private async retryTransitionOnDeadlock<T>(kind: TransitionOutcome['kind'], run: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await run()
+      } catch (error) {
+        if (kind === 'started' || attempt >= TRANSITION_DEADLOCK_ATTEMPTS || !isDeadlockError(error)) throw error
+        log.warn(
+          `Execution ${this.id} '${kind}' transition was a deadlock victim (${describeDatabaseError(error)}); retrying (attempt ${attempt + 1} of ${TRANSITION_DEADLOCK_ATTEMPTS})`
+        )
+      }
+    }
   }
 
   /**
