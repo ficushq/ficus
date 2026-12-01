@@ -15,7 +15,9 @@ import {
 } from './local-deployment-service'
 import {
   LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS,
+  hasRestartDeferral,
   lostSessionStop,
+  withoutRestartDeferral,
   type SandboxStopRequest,
 } from './local-deployment-stop-reason'
 import { ensureSquadSandbox } from '../sandbox/ensure'
@@ -527,7 +529,13 @@ async function restartManagedLocalDeploymentOnce(
         keepSandboxAlive: true,
         processId,
         restartCount: current.restartCount + (opts.initial ? 0 : 1),
-        ...(launched.previousStop ? { lastStop: launched.previousStop } : {}),
+        // A launch that found no session to stop records no stop: still take off an overload
+        // deferral note (or a note-only entry), since the restart it was holding off happened.
+        ...(launched.previousStop
+          ? { lastStop: launched.previousStop }
+          : hasRestartDeferral(current.lastStop)
+            ? { lastStop: withoutRestartDeferral(current.lastStop) }
+            : {}),
         // Not reported in time: clear the previous launch's, so it is never shown for this one.
         memoryGroup: launched.memoryGroup ?? null,
       },

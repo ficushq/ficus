@@ -3,9 +3,14 @@ import { eq, like } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
 import type { LocalDeployment, SandboxPressure } from '@ficus/shared'
-import { db, squads, localDeployments } from '../../db'
+import { db, squads, localDeployments, withDedicatedDbTransaction } from '../../db'
 import { Squad } from '../../entities/Squad'
-import { createLocalDeployment, getLocalDeployment, updateLocalDeploymentRecord } from './local-deployment-service'
+import {
+  createLocalDeployment,
+  getLocalDeployment,
+  rewriteLocalDeploymentLastStop,
+  updateLocalDeploymentRecord,
+} from './local-deployment-service'
 import {
   configureLocalDeploymentHealthDependencies,
   refreshLocalDeploymentHealth,
@@ -142,6 +147,44 @@ describe('local deployment health poller', () => {
     expect(restarts.sort()).toEqual([created.id, other.id].sort())
     expect((await getLocalDeployment(created.id))?.lastStop).toEqual(oom)
     expect((await getLocalDeployment(other.id))?.lastStop).toBeNull()
+  })
+
+  it('never writes a deferral note over a newer stop, even one with the same reason and sentence', async () => {
+    const squad = await createTestSquad('deferral-cas')
+    const created = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
+    const older = {
+      reason: 'oom_kernel' as const,
+      detail: 'Killed by the kernel OOM killer: the box reached its memory limit.',
+      exitCode: 137,
+      at: '2026-11-30T02:32:46.000Z',
+    }
+    await updateLocalDeploymentRecord(created.id, { status: 'crashed', lastStop: older })
+    const newerAt = '2026-11-30T03:00:00.000Z'
+    // The app is killed again, the same way, between the rewrite's read and its write: an
+    // uncommitted newer stop holds the row, and commits once the rewrite has read the older one.
+    let locked!: () => void
+    let readOlder!: () => void
+    const lockHeld = new Promise<void>((resolve) => (locked = resolve))
+    const olderRead = new Promise<void>((resolve) => (readOlder = resolve))
+    const newerStop = withDedicatedDbTransaction(async (tx) => {
+      await tx
+        .update(localDeployments)
+        .set({ lastStoppedAt: new Date(newerAt) })
+        .where(eq(localDeployments.id, created.id))
+      locked()
+      await olderRead
+    })
+    await lockHeld
+    const seen: string[] = []
+    await rewriteLocalDeploymentLastStop(created.id, (stop) => {
+      seen.push(stop!.at)
+      readOlder()
+      return { ...stop!, detail: `Restart deferred: box overloaded (deferral 1 of 4). ${stop!.detail}` }
+    })
+    await newerStop
+    // The first write lost to the newer stop and was redone on top of it, keeping its time.
+    expect(seen).toEqual([older.at, newerAt])
+    expect((await getLocalDeployment(created.id))?.lastStop?.at).toBe(newerAt)
   })
 
   it('automatically recovers after box loss and reconnect without an operator restart', async () => {

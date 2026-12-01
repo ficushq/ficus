@@ -564,7 +564,8 @@ export interface UpdateLocalDeploymentRecordInput {
   keepSandboxAlive?: boolean
   processId?: string | null
   restartCount?: number
-  lastStop?: LocalDeploymentLastStop
+  /** null clears it (a launch removing a restart deferral note that stood alone). */
+  lastStop?: LocalDeploymentLastStop | null
   /** null clears it (a launch that did not report its memory group in time). */
   memoryGroup?: LocalDeploymentMemoryGroup | null
 }
@@ -595,6 +596,8 @@ export async function recordLocalDeploymentStop(
   }
 }
 
+const CLEARED_LAST_STOP = { lastStopReason: null, lastStopDetail: null, lastExitCode: null, lastStoppedAt: null }
+
 /**
  * Rewrite the app's last stop from its current value (the health poller's
  * restart deferral note), without touching its lifecycle. The write only lands
@@ -618,9 +621,7 @@ export async function rewriteLocalDeploymentLastStop(
       const [row] = await db
         .update(localDeployments)
         .set({
-          ...(next
-            ? lastStopColumns(next)
-            : { lastStopReason: null, lastStopDetail: null, lastExitCode: null, lastStoppedAt: null }),
+          ...(next ? lastStopColumns(next) : CLEARED_LAST_STOP),
           updatedAt: new Date(),
         })
         .where(
@@ -632,6 +633,13 @@ export async function rewriteLocalDeploymentLastStop(
             current.lastStopDetail === null
               ? isNull(localDeployments.lastStopDetail)
               : eq(localDeployments.lastStopDetail, current.lastStopDetail),
+            // The time too: a newer stop can repeat the reason and sentence of the one read.
+            current.lastStoppedAt === null
+              ? isNull(localDeployments.lastStoppedAt)
+              : and(
+                  gte(localDeployments.lastStoppedAt, current.lastStoppedAt),
+                  lt(localDeployments.lastStoppedAt, new Date(current.lastStoppedAt.getTime() + 1))
+                ),
             ...(options.onlyLive ? [ne(localDeployments.status, 'stopped'), isNull(localDeployments.archivedAt)] : [])
           )
         )
@@ -682,6 +690,7 @@ export async function updateLocalDeploymentRecord(
     .set({
       ...lifecycle,
       ...(lastStop ? lastStopColumns(lastStop) : {}),
+      ...(lastStop === null ? CLEARED_LAST_STOP : {}),
       ...(memoryGroup ? memoryGroupColumns(memoryGroup) : {}),
       ...(memoryGroup === null ? { memoryGroup: null, memoryGroupDetail: null } : {}),
       updatedAt: new Date(),
