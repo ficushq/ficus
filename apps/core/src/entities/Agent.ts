@@ -35,6 +35,7 @@ import { AgentRunnerType } from './agent-runners/base'
 import { ARTIFACT_BUILDER_AGENT_TYPE_ID, ARTIFACT_BUILDER_RUNNER_TYPE } from './agent-runners/constants'
 import { generateAgentName } from '../lib/utils/agent-names'
 import { eventEmitter } from '../lib/infra/event-emitter'
+import { createLogger } from '../lib/infra/logger'
 import { AgentType } from './AgentType'
 import { requireAgentModelChain } from '../services/model-selection/agent-model-resolution'
 import { resolveAgentModel } from '../services/model-selection/agent-model-sources'
@@ -52,7 +53,7 @@ import {
   type AttachmentScope,
 } from '../services/attachments/agent-scope'
 import { BaseEntity } from './base'
-import { isKnownModelSpec, tryImageInputSupport, validateModelSpecList } from '../lib/utils/model-spec'
+import { isKnownModelSpec, tryImageInputSupport, usableModelSpecList } from '../lib/utils/model-spec'
 import { randomUUID, createHash } from 'crypto'
 import { chatSendRequestHashes } from '../services/agents/chat-send-request-hash'
 import { cacheAgentToken, getCachedAgentToken, removeCachedAgentToken } from '../services/rbac/token-cache'
@@ -155,6 +156,8 @@ import {
   type AgentRow,
   type ListAgentsFilters,
 } from './agent-queries'
+
+const modelLog = createLogger('agent-model')
 
 export type { AgentRow }
 
@@ -2401,10 +2404,17 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 // Helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * The chain a run uses: the override when set, else the agent type's chain, without entries the
+ * current catalog no longer knows. Skipped entries are logged; a chain with no usable entry throws
+ * with every entry and its reason. Saving a chain or override still rejects unknown models.
+ */
 export function composeAgentModelSpec(agentTypeModel: string, modelOverride?: string | null): string {
   const spec = modelOverride?.trim() || agentTypeModel
-  validateModelSpecList(spec)
-  return spec
+  const { chain, skipped } = usableModelSpecList(spec)
+  if (skipped.length > 0)
+    modelLog.warn('Skipping model chain entries the catalog does not know', { chain: spec, skipped })
+  return chain
 }
 
 /**

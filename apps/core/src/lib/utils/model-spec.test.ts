@@ -12,6 +12,7 @@ import {
   tryImageInputSupport,
   isKnownModelSpec,
   validateModelSpec,
+  usableModelSpecList,
   validateModelSpecList,
 } from './model-spec'
 
@@ -303,6 +304,35 @@ describe('model priority lists', () => {
 
     it('rejects when any candidate has an unknown model', () => {
       expect(() => validateModelSpecList('anthropic:not-a-real-model')).toThrow("Unknown model 'not-a-real-model'")
+    })
+  })
+
+  describe('usableModelSpecList', () => {
+    it('skips an entry the catalog no longer knows and keeps the usable ones in order', () => {
+      expect(
+        usableModelSpecList('anthropic:removed-model,anthropic:claude-sonnet-4-5:high,anthropic:claude-haiku-4-5')
+      ).toEqual({
+        chain: 'anthropic:claude-sonnet-4-5:high,anthropic:claude-haiku-4-5',
+        skipped: [
+          { spec: 'anthropic:removed-model', reason: "Unknown model 'removed-model' for provider 'anthropic'" },
+        ],
+      })
+    })
+
+    it('returns a fully known chain unchanged with nothing skipped', () => {
+      expect(usableModelSpecList('anthropic:claude-sonnet-4-5, zai:glm-5.2')).toEqual({
+        chain: 'anthropic:claude-sonnet-4-5,zai:glm-5.2',
+        skipped: [],
+      })
+    })
+
+    it('throws naming every unusable entry when nothing in the chain is usable', () => {
+      const spec = 'anthropic:removed-model,fake:other-model'
+      expect(() => usableModelSpecList(spec)).toThrow(
+        `No usable model in priority list '${spec}'. Unusable entries:\n` +
+          "  - anthropic:removed-model: Unknown model 'removed-model' for provider 'anthropic'\n" +
+          "  - fake:other-model: Unknown provider 'fake'"
+      )
     })
   })
 })

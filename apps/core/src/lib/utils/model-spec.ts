@@ -218,3 +218,37 @@ export function parseModelPriorityList(spec: string): ParsedModelSpec[] {
 export function validateModelSpecList(spec: string, dynamicCatalog?: DynamicModelCatalog): ParsedModelSpec[] {
   return splitModelPriorityList(spec).map((candidate) => validateModelSpec(candidate, dynamicCatalog))
 }
+
+/** A priority list entry the current catalog cannot use, with the validation error that says why. */
+export interface UnusableModelSpec {
+  spec: string
+  reason: string
+}
+
+/**
+ * Keep the entries of a stored priority list that the current catalog knows, instead of rejecting
+ * the whole list. A catalog update can remove a model after a chain naming it was saved; selection
+ * then skips that entry, so a run should too. Saving a chain still uses
+ * {@link validateModelSpecList}, which rejects any unknown entry.
+ * @throws if no entry is usable; the message names every entry and why it is unusable.
+ */
+export function usableModelSpecList(
+  spec: string,
+  dynamicCatalog: DynamicModelCatalog | undefined = tryGetModelRuntime()
+): { chain: string; skipped: UnusableModelSpec[] } {
+  const usable: string[] = []
+  const skipped: UnusableModelSpec[] = []
+  for (const candidate of splitModelPriorityList(spec)) {
+    try {
+      validateModelSpec(candidate, dynamicCatalog)
+      usable.push(candidate)
+    } catch (error) {
+      skipped.push({ spec: candidate, reason: error instanceof Error ? error.message : String(error) })
+    }
+  }
+  if (usable.length === 0) {
+    const lines = skipped.map((entry) => `  - ${entry.spec}: ${entry.reason}`)
+    throw new Error(`No usable model in priority list '${spec}'. Unusable entries:\n${lines.join('\n')}`)
+  }
+  return { chain: usable.join(','), skipped }
+}
