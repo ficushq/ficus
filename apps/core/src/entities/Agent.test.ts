@@ -410,6 +410,35 @@ describe('agents service', () => {
       expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5:low')
     })
 
+    it('skips an agent type chain entry the catalog no longer knows and logs it', async () => {
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId })
+      const warn = spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        expect(await agent.getEffectiveModelSpec('anthropic:removed-model,anthropic:claude-sonnet-4-5')).toBe(
+          'anthropic:claude-sonnet-4-5'
+        )
+        expect(warn.mock.calls.flat().map(String).join(' ')).toContain('Skipping model chain entries')
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
+    it('fails clearly when no entry of the agent type chain is known', async () => {
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId })
+      await expect(agent.getEffectiveModelSpec('anthropic:removed-model,anthropic:also-removed')).rejects.toThrow(
+        "No usable model in priority list 'anthropic:removed-model,anthropic:also-removed'. Unusable entries:\n" +
+          "  - anthropic:removed-model: Unknown model 'removed-model' for provider 'anthropic'\n" +
+          "  - anthropic:also-removed: Unknown model 'also-removed' for provider 'anthropic'"
+      )
+    })
+
+    it('still rejects an unknown model in a saved override', async () => {
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId })
+      await expect(
+        agent.update({ modelOverride: 'anthropic:removed-model,anthropic:claude-sonnet-4-5' })
+      ).rejects.toThrow("Unknown model 'removed-model'")
+    })
+
     it('rejects invalid model overrides', async () => {
       await expect(
         Agent.create({ agentTypeId: testAgentTypeId, modelOverride: 'unknown-provider:some-model' })
