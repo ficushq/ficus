@@ -3,7 +3,7 @@ import { InboxMessage } from '../../../entities/InboxMessage'
 import { deliverInboxMessagesToAgent } from '../../inbox/inboxDelivery'
 import { createLogger } from '../../../lib/infra/logger'
 import { ToolchainProvisioningError } from './provision'
-import type { ToolchainErrorCode } from './state'
+import { overloadSuffix, type ToolchainErrorCode } from './state'
 
 const log = createLogger('toolchain')
 
@@ -12,6 +12,8 @@ export interface ToolchainFailureNoticeInput {
   squadId: string
   desiredFingerprint: string
   errorCode: ToolchainErrorCode
+  /** Overload backoff deferrals that preceded the failure, when there were any. */
+  overloadDeferrals?: number
 }
 
 export interface ToolchainFailureNoticeDeps {
@@ -34,7 +36,13 @@ export function toolchainFailureNoticeKey(input: Pick<ToolchainFailureNoticeInpu
 export function renderToolchainFailureNotice(input: ToolchainFailureNoticeInput): string {
   const reason = new ToolchainProvisioningError(input.errorCode).message
   return [
-    `The managed toolchain for this squad failed to install on sandbox ${input.sandboxId}: ${reason} (${input.errorCode}).`,
+    `The managed toolchain for this squad failed to install on sandbox ${input.sandboxId}: ${reason} (${input.errorCode})${overloadSuffix(input.overloadDeferrals)}.`,
+    ...(input.overloadDeferrals
+      ? [
+          '',
+          'The box was overloaded when this check failed, so Ficus retried it before recording the failure. If the toolchain works once the box is quieter, find and stop what is overloading it, then apply the toolchain again.',
+        ]
+      : []),
     '',
     'Boxes that already had an activated toolchain keep running with it, so agents keep working, but tools added by this change (for example a newly attached integration CLI) are not available. Boxes with no previous toolchain cannot start agent work until the install succeeds.',
     '',
@@ -66,6 +74,7 @@ export async function notifyToolchainFailure(
         squadId: input.squadId,
         sandboxId: input.sandboxId,
         errorCode: input.errorCode,
+        ...(input.overloadDeferrals ? { overloadDeferrals: input.overloadDeferrals } : {}),
       },
     },
     toolchainFailureNoticeKey(input)

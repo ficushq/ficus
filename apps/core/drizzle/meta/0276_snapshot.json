@@ -1,5 +1,5 @@
 {
-  "id": "92b8e755-c691-4d88-88eb-0b1bff2d691b",
+  "id": "96d6b59d-4e9a-4a5c-a9c2-e8e773867ca6",
   "prevId": "ec16187f-e24a-437d-aed9-c47f8f56bdd5",
   "version": "7",
   "dialect": "postgresql",
@@ -12398,42 +12398,6 @@
           "notNull": true,
           "default": 0
         },
-        "last_stop_reason": {
-          "name": "last_stop_reason",
-          "type": "varchar(32)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_stop_detail": {
-          "name": "last_stop_detail",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_exit_code": {
-          "name": "last_exit_code",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "last_stopped_at": {
-          "name": "last_stopped_at",
-          "type": "timestamp",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "memory_group": {
-          "name": "memory_group",
-          "type": "varchar(16)",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "memory_group_detail": {
-          "name": "memory_group_detail",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "created_by_agent_id": {
           "name": "created_by_agent_id",
           "type": "uuid",
@@ -18270,6 +18234,12 @@
         },
         "exit_code": {
           "name": "exit_code",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "overload_deferrals": {
+          "name": "overload_deferrals",
           "type": "integer",
           "primaryKey": false,
           "notNull": false

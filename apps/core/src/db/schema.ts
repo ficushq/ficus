@@ -1073,6 +1073,8 @@ export const sandboxToolchainProvisions = pgTable(
       .notNull(),
     errorCode: varchar('error_code', { length: 64 }),
     exitCode: integer('exit_code'),
+    /** Overload backoff deferrals that preceded a recorded failure; null when there were none. */
+    overloadDeferrals: integer('overload_deferrals'),
     startedAt: timestamp('started_at'),
     updatedAt: timestamp('updated_at').notNull().defaultNow(),
     completedAt: timestamp('completed_at'),

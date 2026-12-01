@@ -7,6 +7,13 @@ import { fingerprintToolchain, isEmptyToolchain, normalizeToolchain, renderManag
 import { TOOLCHAIN_STDENV_LOCK_KEY } from './lock-pin'
 import { buildVerifiedPin, checkStoredPin } from './lock-verify'
 import { DevboxLockCache } from '../../../entities/DevboxLockCache'
+import type { SandboxPressure } from '@ficus/shared'
+import {
+  describePressure,
+  OVERLOAD_BACKOFF_LOG_TAG,
+  OverloadBackoff,
+  type OverloadBackoffPolicy,
+} from '../overload-backoff'
 import {
   clearCurrentToolchainState,
   markActivationRequired,
@@ -15,6 +22,7 @@ import {
   markReady,
   markStage,
   readToolchainReconcileSnapshot,
+  overloadSuffix,
   withProvisionLease,
   type ToolchainErrorCode,
   type ToolchainReconcileSnapshot,
@@ -33,6 +41,11 @@ const SAFE_MESSAGES: Record<ToolchainErrorCode, string> = {
 }
 
 export class ToolchainAdapterError extends Error {
+  /** The readiness check that failed, for readiness failures and timeouts. */
+  readinessCheckId?: string
+  /** The box's pressure when a readiness check failed; undefined when it could not be read. */
+  pressure?: SandboxPressure
+
   constructor(
     readonly code: ToolchainErrorCode,
     readonly exitCode?: number,
@@ -60,7 +73,9 @@ export interface ToolchainProvisionDeps {
   markActivationRequired(input: StateKey): Promise<void>
   markStage(input: StateKey & { status: 'installing' | 'running_setup' }): Promise<void>
   markReady(input: StateKey): Promise<void>
-  markFailed(input: StateKey & { errorCode: ToolchainErrorCode; exitCode?: number }): Promise<void>
+  markFailed(
+    input: StateKey & { errorCode: ToolchainErrorCode; exitCode?: number; overloadDeferrals?: number }
+  ): Promise<void>
   clearState(sandboxId: string, squadId: string): Promise<void>
   withLease<T>(sandboxId: string, reconcile: () => Promise<T>): Promise<T>
   /** The squad's pinned devbox.lock for a fingerprint (see lock-pin.ts). */
@@ -77,7 +92,7 @@ export interface ToolchainProvisionDeps {
    * every failure; the implementation sends at most one notice per squad and
    * toolchain fingerprint. Optional so test doubles can leave it out.
    */
-  notifyFailure?(input: StateKey & { errorCode: ToolchainErrorCode }): Promise<void>
+  notifyFailure?(input: StateKey & { errorCode: ToolchainErrorCode; overloadDeferrals?: number }): Promise<void>
 }
 
 /**
@@ -177,7 +192,8 @@ async function reconcileLocked(
   opts: SandboxOptions,
   squadId: string,
   snapshot: ToolchainReconcileSnapshot,
-  deps: ToolchainProvisionDeps
+  deps: ToolchainProvisionDeps,
+  overload: ReadinessOverload
 ): Promise<void> {
   if (isClean(snapshot)) return
   const normalized = snapshot.config ? normalizeToolchain(snapshot.config) : undefined
@@ -234,25 +250,96 @@ async function reconcileLocked(
         deps.markStage({ ...stateKey, status }),
       loadPinnedLock,
       recordResolvedLock,
+      ...(overload.resuming
+        ? {
+            resumeAfterOverloadDeferral: true,
+            // A rerun after a deferral may not run past the episode window.
+            readinessTimeoutSeconds: Math.max(1, Math.floor(overload.backoff.remainingWindowMs(sandboxId) / 1000)),
+          }
+        : {}),
     })
+    overload.backoff.reset(sandboxId)
     if (configured) await deps.markReady(stateKey)
     else await deps.clearState(sandboxId, squadId)
   } catch (error) {
     const classified =
       error instanceof ToolchainAdapterError ? error : new ToolchainAdapterError('unknown', undefined, error)
+    const readiness = classified.code === 'readiness_failed' || classified.code === 'timeout'
+    let overloadDeferrals = overload.backoff.deferrals(sandboxId)
+    if (configured && readiness && classified.readinessCheckId !== undefined) {
+      const decision = overload.backoff.decide(sandboxId, classified.pressure)
+      if (decision.defer) {
+        // Not a recorded failure: the provision row keeps its current status,
+        // and the caller waits outside the provisioning lease before retrying.
+        log.warn(
+          `${OVERLOAD_BACKOFF_LOG_TAG} Deferring toolchain readiness failure (${classified.code}) of check ` +
+            `${classified.readinessCheckId} in ${sandboxId} because the box is overloaded ` +
+            `(${describePressure(classified.pressure)}); deferral ${decision.deferral} of ${decision.maxDeferrals}, ` +
+            `retrying in ${Math.round(decision.delayMs / 1000)}s. This is not a recorded toolchain failure.`
+        )
+        throw new ToolchainReadinessDeferredError(decision.delayMs)
+      }
+      if (decision.reason === 'budget_exhausted') overloadDeferrals = decision.deferrals
+    }
+    overload.backoff.reset(sandboxId)
+    const afterBackoff = overloadSuffix(overloadDeferrals)
     // The recorded state keeps only a safe code; the cause is what an operator
     // needs to tell an overloaded box from a broken toolchain.
-    log.warn(`Toolchain provisioning failed for ${sandboxId} (${classified.code})`, classified.cause ?? error)
-    await deps.markFailed({ ...stateKey, errorCode: classified.code, exitCode: classified.exitCode })
+    log.warn(
+      `${afterBackoff ? `${OVERLOAD_BACKOFF_LOG_TAG} ` : ''}Toolchain provisioning failed for ${sandboxId} ` +
+        `(${classified.code})${afterBackoff}${readiness ? ` (${describePressure(classified.pressure)})` : ''}`,
+      classified.cause ?? error
+    )
+    const recorded = { ...stateKey, errorCode: classified.code, ...(overloadDeferrals ? { overloadDeferrals } : {}) }
+    await deps.markFailed({ ...recorded, exitCode: classified.exitCode })
     if (configured) {
       // An install that fails in the background no longer fails anyone's turn,
       // so someone has to be told. Never let the notice mask the failure.
       await deps
-        .notifyFailure?.({ ...stateKey, errorCode: classified.code })
+        .notifyFailure?.(recorded)
         .catch((notifyError: unknown) => log.warn(`Toolchain failure notice for ${sandboxId} failed`, notifyError))
     }
     throw new ToolchainProvisioningError(classified.code)
   }
+}
+
+/**
+ * While the box reports overload, a failed or timed-out readiness check is
+ * not recorded as a failure at once. The reconcile ends without a recorded
+ * failure, the provisioner waits 15s, 30s and then 60s OUTSIDE its
+ * provisioning lease (which holds one of the process's few dedicated database
+ * connections), and then reconciles again. A retry reruns readiness and
+ * activation only, never the install or setup. The budget covers all checks
+ * of one sandbox together: at most three deferrals inside a three-minute
+ * window from the first one. A deferral whose retry would start after the
+ * window is refused, and a retry's readiness timeout is cut to what is left of
+ * the window. Once the budget is spent the failure is recorded with the
+ * number of deferrals that preceded it, so a broken toolchain still surfaces.
+ */
+export const TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY: OverloadBackoffPolicy = {
+  maxDeferrals: 3,
+  maxDeferralWindowMs: 3 * 60_000,
+  baseDelayMs: 15_000,
+  maxDelayMs: 60_000,
+}
+
+interface ReadinessOverload {
+  backoff: OverloadBackoff
+  /** Whether this reconcile retries readiness after a deferral. */
+  resuming: boolean
+}
+
+/** A readiness failure deferred for overload; the caller retries after `delayMs`, outside the lease. */
+export class ToolchainReadinessDeferredError extends Error {
+  constructor(readonly delayMs: number) {
+    super('Toolchain readiness deferred while the sandbox is overloaded')
+  }
+}
+
+export interface ToolchainProvisionerOptions {
+  readinessBackoffPolicy?: OverloadBackoffPolicy
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
 }
 
 export type ToolchainProvisioner = (
@@ -314,7 +401,14 @@ export const TOOLCHAIN_SETTLE_WAIT_MS = 30_000
 
 const INSTALLING_STATUSES = new Set<SandboxToolchainStatus>(['installing', 'running_setup'])
 
-export function createToolchainProvisioner(): ToolchainProvisionerHandle {
+export function createToolchainProvisioner(options: ToolchainProvisionerOptions = {}): ToolchainProvisionerHandle {
+  // Readiness overload episodes by sandbox; they outlive one reconcile so a
+  // retry after a deferral continues the same bounded budget.
+  const readinessBackoff = new OverloadBackoff(
+    options.readinessBackoffPolicy ?? TOOLCHAIN_READINESS_OVERLOAD_BACKOFF_POLICY,
+    options.now
+  )
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms))
   const queues = new KeyedSerialQueue()
   // At most one queued, not-yet-started reconcile per sandbox. Every queued
   // reconcile reads the latest declaration when it starts, so later callers
@@ -353,10 +447,22 @@ export function createToolchainProvisioner(): ToolchainProvisionerHandle {
         // Another process may already be installing under the lease; callers
         // that only want to settle should not wait for it.
         if (preflight.provision && INSTALLING_STATUSES.has(preflight.provision.status)) noteInstalling(sandboxId)
-        await deps.withLease(sandboxId, async () => {
-          const locked = await deps.readSnapshot(squadId, sandboxId)
-          await reconcileLocked(manager, sandboxId, opts, squadId, locked, observed)
-        })
+        for (let resuming = false; ; resuming = true) {
+          try {
+            await deps.withLease(sandboxId, async () => {
+              const locked = await deps.readSnapshot(squadId, sandboxId)
+              await reconcileLocked(manager, sandboxId, opts, squadId, locked, observed, {
+                backoff: readinessBackoff,
+                resuming,
+              })
+            })
+            return
+          } catch (error) {
+            if (!(error instanceof ToolchainReadinessDeferredError)) throw error
+            // Wait with the lease (and its dedicated database connection) released.
+            await sleep(error.delayMs)
+          }
+        }
       } finally {
         installing.delete(sandboxId)
       }
