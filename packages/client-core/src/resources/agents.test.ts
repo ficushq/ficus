@@ -311,6 +311,16 @@ describe('agentsResource message methods', () => {
     expect(calls[0].options).toMatchObject({ method: 'POST', body: { operation: 'follow-up' } })
   })
 
+  test('editMessage POSTs the edited text and image set to the message edit route', async () => {
+    const { t, calls } = mockTransport()
+    await agentsResource(t).editMessage('agt-1', 'msg-1', { content: 'fixed', imageIds: ['img-1'], clientId: 'c-1' })
+    expect(calls[0].path).toBe('/agents/agt-1/messages/msg-1/edit')
+    expect(calls[0].options).toMatchObject({
+      method: 'POST',
+      body: { content: 'fixed', imageIds: ['img-1'], clientId: 'c-1' },
+    })
+  })
+
   test('sendQueuedNow POSTs to /agents/:id/send-now', async () => {
     const { t, calls } = mockTransport()
     await agentsResource(t).sendQueuedNow('agt-1')

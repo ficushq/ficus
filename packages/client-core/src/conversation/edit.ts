@@ -1,0 +1,144 @@
+/**
+ * Editing the latest message, shared by web and mobile: which message may be edited, how replaced
+ * rows are recognized, and the composer's edit state.
+ *
+ * The server is the authority (`POST /api/agents/:id/messages/:messageId/edit` refuses anything
+ * else); these helpers decide only where the edit control is shown.
+ */
+import type { Message, MessageEditRequest } from '@ficus/shared'
+
+/** Whether an edit replaced `message`. Replaced rows stay stored but are hidden from chat history. */
+export function isReplacedMessage(message: Pick<Message, 'metadata'>): boolean {
+  return Boolean(message.metadata?.replacedAt)
+}
+
+/** The response groups of the turn `message` opened: `<execution>:session:<entry>:<n>`. */
+function replyGroupPrefix(message: Pick<Message, 'metadata'>): string | null {
+  const executionId = message.metadata?.executionId
+  const entryId = message.metadata?.sessionEntryId
+  return executionId && entryId ? `${executionId}:session:${entryId}:` : null
+}
+
+function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
+  return Boolean(
+    message.metadata?.streamGroupId?.startsWith(prefix) ||
+    message.metadata?.systemMessageKey?.startsWith(`compaction:${prefix}`)
+  )
+}
+
+/**
+ * The ID of the message `userId` may edit in this conversation, or null.
+ *
+ * Editable is the latest message the agent has received (queued messages do not count), when the
+ * user sent it in this chat and nothing but the agent's own reply followed it: no other person's
+ * message, inbox or monitor delivery, or system notice. `messages` is the loaded history in any
+ * order; replaced rows are ignored.
+ */
+export function editableMessageId(messages: readonly Message[], userId: string | null | undefined): string | null {
+  if (!userId) return null
+  const visible = messages
+    .filter((message) => !isReplacedMessage(message))
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+  let latest: Message | undefined
+  for (let index = visible.length - 1; index >= 0; index--) {
+    const message = visible[index]!
+    if (message.role !== 'human') continue
+    // Queued input follows whatever is edited, so it does not block an edit.
+    if (message.queued) continue
+    // The opening message of a turn that has not reached the agent yet: nothing is editable until it does.
+    if (message.pending) return null
+    latest = message
+    break
+  }
+  if (!latest) return null
+  if (latest.metadata?.source !== 'user_chat' || latest.metadata.sender?.userId !== userId) return null
+  if (!latest.metadata.consumedAt) return null
+  const prefix = replyGroupPrefix(latest)
+  if (!prefix) return null
+  const after = new Date(latest.createdAt).getTime()
+  const otherOutput = visible.some(
+    (message) =>
+      message.role === 'assistant' && new Date(message.createdAt).getTime() > after && !inReply(message, prefix)
+  )
+  return otherOutput ? null : latest.id
+}
+
+/** The image IDs stored on a message, in order. */
+export function messageImageIds(message: Pick<Message, 'metadata'>): string[] {
+  const ids = message.metadata?.imageIds
+  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : []
+}
+
+/** What the composer holds: text and attachments in the app's own attachment shape. */
+export interface ComposerDraft<Attachment> {
+  text: string
+  attachments: Attachment[]
+}
+
+/**
+ * The composer while it edits a message: which message, and the draft it held before, which
+ * cancelling restores.
+ */
+export interface ComposerMessageEdit<Attachment> {
+  messageId: string
+  /** The original text, to tell whether anything changed. */
+  originalText: string
+  /** The original image IDs, to tell whether anything changed. */
+  originalImageIds: string[]
+  previousDraft: ComposerDraft<Attachment>
+}
+
+/**
+ * Start editing `message`: the composer is filled with its text and its stored attachments (no
+ * re-upload; `toAttachment` turns each stored image ID into the app's attachment shape) and keeps
+ * the draft it held so cancel can put it back.
+ */
+export function beginComposerMessageEdit<Attachment>(
+  current: ComposerDraft<Attachment>,
+  message: Pick<Message, 'id' | 'content' | 'metadata'>,
+  toAttachment: (imageId: string) => Attachment
+): { edit: ComposerMessageEdit<Attachment>; draft: ComposerDraft<Attachment> } {
+  const imageIds = messageImageIds(message)
+  return {
+    edit: {
+      messageId: message.id,
+      originalText: message.content,
+      originalImageIds: imageIds,
+      previousDraft: { text: current.text, attachments: [...current.attachments] },
+    },
+    draft: { text: message.content, attachments: imageIds.map(toAttachment) },
+  }
+}
+
+/** Cancel the edit: the draft the composer held before it started. */
+export function cancelComposerMessageEdit<Attachment>(
+  edit: ComposerMessageEdit<Attachment>
+): ComposerDraft<Attachment> {
+  return { text: edit.previousDraft.text, attachments: [...edit.previousDraft.attachments] }
+}
+
+/** Whether the edited text or image set differs from the original. */
+export function composerMessageEditChanged(
+  edit: Pick<ComposerMessageEdit<unknown>, 'originalText' | 'originalImageIds'>,
+  text: string,
+  imageIds: readonly string[]
+): boolean {
+  return (
+    text.trim() !== edit.originalText.trim() ||
+    imageIds.length !== edit.originalImageIds.length ||
+    imageIds.some((id, index) => id !== edit.originalImageIds[index])
+  )
+}
+
+/** The request body that saves the edit. `imageIds` is the full resulting set. */
+export function composerMessageEditRequest(
+  text: string,
+  imageIds: readonly string[],
+  clientId?: string
+): MessageEditRequest {
+  return {
+    content: text,
+    ...(imageIds.length ? { imageIds: [...imageIds] } : {}),
+    ...(clientId ? { clientId } : {}),
+  }
+}
