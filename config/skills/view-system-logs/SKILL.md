@@ -40,6 +40,15 @@ Binary frames carry raw log chunks written straight to stdout; JSON control
 frames report `{ type: 'info' | 'error', message }`. On a non-follow tail the
 stream closes with an `info: Tail complete` message.
 
+## When It Fails
+
+The CLI explains a failed connection instead of printing a bare connection
+error: `HTTP 401` means the credentials were rejected, `HTTP 403` means this
+identity lacks `system:logs`, a 5xx is a server or proxy failure, "may not
+forward WebSocket upgrades" means a proxy is dropping the upgrade, and
+"unreachable" names the API address it tried. Report the reason as given; do
+not retry a 401 or 403.
+
 ## How Access Is Granted
 
 This skill is gated by `system:logs`. An admin grants it to a specific agent
