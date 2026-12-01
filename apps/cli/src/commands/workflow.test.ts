@@ -91,6 +91,11 @@ describe('workflow CLI', () => {
     await f.run('schema', 'approval')
     expect(f.calls).toEqual([])
     expect(f.messages[0]).toContain('human-approval  A person with review permission chooses the outcome')
+    expect(f.messages[0]).toContain('delegates?  list of { agentTypeId, tiers? }')
+    expect(f.printed[0]).toMatchObject({
+      routing: expect.arrayContaining([expect.objectContaining({ name: 'delegates?' })]),
+      limits: expect.arrayContaining([expect.objectContaining({ name: 'maxDelegations' })]),
+    })
     expect(f.messages[1]).toMatch(/^human-approval step/)
     expect(f.messages[1]).toMatch(/Required:\n(?: {2}.+\n)* {2}output {8}text/)
     expect(f.messages[1]).toContain('approver  assigned-reviewers | reviewers. default: "assigned-reviewers"')

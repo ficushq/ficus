@@ -295,6 +295,95 @@ describe('dynamic flow execution', () => {
     expect(state.returns[0]!.status).toBe('resolved')
     expect(complete(state, 'approved').status).toBe('completion-ready')
   })
+  test('coding presets delegate only to an architect on its own tier and resume the requesting step', async () => {
+    const toImplement: Record<string, string[]> = {
+      'solo-coding': [],
+      'reviewed-coding': [],
+      engineering: ['completed'],
+      'engineering-design-approval': ['completed', 'approved'],
+    }
+    for (const [preset, outcomes] of Object.entries(toImplement)) {
+      let state = await run(preset)
+      for (const outcome of outcomes) state = complete(state, outcome)
+      expect(active(state)).toBe('implement')
+      const delegate = (participant: { agentTypeId: string; tier?: string }) =>
+        advanceWorkflowRun(state, {
+          expectedVersion: state.version,
+          attemptId: state.activeAttemptId,
+          action: 'delegate',
+          participant: { ...participant, session: 'fresh-per-attempt' },
+          task: 'Diagnose the failing test and recommend a fix. Do not edit files.',
+        })
+      const before = structuredClone(state)
+      expect(() => delegate({ agentTypeId: 'general' })).toThrow(
+        "Delegation to agent type 'general' is not permitted in this workflow. Permitted delegates: architect (no tier override)."
+      )
+      expect(() => delegate({ agentTypeId: 'architect', tier: 'exhaustive' })).toThrow(
+        "Tier 'exhaustive' is not permitted for delegation to 'architect'. Permitted delegates: architect (no tier override)."
+      )
+      expect(state).toEqual(before)
+
+      state = delegate({ agentTypeId: 'architect' })
+      expect(active(state)).toBe('delegation-1')
+      expect(state.definition.participants['delegation-1']).toEqual({
+        agentTypeId: 'architect',
+        session: 'fresh-per-attempt',
+      })
+      state = complete(state)
+      expect(active(state)).toBe('implement')
+      state = delegate({ agentTypeId: 'architect' })
+      state = complete(state)
+      expect(active(state)).toBe('implement')
+      expect(state.delegationCount).toBe(2)
+      expect(() => delegate({ agentTypeId: 'architect' })).toThrow('Delegation limit reached')
+    }
+  })
+  test('Solo Coding still finishes through the engineer after a delegation round trip', async () => {
+    let state = await run('solo-coding')
+    state = advanceWorkflowRun(state, {
+      expectedVersion: state.version,
+      attemptId: state.activeAttemptId,
+      action: 'delegate',
+      participant: { agentTypeId: 'architect', session: 'reuse-within-stream' },
+      task: 'Diagnose the failing build and recommend a fix. Do not edit files.',
+    })
+    state = complete(state)
+    expect(active(state)).toBe('implement')
+    state = complete(state)
+    expect(state.status).toBe('completion-ready')
+    // The delivery participant is the agent of the last completed agent attempt: the engineer.
+    const lastCompleted = state.attempts.filter((attempt) => attempt.status === 'completed').at(-1)!
+    expect(lastCompleted.stepId).toBe('implement')
+    expect(lastCompleted.participant).toEqual(state.definition.participants.engineer)
+  })
+  test('a flow without an allow-list still delegates to any agent type and tier', async () => {
+    let state = await run('builder-reviewer')
+    state.definition.routing.delegation = 'allowed'
+    state.definition.limits.maxDelegations = 1
+    state = advanceWorkflowRun(state, {
+      expectedVersion: 0,
+      attemptId: 1,
+      action: 'delegate',
+      participant: { agentTypeId: 'general', tier: 'exhaustive', session: 'reuse-within-stream' },
+      task: 'Assess accessibility',
+    })
+    expect(state.definition.participants['delegation-1']!.tier).toBe('exhaustive')
+  })
+  test('an allow-list entry with tiers permits those tier overrides and no override', async () => {
+    const initial = await run('solo-coding')
+    initial.definition.routing.delegates = [{ agentTypeId: 'architect', tiers: ['exhaustive'] }]
+    const delegate = (tier?: string) =>
+      advanceWorkflowRun(initial, {
+        expectedVersion: 0,
+        attemptId: 1,
+        action: 'delegate',
+        participant: { agentTypeId: 'architect', ...(tier ? { tier } : {}), session: 'reuse-within-stream' },
+        task: 'Diagnose',
+      })
+    expect(delegate('exhaustive').definition.participants['delegation-1']!.tier).toBe('exhaustive')
+    expect(delegate().definition.participants['delegation-1']!.tier).toBeUndefined()
+    expect(() => delegate('fast')).toThrow('Permitted delegates: architect (tier override: exhaustive, or none).')
+  })
   test('guided flows reject unplanned specialists without changing the input', async () => {
     const state = await run('solo')
     expect(() =>

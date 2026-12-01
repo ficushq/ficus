@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { workflowDecisionBriefSchema } from './workflow-decision-brief'
 import {
   workflowDefinitionSchema,
+  workflowDelegateRejection,
   workflowParticipantSchema,
   workflowCustomizationSchema,
   resolveWorkflow,
@@ -823,6 +824,8 @@ export function advanceWorkflowRun(previous: WorkflowRun, input: unknown): Workf
 
   if (command.action === 'delegate') {
     if (state.definition.routing.delegation === 'disabled') throw new Error('Delegation is disabled for this workflow')
+    const rejection = workflowDelegateRejection(state.definition.routing, command.participant)
+    if (rejection) throw new Error(rejection)
     const count = (state.delegationCount ?? 0) + 1
     if (count > state.definition.limits.maxDelegations)
       throw new Error('Delegation limit reached; request an authorized revision')
@@ -869,6 +872,24 @@ export function advanceWorkflowRun(previous: WorkflowRun, input: unknown): Workf
   recordDecisionBrief(state, previous, attempt, command)
   applyCompletionRoute(state, attempt, step, transition, command.resume, command.evidence)
   return finishState(state)
+}
+
+/**
+ * The step that requested a tracked delegation, when `stepId` is a step the delegate action
+ * added (`delegation-N`, run by its own participant and named by a return outcome on the
+ * requester); undefined for every other step.
+ */
+export function workflowDelegationRequester(
+  definition: Pick<WorkflowDefinition, 'steps'>,
+  stepId: string
+): string | undefined {
+  if (!/^delegation-\d+$/.test(stepId)) return undefined
+  const step = definition.steps.find((entry) => entry.id === stepId)
+  if (step?.kind !== 'agent' || step.participant !== stepId) return undefined
+  return definition.steps.find((entry) => {
+    const outcome = Object.hasOwn(entry.outcomes, stepId) ? entry.outcomes[stepId] : undefined
+    return !!outcome && 'returnTo' in outcome && outcome.returnTo === stepId
+  })?.id
 }
 
 type WorkflowBriefCommand = Extract<WorkflowCommand, { action: 'complete' | 'return' }>

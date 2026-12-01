@@ -6,6 +6,7 @@ import {
   workflowParticipantSchema,
   inferWorkflowJoin,
   workflowFollowsChanges,
+  describeWorkflowDelegates,
   type WorkflowDefinition,
   type WorkflowStep,
 } from '@ficus/shared'
@@ -531,6 +532,12 @@ export function WorkflowStructureEditor({
               }
             />
           </label>
+          {definition.routing.delegates && definition.routing.delegation === 'allowed' && (
+            <p className="rounded-md bg-surface-secondary p-3 text-xs text-secondary" data-testid="workflow-delegates">
+              Only these agent types can be asked to help: {describeWorkflowDelegates(definition.routing.delegates)}.
+              Saving keeps this list; change it in the workflow&apos;s YAML or with the assistant.
+            </p>
+          )}
           <details className="rounded-lg border border-th-border p-3">
             <summary className="cursor-pointer text-sm text-secondary">
               Advanced limits

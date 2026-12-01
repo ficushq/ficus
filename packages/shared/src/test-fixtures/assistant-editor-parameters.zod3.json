@@ -1864,6 +1864,38 @@
                         "disabled",
                         "allowed"
                       ]
+                    },
+                    "delegates": {
+                      "description": "Allow-list for delegation: each entry names an agentTypeId a worker may delegate to and, optionally, tiers (the tier overrides it may request; without tiers no override is allowed). Omit delegates to allow any worker agent type and tier.",
+                      "minItems": 1,
+                      "maxItems": 32,
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "agentTypeId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 100
+                          },
+                          "tiers": {
+                            "description": "Tier overrides a delegation may request; omit to allow no override (the type runs on its own tier).",
+                            "minItems": 1,
+                            "maxItems": 16,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 100,
+                              "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                            }
+                          }
+                        },
+                        "required": [
+                          "agentTypeId"
+                        ],
+                        "additionalProperties": false
+                      }
                     }
                   },
                   "required": [

@@ -20,6 +20,24 @@ describe('workflow schema reference', () => {
     ])
   })
 
+  test('the overview lists routing, including the delegation allow-list, and limits', () => {
+    const overview = workflowSchemaOverview()
+    expect(overview.routing.map((field) => field.name)).toEqual(['mode', 'returnTo', 'delegation', 'delegates?'])
+    const delegates = overview.routing.find((field) => field.name === 'delegates?')!
+    expect(delegates.type).toBe('list of { agentTypeId, tiers? } (1–32 items)')
+    expect(delegates.description).toContain('without tiers no override is allowed')
+    expect(overview.limits.map((field) => field.name)).toEqual([
+      'maxStepAttempts?',
+      'maxDelegations',
+      'maxParallelAttempts?',
+      'onLimit',
+    ])
+    const text = formatWorkflowSchemaReference()
+    expect(text).toContain('routing (definition.routing):')
+    expect(text).toContain('delegates?  list of { agentTypeId, tiers? }')
+    expect(text).toContain('maxDelegations        whole number 0–100')
+  })
+
   test('human-approval requires output and offers both approver values', () => {
     const reference = workflowStepKindReference('human-approval')!
     expect(reference.required.map((field) => field.name)).toEqual(['kind', 'id', 'instructions', 'output', 'outcomes'])

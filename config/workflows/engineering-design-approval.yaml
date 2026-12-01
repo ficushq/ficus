@@ -19,9 +19,11 @@ definition:
   routing:
     mode: flexible
     returnTo: earlier-steps
-    delegation: disabled
+    delegation: allowed
+    delegates:
+      - agentTypeId: architect
   limits:
-    maxDelegations: 0
+    maxDelegations: 2
     onLimit: request-owner-input
   steps:
     - id: design

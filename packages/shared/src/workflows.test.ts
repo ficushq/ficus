@@ -226,6 +226,26 @@ describe('declarative workflows', () => {
       (d) => ({ ...d, routing: { mode: 'guided', returnTo: 'earlier-steps', delegation: 'disabled' } }),
     ],
     ['silent completion on limit', (d) => ({ ...d, limits: { ...d.limits, onLimit: 'finish' } })],
+    ['an empty delegate allow-list', (d) => ({ ...d, routing: { ...d.routing, delegates: [] } })],
+    [
+      'a delegate listed twice',
+      (d) => ({
+        ...d,
+        routing: { ...d.routing, delegates: [{ agentTypeId: 'architect' }, { agentTypeId: 'architect' }] },
+      }),
+    ],
+    [
+      'a delegate with an empty tier list',
+      (d) => ({ ...d, routing: { ...d.routing, delegates: [{ agentTypeId: 'architect', tiers: [] }] } }),
+    ],
+    [
+      'a delegate with a malformed tier',
+      (d) => ({ ...d, routing: { ...d.routing, delegates: [{ agentTypeId: 'architect', tiers: ['Deep Tier'] }] } }),
+    ],
+    [
+      'an unknown delegate field',
+      (d) => ({ ...d, routing: { ...d.routing, delegates: [{ agentTypeId: 'architect', model: 'x' }] } }),
+    ],
   ]
 
   test.each(invalidCases)('rejects %s', async (_name, change) => {
@@ -236,6 +256,76 @@ describe('declarative workflows', () => {
     const definition = await engineering()
     const malicious = JSON.parse('{"__proto__":{"agentTypeId":"general","session":"reuse-within-stream"}}')
     expect(workflowDefinitionSchema.safeParse({ ...definition, participants: malicious }).success).toBe(false)
+  })
+})
+
+describe('delegation allow-list', () => {
+  test('definitions without an allow-list, such as snapshots saved before it, still parse unchanged', async () => {
+    const definition = await engineering()
+    const legacy = {
+      ...definition,
+      routing: { mode: 'flexible', returnTo: 'earlier-steps', delegation: 'allowed' } as const,
+      limits: { ...definition.limits, maxDelegations: 3 },
+    }
+    expect(workflowDefinitionSchema.parse(legacy).routing).toEqual(legacy.routing)
+  })
+
+  test('an allow-list round-trips through set-routing', async () => {
+    const base = createBlankWorkflow()
+    const routing = {
+      mode: 'flexible' as const,
+      returnTo: 'declared-only' as const,
+      delegation: 'allowed' as const,
+      delegates: [{ agentTypeId: 'architect' }, { agentTypeId: 'researcher', tiers: ['deep', 'exhaustive'] }],
+    }
+    const result = applyWorkflowCustomizations(base, [
+      { op: 'set-routing', routing },
+      { op: 'set-limits', limits: { maxDelegations: 2, onLimit: 'request-owner-input' } },
+    ])
+    expect(result.routing).toEqual(routing)
+  })
+
+  test('a squad that only changed completion receives the new coding routing and limits', async () => {
+    const { definition } = await preset('solo-coding')
+    const result = applyWorkflowCustomizations(definition, [
+      { op: 'set-completion', completion: { mode: 'pr-review', followChanges: true } },
+    ])
+    expect(result.routing).toEqual(definition.routing)
+    expect(result.routing.delegates).toEqual([{ agentTypeId: 'architect' }])
+    expect(result.limits.maxDelegations).toBe(2)
+  })
+
+  test('saved limits with no delegations turn delegation off instead of breaking the customized preset', async () => {
+    const { definition } = await preset('reviewed-coding')
+    const result = applyWorkflowCustomizations(definition, [
+      { op: 'set-limits', limits: { maxStepAttempts: 5, maxDelegations: 0, onLimit: 'request-owner-input' } },
+    ])
+    expect(result.limits).toEqual({ maxStepAttempts: 5, maxDelegations: 0, onLimit: 'request-owner-input' })
+    expect(result.routing).toEqual({ ...definition.routing, delegation: 'disabled' })
+    // Saved limits with a budget keep the preset's delegation and its allow-list.
+    const budget = applyWorkflowCustomizations(definition, [
+      { op: 'set-limits', limits: { maxDelegations: 4, onLimit: 'request-owner-input' } },
+    ])
+    expect(budget.routing).toEqual(definition.routing)
+    expect(budget.limits.maxDelegations).toBe(4)
+  })
+
+  test('saved routing keeps the squad values, including the old Solo Coding guided routing', async () => {
+    const { definition } = await preset('solo-coding')
+    const old = { mode: 'guided' as const, returnTo: 'declared-only' as const, delegation: 'disabled' as const }
+    const result = applyWorkflowCustomizations(definition, [{ op: 'set-routing', routing: old }])
+    expect(result.routing).toEqual(old)
+    expect(result.limits.maxDelegations).toBe(2)
+  })
+
+  test('an explicit routing and limits batch that contradicts itself is still rejected', async () => {
+    const { definition } = await preset('solo-coding')
+    expect(() =>
+      applyWorkflowCustomizations(definition, [
+        { op: 'set-routing', routing: definition.routing },
+        { op: 'set-limits', limits: { maxDelegations: 0, onLimit: 'request-owner-input' } },
+      ])
+    ).toThrow('Allowed delegation requires a positive limit')
   })
 })
 
@@ -331,6 +421,41 @@ describe('workflow resolution', () => {
   })
 })
 
+const CODING_PRESETS = ['solo-coding', 'reviewed-coding', 'engineering', 'engineering-design-approval']
+
+/** The four coding presets allow two tracked delegations, to an architect on its own tier only. */
+function expectCodingDelegation(definition: WorkflowDefinition) {
+  expect(definition.routing.mode).not.toBe('guided')
+  expect(definition.routing.delegation).toBe('allowed')
+  expect(definition.routing.delegates).toEqual([{ agentTypeId: 'architect' }])
+  expect(definition.limits.maxDelegations).toBe(2)
+}
+
+test('the coding presets allow bounded delegation to an architect and keep their return policy', async () => {
+  const returns: Record<string, WorkflowDefinition['routing']['returnTo']> = {
+    'solo-coding': 'declared-only',
+    'reviewed-coding': 'earlier-steps',
+    engineering: 'earlier-steps',
+    'engineering-design-approval': 'earlier-steps',
+  }
+  for (const id of CODING_PRESETS) {
+    const { definition } = await preset(id)
+    expectCodingDelegation(definition)
+    expect(definition.routing.returnTo).toBe(returns[id])
+  }
+  expect((await preset('solo-coding')).definition.routing.mode).toBe('flexible')
+  const solo = (await preset('solo-coding')).definition.steps[0]!
+  expect(solo.instructions).not.toContain('without spawning other agents')
+  expect(solo.instructions).toContain('tracked delegation')
+  expect(solo.instructions).toContain('never by spawning untracked agents')
+  for (const id of ['solo', 'code-review', 'security-review', 'research-brief', 'builder-reviewer']) {
+    const { definition } = await preset(id)
+    expect(definition.routing.delegation).toBe('disabled')
+    expect(definition.routing.delegates).toBeUndefined()
+    expect(definition.limits.maxDelegations).toBe(0)
+  }
+})
+
 test('engineering recommendations resolve to ready-to-use styles and never provision permanent workers', async () => {
   const squad = Bun.YAML.parse(await Bun.file(`${root}/config/squad-presets/engineering.yaml`).text()) as any
   expect(squad.defaultAgents).toEqual([])
@@ -344,7 +469,9 @@ test('engineering recommendations resolve to ready-to-use styles and never provi
   ])
   for (const choice of squad.workflows.choices) {
     const { definition } = await preset(choice.source.id)
-    expect(definition.routing.delegation).toBe('disabled')
+    // Coding flows may hand a bounded diagnosis to an architect; review-only flows never delegate.
+    if (CODING_PRESETS.includes(choice.source.id)) expectCodingDelegation(definition)
+    else expect(definition.routing.delegation).toBe('disabled')
     expect(choice.when.length).toBeGreaterThan(0)
     for (const participant of Object.values(definition.participants))
       expect(await Bun.file(`${root}/config/agent-types/${participant.agentTypeId}.yaml`).exists()).toBe(true)
@@ -565,7 +692,7 @@ test('Engineering with design approval gates implementation on a human design ap
   expect(implement!.outcomes).toEqual({ completed: { next: 'review' } })
   expect(review).toMatchObject({ kind: 'agent', participant: 'reviewer' })
   expect(review!.outcomes).toEqual({ approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } })
-  expect(definition.routing.delegation).toBe('disabled')
+  expectCodingDelegation(definition)
   expect(definition.limits.maxStepAttempts).toBeUndefined()
   expect(definition.completion).toEqual({
     mode: 'pr-merge',
