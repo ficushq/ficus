@@ -15,6 +15,11 @@ import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
  * price that ended on 2026-11-30. Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
  * and on Vertex AI (global), and batch at half that. GitHub Copilot, OpenCode Console, OpenRouter
  * and Vercel AI Gateway each publish that same 4 / 20 / 0.20 price for Carbon from 2026-12-01.
+ *
+ * Gemini 4 Argon: the same introductory 2 / 10 / 0.10 price also ended on 2026-11-30, and Google
+ * lists 4 / 20 / 0.20 from 2026-12-01 on both pages, batch at half. OpenCode Console, OpenCode Go,
+ * OpenRouter, Radius and Vercel AI Gateway publish that price for Argon too. GitHub Copilot has not
+ * published a price after its promotion yet, so its Argon entry stays at the catalog price.
  */
 
 const lookupCatalog: ModelLookup = (provider, model) =>
@@ -45,6 +50,27 @@ const carbonIds = [
   ['vercel-ai-gateway', 'google/gemini-4-carbon', carbon],
 ] as const
 
+const argon = { input: 4, output: 20, cacheRead: 0.2 }
+const argonBatch = { input: 2, output: 10, cacheRead: 0.1 }
+const argonIds = [
+  ['google', 'gemini-4-argon', argon],
+  ['google-vertex', 'gemini-4-argon', argon],
+  ['openrouter', 'google/gemini-4-argon', argon],
+  ['openrouter', 'google/gemini-4-argon:batch', argonBatch],
+  ['opencode', 'gemini-4-argon', argon],
+  ['opencode-go', 'gemini-4-argon', argon],
+  ['radius', 'gemini-4-argon', argon],
+  ['vercel-ai-gateway', 'google/gemini-4-argon', argon],
+] as const
+
+async function createRuntime() {
+  return ModelRuntime.create({
+    credentials: new EmptyCredentialStore(),
+    modelsPath: null,
+    allowModelNetwork: false,
+  })
+}
+
 describe('Gemini 4 Carbon list price', () => {
   test.each(carbonIds)('%s %s uses the corrected price', (provider, model, price) => {
     expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
@@ -57,11 +83,7 @@ describe('Gemini 4 Carbon list price', () => {
   })
 
   test('the model runtime Core prices with sees the corrected price', async () => {
-    const runtime = await ModelRuntime.create({
-      credentials: new EmptyCredentialStore(),
-      modelsPath: null,
-      allowModelNetwork: false,
-    })
+    const runtime = await createRuntime()
     for (const [provider, model, price] of carbonIds) {
       expect(runtime.getModel(provider, model)?.cost).toMatchObject(price)
     }
@@ -114,5 +136,63 @@ describe('Gemini 4 Carbon list price', () => {
       input: 1.5,
       output: 7.5,
     })
+  })
+})
+
+describe('Gemini 4 Argon list price', () => {
+  test.each(argonIds)('%s %s uses the corrected price', (provider, model, price) => {
+    expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
+  })
+
+  test('fields the correction does not name keep the catalog value', () => {
+    expect(lookupCatalog('openrouter', 'google/gemini-4-argon')?.cost.cacheWrite).toBe(0.1875)
+    expect(lookupCatalog('openrouter', 'google/gemini-4-argon:batch')?.cost.cacheWrite).toBe(0.1875)
+    expect(lookupCatalog('google', 'gemini-4-argon')?.cost.cacheWrite).toBe(0)
+  })
+
+  test('GitHub Copilot keeps the catalog price until it publishes a post-promotion price', () => {
+    expect(lookupCatalog('github-copilot', 'gemini-4-argon')?.cost).toMatchObject({
+      input: 2,
+      output: 10,
+      cacheRead: 0.1,
+    })
+  })
+
+  test('the model runtime Core prices with sees the corrected price', async () => {
+    const runtime = await createRuntime()
+    for (const [provider, model, price] of argonIds) {
+      expect(runtime.getModel(provider, model)?.cost).toMatchObject(price)
+    }
+  })
+
+  test("pi's per-call cost (usage.cost.total) uses the corrected price", () => {
+    const model = lookupCatalog('google-vertex', 'gemini-4-argon')!
+    const usage = {
+      input: 1_000_000,
+      output: 1_000_000,
+      cacheRead: 1_000_000,
+      cacheWrite: 0,
+      totalTokens: 3_000_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    }
+    expect(calculateCost(model, usage).total).toBeCloseTo(24.2, 9)
+  })
+
+  test('the ledger prices an Argon call without a cost at the corrected list price', () => {
+    for (const [provider, model, price] of argonIds) {
+      const priced = priceUsage(
+        {
+          feature: 'agent-turn',
+          provider,
+          model,
+          billing: 'api',
+          tokens: { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 },
+        },
+        { lookupModel: lookupCatalog }
+      )
+      const expected = price === argon ? 24_200_000_000 : 12_100_000_000
+      expect(priced.listCostNanodollars).toBe(expected)
+      expect(priced.costNanodollars).toBe(expected)
+    }
   })
 })
