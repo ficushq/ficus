@@ -20,6 +20,8 @@ beforeEach(() => {
   fs = join(root, 'cgroup')
   workload = join(fs, UNIT, 'workload')
   mkdirSync(join(workload, 'inv-1'), { recursive: true })
+  // The sandbox server enables memory and pids below workload/.
+  writeFileSync(join(workload, 'cgroup.subtree_control'), 'memory pids\n')
   selfCgroup = join(root, 'self-cgroup')
   writeFileSync(selfCgroup, `0::${UNIT}/workload/inv-1\n`)
 })
@@ -101,6 +103,26 @@ describe('workload leaf placement', () => {
     const r = bash('ficus_workload_place app-x || echo "unavailable: $ficus_workload_error"')
     expect(r.stdout).toStartWith('unavailable: this sandbox does not run commands in workload memory groups')
     expect(existsSync(join(workload, 'app-x'))).toBe(false)
+  })
+
+  it('places the process but reports it when the memory controller is not enabled', () => {
+    writeFileSync(join(workload, 'cgroup.subtree_control'), 'pids\n')
+    const r = bash('( ficus_workload_place app-x || echo "unavailable: $ficus_workload_error" )')
+    expect(r.stdout).toStartWith('unavailable: the memory controller is not enabled for workload memory groups')
+    expect(readFileSync(join(workload, 'app-x', 'cgroup.procs'), 'utf8').trim()).not.toBe('')
+  })
+
+  it('needs no $BASHPID, so bash 3.2 (macOS) can place the calling subshell', () => {
+    // bash 3.2 has no BASHPID; under set -u reading it would end the launcher.
+    const r = bash('set -u; unset BASHPID; ( ficus_workload_place app-x && echo placed ) ; echo after')
+    expect(r).toMatchObject({ code: 0, stdout: 'placed\nafter\n' })
+    expect(readFileSync(join(workload, 'app-x', 'cgroup.procs'), 'utf8').trim()).toMatch(/^[0-9]+$/)
+  })
+
+  it('needs no $BASHPID where there are no workload memory groups either', () => {
+    writeFileSync(selfCgroup, `0::${UNIT}\n`)
+    const r = bash('set -u; unset BASHPID; ficus_workload_place app-x || echo "unavailable"; echo after')
+    expect(r).toMatchObject({ code: 0, stdout: 'unavailable\nafter\n' })
   })
 
   it('says so when the memory group cannot be created', () => {
@@ -322,7 +344,7 @@ describe('managed app launcher', () => {
     expect(read('logs/current.log')).toContain('did not exit within 1 seconds of SIGTERM, so it was force-killed.')
   })
 
-  it('treats the SIGHUP of tmux kill-session as a stop too', async () => {
+  it('stops gracefully on a SIGHUP Ficus did not send, and records it as not requested', async () => {
     const launcher = Bun.spawn(['/bin/bash', join(dir, 'run.sh')], {
       env: launcherEnv(`trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done`),
     })
@@ -333,6 +355,9 @@ describe('managed app launcher', () => {
     launcher.kill('SIGHUP')
     expect(await launcher.exited).toBe(0)
     expect(read('logs/current.log')).toContain('got-term')
-    expect(record()).toMatchObject({ reason: 'stopped', request: '', forced: '0' })
+    expect(record()).toMatchObject({ reason: 'stopped-unrequested', request: '', signal: 'HUP', forced: '0' })
+    expect(read('logs/current.log')).toContain(
+      '[ficus] Stopped by SIGHUP, which Ficus did not send: the app exited after SIGTERM.'
+    )
   })
 })

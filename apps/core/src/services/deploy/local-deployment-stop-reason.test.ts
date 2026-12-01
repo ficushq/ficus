@@ -56,12 +56,24 @@ describe('local app stop records', () => {
       detail: 'Stopped on request. It did not exit within 30 seconds of SIGTERM, so it was force-killed.',
       exitCode: 137,
     })
-    // A SIGHUP from tmux names no request: the caller's request fills in.
-    expect(lastStopFromRecord({ reason: 'stopped', request: '' }, { request: 'migration' }).reason).toBe('migration')
+  })
+
+  it('never reports a stop Ficus did not ask for as a Ficus stop, whatever the caller expected', () => {
+    const stop = lastStopFromRecord(
+      { reason: 'stopped-unrequested', request: '', signal: 'HUP', forced: '0', exitCode: '0' },
+      { request: 'health-check-restart' }
+    )
+    expect(stop.reason).toBe('signal')
+    expect(stop.detail).toBe(
+      'Its launcher received SIGHUP, which Ficus did not send (for example tmux kill-server, or the box stopping), and stopped the app. It exited after SIGTERM.'
+    )
+    // Without a request the record is never a manual stop either.
+    expect(lastStopFromRecord({ reason: 'stopped', request: '' }).reason).toBe('signal')
   })
 
   it('falls back to the request when the launcher left an unknown record, and describes a lost session', () => {
     expect(lastStopFromRecord({ reason: 'weird' }, { request: 'archive' })).toMatchObject({ reason: 'archived' })
+    expect(lastStopFromRecord({ reason: 'weird' }).reason).toBe('session_lost')
     expect(requestedStop('restart')).toMatchObject({ reason: 'restart', exitCode: null })
     expect(lostSessionStop().reason).toBe('session_lost')
   })
