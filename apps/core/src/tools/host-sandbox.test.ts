@@ -28,6 +28,7 @@ import {
 } from './host-sandbox'
 import { clearHostWorkspaceOverrides } from '../services/sandbox/host/workspace-overrides'
 import { resetHostBaseEnvCache } from '../services/sandbox/host/env'
+import { resetHostGitIdentityCache, setHostGitIdentityResolverForTest } from '../services/sandbox/host/git-identity'
 
 const SQUAD = '11111111-2222-4333-8444-555555555555'
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
@@ -53,6 +54,9 @@ describe('host sandboxed coding tools', () => {
     process.env.FICUS_SANDBOX_RUNTIME = 'host'
     clearHostWorkspaceOverrides()
     resetHostBaseEnvCache()
+    resetHostGitIdentityCache()
+    // No database here: the squad identity chain resolves to nobody.
+    setHostGitIdentityResolverForTest(async () => ({}))
     mkdirSync(join(home, 'private', 'agent_a1'), { recursive: true })
     mkdirSync(join(home, 'workspaces', 'squads', SQUAD, '.ficus'), { recursive: true })
     writeFileSync(join(home, 'workspaces', 'squads', SQUAD, '.ficus', '.env'), 'FROM_SQUAD_ENV=yes\n')
@@ -60,6 +64,8 @@ describe('host sandboxed coding tools', () => {
   afterEach(() => {
     clearHostWorkspaceOverrides()
     resetHostBaseEnvCache()
+    resetHostGitIdentityCache()
+    setHostGitIdentityResolverForTest(undefined)
     if (prevHome === undefined) delete process.env.HOME_DIR
     else process.env.HOME_DIR = prevHome
     if (prevRuntime === undefined) delete process.env.FICUS_SANDBOX_RUNTIME
@@ -228,6 +234,21 @@ describe('host sandboxed coding tools', () => {
     expect(await keyOf('call-2')).toBe(`key=${toolCallIdempotencyKey('agent-7', 'exec-1', 'call-2')}`)
     const withoutExecution = createHostBashTool(join(home, 'private', 'agent_a1'), { agentId: 'agent-7' })
     expect(await run(withoutExecution, { command: 'echo key=${FICUS_TOOL_CALL_KEY:-unset}' })).toContain('key=unset')
+  })
+
+  test('bash resolves the squad git author before its first command builds the env', async () => {
+    const resolved: Array<string | undefined> = []
+    setHostGitIdentityResolverForTest(async (squadId) => {
+      resolved.push(squadId)
+      return {}
+    })
+    const bash = createHostSandboxedCodingTools('', 'agent_a1', 'tok', SQUAD, 'exec-1', 'agent-7').find(
+      (t) => t.key === 'bash'
+    )!
+    await run(bash, { command: 'true' })
+    await run(bash, { command: 'true' })
+    // Cached after the first command; refreshed only once it is stale.
+    expect(resolved).toEqual([SQUAD])
   })
 
   test('bash output beyond the display limit is not written to disk', async () => {

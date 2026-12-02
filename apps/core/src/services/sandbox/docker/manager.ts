@@ -117,7 +117,6 @@ async function spawnAbortable(
   }
 }
 
-/** The interactive terminal's `docker exec` env flags: the live Core URL. */
 /** `docker run` env args carrying the squad's resolved git identity (the Ficus fallback when nothing resolves). */
 export async function dockerGitIdentityArgs(squadId: string | null | undefined): Promise<string[]> {
   const args: string[] = []
@@ -127,6 +126,7 @@ export async function dockerGitIdentityArgs(squadId: string | null | undefined):
   return args
 }
 
+/** The interactive terminal's `docker exec` env flags: the live Core URL. */
 export function terminalApiUrlArgs(apiUrl: string): string {
   const args: string[] = []
   pushEnvArgs(args, { FICUS_API_URL: apiUrl })

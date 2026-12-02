@@ -24,6 +24,7 @@ import {
 import type { SandboxedToolWithKey } from '../services/sandbox/types'
 import { resolveContainerWorkRoot } from '../services/sandbox/workspace-layout'
 import { agentIdFromSandboxId, buildHostCommandEnv, buildHostPreamble } from '../services/sandbox/host/env'
+import { primeHostGitIdentity } from '../services/sandbox/host/git-identity'
 import { createVerifiedEditTool, type VerifiedEditOperations } from './verified-edit'
 import { enforceAbsolutePaths, resolveAgentBashCwd } from './sandbox-tools'
 import {
@@ -203,6 +204,9 @@ export function createHostBashTool(
             : undefined,
       },
       async () => {
+        // The env is built synchronously in spawnHook, so the squad's git
+        // author must already be cached (see host/git-identity.ts).
+        await primeHostGitIdentity(opts.squadId)
         try {
           return await execute(...args)
         } catch (error) {

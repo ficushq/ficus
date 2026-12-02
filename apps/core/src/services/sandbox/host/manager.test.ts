@@ -5,6 +5,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { HostSandboxManager, setHostStopBeforeFenceHookForTest, whenChildSettles } from './manager'
 import { clearHostWorkspaceOverrides, setHostWorkspaceOverride } from './workspace-overrides'
+import { resetHostGitIdentityCache, setHostGitIdentityResolverForTest } from './git-identity'
 
 const SQUAD = '11111111-2222-4333-8444-555555555555'
 
@@ -17,11 +18,16 @@ describe('HostSandboxManager', () => {
     prevHome = process.env.HOME_DIR
     process.env.HOME_DIR = home
     clearHostWorkspaceOverrides()
+    resetHostGitIdentityCache()
+    // No database here: the squad identity chain resolves to nobody.
+    setHostGitIdentityResolverForTest(async () => ({}))
     manager = new HostSandboxManager({ baseEnv: () => ({ PATH: '/usr/bin:/bin', HOME: home }) })
   })
   afterEach(async () => {
     await manager.cleanup()
     clearHostWorkspaceOverrides()
+    resetHostGitIdentityCache()
+    setHostGitIdentityResolverForTest(undefined)
     if (prevHome === undefined) delete process.env.HOME_DIR
     else process.env.HOME_DIR = prevHome
     rmSync(home, { recursive: true, force: true })
@@ -156,6 +162,36 @@ describe('HostSandboxManager', () => {
     } finally {
       delete process.env[canary]
     }
+  })
+
+  test('ensureSandbox and exec cache the squad git author before spawning, so commands commit as it', async () => {
+    const primed: Array<string | undefined> = []
+    manager = new HostSandboxManager({
+      baseEnv: () => ({ PATH: '/usr/bin:/bin', HOME: home }),
+      primeGitIdentity: async (squadId) => {
+        primed.push(squadId)
+      },
+    })
+    await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
+    await manager.exec('agent_a1', ['true'])
+    expect(await manager.execStatus('agent_a1', ['true'])).toBe(0)
+    expect(primed).toEqual([SQUAD, SQUAD, SQUAD])
+
+    // End to end with the real cache: an operator with no git identity gets the squad's author.
+    setHostGitIdentityResolverForTest(async (squadId) =>
+      squadId === SQUAD ? { gitUserName: 'Octo Cat', gitUserEmail: 'octo@example.com' } : {}
+    )
+    manager = new HostSandboxManager({
+      baseEnv: () => ({
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, '.config'),
+        GIT_CONFIG_SYSTEM: join(home, 'etc-gitconfig'),
+      }),
+    })
+    await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
+    const out = await manager.exec('agent_a1', ['sh', '-c', 'git config user.name; git config user.email'])
+    expect(out.toString()).toBe('Octo Cat\nocto@example.com\n')
   })
 
   test('exec adds per-command env only to that command', async () => {

@@ -134,7 +134,7 @@ ficus squad set-meta <squad-id> githubIdentity '{"gitUserName":"Squad Bot","gitU
 
 ### Commit author resolution
 
-Docker, Kubernetes and VM boxes get their commit author from `resolveGitIdentity` (`apps/core/src/services/sandbox/git-identity.ts`). Each of the name and the email is resolved on its own, and the first source that sets it wins:
+Docker, Kubernetes and VM boxes (and, beneath the operator's git config, the host runtime) get their commit author from `resolveGitIdentity` (`apps/core/src/services/sandbox/git-identity.ts`). Each of the name and the email is resolved on its own, and the first source that sets it wins:
 
 1. The squad's `githubIdentity` metadata.
 2. The `GIT_USER_NAME` / `GIT_USER_EMAIL` secrets.
@@ -146,6 +146,6 @@ The fallback only fills a half that nothing else set, so a connected GitHub acco
 
 A chosen half (sources 1 to 4) reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box, so a stale repository `[user]` cannot reattribute it. A fallback half must not do that, because nobody chose it: a repository's own `[user]` or a `~/.gitconfig` seeded in the box should still win. It travels as `FICUS_GIT_FALLBACK_NAME` / `FICUS_GIT_FALLBACK_EMAIL` instead, and the sandbox server (`fallbackGitConfigEnv` in `packages/sandbox-server/src/services/env.ts`) points each command's `GIT_CONFIG_SYSTEM` at a generated file that sets the fallback and includes the image's real system config. That is git's lowest precedence, so system, global and repository config all win over it. If the real system config path cannot be found, the fallback goes through git's own env so commits still succeed. Boxes running a sandbox server older than this change ignore the fallback names and behave as before.
 
-The host runtime (Ficus Desktop) does not use this chain: agents commit with the operator's own git config, and the fallback is added only underneath it. See [Git author on the host runtime](host-runtime.md#git-author).
+The host runtime (Ficus Desktop) uses the same chain, but underneath the operator's own git config: agents commit with that config, and the resolved author (or the fallback) fills only a half it leaves unset. See [Git author on the host runtime](host-runtime.md#git-author).
 
 Repository credentials always come from an assigned [GitHub integration connection](github-integrations.md). Legacy `GH_TOKEN`, `GITHUB_TOKEN`, and token-key metadata overrides are no longer consumed.
