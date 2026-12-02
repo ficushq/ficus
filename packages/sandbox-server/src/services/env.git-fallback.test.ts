@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { buildSandboxChildEnv, fallbackGitConfigEnv, resetFallbackGitConfigCache } from './env'
@@ -50,7 +50,10 @@ describe('Ficus fallback git author in a box', () => {
 
   function git(args: string[], env: Record<string, string>, cwd = root) {
     const result = Bun.spawnSync(['git', ...args], { env, cwd, stdout: 'pipe', stderr: 'pipe' })
-    return { exitCode: result.exitCode, stdout: result.stdout.toString().trim(), stderr: result.stderr.toString() }
+    const stdout = result.stdout.toString()
+    const stderr = result.stderr.toString()
+    // Apple git prints its "configured automatically" notice on stdout when not on a terminal.
+    return { exitCode: result.exitCode, stdout: stdout.trim(), output: stdout + stderr }
   }
 
   function repo(env: Record<string, string>): string {
@@ -79,7 +82,7 @@ describe('Ficus fallback git author in a box', () => {
     const result = commitAs(repo(env), env)
     expect(result.exitCode).toBe(0)
     expect(result.author).toBe('Ficus <ficus@noreply.ficus.sh>|Ficus <ficus@noreply.ficus.sh>')
-    expect(result.stderr).not.toContain('configured automatically')
+    expect(result.output).not.toContain('configured automatically')
   })
 
   test('a repository with its own [user] still commits as that user', () => {
@@ -113,6 +116,39 @@ describe('Ficus fallback git author in a box', () => {
     })
     expect(readFileSync(env.GIT_CONFIG_SYSTEM!, 'utf8')).not.toContain('name =')
     expect(commitAs(repo(env), env).author).toBe('Chosen <ficus@noreply.ficus.sh>|Chosen <ficus@noreply.ficus.sh>')
+  })
+
+  test('the generated file is readable by the command user, which is not always the server user', () => {
+    // The Docker sandbox runs commands through su-exec, and git dies on an
+    // unreadable system config. Use the real per-process directory here.
+    const env = fallbackGitConfigEnv({ ...started, GIT_CONFIG_SYSTEM: systemConfig })
+    const file = env.GIT_CONFIG_SYSTEM!
+    try {
+      expect(statSync(file).mode & 0o777).toBe(0o644)
+      expect(statSync(join(file, '..')).mode & 0o777).toBe(0o755)
+    } finally {
+      rmSync(join(file, '..'), { recursive: true, force: true })
+    }
+  })
+
+  test('a file removed by tmp cleanup is written again on the next command', () => {
+    const first = childEnv().GIT_CONFIG_SYSTEM!
+    rmSync(first)
+    const second = childEnv().GIT_CONFIG_SYSTEM!
+    expect(second).toBe(first)
+    expect(readFileSync(second, 'utf8')).toContain(`path = "${systemConfig}"`)
+  })
+
+  test('a removed directory is replaced by a fresh one', () => {
+    const first = fallbackGitConfigEnv({ ...started, GIT_CONFIG_SYSTEM: systemConfig }).GIT_CONFIG_SYSTEM!
+    rmSync(join(first, '..'), { recursive: true, force: true })
+    const second = fallbackGitConfigEnv({ ...started, GIT_CONFIG_SYSTEM: systemConfig }).GIT_CONFIG_SYSTEM!
+    try {
+      expect(readFileSync(second, 'utf8')).toContain('email = "ficus@noreply.ficus.sh"')
+      expect(statSync(join(second, '..')).mode & 0o777).toBe(0o755)
+    } finally {
+      rmSync(join(second, '..'), { recursive: true, force: true })
+    }
   })
 
   test('nothing changes without fallback names', () => {

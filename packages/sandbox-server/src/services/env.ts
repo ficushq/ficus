@@ -30,7 +30,8 @@
  * the box unit and killed its shells and monitors.
  */
 
-import { mkdtempSync, readFileSync } from 'fs'
+import { chmodSync, lstatSync, mkdtempSync, readFileSync } from 'fs'
+import { createHash } from 'crypto'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
@@ -138,12 +139,32 @@ export interface FallbackGitConfigDeps {
 }
 
 let fallbackDir: string | null = null
+
+/**
+ * A directory the COMMAND user can read. The server and the commands it runs
+ * are not always the same user (the Docker sandbox runs commands through
+ * `su-exec`), and git does not skip an unreadable system config: it dies on
+ * every command. mkdtemp gives an unpredictable name owned by this process but
+ * mode 0700, so it is opened up to 0755. If tmp cleanup removed it, or the path
+ * is no longer a directory this process owns, a fresh one is made.
+ */
 function defaultFallbackDir(): string {
-  fallbackDir ??= mkdtempSync(join(tmpdir(), 'ficus-git-'))
-  return fallbackDir
+  const uid = process.getuid?.()
+  let usable = false
+  if (fallbackDir) {
+    try {
+      const stat = lstatSync(fallbackDir)
+      usable = stat.isDirectory() && (uid === undefined || stat.uid === uid)
+    } catch {
+      usable = false
+    }
+  }
+  if (!usable) fallbackDir = mkdtempSync(join(tmpdir(), 'ficus-git-'))
+  chmodSync(fallbackDir!, 0o755)
+  return fallbackDir!
 }
 
-const fallbackCache = new Map<string, Record<string, string>>()
+const systemPathCache = new Map<string, string | null>()
 
 /**
  * Apply the Ficus fallback author that Core sends as `FICUS_GIT_FALLBACK_*`
@@ -167,29 +188,40 @@ export function fallbackGitConfigEnv(
   const email = env[GIT_FALLBACK_EMAIL_ENV]
   if (!name && !email) return {}
   if (env.GIT_CONFIG_NOSYSTEM) return {}
-  const key = JSON.stringify([name, email, env.PATH, env.GIT_CONFIG_SYSTEM ?? null])
-  const cached = fallbackCache.get(key)
-  if (cached) return { ...cached }
-
-  const run = deps.runGit ?? defaultRunGit
-  let result: Record<string, string>
-  const systemPath = gitSystemConfigPath(run, env)
-  if (systemPath) {
-    const file = join((deps.dir ?? defaultFallbackDir)(), 'fallback-identity.gitconfig')
-    writeFileIfChanged(file, renderFallbackGitConfig({ name, email }, systemPath))
-    result = { GIT_CONFIG_SYSTEM: file }
-  } else {
-    console.warn('[sandbox] git system config path unknown; applying the fallback git author through env')
-    result = {}
-    if (name) Object.assign(result, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
-    if (email) Object.assign(result, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+  // Only the (spawning) system config probe is cached. The file is re-checked
+  // on every call, a no-op read when it is intact: if tmp cleanup removed it,
+  // GIT_CONFIG_SYSTEM would name a missing file and git would silently drop the
+  // fallback AND the image's real system config it includes.
+  const key = JSON.stringify([env.PATH, env.GIT_CONFIG_SYSTEM ?? null])
+  let systemPath = systemPathCache.get(key)
+  if (systemPath === undefined) {
+    systemPath = gitSystemConfigPath(deps.runGit ?? defaultRunGit, env)
+    systemPathCache.set(key, systemPath)
   }
-  fallbackCache.set(key, result)
-  return { ...result }
+
+  if (systemPath) {
+    const content = renderFallbackGitConfig({ name, email }, systemPath)
+    // Named by content, so commands needing different halves never race on one file.
+    const digest = createHash('sha256').update(content).digest('hex').slice(0, 12)
+    const file = join((deps.dir ?? defaultFallbackDir)(), `fallback-identity-${digest}.gitconfig`)
+    writeFileIfChanged(file, content)
+    return { GIT_CONFIG_SYSTEM: file }
+  }
+
+  if (!warnedNoSystemPath) {
+    warnedNoSystemPath = true
+    console.warn('[sandbox] git system config path unknown; applying the fallback git author through env')
+  }
+  const result: Record<string, string> = {}
+  if (name) Object.assign(result, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+  if (email) Object.assign(result, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+  return result
 }
 
+let warnedNoSystemPath = false
+
 export function resetFallbackGitConfigCache(): void {
-  fallbackCache.clear()
+  systemPathCache.clear()
 }
 
 function readFileOrUndefined(path: string): string | undefined {

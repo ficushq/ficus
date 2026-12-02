@@ -42,7 +42,10 @@ describe('host runtime fallback git identity', () => {
 
   function git(args: string[], env: Record<string, string>, cwd = root) {
     const result = Bun.spawnSync(['git', ...args], { env, cwd, stdout: 'pipe', stderr: 'pipe' })
-    return { exitCode: result.exitCode, stdout: result.stdout.toString().trim(), stderr: result.stderr.toString() }
+    const stdout = result.stdout.toString()
+    const stderr = result.stderr.toString()
+    // Apple git prints its "configured automatically" notice on stdout when not on a terminal.
+    return { exitCode: result.exitCode, stdout: stdout.trim(), stderr, output: stdout + stderr }
   }
 
   function repo(name = 'repo'): string {
@@ -79,14 +82,14 @@ describe('host runtime fallback git identity', () => {
     // The failure this fixes: no identity, so git refuses (or guesses one with a warning).
     const without = commitAs(dir, base)
     // Without -q, git either refuses or warns that it guessed (Apple git guesses).
-    expect(without.exitCode !== 0 || without.stderr.includes('configured automatically')).toBe(true)
+    expect(without.exitCode !== 0 || without.output.includes('configured automatically')).toBe(true)
 
     const env = { ...base, ...computeHostGitIdentityEnv(base) }
     expect(env.GIT_CONFIG_SYSTEM).not.toBe(systemConfig)
     const result = commitAs(dir, env)
     expect(result.exitCode).toBe(0)
     expect(result.author).toBe(FALLBACK)
-    expect(result.stderr).not.toContain('configured automatically')
+    expect(result.output).not.toContain('configured automatically')
   })
 
   test('a repository’s own [user] section still wins over the fallback', () => {

@@ -12,7 +12,7 @@
  */
 
 import { spawnSync } from 'child_process'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'fs'
 import { randomUUID } from 'crypto'
 
 /**
@@ -80,10 +80,15 @@ export function renderFallbackGitConfig(
   return `${lines.join('\n')}\n`
 }
 
-/** Atomic, and a no-op when the content is already there (commands read it concurrently). */
+/**
+ * Atomic, world-readable (0644, whatever the umask) and a no-op when the
+ * content is already there (commands read it concurrently). git dies on an
+ * unreadable system config, so the mode is not optional.
+ */
 export function writeFileIfChanged(path: string, content: string): void {
-  if (existsSync(path) && readFileSync(path, 'utf8') === content) return
+  if (existsSync(path) && (statSync(path).mode & 0o777) === 0o644 && readFileSync(path, 'utf8') === content) return
   const tmp = `${path}.tmp-${randomUUID()}`
   writeFileSync(tmp, content, { mode: 0o644 })
+  chmodSync(tmp, 0o644)
   renameSync(tmp, path)
 }

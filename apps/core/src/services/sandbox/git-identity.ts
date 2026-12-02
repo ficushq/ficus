@@ -44,7 +44,11 @@ function nonEmptyString(value: unknown): string | undefined {
 }
 
 function readGitConfig(key: 'user.name' | 'user.email'): string | undefined {
-  const result = Bun.spawnSync(['git', 'config', '--global', key], { stdout: 'pipe', stderr: 'ignore' })
+  const result = Bun.spawnSync(['git', 'config', '--global', key], {
+    env: process.env,
+    stdout: 'pipe',
+    stderr: 'ignore',
+  })
   if (result.exitCode !== 0) return undefined
   return nonEmptyString(result.stdout.toString())
 }
