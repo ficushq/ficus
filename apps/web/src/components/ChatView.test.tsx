@@ -7,7 +7,7 @@ import { webkitTap } from '../test/webkitTap'
 import { useEffect, useState } from 'react'
 import { fireEvent } from '@testing-library/dom'
 import type { RenderItem, StreamingContentBlock } from '@ficus/client-react'
-import type { Message, MessageMetadata } from '@ficus/shared'
+import type { DeliveryMode, Message, MessageMetadata } from '@ficus/shared'
 import type { ToolInlineAction } from '../lib/tool-inline-actions'
 import type { ToolInlineActionModalProps } from './ToolInlineActionModal'
 import type { AgentConversation } from './AgentConversationBody'
@@ -3968,21 +3968,26 @@ describe('ChatView editing the latest message', () => {
   async function renderChatView(element: React.ReactElement) {
     const dom = await installDom({ api: { 'POST /api/images/sign-urls': { urls: {} } } })
     const { root } = dom.createRoot()
-    const injected = {
-      ...element,
-      props: { ...element.props, dependencies: { ...chatViewDependencies, usePermissionsHook: useSignedIn } },
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    // Renders again in the same tree, as when the conversation's rows change.
+    const rerender = async (next: React.ReactElement) => {
+      const injected = {
+        ...next,
+        props: { ...next.props, dependencies: { ...chatViewDependencies, usePermissionsHook: useSignedIn } },
+      }
+      await dom.act(async () => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={['/squads/ficus/agents?agent=agent-1']}>
+              <PermissionsProvider usePermissions={useSignedIn}>{injected}</PermissionsProvider>
+            </MemoryRouter>
+          </QueryClientProvider>
+        )
+      })
+      await flushReact()
     }
-    await dom.act(async () => {
-      root.render(
-        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-          <MemoryRouter initialEntries={['/squads/ficus/agents?agent=agent-1']}>
-            <PermissionsProvider usePermissions={useSignedIn}>{injected}</PermissionsProvider>
-          </MemoryRouter>
-        </QueryClientProvider>
-      )
-    })
-    await flushReact()
-    return { dom, root, window: dom.window }
+    await rerender(element)
+    return { dom, root, window: dom.window, rerender }
   }
   const pencils = (window: Awaited<ReturnType<typeof renderChatView>>['window']) => [
     ...window.document.querySelectorAll<HTMLButtonElement>('button[aria-label="Edit message"]'),
@@ -4104,5 +4109,194 @@ describe('ChatView editing the latest message', () => {
     await flushReact()
     expect(window.document.querySelector('[data-testid="composer-message-edit"]')).toBeNull()
     expect(textarea(window).value).toBe('')
+  })
+
+  describe('a message Stop held back, still queued', () => {
+    const queuedRow = (id: string, content: string): RenderItem => ({
+      kind: 'pending',
+      id,
+      messageId: id,
+      content,
+      deliveryMode: 'steer',
+      status: 'queued',
+      queued: true,
+      metadata: { source: 'user_chat', sender: { userId: 'user-me', name: 'Me' }, deliveryMode: 'steer' },
+    })
+    const heldBack = queuedRow('held-back', 'the held-back question')
+    const later = queuedRow('later', 'a later follow-up')
+    const shown = [...items.slice(0, 2), heldBack, later]
+    const editableHeldBack = (userId: string | null | undefined) => (userId === 'user-me' ? 'held-back' : null)
+    type View = Awaited<ReturnType<typeof renderChatView>>
+    // The queue controls of the bubble that shows `text`: Cancel and the delivery switch.
+    const controls = (window: View['window'], text: string) => {
+      const content = [...window.document.querySelectorAll<HTMLElement>('p, div')].find(
+        (element) => element.textContent === text
+      )!
+      const row = content.closest<HTMLElement>('.flex.flex-col.items-end')!
+      return {
+        cancel: row.querySelector<HTMLButtonElement>('button[aria-label="Cancel queued message"]'),
+        delivery: row.querySelector<HTMLButtonElement>('button[aria-label="Queued message delivery"]'),
+        label: row.textContent ?? '',
+      }
+    }
+    const editing = (window: View['window']) =>
+      window.document.querySelector('[data-testid="composer-message-edit"]') !== null
+    const notice = (window: View['window']) =>
+      window.document.querySelector('[data-testid="composer-message-edit-notice"]')
+    const view = (
+      rows: RenderItem[],
+      handlers: {
+        onEditMessage?: (id: string, content: string, imageIds: string[]) => Promise<void>
+        onUpdatePendingMessage?: (id: string, operation: 'cancel' | DeliveryMode) => Promise<void>
+      } = {}
+    ) => (
+      <ChatView
+        items={rows}
+        onSend={() => {}}
+        editableMessageIdFor={editableHeldBack}
+        onEditMessage={handlers.onEditMessage ?? mock(async () => {})}
+        onUpdatePendingMessage={handlers.onUpdatePendingMessage ?? mock(async () => {})}
+      />
+    )
+    async function startEditing(rows = shown, handlers: Parameters<typeof view>[1] = {}) {
+      const rendered = await renderChatView(view(rows, handlers))
+      await type(rendered.dom, textarea(rendered.window), 'my earlier draft')
+      await rendered.dom.act(async () => pencils(rendered.window)[0]!.click())
+      await flushReact()
+      expect(textarea(rendered.window).value).toBe('the held-back question')
+      return rendered
+    }
+
+    test('hides its Cancel and delivery switch while it is edited, and other queued messages keep theirs', async () => {
+      const { dom, window } = await renderChatView(view(shown))
+      // Before editing, both queued bubbles offer their controls.
+      expect(controls(window, 'the held-back question').cancel).not.toBeNull()
+      expect(controls(window, 'the held-back question').delivery).not.toBeNull()
+      await dom.act(async () => pencils(window)[0]!.click())
+      await flushReact()
+      expect(editing(window)).toBe(true)
+
+      const edited = controls(window, 'the held-back question')
+      expect(edited.cancel).toBeNull()
+      expect(edited.delivery).toBeNull()
+      // Its delivery mode still shows, as plain text.
+      expect(edited.label).toContain('Interrupt')
+      const other = controls(window, 'a later follow-up')
+      expect(other.cancel).not.toBeNull()
+      expect(other.delivery).not.toBeNull()
+
+      // Once the edit ends, the controls are back.
+      const cancel = [...window.document.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')!
+      await dom.act(async () => cancel.click())
+      await flushReact()
+      expect(controls(window, 'the held-back question').cancel).not.toBeNull()
+      expect(controls(window, 'the held-back question').delivery).not.toBeNull()
+    })
+
+    test('leaves the edit, puts the earlier draft back and says so when the message goes', async () => {
+      const onEditMessage = mock(async () => {})
+      const { window, rerender } = await startEditing(shown, { onEditMessage })
+      // Cancelled from another client: the next history no longer has it.
+      await rerender(view([...items.slice(0, 2), later], { onEditMessage }))
+
+      expect(editing(window)).toBe(false)
+      expect(textarea(window).value).toBe('my earlier draft')
+      expect(notice(window)?.textContent).toContain('The message you were editing is no longer there')
+      expect(window.document.querySelector('button[aria-label="Save edit"]')).toBeNull()
+      expect(onEditMessage).not.toHaveBeenCalled()
+      // The other queued message is still there with its controls.
+      expect(controls(window, 'a later follow-up').cancel).not.toBeNull()
+    })
+
+    test('the notice goes once the person dismisses it', async () => {
+      const { dom, window, rerender } = await startEditing()
+      await rerender(view([...items.slice(0, 2), later]))
+      expect(notice(window)).not.toBeNull()
+      await dom.act(async () =>
+        window.document.querySelector<HTMLButtonElement>('[data-testid="composer-message-edit-notice"] button')!.click()
+      )
+      expect(notice(window)).toBeNull()
+    })
+
+    test('the notice also goes once the person types', async () => {
+      const { dom, window, rerender } = await startEditing()
+      await rerender(view([...items.slice(0, 2), later]))
+      expect(notice(window)).not.toBeNull()
+      await type(dom, textarea(window), 'my earlier draft, continued')
+      expect(notice(window)).toBeNull()
+    })
+
+    test('keeps the edit when the message moves from queued to delivered', async () => {
+      const { window, rerender } = await startEditing()
+      // Delivered after all: the same message, now a persisted row.
+      const delivered = humanMsg('held-back', 'the held-back question')
+      await rerender(
+        view([
+          ...items.slice(0, 2),
+          { kind: 'persisted', id: 'held-back', message: delivered, mergedFrom: [delivered], blocks: [] },
+        ])
+      )
+      expect(editing(window)).toBe(true)
+      expect(notice(window)).toBeNull()
+      expect(textarea(window).value).toBe('the held-back question')
+    })
+
+    test('a saved edit that replaces the row before the save returns is not treated as gone', async () => {
+      const saving = deferred<void>()
+      const onEditMessage = mock((_id: string, _content: string, _imageIds: string[]) => saving.promise)
+      const { dom, window, rerender } = await startEditing(shown, { onEditMessage })
+      await type(dom, textarea(window), 'the corrected question')
+      await dom.act(async () => submit(window)!.click())
+      expect(onEditMessage).toHaveBeenCalledWith('held-back', 'the corrected question', [])
+      // The edit's result replaces the row while the save is still in flight.
+      await rerender(view([...items.slice(0, 2), later], { onEditMessage }))
+      expect(notice(window)).toBeNull()
+      await dom.act(async () => {
+        saving.resolve()
+        await saving.promise
+      })
+      await flushReact()
+
+      expect(editing(window)).toBe(false)
+      expect(textarea(window).value).toBe('my earlier draft')
+      expect(notice(window)).toBeNull()
+    })
+
+    test('a save refused because the message went leaves the edit with the notice', async () => {
+      const saving = deferred<void>()
+      const onEditMessage = mock((_id: string, _content: string, _imageIds: string[]) => saving.promise)
+      const { dom, window, rerender } = await startEditing(shown, { onEditMessage })
+      await dom.act(async () => submit(window)!.click())
+      await rerender(view([...items.slice(0, 2), later], { onEditMessage }))
+      await dom.act(async () => {
+        saving.reject(new Error('Only the latest message can be edited.'))
+        await saving.promise.catch(() => {})
+      })
+      await flushReact()
+
+      expect(editing(window)).toBe(false)
+      expect(textarea(window).value).toBe('my earlier draft')
+      expect(notice(window)?.textContent).toContain('no longer there')
+    })
+
+    test('cancelling another queued message mid-edit keeps the edit and returns its text with the earlier draft', async () => {
+      const onUpdatePendingMessage = mock(async () => {})
+      const { dom, window, rerender } = await startEditing(shown, { onUpdatePendingMessage })
+      await type(dom, textarea(window), 'the held-back question, reworded')
+      await dom.act(async () => controls(window, 'a later follow-up').cancel!.click())
+      await flushReact()
+      expect(onUpdatePendingMessage).toHaveBeenCalledWith('later', 'cancel')
+      await rerender(view([...items.slice(0, 2), heldBack], { onUpdatePendingMessage }))
+
+      // The edit is untouched.
+      expect(editing(window)).toBe(true)
+      expect(textarea(window).value).toBe('the held-back question, reworded')
+      // Ending it brings back the earlier draft with the cancelled message after it.
+      const cancel = [...window.document.querySelectorAll('button')].find((button) => button.textContent === 'Cancel')!
+      await dom.act(async () => cancel.click())
+      await flushReact()
+      expect(textarea(window).value).toBe('my earlier draft\n\na later follow-up')
+      expect(notice(window)).toBeNull()
+    })
   })
 })

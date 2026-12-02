@@ -12,6 +12,7 @@ import {
   type Message,
   type MessageEditRequest,
 } from '@ficus/shared'
+import type { RenderItem } from './types'
 
 /** Whether an edit replaced `message`. Replaced rows stay stored but are hidden from chat history. */
 export function isReplacedMessage(message: Pick<Message, 'metadata'>): boolean {
@@ -187,6 +188,31 @@ export function cancelComposerMessageEdit<Attachment>(
   edit: ComposerMessageEdit<Attachment>
 ): ComposerDraft<Attachment> {
   return { text: edit.previousDraft.text, attachments: [...edit.previousDraft.attachments] }
+}
+
+/** What the composer says after it left an edit because the message was gone. */
+export const MESSAGE_EDIT_GONE_NOTICE =
+  'The message you were editing is no longer there, so your earlier draft is back.'
+
+/**
+ * Whether the message `edit` changes is gone from the chat: cancelled or edited from another client,
+ * or dropped by a refresh. Saving would only be refused then, so the composer leaves the edit, puts
+ * the draft from before it back (`cancelComposerMessageEdit`) and says so (`MESSAGE_EDIT_GONE_NOTICE`).
+ *
+ * A message counts as shown as a delivered row (alone or merged into one) or as a queued row the
+ * server has accepted. A held-back message that gets delivered moves from one to the other within
+ * the same history, so it is never briefly gone. Callers skip this while the history is loading and
+ * while their own save is in flight: a saved edit replaces the row before the save returns.
+ */
+export function composerMessageEditGone(
+  edit: Pick<ComposerMessageEdit<unknown>, 'messageId'>,
+  items: readonly RenderItem[]
+): boolean {
+  return !items.some((item) =>
+    item.kind === 'persisted'
+      ? item.message.id === edit.messageId || Boolean(item.mergedFrom?.some((row) => row.id === edit.messageId))
+      : item.kind === 'pending' && item.messageId === edit.messageId
+  )
 }
 
 /** Whether the edited text or image set differs from the original. */
