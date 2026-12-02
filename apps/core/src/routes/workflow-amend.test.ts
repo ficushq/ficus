@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
-import { eq, inArray, like } from 'drizzle-orm'
+import { eq, inArray, like, sql } from 'drizzle-orm'
 import {
   WORKFLOW_REVIEW_REVISED_MESSAGE,
   WORKFLOW_REVIEW_REVISIONS_REQUIRED_MESSAGE,
@@ -21,6 +21,7 @@ import {
   workStreamFlowRuns,
   workStreamAssetAttachments,
   workStreamFlowTransitions,
+  workStreamWaits,
   workStreams,
 } from '../db'
 import { identityMiddleware } from '../middleware/identity'
@@ -35,6 +36,8 @@ import {
 import { attachFlow, getFlow } from '../services/workflows/execution'
 import { getSettingsStore } from '../services/settings'
 import { listOpenWaits } from '../services/work-streams/waits'
+import { parkWorkStream, runSquadAdmissionMaintenance } from '../services/work-streams/admission'
+import { pauseWorkStream } from '../services/work-streams/pause'
 import { assertCanAttach } from '../services/workflows/attachments'
 import { loadAssignmentAssets } from '../services/work-streams/asset-attachments'
 import { workflowsRouter } from './workflows'
@@ -279,6 +282,86 @@ test('amend is refused for another caller, a stale version and a closed gate', a
   )
   // Nor can it stage files for a revision that can no longer land.
   expect((await upload(bound.token, 'docs/late.md', 'late')).status).toBe(409)
+})
+
+/** Maintenance parks the stream once the gate's wait has been open longer than the default blocked grace. */
+async function parkedBehindGate() {
+  await db
+    .update(workStreamWaits)
+    .set({ openedAt: sql`clock_timestamp() - interval '31 minutes'` })
+    .where(eq(workStreamWaits.workStreamId, streamId))
+  const { parked } = await runSquadAdmissionMaintenance(squadId, { loadAgent: async () => null })
+  expect(parked.map((stream) => stream.id)).toEqual([streamId])
+  expect(await streamRow()).toMatchObject({ status: 'queued', pause: null })
+}
+async function streamRow() {
+  return (await db.select().from(workStreams).where(eq(workStreams.id, streamId)))[0]!
+}
+
+test('the attempt agent amends after the stream is parked behind its open gate; decisions still follow revisions', async () => {
+  await atGate()
+  await parkedBehindGate()
+  const waits = await openWaits()
+  expect((await upload(bound.token, 'docs/design.md', '# Design v2')).status).toBe(201)
+  const amended = await advance(bound.token, await amendCommand({ attachmentPaths: ['docs/design.md'] }))
+  expect(amended.status).toBe(200)
+  const run = (await getFlow(streamId))!
+  expect(run.state.attempts[0]!.resultRevision).toBe(2)
+  expect(run.state.attempts[1]).toMatchObject({ stepId: 'approval', status: 'running' })
+  // The amend neither re-admits the stream nor touches the gate's wait.
+  expect((await streamRow()).status).toBe('queued')
+  expect(await openWaits()).toEqual(waits)
+
+  const stale = await advance(admin.token, {
+    action: 'complete',
+    expectedVersion: await version(),
+    attemptId: 2,
+    outcome: 'approved',
+    evidence: '',
+    reviewedRevisions: [{ attemptId: 1, revision: 1 }],
+  })
+  expect(stale.status).toBe(409)
+  expect(await stale.json()).toEqual({ error: WORKFLOW_REVIEW_REVISED_MESSAGE, code: 'WORKFLOW_REVIEW_REVISED' })
+  expect((await getFlow(streamId))!.state).toEqual(run.state)
+  const decided = await advance(admin.token, {
+    action: 'complete',
+    expectedVersion: await version(),
+    attemptId: 2,
+    outcome: 'approved',
+    evidence: '',
+    reviewedRevisions: [{ attemptId: 1, revision: 2 }],
+  })
+  expect(decided.status).toBe(200)
+  expect((await getFlow(streamId))!.state.attempts[1]!.reviewedRevisions).toEqual([{ attemptId: 1, revision: 2 }])
+})
+
+test('amend stays refused on a paused stream, including one parked by a pause', async () => {
+  await atGate()
+  await pauseWorkStream(streamId)
+  const paused = await advance(bound.token, await amendCommand())
+  expect(paused.status).toBe(409)
+  expect((await paused.json()).error).toBe('Work stream is paused; resume before advancing')
+  await parkWorkStream(streamId, { loadAgent: async () => null })
+  expect(await streamRow()).toMatchObject({ status: 'queued', pause: expect.anything() })
+  const parked = await advance(bound.token, await amendCommand())
+  expect(parked.status).toBe(409)
+  expect((await parked.json()).error).toBe('Work stream is paused; resume before advancing')
+  expect((await getFlow(streamId))!.state.attempts[0]!.resultRevision ?? 1).toBe(1)
+})
+
+test('advancing a running agent step on queued work is still refused', async () => {
+  await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, streamId))
+  const response = await advance(bound.token, {
+    action: 'complete',
+    expectedVersion: await version(),
+    attemptId: 1,
+    outcome: 'completed',
+    evidence: 'Design evidence, commit abc1234.',
+    decisionBrief: brief,
+  })
+  expect(response.status).toBe(409)
+  expect((await response.json()).error).toBe('Resume queued work before advancing its active step')
+  expect((await getFlow(streamId))!.state.attempts).toHaveLength(1)
 })
 
 test('a decision on a stale revision is refused with nothing decided; the latest revision is recorded', async () => {
