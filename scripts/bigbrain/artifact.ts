@@ -75,6 +75,25 @@ const STDERR_TAIL_BYTES = 16 * 1024
 /** After a kill, how long to keep reading output a surviving descendant may still be writing. */
 const KILLED_OUTPUT_GRACE_MS = 2_000
 
+/** The kill of each build command now running, so an interrupt reaches its process group. */
+const runningCommandKills = new Set<() => void>()
+/** Exit status after a forwarded signal: 128 plus the signal number, as a shell reports a process it killed. */
+const INTERRUPT_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 } as const
+
+/** Each build command runs in its own process group, so Ctrl-C in a terminal (SIGINT to the foreground group) or a
+ * supervisor's SIGTERM reaches only this script and not git or bun install. On either signal, kill every running
+ * command's process group the way a timeout does, then exit non-zero at once. Like the default signal action, this
+ * skips the scratch and partial-output cleanup. */
+export function forwardBuildInterrupts(heading: string): void {
+  for (const [signal, code] of Object.entries(INTERRUPT_EXIT_CODES))
+    process.on(signal, () => {
+      const running = runningCommandKills.size
+      for (const kill of runningCommandKills) kill()
+      console.error(`${heading} interrupted by ${signal}; killed ${running} running command(s)`)
+      process.exit(code)
+    })
+}
+
 /** The build deadline from the environment, or undefined when it is not set. */
 export function buildDeadlineFromEnv(env: Record<string, string | undefined> = process.env): number | undefined {
   const value = env[BUILD_DEADLINE_ENV]
@@ -135,6 +154,7 @@ async function runCommand(
       for (const reader of readers) reader.cancel().catch(() => {})
     }, KILLED_OUTPUT_GRACE_MS)
   }
+  runningCommandKills.add(kill)
   const timer = setTimeout(() => {
     timedOut = true
     kill()
@@ -182,6 +202,7 @@ async function runCommand(
     if (child.exitCode === null) kill()
     clearTimeout(stopReading)
     await child.exited
+    runningCommandKills.delete(kill)
   }
 }
 const runBuild = createBuildRunner()

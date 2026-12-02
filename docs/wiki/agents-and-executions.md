@@ -300,19 +300,23 @@ Every startup retry code (`startupRetryCode` in
 When a code runs out of retries, the execution fails, and `Execution.fail` always
 hands the failure to execution recovery ([restart-recovery.md](restart-recovery.md)),
 so a stream is never left admitted and idle. `startupRetryExhaustion` decides per
-code what recovery does, and its typed table must name every code:
+code what recovery does, and its typed table must name every code; the failing
+error refines that decision only for `machine_capacity`:
 
 - **Bounded retry wake** (`recovery-retry`): database connection codes, machine
   readiness (`machine_registered`, `machine_bootstrapping`, `machine_unreachable`),
   `box_lock_timeout`, `box_host_memory_pressure`, `box_bash_busy`,
-  `box_stop_unverified`, `sandbox_readiness_pending`, `sandbox_provision_backoff` and
-  `sandbox_ssh_timeout`. Recovery wakes the agent with the retained startup request,
-  and the new execution gets the code's schedule again. After three counted
-  failures (the recovery attempt budget) recovery opens a visible hold.
-- **Visible hold at once** (`recovery-hold`): `machine_capacity` (thirty minutes
-  without host capacity, or capacity that cannot be determined) and `box_port_busy`
-  (a port still held after about five minutes has a squatter). Another wake would only
-  repeat the same wait, so recovery opens the hold on the first failure.
+  `box_stop_unverified`, `sandbox_readiness_pending`, `sandbox_provision_backoff`,
+  `sandbox_ssh_timeout`, and a `machine_capacity` refusal whose capacity could not be
+  determined (reason `unknown`, including a capacity read that threw). That refusal
+  fails at once without the capacity wait, so it is retried like a dropped database
+  connection. Recovery wakes the agent with the retained startup request, and the new
+  execution gets the code's schedule again. After three counted failures (the
+  recovery attempt budget) recovery opens a visible hold.
+- **Visible hold at once** (`recovery-hold`): `machine_capacity` after its thirty-minute
+  wait for host capacity, and `box_port_busy` (a port still held after about five
+  minutes has a squatter). Another wake would only repeat the same wait, so recovery
+  opens the hold on the first failure.
 
 The owner notice for a platform refusal says which of the two happened, and asks for
 park and re-admit only for refusals recovery does not take.

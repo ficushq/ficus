@@ -426,7 +426,8 @@ describe('notification event builders', () => {
     const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
     const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
     const messageId = '0f8fad5b-d9cb-469f-a165-70867728950e'
-    taskLabel.mockResolvedValue('Refund order 4417')
+    // Marker words use letters outside a-f, so no UUID in the payload can contain them by chance.
+    taskLabel.mockResolvedValue('Refund the Wexford order')
     for (const status of ['needs-input', 'completed', 'failed'] as const) {
       const find = spyOn(InboxMessage, 'find').mockResolvedValue({
         id: messageId,
@@ -435,7 +436,7 @@ describe('notification event builders', () => {
         senderType: 'agent',
         senderId: 'a1',
         subject: 'Private subject',
-        content: 'Should I **refund** order 4417 to the card ending 0042?',
+        content: 'Should I **refund** the Wexford order to the Quillon card?',
         metadata: { sender: { squadId: 's1' }, inReplyTo: 'r1', assistantTaskStatus: status },
       } as any)
       try {
@@ -464,8 +465,8 @@ describe('notification event builders', () => {
         })
         // Previews on: the shared presentation every push channel sends names the task and the update.
         expect(pushPreview(event!)).toEqual({
-          title: 'Refund order 4417',
-          body: 'Should I refund order 4417 to the card ending 0042?',
+          title: 'Refund the Wexford order',
+          body: 'Should I refund the Wexford order to the Quillon card?',
           subtitle: 'Assistant',
         })
         // Previews off: channels build the alert without the preview, which stays generic.
@@ -474,7 +475,7 @@ describe('notification event builders', () => {
           body: 'Open Ficus to see details.',
         })
         const serialized = withoutPreviewSource(event)
-        for (const text of ['refund', '4417', '0042', 'Private subject']) expect(serialized).not.toContain(text)
+        for (const text of ['refund', 'Wexford', 'Quillon', 'Private subject']) expect(serialized).not.toContain(text)
         expect(JSON.stringify(event)).not.toContain('Private subject')
       } finally {
         find.mockRestore()

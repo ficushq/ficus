@@ -212,9 +212,12 @@ build and one 300-second command timeout. The step exports
 `FICUS_BIGBRAIN_BUILD_DEADLINE_MS`, 150 seconds after it starts: the scripts kill
 a command still running at that deadline and start none after it, so their
 redacted failure report prints before the step's own 3-minute limit, which is
-only a backstop. Both scripts log each stage on stderr as it starts and with its
-elapsed time when it ends, so even a log cut off by the step timeout shows the
-stage it was in. `.github/subprocess-lane-gate.test.ts` checks that the deadline
+only a backstop. Each command runs in its own process group, so a kill also
+reaches helpers such as `git-remote-https`; for the same reason both scripts
+forward SIGINT (Ctrl-C) and SIGTERM by killing the running command's group and
+exiting with 130 or 143. Both scripts log each stage on stderr as it starts and
+with its elapsed time when it ends, so even a log cut off by the step timeout
+shows the stage it was in. `.github/subprocess-lane-gate.test.ts` checks that the deadline
 stays below the 300-second per-command timeout and at least 20 seconds inside the
 step limit. The step is not retried.
 

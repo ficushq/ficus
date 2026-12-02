@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { buildBigbrainArtifact, buildDeadlineFromEnv, createBuildRunner } from './artifact'
+import { buildBigbrainArtifact, buildDeadlineFromEnv, createBuildRunner, forwardBuildInterrupts } from './artifact'
 import { formatBuildFailure, stageLogger } from './build-failure'
 
 const HEADING = 'BigBrain artifact build'
 
 if (import.meta.main) {
+  // Ctrl-C and SIGTERM kill the running command's process group too, then exit non-zero.
+  forwardBuildInterrupts(HEADING)
   try {
     const args = process.argv.slice(2)
     if (args.length !== 2 || args[0] !== '--out-dir' || !args[1])
