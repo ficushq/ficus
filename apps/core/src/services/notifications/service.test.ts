@@ -7,7 +7,7 @@ import { eq } from 'drizzle-orm'
 import { NotificationService } from './service'
 import type { NotificationConfig, EventContext } from './types'
 import { db, apnsDevices, pushSubscriptions, desktopNotifications } from '../../db'
-import { eventBuilders } from './event-builders'
+import { buildNotificationEvent, eventBuilders } from './event-builders'
 import { cleanupTestRbac, createTestUser, type TestUser } from '../../test-utils'
 import { registerApnsDevice, getApnsDevicesByUser } from '../push/apns-devices'
 import { registerPushSubscription } from '../push/subscriptions'
@@ -18,6 +18,8 @@ import * as questionsModule from '../agents/questions'
 import * as cloudProModule from '../push/cloud-pro'
 import * as managedModule from '../secrets/managed'
 import { UserNotificationPreferences } from '../../entities/UserNotificationPreferences'
+import { InboxMessage } from '../../entities/InboxMessage'
+import * as assistantReadModule from '../assistant-activity/read'
 
 const APNS_ENV_KEYS = ['APNS_KEY_P8', 'APNS_KEY_ID', 'APNS_TEAM_ID', 'APNS_BUNDLE_ID', 'APNS_ENV'] as const
 
@@ -1203,16 +1205,39 @@ describe('NotificationService', () => {
         assistantConversationId: '507a9ac0-164e-4f49-9441-e57522bdc52b',
         assistantTaskId: '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
       }
-      // The shape the inbox event builder produces for a saved Assistant task update.
-      const event: TestEvent = {
+      const messageId = '0f8fad5b-d9cb-469f-a165-70867728950e'
+      const savedAppUrl = process.env.APP_URL
+      process.env.APP_URL = 'https://ficus.example'
+      // The event comes from the real inbox builder, so a change to the shape it produces reaches every
+      // channel below. Only the message row and the task label lookup are stubbed.
+      const find = spyOn(InboxMessage, 'find').mockResolvedValue({
+        id: messageId,
+        recipientType: 'voice_assistant',
+        recipientId: `assistant:${destination.assistantConversationId}`,
+        senderType: 'agent',
+        senderId: 'a1',
+        subject: 'Private subject',
+        content: 'Should I **refund** it?',
+        metadata: { assistantTaskStatus: 'needs-input' },
+      } as any)
+      const label = spyOn(assistantReadModule, 'assistantTaskLabel').mockResolvedValue('Refund order 4417')
+      const built = buildNotificationEvent('inbox.messageReceived', {
+        messageId,
+        assistantPush: true,
+        assistantTaskId: destination.assistantTaskId,
+      })
+      const event = (await built.finally(() => {
+        find.mockRestore()
+        label.mockRestore()
+        if (savedAppUrl === undefined) delete process.env.APP_URL
+        else process.env.APP_URL = savedAppUrl
+      })) as TestEvent
+      expect(event).toMatchObject({
         type: 'inbox.messageReceived',
-        title: 'Assistant update',
-        body: 'A task has an update. Open Assistant to view it.',
-        pushSource: { title: 'Refund order 4417', body: 'Should I **refund** it?', subtitle: 'Assistant' },
-        url: `/?chat=open&assistantConversation=${destination.assistantConversationId}`,
-        messageId: '0f8fad5b-d9cb-469f-a165-70867728950e',
+        messageId,
         assistantDestination: destination,
-      }
+        url: `https://ficus.example/?chat=open&assistantConversation=${destination.assistantConversationId}`,
+      })
       const preview = { title: 'Refund order 4417', body: 'Should I refund it?', subtitle: 'Assistant' }
       const generic = { title: 'New inbox message', body: 'Open Ficus to see details.' }
       const web = spyOn(webpush, 'sendNotification').mockResolvedValue({ statusCode: 201 } as any)
@@ -1265,7 +1290,7 @@ describe('NotificationService', () => {
         expect(off.relay.preview).toBeUndefined()
         expect(off.cloud.preview).toBeUndefined()
         const sent = JSON.stringify(off)
-        for (const text of ['Refund', '4417', 'refund it']) expect(sent).not.toContain(text)
+        for (const text of ['Refund', '4417', 'refund it', 'Private subject']) expect(sent).not.toContain(text)
       } finally {
         await UserNotificationPreferences.upsert(user.id, { showPreviews: true })
         await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, subscription.id))
