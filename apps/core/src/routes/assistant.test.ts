@@ -1024,14 +1024,15 @@ test('only actionable reports push, and their push names the conversation, task 
   const { buildNotificationEvent } = await import('../services/notifications/event-builders')
   const { pushPreview } = await import('../services/push/preview')
   const f = await activityFixture()
-  const receipt = await f.start()
+  // Marker words use letters outside a-f, so no generated UUID in the payload can contain them by chance.
+  const receipt = await f.start('Compare the options', { label: 'Compare Wexford options' })
   const events: Record<string, unknown>[] = []
   const off = eventEmitter.on('inbox.messageReceived', (data) => {
     if (data.recipientType === 'voice_assistant') events.push(data)
   })
   try {
     const progress = await f.update(receipt.id, 'Research has started.', 'working')
-    const question = await f.update(receipt.id, 'Should I refund order 4417?', 'needs-input')
+    const question = await f.update(receipt.id, 'Should I refund the Quillon order?', 'needs-input')
     const [routine, actionable] = events
     expect(routine).toMatchObject({ messageId: progress.id })
     expect(routine.assistantPush).toBeUndefined()
@@ -1050,11 +1051,12 @@ test('only actionable reports push, and their push names the conversation, task 
     // The task name and update text are preview-only: the event's own title and body stay generic.
     expect(event).toMatchObject({ title: 'Assistant update', body: 'A task has an update. Open Assistant to view it.' })
     const { pushSource: _previewOnly, ...withoutPreview } = event!
-    expect(JSON.stringify(withoutPreview)).not.toContain('4417')
+    const serialized = JSON.stringify(withoutPreview)
+    for (const text of ['Wexford', 'Quillon']) expect(serialized).not.toContain(text)
     // With previews on, the alert names the task by its stored label and shows the update text.
     expect(pushPreview(event!)).toEqual({
-      title: 'Compare options',
-      body: 'Should I refund order 4417?',
+      title: 'Compare Wexford options',
+      body: 'Should I refund the Quillon order?',
       subtitle: 'Assistant',
     })
   } finally {
