@@ -145,7 +145,7 @@ import {
   computeDevboxSeedHash,
   seedBoxDevbox as seedBoxDevboxReal,
 } from '../../machines/devbox-seed'
-import { gitIdentityEnv, resolveGitHubIdentity as resolveGitHubIdentityReal } from '../github-identity'
+import { gitIdentityEnv, resolveGitIdentity as resolveGitIdentityReal } from '../git-identity'
 import { beginSandboxSetupWork, trackSandboxSetupWork } from '../setup-progress'
 import { getSecretStore } from '../../secrets'
 import { effectiveMachineScripts, type PrebuiltReadOpts } from '../../machines/machine-prebuilt'
@@ -375,7 +375,7 @@ export interface VmSandboxManagerDeps {
   createClient(endpoint: string, authToken?: string): SandboxClient
   /** Best-effort durable retirement repair on first contact, never a readiness gate. */
   cleanupExposure?(sandboxId: string, client: SandboxClient): Promise<void>
-  resolveGitHubIdentity(squadId?: string | null): Promise<{
+  resolveGitIdentity(squadId?: string | null): Promise<{
     gitUserName?: string
     gitUserEmail?: string
   }>
@@ -549,7 +549,7 @@ function productionDeps(): VmSandboxManagerDeps {
     persistBoxActivity: (sandboxId, atMs) => touchMachineBoxActivity(sandboxId, new Date(atMs)),
     // SandboxClient constructor prepends `http://`, so pass a bare `host:port`.
     createClient: (endpoint, authToken) => new SandboxClient(endpoint, authToken),
-    resolveGitHubIdentity: (squadId) => resolveGitHubIdentityReal(squadId),
+    resolveGitIdentity: (squadId) => resolveGitIdentityReal(squadId),
     getSecret: (key) => getSecretStore().get(key),
     getBundleVersion: async () => (await currentBundleVersionCached()).version,
     getBoxProvisionVersion: defaultBoxProvisionVersion(),
@@ -2746,7 +2746,7 @@ export class VmSandboxManager implements ISandboxManager {
     const appUrl = this.deps.getAppUrl()
     if (appUrl) env.APP_URL = appUrl
 
-    const gh = await timer.time('identity', () => this.deps.resolveGitHubIdentity(squadId || undefined))
+    const gh = await timer.time('identity', () => this.deps.resolveGitIdentity(squadId || undefined))
 
     Object.assign(env, gitIdentityEnv(gh))
 

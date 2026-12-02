@@ -13,7 +13,7 @@ import { chmodSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createLogger } from '../../../lib/infra/logger'
 import { getSecretStore } from '../../secrets/store'
-import { gitIdentityEnv, resolveGitHubIdentity } from '../github-identity'
+import { gitIdentityEnv, resolveGitIdentity } from '../git-identity'
 import { getHomeDir } from '../../../lib/utils/home'
 import { getSandboxSkillsDir } from '../../agent/skill-materializer'
 import { resolveSandboxAssets } from '../asset-manifest'
@@ -328,9 +328,9 @@ async function buildSandboxEnv(input: {
   if (appUrl) env.push({ name: 'APP_URL', value: appUrl })
 
   // Git credentials and config from squad override/global fallback resolver
-  const githubIdentity = await resolveGitHubIdentity(squadId)
+  const gitIdentity = await resolveGitIdentity(squadId)
 
-  for (const [name, value] of Object.entries(gitIdentityEnv(githubIdentity))) env.push({ name, value })
+  for (const [name, value] of Object.entries(gitIdentityEnv(gitIdentity))) env.push({ name, value })
 
   // In local dev mode, pass the sandbox callback secret directly as env var.
   // In cluster mode, it's mounted via the K8s Secret volume.

@@ -401,7 +401,7 @@ function makeHarness(opts?: { machineForSandbox?: (id: string) => string; bashSc
       clients.set(endpoint, c)
       return c as any
     },
-    async resolveGitHubIdentity() {
+    async resolveGitIdentity() {
       return { githubToken, gitUserName: 'Bot', gitUserEmail: 'bot@example.com' }
     },
     getSecret(key: string) {
@@ -2843,7 +2843,7 @@ describe('VmSandboxManager', () => {
         gitUserEmail: 'synthetic@example.com',
       }
       let active = true
-      h.deps.resolveGitHubIdentity = async () => identity
+      h.deps.resolveGitIdentity = async () => identity
       const boxDeps = {
         runner: {
           async run(_machine: unknown, command: string) {
@@ -5178,7 +5178,7 @@ describe('ordinary reconciliation while Bun adoption is unavailable', () => {
         return placed
       }
       if (change === 'identity')
-        h.deps.resolveGitHubIdentity = async () => ({ gitUserName: 'Rotated Author', gitUserEmail: 'new@example.test' })
+        h.deps.resolveGitIdentity = async () => ({ gitUserName: 'Rotated Author', gitUserEmail: 'new@example.test' })
       if (change === 'environment')
         h.deps.getSecret = (key) => (key === 'SANDBOX_CALLBACK_SECRET' ? 'rotated-token' : undefined)
       if (change === 'degraded-due') {

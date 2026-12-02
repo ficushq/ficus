@@ -104,7 +104,7 @@ import {
 } from '../../machines/queries'
 import type { Machine, MachineBox } from '../../machines/queries'
 import { getSquadSshPath, RESERVED_REMOTE_HOST_KEY_PREFIXES } from '../../squad/ssh'
-import { gitIdentityEnv, resolveGitHubIdentity } from '../github-identity'
+import { gitIdentityEnv, resolveGitIdentity } from '../git-identity'
 import { materializeSquadRemoteHosts as materializeSquadRemoteHostsReal } from '../../remote-hosts/materialize'
 import { createLogger } from '../../../lib/infra/logger'
 import { WORKSPACE_DOT_DIR } from '../../workspace/dot-dir'
@@ -138,8 +138,9 @@ export const GIT_IDENTITY_ASSET = 'git-identity'
 /** The file under the box dot dir; the server reads `$FICUS_BOX_HOME/.ficus/` + this. */
 export const GIT_IDENTITY_FILE = 'git-identity.json'
 
-async function defaultResolveGitIdentityEnv(squadId: string | undefined): Promise<Record<string, string>> {
-  return gitIdentityEnv(await resolveGitHubIdentity(squadId))
+/** The box's git identity env (the Ficus fallback when nothing resolves). */
+export async function resolveBoxGitIdentityEnv(squadId: string | undefined): Promise<Record<string, string>> {
+  return gitIdentityEnv(await resolveGitIdentity(squadId))
 }
 
 /** The identity file as pushed: sorted keys, so the content hash only moves with the values. */
@@ -184,7 +185,7 @@ export interface SetupBashFence {
 export interface SyncBoxFilesDeps {
   bashFence?: SetupBashFence
   /** The git identity env (`gitIdentityEnv`) for the box's squad, or the
-   *  instance default without one. Defaults to resolveGitHubIdentity. */
+   *  instance default without one. Defaults to resolveGitIdentity. */
   resolveGitIdentityEnv?: (squadId: string | undefined) => Promise<Record<string, string>>
   /** The box row (its machine + per-asset content-hash stamps) driving the
    *  skip-unchanged-asset optimization; null/absent ⇒ push everything, stamp
@@ -991,7 +992,7 @@ async function syncBoxFilesImpl(
   // empty identity pushes nothing and removes a previously pushed file, so the
   // server falls back to the identity its unit was started with.
   {
-    const identity = await (deps.resolveGitIdentityEnv ?? defaultResolveGitIdentityEnv)(squadId)
+    const identity = await (deps.resolveGitIdentityEnv ?? resolveBoxGitIdentityEnv)(squadId)
     const root = boxDotDir(home)
     const files = gitIdentityFiles(identity)
     await syncAsset(

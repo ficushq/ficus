@@ -399,7 +399,7 @@ export class HostSandboxManager implements ISandboxManager {
     }
     const cwd = cwdOverride ?? state.workRoot
     const env: Record<string, string> = {
-      ...buildHostCommandEnv({ squadId: state.squadId, base: this.baseEnv() }),
+      ...buildHostCommandEnv({ squadId: state.squadId, base: this.baseEnv(), gitIdentityFallback: false }),
       PWD: cwd,
     }
     // Human terminals use managed Bash: login profiles run before managed PATH is restored.

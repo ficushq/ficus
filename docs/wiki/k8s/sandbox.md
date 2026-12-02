@@ -337,17 +337,17 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 ## Environment Variables
 
-| Variable           | Default       | Description                 |
-| ------------------ | ------------- | --------------------------- |
-| `EXECUTOR_PORT`    | `50051`       | HTTP server port            |
-| `EXECUTOR_VERSION` | `0.2.0`       | Reported in health check    |
-| `WORKSPACE_PATH`   | `/workspace`  | Primary working directory   |
-| `FICUS_SANDBOX_ID` | (set by Core) | Sandbox identifier          |
-| `FICUS_SQUAD_ID`   | (set by Core) | Squad identifier            |
-| `FICUS_API_URL`    | (set by Core) | Core API URL for Ficus CLI  |
-| `GITHUB_TOKEN`     | (optional)    | Git credential helper token |
-| `GIT_USER_NAME`    | (optional)    | Git commit author name      |
-| `GIT_USER_EMAIL`   | (optional)    | Git commit author email     |
+| Variable           | Default       | Description                                                      |
+| ------------------ | ------------- | ---------------------------------------------------------------- |
+| `EXECUTOR_PORT`    | `50051`       | HTTP server port                                                 |
+| `EXECUTOR_VERSION` | `0.2.0`       | Reported in health check                                         |
+| `WORKSPACE_PATH`   | `/workspace`  | Primary working directory                                        |
+| `FICUS_SANDBOX_ID` | (set by Core) | Sandbox identifier                                               |
+| `FICUS_SQUAD_ID`   | (set by Core) | Squad identifier                                                 |
+| `FICUS_API_URL`    | (set by Core) | Core API URL for Ficus CLI                                       |
+| `GITHUB_TOKEN`     | (optional)    | Git credential helper token                                      |
+| `GIT_USER_NAME`    | (optional)    | Git commit author name (falls back to `Ficus`)                   |
+| `GIT_USER_EMAIL`   | (optional)    | Git commit author email (falls back to `ficus@noreply.ficus.sh`) |
 
 ## Related Docs
 

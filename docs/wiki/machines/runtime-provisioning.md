@@ -162,8 +162,9 @@ machine. It exits 1 if any failed and 2 for an unknown machine id.
      A change here, or to the spec hash, takes the full path at once — the env
      is re-pushed and the unit restarted, which ends whatever the box is running.
    - **Identity env** is exactly `GIT_USER_NAME`, `GIT_USER_EMAIL`,
-     `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and
-     `GIT_COMMITTER_EMAIL`. These are **not hashed**: the marker's identity part
+     `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
+     `GIT_COMMITTER_EMAIL`, `FICUS_GIT_FALLBACK_NAME` and
+     `FICUS_GIT_FALLBACK_EMAIL`. These are **not hashed**: the marker's identity part
      is constant, so an author change never restarts the unit. The current
      identity is delivered as the content-hashed `git-identity` asset,
      `~/.ficus/git-identity.json` (mode 0600, every vm box), which the sandbox

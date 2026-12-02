@@ -284,7 +284,7 @@ describe('production VM recovery wiring', () => {
         return {}
       },
       createClient: () => (++clientCreations === 1 ? oldClient : createFreshClient()),
-      resolveGitHubIdentity: async () => ({
+      resolveGitIdentity: async () => ({
         githubToken: 'token',
         gitUserName: 'Bot',
         gitUserEmail: 'bot@example.com',

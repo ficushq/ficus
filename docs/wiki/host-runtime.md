@@ -74,6 +74,32 @@ the _user_ section of the squad config are not auto-resolved by the shims —
 worker boot, ficus re-materializes every granted squad's SSH config once
 (idempotently), so grants made before a host-mode switch keep working.
 
+### Git author
+
+Host shells commit with the operator's own git config, at every level: system,
+global and each repository's own `[user]` section. The container runtimes'
+`GIT_AUTHOR_*` / `GIT_COMMITTER_*` are deliberately not exported here, because
+they outrank every config file and would replace the person's identity on
+every commit.
+
+When that config sets no `user.name` or no `user.email` (a fresh machine),
+agent and `exec` shells get `GIT_CONFIG_SYSTEM` pointing at
+`<HOME_DIR>/host/git/fallback-identity.gitconfig`. That file sets the Ficus
+fallback author (`Ficus` / `ficus@noreply.ficus.sh`) and then `[include]`s the
+real system config, so it sits at git's lowest precedence: the real system
+config, global config and a repository's own `[user]` all still win, and only
+the missing half falls back. Commits then succeed without git's "Author
+identity unknown" error or its "configured automatically" warning. An identity
+in git's own env (`GIT_AUTHOR_*` with `GIT_COMMITTER_*`, or `EMAIL` for the
+email) also counts as configured. The human web terminal never gets the
+fallback, since commits typed there are the person's own. Implemented in
+`apps/core/src/services/sandbox/host/git-identity.ts`.
+
+Edge cases: a login env with `GIT_CONFIG_NOSYSTEM` set skips the system scope,
+so no fallback applies there. The check runs once per login env, so an
+identity removed after Core starts brings the fallback in only after a
+restart; an identity added later always wins.
+
 ### Agent identity
 
 An agent shell is one the runtime gave a scoped token. Those shells get:

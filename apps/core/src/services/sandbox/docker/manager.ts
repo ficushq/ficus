@@ -37,7 +37,7 @@ import {
   type WorkspaceLayout,
   type WorkspaceLayoutContext,
 } from '../workspace-layout'
-import { gitIdentityEnv, resolveGitHubIdentity } from '../github-identity'
+import { gitIdentityEnv, resolveGitIdentity } from '../git-identity'
 import { terminationIntentRegistry } from '../death/intent-registry'
 import { beginSandboxSetupWork, trackSandboxSetupWork, type SandboxSetupWorkReason } from '../setup-progress'
 import {
@@ -118,6 +118,15 @@ async function spawnAbortable(
 }
 
 /** The interactive terminal's `docker exec` env flags: the live Core URL. */
+/** `docker run` env args carrying the squad's resolved git identity (the Ficus fallback when nothing resolves). */
+export async function dockerGitIdentityArgs(squadId: string | null | undefined): Promise<string[]> {
+  const args: string[] = []
+  for (const [name, value] of Object.entries(gitIdentityEnv(await resolveGitIdentity(squadId)))) {
+    args.push('-e', `${name}=${value}`)
+  }
+  return args
+}
+
 export function terminalApiUrlArgs(apiUrl: string): string {
   const args: string[] = []
   pushEnvArgs(args, { FICUS_API_URL: apiUrl })
@@ -1037,10 +1046,12 @@ export class DockerSandboxManager implements ISandboxManager {
           // All subsequent docker exec calls run as the sandbox user
           const userArgs = this.getSandboxUserArgs(containerId)
 
-          const githubIdentity = await resolveGitHubIdentity(opts.squadId ?? getSquadIdFromSandbox(sandboxId))
+          const gitIdentity = await resolveGitIdentity(opts.squadId ?? getSquadIdFromSandbox(sandboxId))
 
-          // Forward resolved git user config into the container
-          if (githubIdentity.gitUserName) {
+          // Forward a CHOSEN git user config into the container. A Ficus fallback
+          // half is not written here: global config would replace a seeded
+          // ~/.gitconfig, so the sandbox server applies it at system scope instead.
+          if (gitIdentity.gitUserName && !gitIdentity.fallback?.gitUserName) {
             Bun.spawnSync(
               [
                 'docker',
@@ -1051,12 +1062,12 @@ export class DockerSandboxManager implements ISandboxManager {
                 'config',
                 '--global',
                 'user.name',
-                githubIdentity.gitUserName,
+                gitIdentity.gitUserName,
               ],
               { stdout: 'ignore', stderr: 'ignore' }
             )
           }
-          if (githubIdentity.gitUserEmail) {
+          if (gitIdentity.gitUserEmail && !gitIdentity.fallback?.gitUserEmail) {
             Bun.spawnSync(
               [
                 'docker',
@@ -1067,7 +1078,7 @@ export class DockerSandboxManager implements ISandboxManager {
                 'config',
                 '--global',
                 'user.email',
-                githubIdentity.gitUserEmail,
+                gitIdentity.gitUserEmail,
               ],
               { stdout: 'ignore', stderr: 'ignore' }
             )
@@ -1478,9 +1489,7 @@ export class DockerSandboxManager implements ISandboxManager {
     // Pass through resolved git/GitHub credentials if available.
     // Prefer opts.squadId so light containers (agent_<type>_<id>) whose sandboxId
     // no longer encodes the squad still resolve the correct squad GitHub identity.
-    const githubIdentity = await resolveGitHubIdentity(opts.squadId ?? getSquadIdFromSandbox(sandboxId))
-
-    for (const [name, value] of Object.entries(gitIdentityEnv(githubIdentity))) args.push('-e', `${name}=${value}`)
+    args.push(...(await dockerGitIdentityArgs(opts.squadId ?? getSquadIdFromSandbox(sandboxId))))
   }
 
   /**

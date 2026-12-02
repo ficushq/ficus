@@ -471,7 +471,7 @@ describe('ensureBox', () => {
 
   it('a ready box whose provisioning marker drifted (rotated secret / squad githubIdentity change) re-provisions to re-push env', async () => {
     // The staleness bug: a squad_bash call re-ensured an already-running squad
-    // box after its githubIdentity override was set. resolveGitHubIdentity
+    // box after its githubIdentity override was set. resolveGitIdentity
     // produced the new token, so opts.specHash (the env-inclusive provisioning
     // marker) drifted from the box's stamped provisionedSpecHash — but the
     // healthy fast-path returned the box on health alone and never re-pushed

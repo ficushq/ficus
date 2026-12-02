@@ -30,7 +30,19 @@
  * the box unit and killed its shells and monitors.
  */
 
-import { readFileSync } from 'fs'
+import { chmodSync, lstatSync, mkdtempSync, readFileSync } from 'fs'
+import { createHash } from 'crypto'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import {
+  GIT_FALLBACK_EMAIL_ENV,
+  GIT_FALLBACK_NAME_ENV,
+  defaultRunGit,
+  gitSystemConfigPath,
+  renderFallbackGitConfig,
+  writeFileIfChanged,
+  type GitRun,
+} from '@ficus/shared/git-fallback-identity'
 
 const EXACT_ALLOW = new Set<string>([
   // Build-parallelism knobs: box-provision.sh derives defaults from FICUS_BOX_CPUS
@@ -106,6 +118,8 @@ export const GIT_IDENTITY_KEYS = [
   'GIT_AUTHOR_EMAIL',
   'GIT_COMMITTER_NAME',
   'GIT_COMMITTER_EMAIL',
+  GIT_FALLBACK_NAME_ENV,
+  GIT_FALLBACK_EMAIL_ENV,
 ] as const
 
 /** Where Core syncs a vm box's git identity (relative to the box HOME). */
@@ -114,6 +128,100 @@ export const GIT_IDENTITY_FILE = '.ficus/git-identity.json'
 export interface ChildEnvOptions {
   /** Reads the synced identity file; undefined when absent. Injectable for tests. */
   readGitIdentityFile?: (path: string) => string | undefined
+  /** Turns FICUS_GIT_FALLBACK_* into git config env. Injectable for tests. */
+  fallbackGitConfig?: (env: Record<string, string>) => Record<string, string>
+}
+
+export interface FallbackGitConfigDeps {
+  runGit?: GitRun
+  /** Directory for the generated config (default: one private temp dir per process). */
+  dir?: () => string
+}
+
+let fallbackDir: string | null = null
+
+/**
+ * A directory the COMMAND user can read. The server and the commands it runs
+ * are not always the same user (the Docker sandbox runs commands through
+ * `su-exec`), and git does not skip an unreadable system config: it dies on
+ * every command. mkdtemp gives an unpredictable name owned by this process but
+ * mode 0700, so it is opened up to 0755. If tmp cleanup removed it, or the path
+ * is no longer a directory this process owns, a fresh one is made.
+ */
+function defaultFallbackDir(): string {
+  const uid = process.getuid?.()
+  let usable = false
+  if (fallbackDir) {
+    try {
+      const stat = lstatSync(fallbackDir)
+      usable = stat.isDirectory() && (uid === undefined || stat.uid === uid)
+    } catch {
+      usable = false
+    }
+  }
+  if (!usable) fallbackDir = mkdtempSync(join(tmpdir(), 'ficus-git-'))
+  chmodSync(fallbackDir!, 0o755)
+  return fallbackDir!
+}
+
+const systemPathCache = new Map<string, string | null>()
+
+/**
+ * Apply the Ficus fallback author that Core sends as `FICUS_GIT_FALLBACK_*`
+ * when nobody chose one. It must never outrank an identity configured in git
+ * inside the box (a cloned repository's own `[user]`, a seeded `~/.gitconfig`),
+ * so it is NOT turned into git's own `GIT_AUTHOR_*`. Instead `GIT_CONFIG_SYSTEM`
+ * points at a generated file that sets the fallback `[user]` and includes the
+ * real system config, the lowest precedence git has: system, global and
+ * repository config all still win.
+ *
+ * If the real system config path cannot be found, the fallback goes through
+ * git's own env after all, so commits still succeed rather than dropping the
+ * image's system settings; that is logged. A login env with
+ * `GIT_CONFIG_NOSYSTEM` gets nothing, as git would read no system scope.
+ */
+export function fallbackGitConfigEnv(
+  env: Record<string, string>,
+  deps: FallbackGitConfigDeps = {}
+): Record<string, string> {
+  const name = env[GIT_FALLBACK_NAME_ENV]
+  const email = env[GIT_FALLBACK_EMAIL_ENV]
+  if (!name && !email) return {}
+  if (env.GIT_CONFIG_NOSYSTEM) return {}
+  // Only the (spawning) system config probe is cached. The file is re-checked
+  // on every call, a no-op read when it is intact: if tmp cleanup removed it,
+  // GIT_CONFIG_SYSTEM would name a missing file and git would silently drop the
+  // fallback AND the image's real system config it includes.
+  const key = JSON.stringify([env.PATH, env.GIT_CONFIG_SYSTEM ?? null])
+  let systemPath = systemPathCache.get(key)
+  if (systemPath === undefined) {
+    systemPath = gitSystemConfigPath(deps.runGit ?? defaultRunGit, env)
+    systemPathCache.set(key, systemPath)
+  }
+
+  if (systemPath) {
+    const content = renderFallbackGitConfig({ name, email }, systemPath)
+    // Named by content, so commands needing different halves never race on one file.
+    const digest = createHash('sha256').update(content).digest('hex').slice(0, 12)
+    const file = join((deps.dir ?? defaultFallbackDir)(), `fallback-identity-${digest}.gitconfig`)
+    writeFileIfChanged(file, content)
+    return { GIT_CONFIG_SYSTEM: file }
+  }
+
+  if (!warnedNoSystemPath) {
+    warnedNoSystemPath = true
+    console.warn('[sandbox] git system config path unknown; applying the fallback git author through env')
+  }
+  const result: Record<string, string> = {}
+  if (name) Object.assign(result, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+  if (email) Object.assign(result, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+  return result
+}
+
+let warnedNoSystemPath = false
+
+export function resetFallbackGitConfigCache(): void {
+  systemPathCache.clear()
 }
 
 function readFileOrUndefined(path: string): string | undefined {
@@ -188,6 +296,12 @@ export function buildSandboxChildEnv(
       if (isBlocked(key)) continue
       out[key] = value
     }
+  }
+
+  try {
+    Object.assign(out, (options.fallbackGitConfig ?? fallbackGitConfigEnv)(out))
+  } catch (err) {
+    console.warn('[sandbox] could not apply the fallback git author:', err)
   }
 
   applyParallelismDefaults(out)
