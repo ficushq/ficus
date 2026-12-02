@@ -51,12 +51,18 @@ export async function applyMessageEditToSession(
   editOf: NonNullable<MessageMetadata['editOf']>
 ): Promise<MessageEditSessionResult> {
   const branch = session.sessionManager.getBranch()
-  const recorded = branch.some(
-    (entry) =>
-      entry.type === 'custom' &&
-      entry.customType === MESSAGE_EDIT_SESSION_ENTRY &&
-      (entry.data as { messageId?: unknown } | undefined)?.messageId === messageId
-  )
+  // This edit already rewound the session, or the edit it replaces rewound it past the same entry (that
+  // edit was held back by Stop after its rewind, before its text was prompted): the session is in place.
+  const recorded = branch.some((entry) => {
+    if (entry.type !== 'custom' || entry.customType !== MESSAGE_EDIT_SESSION_ENTRY) return false
+    const data = entry.data as { messageId?: unknown; replacedEntryId?: unknown } | undefined
+    return (
+      data?.messageId === messageId ||
+      (data?.messageId === editOf.messageId &&
+        editOf.sessionEntryId !== undefined &&
+        data.replacedEntryId === editOf.sessionEntryId)
+    )
+  })
   if (recorded) return 'already-applied'
   const entryId = editOf.sessionEntryId
   // The original was stopped before it reached the session, so there is nothing to rewind.

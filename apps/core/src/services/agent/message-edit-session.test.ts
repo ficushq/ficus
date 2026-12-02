@@ -135,8 +135,22 @@ describe('applyMessageEditToSession', () => {
     const first = { messageId: 'original-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
     expect(await applyMessageEditToSession(f.session, 'first-edit-row', first)).toBe('applied')
     const carried = { messageId: 'first-edit-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
-    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('entry-missing')
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('already-applied')
     await turn(f, 'fixed question, again', 'fixed')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
+  it('rewinds again when an edit that reached the agent is edited', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const first = { messageId: 'original-row', sessionEntryId: userEntryId(f, 'typo'), executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'first-edit-row', first)).toBe('applied')
+    await turn(f, 'fixed question', 'fixed')
+    // The first edit was delivered and answered: its own entry is what the second edit replaces.
+    const second = { messageId: 'first-edit-row', sessionEntryId: userEntryId(f, 'fixed'), executionId: 'execution-2' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', second)).toBe('applied')
+    await turn(f, 'fixed question, again', 'again')
     expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
   })
 
