@@ -115,10 +115,7 @@ afterAll(async () => {
  */
 let githubAccount: { mockRestore(): void } | undefined
 function assumeGitHubAccount() {
-  githubAccount = spyOn(githubConnection, 'resolveGitHubAuthorAssignment').mockResolvedValue({
-    id: 'connection',
-    configuration: {} as never,
-  })
+  githubAccount = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
 }
 afterEach(() => {
   githubAccount?.mockRestore()
@@ -3823,8 +3820,23 @@ describe('local merge delivery', () => {
     })
     expect((await attach(true)).metadata.completion).toEqual({ mode: 'pr-merge' })
     expect((await attach(undefined)).metadata.completion).toEqual({ mode: 'pr-merge' })
-    // GitHub connected, but the repository has no code-host remote.
-    expect((await attach(true, { git: { repository: '/w/repo' } })).metadata.completion).toMatchObject({
+    // GitHub connected and git metadata without a codeHost: unchanged, the agent binds it as before.
+    expect((await attach(true, { git: { repository: '/w/repo' } })).metadata.completion).toEqual({ mode: 'pr-merge' })
+    // GitHub connected, and repository setup found no remote.
+    const noRemote = await db.transaction(async (tx) => {
+      const [stream] = await tx
+        .insert(workStreams)
+        .values({ squadId, title: prefix, metadata: { git: { repository: '/w/repo' } } })
+        .returning()
+      await attachFlow(
+        tx,
+        stream!,
+        { kind: 'inline', definition: pr },
+        { hasGitHubAccount: true, setupFoundNoCodeHostRemote: true }
+      )
+      return stream!.id
+    })
+    expect((await WorkStream.mustFind(noRemote)).metadata.completion).toMatchObject({
       mode: 'local-merge',
       localMergeFallback: { reason: 'no-code-host-remote' },
     })
@@ -3873,6 +3885,115 @@ describe('local merge delivery', () => {
       expect(github.completionMode).toBe('pr-merge')
     } finally {
       setup.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
+  test('finish never converts a stream in a squad with a GitHub account: it asks for the binding, as before', async () => {
+    assumeGitHubAccount()
+    const definition = structuredClone(flow)
+    definition.completion.mode = 'pr-merge'
+    const id = await create('active', definition)
+    await advance(id, 'completed')
+    await advance(id, 'approved')
+    const metadata = {
+      completion: { mode: 'pr-merge' },
+      git: { repository: '/w/repo', branch: 'work/x', baseBranch: 'main' },
+    }
+    await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
+    await expect(finishFlow(id, 2, actor)).rejects.toThrow('Set codeHost.integration and codeHost.repository')
+    expect((await WorkStream.mustFind(id)).metadata.completion).toEqual({ mode: 'pr-merge' })
+  })
+
+  test('an account connected before the local merge switches the stream back to pull request delivery', async () => {
+    const { rm } = await import('node:fs/promises')
+    const localMerge = await import('./local-merge')
+    const repo = await localRepository()
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      exec: repo.exec,
+      workspace: repo.root,
+    })
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const definition = structuredClone(flow)
+      definition.completion.mode = 'pr-merge'
+      const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+      const metadata = {
+        completion: { mode: 'local-merge', localMergeFallback: fallback },
+        git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main' },
+      }
+      // Not merged yet: the fallback is cleared and the agent is told to deliver by pull request.
+      const pending = await create('active', definition)
+      await advance(pending, 'completed')
+      await advance(pending, 'approved')
+      await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, pending))
+      assumeGitHubAccount()
+      const refusal = await finishFlow(pending, 2, actor).catch((error) => error)
+      expect(refusal).toMatchObject({ status: 409 })
+      expect(refusal.message).toContain('delivers with pr-merge again')
+      expect((await WorkStream.mustFind(pending)).metadata.completion).toEqual({ mode: 'pr-merge' })
+      // Already merged locally: it finishes as a local merge rather than being undone.
+      await repo.git('merge', '-q', '--no-edit', 'work/local')
+      const merged = await create('active', definition)
+      await advance(merged, 'completed')
+      await advance(merged, 'approved')
+      await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, merged))
+      expect((await finishFlow(merged, 2, actor)).status).toBe('done')
+      expect((await WorkStream.mustFind(merged)).completionMode).toBe('local-merge')
+    } finally {
+      runtime.mockRestore()
+      stop.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
+  test('finish verifies against the base recorded at setup, not the editable metadata base', async () => {
+    const { rm } = await import('node:fs/promises')
+    const { workStreamWorktrees } = await import('../../db')
+    const localMerge = await import('./local-merge')
+    const repo = await localRepository()
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      exec: repo.exec,
+      workspace: repo.root,
+    })
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const definition = structuredClone(flow)
+      definition.completion.mode = 'local-merge'
+      const id = await create('active', definition)
+      await advance(id, 'completed')
+      await advance(id, 'approved')
+      await db.insert(workStreamWorktrees).values({
+        workStreamId: id,
+        squadId,
+        ownership: {
+          workspace: repo.root,
+          repository: repo.repository,
+          commonDirectory: `${repo.repository}/.git`,
+          gitDirectory: `${repo.repository}/.git/worktrees/none`,
+          worktree: `${repo.root}/missing-worktree`,
+          directoryIdentity: '1:1',
+          branch: 'work/local',
+          baseBranch: 'main',
+        },
+      })
+      // The agent points the metadata base at its own branch, which trivially "contains" the work.
+      await db
+        .update(workStreams)
+        .set({
+          metadata: {
+            completion: { mode: 'local-merge' },
+            git: { repository: repo.repository, branch: 'work/local', baseBranch: 'work/local', commit: repo.head },
+          },
+        })
+        .where(eq(workStreams.id, id))
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
+      await repo.git('merge', '-q', '--no-edit', 'work/local')
+      expect((await finishFlow(id, 2, actor)).status).toBe('done')
+      expect((await WorkStream.mustFind(id)).metadata.delivery).toMatchObject({ localMerge: { baseBranch: 'main' } })
+    } finally {
+      runtime.mockRestore()
+      stop.mockRestore()
       await rm(repo.root, { recursive: true, force: true })
     }
   })

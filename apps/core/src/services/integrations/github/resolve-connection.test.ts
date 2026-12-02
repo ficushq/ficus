@@ -5,6 +5,7 @@ import { eq } from 'drizzle-orm'
 import { db, squads, integrationConnections } from '../../../db'
 import { createTestGitHubConnection } from '../../../test-utils/github-connection'
 import {
+  hasGitHubAssignment,
   resolveGitHubConnection,
   resolveGitHubRelayAssignment,
   resolveInstanceGitHubConnection,
@@ -211,6 +212,30 @@ test('relay assignment identity still rejects disabled, invalid, mismatched and 
     expect(await resolveGitHubRelayAssignment(squadId, crypto.randomUUID())).toBeUndefined()
     await new DbIntegrationConnectionRepository().unassign(squadId, 'github', undefined, fixture.id)
     expect(await resolveGitHubRelayAssignment(squadId, fixture.id)).toBeUndefined()
+  } finally {
+    await fixture.dispose()
+    await db.delete(squads).where(eq(squads.id, squadId))
+  }
+})
+
+test('an assigned GitHub account counts in every state, so an unhealthy one never means no GitHub', async () => {
+  const squadId = crypto.randomUUID()
+  await db.insert(squads).values({ id: squadId, name: 'Any GitHub assignment', purpose: 'test' })
+  const fixture = await createTestGitHubConnection({ squadId })
+  try {
+    expect(await hasGitHubAssignment(squadId)).toBe(true)
+    for (const patch of [
+      { enabled: false },
+      { authState: 'pending' as const },
+      { authState: 'reauthorization_required' as const },
+      { healthState: 'unreachable' as const },
+      { configuration: { unparseable: true } },
+    ]) {
+      await db.update(integrationConnections).set(patch).where(eq(integrationConnections.id, fixture.id))
+      expect(await hasGitHubAssignment(squadId)).toBe(true)
+    }
+    await new DbIntegrationConnectionRepository().unassign(squadId, 'github', undefined, fixture.id)
+    expect(await hasGitHubAssignment(squadId)).toBe(false)
   } finally {
     await fixture.dispose()
     await db.delete(squads).where(eq(squads.id, squadId))

@@ -89,6 +89,7 @@ import {
 import {
   describeLocalMergeFallback,
   effectiveCompletionMode,
+  readLocalMergeFallback,
   mayDecideWorkflowGate,
   PULL_REQUEST_MERGE_COMPLETION_MODES,
   resolveBranchChangeRequest,
@@ -185,21 +186,24 @@ export async function attachFlow(
   stream: Stream,
   source: WorkflowSource,
   /**
-   * Whether the squad has a GitHub account, read before the caller's transaction (the lookup must
-   * not run under the squad lock). Undefined skips local-merge resolution: repository setup and
-   * finish resolve it later.
+   * Whether the squad has a GitHub account (in any state), read before the caller's transaction:
+   * the lookup must not run under the squad lock. Undefined skips local-merge resolution; finish
+   * resolves it later. `setupFoundNoCodeHostRemote` is what repository setup observed for this create.
    */
-  options: { hasGitHubAccount?: boolean } = {}
+  options: { hasGitHubAccount?: boolean; setupFoundNoCodeHostRemote?: boolean } = {}
 ) {
   await checkWorkflowScope(source, stream.squadId, stream.requestingUserId, tx)
   const resolved = await resolveStoredWorkflow(source, tx)
   const fallback =
     options.hasGitHubAccount === undefined
       ? null
-      : ((await resolveLocalMergeFallback(stream.squadId, resolved.definition.completion.mode, stream.metadata, {
-          hasGitHubAccount: async () => options.hasGitHubAccount!,
-          hasCodeHostReference: (metadata) => !!codeHostingRegistry.resolve(metadata),
-        })) ?? null)
+      : ((await resolveLocalMergeFallback(
+          stream.squadId,
+          resolved.definition.completion.mode,
+          stream.metadata,
+          { setupFoundNoCodeHostRemote: options.setupFoundNoCodeHostRemote },
+          { hasGitHubAccount: async () => options.hasGitHubAccount! }
+        )) ?? null)
   const participantSnapshots = await snapshotParticipants(tx, resolved.definition)
   const [run] = await tx
     .insert(workStreamFlowRuns)
@@ -1032,6 +1036,51 @@ export async function guardFlowMutation(
     )
 }
 
+/** Doubt (a failed lookup) keeps the recorded fallback: never switch policy on an error. */
+async function squadHasGitHubAccount(squadId: string): Promise<boolean> {
+  try {
+    const { hasGitHubAssignment } = await import('../integrations/github/resolve-connection')
+    return await hasGitHubAssignment(squadId)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Prove a local merge for finish. The repository, base branch and worktree come from the ownership
+ * receipt Ficus recorded at setup, never from editable metadata, when the stream has one; metadata
+ * is used only for streams set up by hand.
+ */
+async function proveLocalMerge(id: string, squadId: string, metadata: Record<string, any>) {
+  const git = (metadata.git ?? {}) as Record<string, unknown>
+  const [registered] = await db
+    .select({ ownership: workStreamWorktrees.ownership })
+    .from(workStreamWorktrees)
+    .where(eq(workStreamWorktrees.workStreamId, id))
+  const owned = registered?.ownership
+  const repository = owned?.repository ?? git.repository
+  const baseBranch = owned?.baseBranch ?? git.baseBranch
+  const branch = owned?.branch ?? git.branch
+  if (typeof repository !== 'string' || !repository || typeof baseBranch !== 'string' || !baseBranch.trim())
+    throw new WorkflowError(
+      `Local merge requires git.repository (the source checkout path) and git.baseBranch: record them with ficus workstream set-meta ${id} git.repository <path> and ficus workstream set-meta ${id} git.baseBranch <branch>, then finish again`,
+      409
+    )
+  if (git.commit !== undefined && (typeof git.commit !== 'string' || !/^[a-f0-9]{40}$/.test(git.commit)))
+    throw new WorkflowError('git.commit must be the full 40-character deliverable SHA', 409)
+  const { exec, workspace } = await squadRepositoryExec(squadId)
+  const proof = await verifyLocalMerge(exec, {
+    workspace,
+    repository,
+    baseBranch,
+    ...(typeof git.commit === 'string' ? { commit: git.commit } : {}),
+    ...(typeof branch === 'string' && branch ? { branch } : {}),
+    ...(owned?.worktree ? { worktree: owned.worktree } : {}),
+    ...(typeof git.mergeCommit === 'string' ? { mergeCommit: git.mergeCommit } : {}),
+  })
+  return { proof, repository, baseBranch, mergeCommit: proof.mergeCommit }
+}
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
   let stream = await WorkStream.mustFind(id)
   if (
@@ -1055,25 +1104,43 @@ export async function finishFlow(id: string, version: number, identity: Identity
   const definitionMode = run.state.definition.completion.mode
   let metadata = stream.metadata as Record<string, any>
   const mode = effectiveCompletionMode(definitionMode, metadata)
-  // Last-chance resolution for a pull request flow that was never resolved (created before local
-  // merge existed, or created by an event and never set up): with no usable code host it switches
-  // to local-merge, says so, and does not finish on this call, because the delivery participant
-  // was following pull request instructions until now.
+  const recordCompletion = (completion: Record<string, unknown>) =>
+    db
+      .update(workStreams)
+      .set({
+        metadata: sql`jsonb_set(coalesce(${workStreams.metadata}, '{}'::jsonb), '{completion}', ${JSON.stringify(
+          completion
+        )}::jsonb)`,
+      })
+      .where(eq(workStreams.id, id))
   if (PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) {
+    // Last chance for a pull request flow that was never resolved (created before local merge
+    // existed, or by an event and never set up) in a squad with no GitHub account at all. It
+    // records the switch and does not finish on this call: the delivery participant was following
+    // pull request instructions until now. A squad with any GitHub account is never converted here.
     const fallback = await resolveLocalMergeFallback(stream.squadId, mode, metadata)
     if (fallback) {
-      await db
-        .update(workStreams)
-        .set({
-          metadata: sql`jsonb_set(coalesce(${workStreams.metadata}, '{}'::jsonb), '{completion}', ${JSON.stringify(
-            completionMetadata(metadata, definitionMode, fallback)
-          )}::jsonb)`,
-        })
-        .where(eq(workStreams.id, id))
+      await recordCompletion(completionMetadata(metadata, definitionMode, fallback))
       throw new WorkflowError(
         `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
         409
       )
+    }
+  } else if (mode === 'local-merge' && readLocalMergeFallback(metadata)?.reason === 'no-github-connection') {
+    // A GitHub account connected since the fallback: deliver by pull request again, unless the
+    // work is already merged locally, which stays a finished local merge rather than being undone.
+    if (await squadHasGitHubAccount(stream.squadId)) {
+      const merged = await proveLocalMerge(id, stream.squadId, metadata).then(
+        () => true,
+        () => false
+      )
+      if (!merged) {
+        await recordCompletion(completionMetadata(metadata, definitionMode, null))
+        throw new WorkflowError(
+          `A GitHub account is now connected to this squad, so this stream delivers with ${definitionMode} again instead of a local merge. Read the updated delivery instructions with ficus workstream flow ${id}, then finish again.`,
+          409
+        )
+      }
     }
   }
   if (mode === 'review-approval' && identity.type !== 'user')
@@ -1088,36 +1155,14 @@ export async function finishFlow(id: string, version: number, identity: Identity
       throw new WorkflowError('Keep this reviewer available until the pull request merges or closes', 409)
   }
   if (mode === 'local-merge') {
-    const git = (metadata.git ?? {}) as Record<string, unknown>
-    const [registered] = await db
-      .select({ ownership: workStreamWorktrees.ownership })
-      .from(workStreamWorktrees)
-      .where(eq(workStreamWorktrees.workStreamId, id))
-    // The repository Ficus provisioned the worktree from is authoritative; metadata is the fallback.
-    const repository = registered?.ownership.repository ?? git.repository
-    const baseBranch = git.baseBranch
-    if (typeof repository !== 'string' || !repository || typeof baseBranch !== 'string' || !baseBranch.trim())
-      throw new WorkflowError(
-        `Local merge requires git.repository (the source checkout path) and git.baseBranch: record them with ficus workstream set-meta ${id} git.repository <path> and ficus workstream set-meta ${id} git.baseBranch <branch>, then finish again`,
-        409
-      )
-    if (git.commit !== undefined && (typeof git.commit !== 'string' || !/^[a-f0-9]{40}$/.test(git.commit)))
-      throw new WorkflowError('git.commit must be the full 40-character deliverable SHA', 409)
-    let proof: Awaited<ReturnType<typeof verifyLocalMerge>>
+    let proven: Awaited<ReturnType<typeof proveLocalMerge>>
     try {
-      const { exec, workspace } = await squadRepositoryExec(stream.squadId)
-      proof = await verifyLocalMerge(exec, {
-        workspace,
-        repository,
-        baseBranch,
-        ...(typeof git.commit === 'string' ? { commit: git.commit } : {}),
-        ...(typeof git.branch === 'string' && git.branch ? { branch: git.branch } : {}),
-      })
+      proven = await proveLocalMerge(id, stream.squadId, metadata)
     } catch (error) {
       if (error instanceof LocalMergeUnprovenError) throw new WorkflowError(error.message, 409)
       throw error
     }
-    deliveredHead = proof.deliveredHead
+    deliveredHead = proven.proof.deliveredHead
     // Record the verified merge, then re-read so the finish permit hashes the stored metadata.
     await db
       .update(workStreams)
@@ -1125,10 +1170,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
         metadata: sql`jsonb_set(coalesce(${workStreams.metadata}, '{}'::jsonb), '{delivery}', coalesce(${workStreams.metadata}->'delivery', '{}'::jsonb) || ${JSON.stringify(
           {
             localMerge: {
-              repository,
-              baseBranch,
-              commit: proof.commit,
-              baseHead: proof.baseHead,
+              repository: proven.repository,
+              baseBranch: proven.baseBranch,
+              commit: proven.proof.commit,
+              ...(proven.mergeCommit ? { mergeCommit: proven.mergeCommit } : {}),
+              baseHead: proven.proof.baseHead,
               verifiedAt: new Date().toISOString(),
             },
           }

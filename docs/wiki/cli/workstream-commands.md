@@ -207,9 +207,14 @@ otherwise) with the same behavior. No schema migration is required.
 
 Repository setup also settles how a pull request flow delivers. When the stream's
 flow completes with `pr-merge` or `pr-auto-merge` but the squad has no GitHub
-account, or the repository has no supported code-host remote, the stream delivers
-by `local-merge` instead; create returns a warning saying so and the stream records
-`metadata.completion.localMergeFallback`. See
+account at all, or setup finds no remote or one that is clearly not GitHub (a local
+path or another domain), the stream delivers by `local-merge` instead; create and
+update return a warning saying so and the stream records
+`metadata.completion.localMergeFallback`. Such a remote is also recorded as
+`metadata.git.remoteCodeHost: none`. An unrecognised GitHub-like URL, such as an
+SSH host alias, keeps pull request delivery, and so does an account that exists but
+is unhealthy. The setup's base branch is part of the worktree's ownership receipt,
+which local merge verifies against. See
 [Workflows: local merge](../workflows.md#local-merge-and-github-free-delivery).
 
 ## Overview

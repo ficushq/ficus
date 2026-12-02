@@ -1,5 +1,5 @@
 import { posix as path } from 'node:path'
-import type { CreateWorkStreamInput, WorktreeOwnership } from '@ficus/shared'
+import { remoteIsClearlyNotGitHub, type CreateWorkStreamInput, type WorktreeOwnership } from '@ficus/shared'
 import type { CreatePhase, WorkStreamCreateTimer } from './create-timing'
 
 export class RepositorySetupError extends Error {}
@@ -124,10 +124,12 @@ export async function prepareRepository(
     throw new Error(`Git remote '${remote}' does not exist; omit baseSource to use a local base`)
   let detected: { integration: string; repository: string } | undefined
   let fetchUrl = ''
+  let remotes0 = ''
   if (remoteExists) {
     const remotes = (await git('remote', 'get-url', '--push', '--all', remote)).split('\n')
     if (remotes.length !== 1) throw new Error('Choose a Git remote with exactly one push URL')
-    detected = codeHostFromRemote(remotes[0])
+    remotes0 = remotes[0]!
+    detected = codeHostFromRemote(remotes0)
     // get-url applies insteadOf rewrites, so this is the URL fetch will contact.
     fetchUrl = await git('remote', 'get-url', remote)
     const fetchIdentity = codeHostFromRemote(fetchUrl)
@@ -283,6 +285,8 @@ export async function prepareRepository(
         worktree: target,
         directoryIdentity,
         branch,
+        // The base the worktree was set up against: local merge verifies against this, not editable metadata.
+        baseBranch: base,
         ...provisionedBase,
       })
     }
@@ -292,15 +296,21 @@ export async function prepareRepository(
   // Only retain provenance when reattaching the same binding, never attribute an
   // existing branch to a fresh base it was not created from.
   const sameBinding = priorGit.repository === repo && priorGit.worktree === target && priorGit.branch === branch
-  const { remote: _priorRemote, ...withoutRemote } = sameBinding ? priorGit : priorBindings
+  const {
+    remote: _priorRemote,
+    remoteCodeHost: _priorRemoteCodeHost,
+    ...withoutRemote
+  } = sameBinding ? priorGit : priorBindings
   return {
     ...metadata,
     ...(!explicit && detected ? { codeHost: detected } : {}),
     git: {
       // A repository without the remote records none: nothing may push or verify against it.
-      ...(remoteExists ? (sameBinding ? priorGit : priorBindings) : withoutRemote),
+      ...withoutRemote,
       repository: repo,
       ...(remoteExists ? { remote } : {}),
+      // Recorded only for a remote that is clearly not a code host, so GitHub metadata is unchanged.
+      ...(remoteExists && !detected && remoteIsClearlyNotGitHub(remotes0) ? { remoteCodeHost: 'none' } : {}),
       worktree: target,
       branch,
       baseBranch: base,

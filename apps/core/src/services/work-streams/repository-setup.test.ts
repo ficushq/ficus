@@ -636,3 +636,42 @@ test('a folder of repositories keeps default worktrees beside the repositories, 
     .catch(() => '')
   expect(exclude).not.toContain('/.ficus/')
 })
+
+test('only a remote that is clearly not GitHub is recorded as having no code host', async () => {
+  const offline = (args: string[]) => (args.includes('fetch') ? Promise.reject(new Error('no fetch')) : exec(args))
+  await exec(['git', '-C', repo, 'remote', 'set-url', '--push', 'origin', 'git@gitlab.com:example/repo.git'])
+  const gitlab = await prepareRepository(
+    offline,
+    root,
+    { repository: 'repo', baseBranch: 'main', baseSource: 'local' },
+    'gitlab',
+    {}
+  )
+  expect(gitlab.git).toMatchObject({ remote: 'origin', remoteCodeHost: 'none' })
+  expect(gitlab.codeHost).toBeUndefined()
+  // An SSH host alias may well be GitHub: record nothing and keep pull request delivery.
+  await exec(['git', '-C', repo, 'remote', 'set-url', '--push', 'origin', 'git@github-work:example/repo.git'])
+  const alias = await prepareRepository(
+    offline,
+    root,
+    { repository: 'repo', baseBranch: 'main', baseSource: 'local' },
+    'alias',
+    {}
+  )
+  expect((alias.git as Record<string, unknown>).remoteCodeHost).toBeUndefined()
+})
+
+test('the ownership receipt records the base branch local merge verifies against', async () => {
+  let receipt: Record<string, unknown> | undefined
+  await prepareRepository(
+    exec,
+    root,
+    { repository: 'repo', baseBranch: 'main', baseSource: 'local' },
+    'owned',
+    {},
+    (ownership) => {
+      receipt = ownership as unknown as Record<string, unknown>
+    }
+  )
+  expect(receipt).toMatchObject({ branch: 'work/owned', baseBranch: 'main', baseSource: 'local' })
+})

@@ -1,6 +1,7 @@
 import {
   PULL_REQUEST_MERGE_COMPLETION_MODES,
   hasDeliveryPullRequestBinding,
+  resolveCodeHostReference,
   readLocalMergeFallback,
   type LocalMergeFallback,
   type WorkflowCompletion,
@@ -9,41 +10,33 @@ import type { RepositoryExec } from '../work-streams/repository-setup'
 
 /** What resolution needs to know about the squad, injectable for tests. */
 export interface LocalMergeResolutionDeps {
-  /** Whether the squad has a GitHub account assigned (transient token states still count). */
+  /** Whether the squad has a GitHub account assigned in any state. */
   hasGitHubAccount(squadId: string): Promise<boolean>
-  /** Whether `metadata.codeHost` names a supported code host and a valid repository. */
-  hasCodeHostReference(metadata: unknown): boolean | Promise<boolean>
 }
 
 const defaultDeps: LocalMergeResolutionDeps = {
   async hasGitHubAccount(squadId) {
-    // The lenient assignment check, not the strict credential check: a token mid-refresh must not
-    // flip a stream's delivery policy.
-    const { resolveGitHubAuthorAssignment } = await import('../integrations/github/resolve-connection')
-    return !!(await resolveGitHubAuthorAssignment(squadId))
-  },
-  async hasCodeHostReference(metadata) {
-    // Lazy: the registry pulls in the database layer, which pure callers and tests do not need.
-    const { codeHostingRegistry } = await import('../integrations/code-hosting')
-    return !!codeHostingRegistry.resolve(metadata)
+    const { hasGitHubAssignment } = await import('../integrations/github/resolve-connection')
+    return hasGitHubAssignment(squadId)
   },
 }
 
 /**
  * Decide whether a stream whose flow completes with a pull request mode must deliver by local merge
  * instead, because no code host can carry that pull request:
- * - the squad has no GitHub account connected, or
- * - the stream's repository was set up (metadata.git.repository) without a supported code-host
- *   remote, so there is no repository a pull request could be opened against.
+ * - the squad has no GitHub account assigned in any state (`no-github-connection`), or
+ * - repository setup just observed no remote, or a remote that is clearly not GitHub, and no code
+ *   host is bound (`no-code-host-remote`). Only setup passes that observation; agent-written git
+ *   metadata never triggers it.
  *
- * Nothing changes when the flow uses another mode, when a delivery pull request is already bound,
- * or when GitHub is connected and the stream either has a code-host repository or no repository
- * set up yet (an agent may still bind one, exactly as before).
+ * Nothing changes when the flow uses another mode, when a delivery pull request is bound, or when
+ * the account lookup fails: doubt keeps the flow's pull request mode, exactly as before.
  */
 export async function resolveLocalMergeFallback(
   squadId: string,
   mode: WorkflowCompletion['mode'],
   metadata: unknown,
+  options: { setupFoundNoCodeHostRemote?: boolean } = {},
   deps: LocalMergeResolutionDeps = defaultDeps,
   now: Date = new Date()
 ): Promise<LocalMergeFallback | undefined> {
@@ -51,10 +44,14 @@ export async function resolveLocalMergeFallback(
   if (hasDeliveryPullRequestBinding(metadata)) return undefined
   const from = mode as LocalMergeFallback['from']
   const resolvedAt = now.toISOString()
-  if (!(await deps.hasGitHubAccount(squadId))) return { from, reason: 'no-github-connection', resolvedAt }
-  const git = (metadata as { git?: { repository?: unknown } } | null)?.git
-  const repositorySetUp = typeof git?.repository === 'string' && git.repository.length > 0
-  if (repositorySetUp && !(await deps.hasCodeHostReference(metadata)))
+  let hasAccount: boolean
+  try {
+    hasAccount = await deps.hasGitHubAccount(squadId)
+  } catch {
+    hasAccount = true
+  }
+  if (!hasAccount) return { from, reason: 'no-github-connection', resolvedAt }
+  if (options.setupFoundNoCodeHostRemote && !resolveCodeHostReference(metadata))
     return { from, reason: 'no-code-host-remote', resolvedAt }
   return undefined
 }
@@ -95,6 +92,10 @@ export async function verifyLocalMerge(
     commit?: string
     /** metadata.git.branch, when recorded. */
     branch?: string
+    /** The stream's registered worktree, whose HEAD must be merged too while it exists. */
+    worktree?: string
+    /** metadata.git.mergeCommit, the merge the agent made; reported only when the base contains it. */
+    mergeCommit?: string
   }
 ): Promise<{
   /** The recorded deliverable commit (git.commit), or the branch head when none was recorded. */
@@ -102,6 +103,8 @@ export async function verifyLocalMerge(
   /** What worktree cleanup must find checked out: the branch head when it exists, else the commit. */
   deliveredHead: string
   baseHead: string
+  /** The recorded merge commit, when it is a full SHA contained in the base. */
+  mergeCommit?: string
 }> {
   const refuse = (reason: string): never => {
     throw new LocalMergeUnprovenError(reason)
@@ -146,28 +149,51 @@ export async function verifyLocalMerge(
     if (status === '1') return false
     return refuse(`Commit ${commit} is not available in ${repo}`)
   }
+  if (input.branch && input.branch === input.baseBranch)
+    refuse(`The base branch '${input.baseBranch}' is the stream's own branch; it cannot prove a merge`)
   let branchHead: string | undefined
   if (input.branch) {
     try {
       branchHead = await git('rev-parse', '--verify', '--quiet', `refs/heads/${input.branch}^{commit}`)
     } catch {
-      branchHead = undefined // Deleted after the merge: the recorded commit must prove delivery alone.
+      branchHead = undefined
     }
   }
+  // The worktree's HEAD carries the stream's latest commits even if the branch ref is gone.
+  let worktreeHead: string | undefined
+  if (input.worktree) {
+    try {
+      worktreeHead = (await exec(['git', '-C', input.worktree, 'rev-parse', '--verify', 'HEAD^{commit}'])).trim()
+    } catch {
+      worktreeHead = undefined
+    }
+  }
+  if (input.branch && !branchHead && !worktreeHead)
+    refuse(
+      `Branch '${input.branch}' no longer exists, so its later commits cannot be checked; restore the branch rather than deleting it`
+    )
   const commit = input.commit
   if (commit !== undefined && !SHA.test(commit)) refuse('git.commit must be the full 40-character deliverable SHA')
-  const recorded = commit ?? branchHead
+  const recorded = commit ?? branchHead ?? worktreeHead
   if (!recorded || !SHA.test(recorded))
     refuse('Local merge requires git.commit (the full deliverable SHA) or the stream branch to prove delivery')
   if (!(await contained(recorded!)))
     refuse(
       `The deliverable commit ${recorded} is not contained in local base branch '${input.baseBranch}'; merge it first`
     )
-  if (branchHead && branchHead !== recorded && !(await contained(branchHead)))
-    refuse(
-      `Branch '${input.branch}' has commits (head ${branchHead}) that are not merged into '${input.baseBranch}'; merge them or request rework`
-    )
-  return { commit: recorded!, deliveredHead: branchHead ?? recorded!, baseHead }
+  for (const head of new Set([branchHead, worktreeHead]))
+    if (head && head !== recorded && !(await contained(head)))
+      refuse(
+        `Branch '${input.branch ?? 'of this stream'}' has commits (head ${head}) that are not merged into '${input.baseBranch}'; merge them or request rework`
+      )
+  const merge =
+    input.mergeCommit && SHA.test(input.mergeCommit) ? await contained(input.mergeCommit).catch(() => false) : false
+  return {
+    commit: recorded!,
+    deliveredHead: worktreeHead ?? branchHead ?? recorded!,
+    baseHead,
+    ...(merge ? { mergeCommit: input.mergeCommit } : {}),
+  }
 }
 
 /** Runs git in the squad runtime, the same execution path repository setup uses. */

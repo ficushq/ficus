@@ -647,10 +647,7 @@ describe('work-streams routes', () => {
 
     it('accepts pr-auto-merge completion mode', async () => {
       // With GitHub connected, a pull request flow is created exactly as before.
-      const github = spyOn(githubConnection, 'resolveGitHubAuthorAssignment').mockResolvedValue({
-        id: 'connection',
-        configuration: {} as never,
-      })
+      const github = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
       try {
         const definition = createBlankWorkflow()
         definition.participants.worker!.agentTypeId = testAgentTypeId
@@ -667,6 +664,31 @@ describe('work-streams routes', () => {
         expect(ws.warnings).toBeUndefined()
       } finally {
         github.mockRestore()
+      }
+    })
+
+    it('looks up GitHub only for pull request flows, and keeps pull request delivery when the lookup fails', async () => {
+      const lookup = spyOn(githubConnection, 'hasGitHubAssignment').mockRejectedValue(new Error('settings unavailable'))
+      try {
+        const definition = createBlankWorkflow()
+        definition.participants.worker!.agentTypeId = testAgentTypeId
+        const deliverable = await postJson('/api/workstreams', {
+          squadId: testSquadId,
+          title: `${testPrefix} deliverable-no-lookup`,
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'deliverable' } } },
+        })
+        expect(deliverable.status).toBe(201)
+        expect(lookup).not.toHaveBeenCalled()
+        const pr = await postJson('/api/workstreams', {
+          squadId: testSquadId,
+          title: `${testPrefix} pr-lookup-fails`,
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-merge' } } },
+        })
+        expect(pr.status).toBe(201)
+        expect(lookup).toHaveBeenCalledTimes(1)
+        expect((await pr.json()).metadata.completion).toEqual({ mode: 'pr-merge' })
+      } finally {
+        lookup.mockRestore()
       }
     })
 
@@ -692,10 +714,7 @@ describe('work-streams routes', () => {
     })
 
     it('warns when a merge-completed flow explicitly opts out of following its pull request', async () => {
-      const github = spyOn(githubConnection, 'resolveGitHubAuthorAssignment').mockResolvedValue({
-        id: 'connection',
-        configuration: {} as never,
-      })
+      const github = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
       const definition = createBlankWorkflow()
       definition.participants.worker!.agentTypeId = testAgentTypeId
       const create = (completion: Record<string, unknown>, title: string) =>

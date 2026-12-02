@@ -94,38 +94,99 @@ test('missing bases, unknown commits and paths outside the workspace are refused
   ).rejects.toBeInstanceOf(LocalMergeUnprovenError)
 })
 
-const deps = (hasGitHub: boolean) => ({
-  hasGitHubAccount: async () => hasGitHub,
-  hasCodeHostReference: (metadata: unknown) =>
-    !!(metadata as { codeHost?: { repository?: string } } | null)?.codeHost?.repository,
+const deps = (hasGitHub: boolean | Error) => ({
+  hasGitHubAccount: async () => {
+    if (hasGitHub instanceof Error) throw hasGitHub
+    return hasGitHub
+  },
 })
 const now = new Date('2026-12-02T00:00:00Z')
+const resolve = (
+  mode: Parameters<typeof resolveLocalMergeFallback>[1],
+  metadata: unknown,
+  hasGitHub: boolean | Error,
+  setupFoundNoCodeHostRemote?: boolean
+) => resolveLocalMergeFallback('s', mode, metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
 
-test('pull request flows resolve to local merge without GitHub, and keep their mode with it', async () => {
-  const resolvedAt = now.toISOString()
-  // No GitHub account: always local merge, whatever the repository.
-  expect(await resolveLocalMergeFallback('s', 'pr-merge', {}, deps(false), now)).toEqual({
+test('a squad with no GitHub account at all delivers pull request flows by local merge', async () => {
+  expect(await resolve('pr-merge', {}, false)).toEqual({
     from: 'pr-merge',
     reason: 'no-github-connection',
-    resolvedAt,
+    resolvedAt: now.toISOString(),
   })
   const githubRepo = { git: { repository: '/w/repo' }, codeHost: { integration: 'github', repository: 'o/r' } }
-  expect(await resolveLocalMergeFallback('s', 'pr-auto-merge', githubRepo, deps(false), now)).toMatchObject({
-    from: 'pr-auto-merge',
-    reason: 'no-github-connection',
+  expect(await resolve('pr-auto-merge', githubRepo, false)).toMatchObject({ reason: 'no-github-connection' })
+  // A failed lookup is doubt, and doubt keeps the pull request mode.
+  expect(await resolve('pr-merge', {}, new Error('settings unavailable'))).toBeUndefined()
+})
+
+test('a squad with GitHub keeps pull request delivery unless setup found no code-host remote', async () => {
+  const github = {
+    git: { repository: '/w/repo', remote: 'origin' },
+    codeHost: { integration: 'github', repository: 'o/r' },
+  }
+  expect(await resolve('pr-merge', github, true)).toBeUndefined()
+  expect(await resolve('pr-merge', {}, true)).toBeUndefined()
+  // Agent-written git metadata without a codeHost is not an observation: bind it, as before.
+  expect(
+    await resolve('pr-merge', { git: { repository: '/w/repo', branch: 'b', baseBranch: 'main' } }, true)
+  ).toBeUndefined()
+  // Setup found no remote (or one that is clearly not GitHub) and no code host is bound.
+  expect(await resolve('pr-merge', { git: { repository: '/w/repo' } }, true, true)).toEqual({
+    from: 'pr-merge',
+    reason: 'no-code-host-remote',
+    resolvedAt: now.toISOString(),
   })
-  // GitHub connected: a GitHub repository, or no repository set up yet, is unchanged.
-  expect(await resolveLocalMergeFallback('s', 'pr-merge', githubRepo, deps(true), now)).toBeUndefined()
-  expect(await resolveLocalMergeFallback('s', 'pr-merge', {}, deps(true), now)).toBeUndefined()
-  // GitHub connected but the repository has no code-host remote.
-  expect(await resolveLocalMergeFallback('s', 'pr-merge', { git: { repository: '/w/repo' } }, deps(true), now)).toEqual(
-    { from: 'pr-merge', reason: 'no-code-host-remote', resolvedAt }
-  )
-  // A bound delivery pull request always wins, and other modes never resolve.
+  expect(
+    await resolve('pr-merge', { git: { repository: '/w/repo' }, codeHost: github.codeHost }, true, true)
+  ).toBeUndefined()
+})
+
+test('bound pull requests and other modes never resolve', async () => {
   const bound = { codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 4 } } }
-  expect(await resolveLocalMergeFallback('s', 'pr-merge', bound, deps(false), now)).toBeUndefined()
+  expect(await resolve('pr-merge', bound, false)).toBeUndefined()
   for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review', 'local-merge'] as const)
-    expect(await resolveLocalMergeFallback('s', mode, {}, deps(false), now)).toBeUndefined()
+    expect(await resolve(mode, {}, false)).toBeUndefined()
+})
+
+test('the base cannot be the stream branch, and a deleted branch without its worktree proves nothing', async () => {
+  await git('checkout', '-q', '-b', 'work/s')
+  const first = await commit('one', '1\n')
+  await git('checkout', '-q', 'main')
+  await git('merge', '-q', '--no-edit', 'work/s')
+  await git('checkout', '-q', 'work/s')
+  await commit('two', '2\n')
+  await git('checkout', '-q', 'main')
+  // Pointing the base at the stream's own branch "contains" everything; refuse it.
+  await expect(
+    verifyLocalMerge(exec, { workspace: root, repository: repo, baseBranch: 'work/s', commit: first, branch: 'work/s' })
+  ).rejects.toThrow("is the stream's own branch")
+  // An older merged commit with the branch deleted: the later commit could be lost, so refuse.
+  await git('branch', '-q', '-D', 'work/s')
+  await expect(
+    verifyLocalMerge(exec, { workspace: root, repository: repo, baseBranch: 'main', commit: first, branch: 'work/s' })
+  ).rejects.toThrow("Branch 'work/s' no longer exists")
+})
+
+test('the worktree head must be merged too, and a recorded merge commit is kept only when the base contains it', async () => {
+  await git('checkout', '-q', '-b', 'work/s')
+  const head = await commit('one', '1\n')
+  await git('checkout', '-q', 'main')
+  const worktree = join(root, 'wt')
+  await git('worktree', 'add', '-q', worktree, 'work/s')
+  await git('merge', '-q', '--no-ff', '--no-edit', 'work/s')
+  const merge = await git('rev-parse', 'HEAD')
+  const input = { workspace: root, repository: repo, baseBranch: 'main', commit: head, branch: 'work/s', worktree }
+  expect(await verifyLocalMerge(exec, { ...input, mergeCommit: merge })).toMatchObject({
+    deliveredHead: head,
+    mergeCommit: merge,
+  })
+  expect((await verifyLocalMerge(exec, { ...input, mergeCommit: 'f'.repeat(40) })).mergeCommit).toBeUndefined()
+  // A commit made in the worktree after the merge is caught even if git.commit is stale.
+  await writeFile(join(worktree, 'later'), 'x\n')
+  await exec(['git', '-C', worktree, 'add', 'later'])
+  await exec(['git', '-C', worktree, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qm', 'later'])
+  await expect(verifyLocalMerge(exec, input)).rejects.toThrow('that are not merged into')
 })
 
 test('completion metadata records, keeps and clears the fallback with the flow mode', () => {

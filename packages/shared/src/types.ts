@@ -1699,6 +1699,8 @@ export interface WorktreeOwnership {
   worktree: string
   directoryIdentity: string
   branch: string
+  /** The base branch chosen at setup; local merge finish and cleanup verify against it. Absent on older receipts. */
+  baseBranch?: string
   /** Exact starting OID and source, when provisioning created a new branch. */
   baseCommit?: string
   baseSource?: 'remote' | 'local'

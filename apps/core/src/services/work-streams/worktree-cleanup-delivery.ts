@@ -18,6 +18,8 @@ export async function verifyWorktreeCleanupDelivery(
     deliveredHead: string | null
     repository: string
     squadId: string
+    /** The base recorded in the ownership receipt at setup; local merge verifies against it. */
+    baseBranch?: string
   },
   exec: RepositoryExec,
   registry: CodeHostingRegistry
@@ -77,15 +79,17 @@ export async function verifyWorktreeCleanupDelivery(
  * registered repository right now. Any doubt (missing base, unknown commit, git error) retains.
  */
 async function verifyLocalMergeCleanup(
-  input: { metadata: Record<string, unknown>; repository: string },
+  input: { metadata: Record<string, unknown>; repository: string; baseBranch?: string },
   head: string,
   exec: RepositoryExec,
   refuse: (reason: string) => never
 ): Promise<string> {
   const git = input.metadata.git as Record<string, unknown> | undefined
-  const base = git?.baseBranch
+  // The receipt's base wins over editable metadata; older receipts fall back to metadata.
+  const base = input.baseBranch ?? git?.baseBranch
   if (typeof base !== 'string' || !base || typeof git?.branch !== 'string')
     refuse('Delivery branch bindings are incomplete')
+  if (base === git!.branch) refuse("The base branch is the stream's own branch; it cannot prove a merge")
   let status: string
   try {
     await exec(['git', '-C', input.repository, 'check-ref-format', `refs/heads/${base}`])

@@ -724,3 +724,27 @@ test('manual graph actions preserve existing coordinates and place additions wit
     await dom.cleanup()
   }
 })
+
+test('a pull request flow that resolved to local merge shows how the stream actually delivers', async () => {
+  const definition = createBlankWorkflow()
+  definition.completion.mode = 'pr-merge'
+  const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+  const dom = await acquireDomHarness({ url: 'http://localhost/flow-local-merge' })
+  const root = dom.createRoot()
+  try {
+    await dom.act(async () => root.root.render(<WorkflowGraph definition={definition} metadata={{}} />))
+    expect(dom.window.document.body.textContent).toContain('Human merge')
+    await dom.act(async () =>
+      root.root.render(
+        <WorkflowGraph
+          definition={definition}
+          metadata={{ completion: { mode: 'local-merge', localMergeFallback: fallback } }}
+        />
+      )
+    )
+    expect(dom.window.document.body.textContent).toContain('Local merge')
+    expect(dom.window.document.body.textContent).not.toContain('Human merge')
+  } finally {
+    await dom.cleanup()
+  }
+})

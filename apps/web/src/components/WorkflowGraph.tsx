@@ -30,6 +30,7 @@ import {
   type WorkflowDefinition,
   type WorkflowRun,
 } from '@ficus/shared'
+import { effectiveCompletionMode } from '@ficus/shared'
 import {
   fitWorkflowGraph,
   placeNewWorkflowNodes,
@@ -313,7 +314,8 @@ export function WorkflowGraph({
     'pr-auto-merge': 'Auto merge',
     'direct-merge': 'Direct merge',
     'local-merge': 'Local merge',
-  }[definition.completion.mode]
+    // A running stream shows how it actually delivers: a pull request flow with no code host merges locally.
+  }[metadata ? effectiveCompletionMode(definition.completion.mode, metadata) : definition.completion.mode]
   const hasFinish = graph.nodes.some((node) => node.kind === 'finish')
   useLayoutEffect(() => {
     const element = finishContent.current

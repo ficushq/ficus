@@ -75,7 +75,12 @@ import type {
   WorkStreamDependencyEdge,
   WorkStreamDependencyInput,
 } from '@ficus/shared'
-import { effectiveCompletionMode, readLocalMergeFallback } from '@ficus/shared'
+import {
+  effectiveCompletionMode,
+  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  readLocalMergeFallback,
+  setupFoundNoCodeHostRemote as setupFoundNoCodeHostRemoteIn,
+} from '@ficus/shared'
 import {
   assertNoStackedDeliveryHold,
   nextDependencyEdges,
@@ -964,11 +969,20 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ownerAgentId = squadRow?.managerAgentId ?? null
     }
 
-    // Read outside the squad lock: whether a pull request flow must deliver by local merge.
+    // Read outside the squad lock, and only for pull request flows: whether the squad has any
+    // GitHub account. A failed lookup keeps pull request delivery, exactly as before.
     const hasGitHubAccount = await timing.time('validate', async () => {
-      const { resolveGitHubAuthorAssignment } = await import('../services/integrations/github/resolve-connection')
-      return !!(await resolveGitHubAuthorAssignment(input.squadId))
+      try {
+        const { resolveStoredWorkflow } = await import('../services/workflows/catalog')
+        const mode = (await resolveStoredWorkflow(source)).definition.completion.mode
+        if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return undefined
+        const { hasGitHubAssignment } = await import('../services/integrations/github/resolve-connection')
+        return await hasGitHubAssignment(input.squadId)
+      } catch {
+        return undefined
+      }
     })
+    const setupFoundNoCodeHostRemote = !!input.repository && setupFoundNoCodeHostRemoteIn(mergedMetadata)
 
     const transactionStarted = timing.now()
     let lockWait = 0
@@ -1027,7 +1041,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           await syncDependencyWaits(tx, created.id, created.dependsOn)
         }
         const { attachFlow } = await import('../services/workflows/execution')
-        await attachFlow(tx, created, source, { hasGitHubAccount })
+        await attachFlow(tx, created, source, { hasGitHubAccount, setupFoundNoCodeHostRemote })
         // Reserve admission before any participant starts. A full squad retains
         // the flow snapshot in the queue without spawning its workers.
         const { admitOrQueueAtCreation } = await import('../services/work-streams/admission')
@@ -1455,7 +1469,9 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         setupCompletion = completionMetadata(
           prepared,
           mode,
-          (await resolveLocalMergeFallback(this.squadId, mode, prepared)) ?? null
+          (await resolveLocalMergeFallback(this.squadId, mode, prepared, {
+            setupFoundNoCodeHostRemote: setupFoundNoCodeHostRemoteIn(prepared),
+          })) ?? null
         )
       }
     }

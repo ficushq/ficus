@@ -1,12 +1,12 @@
-import { deliveryPullRequests } from './code-hosting'
+import { deliveryPullRequests, resolveCodeHostReference } from './code-hosting'
 import { PULL_REQUEST_MERGE_COMPLETION_MODES, type WorkflowCompletion } from './workflows'
 
 /**
  * Why a pull request flow delivers by local merge instead:
- * - `no-github-connection`: the squad has no GitHub account assigned, so no pull request can be
- *   opened or verified.
- * - `no-code-host-remote`: the stream's repository was set up without a supported code-host
- *   remote (for example a local repository with no remote, or a non-GitHub remote).
+ * - `no-github-connection`: the squad has no GitHub account assigned in any state, so no pull
+ *   request can be opened or verified. An unhealthy account is still an account.
+ * - `no-code-host-remote`: repository setup found no remote, or a remote that is clearly not a
+ *   code host (a local path or a non-GitHub host). Unrecognised GitHub-like URLs do not count.
  */
 export type LocalMergeFallbackReason = 'no-github-connection' | 'no-code-host-remote'
 
@@ -50,9 +50,10 @@ export function hasDeliveryPullRequestBinding(metadata: unknown): boolean {
 
 /**
  * The completion mode a stream actually delivers with. A pull request flow resolves to local-merge
- * only while its recorded fallback matches the flow's mode and no delivery pull request is bound.
- * Every other stream, including every stream without a fallback record, keeps the flow's mode
- * unchanged.
+ * only while its recorded fallback still applies: it matches the flow's mode, no delivery pull
+ * request is bound, and, for a repository without a code-host remote, no code host has been bound
+ * since. Every other stream, including every stream without a fallback record, keeps the flow's
+ * mode unchanged. (A GitHub account connected later is re-evaluated at finish, which needs I/O.)
  */
 export function effectiveCompletionMode(
   mode: WorkflowCompletion['mode'],
@@ -61,7 +62,9 @@ export function effectiveCompletionMode(
   if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return mode
   const fallback = readLocalMergeFallback(metadata)
   if (!fallback || fallback.from !== mode) return mode
-  return hasDeliveryPullRequestBinding(metadata) ? mode : 'local-merge'
+  if (hasDeliveryPullRequestBinding(metadata)) return mode
+  if (fallback.reason === 'no-code-host-remote' && resolveCodeHostReference(metadata)) return mode
+  return 'local-merge'
 }
 
 /** `completion` with its mode replaced by the effective one, for consumers that take the whole object. */
@@ -76,7 +79,7 @@ export function describeLocalMergeFallback(fallback: Pick<LocalMergeFallback, 'f
     fallback.reason === 'no-github-connection'
       ? 'this squad has no GitHub account connected'
       : "this stream's repository has no supported code-host remote"
-  return `This flow delivers with ${fallback.from}, but ${why}, so this stream delivers by local merge instead: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git. A pull request bound to the stream later (codeHost.changeRequest, or a tracked delivery pull request) switches it back to ${fallback.from}.`
+  return `This flow delivers with ${fallback.from}, but ${why}, so this stream delivers by local merge instead: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git. Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${fallback.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : ', or connecting a GitHub account before the local merge,'} switches it back to ${fallback.from}.`
 }
 
 /** The create-time notice for a stream that resolved to local merge; empty otherwise. */
@@ -85,4 +88,34 @@ export function localMergeFallbackWarnings(metadata: unknown): string[] {
   return fallback && effectiveCompletionMode(fallback.from, metadata) === 'local-merge'
     ? [describeLocalMergeFallback(fallback)]
     : []
+}
+
+/**
+ * Whether a remote URL is clearly not GitHub: a local path or file URL, or a host with a domain
+ * that does not mention GitHub. SSH host aliases (no dot, such as `github-work`), any host naming
+ * GitHub, and anything unparseable are not clearly anything, so they keep pull request delivery.
+ */
+export function remoteIsClearlyNotGitHub(url: string): boolean {
+  const value = url.trim()
+  if (!value) return false
+  if (value.startsWith('/') || value.startsWith('./') || value.startsWith('../') || /^file:\/\//i.test(value))
+    return true
+  let host: string | undefined
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(value)
+  if (scheme) host = scheme[1]
+  else {
+    // scp-like syntax: [user@]host:path, where host has no slash before the colon.
+    const scp = /^(?:[^@/]+@)?([^/:]+):/.exec(value)
+    if (scp) host = scp[1]
+  }
+  if (!host) return false
+  if (/github/i.test(host)) return false
+  return host.includes('.')
+}
+
+/** What repository setup observed about the selected remote: none, or one that is clearly not GitHub. */
+export function setupFoundNoCodeHostRemote(metadata: unknown): boolean {
+  const git = (metadata as { git?: Record<string, unknown> } | null)?.git
+  if (!git || typeof git.repository !== 'string' || !git.repository) return false
+  return git.remote === undefined || git.remoteCodeHost === 'none'
 }

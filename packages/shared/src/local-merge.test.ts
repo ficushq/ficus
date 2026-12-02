@@ -4,6 +4,8 @@ import {
   effectiveCompletionMode,
   localMergeFallbackWarnings,
   readLocalMergeFallback,
+  remoteIsClearlyNotGitHub,
+  setupFoundNoCodeHostRemote,
 } from './local-merge'
 import { workflowCompletionSchema, type WorkflowCompletion } from './workflows'
 import { WORK_STREAM_COMPLETION_MODES } from './types'
@@ -50,4 +52,48 @@ test('a delivery pull request bound later wins over the fallback', () => {
     tracked: [{ integration: 'github', repository: 'o/r', kind: 'pull_request', number: 8, delivery: true }],
   }
   expect(effectiveCompletionMode('pr-merge', tracked)).toBe('pr-merge')
+})
+
+test('a repository without a code-host remote returns to pull request delivery once a code host is bound', () => {
+  const noRemote = {
+    completion: { mode: 'local-merge', localMergeFallback: { ...fallback, reason: 'no-code-host-remote' } },
+  }
+  expect(effectiveCompletionMode('pr-merge', noRemote)).toBe('local-merge')
+  expect(
+    effectiveCompletionMode('pr-merge', { ...noRemote, codeHost: { integration: 'github', repository: 'o/r' } })
+  ).toBe('pr-merge')
+  // A squad without GitHub needs more than a codeHost: finish re-evaluates the account itself.
+  expect(
+    effectiveCompletionMode('pr-merge', { ...resolved, codeHost: { integration: 'github', repository: 'o/r' } })
+  ).toBe('local-merge')
+})
+
+test('only remotes that are clearly not GitHub count as having no code-host remote', () => {
+  for (const url of [
+    '/srv/git/app.git',
+    '../app',
+    'file:///srv/app.git',
+    'git@gitlab.com:o/r.git',
+    'https://bitbucket.org/o/r',
+  ])
+    expect(remoteIsClearlyNotGitHub(url)).toBe(true)
+  for (const url of [
+    'git@github-work:o/r.git',
+    'https://user@github.com/o/r.git',
+    'ssh://git@ssh.github.com:443/o/r.git',
+    'https://GitHub.com/o/r',
+    'https://github.example-corp.com/o/r',
+    'myalias:o/r.git',
+    '',
+  ])
+    expect(remoteIsClearlyNotGitHub(url)).toBe(false)
+})
+
+test('only repository setup observations say a stream has no code-host remote', () => {
+  expect(setupFoundNoCodeHostRemote({ git: { repository: '/w/repo' } })).toBe(true)
+  expect(setupFoundNoCodeHostRemote({ git: { repository: '/w/repo', remote: 'origin', remoteCodeHost: 'none' } })).toBe(
+    true
+  )
+  expect(setupFoundNoCodeHostRemote({ git: { repository: '/w/repo', remote: 'origin' } })).toBe(false)
+  expect(setupFoundNoCodeHostRemote({})).toBe(false)
 })

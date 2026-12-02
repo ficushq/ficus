@@ -258,8 +258,17 @@ test('local merge is proven by local containment in the base branch, with no cod
     await expect(delivery.verifyWorktreeCleanupDelivery(input, run, registry)).rejects.toThrow(
       'Local base branch does not contain the delivered commit'
     )
+    // The receipt's base wins over metadata that points the base at the stream's own branch.
+    const edited = { ...input, metadata: { git: { ...local.git, baseBranch: 'feature' } } }
+    await expect(delivery.verifyWorktreeCleanupDelivery(edited, run, registry)).rejects.toThrow("stream's own branch")
+    await expect(
+      delivery.verifyWorktreeCleanupDelivery({ ...edited, baseBranch: 'main' }, run, registry)
+    ).rejects.toThrow('Local base branch does not contain the delivered commit')
     await git('merge', '-q', '--no-edit', 'feature')
     expect(await delivery.verifyWorktreeCleanupDelivery(input, run, registry)).toBe(delivered)
+    expect(await delivery.verifyWorktreeCleanupDelivery({ ...edited, baseBranch: 'main' }, run, registry)).toBe(
+      delivered
+    )
     // Any doubt retains: a vanished base, or incomplete bindings.
     await expect(
       delivery.verifyWorktreeCleanupDelivery(
