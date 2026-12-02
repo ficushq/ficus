@@ -178,6 +178,44 @@ describe('pending delivery FIFO', () => {
     expect(chatOrder.map((row) => row.id)).toEqual(inserted.map((row) => row.id))
   })
 
+  it('stamps an edited message before the interrupts claimed with it, though they were queued first', async () => {
+    const interrupts = await insertTiedSteers()
+    const [edited] = await db
+      .insert(messages)
+      .values({
+        agentId: agent.id,
+        role: 'human',
+        content: 'edited',
+        pending: true,
+        metadata: {
+          deliveryMode: 'steer',
+          editOf: {
+            messageId: crypto.randomUUID(),
+            sessionEntryId: 'original-entry',
+            executionId: crypto.randomUUID(),
+          },
+        },
+        createdAt: new Date(tiedAt.getTime() + 60_000),
+      })
+      .returning()
+    const owner = { generation: crypto.randomUUID(), executionId: crypto.randomUUID() }
+    const claimed = await agent.claimInitialPendingMessagesForSessionDelivery(owner)
+    expect(claimed.map((row) => row.id)).toEqual([edited!.id, ...interrupts.map((row) => row.id)])
+    await agent.confirmSessionDelivery(claimed[0]!.metadata!.sessionDelivery!.id, owner, 'entry', {
+      executionId: owner.executionId,
+      streamGroupId: 'group',
+    })
+    const delivered = await db.select().from(messages).where(eq(messages.agentId, agent.id))
+    const consumedAt = new Map(
+      delivered.map((row) => [row.id, Date.parse((row.metadata as MessageMetadata).consumedAt!)])
+    )
+    for (const interrupt of interrupts) expect(consumedAt.get(edited!.id)!).toBeLessThan(consumedAt.get(interrupt.id)!)
+    const chatOrder = delivered
+      .map((row) => ({ id: row.id, sortAt: messageSortAt({ ...row, metadata: row.metadata as MessageMetadata }) }))
+      .sort((a, b) => a.sortAt - b.sortAt || a.id.localeCompare(b.id))
+    expect(chatOrder.map((row) => row.id)).toEqual([edited!.id, ...interrupts.map((row) => row.id)])
+  })
+
   it('serializes concurrent initial claims without duplicate delivery', async () => {
     const steers = await insertTiedSteers()
     const [followUp] = await db
