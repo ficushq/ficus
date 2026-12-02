@@ -135,7 +135,21 @@ export class StreamEventCollector {
       const toolCallId = this.toolCallIndex.get(contentIndex)
       if (toolCallId) {
         const block = this.findToolBlock(toolCallId)
-        if (block?.type === 'tool_use') block.toolCall.args = JSON.stringify(toolCall.arguments)
+        if (block?.type === 'tool_use') {
+          const finalArgs = JSON.stringify(toolCall.arguments)
+          // A provider may stream no argument text for a call without arguments (Anthropic sends
+          // empty argument text), while the saved row holds "{}". Stream the final arguments so the
+          // live reply and its saved row describe the same call and clients can hand off.
+          if (!block.toolCall.args.trim()) {
+            this.buffer.push({
+              type: 'tool_args_delta',
+              toolCallId,
+              delta: finalArgs,
+              streamGroupId: this.getStreamGroupId(),
+            })
+          }
+          block.toolCall.args = finalArgs
+        }
       }
       return false
     }

@@ -23,7 +23,9 @@ saved fragment.
   restart it, concurrent views can share fresh reads, and dehydrated pages cannot
   claim current runtime freshness. Point-read overlays
   do not inherit collection freshness: the qualifying collection must own every row
-  of the turn. A finalized (or legacy) tool still requires exact args/result/error equality. Every other
+  of the turn. A finalized (or legacy) tool still requires equal args (compared as JSON, with
+  empty or whitespace-only streamed argument text counting as `{}`, a call without arguments)
+  and exact result/error equality. Every other
   observed block and done message ID must also be covered. Transport end while
   the execution is still busy cannot retire an otherwise open group.
 - After durable handoff, only the group ID is retired until conversation reset.

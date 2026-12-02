@@ -840,6 +840,37 @@ test('a finished tool whose raw streamed arguments differ only in formatting is 
   }
 })
 
+// Anthropic streams no argument text for a call without arguments (partial_json ""), while the
+// saved row holds "{}". The live reply then never handed off, hiding the cards drawn under saved rows.
+test('a finished tool the provider streamed without argument text is covered by its saved "{}"', () => {
+  const saved: ContentBlock = {
+    type: 'tool_use',
+    id: 't',
+    toolCall: { toolCallId: 't', toolName: 'list_squads', args: '{}', result: '[]', isError: false },
+  }
+  const history = groupPersisted([
+    msg({ id: 'm', role: 'assistant', metadata: { streamGroupId: 'S', content: [saved] } }),
+  ])
+  for (const args of ['', ' \n']) {
+    const streamed = { ...saved, _done: true, toolCall: { ...saved.toolCall, args } }
+    const group = streamGroup({ streamGroupId: 'S', done: true, doneMessageIds: ['m'], blocks: [streamed] })
+    expect(completedGroupIds(history, [group], SESSION_LIVE)).toEqual(['S'])
+    expect(combine(history, [group], [], SESSION_LIVE)[0]).toMatchObject({ kind: 'persisted', blocks: [saved] })
+  }
+
+  // No streamed argument text does not stand in for real saved arguments.
+  const withArgs = groupPersisted([
+    msg({
+      id: 'm',
+      role: 'assistant',
+      metadata: { streamGroupId: 'S', content: [{ ...saved, toolCall: { ...saved.toolCall, args: '{"limit":5}' } }] },
+    }),
+  ])
+  const streamed = { ...saved, _done: true, toolCall: { ...saved.toolCall, args: '' } }
+  const group = streamGroup({ streamGroupId: 'S', done: true, doneMessageIds: ['m'], blocks: [streamed] })
+  expect(completedGroupIds(withArgs, [group], SESSION_LIVE)).toEqual([])
+})
+
 test.each(['result', 'error', 'legacy', 'id', 'name', 'args'] as const)(
   'tool coverage does not waive %s equality/identity beyond unfinished progress',
   (field) => {

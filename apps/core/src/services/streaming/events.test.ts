@@ -251,6 +251,33 @@ describe('StreamEventCollector', () => {
       expect(toolBlock.toolCall.args).toBe('{"path":"final.ts"}')
     })
 
+    // Anthropic streams no argument text (partial_json "") for a call without arguments, while the
+    // saved row holds "{}". Clients compare the two to hand a live reply off to its saved rows.
+    it('streams the saved arguments of a call the provider streamed without argument text', () => {
+      collector.handleEvent(toolcallStart(0, 'tc-1', 'list_squads'))
+      collector.handleEvent(toolcallDelta(0, ''))
+      collector.handleEvent(toolcallEnd(0, {}))
+      collector.handleEvent(toolExecutionStart('tc-1', 'list_squads', {}))
+      collector.handleEvent(toolExecutionEnd('tc-1', '[]'))
+
+      const streamedArgs = buffer.events
+        .map((event: any) =>
+          event.type === 'tool_start' ? event.args : event.type === 'tool_args_delta' ? event.delta : ''
+        )
+        .join('')
+      const toolBlock = collector.flush()!.metadata?.content![0] as any
+      expect(toolBlock.toolCall.args).toBe('{}')
+      expect(streamedArgs).toBe(toolBlock.toolCall.args)
+    })
+
+    it('does not repeat arguments that were already streamed', () => {
+      collector.handleEvent(toolcallStart(0, 'tc-1', 'read_file'))
+      collector.handleEvent(toolcallDelta(0, '{"path": "a.ts"}'))
+      collector.handleEvent(toolcallEnd(0, { path: 'a.ts' }))
+
+      expect(buffer.findEvents('tool_args_delta').map((event: any) => event.delta)).toEqual(['{"path": "a.ts"}'])
+    })
+
     it('handles multiple concurrent tool calls', () => {
       collector.handleEvent(toolcallStart(0, 'tc-1', 'read_file'))
       collector.handleEvent(toolcallStart(1, 'tc-2', 'write_file'))
