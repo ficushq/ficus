@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import type { UploadOptions, UploadResponse } from '../../api/workspace'
 import type { WorkspaceSource } from './workspaceSource'
 import { FileUpload } from './FileUpload'
@@ -49,12 +50,11 @@ async function openConflict() {
     },
   }) as FileList
   Object.defineProperty(input, 'files', { configurable: true, value: files })
-  await dom.act(async () => {
-    input.dispatchEvent(new Event('change', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  })
   const dialog = () =>
     document.querySelector<HTMLElement>('.ficus-modal-backdrop[role="dialog"][aria-label="Files already exist"]')
+  await dom.act(async () => void input.dispatchEvent(new Event('change', { bubbles: true })))
+  // The dialog opens only once the first upload's response has reported the conflict.
+  await untilSettled(dom, () => expect(dialog()?.dataset.state).toBe('open'))
   const button = (label: string) =>
     [...dialog()!.querySelectorAll('button')].find(
       (candidate) => candidate.textContent?.trim() === label || candidate.getAttribute('aria-label') === label
@@ -90,9 +90,10 @@ test('an upload conflict asks in the shared Modal, and Overwrite uploads only th
     expect(t.uploads).toEqual([{ paths: ['notes.md', 'new.md'], overwrite: false }])
 
     await t.act(() => t.button('Overwrite').click())
+    // Completion follows the second upload's response, which can land after any fixed wait.
+    await untilSettled(t.dom, () => expect(t.events).toEqual(['complete']))
     expect(t.uploads.at(-1)).toEqual({ paths: ['notes.md'], overwrite: true })
     expect(dialog.dataset.state).toBe('closed')
-    expect(t.events).toEqual(['complete'])
   } finally {
     await t.cleanup()
   }
