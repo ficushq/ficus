@@ -162,7 +162,8 @@ const publish = (file, result) => {
 // them; containers are checked separately through Docker). Command lines are
 // readable for every process, so an unreadable one fails closed. A same-user
 // process whose open files cannot be read refuses too, except the known
-// non-dumpable session helpers that hide them even from their own user and
+// non-dumpable session helpers (including the per-user systemd manager) that
+// hide them even from their own user, and
 // rootless container processes (nested PID namespace), which Docker covers.
 const gone = (error) => error && (error.code === 'ENOENT' || error.code === 'ESRCH');
 const otherProcesses = () => {
@@ -208,7 +209,10 @@ const treeUser = (roots) => {
         if (gone(error)) return false;
         if (error.code === 'EACCES') {
           try {
-            if (sessionHelpers.has(fs.readFileSync(proc + '/comm', 'utf8').trim())) return false;
+            const comm = fs.readFileSync(proc + '/comm', 'utf8').trim();
+            if (sessionHelpers.has(comm)) return false;
+            // The per-user service manager (systemd --user) is non-dumpable on some hosts.
+            if (comm === 'systemd' && fs.readFileSync(proc + '/cmdline', 'utf8').split('\0').includes('--user')) return false;
             // Rootless container processes share this uid but live in a nested PID
             // namespace; their open files are hidden. The Docker mount check covers them.
             const nested = /^NSpid:\s*(.*)$/m.exec(fs.readFileSync(proc + '/status', 'utf8'));
