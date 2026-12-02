@@ -363,11 +363,26 @@ test('the build runner kills a command at the build deadline and starts none aft
   roots.push(root)
   const started = performance.now()
   const run = createBuildRunner({ deadline: Date.now() + 300 })
-  const error = await run(['sh', '-c', 'echo fetching >&2; sleep 30'], root).then(
+  // The trailing echo keeps the shell from exec'ing sleep: a real grandchild that inherits the pipes, as
+  // git's remote helper does. Killing only the shell would leave the pipes open until sleep exits.
+  const grandchild = join(root, 'grandchild.pid')
+  const error = await run(
+    ['sh', '-c', `echo fetching >&2; sleep 30 & echo $! > ${grandchild}; wait; echo after`],
+    root
+  ).then(
     () => undefined,
     (caught: unknown) => caught
   )
-  expect(performance.now() - started).toBeLessThan(10_000)
+  expect(performance.now() - started).toBeLessThan(1_500)
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  expect(alive(Number(await readFile(grandchild, 'utf8')))).toBe(false)
   expect(error).toBeInstanceOf(BuildCommandError)
   const killed = error as BuildCommandError
   expect(killed.message).toMatch(
@@ -399,7 +414,21 @@ test('the build runner kills a command at the build deadline and starts none aft
   )
   expect((timedOut as Error).message).toBe('command timed out after 0.2s and was killed: sleep 30')
   expect(await createBuildRunner()(['sh', '-c', 'echo ok'], root)).toEqual({ code: 0, stdout: 'ok\n', stderr: '' })
-})
+
+  // A descendant that leaves the process group keeps the pipes open; the runner stops waiting for them.
+  const escapedPid = join(root, 'escaped.pid')
+  const escapedStarted = performance.now()
+  const escaped = await createBuildRunner({ deadline: Date.now() + 300 })(
+    ['sh', '-c', `setsid sh -c 'echo $$ > ${escapedPid}; exec sleep 30' & sleep 30; echo after`],
+    root
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught
+  )
+  expect(performance.now() - escapedStarted).toBeLessThan(4_000)
+  expect((escaped as Error).message).toContain('reached the build deadline')
+  process.kill(Number(await readFile(escapedPid, 'utf8')), 'SIGKILL')
+}, 15_000)
 
 test('the build deadline is read from the environment as epoch milliseconds', () => {
   expect(buildDeadlineFromEnv({})).toBeUndefined()

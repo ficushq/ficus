@@ -72,6 +72,8 @@ export const BUILD_COMMAND_TIMEOUT_MS = 300_000
  * script, whose failure report then prints, rather than by the runner, which prints nothing. */
 export const BUILD_DEADLINE_ENV = 'FICUS_BIGBRAIN_BUILD_DEADLINE_MS'
 const STDERR_TAIL_BYTES = 16 * 1024
+/** After a kill, how long to keep reading output a surviving descendant may still be writing. */
+const KILLED_OUTPUT_GRACE_MS = 2_000
 
 /** The build deadline from the environment, or undefined when it is not set. */
 export function buildDeadlineFromEnv(env: Record<string, string | undefined> = process.env): number | undefined {
@@ -114,15 +116,32 @@ async function runCommand(
     env: { PATH: process.env.PATH, HOME: cwd, LANG: 'C.UTF-8' },
     stdout: 'pipe',
     stderr: 'pipe',
+    // Its own process group, so a kill also reaches helpers it started (git-remote-https, a shell's
+    // children) that would otherwise keep the pipes open and the script waiting past its deadline.
+    detached: true,
   })
   let overflow = false
   let timedOut = false
+  const readers: ReadableStreamDefaultReader<Uint8Array>[] = []
+  let stopReading: ReturnType<typeof setTimeout> | undefined
+  const kill = () => {
+    try {
+      process.kill(-child.pid, 'SIGKILL')
+    } catch {
+      child.kill('SIGKILL')
+    }
+    // A descendant that left the group could still hold the pipes: stop waiting for them shortly after.
+    stopReading ??= setTimeout(() => {
+      for (const reader of readers) reader.cancel().catch(() => {})
+    }, KILLED_OUTPUT_GRACE_MS)
+  }
   const timer = setTimeout(() => {
     timedOut = true
-    child.kill('SIGKILL')
+    kill()
   }, timeoutMs)
   const read = async (stream: ReadableStream<Uint8Array>, capture: 'all' | 'tail') => {
     const reader = stream.getReader()
+    readers.push(reader)
     const chunks: Uint8Array[] = []
     let tail = Buffer.alloc(0)
     let size = 0
@@ -134,7 +153,7 @@ async function runCommand(
         if (capture === 'tail') tail = Buffer.concat([tail, result.value]).subarray(-STDERR_TAIL_BYTES)
         if (size > 1024 * 1024) {
           overflow = true
-          child.kill('SIGKILL')
+          kill()
         } else if (capture === 'all') chunks.push(result.value)
       }
     } finally {
@@ -160,7 +179,8 @@ async function runCommand(
     return { code, stdout, stderr }
   } finally {
     clearTimeout(timer)
-    if (child.exitCode === null) child.kill('SIGKILL')
+    if (child.exitCode === null) kill()
+    clearTimeout(stopReading)
     await child.exited
   }
 }
