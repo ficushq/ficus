@@ -199,13 +199,14 @@ const otherProcesses = () => {
     catch (error) { if (gone(error)) return []; throw error; }
   });
 };
-// A path counts only on a component boundary, so /w/73 is not named by /w/738.
+// A path counts only when it ends on a component boundary, so /w/73 is not named
+// by /w/738. Any character may precede it (-C/w/73, file:///w/73, or a longer
+// path ending in /w/73), which errs toward refusing.
 const pathChar = /[A-Za-z0-9._\/-]/;
 const mentions = (line, needle) => {
   for (let at = line.indexOf(needle); at >= 0; at = line.indexOf(needle, at + 1)) {
-    const before = at ? line[at - 1] : '';
     const after = line[at + needle.length] || '';
-    if (!pathChar.test(before) && (after === '' || after === '/' || !pathChar.test(after))) return true;
+    if (after === '' || after === '/' || !pathChar.test(after)) return true;
   }
   return false;
 };
@@ -225,6 +226,12 @@ const parentOf = (proc) => {
 };
 // systemd starts the user manager (parent pid 1) in this scope and forks its
 // (sd-pam) helper there; user services and sessions land in other cgroups.
+// Known limit, accepted deliberately: user@<uid>.service is delegated to the
+// user, so one of its services can move itself into init.scope and, if it also
+// makes itself non-dumpable, pass as the helper (its parent is the manager).
+// Both steps are deliberate actions by the runtime user, who can already delete
+// or change the leftovers directly; telling such a process from (sd-pam) would
+// need its name or start time, which the user controls or which is fragile.
 const isUserManager = (proc) => {
   if (cgroupOf(proc) !== userManagerScope) return false;
   const parent = parentOf(proc);
@@ -414,6 +421,16 @@ const replay = () => {
       return uncertain('The recorded repository path ' + o.repository + ' now resolves to ' + repository + ' and this operation was sealed before that; ownership is unproven. Keep the reuse fence.');
     result = { status: 'retained', reason: 'Undispatched operation sealed without removal: the recorded repository path ' + o.repository + ' now resolves to ' + repository + ', so ownership is unproven; automatic removal stopped and the worktree was left untouched' };
   } else if (state === 'missing' && !exists(o.gitDirectory) && !registered) {
+    // A concurrent reconcile may have renamed the leftovers to the reclaim name
+    // after the restore check above; its late proof can still fail and rename
+    // them back, so neither a live runner nor a reclaim directory is absence.
+    // Off Linux no reconcile renames anything (mount identity is unavailable),
+    // so there is no runner to wait for and absence still settles.
+    const otherRunner = process.platform !== 'linux' ? false : operationIsLive();
+    if (otherRunner) return uncertain(concurrent);
+    if (exists(quarantine))
+      return uncertain('The owned directory is missing but a reclaim directory ' + quarantine + ' remains, so its leftovers are not absent; the next reconcile restores it and proves everything again. Keep the reuse fence.');
+    if (treeState() !== 'missing') return uncertain('The leftover directory changed during reconciliation. Keep the reuse fence.');
     result = { status: 'succeeded', reason: 'Terminal failed operation reconciled: owned directory and private Git directory are absent; no registration remains' };
   } else if (state === 'present' && !exists(o.gitDirectory) && !registered && !removalBegan(terminal)) {
     // Something other than this operation removed the private Git directory (for
