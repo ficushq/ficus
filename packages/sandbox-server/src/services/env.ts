@@ -30,7 +30,18 @@
  * the box unit and killed its shells and monitors.
  */
 
-import { readFileSync } from 'fs'
+import { mkdtempSync, readFileSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import {
+  GIT_FALLBACK_EMAIL_ENV,
+  GIT_FALLBACK_NAME_ENV,
+  defaultRunGit,
+  gitSystemConfigPath,
+  renderFallbackGitConfig,
+  writeFileIfChanged,
+  type GitRun,
+} from '@ficus/shared/git-fallback-identity'
 
 const EXACT_ALLOW = new Set<string>([
   // Build-parallelism knobs: box-provision.sh derives defaults from FICUS_BOX_CPUS
@@ -106,6 +117,8 @@ export const GIT_IDENTITY_KEYS = [
   'GIT_AUTHOR_EMAIL',
   'GIT_COMMITTER_NAME',
   'GIT_COMMITTER_EMAIL',
+  GIT_FALLBACK_NAME_ENV,
+  GIT_FALLBACK_EMAIL_ENV,
 ] as const
 
 /** Where Core syncs a vm box's git identity (relative to the box HOME). */
@@ -114,6 +127,69 @@ export const GIT_IDENTITY_FILE = '.ficus/git-identity.json'
 export interface ChildEnvOptions {
   /** Reads the synced identity file; undefined when absent. Injectable for tests. */
   readGitIdentityFile?: (path: string) => string | undefined
+  /** Turns FICUS_GIT_FALLBACK_* into git config env. Injectable for tests. */
+  fallbackGitConfig?: (env: Record<string, string>) => Record<string, string>
+}
+
+export interface FallbackGitConfigDeps {
+  runGit?: GitRun
+  /** Directory for the generated config (default: one private temp dir per process). */
+  dir?: () => string
+}
+
+let fallbackDir: string | null = null
+function defaultFallbackDir(): string {
+  fallbackDir ??= mkdtempSync(join(tmpdir(), 'ficus-git-'))
+  return fallbackDir
+}
+
+const fallbackCache = new Map<string, Record<string, string>>()
+
+/**
+ * Apply the Ficus fallback author that Core sends as `FICUS_GIT_FALLBACK_*`
+ * when nobody chose one. It must never outrank an identity configured in git
+ * inside the box (a cloned repository's own `[user]`, a seeded `~/.gitconfig`),
+ * so it is NOT turned into git's own `GIT_AUTHOR_*`. Instead `GIT_CONFIG_SYSTEM`
+ * points at a generated file that sets the fallback `[user]` and includes the
+ * real system config, the lowest precedence git has: system, global and
+ * repository config all still win.
+ *
+ * If the real system config path cannot be found, the fallback goes through
+ * git's own env after all, so commits still succeed rather than dropping the
+ * image's system settings; that is logged. A login env with
+ * `GIT_CONFIG_NOSYSTEM` gets nothing, as git would read no system scope.
+ */
+export function fallbackGitConfigEnv(
+  env: Record<string, string>,
+  deps: FallbackGitConfigDeps = {}
+): Record<string, string> {
+  const name = env[GIT_FALLBACK_NAME_ENV]
+  const email = env[GIT_FALLBACK_EMAIL_ENV]
+  if (!name && !email) return {}
+  if (env.GIT_CONFIG_NOSYSTEM) return {}
+  const key = JSON.stringify([name, email, env.PATH, env.GIT_CONFIG_SYSTEM ?? null])
+  const cached = fallbackCache.get(key)
+  if (cached) return { ...cached }
+
+  const run = deps.runGit ?? defaultRunGit
+  let result: Record<string, string>
+  const systemPath = gitSystemConfigPath(run, env)
+  if (systemPath) {
+    const file = join((deps.dir ?? defaultFallbackDir)(), 'fallback-identity.gitconfig')
+    writeFileIfChanged(file, renderFallbackGitConfig({ name, email }, systemPath))
+    result = { GIT_CONFIG_SYSTEM: file }
+  } else {
+    console.warn('[sandbox] git system config path unknown; applying the fallback git author through env')
+    result = {}
+    if (name) Object.assign(result, { GIT_AUTHOR_NAME: name, GIT_COMMITTER_NAME: name })
+    if (email) Object.assign(result, { GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_EMAIL: email })
+  }
+  fallbackCache.set(key, result)
+  return { ...result }
+}
+
+export function resetFallbackGitConfigCache(): void {
+  fallbackCache.clear()
 }
 
 function readFileOrUndefined(path: string): string | undefined {
@@ -188,6 +264,12 @@ export function buildSandboxChildEnv(
       if (isBlocked(key)) continue
       out[key] = value
     }
+  }
+
+  try {
+    Object.assign(out, (options.fallbackGitConfig ?? fallbackGitConfigEnv)(out))
+  } catch (err) {
+    console.warn('[sandbox] could not apply the fallback git author:', err)
   }
 
   applyParallelismDefaults(out)

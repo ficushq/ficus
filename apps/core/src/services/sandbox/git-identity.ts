@@ -2,14 +2,29 @@ import { getGitHubAuthorDefaults } from '../integrations/github/author-defaults'
 import { eq } from 'drizzle-orm'
 import { db, squads } from '../../db'
 import { getSecretStore } from '../secrets'
-import { FICUS_FALLBACK_GIT_IDENTITY } from './git-identity-fallback'
+import { FICUS_FALLBACK_GIT_IDENTITY, GIT_FALLBACK_EMAIL_ENV, GIT_FALLBACK_NAME_ENV } from './git-identity-fallback'
 
 export interface GitIdentity {
   gitUserName?: string
   gitUserEmail?: string
+  /**
+   * Halves filled by the Ficus fallback because no source set them. They are
+   * delivered at config precedence (see gitIdentityEnv), never through git's
+   * own env, so they cannot replace an identity configured inside a box.
+   */
+  fallback?: { gitUserName?: boolean; gitUserEmail?: boolean }
 }
 
 export { FICUS_FALLBACK_GIT_IDENTITY }
+
+/** Only the halves someone chose, without the fallback. */
+function chosenHalves(identity: GitIdentity | undefined): GitIdentity | undefined {
+  if (!identity) return undefined
+  return {
+    gitUserName: identity.fallback?.gitUserName ? undefined : identity.gitUserName,
+    gitUserEmail: identity.fallback?.gitUserEmail ? undefined : identity.gitUserEmail,
+  }
+}
 
 interface SquadGitIdentityMetadata {
   gitUserName?: unknown
@@ -41,20 +56,23 @@ export function resolveGitIdentityFromMetadata(input: ResolveGitIdentityInput): 
       ? (candidate as SquadGitIdentityMetadata)
       : undefined
 
-  return {
-    gitUserName:
-      nonEmptyString(metadataIdentity?.gitUserName) ||
-      nonEmptyString(input.getSecret('GIT_USER_NAME')) ||
-      input.githubDefaults?.gitUserName ||
-      input.hostGitUserName ||
-      FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
-    gitUserEmail:
-      nonEmptyString(metadataIdentity?.gitUserEmail) ||
-      nonEmptyString(input.getSecret('GIT_USER_EMAIL')) ||
-      input.githubDefaults?.gitUserEmail ||
-      input.hostGitUserEmail ||
-      FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+  const inherited = chosenHalves(input.githubDefaults)
+  const gitUserName =
+    nonEmptyString(metadataIdentity?.gitUserName) ||
+    nonEmptyString(input.getSecret('GIT_USER_NAME')) ||
+    inherited?.gitUserName ||
+    input.hostGitUserName
+  const gitUserEmail =
+    nonEmptyString(metadataIdentity?.gitUserEmail) ||
+    nonEmptyString(input.getSecret('GIT_USER_EMAIL')) ||
+    inherited?.gitUserEmail ||
+    input.hostGitUserEmail
+  const identity: GitIdentity = {
+    gitUserName: gitUserName || FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
+    gitUserEmail: gitUserEmail || FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
   }
+  if (!gitUserName || !gitUserEmail) identity.fallback = { gitUserName: !gitUserName, gitUserEmail: !gitUserEmail }
+  return identity
 }
 
 /**
@@ -75,15 +93,26 @@ export function resolveGitIdentityFromMetadata(input: ResolveGitIdentityInput): 
  *
  * `GIT_USER_*` are kept for the image's existing translation step and for any
  * tooling already reading them.
+ *
+ * A half filled by the Ficus fallback is the exception: nobody chose it, so it
+ * must not outrank an identity configured in git inside the box (a cloned
+ * repository's own `[user]`, a seeded `~/.gitconfig`). It travels as
+ * `FICUS_GIT_FALLBACK_*` only, and the sandbox server turns that into the
+ * lowest-precedence git config (`fallbackGitConfigEnv` in
+ * packages/sandbox-server/src/services/env.ts).
  */
 export function gitIdentityEnv(identity: GitIdentity): Record<string, string> {
   const env: Record<string, string> = {}
-  if (identity.gitUserName) {
+  if (identity.gitUserName && identity.fallback?.gitUserName) {
+    env[GIT_FALLBACK_NAME_ENV] = identity.gitUserName
+  } else if (identity.gitUserName) {
     env.GIT_USER_NAME = identity.gitUserName
     env.GIT_AUTHOR_NAME = identity.gitUserName
     env.GIT_COMMITTER_NAME = identity.gitUserName
   }
-  if (identity.gitUserEmail) {
+  if (identity.gitUserEmail && identity.fallback?.gitUserEmail) {
+    env[GIT_FALLBACK_EMAIL_ENV] = identity.gitUserEmail
+  } else if (identity.gitUserEmail) {
     env.GIT_USER_EMAIL = identity.gitUserEmail
     env.GIT_AUTHOR_EMAIL = identity.gitUserEmail
     env.GIT_COMMITTER_EMAIL = identity.gitUserEmail

@@ -1,4 +1,4 @@
-import { describe, expect, it, test } from 'bun:test'
+import { describe, expect, it, spyOn, test } from 'bun:test'
 import { eq } from 'drizzle-orm'
 import { db, squads, integrationConnections } from '../../db'
 import { useEnabledIntegrationFixtures } from '../../test-utils/enabled-integrations'
@@ -13,6 +13,8 @@ import {
 import { dockerGitIdentityArgs } from './docker/manager'
 import { buildSandboxPodSpec } from './k8s/pod-spec'
 import { resolveBoxGitIdentityEnv } from './vm/file-sync'
+import * as authorDefaultsModule from '../integrations/github/author-defaults'
+import * as secretsModule from '../secrets'
 useEnabledIntegrationFixtures('github')
 
 function secretStore(values: Record<string, string | undefined>) {
@@ -92,19 +94,52 @@ describe('resolveGitIdentityFromMetadata', () => {
 
 describe('Ficus fallback identity', () => {
   it('is used when nothing else resolves', () => {
-    expect(resolveGitIdentityFromMetadata({ metadata: {}, getSecret: secretStore({}) })).toEqual(
-      FICUS_FALLBACK_GIT_IDENTITY
-    )
+    expect(resolveGitIdentityFromMetadata({ metadata: {}, getSecret: secretStore({}) })).toEqual({
+      ...FICUS_FALLBACK_GIT_IDENTITY,
+      fallback: { gitUserName: true, gitUserEmail: true },
+    })
   })
 
   it('fills only the half that did not resolve', () => {
     expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })).toEqual({
       gitUserName: 'Host User',
       gitUserEmail: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+      fallback: { gitUserName: false, gitUserEmail: true },
     })
     expect(
       resolveGitIdentityFromMetadata({ getSecret: secretStore({ GIT_USER_EMAIL: 'secret@example.com' }) })
-    ).toEqual({ gitUserName: FICUS_FALLBACK_GIT_IDENTITY.gitUserName, gitUserEmail: 'secret@example.com' })
+    ).toEqual({
+      gitUserName: FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
+      gitUserEmail: 'secret@example.com',
+      fallback: { gitUserName: true, gitUserEmail: false },
+    })
+  })
+
+  it('a fallback inherited from the defaults pass stays a fallback', () => {
+    const defaults = resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })
+    expect(
+      resolveGitIdentityFromMetadata({
+        metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } },
+        getSecret: secretStore({}),
+        githubDefaults: defaults,
+      })
+    ).toEqual({ gitUserName: 'Host User', gitUserEmail: 'squad@example.com' })
+    expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), githubDefaults: defaults }).fallback).toEqual({
+      gitUserName: false,
+      gitUserEmail: true,
+    })
+  })
+
+  it('a fallback half reaches the box only as FICUS_GIT_FALLBACK_*, never as git’s own identity env', () => {
+    const env = gitIdentityEnv(
+      resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })
+    )
+    expect(env).toEqual({
+      GIT_USER_NAME: 'Host User',
+      GIT_AUTHOR_NAME: 'Host User',
+      GIT_COMMITTER_NAME: 'Host User',
+      FICUS_GIT_FALLBACK_EMAIL: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+    })
   })
 
   it('loses to every configured source', () => {
@@ -267,33 +302,41 @@ test('the git identity env is identical before, during and after a GitHub token 
   }
 })
 
-test('Docker, Kubernetes and VM boxes carry the Ficus fallback when nothing resolves, and it commits', async () => {
+test('Docker, Kubernetes and VM boxes carry only the config-precedence fallback when nothing resolves', async () => {
   const squadId = crypto.randomUUID()
   await db.insert(squads).values({ id: squadId, name: 'No identity', purpose: 'test' })
   // No squad metadata, no GIT_USER_* secrets, no GitHub connection, and no git
-  // config on the machine running Core.
+  // config on the machine running Core. The GitHub and secret lookups are
+  // stubbed so a developer's own connection or secrets cannot leak in.
+  const githubDefaults = spyOn(authorDefaultsModule, 'getGitHubAuthorDefaults').mockResolvedValue(undefined)
+  const realStore = secretsModule.getSecretStore()
+  const secrets = spyOn(secretsModule, 'getSecretStore').mockReturnValue(
+    new Proxy(realStore, {
+      get: (target, key) =>
+        key === 'get'
+          ? (name: string) => (name.startsWith('GIT_USER_') ? undefined : target.get(name))
+          : Reflect.get(target, key),
+    })
+  )
   const saved = {
     GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
     GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
   }
   process.env.GIT_CONFIG_GLOBAL = '/dev/null'
   process.env.GIT_CONFIG_NOSYSTEM = '1'
-  const dir = `${process.env.TMPDIR ?? '/tmp'}/ficus-git-fallback-${Bun.hash(String(Math.random()))}`
   try {
-    const expected = gitIdentityEnv(FICUS_FALLBACK_GIT_IDENTITY)
-    expect(Object.keys(expected).sort()).toEqual([
-      'GIT_AUTHOR_EMAIL',
-      'GIT_AUTHOR_NAME',
-      'GIT_COMMITTER_EMAIL',
-      'GIT_COMMITTER_NAME',
-      'GIT_USER_EMAIL',
-      'GIT_USER_NAME',
-    ])
+    const expected = {
+      FICUS_GIT_FALLBACK_NAME: FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
+      FICUS_GIT_FALLBACK_EMAIL: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+    }
+    // git's own identity variables would outrank a repository's [user] in the
+    // box; the sandbox server turns these into system-scope config instead
+    // (covered with real git in packages/sandbox-server env.git-fallback.test.ts).
     expect(gitIdentityEnv(await resolveGitIdentity(squadId))).toEqual(expected)
 
     // Docker: the `docker run -e` pairs.
     const dockerArgs = await dockerGitIdentityArgs(squadId)
-    for (const [name, value] of Object.entries(expected)) expect(dockerArgs).toContain(`${name}=${value}`)
+    expect(dockerArgs).toEqual(Object.entries(expected).flatMap(([name, value]) => ['-e', `${name}=${value}`]))
 
     // Kubernetes: the pod's container env, through the real env builder.
     const pod = await buildSandboxPodSpec({
@@ -304,32 +347,19 @@ test('Docker, Kubernetes and VM boxes carry the Ficus fallback when nothing reso
     })
     const podEnv = Object.fromEntries((pod.spec?.containers[0]?.env ?? []).map((e) => [e.name, e.value]))
     expect(podEnv).toMatchObject(expected)
+    for (const key of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) {
+      expect(podEnv[key]).toBeUndefined()
+    }
 
     // VM: the env behind the box's git-identity asset.
     expect(await resolveBoxGitIdentityEnv(squadId)).toEqual(expected)
-
-    // And a commit in a box with that env succeeds as the fallback author.
-    await Bun.$`mkdir -p ${dir}`.quiet()
-    const hermetic = {
-      PATH: process.env.PATH,
-      HOME: dir,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      ...expected,
-    } as Record<string, string | undefined>
-    await Bun.$`git init -q . && git -c commit.gpgsign=false commit -q --allow-empty -m probe`
-      .cwd(dir)
-      .env(hermetic)
-      .quiet()
-    const author = await Bun.$`git log -1 --format=${'%an <%ae>|%cn <%ce>'}`.cwd(dir).env(hermetic).quiet()
-    const fallback = `${FICUS_FALLBACK_GIT_IDENTITY.gitUserName} <${FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail}>`
-    expect(author.stdout.toString().trim()).toBe(`${fallback}|${fallback}`)
   } finally {
+    githubDefaults.mockRestore()
+    secrets.mockRestore()
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value
     }
-    await Bun.$`rm -rf ${dir}`.quiet()
     await db.delete(squads).where(eq(squads.id, squadId))
   }
 })

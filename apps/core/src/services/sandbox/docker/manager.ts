@@ -1048,8 +1048,10 @@ export class DockerSandboxManager implements ISandboxManager {
 
           const gitIdentity = await resolveGitIdentity(opts.squadId ?? getSquadIdFromSandbox(sandboxId))
 
-          // Forward resolved git user config into the container
-          if (gitIdentity.gitUserName) {
+          // Forward a CHOSEN git user config into the container. A Ficus fallback
+          // half is not written here: global config would replace a seeded
+          // ~/.gitconfig, so the sandbox server applies it at system scope instead.
+          if (gitIdentity.gitUserName && !gitIdentity.fallback?.gitUserName) {
             Bun.spawnSync(
               [
                 'docker',
@@ -1065,7 +1067,7 @@ export class DockerSandboxManager implements ISandboxManager {
               { stdout: 'ignore', stderr: 'ignore' }
             )
           }
-          if (gitIdentity.gitUserEmail) {
+          if (gitIdentity.gitUserEmail && !gitIdentity.fallback?.gitUserEmail) {
             Bun.spawnSync(
               [
                 'docker',

@@ -142,7 +142,9 @@ Docker, Kubernetes and VM boxes get their commit author from `resolveGitIdentity
 4. The global git config of the machine running Core.
 5. The Ficus fallback: `Ficus` / `ficus@noreply.ficus.sh`.
 
-The fallback only fills a half that nothing else set, so a connected GitHub account or any configured source behaves exactly as before. It exists so a box on an install with no GitHub connection and no git config can still commit. The resolved identity reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box.
+The fallback only fills a half that nothing else set, so a connected GitHub account or any configured source behaves exactly as before. It exists so a box on an install with no GitHub connection and no git config can still commit.
+
+A chosen half (sources 1 to 4) reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box, so a stale repository `[user]` cannot reattribute it. A fallback half must not do that, because nobody chose it: a repository's own `[user]` or a `~/.gitconfig` seeded in the box should still win. It travels as `FICUS_GIT_FALLBACK_NAME` / `FICUS_GIT_FALLBACK_EMAIL` instead, and the sandbox server (`fallbackGitConfigEnv` in `packages/sandbox-server/src/services/env.ts`) points each command's `GIT_CONFIG_SYSTEM` at a generated file that sets the fallback and includes the image's real system config. That is git's lowest precedence, so system, global and repository config all win over it. If the real system config path cannot be found, the fallback goes through git's own env so commits still succeed. Boxes running a sandbox server older than this change ignore the fallback names and behave as before.
 
 The host runtime (Ficus Desktop) does not use this chain: agents commit with the operator's own git config, and the fallback is added only underneath it. See [Git author on the host runtime](host-runtime.md#git-author).
 

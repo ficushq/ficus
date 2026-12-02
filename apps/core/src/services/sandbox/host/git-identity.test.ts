@@ -54,7 +54,7 @@ describe('host runtime fallback git identity', () => {
 
   /** Commit in `dir` with the env a host shell would get, and return the author line. */
   function commitAs(dir: string, env: Record<string, string>) {
-    const result = git(['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'probe'], env, dir)
+    const result = git(['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'probe'], env, dir)
     const author = git(['log', '-1', '--format=%an <%ae>'], env, dir).stdout
     return { ...result, author }
   }
@@ -78,6 +78,7 @@ describe('host runtime fallback git identity', () => {
     const dir = repo()
     // The failure this fixes: no identity, so git refuses (or guesses one with a warning).
     const without = commitAs(dir, base)
+    // Without -q, git either refuses or warns that it guessed (Apple git guesses).
     expect(without.exitCode !== 0 || without.stderr.includes('configured automatically')).toBe(true)
 
     const env = { ...base, ...computeHostGitIdentityEnv(base) }
@@ -85,7 +86,7 @@ describe('host runtime fallback git identity', () => {
     const result = commitAs(dir, env)
     expect(result.exitCode).toBe(0)
     expect(result.author).toBe(FALLBACK)
-    expect(result.stderr).toBe('')
+    expect(result.stderr).not.toContain('configured automatically')
   })
 
   test('a repository’s own [user] section still wins over the fallback', () => {

@@ -28,6 +28,7 @@
     "./read-bounded-body": "./src/node/read-bounded-body.ts",
     "./node": "./src/node/index.ts",
     "./confined-fs": "./src/node/confined-fs.ts",
+    "./git-fallback-identity": "./src/node/git-fallback-identity.ts",
     "./provider-health": "./src/provider-health.ts",
     "./test-fixtures/workflow-review": "./src/test-fixtures/workflow-review.ts",
     "./test-fixtures/work-stream-presentation": "./src/test-fixtures/work-stream-presentation.ts",
