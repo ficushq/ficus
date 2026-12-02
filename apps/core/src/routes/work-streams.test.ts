@@ -2,6 +2,7 @@ import { storedLegacyWorkStream } from '../test-utils/stored-legacy-work-stream'
 import { createBlankWorkflow, createWorkflowRun, type CreateWorkStreamInput } from '@ficus/shared'
 import { createHmac } from 'node:crypto'
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, setSystemTime, spyOn } from 'bun:test'
+import * as githubConnection from '../services/integrations/github/resolve-connection'
 import { like, eq, inArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { UNPAGED_HISTORY_LIMIT, workStreamsRouter } from './work-streams'
@@ -645,21 +646,56 @@ describe('work-streams routes', () => {
     })
 
     it('accepts pr-auto-merge completion mode', async () => {
+      // With GitHub connected, a pull request flow is created exactly as before.
+      const github = spyOn(githubConnection, 'resolveGitHubAuthorAssignment').mockResolvedValue({
+        id: 'connection',
+        configuration: {} as never,
+      })
+      try {
+        const definition = createBlankWorkflow()
+        definition.participants.worker!.agentTypeId = testAgentTypeId
+        const res = await postJson('/api/workstreams', {
+          squadId: testSquadId,
+          title: `${testPrefix} auto-merge-mode-test`,
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-auto-merge' } } },
+        })
+
+        expect(res.status).toBe(201)
+        const ws = await res.json()
+        expect(ws.completionMode).toBe('pr-auto-merge')
+        expect(ws.metadata.completion).toEqual({ mode: 'pr-auto-merge' })
+        expect(ws.warnings).toBeUndefined()
+      } finally {
+        github.mockRestore()
+      }
+    })
+
+    it('resolves a pull request flow to local merge, with a warning, when the squad has no GitHub account', async () => {
       const definition = createBlankWorkflow()
       definition.participants.worker!.agentTypeId = testAgentTypeId
       const res = await postJson('/api/workstreams', {
         squadId: testSquadId,
-        title: `${testPrefix} auto-merge-mode-test`,
-        workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-auto-merge' } } },
+        title: `${testPrefix} local-merge-fallback`,
+        workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-merge' } } },
       })
-
       expect(res.status).toBe(201)
       const ws = await res.json()
-      expect(ws.completionMode).toBe('pr-auto-merge')
-      expect(ws.metadata.completion.mode).toBe('pr-auto-merge')
+      expect(ws.completionMode).toBe('local-merge')
+      expect(ws.metadata.completion).toMatchObject({
+        mode: 'local-merge',
+        localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
+      })
+      expect(ws.warnings).toEqual([expect.stringContaining('this squad has no GitHub account connected')])
+      // The flow itself keeps its pull request policy for when a pull request is bound.
+      const { getFlow } = await import('../services/workflows/execution')
+      expect((await getFlow(ws.id))!.state.definition.completion.mode).toBe('pr-merge')
     })
 
     it('warns when a merge-completed flow explicitly opts out of following its pull request', async () => {
+      const github = spyOn(githubConnection, 'resolveGitHubAuthorAssignment').mockResolvedValue({
+        id: 'connection',
+        configuration: {} as never,
+      })
       const definition = createBlankWorkflow()
       definition.participants.worker!.agentTypeId = testAgentTypeId
       const create = (completion: Record<string, unknown>, title: string) =>
@@ -677,6 +713,7 @@ describe('work-streams routes', () => {
       const followed = await create({ mode: 'pr-merge' }, 'follow-default')
       expect(followed.status).toBe(201)
       expect((await followed.json()).warnings).toBeUndefined()
+      github.mockRestore()
     })
 
     it('rejects invalid completion mode', async () => {

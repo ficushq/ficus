@@ -545,3 +545,94 @@ test('authenticated fetch failures stay sanitized with no local fallback', async
   expect(await exec(['git', '-C', repo, 'for-each-ref', 'refs/ficus/provisioning/'])).toBe('')
   expect(await exec(['git', '-C', repo, 'branch', '--list', 'work/*'])).toBe('')
 })
+
+test('a repository with no remote uses its current branch as a local base without fetching', async () => {
+  await exec(['git', '-C', repo, 'remote', 'remove', 'origin'])
+  await exec(['git', '-C', repo, 'checkout', '-q', '-b', 'trunk'])
+  const offlineExec: RepositoryExec = (args) => {
+    if (args.includes('fetch')) throw new Error('a repository without a remote must not fetch')
+    return exec(args)
+  }
+  const metadata = await prepareRepository(offlineExec, root, { repository: 'repo' }, 'stream', { sources: [] })
+  expect(metadata).toEqual({
+    sources: [],
+    git: {
+      repository: repo,
+      worktree: join(root, 'worktrees/stream'),
+      branch: 'work/stream',
+      baseBranch: 'trunk',
+      baseSource: 'local',
+      baseCommit: await oid(repo, 'trunk'),
+    },
+  })
+  // An explicit base still wins, and an explicit remote base is refused rather than faked.
+  const explicit = await prepareRepository(offlineExec, root, { repository: 'repo', baseBranch: 'main' }, 'other', {})
+  expect(explicit.git).toMatchObject({ baseBranch: 'main', baseSource: 'local' })
+  await expect(
+    prepareRepository(offlineExec, root, { repository: 'repo', baseSource: 'remote' }, 'remote', {})
+  ).rejects.toThrow("Git remote 'origin' does not exist")
+})
+
+test('a selected remote that does not exist falls back to a local base; a detached source uses its default branch', async () => {
+  await exec(['git', '-C', repo, 'checkout', '-q', '--detach', 'HEAD'])
+  const metadata = await prepareRepository(exec, root, { repository: 'repo', gitRemote: 'missing' }, 'stream', {})
+  expect(metadata.git).toMatchObject({ baseBranch: 'main', baseSource: 'local', baseCommit: await oid(repo, 'main') })
+  expect((metadata.git as Record<string, unknown>).remote).toBeUndefined()
+  expect(metadata.codeHost).toBeUndefined()
+})
+
+test('a repository whose current branch has no commits reports how to choose a base', async () => {
+  const empty = join(root, 'empty')
+  await exec(['git', 'init', '-q', '-b', 'fresh', empty])
+  await expect(prepareRepository(exec, root, { repository: 'empty' }, 'stream', {})).rejects.toThrow(
+    "current branch 'fresh' has no commits yet"
+  )
+})
+
+test('an existing remote whose fetch fails still never falls back to a local base', async () => {
+  await exec(['git', '-C', repo, 'remote', 'set-url', 'origin', join(root, 'gone.git')])
+  await expect(prepareRepository(exec, root, { repository: 'repo', baseBranch: 'main' }, 'stream', {})).rejects.toThrow(
+    'Could not refresh Git base'
+  )
+})
+
+test('a workspace that is itself the repository gets an excluded Ficus-owned worktree and keeps the working copy intact', async () => {
+  // The user's own working copy: no remote, uncommitted edits, and Ficus files in .ficus.
+  const workspace = repo
+  await exec(['git', '-C', repo, 'remote', 'remove', 'origin'])
+  await writeFile(join(repo, '.gitignore'), 'node_modules\n')
+  await exec(['git', '-C', repo, 'add', '.gitignore'])
+  await exec(['git', '-C', repo, '-c', 'user.name=T', '-c', 'user.email=t@example.com', 'commit', '-qm', 'ignore'])
+  await writeFile(join(repo, 'README'), 'uncommitted edit\n')
+  await mkdir(join(repo, '.ficus'))
+  await writeFile(join(repo, '.ficus', '.env'), 'SECRET=1\n')
+  const metadata = await prepareRepository(exec, workspace, { repository: '.' }, 'stream', {})
+  expect(metadata.git).toMatchObject({
+    repository: repo,
+    worktree: join(repo, '.ficus/worktrees/stream'),
+    baseBranch: 'main',
+    baseSource: 'local',
+  })
+  expect((await exec(['git', '-C', join(repo, '.ficus/worktrees/stream'), 'branch', '--show-current'])).trim()).toBe(
+    'work/stream'
+  )
+  // Excluded locally, never through the tracked .gitignore, and idempotent across setups.
+  await prepareRepository(exec, workspace, { repository: '.' }, 'second', {})
+  const exclude = await Bun.file(join(repo, '.git/info/exclude')).text()
+  expect(exclude.split('\n').filter((line) => line === '/.ficus/')).toHaveLength(1)
+  expect(await Bun.file(join(repo, '.gitignore')).text()).toBe('node_modules\n')
+  // .ficus (secrets and worktrees) never shows as dirty; the user's edit is untouched.
+  expect((await exec(['git', '-C', repo, 'status', '--porcelain'])).trim()).toBe('M README')
+  expect(await Bun.file(join(repo, 'README')).text()).toBe('uncommitted edit\n')
+  expect((await exec(['git', '-C', repo, 'branch', '--show-current'])).trim()).toBe('main')
+})
+
+test('a folder of repositories keeps default worktrees beside the repositories, without touching their excludes', async () => {
+  await exec(['git', '-C', repo, 'remote', 'remove', 'origin'])
+  const metadata = await prepareRepository(exec, root, { repository: 'repo' }, 'stream', {})
+  expect(metadata.git).toMatchObject({ worktree: join(root, 'worktrees/stream'), baseSource: 'local' })
+  const exclude = await Bun.file(join(repo, '.git/info/exclude'))
+    .text()
+    .catch(() => '')
+  expect(exclude).not.toContain('/.ficus/')
+})

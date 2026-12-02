@@ -236,7 +236,7 @@ ficus workstream create "Use the new parser" --squad SQUAD --repository repo --d
 ficus workstream update STREAM_ID --depends-on 412:ready --depends-on 398   # bare ID or ID:done means done
 ```
 
-A pull request that merely exists while the dependency is still being implemented does not satisfy `ready`. A dependency without pull-request delivery (`deliverable`, `review-approval`, `direct-merge`, or a stream with no flow) satisfies `ready` only by being done. Unknown conditions are rejected. The API takes `dependsOn` entries as a plain ID or `{ "id": "...", "condition": "ready" }`; responses keep `dependsOn` as the ID list and add `dependencies`, one entry per ID with `condition`, `satisfied`, and, once unlocked, `unlockedAt`, `stack` and `holdsDelivery`. Streams and callers that use plain IDs behave exactly as before.
+A pull request that merely exists while the dependency is still being implemented does not satisfy `ready`. A dependency without pull-request delivery (`deliverable`, `review-approval`, `direct-merge`, `local-merge` including a pull request flow that resolved to it, or a stream with no flow) satisfies `ready` only by being done. Unknown conditions are rejected. The API takes `dependsOn` entries as a plain ID or `{ "id": "...", "condition": "ready" }`; responses keep `dependsOn` as the ID list and add `dependencies`, one entry per ID with `condition`, `satisfied`, and, once unlocked, `unlockedAt`, `stack` and `holdsDelivery`. Streams and callers that use plain IDs behave exactly as before.
 
 A `ready` unlock closes that edge's dependency wait and nothing else: the concurrency cap, pauses, other open waits, flow gates and review requirements still apply, and it approves nothing. The dependency returning to rework never re-blocks an unlocked edge, and re-sending the same dependency list keeps the unlock. Once the dependent has started on the edge (it was admitted), the dependency being canceled does not pause, park or re-block it either, including before its stacking has been decided; it is then not stacked, and its assignee and owner are told once. A dependency canceled while the dependent is still queued, whether before the edge unlocked or after it unlocked but before the dependent started, takes the unlock back and flags the dependent for an owner decision, as with `done` edges: nothing is admitted onto, or stacked on, canceled work. Listing one dependency twice with different conditions is rejected.
 
@@ -288,6 +288,34 @@ Settling all active graph paths and direct-return requests puts the flow at `com
 | `pr-merge`        | The human merges the PR; Ficus independently verifies it is merged.                                                             |
 | `pr-auto-merge`   | The agent may enable GitHub auto-merge only when the current squad explicitly allows it; Ficus still verifies the PR is merged. |
 | `direct-merge`    | Explicit squad permission allows direct merge; Ficus checks the recorded commit is included in the remote base branch.          |
+| `local-merge`     | The agent merges the branch into the local base branch with plain git; Ficus checks it is contained there with local git.       |
+
+### Local merge and GitHub-free delivery
+
+Coding streams work end to end with plain local git and no GitHub account, on Ficus Desktop in host mode and in cloud and self-hosted runtimes alike: repository setup, merge verification and worktree cleanup all run git through the squad runtime, the same path for every runtime.
+
+**`local-merge`.** The delivery participant merges the stream's branch (`metadata.git.branch`) into its local base branch (`metadata.git.baseBranch`) in the source repository (`metadata.git.repository`) and records the full deliverable SHA in `git.commit`. `ficus workstream finish` then runs `git merge-base --is-ancestor` in the squad runtime against `refs/heads/<base>` of the registered repository, for the recorded commit and for the branch's current head, so later unmerged commits cannot be left behind. No code host, remote or network is involved, and a commit that is not contained fails with a 409 naming it. Finish records the verified merge under `metadata.delivery.localMerge` and queues worktree cleanup with the delivered head. local-merge never pushes, even when the repository has a non-GitHub remote.
+
+**Authority.** Selecting `local-merge`, explicitly or through the fallback below, is the authorization to update that one local base branch with the stream's reviewed work; there is no separate squad policy flag (unlike `allowAutoMerge` and `allowDirectMerge`). Ficus still merges nothing itself; the delivering agent does, following the generated delivery instructions. It grants nothing else: no push, no force, no branch deletion.
+
+**Never losing uncommitted work.** The base branch may be checked out in a working copy with uncommitted changes, on Desktop often the user's own. The delivery instructions (`LOCAL_MERGE_GUIDANCE` in `apps/core/src/services/workflows/completion-prompt.ts`) therefore:
+
+- find every checkout of the base with `git worktree list --porcelain`;
+- when no working tree has the base checked out, merge in a clean temporary integration worktree detached at the base, then move the base with the compare-and-swap form `git update-ref refs/heads/<base> <merged> <old>`, which refuses if the base moved meanwhile;
+- when a working tree has the base checked out, merge there only if `git status --porcelain` is empty, so its files stay in step with the branch; if it is dirty, stop, tell the owner and ask a blocking question, and never stash, reset, clean, check out over, or `update-ref` a checked-out branch;
+- on a conflict, `git merge --abort` and request tracked rework instead of resolving on the base.
+
+**GitHub-free defaults.** Pull request flows (the built-in Solo Coding, Reviewed Coding, Engineering and Engineering with design approval) resolve to `local-merge` per stream when no code host can carry the pull request:
+
+| Squad GitHub account | Stream repository                                                  | Delivery                               |
+| -------------------- | ------------------------------------------------------------------ | -------------------------------------- |
+| connected            | GitHub remote, or not set up yet                                   | unchanged `pr-merge` / `pr-auto-merge` |
+| connected            | set up, no supported code-host remote (no remote, or another host) | `local-merge`                          |
+| none                 | any                                                                | `local-merge`                          |
+
+The resolution (`resolveLocalMergeFallback` in `apps/core/src/services/workflows/local-merge.ts`) runs at create, after repository setup on an existing stream, and once more at finish for streams that were never resolved (created before this, or created from an event before setup); that finish call records the fallback and returns a 409 asking the delivery participant to re-read its delivery instructions, so nothing merges on instructions it has not seen. It is recorded as `metadata.completion = { mode: 'local-merge', localMergeFallback: { from, reason, resolvedAt } }`, create returns it as a warning, and the delivery instructions and step prompts say so. The flow definition itself keeps its pull request mode, and the effective mode (`effectiveCompletionMode` in `packages/shared/src/local-merge.ts`) switches back to it as soon as a delivery pull request is bound (`codeHost.changeRequest` or a tracked `--delivery` pull request), so a user who connects GitHub later and opens a pull request gets ordinary pull request delivery instead of a fight with the fallback. Whether the squad has a GitHub account uses its assigned account, including while a token refreshes, so a transient token state never flips a stream's policy. With GitHub connected and a GitHub repository nothing is recorded and prompts, delivery and verification are unchanged. Squads created without GitHub, including through Desktop onboarding, keep their preset default flow and deliver its coding streams by local merge.
+
+**Cleanup.** Automatic worktree cleanup accepts `local-merge` when the delivered head is contained in the recorded local base branch right now (`verifyWorktreeCleanupDelivery`); a missing base, an unknown commit or any git error retains the worktree, and removal never forces or deletes the branch.
 
 ### Auto-merge refused because the pull request is already mergeable
 
@@ -470,7 +498,7 @@ For inferred CI completion events only, when the configured step/participant is 
 
 The effective subscriptions are used by matching, durable delivery validation, polling discovery, and hosted relay interests. Resource/account changes invalidate queued deliveries. The `code-host-` and `tracked-` subscription ID prefixes are reserved for generated subscriptions; there is no `code-host-issue-` prefix. No binding means no automatic subscription; adding one manually does not replay historical events, while the automatic binding of a pull request opened from the stream's branch also routes that pull request's earlier events. Existing definitions without this option keep their explicit subscriptions. Only the primary delivery PR's merge/completion evidence sets the delivered head for `pr-merge`/`pr-auto-merge`, though every flagged delivery PR must also be verified merged before finish succeeds; activity on any other tracked resource, including an issue closing, never finishes the stream, clears a wait, or bypasses admission and pauses.
 
-`pr-merge` and `pr-auto-merge` retain their serialized names but verify normalized change-request evidence through the selected adapter. `direct-merge` verifies the full `git.commit` SHA is contained in `git.baseBranch`. GitHub-specific link displays and activity rendering can remain provider-specific; the flow engine does not choose credentials or call GitHub directly.
+`pr-merge` and `pr-auto-merge` retain their serialized names but verify normalized change-request evidence through the selected adapter. `direct-merge` verifies the full `git.commit` SHA is contained in `git.baseBranch`. `local-merge` verifies containment in the local base branch with local git and uses no adapter. GitHub-specific link displays and activity rendering can remain provider-specific; the flow engine does not choose credentials or call GitHub directly.
 
 ### Delivery readiness wake
 

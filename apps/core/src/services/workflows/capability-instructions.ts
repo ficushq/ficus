@@ -1,4 +1,5 @@
 import {
+  effectiveCompletion,
   workflowCompletionReviewTargets,
   workflowReturnReviewTargets,
   workflowEarlierHumanDecisions,
@@ -37,14 +38,19 @@ function reachesCompletionWithoutAgent(state: WorkflowRun, target: Transition, s
 }
 
 /** Tell the agent which outcomes make it the delivery participant, and what that obliges it to do. */
-export function deliveryOwnershipInstructions(state: WorkflowRun, attempt: WorkflowAttempt): string[] {
+export function deliveryOwnershipInstructions(
+  state: WorkflowRun,
+  attempt: WorkflowAttempt,
+  /** The stream's metadata, so a pull request flow that resolved to local merge is described as such. */
+  metadata?: unknown
+): string[] {
   const step = effectiveWorkflowStep(state, attempt)
   if (step.kind !== 'agent') return []
   const outcomes = Object.entries(step.outcomes)
     .filter(([, target]) => reachesCompletionWithoutAgent(state, target))
     .map(([name]) => `'${name}'`)
   if (!outcomes.length) return []
-  const { completion } = state.definition
+  const completion = effectiveCompletion(state.definition.completion, metadata)
   const pullRequest = completion.mode === 'pr-merge' || completion.mode === 'pr-auto-merge'
   const others = activeWorkflowAttempts(state).some((entry) => entry.id !== attempt.id)
   return [
@@ -64,7 +70,12 @@ export function deliveryOwnershipInstructions(state: WorkflowRun, attempt: Workf
 }
 
 /** Explain the actual run's capabilities, including the active attempt's pinned handoffs. */
-export function flowCapabilityInstructions(state: WorkflowRun, attempt: WorkflowAttempt, version = state.version) {
+export function flowCapabilityInstructions(
+  state: WorkflowRun,
+  attempt: WorkflowAttempt,
+  version = state.version,
+  metadata?: unknown
+) {
   const { definition } = state
   const step = effectiveWorkflowStep(state, attempt)
   const remaining = Math.max(0, definition.limits.maxDelegations - (state.delegationCount ?? 0))
@@ -81,7 +92,7 @@ export function flowCapabilityInstructions(state: WorkflowRun, attempt: Workflow
             : `- ${name}: revise ${target.returnTo}, then ${target.afterRework === 'return-to-requester' ? `return directly to ${step.id}` : 'follow that step’s normal arrows'}`
       ),
   ]
-  lines.push(...deliveryOwnershipInstructions(state, attempt))
+  lines.push(...deliveryOwnershipInstructions(state, attempt, metadata))
   if (step.kind === 'agent') {
     let humanNext = false
     for (const outcome of Object.keys(step.outcomes)) {

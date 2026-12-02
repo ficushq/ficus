@@ -19,6 +19,7 @@ const MODE_REQUIREMENTS: Partial<Record<WorkStream['completionMode'], string>> =
   'pr-merge': 'It completes once its delivery pull request is merged.',
   'pr-auto-merge': 'It completes once its delivery pull request merges automatically.',
   'direct-merge': 'It completes once its commit is merged into the base branch.',
+  'local-merge': 'It completes once its commit is merged into the local base branch.',
 }
 
 /** Branch protection can block for many reasons; signed commits are only the most common surprise. */

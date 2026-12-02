@@ -411,3 +411,42 @@ test('PR review policy keeps the reviewer available without granting merge autho
   expect(text).toContain('merged or closed')
   expect(text).not.toContain('enable native auto-merge now')
 })
+
+describe('local merge delivery', () => {
+  const id = '44444444-4444-4444-8444-444444444444'
+  const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+
+  test('explains the merge procedure, its safety rules, its authority and rework, without pull requests', () => {
+    const text = flowCompletionInstructions('local-merge')
+    expect(text).toContain('Delivery policy: local-merge')
+    expect(text).toContain('local-merge never pushes')
+    expect(text).toContain('never discard, overwrite, or desynchronize uncommitted work')
+    expect(text).toContain('update-ref refs/heads/<base> M OLD')
+    expect(text).toContain('status --porcelain')
+    expect(text).toContain('git merge --abort')
+    expect(text.split(COMPLETION_READY_REWORK_GUIDANCE)).toHaveLength(2)
+    expect(text).not.toContain('Each CI notification reports one workflow run')
+    expect(text).not.toContain('Open the delivery PR')
+    expect(text).not.toContain('Merge authority: by default, do not use --admin')
+  })
+
+  test('a pull request flow that resolved to local merge is told so, with local instructions only', () => {
+    const metadata = { completion: { mode: 'local-merge', localMergeFallback: fallback }, git: { branch: 'work/x' } }
+    const instructions = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)!
+    expect(instructions).toContain('This flow delivers with pr-merge, but this squad has no GitHub account connected')
+    expect(instructions).toContain('Delivery policy: local-merge')
+    expect(instructions).not.toContain('Delivery binding self-check')
+    expect(instructions).not.toContain('create or reuse its PR')
+  })
+
+  test('streams without a fallback get byte-for-byte the same pull request instructions', () => {
+    const metadata = { codeHost: { integration: 'github', repository: 'owner/repo' }, completion: { mode: 'pr-merge' } }
+    const withoutCompletion = { codeHost: metadata.codeHost }
+    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)).toBe(
+      deliveryInstructionsForRun({ id, status: 'active', metadata: withoutCompletion }, run('pr-merge'), 2)
+    )
+    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)).toContain(
+      'Delivery policy: pr-merge'
+    )
+  })
+})

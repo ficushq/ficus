@@ -31,7 +31,7 @@ In Planned Coding, a reviewer-requested redesign goes back to the architect, the
 
 Use **Engineering with design approval** (`engineering-design-approval`) when you want to approve the design before implementation starts. The architect's design goes to a human approval step that any squad member with review permission can decide. **Approve** starts implementation; **Request changes** sends your feedback back to the architect, whose revised design returns for approval. After implementation, an independent reviewer approves the change or sends it back to the engineer. Rework is unlimited unless you add an attempt cap.
 
-Solo Coding's engineer uses the deep model tier by default; customize the participant's tier to change it. Solo Coding, Reviewed Coding, Planned Coding, and Engineering with design approval wait for a human to merge their change request. In every shipped workflow the final agent step delivers: the agent that completes it last is the delivery participant, and Ficus tells it so in its step handoff and at completion-ready. The other shipped workflows deliver a report or artifact. Security Review does not automatically implement fixes. Choose the delivery policy separately from the number of agents.
+Solo Coding's engineer uses the deep model tier by default; customize the participant's tier to change it. Solo Coding, Reviewed Coding, Planned Coding, and Engineering with design approval wait for a human to merge their change request. When the squad has no GitHub account, or the repository has no GitHub remote, they merge into the local base branch instead (local merge), so coding works with plain local git; a working copy with uncommitted changes is never overwritten. In every shipped workflow the final agent step delivers: the agent that completes it last is the delivery participant, and Ficus tells it so in its step handoff and at completion-ready. The other shipped workflows deliver a report or artifact. Security Review does not automatically implement fixes. Choose the delivery policy separately from the number of agents.
 
 ## Build your own flow
 
@@ -95,7 +95,7 @@ An adaptive flow also lets its active worker revise future work within the exist
 
 ## Choose when delivery is complete
 
-A process can end with a verified deliverable, require human approval, or require a verified merge. Automatic or direct merge policies need explicit squad permission; they are not enabled merely because an agent can access GitHub.
+A process can end with a verified deliverable, require human approval, require a verified merge, or merge into the local base branch with plain git (local merge, which needs no GitHub). Automatic or direct merge policies need explicit squad permission; they are not enabled merely because an agent can access GitHub.
 
 For a human gate, use the decision controls attached to that step. Enter the requested **Decision and evidence**, then select its configured outcome. Answering an ordinary question or clearing a blocker is not the same as approving delivery.
 

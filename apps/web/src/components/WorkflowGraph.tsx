@@ -312,6 +312,7 @@ export function WorkflowGraph({
     'pr-review': 'PR merged or closed',
     'pr-auto-merge': 'Auto merge',
     'direct-merge': 'Direct merge',
+    'local-merge': 'Local merge',
   }[definition.completion.mode]
   const hasFinish = graph.nodes.some((node) => node.kind === 'finish')
   useLayoutEffect(() => {

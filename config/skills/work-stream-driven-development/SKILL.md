@@ -120,6 +120,10 @@ work; a multi-step flow can assign that responsibility elsewhere.
   the conditions below. Never bypass protections; wait for actual merge.
 - `direct-merge`: requires explicit squad policy and verified inclusion of the
   delivered commit in the remote base branch.
+- `local-merge`: merge the branch into the local base branch with plain git,
+  never pushing and never touching a checkout with uncommitted changes; finish
+  verifies containment locally. Pull request modes resolve to it when no code
+  host is usable; follow the generated delivery instructions.
 
 Record generic `metadata.codeHost` bindings for integration events and completion
 checks. GitHub is currently supported. Use the squad-assigned integration for

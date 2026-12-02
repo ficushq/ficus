@@ -1503,3 +1503,24 @@ describe('reconcile without a process table', () => {
     expect(result.reason).toContain('process table is unavailable')
   })
 })
+
+test('removes a default worktree when the workspace is itself the repository, leaving the working copy intact', async () => {
+  // The user's own working copy as the squad workspace: no remote, an uncommitted edit, Ficus files.
+  await exec(['git', '-C', repo, 'remote', 'remove', 'origin'])
+  await mkdir(join(repo, '.ficus'), { recursive: true })
+  await writeFile(join(repo, '.ficus', '.env'), 'SECRET=1\n')
+  await writeFile(join(repo, 'README'), 'uncommitted edit\n')
+  let own: WorktreeOwnership | undefined
+  await prepareRepository(exec, repo, { repository: '.', branch: 'local-feature' }, 'self', {}, (value) => {
+    own = value
+  })
+  expect(own).toMatchObject({ workspace: repo, repository: repo, worktree: join(repo, '.ficus/worktrees/self') })
+  expect(
+    await runtime.removeOwnedWorktree(exec, { ownership: own!, head, operationId: crypto.randomUUID() })
+  ).toMatchObject({ status: 'succeeded' })
+  expect(await Bun.file(join(repo, '.ficus/worktrees/self/README')).exists()).toBe(false)
+  expect(await readFile(join(repo, 'README'), 'utf8')).toBe('uncommitted edit\n')
+  expect(await readFile(join(repo, '.ficus', '.env'), 'utf8')).toBe('SECRET=1\n')
+  expect((await exec(['git', '-C', repo, 'rev-parse', 'local-feature'])).trim()).toBe(head)
+  expect((await exec(['git', '-C', repo, 'status', '--porcelain'])).trim()).toBe('M README')
+})

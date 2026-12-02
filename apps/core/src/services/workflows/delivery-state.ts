@@ -18,6 +18,7 @@ import { codeHostingRegistry } from '../integrations/code-hosting'
 import {
   deliveryPullRequests,
   workflowFollowsChanges,
+  effectiveCompletionMode,
   type WorkflowRun,
   type IntegrationOutputFact,
   type CodeHostDeliveryReason,
@@ -151,7 +152,9 @@ function classifyPrimaryDeliveryPresentation(
   policies?: { allowAutoMerge?: boolean }
 ): GateResult | undefined {
   if (state.status !== 'completion-ready') return undefined
-  const mode = state.definition.completion.mode
+  // A pull request flow that resolved to local merge has no external wait: the agent merges and
+  // finishes, like any other non-pull-request mode, so it falls through to undefined below.
+  const mode = effectiveCompletionMode(state.definition.completion.mode, metadata)
   if (mode === 'review-approval') return { kind: 'approval' }
   // Reviewers wait for lifecycle events, not permission to merge or green CI.
   // Completion still verifies live state in finishFlow; an event is not a finish permit.
@@ -419,7 +422,9 @@ export function classifyDeliveryPresentation(
 ): WorkStreamDeliveryPresentation | undefined {
   const primary = classifyPrimaryDeliveryPresentation(state, metadata, events, policies)
   if (!primary) return undefined
-  const aggregate = ['pr-merge', 'pr-auto-merge'].includes(state.definition.completion.mode) && primary.kind !== 'setup'
+  const aggregate =
+    ['pr-merge', 'pr-auto-merge'].includes(effectiveCompletionMode(state.definition.completion.mode, metadata)) &&
+    primary.kind !== 'setup'
   const gates = aggregate
     ? [
         primary,

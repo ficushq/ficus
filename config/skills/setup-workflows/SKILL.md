@@ -75,6 +75,10 @@ only a preset ID does not carry the squad's customizations.
 `pr-auto-merge` still requires the squad's explicit `allowAutoMerge` policy;
 `direct-merge` requires `allowDirectMerge`. Selecting a mode does not grant that
 authority. Do not enable those policies without the user's authorization.
+`local-merge` merges into the local base branch with plain git and needs no code
+host; pull request modes already resolve to it per stream when the squad has no
+GitHub account or the repository has no code-host remote, so do not switch a flow
+to `local-merge` only because GitHub is missing.
 For non-PR results, prefer `deliverable`; use `review-approval` when a human
 must approve final delivery.
 

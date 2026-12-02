@@ -100,7 +100,7 @@ if (!/^[0-9a-f-]{36}$/.test(operationId) || !/^[0-9a-f]{40}$/.test(head)) fail('
 for (const key of ['workspace', 'repository', 'commonDirectory', 'gitDirectory', 'worktree']) {
   if (typeof o[key] !== 'string' || !path.isAbsolute(o[key]) || path.normalize(o[key]) !== o[key]) fail('Invalid owned path');
 }
-if (!inside(o.workspace, o.repository) || !inside(o.workspace, o.commonDirectory) ||
+if (!(o.repository === o.workspace || inside(o.workspace, o.repository)) || !inside(o.workspace, o.commonDirectory) ||
     !inside(o.workspace, o.worktree) || o.worktree === o.repository ||
     o.worktree === o.commonDirectory || inside(o.commonDirectory, o.worktree) ||
     !inside(o.commonDirectory + '/worktrees', o.gitDirectory)) fail('Unsafe worktree ownership');

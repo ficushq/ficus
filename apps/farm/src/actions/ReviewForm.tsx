@@ -17,6 +17,7 @@ const APPROVAL_MESSAGES: Record<WorkStreamCompletionMode, string> = {
     'Harvesting completes this work stream. It does not merge the pull request. If configured and eligible, auto-merge proceeds separately.',
   'review-approval': 'Harvesting completes this work stream based on review approval.',
   'direct-merge': 'Harvesting completes this work stream under its direct-merge workflow.',
+  'local-merge': 'Harvesting completes this work stream under its local-merge workflow.',
 }
 
 /** What approving really does (mirrors the web's approvalConfirmationMessage). */

@@ -74,6 +74,7 @@ import {
   type Attention,
 } from '@ficus/shared'
 import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } from '@ficus/shared'
+import { localMergeFallbackWarnings } from '@ficus/shared'
 import {
   WorkStream,
   SquadArchivedError,
@@ -1174,7 +1175,10 @@ export const workStreamsRouter = new Hono()
       const { workflowSourceWarnings, withWarnings } = await import('../services/workflows/decision-step-warnings')
       const body = {
         ...stream.toJson(),
-        ...withWarnings(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+        ...withWarnings([
+          ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+          ...localMergeFallbackWarnings(stream.metadata),
+        ]),
         ...(identity.type === 'agent' ? { observing: await isObservingWorkStream(stream.id, identity.agentId) } : {}),
       }
       timing.add('respond', timing.now() - respondStarted)
@@ -1198,7 +1202,12 @@ export const workStreamsRouter = new Hono()
         return c.json(
           {
             ...existing.toJson(),
-            ...(replayedKey ? withWarnings(input.workflow ? await workflowSourceWarnings(input.workflow) : []) : {}),
+            ...(replayedKey
+              ? withWarnings([
+                  ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+                  ...localMergeFallbackWarnings(existing.metadata),
+                ])
+              : {}),
             ...(replayedKey ? { reusedFromIdempotencyKey: true } : { reusedFromEvent: true }),
             ...(identity.type === 'agent'
               ? { observing: await isObservingWorkStream(existing.id, identity.agentId) }

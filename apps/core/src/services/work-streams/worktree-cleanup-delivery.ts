@@ -27,6 +27,7 @@ export async function verifyWorktreeCleanupDelivery(
   }
   const head = input.deliveredHead
   if (!head || !/^[a-f0-9]{40}$/.test(head)) refuse('No authoritative delivered head was captured; retain the worktree')
+  if (input.mode === 'local-merge') return verifyLocalMergeCleanup(input, head!, exec, refuse)
   const binding = registry.resolve(input.metadata)
   if (!binding || !['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(input.mode))
     refuse('Cleanup requires independently verified code-host delivery')
@@ -68,4 +69,41 @@ export async function verifyWorktreeCleanupDelivery(
       refuse('Remote base does not retain the delivered commit')
   } else if (remoteHead !== head) refuse('Remote recovery head differs from delivered head')
   return head!
+}
+
+/**
+ * Local merge has no code host to vouch for delivery, so the proof is local git in the squad
+ * runtime: the delivered head must be contained in the recorded local base branch of the
+ * registered repository right now. Any doubt (missing base, unknown commit, git error) retains.
+ */
+async function verifyLocalMergeCleanup(
+  input: { metadata: Record<string, unknown>; repository: string },
+  head: string,
+  exec: RepositoryExec,
+  refuse: (reason: string) => never
+): Promise<string> {
+  const git = input.metadata.git as Record<string, unknown> | undefined
+  const base = git?.baseBranch
+  if (typeof base !== 'string' || !base || typeof git?.branch !== 'string')
+    refuse('Delivery branch bindings are incomplete')
+  let status: string
+  try {
+    await exec(['git', '-C', input.repository, 'check-ref-format', `refs/heads/${base}`])
+    status = (
+      await exec([
+        'sh',
+        '-c',
+        'base=$(git -C "$1" rev-parse --verify --quiet "refs/heads/$3^{commit}") || { printf missing; exit 0; }; git -C "$1" merge-base --is-ancestor "$2" "$base" >/dev/null 2>&1; printf %s "$?"',
+        'ficus-cleanup',
+        input.repository,
+        head,
+        base as string,
+      ])
+    ).trim()
+  } catch {
+    return refuse('Local base branch could not be read; retain the worktree')
+  }
+  if (status === 'missing') refuse('Local base branch no longer exists')
+  if (status !== '0') refuse('Local base branch does not contain the delivered commit')
+  return head
 }

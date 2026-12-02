@@ -2,6 +2,9 @@ import {
   changeRequestBindCommand,
   codeHostBindingCommand,
   describeCodeHostReference,
+  describeLocalMergeFallback,
+  effectiveCompletion,
+  readLocalMergeFallback,
   trackedResourceLabel,
   type WorkflowDefinition,
   type WorkflowRun,
@@ -39,6 +42,23 @@ export const COMPLETION_READY_REWORK_GUIDANCE =
 export const CI_NOTIFICATION_GUIDANCE =
   'Each CI notification reports one workflow run, not the overall check result of the pull request: check the current head and every remaining required check before concluding CI is green. Successful individual runs need no acknowledgment or rework; investigate failures promptly. Waiting for CI and PR events needs no extra manual wait, which would only block event-driven feedback.'
 
+/**
+ * How the delivery participant merges a local-merge stream. Ficus merges nothing itself; selecting
+ * local-merge (directly, or through the fallback for a pull request flow with no usable code host)
+ * authorizes the delivering agent to update the local base branch, and nothing more.
+ */
+export const LOCAL_MERGE_GUIDANCE = [
+  'Merge this stream’s branch (metadata.git.branch) into its local base branch (metadata.git.baseBranch) in the source repository (metadata.git.repository) with plain local git. No code host, remote, or pull request is involved, and nothing is pushed: local-merge never pushes, even when the repository has a remote.',
+  'Authority: this completion mode authorizes you to update that one local base branch with this stream’s reviewed work. It does not authorize pushing, rewriting or force-moving any branch, deleting branches, or touching any other checkout’s files.',
+  'Safety rule: never discard, overwrite, or desynchronize uncommitted work in any checkout of the base branch, which may be the user’s own working copy. Never stash, reset, clean, check out over, or force anything to make a merge possible.',
+  'Procedure: (1) In this stream’s worktree, commit all deliverable work and confirm `git status --porcelain` prints nothing; record H as the full SHA from `git rev-parse HEAD`.',
+  '(2) Find where the base branch is checked out: `git -C <repository> worktree list --porcelain` (a checkout of the base shows `branch refs/heads/<base>`).',
+  '(3) If no working tree has the base checked out, merge in a clean temporary integration worktree: record OLD from `git -C <repository> rev-parse refs/heads/<base>`, run `git -C <repository> worktree add --detach <worktree>-merge OLD`, then `git -C <worktree>-merge merge --no-edit H`; record M from `git -C <worktree>-merge rev-parse HEAD`, move the base with the compare-and-swap form `git -C <repository> update-ref refs/heads/<base> M OLD` (it refuses if the base moved meanwhile; start again from step 2), and remove the temporary worktree with `git -C <repository> worktree remove <worktree>-merge`.',
+  '(4) If a working tree has the base checked out (for example the user’s working copy), run `git -C <checkout> status --porcelain` there. If it prints anything, stop: do not merge or move the branch. Tell the owner which checkout has uncommitted changes and ask a blocking question to commit or set them aside themselves, then check again. Only when it prints nothing, merge in that checkout with `git -C <checkout> merge --no-edit H`, so its files stay in step with the branch. Never use update-ref on a checked-out branch.',
+  '(5) On a merge conflict, run `git merge --abort` in the tree where you merged, remove any temporary worktree, and request tracked rework to resolve the conflict on this stream’s branch; never resolve conflicts directly on the base.',
+  '(6) Record the deliverable commit with its full SHA: `ficus workstream set-meta <ws-id> git.commit H`. Flow finish verifies with local git that H and this stream’s current branch head are contained in the local base branch, and records the verified merge under metadata.delivery.localMerge.',
+].join(' ')
+
 /** Delivery guidance is shared by every flow participant, independent of squad or agent type. */
 export function flowCompletionInstructions(mode: WorkflowDefinition['completion']['mode']): string {
   const guidance = {
@@ -60,6 +80,7 @@ export function flowCompletionInstructions(mode: WorkflowDefinition['completion'
       'If the provider refuses auto-merge for any other reason, leave the PR open for a human merge and explain the fallback to the owner unless the explicit human authorization below applies.',
       'Enabling auto-merge is not completion: wait until the configured code hosting integration confirms the PR is merged before finishing the flow. GitHub autoMergeRequest can be null after an immediate merge; inspect the live merged state rather than treating null as a failed enable.',
     ].join(' '),
+    'local-merge': LOCAL_MERGE_GUIDANCE,
     'direct-merge':
       'Read the current squad metadata.policies.allowDirectMerge before merging or pushing to the base branch. It must be explicitly true; a missing flag means permission is not granted. Do not enable that policy yourself. If permission is absent and the explicit human authorization below does not apply, ask the owner to authorize a revision to pr-merge; do not silently change the flow or merge directly. If allowed, integrate the configured work-stream commit using a clean base checkout or integration worktree, preserving other work, and push the base branch. Record codeHost.integration, codeHost.repository, git.baseBranch, and git.commit (the full deliverable SHA). Flow finish verifies that the commit is included in the remote base branch.',
   } satisfies Record<WorkflowDefinition['completion']['mode'], string>
@@ -159,12 +180,20 @@ export function deliveryInstructionsForRun(
   delivery?: { owner?: DeliveryOwner; viewerAgentId?: string }
 ): string | undefined {
   if (stream.status !== 'active' || stream.pause || state.status !== 'completion-ready') return undefined
-  const selfCheck = deliveryBindingSelfCheck(stream, state.definition.completion.mode)
+  // A pull request flow with no usable code host delivers by local merge; say so before the steps.
+  const completion = effectiveCompletion(state.definition.completion, stream.metadata)
+  const fallback = readLocalMergeFallback(stream.metadata)
+  const fallbackNotice =
+    completion.mode === 'local-merge' && fallback && completion !== state.definition.completion
+      ? describeLocalMergeFallback(fallback)
+      : ''
+  const selfCheck = deliveryBindingSelfCheck(stream, completion.mode)
   return [
     // First, so a delivery hold is read before the mode's own merge steps.
     stackNotice ?? '',
-    delivery?.owner ? deliveryOwnerStatement(state.definition.completion, delivery.owner, delivery.viewerAgentId) : '',
-    flowCompletionInstructions(state.definition.completion.mode) + (selfCheck ? `\n\n${selfCheck}` : ''),
+    fallbackNotice,
+    delivery?.owner ? deliveryOwnerStatement(completion, delivery.owner, delivery.viewerAgentId) : '',
+    flowCompletionInstructions(completion.mode) + (selfCheck ? `\n\n${selfCheck}` : ''),
     `When the condition is met: ficus workstream finish ${stream.id} --version ${version}.`,
   ]
     .filter(Boolean)

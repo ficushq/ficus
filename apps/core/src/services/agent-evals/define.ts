@@ -58,7 +58,7 @@ export type HistoryEntry =
   | { call: { name: string; args: Record<string, unknown> }; result: ScenarioText; isError?: boolean }
 
 export type DeliveryMode =
-  'pr-merge' | 'pr-auto-merge' | 'pr-review' | 'deliverable' | 'review-approval' | 'direct-merge'
+  'pr-merge' | 'pr-auto-merge' | 'pr-review' | 'deliverable' | 'review-approval' | 'direct-merge' | 'local-merge'
 
 export interface ScenarioFlow {
   workStreamId: string

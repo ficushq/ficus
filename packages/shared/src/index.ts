@@ -91,6 +91,7 @@ export type {
 export type { IntegrationAuthorizationStart, IntegrationDeviceAuthorizationStatus } from './integration-authorization'
 
 export * from './code-hosting'
+export * from './local-merge'
 
 export * from './assistant-editors'
 
