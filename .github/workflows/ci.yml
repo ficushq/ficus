@@ -507,6 +507,12 @@ jobs:
         run: bun test ./lane-gate.test.ts ./test-runner.test.ts ./test-completion-gate.test.ts ./core-test-plan.test.ts ./ci-notification-state.test.ts ./test-schema-cache.test.ts ./lazy-test-db.test.ts ./test-db-import-graph.test.ts
         working-directory: .github
 
+      - name: Validate output-parsing tests from an agent session
+        # Bun's quiet agent reporter (CLAUDECODE, AGENT or REPL_ID) drops the
+        # per-test lines these tests and scripts parse; CI sets none of them.
+        run: bun test ./agent-session-test-env.test.ts
+        working-directory: .github
+
       - name: Validate typecheck diagnostics evidence gate
         run: bun test ./typecheck-diagnostics-gate.test.ts
         working-directory: .github

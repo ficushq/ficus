@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { bunTestChildEnv } from '../packages/shared/src/testChildEnv'
 
 const root = resolve(import.meta.dir, '..')
 
@@ -18,8 +19,9 @@ function fixture() {
   const run = (args: string[], cwd = root, overrides = {}) => {
     const result = Bun.spawnSync([process.execPath, ...args], {
       cwd,
+      // Assertions read (pass) lines, which Bun's agent reporter omits.
       env: {
-        ...process.env,
+        ...bunTestChildEnv(),
         PATH: `${bin}:${process.env.PATH}`,
         LAZY_DB_LOG: log,
         FICUS_SANDBOX_ID: 'squad_fixture',

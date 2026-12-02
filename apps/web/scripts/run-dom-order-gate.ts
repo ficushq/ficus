@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { bunTestChildEnv } from '@ficus/shared/testChildEnv'
 import {
   discoverTestFiles,
   parseBunTestSummary,
@@ -131,13 +132,14 @@ async function capture(stream: ReadableStream<Uint8Array>, sink: { write(value: 
   return Buffer.concat(chunks).toString()
 }
 
-const defaults: GatePrimitives = {
+export const defaults: GatePrimitives = {
   readFile: (path) => readFile(path, 'utf8'),
   mkdir: (path) => mkdir(path, { recursive: true }),
   writeFile,
   rename,
   rm: (path) => rm(path, { force: true }),
-  spawn: (command, cwd) => Bun.spawn(command, { cwd, stdout: 'pipe', stderr: 'pipe' }),
+  // The gate reads per-file headings, which Bun's agent reporter omits.
+  spawn: (command, cwd) => Bun.spawn(command, { cwd, env: bunTestChildEnv(), stdout: 'pipe', stderr: 'pipe' }),
   onSignal: (signal, listener) => process.on(signal, listener),
   offSignal: (signal, listener) => process.off(signal, listener),
 }

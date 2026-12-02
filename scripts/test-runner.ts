@@ -1,6 +1,7 @@
 import { appendFileSync, closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
+import { bunTestChildEnv } from '../packages/shared/src/testChildEnv'
 
 const excluded = new Set([
   'node_modules',
@@ -143,8 +144,10 @@ export async function runTests(options: {
           try {
             child = Bun.spawn([process.execPath, 'test', ...args, ...batch], {
               cwd,
+              // The (skip) notes below are per-test lines, which Bun's agent
+              // reporter omits; a clean env also keeps nested runs readable.
               env: {
-                ...process.env,
+                ...bunTestChildEnv(),
                 FORCE_COLOR: '0',
                 NO_COLOR: '1',
                 FICUS_TEST_SCHEMA_CACHE_FILE: options.cacheSchema ? join(scratch, 'schema.json') : undefined,

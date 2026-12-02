@@ -1,4 +1,5 @@
 import { resolve } from 'node:path'
+import { bunTestChildEnv } from '@ficus/shared/testChildEnv'
 
 type CapturedOrders = { schemaVersion: 1; orders: Array<{ name: string; files: string[] }> }
 const webRoot = resolve(import.meta.dir, '..')
@@ -31,7 +32,13 @@ for (const order of orders) {
   const loginIndex = order.files.indexOf(loginTest)
   if (voiceIndex < 0 || loginIndex <= voiceIndex) throw new Error(`${order.name}: invalid Voice/Login indices`)
   const projection = order.files.slice(voiceIndex, loginIndex + 1)
-  const child = Bun.spawn(['bun', 'test', ...projection], { cwd: webRoot, stdout: 'pipe', stderr: 'pipe' })
+  // Headings are parsed below, and Bun's agent reporter omits them.
+  const child = Bun.spawn(['bun', 'test', ...projection], {
+    cwd: webRoot,
+    env: bunTestChildEnv(),
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
