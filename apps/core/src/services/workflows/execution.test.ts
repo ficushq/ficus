@@ -3889,6 +3889,48 @@ describe('local merge delivery', () => {
     }
   })
 
+  test('repository setup on a stream with a recorded fallback keeps it when the account lookup fails', async () => {
+    const { rm } = await import('node:fs/promises')
+    const repositorySetup = await import('../work-streams/repository-setup')
+    const repo = await localRepository()
+    await repo.git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
+    const setup = spyOn(repositorySetup, 'setupWorkStreamRepository').mockImplementation(
+      async (_squad, input, key, metadata, record) =>
+        repositorySetup.prepareRepository(repo.exec, repo.root, input, key, metadata, record)
+    )
+    const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+    const recorded = { completion: { mode: 'local-merge', localMergeFallback: fallback } }
+    const definition = structuredClone(flow)
+    definition.completion.mode = 'pr-merge'
+    const setUp = async (branch: string) => {
+      const id = await create('queued', definition)
+      await db.update(workStreams).set({ metadata: recorded }).where(eq(workStreams.id, id))
+      await (
+        await WorkStream.mustFind(id)
+      ).update({ repository: 'repo', baseBranch: 'main', baseSource: 'local', branch })
+      return WorkStream.mustFind(id)
+    }
+    try {
+      // The lookup fails: the recorded fallback stays, exactly as finish would keep it.
+      githubAccount = spyOn(githubConnection, 'hasGitHubAssignment').mockRejectedValue(
+        new Error('settings unavailable')
+      )
+      const doubt = await setUp('work/doubt')
+      expect(doubt.metadata.codeHost).toEqual({ integration: 'github', repository: 'example/repo' })
+      expect(doubt.metadata.completion).toEqual(recorded.completion)
+      expect(doubt.completionMode).toBe('local-merge')
+      // A definite answer still decides: GitHub connected with a GitHub remote clears it, as before.
+      githubAccount.mockRestore()
+      assumeGitHubAccount()
+      const online = await setUp('work/online')
+      expect(online.metadata.completion).toEqual({ mode: 'pr-merge' })
+      expect(online.completionMode).toBe('pr-merge')
+    } finally {
+      setup.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
   test('finish never converts a stream in a squad with a GitHub account: it asks for the binding, as before', async () => {
     assumeGitHubAccount()
     const definition = structuredClone(flow)
@@ -3922,7 +3964,9 @@ describe('local merge delivery', () => {
         completion: { mode: 'local-merge', localMergeFallback: fallback },
         git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main' },
       }
-      // Not merged yet: the fallback is cleared and the agent is told to deliver by pull request.
+      // Not merged yet, with a GitHub remote: the fallback is cleared and the agent is told to
+      // deliver by pull request.
+      await repo.git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
       const pending = await create('active', definition)
       await advance(pending, 'completed')
       await advance(pending, 'approved')
@@ -3940,6 +3984,80 @@ describe('local merge delivery', () => {
       await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, merged))
       expect((await finishFlow(merged, 2, actor)).status).toBe('done')
       expect((await WorkStream.mustFind(merged)).completionMode).toBe('local-merge')
+    } finally {
+      runtime.mockRestore()
+      stop.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
+  test('an account connected before the local merge keeps local merge when the repository has no GitHub remote', async () => {
+    const { rm } = await import('node:fs/promises')
+    const { workStreamWorktrees } = await import('../../db')
+    const localMerge = await import('./local-merge')
+    const repo = await localRepository()
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      exec: repo.exec,
+      workspace: repo.root,
+    })
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const definition = structuredClone(flow)
+      definition.completion.mode = 'pr-merge'
+      const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+      // The ownership receipt names the repository; the editable metadata points elsewhere.
+      const metadata = {
+        completion: { mode: 'local-merge', localMergeFallback: fallback },
+        git: { repository: `${repo.root}/elsewhere`, branch: 'work/local', baseBranch: 'main' },
+      }
+      const ready = async () => {
+        const id = await create('active', definition)
+        await advance(id, 'completed')
+        await advance(id, 'approved')
+        await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
+        await db.insert(workStreamWorktrees).values({
+          workStreamId: id,
+          squadId,
+          ownership: {
+            workspace: repo.root,
+            repository: repo.repository,
+            commonDirectory: `${repo.repository}/.git`,
+            gitDirectory: `${repo.repository}/.git/worktrees/none`,
+            worktree: `${repo.root}/missing-worktree-${id}`,
+            directoryIdentity: '1:1',
+            branch: 'work/local',
+            baseBranch: 'main',
+          },
+        })
+        return id
+      }
+      assumeGitHubAccount()
+      // No remote at all: no pull request could open, so the stream stays a local merge, under
+      // the reason that now holds, and finish asks for the merge rather than a pull request.
+      const noRemote = await ready()
+      await expect(finishFlow(noRemote, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
+      const kept = await WorkStream.mustFind(noRemote)
+      expect(kept.completionMode).toBe('local-merge')
+      expect(kept.metadata.completion).toMatchObject({
+        mode: 'local-merge',
+        localMergeFallback: { from: 'pr-merge', reason: 'no-code-host-remote' },
+      })
+      // A remote that is clearly not GitHub keeps local merge too.
+      await repo.git('remote', 'add', 'origin', 'https://gitlab.example.com/example/repo.git')
+      const otherHost = await ready()
+      await expect(finishFlow(otherHost, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
+      expect((await WorkStream.mustFind(otherHost)).metadata.completion).toMatchObject({
+        mode: 'local-merge',
+        localMergeFallback: { reason: 'no-code-host-remote' },
+      })
+      // Once merged locally, both finish as local merges.
+      await repo.git('merge', '-q', '--no-edit', 'work/local')
+      expect((await finishFlow(noRemote, 2, actor)).status).toBe('done')
+      expect((await finishFlow(otherHost, 2, actor)).status).toBe('done')
+      expect((await WorkStream.mustFind(noRemote)).metadata.delivery.localMerge).toMatchObject({
+        repository: repo.repository,
+        baseBranch: 'main',
+      })
     } finally {
       runtime.mockRestore()
       stop.mockRestore()

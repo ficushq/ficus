@@ -3,7 +3,14 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { RepositoryExec } from '../work-streams/repository-setup'
-import { completionMetadata, LocalMergeUnprovenError, resolveLocalMergeFallback, verifyLocalMerge } from './local-merge'
+import {
+  completionMetadata,
+  LocalMergeUnprovenError,
+  repositoryHasPossibleGitHubRemote,
+  resolveLocalMergeFallback,
+  resolveSetupLocalMergeFallback,
+  verifyLocalMerge,
+} from './local-merge'
 
 let root: string
 let repo: string
@@ -147,6 +154,49 @@ test('bound pull requests and other modes never resolve', async () => {
   expect(await resolve('pr-merge', bound, false)).toBeUndefined()
   for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review', 'local-merge'] as const)
     expect(await resolve(mode, {}, false)).toBeUndefined()
+})
+
+test('a setup re-run keeps the recorded fallback when the account lookup fails, and decides otherwise', async () => {
+  const setup = (metadata: unknown, hasGitHub: boolean | Error, setupFoundNoCodeHostRemote?: boolean) =>
+    resolveSetupLocalMergeFallback('s', 'pr-merge', metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
+  const github = {
+    git: { repository: '/w/repo', remote: 'origin' },
+    codeHost: { integration: 'github', repository: 'o/r' },
+  }
+  // Doubt: undefined keeps whatever the stream has recorded, never clearing or adding a fallback.
+  expect(await setup(github, new Error('settings unavailable'))).toBeUndefined()
+  // Setup's own observation still holds without the account answer.
+  expect(await setup({ git: { repository: '/w/repo' } }, new Error('settings unavailable'), true)).toEqual({
+    from: 'pr-merge',
+    reason: 'no-code-host-remote',
+    resolvedAt: now.toISOString(),
+  })
+  // A definite answer records or clears, as before.
+  expect(await setup(github, true)).toBeNull()
+  expect(await setup(github, false)).toMatchObject({ reason: 'no-github-connection' })
+  const bound = { codeHost: { ...github.codeHost, changeRequest: { number: 4 } } }
+  expect(await setup(bound, new Error('settings unavailable'))).toBeNull()
+  expect(await resolveSetupLocalMergeFallback('s', 'deliverable', github, {}, deps(new Error('down')), now)).toBeNull()
+})
+
+test('a repository could deliver through GitHub only when its selected remote might be GitHub', async () => {
+  // No remote at all, or not the selected one.
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(false)
+  await git('remote', 'add', 'upstream', 'git@github.com:o/r.git')
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(false)
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'upstream')).toBe(true)
+  // Clearly not GitHub: a local path or another host.
+  await git('remote', 'add', 'origin', '/srv/git/repo.git')
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(false)
+  await git('remote', 'set-url', 'origin', 'https://gitlab.example.com/o/r.git')
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(false)
+  // GitHub, or a host alias that might be GitHub, counts.
+  await git('remote', 'set-url', 'origin', 'https://github.com/o/r.git')
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(true)
+  await git('remote', 'set-url', 'origin', 'gh:o/r.git')
+  expect(await repositoryHasPossibleGitHubRemote(exec, repo, 'origin')).toBe(true)
+  // A path git cannot read is an error for the caller to treat as doubt.
+  await expect(repositoryHasPossibleGitHubRemote(exec, join(root, 'missing'), 'origin')).rejects.toThrow()
 })
 
 test('the base cannot be the stream branch, and a deleted branch without its worktree proves nothing', async () => {

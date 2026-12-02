@@ -1464,14 +1464,15 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         .from(workStreamFlowRuns)
         .where(eq(workStreamFlowRuns.workStreamId, this.id))
       if (flow?.activated) {
-        const { completionMetadata, resolveLocalMergeFallback } = await import('../services/workflows/local-merge')
+        const { completionMetadata, resolveSetupLocalMergeFallback } = await import('../services/workflows/local-merge')
         const mode = flow.state.definition.completion.mode
+        // A failed account lookup keeps the recorded fallback, as finish does.
         setupCompletion = completionMetadata(
           prepared,
           mode,
-          (await resolveLocalMergeFallback(this.squadId, mode, prepared, {
+          await resolveSetupLocalMergeFallback(this.squadId, mode, prepared, {
             setupFoundNoCodeHostRemote: setupFoundNoCodeHostRemoteIn(prepared),
-          })) ?? null
+          })
         )
       }
     }
