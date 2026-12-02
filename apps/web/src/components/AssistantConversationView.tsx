@@ -12,13 +12,16 @@ import { useLocation } from 'react-router'
 import { useAssistantPageNavigation } from '../hooks/useAssistantPageNavigation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type AssistantEntry, type MessageMetadata } from '@ficus/shared'
-import type { RenderItem } from '@ficus/client-core'
 import { assistantApi } from '../api/assistant'
 import { assistantQueries } from '../queryOptions'
 import { assistantQueryKeys, queryKeys } from '../queryKeys'
 import { useAssistantActivity } from '../hooks/useAssistantActivity'
 import { useStableRef } from '../hooks/useStableRef'
-import { durableAssistantConversationLinks, type AssistantConversationLink } from '../lib/assistantConversationLinks'
+import {
+  durableAssistantConversationLinks,
+  type AssistantConversationLink,
+  type AssistantReplyItem,
+} from '../lib/assistantConversationLinks'
 import { durableAssistantPageLinks } from '../lib/assistantPageLinks'
 import { siteAssistantToolRenderers, type ToolRenderers } from '../lib/tool-renderers'
 import type { PageEditorBridge } from '../voice/AssistantConversationContext'
@@ -303,8 +306,10 @@ function DurableConversation(props: AssistantConversationViewProps) {
       .then(refresh)
       .catch(() => {})
   }, [viewing, unread, latestSequence, props.id, refresh])
-  const messageFooter = (item: Extract<RenderItem, { kind: 'persisted' }>) =>
-    item.message.role === 'human' && item.message.metadata?.assistantRouting ? (
+  // A live reply gets its footer too: delegated task rows as each delegation finishes, and the
+  // progress reported since it began. Summary sources come from saved rows only.
+  const messageFooter = (item: AssistantReplyItem) =>
+    item.kind === 'persisted' && item.message.role === 'human' && item.message.metadata?.assistantRouting ? (
       <AssistantMessageRouting
         conversationId={props.id}
         messageId={item.message.id}
@@ -314,7 +319,7 @@ function DurableConversation(props: AssistantConversationViewProps) {
         onDraft={draftInComposer}
         api={api}
       />
-    ) : item.message.role === 'assistant' && ownerId ? (
+    ) : (item.kind === 'streaming' || item.message.role === 'assistant') && ownerId ? (
       <>
         {props.onOpenConversation &&
           durableAssistantConversationLinks(item).map((link) => (
@@ -323,7 +328,9 @@ function DurableConversation(props: AssistantConversationViewProps) {
         {durableAssistantPageLinks(item).map((path) => (
           <AssistantPageLinkRow key={path} path={path} onOpen={navigate} />
         ))}
-        <AssistantSummarySources ownerId={ownerId} conversationId={props.id} item={item} />
+        {item.kind === 'persisted' && (
+          <AssistantSummarySources ownerId={ownerId} conversationId={props.id} item={item} />
+        )}
       </>
     ) : null
 

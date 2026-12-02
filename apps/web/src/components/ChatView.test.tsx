@@ -742,6 +742,53 @@ describe('ChatView items-contract rendering', () => {
     expect(body).toContain('hi…')
   })
 
+  test('a live reply carries its footer, which moves to its saved rows when the reply swaps', async () => {
+    const footer = (item: Extract<RenderItem, { kind: 'persisted' | 'streaming' }>) =>
+      item.kind === 'persisted' && item.message.role === 'human' ? null : (
+        <p data-footer={item.kind}>{`footer:${item.id}`}</p>
+      )
+    const ask: RenderItem = { kind: 'persisted', id: 'h1', message: humanMsg('h1', 'delegate it'), blocks: [] }
+    const live: RenderItem = {
+      kind: 'streaming',
+      id: 'sg-1',
+      agentId: 'a',
+      status: 'streaming',
+      blocks: [{ type: 'text', id: 't', content: 'Delegating' }],
+    }
+    const { dom, root, window } = await renderChatView(
+      <ChatView items={[ask, live]} onSend={() => {}} hideComposer renderMessageFooter={footer} />
+    )
+    const footers = () => [...window.document.querySelectorAll('[data-footer]')].map((node) => node.textContent)
+    expect(footers()).toEqual(['footer:sg-1'])
+    expect(window.document.querySelector('[data-footer="streaming"]')?.parentElement?.textContent).toContain(
+      'Delegating'
+    )
+    const saved: RenderItem = {
+      kind: 'persisted',
+      id: 'sg-1',
+      message: assistantMsg('sg-1', 'Delegating'),
+      blocks: [{ type: 'text', id: 't', content: 'Delegating' }],
+    }
+    await dom.act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={['/squads/ficus/agents?agent=agent-1']}>
+          <PermissionsProvider usePermissions={usePermissionsMock}>
+            <ChatView
+              items={[ask, saved]}
+              onSend={() => {}}
+              hideComposer
+              renderMessageFooter={footer}
+              dependencies={chatViewDependencies}
+            />
+          </PermissionsProvider>
+        </MemoryRouter>
+      )
+    })
+    await flushReact()
+    expect(footers()).toEqual(['footer:sg-1'])
+    expect(window.document.querySelector('[data-footer="persisted"]')).not.toBeNull()
+  })
+
   test('renders persisted assistant message with blocks', async () => {
     const msg = assistantMsg('a1', 'done', {
       content: [{ type: 'text', id: 't1', content: 'assistant reply' }],

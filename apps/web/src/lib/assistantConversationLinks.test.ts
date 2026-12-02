@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { assistantConversationLink } from './assistantConversationLinks'
+import { assistantConversationLink, durableAssistantConversationLinks } from './assistantConversationLinks'
 import type { VoiceTranscriptEntry } from '../voice/types'
 
 const conversation = { agentId: 'manager', squadId: 'squad', label: 'Squad manager' }
@@ -88,4 +88,41 @@ test('persisted Pi receipts open delegates and failed wrapped receipts cannot cr
       )
     )
   ).toBeUndefined()
+})
+
+test('a live reply links each delegation once its tool call finishes, one row per agent', () => {
+  const delegation = (id: string, agentId: string, done: boolean | undefined) => ({
+    type: 'tool_use',
+    id,
+    ...(done === undefined ? {} : { _done: done }),
+    toolCall: {
+      toolCallId: id,
+      toolName: 'delegate_task',
+      args: '{}',
+      isError: false,
+      result: JSON.stringify({ receipt: { conversation: { agentId, label: agentId, kind: 'squad' } } }),
+    },
+  })
+  const reply = (blocks: unknown[]) => ({
+    kind: 'streaming',
+    id: 'sg-1',
+    agentId: 'brain',
+    status: 'streaming',
+    blocks,
+  })
+  // Still running: a partial result never becomes a link, even when it parses.
+  expect(durableAssistantConversationLinks(reply([delegation('c1', 'one', false)]) as never)).toEqual([])
+  const finished = [delegation('c1', 'one', true), delegation('c2', 'one', true), delegation('c3', 'two', false)]
+  expect(durableAssistantConversationLinks(reply(finished) as never)).toEqual([
+    { agentId: 'one', label: 'one', kind: 'squad' },
+  ])
+  // The saved rows carry no _done flag and link the same delegations once each.
+  expect(
+    durableAssistantConversationLinks({
+      kind: 'persisted',
+      id: 'sg-1',
+      message: { role: 'assistant' },
+      blocks: [delegation('c1', 'one', undefined), delegation('c3', 'two', undefined)],
+    } as never).map((link) => link.agentId)
+  ).toEqual(['one', 'two'])
 })

@@ -234,7 +234,11 @@ interface ChatViewProps {
   inputStorageKey?: string
   /** Squad ID for permissions, file mentions, and staging images before an agent exists. */
   squadId?: string
-  renderMessageFooter?: (item: Extract<RenderItem, { kind: 'persisted' }>) => React.ReactNode
+  /**
+   * Content under a saved message or a live reply (streaming, or done but not yet swapped to its saved
+   * rows), after all of its rows. A live reply's footer moves to its saved rows when the reply swaps.
+   */
+  renderMessageFooter?: (item: Extract<RenderItem, { kind: 'persisted' | 'streaming' }>) => React.ReactNode
   /**
    * Content that starts the transcript, before the first message (e.g. an expandable archive of an
    * earlier conversation). It scrolls with the messages and shows once no older pages remain, so it
@@ -2662,6 +2666,7 @@ export function ChatView({
                     )
                   )}
                   <NavigateButtons navigations={extractNavigationToolCalls(item.blocks)} />
+                  {renderMessageFooter?.(item)}
                 </div>
               )
             }

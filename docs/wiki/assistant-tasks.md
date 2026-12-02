@@ -226,7 +226,12 @@ Routine progress (`working` or `waiting` on a tracked task) is not forwarded: it
 Assistant for a summary, in text or Realtime. It is marked processed as it arrives, so neither the
 forwarding outbox nor the Realtime mailbox retries it, and its unread (`seen_at`) state is unchanged.
 The conversation shows it at its time as a compact chip, one per task between two transcript rows,
-showing the latest update with a one-line preview and expanding to each report. `needs-input`,
+showing the latest update with a one-line preview and expanding to each report. A reply that is
+still live (streaming, or finished but not yet swapped to its saved rows) counts as a transcript
+row: it takes the time of the row before it and wins the tie, so progress reported since the prompt
+sits under the reply, never between the prompt and the reply. A live reply also shows each
+delegated task's "View task" row once that tool call finishes; summary sources come from saved rows
+only, and every row moves to the saved reply when it swaps. `needs-input`,
 `completed`, `failed`, `cancelled`, untracked, and status-less updates are still forwarded. A
 forwarded update names the task's routine updates since its last forwarded one (count, latest
 preview, and IDs for `read_task_update`); `list_task_updates` lists any conversation update.

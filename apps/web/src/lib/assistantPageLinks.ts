@@ -1,6 +1,6 @@
-import type { RenderItem } from '@ficus/client-core'
 import { navItems } from '../components/navModel'
 import { ALL_SECTIONS } from '../components/settings/settingsSections'
+import { finishedToolCalls, type AssistantReplyItem } from './assistantConversationLinks'
 import { SQUAD_SETTINGS_SECTIONS, SQUAD_TABS, resolveSquadSettingsSection } from './squadNavigation'
 
 export type AppPathKind = 'page' | 'squad' | 'work-stream' | 'settings' | 'conversation'
@@ -15,12 +15,12 @@ export interface AppPathDescription {
 /**
  * Pages the Assistant offered with `navigate` (`prompt: true`). Offers are links the user chooses to
  * follow; `prompt: false` navigations already happened and are not repeated. Only app-relative
- * paths are accepted.
+ * paths are accepted. A live reply offers each page once its `navigate` call finishes.
  */
-export function durableAssistantPageLinks(item: Extract<RenderItem, { kind: 'persisted' }>): string[] {
+export function durableAssistantPageLinks(item: AssistantReplyItem): string[] {
   const paths = new Set<string>()
-  for (const block of item.blocks) {
-    if (block.type !== 'tool_use' || block.toolCall.toolName !== 'navigate' || block.toolCall.isError) continue
+  for (const block of finishedToolCalls(item)) {
+    if (block.toolCall.toolName !== 'navigate' || block.toolCall.isError) continue
     try {
       const args = JSON.parse(block.toolCall.args) as { path?: unknown; prompt?: unknown }
       if (args.prompt === true && typeof args.path === 'string' && /^\/(?!\/)/.test(args.path)) paths.add(args.path)

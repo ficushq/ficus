@@ -79,12 +79,23 @@ export function assistantConversationLink(entry: VoiceTranscriptEntry): Assistan
   }
 }
 
-export function durableAssistantConversationLinks(
-  item: Extract<RenderItem, { kind: 'persisted' }>
-): AssistantConversationLink[] {
+/** A transcript reply: saved, or still live (streaming, or done but not yet swapped to its saved rows). */
+export type AssistantReplyItem = Extract<RenderItem, { kind: 'persisted' | 'streaming' }>
+
+/** A reply's tool calls that have finished: a live reply's unfinished call has no final result yet. */
+export function finishedToolCalls(item: AssistantReplyItem) {
+  return item.blocks.flatMap((block) =>
+    block.type === 'tool_use' && !('_done' in block && block._done === false) ? [block] : []
+  )
+}
+
+/**
+ * Every delegated conversation an Assistant reply's tool calls link to, one per agent. A live reply
+ * links each one as soon as its tool call finishes.
+ */
+export function durableAssistantConversationLinks(item: AssistantReplyItem): AssistantConversationLink[] {
   const links = new Map<string, AssistantConversationLink>()
-  for (const block of item.blocks) {
-    if (block.type !== 'tool_use') continue
+  for (const block of finishedToolCalls(item)) {
     const tool = block.toolCall
     const link = assistantConversationLink({
       role: 'tool',
