@@ -10,6 +10,8 @@ import { Agent } from '../../entities/Agent'
 import { AgentType } from '../../entities/AgentType'
 import * as questionsModule from '../agents/questions'
 import * as waitsModule from '../work-streams/waits'
+import * as assistantReadModule from '../assistant-activity/read'
+import { pushAlertText, pushEventType } from '@ficus/shared/push-relay'
 
 const spies: Array<{ mockRestore: () => void }> = []
 
@@ -22,9 +24,12 @@ describe('notification event builders', () => {
   const originalAppUrl = process.env.APP_URL
   // No configured type names unless a test sets them: labels title-case the type id.
   let typeNames: Record<string, string> = {}
+  let taskLabel: ReturnType<typeof spyOn<typeof assistantReadModule, 'assistantTaskLabel'>>
 
   beforeEach(() => {
     typeNames = {}
+    // No Assistant task resolves unless a test says so; the builder never reaches the database here.
+    taskLabel = track(spyOn(assistantReadModule, 'assistantTaskLabel').mockResolvedValue(null))
     track(
       spyOn(AgentType, 'find').mockImplementation(async (id: string) =>
         typeNames[id] ? ({ id, name: typeNames[id] } as any) : null
@@ -364,7 +369,13 @@ describe('notification event builders', () => {
     })
   })
 
-  test('links saved Assistant updates to the conversation without exposing content or the sender', async () => {
+  /** Everything an alert can show when previews are off: the event minus its preview-only source. */
+  function withoutPreviewSource(event: Awaited<ReturnType<typeof buildNotificationEvent>>) {
+    const { pushSource: _previewOnly, ...rest } = event!
+    return JSON.stringify(rest)
+  }
+
+  test('links saved Assistant updates to the conversation; the update text is preview-only', async () => {
     process.env.APP_URL = 'https://ficus.example/app'
     const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
     track(
@@ -393,19 +404,29 @@ describe('notification event builders', () => {
       },
       title: 'Assistant update',
       body: 'A task has an update. Open Assistant to view it.',
+      // No task to name: a generic title over the update text.
+      pushSource: {
+        title: 'Assistant update',
+        body: 'The API key is sk-not-really; deployment finished.',
+        subtitle: 'Assistant',
+      },
       url: `https://ficus.example/app/?chat=open&assistantConversation=${conversationId}`,
       timestamp: expect.any(Date),
     })
-    expect(JSON.stringify(event)).not.toContain('sk-not-really')
+    expect(taskLabel).not.toHaveBeenCalled()
+    expect(withoutPreviewSource(event)).not.toContain('sk-not-really')
+    expect(JSON.stringify(event)).not.toContain('Secret subject')
     expect(event?.agentId).toBeUndefined()
+    // No squad: external channels (Discord, Slack, Telegram) never receive Assistant updates.
     expect(event?.squadId).toBeUndefined()
   })
 
-  test('needs-input, completed and failed Assistant pushes name the conversation, task and update, never the text', async () => {
+  test('with previews on, Assistant pushes show the task name and update text; with previews off, only generic text', async () => {
     process.env.APP_URL = 'https://ficus.example'
     const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
     const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
     const messageId = '0f8fad5b-d9cb-469f-a165-70867728950e'
+    taskLabel.mockResolvedValue('Refund order 4417')
     for (const status of ['needs-input', 'completed', 'failed'] as const) {
       const find = spyOn(InboxMessage, 'find').mockResolvedValue({
         id: messageId,
@@ -414,7 +435,7 @@ describe('notification event builders', () => {
         senderType: 'agent',
         senderId: 'a1',
         subject: 'Private subject',
-        content: 'Should I refund order 4417 to the card ending 0042?',
+        content: 'Should I **refund** order 4417 to the card ending 0042?',
         metadata: { sender: { squadId: 's1' }, inReplyTo: 'r1', assistantTaskStatus: status },
       } as any)
       try {
@@ -426,6 +447,8 @@ describe('notification event builders', () => {
           assistantPush: true,
           assistantTaskId: taskId,
         })
+        // The label lookup is scoped to this conversation, so another conversation's task cannot name it.
+        expect(taskLabel).toHaveBeenLastCalledWith(conversationId, taskId)
         expect(event).toMatchObject({
           messageId,
           assistantDestination: {
@@ -439,12 +462,78 @@ describe('notification event builders', () => {
           // Older app builds keep using the conversation URL.
           url: `https://ficus.example/?chat=open&assistantConversation=${conversationId}`,
         })
-        const serialized = JSON.stringify(event)
+        // Previews on: the shared presentation every push channel sends names the task and the update.
+        expect(pushPreview(event!)).toEqual({
+          title: 'Refund order 4417',
+          body: 'Should I refund order 4417 to the card ending 0042?',
+          subtitle: 'Assistant',
+        })
+        // Previews off: channels build the alert without the preview, which stays generic.
+        expect(pushAlertText({ eventType: pushEventType(event!.type) })).toEqual({
+          title: 'New inbox message',
+          body: 'Open Ficus to see details.',
+        })
+        const serialized = withoutPreviewSource(event)
         for (const text of ['refund', '4417', '0042', 'Private subject']) expect(serialized).not.toContain(text)
+        expect(JSON.stringify(event)).not.toContain('Private subject')
       } finally {
         find.mockRestore()
       }
     }
+  })
+
+  test('an Assistant task that does not resolve falls back to a generic title over the update text', async () => {
+    const conversationId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
+    const taskId = '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b'
+    const content = 'Deploy finished.'
+    track(
+      spyOn(InboxMessage, 'find').mockResolvedValue({
+        id: 'm-update',
+        recipientType: 'voice_assistant',
+        recipientId: `assistant:${conversationId}`,
+        senderType: 'agent',
+        senderId: 'a1',
+        subject: '',
+        content,
+        metadata: {},
+      } as any)
+    )
+    const build = () =>
+      buildNotificationEvent('inbox.messageReceived', { messageId: 'm-update', assistantTaskId: taskId })
+
+    // Missing, from another conversation, or an unreadable store: never another task's name.
+    for (const outcome of ['missing', 'error'] as const) {
+      if (outcome === 'missing') taskLabel.mockResolvedValueOnce(null)
+      else taskLabel.mockRejectedValueOnce(new Error('database unavailable'))
+      const event = await build()
+      expect(event?.assistantDestination).toEqual({
+        destination: 'assistant',
+        destinationVersion: 1,
+        assistantConversationId: conversationId,
+        assistantTaskId: taskId,
+      })
+      expect(pushPreview(event!)).toEqual({ title: 'Assistant update', body: content, subtitle: 'Assistant' })
+    }
+
+    // An update with no text keeps the generic body rather than an empty alert.
+    taskLabel.mockResolvedValueOnce('Ship the release')
+    track(
+      spyOn(InboxMessage, 'find').mockResolvedValue({
+        id: 'm-empty',
+        recipientType: 'voice_assistant',
+        recipientId: `assistant:${conversationId}`,
+        senderType: 'agent',
+        senderId: 'a1',
+        subject: '',
+        content: '  ',
+        metadata: {},
+      } as any)
+    )
+    expect(pushPreview((await build())!)).toEqual({
+      title: 'Ship the release',
+      body: 'A task has an update. Open Assistant to view it.',
+      subtitle: 'Assistant',
+    })
   })
 
   test('the Assistant task falls back to server-owned metadata and ignores a malformed task id', async () => {
@@ -470,12 +559,15 @@ describe('notification event builders', () => {
       assistantConversationId: conversationId,
       assistantTaskId: taskId,
     })
+    expect(taskLabel).toHaveBeenLastCalledWith(conversationId, taskId)
     spies.pop()?.mockRestore()
     track(spyOn(InboxMessage, 'find').mockResolvedValueOnce(message({ assistantTaskId: 'not a task' })))
     expect(
       (await buildNotificationEvent('inbox.messageReceived', { messageId: 'm-system', assistantTaskId: 'nope' }))
         ?.assistantDestination
     ).toEqual({ destination: 'assistant', destinationVersion: 1, assistantConversationId: conversationId })
+    // A malformed id is never looked up.
+    expect(taskLabel).toHaveBeenCalledTimes(1)
   })
 
   test('inbox pushes outside saved Assistant conversations carry no Assistant destination', async () => {
