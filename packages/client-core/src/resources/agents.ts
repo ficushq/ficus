@@ -300,8 +300,8 @@ export function agentsResource(t: Transport) {
      * Edit the caller's latest message: stops its reply if it is still running, hides the original
      * and its reply, and answers the edited text in a new turn. Queued messages are untouched.
      * `imageIds` is the edited message's full image set (kept originals plus new uploads).
-     * Refusals throw with the API's `code`: `not_editable`, `not_sender`, `edit_in_progress`,
-     * `stop_timeout` or `agent_busy`.
+     * Refusals throw with the API's `code`: `not_editable`, `not_sender`, `agent_dormant` (a new
+     * message wakes the agent; an edit does not), `edit_in_progress`, `stop_timeout` or `agent_busy`.
      */
     editMessage: (agentId: string, messageId: string, edit: MessageEditRequest): Promise<MessageEditResponse> =>
       t.request(`/agents/${agentId}/messages/${messageId}/edit`, { method: 'POST', body: edit }),

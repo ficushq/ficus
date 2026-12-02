@@ -454,7 +454,7 @@ export function AgentChat({
       onCancelQueue={inputDisabled ? undefined : conv.cancelAllPending}
       onSendQueuedNow={inputDisabled ? undefined : conv.sendQueuedNow}
       onUpdatePendingMessage={inputDisabled ? undefined : conv.updatePendingMessage}
-      editableMessageIdFor={conv.editableMessageIdFor}
+      editableMessageIdFor={(userId) => conv.editableMessageIdFor(userId, agent?.status)}
       onEditMessage={inputDisabled || isReview || readOnly ? undefined : handleEditMessage}
       onLoadOlder={conv.fetchOlder}
       hasOlderMessages={conv.hasOlder}

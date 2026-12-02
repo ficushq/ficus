@@ -38,12 +38,13 @@ type DbExecutor = typeof db | DbTransaction
 export const MESSAGE_EDIT_IN_PROGRESS_MS = 60_000
 
 export type MessageEditErrorCode =
-  'not_found' | 'not_sender' | 'not_editable' | 'edit_in_progress' | 'stop_timeout' | 'agent_busy'
+  'not_found' | 'not_sender' | 'not_editable' | 'agent_dormant' | 'edit_in_progress' | 'stop_timeout' | 'agent_busy'
 
 const STATUS: Record<MessageEditErrorCode, 400 | 403 | 404 | 409 | 503> = {
   not_found: 404,
   not_sender: 403,
   not_editable: 409,
+  agent_dormant: 409,
   edit_in_progress: 409,
   stop_timeout: 503,
   agent_busy: 409,
@@ -301,7 +302,7 @@ async function acceptedEdit(
 
 /**
  * Refuse now what the new turn's acceptance would refuse later, after the reply was stopped: a paused
- * work stream, an agent that is going dormant or gone, a client ID already used for something else,
+ * work stream, an agent that is dormant, going dormant or gone, a client ID already used for something else,
  * and images the person may not attach. The images are claimed (bound to this agent) for real, which
  * the new turn's acceptance repeats; a claim that outlives a refused edit stays claimable by its sender.
  */
@@ -311,8 +312,9 @@ async function refuseUnacceptableEdit(
   input: EditLatestMessageInput,
   attachmentScope: AttachmentScope | undefined
 ): Promise<void> {
-  // queueExecutionInTransaction refuses each of these; the edit passes no dormancy episode, so a
-  // dormant agent is refused as well.
+  // queueExecutionInTransaction refuses each of these. The edit passes no dormancy episode, so it
+  // would refuse a dormant agent too, but only after the reply was stopped and with a message that
+  // does not say what to do. An edit never wakes the agent; a new message does.
   const pausedStreamId = await pausedWorkStreamForAgent(agent.id, tx)
   if (pausedStreamId) throw new WorkStreamPausedError(pausedStreamId)
   const [lifecycle] = await tx
@@ -321,7 +323,12 @@ async function refuseUnacceptableEdit(
     .where(eq(agents.id, agent.id))
     .limit(1)
   if (!lifecycle || lifecycle.status === 'terminated') throw new AgentTerminatedError(agent.id)
-  if (lifecycle.pendingDormancyAt || lifecycle.status === 'dormant') throw new AgentTargetUnavailableError(agent.id)
+  if (lifecycle.status === 'dormant')
+    throw new MessageEditError(
+      'agent_dormant',
+      "This agent is dormant, so its messages can't be edited. Send a new message to wake it."
+    )
+  if (lifecycle.pendingDormancyAt) throw new AgentTargetUnavailableError(agent.id)
 
   // A retry of an accepted edit of this message was answered before this. Any other earlier use of the
   // client ID would be a conflict (different request) or a replay of something that is not this edit.

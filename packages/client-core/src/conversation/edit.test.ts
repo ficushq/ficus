@@ -54,9 +54,20 @@ function turn(text: string, userId = me) {
 describe('editableMessageId', () => {
   test('is the latest message the user sent, with its reply', () => {
     const history = [...turn('first'), ...turn('second')]
-    expect(editableMessageId(history, me)).toBe('human-second')
+    expect(editableMessageId(history, me, 'idle')).toBe('human-second')
     // History order does not matter.
-    expect(editableMessageId([...history].reverse(), me)).toBe('human-second')
+    expect(editableMessageId([...history].reverse(), me, 'idle')).toBe('human-second')
+  })
+
+  test('is offered while the agent is live, and not while it is dormant, terminated or not yet known', () => {
+    const history = turn('only')
+    for (const status of ['idle', 'active', 'waiting-input', 'compacting', 'resetting'] as const)
+      expect(editableMessageId(history, me, status)).toBe('human-only')
+    // The server refuses an edit to a dormant agent: a new message wakes it, an edit does not.
+    expect(editableMessageId(history, me, 'dormant')).toBeNull()
+    expect(editableMessageId(history, me, 'terminated')).toBeNull()
+    expect(editableMessageId(history, me, undefined)).toBeNull()
+    expect(editableMessageId(history, me, null)).toBeNull()
   })
 
   test('ignores queued messages behind it', () => {
@@ -69,7 +80,7 @@ describe('editableMessageId', () => {
         queued: true,
       }
     )
-    expect(editableMessageId([...turn('first'), queued], me)).toBe('human-first')
+    expect(editableMessageId([...turn('first'), queued], me, 'idle')).toBe('human-first')
   })
 
   test('is nothing while the latest message has not reached the agent', () => {
@@ -83,22 +94,22 @@ describe('editableMessageId', () => {
         queued: false,
       }
     )
-    expect(editableMessageId([...first, opening], me)).toBeNull()
+    expect(editableMessageId([...first, opening], me, 'idle')).toBeNull()
   })
 
   test('is nothing for another person\u2019s latest message or without a user', () => {
-    expect(editableMessageId(turn('theirs', 'user-other'), me)).toBeNull()
-    expect(editableMessageId(turn('mine'), null)).toBeNull()
+    expect(editableMessageId(turn('theirs', 'user-other'), me, 'idle')).toBeNull()
+    expect(editableMessageId(turn('mine'), null, 'idle')).toBeNull()
   })
 
   test('is nothing once other input followed it', () => {
     const first = turn('first')
     const inbox = message('human', 'inbox delivery', { source: 'inbox', consumedAt: new Date().toISOString() })
-    expect(editableMessageId([...first, inbox], me)).toBeNull()
+    expect(editableMessageId([...first, inbox], me, 'idle')).toBeNull()
     const second = turn('second')
     const notice = message('assistant', '[System] Session history reset.', { isSystem: true })
-    expect(editableMessageId([...first, ...second, notice], me)).toBeNull()
-    expect(editableMessageId([...first, ...second], me)).toBe('human-second')
+    expect(editableMessageId([...first, ...second, notice], me, 'idle')).toBeNull()
+    expect(editableMessageId([...first, ...second], me, 'idle')).toBe('human-second')
   })
 
   test('counts the stop notice of its reply as part of the reply', () => {
@@ -106,7 +117,7 @@ describe('editableMessageId', () => {
     const notice = message('assistant', '[System] Agent was interrupted.', {
       systemMessageKey: `interrupted:${reply!.metadata!.streamGroupId!.replace(/1$/, '')}1`,
     })
-    expect(editableMessageId([question!, reply!, notice], me)).toBe('human-question')
+    expect(editableMessageId([question!, reply!, notice], me, 'idle')).toBe('human-question')
   })
 
   test('is nothing when it reached the agent in one delivery with another message', () => {
@@ -115,7 +126,7 @@ describe('editableMessageId', () => {
       ...mine!.metadata,
       sender: { userId: 'user-other', name: 'Other' },
     })
-    expect(editableMessageId([mine!, theirs, reply!], me)).toBeNull()
+    expect(editableMessageId([mine!, theirs, reply!], me, 'idle')).toBeNull()
   })
 
   test('is editable when it was sent during a running turn and delivered later', () => {
@@ -138,7 +149,9 @@ describe('editableMessageId', () => {
       executionId: 'exec-first',
       streamGroupId: 'exec-first:session:entry-early:1',
     })
-    expect(editableMessageId([first!, firstReply!, sentEarly, lateReplyRow, answer], me)).toBe('human-sent early')
+    expect(editableMessageId([first!, firstReply!, sentEarly, lateReplyRow, answer], me, 'idle')).toBe(
+      'human-sent early'
+    )
   })
 
   test('skips replaced rows, so the edited message becomes editable again', () => {
@@ -148,8 +161,8 @@ describe('editableMessageId', () => {
       metadata: { ...row.metadata, replacedAt: new Date().toISOString() },
     }))
     expect(isReplacedMessage(replaced[0]!)).toBe(true)
-    expect(editableMessageId([...turn('first'), ...replaced], me)).toBe('human-first')
-    expect(editableMessageId([...replaced, ...turn('edited')], me)).toBe('human-edited')
+    expect(editableMessageId([...turn('first'), ...replaced], me, 'idle')).toBe('human-first')
+    expect(editableMessageId([...replaced, ...turn('edited')], me, 'idle')).toBe('human-edited')
   })
 })
 

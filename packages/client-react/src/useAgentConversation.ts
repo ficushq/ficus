@@ -15,6 +15,7 @@ import {
   type StreamStatus,
 } from '@ficus/client-core'
 import type {
+  AgentStatus,
   AssistantRoutingSend,
   ChatScope,
   DeliveryMode,
@@ -119,9 +120,13 @@ export interface UseAgentConversationResult {
   sendQueuedNow: () => Promise<void>
   /**
    * The message `userId` may edit: their latest message the agent has received, when only the
-   * agent's reply followed it. Null when nothing is editable.
+   * agent's reply followed it. Null when nothing is editable, including while `agentStatus` (the
+   * agent's status as the app knows it) is unknown, dormant or terminated.
    */
-  editableMessageIdFor: (userId: string | null | undefined) => string | null
+  editableMessageIdFor: (
+    userId: string | null | undefined,
+    agentStatus: AgentStatus | null | undefined
+  ) => string | null
   /**
    * Edit that message. On success the original and its reply leave the conversation (including
    * anything of the reply still streaming) and the edited message takes their place. Rejects with
@@ -915,7 +920,8 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
   }, [queriedMessages, liveMessages, sendQueueStates, locallyReplaced, resolvedAgentId])
   const history = useMemo(() => groupPersisted(persistedMessages), [persistedMessages])
   const editableMessageIdFor = useCallback(
-    (userId: string | null | undefined) => findEditableMessageId(persistedMessages, userId),
+    (userId: string | null | undefined, agentStatus: AgentStatus | null | undefined) =>
+      findEditableMessageId(persistedMessages, userId, agentStatus),
     [persistedMessages]
   )
   // A reply an edit replaced must not stay on screen, or come back from a stream replay: retire its

@@ -4981,9 +4981,13 @@ describe('editing the latest message', () => {
     const { result } = await renderHook(() => useAgentConversation({ agentId: 'a1' }), {
       wrapper: wrap(mock.client),
     })
-    await waitFor(() => expect(result.current.editableMessageIdFor(me)).toBe(original.id))
-    expect(result.current.editableMessageIdFor('someone-else')).toBeNull()
-    expect(result.current.editableMessageIdFor(null)).toBeNull()
+    await waitFor(() => expect(result.current.editableMessageIdFor(me, 'idle')).toBe(original.id))
+    expect(result.current.editableMessageIdFor('someone-else', 'idle')).toBeNull()
+    expect(result.current.editableMessageIdFor(null, 'idle')).toBeNull()
+    // A dormant agent is woken by a new message, not an edit, so nothing is offered then.
+    expect(result.current.editableMessageIdFor(me, 'dormant')).toBeNull()
+    expect(result.current.editableMessageIdFor(me, 'terminated')).toBeNull()
+    expect(result.current.editableMessageIdFor(me, undefined)).toBeNull()
   })
 
   test('replaces the original and its reply, including what is still streaming, and replay cannot bring it back', async () => {
