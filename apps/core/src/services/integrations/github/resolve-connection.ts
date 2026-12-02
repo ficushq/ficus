@@ -209,3 +209,26 @@ export async function resolveInstanceGitHubConnection(connectionId?: string) {
   const credential = await instanceGitHubCredential(connection.credentialRef)
   return credential ? { connection, credential } : undefined
 }
+
+/**
+ * Whether the squad has a GitHub account assigned at all, in any state: pending, unhealthy,
+ * awaiting reauthorization or disabled all count. Used only to decide that a squad has no GitHub
+ * (so pull request flows deliver by local merge); an account that is merely unusable right now
+ * must not change a stream's delivery policy. Never returns credentials.
+ */
+export async function hasGitHubAssignment(squadId: string): Promise<boolean> {
+  await reconcileSquadIntegration(squadId, 'github')
+  const [row] = await db
+    .select({ id: integrationConnectionAssignments.connectionId })
+    .from(integrationConnectionAssignments)
+    .innerJoin(integrationConnections, eq(integrationConnections.id, integrationConnectionAssignments.connectionId))
+    .where(
+      and(
+        eq(integrationConnectionAssignments.squadId, squadId),
+        eq(integrationConnectionAssignments.providerKey, 'github'),
+        eq(integrationConnections.providerKey, 'github')
+      )
+    )
+    .limit(1)
+  return !!row
+}

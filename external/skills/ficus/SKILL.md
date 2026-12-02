@@ -101,6 +101,7 @@ for rework, and waits at joins. When the graph is finished the flow is
 | `pr-merge`        | The pull request is verified merged; a human merges it           |
 | `pr-auto-merge`   | The squad allows auto-merge, and the merge is verified           |
 | `direct-merge`    | The squad allows it, and the commit is in the remote base branch |
+| `local-merge`     | The commit is merged into the local base branch (no GitHub)      |
 
 A passing review or green CI is not a merge. A stream that waits on another
 stream's pull request shows a delivery hold until that dependency merges.

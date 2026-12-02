@@ -18,7 +18,7 @@ import {
 } from '../work-streams/wait-scope'
 import { checkWorkflowScope } from './access'
 import { createLogger } from '../../lib/infra/logger'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
@@ -54,6 +54,7 @@ import {
   workStreamFlowRuns,
   workStreamFlowTransitions,
   workflowBindings,
+  workStreamWorktrees,
   executions,
   inbox,
   users,
@@ -73,12 +74,27 @@ import { codeHostingRegistry } from '../integrations/code-hosting'
 import { recordDeliveryVerification } from '../work-streams/delivery-pull-requests'
 import { recordChangeRequestBinding } from '../work-streams/change-request-binding'
 import {
+  completionMetadata,
+  LocalMergeUnprovenError,
+  resolveLocalMergeFallback,
+  squadRepositoryExec,
+  verifyLocalMerge,
+} from './local-merge'
+import {
   assertNoStackedDeliveryHold,
   loadStackedDependencies,
   stackedDependencyNotice,
   WorkStreamStackedDeliveryHoldError,
 } from '../work-streams/dependency-edges'
-import { mayDecideWorkflowGate, resolveBranchChangeRequest, type WorkflowGateFallback } from '@ficus/shared'
+import {
+  describeLocalMergeFallback,
+  effectiveCompletionMode,
+  readLocalMergeFallback,
+  mayDecideWorkflowGate,
+  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  resolveBranchChangeRequest,
+  type WorkflowGateFallback,
+} from '@ficus/shared'
 import { flowWorkerName } from './worker-name'
 import { endedAgentAttempts, stopLeftoversForEndedAttempts } from '../sandbox/leftover-processes'
 
@@ -165,9 +181,29 @@ async function snapshotParticipants(
   return result
 }
 
-export async function attachFlow(tx: DbTx, stream: Stream, source: WorkflowSource) {
+export async function attachFlow(
+  tx: DbTx,
+  stream: Stream,
+  source: WorkflowSource,
+  /**
+   * Whether the squad has a GitHub account (in any state), read before the caller's transaction:
+   * the lookup must not run under the squad lock. Undefined skips local-merge resolution; finish
+   * resolves it later. `setupFoundNoCodeHostRemote` is what repository setup observed for this create.
+   */
+  options: { hasGitHubAccount?: boolean; setupFoundNoCodeHostRemote?: boolean } = {}
+) {
   await checkWorkflowScope(source, stream.squadId, stream.requestingUserId, tx)
   const resolved = await resolveStoredWorkflow(source, tx)
+  const fallback =
+    options.hasGitHubAccount === undefined
+      ? null
+      : ((await resolveLocalMergeFallback(
+          stream.squadId,
+          resolved.definition.completion.mode,
+          stream.metadata,
+          { setupFoundNoCodeHostRemote: options.setupFoundNoCodeHostRemote },
+          { hasGitHubAccount: async () => options.hasGitHubAccount! }
+        )) ?? null)
   const participantSnapshots = await snapshotParticipants(tx, resolved.definition)
   const [run] = await tx
     .insert(workStreamFlowRuns)
@@ -186,7 +222,12 @@ export async function attachFlow(tx: DbTx, stream: Stream, source: WorkflowSourc
     .returning()
   await tx
     .update(workStreams)
-    .set({ metadata: { ...(stream.metadata as object), completion: { mode: resolved.definition.completion.mode } } })
+    .set({
+      metadata: {
+        ...(stream.metadata as object),
+        completion: completionMetadata(stream.metadata, resolved.definition.completion.mode, fallback),
+      },
+    })
     .where(eq(workStreams.id, stream.id))
   return run!
 }
@@ -832,7 +873,13 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       .where(eq(workStreamFlowRuns.workStreamId, id))
     await tx
       .update(workStreams)
-      .set({ metadata: { ...(stream.metadata as object), completion: { mode: state.definition.completion.mode } } })
+      .set({
+        metadata: {
+          ...(stream.metadata as object),
+          // Keeps a recorded local-merge fallback while the flow still completes by pull request.
+          completion: completionMetadata(stream.metadata, state.definition.completion.mode),
+        },
+      })
       .where(eq(workStreams.id, id))
     await dispatchFlow(
       tx,
@@ -989,6 +1036,51 @@ export async function guardFlowMutation(
     )
 }
 
+/** Doubt (a failed lookup) keeps the recorded fallback: never switch policy on an error. */
+async function squadHasGitHubAccount(squadId: string): Promise<boolean> {
+  try {
+    const { hasGitHubAssignment } = await import('../integrations/github/resolve-connection')
+    return await hasGitHubAssignment(squadId)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Prove a local merge for finish. The repository, base branch and worktree come from the ownership
+ * receipt Ficus recorded at setup, never from editable metadata, when the stream has one; metadata
+ * is used only for streams set up by hand.
+ */
+async function proveLocalMerge(id: string, squadId: string, metadata: Record<string, any>) {
+  const git = (metadata.git ?? {}) as Record<string, unknown>
+  const [registered] = await db
+    .select({ ownership: workStreamWorktrees.ownership })
+    .from(workStreamWorktrees)
+    .where(eq(workStreamWorktrees.workStreamId, id))
+  const owned = registered?.ownership
+  const repository = owned?.repository ?? git.repository
+  const baseBranch = owned?.baseBranch ?? git.baseBranch
+  const branch = owned?.branch ?? git.branch
+  if (typeof repository !== 'string' || !repository || typeof baseBranch !== 'string' || !baseBranch.trim())
+    throw new WorkflowError(
+      `Local merge requires git.repository (the source checkout path) and git.baseBranch: record them with ficus workstream set-meta ${id} git.repository <path> and ficus workstream set-meta ${id} git.baseBranch <branch>, then finish again`,
+      409
+    )
+  if (git.commit !== undefined && (typeof git.commit !== 'string' || !/^[a-f0-9]{40}$/.test(git.commit)))
+    throw new WorkflowError('git.commit must be the full 40-character deliverable SHA', 409)
+  const { exec, workspace } = await squadRepositoryExec(squadId)
+  const proof = await verifyLocalMerge(exec, {
+    workspace,
+    repository,
+    baseBranch,
+    ...(typeof git.commit === 'string' ? { commit: git.commit } : {}),
+    ...(typeof branch === 'string' && branch ? { branch } : {}),
+    ...(owned?.worktree ? { worktree: owned.worktree } : {}),
+    ...(typeof git.mergeCommit === 'string' ? { mergeCommit: git.mergeCommit } : {}),
+  })
+  return { proof, repository, baseBranch, mergeCommit: proof.mergeCommit }
+}
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
   let stream = await WorkStream.mustFind(id)
   if (
@@ -1009,8 +1101,48 @@ export async function finishFlow(id: string, version: number, identity: Identity
     throw error
   }
   let deliveredHead: string | undefined
-  const mode = run.state.definition.completion.mode
+  const definitionMode = run.state.definition.completion.mode
   let metadata = stream.metadata as Record<string, any>
+  const mode = effectiveCompletionMode(definitionMode, metadata)
+  const recordCompletion = (completion: Record<string, unknown>) =>
+    db
+      .update(workStreams)
+      .set({
+        metadata: sql`jsonb_set(coalesce(${workStreams.metadata}, '{}'::jsonb), '{completion}', ${JSON.stringify(
+          completion
+        )}::jsonb)`,
+      })
+      .where(eq(workStreams.id, id))
+  if (PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) {
+    // Last chance for a pull request flow that was never resolved (created before local merge
+    // existed, or by an event and never set up) in a squad with no GitHub account at all. It
+    // records the switch and does not finish on this call: the delivery participant was following
+    // pull request instructions until now. A squad with any GitHub account is never converted here.
+    const fallback = await resolveLocalMergeFallback(stream.squadId, mode, metadata)
+    if (fallback) {
+      await recordCompletion(completionMetadata(metadata, definitionMode, fallback))
+      throw new WorkflowError(
+        `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
+        409
+      )
+    }
+  } else if (mode === 'local-merge' && readLocalMergeFallback(metadata)?.reason === 'no-github-connection') {
+    // A GitHub account connected since the fallback: deliver by pull request again, unless the
+    // work is already merged locally, which stays a finished local merge rather than being undone.
+    if (await squadHasGitHubAccount(stream.squadId)) {
+      const merged = await proveLocalMerge(id, stream.squadId, metadata).then(
+        () => true,
+        () => false
+      )
+      if (!merged) {
+        await recordCompletion(completionMetadata(metadata, definitionMode, null))
+        throw new WorkflowError(
+          `A GitHub account is now connected to this squad, so this stream delivers with ${definitionMode} again instead of a local merge. Read the updated delivery instructions with ficus workstream flow ${id}, then finish again.`,
+          409
+        )
+      }
+    }
+  }
   if (mode === 'review-approval' && identity.type !== 'user')
     throw new WorkflowError('A human must approve delivery', 403)
   if (mode === 'pr-review') {
@@ -1021,6 +1153,35 @@ export async function finishFlow(id: string, version: number, identity: Identity
     if (!change) throw new WorkflowError('Could not verify the reviewed pull request through its integration', 409)
     if (!change.merged && !change.closed)
       throw new WorkflowError('Keep this reviewer available until the pull request merges or closes', 409)
+  }
+  if (mode === 'local-merge') {
+    let proven: Awaited<ReturnType<typeof proveLocalMerge>>
+    try {
+      proven = await proveLocalMerge(id, stream.squadId, metadata)
+    } catch (error) {
+      if (error instanceof LocalMergeUnprovenError) throw new WorkflowError(error.message, 409)
+      throw error
+    }
+    deliveredHead = proven.proof.deliveredHead
+    // Record the verified merge, then re-read so the finish permit hashes the stored metadata.
+    await db
+      .update(workStreams)
+      .set({
+        metadata: sql`jsonb_set(coalesce(${workStreams.metadata}, '{}'::jsonb), '{delivery}', coalesce(${workStreams.metadata}->'delivery', '{}'::jsonb) || ${JSON.stringify(
+          {
+            localMerge: {
+              repository: proven.repository,
+              baseBranch: proven.baseBranch,
+              commit: proven.proof.commit,
+              ...(proven.mergeCommit ? { mergeCommit: proven.mergeCommit } : {}),
+              baseHead: proven.proof.baseHead,
+              verifiedAt: new Date().toISOString(),
+            },
+          }
+        )}::jsonb)`,
+      })
+      .where(eq(workStreams.id, id))
+    stream = await WorkStream.mustFind(id)
   }
   if (['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)

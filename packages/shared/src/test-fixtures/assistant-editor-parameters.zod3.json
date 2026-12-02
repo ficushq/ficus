@@ -1973,6 +1973,7 @@
                         "pr-merge",
                         "pr-auto-merge",
                         "direct-merge",
+                        "local-merge",
                         "review-approval"
                       ]
                     },

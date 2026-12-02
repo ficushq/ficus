@@ -5,6 +5,7 @@ import type { AssistantRoutingCorrection, AssistantRoutingHint, AssistantRouting
 import type { QuestionAnswerCardData } from './question-answers'
 import type { WorkflowReviewConsultation } from './workflow-result-revisions'
 import type { WorkStreamAssetAttachment } from './workstream-asset-attachments'
+import type { LocalMergeFallback } from './local-merge'
 export * from './grants'
 // Schema field definition for task type schemas
 export interface SchemaFieldDef {
@@ -1627,6 +1628,7 @@ export const WORK_STREAM_COMPLETION_MODES = [
   'pr-auto-merge',
   'review-approval',
   'direct-merge',
+  'local-merge',
   'deliverable',
 ] as const
 export type WorkStreamCompletionMode = (typeof WORK_STREAM_COMPLETION_MODES)[number]
@@ -1657,7 +1659,12 @@ export interface WorkStreamMetadataReserved {
   sources?: WorkStreamSourceLink[]
   /** Follow-up work or improvements discovered while completing the stream. */
   nextSteps?: string
-  completion?: { mode?: WorkStreamCompletionMode; completedAt?: string }
+  completion?: {
+    mode?: WorkStreamCompletionMode
+    completedAt?: string
+    /** Present when a pull request flow resolved to local-merge because no code host is usable. */
+    localMergeFallback?: LocalMergeFallback
+  }
 }
 
 export interface WorkStreamPrompt {
@@ -1692,6 +1699,8 @@ export interface WorktreeOwnership {
   worktree: string
   directoryIdentity: string
   branch: string
+  /** The base branch chosen at setup; local merge finish and cleanup verify against it. Absent on older receipts. */
+  baseBranch?: string
   /** Exact starting OID and source, when provisioning created a new branch. */
   baseCommit?: string
   baseSource?: 'remote' | 'local'

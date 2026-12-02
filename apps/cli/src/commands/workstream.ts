@@ -863,7 +863,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     )
     .option(
       '--completion-mode <mode>',
-      "Completion mode: 'pr-review' (until PR merge/closure), 'pr-merge' (default), 'pr-auto-merge', 'review-approval', or 'direct-merge'"
+      "Completion mode: 'pr-review' (until PR merge/closure), 'pr-merge' (default), 'pr-auto-merge', 'review-approval', 'direct-merge', or 'local-merge'"
     )
     .action(async (id, options) => {
       try {
@@ -926,8 +926,17 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
         if (options.baseBranch !== undefined) updates.baseBranch = options.baseBranch
         if (options.baseSource !== undefined) updates.baseSource = options.baseSource
 
-        const ws = await apiPatch<WorkStream>(`/api/workstreams/${encodeURIComponent(id)}`, updates)
-        output(ws, `Updated work stream ${workStreamLabel(ws)}`)
+        const ws = await apiPatch<WorkStream & { warnings?: string[] }>(
+          `/api/workstreams/${encodeURIComponent(id)}`,
+          updates
+        )
+        output(
+          ws,
+          [
+            `Updated work stream ${workStreamLabel(ws)}`,
+            ...(ws.warnings ?? []).map((warning) => `Warning: ${warning}`),
+          ].join('\n')
+        )
       } catch (error) {
         outputError(error as Error)
       }

@@ -148,6 +148,7 @@ export async function processWorktreeCleanup(
           deliveredHead: job.deliveredHead,
           repository: registered.ownership.repository,
           squadId: stream.squadId,
+          ...(registered.ownership.baseBranch ? { baseBranch: registered.ownership.baseBranch } : {}),
         },
         exec
       )

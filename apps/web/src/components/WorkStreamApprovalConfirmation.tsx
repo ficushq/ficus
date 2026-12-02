@@ -12,6 +12,7 @@ const APPROVAL_MESSAGES: Record<WorkStreamCompletionMode, string> = {
     'Approving completes this work stream. It does not merge the pull request. If configured and eligible, auto-merge proceeds separately.',
   'review-approval': 'Approving completes this work stream based on review approval.',
   'direct-merge': 'Approving completes this work stream under its direct-merge workflow.',
+  'local-merge': 'Approving completes this work stream under its local-merge workflow.',
 }
 
 export function approvalConfirmationMessage(

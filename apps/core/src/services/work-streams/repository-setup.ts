@@ -1,5 +1,5 @@
 import { posix as path } from 'node:path'
-import type { CreateWorkStreamInput, WorktreeOwnership } from '@ficus/shared'
+import { remoteIsClearlyNotGitHub, type CreateWorkStreamInput, type WorktreeOwnership } from '@ficus/shared'
 import type { CreatePhase, WorkStreamCreateTimer } from './create-timing'
 
 export class RepositorySetupError extends Error {}
@@ -117,14 +117,25 @@ export async function prepareRepository(
   if (!inside(common)) throw new Error('Repository Git storage resolves outside the squad workspace')
   const remote = input.gitRemote ?? 'origin'
   if (!/^[\w][\w.-]*$/.test(remote)) throw new Error('Invalid Git remote name')
-  const remotes = (await git('remote', 'get-url', '--push', '--all', remote)).split('\n')
-  if (remotes.length !== 1) throw new Error('Choose a Git remote with exactly one push URL')
-  const detected = codeHostFromRemote(remotes[0])
-  // get-url applies insteadOf rewrites, so this is the URL fetch will contact.
-  const fetchUrl = await git('remote', 'get-url', remote)
-  const fetchIdentity = codeHostFromRemote(fetchUrl)
-  if (detected && fetchIdentity && detected.repository.toLowerCase() !== fetchIdentity.repository.toLowerCase())
-    throw new Error('Remote fetch and push repositories differ; select a remote targeting one repository')
+  // A repository with no remote, or without the selected one, has nothing to fetch a base from:
+  // it uses a local base automatically. An explicit request for a remote base is still refused.
+  const remoteExists = (await git('remote')).split('\n').includes(remote)
+  if (!remoteExists && input.baseSource === 'remote')
+    throw new Error(`Git remote '${remote}' does not exist; omit baseSource to use a local base`)
+  let detected: { integration: string; repository: string } | undefined
+  let fetchUrl = ''
+  let remotes0 = ''
+  if (remoteExists) {
+    const remotes = (await git('remote', 'get-url', '--push', '--all', remote)).split('\n')
+    if (remotes.length !== 1) throw new Error('Choose a Git remote with exactly one push URL')
+    remotes0 = remotes[0]!
+    detected = codeHostFromRemote(remotes0)
+    // get-url applies insteadOf rewrites, so this is the URL fetch will contact.
+    fetchUrl = await git('remote', 'get-url', remote)
+    const fetchIdentity = codeHostFromRemote(fetchUrl)
+    if (detected && fetchIdentity && detected.repository.toLowerCase() !== fetchIdentity.repository.toLowerCase())
+      throw new Error('Remote fetch and push repositories differ; select a remote targeting one repository')
+  }
   const explicit = metadata.codeHost as { integration?: string; repository?: string } | undefined
   if (
     explicit &&
@@ -134,9 +145,11 @@ export async function prepareRepository(
   ) {
     throw new Error('Code-host metadata does not match the selected Git remote')
   }
-  const baseSource = input.baseSource ?? 'remote'
-  if (baseSource === 'local' && !input.baseBranch) throw new Error('Local base requires an explicit baseBranch')
+  const baseSource = input.baseSource ?? (remoteExists ? 'remote' : 'local')
+  if (baseSource === 'local' && !input.baseBranch && remoteExists)
+    throw new Error('Local base requires an explicit baseBranch')
   let base = input.baseBranch
+  if (!base && !remoteExists) base = await localDefaultBase(git)
   if (!base) {
     try {
       const head = await git('symbolic-ref', `refs/remotes/${remote}/HEAD`)
@@ -149,7 +162,15 @@ export async function prepareRepository(
   const branch = input.branch ?? `work/${key}`
   await git('check-ref-format', '--branch', branch)
   if (branch === base || branch.startsWith('-')) throw new Error('Worktree branch must differ from the base branch')
-  const requestedTarget = path.resolve(root, input.worktree ?? `worktrees/${key}`)
+  // When the workspace root is itself the repository (often the user's own working copy), Ficus's
+  // .ficus directory sits inside it. Keep it out of commits and status through the repository's
+  // local exclude file, never the tracked .gitignore, and put default worktrees there.
+  const workspaceIsRepository = repo === root
+  if (workspaceIsRepository) await excludeFromRepository(exec, repo, FICUS_DIRECTORY)
+  const requestedTarget = path.resolve(
+    root,
+    input.worktree ?? (workspaceIsRepository ? `${FICUS_DIRECTORY}/worktrees/${key}` : `worktrees/${key}`)
+  )
   if (!inside(requestedTarget) || requestedTarget === root)
     throw new Error('Worktree must be inside the squad workspace')
   const pathExists = async (value: string) =>
@@ -264,6 +285,8 @@ export async function prepareRepository(
         worktree: target,
         directoryIdentity,
         branch,
+        // The base the worktree was set up against: local merge verifies against this, not editable metadata.
+        baseBranch: base,
         ...provisionedBase,
       })
     }
@@ -273,19 +296,83 @@ export async function prepareRepository(
   // Only retain provenance when reattaching the same binding, never attribute an
   // existing branch to a fresh base it was not created from.
   const sameBinding = priorGit.repository === repo && priorGit.worktree === target && priorGit.branch === branch
+  const {
+    remote: _priorRemote,
+    remoteCodeHost: _priorRemoteCodeHost,
+    ...withoutRemote
+  } = sameBinding ? priorGit : priorBindings
   return {
     ...metadata,
     ...(!explicit && detected ? { codeHost: detected } : {}),
     git: {
-      ...(sameBinding ? priorGit : priorBindings),
+      // A repository without the remote records none: nothing may push or verify against it.
+      ...withoutRemote,
       repository: repo,
-      remote,
+      ...(remoteExists ? { remote } : {}),
+      // Recorded only for a remote that is clearly not a code host, so GitHub metadata is unchanged.
+      ...(remoteExists && !detected && remoteIsClearlyNotGitHub(remotes0) ? { remoteCodeHost: 'none' } : {}),
       worktree: target,
       branch,
       baseBranch: base,
       ...provisionedBase,
     },
   }
+}
+
+/** The workspace directory Ficus owns (squad environment, scripts, and default worktrees). */
+export const FICUS_DIRECTORY = '.ficus'
+
+/**
+ * The base for a repository without a remote: the source checkout's current branch, or else its
+ * default branch (init.defaultBranch, then main, then master), whichever has a commit.
+ */
+async function localDefaultBase(git: (...args: string[]) => Promise<string>): Promise<string> {
+  const hasCommit = async (branch: string) => {
+    try {
+      await git('rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`)
+      return true
+    } catch {
+      return false
+    }
+  }
+  let current: string | undefined
+  try {
+    current = (await git('symbolic-ref', '--quiet', '--short', 'HEAD')) || undefined
+  } catch {
+    current = undefined // Detached HEAD: fall back to the default branch.
+  }
+  if (current && (await hasCommit(current))) return current
+  let configured: string | undefined
+  try {
+    configured = (await git('config', '--get', 'init.defaultBranch')) || undefined
+  } catch {
+    configured = undefined
+  }
+  for (const candidate of [configured, 'main', 'master'])
+    if (candidate && (await hasCommit(candidate))) return candidate
+  throw new Error(
+    current
+      ? `The repository has no remote and its current branch '${current}' has no commits yet; commit first or provide baseBranch / --base-branch`
+      : 'The repository has no remote and no local default branch with commits; provide baseBranch / --base-branch'
+  )
+}
+
+/**
+ * Add `/<entry>/` to the repository's local exclude file (.git/info/exclude), once. Local to this
+ * clone, never committed, and never the tracked .gitignore.
+ */
+export async function excludeFromRepository(exec: RepositoryExec, repo: string, entry: string): Promise<void> {
+  const file = (
+    await exec(['git', '-C', repo, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'])
+  ).trim()
+  await exec([
+    'sh',
+    '-c',
+    'f=$1; line=$2; mkdir -p -- "$(dirname -- "$f")" && touch -- "$f" && { grep -qxF -- "$line" "$f" || { if [ -s "$f" ] && [ "$(tail -c 1 -- "$f")" != "" ]; then printf "\\n" >> "$f"; fi; printf "%s\\n" "$line" >> "$f"; }; }',
+    'ficus-exclude',
+    file,
+    `/${entry}/`,
+  ])
 }
 
 /** Which create phase a repository-setup command belongs to (see create-timing.ts). */

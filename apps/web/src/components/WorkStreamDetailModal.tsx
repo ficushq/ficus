@@ -128,6 +128,7 @@ export const WS_COMPLETION_MODE_BADGE_COLORS: Record<WorkStream['completionMode'
   'pr-auto-merge': 'accent-3',
   'review-approval': 'accent-4',
   'direct-merge': 'accent-5',
+  'local-merge': 'accent-5',
   deliverable: 'neutral',
 }
 
@@ -137,6 +138,7 @@ export const WS_COMPLETION_MODE_LABELS: Record<WorkStream['completionMode'], str
   'pr-auto-merge': 'PR (auto-merge)',
   'review-approval': 'review-approval',
   'direct-merge': 'direct-merge',
+  'local-merge': 'Local merge',
   deliverable: 'Deliverable',
 }
 

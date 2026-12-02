@@ -74,6 +74,7 @@ import {
   type Attention,
 } from '@ficus/shared'
 import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } from '@ficus/shared'
+import { localMergeFallbackWarnings } from '@ficus/shared'
 import {
   WorkStream,
   SquadArchivedError,
@@ -1174,7 +1175,10 @@ export const workStreamsRouter = new Hono()
       const { workflowSourceWarnings, withWarnings } = await import('../services/workflows/decision-step-warnings')
       const body = {
         ...stream.toJson(),
-        ...withWarnings(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+        ...withWarnings([
+          ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+          ...localMergeFallbackWarnings(stream.metadata),
+        ]),
         ...(identity.type === 'agent' ? { observing: await isObservingWorkStream(stream.id, identity.agentId) } : {}),
       }
       timing.add('respond', timing.now() - respondStarted)
@@ -1198,7 +1202,12 @@ export const workStreamsRouter = new Hono()
         return c.json(
           {
             ...existing.toJson(),
-            ...(replayedKey ? withWarnings(input.workflow ? await workflowSourceWarnings(input.workflow) : []) : {}),
+            ...(replayedKey
+              ? withWarnings([
+                  ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
+                  ...localMergeFallbackWarnings(existing.metadata),
+                ])
+              : {}),
             ...(replayedKey ? { reusedFromIdempotencyKey: true } : { reusedFromEvent: true }),
             ...(identity.type === 'agent'
               ? { observing: await isObservingWorkStream(existing.id, identity.agentId) }
@@ -1577,8 +1586,14 @@ export const workStreamsRouter = new Hono()
     }
 
     try {
+      const fallbackBefore = localMergeFallbackWarnings(existing.metadata)
       await existing.update(input, { actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined) })
-      return c.json(existing.toJson())
+      // Repository setup can switch a pull request flow to local merge; say so, as create does.
+      const fallbackAfter = input.repository ? localMergeFallbackWarnings(existing.metadata) : []
+      return c.json({
+        ...existing.toJson(),
+        ...(fallbackAfter.length && fallbackAfter.join() !== fallbackBefore.join() ? { warnings: fallbackAfter } : {}),
+      })
     } catch (error) {
       if (error instanceof WorktreeCleanupConflictError)
         return c.json({ error: error.message, code: 'worktree_cleanup_conflict' }, 409)

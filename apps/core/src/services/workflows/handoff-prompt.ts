@@ -6,6 +6,7 @@ import {
   workflowIncomingAttempts,
   workflowCompletionReviewTargets,
   workflowDecisionRevisionNote,
+  effectiveCompletionMode,
   type WorkflowAttempt,
   type WorkflowRun,
   type WorkflowProducerReviewContext,
@@ -29,6 +30,15 @@ type HandoffStream = {
 /** Reviewers read handoff files inline, so deliverables are attached rather than pasted or only named. */
 const ATTACH_GUIDANCE =
   'Attach the documents your result refers to (design docs, reports, plans, screenshots) by adding --attach <path> to the advance command, once per file (at most 10, 10 MB each); reviewers read them alongside your handoff. An image or file already stored by Ficus (a chat image, chat file or inbox attachment) is attached by ID instead, with no copy: --attach-image IMAGE_ID, --attach-agent-file FILE_ATTACHMENT_ID or --attach-inbox-attachment INBOX_ATTACHMENT_ID. Keep evidence a concise summary that names each attached file; do not paste their contents.'
+
+/**
+ * Step instructions in pull request flows speak of a change request. When the stream resolved to
+ * local merge, say what that means for this step so no agent opens a pull request.
+ */
+export function localMergeStepNotice(mode: WorkflowRun['definition']['completion']['mode'], metadata: unknown): string {
+  if (mode === 'local-merge' || effectiveCompletionMode(mode, metadata) !== 'local-merge') return ''
+  return 'Delivery for this stream: local merge, because no code host is bound. Where these instructions mention a change request or pull request, prepare the committed, reviewed branch for a local merge into its base branch instead; do not push or open a pull request.'
+}
 
 /** The stored files an assignment can read: the stream's inputs and what its incoming attempts attached. */
 export interface AssignmentAssets {
@@ -172,7 +182,8 @@ export function flowMessage(
         : '',
     !seen && stream.handoffMessage ? `Owner's handoff:\n${stream.handoffMessage}` : '',
     reviewContexts?.length ? `Context for the next human review:\n${JSON.stringify(reviewContexts, null, 2)}` : '',
-    flowCapabilityInstructions(run.state, attempt, run.version),
+    localMergeStepNotice(run.state.definition.completion.mode, stream.metadata),
+    flowCapabilityInstructions(run.state, attempt, run.version, stream.metadata),
     !seen && run.state.definition.completion.mode === 'pr-review' ? flowCompletionInstructions('pr-review') : '',
     attempt.branch || activeWorkflowAttempts(run.state).length > 1
       ? 'Parallel work is active in this shared workspace.'

@@ -295,3 +295,24 @@ test('an agent that already has the unchanged brief gets the step without it, an
   expect(rework.split('Support multi-hop routes.')).toHaveLength(2)
   expect(rework).toContain('Rework request:\nSupport multi-hop routes.')
 })
+
+test('step prompts of a pull request flow that resolved to local merge never ask for a pull request', async () => {
+  const { localMergeStepNotice } = await import('./handoff-prompt')
+  const resolved = {
+    completion: {
+      mode: 'local-merge',
+      localMergeFallback: { from: 'pr-merge', reason: 'no-code-host-remote', resolvedAt: '2026-12-02T00:00:00.000Z' },
+    },
+  }
+  expect(localMergeStepNotice('pr-merge', resolved)).toContain('do not push or open a pull request')
+  // GitHub-bound and unresolved streams get no extra text at all.
+  expect(localMergeStepNotice('pr-merge', { completion: { mode: 'pr-merge' } })).toBe('')
+  expect(
+    localMergeStepNotice('pr-merge', {
+      ...resolved,
+      codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 1 } },
+    })
+  ).toBe('')
+  // An explicit local-merge flow has the delivery instructions; its steps need no notice.
+  expect(localMergeStepNotice('local-merge', {})).toBe('')
+})

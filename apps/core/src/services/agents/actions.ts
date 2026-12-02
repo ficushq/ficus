@@ -39,6 +39,7 @@ import type {
   WorkStreamPrompt,
   QuestionData,
 } from '@ficus/shared'
+import { effectiveCompletionMode, type WorkflowCompletion } from '@ficus/shared'
 import { listActionableAgentQuestions } from './questions'
 import { listErrorHaltedAgents, errorHaltReason, ERROR_HALT_QUESTION_IDS } from './resume'
 import { WorkStream } from '../../entities/WorkStream'
@@ -103,7 +104,11 @@ async function listDeliveryGateActions(): Promise<PendingAction[]> {
       )
     )
   const candidates = rows.filter(
-    ({ ws, completionMode }) => !ws.pause && ['pr-merge', 'pr-auto-merge'].includes(completionMode ?? '')
+    ({ ws, completionMode }) =>
+      !ws.pause &&
+      ['pr-merge', 'pr-auto-merge'].includes(completionMode ?? '') &&
+      // A pull request flow that resolved to local merge has no pull request to act on.
+      effectiveCompletionMode(completionMode as WorkflowCompletion['mode'], ws.metadata) === completionMode
   )
   if (candidates.length === 0) return []
   const ids = candidates.map(({ ws }) => ws.id)

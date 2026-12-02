@@ -162,8 +162,29 @@ Fetch, authentication, network, or missing-remote-branch failures stop setup;
 there is no silent fallback to cached refs or local branches. For a deliberate
 local or initiative base, supply `--base-source local --base-branch <local-branch>`
 (API: `baseSource: "local"`). This explicitly pins the local branch without a
-fetch, even if a same-named remote branch exists. Local-only bases that formerly
-relied on implicit fallback now require this explicit choice. Setup does not clone.
+fetch, even if a same-named remote branch exists. Setup does not clone.
+
+**Repositories without a remote.** When the repository has no remote at all, or
+the selected remote (`origin` by default, or `--git-remote`) does not exist, setup
+uses a local base automatically and records `baseSource: local` with no
+`metadata.git.remote`. The base is `--base-branch` when given; otherwise the source
+checkout's current branch, or, when it is detached, its default branch
+(`init.defaultBranch`, then `main`, then `master`), whichever has a commit. Nothing
+is fetched. An explicit `--base-source remote` for a missing remote is refused
+rather than faked, and a repository whose remote exists but cannot be fetched
+still fails as above: there is no silent fallback when a remote exists.
+
+**A workspace that is itself the repository.** A squad created on an existing
+folder (for example on Ficus Desktop in host mode) may be a folder of repositories
+or a repository itself, often the user's own working copy. In the second layout
+pass `--repository .`. Because the default `worktrees/<stream-id>` path would sit
+inside that repository, the default becomes `.ficus/worktrees/<stream-id>`, and
+setup adds `/.ficus/` to the repository's local `.git/info/exclude` once. That
+keeps worktrees and Ficus's own files (the squad environment in `.ficus/`) out of
+commits, merges and `git status`. The tracked `.gitignore` is never edited, nothing
+is committed, and the user's checkout is never switched or reset. A folder of
+repositories keeps the `worktrees/<stream-id>` default beside them and touches no
+exclude file.
 
 GitHub HTTPS and SSH remotes are detected automatically. This records repository
 identity; authentication still uses the squad-authorized integration connection.
@@ -181,7 +202,20 @@ fails; they are never force-deleted. Git fields without `--repository` retain
 their existing metadata-only behavior.
 
 API create/update bodies accept `repository`, `gitRemote`, `worktree`, `branch`,
-`baseBranch`, and `baseSource` (`remote` by default, or `local`) with the same behavior. No schema migration is required.
+`baseBranch`, and `baseSource` (`remote` by default when the remote exists, `local`
+otherwise) with the same behavior. No schema migration is required.
+
+Repository setup also settles how a pull request flow delivers. When the stream's
+flow completes with `pr-merge` or `pr-auto-merge` but the squad has no GitHub
+account at all, or setup finds no remote or one that is clearly not GitHub (a local
+path or another domain), the stream delivers by `local-merge` instead; create and
+update return a warning saying so and the stream records
+`metadata.completion.localMergeFallback`. Such a remote is also recorded as
+`metadata.git.remoteCodeHost: none`. An unrecognised GitHub-like URL, such as an
+SSH host alias, keeps pull request delivery, and so does an account that exists but
+is unhealthy. The setup's base branch is part of the worktree's ownership receipt,
+which local merge verifies against. See
+[Workflows: local merge](../workflows.md#local-merge-and-github-free-delivery).
 
 ## Overview
 

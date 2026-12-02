@@ -76,6 +76,12 @@ import type {
   WorkStreamDependencyInput,
 } from '@ficus/shared'
 import {
+  effectiveCompletionMode,
+  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  readLocalMergeFallback,
+  setupFoundNoCodeHostRemote as setupFoundNoCodeHostRemoteIn,
+} from '@ficus/shared'
+import {
   assertNoStackedDeliveryHold,
   nextDependencyEdges,
   type DependencyEdges,
@@ -650,6 +656,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     ) {
       return stored
     }
+    if (stored === 'local-merge') {
+      // A pull request flow that fell back to local merge returns to its own mode once a delivery
+      // pull request is bound; a malformed record keeps local-merge, which needs local proof.
+      const fallback = readLocalMergeFallback(this.metadata)
+      return fallback ? effectiveCompletionMode(fallback.from, this.metadata) : 'local-merge'
+    }
     return 'pr-merge'
   }
 
@@ -957,6 +969,21 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ownerAgentId = squadRow?.managerAgentId ?? null
     }
 
+    // Read outside the squad lock, and only for pull request flows: whether the squad has any
+    // GitHub account. A failed lookup keeps pull request delivery, exactly as before.
+    const hasGitHubAccount = await timing.time('validate', async () => {
+      try {
+        const { resolveStoredWorkflow } = await import('../services/workflows/catalog')
+        const mode = (await resolveStoredWorkflow(source)).definition.completion.mode
+        if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return undefined
+        const { hasGitHubAssignment } = await import('../services/integrations/github/resolve-connection')
+        return await hasGitHubAssignment(input.squadId)
+      } catch {
+        return undefined
+      }
+    })
+    const setupFoundNoCodeHostRemote = !!input.repository && setupFoundNoCodeHostRemoteIn(mergedMetadata)
+
     const transactionStarted = timing.now()
     let lockWait = 0
     const row = await db
@@ -1014,7 +1041,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           await syncDependencyWaits(tx, created.id, created.dependsOn)
         }
         const { attachFlow } = await import('../services/workflows/execution')
-        await attachFlow(tx, created, source)
+        await attachFlow(tx, created, source, { hasGitHubAccount, setupFoundNoCodeHostRemote })
         // Reserve admission before any participant starts. A full squad retains
         // the flow snapshot in the queue without spawning its workers.
         const { admitOrQueueAtCreation } = await import('../services/work-streams/admission')
@@ -1428,6 +1455,27 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ? undefined
       : await prepareWorktreeAttachmentCheck(this.squadId, this.id, prospectiveMetadata)
 
+    // Repository setup decides whether a pull request flow can use a code host; resolve that
+    // outside the squad lock, then record it with the setup.
+    let setupCompletion: Record<string, unknown> | undefined
+    if (prepared) {
+      const [flow] = await db
+        .select({ state: workStreamFlowRuns.state, activated: workStreamFlowRuns.activated })
+        .from(workStreamFlowRuns)
+        .where(eq(workStreamFlowRuns.workStreamId, this.id))
+      if (flow?.activated) {
+        const { completionMetadata, resolveLocalMergeFallback } = await import('../services/workflows/local-merge')
+        const mode = flow.state.definition.completion.mode
+        setupCompletion = completionMetadata(
+          prepared,
+          mode,
+          (await resolveLocalMergeFallback(this.squadId, mode, prepared, {
+            setupFoundNoCodeHostRemote: setupFoundNoCodeHostRemoteIn(prepared),
+          })) ?? null
+        )
+      }
+    }
+
     const previousStatus = this.status
     const now = new Date()
     // Assigned inside the transaction, read after commit so the fast path
@@ -1500,6 +1548,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
             ...mergedMetadata,
             git: prepared.git,
             ...(prepared.codeHost ? { codeHost: prepared.codeHost } : {}),
+            ...(setupCompletion ? { completion: setupCompletion } : {}),
           }
         }
         if (input.metadata && Object.prototype.hasOwnProperty.call(input.metadata, 'sources')) {

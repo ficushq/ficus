@@ -222,3 +222,65 @@ test('the GitHub recovery head requires the exact ref, a commit object and a ful
     expect(urls).toEqual([])
   }
 })
+
+test('local merge is proven by local containment in the base branch, with no code host', async () => {
+  const { mkdtemp, realpath, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'ficus-cleanup-local-')))
+  const run = async (args: string[]) => {
+    const child = Bun.spawn(args, {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    })
+    const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
+    if (code !== 0) throw new Error(`failed: ${args.join(' ')}`)
+    return out
+  }
+  const git = (...args: string[]) =>
+    run(['git', '-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args]).then((out) => out.trim())
+  try {
+    await run(['git', 'init', '-q', '-b', 'main', dir])
+    await writeFile(join(dir, 'a'), 'a\n')
+    await git('add', 'a')
+    await git('commit', '-qm', 'a')
+    await git('checkout', '-q', '-b', 'feature')
+    await writeFile(join(dir, 'b'), 'b\n')
+    await git('add', 'b')
+    await git('commit', '-qm', 'b')
+    const delivered = await git('rev-parse', 'HEAD')
+    await git('checkout', '-q', 'main')
+    // A registry with no adapters: nothing may consult a code host.
+    const registry = new CodeHostingRegistry([])
+    const local = { git: { repository: dir, branch: 'feature', baseBranch: 'main' } }
+    const input = { squadId: 'squad', metadata: local, mode: 'local-merge', deliveredHead: delivered, repository: dir }
+    await expect(delivery.verifyWorktreeCleanupDelivery(input, run, registry)).rejects.toThrow(
+      'Local base branch does not contain the delivered commit'
+    )
+    // The receipt's base wins over metadata that points the base at the stream's own branch.
+    const edited = { ...input, metadata: { git: { ...local.git, baseBranch: 'feature' } } }
+    await expect(delivery.verifyWorktreeCleanupDelivery(edited, run, registry)).rejects.toThrow("stream's own branch")
+    await expect(
+      delivery.verifyWorktreeCleanupDelivery({ ...edited, baseBranch: 'main' }, run, registry)
+    ).rejects.toThrow('Local base branch does not contain the delivered commit')
+    await git('merge', '-q', '--no-edit', 'feature')
+    expect(await delivery.verifyWorktreeCleanupDelivery(input, run, registry)).toBe(delivered)
+    expect(await delivery.verifyWorktreeCleanupDelivery({ ...edited, baseBranch: 'main' }, run, registry)).toBe(
+      delivered
+    )
+    // Any doubt retains: a vanished base, or incomplete bindings.
+    await expect(
+      delivery.verifyWorktreeCleanupDelivery(
+        { ...input, metadata: { git: { ...local.git, baseBranch: 'gone' } } },
+        run,
+        registry
+      )
+    ).rejects.toThrow('Local base branch no longer exists')
+    await expect(
+      delivery.verifyWorktreeCleanupDelivery({ ...input, metadata: { git: { repository: dir } } }, run, registry)
+    ).rejects.toThrow('Delivery branch bindings are incomplete')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

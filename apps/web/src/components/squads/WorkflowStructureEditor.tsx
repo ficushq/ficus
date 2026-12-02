@@ -625,7 +625,15 @@ export function WorkflowCompletionEditor({
             })
           }
         >
-          {['deliverable', 'review-approval', 'pr-review', 'pr-merge', 'pr-auto-merge', 'direct-merge'].map((mode) => (
+          {[
+            'deliverable',
+            'review-approval',
+            'pr-review',
+            'pr-merge',
+            'pr-auto-merge',
+            'direct-merge',
+            'local-merge',
+          ].map((mode) => (
             <option key={mode} value={mode}>
               {
                 {
@@ -635,6 +643,7 @@ export function WorkflowCompletionEditor({
                   'pr-review': 'PR review',
                   'pr-auto-merge': 'Automatic merge',
                   'direct-merge': 'Direct merge',
+                  'local-merge': 'Local merge',
                 }[mode]
               }
             </option>
@@ -653,6 +662,8 @@ export function WorkflowCompletionEditor({
               'The squad must explicitly allow automatic merge. Ficus still waits for a verified merge before completion.',
             'direct-merge':
               'The squad must explicitly allow direct merge. Ficus verifies the recorded commit is in the remote base branch.',
+            'local-merge':
+              'Merge into the local base branch with plain git, no code host or push. Ficus verifies the commit is in that branch, and never touches uncommitted work.',
           }[definition.completion.mode]
         }
       </p>
