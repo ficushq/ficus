@@ -10,13 +10,17 @@ import {
   executions,
   images,
   messages,
+  squads,
   users,
+  workStreams,
 } from '../../db/schema'
-import { Agent } from '../../entities/Agent'
+import { Agent, AgentTargetUnavailableError } from '../../entities/Agent'
 import { AgentType } from '../../entities/AgentType'
 import { Image } from '../../entities/Image'
 import { Execution } from '../../entities/Execution'
+import { InvalidAttachmentError } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
+import { WorkStreamPausedError } from '../work-streams/pause'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { editLatestMessage, MessageEditError } from './message-edit'
 import { sessionDeliveryStreamGroup } from './pending-delivery'
@@ -108,7 +112,9 @@ async function refusal(promise: Promise<unknown>): Promise<string> {
   throw new Error('expected the edit to be refused')
 }
 
-const edit = (messageId: string, content: string, extra: Partial<Parameters<typeof editLatestMessage>[2]> = {}) =>
+type EditInput = Parameters<typeof editLatestMessage>[2]
+
+const edit = (messageId: string, content: string, extra: Partial<EditInput> = {}) =>
   editLatestMessage(
     agent,
     messageId,
@@ -343,6 +349,134 @@ describe('editLatestMessage', () => {
     await expect(edit(latest.messageId, 'something else', { clientId: 'edit-retry' })).rejects.toBeInstanceOf(
       ChatIdempotencyConflictError
     )
+  })
+
+  it('answers a retry of an edit of an old message with everything it replaced', async () => {
+    const latest = await finished(await deliveredTurn('question'))
+    const first = await edit(latest.messageId, 'edited', { clientId: 'edit-old' })
+    // The original and its reply were written two days before the edit.
+    await db
+      .update(messages)
+      .set({ createdAt: new Date(Date.now() - 2 * 24 * 60 * 60_000) })
+      .where(inArray(messages.id, [latest.messageId, ...latest.replyIds]))
+    const retry = await edit(latest.messageId, 'edited', { clientId: 'edit-old' })
+    expect(retry.replacedMessageIds.sort()).toEqual([latest.messageId, ...latest.replyIds].sort())
+    expect(retry.replacedMessageIds.sort()).toEqual(first.replacedMessageIds.sort())
+    expect(retry.replacedStreamGroupIds).toContain(latest.group)
+  })
+
+  describe('refuses before stopping the reply', () => {
+    // A short settle window: an edit that stopped the reply first would end in stop_timeout instead.
+    const editRunning = (messageId: string, content: string, extra: Partial<EditInput> = {}) =>
+      editLatestMessage(
+        agent,
+        messageId,
+        { userId: alice.userId, senderName: alice.name, content, ...extra },
+        { settleTimeoutMs: 200, pollMs: 10 }
+      )
+
+    async function expectUntouched(turn: { execution: Execution; messageId: string }) {
+      await turn.execution.reload()
+      expect(turn.execution.status).toBe('running')
+      const original = await row(turn.messageId)
+      expect(original.metadata.editInProgress).toBeUndefined()
+      expect(original.metadata.replacedAt).toBeUndefined()
+    }
+
+    it('a file attachment that does not exist', async () => {
+      const latest = await deliveredTurn('question')
+      const reference = `@/private/chat-attachments/${crypto.randomUUID()}/notes.txt`
+      await expect(editRunning(latest.messageId, `see ${reference}`)).rejects.toBeInstanceOf(InvalidAttachmentError)
+      await expectUntouched(latest)
+    })
+
+    it('an image the person may not attach', async () => {
+      const latest = await deliveredTurn('question')
+      await expect(editRunning(latest.messageId, 'edited', { imageIds: [crypto.randomUUID()] })).rejects.toBeInstanceOf(
+        InvalidAttachmentError
+      )
+      await expectUntouched(latest)
+    })
+
+    it('a client ID already used for another message', async () => {
+      const latest = await deliveredTurn('question')
+      const queued = await agent.sendMessage('queued interrupt', {
+        metadata: { source: 'user_chat', sender: alice, clientId: 'used-client-id' },
+      })
+      expect(queued.queued).toBe(true)
+      // Different text under that client ID is a conflict; the same text would replay the other message.
+      await expect(editRunning(latest.messageId, 'edited', { clientId: 'used-client-id' })).rejects.toBeInstanceOf(
+        ChatIdempotencyConflictError
+      )
+      expect(await refusal(editRunning(latest.messageId, 'queued interrupt', { clientId: 'used-client-id' }))).toBe(
+        'not_editable'
+      )
+      await expectUntouched(latest)
+    })
+
+    it('an agent that is going dormant', async () => {
+      const latest = await deliveredTurn('question')
+      await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
+      await expect(editRunning(latest.messageId, 'edited')).rejects.toBeInstanceOf(AgentTargetUnavailableError)
+      await expectUntouched(latest)
+    })
+
+    it('a paused work stream', async () => {
+      const latest = await deliveredTurn('question')
+      const [squad] = await db
+        .insert(squads)
+        .values({ name: `edit-${agent.id}`, purpose: 'Message edit' })
+        .returning()
+      try {
+        await db.insert(workStreams).values({
+          squadId: squad!.id,
+          title: 'Paused work',
+          status: 'active',
+          assigneeAgentId: agent.id,
+          pause: {
+            id: crypto.randomUUID(),
+            pausedAt: new Date().toISOString(),
+            reason: null,
+            parkAt: null,
+            agentIds: [agent.id],
+          },
+        })
+        await expect(editRunning(latest.messageId, 'edited')).rejects.toBeInstanceOf(WorkStreamPausedError)
+        await expectUntouched(latest)
+      } finally {
+        await db.delete(workStreams).where(eq(workStreams.squadId, squad!.id))
+        await db.delete(squads).where(eq(squads.id, squad!.id))
+      }
+    })
+  })
+
+  it('says the reply was stopped when the edit fails after stopping it', async () => {
+    const latest = await deliveredTurn('question')
+    let stopRequested = false
+    const spy = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (
+      this: Execution
+    ) {
+      stopRequested = true
+      await this.update({ status: 'stopping' })
+      return true
+    })
+    const pending = edit(latest.messageId, 'edited')
+    for (let tries = 0; !stopRequested && tries < 200; tries++) await new Promise((resolve) => setTimeout(resolve, 10))
+    spy.mockRestore()
+    // While the reply stops, the agent starts going dormant, so the new turn cannot be accepted.
+    await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
+    await latest.execution.stop()
+
+    const error = await pending.then(
+      () => null,
+      (caught: unknown) => caught
+    )
+    expect(error).toBeInstanceOf(MessageEditError)
+    expect((error as MessageEditError).code).toBe('not_editable')
+    expect((error as MessageEditError).message).toStartWith('The reply was stopped, but the edit was not saved.')
+    const original = await row(latest.messageId)
+    expect(original.metadata.editInProgress).toBeUndefined()
+    expect(original.metadata.replacedAt).toBeUndefined()
   })
 
   it('reports a reply that does not stop in time and changes nothing', async () => {

@@ -10,9 +10,11 @@
  */
 import { and, eq, gt, gte, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
 import type { Message, MessageMetadata } from '@ficus/shared'
-import { db, executions, messages } from '../../db'
+import { agents, chatSendReceipts, db, executions, messages } from '../../db'
+import { publicErrorMessage } from '../../db/errors'
 import { jsonbObjectRecovered } from '../../db/jsonb'
-import type { Agent } from '../../entities/Agent'
+import { AgentTargetUnavailableError, AgentTerminatedError, type Agent } from '../../entities/Agent'
+import { Image } from '../../entities/Image'
 import { mapMessage } from '../../entities/message-mapper'
 import { notReplacedMessageSql } from '../../entities/message-time'
 import { messageEventData } from '../../entities/message-event'
@@ -21,8 +23,10 @@ import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { maintenanceStore } from '../maintenance/store'
-import { resolveAttachmentScope } from '../attachments/agent-scope'
+import { InvalidAttachmentError, resolveAttachmentScope, type AttachmentScope } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
+import { chatSendRequestHashes } from '../agents/chat-send-request-hash'
+import { pausedWorkStreamForAgent, WorkStreamPausedError } from '../work-streams/pause'
 import { sessionDeliveryStreamGroup } from './pending-delivery'
 
 const log = createLogger('message-edit')
@@ -262,18 +266,27 @@ async function acceptedEdit(
     .limit(1)
   const executionId = (edited?.metadata as MessageMetadata | null)?.executionId
   if (!edited || !executionId) return null
-  const replaced = (
-    await db
-      .select()
-      .from(messages)
-      .where(
-        and(
-          eq(messages.agentId, agentId),
-          gte(messages.createdAt, new Date(edited.createdAt.getTime() - 24 * 60 * 60_000)),
-          sql`(${messages.metadata}->>'replacedByMessageId') = ${edited.id}`
-        )
-      )
-  ).map(mapMessage)
+  // The edit replaced the original and the reply rows written after it, so the original's time bounds
+  // the scan exactly, however long ago it was sent.
+  const [original] = await db
+    .select({ createdAt: messages.createdAt })
+    .from(messages)
+    .where(and(eq(messages.id, messageId), eq(messages.agentId, agentId)))
+    .limit(1)
+  const replaced = original
+    ? (
+        await db
+          .select()
+          .from(messages)
+          .where(
+            and(
+              eq(messages.agentId, agentId),
+              gte(messages.createdAt, original.createdAt),
+              sql`(${messages.metadata}->>'replacedByMessageId') = ${edited.id}`
+            )
+          )
+      ).map(mapMessage)
+    : []
   return {
     message: mapMessage(edited),
     executionId,
@@ -286,17 +299,91 @@ async function acceptedEdit(
   }
 }
 
+/**
+ * Refuse now what the new turn's acceptance would refuse later, after the reply was stopped: a paused
+ * work stream, an agent that is going dormant or gone, a client ID already used for something else,
+ * and images the person may not attach. The images are claimed (bound to this agent) for real, which
+ * the new turn's acceptance repeats; a claim that outlives a refused edit stays claimable by its sender.
+ */
+async function refuseUnacceptableEdit(
+  tx: DbTransaction,
+  agent: Agent,
+  input: EditLatestMessageInput,
+  attachmentScope: AttachmentScope | undefined
+): Promise<void> {
+  // queueExecutionInTransaction refuses each of these; the edit passes no dormancy episode, so a
+  // dormant agent is refused as well.
+  const pausedStreamId = await pausedWorkStreamForAgent(agent.id, tx)
+  if (pausedStreamId) throw new WorkStreamPausedError(pausedStreamId)
+  const [lifecycle] = await tx
+    .select({ status: agents.status, pendingDormancyAt: agents.pendingDormancyAt })
+    .from(agents)
+    .where(eq(agents.id, agent.id))
+    .limit(1)
+  if (!lifecycle || lifecycle.status === 'terminated') throw new AgentTerminatedError(agent.id)
+  if (lifecycle.pendingDormancyAt || lifecycle.status === 'dormant') throw new AgentTargetUnavailableError(agent.id)
+
+  // A retry of an accepted edit of this message was answered before this. Any other earlier use of the
+  // client ID would be a conflict (different request) or a replay of something that is not this edit.
+  const clientId = input.clientId
+  if (clientId) {
+    const hashes = chatSendRequestHashes({
+      agentId: agent.id,
+      clientId,
+      content: input.content,
+      imageIds: input.imageIds,
+      deliveryMode: 'steer',
+    })
+    const [receipt] = await tx
+      .select({ requestHash: chatSendReceipts.requestHash, state: chatSendReceipts.state })
+      .from(chatSendReceipts)
+      .where(and(eq(chatSendReceipts.agentId, agent.id), eq(chatSendReceipts.clientId, clientId)))
+      .limit(1)
+    if (receipt && receipt.requestHash !== hashes.current && receipt.requestHash !== hashes.legacy)
+      throw new ChatIdempotencyConflictError()
+    const [earlier] = await tx
+      .select({ content: messages.content, metadata: messages.metadata })
+      .from(messages)
+      .where(
+        and(
+          eq(messages.agentId, agent.id),
+          eq(messages.role, 'human'),
+          // Matches idx_messages_agent_client_id_unique.
+          sql`(${messages.metadata}->>'clientId') = ${clientId}`
+        )
+      )
+      .limit(1)
+    if (earlier) {
+      const earlierImages = (earlier.metadata as MessageMetadata | null)?.imageIds ?? []
+      if (earlier.content !== input.content || JSON.stringify(earlierImages) !== JSON.stringify(input.imageIds ?? []))
+        throw new ChatIdempotencyConflictError()
+    }
+    if (earlier || receipt?.state === 'accepted')
+      throw new MessageEditError('not_editable', 'This client ID was already used for a different message.')
+  }
+
+  if (input.imageIds?.length)
+    await Image.claimForTargetInTransaction(tx, input.imageIds, agent, input.userId, attachmentScope!)
+}
+
 /** Claim the edit on the target row, or refuse a second edit still being applied. */
-async function beginEdit(agent: Agent, messageId: string, userId: string, token: string): Promise<EditTarget> {
+async function beginEdit(
+  agent: Agent,
+  messageId: string,
+  input: EditLatestMessageInput,
+  token: string,
+  attachmentScope: AttachmentScope | undefined
+): Promise<EditTarget> {
   return db.transaction(async (tx) => {
     await acquireAgentQueueLock(tx, agent.id)
     const row = await loadTarget(tx, agent.id, messageId, true)
     // Every refusal that can be decided now is decided before anything is stopped. The sender check
     // comes first, so nobody else learns that an edit is under way.
-    const target = await checkEditable(tx, agent.id, row, userId)
+    const target = await checkEditable(tx, agent.id, row, input.userId)
     const inProgress = (row.metadata as MessageMetadata | null)?.editInProgress
     if (inProgress && Date.now() - Date.parse(inProgress.startedAt) < MESSAGE_EDIT_IN_PROGRESS_MS)
       throw new MessageEditError('edit_in_progress', 'This message is already being edited. Try again in a moment.')
+    await refuseUnacceptableEdit(tx, agent, input, attachmentScope)
     await tx
       .update(messages)
       .set({
@@ -376,17 +463,18 @@ export async function editLatestMessage(
     }
   }
   const token = crypto.randomUUID()
-  const claimed = await beginEdit(agent, messageId, input.userId, token)
+  // Pool reads (agent ancestry) happen before the claim's transaction opens.
+  const attachmentScope = input.imageIds?.length ? await resolveAttachmentScope(agent) : undefined
+  const claimed = await beginEdit(agent, messageId, input, token, attachmentScope)
   let stopped = false
   try {
+    await agent.validateFileAttachmentReferences(input.content)
     stopped = await settleTargetTurn(
       agent,
       claimed.executionId,
       options.settleTimeoutMs ?? 15_000,
       options.pollMs ?? 250
     )
-    await agent.validateFileAttachmentReferences(input.content)
-    const attachmentScope = input.imageIds?.length ? await resolveAttachmentScope(agent) : undefined
     const afterCommit: Array<() => void | Promise<void>> = []
 
     const result = await db.transaction(async (tx) => {
@@ -489,9 +577,27 @@ export async function editLatestMessage(
     return result
   } catch (error) {
     await abandonEdit(agent.id, messageId, token)
-    // Say what already happened: the reply is stopped even though the edit was not saved.
-    if (stopped && error instanceof MessageEditError && (error.code === 'not_editable' || error.code === 'agent_busy'))
-      throw new MessageEditError(error.code, `The reply was stopped, but the edit was not saved. ${error.message}`)
-    throw error
+    throw stopped ? stoppedEditError(error) : error
   }
+}
+
+const REPLY_STOPPED = 'The reply was stopped, but the edit was not saved.'
+
+/**
+ * A failure after the reply was stopped says so. Refusals decided up front can still happen here when
+ * something changed while the reply stopped (the work was paused, an attachment was deleted, the client
+ * ID was used meanwhile): they become edit refusals that name the stop.
+ */
+function stoppedEditError(error: unknown): Error {
+  if (error instanceof MessageEditError)
+    return error.code === 'stop_timeout' ? error : new MessageEditError(error.code, `${REPLY_STOPPED} ${error.message}`)
+  if (error instanceof InvalidAttachmentError)
+    return new MessageEditError('not_editable', `${REPLY_STOPPED} An attachment is no longer available.`)
+  if (
+    error instanceof ChatIdempotencyConflictError ||
+    error instanceof AgentTargetUnavailableError ||
+    error instanceof WorkStreamPausedError
+  )
+    return new MessageEditError('not_editable', `${REPLY_STOPPED} ${error.message}`)
+  return new Error(`${REPLY_STOPPED} ${publicErrorMessage(error)}`, { cause: error })
 }

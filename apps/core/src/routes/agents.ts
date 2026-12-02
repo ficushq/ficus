@@ -2,6 +2,7 @@ import { readSandboxHostCapacity } from '../services/machines/host-admission'
 import { ReviewConsultationError, resolveReviewConsultation } from '../services/workflows/review-consultation'
 import { updatePendingMessage } from '../services/agent/pending-message-control'
 import { editLatestMessage, MessageEditError } from '../services/agent/message-edit'
+import { WorkStreamPausedError } from '../services/work-streams/pause'
 import { getExposureCleanupStatusForDisplay } from '../services/sandbox/exposure-cleanup'
 import { getPostgresError, publicErrorMessage } from '../db/errors'
 import { sentAssistantRouting } from '../services/routing/assistant-routing-preview'
@@ -1109,6 +1110,7 @@ export const agentsRouter = new Hono()
         if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
         if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
         if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
+        if (error instanceof WorkStreamPausedError) return c.json({ error: error.message }, 409)
         return c.json({ error: `Failed to edit message: ${publicErrorMessage(error)}` }, 500)
       }
     }
