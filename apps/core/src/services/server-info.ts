@@ -15,6 +15,7 @@ export async function getServerInfo(): Promise<ServerInfo> {
       'workstreams.assigned-reviewers': 1,
       'workstreams.save-workflow': 1,
       'auth.signup-default-role': 1,
+      'agents.message-edit': 1,
     },
   }
 }
