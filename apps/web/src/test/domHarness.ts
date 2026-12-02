@@ -56,6 +56,54 @@ function restoreDescriptors(descriptors: DescriptorSnapshot) {
   }
 }
 
+/**
+ * Happy DOM shares most of its classes between windows (`new Window().HTMLElement` is the same class
+ * every time), so a stub a test puts on `window.HTMLElement.prototype` would outlive the window and
+ * reach every later test file in the process. Snapshots the own properties of every prototype the
+ * window exposes and returns a function that puts them back exactly.
+ */
+function snapshotWindowPrototypes(window: Window): () => void {
+  const prototypes = new Set<object>()
+  for (const name of Object.getOwnPropertyNames(window)) {
+    const descriptor = Object.getOwnPropertyDescriptor(window, name)
+    const value: unknown = descriptor && 'value' in descriptor ? descriptor.value : undefined
+    if (typeof value !== 'function' || typeof value.prototype !== 'object' || value.prototype === null) continue
+    let prototype: object | null = value.prototype as object
+    while (
+      prototype &&
+      prototype !== Object.prototype &&
+      prototype !== Function.prototype &&
+      !prototypes.has(prototype)
+    ) {
+      prototypes.add(prototype)
+      prototype = Object.getPrototypeOf(prototype) as object | null
+    }
+  }
+  const snapshot = [...prototypes].map((prototype) => {
+    const own = new Map<PropertyKey, PropertyDescriptor>()
+    for (const key of Reflect.ownKeys(prototype)) own.set(key, Object.getOwnPropertyDescriptor(prototype, key)!)
+    return { prototype, own }
+  })
+  const same = (a: PropertyDescriptor, b: PropertyDescriptor) =>
+    a.value === b.value &&
+    a.get === b.get &&
+    a.set === b.set &&
+    a.writable === b.writable &&
+    a.enumerable === b.enumerable &&
+    a.configurable === b.configurable
+  return () => {
+    for (const { prototype, own } of snapshot) {
+      for (const key of Reflect.ownKeys(prototype)) {
+        if (!own.has(key)) Reflect.deleteProperty(prototype, key)
+      }
+      for (const [key, descriptor] of own) {
+        const current = Object.getOwnPropertyDescriptor(prototype, key)
+        if (!current || !same(current, descriptor)) Object.defineProperty(prototype, key, descriptor)
+      }
+    }
+  }
+}
+
 /** Installs an isolated Happy DOM window and restores every global descriptor exactly on cleanup. */
 type DomHarnessOptions = {
   url: string
@@ -104,6 +152,8 @@ export function installDomHarness({
       },
     },
   })
+  // Before the listener tracking below and the test's configureWindow change any prototype.
+  const restorePrototypes = snapshotWindowPrototypes(window)
   if (windowOptions?.innerWidth !== undefined) window.innerWidth = windowOptions.innerWidth
   if (windowOptions?.innerHeight !== undefined) window.innerHeight = windowOptions.innerHeight
 
@@ -161,6 +211,7 @@ export function installDomHarness({
   } catch (error) {
     Object.defineProperty(eventTargetPrototype, 'addEventListener', addEventListenerDescriptor)
     Object.defineProperty(eventTargetPrototype, 'removeEventListener', removeEventListenerDescriptor)
+    restorePrototypes()
     void window.happyDOM.close()
     throw error
   }
@@ -248,6 +299,7 @@ export function installDomHarness({
     for (const handle of pendingIntervals) nativeClearInterval(handle)
     Object.defineProperty(eventTargetPrototype, 'addEventListener', addEventListenerDescriptor)
     Object.defineProperty(eventTargetPrototype, 'removeEventListener', removeEventListenerDescriptor)
+    restorePrototypes()
     void window.happyDOM.close()
     globalThis.window = previousWindow
     restoreDescriptors(descriptors)
@@ -343,6 +395,7 @@ export function installDomHarness({
           }
           globalThis.window = previousWindow
           restoreDescriptors(descriptors)
+          restorePrototypes()
           for (const name of DOM_GLOBAL_NAMES) retireDomGlobal(name, values[name], descriptors.get(name))
         }
       }

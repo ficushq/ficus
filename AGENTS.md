@@ -134,7 +134,10 @@ bun run test:db:down && bun run --filter core test
   that window's timers and fetch stop working. Restore spies and saved globals
   (`setTimeout`, `fetch`, `requestAnimationFrame`, ...) taken after acquiring
   the harness _before_ `dom.cleanup()`; the preload fails a test that leaves a
-  finished window's global installed. Clear a query cache _after_ unmounting
+  finished window's global installed. Happy DOM shares its classes between
+  windows, so a stub on `window.HTMLElement.prototype` (layout, `animate`,
+  `scrollIntoView`) would reach every later file; harness cleanup puts every
+  prototype the window exposes back as it found it. Clear a query cache _after_ unmounting
   (`afterUnmount` or after `dom.cleanup()`): clearing a mounted tree refetches
   its queries, usually after the test's fetch mock is gone.
 - Await a meaningful readiness boundary: listening socket, watcher `ready`,
