@@ -11,8 +11,18 @@
 // padding: the header pulls 12px left and keeps 4px of padding inside its highlight, and the chevron
 // pulls its title 4px closer. Gaps between the title and anything after it stay the same.
 
-/** Inline padding for a collapsible Feed section header's highlight box. */
-export const FEED_DISCLOSURE_HEADER_CLASS = '-ml-3 pl-1 pr-3 sm:ml-0 sm:pl-3'
+// The pull and the padding belong on the element that paints the header's highlight, so the chevron
+// always sits inside the filled box. A header whose fill is painted by a wrapper (WorkStreamList, where the
+// fill also covers the view controls) puts the pull on that wrapper and the padding on its toggle.
+
+/** Pulls a collapsible Feed section header's highlight box left below sm, so it contains the hanging chevron. */
+export const FEED_DISCLOSURE_HIGHLIGHT_OFFSET_CLASS = '-ml-3 sm:ml-0'
+
+/** Inline padding inside a collapsible Feed section header's highlight box. */
+export const FEED_DISCLOSURE_HEADER_PADDING_CLASS = 'pl-1 pr-3 sm:pl-3'
+
+/** Pull and padding for a collapsible Feed section header that paints its own highlight. */
+export const FEED_DISCLOSURE_HEADER_CLASS = `${FEED_DISCLOSURE_HIGHLIGHT_OFFSET_CLASS} ${FEED_DISCLOSURE_HEADER_PADDING_CLASS}`
 
 /** For a Feed section header's chevron in a gap-2 row: narrows the space before the title below sm. */
 export const FEED_DISCLOSURE_CHEVRON_CLASS = '-mr-1 sm:mr-0'

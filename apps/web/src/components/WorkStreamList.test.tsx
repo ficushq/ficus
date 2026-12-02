@@ -1185,6 +1185,11 @@ describe('WorkStreamList feed section headers', () => {
     const start = html.lastIndexOf(`<${tag}`, html.indexOf(text))
     return html.slice(start, html.indexOf('>', start) + 1)
   }
+  /** The header row around a section's toggle: the element that paints its hover fill. */
+  const headerRow = (html: string, text: string) => {
+    const start = html.lastIndexOf('<div', html.lastIndexOf('<button', html.indexOf(text)))
+    return html.slice(start, html.indexOf('>', start) + 1)
+  }
   const feedProps = { feedLayout: true, hideFilters: true, doneTitle: 'Recently completed' }
   const streams = [workStream(), workStream({ id: 'ws-done', status: 'done' })]
 
@@ -1193,8 +1198,13 @@ describe('WorkStreamList feed section headers', () => {
     // The Feed toggle used to drop its inline padding, so the chevron sat on the highlight edge. From sm up it
     // keeps the 12px padding; below sm the header hangs its chevron into the page padding but keeps 4px of it.
     const recent = tagBefore(feed, 'button', 'Recently completed')
-    expect(recent).toMatch(/class="[^"]*\bsm:pl-3\b/)
-    expect(recent).toMatch(/class="[^"]*(?<!:)-ml-3\b[^"]*\bpl-1\b[^"]*\bsm:ml-0\b/)
+    expect(recent).toMatch(/class="[^"]*\bpl-1\b[^"]*\bpr-3\b[^"]*\bsm:pl-3\b/)
+    // The row paints the hover fill, so it takes the pull that hangs the chevron left: pulling only the
+    // toggle left the chevron outside the filled box. The toggle must not pull again inside it.
+    const row = headerRow(feed, 'Recently completed')
+    expect(row).toContain('has-[[data-section-toggle]:hover]:bg-surface-hover')
+    expect(row).toMatch(/class="[^"]*(?<!:)-ml-3\b[^"]*\bsm:ml-0\b/)
+    expect(recent).not.toContain('-ml-3')
     // The chevron pulls the title onto the same column as "Active work" below sm.
     expect(feed).toMatch(/<svg[^>]*class="[^"]*-mr-1 sm:mr-0[^"]*"[^>]*>.*?<\/svg><span[^>]*>Recently completed</)
     // "Active work" cannot collapse on the Feed: it keeps the padding and, from sm up only, reserves the
@@ -1207,6 +1217,8 @@ describe('WorkStreamList feed section headers', () => {
     const standard = renderWorkStreamList(streams, { hideFilters: true }, '/?collapsed=0')
     expect(tagBefore(standard, 'button', 'Done')).toMatch(/class="[^"]*\bpx-3\b/)
     expect(tagBefore(standard, 'button', 'Done')).not.toContain('-ml-3')
+    expect(headerRow(standard, 'Done')).toContain('has-[[data-section-toggle]:hover]:bg-surface-hover')
+    expect(headerRow(standard, 'Done')).not.toContain('-ml-3')
     expect(standard).not.toContain('-mr-1')
   })
 

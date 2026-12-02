@@ -33,7 +33,12 @@ import {
 } from './loading/Skeleton'
 import { WORK_STREAM_STATUS_ROLE, type WorkStreamPresentationState } from '@ficus/shared'
 import type { WorkStream, WorkStreamStatus, Squad, Agent, AgentSummary } from '@ficus/shared'
-import { FEED_DISCLOSURE_CHEVRON_CLASS, FEED_DISCLOSURE_HEADER_CLASS, FEED_ROW_INSET_CLASS } from './feedSectionLayout'
+import {
+  FEED_DISCLOSURE_CHEVRON_CLASS,
+  FEED_DISCLOSURE_HEADER_PADDING_CLASS,
+  FEED_DISCLOSURE_HIGHLIGHT_OFFSET_CLASS,
+  FEED_ROW_INSET_CLASS,
+} from './feedSectionLayout'
 import {
   ShowSummariesSwitch,
   useShowWorkStreamSummaries,
@@ -182,16 +187,22 @@ function SectionHeader({
 
   if (collapsible && onToggle) {
     // One header row: the hover fill covers the whole row, view controls included, so they never
-    // make the disclosure look narrower than the list below it.
+    // make the disclosure look narrower than the list below it. On the Feed the row paints the fill, so the
+    // row takes the pull that hangs the chevron left and the toggle keeps the padding inside it.
     return (
-      <div className="flex flex-wrap items-center rounded-lg has-[[data-section-toggle]:hover]:bg-surface-hover">
+      <div
+        className={clsx(
+          'flex flex-wrap items-center rounded-lg has-[[data-section-toggle]:hover]:bg-surface-hover',
+          feedLayout && FEED_DISCLOSURE_HIGHLIGHT_OFFSET_CLASS
+        )}
+      >
         <button
           onClick={onToggle}
           aria-expanded={!collapsed}
           data-section-toggle=""
           className={clsx(
             'ficus-button ficus-button-ghost min-w-fit flex-1 py-2 text-left hover:bg-transparent',
-            feedLayout ? FEED_DISCLOSURE_HEADER_CLASS : 'px-3'
+            feedLayout ? FEED_DISCLOSURE_HEADER_PADDING_CLASS : 'px-3'
           )}
         >
           {content}

@@ -40,6 +40,11 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-desktop-history.ts', fixture: 'scripts/fixtures/desktop-history.tsx', seconds: 10 },
   { script: 'check-desktop-modal.ts', fixture: 'scripts/fixtures/desktop-modal.tsx', seconds: 5 },
   { script: 'check-feed-dismiss-layout.ts', fixture: 'scripts/fixtures/feed-dismiss.tsx', seconds: 15 },
+  {
+    script: 'check-feed-section-headers.ts',
+    fixture: 'scripts/fixtures/feed-section-headers.tsx',
+    seconds: 15,
+  },
   { script: 'check-feed-updates.ts', fixture: 'scripts/fixtures/feed-updates.tsx', seconds: 15 },
   {
     script: 'check-history-search-placement.ts',
