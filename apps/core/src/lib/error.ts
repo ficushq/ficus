@@ -244,6 +244,7 @@ const SANDBOX_INFRASTRUCTURE_ERROR_NAMES = new Set([
   'BoxStopUnverifiedError',
   'MachineUnavailableError',
   'MachineNotReadyError',
+  'SshTimeoutError',
 ])
 
 /**
@@ -264,6 +265,9 @@ const SANDBOX_INFRASTRUCTURE_ERROR_PATTERNS = [
   // Agent routes: "Sandbox <id> was stopped" / "Sandbox <id> is no longer running (<status>)"
   /\bsandbox \S+ (?:was stopped|is no longer running)\b/,
   /\bsandbox post-provision setup did not complete\b/,
+  // Execution setup phase failure (services/execution/setup-failure-cause.ts):
+  // "Sandbox setup failed in phase <phase>: <redacted cause chain>"
+  /^sandbox setup failed in phase \S+:/,
 ]
 
 function isSandboxInfrastructureText(lower: string): boolean {

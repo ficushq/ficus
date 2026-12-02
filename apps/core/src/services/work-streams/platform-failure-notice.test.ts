@@ -153,6 +153,30 @@ describe('work-stream platform failure notice', () => {
     })
   })
 
+  test('a setup-phase refusal says automatic recovery is handling it; other refusals still ask for action', async () => {
+    await createStream()
+    const phase = await insertExecution({
+      status: 'failed',
+      failureClass: 'platform_pre_tool_refusal',
+      failureReason: 'phase_sandbox-ensure',
+    })
+    const admission = await insertExecution({
+      status: 'failed',
+      failureClass: 'platform_pre_tool_refusal',
+      failureReason: 'admission_fence-closed',
+    })
+    await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: phase.id, agentId: assigneeAgentId })
+    await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: admission.id, agentId: assigneeAgentId })
+
+    const notices = await ownerNotices()
+    const phaseNotice = notices.find((notice) => notice.content.includes(phase.id))!
+    const admissionNotice = notices.find((notice) => notice.content.includes(admission.id))!
+    expect(phaseNotice.content).toContain('handled by automatic recovery')
+    expect(phaseNotice.content).not.toContain('not progressing')
+    expect(admissionNotice.content).toContain('The stream remains admitted but is not progressing.')
+    expect(admissionNotice.content).not.toContain('automatic recovery')
+  })
+
   test('non-platform failures and legacy unclassified rows never notify', async () => {
     await createStream()
     for (const failureClass of ['provider_transport', 'provider_model', 'execution_failure', null]) {

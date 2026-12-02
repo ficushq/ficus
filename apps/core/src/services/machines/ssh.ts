@@ -25,7 +25,22 @@ export type { HostKeyPin }
 /** Overall default wall-clock bound for a one-shot command (caller-overridable). */
 const DEFAULT_TIMEOUT_MS = 30_000
 
-export class SshTimeoutError extends Error {}
+/**
+ * A one-shot SSH command hit its wall-clock bound. Named so startup retry and
+ * failure routing can recognize it by type anywhere in a cause chain (see
+ * services/execution/startup-retry.ts): an SSH timeout to a machine host is
+ * transient (host load, a full disk, a slow sshd), unlike a refused host key or
+ * a failed authentication, which never reach this class.
+ */
+export class SshTimeoutError extends Error {
+  constructor(
+    message: string,
+    readonly timeoutMs?: number
+  ) {
+    super(message)
+    this.name = 'SshTimeoutError'
+  }
+}
 
 export interface SshResult {
   exitCode: number
@@ -129,7 +144,7 @@ async function runWithTimeout(
       } catch {
         // best-effort
       }
-      reject(new SshTimeoutError(`ssh command timed out after ${timeoutMs}ms`))
+      reject(new SshTimeoutError(`ssh command timed out after ${timeoutMs}ms`, timeoutMs))
     }, timeoutMs)
   })
 

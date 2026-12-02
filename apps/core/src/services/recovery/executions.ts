@@ -10,6 +10,18 @@ export function isUnexplainedExecutionFailure(error: string, failure?: Execution
   if (routeFailure(error, undefined, cause).disposition.status === 'waiting-input') return false
   if (!failure) return true
   if (failure.failureClass === 'provider_model' || failure.failureClass === 'provider_transport') return false
-  if (failure.failureClass === 'platform_pre_tool_refusal') return failure.failureReason.startsWith('phase_')
+  if (failure.failureClass === 'platform_pre_tool_refusal')
+    return platformRefusalIsRecoveryCounted(failure.failureReason)
   return ['internal', 'setup_unclassified', 'settlement'].includes(failure.failureReason)
+}
+
+/**
+ * A pre-tool platform refusal inside a setup effect phase (`phase_<phase>`,
+ * for example sandbox-ensure) is counted by execution recovery: it wakes one
+ * bounded retry of the retained startup request while the recovery budget
+ * allows, and opens a visible recovery hold once the budget is spent. Other
+ * refusals (admission fence, capacity reservation) are not counted here.
+ */
+export function platformRefusalIsRecoveryCounted(failureReason: string | null | undefined): boolean {
+  return !!failureReason?.startsWith('phase_')
 }

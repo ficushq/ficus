@@ -20,7 +20,10 @@ import {
   BOX_PORT_BUSY_RETRY_DELAYS_MS,
   MACHINE_STARTUP_RETRY_DELAYS_MS,
   SANDBOX_PROVISION_BACKOFF_RETRY_CODE,
+  SANDBOX_SSH_TIMEOUT_RETRY_CODE,
+  SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS,
   STARTUP_RETRY_DELAYS_MS,
+  sshTimeoutRetryDelayMs,
   provisionBackoffRetryDelayMs,
   capacityWaitDelay,
   capacityRefusalDetails,
@@ -36,7 +39,12 @@ import { streamManager } from '../streaming/buffer'
 import { MachineUnavailableError, resolvePlacement } from '../machines/placement'
 import { MachineNotReadyError } from '../machines/queries'
 import { removeSession } from './session-state'
-import { AdmissionReservationStore, attachAdmissionLeaseToError } from '../maintenance/admission-reservation'
+import {
+  AdmissionReservationStore,
+  attachAdmissionEffectPhase,
+  attachAdmissionLeaseToError,
+} from '../maintenance/admission-reservation'
+import { SshTimeoutError } from '../machines/ssh'
 
 const connectionFailure = () =>
   Object.assign(new Error('too many connections for role "test_tenant"'), { code: '53300' })
@@ -193,6 +201,45 @@ describe('host memory pressure startup retry classification', () => {
   it('does not treat a containment failure that mentions memory as pressure', () => {
     expect(
       startupRetryCode(new Error('box-provision failed (exit 1): Docker containment failed: memory pressure'))
+    ).toBeNull()
+  })
+})
+
+describe('sandbox SSH timeout startup retry classification', () => {
+  const timeout = () => new SshTimeoutError('ssh command timed out after 30000ms', 30_000)
+
+  it('retries an SSH timeout by type, through the setup phase and wrappers, on a bounded schedule', () => {
+    expect(startupRetryCode(timeout())).toBe(SANDBOX_SSH_TIMEOUT_RETRY_CODE)
+    expect(startupRetryCode(attachAdmissionEffectPhase(timeout(), 'sandbox-ensure'))).toBe(
+      SANDBOX_SSH_TIMEOUT_RETRY_CODE
+    )
+    expect(startupRetryCode(new Error('ensure failed', { cause: timeout() }))).toBe(SANDBOX_SSH_TIMEOUT_RETRY_CODE)
+    expect([...startupRetryDelays(SANDBOX_SSH_TIMEOUT_RETRY_CODE)]).toEqual([30_000, 60_000, 120_000])
+    expect(startupRetryNotice(timeout())).toBe(
+      'The sandbox machine did not answer in time while the sandbox was being set up; this will retry automatically.'
+    )
+  })
+
+  it('recognizes the structured code replayed from a shared provisioning attempt, and waits out its backoff', () => {
+    const now = Date.now()
+    const cause = Object.assign(new Error('Shared physical provisioning failed'), {
+      code: SANDBOX_SSH_TIMEOUT_RETRY_CODE,
+    })
+    const replay = new VmProvisionFailedError('agent_x', 4, new Date(now + 240_000), cause)
+    expect(startupRetryCode(replay)).toBe(SANDBOX_SSH_TIMEOUT_RETRY_CODE)
+    // The provisioner backoff outlasts the scheduled delay, so the retry waits for it.
+    expect(sshTimeoutRetryDelayMs(replay, 0, now)).toBe(241_000)
+    expect(sshTimeoutRetryDelayMs(timeout(), 1, now)).toBe(60_000)
+    expect(sshTimeoutRetryDelayMs(timeout(), SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS.length, now)).toBeUndefined()
+  })
+
+  it('never retries permanent SSH failures or a timeout named only in prose', () => {
+    expect(startupRetryCode(new Error('ssh command timed out after 30000ms'))).toBeNull()
+    expect(
+      startupRetryCode(new Error('box-provision failed for agent_x (exit 255): Permission denied (publickey).'))
+    ).toBeNull()
+    expect(
+      startupRetryCode(Object.assign(new Error('host key for m1 is not trusted'), { name: 'HostKeyNotTrustedError' }))
     ).toBeNull()
   })
 })
@@ -713,6 +760,131 @@ describe('durable startup retry', () => {
       // never a silent explained terminal state.
       const [episode] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
       expect(episode.state).toMatchObject({ failures: 1, startupOnly: true })
+    } finally {
+      runner.mockRestore()
+      await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+    }
+  })
+
+  // The three platform_pre_tool_refusal incidents (2026-11-30 to 2026-12-02)
+  // were all a sandbox-ensure SSH timeout on a newly admitted stream's first
+  // execution. These exercise the real execution startup catch.
+  const ensureTimeout = () =>
+    attachAdmissionEffectPhase(new SshTimeoutError('ssh command timed out after 30000ms', 30_000), 'sandbox-ensure')
+
+  it('requeues a sandbox-ensure SSH timeout with backoff and starts normally once the host answers', async () => {
+    let calls = 0
+    let dispatched = false
+    const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
+      if (++calls === 1) throw ensureTimeout()
+      return {
+        run: async () => {
+          dispatched = true
+        },
+      } as any
+    })
+    try {
+      let execution = await agent.queueExecution({ message: 'Keep this request' })
+      const id = execution.id
+      expect(await execution.start()).toBe(true)
+      const notices: string[] = []
+      streamManager.create(id).subscribe((event) => {
+        if (event.type === 'system_message') notices.push(event.text)
+      })
+      const [before] = await db.execute<{ now: Date }>(sql`select clock_timestamp() as now`)
+      await execution.run()
+      expect(notices).toEqual([expect.stringContaining('did not answer in time')])
+      execution = await Execution.mustFind(id)
+      // Waiting, not failed: no terminal failure, no recovery budget spent.
+      expect(execution.status).toBe('queued')
+      expect(execution.failureClass).toBeNull()
+      expect(execution.startupRetryCount).toBe(1)
+      expect(execution.message).toBe('Keep this request')
+      expect(execution.startupRetryAt!.getTime()).toBeGreaterThanOrEqual(
+        new Date(before.now).getTime() + SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS[0]
+      )
+      expect(await execution.start()).toBe(false)
+      await db
+        .update(executions)
+        .set({ startupRetryAt: new Date(0) })
+        .where(eq(executions.id, id))
+      execution = await Execution.mustFind(id)
+      expect(await execution.start()).toBe(true)
+      await execution.run()
+      expect(dispatched).toBe(true)
+      expect(runner).toHaveBeenCalledTimes(2)
+      expect(await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))).toEqual([])
+    } finally {
+      runner.mockRestore()
+      await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+    }
+  })
+
+  it('fails a sandbox-ensure SSH timeout that outlasts its retries with the phase and cause, and hands it to recovery', async () => {
+    const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
+      throw ensureTimeout()
+    })
+    try {
+      let execution = await agent.queueExecution({ message: 'Keep this request' })
+      const id = execution.id
+      for (const [index, delay] of SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS.entries()) {
+        expect(await execution.start()).toBe(true)
+        const [before] = await db.execute<{ now: Date }>(sql`select clock_timestamp() as now`)
+        await execution.run()
+        execution = await Execution.mustFind(id)
+        expect(execution.status).toBe('queued')
+        expect(execution.startupRetryCount).toBe(index + 1)
+        expect(execution.startupRetryAt!.getTime()).toBeGreaterThanOrEqual(new Date(before.now).getTime() + delay)
+        await db
+          .update(executions)
+          .set({ startupRetryAt: new Date(0) })
+          .where(eq(executions.id, id))
+      }
+      expect(await execution.start()).toBe(true)
+      await execution.run()
+      const failed = await Execution.mustFind(id)
+      expect(failed.status).toBe('failed')
+      expect(failed.failureClass).toBe('platform_pre_tool_refusal')
+      expect(failed.failureReason).toBe('phase_sandbox-ensure')
+      expect(failed.startupRetryCount).toBe(SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS.length)
+      expect(failed.error).toBe(
+        'Sandbox setup failed in phase sandbox-ensure: SshTimeoutError: ssh command timed out after 30000ms'
+      )
+      expect(runner).toHaveBeenCalledTimes(SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS.length + 1)
+      // Counted as an unexplained startup failure: the recovery budget wakes a
+      // bounded retry of the retained request (or opens a visible hold), so
+      // the stream never sits admitted and idle.
+      const [episode] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+      expect(episode.state).toMatchObject({ state: 'recovering', failures: 1, startupOnly: true })
+    } finally {
+      runner.mockRestore()
+      await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+    }
+  })
+
+  it('fails a permanent sandbox-ensure failure at once, with the phase and its cause', async () => {
+    const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
+      throw attachAdmissionEffectPhase(
+        new Error('ensure box failed', {
+          cause: new Error('box-provision failed for agent_x (exit 255): Permission denied (publickey).'),
+        }),
+        'sandbox-ensure'
+      )
+    })
+    try {
+      const execution = await agent.queueExecution({ message: 'Bad machine credentials' })
+      expect(await execution.start()).toBe(true)
+      await execution.run()
+      const failed = await Execution.mustFind(execution.id)
+      expect(failed.status).toBe('failed')
+      expect(failed.startupRetryCount).toBe(0)
+      expect(failed.startupRetryAt).toBeNull()
+      expect(failed.failureReason).toBe('phase_sandbox-ensure')
+      expect(failed.error).toBe(
+        'Sandbox setup failed in phase sandbox-ensure: ensure box failed <- caused by ' +
+          'box-provision failed for agent_x (exit 255): Permission denied (publickey).'
+      )
+      expect(runner).toHaveBeenCalledTimes(1)
     } finally {
       runner.mockRestore()
       await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))

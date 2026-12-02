@@ -549,6 +549,19 @@ port and that box's socket could not bind. Three layers handle this
   to 160s, five retries) with a stream notice naming the holder. The final
   failure keeps the full reason. Other provisioning failures stay terminal.
   Failed keep-warm ensures back off per agent (2 min, doubling to 15 min).
+- **SSH timeout during setup.** A one-shot SSH command to the machine that hits
+  its wall-clock bound raises `SshTimeoutError` (a loaded or nearly full host).
+  At execution startup it is retried by type, never by message: the run is
+  requeued three times (30s, 60s, 120s, or later when the failed provision
+  attempt recorded a longer backoff) with a stream notice. If the host is still
+  unresponsive, the run fails as `platform_pre_tool_refusal`
+  (`phase_<phase>`), and execution recovery counts it, so it wakes a bounded
+  retry of the retained request or opens a visible recovery hold. Permanent
+  SSH failures (untrusted host key, refused authentication) are not retried.
+  A failure inside a setup phase is stored as
+  `Sandbox setup failed in phase <phase>: <cause chain>`, with registered
+  secrets and internal paths redacted, so the record says where setup stopped
+  and why.
 
 ## Devbox comfort-set seeding
 

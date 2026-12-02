@@ -5,6 +5,7 @@ import { InboxMessage } from '../../entities/InboxMessage'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { listOpenWaitsForStreams } from './waits'
+import { platformRefusalIsRecoveryCounted } from '../recovery/executions'
 
 const log = createLogger('work-stream-platform-failure-notice')
 
@@ -104,7 +105,10 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
       `Work stream "${title}" (${stream.id}) was refused by the platform before its assigned agent produced any output.`,
       `Execution ${execution.id} terminally failed with failure class ${execution.failureClass} (reason code: ${failureReason}).`,
       `Occurred at: ${occurredAt}.`,
-      'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
+      platformRefusalIsRecoveryCounted(execution.failureReason)
+        ? 'This setup failure is handled by automatic recovery: a bounded retry of the startup request is queued while the recovery budget allows, and a recovery hold opens as a visible wait once it is spent. ' +
+          'No action is needed unless no new execution starts within a few minutes.'
+        : 'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
     ].join('\n')
 
     try {
