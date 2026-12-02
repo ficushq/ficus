@@ -24,6 +24,7 @@ import { getSquadIdFromSandbox, sandboxExecAbortReason } from '../types'
 import { hostWorkspaceLayout, type WorkspaceLayout, type WorkspaceLayoutContext } from '../workspace-layout'
 import { buildHostCommandEnv, ensureCliShim, getHostBaseEnv } from './env'
 import { ensureHostTerminalBootstrap } from './terminal-bootstrap'
+import { primeHostGitIdentity } from './git-identity'
 import { ensureSshFamilyShims } from './ssh-shims'
 import { createHostBrowserBackend, type HostBrowserEngine } from './browser'
 import { acquireSquadWatchLock, type SquadWatchLock } from './watch-lock'
@@ -58,6 +59,8 @@ export interface HostSandboxManagerDeps {
   createBrowserEngine?: () => HostBrowserEngine
   /** Ingest sink for workspace-watch events (tests inject a spy; default lazy-imports the real service). */
   ingestWorkspaceFiles?: (squadId: string, payload: WorkspaceFilesIngestInput) => Promise<unknown>
+  /** Caches the squad's resolved git author before commands are spawned (default: primeHostGitIdentity). */
+  primeGitIdentity?: (squadId?: string) => Promise<void>
 }
 
 function killTree(child: ChildProcess): void {
@@ -149,6 +152,7 @@ export class HostSandboxManager implements ISandboxManager {
   private browserBackends = new Map<string, BrowserBackend>()
   private watchEntries = new Map<string, WatchEntry>()
   private ingestFn: ((squadId: string, payload: WorkspaceFilesIngestInput) => Promise<unknown>) | null
+  private readonly primeGitIdentity: (squadId?: string) => Promise<void>
 
   // Deliberately ABSENT at runtime — there is no container/box here to stream
   // logs from, reconcile a managed toolchain in, or recreate. `declare` (no
@@ -164,6 +168,7 @@ export class HostSandboxManager implements ISandboxManager {
     this.baseEnv = deps.baseEnv ?? getHostBaseEnv
     this.createBrowserEngine = deps.createBrowserEngine ?? (() => createHostBrowserBackend())
     this.ingestFn = deps.ingestWorkspaceFiles ?? null
+    this.primeGitIdentity = deps.primeGitIdentity ?? ((squadId) => primeHostGitIdentity(squadId))
   }
 
   // --- Lifecycle ---
@@ -180,6 +185,7 @@ export class HostSandboxManager implements ISandboxManager {
       this.shimEnsured = true
     }
     this.sandboxes.set(sandboxId, { sandboxId, squadId, workRoot, lifecycleGeneration: opts.lifecycleGeneration })
+    await this.primeGitIdentity(squadId)
     return workRoot
   }
 
@@ -276,6 +282,8 @@ export class HostSandboxManager implements ISandboxManager {
     const state = this.requireSandbox(sandboxId)
     const signal = options?.signal
     if (signal?.aborted) throw sandboxExecAbortReason(signal)
+    await this.primeGitIdentity(state.squadId)
+    if (signal?.aborted) throw sandboxExecAbortReason(signal)
     const outChunks: Buffer[] = []
     const errChunks: Buffer[] = []
     const child = this.spawnArgv(state, args, options?.env)
@@ -317,6 +325,7 @@ export class HostSandboxManager implements ISandboxManager {
   async execStatus(sandboxId: string, args: string[]): Promise<number> {
     const state = this.sandboxes.get(sandboxId)
     if (!state) return 1
+    await this.primeGitIdentity(state.squadId)
     const child = this.spawnArgv(state, args)
     child.stdout?.resume()
     child.stderr?.resume()

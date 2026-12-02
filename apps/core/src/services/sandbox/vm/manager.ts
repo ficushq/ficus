@@ -145,7 +145,7 @@ import {
   computeDevboxSeedHash,
   seedBoxDevbox as seedBoxDevboxReal,
 } from '../../machines/devbox-seed'
-import { gitIdentityEnv, resolveGitIdentity as resolveGitIdentityReal } from '../git-identity'
+import { gitIdentityEnv, resolveGitIdentity as resolveGitIdentityReal, type GitIdentity } from '../git-identity'
 import { beginSandboxSetupWork, trackSandboxSetupWork } from '../setup-progress'
 import { getSecretStore } from '../../secrets'
 import { effectiveMachineScripts, type PrebuiltReadOpts } from '../../machines/machine-prebuilt'
@@ -375,10 +375,7 @@ export interface VmSandboxManagerDeps {
   createClient(endpoint: string, authToken?: string): SandboxClient
   /** Best-effort durable retirement repair on first contact, never a readiness gate. */
   cleanupExposure?(sandboxId: string, client: SandboxClient): Promise<void>
-  resolveGitIdentity(squadId?: string | null): Promise<{
-    gitUserName?: string
-    gitUserEmail?: string
-  }>
+  resolveGitIdentity(squadId?: string | null): Promise<GitIdentity>
   getSecret(key: string): string | undefined
   /** Current sandbox-server bundle version (process-stable; folded into the spec hash). */
   getBundleVersion(): Promise<string>
