@@ -414,6 +414,27 @@ describe('editLatestMessage', () => {
       await expectUntouched(latest)
     })
 
+    it('a dormant agent, with a refusal that says how to wake it, and does not wake it', async () => {
+      const latest = await deliveredTurn('question')
+      await db.update(agents).set({ status: 'dormant', dormantAt: new Date() }).where(eq(agents.id, agent.id))
+      const error = await editRunning(latest.messageId, 'edited').then(
+        () => null,
+        (caught: unknown) => caught
+      )
+      expect(error).toBeInstanceOf(MessageEditError)
+      expect((error as MessageEditError).code).toBe('agent_dormant')
+      expect((error as MessageEditError).status).toBe(409)
+      expect((error as MessageEditError).message).toBe(
+        "This agent is dormant, so its messages can't be edited. Send a new message to wake it."
+      )
+      await expectUntouched(latest)
+      const [lifecycle] = await db.select({ status: agents.status }).from(agents).where(eq(agents.id, agent.id))
+      expect(lifecycle!.status).toBe('dormant')
+      // No new turn was queued for the edited text.
+      const turns = await db.select({ id: executions.id }).from(executions).where(eq(executions.agentId, agent.id))
+      expect(turns.map((turn) => turn.id)).toEqual([latest.execution.id])
+    })
+
     it('an agent that is going dormant', async () => {
       const latest = await deliveredTurn('question')
       await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
