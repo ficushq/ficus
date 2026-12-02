@@ -98,3 +98,24 @@ test('an execution at the requeue cap holds on its first counted failure, and a 
   const later = failedRecovery(continueRecovery(state, 'owner', 4000), { kind: 'unknown', error: 'x' }, 5000)
   expect(later.requeueLimit).toBe(false)
 })
+
+test('an exhausted startup retry that needs someone to act holds on its first counted failure', async () => {
+  const { initialRecoveryState, failedRecovery, continueRecovery, recoverySummary } = await policy()
+  const error = 'Host capacity wait exceeded 30 minutes (machine m1, reason quota).'
+  let state = failedRecovery(initialRecoveryState('continue the task'), { kind: 'startup-hold', error }, 1000)
+  expect(state).toMatchObject({
+    state: 'waiting-manager',
+    failures: 1,
+    cycleFailures: 3,
+    nextRetryAt: null,
+    lastError: error,
+    requestValidation: false,
+    requeueLimit: false,
+  })
+  expect(recoverySummary(state).text).toBe(`I tried to continue the task 1 time. The last error was: ${error}`)
+  // Continue grants an ordinary bounded cycle; the next exhausted hold escalates as any held cycle does.
+  state = continueRecovery(state, 'manager', 2000)
+  expect(state).toMatchObject({ state: 'recovering', cycleFailures: 0 })
+  state = failedRecovery(state, { kind: 'startup-hold', error }, 3000)
+  expect(state).toMatchObject({ state: 'waiting-owner', ownerEscalated: true, failures: 2 })
+})

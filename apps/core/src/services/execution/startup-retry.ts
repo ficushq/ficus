@@ -65,7 +65,8 @@ const PROVISION_BACKOFF_SLACK_MS = 1_000
 const PROVISION_BACKOFF_MAX_WAIT_MS = 15 * 60_000 + PROVISION_BACKOFF_SLACK_MS
 
 /** Machine statuses that come back to `ready` by themselves; anything else fails at once. */
-const TRANSIENT_MACHINE_STATUSES = new Set(['registered', 'bootstrapping', 'unreachable', 'capacity'])
+const TRANSIENT_MACHINE_STATUSES = ['registered', 'bootstrapping', 'unreachable', 'capacity'] as const
+const TRANSIENT_MACHINE_STATUS_SET = new Set<string>(TRANSIENT_MACHINE_STATUSES)
 const MACHINE_READINESS_ERRORS = new Set(['MachineUnavailableError', 'MachineNotReadyError'])
 
 /** The retry schedule for a startup retry code (see {@link startupRetryCode}). */
@@ -89,7 +90,8 @@ export function isExecutionStartupFailure(error: unknown): boolean {
   return error instanceof Error && startupFailures.has(error)
 }
 
-const DATABASE_CONNECTION_ERRORS = new Set([
+/** Database connection failures retried at startup (Postgres SQLSTATE or driver codes). */
+export const DATABASE_CONNECTION_RETRY_CODES = [
   '53300', // too_many_connections
   '57P01', // admin_shutdown
   '57P02', // crash_shutdown
@@ -100,7 +102,75 @@ const DATABASE_CONNECTION_ERRORS = new Set([
   'CONNECTION_CLOSED',
   'CONNECTION_ENDED',
   'CONNECTION_DESTROYED',
-])
+] as const
+const DATABASE_CONNECTION_ERRORS = new Set<string>(DATABASE_CONNECTION_RETRY_CODES)
+
+/** Every code {@link startupRetryCode} can return: the startup retry allowlist. */
+export const STARTUP_RETRY_CODES = [
+  ...DATABASE_CONNECTION_RETRY_CODES,
+  ...TRANSIENT_MACHINE_STATUSES.map((status) => `machine_${status}` as const),
+  'box_bash_busy',
+  'sandbox_readiness_pending',
+  'box_stop_unverified',
+  BOX_PORT_BUSY_RETRY_CODE,
+  BOX_LOCK_TIMEOUT_RETRY_CODE,
+  BOX_HOST_MEMORY_PRESSURE_RETRY_CODE,
+  SANDBOX_PROVISION_BACKOFF_RETRY_CODE,
+  SANDBOX_SSH_TIMEOUT_RETRY_CODE,
+] as const
+export type StartupRetryCode = (typeof STARTUP_RETRY_CODES)[number]
+
+/**
+ * What execution recovery does once a startup retry code has used up its own
+ * schedule. Either way the failure is counted, so a stream never sits admitted
+ * and idle after an exhausted startup retry:
+ *
+ * - `recovery-retry`: the condition clears by itself often enough that one
+ *   more bounded attempt is worth it. Recovery wakes the agent with the
+ *   retained startup request (each wake gets this code's schedule again) and
+ *   opens a visible recovery hold once its attempt budget is spent.
+ * - `recovery-hold`: having outlasted its schedule, the condition is not
+ *   expected to clear without someone acting, so recovery opens the visible
+ *   hold at once instead of spending more of the budget on it.
+ */
+export type StartupRetryExhaustion = 'recovery-retry' | 'recovery-hold'
+
+/**
+ * The per-code decision. A Record, so adding a code to the allowlist without
+ * deciding its exhaustion fails to typecheck.
+ */
+const STARTUP_RETRY_EXHAUSTION: Record<StartupRetryCode, StartupRetryExhaustion> = {
+  // A database that dropped connections for about a minute usually comes back.
+  ...(Object.fromEntries(DATABASE_CONNECTION_RETRY_CODES.map((code) => [code, 'recovery-retry'])) as Record<
+    (typeof DATABASE_CONNECTION_RETRY_CODES)[number],
+    StartupRetryExhaustion
+  >),
+  // A machine re-bootstrapping or briefly unreachable for ~8.5 minutes can
+  // still come back (a slow deploy, a reboot).
+  machine_registered: 'recovery-retry',
+  machine_bootstrapping: 'recovery-retry',
+  machine_unreachable: 'recovery-retry',
+  // Thirty minutes without host capacity, or capacity that cannot be
+  // determined at all: the failure already says to check host capacity and
+  // active startup owners, and another wake would only start a new 30-minute wait.
+  machine_capacity: 'recovery-hold',
+  box_bash_busy: 'recovery-retry',
+  sandbox_readiness_pending: 'recovery-retry',
+  box_stop_unverified: 'recovery-retry',
+  // TIME_WAIT clears within a minute; a port still busy after ~5 minutes is
+  // held by a squatter, which never leaves by itself.
+  [BOX_PORT_BUSY_RETRY_CODE]: 'recovery-hold',
+  // Lock holders finish, and host memory pressure eases as other work ends.
+  [BOX_LOCK_TIMEOUT_RETRY_CODE]: 'recovery-retry',
+  [BOX_HOST_MEMORY_PRESSURE_RETRY_CODE]: 'recovery-retry',
+  [SANDBOX_PROVISION_BACKOFF_RETRY_CODE]: 'recovery-retry',
+  [SANDBOX_SSH_TIMEOUT_RETRY_CODE]: 'recovery-retry',
+}
+
+/** What recovery does when this startup retry code's schedule is spent. */
+export function startupRetryExhaustion(code: StartupRetryCode): StartupRetryExhaustion {
+  return STARTUP_RETRY_EXHAUSTION[code]
+}
 
 /**
  * Why a startup failure is worth retrying, or null. Drizzle and admission effects can wrap the
@@ -110,9 +180,9 @@ const DATABASE_CONNECTION_ERRORS = new Set([
  * (matched by name to avoid importing the machine modules here).
  * Any other box provisioning failure is not retried.
  */
-export function startupRetryCode(error: unknown): string | null {
+export function startupRetryCode(error: unknown): StartupRetryCode | null {
   const seen = new Set<object>()
-  let setupFallback: string | null = null
+  let setupFallback: StartupRetryCode | null = null
   while (error instanceof Error && !seen.has(error)) {
     seen.add(error)
     if (error.name === 'VmPostProvisionSetupError') setupFallback = 'sandbox_readiness_pending'
@@ -121,7 +191,7 @@ export function startupRetryCode(error: unknown): string | null {
     // the provisioner's backoff.
     if (!setupFallback && provisionBackoffRetryAt(error) !== null) setupFallback = SANDBOX_PROVISION_BACKOFF_RETRY_CODE
     const code = (error as Error & { code?: unknown }).code
-    if (typeof code === 'string' && DATABASE_CONNECTION_ERRORS.has(code)) return code
+    if (typeof code === 'string' && DATABASE_CONNECTION_ERRORS.has(code)) return code as StartupRetryCode
     // The SSH timeout itself, or its structured code replayed from a shared
     // provisioning attempt that another startup ran (provision-flight).
     if (error.name === 'SshTimeoutError' || code === SANDBOX_SSH_TIMEOUT_RETRY_CODE)
@@ -130,9 +200,9 @@ export function startupRetryCode(error: unknown): string | null {
     if (
       MACHINE_READINESS_ERRORS.has(error.name) &&
       typeof machineStatus === 'string' &&
-      TRANSIENT_MACHINE_STATUSES.has(machineStatus)
+      TRANSIENT_MACHINE_STATUS_SET.has(machineStatus)
     )
-      return `machine_${machineStatus}`
+      return `machine_${machineStatus}` as StartupRetryCode
     // Older box servers encode this pre-spawn refusal in their terminal SSE
     // error instead of a structured code. Match only the exact server refusal
     // (and our setup wrapper), never generic exit 127 or arbitrary contention.

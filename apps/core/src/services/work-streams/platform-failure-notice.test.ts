@@ -161,10 +161,11 @@ describe('work-stream platform failure notice', () => {
         failureClass: 'platform_pre_tool_refusal',
         failureReason: 'phase_sandbox-ensure',
       })
-    // An exhausted SSH timeout: fail() counted it for recovery.
+    // An exhausted SSH timeout: fail() counted it, and recovery wakes a retry.
     const counted = await refusal()
-    // An exhausted busy-port retry ends with the same reason code, but it is an
-    // explained failure: no recovery episode, no wake, no wait.
+    // An exhausted busy-port retry: counted, and recovery holds at once.
+    const held = await refusal()
+    // A failure recovery did not take (an admission refusal) keeps the old advice.
     const explained = await refusal()
     // Older emit sites carry no recovery field at all.
     const legacy = await refusal()
@@ -172,6 +173,12 @@ describe('work-stream platform failure notice', () => {
       executionId: counted.id,
       agentId: assigneeAgentId,
       recoveryCounted: true,
+    })
+    await notifyWorkStreamOwnersOfPlatformRefusal({
+      executionId: held.id,
+      agentId: assigneeAgentId,
+      recoveryCounted: true,
+      recoveryHold: true,
     })
     await notifyWorkStreamOwnersOfPlatformRefusal({
       executionId: explained.id,
@@ -184,6 +191,11 @@ describe('work-stream platform failure notice', () => {
     const noticeFor = (id: string) => notices.find((notice) => notice.content.includes(id))!
     expect(noticeFor(counted.id).content).toContain('handled by automatic recovery')
     expect(noticeFor(counted.id).content).not.toContain('not progressing')
+    expect(noticeFor(counted.id).content).not.toContain('recovery hold as a visible wait instead')
+    expect(noticeFor(held.id).content).toContain('opened a recovery hold as a visible wait instead of retrying again')
+    expect(noticeFor(held.id).content).toContain('parking and re-admitting the stream is not needed')
+    expect(noticeFor(held.id).content).not.toContain('not progressing')
+    expect(noticeFor(held.id).content).not.toContain('a bounded retry of the startup request is queued')
     for (const id of [explained.id, legacy.id]) {
       expect(noticeFor(id).content).toContain('The stream remains admitted but is not progressing.')
       expect(noticeFor(id).content).not.toContain('automatic recovery')

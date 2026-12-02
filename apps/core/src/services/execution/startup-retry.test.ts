@@ -863,21 +863,27 @@ describe('durable startup retry', () => {
     }
   })
 
-  it('tells execution.failed listeners whether recovery took the failure, by what fail() did', async () => {
-    // Same failure class and reason for both; only the SSH timeout is counted.
+  it('tells execution.failed listeners how recovery took the failure, by what fail() did', async () => {
+    // Same failure class and reason for both, and both are counted; only the
+    // exhausted busy port opens its recovery hold at once.
     const cases = [
-      { error: ensureTimeout, delays: SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS, counted: true },
+      { error: ensureTimeout, delays: SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS, hold: false },
       {
         error: () => attachAdmissionEffectPhase(portBusy(), 'sandbox-ensure'),
         delays: BOX_PORT_BUSY_RETRY_DELAYS_MS,
-        counted: false,
+        hold: true,
       },
     ]
-    for (const { error, delays, counted } of cases) {
+    for (const { error, delays, hold } of cases) {
       const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
         throw error()
       })
-      const events: Array<{ executionId: string; failureReason?: string | null; recoveryCounted?: boolean }> = []
+      const events: Array<{
+        executionId: string
+        failureReason?: string | null
+        recoveryCounted?: boolean
+        recoveryHold?: boolean
+      }> = []
       const unsubscribe = eventEmitter.on('execution.failed', (payload) => {
         events.push(payload)
       })
@@ -895,16 +901,20 @@ describe('durable startup retry', () => {
         }
         expect(execution.status).toBe('failed')
         expect(execution.failureReason).toBe('phase_sandbox-ensure')
-        expect(events.filter((event) => event.executionId === id)).toEqual([
-          expect.objectContaining({ failureReason: 'phase_sandbox-ensure', recoveryCounted: counted }),
+        const failed = events.filter((event) => event.executionId === id)
+        expect(failed).toEqual([
+          expect.objectContaining({ failureReason: 'phase_sandbox-ensure', recoveryCounted: true }),
         ])
+        expect(failed[0]!.recoveryHold).toBe(hold ? true : undefined)
         const episodes = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
-        expect(episodes).toHaveLength(counted ? 1 : 0)
+        expect(episodes).toHaveLength(1)
+        // A held episode waits on a decision (this squadless agent routes to its owner fallback).
+        expect(episodes[0]!.state.state).toMatch(hold ? /^waiting-(?:manager|owner)$/ : /^recovering$/)
       } finally {
         unsubscribe()
         runner.mockRestore()
         await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
-        // The counted case queues a recovery retry execution for this agent.
+        // The retry case queues a recovery retry execution for this agent.
         await db.delete(executions).where(eq(executions.agentId, agent.id))
       }
     }

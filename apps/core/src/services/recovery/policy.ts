@@ -47,7 +47,8 @@ export function successorRecoveryState(attempted: string, previous?: RecoverySta
 /** Internal runtime input only. No caller-facing API accepts counted outcomes or restart claims. */
 export function failedRecovery(
   previous: RecoveryState,
-  failure: { kind: 'unknown' | 'request-validation' | 'requeue-limit'; error: string } | { kind: 'restart' },
+  failure:
+    { kind: 'unknown' | 'request-validation' | 'requeue-limit' | 'startup-hold'; error: string } | { kind: 'restart' },
   now: number
 ): RecoveryState {
   if (previous.state !== 'recovering') throw new Error('Recovery is held; an authorized decision is required')
@@ -56,7 +57,13 @@ export function failedRecovery(
   // An execution at the requeue cap already spent its interruptions as attempts; running it
   // again could take Core down again, so it exhausts the cycle at once instead of retrying
   // with backoff. It is an ordinary exhausted cycle, not a new kind of hold.
-  const cycleFailures = failure.kind === 'requeue-limit' ? RECOVERY_ATTEMPT_BUDGET : previous.cycleFailures + 1
+  // A startup failure that already outlasted its own retry schedule, for a
+  // condition that needs someone to act (services/execution/startup-retry.ts),
+  // exhausts the cycle the same way: an immediate visible hold, no retry wake.
+  const cycleFailures =
+    failure.kind === 'requeue-limit' || failure.kind === 'startup-hold'
+      ? RECOVERY_ATTEMPT_BUDGET
+      : previous.cycleFailures + 1
   const exhausted = requestValidation || cycleFailures >= RECOVERY_ATTEMPT_BUDGET
   const ownerEscalated = previous.ownerEscalated || (exhausted && previous.managerCycles >= RECOVERY_MANAGER_CYCLES)
   return {
@@ -97,6 +104,6 @@ export function recoverySummary(state: RecoveryState): RecoverySummary {
       ? `I stopped resuming this run. ${state.lastError} Continue starts it again in a new run, which may stop Core again; Stop keeps it held.`
       : state.requestValidation
         ? `The provider rejected the tool-search function name in the model request. Recovery is held after ${state.failures} actual failure${state.failures === 1 ? '' : 's'}. Correct the request or safely re-plan before Continue; do not replay the unchanged invalid request. The last error was: ${state.lastError}`
-        : `I tried to ${state.attempted.charAt(0).toLowerCase()}${state.attempted.slice(1)} ${state.failures} times. The last error was: ${state.lastError ?? 'No unexplained failure was recorded.'}`,
+        : `I tried to ${state.attempted.charAt(0).toLowerCase()}${state.attempted.slice(1)} ${state.failures} time${state.failures === 1 ? '' : 's'}. The last error was: ${state.lastError ?? 'No unexplained failure was recorded.'}`,
   }
 }

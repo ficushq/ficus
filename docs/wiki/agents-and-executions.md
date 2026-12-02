@@ -293,6 +293,30 @@ retries, followed by Ficus's existing provider failover handling.
 1. Execution: `running → failed`
 2. Agent: `active → waiting-input` (or `idle`, depending on context)
 
+#### Exhausted startup retries
+
+Every startup retry code (`startupRetryCode` in
+`apps/core/src/services/execution/startup-retry.ts`) has its own bounded schedule.
+When a code runs out of retries, the execution fails, and `Execution.fail` always
+hands the failure to execution recovery ([restart-recovery.md](restart-recovery.md)),
+so a stream is never left admitted and idle. `startupRetryExhaustion` decides per
+code what recovery does, and its typed table must name every code:
+
+- **Bounded retry wake** (`recovery-retry`): database connection codes, machine
+  readiness (`machine_registered`, `machine_bootstrapping`, `machine_unreachable`),
+  `box_lock_timeout`, `box_host_memory_pressure`, `box_bash_busy`,
+  `box_stop_unverified`, `sandbox_readiness_pending`, `sandbox_provision_backoff` and
+  `sandbox_ssh_timeout`. Recovery wakes the agent with the retained startup request,
+  and the new execution gets the code's schedule again. After three counted
+  failures (the recovery attempt budget) recovery opens a visible hold.
+- **Visible hold at once** (`recovery-hold`): `machine_capacity` (thirty minutes
+  without host capacity, or capacity that cannot be determined) and `box_port_busy`
+  (a port still held after about five minutes has a squatter). Another wake would only
+  repeat the same wait, so recovery opens the hold on the first failure.
+
+The owner notice for a platform refusal says which of the two happened, and asks for
+park and re-admit only for refusals recovery does not take.
+
 ### Waiting for Human Input (`ask_human`)
 
 1. Agent calls `ask_human` tool → execution completes, agent goes to `waiting-input`

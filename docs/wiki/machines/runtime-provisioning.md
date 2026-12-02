@@ -313,7 +313,9 @@ outcome is never permission to blindly repeat it. Shared failures preserve the a
 startup
 classification for transient `machine_*`, port-busy (75), host-lock timeout (73),
 Bash contention, stop-verification and readiness-pending errors. Each uses the same execution retry
-schedule as the owner; budget exhaustion still terminates the execution.
+schedule as the owner; budget exhaustion still terminates the execution, and
+execution recovery then takes it as described in
+[Exhausted startup retries](../agents-and-executions.md#exhausted-startup-retries).
 
 Any other shared failure replayed while the backoff is still active (a
 `VmProvisionFailedError` with a future `retryAt`, and no more specific
@@ -547,7 +549,9 @@ port and that box's socket could not bind. Three layers handle this
   resume path's `enable --now` does the same. Core raises `BoxPortBusyError`,
   and the execution startup retry requeues the run on its own schedule (10s
   to 160s, five retries) with a stream notice naming the holder. The final
-  failure keeps the full reason. Other provisioning failures stay terminal.
+  failure keeps the full reason and opens a visible recovery hold at once,
+  because a port still held after the retries has a squatter that will not
+  leave by itself. Other provisioning failures stay terminal.
   Failed keep-warm ensures back off per agent (2 min, doubling to 15 min).
 - **SSH timeout during setup.** A one-shot SSH command to the machine that hits
   its wall-clock bound raises `SshTimeoutError` (a loaded or nearly full host).

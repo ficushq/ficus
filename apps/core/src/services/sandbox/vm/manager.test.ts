@@ -2529,7 +2529,7 @@ describe('VmSandboxManager', () => {
     )
     expect(error).toBeInstanceOf(Error)
     expect((error as Error).message).toContain('until its stop is verified')
-    expect(startupRetryCode(error)).toBe(retryCode)
+    expect<string | null>(startupRetryCode(error)).toBe(retryCode)
     if (machineStatus && machineStatus !== 'ready') {
       expect(error).toBeInstanceOf(MachineUnavailableError)
       expect((error as MachineUnavailableError).machineStatus).toBe(machineStatus)
@@ -3793,7 +3793,7 @@ for (const status of ['registered', 'bootstrapping', 'unreachable']) {
     const mgr = new VmSandboxManager(h.deps)
     try {
       const error = await mgr.ensureSandbox('agent_joined', agentOpts).catch((error) => error)
-      expect(startupRetryCode(error)).toBe(`machine_${status}`)
+      expect<string | null>(startupRetryCode(error)).toBe(`machine_${status}`)
       expect(h.ensureCalls).toHaveLength(0)
     } finally {
       await mgr.cleanup()
@@ -3943,7 +3943,7 @@ for (const machineStatus of ['registered', 'bootstrapping', 'unreachable']) {
     const manager = new VmSandboxManager(h.deps)
     try {
       const error = await manager.ensureSandbox('agent_stop_machine', agentOpts).catch((error) => error)
-      expect(startupRetryCode(error)).toBe(`machine_${machineStatus}`)
+      expect<string | null>(startupRetryCode(error)).toBe(`machine_${machineStatus}`)
       expect(h.ensureCalls).toHaveLength(0)
     } finally {
       await manager.cleanup()

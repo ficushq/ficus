@@ -105,6 +105,8 @@ export type EventMap = {
     failureReason?: string | null
     /** Whether Execution.fail handed the failure to execution recovery (retry wake or hold). */
     recoveryCounted?: boolean
+    /** Whether that recovery opens its visible hold at once instead of waking a retry. */
+    recoveryHold?: boolean
   }
   'execution.stopped': { executionId: string; agentId: string; status: string }
 

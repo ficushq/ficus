@@ -21,6 +21,11 @@ export interface PlatformFailureNoticeEvent {
    * on older emit sites and on failures recovery does not take.
    */
   recoveryCounted?: boolean
+  /**
+   * True when that recovery opens its visible hold at once instead of waking a
+   * retry: an exhausted startup retry for a condition someone has to act on.
+   */
+  recoveryHold?: boolean
 }
 
 let unsubscribe: (() => void) | null = null
@@ -110,13 +115,16 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
       `Work stream "${title}" (${stream.id}) was refused by the platform before its assigned agent produced any output.`,
       `Execution ${execution.id} terminally failed with failure class ${execution.failureClass} (reason code: ${failureReason}).`,
       `Occurred at: ${occurredAt}.`,
-      // Only what fail() actually did decides this. Exhausted explained
-      // startup retries (busy port, machine readiness, ...) also end as
-      // phase_* refusals, but nothing retries them, so they keep the old advice.
-      event.recoveryCounted === true
-        ? 'This setup failure is handled by automatic recovery: a bounded retry of the startup request is queued while the recovery budget allows, and a recovery hold opens as a visible wait once it is spent. ' +
-          'No action is needed unless no new execution starts within a few minutes.'
-        : 'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
+      // Only what fail() actually did decides this. Every exhausted startup
+      // retry is now counted; failures recovery does not take (an admission
+      // refusal, an older emit site) keep the old advice.
+      event.recoveryCounted === true && event.recoveryHold === true
+        ? 'The startup kept failing after its automatic retries, so automatic recovery opened a recovery hold as a visible wait instead of retrying again. ' +
+          'Check the cause in the execution error, then continue or stop the run through that wait; parking and re-admitting the stream is not needed.'
+        : event.recoveryCounted === true
+          ? 'This setup failure is handled by automatic recovery: a bounded retry of the startup request is queued while the recovery budget allows, and a recovery hold opens as a visible wait once it is spent. ' +
+            'No action is needed unless no new execution starts within a few minutes.'
+          : 'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
     ].join('\n')
 
     try {
