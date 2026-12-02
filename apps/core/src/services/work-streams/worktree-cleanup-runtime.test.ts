@@ -1191,7 +1191,7 @@ exit 2
     const input = await partialRemoval('never')
     const result = await reconcile(input)
     expect(result).toMatchObject({ status: 'retained', reconciled: true })
-    expect(result.reason).toContain('before its removal began')
+    expect(result.reason).toContain("No record proves this operation's removal began")
     expect(await readFile(join(ownership.worktree, '.env'), 'utf8')).toBe('ignored\n')
     expect(await readFile(join(ownership.worktree, 'config/agent-types/engineer.yaml'), 'utf8')).toBe(
       'role: engineer\n'
@@ -1248,6 +1248,40 @@ exit 2
       expect(await runtime.reconcileWorktreeRemoval(viaDash, input)).toMatchObject({ status: 'succeeded' })
     }
   )
+
+  for (const leftover of ['tree', 'quarantine'] as const) {
+    test(`a concurrent runner of the same operation blocks any rename or delete of the ${leftover}`, async () => {
+      const input = await partialRemoval('failed')
+      const quarantine = `${ownership.worktree}.reclaim-${input.operationId}`
+      if (leftover === 'quarantine') await rename(ownership.worktree, quarantine)
+      const where = leftover === 'tree' ? ownership.worktree : quarantine
+      const holder = holdOperation(input.operationId)
+      try {
+        const result = await reconcile(input)
+        expect(result).toMatchObject({ status: 'uncertain' })
+        expect(result.reason).toContain('Another runner for this operation is still running')
+        expect(await readFile(join(where, '.env'), 'utf8')).toBe('ignored\n')
+        expect(await realpath(leftover === 'tree' ? quarantine : ownership.worktree).catch(() => 'missing')).toBe(
+          'missing'
+        )
+      } finally {
+        holder.kill()
+        await holder.exited
+      }
+      expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+      expect(await realpath(where).catch(() => 'missing')).toBe('missing')
+    })
+  }
+
+  test('identity failures before settlement surface their specific reason', async () => {
+    const input = await partialRemoval('failed')
+    const result = await runtime.reconcileWorktreeRemoval(withDocker, {
+      ...input,
+      ownership: { ...ownership, gitDirectory: join(root, 'elsewhere') },
+    })
+    expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
+    expect(result.reason).toContain('Unsafe worktree ownership')
+  })
 
   test('a live process using the leftovers keeps them fenced', async () => {
     const input = await partialRemoval('failed')

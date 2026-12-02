@@ -71,6 +71,23 @@ const observeEvidence = (files) => {
   });
   return { files, identities };
 };
+// Reconcile reports any failure, including the identity checks below, as one
+// specific uncertain result instead of an opaque runtime error. Nothing is
+// released by it; only fixed fail() reasons are surfaced.
+if (process.argv[3] === 'reconcile') process.on('uncaughtException', (error) => {
+  let tree = 'present';
+  try {
+    if (!exists(o.worktree)) tree = 'missing';
+    else {
+      const stat = fs.lstatSync(o.worktree, { bigint: true });
+      if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync(o.worktree) !== o.worktree ||
+          `${stat.dev}:${stat.ino}` !== o.directoryIdentity) tree = 'replaced';
+    }
+  } catch { tree = 'replaced'; }
+  const reason = error && error.operatorReason ? error.message : 'Runtime observation failed (' + String((error && error.code) || 'error') + ')';
+  console.log(JSON.stringify({ status: 'uncertain', reason: reason + '; keep the reuse fence. Observed owned directory: ' + tree + '.', tree, operationId, digest }));
+  process.exit(0);
+});
 if (process.argv[3] === 'evidence') {
   console.log(JSON.stringify(observeEvidence(input.files)));
   process.exit(0);
@@ -351,6 +368,11 @@ const replay = () => {
     if (result.terminalReceiptHash !== terminalReceiptHash) fail('Terminal receipt changed');
     return result;
   }
+  // Nothing else serializes reconciles of one operation. Every runner carries the
+  // operation id in its argv, so a concurrent one (or a delayed original request)
+  // is visible: never restore, rename or delete under it, or one runner could
+  // undo the other's proof while it deletes.
+  if (operationIsLive()) return uncertain('Another runner for this operation is still running. Keep the reuse fence.');
   // A reconcile interrupted between quarantine and delete restores the directory
   // and proves everything again; a partly deleted quarantine is still a subset.
   if (exists(quarantine)) {
@@ -373,7 +395,7 @@ const replay = () => {
   } else if (state === 'present' && !exists(o.gitDirectory) && !registered && !removalBegan(terminal)) {
     // Something other than this operation removed the private Git directory (for
     // example a manual prune). Nothing proves which files are leftovers.
-    result = { status: 'retained', reason: 'Operation sealed before its removal began; the private Git directory and registration were already gone, so the directory was retained untouched for an operator to inspect; automatic removal stopped' };
+    result = { status: 'retained', reason: 'No record proves this operation\'s removal began; the private Git directory and registration were already gone, so the directory was retained untouched for an operator to inspect; automatic removal stopped' };
   } else if (state === 'present' && !exists(o.gitDirectory) && !registered) {
     const partial = 'Removal stopped part-way and the leftover files are not provably regenerable: ';
     const blocker = preflightBlocker();
