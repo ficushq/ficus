@@ -19,6 +19,7 @@ import { getSquadWorkspacePath } from '../../squad/workspace'
 import { workspaceDotPath } from '../../workspace/dot-dir'
 import { createLogger } from '../../../lib/infra/logger'
 import { resolvePublicAppUrl } from '../../../lib/public-app-url'
+import { hostGitIdentityEnv } from './git-identity'
 
 const log = createLogger('sandbox-host')
 
@@ -287,15 +288,22 @@ export interface HostIdentityOptions {
   agentId?: string
 }
 
-/** Per-command env: base login env + Ficus vars + shim PATH (+ squad ssh config). */
+/** Per-command env: base login env + Ficus vars + shim PATH (+ squad ssh config, + fallback git identity). */
 export function buildHostCommandEnv(
   opts: HostIdentityOptions & {
     squadId?: string
     base?: Record<string, string>
+    /**
+     * Give commits the Ficus fallback author when the operator's git config
+     * names none (see ./git-identity.ts). Default true; a human's interactive
+     * terminal passes false, because commits typed there are the person's own.
+     */
+    gitIdentityFallback?: boolean
   }
 ): Record<string, string> {
   const base = opts.base ?? getHostBaseEnv()
   const env: Record<string, string> = { ...base }
+  if (opts.gitIdentityFallback !== false) Object.assign(env, hostGitIdentityEnv(base))
   const wrapperPrefix = opts.squadId
     ? `${join(getSquadWorkspacePath(opts.squadId), INTEGRATION_BIN_RELATIVE_PATH)}:`
     : ''

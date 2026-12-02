@@ -2,21 +2,24 @@ import { getGitHubAuthorDefaults } from '../integrations/github/author-defaults'
 import { eq } from 'drizzle-orm'
 import { db, squads } from '../../db'
 import { getSecretStore } from '../secrets'
+import { FICUS_FALLBACK_GIT_IDENTITY } from './git-identity-fallback'
 
-export interface GitHubIdentity {
+export interface GitIdentity {
   gitUserName?: string
   gitUserEmail?: string
 }
 
-interface SquadGitHubIdentityMetadata {
+export { FICUS_FALLBACK_GIT_IDENTITY }
+
+interface SquadGitIdentityMetadata {
   gitUserName?: unknown
   gitUserEmail?: unknown
 }
 
-export interface ResolveGitHubIdentityInput {
+export interface ResolveGitIdentityInput {
   metadata?: Record<string, unknown> | null
   getSecret: (key: string) => string | undefined
-  githubDefaults?: GitHubIdentity
+  githubDefaults?: GitIdentity
   hostGitUserName?: string
   hostGitUserEmail?: string
 }
@@ -31,11 +34,11 @@ function readGitConfig(key: 'user.name' | 'user.email'): string | undefined {
   return nonEmptyString(result.stdout.toString())
 }
 
-export function resolveGitHubIdentityFromMetadata(input: ResolveGitHubIdentityInput): GitHubIdentity {
+export function resolveGitIdentityFromMetadata(input: ResolveGitIdentityInput): GitIdentity {
   const candidate = input.metadata?.githubIdentity
-  const metadataIdentity: SquadGitHubIdentityMetadata | undefined =
+  const metadataIdentity: SquadGitIdentityMetadata | undefined =
     candidate && typeof candidate === 'object' && !Array.isArray(candidate)
-      ? (candidate as SquadGitHubIdentityMetadata)
+      ? (candidate as SquadGitIdentityMetadata)
       : undefined
 
   return {
@@ -43,12 +46,14 @@ export function resolveGitHubIdentityFromMetadata(input: ResolveGitHubIdentityIn
       nonEmptyString(metadataIdentity?.gitUserName) ||
       nonEmptyString(input.getSecret('GIT_USER_NAME')) ||
       input.githubDefaults?.gitUserName ||
-      input.hostGitUserName,
+      input.hostGitUserName ||
+      FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
     gitUserEmail:
       nonEmptyString(metadataIdentity?.gitUserEmail) ||
       nonEmptyString(input.getSecret('GIT_USER_EMAIL')) ||
       input.githubDefaults?.gitUserEmail ||
-      input.hostGitUserEmail,
+      input.hostGitUserEmail ||
+      FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
   }
 }
 
@@ -71,7 +76,7 @@ export function resolveGitHubIdentityFromMetadata(input: ResolveGitHubIdentityIn
  * `GIT_USER_*` are kept for the image's existing translation step and for any
  * tooling already reading them.
  */
-export function gitIdentityEnv(identity: GitHubIdentity): Record<string, string> {
+export function gitIdentityEnv(identity: GitIdentity): Record<string, string> {
   const env: Record<string, string> = {}
   if (identity.gitUserName) {
     env.GIT_USER_NAME = identity.gitUserName
@@ -86,11 +91,11 @@ export function gitIdentityEnv(identity: GitHubIdentity): Record<string, string>
   return env
 }
 
-export async function resolveDefaultGitHubIdentity(squadId?: string | null) {
+export async function resolveDefaultGitIdentity(squadId?: string | null) {
   const github = await getGitHubAuthorDefaults(squadId)
   return {
     github: github ?? null,
-    defaults: resolveGitHubIdentityFromMetadata({
+    defaults: resolveGitIdentityFromMetadata({
       githubDefaults: github,
       getSecret: (key) => getSecretStore().get(key),
       hostGitUserName: readGitConfig('user.name'),
@@ -100,7 +105,7 @@ export async function resolveDefaultGitHubIdentity(squadId?: string | null) {
 }
 
 /** Resolve git author identity independently of integration API credentials. */
-export async function resolveGitHubIdentity(squadId?: string | null): Promise<GitHubIdentity> {
+export async function resolveGitIdentity(squadId?: string | null): Promise<GitIdentity> {
   const store = getSecretStore()
   let metadata: Record<string, unknown> | undefined
 
@@ -109,9 +114,9 @@ export async function resolveGitHubIdentity(squadId?: string | null): Promise<Gi
     metadata = squad?.metadata as Record<string, unknown> | undefined
   }
 
-  const identity = resolveGitHubIdentityFromMetadata({
+  const identity = resolveGitIdentityFromMetadata({
     metadata,
-    githubDefaults: (await resolveDefaultGitHubIdentity(squadId)).defaults,
+    githubDefaults: (await resolveDefaultGitIdentity(squadId)).defaults,
     getSecret: (key) => store.get(key),
   })
   return identity

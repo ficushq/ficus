@@ -4,16 +4,24 @@ import { db, squads, integrationConnections } from '../../db'
 import { useEnabledIntegrationFixtures } from '../../test-utils/enabled-integrations'
 import { createTestGitHubConnection } from '../../test-utils/github-connection'
 import { DbIntegrationConnectionRepository } from '../integrations/db-connection-repository'
-import { gitIdentityEnv, resolveGitHubIdentity, resolveGitHubIdentityFromMetadata } from './github-identity'
+import {
+  FICUS_FALLBACK_GIT_IDENTITY,
+  gitIdentityEnv,
+  resolveGitIdentity,
+  resolveGitIdentityFromMetadata,
+} from './git-identity'
+import { dockerGitIdentityArgs } from './docker/manager'
+import { buildSandboxPodSpec } from './k8s/pod-spec'
+import { resolveBoxGitIdentityEnv } from './vm/file-sync'
 useEnabledIntegrationFixtures('github')
 
 function secretStore(values: Record<string, string | undefined>) {
   return (key: string) => values[key]
 }
 
-describe('resolveGitHubIdentityFromMetadata', () => {
+describe('resolveGitIdentityFromMetadata', () => {
   it('uses global fallbacks when no squad override is configured', () => {
-    const identity = resolveGitHubIdentityFromMetadata({
+    const identity = resolveGitIdentityFromMetadata({
       metadata: {},
       getSecret: secretStore({
         GITHUB_TOKEN: 'global-token',
@@ -31,7 +39,7 @@ describe('resolveGitHubIdentityFromMetadata', () => {
   })
 
   it('ignores retired global and per-squad token references and plaintext token metadata', () => {
-    const identity = resolveGitHubIdentityFromMetadata({
+    const identity = resolveGitIdentityFromMetadata({
       metadata: {
         githubIdentity: {
           githubTokenSecretKey: 'SQUAD_GITHUB_TOKEN',
@@ -48,7 +56,7 @@ describe('resolveGitHubIdentityFromMetadata', () => {
   })
 
   it('gives squad git identity precedence over global and host config', () => {
-    const identity = resolveGitHubIdentityFromMetadata({
+    const identity = resolveGitIdentityFromMetadata({
       metadata: {
         githubIdentity: {
           gitUserName: 'Squad Bot',
@@ -68,7 +76,7 @@ describe('resolveGitHubIdentityFromMetadata', () => {
   })
 
   it('uses host git identity without accepting ambient credentials', () => {
-    const identity = resolveGitHubIdentityFromMetadata({
+    const identity = resolveGitIdentityFromMetadata({
       metadata: {},
       getSecret: secretStore({}),
       hostGitUserName: 'Host User',
@@ -79,6 +87,39 @@ describe('resolveGitHubIdentityFromMetadata', () => {
       gitUserName: 'Host User',
       gitUserEmail: 'host@example.com',
     })
+  })
+})
+
+describe('Ficus fallback identity', () => {
+  it('is used when nothing else resolves', () => {
+    expect(resolveGitIdentityFromMetadata({ metadata: {}, getSecret: secretStore({}) })).toEqual(
+      FICUS_FALLBACK_GIT_IDENTITY
+    )
+  })
+
+  it('fills only the half that did not resolve', () => {
+    expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })).toEqual({
+      gitUserName: 'Host User',
+      gitUserEmail: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+    })
+    expect(
+      resolveGitIdentityFromMetadata({ getSecret: secretStore({ GIT_USER_EMAIL: 'secret@example.com' }) })
+    ).toEqual({ gitUserName: FICUS_FALLBACK_GIT_IDENTITY.gitUserName, gitUserEmail: 'secret@example.com' })
+  })
+
+  it('loses to every configured source', () => {
+    const sources = [
+      { metadata: { githubIdentity: { gitUserName: 'Squad', gitUserEmail: 'squad@example.com' } } },
+      { getSecret: secretStore({ GIT_USER_NAME: 'Squad', GIT_USER_EMAIL: 'squad@example.com' }) },
+      { githubDefaults: { gitUserName: 'Squad', gitUserEmail: 'squad@example.com' } },
+      { hostGitUserName: 'Squad', hostGitUserEmail: 'squad@example.com' },
+    ]
+    for (const source of sources) {
+      expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), ...source })).toEqual({
+        gitUserName: 'Squad',
+        gitUserEmail: 'squad@example.com',
+      })
+    }
   })
 })
 
@@ -162,12 +203,13 @@ test('GitHub defaults beat host config while explicit global and squad overrides
     hostGitUserEmail: 'host@example.com',
     getSecret: secretStore({}),
   }
-  expect(resolveGitHubIdentityFromMetadata(base)).toEqual(base.githubDefaults)
-  expect(resolveGitHubIdentityFromMetadata({ ...base, getSecret: secretStore({ GIT_USER_NAME: 'Override' }) })).toEqual(
-    { gitUserName: 'Override', gitUserEmail: 'github@example.com' }
-  )
+  expect(resolveGitIdentityFromMetadata(base)).toEqual(base.githubDefaults)
+  expect(resolveGitIdentityFromMetadata({ ...base, getSecret: secretStore({ GIT_USER_NAME: 'Override' }) })).toEqual({
+    gitUserName: 'Override',
+    gitUserEmail: 'github@example.com',
+  })
   expect(
-    resolveGitHubIdentityFromMetadata({ ...base, metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } } })
+    resolveGitIdentityFromMetadata({ ...base, metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } } })
   ).toEqual({ gitUserName: 'GitHub Name', gitUserEmail: 'squad@example.com' })
 })
 
@@ -181,7 +223,7 @@ test('the git identity env is identical before, during and after a GitHub token 
   globalThis.fetch = (async () =>
     Response.json({ id: 123, name: 'Refresh Person', email: 'refresh@example.com' })) as unknown as typeof fetch
   try {
-    const before = gitIdentityEnv(await resolveGitHubIdentity(squadId))
+    const before = gitIdentityEnv(await resolveGitIdentity(squadId))
     expect(before).toEqual({
       GIT_USER_NAME: 'Refresh Person',
       GIT_AUTHOR_NAME: 'Refresh Person',
@@ -198,7 +240,7 @@ test('the git identity env is identical before, during and after a GitHub token 
       code: 'refresh_validation_pending',
       invalidateAuthentication: true,
     })
-    const during = gitIdentityEnv(await resolveGitHubIdentity(squadId))
+    const during = gitIdentityEnv(await resolveGitIdentity(squadId))
 
     const now = new Date()
     await repository.recordValidation({
@@ -208,19 +250,86 @@ test('the git identity env is identical before, during and after a GitHub token 
       now,
       expiresAt: new Date(now.getTime() + 15 * 60_000),
     })
-    const after = gitIdentityEnv(await resolveGitHubIdentity(squadId))
+    const after = gitIdentityEnv(await resolveGitIdentity(squadId))
 
     expect(during).toEqual(before)
     expect(after).toEqual(before)
 
     // Disabling the connection still removes the identity it supplied.
     await db.update(integrationConnections).set({ enabled: false }).where(eq(integrationConnections.id, account.id))
-    const disabled = gitIdentityEnv(await resolveGitHubIdentity(squadId))
+    const disabled = gitIdentityEnv(await resolveGitIdentity(squadId))
     expect(Object.values(disabled)).not.toContain('Refresh Person')
     expect(Object.values(disabled)).not.toContain('refresh@example.com')
   } finally {
     globalThis.fetch = realFetch
     await account.dispose()
+    await db.delete(squads).where(eq(squads.id, squadId))
+  }
+})
+
+test('Docker, Kubernetes and VM boxes carry the Ficus fallback when nothing resolves, and it commits', async () => {
+  const squadId = crypto.randomUUID()
+  await db.insert(squads).values({ id: squadId, name: 'No identity', purpose: 'test' })
+  // No squad metadata, no GIT_USER_* secrets, no GitHub connection, and no git
+  // config on the machine running Core.
+  const saved = {
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM,
+  }
+  process.env.GIT_CONFIG_GLOBAL = '/dev/null'
+  process.env.GIT_CONFIG_NOSYSTEM = '1'
+  const dir = `${process.env.TMPDIR ?? '/tmp'}/ficus-git-fallback-${Bun.hash(String(Math.random()))}`
+  try {
+    const expected = gitIdentityEnv(FICUS_FALLBACK_GIT_IDENTITY)
+    expect(Object.keys(expected).sort()).toEqual([
+      'GIT_AUTHOR_EMAIL',
+      'GIT_AUTHOR_NAME',
+      'GIT_COMMITTER_EMAIL',
+      'GIT_COMMITTER_NAME',
+      'GIT_USER_EMAIL',
+      'GIT_USER_NAME',
+    ])
+    expect(gitIdentityEnv(await resolveGitIdentity(squadId))).toEqual(expected)
+
+    // Docker: the `docker run -e` pairs.
+    const dockerArgs = await dockerGitIdentityArgs(squadId)
+    for (const [name, value] of Object.entries(expected)) expect(dockerArgs).toContain(`${name}=${value}`)
+
+    // Kubernetes: the pod's container env, through the real env builder.
+    const pod = await buildSandboxPodSpec({
+      sandboxId: `squad_${squadId}`,
+      podName: 'p',
+      namespace: 'ns',
+      config: { squadId },
+    })
+    const podEnv = Object.fromEntries((pod.spec?.containers[0]?.env ?? []).map((e) => [e.name, e.value]))
+    expect(podEnv).toMatchObject(expected)
+
+    // VM: the env behind the box's git-identity asset.
+    expect(await resolveBoxGitIdentityEnv(squadId)).toEqual(expected)
+
+    // And a commit in a box with that env succeeds as the fallback author.
+    await Bun.$`mkdir -p ${dir}`.quiet()
+    const hermetic = {
+      PATH: process.env.PATH,
+      HOME: dir,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      ...expected,
+    } as Record<string, string | undefined>
+    await Bun.$`git init -q . && git -c commit.gpgsign=false commit -q --allow-empty -m probe`
+      .cwd(dir)
+      .env(hermetic)
+      .quiet()
+    const author = await Bun.$`git log -1 --format=${'%an <%ae>|%cn <%ce>'}`.cwd(dir).env(hermetic).quiet()
+    const fallback = `${FICUS_FALLBACK_GIT_IDENTITY.gitUserName} <${FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail}>`
+    expect(author.stdout.toString().trim()).toBe(`${fallback}|${fallback}`)
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await Bun.$`rm -rf ${dir}`.quiet()
     await db.delete(squads).where(eq(squads.id, squadId))
   }
 })

@@ -3,7 +3,7 @@ import { boundedRecord, effectiveLinearSettings } from '@ficus/shared'
 import { BigbrainError } from '../services/integrations/bigbrain/errors'
 import type { BigbrainLocalConnections } from '../services/integrations/bigbrain/local-connections'
 import { BigbrainSetupError, type BigbrainLocalSetup } from '../services/integrations/bigbrain/local-setup'
-import { resolveDefaultGitHubIdentity } from '../services/sandbox/github-identity'
+import { resolveDefaultGitIdentity } from '../services/sandbox/git-identity'
 import { isChannelIntegration, type ChannelSettingsView } from '../services/integrations/channels/settings'
 import type { readIntegrationCredentialFields } from '../services/integrations/credential-settings'
 import type { GitHubWebhookSettings } from '../services/integrations/github/webhook-settings'
@@ -853,7 +853,7 @@ export function createSquadIntegrationsRouter(service: SquadIntegrationRoutesSer
       requireSquadPermission('integrations:read', 'squadId'),
       async (c) => {
         c.header('Cache-Control', 'no-store')
-        return c.json(await resolveDefaultGitHubIdentity(resolvedSquadId(c)))
+        return c.json(await resolveDefaultGitIdentity(resolvedSquadId(c)))
       }
     )
     .get('/:squadId/integrations/linear/teams', requireSquadPermission('integrations:read', 'squadId'), async (c) => {

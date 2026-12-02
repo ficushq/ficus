@@ -265,7 +265,7 @@ export function computeProvisioningMarker(specHash: string, env: BoxEnv): string
 
 /**
  * The env keys that carry ONLY the git author/committer name and email
- * (`gitIdentityEnv` in sandbox/github-identity.ts). They are attribution, not
+ * (`gitIdentityEnv` in sandbox/git-identity.ts). They are attribution, not
  * authority: no credential, endpoint or executor setting lives here, so they
  * are left out of the provisioning marker entirely and delivered by the
  * `git-identity` asset instead (see computeProvisioningMarker). Every other

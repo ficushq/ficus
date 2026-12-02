@@ -85,7 +85,10 @@ your repository. Then continue with [your first task](/start/first-task/).
 Ficus uses the selected account when `gh` runs and when Git needs HTTPS credentials.
 Changing the connection takes effect for subsequent credential requests. Git
 commit author name and email are separate settings; edit those in **Settings →
-Git** or the squad's author overrides when needed.
+Git** or the squad's author overrides when needed. Without a connected account
+or any configured author, agents commit as `Ficus <ficus@noreply.ficus.sh>`. On
+Ficus Desktop your own git config always decides the author, and that fallback
+applies only when your git config has no name or email.
 
 ## Receive repository updates
 

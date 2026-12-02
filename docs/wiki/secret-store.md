@@ -132,4 +132,18 @@ Choose accounts in the squad's integration settings. Set non-secret commit autho
 ficus squad set-meta <squad-id> githubIdentity '{"gitUserName":"Squad Bot","gitUserEmail":"squad-bot@example.com"}'
 ```
 
-Commit author identity can use `GIT_USER_NAME`, `GIT_USER_EMAIL`, and host git config fallbacks. Repository credentials always come from an assigned [GitHub integration connection](github-integrations.md). Legacy `GH_TOKEN`, `GITHUB_TOKEN`, and token-key metadata overrides are no longer consumed.
+### Commit author resolution
+
+Docker, Kubernetes and VM boxes get their commit author from `resolveGitIdentity` (`apps/core/src/services/sandbox/git-identity.ts`). Each of the name and the email is resolved on its own, and the first source that sets it wins:
+
+1. The squad's `githubIdentity` metadata.
+2. The `GIT_USER_NAME` / `GIT_USER_EMAIL` secrets.
+3. The author defaults of the squad's GitHub connection.
+4. The global git config of the machine running Core.
+5. The Ficus fallback: `Ficus` / `ficus@noreply.ficus.sh`.
+
+The fallback only fills a half that nothing else set, so a connected GitHub account or any configured source behaves exactly as before. It exists so a box on an install with no GitHub connection and no git config can still commit. The resolved identity reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box.
+
+The host runtime (Ficus Desktop) does not use this chain: agents commit with the operator's own git config, and the fallback is added only underneath it. See [Git author on the host runtime](host-runtime.md#git-author).
+
+Repository credentials always come from an assigned [GitHub integration connection](github-integrations.md). Legacy `GH_TOKEN`, `GITHUB_TOKEN`, and token-key metadata overrides are no longer consumed.
