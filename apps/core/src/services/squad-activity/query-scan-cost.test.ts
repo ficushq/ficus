@@ -1,10 +1,14 @@
 import { afterEach, expect, test } from 'bun:test'
-import { eq, sql, type SQL } from 'drizzle-orm'
+import { eq, getTableName, sql, type SQL } from 'drizzle-orm'
+import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
+import { drizzle } from 'drizzle-orm/postgres-js'
 import { db } from '../../db'
-import { agents, squadActivity, squads, inbox } from '../../db/schema'
+import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
+import { agents, executions, messages, squadActivity, squads, inbox } from '../../db/schema'
+import * as schema from '../../db/schema'
 import { ensureQueryIndex, generatedIndexStatement } from '../../test-utils/message-query-indexes'
 import { relatedInboxPageSql } from './event-handlers'
-import { chatSourcePageSql, listChatSourcePage } from './source-loaders'
+import { chatSourcePageSql } from './source-loaders'
 import { workStreamRuntimesSql } from '../../entities/WorkStream'
 import { workStreamLastEventsSql } from './global-presence'
 import { settledCountSql } from './settled'
@@ -29,21 +33,24 @@ async function fixtureAgent() {
   const [agent] = await db.insert(agents).values({ squadId: squad.id, agentTypeId: 'engineer' }).returning()
   return agent
 }
-async function explain(query: SQL) {
-  const [row] = await db.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${query}`)
+type Session = Pick<typeof db, 'execute' | 'transaction'>
+
+async function explain(query: SQL, session: Session = db) {
+  const [row] = await session.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${query}`)
   return (row['QUERY PLAN'] as any)[0].Plan
 }
 function planNodes(plan: any): any[] {
   return [plan, ...(plan.Plans ?? []).flatMap(planNodes)]
 }
+/** Blocks read through shared buffers and, for a temporary table, local ones. */
 function buffers(plan: any): number {
-  return plan['Shared Hit Blocks'] + plan['Shared Read Blocks']
+  return plan['Shared Hit Blocks'] + plan['Shared Read Blocks'] + plan['Local Hit Blocks'] + plan['Local Read Blocks']
 }
-async function withoutIndex(index: string, query: SQL) {
+async function withoutIndex(index: string, query: SQL, session: Session = db) {
   const rollback = new Error('restore index')
   let plan: any
   await expect(
-    db.transaction(async (tx) => {
+    session.transaction(async (tx) => {
       await tx.execute(sql.raw(`DROP INDEX "${index}"`))
       const [row] = await tx.execute(sql`EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ${query}`)
       plan = (row['QUERY PLAN'] as any)[0].Plan
@@ -51,6 +58,49 @@ async function withoutIndex(index: string, query: SQL) {
     })
   ).rejects.toBe(rollback)
   return plan
+}
+
+/**
+ * Runs `fn` on one dedicated session that holds a temporary copy of `table` shadowing the shared
+ * one (pg_temp is searched first), with every index the schema declares for it built from the
+ * generated production DDL, so a change to those indexes fails here.
+ *
+ * Index-only plans depend on the visibility map, and VACUUM marks a page all-visible only once no
+ * session's snapshot could still miss its rows. On the shared table any other session holding an
+ * older snapshot (an autoanalyze, a transaction left open by an earlier test file) keeps VACUUM from
+ * marking the fixture all-visible, and the planner then rightly prefers a heap plan, so the
+ * assertion depended on what else ran at that moment. VACUUM on a temporary table only waits for
+ * this session's own snapshots, so the fixture is reliably all-visible, as settled history becomes
+ * under normal autovacuum. The fixture also leaves nothing behind in the shared table.
+ */
+async function withShadowTable<T>(table: PgTable, fn: (session: Session) => Promise<T>): Promise<T> {
+  const name = getTableName(table)
+  // One direct connection that is never recycled, never through a transaction pooler: the temporary
+  // table lives in this one backend. Fixture writes name pg_temp explicitly, so they can never land
+  // in the shared table.
+  const client = createPostgresConnection(getDirectConnectionString(), {
+    max: 1,
+    idle_timeout: 0,
+    max_lifetime: 0,
+    onnotice: () => {},
+  })
+  try {
+    const session = drizzle(client, { schema })
+    await session.execute(
+      sql.raw(`CREATE TEMP TABLE "${name}" (LIKE public."${name}" INCLUDING DEFAULTS INCLUDING GENERATED)`)
+    )
+    const indexes = getTableConfig(table).indexes.map((index) => index.config.name!)
+    expect(indexes.length).toBeGreaterThan(0)
+    for (const index of indexes) {
+      const statement = generatedIndexStatement(index)
+      const temp = statement.replace(` ON "${name}" `, ` ON pg_temp."${name}" `)
+      expect(temp).not.toBe(statement)
+      await session.execute(sql.raw(temp))
+    }
+    return await fn(session)
+  } finally {
+    await client.end()
+  }
 }
 
 test('inbox work-stream pages seek the requested stream and cursor', async () => {
@@ -78,53 +128,61 @@ test('inbox work-stream pages seek the requested stream and cursor', async () =>
 })
 
 test('chat repair pages use an execution cursor without rescanning full message history', async () => {
-  await ensureQueryIndex('idx_messages_chat_source_page')
-  const agent = await fixtureAgent()
-  const executionPrefix = crypto.randomUUID().slice(0, 24)
-  await db.execute(sql`INSERT INTO messages(agent_id,role,content,metadata,created_at)
-    SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),20),
-      jsonb_build_object('executionId',${executionPrefix} || lpad((n%10000)::text,12,'0')),
-      CASE WHEN n<=16000 THEN '2098-01-01'::timestamp ELSE '2099-01-01'::timestamp END + n * interval '1 second'
-    FROM generate_series(1,20000) n`)
-  await db.execute(sql`VACUUM (ANALYZE) messages`)
-  const from = new Date('2099-01-01T00:00:00Z')
-  const to = new Date('2099-01-03T00:00:00Z')
-  const first = await listChatSourcePage(from, to, null, 250)
-  const second = await listChatSourcePage(from, to, first.next, 250)
-  expect(first.groupIds).toHaveLength(250)
-  expect(second.groupIds).toHaveLength(250)
-  expect(new Set([...first.groupIds, ...second.groupIds]).size).toBe(500)
-  for (const after of [null, first.next]) {
-    const query = chatSourcePageSql(from, to, after, 250)
-    const plan = await explain(query)
-    const old = await withoutIndex('idx_messages_chat_source_page', query)
-    if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('chat plans', JSON.stringify({ plan, old }))
-    expect(JSON.stringify(plan)).toContain('idx_messages_chat_source_page')
-    expect(buffers(plan)).toBeLessThan(buffers(old) / 2)
-    expect(buffers(plan)).toBeLessThan(1500)
-  }
+  await withShadowTable(messages, async (session) => {
+    const agentId = crypto.randomUUID()
+    const executionPrefix = crypto.randomUUID().slice(0, 24)
+    await session.execute(sql`INSERT INTO pg_temp.messages(agent_id,role,content,metadata,created_at)
+      SELECT ${agentId}::uuid,'assistant',repeat(md5(n::text),20),
+        jsonb_build_object('executionId',${executionPrefix} || lpad((n%10000)::text,12,'0')),
+        CASE WHEN n<=16000 THEN '2098-01-01'::timestamp ELSE '2099-01-01'::timestamp END + n * interval '1 second'
+      FROM generate_series(1,20000) n`)
+    // Settled history becomes all-visible under normal autovacuum; model that state.
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.messages`)
+    const from = new Date('2099-01-01T00:00:00Z')
+    const to = new Date('2099-01-03T00:00:00Z')
+    const page = async (after: { id: string } | null) =>
+      (await session.execute(chatSourcePageSql(from, to, after, 250))) as unknown as Array<{
+        source_id: string
+        cursor_id: string
+      }>
+    const first = await page(null)
+    const next = { id: first.at(-1)!.cursor_id }
+    const second = await page(next)
+    expect(first).toHaveLength(250)
+    expect(second).toHaveLength(250)
+    expect(new Set([...first, ...second].map((row) => row.source_id)).size).toBe(500)
+    for (const after of [null, next]) {
+      const query = chatSourcePageSql(from, to, after, 250)
+      const plan = await explain(query, session)
+      const old = await withoutIndex('idx_messages_chat_source_page', query, session)
+      if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('chat plans', JSON.stringify({ plan, old }))
+      expect(JSON.stringify(plan)).toContain('idx_messages_chat_source_page')
+      expect(buffers(plan)).toBeLessThan(buffers(old) / 2)
+      expect(buffers(plan)).toBeLessThan(1500)
+    }
+  })
 })
 
 test('runtime aggregation reads a covering index rather than wide execution rows', async () => {
-  await ensureQueryIndex('idx_executions_agent_status_started_at')
-  await ensureQueryIndex('idx_executions_agent_run_runtime')
-  const agent = await fixtureAgent()
-  await db.execute(sql`INSERT INTO executions(agent_id,status,started_at,ended_at,usage)
-    SELECT ${agent.id}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
-      '2026-01-01'::timestamp+n*interval '1 minute'+interval '1 second',jsonb_build_object('test',repeat(md5(n::text),30))
-    FROM generate_series(1,12000) n`)
-  // Settled history becomes all-visible under normal autovacuum; model that state.
-  await db.execute(sql`VACUUM (ANALYZE) executions`)
-  const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agent.id] }])
-  const [total] = await db.execute(query)
-  expect(Number(total.total_ms)).toBe(12000000)
-  expect(Number(total.active_count)).toBe(0)
-  const plan = await explain(query)
-  const old = await withoutIndex('idx_executions_agent_run_runtime', query)
-  if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('runtime plans', JSON.stringify({ plan, old }))
-  expect(JSON.stringify(plan)).toContain('idx_executions_agent_run_runtime')
-  expect(JSON.stringify(plan)).toContain('Index Only Scan')
-  expect(buffers(plan)).toBeLessThan(buffers(old) / 3)
+  await withShadowTable(executions, async (session) => {
+    const agentId = crypto.randomUUID()
+    await session.execute(sql`INSERT INTO pg_temp.executions(agent_id,status,started_at,ended_at,usage)
+      SELECT ${agentId}::uuid,'completed','2026-01-01'::timestamp+n*interval '1 minute',
+        '2026-01-01'::timestamp+n*interval '1 minute'+interval '1 second',jsonb_build_object('test',repeat(md5(n::text),30))
+      FROM generate_series(1,12000) n`)
+    // Settled history becomes all-visible under normal autovacuum; model that state.
+    await session.execute(sql`VACUUM (ANALYZE) pg_temp.executions`)
+    const query = workStreamRuntimesSql([{ wsId: crypto.randomUUID(), agentIds: [agentId] }])
+    const [total] = await session.execute(query)
+    expect(Number(total.total_ms)).toBe(12000000)
+    expect(Number(total.active_count)).toBe(0)
+    const plan = await explain(query, session)
+    const old = await withoutIndex('idx_executions_agent_run_runtime', query, session)
+    if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('runtime plans', JSON.stringify({ plan, old }))
+    expect(JSON.stringify(plan)).toContain('idx_executions_agent_run_runtime')
+    expect(JSON.stringify(plan)).toContain('Index Only Scan')
+    expect(buffers(plan)).toBeLessThan(buffers(old) / 3)
+  })
 })
 
 test('the stale cap probes only long executions and stops at their newest message', async () => {
@@ -284,8 +342,8 @@ function expectKindSeek(plan: any) {
   expect(
     planNodes(plan).some((node) => node['Node Type'] === 'Seq Scan' && node['Relation Name'] === 'squad_activity')
   ).toBe(false)
-  // The temporary squad_activity is read through local buffers, so count those as well as shared ones.
-  const blocks = buffers(plan) + plan['Local Hit Blocks'] + plan['Local Read Blocks']
+  // The temporary squad_activity is read through local buffers, which buffers() counts.
+  const blocks = buffers(plan)
   if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('settled blocks', blocks)
   expect(blocks).toBeLessThan(100)
 }
