@@ -15,6 +15,8 @@ import { resetSecretStore } from '../secrets'
 import * as apnsModule from '../push/apns'
 import * as desktopPushModule from '../push/desktop'
 import * as questionsModule from '../agents/questions'
+import * as cloudProModule from '../push/cloud-pro'
+import * as managedModule from '../secrets/managed'
 import { UserNotificationPreferences } from '../../entities/UserNotificationPreferences'
 
 const APNS_ENV_KEYS = ['APNS_KEY_P8', 'APNS_KEY_ID', 'APNS_TEAM_ID', 'APNS_BUNDLE_ID', 'APNS_ENV'] as const
@@ -49,6 +51,7 @@ type TestEvent = {
   threadKey?: string
   interruptionLevel?: 'passive' | 'active' | 'time-sensitive'
   assistantDestination?: import('@ficus/shared/push-relay').AssistantPushDestination
+  pushSource?: { title?: string; body?: string; subtitle?: string }
 }
 
 async function callResolveEnabledPushUserIds(service: NotificationService, data: unknown, eventType: string) {
@@ -1178,6 +1181,98 @@ describe('NotificationService', () => {
       } finally {
         config.mockRestore()
         relay.mockRestore()
+      }
+    })
+
+    test('Assistant task updates show the task name and update text on every push channel only with previews on', async () => {
+      await registerApnsDevice({
+        userId: user.id,
+        apnsToken: 'assistant-preview-token',
+        platform: 'ios',
+        environment: 'production',
+      })
+      const subscription = await registerPushSubscription({
+        endpoint: 'https://push.example.com/assistant-preview',
+        p256dh: 'test-p256dh-key',
+        auth: 'test-auth-secret',
+        userId: user.id,
+      })
+      const destination = {
+        destination: 'assistant' as const,
+        destinationVersion: 1 as const,
+        assistantConversationId: '507a9ac0-164e-4f49-9441-e57522bdc52b',
+        assistantTaskId: '6f3b8a1e-1c2d-4e5f-8a9b-0c1d2e3f4a5b',
+      }
+      // The shape the inbox event builder produces for a saved Assistant task update.
+      const event: TestEvent = {
+        type: 'inbox.messageReceived',
+        title: 'Assistant update',
+        body: 'A task has an update. Open Assistant to view it.',
+        pushSource: { title: 'Refund order 4417', body: 'Should I **refund** it?', subtitle: 'Assistant' },
+        url: `/?chat=open&assistantConversation=${destination.assistantConversationId}`,
+        messageId: '0f8fad5b-d9cb-469f-a165-70867728950e',
+        assistantDestination: destination,
+      }
+      const preview = { title: 'Refund order 4417', body: 'Should I refund it?', subtitle: 'Assistant' }
+      const generic = { title: 'New inbox message', body: 'Open Ficus to see details.' }
+      const web = spyOn(webpush, 'sendNotification').mockResolvedValue({ statusCode: 201 } as any)
+      const direct = spyOn(apnsModule, 'sendApnsNotification').mockResolvedValue({ ok: true, status: 200 })
+      const relay = spyOn(relayModule, 'sendRelayAlert').mockResolvedValue({ accepted: true, reason: undefined })
+      const cloud = spyOn(cloudProModule, 'sendManagedCloudAlert').mockResolvedValue({ ok: true, status: 200 })
+      const sendAll = async () => {
+        await callSendWebPush(service, [user.id], event)
+        await db.update(apnsDevices).set({ relayBindingToken: null }).where(eq(apnsDevices.userId, user.id))
+        await callSendApnsPush(service, [user.id], event)
+        await db.update(apnsDevices).set({ relayBindingToken: 'ficus_prd_test' }).where(eq(apnsDevices.userId, user.id))
+        const config = spyOn(relayModule, 'pushRelayConfig').mockReturnValue({
+          token: 'fixture',
+          instanceId: 'fixture',
+          baseUrl: 'https://example.invalid',
+        })
+        try {
+          await callSendApnsPush(service, [user.id], event)
+        } finally {
+          config.mockRestore()
+        }
+        const managed = spyOn(managedModule, 'isPlatformManaged').mockReturnValue(true)
+        try {
+          await callSendApnsPush(service, [user.id], event)
+        } finally {
+          managed.mockRestore()
+        }
+        return {
+          web: JSON.parse(web.mock.lastCall![1] as string),
+          direct: direct.mock.lastCall![1],
+          relay: relay.mock.lastCall![1],
+          cloud: cloud.mock.lastCall![0].routing,
+        }
+      }
+      try {
+        const on = await sendAll()
+        expect(on.web).toMatchObject({ title: preview.title, body: preview.body, messageId: event.messageId })
+        expect(on.direct).toMatchObject({ ...preview, data: { type: 'open', url: event.url, ...destination } })
+        // The relay and managed cloud carry the preview; a device whose own preview switch is off drops it there.
+        expect(on.relay).toMatchObject({ eventType: 'message', preview, messageId: event.messageId, ...destination })
+        expect(on.cloud).toMatchObject({ eventType: 'message', preview, messageId: event.messageId, ...destination })
+
+        await UserNotificationPreferences.upsert(user.id, { showPreviews: false })
+        const off = await sendAll()
+        expect(off.web).toMatchObject({ ...generic, messageId: event.messageId })
+        expect(off.direct).toMatchObject({ ...generic, data: { type: 'open', url: event.url, ...destination } })
+        expect(off.direct.subtitle).toBeUndefined()
+        expect(off.relay).toMatchObject({ eventType: 'message', messageId: event.messageId, ...destination })
+        expect(off.cloud).toMatchObject({ eventType: 'message', messageId: event.messageId, ...destination })
+        expect(off.relay.preview).toBeUndefined()
+        expect(off.cloud.preview).toBeUndefined()
+        const sent = JSON.stringify(off)
+        for (const text of ['Refund', '4417', 'refund it']) expect(sent).not.toContain(text)
+      } finally {
+        await UserNotificationPreferences.upsert(user.id, { showPreviews: true })
+        await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, subscription.id))
+        web.mockRestore()
+        direct.mockRestore()
+        relay.mockRestore()
+        cloud.mockRestore()
       }
     })
 

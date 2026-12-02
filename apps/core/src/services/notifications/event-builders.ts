@@ -11,6 +11,7 @@ import {
 import { assistantPushDestination } from '@ficus/shared/push-relay'
 import { z } from 'zod'
 import { ASSISTANT_TASK_ID_KEY } from '../assistant-activity/project'
+import { assistantTaskLabel } from '../assistant-activity/read'
 import { eq } from 'drizzle-orm'
 import { agentQuestionWorkStreamOrigins } from '../../db/schema'
 import type { NotificationEvent } from '../../channels/provider'
@@ -307,21 +308,30 @@ export const eventBuilders: Record<string, EventBuilder> = {
     if (!message) return null
 
     // Saved Assistant task updates link to the conversation itself, never to the sender agent or
-    // the generic inbox, and carry no message content on the lock screen.
+    // the generic inbox. The event's own title and body stay generic; the task name and update
+    // text travel only in pushSource, which reaches an alert solely when previews are allowed.
     const assistantConversationId =
       message.recipientType === 'voice_assistant' ? parseAssistantInboxConversationId(message.recipientId) : null
     if (assistantConversationId) {
       // The task comes from the projection that decided this push (event data), or from
-      // server-owned metadata on system-authored updates. Identifiers only, never content.
+      // server-owned metadata on system-authored updates.
       const taskId = [data.assistantTaskId, message.metadata?.[ASSISTANT_TASK_ID_KEY]].find(
         (value): value is string => z.uuid().safeParse(value).success
       )
+      const genericBody = 'A task has an update. Open Assistant to view it.'
+      // Only a task in this conversation can name the alert; anything else keeps the generic title.
+      const taskLabel = taskId ? await assistantTaskLabel(assistantConversationId, taskId).catch(() => null) : null
       return {
         type: 'inbox.messageReceived',
         messageId: message.id,
         assistantDestination: assistantPushDestination(assistantConversationId, taskId),
         title: 'Assistant update',
-        body: 'A task has an update. Open Assistant to view it.',
+        body: genericBody,
+        pushSource: {
+          title: taskLabel ?? 'Assistant update',
+          body: message.content.trim() || genericBody,
+          subtitle: 'Assistant',
+        },
         url: buildUrl(assistantConversationPath(assistantConversationId)),
         timestamp: new Date(),
       }

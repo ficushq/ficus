@@ -1022,6 +1022,7 @@ test('updates exist durably without any browser consumer', async () => {
 
 test('only actionable reports push, and their push names the conversation, task and update', async () => {
   const { buildNotificationEvent } = await import('../services/notifications/event-builders')
+  const { pushPreview } = await import('../services/push/preview')
   const f = await activityFixture()
   const receipt = await f.start()
   const events: Record<string, unknown>[] = []
@@ -1046,7 +1047,16 @@ test('only actionable reports push, and their push names the conversation, task 
         assistantTaskId: receipt.taskId,
       },
     })
-    expect(JSON.stringify(event)).not.toContain('4417')
+    // The task name and update text are preview-only: the event's own title and body stay generic.
+    expect(event).toMatchObject({ title: 'Assistant update', body: 'A task has an update. Open Assistant to view it.' })
+    const { pushSource: _previewOnly, ...withoutPreview } = event!
+    expect(JSON.stringify(withoutPreview)).not.toContain('4417')
+    // With previews on, the alert names the task by its stored label and shows the update text.
+    expect(pushPreview(event!)).toEqual({
+      title: 'Compare options',
+      body: 'Should I refund order 4417?',
+      subtitle: 'Assistant',
+    })
   } finally {
     off()
   }

@@ -258,3 +258,15 @@ export async function ownedConversation(ownerUserId: string, conversationId: str
     .where(and(eq(assistantConversations.id, conversationId), eq(assistantConversations.ownerUserId, ownerUserId)))
   return conversation ?? null
 }
+
+/**
+ * The label of one task in one conversation, for a push preview. Scoped to the conversation so a
+ * stray task id can never name another conversation's task; null when it does not resolve.
+ */
+export async function assistantTaskLabel(conversationId: string, taskId: string): Promise<string | null> {
+  const [task] = await db
+    .select({ label: assistantTasks.label })
+    .from(assistantTasks)
+    .where(and(eq(assistantTasks.id, taskId), eq(assistantTasks.conversationId, conversationId)))
+  return task?.label.trim() || null
+}

@@ -32,8 +32,8 @@ export const relayPairingSchema = z
  * Typed Assistant destination (version 1). A push for a saved Assistant task update names the
  * conversation, optionally the task, and (through the routing's own `messageId`) the update, so a
  * native client can open that thread instead of the generic inbox route `messageId` implies.
- * The IDs are hints: clients authorize and refetch after switching to the instance, and the
- * payload never carries question or report text.
+ * The IDs are hints: clients authorize and refetch after switching to the instance. These fields
+ * never carry question or report text; that reaches an alert only through an allowed preview.
  */
 export const ASSISTANT_PUSH_DESTINATION = 'assistant' as const
 export const ASSISTANT_PUSH_DESTINATION_VERSION = 1 as const

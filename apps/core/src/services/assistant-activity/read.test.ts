@@ -1,5 +1,9 @@
-import { expect, test } from 'bun:test'
-import { toAssistantActivityUpdate } from './read'
+import { afterAll, expect, test } from 'bun:test'
+import { randomUUID } from 'crypto'
+import { inArray } from 'drizzle-orm'
+import { assistantConversations, assistantTasks, db } from '../../db'
+import { cleanupTestRbac, createTestUser } from '../../test-utils'
+import { assistantTaskLabel, toAssistantActivityUpdate } from './read'
 
 type Row = Parameters<typeof toAssistantActivityUpdate>[0]
 
@@ -39,4 +43,35 @@ test('never adds a purpose recorded with the sender', () => {
 test('falls back to the recorded name for a sender without a type', () => {
   expect(updateFrom({ name: 'noah' }).senderName).toBe('noah')
   expect(updateFrom(undefined).senderName).toBe('Agent')
+})
+
+const labelPrefix = `assistant-task-label-${randomUUID()}`
+const labelConversations: string[] = []
+afterAll(async () => {
+  if (labelConversations.length)
+    await db.delete(assistantConversations).where(inArray(assistantConversations.id, labelConversations))
+  await cleanupTestRbac(labelPrefix)
+})
+
+test('a task label resolves only within its own conversation', async () => {
+  const user = await createTestUser({ prefix: labelPrefix })
+  const [own, other] = await db
+    .insert(assistantConversations)
+    .values([{ ownerUserId: user.id }, { ownerUserId: user.id }])
+    .returning()
+  labelConversations.push(own!.id, other!.id)
+  const taskId = randomUUID()
+  await db.insert(assistantTasks).values({
+    id: taskId,
+    conversationId: own!.id,
+    currentRequestId: randomUUID(),
+    kind: 'background',
+    label: '  Refund order 4417 ',
+    status: 'working',
+  })
+
+  expect(await assistantTaskLabel(own!.id, taskId)).toBe('Refund order 4417')
+  // Another conversation's task never names this conversation's push.
+  expect(await assistantTaskLabel(other!.id, taskId)).toBeNull()
+  expect(await assistantTaskLabel(own!.id, randomUUID())).toBeNull()
 })
