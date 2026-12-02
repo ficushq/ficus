@@ -2,9 +2,9 @@
  * the real components and stylesheet.
  * From apps/web: CHROMIUM_PATH=/path/to/chromium bun scripts/check-live-list-motion.ts
  * Every built-in theme (light and dark for dual themes), every surface: first load is still; after one live
- * update the moved rows slide (300 ms transforms), the arrived row gets a visible theme-colored wash, the
- * changed status badge swells, and all of it is gone again afterwards. An arrived row stays clear for
- * 120 ms while the rows around it slide, then fades in. A change that arrives while Needs you is collapsed
+ * update the moved rows slide (300 ms transforms, watched for in every frame after the update), the arrived
+ * row gets a visible theme-colored wash, the changed status badge swells, and all of it is gone again
+ * afterwards. An arrived row stays clear for 120 ms while the rows around it slide, then fades in. A change that arrives while Needs you is collapsed
  * plays nothing when it is opened. Under reduced motion nothing animates. With 200 rows, one live update is measured for long tasks and slow frames.
  * Optional SCREENSHOT_DIR saves the Feed mid-update per theme and appearance; THEMES (comma-separated ids)
  * limits the themes; MOTION=0 skips the motion assertions (for a "before" run on a branch without it).
@@ -91,26 +91,56 @@ try {
         const first = await liveMotion(page)
         assert.deepEqual([first.moves, first.css, first.arrived], [[], [], []], `${label}: first load is still`)
       }
-      // The arrived rows' fade-in, as soon as the frame that started the motion has run.
-      const entering = await page.evaluate(async (count) => {
-        window.liveStep()
-        const frame = () => new Promise((done) => requestAnimationFrame(done))
-        for (let frames = 0; frames < 60 && document.querySelectorAll('.ficus-live-arrived').length < count; frames++)
-          await frame()
-        return document
-          .getAnimations()
-          .filter((animation) => (animation as CSSAnimation).animationName === 'ficus-live-enter')
-          .map((animation) => {
-            const timing = animation.effect!.getComputedTiming()
-            const target = (animation.effect as KeyframeEffect).target as HTMLElement
-            return {
-              delay: timing.delay,
-              fill: timing.fill,
-              currentTime: Number(animation.currentTime),
-              opacity: getComputedStyle(target).opacity,
+      // Watched in the page every frame for up to 60 frames after the update: the rows that slide, and the
+      // arrived rows' fade-in as soon as the frame that started the motion has run. A slide lasts 300 ms,
+      // so one sample taken from here a fixed time later misses it whenever this process is slow.
+      const { entering, moves } = await page.evaluate(
+        async ({ count, expectMoves }) => {
+          window.liveStep()
+          const frame = () => new Promise((done) => requestAnimationFrame(done))
+          const moves = new Set<string>()
+          let entering: Array<{ delay: number; fill: string; currentTime: number; opacity: string }> | undefined
+          for (let frames = 0; frames < 60; frames++) {
+            for (const animation of document.getAnimations()) {
+              const target = (animation.effect as KeyframeEffect | null)?.target
+              if (
+                !(animation as CSSAnimation).animationName &&
+                target instanceof HTMLElement &&
+                target.matches('[data-live-row]')
+              )
+                moves.add(target.getAttribute('data-live-row')!)
             }
-          })
-      }, surface.arrived.length)
+            if (!entering && document.querySelectorAll('.ficus-live-arrived').length >= count)
+              entering = document
+                .getAnimations()
+                .filter((animation) => (animation as CSSAnimation).animationName === 'ficus-live-enter')
+                .map((animation) => {
+                  const timing = animation.effect!.getComputedTiming()
+                  const target = (animation.effect as KeyframeEffect).target as HTMLElement
+                  return {
+                    delay: Number(timing.delay),
+                    fill: String(timing.fill),
+                    currentTime: Number(animation.currentTime),
+                    opacity: getComputedStyle(target).opacity,
+                  }
+                })
+            if (entering && (moves.size > 0 || !expectMoves)) break
+            await frame()
+          }
+          return { entering: entering ?? [], moves: [...moves] }
+        },
+        { count: surface.arrived.length, expectMoves: surface.moves }
+      )
+      // First, so a slide that never comes is reported as such, not as the shorter motion that ended
+      // while the check waited for it.
+      if (checkMotion) {
+        assert.ok(moves.length > 0 === surface.moves, `${label}: moved rows slide (${moves})`)
+        assert.equal(entering.length, surface.arrived.length, `${label}: each arrived row fades in`)
+        for (const enter of entering) {
+          assert.deepEqual([enter.delay, enter.fill], [120, 'both'], `${label}: the fade-in waits 120 ms`)
+          if (enter.currentTime < 120) assert.equal(enter.opacity, '0', `${label}: clear while rows slide past`)
+        }
+      }
       await page.waitForTimeout(120)
       const during = await liveMotion(page)
       if (screenshotDir && surface.section === 'feed')
@@ -118,16 +148,10 @@ try {
       if (screenshotDir && surface.section === 'activity' && theme === 'ficus')
         await page.screenshot({ path: resolve(screenshotDir, `activity-${theme}-${appearance}.png`) })
       if (checkMotion) {
-        assert.equal(entering.length, surface.arrived.length, `${label}: each arrived row fades in`)
-        for (const enter of entering) {
-          assert.deepEqual([enter.delay, enter.fill], [120, 'both'], `${label}: the fade-in waits 120 ms`)
-          if (enter.currentTime < 120) assert.equal(enter.opacity, '0', `${label}: clear while rows slide past`)
-        }
         assert.deepEqual(during.arrived.sort(), [...surface.arrived].sort(), `${label}: the arrived rows are washed`)
         for (const wash of during.washes)
           assert.ok(wash && wash !== 'rgba(0, 0, 0, 0)' && wash !== 'transparent', `${label}: wash has a color`)
         assert.deepEqual(during.emphasized, surface.emphasized, `${label}: the changed status is emphasized`)
-        assert.ok(during.moves.length > 0 === surface.moves, `${label}: moved rows slide (${during.moves})`)
         await page.waitForTimeout(1800)
         const after = await liveMotion(page)
         assert.deepEqual(
