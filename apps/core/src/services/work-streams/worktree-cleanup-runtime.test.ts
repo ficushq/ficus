@@ -1283,6 +1283,44 @@ exit 2
     expect(result.reason).toContain('Unsafe worktree ownership')
   })
 
+  test.skipIf(!Bun.which('python3'))(
+    'an unreadable process named like a session helper is not exempt from the live-user check',
+    async () => {
+      const input = await partialRemoval('failed')
+      // Non-dumpable, so its working directory is hidden even from its own user.
+      const script =
+        'import ctypes, os, time; libc = ctypes.CDLL(None); libc.prctl(4, 0, 0, 0, 0); ' +
+        "libc.prctl(15, b'ssh-agent', 0, 0, 0); print('ready', flush=True); time.sleep(60)"
+      const helper = Bun.spawn(['python3', '-c', script], {
+        cwd: join(ownership.worktree, 'node_modules/pkg'),
+        stdout: 'pipe',
+      })
+      try {
+        const reader = (helper.stdout as ReadableStream<Uint8Array>).getReader()
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain('ready')
+        reader.releaseLock()
+        const result = await reconcile(input)
+        expect(result).toMatchObject({ status: 'uncertain' })
+        expect(result.reason).toContain('(ssh-agent, pid')
+        expect(await Bun.file(join(ownership.worktree, 'node_modules/pkg/index.js')).exists()).toBe(true)
+      } finally {
+        helper.kill()
+        await helper.exited
+      }
+    }
+  )
+
+  test('a process naming a sibling path that shares a prefix does not hold the operation', async () => {
+    const input = await partialRemoval('none')
+    const sibling = Bun.spawn(['sh', '-c', 'sleep 60; true', 'shell', ownership.worktree + '-other'])
+    try {
+      expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+    } finally {
+      sibling.kill()
+      await sibling.exited
+    }
+  })
+
   test('a live process using the leftovers keeps them fenced', async () => {
     const input = await partialRemoval('failed')
     const user = Bun.spawn(['sleep', '60'], { cwd: join(ownership.worktree, 'node_modules/pkg') })
@@ -1363,5 +1401,38 @@ exit 2
     expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
     expect(result.reason).toContain('git worktree prune')
     expect(await Bun.file(join(ownership.worktree, '.gitignore')).exists()).toBe(true)
+  })
+})
+
+// Hosts without a Linux process table (for example a macOS host runtime) must still
+// settle every outcome that leaves the tree alone; only take-over and deletion refuse.
+describe('reconcile without a process table', () => {
+  const noProcessTable = (args: string[]) => {
+    const modified = [...args]
+    modified[2] = modified[2]!.replaceAll("process.platform !== 'linux'", 'true')
+    return exec(modified)
+  }
+  test('seals an undispatched claim and retains the tree', async () => {
+    const input = recoveryInput()
+    expect(await runtime.reconcileWorktreeRemoval(noProcessTable, input)).toMatchObject({ status: 'retained' })
+    expect(await readFile(join(ownership.worktree, 'README'), 'utf8')).toBe('recoverable\n')
+  })
+  test('retains an intact registered tree after a failed removal', async () => {
+    const input = recoveryInput()
+    await failedReceipt(input)
+    expect(await runtime.reconcileWorktreeRemoval(noProcessTable, input)).toMatchObject({ status: 'retained' })
+  })
+  test('records proven absence after a failed removal', async () => {
+    const input = recoveryInput()
+    await failedReceipt(input)
+    await exec(['git', '-C', repo, 'worktree', 'remove', '--', ownership.worktree])
+    expect(await runtime.reconcileWorktreeRemoval(noProcessTable, input)).toMatchObject({ status: 'succeeded' })
+  })
+  test('refuses to take over an operation without a receipt', async () => {
+    const input = recoveryInput()
+    await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
+    const result = await runtime.reconcileWorktreeRemoval(noProcessTable, input)
+    expect(result).toMatchObject({ status: 'uncertain' })
+    expect(result.reason).toContain('process table is unavailable')
   })
 })

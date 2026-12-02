@@ -178,11 +178,12 @@ const publish = (file, result) => {
 // (other users cannot write the leftovers, which this user owns, but may read
 // them; containers are checked separately through Docker). Command lines are
 // readable for every process, so an unreadable one fails closed. A same-user
-// process whose open files cannot be read refuses too, except the known
-// non-dumpable session helpers (including the per-user systemd manager) that
-// hide them even from their own user, and
-// rootless container processes (nested PID namespace), which Docker covers.
-// Zombies are skipped: they hold no files.
+// process whose open files cannot be read refuses too, with two exceptions the
+// process cannot pick by itself: zombies (they hold no files), and the user's
+// systemd manager and its (sd-pam) helper, identified by systemd placing them in
+// user@<uid>.service/init.scope with the manager parented to pid 1, not by name.
+// Only reconcile's take-over and rename or delete paths need this table, so only
+// those refuse off Linux.
 const gone = (error) => error && (error.code === 'ENOENT' || error.code === 'ESRCH');
 const otherProcesses = () => {
   if (process.platform !== 'linux') fail('The process table is unavailable, so a live runner cannot be ruled out');
@@ -198,12 +199,37 @@ const otherProcesses = () => {
     catch (error) { if (gone(error)) return []; throw error; }
   });
 };
+// A path counts only on a component boundary, so /w/73 is not named by /w/738.
+const pathChar = /[A-Za-z0-9._\/-]/;
+const mentions = (line, needle) => {
+  for (let at = line.indexOf(needle); at >= 0; at = line.indexOf(needle, at + 1)) {
+    const before = at ? line[at - 1] : '';
+    const after = line[at + needle.length] || '';
+    if (!pathChar.test(before) && (after === '' || after === '/' || !pathChar.test(after))) return true;
+  }
+  return false;
+};
 const commandLineHas = (needles) => otherProcesses().some((proc) => {
-  try { const line = fs.readFileSync(proc + '/cmdline', 'utf8'); return needles.some((needle) => line.includes(needle)); }
+  try { const line = fs.readFileSync(proc + '/cmdline', 'utf8'); return needles.some((needle) => mentions(line, needle)); }
   catch (error) { if (gone(error)) return false; fail('A process that may hold this operation could not be inspected'); }
 });
 const operationIsLive = () => commandLineHas([operationId]);
-const sessionHelpers = new Set(['(sd-pam)', 'ssh-agent', 'gpg-agent']);
+const userManagerScope = '/user.slice/user-' + process.getuid() + '.slice/user@' + process.getuid() + '.service/init.scope';
+const cgroupOf = (proc) => {
+  const unified = fs.readFileSync(proc + '/cgroup', 'utf8').split('\n').find((line) => line.startsWith('0::'));
+  return unified ? unified.slice(3) : null;
+};
+const parentOf = (proc) => {
+  const match = /^PPid:\s*(\d+)$/m.exec(fs.readFileSync(proc + '/status', 'utf8'));
+  return match ? Number(match[1]) : 0;
+};
+// systemd starts the user manager (parent pid 1) in this scope and forks its
+// (sd-pam) helper there; user services and sessions land in other cgroups.
+const isUserManager = (proc) => {
+  if (cgroupOf(proc) !== userManagerScope) return false;
+  const parent = parentOf(proc);
+  return parent === 1 || (cgroupOf('/proc/' + parent) === userManagerScope && parentOf('/proc/' + parent) === 1);
+};
 const within = (roots) => (file) => roots.some((root) => file === root || file.startsWith(root + '/'));
 const treeUser = (roots) => {
   const inTree = within(roots);
@@ -227,24 +253,18 @@ const treeUser = (roots) => {
         if (gone(error)) return false;
         if (error.code === 'EACCES') {
           try {
-            const comm = fs.readFileSync(proc + '/comm', 'utf8').trim();
-            if (sessionHelpers.has(comm)) return false;
-            // The per-user service manager (systemd --user) is non-dumpable on some hosts.
-            if (comm === 'systemd' && fs.readFileSync(proc + '/cmdline', 'utf8').split('\0').includes('--user')) return false;
-            // Rootless container processes share this uid but live in a nested PID
-            // namespace; their open files are hidden. The Docker mount check covers them.
-            const status = fs.readFileSync(proc + '/status', 'utf8');
-            const nested = /^NSpid:\s*(.*)$/m.exec(status);
-            if (nested && nested[1].trim().split(/\s+/).length > 1) return false;
             // A zombie has exited and holds no files or directories. dash leaves
             // one behind for this script's own here-document writer.
-            if (/^State:\s*Z/m.test(status)) return false;
+            if (/^State:\s*Z/m.test(fs.readFileSync(proc + '/status', 'utf8'))) return false;
+            if (isUserManager(proc)) return false;
           } catch (inner) { if (gone(inner)) return false; }
           if (attempt < 10) { Bun.sleepSync(100); continue; }
         }
         let name = 'unknown';
+        let group = 'unknown cgroup';
         try { name = fs.readFileSync(proc + '/comm', 'utf8').trim(); } catch {}
-        fail('A process of the runtime user (' + name + ', pid ' + proc.slice(6) + ') that may use the worktree could not be inspected');
+        try { group = 'cgroup ' + (cgroupOf(proc) || 'unknown'); } catch {}
+        fail('A process of the runtime user (' + name + ', pid ' + proc.slice(6) + ', ' + group + ') that may use the worktree could not be inspected');
       }
     }
   });
@@ -371,14 +391,17 @@ const replay = () => {
   // Nothing else serializes reconciles of one operation. Every runner carries the
   // operation id in its argv, so a concurrent one (or a delayed original request)
   // is visible: never restore, rename or delete under it, or one runner could
-  // undo the other's proof while it deletes.
-  if (operationIsLive()) return uncertain('Another runner for this operation is still running. Keep the reuse fence.');
+  // undo the other's proof while it deletes. Outcomes that leave the tree alone
+  // (retain, record proven absence) need no process table, so they also settle
+  // off Linux.
+  const concurrent = 'Another runner for this operation is still running. Keep the reuse fence.';
   // A reconcile interrupted between quarantine and delete restores the directory
   // and proves everything again; a partly deleted quarantine is still a subset.
   if (exists(quarantine)) {
+    if (operationIsLive()) return uncertain(concurrent);
     const moved = fs.lstatSync(quarantine, { bigint: true });
     if (exists(o.worktree) || !moved.isDirectory() || `${moved.dev}:${moved.ino}` !== o.directoryIdentity)
-      return uncertain('An unexpected reclaim directory ' + quarantine + ' exists. Keep the reuse fence.');
+      return uncertain('A reclaim directory ' + quarantine + ' exists but cannot be restored automatically (the original path is occupied or the identity differs). Keep the reuse fence. After checking both, an operator can move aside whichever is not the original leftovers and reconcile again.');
     fs.renameSync(quarantine, o.worktree);
     syncDirectory(path.dirname(o.worktree));
   }
@@ -398,6 +421,7 @@ const replay = () => {
     result = { status: 'retained', reason: 'No record proves this operation\'s removal began; the private Git directory and registration were already gone, so the directory was retained untouched for an operator to inspect; automatic removal stopped' };
   } else if (state === 'present' && !exists(o.gitDirectory) && !registered) {
     const partial = 'Removal stopped part-way and the leftover files are not provably regenerable: ';
+    if (operationIsLive()) return uncertain(concurrent);
     const blocker = preflightBlocker();
     if (blocker) return uncertain(partial + blocker + '. Keep the reuse fence.');
     if (treeState() !== 'present') return uncertain('The leftover directory changed during reconciliation. Keep the reuse fence.');
