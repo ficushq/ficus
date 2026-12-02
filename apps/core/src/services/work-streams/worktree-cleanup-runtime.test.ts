@@ -1273,6 +1273,73 @@ exit 2
     })
   }
 
+  // Reproduces two reconciles of one operation: runner A renames the leftovers to
+  // the reclaim name just after runner B checked for a quarantine, so B sees the
+  // tree missing. B must not record an immutable success, because A's late proof
+  // can still fail and rename the tree back.
+  const quarantinedAfterTopCheck = (args: string[]) => {
+    const modified = [...args]
+    modified[2] = modified[2]!.replace(
+      'const state = treeState();',
+      'if (exists(o.worktree)) fs.renameSync(o.worktree, quarantine); const state = treeState();'
+    )
+    return withDocker(modified)
+  }
+  const settlement = (input: ReturnType<typeof recoveryInput>) => join(active(input), 'reconciliation.json')
+
+  test('a reconcile racing a live runner that quarantined the leftovers records no success', async () => {
+    const input = await partialRemoval('failed')
+    const quarantine = `${ownership.worktree}.reclaim-${input.operationId}`
+    const holder = holdOperation(input.operationId)
+    try {
+      const result = await runtime.reconcileWorktreeRemoval(quarantinedAfterTopCheck, input)
+      expect(result).toMatchObject({ status: 'uncertain' })
+      expect(result.reason).toContain('Another runner for this operation is still running')
+      expect(await Bun.file(settlement(input)).exists()).toBe(false)
+      expect(await readFile(join(quarantine, '.env'), 'utf8')).toBe('ignored\n')
+    } finally {
+      holder.kill()
+      await holder.exited
+    }
+    // Runner A's late proof failed, so it renamed the tree back. It is still fenced.
+    await rename(quarantine, ownership.worktree)
+    await writeFile(join(ownership.worktree, 'config/notes.md'), 'unsaved work\n')
+    const blocked = await reconcile(input)
+    expect(blocked).toMatchObject({ status: 'uncertain', tree: 'present' })
+    expect(blocked.reason).toContain('config/notes.md')
+    expect(await readFile(join(ownership.worktree, 'config/notes.md'), 'utf8')).toBe('unsaved work\n')
+  })
+
+  test('a reclaim directory left by an ended runner is not proven absence', async () => {
+    const input = await partialRemoval('failed')
+    const quarantine = `${ownership.worktree}.reclaim-${input.operationId}`
+    const result = await runtime.reconcileWorktreeRemoval(quarantinedAfterTopCheck, input)
+    expect(result).toMatchObject({ status: 'uncertain' })
+    expect(result.reason).toContain(quarantine)
+    expect(await Bun.file(settlement(input)).exists()).toBe(false)
+    expect(await readFile(join(quarantine, '.env'), 'utf8')).toBe('ignored\n')
+    // The next reconcile restores it and proves everything again.
+    expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+    expect(await realpath(quarantine).catch(() => 'missing')).toBe('missing')
+  })
+
+  for (const form of ['-C', 'file://'] as const) {
+    test(`a process naming the worktree as ${form}<path> holds an operation without receipt`, async () => {
+      const input = await partialRemoval('none')
+      const child = Bun.spawn(['sh', '-c', 'sleep 60; true', 'git', `${form}${ownership.worktree}`, 'status'])
+      try {
+        const result = await reconcile(input)
+        expect(result).toMatchObject({ status: 'uncertain' })
+        expect(result.reason).toContain('names the worktree in its command line')
+        expect(await Bun.file(join(ownership.worktree, 'node_modules/pkg/index.js')).exists()).toBe(true)
+      } finally {
+        child.kill()
+        await child.exited
+      }
+      expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+    })
+  }
+
   test('identity failures before settlement surface their specific reason', async () => {
     const input = await partialRemoval('failed')
     const result = await runtime.reconcileWorktreeRemoval(withDocker, {
