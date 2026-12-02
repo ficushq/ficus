@@ -1,9 +1,17 @@
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { buildBigbrainArtifact, type BuildRunner } from './artifact'
-import { ArtifactBuildError, BuildCommandError, formatBuildFailure, redactSecrets } from './build-failure'
+import {
+  ArtifactBuildError,
+  BuildCommandError,
+  formatBuildFailure,
+  redactSecrets,
+  StageTracker,
+  stageLogger,
+} from './build-failure'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -158,4 +166,111 @@ test('the build script exits non-zero and prints the reason', async () => {
   expect(code).toBe(1)
   expect(stderr).toContain('BigBrain artifact build failed')
   expect(stderr).toContain('error: invalid_request: usage: build-artifact.ts --out-dir <directory>')
+
+  // A failure inside the build is preceded by its stage lines, written as each stage started.
+  const out = await outDir()
+  const refused = Bun.spawn([process.execPath, join(import.meta.dir, 'build-artifact.ts'), '--out-dir', out], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    // Already passed: the first command (git init) is refused, so nothing is fetched.
+    env: { ...process.env, FICUS_BIGBRAIN_BUILD_DEADLINE_MS: String(Date.now() - 1) },
+  })
+  const [lines, exit] = await Promise.all([new Response(refused.stderr).text(), refused.exited])
+  expect(exit).toBe(1)
+  expect(lines).toMatch(
+    new RegExp(
+      [
+        '^BigBrain artifact build: stage validate-options started',
+        'BigBrain artifact build: stage validate-options finished in \\d+\\.\\ds',
+        'BigBrain artifact build: stage prepare-scratch started',
+        'BigBrain artifact build: stage prepare-scratch finished in \\d+\\.\\ds',
+        'BigBrain artifact build: stage fetch-upstream started',
+        'BigBrain artifact build: stage fetch-upstream failed after \\d+\\.\\ds',
+        'BigBrain artifact build failed',
+        '  stage: fetch-upstream',
+        '  error: command was not started because the build deadline \\(FICUS_BIGBRAIN_BUILD_DEADLINE_MS\\) had passed: git init --bare ',
+      ].join('\n')
+    )
+  )
+})
+
+test('the build logs each stage as it starts and its elapsed time when it ends', async () => {
+  const lines: string[] = []
+  const seenAtFetch: string[] = []
+  const run: BuildRunner = async (argv) => {
+    if (argv.includes('fetch')) {
+      seenAtFetch.push(...lines)
+      return { code: 128, stdout: '', stderr: 'fatal: unable to access' }
+    }
+    return { code: 0, stdout: '' }
+  }
+  await failure(buildBigbrainArtifact({ outDir: await outDir(), bunVersion: '1.4.2', run, log: (l) => lines.push(l) }))
+  // The started line is written before the stage's command runs, not after it returns.
+  expect(seenAtFetch.at(-1)).toBe('stage fetch-upstream started')
+  expect(lines.map((line) => line.replace(/\d+\.\ds$/, 'N.Ns'))).toEqual([
+    'stage validate-options started',
+    'stage validate-options finished in N.Ns',
+    'stage prepare-scratch started',
+    'stage prepare-scratch finished in N.Ns',
+    'stage fetch-upstream started',
+    'stage fetch-upstream failed after N.Ns',
+  ])
+  // No log is the default: library callers and tests stay quiet.
+  await failure(buildBigbrainArtifact({ outDir: await outDir(), bunVersion: '1.4.2', run }))
+
+  // The failed line is written before the scratch directory is removed, so its time is the stage's own.
+  const out = await outDir()
+  const scratchAtFailure: string[] = []
+  await failure(
+    buildBigbrainArtifact({
+      outDir: out,
+      bunVersion: '1.4.2',
+      run,
+      log: (line) => {
+        if (line.includes(' failed after ')) scratchAtFailure.push(...readdirSync(dirname(out)))
+      },
+    })
+  )
+  expect(scratchAtFailure.some((name) => name.startsWith('.ficus-bigbrain-build-'))).toBe(true)
+  expect(readdirSync(dirname(out))).toEqual([])
+})
+
+test('stage lines carry the elapsed time of each stage and end each stage once', () => {
+  let clock = 1000
+  const lines: string[] = []
+  const tracker = new StageTracker(
+    'first',
+    (line) => lines.push(line),
+    () => clock
+  )
+  clock += 1234
+  tracker.enter('second')
+  expect(tracker.stage).toBe('second')
+  clock += 300_049
+  tracker.fail()
+  tracker.fail()
+  tracker.finish()
+  expect(lines).toEqual([
+    'stage first started',
+    'stage first finished in 1.2s',
+    'stage second started',
+    'stage second failed after 300.0s',
+  ])
+  const quiet = new StageTracker('only')
+  quiet.enter('next')
+  quiet.finish()
+  expect(quiet.stage).toBe('next')
+})
+
+test('stage lines are written under their heading with credentials redacted', () => {
+  const written: string[] = []
+  const envSecret = 'env-only-secret-value-123'
+  const log = stageLogger('BigBrain artifact build', { DEPLOY_TOKEN: envSecret }, (text) => written.push(text))
+  log('stage fetch-upstream started')
+  log(`stage fetch https://x-access-token:${envSecret}@github.com/x.git started`)
+  expect(written).toEqual([
+    'BigBrain artifact build: stage fetch-upstream started',
+    'BigBrain artifact build: stage fetch https://***@github.com/x.git started',
+  ])
+  expect(written.join('\n')).not.toContain(envSecret)
 })

@@ -195,13 +195,28 @@ setup, checkout, dependency installation, tests and reporting/post actions, not
 summed test-body durations. Provider queue time is excluded. The first step
 starts a lane clock; an absolute **540-second** deadline stops test execution,
 allows the existing **20-second** TERM-to-KILL cleanup grace, and leaves time
-for reports before the target. The 20-minute job timeout is only a hang
+for reports before the target. The 21-minute job timeout is only a hang
 backstop, not a performance allowance: the final wall-time check still fails at
-600 seconds. Setup steps are individually bounded (at most 16 minutes combined),
+600 seconds. Setup steps are individually bounded (at most 18 minutes combined),
 with 3 minutes for full-history checkout and 4 minutes for dependency installation
 to tolerate a slow package registry. The outer backstop leaves room for diagnostics even
 if setup consumes all those hang limits; an already-expired deadline starts no
 tests and fails with inventory diagnostics rather than waiting for cancellation.
+
+The `Build pinned shared BigBrain fixture` step runs
+`scripts/bigbrain/build-artifact.ts` and `prepare-native-smoke.ts`, which fetch
+the pinned BigBrain repository and install its dependencies. Across 553
+successful shard runs (27 November to 2 December 2026) it took 3 seconds at the
+median, 10 at p99 and 49 at most, but slow network periods produced a 69-second
+build and one 300-second command timeout. The step exports
+`FICUS_BIGBRAIN_BUILD_DEADLINE_MS`, 150 seconds after it starts: the scripts kill
+a command still running at that deadline and start none after it, so their
+redacted failure report prints before the step's own 3-minute limit, which is
+only a backstop. Both scripts log each stage on stderr as it starts and with its
+elapsed time when it ends, so even a log cut off by the step timeout shows the
+stage it was in. `.github/subprocess-lane-gate.test.ts` checks that the deadline
+stays below the 300-second per-command timeout and at least 20 seconds inside the
+step limit. The step is not retried.
 
 On success and failure, logs and the Actions job summary contain all selected
 files sorted by measured wall duration, with `PASSED`, `FAILED`, `INCOMPLETE`

@@ -1022,9 +1022,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Hang backstop, NOT the performance budget: the final wall-time check
     # still fails at 600s and the runner stops tests at 540s plus cleanup.
-    # Setup hang limits total 16m; reserve time to report unstarted inventory
+    # Setup hang limits total 18m; reserve time to report unstarted inventory
     # even in that worst case instead of letting the outer job cancel first.
-    timeout-minutes: 20
+    timeout-minutes: 21
     strategy:
       fail-fast: false
       matrix:
@@ -1157,9 +1157,22 @@ jobs:
         timeout-minutes: 1
         run: bun run test:bigbrain-host
 
+      # Fetches the pinned BigBrain repository and installs its dependencies
+      # twice, so it waits on GitHub and the npm registry. Across 553
+      # successful shard runs (27 Nov to 2 Dec 2026, main and pull requests)
+      # this step took 3s at the median, 10s at p99 and 49s at the slowest;
+      # in one run killed by the old 1-minute limit the build alone had taken
+      # 69s. The uncapped containment job ran the same two scripts in 9s at the
+      # slowest across 231 runs, and once hit the 300s per-command timeout.
+      # The scripts' own deadline (150s, below every 300s per-command
+      # timeout) kills a slow fetch or install first, so their stage log and
+      # failure report print; the 3-minute step limit only backstops that.
+      # No retry: a slow network minute should fail visibly, not be hidden.
+      # Checked by .github/subprocess-lane-gate.test.ts.
       - name: Build pinned shared BigBrain fixture
-        timeout-minutes: 1
+        timeout-minutes: 3
         run: |
+          export FICUS_BIGBRAIN_BUILD_DEADLINE_MS=$(( ($(date +%s) + 150) * 1000 ))
           bun scripts/bigbrain/build-artifact.ts --out-dir "$RUNNER_TEMP/bigbrain-shared"
           bun scripts/bigbrain/prepare-native-smoke.ts "$RUNNER_TEMP/bigbrain-shared" "$RUNNER_TEMP/bigbrain-shared-deps"
 

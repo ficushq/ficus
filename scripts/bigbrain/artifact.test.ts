@@ -3,7 +3,10 @@ import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  BUILD_DEADLINE_ENV,
   buildBigbrainArtifact,
+  buildDeadlineFromEnv,
+  createBuildRunner,
   FICUS_SOURCE_PATHS,
   prepareBigbrainNativeSmoke,
   verifyBigbrainArtifact,
@@ -288,7 +291,157 @@ test('the preparation script exits non-zero and prints the reason', async () => 
   )
   const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited])
   expect(code).toBe(1)
-  expect(stderr).toBe(`${PREPARE_HEADING}\n  stage: verify-artifact\n  error: artifact_invalid\n`)
+  // The stage is logged as it starts, so a run killed from outside still shows where it was.
+  expect(stderr).toMatch(
+    new RegExp(
+      [
+        '^Native BigBrain fixture preparation: stage verify-artifact started',
+        'Native BigBrain fixture preparation: stage verify-artifact failed after \\d+\\.\\ds',
+        `${PREPARE_HEADING}`,
+        '  stage: verify-artifact',
+        '  error: artifact_invalid\n$',
+      ].join('\n')
+    )
+  )
+
+  // A deadline that is not epoch milliseconds is refused before any stage starts.
+  const badDeadline = Bun.spawn(
+    [process.execPath, join(import.meta.dir, 'prepare-native-smoke.ts'), join(root, 'missing'), join(root, 'out')],
+    { stdout: 'pipe', stderr: 'pipe', env: { ...process.env, [BUILD_DEADLINE_ENV]: '150s' } }
+  )
+  const [badStderr, badCode] = await Promise.all([new Response(badDeadline.stderr).text(), badDeadline.exited])
+  expect(badCode).toBe(1)
+  expect(badStderr).toBe(
+    `${PREPARE_HEADING}\n  error: invalid_request: ${BUILD_DEADLINE_ENV} must be epoch milliseconds, got "150s"\n`
+  )
+})
+
+test('preparation logs each stage as it starts and its elapsed time when it ends', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const lines: string[] = []
+  await prepareBigbrainNativeSmoke({
+    artifactDir: f.output,
+    outDir: join(f.root, 'native'),
+    run: f.run,
+    log: (line) => lines.push(line),
+  })
+  const stages = [
+    'verify-artifact',
+    'create-output',
+    'extract-upstream-source',
+    'install-upstream-dependencies',
+    'verify-installed-lockfile',
+  ]
+  expect(lines).toHaveLength(stages.length * 2)
+  stages.forEach((stage, i) => {
+    expect(lines[2 * i]).toBe(`stage ${stage} started`)
+    expect(lines[2 * i + 1]).toMatch(new RegExp(`^stage ${stage} finished in \\d+\\.\\ds$`))
+  })
+
+  // A failing stage ends with "failed after", and the started line was already written before the command ran.
+  const failed: string[] = []
+  let seenAtInstall: string[] = []
+  const run: BuildRunner = async (argv, cwd) => {
+    if (argv[1] !== 'install') return f.run(argv, cwd)
+    seenAtInstall = [...failed]
+    return { code: 1, stdout: '', stderr: 'registry unreachable' }
+  }
+  await prepareFailure({
+    artifactDir: f.output,
+    outDir: join(f.root, 'native-2'),
+    run,
+    log: (line) => failed.push(line),
+  })
+  expect(seenAtInstall.at(-1)).toBe('stage install-upstream-dependencies started')
+  expect(failed.at(-1)).toMatch(/^stage install-upstream-dependencies failed after \d+\.\ds$/)
+  expect(failed.filter((line) => line.includes(' failed after '))).toHaveLength(1)
+})
+
+test('the build runner kills a command at the build deadline and starts none after it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'ficus-bigbrain-runner-'))
+  roots.push(root)
+  const started = performance.now()
+  const run = createBuildRunner({ deadline: Date.now() + 300 })
+  // The trailing echo keeps the shell from exec'ing sleep: a real grandchild that inherits the pipes, as
+  // git's remote helper does. Killing only the shell would leave the pipes open until sleep exits.
+  const grandchild = join(root, 'grandchild.pid')
+  const error = await run(
+    ['sh', '-c', `echo fetching >&2; sleep 30 & echo $! > ${grandchild}; wait; echo after`],
+    root
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught
+  )
+  expect(performance.now() - started).toBeLessThan(1_500)
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  // Killed already (its pipes closed, or the runner could not have returned), but the reparented process
+  // stays in the process table until init reaps it, so give that a moment.
+  const grandchildPid = Number(await readFile(grandchild, 'utf8'))
+  for (let waited = 0; alive(grandchildPid) && waited < 2_000; waited += 50) await Bun.sleep(50)
+  expect(alive(grandchildPid)).toBe(false)
+  expect(error).toBeInstanceOf(BuildCommandError)
+  const killed = error as BuildCommandError
+  expect(killed.message).toMatch(
+    /^command reached the build deadline \(FICUS_BIGBRAIN_BUILD_DEADLINE_MS\) after \d+\.\ds and was killed: sh -c/
+  )
+  expect(killed.exitCode).toBeNull()
+  expect(killed.stderr).toContain('fetching')
+
+  const marker = join(root, 'ran')
+  const late = await createBuildRunner({ deadline: Date.now() - 1 })(['touch', marker], root).then(
+    () => undefined,
+    (caught: unknown) => caught
+  )
+  expect((late as Error).message).toBe(
+    `command was not started because the build deadline (FICUS_BIGBRAIN_BUILD_DEADLINE_MS) had passed: touch ${marker}`
+  )
+  expect(formatBuildFailure(new ArtifactBuildError('fetch-upstream', late), {})).toContain(
+    'exit code: none (not started)'
+  )
+  expect(await gone(marker)).toBe(true)
+
+  // The per-command timeout still applies when it comes first, and with no deadline at all.
+  const timedOut = await createBuildRunner({ deadline: Date.now() + 60_000, commandTimeoutMs: 200 })(
+    ['sleep', '30'],
+    root
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught
+  )
+  expect((timedOut as Error).message).toBe('command timed out after 0.2s and was killed: sleep 30')
+  expect(await createBuildRunner()(['sh', '-c', 'echo ok'], root)).toEqual({ code: 0, stdout: 'ok\n', stderr: '' })
+
+  // A descendant that leaves the process group keeps the pipes open; the runner stops waiting for them.
+  const escapedPid = join(root, 'escaped.pid')
+  const escapedStarted = performance.now()
+  const escaped = await createBuildRunner({ deadline: Date.now() + 300 })(
+    ['sh', '-c', `setsid sh -c 'echo $$ > ${escapedPid}; exec sleep 30' & sleep 30; echo after`],
+    root
+  ).then(
+    () => undefined,
+    (caught: unknown) => caught
+  )
+  expect(performance.now() - escapedStarted).toBeLessThan(4_000)
+  expect((escaped as Error).message).toContain('reached the build deadline')
+  process.kill(Number(await readFile(escapedPid, 'utf8')), 'SIGKILL')
+}, 15_000)
+
+test('the build deadline is read from the environment as epoch milliseconds', () => {
+  expect(buildDeadlineFromEnv({})).toBeUndefined()
+  expect(buildDeadlineFromEnv({ [BUILD_DEADLINE_ENV]: '' })).toBeUndefined()
+  expect(buildDeadlineFromEnv({ [BUILD_DEADLINE_ENV]: '1796241321000' })).toBe(1796241321000)
+  for (const bad of ['-1', '1.5', '150s', ' 1', '1'.repeat(16)])
+    expect(() => buildDeadlineFromEnv({ [BUILD_DEADLINE_ENV]: bad })).toThrow(
+      `invalid_request: ${BUILD_DEADLINE_ENV} must be epoch milliseconds`
+    )
 })
 
 test('refuses a changed upstream revision before installation/build', async () => {
