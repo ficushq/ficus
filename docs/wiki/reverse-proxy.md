@@ -186,6 +186,8 @@ server {
 }
 ```
 
+When the proxy serves `/farm/` itself (the Caddy and nginx blocks above), Core can't see that, so set `FICUS_ADVERTISE_FARM=1` on Core: Ficus Mobile decides whether to show its Farm tab from the `farm.web` capability ([server compatibility](server-compatibility.md#deciding-farmweb)).
+
 If `FICUS_SERVE_WEB=1` is enabled, replace the `location /` file root with `proxy_pass http://127.0.0.1:3000;` so `/` is served by Core too. Core sets the correct PWA cache headers itself, which makes single-origin the least error-prone option.
 
 > **CDN warning:** if a CDN fronts the site (Cloudflare et al.), it must see the `Cache-Control` headers above from the origin. Cloudflare's default behavior caches `.js` by extension for hours while treating HTML as dynamic — a recipe for a stale `sw.js` against a fresh `index.html`, which the app surfaces as spurious update prompts or blocked auto-updates. After fixing the origin headers, purge the CDN cache for `sw.js` once.

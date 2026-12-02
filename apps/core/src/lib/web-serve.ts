@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { serveStatic } from 'hono/bun'
 import type { Hono } from 'hono'
 import { resolveFarmDist, resolveWebDist } from './web-dist'
+import { setFarmServedByCore } from './farm-web'
 import { resolveRequestBasePath } from './app-base-path'
 import { publicAppUrlForRequest } from './request-app-url'
 
@@ -127,9 +128,11 @@ async function renderIndexForRequest(
  * Must be called after all `/api/*` and `/ws*` routes are registered so API and
  * WebSocket routes win before static serving is considered.
  *
- * Returns true when static handlers were mounted.
+ * Returns true when static handlers were mounted. Also records whether the
+ * farm was mounted, for the `farm.web` server capability (./farm-web.ts).
  */
 export function maybeMountWebUi(app: Hono, log: Log): boolean {
+  setFarmServedByCore(false)
   const mode = envFlag(process.env.FICUS_SERVE_WEB)
   if (mode === 'off') return false
 
@@ -178,6 +181,7 @@ export function maybeMountWebUi(app: Hono, log: Log): boolean {
 
   const farm = maybeMountFarmUi(app, log)
   if (farm) log.info(`Serving farm UI from ${farm} at /farm`)
+  setFarmServedByCore(!!farm)
 
   // index.html is rendered, not streamed from disk, so the origin placeholder
   // never reaches a browser or a crawler. Registered ahead of serveStatic,

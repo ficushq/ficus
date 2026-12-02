@@ -1,5 +1,6 @@
 import type { ServerInfo } from '@ficus/shared'
 import corePackage from '../../package.json'
+import { isFarmWebAdvertised } from '../lib/farm-web'
 import { getBuildVersion } from './machines/usage-reporter'
 
 /** Deliberately contains no accounts, providers, paths, secrets, or role information. */
@@ -16,6 +17,8 @@ export async function getServerInfo(): Promise<ServerInfo> {
       'workstreams.save-workflow': 1,
       'auth.signup-default-role': 1,
       'agents.message-edit': 1,
+      // Deployment-dependent: only when this origin serves `/farm/` (lib/farm-web.ts).
+      ...(isFarmWebAdvertised() ? { 'farm.web': 1 } : {}),
     },
   }
 }
