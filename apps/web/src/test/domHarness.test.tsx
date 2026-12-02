@@ -387,6 +387,34 @@ describe('DOM harness isolation', () => {
     )
   })
 
+  test('a prototype stub never reaches the next window: Happy DOM shares its element classes between windows', async () => {
+    const measure = (dom: { window: { document: Document } }) =>
+      dom.window.document.createElement('div').getBoundingClientRect().width
+    const first = await acquireDomHarness({
+      url: 'http://localhost/',
+      configureWindow(window) {
+        const prototype = window.HTMLElement.prototype as unknown as HTMLElement
+        prototype.getBoundingClientRect = () => ({ width: 300, height: 40 }) as DOMRect
+      },
+    })
+    const element = first.window.Element.prototype as unknown as Record<string, unknown>
+    element.addedByTest = true
+    try {
+      expect(measure(first)).toBe(300)
+    } finally {
+      await first.cleanup()
+    }
+    const next = await acquireDomHarness({ url: 'http://localhost/' })
+    try {
+      // The same class object, so only the harness cleanup can have put Happy DOM's own back.
+      expect(next.window.HTMLElement).toBe(first.window.HTMLElement)
+      expect(measure(next)).toBe(0)
+      expect('addedByTest' in next.window.Element.prototype).toBe(false)
+    } finally {
+      await next.cleanup()
+    }
+  })
+
   test('a spy restored before cleanup leaves no finished window global behind', async () => {
     const dom = await acquireDomHarness({ url: 'http://localhost/' })
     const spy = spyOn(globalThis, 'setTimeout')
