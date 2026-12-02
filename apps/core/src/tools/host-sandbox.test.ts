@@ -27,7 +27,7 @@ import {
   HOST_BASH_MAX_TIMEOUT_S,
 } from './host-sandbox'
 import { clearHostWorkspaceOverrides } from '../services/sandbox/host/workspace-overrides'
-import { resetHostBaseEnvCache } from '../services/sandbox/host/env'
+import { resetHostBaseEnvCache, setSpawnSyncOverrideForTests } from '../services/sandbox/host/env'
 import { resetHostGitIdentityCache, setHostGitIdentityResolverForTest } from '../services/sandbox/host/git-identity'
 
 const SQUAD = '11111111-2222-4333-8444-555555555555'
@@ -63,6 +63,7 @@ describe('host sandboxed coding tools', () => {
   })
   afterEach(() => {
     clearHostWorkspaceOverrides()
+    setSpawnSyncOverrideForTests(null)
     resetHostBaseEnvCache()
     resetHostGitIdentityCache()
     setHostGitIdentityResolverForTest(undefined)
@@ -236,7 +237,25 @@ describe('host sandboxed coding tools', () => {
     expect(await run(withoutExecution, { command: 'echo key=${FICUS_TOOL_CALL_KEY:-unset}' })).toContain('key=unset')
   })
 
+  /** A login env whose git config is only `globalConfig`, independent of the machine running the test. */
+  function useLoginGitConfig(globalConfig: string) {
+    const globalPath = join(home, 'operator-gitconfig')
+    writeFileSync(globalPath, globalConfig)
+    const dump = [
+      `PATH=${process.env.PATH ?? '/usr/bin:/bin'}`,
+      `GIT_CONFIG_GLOBAL=${globalPath}`,
+      `GIT_CONFIG_SYSTEM=${join(home, 'operator-system-gitconfig')}`,
+    ].join('\0')
+    setSpawnSyncOverrideForTests(() => ({
+      exitCode: 0,
+      stdout: Buffer.from(`__FICUS_ENV__\0${dump}\0`),
+      stderr: Buffer.from(''),
+    }))
+    resetHostBaseEnvCache()
+  }
+
   test('bash resolves the squad git author before its first command builds the env', async () => {
+    useLoginGitConfig('')
     const resolved: Array<string | undefined> = []
     setHostGitIdentityResolverForTest(async (squadId) => {
       resolved.push(squadId)
@@ -249,6 +268,20 @@ describe('host sandboxed coding tools', () => {
     await run(bash, { command: 'true' })
     // Cached after the first command; refreshed only once it is stale.
     expect(resolved).toEqual([SQUAD])
+  })
+
+  test('bash skips the squad git author when the operator’s git config names one', async () => {
+    useLoginGitConfig('[user]\n\tname = Real Person\n\temail = real@example.com\n')
+    const resolved: Array<string | undefined> = []
+    setHostGitIdentityResolverForTest(async (squadId) => {
+      resolved.push(squadId)
+      return {}
+    })
+    const bash = createHostSandboxedCodingTools('', 'agent_a1', 'tok', SQUAD, 'exec-1', 'agent-7').find(
+      (t) => t.key === 'bash'
+    )!
+    expect(await run(bash, { command: 'git config user.name' })).toContain('Real Person')
+    expect(resolved).toEqual([])
   })
 
   test('bash output beyond the display limit is not written to disk', async () => {

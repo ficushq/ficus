@@ -34,7 +34,10 @@
  * use the cached author while a background refresh runs once it is older than
  * {@link HOST_GIT_IDENTITY_TTL_MS}. A change to the squad identity, the secrets
  * or the GitHub connection therefore reaches host commits within about a
- * minute, without any invalidation hook.
+ * minute, without any invalidation hook. When the operator's config already
+ * names both halves (the usual developer machine), the resolved author would
+ * never be applied, so priming checks the same cached operator probe first and
+ * skips the chain entirely.
  *
  * Known edge cases: a login env with `GIT_CONFIG_NOSYSTEM` set skips the system
  * scope, so nothing applies there (git behaves as it did before). Whether the
@@ -145,11 +148,18 @@ function refresh(key: string, now: () => number): Promise<void> {
  * Make sure the squad's resolved author is cached before a command's env is
  * built. Waits (at most a few seconds) only when nothing is cached yet; a stale
  * entry keeps serving while it refreshes in the background. Never throws.
+ *
+ * Pass the `base` env the command's env will be built from: when the operator
+ * probe for it (cached, shared with {@link hostGitIdentityEnv}) says no
+ * generated config applies (the operator's git already names both halves, or
+ * the system scope cannot be used), the author would never be read, so nothing
+ * is resolved. Without `base` the author is always resolved.
  */
 export async function primeHostGitIdentity(
   squadId?: string | null,
-  opts: { now?: () => number; waitMs?: number } = {}
+  opts: { base?: Record<string, string>; runGit?: GitRun; now?: () => number; waitMs?: number } = {}
 ): Promise<void> {
+  if (opts.base && !cachedOperatorProbe(opts.base, opts.runGit ?? defaultRunGit)) return
   const now = opts.now ?? Date.now
   const key = squadKey(squadId)
   const entry = authors.get(key)
@@ -257,16 +267,8 @@ export function computeHostGitIdentityEnv(
 const probes = new Map<string, { systemPath: string } | null>()
 const writtenFiles = new Set<string>()
 
-/**
- * Cached {@link computeHostGitIdentityEnv} for a squad's shells: the operator
- * probe is cached per base env (keyed by the parts of it git reads identity
- * from), and the author is the squad's cached resolution.
- */
-export function hostGitIdentityEnv(
-  base: Record<string, string>,
-  squadId?: string | null,
-  deps: HostGitIdentityDeps = {}
-): Record<string, string> {
+/** {@link probeOperatorGit}, cached per base env (keyed by the parts of it git reads identity from). */
+function cachedOperatorProbe(base: Record<string, string>, run: GitRun): { systemPath: string } | null {
   const key = JSON.stringify(
     [
       'HOME',
@@ -284,9 +286,22 @@ export function hostGitIdentityEnv(
   )
   let probe = probes.get(key)
   if (probe === undefined) {
-    probe = probeOperatorGit(base, deps.runGit ?? defaultRunGit)
+    probe = probeOperatorGit(base, run)
     probes.set(key, probe)
   }
+  return probe
+}
+
+/**
+ * Cached {@link computeHostGitIdentityEnv} for a squad's shells: the operator
+ * probe is cached per base env, and the author is the squad's cached resolution.
+ */
+export function hostGitIdentityEnv(
+  base: Record<string, string>,
+  squadId?: string | null,
+  deps: HostGitIdentityDeps = {}
+): Record<string, string> {
+  const probe = cachedOperatorProbe(base, deps.runGit ?? defaultRunGit)
   if (!probe) return {}
   return systemConfigEnv(probe.systemPath, cachedHostGitAuthor(squadId), deps, writtenFiles)
 }

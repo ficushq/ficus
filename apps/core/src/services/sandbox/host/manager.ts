@@ -59,8 +59,11 @@ export interface HostSandboxManagerDeps {
   createBrowserEngine?: () => HostBrowserEngine
   /** Ingest sink for workspace-watch events (tests inject a spy; default lazy-imports the real service). */
   ingestWorkspaceFiles?: (squadId: string, payload: WorkspaceFilesIngestInput) => Promise<unknown>
-  /** Caches the squad's resolved git author before commands are spawned (default: primeHostGitIdentity). */
-  primeGitIdentity?: (squadId?: string) => Promise<void>
+  /**
+   * Caches the squad's resolved git author before commands are spawned, given
+   * the base env they will be built from (default: primeHostGitIdentity).
+   */
+  primeGitIdentity?: (squadId?: string, base?: Record<string, string>) => Promise<void>
 }
 
 function killTree(child: ChildProcess): void {
@@ -152,7 +155,7 @@ export class HostSandboxManager implements ISandboxManager {
   private browserBackends = new Map<string, BrowserBackend>()
   private watchEntries = new Map<string, WatchEntry>()
   private ingestFn: ((squadId: string, payload: WorkspaceFilesIngestInput) => Promise<unknown>) | null
-  private readonly primeGitIdentity: (squadId?: string) => Promise<void>
+  private readonly primeGitIdentity: (squadId?: string, base?: Record<string, string>) => Promise<void>
 
   // Deliberately ABSENT at runtime — there is no container/box here to stream
   // logs from, reconcile a managed toolchain in, or recreate. `declare` (no
@@ -168,7 +171,8 @@ export class HostSandboxManager implements ISandboxManager {
     this.baseEnv = deps.baseEnv ?? getHostBaseEnv
     this.createBrowserEngine = deps.createBrowserEngine ?? (() => createHostBrowserBackend())
     this.ingestFn = deps.ingestWorkspaceFiles ?? null
-    this.primeGitIdentity = deps.primeGitIdentity ?? ((squadId) => primeHostGitIdentity(squadId))
+    this.primeGitIdentity =
+      deps.primeGitIdentity ?? ((squadId, base) => primeHostGitIdentity(squadId, { base: base ?? this.baseEnv() }))
   }
 
   // --- Lifecycle ---
@@ -249,7 +253,12 @@ export class HostSandboxManager implements ISandboxManager {
     return state
   }
 
-  private spawnArgv(state: HostSandboxState, args: string[], extraEnv?: Record<string, string>): ChildProcess {
+  private spawnArgv(
+    state: HostSandboxState,
+    args: string[],
+    extraEnv?: Record<string, string>,
+    base: Record<string, string> = this.baseEnv()
+  ): ChildProcess {
     if (args.length === 0) throw new Error('exec requires a command')
     const child = spawn(args[0]!, args.slice(1), {
       cwd: state.workRoot,
@@ -259,7 +268,7 @@ export class HostSandboxManager implements ISandboxManager {
       // system tmpdir — surprising agents with a path that doesn't match what
       // was configured or displayed anywhere else.
       env: {
-        ...buildHostCommandEnv({ squadId: state.squadId, base: this.baseEnv() }),
+        ...buildHostCommandEnv({ squadId: state.squadId, base }),
         ...extraEnv,
         PWD: state.workRoot,
       },
@@ -282,11 +291,14 @@ export class HostSandboxManager implements ISandboxManager {
     const state = this.requireSandbox(sandboxId)
     const signal = options?.signal
     if (signal?.aborted) throw sandboxExecAbortReason(signal)
-    await this.primeGitIdentity(state.squadId)
+    // One base env for the prime and the spawn: the prime skips resolving the
+    // squad author when the operator's git config for that env names one.
+    const base = this.baseEnv()
+    await this.primeGitIdentity(state.squadId, base)
     if (signal?.aborted) throw sandboxExecAbortReason(signal)
     const outChunks: Buffer[] = []
     const errChunks: Buffer[] = []
-    const child = this.spawnArgv(state, args, options?.env)
+    const child = this.spawnArgv(state, args, options?.env, base)
     child.stdout?.on('data', (c: Buffer) => outChunks.push(c))
     child.stderr?.on('data', (c: Buffer) => errChunks.push(c))
     let spawnError: Error | null = null
@@ -325,8 +337,9 @@ export class HostSandboxManager implements ISandboxManager {
   async execStatus(sandboxId: string, args: string[]): Promise<number> {
     const state = this.sandboxes.get(sandboxId)
     if (!state) return 1
-    await this.primeGitIdentity(state.squadId)
-    const child = this.spawnArgv(state, args)
+    const base = this.baseEnv()
+    await this.primeGitIdentity(state.squadId, base)
+    const child = this.spawnArgv(state, args, undefined, base)
     child.stdout?.resume()
     child.stderr?.resume()
     let spawnError: Error | null = null

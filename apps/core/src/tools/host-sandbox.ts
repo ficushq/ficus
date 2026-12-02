@@ -23,7 +23,12 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import type { SandboxedToolWithKey } from '../services/sandbox/types'
 import { resolveContainerWorkRoot } from '../services/sandbox/workspace-layout'
-import { agentIdFromSandboxId, buildHostCommandEnv, buildHostPreamble } from '../services/sandbox/host/env'
+import {
+  agentIdFromSandboxId,
+  buildHostCommandEnv,
+  buildHostPreamble,
+  getHostBaseEnv,
+} from '../services/sandbox/host/env'
 import { primeHostGitIdentity } from '../services/sandbox/host/git-identity'
 import { createVerifiedEditTool, type VerifiedEditOperations } from './verified-edit'
 import { enforceAbsolutePaths, resolveAgentBashCwd } from './sandbox-tools'
@@ -138,7 +143,13 @@ export function createHostBashTool(
   } = {}
 ): AgentTool<any> {
   const local = createLocalBashOperations()
-  const feedback = new AsyncLocalStorage<{ kind?: 'exit' | 'aborted'; exitCode?: number; toolCallKey?: string }>()
+  const feedback = new AsyncLocalStorage<{
+    kind?: 'exit' | 'aborted'
+    exitCode?: number
+    toolCallKey?: string
+    /** The base env this call's git author was primed for, and its command env is built from. */
+    base?: Record<string, string>
+  }>()
   const tool = createBashTool(cwd, {
     exposeSessionEnvironment: false,
     persistFullOutput: false,
@@ -152,7 +163,12 @@ export function createHostBashTool(
       command: buildHostPreamble(opts) + ctx.command,
       cwd: ctx.cwd,
       env: withToolCallKey(
-        buildHostCommandEnv({ ficusToken: opts.ficusToken, squadId: opts.squadId, agentId: opts.agentId }),
+        buildHostCommandEnv({
+          ficusToken: opts.ficusToken,
+          squadId: opts.squadId,
+          agentId: opts.agentId,
+          base: feedback.getStore()?.base,
+        }),
         feedback.getStore()?.toolCallKey
       ),
     }),
@@ -205,8 +221,13 @@ export function createHostBashTool(
       },
       async () => {
         // The env is built synchronously in spawnHook, so the squad's git
-        // author must already be cached (see host/git-identity.ts).
-        await primeHostGitIdentity(opts.squadId)
+        // author must already be cached (see host/git-identity.ts). spawnHook
+        // builds from this same base env, and an operator whose git config
+        // already names an author skips the resolution.
+        const store = feedback.getStore()
+        const base = getHostBaseEnv()
+        if (store) store.base = base
+        await primeHostGitIdentity(opts.squadId, { base })
         try {
           return await execute(...args)
         } catch (error) {

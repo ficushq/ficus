@@ -197,6 +197,62 @@ describe('host runtime fallback git identity', () => {
     expect(probes).toBe(2)
   })
 
+  test('priming skips the identity chain when the operator’s git config already names both halves', async () => {
+    let resolutions = 0
+    setHostGitIdentityResolverForTest(async () => {
+      resolutions++
+      return GITHUB_AUTHOR
+    })
+    writeGlobal('[user]\n\tname = Real Person\n\temail = real@example.com\n')
+    await primeHostGitIdentity(SQUAD, { base })
+    await primeHostGitIdentity(SQUAD, { base })
+    expect(resolutions).toBe(0)
+    expect(cachedHostGitAuthor(SQUAD).name).toBe(FICUS_FALLBACK_GIT_IDENTITY.gitUserName)
+    const env = buildHostCommandEnv({ base, squadId: SQUAD })
+    expect(env.GIT_CONFIG_SYSTEM).toBe(systemConfig)
+    expect(commitAs(repo(), env).author).toBe('Real Person <real@example.com>')
+
+    // Git's own identity env names both halves too.
+    resetHostGitIdentityCache()
+    const viaEnv = { ...base, GIT_AUTHOR_NAME: 'A', GIT_COMMITTER_NAME: 'A', EMAIL: 'a@example.com' }
+    rmSync(join(home, '.gitconfig'))
+    await primeHostGitIdentity(SQUAD, { base: viaEnv })
+    expect(resolutions).toBe(0)
+  })
+
+  test('priming still resolves the squad author when the operator config is missing or partial', async () => {
+    let resolutions = 0
+    setHostGitIdentityResolverForTest(async () => {
+      resolutions++
+      return GITHUB_AUTHOR
+    })
+    await primeHostGitIdentity(SQUAD, { base })
+    expect(resolutions).toBe(1)
+    expect(commitAs(repo(), buildHostCommandEnv({ base, squadId: SQUAD })).author).toBe(
+      'Octo Cat <1+octocat@users.noreply.github.com>'
+    )
+
+    resetHostGitIdentityCache()
+    writeGlobal('[user]\n\tname = Real Person\n')
+    await primeHostGitIdentity(SQUAD, { base })
+    expect(resolutions).toBe(2)
+    expect(commitAs(join(root, 'repo'), buildHostCommandEnv({ base, squadId: SQUAD })).author).toBe(
+      'Real Person <1+octocat@users.noreply.github.com>'
+    )
+  })
+
+  test('priming and the env builder share one operator probe per base env', async () => {
+    let probes = 0
+    const runGit = (args: string[]) => {
+      if (args[0] === 'config') probes++
+      return { exitCode: 0, stdout: 'set\n' }
+    }
+    await primeHostGitIdentity(SQUAD, { base, runGit })
+    await primeHostGitIdentity(OTHER_SQUAD, { base, runGit })
+    expect(hostGitIdentityEnv(base, SQUAD, { runGit })).toEqual({})
+    expect(probes).toBe(2)
+  })
+
   test('a squad’s GitHub author commits on the host when the operator has no git identity', async () => {
     setHostGitIdentityResolverForTest(async (squadId) => (squadId === SQUAD ? GITHUB_AUTHOR : NOTHING_RESOLVES))
     await primeHostGitIdentity(SQUAD)

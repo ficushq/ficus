@@ -194,6 +194,28 @@ describe('HostSandboxManager', () => {
     expect(out.toString()).toBe('Octo Cat\nocto@example.com\n')
   })
 
+  test('an operator whose git config names an author never waits on the squad identity chain', async () => {
+    let resolutions = 0
+    setHostGitIdentityResolverForTest(async () => {
+      resolutions++
+      return { gitUserName: 'Octo Cat', gitUserEmail: 'octo@example.com' }
+    })
+    writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Real Person\n\temail = real@example.com\n')
+    manager = new HostSandboxManager({
+      baseEnv: () => ({
+        PATH: '/usr/bin:/bin',
+        HOME: home,
+        XDG_CONFIG_HOME: join(home, '.config'),
+        GIT_CONFIG_SYSTEM: join(home, 'etc-gitconfig'),
+      }),
+    })
+    await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
+    const out = await manager.exec('agent_a1', ['sh', '-c', 'git config user.name; git config user.email'])
+    expect(await manager.execStatus('agent_a1', ['true'])).toBe(0)
+    expect(out.toString()).toBe('Real Person\nreal@example.com\n')
+    expect(resolutions).toBe(0)
+  })
+
   test('exec adds per-command env only to that command', async () => {
     await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
     const read = ['bash', '-c', 'printf "%s" "${FIXTURE_SECRET:-absent}"']
