@@ -382,7 +382,11 @@ test('the build runner kills a command at the build deadline and starts none aft
       return false
     }
   }
-  expect(alive(Number(await readFile(grandchild, 'utf8')))).toBe(false)
+  // Killed already (its pipes closed, or the runner could not have returned), but the reparented process
+  // stays in the process table until init reaps it, so give that a moment.
+  const grandchildPid = Number(await readFile(grandchild, 'utf8'))
+  for (let waited = 0; alive(grandchildPid) && waited < 2_000; waited += 50) await Bun.sleep(50)
+  expect(alive(grandchildPid)).toBe(false)
   expect(error).toBeInstanceOf(BuildCommandError)
   const killed = error as BuildCommandError
   expect(killed.message).toMatch(
