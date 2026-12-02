@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
 import type { Message, MessageMetadata } from '@ficus/shared'
+import type { RenderItem } from './types'
 import {
   beginComposerMessageEdit,
   cancelComposerMessageEdit,
   composerMessageEditChanged,
+  composerMessageEditGone,
   composerMessageEditRequest,
   editableMessageId,
   isReplacedMessage,
@@ -288,5 +290,39 @@ describe('composer message edit', () => {
       clientId: 'client-1',
     })
     expect(composerMessageEditRequest('text only', [])).toEqual({ content: 'text only' })
+  })
+
+  describe('when the edited message is gone', () => {
+    const delivered = (message: Message, mergedFrom = [message]): RenderItem => ({
+      kind: 'persisted',
+      id: mergedFrom[0]!.id,
+      message: mergedFrom[0]!,
+      mergedFrom,
+      blocks: [],
+    })
+    const queuedRow = (id: string, accepted = true): RenderItem => ({
+      kind: 'pending',
+      id,
+      ...(accepted ? { messageId: id } : {}),
+      content: 'queued',
+      status: 'queued',
+      queued: true,
+    })
+    const earlier = turn('earlier')[0]!
+
+    test('keeps the edit while its message is delivered, merged into a row, or queued', () => {
+      expect(composerMessageEditGone({ messageId: original.id }, [delivered(earlier), delivered(original)])).toBe(false)
+      expect(composerMessageEditGone({ messageId: original.id }, [delivered(earlier, [earlier, original])])).toBe(false)
+      expect(composerMessageEditGone({ messageId: 'held-back' }, [delivered(earlier), queuedRow('held-back')])).toBe(
+        false
+      )
+    })
+
+    test('leaves the edit once neither a delivered nor an accepted queued row shows it', () => {
+      expect(composerMessageEditGone({ messageId: 'held-back' }, [delivered(earlier), queuedRow('other')])).toBe(true)
+      // An optimistic send the server has not accepted yet is not the edited message, even with its ID as key.
+      expect(composerMessageEditGone({ messageId: 'held-back' }, [queuedRow('held-back', false)])).toBe(true)
+      expect(composerMessageEditGone({ messageId: 'held-back' }, [])).toBe(true)
+    })
   })
 })

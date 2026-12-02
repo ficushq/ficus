@@ -76,7 +76,9 @@ import { MAX_OLDER_PAGE_SIZE, type RenderItem, type StreamingContentBlock } from
 import {
   beginComposerMessageEdit,
   cancelComposerMessageEdit,
+  composerMessageEditGone,
   lastBlocksSegmentIndex,
+  MESSAGE_EDIT_GONE_NOTICE,
   segmentAtNotices,
   type ComposerMessageEdit,
   type RenderedContentBlock,
@@ -505,8 +507,8 @@ function PendingMessageRow({
   deliveryMode,
   status,
   queued,
-  onSwitchMode,
-  onCancel,
+  onSwitchMode: switchModeHandler,
+  onCancel: cancelHandler,
   onRetry,
   metadata,
   agentId,
@@ -521,13 +523,17 @@ function PendingMessageRow({
   queued?: boolean
   /** A message Stop held back before it reached the agent stays queued but is still editable. */
   onEdit?: () => void
-  /** The composer is editing this message. */
+  /** The composer is editing this message: its queue controls are hidden until the edit ends. */
   editing?: boolean
   onSwitchMode?: (mode: DeliveryMode) => Promise<void>
   onCancel?: () => Promise<void>
   onRetry?: () => void
   metadata?: MessageMetadata | null
 }) {
+  // Cancelling the message under edit would leave the composer nothing to save, and the edit
+  // decides what is delivered, so neither Cancel nor the delivery switch is offered meanwhile.
+  const onCancel = editing ? undefined : cancelHandler
+  const onSwitchMode = editing ? undefined : switchModeHandler
   const [updating, setUpdating] = useState(false)
   const [updateError, setUpdateError] = useState<string | null>(null)
   const run = async (operation: () => Promise<void>) => {
@@ -561,7 +567,8 @@ function PendingMessageRow({
   return (
     <div className="flex flex-col items-end">
       <div className={clsx('flex w-full justify-end', onEdit && 'group/edit items-center gap-1')}>
-        {onEdit && !editing && <EditMessageButton onEdit={onEdit} />}
+        {/* Not while a cancel or delivery change is in flight: the message may be about to go. */}
+        {onEdit && !editing && !updating && <EditMessageButton onEdit={onEdit} />}
         <div
           aria-busy={updating || undefined}
           className={clsx(
@@ -1385,6 +1392,8 @@ export function ChatView({
   // images, keeps the draft it held, and puts that draft back on cancel or after saving.
   const [messageEdit, setMessageEdit] = useState<ComposerMessageEdit<PendingImage> | null>(null)
   const messageEditRef = useStableRef(messageEdit)
+  // Said after an edit ended because its message was gone; cleared by the next edit, typing or dismissing.
+  const [messageEditNotice, setMessageEditNotice] = useState<string | null>(null)
   const pendingImagesRef = useStableRef(pendingImages)
   const replaceComposer = useCallback(
     (text: string, images: PendingImage[]) => {
@@ -1409,7 +1418,10 @@ export function ChatView({
         { ...message, metadata: message.metadata ?? null },
         storedPendingImage
       )
+      // The ref follows at once, so anything that runs before the next render sees the edit.
+      messageEditRef.current = edit
       setMessageEdit(edit)
+      setMessageEditNotice(null)
       replaceComposer(draft.text, draft.attachments)
     },
     [storedPendingImage, replaceComposer, messageEditRef, pendingImagesRef]
@@ -1420,18 +1432,47 @@ export function ChatView({
       for (const image of pendingImagesRef.current)
         if (!kept.has(image.id) && image.preview.startsWith('blob:')) URL.revokeObjectURL(image.preview)
       const draft = cancelComposerMessageEdit(edit)
+      messageEditRef.current = null
       setMessageEdit(null)
       saveDraft(draft.text)
       replaceComposer(draft.text, draft.attachments)
     },
-    [replaceComposer, saveDraft, pendingImagesRef]
+    [replaceComposer, saveDraft, pendingImagesRef, messageEditRef]
   )
   const cancelMessageEdit = useCallback(() => {
     if (messageEditRef.current) finishMessageEdit(messageEditRef.current)
   }, [finishMessageEdit, messageEditRef])
+  // The edited message can go while the composer edits it: cancelled or edited from another client,
+  // or dropped by a refresh. Saving would only be refused, so the edit ends and the earlier draft is
+  // back. Not while the history loads, nor while this composer saves: a saved edit replaces the row
+  // before the save returns, and a refused save is settled here once it has. Like the composer draft
+  // below, it reads the edit from its ref: the textarea it restores is written outside React.
+  useEffect(() => {
+    const edit = messageEditRef.current
+    if (!edit || isLoading || isSubmitting) return
+    if (!composerMessageEditGone(edit, items)) return
+    finishMessageEdit(edit)
+    setMessageEditNotice(MESSAGE_EDIT_GONE_NOTICE)
+  }, [messageEdit, messageEditRef, items, isLoading, isSubmitting, finishMessageEdit])
 
   const restoreToComposer = useCallback(
     (restoredText: string, restoredImageIds: string[]) => {
+      const edit = messageEditRef.current
+      if (edit) {
+        // Mid-edit, a cancelled message joins the draft the edit puts back, not the message being edited.
+        const text = edit.previousDraft.text ? edit.previousDraft.text + '\n\n' + restoredText : restoredText
+        const next: ComposerMessageEdit<PendingImage> = {
+          ...edit,
+          previousDraft: {
+            text,
+            attachments: [...edit.previousDraft.attachments, ...restoredImageIds.map(storedPendingImage)],
+          },
+        }
+        messageEditRef.current = next
+        setMessageEdit(next)
+        saveDraft(text)
+        return
+      }
       const prev = inputRef.current
       const next = prev ? prev + '\n\n' + restoredText : restoredText
       setInputValue(next)
@@ -1443,7 +1484,7 @@ export function ChatView({
         setPendingImages((prev) => [...prev, ...restoredImageIds.map(storedPendingImage)])
       }
     },
-    [storedPendingImage, saveDraft, setInputValue, noteComposerInput]
+    [storedPendingImage, saveDraft, setInputValue, noteComposerInput, messageEditRef]
   )
 
   const handleCancelQueue = useCallback(async () => {
@@ -1998,7 +2039,9 @@ export function ChatView({
       try {
         await onEditMessage(edit.messageId, messageToSend, allImageIds)
         agentFiles.clearFiles()
-        finishMessageEdit(edit)
+        // The latest copy: a message cancelled during the save may have joined its earlier draft.
+        const current = messageEditRef.current
+        if (current) finishMessageEdit(current)
         flushDraft()
       } catch (error) {
         // The edit stays in the composer with the reason it was refused.
@@ -2984,6 +3027,24 @@ export function ChatView({
                   </button>
                 </div>
               )}
+              {!messageEdit && messageEditNotice && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 px-2 pb-1.5 text-xs text-secondary"
+                  data-testid="composer-message-edit-notice"
+                >
+                  <span className="min-w-0 flex-1">{messageEditNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setMessageEditNotice(null)}
+                    aria-label="Dismiss"
+                    title="Dismiss"
+                    className="ficus-button ficus-button-ghost shrink-0 rounded p-1"
+                  >
+                    <CloseIcon className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
               <form onSubmit={handleSubmit} className="chat-composer md:space-y-1.5">
                 {inputDisabledReason ? (
                   <p
@@ -3010,6 +3071,7 @@ export function ChatView({
                     onDraftChangeRef.current?.(val)
                     // The saved draft is the one an edit puts back; the edit's text is not saved over it.
                     if (!messageEditRef.current) saveDraft(val)
+                    setMessageEditNotice(null)
                     noteComposerInput(val)
                     resizeTextarea(e.currentTarget)
                     // Check for @ mention trigger
