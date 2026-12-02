@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { MANAGED_BIGBRAIN_UPSTREAM_COMMIT } from '@ficus/shared/managed-bigbrain'
 import { computeDigest } from '../artifact/lib/manifest'
+import { ArtifactBuildError, BuildCommandError } from './build-failure'
 
 const REPOSITORY = 'https://github.com/elsehow/bigbrain.git'
 /** Exactly the committed Ficus inputs of the compiled host/owner-link/members binaries (plus license and
@@ -62,9 +63,13 @@ export const bigbrainProvenanceSchema = z.strictObject({
   digest: digestSchema,
 })
 export type BigbrainArtifactProvenance = z.infer<typeof bigbrainProvenanceSchema>
-export type BuildRunner = (argv: string[], cwd: string) => Promise<{ code: number; stdout: string }>
+export type BuildRunner = (argv: string[], cwd: string) => Promise<{ code: number; stdout: string; stderr?: string }>
 
-/** Builder-only subprocesses. No tenant install/download path. Output/error content is never propagated. */
+const BUILD_COMMAND_TIMEOUT_MS = 300_000
+const STDERR_TAIL_BYTES = 16 * 1024
+
+/** Builder-only subprocesses. No tenant install/download path. Only a bounded stderr tail is kept, for the
+ * redacted failure report of scripts/bigbrain/build-artifact.ts. */
 const runBuild: BuildRunner = async (argv, cwd) => {
   const child = Bun.spawn(argv, {
     cwd,
@@ -77,31 +82,42 @@ const runBuild: BuildRunner = async (argv, cwd) => {
   const timer = setTimeout(() => {
     timedOut = true
     child.kill('SIGKILL')
-  }, 300_000)
-  const read = async (stream: ReadableStream<Uint8Array>, capture: boolean) => {
+  }, BUILD_COMMAND_TIMEOUT_MS)
+  const read = async (stream: ReadableStream<Uint8Array>, capture: 'all' | 'tail') => {
     const reader = stream.getReader()
     const chunks: Uint8Array[] = []
+    let tail = Buffer.alloc(0)
     let size = 0
     try {
       for (;;) {
         const result = await reader.read()
         if (result.done) break
         size += result.value.byteLength
+        if (capture === 'tail') tail = Buffer.concat([tail, result.value]).subarray(-STDERR_TAIL_BYTES)
         if (size > 1024 * 1024) {
           overflow = true
           child.kill('SIGKILL')
-        } else if (capture) chunks.push(result.value)
+        } else if (capture === 'all') chunks.push(result.value)
       }
     } finally {
       reader.releaseLock()
     }
-    return Buffer.concat(chunks).toString('utf8')
+    return (capture === 'all' ? Buffer.concat(chunks) : tail).toString('utf8')
   }
   try {
-    const [stdout] = await Promise.all([read(child.stdout, true), read(child.stderr, false)])
+    const [stdout, stderr] = await Promise.all([read(child.stdout, 'all'), read(child.stderr, 'tail')])
     const code = await child.exited
-    if (overflow || timedOut) throw new Error('artifact_build_failed')
-    return { code, stdout }
+    if (overflow || timedOut)
+      throw new BuildCommandError({
+        command: argv,
+        exitCode: child.exitCode,
+        signal: child.signalCode === null ? null : String(child.signalCode),
+        stderr,
+        reason: timedOut
+          ? `timed out after ${BUILD_COMMAND_TIMEOUT_MS / 1000}s and was killed`
+          : 'exceeded 1 MiB of output and was killed',
+      })
+    return { code, stdout, stderr }
   } finally {
     clearTimeout(timer)
     if (child.exitCode === null) child.kill('SIGKILL')
@@ -129,16 +145,31 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-export async function buildBigbrainArtifact(options: {
+type BuildOptions = {
   outDir: string
   bunVersion: string
   target?: string
   sourceRepository?: string
   run?: BuildRunner
-}): Promise<BigbrainArtifactProvenance> {
+}
+
+/** Builds the artifact. Any failure is rethrown as an ArtifactBuildError naming the stage that was running,
+ * with the original error (a BuildCommandError for a failed subprocess) as its cause. */
+export async function buildBigbrainArtifact(options: BuildOptions): Promise<BigbrainArtifactProvenance> {
+  const progress = { stage: 'validate-options' }
+  try {
+    return await buildStages(options, progress)
+  } catch (error) {
+    throw new ArtifactBuildError(progress.stage, error)
+  }
+}
+
+async function buildStages(options: BuildOptions, progress: { stage: string }): Promise<BigbrainArtifactProvenance> {
   if ((options.target ?? 'bun') !== 'bun') throw new Error('unsupported_host')
-  if (!/^\d+\.\d+\.\d+$/.test(options.bunVersion)) throw new Error('artifact_build_failed')
+  if (!/^\d+\.\d+\.\d+$/.test(options.bunVersion))
+    throw new Error(`artifact_build_failed: invalid .bun-version ${JSON.stringify(options.bunVersion)}`)
   const run = options.run ?? runBuild
+  progress.stage = 'prepare-scratch'
   await mkdir(dirname(resolve(options.outDir)), { recursive: true })
   // Stage on the output filesystem so publication is an atomic rename, not an EXDEV copy.
   const scratch = await mkdtemp(join(dirname(resolve(options.outDir)), '.ficus-bigbrain-build-'))
@@ -146,7 +177,7 @@ export async function buildBigbrainArtifact(options: {
   const staging = join(scratch, 'artifact')
   const checked = async (argv: string[], cwd = scratch) => {
     const result = await run(argv, cwd)
-    if (result.code !== 0) throw new Error('artifact_build_failed')
+    if (result.code !== 0) throw new BuildCommandError({ command: argv, exitCode: result.code, stderr: result.stderr })
     return result.stdout.trim()
   }
   try {
@@ -154,10 +185,12 @@ export async function buildBigbrainArtifact(options: {
     await mkdir(staging)
     let repository = options.sourceRepository
     if (!repository) {
+      progress.stage = 'fetch-upstream'
       repository = join(scratch, 'repository')
       await checked(['git', 'init', '--bare', repository])
       await checked(['git', '-C', repository, 'fetch', '--depth=1', REPOSITORY, MANAGED_BIGBRAIN_UPSTREAM_COMMIT])
     }
+    progress.stage = 'verify-upstream-revision'
     const resolved = await checked([
       'git',
       '-C',
@@ -166,6 +199,7 @@ export async function buildBigbrainArtifact(options: {
       `${MANAGED_BIGBRAIN_UPSTREAM_COMMIT}^{commit}`,
     ])
     if (resolved !== MANAGED_BIGBRAIN_UPSTREAM_COMMIT) throw new Error('upstream_revision_mismatch')
+    progress.stage = 'extract-upstream-source'
     const archive = join(staging, 'source.tar')
     await checked([
       'git',
@@ -181,13 +215,22 @@ export async function buildBigbrainArtifact(options: {
     // These are from the archived pin, never an untracked/local working tree.
     await copyFile(join(source, 'LICENSE'), join(staging, 'LICENSE'))
     await copyFile(join(source, 'bun.lock'), join(staging, 'upstream-bun.lock'))
-    if ((await checked(['bun', '--version'], source)) !== options.bunVersion) throw new Error('artifact_build_failed')
+    progress.stage = 'check-bun-version'
+    const builderBun = await checked(['bun', '--version'], source)
+    if (builderBun !== options.bunVersion)
+      throw new Error(
+        `artifact_build_failed: builder bun ${builderBun} does not match .bun-version ${options.bunVersion}`
+      )
+    progress.stage = 'install-upstream-dependencies'
     await checked(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], source)
+    progress.stage = 'resolve-ficus-commit'
     const ficusRoot = fileURLToPath(new URL('../../', import.meta.url))
     const ficusCommit = await checked(['git', '-C', ficusRoot, 'rev-parse', 'HEAD^{commit}'])
-    if (!/^[a-f0-9]{40}$/.test(ficusCommit)) throw new Error('artifact_build_failed')
+    if (!/^[a-f0-9]{40}$/.test(ficusCommit)) throw new Error('artifact_build_failed: unexpected Ficus commit id')
     // Corresponding Ficus source must actually match the policy compiled into this component.
+    progress.stage = 'check-ficus-source-clean'
     await checked(['git', '-C', ficusRoot, 'diff', '--quiet', 'HEAD', '--', ...FICUS_SOURCE_PATHS])
+    progress.stage = 'archive-ficus-source'
     await checked([
       'git',
       '-C',
@@ -200,6 +243,7 @@ export async function buildBigbrainArtifact(options: {
       '--',
       ...FICUS_SOURCE_PATHS,
     ])
+    progress.stage = 'write-entry-shims'
     const shimEntry = '.ficus-owner-link-entry.ts'
     await writeFile(
       join(source, shimEntry),
@@ -241,6 +285,7 @@ export async function buildBigbrainArtifact(options: {
       // Ficus host code from the committed tree checked above (clean diff for these paths).
       ['scripts/bigbrain/host-main.ts', 'ficus-bigbrain-host', ficusRoot],
     ] as const) {
+      progress.stage = `bundle-${name}`
       const out = join(scratch, `bundle-${name}`)
       await checked(
         [
@@ -257,18 +302,19 @@ export async function buildBigbrainArtifact(options: {
       )
       const produced = (await readdir(out)).sort()
       if (JSON.stringify(produced) !== JSON.stringify([...BUNDLES[name]].sort()))
-        throw new Error('artifact_build_failed')
+        throw new Error(`artifact_build_failed: unexpected bundle files ${JSON.stringify(produced)}`)
       for (const file of produced) {
         // Shared assets (fonts) are emitted by more than one bundle: identical bytes only.
         if (await exists(join(staging, file))) {
           if (!(await readFile(join(staging, file))).equals(await readFile(join(out, file))))
-            throw new Error('artifact_build_failed')
+            throw new Error(`artifact_build_failed: shared asset ${file} differs between bundles`)
           continue
         }
         await rename(join(out, file), join(staging, file))
         await chmod(join(staging, file), 0o644)
       }
     }
+    progress.stage = 'write-provenance'
     const files = Object.fromEntries(
       await Promise.all(fileNames.map(async (name) => [name, await hashFile(join(staging, name))]))
     ) as BigbrainArtifactProvenance['files']
@@ -286,6 +332,7 @@ export async function buildBigbrainArtifact(options: {
     })
     await writeFile(join(staging, 'provenance.json'), JSON.stringify(manifest, null, 2) + '\n')
     await verifyBigbrainArtifact(staging)
+    progress.stage = 'publish'
     await mkdir(dirname(options.outDir), { recursive: true })
     // Refuse existing output (including symlinks), never merge a prior artifact.
     try {
