@@ -153,6 +153,43 @@ describe('work-stream platform failure notice', () => {
     })
   })
 
+  test('only a failure recovery actually took says automatic recovery is handling it', async () => {
+    await createStream()
+    const refusal = () =>
+      insertExecution({
+        status: 'failed',
+        failureClass: 'platform_pre_tool_refusal',
+        failureReason: 'phase_sandbox-ensure',
+      })
+    // An exhausted SSH timeout: fail() counted it for recovery.
+    const counted = await refusal()
+    // An exhausted busy-port retry ends with the same reason code, but it is an
+    // explained failure: no recovery episode, no wake, no wait.
+    const explained = await refusal()
+    // Older emit sites carry no recovery field at all.
+    const legacy = await refusal()
+    await notifyWorkStreamOwnersOfPlatformRefusal({
+      executionId: counted.id,
+      agentId: assigneeAgentId,
+      recoveryCounted: true,
+    })
+    await notifyWorkStreamOwnersOfPlatformRefusal({
+      executionId: explained.id,
+      agentId: assigneeAgentId,
+      recoveryCounted: false,
+    })
+    await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: legacy.id, agentId: assigneeAgentId })
+
+    const notices = await ownerNotices()
+    const noticeFor = (id: string) => notices.find((notice) => notice.content.includes(id))!
+    expect(noticeFor(counted.id).content).toContain('handled by automatic recovery')
+    expect(noticeFor(counted.id).content).not.toContain('not progressing')
+    for (const id of [explained.id, legacy.id]) {
+      expect(noticeFor(id).content).toContain('The stream remains admitted but is not progressing.')
+      expect(noticeFor(id).content).not.toContain('automatic recovery')
+    }
+  })
+
   test('non-platform failures and legacy unclassified rows never notify', async () => {
     await createStream()
     for (const failureClass of ['provider_transport', 'provider_model', 'execution_failure', null]) {

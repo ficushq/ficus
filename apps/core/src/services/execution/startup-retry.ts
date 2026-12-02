@@ -28,6 +28,18 @@ export const BOX_HOST_MEMORY_PRESSURE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000
  * each retry can make a new authoritative verification attempt. */
 export const STOP_VERIFICATION_STARTUP_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const
 
+/**
+ * An SSH command to the sandbox's machine host timed out while the sandbox was
+ * being set up (SshTimeoutError). Seen on loaded or nearly full shared hosts;
+ * the same startup succeeds moments later. Each attempt can itself spend up to
+ * the 30-second SSH bound, so three retries keep the whole episode to a few
+ * minutes. The delays match the provisioner's own backoff (30 seconds,
+ * doubling), and {@link sshTimeoutRetryDelayMs} waits out any longer backoff
+ * the failed attempt recorded, so a retry never lands inside it.
+ */
+export const SANDBOX_SSH_TIMEOUT_RETRY_CODE = 'sandbox_ssh_timeout'
+export const SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS = [30_000, 60_000, 120_000] as const
+
 /** The startup retry code for a busy box port. */
 export const BOX_PORT_BUSY_RETRY_CODE = 'box_port_busy'
 /** Host lock contention shares the existing bounded provisioning retry budget. */
@@ -62,6 +74,7 @@ export function startupRetryDelays(code: string): readonly number[] {
   if (code === BOX_PORT_BUSY_RETRY_CODE || code === BOX_LOCK_TIMEOUT_RETRY_CODE) return BOX_PORT_BUSY_RETRY_DELAYS_MS
   if (code === BOX_HOST_MEMORY_PRESSURE_RETRY_CODE) return BOX_HOST_MEMORY_PRESSURE_RETRY_DELAYS_MS
   if (code === SANDBOX_PROVISION_BACKOFF_RETRY_CODE) return SANDBOX_PROVISION_BACKOFF_RETRY_SLOTS
+  if (code === SANDBOX_SSH_TIMEOUT_RETRY_CODE) return SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS
   return code.startsWith('machine_') ? MACHINE_STARTUP_RETRY_DELAYS_MS : STARTUP_RETRY_DELAYS_MS
 }
 
@@ -109,6 +122,10 @@ export function startupRetryCode(error: unknown): string | null {
     if (!setupFallback && provisionBackoffRetryAt(error) !== null) setupFallback = SANDBOX_PROVISION_BACKOFF_RETRY_CODE
     const code = (error as Error & { code?: unknown }).code
     if (typeof code === 'string' && DATABASE_CONNECTION_ERRORS.has(code)) return code
+    // The SSH timeout itself, or its structured code replayed from a shared
+    // provisioning attempt that another startup ran (provision-flight).
+    if (error.name === 'SshTimeoutError' || code === SANDBOX_SSH_TIMEOUT_RETRY_CODE)
+      return SANDBOX_SSH_TIMEOUT_RETRY_CODE
     const machineStatus = (error as Error & { machineStatus?: unknown }).machineStatus
     if (
       MACHINE_READINESS_ERRORS.has(error.name) &&
@@ -158,6 +175,17 @@ export function provisionBackoffRetryDelayMs(error: unknown, now = Date.now()): 
   )
 }
 
+/**
+ * The delay before retry `retryIndex` (zero-based) of an SSH-timeout startup:
+ * the scheduled delay, or longer when the failed attempt recorded a provisioner
+ * backoff that ends later. Undefined once the schedule is spent.
+ */
+export function sshTimeoutRetryDelayMs(error: unknown, retryIndex: number, now = Date.now()): number | undefined {
+  const scheduled = SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS[retryIndex]
+  if (scheduled === undefined) return undefined
+  return Math.max(scheduled, provisionBackoffRetryDelayMs(error, now) ?? 0)
+}
+
 /** The first error in the cause chain with this name, if any. */
 export function findInCauseChain(error: unknown, name: string): Error | null {
   const seen = new Set<object>()
@@ -181,6 +209,8 @@ export function startupRetryNotice(error: unknown): string {
   if (code === 'box_bash_busy')
     return 'The sandbox is finishing another startup command; this will retry automatically.'
   if (code === 'sandbox_readiness_pending') return 'The sandbox is finishing setup; this will retry automatically.'
+  if (code === SANDBOX_SSH_TIMEOUT_RETRY_CODE)
+    return 'The sandbox machine did not answer in time while the sandbox was being set up; this will retry automatically.'
   if (code === SANDBOX_PROVISION_BACKOFF_RETRY_CODE)
     return 'The sandbox is waiting out the backoff after a failed provisioning attempt; this will retry automatically.'
   if (code === BOX_PORT_BUSY_RETRY_CODE) {

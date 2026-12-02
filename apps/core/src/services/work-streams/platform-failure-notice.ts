@@ -15,6 +15,12 @@ export interface PlatformFailureNoticeEvent {
   status?: string
   failureClass?: string | null
   failureReason?: string | null
+  /**
+   * True only when Execution.fail handed this failure to execution recovery
+   * (a bounded retry wake, or a visible hold once the budget is spent). Absent
+   * on older emit sites and on failures recovery does not take.
+   */
+  recoveryCounted?: boolean
 }
 
 let unsubscribe: (() => void) | null = null
@@ -104,7 +110,13 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
       `Work stream "${title}" (${stream.id}) was refused by the platform before its assigned agent produced any output.`,
       `Execution ${execution.id} terminally failed with failure class ${execution.failureClass} (reason code: ${failureReason}).`,
       `Occurred at: ${occurredAt}.`,
-      'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
+      // Only what fail() actually did decides this. Exhausted explained
+      // startup retries (busy port, machine readiness, ...) also end as
+      // phase_* refusals, but nothing retries them, so they keep the old advice.
+      event.recoveryCounted === true
+        ? 'This setup failure is handled by automatic recovery: a bounded retry of the startup request is queued while the recovery budget allows, and a recovery hold opens as a visible wait once it is spent. ' +
+          'No action is needed unless no new execution starts within a few minutes.'
+        : 'The stream remains admitted but is not progressing. Park and re-admit it, or take corrective action.',
     ].join('\n')
 
     try {

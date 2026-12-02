@@ -109,12 +109,12 @@ describe('pre-tool admission refusal classification (deterministic)', () => {
     try {
       expect(await attemptPickup(execution)).toBe('started')
 
-      const deadline = Date.now() + 10_000
-      while (Date.now() < deadline) {
-        const [row] = await db.select().from(executions).where(eq(executions.id, execution.id))
-        if (row?.status === 'failed') break
-        await new Promise((resolve) => setTimeout(resolve, 50))
-      }
+      // Wait for the whole run to unwind, not just the terminal row: the
+      // failure system message and the agent write land after the commit that
+      // flips status to 'failed', so polling the row raced them.
+      const lifecycle = executionLifecycleRegistry.get(execution.id)
+      expect(lifecycle).toBeDefined()
+      await lifecycle!.runnerFinished
 
       const [row] = await db.select().from(executions).where(eq(executions.id, execution.id))
       expect(row.status).toBe('failed')

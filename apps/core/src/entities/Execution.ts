@@ -20,6 +20,7 @@ import type { ProvisionFailureCode } from '../services/sandbox/k8s/provision-fai
 import type { AdmissionLease } from '../services/maintenance/admission-reservation'
 import type { HardInterruption } from '../services/agent/interrupted-tool-calls'
 import {
+  admissionEffectPhaseFromError,
   admissionLeaseFromError,
   isExactAdmissionLeaseTerminal,
   settleExactAdmissionLease,
@@ -40,8 +41,10 @@ import {
   BOX_LOCK_TIMEOUT_RETRY_CODE,
   BOX_HOST_MEMORY_PRESSURE_RETRY_CODE,
   SANDBOX_PROVISION_BACKOFF_RETRY_CODE,
+  SANDBOX_SSH_TIMEOUT_RETRY_CODE,
   STARTUP_RETRY_DELAYS_MS,
   provisionBackoffRetryDelayMs,
+  sshTimeoutRetryDelayMs,
   findInCauseChain,
   startupRetryCode,
   startupRetryNotice,
@@ -51,6 +54,7 @@ import {
   capacityRefusalDetails,
   capacityWaitFailureNotice,
 } from '../services/execution/startup-retry'
+import { describeErrorCauseChain, describeSetupPhaseFailure } from '../services/execution/setup-failure-cause'
 import { acquireAgentQueueLock, restoreQueueOwnedAdmission } from '../services/execution/agent-admission'
 import { describeDatabaseError, isDeadlockError } from '../db/errors'
 import { maintenanceStore } from '../services/maintenance/store'
@@ -162,6 +166,13 @@ export type TransitionOutcome =
       /** Structural classification, persisted with the terminal write. */ failure?: ExecutionFailure
       /** The original thrown error, when the failure site has it (routing only, never persisted). */
       cause?: unknown
+      /**
+       * Whether fail() hands this failure to execution recovery (a bounded retry
+       * wake or a visible hold). Carried on execution.failed so listeners (the
+       * owner notice) describe what recovery actually does, not a guess from
+       * the reason code. Absent from other failure sites.
+       */
+      recoveryCounted?: boolean
     }
   | { kind: 'stopped' }
   | { kind: 'force-stopped'; reason?: string }
@@ -1002,6 +1013,9 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             ...payload,
             ...(this.failureClass ? { failureClass: this.failureClass } : {}),
             ...(this.failureReason ? { failureReason: this.failureReason } : {}),
+            ...(outcome.kind === 'failed' && outcome.recoveryCounted !== undefined
+              ? { recoveryCounted: outcome.recoveryCounted }
+              : {}),
           }
         )
       } else if (outcome.kind === 'stopped' || outcome.kind === 'sandbox-recovery-cancelled') {
@@ -1122,16 +1136,24 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     if (requestValidation) error = new ProviderRequestValidationError().message
     const attemptIdentity = this.runnerClaimToken ?? this.runStartedAt?.toISOString() ?? 'queued'
     const cause = recovery?.cause
+    const { isUnexplainedExecutionFailure, EXECUTION_RECOVERY_OPERATION } =
+      await import('../services/recovery/executions')
+    // Decided before the terminal write so execution.failed can say whether
+    // recovery takes this failure; it depends only on inputs known here.
+    const counted = requestValidation || (!recovery?.explained && isUnexplainedExecutionFailure(error, failure, cause))
     const terminalized = await this.transitionTo(
-      { kind: 'failed', error, ...(failure ? { failure } : {}), ...(cause !== undefined ? { cause } : {}) },
+      {
+        kind: 'failed',
+        error,
+        ...(failure ? { failure } : {}),
+        ...(cause !== undefined ? { cause } : {}),
+        // Classified failures only: an unclassified failure keeps the legacy event shape.
+        ...(failure ? { recoveryCounted: counted } : {}),
+      },
       { admissionLease }
     )
     if (terminalized) {
-      const { isUnexplainedExecutionFailure, EXECUTION_RECOVERY_OPERATION } =
-        await import('../services/recovery/executions')
       const resumed = await this.resumedRunFailureContext()
-      const counted =
-        requestValidation || (!recovery?.explained && isUnexplainedExecutionFailure(error, failure, cause))
       let record: import('../services/recovery/store').RecoveryRecord | undefined = recovery?.heldRecord
       if (counted) {
         const { recordRecoveryFailure } = await import('../services/recovery/store')
@@ -1251,6 +1273,9 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
       // Wait until the provisioner allows a new physical attempt, within this
       // execution's bounded number of startup retries.
       delayMs = this.startupRetryCount < delays.length ? provisionBackoffRetryDelayMs(error) : undefined
+    } else if (code === SANDBOX_SSH_TIMEOUT_RETRY_CODE) {
+      // Never land inside a provisioner backoff the timed-out attempt recorded.
+      delayMs = sshTimeoutRetryDelayMs(error, this.startupRetryCount)
     } else delayMs = delays[this.startupRetryCount]
     if (delayMs === undefined) return false
     const requeued = await this.transitionTo(
@@ -1269,9 +1294,11 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               ? "Retrying execution startup: the box's machine is under memory pressure"
               : code === SANDBOX_PROVISION_BACKOFF_RETRY_CODE
                 ? 'Retrying execution startup after the sandbox provision backoff window'
-                : code.startsWith('machine_')
-                  ? "Retrying execution startup: the box's machine is not ready yet"
-                  : 'Retrying execution startup after a transient database failure',
+                : code === SANDBOX_SSH_TIMEOUT_RETRY_CODE
+                  ? "Retrying execution startup: an SSH command to the box's machine timed out"
+                  : code.startsWith('machine_')
+                    ? "Retrying execution startup: the box's machine is not ready yet"
+                    : 'Retrying execution startup after a transient database failure',
       {
         executionId: this.id,
         agentId: this.agentId,
@@ -1281,6 +1308,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         ...(code === BOX_HOST_MEMORY_PRESSURE_RETRY_CODE
           ? { reason: findInCauseChain(error, 'BoxHostMemoryPressureError')?.message }
           : {}),
+        ...(code === SANDBOX_SSH_TIMEOUT_RETRY_CODE ? { cause: describeErrorCauseChain(error) } : {}),
         attempt: this.startupRetryCount,
         ...(capacityWait ? { capacityWait: true } : { maxRetries: delays.length }),
         retryAt: this.startupRetryAt?.toISOString(),
@@ -1670,10 +1698,22 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         // Exhausting the provision-backoff waits means repeated physical
         // failures kept renewing the window: count it like any unexplained
         // startup failure (bounded budget plus a retry wake) rather than
-        // terminalizing silently as an explained wait.
+        // terminalizing silently as an explained wait. Exhausted SSH-timeout
+        // retries are counted the same way: the host stayed unresponsive, and
+        // the recovery budget either wakes one more bounded retry or opens a
+        // visible recovery hold, so the stream never sits admitted and idle.
         const retryCode = startupRetryCode(err)
-        const unexplainedStartup = !retryCode || retryCode === SANDBOX_PROVISION_BACKOFF_RETRY_CODE
-        const terminalized = await this.fail(errorMsg, admissionLease, classifySetupFailure(err), {
+        const unexplainedStartup =
+          !retryCode ||
+          retryCode === SANDBOX_PROVISION_BACKOFF_RETRY_CODE ||
+          retryCode === SANDBOX_SSH_TIMEOUT_RETRY_CODE
+        const setupFailure = classifySetupFailure(err)
+        // Record where setup stopped and the redacted cause chain, not only the
+        // innermost message, so the next platform refusal is diagnosable.
+        const phase = admissionEffectPhaseFromError(err)
+        if (setupFailure.failureReason.startsWith('phase_') && phase && retryCode !== 'machine_capacity')
+          errorMsg = describeSetupPhaseFailure(phase, err)
+        const terminalized = await this.fail(errorMsg, admissionLease, setupFailure, {
           safeStartupRetry: startupFailure && unexplainedStartup,
           explained: startupFailure && !unexplainedStartup,
           cause: err,
@@ -1682,7 +1722,14 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
           if (await closeStoppedStartup()) return
           throw err
         }
-        log.error(`Failed to spawn session for execution ${this.id}:`, err)
+        // The redacted cause chain leads the line so log search finds the real
+        // cause even where the stack is truncated; the error keeps its stack.
+        log.error(
+          `Failed to spawn session for execution ${this.id} (${setupFailure.failureClass}/${setupFailure.failureReason}` +
+            `${retryCode ? `, retry code ${retryCode} after ${this.startupRetryCount} startup retries` : ''}): ` +
+            describeErrorCauseChain(err),
+          err
+        )
         let buffer = streamManager.get(this.id)
         if (!buffer) buffer = streamManager.create(this.id)
         buffer.push({ type: 'error', message: errorMsg })

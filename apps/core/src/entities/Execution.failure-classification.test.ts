@@ -8,7 +8,7 @@ maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import { eq } from 'drizzle-orm'
 import { db } from '../db'
-import { executions, agents, agentTypes, messages, sandboxProvisionRecoveries } from '../db/schema'
+import { executions, agents, agentTypes, messages, recoveryEpisodes, sandboxProvisionRecoveries } from '../db/schema'
 import { AgentType } from './AgentType'
 import { Agent } from './Agent'
 import { Execution } from './Execution'
@@ -108,6 +108,30 @@ describe('Execution failure classification persistence', () => {
       agentId: testAgent.id,
       status: 'failed',
     })
+  })
+
+  it('a classified failure says whether execution recovery took it', async () => {
+    const events: Array<Record<string, unknown>> = []
+    const unsub = eventEmitter.on('execution.failed', (data) => events.push(data as Record<string, unknown>))
+    const refusal = { failureClass: 'platform_pre_tool_refusal', failureReason: 'phase_sandbox-ensure' } as const
+    try {
+      const explained = await testAgent.queueExecution({})
+      await explained.start()
+      await explained.fail('Sandbox setup failed in phase sandbox-ensure: busy port', undefined, refusal, {
+        explained: true,
+      })
+      const counted = await testAgent.queueExecution({})
+      await counted.start()
+      await counted.fail('Sandbox setup failed in phase sandbox-ensure: timeout', undefined, refusal)
+      expect(events).toEqual([
+        expect.objectContaining({ executionId: explained.id, ...refusal, recoveryCounted: false }),
+        expect.objectContaining({ executionId: counted.id, ...refusal, recoveryCounted: true }),
+      ])
+    } finally {
+      unsub()
+      await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, testAgent.id))
+      await db.delete(executions).where(eq(executions.agentId, testAgent.id))
+    }
   })
 
   it('toJson() round-trips the nullable classification fields', async () => {
