@@ -24,8 +24,10 @@ Duplicate folders or binding mismatches:
      Keep open-PR trees and recoverable branches; disabling cleanup does not
      prove a folder is disposable.
 
-An uncertain removal blocks reuse; reconcile collects non-destructive proof and
-never clears operation markers by age. After a completed removal, provision a new
+An uncertain removal blocks reuse; reconcile collects proof and never clears
+operation markers by age. It never starts a new removal; it only finishes one that
+stopped part-way when every leftover is unchanged tracked or ignored output, with
+no live user. After a completed removal, provision a new
 stream for further work; the branch and delivery history remain. Historical or
 manually created trees without platform ownership are retained, not swept.
 `
@@ -65,7 +67,7 @@ export function registerWorkstreamCleanupCommands(ws: Command): void {
             ? `Run ficus workstream cleanup retain ${result.workStreamId} to stop automatic cleanup without deleting files or rewriting ownership.`
             : result.recovery === 'retained'
               ? 'Automatic removal is stopped. Before manual removal, disable automatic cleanup and verify exact paths, live users, Git state and recoverable commits. Keep active worktrees and branches.'
-              : 'Do not remove or reuse this path. For an in-flight operation, cleanup reconcile can collect non-destructive proof; it never clears uncertainty by age. Retention cannot clear an unverified removal or undo a completed removal.'
+              : 'Do not remove or reuse this path. For an in-flight operation, cleanup reconcile can collect proof and finish a partial removal whose leftovers are provably regenerable; it never clears uncertainty by age. Retention cannot clear an unverified removal or undo a completed removal.'
         )
       } catch (error) {
         outputError(error as Error)
@@ -73,7 +75,7 @@ export function registerWorkstreamCleanupCommands(ws: Command): void {
     })
   cleanup
     .command('reconcile <id>')
-    .description('Reconcile an existing removal without dispatching deletion; uncertainty stays fenced')
+    .description('Reconcile an existing removal without starting a new one; uncertainty stays fenced')
     .action(async (id: string) => {
       try {
         const result = await apiPost<WorktreeCleanupInspection>(
