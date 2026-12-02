@@ -128,6 +128,20 @@ async function prepareFailure(options: Parameters<typeof prepareBigbrainNativeSm
   }
   throw new Error('expected preparation to fail')
 }
+/** Whether the process is gone within two seconds. A killed process reparented to init stays in the process
+ * table until init reaps it, so give that a moment. */
+async function reaped(pid: number): Promise<boolean> {
+  const alive = () => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  for (let waited = 0; alive() && waited < 2_000; waited += 50) await Bun.sleep(50)
+  return !alive()
+}
 const gone = async (path: string) =>
   lstat(path).then(
     () => false,
@@ -374,19 +388,8 @@ test('the build runner kills a command at the build deadline and starts none aft
     (caught: unknown) => caught
   )
   expect(performance.now() - started).toBeLessThan(1_500)
-  const alive = (pid: number) => {
-    try {
-      process.kill(pid, 0)
-      return true
-    } catch {
-      return false
-    }
-  }
-  // Killed already (its pipes closed, or the runner could not have returned), but the reparented process
-  // stays in the process table until init reaps it, so give that a moment.
-  const grandchildPid = Number(await readFile(grandchild, 'utf8'))
-  for (let waited = 0; alive(grandchildPid) && waited < 2_000; waited += 50) await Bun.sleep(50)
-  expect(alive(grandchildPid)).toBe(false)
+  // Killed already (its pipes closed, or the runner could not have returned).
+  expect(await reaped(Number(await readFile(grandchild, 'utf8')))).toBe(true)
   expect(error).toBeInstanceOf(BuildCommandError)
   const killed = error as BuildCommandError
   expect(killed.message).toMatch(
@@ -420,6 +423,8 @@ test('the build runner kills a command at the build deadline and starts none aft
   expect(await createBuildRunner()(['sh', '-c', 'echo ok'], root)).toEqual({ code: 0, stdout: 'ok\n', stderr: '' })
 
   // A descendant that leaves the process group keeps the pipes open; the runner stops waiting for them.
+  // This part needs setsid(1), which macOS does not ship.
+  if (!Bun.which('setsid')) return
   const escapedPid = join(root, 'escaped.pid')
   const escapedStarted = performance.now()
   const escaped = await createBuildRunner({ deadline: Date.now() + 300 })(
@@ -433,6 +438,54 @@ test('the build runner kills a command at the build deadline and starts none aft
   expect((escaped as Error).message).toContain('reached the build deadline')
   process.kill(Number(await readFile(escapedPid, 'utf8')), 'SIGKILL')
 }, 15_000)
+
+test('Ctrl-C and SIGTERM kill the running command and its helpers, then the scripts exit non-zero', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  // A stand-in for git (the build's first command) and tar (preparation's first command) that hangs in a
+  // helper inheriting the pipes, as git-remote-https does, after recording both pids.
+  const bin = join(f.root, 'bin')
+  await mkdir(bin)
+  const pids = join(f.root, 'pids')
+  for (const name of ['git', 'tar'])
+    await writeFile(
+      join(bin, name),
+      `#!/bin/sh\necho fetching >&2\nsleep 30 &\necho "$$ $!" > ${JSON.stringify(pids)}.tmp\nmv ${JSON.stringify(pids)}.tmp ${JSON.stringify(pids)}\nwait\n`,
+      { mode: 0o755 }
+    )
+  for (const [script, args, signal, code, heading] of [
+    ['build-artifact.ts', ['--out-dir', join(f.root, 'built')], 'SIGINT', 130, 'BigBrain artifact build'],
+    [
+      'prepare-native-smoke.ts',
+      [f.output, join(f.root, 'native')],
+      'SIGTERM',
+      143,
+      'Native BigBrain fixture preparation',
+    ],
+  ] as const) {
+    await rm(pids, { force: true })
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, script), ...args], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, [BUILD_DEADLINE_ENV]: '' },
+    })
+    try {
+      const stderr = new Response(child.stderr).text()
+      for (let waited = 0; (await gone(pids)) && waited < 10_000; waited += 50) await Bun.sleep(50)
+      const [shell, helper] = (await readFile(pids, 'utf8')).trim().split(' ').map(Number) as [number, number]
+      const interrupted = performance.now()
+      child.kill(signal)
+      expect(await child.exited).toBe(code)
+      expect(performance.now() - interrupted).toBeLessThan(2_000)
+      expect(await stderr).toEndWith(`${heading} interrupted by ${signal}; killed 1 running command(s)\n`)
+      // Its own process group is gone, the helper included, instead of running on until the command timeout.
+      expect(await reaped(shell)).toBe(true)
+      expect(await reaped(helper)).toBe(true)
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL')
+    }
+  }
+}, 30_000)
 
 test('the build deadline is read from the environment as epoch milliseconds', () => {
   expect(buildDeadlineFromEnv({})).toBeUndefined()
