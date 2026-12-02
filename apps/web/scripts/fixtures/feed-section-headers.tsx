@@ -45,7 +45,7 @@ const active = [work(1, 'Make the first five minutes effortless', { derivedState
 const done = [
   work(2, 'Bring instant search to every workspace', {
     status: 'done',
-    completedAt: new Date(now - 7_200_000).toISOString(),
+    completedAt: new Date(now - 7_200_000),
   }),
 ]
 
