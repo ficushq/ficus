@@ -8,7 +8,7 @@
  * agent answers the edited text as if the original had never been sent. Queued messages are not
  * touched: they keep their place and are delivered after the edited message.
  */
-import { and, eq, gt, gte, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm'
+import { and, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm'
 import type { Message, MessageMetadata } from '@ficus/shared'
 import { agents, chatSendReceipts, db, executions, messages } from '../../db'
 import { publicErrorMessage } from '../../db/errors'
@@ -21,7 +21,7 @@ import { messageEventData } from '../../entities/message-event'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
-import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
+import { ACTIVE_EXECUTION_STATUSES, isActiveExecutionStatus } from '../execution/status'
 import { maintenanceStore } from '../maintenance/store'
 import { InvalidAttachmentError, resolveAttachmentScope, type AttachmentScope } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
@@ -111,11 +111,48 @@ function inReplyGroup(prefix: string) {
   )!
 }
 
+/**
+ * A message sent after `row` that Stop held back: the pending opening message of another turn (not an
+ * interrupt queued into one). It is the latest message then, so `row` is no longer editable.
+ */
+async function laterStoppedMessage(executor: DbExecutor, agentId: string, row: Message, executionId: string) {
+  const [later] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        eq(messages.pending, true),
+        ne(messages.id, row.id),
+        notReplaced,
+        gt(messages.createdAt, new Date(row.createdAt)),
+        isNotNull(messages.activityExecutionId),
+        ne(messages.activityExecutionId, executionId),
+        sql`NOT EXISTS (
+          SELECT 1 FROM ${messages} AS opener
+          WHERE opener.agent_id = ${agentId}
+            AND opener.role = 'human'
+            AND opener.activity_execution_id = ${messages.activityExecutionId}
+            AND opener.created_at < ${messages.createdAt}
+        )`
+      )
+    )
+    .limit(1)
+  if (later)
+    throw new MessageEditError(
+      'not_editable',
+      'Only the latest message can be edited, and only before anything else reaches the agent.'
+    )
+}
+
 interface EditTarget {
   row: Message
   executionId: string
-  sessionEntryId: string
-  consumedAt: string
+  /** Where the message entered the session; absent when Stop came before it got there. */
+  sessionEntryId?: string
+  /** The rows of the original turn that the edit hides with the message. */
+  replyPrefix: string
 }
 
 /**
@@ -132,8 +169,9 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
     throw new MessageEditError('not_editable', 'Only messages a person sent in this chat can be edited.')
   if (metadata.sender.userId !== userId)
     throw new MessageEditError('not_sender', 'Only the person who sent this message can edit it.')
+  if (row.pending) return checkStoppedBeforeDelivery(executor, agentId, row)
   const { executionId, sessionEntryId, consumedAt } = metadata
-  if (row.pending || !executionId || !sessionEntryId || !consumedAt)
+  if (!executionId || !sessionEntryId || !consumedAt)
     throw new MessageEditError(
       'not_editable',
       'This message has not reached the agent yet. Queued messages can be canceled or switched instead.'
@@ -188,6 +226,7 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
       'not_editable',
       'Only the latest message can be edited, and only before anything else reaches the agent.'
     )
+  await laterStoppedMessage(executor, agentId, row, executionId)
   // Agent-side rows after this message that are not part of its reply (a restart notice and the
   // resumed turn, a reset, a compaction outside the turn) mean the session holds more than the reply.
   const [laterOther] = await executor
@@ -229,7 +268,108 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
       'agent_busy',
       'The agent has started other work since this message, so it can no longer be edited.'
     )
-  return { row, executionId, sessionEntryId, consumedAt }
+  return { row, executionId, sessionEntryId, replyPrefix: prefix }
+}
+
+/**
+ * A message Stop cut off before it reached the agent's session: the opening message of a turn that
+ * ended without delivering it. It stays pending (stop keeps pending rows), so it would otherwise be
+ * ordinary queued input. It is editable on the same terms as a delivered message, except that there is
+ * no reply to replace: only this turn's own notices (the interrupt notice) may follow it.
+ * The edit replaces the row itself, so the original never reaches the agent.
+ */
+async function checkStoppedBeforeDelivery(executor: DbExecutor, agentId: string, row: Message): Promise<EditTarget> {
+  const executionId = row.metadata?.executionId
+  const notDelivered = () =>
+    new MessageEditError(
+      'not_editable',
+      'This message has not reached the agent yet. Queued messages can be canceled or switched instead.'
+    )
+  // Claimed rows may already be in the session; only a released or never-claimed row is certain not to be.
+  if (!executionId || row.injectedAt) throw notDelivered()
+  const [turn] = await executor
+    .select({ status: executions.status })
+    .from(executions)
+    .where(and(eq(executions.id, executionId), eq(executions.agentId, agentId)))
+    .limit(1)
+  // While its turn is active the turn still holds it; a row without a turn of its own is an interrupt.
+  if (!turn || isActiveExecutionStatus(turn.status)) throw notDelivered()
+  const sentAt = new Date(row.createdAt)
+  // Only the turn's opening message: an interrupt queued into it is ordinary queued input. And no
+  // queued input from before it, which would be delivered ahead of the edited text. Replaced rows count
+  // as the turn's earlier messages too (an edit never leaves a row pending).
+  const [earlier] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        ne(messages.id, row.id),
+        lt(messages.createdAt, sentAt),
+        or(eq(messages.pending, true), sql`(${messages.metadata}->>'executionId') = ${executionId}`)
+      )
+    )
+    .limit(1)
+  if (earlier) throw notDelivered()
+  // Anything that reached the agent after it was sent: a delivered message, or input being delivered.
+  const [laterInput] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        ne(messages.id, row.id),
+        notReplaced,
+        or(
+          and(eq(messages.pending, false), gt(messages.createdAt, sentAt)),
+          and(
+            eq(messages.pending, false),
+            sql`(${messages.metadata}->>'consumedAt')::timestamptz > ${sentAt.toISOString()}::timestamptz`
+          ),
+          and(eq(messages.pending, true), isNotNull(messages.injectedAt))
+        )
+      )
+    )
+    .limit(1)
+  if (laterInput)
+    throw new MessageEditError(
+      'not_editable',
+      'Only the latest message can be edited, and only before anything else reaches the agent.'
+    )
+  await laterStoppedMessage(executor, agentId, row, executionId)
+  // Nothing of this turn reached the session, so its own rows (the interrupt notice) are all it may have.
+  const prefix = `${executionId}:`
+  const [laterOther] = await executor
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'assistant'),
+        notReplaced,
+        gt(messages.createdAt, sentAt),
+        sql`NOT COALESCE(${inReplyGroup(prefix)}, false)`
+      )
+    )
+    .limit(1)
+  if (laterOther)
+    throw new MessageEditError(
+      'not_editable',
+      'Something else reached the agent after this message, so it can no longer be edited.'
+    )
+  const [otherTurn] = await executor
+    .select({ id: executions.id })
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
+    .limit(1)
+  if (otherTurn)
+    throw new MessageEditError(
+      'agent_busy',
+      'The agent has started other work since this message, so it can no longer be edited.'
+    )
+  return { row, executionId, replyPrefix: prefix }
 }
 
 async function loadTarget(executor: DbExecutor, agentId: string, messageId: string, lock = false) {
@@ -500,7 +640,7 @@ export async function editLatestMessage(
 
       const editOf = {
         messageId: row.id,
-        sessionEntryId: target.sessionEntryId,
+        ...(target.sessionEntryId ? { sessionEntryId: target.sessionEntryId } : {}),
         executionId: target.executionId,
       }
       const execution = await agent.queueExecutionInTransaction(
@@ -541,12 +681,15 @@ export async function editLatestMessage(
         // An accepted retry of an earlier edit with this client ID: report it, change nothing.
         throw new MessageEditError('not_editable', 'This client ID was already used for a different message.')
 
-      const prefix = replyGroupPrefix(target.executionId, target.sessionEntryId)
+      const prefix = target.replyPrefix
       const replacement = JSON.stringify({ replacedAt: new Date().toISOString(), replacedByMessageId: edited.id })
       const replaced = await tx
         .update(messages)
         .set({
           metadata: sql<MessageMetadata>`(${jsonbObjectRecovered(messages.metadata)} - 'editInProgress') || ${replacement}::jsonb`,
+          // A message stopped before delivery is still pending: taking it out of the queue is what
+          // keeps the original from ever reaching the agent. Delivered rows are not pending already.
+          pending: false,
         })
         .where(
           and(

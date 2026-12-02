@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { messageSortAt, type MessageMetadata } from '@ficus/shared'
 import { db } from '../../db'
 import {
@@ -515,6 +515,179 @@ describe('editLatestMessage', () => {
     await latest.execution.stop()
     // The person can try again once the reply has stopped.
     expect((await edit(latest.messageId, 'edited')).message.content).toBe('edited')
+  })
+
+  describe('after Stop', () => {
+    /** A turn opened by `text` that has not delivered it yet: queued, or started but not past its claim. */
+    async function undeliveredTurn(text: string, options: { start?: boolean; imageIds?: string[] } = {}) {
+      const execution = await agent.queueExecution({
+        message: text,
+        imageIds: options.imageIds,
+        attachmentActorUserId: alice.userId,
+        metadata: { source: 'user_chat', sender: alice, deliveryMode: 'steer' },
+      })
+      if (options.start) await execution.start()
+      const [opening] = await db
+        .select({ id: messages.id })
+        .from(messages)
+        .where(and(eq(messages.agentId, agent.id), eq(messages.role, 'human'), eq(messages.content, text)))
+      return { execution, messageId: opening!.id }
+    }
+
+    /** What the runner's stop handler records: the interrupt notice, keyed to the group it was writing. */
+    const interruptNotice = (group: string) =>
+      agent.recordMessage({
+        role: 'assistant',
+        content: '[System] Agent was interrupted.',
+        metadata: { systemMessageKey: `interrupted:${group}` },
+      })
+
+    /** The new turn's opening claim: what the agent receives. */
+    const delivered = async (executionId: string) =>
+      (await agent.claimInitialPendingMessagesForSessionDelivery({ generation: crypto.randomUUID(), executionId })).map(
+        (message) => message.content
+      )
+
+    it('edits a message stopped while its turn was still queued, and the agent receives only the edited text', async () => {
+      const earlier = await finished(await deliveredTurn('earlier question'))
+      const stopped = await undeliveredTurn('typo question')
+      // A queued turn is stopped directly: no runner, no notice, and the message stays pending.
+      expect(await stopped.execution.requestStopWithSignal()).toBe(true)
+      expect((await row(stopped.messageId)).pending).toBe(true)
+
+      const result = await edit(stopped.messageId, 'fixed question', { clientId: 'edit-stopped' })
+
+      expect(result.message.metadata?.editOf).toEqual({
+        messageId: stopped.messageId,
+        executionId: stopped.execution.id,
+      })
+      expect(result.replacedMessageIds).toEqual([stopped.messageId])
+      // The original leaves the queue, so it can never be delivered.
+      const original = await row(stopped.messageId)
+      expect(original.pending).toBe(false)
+      expect(original.metadata.replacedByMessageId).toBe(result.message.id)
+      expect(await historyIds()).toEqual([earlier.messageId, ...earlier.replyIds, result.message.id])
+      expect(await delivered(result.executionId)).toEqual(['fixed question'])
+      // A retry reports the accepted edit.
+      expect((await edit(stopped.messageId, 'fixed question', { clientId: 'edit-stopped' })).message.id).toBe(
+        result.message.id
+      )
+    })
+
+    it('edits a message stopped after its turn started but before the claim, and replaces the notice', async () => {
+      const stopped = await undeliveredTurn('typo question', { start: true })
+      // handleStop before any user entry: the notice carries the runner's own group for this execution.
+      const notice = await interruptNotice(`${stopped.execution.id}:${crypto.randomUUID()}:1`)
+      await stopped.execution.stop()
+
+      const result = await edit(stopped.messageId, 'fixed question')
+
+      expect(result.replacedMessageIds.sort()).toEqual([stopped.messageId, notice.id].sort())
+      expect(await historyIds()).toEqual([result.message.id])
+      expect(await delivered(result.executionId)).toEqual(['fixed question'])
+    })
+
+    it('edits a message whose claim the stop released before it reached the session', async () => {
+      const stopped = await undeliveredTurn('typo question', { start: true })
+      const owner = { generation: crypto.randomUUID(), executionId: stopped.execution.id }
+      expect(await agent.claimInitialPendingMessagesForSessionDelivery(owner)).toHaveLength(1)
+      // Claimed but not in the session yet: while the claim stands, nobody can be sure it was not delivered.
+      await interruptNotice(`${stopped.execution.id}:${crypto.randomUUID()}:1`)
+      await stopped.execution.stop()
+      expect(await refusal(edit(stopped.messageId, 'fixed question'))).toBe('not_editable')
+      // The stopping runner finds no session entry for it and releases the claim.
+      expect(await agent.reconcileSessionDeliveries([], owner.generation)).toEqual([])
+      expect((await row(stopped.messageId)).injectedAt).toBeNull()
+
+      const result = await edit(stopped.messageId, 'fixed question')
+      expect(await delivered(result.executionId)).toEqual(['fixed question'])
+    })
+
+    it('edits a message that reached the session only as the stop settled', async () => {
+      const stopped = await undeliveredTurn('typo question', { start: true })
+      const owner = { generation: crypto.randomUUID(), executionId: stopped.execution.id }
+      const [claimed] = await agent.claimInitialPendingMessagesForSessionDelivery(owner)
+      // The session file holds the entry, but the runner never recorded it: the stop acknowledges it.
+      const recovered = await agent.reconcileSessionDeliveries(
+        [
+          {
+            type: 'message',
+            id: 'late-entry',
+            deliveryId: claimed!.metadata!.sessionDelivery!.id,
+            message: { role: 'user' },
+          },
+        ],
+        owner.generation
+      )
+      expect(recovered.map((message) => [message.id, message.metadata?.sessionEntryId])).toEqual([
+        [stopped.messageId, 'late-entry'],
+      ])
+      // The runner keys its notice to that entry (see the runner's stop test).
+      const notice = await interruptNotice(sessionDeliveryStreamGroup(stopped.execution.id, 'late-entry'))
+      await stopped.execution.stop()
+
+      const result = await edit(stopped.messageId, 'fixed question')
+      expect(result.message.metadata?.editOf?.sessionEntryId).toBe('late-entry')
+      expect(result.replacedMessageIds.sort()).toEqual([stopped.messageId, notice.id].sort())
+    })
+
+    it('still refuses a delivered message when a notice from another run follows it', async () => {
+      const latest = await deliveredTurn('question')
+      // A notice that names this execution but not this message's entry: another run of the turn.
+      await interruptNotice(`${latest.execution.id}:${crypto.randomUUID()}:1`)
+      await latest.execution.stop()
+      expect(await refusal(edit(latest.messageId, 'nope'))).toBe('not_editable')
+    })
+
+    it('refuses a stopped message when a notice from another turn follows it', async () => {
+      const stopped = await undeliveredTurn('typo question')
+      await stopped.execution.requestStopWithSignal()
+      await interruptNotice(`${crypto.randomUUID()}:${crypto.randomUUID()}:1`)
+      expect(await refusal(edit(stopped.messageId, 'nope'))).toBe('not_editable')
+    })
+
+    it('keeps queued interrupts in place, and refuses editing them', async () => {
+      const stopped = await undeliveredTurn('typo question', { start: true })
+      const interrupt = await agent.sendMessage('queued interrupt', {
+        metadata: { source: 'user_chat', sender: alice },
+        deliveryMode: 'steer',
+      })
+      expect(interrupt.queued).toBe(true)
+      await interruptNotice(`${stopped.execution.id}:${crypto.randomUUID()}:1`)
+      await stopped.execution.stop()
+      const interruptRow = (await agent.listPendingHumanMessages()).find((m) => m.content === 'queued interrupt')!
+      // Only the turn's opening message is editable; an interrupt is ordinary queued input.
+      expect(await refusal(edit(interruptRow.id, 'nope'))).toBe('not_editable')
+
+      const result = await edit(stopped.messageId, 'fixed question')
+      expect((await row(interruptRow.id)).pending).toBe(true)
+      expect(await delivered(result.executionId)).toEqual(['fixed question', 'queued interrupt'])
+    })
+
+    it('refuses a stopped message when older queued input would reach the agent first', async () => {
+      const first = await undeliveredTurn('first')
+      await first.execution.requestStopWithSignal()
+      const second = await undeliveredTurn('second')
+      await second.execution.requestStopWithSignal()
+      // The second turn's claim would carry both: rewriting the later one would reorder them.
+      expect(await refusal(edit(second.messageId, 'nope'))).toBe('not_editable')
+      // And the first is no longer the latest message.
+      expect(await refusal(edit(first.messageId, 'nope'))).toBe('not_editable')
+    })
+
+    it('refuses the delivered message before one that Stop held back', async () => {
+      const older = await finished(await deliveredTurn('older question'))
+      const stopped = await undeliveredTurn('typo question')
+      await stopped.execution.requestStopWithSignal()
+      expect(await refusal(edit(older.messageId, 'nope'))).toBe('not_editable')
+      expect((await edit(stopped.messageId, 'fixed question')).message.content).toBe('fixed question')
+    })
+
+    it('refuses a message whose turn is still active', async () => {
+      const turn = await undeliveredTurn('typo question', { start: true })
+      expect(await refusal(edit(turn.messageId, 'nope'))).toBe('not_editable')
+      await turn.execution.stop()
+    })
   })
 
   it('carries over kept images and adds new ones without re-uploading', async () => {

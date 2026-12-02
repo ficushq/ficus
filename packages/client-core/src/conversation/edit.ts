@@ -36,6 +36,26 @@ function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
   )
 }
 
+function sentAt(message: Pick<Message, 'createdAt'>): number {
+  return new Date(message.createdAt).getTime()
+}
+
+/**
+ * Whether `message` is one Stop held back before it reached the agent: queued now, but the opening
+ * message of its own turn (no earlier message carries that turn), not input queued into a turn.
+ */
+function stoppedBeforeDelivery(message: Message, all: readonly Message[]): boolean {
+  const executionId = message.metadata?.executionId
+  if (!message.queued || !message.pending || !executionId) return false
+  return !all.some(
+    (other) =>
+      other.id !== message.id &&
+      other.role === 'human' &&
+      other.metadata?.executionId === executionId &&
+      sentAt(other) < sentAt(message)
+  )
+}
+
 /**
  * The ID of the message `userId` may edit in this conversation, or null.
  *
@@ -47,6 +67,10 @@ function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
  * messages), and nothing but the agent's own reply followed it: no other person's message, inbox or
  * monitor delivery, or system notice. `messages` is the loaded history in any order; replaced rows
  * are ignored. Mirrors the server's rules, which decide.
+ *
+ * A message Stop cut off before it reached the agent stays queued, but it is still the latest message:
+ * it is editable when no queued input comes before it and only its own turn's stop notice followed it,
+ * and nothing older is editable instead.
  */
 export function editableMessageId(
   messages: readonly Message[],
@@ -59,11 +83,20 @@ export function editableMessageId(
     // Chat order: delivered messages sort by when the agent received them.
     .sort((a, b) => messageSortAt(a) - messageSortAt(b))
   let latest: Message | undefined
+  let stopped = false
   for (let index = visible.length - 1; index >= 0; index--) {
     const message = visible[index]!
     if (message.role !== 'human') continue
-    // Queued input follows whatever is edited, so it does not block an edit.
-    if (message.queued) continue
+    if (message.queued) {
+      // Held back by Stop: this is the latest message, whether or not it can be edited.
+      if (stoppedBeforeDelivery(message, messages)) {
+        latest = message
+        stopped = true
+        break
+      }
+      // Queued input follows whatever is edited, so it does not block an edit.
+      continue
+    }
     // The opening message of a turn that has not reached the agent yet: nothing is editable until it does.
     if (message.pending) return null
     latest = message
@@ -71,6 +104,19 @@ export function editableMessageId(
   }
   if (!latest) return null
   if (latest.metadata?.source !== 'user_chat' || latest.metadata.sender?.userId !== userId) return null
+  if (stopped) {
+    // A claimed row may already be in the agent's session; the stopping run settles that.
+    if (latest.injectedAt) return null
+    const sent = sentAt(latest)
+    // Queued input from before it would reach the agent ahead of the edited text.
+    if (visible.some((message) => message.role === 'human' && message.pending && sentAt(message) < sent)) return null
+    // Nothing of its turn reached the agent, so only that turn's own rows (the stop notice) may follow.
+    const prefix = `${latest.metadata.executionId}:`
+    const otherOutput = visible.some(
+      (message) => message.role === 'assistant' && sentAt(message) > sent && !inReply(message, prefix)
+    )
+    return otherOutput ? null : latest.id
+  }
   const consumedAt = latest.metadata.consumedAt
   if (!consumedAt) return null
   const prefix = replyGroupPrefix(latest)
@@ -83,8 +129,7 @@ export function editableMessageId(
   // Like the server: anything the agent wrote after it received the message that is not its reply.
   const after = Date.parse(consumedAt)
   const otherOutput = visible.some(
-    (message) =>
-      message.role === 'assistant' && new Date(message.createdAt).getTime() > after && !inReply(message, prefix)
+    (message) => message.role === 'assistant' && sentAt(message) > after && !inReply(message, prefix)
   )
   return otherOutput ? null : latest.id
 }

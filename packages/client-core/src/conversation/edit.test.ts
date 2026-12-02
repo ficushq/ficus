@@ -154,6 +154,79 @@ describe('editableMessageId', () => {
     )
   })
 
+  describe('after Stop', () => {
+    const notice = (group: string) =>
+      message('assistant', '[System] Agent was interrupted.', { systemMessageKey: `interrupted:${group}` })
+
+    /** The opening message of a turn Stop ended before it reached the agent: pending, and queued now. */
+    function stoppedOpening(text: string, userId = me, extra: Partial<Message> = {}) {
+      return message(
+        'human',
+        text,
+        {
+          source: 'user_chat',
+          sender: { userId, name: 'Someone' },
+          deliveryMode: 'steer',
+          executionId: `exec-${text}`,
+        },
+        { pending: true, queued: true, ...extra }
+      )
+    }
+
+    test('keeps the latest message editable when Stop landed after it reached the agent', () => {
+      const [question, reply] = turn('question')
+      expect(editableMessageId([question!, reply!, notice('exec-question:session:entry-question:1')], me, 'idle')).toBe(
+        'human-question'
+      )
+      // Stop before the runner recorded the entry: the notice is keyed to the entry the stop found.
+      expect(editableMessageId([question!, notice('exec-question:session:entry-question:0')], me, 'idle')).toBe(
+        'human-question'
+      )
+    })
+
+    test('offers the message Stop held back before it reached the agent, not the one before it', () => {
+      const first = turn('first')
+      const typo = stoppedOpening('typo')
+      // Stopped while queued: no notice at all.
+      expect(editableMessageId([...first, typo], me, 'idle')).toBe('human-typo')
+      // Stopped after the turn started (or its claim was released): the notice names the turn.
+      expect(editableMessageId([...first, typo, notice('exec-typo:run-1:1')], me, 'idle')).toBe('human-typo')
+    })
+
+    test('still blocks on a notice from another turn', () => {
+      const [question, reply] = turn('question')
+      // Another run of the same execution, not this message's reply.
+      expect(editableMessageId([question!, reply!, notice('exec-question:run-2:1')], me, 'idle')).toBeNull()
+      const first = turn('first')
+      const typo = stoppedOpening('typo')
+      expect(editableMessageId([...first, typo, notice('exec-other:run-1:1')], me, 'idle')).toBeNull()
+    })
+
+    test('offers nothing when the held-back message cannot be edited', () => {
+      const first = turn('first')
+      // Another person's message was held back: it is the latest, so mine is not editable.
+      expect(editableMessageId([...first, stoppedOpening('theirs', 'user-other')], me, 'idle')).toBeNull()
+      // A claimed row may already be in the agent's session.
+      expect(
+        editableMessageId([...first, stoppedOpening('claimed', me, { injectedAt: new Date() })], me, 'idle')
+      ).toBeNull()
+      // Two held-back messages: the later one is the latest, but the earlier would be delivered first.
+      expect(editableMessageId([...first, stoppedOpening('one'), stoppedOpening('two')], me, 'idle')).toBeNull()
+    })
+
+    test('skips interrupts queued into the stopped turn, which stay ordinary queued input', () => {
+      const first = turn('first')
+      const typo = stoppedOpening('typo')
+      const interrupt = message(
+        'human',
+        'interrupt',
+        { source: 'user_chat', sender: { userId: me, name: 'Me' }, deliveryMode: 'steer', executionId: 'exec-typo' },
+        { pending: true, queued: true }
+      )
+      expect(editableMessageId([...first, typo, interrupt], me, 'idle')).toBe('human-typo')
+    })
+  })
+
   test('skips replaced rows, so the edited message becomes editable again', () => {
     const [original, reply] = turn('original')
     const replaced = [original!, reply!].map((row) => ({

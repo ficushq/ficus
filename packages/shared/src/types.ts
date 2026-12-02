@@ -270,8 +270,9 @@ export interface MessageMetadata {
   /**
    * Server-owned, on an edited message: the message it replaces and where that message entered the
    * agent's session. The runner rewinds the session to just before that entry before delivering it.
+   * No `sessionEntryId` means the original was stopped before it reached the session: nothing to rewind.
    */
-  editOf?: { messageId: string; sessionEntryId: string; executionId: string }
+  editOf?: { messageId: string; sessionEntryId?: string; executionId: string }
   /** Server-owned claim while an edit of this message is being applied; a second edit is refused. */
   editInProgress?: { token: string; startedAt: string }
 }

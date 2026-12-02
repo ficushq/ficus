@@ -97,6 +97,22 @@ describe('applyMessageEditToSession', () => {
     expect(userTexts(g.requests.at(-1)!)).toEqual(['first question', 'edited question'])
   })
 
+  it('leaves the session alone for a message Stop cut off before it reached the session', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    const before = f.session.sessionManager.getLeafEntry()?.id
+    // No session entry: the original never reached the agent.
+    const result = await applyMessageEditToSession(f.session, 'edited-row', {
+      messageId: 'original-row',
+      executionId: 'execution-1',
+    })
+    expect(result).toBe('not-delivered')
+    expect(f.session.sessionManager.getLeafEntry()?.id).toBe(before)
+    await turn(f, 'edited question', 'edited')
+    // The agent answers the edited text; the original was never in its context.
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'edited question'])
+  })
+
   it('rewinds to the root when the original was the first message', async () => {
     const f = await fixture()
     await turn(f, 'original question', 'original')

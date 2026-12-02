@@ -1366,7 +1366,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
   async reconcileSessionDeliveries(
     entries: pendingDelivery.SessionDeliveryReceipts,
     generation?: string
-  ): Promise<void> {
+  ): Promise<Message[]> {
     return pendingDelivery.reconcileSessionDeliveries(this.id, entries, generation)
   }
 
