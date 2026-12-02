@@ -1147,7 +1147,8 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         error,
         ...(failure ? { failure } : {}),
         ...(cause !== undefined ? { cause } : {}),
-        recoveryCounted: counted,
+        // Classified failures only: an unclassified failure keeps the legacy event shape.
+        ...(failure ? { recoveryCounted: counted } : {}),
       },
       { admissionLease }
     )
