@@ -5,8 +5,9 @@
  * clicking it fills the composer with the message, marks it as editing, and cancel puts the previous
  * draft back; saving sends an edit, not a new message.
  * From apps/web: CHROMIUM_PATH=/path/to/chromium bun scripts/check-message-edit.ts
+ * A message Stop held back before it reached the agent stays queued and gets the same pencil.
  * Optional SCREENSHOT_DIR saves screenshots (desktop and phone, light and dark): before editing existed,
- * the pencil on hover, and the composer while editing.
+ * the pencil on hover, the composer while editing, and the pencil on a message held back by Stop.
  * Uses Core's declared playwright-core dependency, without loading any Core test setup.
  */
 import assert from 'node:assert/strict'
@@ -116,11 +117,38 @@ try {
         `${label}: the edit was not saved`
       )
       assert.equal(await textarea.inputValue(), 'a draft for later', `${label}: saving lost the draft`)
+
+      // A message Stop held back before it reached the agent: queued, after the stop notice, and editable.
+      await page.goto(`${url}&stopped=1`)
+      const stoppedBubble = page.getByText('Please replay last nights')
+      await stoppedBubble.waitFor()
+      await page.getByText('Agent was interrupted.').waitFor()
+      assert.equal(await pencil(page).count(), 1, `${label}: no pencil on the message held back by Stop`)
+      await stoppedBubble.hover()
+      await page.waitForTimeout(250)
+      assert.equal(await opacity(page), 1, `${label}: the held-back message's pencil stays hidden on hover`)
+      const [stoppedPencil, stoppedBox] = await Promise.all([pencil(page).boundingBox(), stoppedBubble.boundingBox()])
+      assert.ok(stoppedPencil!.x + stoppedPencil!.width <= stoppedBox!.x, `${label}: the pencil is not left of it`)
+      if (screenshotDir)
+        await page.screenshot({ path: resolve(screenshotDir, `stopped-hover-${width}-${appearance}.png`) })
+      await pencil(page).click()
+      assert.equal(await textarea.inputValue(), 'Please replay last nights import for the EU region only.')
+      await textarea.fill('Please replay last nights import for the UK region only.')
+      await page.getByRole('button', { name: 'Save edit' }).click()
+      await page.getByTestId('composer-message-edit').waitFor({ state: 'detached' })
+      const savedStopped = await page.evaluate(() => (window as unknown as { savedEdits: unknown }).savedEdits)
+      assert.deepEqual(
+        savedStopped,
+        [{ messageId: 'm2', content: 'Please replay last nights import for the UK region only.', imageIds: [] }],
+        `${label}: the edit of the held-back message was not saved`
+      )
       await page.close()
     }
   }
   assert.deepEqual(errors, [], 'No browser runtime errors')
-  console.log('Passed: the latest message is edited from a pencil beside it, at 1280 and 390px, light and dark.')
+  console.log(
+    'Passed: the latest message, delivered or held back by Stop, is edited from a pencil beside it, at 1280 and 390px, light and dark.'
+  )
 } finally {
   await browser?.close()
   await server.close()

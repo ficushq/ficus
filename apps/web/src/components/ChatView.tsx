@@ -38,7 +38,7 @@ import {
   MicIcon,
   MinimizeIcon,
   MoreIcon,
-  PencilIcon,
+  PlainPencilIcon,
   SendIcon,
   SparklesIcon,
   SpeakerOffIcon,
@@ -328,6 +328,25 @@ function DayDivider({ label }: { label: string }) {
   )
 }
 
+/** The pencil left of the viewer's editable message. Sits in a `group/edit` row, which reveals it on hover. */
+function EditMessageButton({ onEdit }: { onEdit: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onEdit}
+      aria-label="Edit message"
+      title="Edit message"
+      className={clsx(
+        'ficus-button ficus-button-ghost shrink-0 rounded-full p-1 text-muted transition-opacity hover:text-primary',
+        // Hidden until the row is hovered or the button has keyboard focus; always shown without hover.
+        'opacity-0 group-hover/edit:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100'
+      )}
+    >
+      <PlainPencilIcon className="h-3.5 w-3.5" />
+    </button>
+  )
+}
+
 function HumanMessageRow({
   message,
   viewingUserId,
@@ -364,21 +383,7 @@ function HumanMessageRow({
         </span>
       )}
       <div className={clsx('flex justify-end', onEdit && 'group/edit items-center gap-1')}>
-        {onEdit && !editing && (
-          <button
-            type="button"
-            onClick={onEdit}
-            aria-label="Edit message"
-            title="Edit message"
-            className={clsx(
-              'ficus-button ficus-button-ghost shrink-0 rounded-full p-1 text-muted transition-opacity hover:text-primary',
-              // Hidden until the row is hovered or the button has keyboard focus; always shown without hover.
-              'opacity-0 group-hover/edit:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100'
-            )}
-          >
-            <PencilIcon className="h-3.5 w-3.5" />
-          </button>
-        )}
+        {onEdit && !editing && <EditMessageButton onEdit={onEdit} />}
         <div
           className={clsx(
             'max-w-[90%] md:max-w-[80%] rounded-lg',
@@ -505,6 +510,8 @@ function PendingMessageRow({
   onRetry,
   metadata,
   agentId,
+  onEdit,
+  editing,
 }: {
   agentId?: string
   content: string
@@ -512,6 +519,10 @@ function PendingMessageRow({
   deliveryMode?: DeliveryMode
   status: 'sending' | 'queued' | 'failed'
   queued?: boolean
+  /** A message Stop held back before it reached the agent stays queued but is still editable. */
+  onEdit?: () => void
+  /** The composer is editing this message. */
+  editing?: boolean
   onSwitchMode?: (mode: DeliveryMode) => Promise<void>
   onCancel?: () => Promise<void>
   onRetry?: () => void
@@ -549,80 +560,84 @@ function PendingMessageRow({
 
   return (
     <div className="flex flex-col items-end">
-      <div
-        aria-busy={updating || undefined}
-        className={clsx(
-          'max-w-[90%] md:max-w-[80%] rounded-lg wrap-break-word transition-opacity',
-          !auto && 'px-3 md:px-4 py-2 md:py-3 bg-accent text-on-accent',
-          updating && 'opacity-70'
-        )}
-      >
-        {showHeader && (
-          <div className="-mx-1.5 -mt-0.5 mb-1 flex items-center justify-between gap-3 text-xs text-on-accent/80">
-            {deliveryMode && onSwitchMode ? (
-              <SelectionPopup
-                label="Queued message delivery"
-                title="Change when this queued message is delivered"
-                value={deliveryMode}
-                onChange={(mode) => {
-                  if (mode !== deliveryMode) void run(() => onSwitchMode(mode))
-                }}
-                width={300}
-                openOnHover
-                disabled={updating}
-                options={QUEUED_DELIVERY_OPTIONS}
-                className={clsx(bubbleControl, 'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5')}
-              >
-                {modeLabel}
-                <ChevronDownIcon className="h-3 w-3" />
-              </SelectionPopup>
-            ) : deliveryMode ? (
-              <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5">{modeLabel}</span>
-            ) : (
-              <span />
-            )}
-            {onCancel && (
-              <button
-                type="button"
-                aria-label="Cancel queued message"
-                title="Cancel and move it back to the composer"
-                disabled={updating}
-                onClick={() => void run(onCancel)}
-                className={clsx(bubbleControl, 'inline-flex items-center justify-center rounded p-1')}
-              >
-                <CloseIcon className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-        <HumanMessageContent
-          content={content}
-          metadata={effectiveMetadata}
-          showRaw={false}
-          agentId={agentId}
-          deliveryControl={
-            // Inbox deliveries may change mode but are never canceled; question answers are always
-            // interrupts, and monitor deliveries stay as sent.
-            queued &&
-            auto === 'inbox' &&
-            deliveryMode &&
-            onSwitchMode &&
-            !effectiveMetadata?.inboxMessageSummaries?.some((summary) => summary.questionAnswer != null)
-              ? { onChange: (mode) => void run(() => onSwitchMode(mode)), disabled: updating }
-              : undefined
-          }
-        />
+      <div className={clsx('flex w-full justify-end', onEdit && 'group/edit items-center gap-1')}>
+        {onEdit && !editing && <EditMessageButton onEdit={onEdit} />}
+        <div
+          aria-busy={updating || undefined}
+          className={clsx(
+            'max-w-[90%] md:max-w-[80%] rounded-lg wrap-break-word transition-opacity',
+            !auto && 'px-3 md:px-4 py-2 md:py-3 bg-accent text-on-accent',
+            updating && 'opacity-70',
+            editing && 'ring-2 ring-accent ring-offset-2 ring-offset-surface'
+          )}
+        >
+          {showHeader && (
+            <div className="-mx-1.5 -mt-0.5 mb-1 flex items-center justify-between gap-3 text-xs text-on-accent/80">
+              {deliveryMode && onSwitchMode ? (
+                <SelectionPopup
+                  label="Queued message delivery"
+                  title="Change when this queued message is delivered"
+                  value={deliveryMode}
+                  onChange={(mode) => {
+                    if (mode !== deliveryMode) void run(() => onSwitchMode(mode))
+                  }}
+                  width={300}
+                  openOnHover
+                  disabled={updating}
+                  options={QUEUED_DELIVERY_OPTIONS}
+                  className={clsx(bubbleControl, 'inline-flex items-center gap-1.5 rounded px-1.5 py-0.5')}
+                >
+                  {modeLabel}
+                  <ChevronDownIcon className="h-3 w-3" />
+                </SelectionPopup>
+              ) : deliveryMode ? (
+                <span className="inline-flex items-center gap-1.5 px-1.5 py-0.5">{modeLabel}</span>
+              ) : (
+                <span />
+              )}
+              {onCancel && (
+                <button
+                  type="button"
+                  aria-label="Cancel queued message"
+                  title="Cancel and move it back to the composer"
+                  disabled={updating}
+                  onClick={() => void run(onCancel)}
+                  className={clsx(bubbleControl, 'inline-flex items-center justify-center rounded p-1')}
+                >
+                  <CloseIcon className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+          <HumanMessageContent
+            content={content}
+            metadata={effectiveMetadata}
+            showRaw={false}
+            agentId={agentId}
+            deliveryControl={
+              // Inbox deliveries may change mode but are never canceled; question answers are always
+              // interrupts, and monitor deliveries stay as sent.
+              queued &&
+              auto === 'inbox' &&
+              deliveryMode &&
+              onSwitchMode &&
+              !effectiveMetadata?.inboxMessageSummaries?.some((summary) => summary.questionAnswer != null)
+                ? { onChange: (mode) => void run(() => onSwitchMode(mode)), disabled: updating }
+                : undefined
+            }
+          />
 
-        {status === 'failed' && onRetry && (
-          <button
-            type="button"
-            onClick={onRetry}
-            className="ficus-button ficus-button-ghost -ml-1.5 mt-1 px-1.5 py-0.5 text-xs text-on-accent hover:bg-on-accent/15 hover:text-on-accent focus-visible:bg-on-accent/15"
-          >
-            Retry
-          </button>
-        )}
-        {status === 'sending' && !auto && <div className="mt-1 text-xs text-on-accent/80">Sending…</div>}
+          {status === 'failed' && onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="ficus-button ficus-button-ghost -ml-1.5 mt-1 px-1.5 py-0.5 text-xs text-on-accent hover:bg-on-accent/15 hover:text-on-accent focus-visible:bg-on-accent/15"
+            >
+              Retry
+            </button>
+          )}
+          {status === 'sending' && !auto && <div className="mt-1 text-xs text-on-accent/80">Sending…</div>}
+        </div>
       </div>
       {updateError && (
         <p
@@ -2634,6 +2649,16 @@ export function ChatView({
                     : undefined
                 }
                 onRetry={item.status === 'failed' && onRetry ? () => onRetry(item.id) : undefined}
+                onEdit={
+                  onEditMessage &&
+                  !disabled &&
+                  !shouldHideComposer &&
+                  item.messageId &&
+                  item.messageId === editableMessageId
+                    ? () => startMessageEdit({ id: item.messageId!, content: item.content, metadata: item.metadata })
+                    : undefined
+                }
+                editing={!!item.messageId && messageEdit?.messageId === item.messageId}
               />
             )
           })
@@ -2947,7 +2972,7 @@ export function ChatView({
                   className="flex items-center gap-2 px-2 pb-1.5 text-xs text-secondary"
                   data-testid="composer-message-edit"
                 >
-                  <PencilIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <PlainPencilIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
                   <span className="min-w-0 flex-1 truncate">Editing your message</span>
                   <button
                     type="button"
