@@ -4054,9 +4054,8 @@ describe('local merge delivery', () => {
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       expect((await finishFlow(noRemote, 2, actor)).status).toBe('done')
       expect((await finishFlow(otherHost, 2, actor)).status).toBe('done')
-      expect((await WorkStream.mustFind(noRemote)).metadata.delivery.localMerge).toMatchObject({
-        repository: repo.repository,
-        baseBranch: 'main',
+      expect((await WorkStream.mustFind(noRemote)).metadata.delivery).toMatchObject({
+        localMerge: { repository: repo.repository, baseBranch: 'main' },
       })
     } finally {
       runtime.mockRestore()
