@@ -1,7 +1,8 @@
-/** Builder-only failure reporting for scripts/bigbrain/build-artifact.ts and
- * scripts/bigbrain/prepare-native-smoke.ts (CI and release assembly, never a tenant host). It says which
- * stage and command failed, the exit code and the tail of the command's stderr, with credentials redacted.
- * It never prints the environment. */
+/** Builder-only progress and failure reporting for scripts/bigbrain/build-artifact.ts and
+ * scripts/bigbrain/prepare-native-smoke.ts (CI and release assembly, never a tenant host). Each stage is
+ * logged as it starts and with its elapsed time when it ends, so a log cut off by a CI step timeout still
+ * shows where the build was. A failure report says which stage and command failed, the exit code and the
+ * tail of the command's stderr. Everything printed has credentials redacted; the environment never is. */
 
 /** A build subprocess that failed: non-zero exit, timeout or output overflow. */
 export class BuildCommandError extends Error {
@@ -80,6 +81,61 @@ export function redactSecrets(text: string, env: Record<string, string | undefin
         `$1$2${MASK}`
       )
   )
+}
+
+export type StageLog = (line: string) => void
+
+/** A stderr writer for stage lines under the given heading, redacted like the failure report. */
+export function stageLogger(
+  heading: string,
+  env: Record<string, string | undefined> = process.env,
+  write: (text: string) => void = (text) => console.error(text)
+): StageLog {
+  return (line) => write(redactSecrets(`${heading}: ${line}`, env))
+}
+
+/** The stage that is running, for failure reports, and a log line as each stage starts and ends. */
+export class StageTracker {
+  #stage: string
+  #startedAt: number
+  #open = true
+  readonly #log: StageLog | undefined
+  readonly #now: () => number
+
+  constructor(first: string, log?: StageLog, now: () => number = () => performance.now()) {
+    this.#log = log
+    this.#now = now
+    this.#stage = first
+    this.#startedAt = now()
+    log?.(`stage ${first} started`)
+  }
+
+  get stage(): string {
+    return this.#stage
+  }
+
+  /** Ends the current stage as finished and starts the next. */
+  enter(stage: string): void {
+    this.#end('finished in')
+    this.#stage = stage
+    this.#startedAt = this.#now()
+    this.#open = true
+    this.#log?.(`stage ${stage} started`)
+  }
+
+  finish(): void {
+    this.#end('finished in')
+  }
+
+  fail(): void {
+    this.#end('failed after')
+  }
+
+  #end(outcome: string): void {
+    if (!this.#open) return
+    this.#open = false
+    this.#log?.(`stage ${this.#stage} ${outcome} ${((this.#now() - this.#startedAt) / 1000).toFixed(1)}s`)
+  }
 }
 
 /** The last lines of a command's stderr, bounded by line count and characters. */

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { MANAGED_BIGBRAIN_UPSTREAM_COMMIT } from '@ficus/shared/managed-bigbrain'
 import { computeDigest } from '../artifact/lib/manifest'
-import { ArtifactBuildError, BuildCommandError } from './build-failure'
+import { ArtifactBuildError, BuildCommandError, StageTracker, type StageLog } from './build-failure'
 
 const REPOSITORY = 'https://github.com/elsehow/bigbrain.git'
 /** Exactly the committed Ficus inputs of the compiled host/owner-link/members binaries (plus license and
@@ -65,12 +65,50 @@ export const bigbrainProvenanceSchema = z.strictObject({
 export type BigbrainArtifactProvenance = z.infer<typeof bigbrainProvenanceSchema>
 export type BuildRunner = (argv: string[], cwd: string) => Promise<{ code: number; stdout: string; stderr?: string }>
 
-const BUILD_COMMAND_TIMEOUT_MS = 300_000
+/** Each build subprocess is killed after this long. */
+export const BUILD_COMMAND_TIMEOUT_MS = 300_000
+/** Optional absolute deadline (epoch milliseconds) shared by every command of build-artifact.ts and
+ * prepare-native-smoke.ts. CI sets it below the step timeout, so a slow fetch or install is killed by the
+ * script, whose failure report then prints, rather than by the runner, which prints nothing. */
+export const BUILD_DEADLINE_ENV = 'FICUS_BIGBRAIN_BUILD_DEADLINE_MS'
 const STDERR_TAIL_BYTES = 16 * 1024
 
+/** The build deadline from the environment, or undefined when it is not set. */
+export function buildDeadlineFromEnv(env: Record<string, string | undefined> = process.env): number | undefined {
+  const value = env[BUILD_DEADLINE_ENV]
+  if (value === undefined || value === '') return undefined
+  if (!/^\d{1,15}$/.test(value))
+    throw new Error(`invalid_request: ${BUILD_DEADLINE_ENV} must be epoch milliseconds, got ${JSON.stringify(value)}`)
+  return Number(value)
+}
+
 /** Builder-only subprocesses. No tenant install/download path. Only a bounded stderr tail is kept, for the
- * redacted failure reports of scripts/bigbrain/build-artifact.ts and prepare-native-smoke.ts. */
-const runBuild: BuildRunner = async (argv, cwd) => {
+ * redacted failure reports of scripts/bigbrain/build-artifact.ts and prepare-native-smoke.ts. A command is
+ * killed after commandTimeoutMs, or at the deadline if that comes first; none starts after the deadline. */
+export function createBuildRunner(options: { deadline?: number; commandTimeoutMs?: number } = {}): BuildRunner {
+  const commandTimeoutMs = options.commandTimeoutMs ?? BUILD_COMMAND_TIMEOUT_MS
+  return async (argv, cwd) => {
+    const untilDeadline = options.deadline === undefined ? Infinity : options.deadline - Date.now()
+    if (untilDeadline <= 0)
+      throw new BuildCommandError({
+        command: argv,
+        exitCode: null,
+        signal: 'not started',
+        reason: `was not started because the build deadline (${BUILD_DEADLINE_ENV}) had passed`,
+      })
+    return untilDeadline < commandTimeoutMs
+      ? runCommand(argv, cwd, untilDeadline, 'build deadline')
+      : runCommand(argv, cwd, commandTimeoutMs, 'command timeout')
+  }
+}
+
+async function runCommand(
+  argv: string[],
+  cwd: string,
+  timeoutMs: number,
+  limit: 'build deadline' | 'command timeout'
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const startedAt = performance.now()
   const child = Bun.spawn(argv, {
     cwd,
     env: { PATH: process.env.PATH, HOME: cwd, LANG: 'C.UTF-8' },
@@ -82,7 +120,7 @@ const runBuild: BuildRunner = async (argv, cwd) => {
   const timer = setTimeout(() => {
     timedOut = true
     child.kill('SIGKILL')
-  }, BUILD_COMMAND_TIMEOUT_MS)
+  }, timeoutMs)
   const read = async (stream: ReadableStream<Uint8Array>, capture: 'all' | 'tail') => {
     const reader = stream.getReader()
     const chunks: Uint8Array[] = []
@@ -113,9 +151,11 @@ const runBuild: BuildRunner = async (argv, cwd) => {
         exitCode: child.exitCode,
         signal: child.signalCode === null ? null : String(child.signalCode),
         stderr,
-        reason: timedOut
-          ? `timed out after ${BUILD_COMMAND_TIMEOUT_MS / 1000}s and was killed`
-          : 'exceeded 1 MiB of output and was killed',
+        reason: !timedOut
+          ? 'exceeded 1 MiB of output and was killed'
+          : limit === 'command timeout'
+            ? `timed out after ${timeoutMs / 1000}s and was killed`
+            : `reached the build deadline (${BUILD_DEADLINE_ENV}) after ${((performance.now() - startedAt) / 1000).toFixed(1)}s and was killed`,
       })
     return { code, stdout, stderr }
   } finally {
@@ -124,6 +164,7 @@ const runBuild: BuildRunner = async (argv, cwd) => {
     await child.exited
   }
 }
+const runBuild = createBuildRunner()
 const hash = (bytes: Uint8Array) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 
 async function hashFile(path: string): Promise<string> {
@@ -151,25 +192,30 @@ type BuildOptions = {
   target?: string
   sourceRepository?: string
   run?: BuildRunner
+  /** Receives a line as each stage starts and ends (with its elapsed time). */
+  log?: StageLog
 }
 
 /** Builds the artifact. Any failure is rethrown as an ArtifactBuildError naming the stage that was running,
  * with the original error (a BuildCommandError for a failed subprocess) as its cause. */
 export async function buildBigbrainArtifact(options: BuildOptions): Promise<BigbrainArtifactProvenance> {
-  const progress = { stage: 'validate-options' }
+  const progress = new StageTracker('validate-options', options.log)
   try {
-    return await buildStages(options, progress)
+    const manifest = await buildStages(options, progress)
+    progress.finish()
+    return manifest
   } catch (error) {
+    progress.fail()
     throw new ArtifactBuildError(progress.stage, error)
   }
 }
 
-async function buildStages(options: BuildOptions, progress: { stage: string }): Promise<BigbrainArtifactProvenance> {
+async function buildStages(options: BuildOptions, progress: StageTracker): Promise<BigbrainArtifactProvenance> {
   if ((options.target ?? 'bun') !== 'bun') throw new Error('unsupported_host')
   if (!/^\d+\.\d+\.\d+$/.test(options.bunVersion))
     throw new Error(`artifact_build_failed: invalid .bun-version ${JSON.stringify(options.bunVersion)}`)
   const run = options.run ?? runBuild
-  progress.stage = 'prepare-scratch'
+  progress.enter('prepare-scratch')
   await mkdir(dirname(resolve(options.outDir)), { recursive: true })
   // Stage on the output filesystem so publication is an atomic rename, not an EXDEV copy.
   const scratch = await mkdtemp(join(dirname(resolve(options.outDir)), '.ficus-bigbrain-build-'))
@@ -185,12 +231,12 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
     await mkdir(staging)
     let repository = options.sourceRepository
     if (!repository) {
-      progress.stage = 'fetch-upstream'
+      progress.enter('fetch-upstream')
       repository = join(scratch, 'repository')
       await checked(['git', 'init', '--bare', repository])
       await checked(['git', '-C', repository, 'fetch', '--depth=1', REPOSITORY, MANAGED_BIGBRAIN_UPSTREAM_COMMIT])
     }
-    progress.stage = 'verify-upstream-revision'
+    progress.enter('verify-upstream-revision')
     const resolved = await checked([
       'git',
       '-C',
@@ -199,7 +245,7 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
       `${MANAGED_BIGBRAIN_UPSTREAM_COMMIT}^{commit}`,
     ])
     if (resolved !== MANAGED_BIGBRAIN_UPSTREAM_COMMIT) throw new Error('upstream_revision_mismatch')
-    progress.stage = 'extract-upstream-source'
+    progress.enter('extract-upstream-source')
     const archive = join(staging, 'source.tar')
     await checked([
       'git',
@@ -215,22 +261,22 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
     // These are from the archived pin, never an untracked/local working tree.
     await copyFile(join(source, 'LICENSE'), join(staging, 'LICENSE'))
     await copyFile(join(source, 'bun.lock'), join(staging, 'upstream-bun.lock'))
-    progress.stage = 'check-bun-version'
+    progress.enter('check-bun-version')
     const builderBun = await checked(['bun', '--version'], source)
     if (builderBun !== options.bunVersion)
       throw new Error(
         `artifact_build_failed: builder bun ${builderBun} does not match .bun-version ${options.bunVersion}`
       )
-    progress.stage = 'install-upstream-dependencies'
+    progress.enter('install-upstream-dependencies')
     await checked(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], source)
-    progress.stage = 'resolve-ficus-commit'
+    progress.enter('resolve-ficus-commit')
     const ficusRoot = fileURLToPath(new URL('../../', import.meta.url))
     const ficusCommit = await checked(['git', '-C', ficusRoot, 'rev-parse', 'HEAD^{commit}'])
     if (!/^[a-f0-9]{40}$/.test(ficusCommit)) throw new Error('artifact_build_failed: unexpected Ficus commit id')
     // Corresponding Ficus source must actually match the policy compiled into this component.
-    progress.stage = 'check-ficus-source-clean'
+    progress.enter('check-ficus-source-clean')
     await checked(['git', '-C', ficusRoot, 'diff', '--quiet', 'HEAD', '--', ...FICUS_SOURCE_PATHS])
-    progress.stage = 'archive-ficus-source'
+    progress.enter('archive-ficus-source')
     await checked([
       'git',
       '-C',
@@ -243,7 +289,7 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
       '--',
       ...FICUS_SOURCE_PATHS,
     ])
-    progress.stage = 'write-entry-shims'
+    progress.enter('write-entry-shims')
     const shimEntry = '.ficus-owner-link-entry.ts'
     await writeFile(
       join(source, shimEntry),
@@ -285,7 +331,7 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
       // Ficus host code from the committed tree checked above (clean diff for these paths).
       ['scripts/bigbrain/host-main.ts', 'ficus-bigbrain-host', ficusRoot],
     ] as const) {
-      progress.stage = `bundle-${name}`
+      progress.enter(`bundle-${name}`)
       const out = join(scratch, `bundle-${name}`)
       await checked(
         [
@@ -314,7 +360,7 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
         await chmod(join(staging, file), 0o644)
       }
     }
-    progress.stage = 'write-provenance'
+    progress.enter('write-provenance')
     const files = Object.fromEntries(
       await Promise.all(fileNames.map(async (name) => [name, await hashFile(join(staging, name))]))
     ) as BigbrainArtifactProvenance['files']
@@ -332,7 +378,7 @@ async function buildStages(options: BuildOptions, progress: { stage: string }): 
     })
     await writeFile(join(staging, 'provenance.json'), JSON.stringify(manifest, null, 2) + '\n')
     await verifyBigbrainArtifact(staging)
-    progress.stage = 'publish'
+    progress.enter('publish')
     await mkdir(dirname(options.outDir), { recursive: true })
     // Refuse existing output (including symlinks), never merge a prior artifact.
     try {
@@ -377,12 +423,14 @@ export async function prepareBigbrainNativeSmoke(options: {
   artifactDir: string
   outDir: string
   run?: BuildRunner
+  /** Receives a line as each stage starts and ends (with its elapsed time). */
+  log?: StageLog
 }): Promise<void> {
-  const progress = { stage: 'verify-artifact' }
+  const progress = new StageTracker('verify-artifact', options.log)
   try {
     const manifest = await verifyBigbrainArtifact(options.artifactDir)
     const run = options.run ?? runBuild
-    progress.stage = 'create-output'
+    progress.enter('create-output')
     // Not recursive: an existing directory is refused here and never removed by the cleanup below.
     await mkdir(options.outDir, { mode: 0o700 })
     try {
@@ -390,19 +438,21 @@ export async function prepareBigbrainNativeSmoke(options: {
         ['extract-upstream-source', ['tar', '-xf', join(options.artifactDir, 'source.tar')]],
         ['install-upstream-dependencies', ['bun', 'install', '--frozen-lockfile', '--ignore-scripts']],
       ] as const) {
-        progress.stage = stage
+        progress.enter(stage)
         const result = await run([...argv], options.outDir)
         if (result.code !== 0)
           throw new BuildCommandError({ command: [...argv], exitCode: result.code, stderr: result.stderr })
       }
-      progress.stage = 'verify-installed-lockfile'
+      progress.enter('verify-installed-lockfile')
       if (hash(await readFile(join(options.outDir, 'bun.lock'))) !== manifest.files['upstream-bun.lock'])
         throw new Error('artifact_invalid: installed bun.lock does not match the artifact upstream-bun.lock')
     } catch (error) {
       await rm(options.outDir, { recursive: true, force: true })
       throw error
     }
+    progress.finish()
   } catch (error) {
+    progress.fail()
     throw new ArtifactBuildError(progress.stage, error)
   }
 }

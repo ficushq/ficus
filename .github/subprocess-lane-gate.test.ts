@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { coreTestPlan, SUBPROCESS_SHARD_COUNT, subprocessShardFiles } from '../scripts/run-core-tests'
+import { BUILD_COMMAND_TIMEOUT_MS, BUILD_DEADLINE_ENV } from '../scripts/bigbrain/artifact'
 
 /**
  * Keeps the `subprocess-tests` lane's membership honest.
@@ -162,6 +163,30 @@ describe('spawnsRealBun', () => {
   })
 })
 
+test('the BigBrain fixture step stops its own commands before the step timeout, so their report prints', () => {
+  const { jobs } = Bun.YAML.parse(readFileSync(WORKFLOW, 'utf8')) as any
+  const step = jobs['subprocess-shards'].steps.find((s: any) => s.name === 'Build pinned shared BigBrain fixture')
+  expect(step).toBeDefined()
+  const stepSeconds = step['timeout-minutes'] * 60
+  const lines = step.run.trim().split('\n')
+  const deadline = lines[0]!.match(/^export (\w+)=\$\(\( \(\$\(date \+%s\) \+ (\d+)\) \* 1000 \)\)$/)
+  expect(deadline?.[1]).toBe(BUILD_DEADLINE_ENV)
+  const deadlineSeconds = Number(deadline![2])
+  // Both scripts run under that deadline, once each: no retry loop, no skipped or ignored failure.
+  expect(lines.slice(1)).toEqual([
+    'bun scripts/bigbrain/build-artifact.ts --out-dir "$RUNNER_TEMP/bigbrain-shared"',
+    'bun scripts/bigbrain/prepare-native-smoke.ts "$RUNNER_TEMP/bigbrain-shared" "$RUNNER_TEMP/bigbrain-shared-deps"',
+  ])
+  expect(step['continue-on-error']).toBeUndefined()
+  expect(step.if).toBeUndefined()
+  // The script deadline, not the 300s per-command timeout, is the effective bound inside the step...
+  expect(deadlineSeconds * 1000).toBeLessThan(BUILD_COMMAND_TIMEOUT_MS)
+  // ...and it ends early enough for the killed command's stage and failure report to print.
+  expect(stepSeconds - deadlineSeconds).toBeGreaterThanOrEqual(20)
+  // Headroom over measured runs: the slowest observed build took 69s (see the step's comment).
+  expect(deadlineSeconds).toBeGreaterThanOrEqual(2 * 69)
+})
+
 test('the shard matrix preserves the required aggregate and reserves time for deadline diagnostics', () => {
   const { jobs } = Bun.YAML.parse(readFileSync(WORKFLOW, 'utf8')) as any
   const shards = jobs['subprocess-shards']
@@ -170,7 +195,7 @@ test('the shard matrix preserves the required aggregate and reserves time for de
   expect(SUBPROCESS_SHARD_COUNT).toBe(3)
   expect(shards.strategy).toEqual({ 'fail-fast': false, matrix: { shard: shardNumbers } })
   expect(shards['runs-on']).toBe('ubuntu-24.04')
-  expect(shards['timeout-minutes']).toBe(20)
+  expect(shards['timeout-minutes']).toBe(21)
   expect(shards.steps[0].run).toContain('FICUS_TEST_DEADLINE_MS=$(( (started + 540) * 1000 ))')
   const run = shards.steps.find((step: any) => step.name === 'Run real-subprocess tests')
   expect(run.run).toContain('--subprocess-shard ${{ matrix.shard }}/3')
