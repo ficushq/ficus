@@ -666,6 +666,109 @@ test('routine progress no reply covers shows as one coalesced chip at its time',
   }
 })
 
+test('a live reply carries its delegated task rows and the progress since the prompt, then hands both to its saved rows', async () => {
+  const f = await fixture()
+  const at = (minute: number) => new Date(Date.UTC(2026, 9, 15, 9, minute)).toISOString()
+  const persisted = (id: string, role: string, minute: number, blocks: unknown[] = []) =>
+    ({ kind: 'persisted', id, message: { id, role, content: id, createdAt: at(minute), metadata: {} }, blocks }) as any
+  const delegation = (done?: boolean) => ({
+    type: 'tool_use',
+    id: 'call-1',
+    ...(done === undefined ? {} : { _done: done }),
+    toolCall: {
+      toolCallId: 'call-1',
+      toolName: 'delegate_task',
+      args: '{}',
+      isError: false,
+      result: JSON.stringify({ receipt: { conversation: { agentId: 'delegate', label: 'Fix the outline' } } }),
+    },
+  })
+  const earlier = persisted('earlier', 'assistant', 0)
+  const ask = persisted('ask', 'human', 5)
+  const live = (done: boolean) =>
+    ({ kind: 'streaming', id: 'sg-1', agentId: 'brain', status: 'streaming', blocks: [delegation(done)] }) as any
+  const saved = persisted('sg-1', 'assistant', 5, [delegation()])
+  f.api.conversationActivity.mockImplementation(
+    async () =>
+      ({
+        conversation: { latestUpdateSequence: 1, unreadUpdates: 0 },
+        tasks: [{ id: 'task-1', label: 'Fix the outline', status: 'working' }],
+        updates: [
+          {
+            messageId: 'w1',
+            taskId: 'task-1',
+            requestId: 'request-1',
+            sequence: 1,
+            reportedStatus: 'working',
+            content: 'Started on it.',
+            subject: null,
+            senderName: 'Riley',
+            processedAt: at(6),
+            summarized: false,
+            seenAt: null,
+            createdAt: at(6),
+          },
+        ],
+        pendingInputs: [],
+        hasMore: false,
+        beforeSequence: null,
+      }) as any
+  )
+  const { queries } = await import('../queryOptions')
+  f.queryClient.setQueryData(queries.agents.detail('delegate').queryKey, {
+    id: 'delegate',
+    squadId: 'ficus',
+    agentTypeId: 'engineer',
+    status: 'active',
+    metadata: { name: 'Riley', purpose: 'Fix the outline' },
+  } as any)
+  const readUpdates = spyOn(assistantApi, 'readUpdates').mockResolvedValue([])
+  f.props.onOpenConversation = mock(() => {})
+  ;(f.controller as { items: unknown[] }).items = [earlier, ask, live(false), { kind: 'working', id: 'working' }]
+  try {
+    await f.dom.act(async () => f.render())
+    await waitFor(() => expect(f.api.conversationActivity).toHaveBeenCalled())
+    const footerOf = async (item: unknown) => {
+      const footer = f.dom.createRoot()
+      await f.dom.act(async () =>
+        footer.root.render(
+          <QueryClientProvider client={f.queryClient}>
+            <MemoryRouter>{f.chat.renderMessageFooter!(item as any)}</MemoryRouter>
+          </QueryClientProvider>
+        )
+      )
+      return footer.container
+    }
+    const progress = (footer: Element) => footer.querySelector('[aria-label="Task progress"]')
+    const rows = (footer: Element) => footer.querySelectorAll('button[aria-label^="Open conversation"]')
+    // Progress reported since the prompt sits under the live reply, never under the prompt.
+    await waitFor(async () => expect(progress(await footerOf(live(false)))).not.toBeNull())
+    expect(progress(await footerOf(ask))).toBeNull()
+    expect(progress(await footerOf(earlier))).toBeNull()
+    // The delegation's row appears once its tool call finishes, before the reply is saved.
+    expect(rows(await footerOf(live(false)))).toHaveLength(0)
+    await f.dom.act(async () => {
+      ;(f.controller as { items: unknown[] }).items = [earlier, ask, live(true), { kind: 'working', id: 'working' }]
+      f.chat.onConversation!(f.controller)
+    })
+    const liveFooter = await footerOf(live(true))
+    expect(rows(liveFooter)).toHaveLength(1)
+    expect(progress(liveFooter)?.textContent).toContain('Fix the outline')
+    // Once the reply swaps to its saved rows, the same row and progress sit under them, once each.
+    await f.dom.act(async () => {
+      ;(f.controller as { items: unknown[] }).items = [earlier, ask, saved]
+      f.chat.onConversation!(f.controller)
+    })
+    const savedFooter = await footerOf(saved)
+    expect(rows(savedFooter)).toHaveLength(1)
+    expect(progress(savedFooter)?.querySelectorAll('button[aria-expanded]')).toHaveLength(1)
+    expect(progress(await footerOf(ask))).toBeNull()
+  } finally {
+    readUpdates.mockRestore()
+    await f.cleanup()
+  }
+})
+
 test('viewing a conversation reads its task updates; a hidden or compact one does not', async () => {
   const f = await fixture()
   f.api.conversationActivity.mockImplementation(

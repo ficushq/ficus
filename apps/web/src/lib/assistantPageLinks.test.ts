@@ -68,3 +68,23 @@ test('app paths are named from the navigation definitions', () => {
   expect(describeAppPath('/squads/ficus')).toEqual({ kind: 'squad', title: 'Home', squadId: 'ficus' })
   expect(describeAppPath('/somewhere-new')).toEqual({ kind: 'page', title: '/somewhere-new' })
 })
+
+test('a live reply offers a page once its navigate call finishes', () => {
+  const offer = (done: boolean) =>
+    ({
+      kind: 'streaming',
+      id: 'sg-1',
+      agentId: 'brain',
+      status: 'streaming',
+      blocks: [
+        {
+          type: 'tool_use',
+          id: 'nav',
+          _done: done,
+          toolCall: { toolName: 'navigate', args: '{"path":"/inbox","prompt":true}', result: '', isError: false },
+        },
+      ],
+    }) as any
+  expect(durableAssistantPageLinks(offer(false))).toEqual([])
+  expect(durableAssistantPageLinks(offer(true))).toEqual(['/inbox'])
+})

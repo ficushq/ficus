@@ -34,22 +34,93 @@ const persisted = (id: string, role: string, minutes: number[], metadata: object
     blocks: [],
   }) as never
 
+const live = (id: string, status: 'streaming' | 'flushed' | 'interrupted' = 'streaming') =>
+  ({ kind: 'streaming', id, agentId: 'brain', blocks: [], status }) as never
+
 describe('timelineAnchors', () => {
   test('keeps shown persisted rows, timed by their earliest merged row', () => {
     const anchors = timelineAnchors([
       persisted('human', 'human', [0]),
       persisted('inbox', 'human', [3], { source: 'inbox' }),
       persisted('reply', 'assistant', [7, 5]),
-      { kind: 'streaming', id: 'live' } as never,
+      { kind: 'pending', id: 'sending' } as never,
+      { kind: 'working', id: 'working' } as never,
     ])
     expect(anchors).toEqual([
       { id: 'human', at: Date.parse(at(0)) },
       { id: 'reply', at: Date.parse(at(5)) },
     ])
   })
+
+  test('a live reply takes the time of the row shown before it; with none before it, it anchors nothing', () => {
+    expect(
+      timelineAnchors([
+        persisted('human', 'human', [0]),
+        persisted('ask', 'human', [5]),
+        persisted('inbox', 'human', [6], { source: 'inbox' }),
+        live('sg-1'),
+        { kind: 'working', id: 'working' } as never,
+      ])
+    ).toEqual([
+      { id: 'human', at: Date.parse(at(0)) },
+      { id: 'ask', at: Date.parse(at(5)) },
+      { id: 'sg-1', at: Date.parse(at(5)) },
+    ])
+    expect(timelineAnchors([live('sg-1')])).toEqual([])
+  })
+})
+
+describe('routine progress while a reply is live', () => {
+  // Older progress stays under the reply it followed; progress since the prompt belongs to the live reply.
+  const reported = [
+    update('old', 1, 1, { taskId: 'task-0' }),
+    update('w1', 2, 6, { taskId: 'task-1' }),
+    update('w2', 3, 7, { taskId: 'task-2' }),
+  ]
+  const placed = (items: unknown[]) =>
+    [...routineUpdateSlots(timelineAnchors(items as never), reported)].map(([id, groups]) => [
+      id,
+      groups.map((group) => group.updates.map((u) => u.messageId)),
+    ])
+
+  test('sits under the live reply, not between the prompt and the reply', () => {
+    for (const status of ['streaming', 'flushed', 'interrupted'] as const)
+      expect(
+        placed([
+          persisted('m0', 'assistant', [0]),
+          persisted('ask', 'human', [5]),
+          live('sg-1', status),
+          { kind: 'working', id: 'working' },
+        ])
+      ).toEqual([
+        ['m0', [['old']]],
+        ['sg-1', [['w1'], ['w2']]],
+      ])
+  })
+
+  test('stays after the reply once it swaps to its saved rows', () => {
+    expect(
+      placed([persisted('m0', 'assistant', [0]), persisted('ask', 'human', [5]), persisted('sg-1', 'assistant', [5])])
+    ).toEqual([
+      ['m0', [['old']]],
+      ['sg-1', [['w1'], ['w2']]],
+    ])
+  })
 })
 
 describe('routineUpdateSlots', () => {
+  test('rows with the same time keep the order they are shown in, so the later one wins', () => {
+    const slots = routineUpdateSlots(
+      [
+        { id: 'later', at: Date.parse(at(9)) },
+        { id: 'ask', at: Date.parse(at(5)) },
+        { id: 'reply', at: Date.parse(at(5)) },
+      ],
+      [update('w', 1, 6)]
+    )
+    expect([...slots.keys()]).toEqual(['reply'])
+  })
+
   const anchors = [
     { id: 'request', at: Date.parse(at(0)) },
     { id: 'reply', at: Date.parse(at(10)) },
