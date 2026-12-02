@@ -1220,7 +1220,8 @@ describe('NotificationService', () => {
         content: 'Should I **refund** it?',
         metadata: { assistantTaskStatus: 'needs-input' },
       } as any)
-      const label = spyOn(assistantReadModule, 'assistantTaskLabel').mockResolvedValue('Refund order 4417')
+      // Marker words use letters outside a-f, so no UUID in the payloads can contain them by chance.
+      const label = spyOn(assistantReadModule, 'assistantTaskLabel').mockResolvedValue('Refund the Wexford order')
       const built = buildNotificationEvent('inbox.messageReceived', {
         messageId,
         assistantPush: true,
@@ -1238,7 +1239,7 @@ describe('NotificationService', () => {
         assistantDestination: destination,
         url: `https://ficus.example/?chat=open&assistantConversation=${destination.assistantConversationId}`,
       })
-      const preview = { title: 'Refund order 4417', body: 'Should I refund it?', subtitle: 'Assistant' }
+      const preview = { title: 'Refund the Wexford order', body: 'Should I refund it?', subtitle: 'Assistant' }
       const generic = { title: 'New inbox message', body: 'Open Ficus to see details.' }
       const web = spyOn(webpush, 'sendNotification').mockResolvedValue({ statusCode: 201 } as any)
       const direct = spyOn(apnsModule, 'sendApnsNotification').mockResolvedValue({ ok: true, status: 200 })
@@ -1290,7 +1291,7 @@ describe('NotificationService', () => {
         expect(off.relay.preview).toBeUndefined()
         expect(off.cloud.preview).toBeUndefined()
         const sent = JSON.stringify(off)
-        for (const text of ['Refund', '4417', 'refund it', 'Private subject']) expect(sent).not.toContain(text)
+        for (const text of ['Refund', 'Wexford', 'refund it', 'Private subject']) expect(sent).not.toContain(text)
       } finally {
         await UserNotificationPreferences.upsert(user.id, { showPreviews: true })
         await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, subscription.id))
