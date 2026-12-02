@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { buildBigbrainArtifact, type BuildRunner } from './artifact'
 import {
   ArtifactBuildError,
@@ -216,6 +217,22 @@ test('the build logs each stage as it starts and its elapsed time when it ends',
   ])
   // No log is the default: library callers and tests stay quiet.
   await failure(buildBigbrainArtifact({ outDir: await outDir(), bunVersion: '1.4.2', run }))
+
+  // The failed line is written before the scratch directory is removed, so its time is the stage's own.
+  const out = await outDir()
+  const scratchAtFailure: string[] = []
+  await failure(
+    buildBigbrainArtifact({
+      outDir: out,
+      bunVersion: '1.4.2',
+      run,
+      log: (line) => {
+        if (line.includes(' failed after ')) scratchAtFailure.push(...readdirSync(dirname(out)))
+      },
+    })
+  )
+  expect(scratchAtFailure.some((name) => name.startsWith('.ficus-bigbrain-build-'))).toBe(true)
+  expect(readdirSync(dirname(out))).toEqual([])
 })
 
 test('stage lines carry the elapsed time of each stage and end each stage once', () => {

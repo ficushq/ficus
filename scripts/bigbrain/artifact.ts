@@ -201,9 +201,7 @@ type BuildOptions = {
 export async function buildBigbrainArtifact(options: BuildOptions): Promise<BigbrainArtifactProvenance> {
   const progress = new StageTracker('validate-options', options.log)
   try {
-    const manifest = await buildStages(options, progress)
-    progress.finish()
-    return manifest
+    return await buildStages(options, progress)
   } catch (error) {
     progress.fail()
     throw new ArtifactBuildError(progress.stage, error)
@@ -388,7 +386,12 @@ async function buildStages(options: BuildOptions, progress: StageTracker): Promi
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
     }
     await rename(staging, options.outDir)
+    progress.finish()
     return manifest
+  } catch (error) {
+    // Logged before the scratch cleanup, so the elapsed time is the failing stage's own.
+    progress.fail()
+    throw error
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
@@ -447,6 +450,7 @@ export async function prepareBigbrainNativeSmoke(options: {
       if (hash(await readFile(join(options.outDir, 'bun.lock'))) !== manifest.files['upstream-bun.lock'])
         throw new Error('artifact_invalid: installed bun.lock does not match the artifact upstream-bun.lock')
     } catch (error) {
+      progress.fail()
       await rm(options.outDir, { recursive: true, force: true })
       throw error
     }
