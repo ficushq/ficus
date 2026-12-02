@@ -12,7 +12,8 @@
     "workstreams.workflow-runs": 1,
     "workstreams.assigned-reviewers": 1,
     "workstreams.save-workflow": 1,
-    "auth.signup-default-role": 1
+    "auth.signup-default-role": 1,
+    "agents.message-edit": 1
   }
 }
 ```
@@ -23,16 +24,17 @@
 
 ## Capability meanings
 
-| Name                             | Contract 1                                                                                                                                                                                    |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `workstreams.workflow-runs`      | Workflow run state, steps/attempts, handoffs, and human approval decisions on work streams.                                                                                                   |
-| `workstreams.assigned-reviewers` | Read and update assigned human reviewers. An assigned-reviewer gate permits any reviewer with review permission when the list is empty.                                                       |
-| `workstreams.save-workflow`      | Save a work stream's workflow as a reusable preset, subject to the existing create permissions.                                                                                               |
-| `auth.signup-default-role`       | Read/update nullable `defaultSignupRoleId` in authentication settings. New email-verified self-registrations receive that role at instance scope; existing users and invites are not changed. |
+| Name                             | Contract 1                                                                                                                                                                                                                                                                                                                |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workstreams.workflow-runs`      | Workflow run state, steps/attempts, handoffs, and human approval decisions on work streams.                                                                                                                                                                                                                               |
+| `workstreams.assigned-reviewers` | Read and update assigned human reviewers. An assigned-reviewer gate permits any reviewer with review permission when the list is empty.                                                                                                                                                                                   |
+| `workstreams.save-workflow`      | Save a work stream's workflow as a reusable preset, subject to the existing create permissions.                                                                                                                                                                                                                           |
+| `auth.signup-default-role`       | Read/update nullable `defaultSignupRoleId` in authentication settings. New email-verified self-registrations receive that role at instance scope; existing users and invites are not changed.                                                                                                                             |
+| `agents.message-edit`            | `POST /api/agents/:id/messages/:messageId/edit` edits the caller's latest message in an agent chat: it stops that message's reply, hides the original turn and answers the edited text in a new one. Servers without it answer that endpoint with a 404, so clients should hide message editing when the name is missing. |
 
 The names advertise implemented API contracts, not granted permissions, configured integration accounts, subscription entitlements, or current runtime health. An advertised workflow capability does not mean a user can approve every work stream. Continue to evaluate permissions and resource state normally.
 
-Clients should use capability names only when they have an actual alternate experience, such as hiding an unsupported assigned-reviewer editor while still displaying the work stream. A missing name is not advertised; an unknown name can be ignored. Only use contract versions that the client understands. Don't compare package versions or assume an unknown major API version is compatible.
+Clients should use capability names only when they have an actual alternate experience, such as hiding an unsupported assigned-reviewer editor while still displaying the work stream, or hiding the edit control on chat messages. The web app is served by the Core it talks to, so it relies on that server's own endpoints without checking capabilities. A missing name is not advertised; an unknown name can be ignored. Only use contract versions that the client understands. Don't compare package versions or assume an unknown major API version is compatible.
 
 The shared client's `AuthStatus.server` is optional so discovery works against servers predating this response. An absent object means compatibility information is unknown; it must not crash connection or silently imply all new features exist. Cache discovery per server origin, and refresh when connecting or reconnecting. This change exposes the contract through the shared auth client; it does not retrofit every mobile control with a compatibility fallback.
 
