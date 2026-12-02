@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Hono } from 'hono'
 import { coreGetPath } from './app-base-path'
+import { isFarmServedByCore, setFarmServedByCore } from './farm-web'
 import { builtWebBase, escapeHtmlAttribute, maybeMountWebUi, renderIndexHtml } from './web-serve'
 
 function fakeLog() {
@@ -452,6 +453,39 @@ describe('maybeMountWebUi', () => {
       const { app } = setupApp()
       const res = await app.request('/farm/', { headers: { Accept: 'text/html' } })
       expect(await res.text()).not.toContain('farm')
+    })
+
+    // The farm.web server capability follows what was actually mounted (see lib/farm-web.ts).
+    describe('farm.web capability', () => {
+      afterEach(() => setFarmServedByCore(false))
+
+      it('records that Core serves the farm when it mounts it', () => {
+        setFarmServedByCore(false)
+        setupApp()
+        expect(isFarmServedByCore()).toBe(true)
+      })
+
+      it('records that Core does not serve the farm when there is no farm build', () => {
+        setFarmServedByCore(true)
+        process.env.FICUS_FARM_DIST = join(farm, '__missing__')
+        setupApp()
+        expect(isFarmServedByCore()).toBe(false)
+      })
+
+      it('records that Core does not serve the farm when web serving is off', () => {
+        setFarmServedByCore(true)
+        process.env.FICUS_SERVE_WEB = '0'
+        setupApp()
+        expect(isFarmServedByCore()).toBe(false)
+      })
+
+      it('records that Core does not serve the farm when there is no web build', () => {
+        setFarmServedByCore(true)
+        process.env.FICUS_SERVE_WEB = ''
+        process.env.FICUS_WEB_DIST = join(dist, '__missing_web__')
+        setupApp()
+        expect(isFarmServedByCore()).toBe(false)
+      })
     })
   })
 })

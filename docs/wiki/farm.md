@@ -6,7 +6,8 @@ fully functional (answer questions, review, unblock, chat with agents) and uses
 the same client packages as the web app (`@ficus/client-core`,
 `@ficus/client-react`). Core serves the built farm at `/farm`, only
 when it serves the web UI (`FICUS_FARM_DIST` pointing at a missing build logs a
-warning); see [development](development.md#the-farm-ui) for building and
+warning), and then advertises the `farm.web` server capability
+([server compatibility](server-compatibility.md#deciding-farmweb)); see [development](development.md#the-farm-ui) for building and
 running it, and [reverse-proxy](reverse-proxy.md) for serving it statically.
 
 ## Home-screen app
@@ -39,7 +40,7 @@ signed out.
 
 ## In Ficus Mobile
 
-Ficus Mobile shows the farm in a web view in its Farm tab. The farm notices (`window.ReactNativeWebView`) and switches to app behaviour in `src/embed/embed.ts`:
+Ficus Mobile shows the farm in a web view in its Farm tab, opened at `<server URL>/farm/`. A server advertises that it serves this page with the `farm.web` capability ([server compatibility](server-compatibility.md#deciding-farmweb)). The farm notices (`window.ReactNativeWebView`) and switches to app behaviour in `src/embed/embed.ts`:
 
 - **Native feel:** the page is marked `data-embed="native"`, so there's no bounce, long-press callout, tap flash or text selection outside fields. Page zoom is off, since the farm pinches its own camera.
 - **Sign-in:** there is no web sign-in. The app injects a web handoff code (`window.__FICUS_EMBED__`) or sends one when the farm asks (`auth-required`), and the farm trades it for a session (see [Core auth](core-auth.md#web-handoff-ficus-mobiles-farm-tab)).
