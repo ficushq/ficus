@@ -77,7 +77,8 @@ function recoveryIsBlocked(job: Pick<Job, 'status' | 'reason'>): boolean {
   return ['error', 'removing'].includes(job.status) && Boolean(job.reason?.startsWith(RECOVERY_STOPPED))
 }
 
-/** Explicit recovery never starts an unclaimed cleanup or dispatches deletion. */
+/** Explicit recovery never starts an unclaimed cleanup or a new removal. The runtime
+ * may finish an already-run removal's leftovers once it proves them regenerable. */
 export async function reconcileWorktreeCleanupOperation(
   id: string,
   dependencies: Partial<CleanupDependencies> = {}
@@ -311,7 +312,7 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
       senderType: 'system',
       wakeEligible: true,
       subject: `Worktree cleanup retained: ${row.stream.title.slice(0, 80)}`,
-      content: `Delivered work stream ${id} remains done.\nCleanup: ${row.job.status}. ${row.job.reason}\nInspect: ficus workstream cleanup inspect ${id}\nReconcile (never dispatches deletion): ficus workstream cleanup reconcile ${id}\nRetain (no deletion; rejected while removal is in flight): ficus workstream cleanup retain ${id}`,
+      content: `Delivered work stream ${id} remains done.\nCleanup: ${row.job.status}. ${row.job.reason}\nInspect: ficus workstream cleanup inspect ${id}\nReconcile (never starts a new removal): ficus workstream cleanup reconcile ${id}\nRetain (no deletion; rejected while removal is in flight): ficus workstream cleanup retain ${id}`,
       metadata: { source: 'worktree-cleanup', workStreamId: id, squadId: row.stream.squadId },
     },
     `worktree-cleanup:${id}:${digest}`
