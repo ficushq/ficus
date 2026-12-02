@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 import { resolve } from 'node:path'
-import { buildDeadlineFromEnv, createBuildRunner, prepareBigbrainNativeSmoke } from './artifact'
+import { buildDeadlineFromEnv, createBuildRunner, forwardBuildInterrupts, prepareBigbrainNativeSmoke } from './artifact'
 import { formatBuildFailure, stageLogger } from './build-failure'
 
 const HEADING = 'Native BigBrain fixture preparation'
 
 if (import.meta.main) {
+  // Ctrl-C and SIGTERM kill the running command's process group too, then exit non-zero.
+  forwardBuildInterrupts(HEADING)
   try {
     const [artifact, destination, ...extra] = process.argv.slice(2)
     if (!artifact || !destination || extra.length)
