@@ -37,6 +37,7 @@
     "./testDbLock": "./src/testDbLock.ts",
     "./testDbReady": "./src/testDbReady.ts",
     "./testDbPort": "./src/testDbPort.ts",
+    "./testChildEnv": "./src/testChildEnv.ts",
     "./openrouter-tier-expansion": "./src/openrouter-tier-expansion.ts",
     "./advisory-lock": "./src/advisory-lock.ts",
     "./github-app": "./src/github-app.ts",

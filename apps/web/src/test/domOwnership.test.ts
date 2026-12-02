@@ -2,6 +2,7 @@ import { describe, expect, mock, test } from 'bun:test'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { bunTestChildEnv } from '@ficus/shared/testChildEnv'
 import {
   createDomOwnership,
   DOM_LEASE_WAIT_TIMEOUT_MS,
@@ -184,8 +185,10 @@ test('a later owner still runs', async () => {
 })
 `
       )
+      // The assertions read (pass) lines, which Bun's agent reporter omits.
       const child = Bun.spawn(['bun', 'test', fixture], {
         cwd: resolve(import.meta.dir, '../..'),
+        env: bunTestChildEnv(),
         stdout: 'pipe',
         stderr: 'pipe',
       })
