@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { defaults as domOrderGatePrimitives } from '../apps/web/scripts/run-dom-order-gate'
+import { emittedFileOrder } from '../apps/web/scripts/run-dom-order-gate'
 import { BUN_AGENT_REPORTER_VARIABLES, bunTestChildEnv } from '../packages/shared/src/testChildEnv'
 
 // Bun's quiet agent reporter drops file headings and (pass)/(skip) lines when
@@ -30,19 +30,6 @@ async function run(command: string[], cwd: string, env: Record<string, string | 
     child.exited,
   ])
   return { code, output: `${stdout}\n${stderr}` }
-}
-
-async function withAgentSession<T>(body: () => Promise<T>): Promise<T> {
-  const saved = Object.fromEntries(BUN_AGENT_REPORTER_VARIABLES.map((name) => [name, process.env[name]]))
-  Object.assign(process.env, agentSession)
-  try {
-    return await body()
-  } finally {
-    for (const [name, value] of Object.entries(saved)) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
-    }
-  }
 }
 
 test('the child env drops only the agent reporter variables and leaves its input alone', () => {
@@ -83,20 +70,24 @@ test('the DOM order gate still sees file headings and (pass) lines from an agent
   const dir = tempDir()
   await Bun.write(join(dir, 'a.test.ts'), 'import { test } from "bun:test"; test("first", () => {})')
   await Bun.write(join(dir, 'b.test.ts'), 'import { test } from "bun:test"; test("second", () => {})')
-  const output = await withAgentSession(async () => {
-    const child = domOrderGatePrimitives.spawn(['bun', 'test', './a.test.ts', './b.test.ts'], dir)
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-      child.exited,
-    ])
-    expect(code).toBe(0)
-    return `${stdout}\n${stderr}`
-  })
-  expect(output).toMatch(/^(?:\.\/)?a\.test\.ts:$/m)
-  expect(output).toMatch(/^(?:\.\/)?b\.test\.ts:$/m)
-  expect(output).toContain('(pass) first')
-  expect(output).toContain('(pass) second')
+  // A separate process started with the agent variables, as a real session is:
+  // Bun.spawn without an env option inherits the startup environment, so
+  // setting process.env in this test would not reproduce the failure.
+  const entry = join(dir, 'gate-spawn.ts')
+  await Bun.write(
+    entry,
+    `import { defaults } from ${JSON.stringify(join(root, 'apps/web/scripts/run-dom-order-gate.ts'))}
+const child = defaults.spawn(['bun', 'test', './a.test.ts', './b.test.ts'], ${JSON.stringify(dir)})
+const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+process.stdout.write(stdout + '\\n' + stderr)
+process.exit(code)`
+  )
+  const result = await run([process.execPath, entry], dir, { ...process.env, ...agentSession })
+  expect(result.code).toBe(0)
+  // Parse headings the way the gate does (plain locally, ::group:: on Actions).
+  expect(emittedFileOrder(result.output, ['a.test.ts', 'b.test.ts'])).toEqual(['a.test.ts', 'b.test.ts'])
+  expect(result.output).toContain('(pass) first')
+  expect(result.output).toContain('(pass) second')
 }, 30_000)
 
 test('the Core test runner still reports skipped tests from an agent session', async () => {
