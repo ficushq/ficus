@@ -38,6 +38,7 @@ let _capturedOnCancelQueue: (() => void) | undefined
 let _capturedOnDraftChange: ((draft: string) => void) | undefined
 let _capturedSuggestedDelivery: unknown
 let _capturedComposerDraft: { id: number; text: string } | undefined
+let _capturedEditableMessageIdFor: ((userId: string | null | undefined) => string | null) | undefined
 
 // ---------------------------------------------------------------------------
 // Module mocks — must be declared before any lazy imports
@@ -59,6 +60,7 @@ const TestChatView = ({
   onDraftChange,
   suggestedDelivery,
   composerDraft,
+  editableMessageIdFor,
 }: {
   items: RenderItem[]
   onSend: (message: string, imageIds?: string[]) => void | Promise<void>
@@ -74,11 +76,13 @@ const TestChatView = ({
   onDraftChange?: (draft: string) => void
   suggestedDelivery?: unknown
   composerDraft?: { id: number; text: string }
+  editableMessageIdFor?: (userId: string | null | undefined) => string | null
   [key: string]: unknown
 }) => {
   // Record the latest committed props in an effect: render must stay pure.
   useEffect(() => {
     _capturedComposerDraft = composerDraft
+    _capturedEditableMessageIdFor = editableMessageIdFor
     _capturedOnDraftChange = onDraftChange
     _capturedSuggestedDelivery = suggestedDelivery
     _capturedOnSend = onSend
@@ -628,6 +632,60 @@ describe('AgentChat', () => {
       })
     } finally {
       delete _agentStore['dormant-1']
+    }
+  })
+
+  test('offers the latest message for editing only while the agent is live', async () => {
+    const sent: import('@ficus/shared').Message = {
+      id: 'm-mine',
+      agentId: 'edit-1',
+      role: 'human',
+      content: 'my question',
+      pending: false,
+      createdAt: new Date('2026-12-01T12:00:00Z'),
+      metadata: {
+        source: 'user_chat',
+        sender: { userId: 'user-me', name: 'Me' },
+        executionId: 'e1',
+        sessionEntryId: 'entry-1',
+        consumedAt: '2026-12-01T12:00:00.000Z',
+        streamGroupId: 'e1:session:entry-1:0',
+      },
+    }
+    const pencilFor = async (status: string) => {
+      _capturedEditableMessageIdFor = undefined
+      _agentStore['edit-1'] = { id: 'edit-1', terminatedAt: null, status }
+      const dom = await installDom()
+      const mc = makeMockClient()
+      mc.client.agents.getMessages = async () =>
+        ({ messages: [sent], pagination: { hasMore: false, totalCount: 1 } }) as never
+      const { Providers, qc } = makeProviders(mc.client)
+      const { root } = dom.createRoot()
+      await dom.act(async () => {
+        root.render(
+          <Providers>
+            <AgentChat dependencies={{ ChatViewComponent: TestChatView }} agentId="edit-1" />
+          </Providers>
+        )
+      })
+      await waitFor(() => {
+        expect(_capturedItems.some((item) => item.kind === 'persisted')).toBe(true)
+        expect(qc.getQueryData(queryKeys.agents.detail('edit-1'))).toBeDefined()
+      })
+      await flush()
+      const editable = _capturedEditableMessageIdFor?.('user-me')
+      await activeDom!.act(async () => root.unmount())
+      await activeDom!.cleanup()
+      activeDom = undefined
+      return editable
+    }
+    try {
+      expect(await pencilFor('idle')).toBe('m-mine')
+      // A new message wakes a dormant agent; an edit does not, so the pencil is not offered.
+      expect(await pencilFor('dormant')).toBeNull()
+      expect(await pencilFor('terminated')).toBeNull()
+    } finally {
+      delete _agentStore['edit-1']
     }
   })
 

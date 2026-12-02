@@ -5,7 +5,13 @@
  * The server is the authority (`POST /api/agents/:id/messages/:messageId/edit` refuses anything
  * else); these helpers decide only where the edit control is shown.
  */
-import { messageSortAt, type Message, type MessageEditRequest } from '@ficus/shared'
+import {
+  isLiveAgentStatus,
+  messageSortAt,
+  type AgentStatus,
+  type Message,
+  type MessageEditRequest,
+} from '@ficus/shared'
 
 /** Whether an edit replaced `message`. Replaced rows stay stored but are hidden from chat history. */
 export function isReplacedMessage(message: Pick<Message, 'metadata'>): boolean {
@@ -33,14 +39,21 @@ function inReply(message: Pick<Message, 'metadata'>, prefix: string): boolean {
 /**
  * The ID of the message `userId` may edit in this conversation, or null.
  *
+ * Nothing is editable until the agent's status is known, or while the agent is dormant or terminated:
+ * the server refuses an edit then (a new message wakes a dormant agent; an edit does not).
+ *
  * Editable is the latest message the agent has received (queued messages do not count), when the
  * user sent it in this chat, it reached the agent on its own (not in one delivery with other
  * messages), and nothing but the agent's own reply followed it: no other person's message, inbox or
  * monitor delivery, or system notice. `messages` is the loaded history in any order; replaced rows
  * are ignored. Mirrors the server's rules, which decide.
  */
-export function editableMessageId(messages: readonly Message[], userId: string | null | undefined): string | null {
-  if (!userId) return null
+export function editableMessageId(
+  messages: readonly Message[],
+  userId: string | null | undefined,
+  agentStatus: AgentStatus | null | undefined
+): string | null {
+  if (!userId || !agentStatus || !isLiveAgentStatus(agentStatus)) return null
   const visible = messages
     .filter((message) => !isReplacedMessage(message))
     // Chat order: delivered messages sort by when the agent received them.
