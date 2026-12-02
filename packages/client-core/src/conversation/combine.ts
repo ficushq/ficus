@@ -77,11 +77,13 @@ export function groupPersisted(messages: Message[]): PersistedTurn[] {
  * Do saved tool arguments describe the streamed ones? The stream carries the model's raw argument
  * text (for example `{"command": "ls"}`), while the saved row holds the parsed call re-serialized
  * (`{"command":"ls"}`), so complete arguments compare as JSON, not as text. Arguments still
- * streaming (unfinished tools) may be a prefix of the saved ones.
+ * streaming (unfinished tools) may be a prefix of the saved ones. A finished call streamed with no
+ * argument text is a call without arguments (Anthropic sends empty argument text), saved as `{}`.
  */
 function toolArgsMatch(saved: string, streamed: string, unfinished: boolean): boolean {
   if (unfinished ? saved.startsWith(streamed) : saved === streamed) return true
   const canonical = (args: string) => {
+    if (!args.trim()) return '{}'
     try {
       return JSON.stringify(JSON.parse(args))
     } catch {
