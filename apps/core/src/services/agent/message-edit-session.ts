@@ -37,6 +37,8 @@ export type MessageEditSessionResult =
   | 'later-input'
   /** The SDK refused to move the session. */
   | 'cancelled'
+  /** The original never reached the session (stopped first): the edited text is simply delivered. */
+  | 'not-delivered'
 
 /**
  * Rewind `session` for the edited message `messageId`. Call before the edited text is prompted and
@@ -49,14 +51,23 @@ export async function applyMessageEditToSession(
   editOf: NonNullable<MessageMetadata['editOf']>
 ): Promise<MessageEditSessionResult> {
   const branch = session.sessionManager.getBranch()
-  const recorded = branch.some(
-    (entry) =>
-      entry.type === 'custom' &&
-      entry.customType === MESSAGE_EDIT_SESSION_ENTRY &&
-      (entry.data as { messageId?: unknown } | undefined)?.messageId === messageId
-  )
+  // This edit already rewound the session, or the edit it replaces rewound it past the same entry (that
+  // edit was held back by Stop after its rewind, before its text was prompted): the session is in place.
+  const recorded = branch.some((entry) => {
+    if (entry.type !== 'custom' || entry.customType !== MESSAGE_EDIT_SESSION_ENTRY) return false
+    const data = entry.data as { messageId?: unknown; replacedEntryId?: unknown } | undefined
+    return (
+      data?.messageId === messageId ||
+      (data?.messageId === editOf.messageId &&
+        editOf.sessionEntryId !== undefined &&
+        data.replacedEntryId === editOf.sessionEntryId)
+    )
+  })
   if (recorded) return 'already-applied'
-  const index = branch.findIndex((entry) => entry.id === editOf.sessionEntryId)
+  const entryId = editOf.sessionEntryId
+  // The original was stopped before it reached the session, so there is nothing to rewind.
+  if (!entryId) return 'not-delivered'
+  const index = branch.findIndex((entry) => entry.id === entryId)
   const original = branch[index]
   if (!original || original.type !== 'message' || original.message?.role !== 'user') return 'entry-missing'
   // Only the agent's own reply may follow: its assistant messages and tool results, and bookkeeping
@@ -71,12 +82,12 @@ export async function applyMessageEditToSession(
     )
   if (laterInput) return 'later-input'
   // For a user message the SDK moves the leaf to its parent (or the root) and reloads the context.
-  const result = await session.navigateTree(editOf.sessionEntryId)
+  const result = await session.navigateTree(entryId)
   if (result.cancelled) return 'cancelled'
   session.sessionManager.appendCustomEntry(MESSAGE_EDIT_SESSION_ENTRY, {
     messageId,
     replacedMessageId: editOf.messageId,
-    replacedEntryId: editOf.sessionEntryId,
+    replacedEntryId: entryId,
   })
   return 'applied'
 }

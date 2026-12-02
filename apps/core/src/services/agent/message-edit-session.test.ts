@@ -97,6 +97,63 @@ describe('applyMessageEditToSession', () => {
     expect(userTexts(g.requests.at(-1)!)).toEqual(['first question', 'edited question'])
   })
 
+  it('leaves the session alone for a message Stop cut off before it reached the session', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    const before = f.session.sessionManager.getLeafEntry()?.id
+    // No session entry: the original never reached the agent.
+    const result = await applyMessageEditToSession(f.session, 'edited-row', {
+      messageId: 'original-row',
+      executionId: 'execution-1',
+    })
+    expect(result).toBe('not-delivered')
+    expect(f.session.sessionManager.getLeafEntry()?.id).toBe(before)
+    await turn(f, 'edited question', 'edited')
+    // The agent answers the edited text; the original was never in its context.
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'edited question'])
+  })
+
+  it('rewinds for a second edit when Stop held the first back before it ran', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const originalEntry = userEntryId(f, 'typo')
+    // The first edit's turn was stopped before it claimed its message: the session was never rewound.
+    // The second edit carries the first edit's session entry.
+    const carried = { messageId: 'first-edit-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('applied')
+    await turn(f, 'fixed question, again', 'fixed')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
+  it('leaves the session alone for a second edit when the first already rewound it', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const originalEntry = userEntryId(f, 'typo')
+    // The first edit's run rewound the session, then Stop released its claim before prompting.
+    const first = { messageId: 'original-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'first-edit-row', first)).toBe('applied')
+    const carried = { messageId: 'first-edit-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('already-applied')
+    await turn(f, 'fixed question, again', 'fixed')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
+  it('rewinds again when an edit that reached the agent is edited', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const first = { messageId: 'original-row', sessionEntryId: userEntryId(f, 'typo'), executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'first-edit-row', first)).toBe('applied')
+    await turn(f, 'fixed question', 'fixed')
+    // The first edit was delivered and answered: its own entry is what the second edit replaces.
+    const second = { messageId: 'first-edit-row', sessionEntryId: userEntryId(f, 'fixed'), executionId: 'execution-2' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', second)).toBe('applied')
+    await turn(f, 'fixed question, again', 'again')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
   it('rewinds to the root when the original was the first message', async () => {
     const f = await fixture()
     await turn(f, 'original question', 'original')

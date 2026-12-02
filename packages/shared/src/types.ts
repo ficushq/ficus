@@ -270,8 +270,9 @@ export interface MessageMetadata {
   /**
    * Server-owned, on an edited message: the message it replaces and where that message entered the
    * agent's session. The runner rewinds the session to just before that entry before delivering it.
+   * No `sessionEntryId` means the original was stopped before it reached the session: nothing to rewind.
    */
-  editOf?: { messageId: string; sessionEntryId: string; executionId: string }
+  editOf?: { messageId: string; sessionEntryId?: string; executionId: string }
   /** Server-owned claim while an edit of this message is being applied; a second edit is refused. */
   editInProgress?: { token: string; startedAt: string }
 }
@@ -390,6 +391,12 @@ export interface SessionUsage {
 export interface Message {
   /** Chat presentation: an intervention waiting for consumption; derived on API reads. */
   queued?: boolean
+  /**
+   * Derived on API reads: this pending row is the opening message of a turn that ended before the
+   * message reached the agent (Stop held it back). It is still the latest message, and can be edited
+   * unless other queued input is ahead of it (`queuedBefore`), which would reach the agent first.
+   */
+  heldBack?: { queuedBefore: boolean }
   id: string
   agentId: string
   role: MessageRole

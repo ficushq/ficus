@@ -7,6 +7,7 @@ import { resolveWorkspaceLayout } from '../../services/sandbox/workspace-layout'
 import { messageTextForModel } from '../../services/chat/message-context'
 import { readSessionDeliveryReceipts } from '../../services/agent/session-delivery-receipts'
 import { applyMessageEditToSession } from '../../services/agent/message-edit-session'
+import { sessionDeliveryStreamGroup } from '../../services/agent/pending-delivery'
 import { existsSync, readFileSync } from 'fs'
 import { markExecutionStartupFailure } from '../../services/execution/startup-retry'
 import { join, resolve } from 'path'
@@ -1299,13 +1300,13 @@ export abstract class AgentRunner {
     response = this.persistence.lastAssistant()?.response ?? response
     metadata = this.persistence.lastAssistant()?.metadata ?? metadata
 
-    await this.reconcileTerminatingDeliveries()
+    const recovered = await this.reconcileTerminatingDeliveries()
     if (!removeSessionIfCurrent(this.agent.id, this.session)) return
     await this.agent.recordMessage({
       role: 'assistant',
       content: '[System] Agent was interrupted.',
       // Ties the notice to the reply it cut off, so an edit of that turn's message replaces it too.
-      metadata: { systemMessageKey: `interrupted:${this.persistence.currentStreamGroupId}` },
+      metadata: { systemMessageKey: `interrupted:${this.interruptedReplyGroup(recovered)}` },
     })
     this.buffer.push({
       type: 'done',
@@ -1584,14 +1585,35 @@ export abstract class AgentRunner {
     return { imageIds, images }
   }
 
-  private async reconcileTerminatingDeliveries(): Promise<void> {
+  /**
+   * Settle this run's claimed deliveries against the session file. Returns the messages acknowledged
+   * only now: the session holds them, but the stop landed before the runner recorded their entry.
+   */
+  private async reconcileTerminatingDeliveries(): Promise<Message[]> {
     await this.interventionQueue.close()
     await this.persistence.waitForAll()
-    if (!this.session) return
-    await this.agent.reconcileSessionDeliveries(
-      (ids) => readSessionDeliveryReceipts(this.session.pi.sessionManager.getSessionFile(), ids),
-      this.deliveryOwner.generation
+    if (!this.session) return []
+    return (
+      (await this.agent.reconcileSessionDeliveries(
+        (ids) => readSessionDeliveryReceipts(this.session.pi.sessionManager.getSessionFile(), ids),
+        this.deliveryOwner.generation
+      )) ?? []
     )
+  }
+
+  /**
+   * The reply group the stop cut off. A message whose session entry was acknowledged only while
+   * stopping is the newest input in the session, so the notice belongs to its (empty) reply, keyed
+   * like any delivered turn; otherwise it is the group the runner is writing. Either way it starts with
+   * this execution's ID, which ties it to the turn even when nothing reached the session.
+   */
+  private interruptedReplyGroup(recovered: readonly Message[]): string {
+    // Recovered rows come in session order: the last is the newest input the session holds.
+    const newest = recovered
+      .filter((message) => message.metadata?.executionId === this.execution.id && message.metadata.sessionEntryId)
+      .at(-1)
+    const entryId = newest?.metadata?.sessionEntryId
+    return entryId ? sessionDeliveryStreamGroup(this.execution.id, entryId) : this.persistence.currentStreamGroupId
   }
 
   /**
@@ -1627,7 +1649,11 @@ export abstract class AgentRunner {
   private async applyMessageEdit(messageId: string, editOf: NonNullable<MessageMetadata['editOf']>): Promise<void> {
     try {
       const result = await applyMessageEditToSession(this.session.pi, messageId, editOf)
-      if (result === 'applied' || result === 'already-applied')
+      if (result === 'not-delivered')
+        log.info(
+          `Execution ${this.execution.id} delivers edited message ${messageId} in place of one stopped before delivery`
+        )
+      else if (result === 'applied' || result === 'already-applied')
         log.info(`Execution ${this.execution.id} rewound the session for edited message ${messageId} (${result})`)
       else
         log.warn(

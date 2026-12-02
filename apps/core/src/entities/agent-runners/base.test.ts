@@ -403,7 +403,7 @@ describe('AgentRunner (base class)', () => {
     getSessionSpy = spyOn(sessionState, 'getSession').mockImplementation(() =>
       sessionState.isSessionActive(agent.id) ? ({ session: mockSession } as any) : undefined
     )
-    reconcileDeliveriesSpy = spyOn(agent, 'reconcileSessionDeliveries').mockResolvedValue()
+    reconcileDeliveriesSpy = spyOn(agent, 'reconcileSessionDeliveries').mockResolvedValue([])
     confirmDeliverySpy = spyOn(agent, 'confirmSessionDelivery').mockResolvedValue([])
 
     // Mock agent messages methods
@@ -2227,6 +2227,39 @@ describe('AgentRunner (base class)', () => {
       // Verify final state
       expect(execution.status).toBe('stopped')
       expect(agent.status).toBe('idle')
+    })
+
+    it('keys the interrupt notice to the reply group it cut off', async () => {
+      ;(execution as any)._nextStatus = 'stopping'
+      await runner.run()
+      mockSession.pi.simulateNormalEnd('')
+      await new Promise((r) => setTimeout(r, 50))
+      const notice = recordMessageSpy.mock.calls.find((c: any) => c[0].content === '[System] Agent was interrupted.')
+      // Nothing reached the session in this run: the runner's own group, which names the execution.
+      expect(notice?.[0].metadata.systemMessageKey).toStartWith(`interrupted:${execution.id}:`)
+      expect(notice?.[0].metadata.systemMessageKey).not.toContain(':session:')
+    })
+
+    it('keys the interrupt notice to a message the stop found in the session file', async () => {
+      // The message reached the session, but the stop landed before the runner recorded its entry:
+      // settling the deliveries acknowledges it from the session file.
+      const recovered = {
+        id: 'late-message',
+        agentId: agent.id,
+        role: 'human',
+        content: 'typo question',
+        pending: false,
+        createdAt: new Date(),
+        metadata: { executionId: execution.id, sessionEntryId: 'late-entry', consumedAt: new Date().toISOString() },
+      } as Message
+      reconcileDeliveriesSpy.mockResolvedValue([recovered])
+      ;(execution as any)._nextStatus = 'stopping'
+      await runner.run()
+      mockSession.pi.simulateNormalEnd('')
+      await new Promise((r) => setTimeout(r, 50))
+      const notice = recordMessageSpy.mock.calls.find((c: any) => c[0].content === '[System] Agent was interrupted.')
+      // The same group an edit of that message replaces: `<execution>:session:<entry>:`.
+      expect(notice?.[0].metadata.systemMessageKey).toBe(`interrupted:${execution.id}:session:late-entry:0`)
     })
 
     it('skips onComplete when stopping', async () => {

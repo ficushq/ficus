@@ -1,6 +1,8 @@
 // An agent chat with made-up messages where the signed-in person's latest message can be edited.
 // The checker (check-message-edit.ts) hovers it, clicks its pencil and cancels. `?edit=0` renders the
 // chat without an edit handler, as it was before editing existed; window.savedEdits lists saved edits.
+// `?stopped=1` renders the latest message as one Stop held back before it reached the agent: still
+// queued, after the interrupted notice, and editable.
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -19,6 +21,7 @@ declare global {
 const params = new URLSearchParams(location.search)
 if (params.get('appearance') === 'dark') document.documentElement.classList.add('dark')
 const editable = params.get('edit') !== '0'
+const stopped = params.get('stopped') === '1'
 window.savedEdits = []
 
 const me = { userId: 'user-fixture', name: 'Noah' }
@@ -37,7 +40,8 @@ const lines: Array<[Message['role'], string, MessageMetadata | null]> = [
     null,
   ],
 ]
-const items: RenderItem[] = lines.map(([role, content, metadata], index) => {
+const shown = stopped ? lines.slice(0, 2) : lines
+const persisted: RenderItem[] = shown.map(([role, content, metadata], index) => {
   const message: Message = {
     id: `m${index}`,
     agentId: 'agent-fixture',
@@ -49,6 +53,31 @@ const items: RenderItem[] = lines.map(([role, content, metadata], index) => {
   }
   return { kind: 'persisted', id: message.id, message, mergedFrom: [message], blocks: [] }
 })
+const notice: Message = {
+  id: 'm-notice',
+  agentId: 'agent-fixture',
+  role: 'assistant',
+  content: '[System] Agent was interrupted.',
+  metadata: { systemMessageKey: 'interrupted:exec-m2:run:1' },
+  pending: false,
+  createdAt: new Date(start + 3 * 60_000),
+}
+const items: RenderItem[] = stopped
+  ? [
+      ...persisted,
+      { kind: 'persisted', id: notice.id, message: notice, mergedFrom: [notice], blocks: [] },
+      {
+        kind: 'pending',
+        id: 'm2',
+        messageId: 'm2',
+        content: lines[2]![1],
+        deliveryMode: 'steer',
+        status: 'queued',
+        queued: true,
+        metadata: { ...lines[2]![2], executionId: 'exec-m2', deliveryMode: 'steer' },
+      },
+    ]
+  : persisted
 
 function Fixture() {
   return (

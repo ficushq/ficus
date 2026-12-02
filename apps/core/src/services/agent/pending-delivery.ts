@@ -165,12 +165,14 @@ export type SessionDeliveryReceipts =
  * context view. A reader receives only IDs that still need recovery; it must
  * search the full history, not just the compacted branch.
  * Legacy claims have no durable identity; conservatively release them, never guess an ack.
+ * Returns the messages acknowledged from the session file (the session holds them, but no live
+ * event recorded them), in session order, so a stopping runner can tie its notice to the newest entry.
  */
 export async function reconcileSessionDeliveries(
   agentId: string,
   receipts: SessionDeliveryReceipts,
   generation?: string
-): Promise<void> {
+): Promise<Message[]> {
   const claimed = await db
     .select({
       id: messages.id,
@@ -204,11 +206,12 @@ export async function reconcileSessionDeliveries(
       .filter((e) => e.type === 'message' && e.message?.role === 'user' && e.deliveryId)
       .map((e) => [e.deliveryId!, e.id])
   )
+  const acknowledged: Message[] = []
   for (const row of owned) {
     const { claim } = row
     const entryId = claim && persisted.get(claim.id)
     if (claim && entryId) {
-      await acknowledgeSessionDelivery(
+      const confirmed = await acknowledgeSessionDelivery(
         agentId,
         claim.id,
         claim,
@@ -219,6 +222,7 @@ export async function reconcileSessionDeliveries(
         },
         true
       )
+      acknowledged.push(...confirmed)
     } else {
       if (!row.injectedAt) continue // Already released and no append witness: leave available.
       // New claims have a unique token fence; legacy claims need the lossless DB
@@ -245,6 +249,12 @@ export async function reconcileSessionDeliveries(
       if (updated[0]) eventEmitter.emit('message.updated', messageEventData(mapMessage(updated[0])))
     }
   }
+  // In session order, so the last one is the newest input the session holds.
+  const position = new Map(entries.map((entry, index) => [entry.id, index]))
+  return acknowledged.sort(
+    (a, b) =>
+      (position.get(a.metadata?.sessionEntryId ?? '') ?? -1) - (position.get(b.metadata?.sessionEntryId ?? '') ?? -1)
+  )
 }
 
 /**
