@@ -165,6 +165,7 @@ const publish = (file, result) => {
 // non-dumpable session helpers (including the per-user systemd manager) that
 // hide them even from their own user, and
 // rootless container processes (nested PID namespace), which Docker covers.
+// Zombies are skipped: they hold no files.
 const gone = (error) => error && (error.code === 'ENOENT' || error.code === 'ESRCH');
 const otherProcesses = () => {
   if (process.platform !== 'linux') fail('The process table is unavailable, so a live runner cannot be ruled out');
@@ -215,8 +216,12 @@ const treeUser = (roots) => {
             if (comm === 'systemd' && fs.readFileSync(proc + '/cmdline', 'utf8').split('\0').includes('--user')) return false;
             // Rootless container processes share this uid but live in a nested PID
             // namespace; their open files are hidden. The Docker mount check covers them.
-            const nested = /^NSpid:\s*(.*)$/m.exec(fs.readFileSync(proc + '/status', 'utf8'));
+            const status = fs.readFileSync(proc + '/status', 'utf8');
+            const nested = /^NSpid:\s*(.*)$/m.exec(status);
             if (nested && nested[1].trim().split(/\s+/).length > 1) return false;
+            // A zombie has exited and holds no files or directories. dash leaves
+            // one behind for this script's own here-document writer.
+            if (/^State:\s*Z/m.test(status)) return false;
           } catch (inner) { if (gone(inner)) return false; }
           if (attempt < 10) { Bun.sleepSync(100); continue; }
         }

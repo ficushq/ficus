@@ -1240,6 +1240,15 @@ exit 2
     expect(await realpath(quarantine).catch(() => 'missing')).toBe('missing')
   })
 
+  test.skipIf(!Bun.which('dash'))(
+    'settles when dash runs the runner and leaves a zombie here-document writer',
+    async () => {
+      const input = await partialRemoval('none')
+      const viaDash = (args: string[]) => withDocker(args[0] === 'sh' ? [Bun.which('dash')!, ...args.slice(1)] : args)
+      expect(await runtime.reconcileWorktreeRemoval(viaDash, input)).toMatchObject({ status: 'succeeded' })
+    }
+  )
+
   test('a live process using the leftovers keeps them fenced', async () => {
     const input = await partialRemoval('failed')
     const user = Bun.spawn(['sleep', '60'], { cwd: join(ownership.worktree, 'node_modules/pkg') })
