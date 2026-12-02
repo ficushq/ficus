@@ -223,14 +223,17 @@ describe('FeedPage', () => {
     }
     // From sm up the padding is 12px. Below sm the header hangs its chevron into the page padding, like the
     // other collapsible Feed sections, and keeps 4px of padding inside the highlight.
-    const padded = /class="[^"]*(?<!:)-ml-3\b[^"]*\bpl-1\b[^"]*\bpr-3\b[^"]*\bsm:ml-0\b[^"]*\bsm:pl-3\b/
+    const expectPadded = (tag: string) => {
+      const classes = (/class="([^"]*)"/.exec(tag)?.[1] ?? '').split(/\s+/)
+      for (const token of ['-ml-3', 'pl-1', 'pr-3', 'sm:ml-0', 'sm:pl-3']) expect(classes).toContain(token)
+    }
     pendingActions = [action()]
-    expect(headerTag(renderFeedPage(), 'summary')).toMatch(padded)
+    expectPadded(headerTag(renderFeedPage(), 'summary'))
 
     pendingActions = []
     const caughtUp = headerTag(renderFeedPage(), 'button')
     expect(caughtUp).toContain('disabled')
-    expect(caughtUp).toMatch(padded)
+    expectPadded(caughtUp)
   })
 
   test('shows the Needs you loading state before the initial result resolves', () => {
