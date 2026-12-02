@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -9,6 +9,7 @@ import {
   verifyBigbrainArtifact,
   type BuildRunner,
 } from './artifact'
+import { ArtifactBuildError, BuildCommandError, formatBuildFailure } from './build-failure'
 import { MANAGED_BIGBRAIN_UPSTREAM_COMMIT as pin } from '@ficus/shared/managed-bigbrain'
 
 const roots: string[] = []
@@ -112,6 +113,182 @@ test('prepares frozen native dependencies from the verified artifact source befo
   await prepareBigbrainNativeSmoke({ artifactDir: f.output, outDir: prepared, run: f.run })
   expect(await readFile(join(prepared, 'bun.lock'), 'utf8')).toBe('locked-dependencies')
   expect(f.calls.filter((argv) => argv[0] === 'bun' && argv[1] === 'install')).toHaveLength(2)
+})
+
+const PREPARE_HEADING = 'Native BigBrain fixture preparation failed'
+async function prepareFailure(options: Parameters<typeof prepareBigbrainNativeSmoke>[0]): Promise<ArtifactBuildError> {
+  try {
+    await prepareBigbrainNativeSmoke(options)
+  } catch (error) {
+    expect(error).toBeInstanceOf(ArtifactBuildError)
+    return error as ArtifactBuildError
+  }
+  throw new Error('expected preparation to fail')
+}
+const gone = async (path: string) =>
+  lstat(path).then(
+    () => false,
+    () => true
+  )
+
+test('a failing tar reports its stage, command, exit code and stderr, and removes the partial output', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const prepared = join(f.root, 'native')
+  const calls: string[][] = []
+  const run: BuildRunner = async (argv, cwd) => {
+    calls.push(argv)
+    if (argv[0] !== 'tar') return f.run(argv, cwd)
+    await writeFile(join(cwd, 'half-extracted'), 'x')
+    return {
+      code: 2,
+      stdout: '',
+      stderr: 'tar: source.tar: Cannot read: Input/output error\ntar: Error is not recoverable',
+    }
+  }
+  const error = await prepareFailure({ artifactDir: f.output, outDir: prepared, run })
+  expect(error.stage).toBe('extract-upstream-source')
+  expect(error.cause).toBeInstanceOf(BuildCommandError)
+  expect(formatBuildFailure(error, {}, PREPARE_HEADING)).toBe(
+    [
+      PREPARE_HEADING,
+      '  stage: extract-upstream-source',
+      `  error: command exited with code 2: tar -xf ${join(f.output, 'source.tar')}`,
+      `  command: tar -xf ${join(f.output, 'source.tar')}`,
+      '  exit code: 2',
+      '  stderr (last 20 lines):',
+      '    tar: source.tar: Cannot read: Input/output error',
+      '    tar: Error is not recoverable',
+    ].join('\n')
+  )
+  // Nothing installed after a failed extraction, and the half-prepared directory is gone.
+  expect(calls.some((argv) => argv.includes('install'))).toBe(false)
+  expect(await gone(prepared)).toBe(true)
+})
+
+test('a failing bun install reports its stderr tail, so a registry outage is visible without a rerun', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const prepared = join(f.root, 'native')
+  const stderr = [
+    ...Array.from({ length: 25 }, (_, i) => `Resolving dependency ${i}`),
+    'error: GET https://registry.npmjs.org/zod - 503',
+    'error: zod@3.25.76 failed to resolve',
+  ].join('\n')
+  const run: BuildRunner = async (argv, cwd) =>
+    argv[0] === 'bun' && argv[1] === 'install' ? { code: 1, stdout: '', stderr } : f.run(argv, cwd)
+  const error = await prepareFailure({ artifactDir: f.output, outDir: prepared, run })
+  expect(error.stage).toBe('install-upstream-dependencies')
+  const report = formatBuildFailure(error, {}, PREPARE_HEADING)
+  expect(report).toStartWith(`${PREPARE_HEADING}\n  stage: install-upstream-dependencies\n`)
+  expect(report).toContain('command: bun install --frozen-lockfile --ignore-scripts')
+  expect(report).toContain('exit code: 1')
+  expect(report).toContain('error: GET https://registry.npmjs.org/zod - 503')
+  // Bounded: only the last 20 stderr lines.
+  expect(report).toContain('Resolving dependency 24')
+  expect(report).toContain('Resolving dependency 7')
+  expect(report).not.toContain('Resolving dependency 6\n')
+  expect(await gone(prepared)).toBe(true)
+})
+
+test('a hung bun install and a thrown runner error keep their cause and stage', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const prepared = join(f.root, 'native')
+  const run: BuildRunner = async (argv, cwd) => {
+    if (argv[1] !== 'install') return f.run(argv, cwd)
+    throw new BuildCommandError({
+      command: argv,
+      exitCode: null,
+      signal: 'SIGKILL',
+      stderr: 'Resolving dependencies',
+      reason: 'timed out after 300s and was killed',
+    })
+  }
+  const error = await prepareFailure({ artifactDir: f.output, outDir: prepared, run })
+  const report = formatBuildFailure(error, {}, PREPARE_HEADING)
+  expect(report).toContain('stage: install-upstream-dependencies')
+  expect(report).toContain('error: command timed out after 300s and was killed: bun install')
+  expect(report).toContain('exit code: none (SIGKILL)')
+  expect(await gone(prepared)).toBe(true)
+})
+
+test('a lockfile that changed during install and an invalid artifact name their stage', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const prepared = join(f.root, 'native')
+  const run: BuildRunner = async (argv, cwd) => {
+    const result = await f.run(argv, cwd)
+    if (argv[1] === 'install') await writeFile(join(cwd, 'bun.lock'), 'drifted')
+    return result
+  }
+  const drift = await prepareFailure({ artifactDir: f.output, outDir: prepared, run })
+  expect(formatBuildFailure(drift, {}, PREPARE_HEADING)).toBe(
+    `${PREPARE_HEADING}\n  stage: verify-installed-lockfile\n  error: artifact_invalid: installed bun.lock does not match the artifact upstream-bun.lock`
+  )
+  expect(await gone(prepared)).toBe(true)
+
+  const missing = await prepareFailure({ artifactDir: join(f.root, 'missing'), outDir: prepared, run: f.run })
+  expect(formatBuildFailure(missing, {}, PREPARE_HEADING)).toBe(
+    `${PREPARE_HEADING}\n  stage: verify-artifact\n  error: artifact_invalid`
+  )
+})
+
+test('an existing output directory is refused and left in place', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const prepared = join(f.root, 'native')
+  await mkdir(prepared)
+  await writeFile(join(prepared, 'keep'), 'mine')
+  const error = await prepareFailure({ artifactDir: f.output, outDir: prepared, run: f.run })
+  expect(error.stage).toBe('create-output')
+  expect(formatBuildFailure(error, {}, PREPARE_HEADING)).toContain('EEXIST')
+  expect(await readFile(join(prepared, 'keep'), 'utf8')).toBe('mine')
+})
+
+test('credentials in a failing install command output are redacted from the preparation report', async () => {
+  const f = await fixture()
+  await buildBigbrainArtifact({ outDir: f.output, bunVersion: '1.4.2', run: f.run })
+  const npmToken = 'npm_' + 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'
+  const envSecret = 'registry-secret-' + 'value-0123456789'
+  const stderr = [
+    `error: GET https://ci:${envSecret}@registry.example.com/zod - 401`,
+    `//registry.npmjs.org/:_authToken=${npmToken}`,
+    `NPM_TOKEN=${npmToken}`,
+    `leaked raw ${envSecret} value`,
+  ].join('\n')
+  const run: BuildRunner = async (argv, cwd) =>
+    argv[1] === 'install' ? { code: 1, stdout: '', stderr } : f.run(argv, cwd)
+  const error = await prepareFailure({ artifactDir: f.output, outDir: join(f.root, 'native'), run })
+  const report = formatBuildFailure(error, { NPM_CONFIG_PASSWORD: envSecret, PATH: '/usr/bin' }, PREPARE_HEADING)
+  expect(report).not.toContain(npmToken)
+  expect(report).not.toContain(envSecret)
+  expect(report).toContain('https://***@registry.example.com/zod - 401')
+  expect(report).toContain('NPM_TOKEN=***')
+  expect(report).toContain('leaked raw *** value')
+  expect(report).toContain('exit code: 1')
+  expect(report).not.toContain('/usr/bin')
+})
+
+test('the preparation script exits non-zero and prints the reason', async () => {
+  const bogus = Bun.spawn([process.execPath, join(import.meta.dir, 'prepare-native-smoke.ts')], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+  })
+  const [usage, usageCode] = await Promise.all([new Response(bogus.stderr).text(), bogus.exited])
+  expect(usageCode).toBe(1)
+  expect(usage).toContain(PREPARE_HEADING)
+  expect(usage).toContain('error: invalid_request: usage: prepare-native-smoke.ts <artifact-dir> <out-dir>')
+
+  const root = await mkdtemp(join(tmpdir(), 'ficus-bigbrain-prepare-'))
+  roots.push(root)
+  const child = Bun.spawn(
+    [process.execPath, join(import.meta.dir, 'prepare-native-smoke.ts'), join(root, 'missing'), join(root, 'out')],
+    { stdout: 'pipe', stderr: 'pipe' }
+  )
+  const [stderr, code] = await Promise.all([new Response(child.stderr).text(), child.exited])
+  expect(code).toBe(1)
+  expect(stderr).toBe(`${PREPARE_HEADING}\n  stage: verify-artifact\n  error: artifact_invalid\n`)
 })
 
 test('refuses a changed upstream revision before installation/build', async () => {

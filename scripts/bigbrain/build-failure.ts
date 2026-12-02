@@ -1,6 +1,7 @@
-/** Builder-only failure reporting for scripts/bigbrain/build-artifact.ts (CI and release assembly, never a
- * tenant host). It says which stage and command failed, the exit code and the tail of the command's stderr,
- * with credentials redacted. It never prints the environment. */
+/** Builder-only failure reporting for scripts/bigbrain/build-artifact.ts and
+ * scripts/bigbrain/prepare-native-smoke.ts (CI and release assembly, never a tenant host). It says which
+ * stage and command failed, the exit code and the tail of the command's stderr, with credentials redacted.
+ * It never prints the environment. */
 
 /** A build subprocess that failed: non-zero exit, timeout or output overflow. */
 export class BuildCommandError extends Error {
@@ -94,9 +95,13 @@ const indent = (text: string) =>
     .map((line) => `    ${line}`)
     .join('\n')
 
-/** Human-readable, redacted report of a build failure and its cause chain. */
-export function formatBuildFailure(error: unknown, env: Record<string, string | undefined> = process.env): string {
-  const lines = ['BigBrain artifact build failed']
+/** Human-readable, redacted report of a build failure and its cause chain, under the given heading. */
+export function formatBuildFailure(
+  error: unknown,
+  env: Record<string, string | undefined> = process.env,
+  heading = 'BigBrain artifact build failed'
+): string {
+  const lines = [heading]
   const seen = new Set<unknown>()
   let printed = 0
   let current: unknown = error
