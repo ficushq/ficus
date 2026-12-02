@@ -607,6 +607,11 @@ export async function recordRecoveryFailure(
      * outcome is unknown; it is never replay-safe, so it is not startupOnly.
      */
     retryResumedRun?: ResumedRunObligations
+    /**
+     * Open the visible hold now instead of waking a retry: the startup already
+     * outlasted its own retry schedule for a condition someone has to act on.
+     */
+    holdNow?: boolean
   }
 ): Promise<RecoveryRecord> {
   const requestValidation = input.error instanceof ProviderRequestValidationError
@@ -692,7 +697,13 @@ export async function recordRecoveryFailure(
             restart
               ? { kind: 'restart' }
               : {
-                  kind: requestValidation ? 'request-validation' : requeueLimit ? 'requeue-limit' : 'unknown',
+                  kind: requestValidation
+                    ? 'request-validation'
+                    : requeueLimit
+                      ? 'requeue-limit'
+                      : input.holdNow
+                        ? 'startup-hold'
+                        : 'unknown',
                   error: error!,
                 },
             await databaseNow(tx)

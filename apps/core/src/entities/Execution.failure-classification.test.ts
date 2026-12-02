@@ -114,19 +114,27 @@ describe('Execution failure classification persistence', () => {
     const events: Array<Record<string, unknown>> = []
     const unsub = eventEmitter.on('execution.failed', (data) => events.push(data as Record<string, unknown>))
     const refusal = { failureClass: 'platform_pre_tool_refusal', failureReason: 'phase_sandbox-ensure' } as const
+    // An admission refusal is a platform refusal recovery does not take.
+    const admission = { failureClass: 'platform_pre_tool_refusal', failureReason: 'admission_lease_lost' } as const
     try {
-      const explained = await testAgent.queueExecution({})
-      await explained.start()
-      await explained.fail('Sandbox setup failed in phase sandbox-ensure: busy port', undefined, refusal, {
-        explained: true,
-      })
+      const notCounted = await testAgent.queueExecution({})
+      await notCounted.start()
+      await notCounted.fail('Admission lease lost', undefined, admission)
       const counted = await testAgent.queueExecution({})
       await counted.start()
       await counted.fail('Sandbox setup failed in phase sandbox-ensure: timeout', undefined, refusal)
+      const held = await testAgent.queueExecution({})
+      await held.start()
+      await held.fail('Sandbox setup failed in phase sandbox-ensure: busy port', undefined, refusal, {
+        startupRetryExhausted: 'recovery-hold',
+      })
       expect(events).toEqual([
-        expect.objectContaining({ executionId: explained.id, ...refusal, recoveryCounted: false }),
+        expect.objectContaining({ executionId: notCounted.id, ...admission, recoveryCounted: false }),
         expect.objectContaining({ executionId: counted.id, ...refusal, recoveryCounted: true }),
+        expect.objectContaining({ executionId: held.id, ...refusal, recoveryCounted: true, recoveryHold: true }),
       ])
+      expect(events[0]).not.toHaveProperty('recoveryHold')
+      expect(events[1]).not.toHaveProperty('recoveryHold')
     } finally {
       unsub()
       await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, testAgent.id))

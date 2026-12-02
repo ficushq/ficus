@@ -49,6 +49,8 @@ import {
   startupRetryCode,
   startupRetryNotice,
   startupRetryDelays,
+  startupRetryExhaustion,
+  type StartupRetryExhaustion,
   isExecutionStartupFailure,
   capacityWaitDelay,
   capacityRefusalDetails,
@@ -173,6 +175,8 @@ export type TransitionOutcome =
        * the reason code. Absent from other failure sites.
        */
       recoveryCounted?: boolean
+      /** Whether that recovery opens its visible hold at once instead of waking a retry. */
+      recoveryHold?: boolean
     }
   | { kind: 'stopped' }
   | { kind: 'force-stopped'; reason?: string }
@@ -1016,6 +1020,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             ...(outcome.kind === 'failed' && outcome.recoveryCounted !== undefined
               ? { recoveryCounted: outcome.recoveryCounted }
               : {}),
+            ...(outcome.kind === 'failed' && outcome.recoveryHold ? { recoveryHold: true } : {}),
           }
         )
       } else if (outcome.kind === 'stopped' || outcome.kind === 'sandbox-recovery-cancelled') {
@@ -1123,7 +1128,12 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     failure?: ExecutionFailure,
     recovery?: {
       safeStartupRetry?: boolean
-      explained?: boolean
+      /**
+       * A startup retry code that used up its own schedule, and what recovery
+       * does about it (services/execution/startup-retry.ts). Always counted,
+       * so the stream never sits admitted and idle.
+       */
+      startupRetryExhausted?: StartupRetryExhaustion
       cause?: unknown
       /** The held recovery that refused this run at pickup, so a stranded notice links and routes by it. */
       heldRecord?: import('../services/recovery/store').RecoveryRecord
@@ -1140,7 +1150,11 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
       await import('../services/recovery/executions')
     // Decided before the terminal write so execution.failed can say whether
     // recovery takes this failure; it depends only on inputs known here.
-    const counted = requestValidation || (!recovery?.explained && isUnexplainedExecutionFailure(error, failure, cause))
+    const counted =
+      requestValidation ||
+      recovery?.startupRetryExhausted !== undefined ||
+      isUnexplainedExecutionFailure(error, failure, cause)
+    const holdNow = recovery?.startupRetryExhausted === 'recovery-hold'
     const terminalized = await this.transitionTo(
       {
         kind: 'failed',
@@ -1149,6 +1163,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         ...(cause !== undefined ? { cause } : {}),
         // Classified failures only: an unclassified failure keeps the legacy event shape.
         ...(failure ? { recoveryCounted: counted } : {}),
+        ...(failure && holdNow ? { recoveryHold: true } : {}),
       },
       { admissionLease }
     )
@@ -1174,6 +1189,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             invocationId: `${this.id}:${attemptIdentity}`,
             error: requestValidation ? new ProviderRequestValidationError() : new Error(error),
             ...(!requestValidation ? retry : {}),
+            ...(holdNow ? { holdNow: true } : {}),
           }
         ).catch((accountingError) => {
           log.error('Unable to persist execution recovery outcome', accountingError)
@@ -1695,18 +1711,13 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
 
         // Commit the fenced failure before presenting it. A stop can win between
         // the read above and this CAS; in that case close only this old stream.
-        // Exhausting the provision-backoff waits means repeated physical
-        // failures kept renewing the window: count it like any unexplained
-        // startup failure (bounded budget plus a retry wake) rather than
-        // terminalizing silently as an explained wait. Exhausted SSH-timeout
-        // retries are counted the same way: the host stayed unresponsive, and
-        // the recovery budget either wakes one more bounded retry or opens a
-        // visible recovery hold, so the stream never sits admitted and idle.
+        // A startup retry code that used up its schedule is always handed to
+        // execution recovery, never terminalized silently: per code, recovery
+        // either wakes a bounded retry of the retained request (a visible hold
+        // once its budget is spent) or opens the visible hold at once, so the
+        // stream never sits admitted and idle (startupRetryExhaustion).
         const retryCode = startupRetryCode(err)
-        const unexplainedStartup =
-          !retryCode ||
-          retryCode === SANDBOX_PROVISION_BACKOFF_RETRY_CODE ||
-          retryCode === SANDBOX_SSH_TIMEOUT_RETRY_CODE
+        const exhaustion = startupFailure && retryCode ? startupRetryExhaustion(retryCode) : undefined
         const setupFailure = classifySetupFailure(err)
         // Record where setup stopped and the redacted cause chain, not only the
         // innermost message, so the next platform refusal is diagnosable.
@@ -1714,8 +1725,8 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         if (setupFailure.failureReason.startsWith('phase_') && phase && retryCode !== 'machine_capacity')
           errorMsg = describeSetupPhaseFailure(phase, err)
         const terminalized = await this.fail(errorMsg, admissionLease, setupFailure, {
-          safeStartupRetry: startupFailure && unexplainedStartup,
-          explained: startupFailure && !unexplainedStartup,
+          safeStartupRetry: startupFailure,
+          ...(exhaustion ? { startupRetryExhausted: exhaustion } : {}),
           cause: err,
         })
         if (admissionLease && !terminalized) {
