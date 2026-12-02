@@ -279,27 +279,30 @@ test('restart seals a persisted claim after a crash before dispatch without dele
   expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
 })
 
-test('an interrupted active operation is never taken over while a process holds it, then settles from proof', async () => {
-  const input = await claimWorktreeCleanup(streamId, {
-    generation: (await job()).generation,
-    ownership,
-    head,
-    metadata,
-  })
-  await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input!.operationId), { recursive: true })
-  const holder = Bun.spawn(['sh', '-c', 'sleep 60; true', 'holder', input!.operationId])
-  try {
+test.skipIf(process.platform !== 'linux')(
+  'an interrupted active operation is never taken over while a process holds it, then settles from proof',
+  async () => {
+    const input = await claimWorktreeCleanup(streamId, {
+      generation: (await job()).generation,
+      ownership,
+      head,
+      metadata,
+    })
+    await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input!.operationId), { recursive: true })
+    const holder = Bun.spawn(['sh', '-c', 'sleep 60; true', 'holder', input!.operationId])
+    try {
+      await processJob()
+      expect((await job()).status).toBe('removing')
+    } finally {
+      holder.kill()
+      await holder.exited
+    }
     await processJob()
-    expect((await job()).status).toBe('removing')
-  } finally {
-    holder.kill()
-    await holder.exited
+    // The runner never reached Git: the intact, registered tree is retained, not removed.
+    expect(await job()).toMatchObject({ status: 'retained', operationId: input!.operationId })
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
   }
-  await processJob()
-  // The runner never reached Git: the intact, registered tree is retained, not removed.
-  expect(await job()).toMatchObject({ status: 'retained', operationId: input!.operationId })
-  expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
-})
+)
 
 test('opt-out and unavailable delivery preserve the directory without dispatch', async () => {
   await db.update(workStreams).set({ autoCleanupWorktree: false }).where(eq(workStreams.id, streamId))
@@ -633,86 +636,99 @@ test('periodic reconciliation retries a due dependency deferral after settlement
   }
 })
 
-test('unverified operation recovery is bounded and explicit reconciliation never dispatches a new removal', async () => {
-  const input = (await claimWorktreeCleanup(streamId, {
-    generation: (await job()).generation,
-    ownership,
-    head,
-    metadata,
-  }))!
-  await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
-  // A live process still carries the operation, so its missing receipt stays unresolved.
-  const holder = Bun.spawn(['sh', '-c', 'sleep 60; true', 'holder', input.operationId])
-  let calls = 0
-  const observe = {
-    execForSquad: async () => async (args: string[]) => {
-      calls++
-      expect(args[5]).toBe('reconcile')
-      return exec(args)
-    },
-  }
-  try {
-    for (let i = 0; i < 8; i++) await processJob(observe)
-    expect(await job()).toMatchObject({
-      status: 'error',
-      operationId: input.operationId,
-      attempts: 5,
-      reason: expect.stringContaining('Automatic reconciliation stopped: No terminal receipt; a live process'),
-    })
-    expect(calls).toBe(4)
-    await expect((await WorkStream.mustFind(streamId)).update({ autoCleanupWorktree: false })).rejects.toThrow(
-      /cleanup|removal/i
-    )
+test.skipIf(process.platform !== 'linux')(
+  'unverified operation recovery is bounded and explicit reconciliation never dispatches a new removal',
+  async () => {
+    const input = (await claimWorktreeCleanup(streamId, {
+      generation: (await job()).generation,
+      ownership,
+      head,
+      metadata,
+    }))!
+    await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
+    // A live process still carries the operation, so its missing receipt stays unresolved.
+    const holder = Bun.spawn(['sh', '-c', 'sleep 60; true', 'holder', input.operationId])
+    let calls = 0
+    const observe = {
+      execForSquad: async () => async (args: string[]) => {
+        calls++
+        expect(args[5]).toBe('reconcile')
+        return exec(args)
+      },
+    }
+    try {
+      for (let i = 0; i < 8; i++) await processJob(observe)
+      expect(await job()).toMatchObject({
+        status: 'error',
+        operationId: input.operationId,
+        attempts: 5,
+        reason: expect.stringContaining('Automatic reconciliation stopped: No terminal receipt; a live process'),
+      })
+      expect(calls).toBe(4)
+      await expect((await WorkStream.mustFind(streamId)).update({ autoCleanupWorktree: false })).rejects.toThrow(
+        /cleanup|removal/i
+      )
+      await reconciler.reconcileWorktreeCleanupOperation(streamId, { ...deps(), ...observe })
+      expect(calls).toBe(5)
+      expect(await job()).toMatchObject({ status: 'error', operationId: input.operationId })
+    } finally {
+      holder.kill()
+      await holder.exited
+    }
+    // Once nothing holds it, one explicit observation seals the interruption and settles it.
     await reconciler.reconcileWorktreeCleanupOperation(streamId, { ...deps(), ...observe })
-    expect(calls).toBe(5)
-    expect(await job()).toMatchObject({ status: 'error', operationId: input.operationId })
-  } finally {
-    holder.kill()
-    await holder.exited
+    expect(calls).toBe(6)
+    expect(await job()).toMatchObject({ status: 'retained', operationId: input.operationId })
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
   }
-  // Once nothing holds it, one explicit observation seals the interruption and settles it.
-  await reconciler.reconcileWorktreeCleanupOperation(streamId, { ...deps(), ...observe })
-  expect(calls).toBe(6)
-  expect(await job()).toMatchObject({ status: 'retained', operationId: input.operationId })
-  expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
-})
+)
 
-test('a blocked partial removal with only regenerable leftovers is finished by explicit reconciliation', async () => {
-  const input = (await claimWorktreeCleanup(streamId, {
-    generation: (await job()).generation,
-    ownership,
-    head,
-    metadata,
-  }))!
-  await writeFile(join(ownership.commonDirectory, 'info/exclude'), 'node_modules/\n')
-  await mkdir(join(ownership.worktree, 'node_modules/pkg'), { recursive: true })
-  await writeFile(join(ownership.worktree, 'node_modules/pkg/index.js'), 'module.exports = 1\n')
-  // The runner was killed inside Git's deletion pass, after Git had removed the
-  // tracked README and .git file; a later prune dropped the registration.
-  await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
-  await rm(join(ownership.worktree, 'README'))
-  await rm(join(ownership.worktree, '.git'))
-  await rm(ownership.gitDirectory, { recursive: true })
-  await db
-    .update(worktreeCleanupJobs)
-    .set({
-      status: 'error',
-      attempts: 721,
-      reason: 'Automatic reconciliation stopped: No terminal receipt; the operation may still be running.',
+test.skipIf(process.platform !== 'linux')(
+  'a blocked partial removal with only regenerable leftovers is finished by explicit reconciliation',
+  async () => {
+    const input = (await claimWorktreeCleanup(streamId, {
+      generation: (await job()).generation,
+      ownership,
+      head,
+      metadata,
+    }))!
+    await writeFile(join(ownership.commonDirectory, 'info/exclude'), 'node_modules/\n')
+    await mkdir(join(ownership.worktree, 'node_modules/pkg'), { recursive: true })
+    await writeFile(join(ownership.worktree, 'node_modules/pkg/index.js'), 'module.exports = 1\n')
+    // The runner was killed inside Git's deletion pass, after Git had removed the
+    // tracked README and .git file; a later prune dropped the registration.
+    const marker = join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId)
+    await mkdir(marker, { recursive: true })
+    await writeFile(join(marker, 'removal-started'), '')
+    await rm(join(ownership.worktree, 'README'))
+    await rm(join(ownership.worktree, '.git'))
+    await rm(ownership.gitDirectory, { recursive: true })
+    await db
+      .update(worktreeCleanupJobs)
+      .set({
+        status: 'error',
+        attempts: 721,
+        reason: 'Automatic reconciliation stopped: No terminal receipt; the operation may still be running.',
+      })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+    // Periodic reconciliation leaves a stopped job alone.
+    await reconciler.reconcileWorktreeCleanup()
+    expect(await job()).toMatchObject({ status: 'error', attempts: 721 })
+    // A fake docker CLI that reports no containers, so every container question is answered.
+    const bin = join(root, 'docker-bin')
+    await mkdir(bin)
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    const withDocker = async (args: string[]) => exec(['env', `PATH=${bin}:${process.env.PATH}`, ...args])
+    await reconciler.reconcileWorktreeCleanupOperation(streamId, { ...deps(), execForSquad: async () => withDocker })
+    expect(await job()).toMatchObject({
+      status: 'succeeded',
+      operationId: input.operationId,
+      reason: expect.stringContaining('leftover files were unchanged tracked files or ignored output'),
     })
-    .where(eq(worktreeCleanupJobs.workStreamId, streamId))
-  // Periodic reconciliation leaves a stopped job alone.
-  await reconciler.reconcileWorktreeCleanup()
-  expect(await job()).toMatchObject({ status: 'error', attempts: 721 })
-  await reconciler.reconcileWorktreeCleanupOperation(streamId, deps())
-  expect(await job()).toMatchObject({
-    status: 'succeeded',
-    operationId: input.operationId,
-    reason: expect.stringContaining('leftover files were unchanged tracked files or ignored output'),
-  })
-  expect(await realpath(ownership.worktree).catch(() => 'missing')).toBe('missing')
-  expect((await exec(['git', '-C', join(root, 'repo'), 'rev-parse', 'feature'])).trim()).toBe(head)
-})
+    expect(await realpath(ownership.worktree).catch(() => 'missing')).toBe('missing')
+    expect((await exec(['git', '-C', join(root, 'repo'), 'rev-parse', 'feature'])).trim()).toBe(head)
+  }
+)
 
 test('explicit reconciliation of an unclaimed job never starts cleanup', async () => {
   await reconciler.reconcileWorktreeCleanupOperation(streamId, {

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, realpath, rm, writeFile, readFile, rename, symlink, chmod } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, realpath, rm, writeFile, readFile, rename, symlink, chmod } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { testDbProjectName } from '@ficus/shared/testDbPort'
 import { prepareRepository, type WorktreeOwnership } from './repository-setup'
 import * as runtime from './worktree-cleanup-runtime'
@@ -832,6 +832,9 @@ test('archives under a stable hashed scope when the worktree name is not a valid
   expect(await archiveRefs()).toEqual([`${ref} ${abandoned}`])
 })
 
+// Reconcile reads the Linux process table before settling an operation without a
+// receipt, and refuses elsewhere, so those cases run only on Linux.
+const linuxTest = test.skipIf(process.platform !== 'linux')
 const recoveryInput = () => ({ ownership, head, operationId: crypto.randomUUID() })
 async function failedReceipt(input: ReturnType<typeof recoveryInput>) {
   const serialized = JSON.stringify({
@@ -865,7 +868,7 @@ function holdOperation(operationId: string) {
   return Bun.spawn(['sh', '-c', 'sleep 60; true', 'holder', operationId], { stdout: 'ignore', stderr: 'ignore' })
 }
 
-test('an active operation without receipt stays uncertain while a live process holds it', async () => {
+linuxTest('an active operation without receipt stays uncertain while a live process holds it', async () => {
   const input = recoveryInput()
   const active = join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId)
   await mkdir(active, { recursive: true })
@@ -886,27 +889,33 @@ test('an active operation without receipt stays uncertain while a live process h
 })
 
 for (const state of ['present', 'missing', 'replaced'] as const) {
-  test(`an abandoned operation without receipt is sealed and settles only from proof when its tree is ${state}`, async () => {
-    const input = recoveryInput()
-    await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
-    if (state !== 'present') await rename(ownership.worktree, ownership.worktree + '-original')
-    if (state === 'replaced') await mkdir(ownership.worktree)
-    const result = await runtime.reconcileWorktreeRemoval(exec, input)
-    // The registered intact tree is retained; anything else stays fenced with its reason.
-    if (state === 'present') expect(result).toMatchObject({ status: 'retained', reconciled: true })
-    else {
-      expect(result).toMatchObject({ status: 'uncertain', tree: state })
-      expect(result.reason).toContain('registration present')
+  linuxTest(
+    `an abandoned operation without receipt is sealed and settles only from proof when its tree is ${state}`,
+    async () => {
+      const input = recoveryInput()
+      await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
+      if (state !== 'present') await rename(ownership.worktree, ownership.worktree + '-original')
+      if (state === 'replaced') await mkdir(ownership.worktree)
+      const result = await runtime.reconcileWorktreeRemoval(exec, input)
+      // The registered intact tree is retained; anything else stays fenced with its reason.
+      if (state === 'present') expect(result).toMatchObject({ status: 'retained', reconciled: true })
+      else {
+        expect(result).toMatchObject({ status: 'uncertain', tree: state })
+        expect(result.reason).toContain('registration present')
+      }
+      // The sealing tombstone is immutable, so a delayed original request only replays it.
+      expect(await runtime.readWorktreeRemovalReceipt(exec, input)).toMatchObject({
+        status: 'failed',
+        reconciled: true,
+      })
+      expect(await runtime.removeOwnedWorktree(exec, input)).toMatchObject({ status: 'failed', reconciled: true })
+      expect(await runtime.reconcileWorktreeRemoval(exec, input)).toEqual(result)
+      if (state !== 'replaced')
+        expect(
+          await readFile(join(ownership.worktree + (state === 'present' ? '' : '-original'), 'README'), 'utf8')
+        ).toBe('recoverable\n')
     }
-    // The sealing tombstone is immutable, so a delayed original request only replays it.
-    expect(await runtime.readWorktreeRemovalReceipt(exec, input)).toMatchObject({ status: 'failed', reconciled: true })
-    expect(await runtime.removeOwnedWorktree(exec, input)).toMatchObject({ status: 'failed', reconciled: true })
-    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toEqual(result)
-    if (state !== 'replaced')
-      expect(
-        await readFile(join(ownership.worktree + (state === 'present' ? '' : '-original'), 'README'), 'utf8')
-      ).toBe('recoverable\n')
-  })
+  )
 }
 
 test('a terminal failed removal with the original registered tree converges to retention without changing its receipt', async () => {
@@ -936,75 +945,86 @@ for (const state of ['missing', 'partial', 'replaced'] as const) {
   })
 }
 
-test('reconciliation never removes through a repository compatibility symlink with an operation marker', async () => {
-  const input = recoveryInput()
-  await failedReceipt(input)
-  await rename(repo, repo + '-renamed')
-  await symlink(repo + '-renamed', repo)
-  const result = await runtime.reconcileWorktreeRemoval(exec, input)
-  expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
-  expect(result.reason).toContain(`now resolves to ${repo}-renamed`)
-  await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
-  expect(await readFile(join(ownership.worktree, 'README'), 'utf8')).toBe('recoverable\n')
-})
+linuxTest(
+  'reconciliation never removes through a repository compatibility symlink with an operation marker',
+  async () => {
+    const input = recoveryInput()
+    await failedReceipt(input)
+    await rename(repo, repo + '-renamed')
+    await symlink(repo + '-renamed', repo)
+    const result = await runtime.reconcileWorktreeRemoval(exec, input)
+    expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
+    expect(result.reason).toContain(`now resolves to ${repo}-renamed`)
+    await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
+    expect(await readFile(join(ownership.worktree, 'README'), 'utf8')).toBe('recoverable\n')
+  }
+)
 
 // Shape of a production case: the repository was renamed and its old path left as
 // a symlink after the claim, so every runner refused it before writing a marker.
-test('an undispatched claim behind a repository compatibility symlink is sealed and retained untouched', async () => {
-  const input = recoveryInput()
-  await rename(repo, repo + '-renamed')
-  await symlink(repo + '-renamed', repo)
-  await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
-  const holder = holdOperation(input.operationId)
-  try {
-    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({ status: 'uncertain' })
-  } finally {
-    holder.kill()
-    await holder.exited
+linuxTest(
+  'an undispatched claim behind a repository compatibility symlink is sealed and retained untouched',
+  async () => {
+    const input = recoveryInput()
+    await rename(repo, repo + '-renamed')
+    await symlink(repo + '-renamed', repo)
+    await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
+    const holder = holdOperation(input.operationId)
+    try {
+      expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({ status: 'uncertain' })
+    } finally {
+      holder.kill()
+      await holder.exited
+    }
+    const result = await runtime.reconcileWorktreeRemoval(exec, input)
+    expect(result).toMatchObject({ status: 'retained', reconciled: true })
+    expect(result.reason).toContain(`now resolves to ${repo}-renamed`)
+    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toEqual(result)
+    // A reconcile interrupted after its seal but before settlement resumes the same outcome.
+    const active = join(repo + '-renamed', '.git', 'tau-worktree-cleanup', input.operationId)
+    await rm(join(active, 'reconciliation.json'))
+    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({
+      status: 'retained',
+      reason: result.reason,
+    })
+    // The seal lives in the real repository; a delayed request still refuses the alias.
+    expect(
+      await Bun.file(
+        join(repo + '-renamed', '.git', 'tau-worktree-cleanup', input.operationId, 'receipt.json')
+      ).exists()
+    ).toBe(true)
+    await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
+    expect(await readFile(join(ownership.worktree, 'README'), 'utf8')).toBe('recoverable\n')
   }
-  const result = await runtime.reconcileWorktreeRemoval(exec, input)
-  expect(result).toMatchObject({ status: 'retained', reconciled: true })
-  expect(result.reason).toContain(`now resolves to ${repo}-renamed`)
-  expect(await runtime.reconcileWorktreeRemoval(exec, input)).toEqual(result)
-  // A reconcile interrupted after its seal but before settlement resumes the same outcome.
-  const active = join(repo + '-renamed', '.git', 'tau-worktree-cleanup', input.operationId)
-  await rm(join(active, 'reconciliation.json'))
-  expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({
-    status: 'retained',
-    reason: result.reason,
-  })
-  // The seal lives in the real repository; a delayed request still refuses the alias.
-  expect(
-    await Bun.file(join(repo + '-renamed', '.git', 'tau-worktree-cleanup', input.operationId, 'receipt.json')).exists()
-  ).toBe(true)
-  await expect(runtime.removeOwnedWorktree(exec, input)).rejects.toThrow(/Canonical path changed/)
-  expect(await readFile(join(ownership.worktree, 'README'), 'utf8')).toBe('recoverable\n')
-})
+)
 
 for (const phase of ['before-removal', 'after-removal'] as const) {
-  test(`a runner crash ${phase} is sealed only after no process holds it, then settles from runtime state`, async () => {
-    const input = recoveryInput()
-    const crash = (args: string[]) => {
-      const modified = [...args]
-      modified[2] = modified[2]!.replace(
-        phase === 'before-removal'
-          ? 'let removalStarted = false;'
-          : 'const result = { ...outcome, operationId, digest };',
-        'process.exit(88);'
-      )
-      return exec(modified)
+  linuxTest(
+    `a runner crash ${phase} is sealed only after no process holds it, then settles from runtime state`,
+    async () => {
+      const input = recoveryInput()
+      const crash = (args: string[]) => {
+        const modified = [...args]
+        modified[2] = modified[2]!.replace(
+          phase === 'before-removal'
+            ? 'let removalStarted = false;'
+            : 'const result = { ...outcome, operationId, digest };',
+          'process.exit(88);'
+        )
+        return exec(modified)
+      }
+      await expect(runtime.removeOwnedWorktree(crash, input)).rejects.toThrow()
+      await expect(runtime.readWorktreeRemovalReceipt(exec, input)).rejects.toThrow()
+      expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({
+        status: phase === 'before-removal' ? 'retained' : 'succeeded',
+        reconciled: true,
+      })
+      expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(phase === 'before-removal')
     }
-    await expect(runtime.removeOwnedWorktree(crash, input)).rejects.toThrow()
-    await expect(runtime.readWorktreeRemovalReceipt(exec, input)).rejects.toThrow()
-    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({
-      status: phase === 'before-removal' ? 'retained' : 'succeeded',
-      reconciled: true,
-    })
-    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(phase === 'before-removal')
-  })
+  )
 }
 
-test('reconciliation leaves a genuinely running operation alone until it publishes terminal proof', async () => {
+linuxTest('reconciliation leaves a genuinely running operation alone until it publishes terminal proof', async () => {
   const input = recoveryInput()
   const barrier = join(root, 'runner-barrier')
   await exec(['mkfifo', barrier])
@@ -1081,10 +1101,38 @@ test('a lost cancellation reply converges without deleting unpublished work or c
   expect((await exec(['git', '-C', ownership.worktree, 'rev-parse', 'HEAD'])).trim()).toBe(unpublished)
 })
 
-describe('leftovers of a removal that stopped part-way', () => {
+describe.skipIf(process.platform !== 'linux')('leftovers of a removal that stopped part-way', () => {
+  let bin: string
+  // Fake docker CLI driven by files: docker-testdb lists a test database container,
+  // docker-mount holds the running container's mount source, docker-ps-hook runs
+  // during `ps -q`, and docker-broken-<command> makes that command fail.
+  beforeEach(async () => {
+    bin = join(root, 'docker-bin')
+    await mkdir(bin)
+    await writeFile(
+      join(bin, 'docker'),
+      `#!/bin/sh
+[ -f "${root}/docker-broken-$1$2" ] && exit 1
+case "$1 $2" in
+  "ps -a") [ -f "${root}/docker-testdb" ] && echo testdb; exit 0 ;;
+  "ps -q") [ -f "${root}/docker-ps-hook" ] && sh "${root}/docker-ps-hook"; [ -f "${root}/docker-mount" ] && echo c1; exit 0 ;;
+  inspect*) cat "${root}/docker-mount"; exit 0 ;;
+esac
+exit 2
+`,
+      { mode: 0o755 }
+    )
+  })
+  const withDocker = (args: string[]) => exec(['env', `PATH=${bin}:${process.env.PATH}`, ...args])
+  const reconcile = (input: ReturnType<typeof recoveryInput>) => runtime.reconcileWorktreeRemoval(withDocker, input)
+  const active = (input: ReturnType<typeof recoveryInput>) =>
+    join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId)
+
   /** Mirrors git worktree remove failing inside node_modules: its deletion pass stops
-   * at the first error, then Git still deletes the private directory and registration. */
-  async function partialRemoval(receipt: 'failed' | 'none') {
+   * at the first error, then Git still deletes the private directory and registration.
+   * 'failed' is a receipt from a runner before the removal-started record; 'none' is a
+   * killed runner that recorded removal-started; 'never' is a claim that never began. */
+  async function partialRemoval(receipt: 'failed' | 'none' | 'never') {
     await mkdir(join(ownership.worktree, 'config/agent-types'), { recursive: true })
     await writeFile(join(ownership.worktree, 'config/agent-types/engineer.yaml'), 'role: engineer\n')
     await writeFile(join(ownership.worktree, '.prettierignore'), 'dist\n')
@@ -1104,14 +1152,20 @@ describe('leftovers of a removal that stopped part-way', () => {
     const delivered = (await exec(['git', '-C', ownership.worktree, 'rev-parse', 'HEAD'])).trim()
     const input = { ownership, head: delivered, operationId: crypto.randomUUID() }
     if (receipt === 'failed') await failedReceipt(input)
-    else await mkdir(join(ownership.commonDirectory, 'tau-worktree-cleanup', input.operationId), { recursive: true })
+    else if (receipt === 'none') {
+      await mkdir(active(input), { recursive: true })
+      await writeFile(join(active(input), 'removal-started'), '')
+    }
     await mkdir(join(ownership.worktree, 'node_modules/pkg/node_modules/.bin'), { recursive: true })
     await writeFile(join(ownership.worktree, 'node_modules/pkg/index.js'), 'module.exports = 1\n')
+    await writeFile(join(ownership.worktree, '.env'), 'ignored\n')
+    await writeFile(join(ownership.commonDirectory, 'info/exclude'), '.env\n')
     await writeFile(join(root, 'outside'), 'keep')
     await symlink(join(root, 'outside'), join(ownership.worktree, 'node_modules/pkg/node_modules/.bin/outside'))
     await mkdir(join(ownership.worktree, 'dist'))
     await writeFile(join(ownership.worktree, 'dist/app.tsbuildinfo'), '{}')
     // Removal already deleted these, including the .gitignore that names node_modules.
+    // For 'never', something else (a manual prune) removed the Git records instead.
     for (const name of ['README', '.gitignore', '.git']) await rm(join(ownership.worktree, name))
     await rm(ownership.gitDirectory, { recursive: true })
     return input
@@ -1120,23 +1174,39 @@ describe('leftovers of a removal that stopped part-way', () => {
   for (const receipt of ['failed', 'none'] as const) {
     test(`regenerable leftovers are removed and settle as succeeded (receipt: ${receipt})`, async () => {
       const input = await partialRemoval(receipt)
-      const result = await runtime.reconcileWorktreeRemoval(exec, input)
+      const result = await reconcile(input)
       expect(result).toMatchObject({ status: 'succeeded', reconciled: true })
-      expect(await Bun.file(join(ownership.worktree, 'config/agent-types/engineer.yaml')).exists()).toBe(false)
       expect(await realpath(ownership.worktree).catch(() => 'missing')).toBe('missing')
+      expect(await readdir(dirname(ownership.worktree))).not.toContain(
+        `${basename(ownership.worktree)}.reclaim-${input.operationId}`
+      )
       expect(await readFile(join(root, 'outside'), 'utf8')).toBe('keep')
       expect(await readFile(join(repo, 'README'), 'utf8')).toBe('recoverable\n')
       expect((await exec(['git', '-C', repo, 'rev-parse', 'feature'])).trim()).toBe(input.head)
-      expect(await runtime.reconcileWorktreeRemoval(exec, input)).toEqual(result)
+      expect(await reconcile(input)).toEqual(result)
     })
   }
+
+  test('a tree whose Git records vanished before this operation removed anything is retained untouched', async () => {
+    const input = await partialRemoval('never')
+    const result = await reconcile(input)
+    expect(result).toMatchObject({ status: 'retained', reconciled: true })
+    expect(result.reason).toContain('before its removal began')
+    expect(await readFile(join(ownership.worktree, '.env'), 'utf8')).toBe('ignored\n')
+    expect(await readFile(join(ownership.worktree, 'config/agent-types/engineer.yaml'), 'utf8')).toBe(
+      'role: engineer\n'
+    )
+    // The tombstone blocks a delayed original request from ever removing it.
+    expect(await runtime.removeOwnedWorktree(withDocker, input)).toMatchObject({ status: 'failed', reconciled: true })
+    expect(await reconcile(input)).toEqual(result)
+  })
 
   for (const kind of ['modified', 'untracked'] as const) {
     test(`${kind} leftover files stay fenced with a specific reason`, async () => {
       const input = await partialRemoval('failed')
       const file = kind === 'modified' ? 'config/agent-types/engineer.yaml' : 'config/notes.md'
       await writeFile(join(ownership.worktree, file), 'unsaved work\n')
-      const result = await runtime.reconcileWorktreeRemoval(exec, input)
+      const result = await reconcile(input)
       expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
       expect(result.reason).toContain(kind === 'modified' ? 'tracked files differ' : 'untracked files')
       expect(result.reason).toContain(file)
@@ -1145,57 +1215,97 @@ describe('leftovers of a removal that stopped part-way', () => {
     })
   }
 
-  test.skipIf(process.platform !== 'linux')('a live process using the leftovers keeps them fenced', async () => {
+  test('a file written while the slower checks run is caught by the final proof and the tree is restored', async () => {
+    const input = await partialRemoval('failed')
+    await writeFile(join(root, 'docker-ps-hook'), `echo late > "${join(ownership.worktree, 'config/late.md')}"\n`)
+    const result = await reconcile(input)
+    expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
+    expect(result.reason).toContain('config/late.md')
+    expect(await readFile(join(ownership.worktree, 'config/late.md'), 'utf8')).toBe('late\n')
+    expect(await readFile(join(ownership.worktree, '.env'), 'utf8')).toBe('ignored\n')
+  })
+
+  test('a reconcile interrupted after quarantining the leftovers restores them and proves everything again', async () => {
+    const input = await partialRemoval('failed')
+    const quarantine = `${ownership.worktree}.reclaim-${input.operationId}`
+    await rename(ownership.worktree, quarantine)
+    await writeFile(join(quarantine, 'config/notes.md'), 'unsaved work\n')
+    const blocked = await reconcile(input)
+    expect(blocked).toMatchObject({ status: 'uncertain', tree: 'present' })
+    expect(blocked.reason).toContain('config/notes.md')
+    expect(await readFile(join(ownership.worktree, 'config/notes.md'), 'utf8')).toBe('unsaved work\n')
+    await rm(join(ownership.worktree, 'config/notes.md'))
+    await rename(ownership.worktree, quarantine)
+    expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+    expect(await realpath(quarantine).catch(() => 'missing')).toBe('missing')
+  })
+
+  test('a live process using the leftovers keeps them fenced', async () => {
     const input = await partialRemoval('failed')
     const user = Bun.spawn(['sleep', '60'], { cwd: join(ownership.worktree, 'node_modules/pkg') })
     try {
-      const result = await runtime.reconcileWorktreeRemoval(exec, input)
+      const result = await reconcile(input)
       expect(result).toMatchObject({ status: 'uncertain' })
-      expect(result.reason).toContain('a live process is using the leftover directory')
+      expect(result.reason).toContain('a live process of the runtime user is using the leftover directory')
       expect(await Bun.file(join(ownership.worktree, 'node_modules/pkg/index.js')).exists()).toBe(true)
     } finally {
       user.kill()
       await user.exited
     }
-    expect(await runtime.reconcileWorktreeRemoval(exec, input)).toMatchObject({ status: 'succeeded' })
+    expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
+  })
+
+  test('an orphaned Git child naming the worktree keeps an operation without receipt unsealed', async () => {
+    const input = await partialRemoval('none')
+    // Like `git worktree remove -- <path>` outliving its killed runner.
+    const child = Bun.spawn(['sh', '-c', 'sleep 60; true', 'git', 'worktree', 'remove', '--', ownership.worktree])
+    try {
+      const result = await reconcile(input)
+      expect(result).toMatchObject({ status: 'uncertain' })
+      expect(result.reason).toContain('names the worktree in its command line')
+      expect(await Bun.file(join(active(input), 'receipt.json')).exists()).toBe(false)
+    } finally {
+      child.kill()
+      await child.exited
+    }
+    expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
   })
 
   test('containers that mount the leftovers or hold its test database keep them fenced', async () => {
     const input = await partialRemoval('failed')
-    const bin = join(root, 'docker-bin')
-    await mkdir(bin)
-    // Fake docker CLI: one running container whose mount source is in docker-mount;
-    // docker-testdb, when present, lists a container for this worktree's test project.
-    await writeFile(
-      join(bin, 'docker'),
-      `#!/bin/sh
-case "$1 $2" in
-  "ps -a") [ -f "${root}/docker-testdb" ] && echo testdb; exit 0 ;;
-  "ps -q") echo c1; exit 0 ;;
-  inspect*) cat "${root}/docker-mount"; exit 0 ;;
-esac
-exit 2
-`,
-      { mode: 0o755 }
-    )
-    const withDocker = (args: string[]) => exec(['env', `PATH=${bin}:${process.env.PATH}`, ...args])
     await writeFile(join(root, 'docker-mount'), join(ownership.worktree, 'node_modules') + '\n')
-    const mounted = await runtime.reconcileWorktreeRemoval(withDocker, input)
+    const mounted = await reconcile(input)
     expect(mounted).toMatchObject({ status: 'uncertain' })
     expect(mounted.reason).toContain('a running container mounts the leftover directory')
     await writeFile(join(root, 'docker-mount'), join(root, 'elsewhere') + '\n')
     await writeFile(join(root, 'docker-testdb'), '')
-    const testDb = await runtime.reconcileWorktreeRemoval(withDocker, input)
+    const testDb = await reconcile(input)
     expect(testDb.reason).toContain(`its test database (Compose project ${testDbProjectName(ownership.worktree)})`)
     expect(await Bun.file(join(ownership.worktree, 'node_modules/pkg/index.js')).exists()).toBe(true)
     await rm(join(root, 'docker-testdb'))
-    expect(await runtime.reconcileWorktreeRemoval(withDocker, input)).toMatchObject({ status: 'succeeded' })
+    expect(await reconcile(input)).toMatchObject({ status: 'succeeded' })
   })
+
+  for (const [broken, reason] of [
+    ['ps-a', 'could not be checked'],
+    ['ps-q', 'running containers could not be listed'],
+    ['inspect', 'could not be checked for mounts'],
+  ] as const) {
+    test(`a failing docker ${broken} refuses instead of reading as no containers`, async () => {
+      const input = await partialRemoval('failed')
+      await writeFile(join(root, 'docker-mount'), join(ownership.worktree, 'node_modules') + '\n')
+      await writeFile(join(root, `docker-broken-${broken === 'inspect' ? 'inspect--format' : broken}`), '')
+      const result = await reconcile(input)
+      expect(result).toMatchObject({ status: 'uncertain' })
+      expect(result.reason).toContain(reason)
+      expect(await Bun.file(join(ownership.worktree, 'node_modules/pkg/index.js')).exists()).toBe(true)
+    })
+  }
 
   test('leftovers stay fenced when the delivered head is on no surviving ref', async () => {
     const input = await partialRemoval('failed')
     await exec(['git', '-C', repo, 'branch', '-D', 'feature'])
-    const result = await runtime.reconcileWorktreeRemoval(exec, input)
+    const result = await reconcile(input)
     expect(result).toMatchObject({ status: 'uncertain' })
     expect(result.reason).toContain('not on any surviving branch')
     expect(await Bun.file(join(ownership.worktree, 'config/agent-types/engineer.yaml')).exists()).toBe(true)
@@ -1206,7 +1316,7 @@ exit 2
     await failedReceipt(input)
     await rm(join(ownership.worktree, 'README'))
     await rm(join(ownership.worktree, '.git'))
-    const result = await runtime.reconcileWorktreeRemoval(exec, input)
+    const result = await reconcile(input)
     expect(result).toMatchObject({ status: 'uncertain', tree: 'present' })
     expect(result.reason).toContain('git worktree prune')
     expect(await Bun.file(join(ownership.worktree, '.gitignore')).exists()).toBe(true)

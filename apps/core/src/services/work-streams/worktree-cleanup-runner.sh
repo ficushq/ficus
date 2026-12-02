@@ -157,11 +157,13 @@ const publish = (file, result) => {
 };
 // Linux process table observation, used only by reconcile. A runner always runs
 // as this user in this squad runtime, so other users' processes cannot hold an
-// operation. Command lines are readable for every process, so an unreadable one
-// fails closed. Open files of non-dumpable processes (PAM session helpers,
-// credential agents) are hidden even from their own user: they are skipped,
-// while any other inspection failure fails closed. Containers are checked
-// through Docker's mount records instead.
+// operation, and the scope of every "live user" check is this user's processes
+// (other users cannot write the leftovers, which this user owns, but may read
+// them; containers are checked separately through Docker). Command lines are
+// readable for every process, so an unreadable one fails closed. A same-user
+// process whose open files cannot be read refuses too, except the known
+// non-dumpable session helpers that hide them even from their own user and
+// rootless container processes (nested PID namespace), which Docker covers.
 const gone = (error) => error && (error.code === 'ENOENT' || error.code === 'ESRCH');
 const otherProcesses = () => {
   if (process.platform !== 'linux') fail('The process table is unavailable, so a live runner cannot be ruled out');
@@ -177,13 +179,16 @@ const otherProcesses = () => {
     catch (error) { if (gone(error)) return []; throw error; }
   });
 };
-const operationIsLive = () => otherProcesses().some((proc) => {
-  try { return fs.readFileSync(proc + '/cmdline', 'utf8').includes(operationId); }
+const commandLineHas = (needles) => otherProcesses().some((proc) => {
+  try { const line = fs.readFileSync(proc + '/cmdline', 'utf8'); return needles.some((needle) => line.includes(needle)); }
   catch (error) { if (gone(error)) return false; fail('A process that may hold this operation could not be inspected'); }
 });
-const inTree = (file) => file === o.worktree || file.startsWith(o.worktree + '/');
-const treeUser = () => otherProcesses().find((proc) => {
-  try {
+const operationIsLive = () => commandLineHas([operationId]);
+const sessionHelpers = new Set(['(sd-pam)', 'ssh-agent', 'gpg-agent']);
+const within = (roots) => (file) => roots.some((root) => file === root || file.startsWith(root + '/'));
+const treeUser = (roots) => {
+  const inTree = within(roots);
+  const uses = (proc) => {
     const links = ['cwd', 'root', 'exe'].map((name) => proc + '/' + name);
     for (const fd of fs.readdirSync(proc + '/fd')) links.push(proc + '/fd/' + fd);
     for (const link of links) {
@@ -194,11 +199,38 @@ const treeUser = () => otherProcesses().find((proc) => {
       const start = line.indexOf('/');
       return start >= 0 && inTree(line.slice(start).replace(/ \(deleted\)$/, ''));
     });
-  } catch (error) {
-    if (gone(error) || error.code === 'EACCES') return false;
-    fail('A process that may use the leftover directory could not be inspected');
-  }
-});
+  };
+  return otherProcesses().some((proc) => {
+    // A process is briefly unreadable while it execs; ask again before refusing.
+    for (let attempt = 0; ; attempt++) {
+      try { return uses(proc); }
+      catch (error) {
+        if (gone(error)) return false;
+        if (error.code === 'EACCES') {
+          try {
+            if (sessionHelpers.has(fs.readFileSync(proc + '/comm', 'utf8').trim())) return false;
+            // Rootless container processes share this uid but live in a nested PID
+            // namespace; their open files are hidden. The Docker mount check covers them.
+            const nested = /^NSpid:\s*(.*)$/m.exec(fs.readFileSync(proc + '/status', 'utf8'));
+            if (nested && nested[1].trim().split(/\s+/).length > 1) return false;
+          } catch (inner) { if (gone(inner)) return false; }
+          if (attempt < 10) { Bun.sleepSync(100); continue; }
+        }
+        let name = 'unknown';
+        try { name = fs.readFileSync(proc + '/comm', 'utf8').trim(); } catch {}
+        fail('A process of the runtime user (' + name + ', pid ' + proc.slice(6) + ') that may use the worktree could not be inspected');
+      }
+    }
+  });
+};
+// A runner, or a Git child it started and that outlived it (whose command line
+// carries the worktree path, not the operation id), may still act on the tree.
+const liveHolder = () => {
+  if (operationIsLive()) return 'a live process still holds the operation';
+  if (commandLineHas([o.worktree, o.gitDirectory])) return 'a live process names the worktree in its command line';
+  if (treeUser([o.worktree, o.gitDirectory])) return 'a live process is using the worktree';
+  return null;
+};
 const mountsInside = (root) => {
   if (process.platform !== 'linux') fail('Mount identity is unavailable');
   return fs.readFileSync('/proc/self/mountinfo', 'utf8').trim().split('\n').some((line) => {
@@ -212,24 +244,58 @@ const shown = (list) => {
   const entries = list.split('\0').filter(Boolean);
   return entries.length ? entries.length + ' path(s), first ' + JSON.stringify(entries[0].slice(0, 200)) : '';
 };
+// Leftovers of a removal this operation's runner started (see removalBegan).
 // Git deletes the private directory only after its work-tree deletion pass, so
-// its absence proves the original removal ran to the end and the leftovers are
-// what that pass could not delete. They are regenerable only when, compared to
-// the delivered head on a branch that survives removal, every leftover file is
-// either an unchanged tracked file or ignored output (dependencies, builds).
+// its absence then proves the pass ran and the leftovers are what it could not
+// delete. They are regenerable only when, compared to the delivered head on a
+// ref that survives removal, every leftover file is an unchanged tracked file or
+// ignored output. Ignored files are treated exactly as a normal removal treats
+// them: Git deletes them too, so ignored but valuable data is not protected.
 // Rules from .gitignore files that removal already deleted are read from a
 // private index built from that head; nothing in the repository is modified.
-const residualBlocker = (archive) => {
+const quarantine = o.worktree + '.reclaim-' + operationId;
+const preflightBlocker = () => {
   if (aliased) return 'the recorded repository path is now an alias';
   physical(o.worktree);
+  if (exists(quarantine)) return 'a reclaim directory ' + quarantine + ' already exists';
   if (mountsInside(o.worktree)) return 'a mounted path is inside the leftover directory';
   if (Bun.spawnSync(['git', '-C', o.repository, 'cat-file', '-e', head + '^{commit}'], { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' }).exitCode !== 0)
     return 'the delivered head is no longer in the repository';
   const surviving = git(o.repository, 'for-each-ref', '--format=%(objectname)', 'refs/heads/', 'refs/tags/', 'refs/remotes/', 'refs/ficus-archive/').trim().split('\n').filter(Boolean);
   if (runGit(o.repository, ['rev-list', '--stdin'], [head, ...surviving.map((oid) => '^' + oid)].join('\n') + '\n').trim())
     return 'the delivered head is not on any surviving branch, tag, remote or archive ref';
+  if (treeUser([o.worktree])) return 'a live process of the runtime user is using the leftover directory';
+  // Every Docker question must be answered; an unknown answer refuses.
+  const docker = Bun.which('docker');
+  if (!docker) return 'Docker is not available, so containers using the leftover directory could not be checked';
+  const project = 'ficus-test-' + crypto.createHash('sha256').update(o.worktree).digest('hex').slice(0, 8);
+  const dockerEnv = { ...process.env };
+  for (const key of Object.keys(dockerEnv)) if (key.startsWith('COMPOSE_')) delete dockerEnv[key];
+  const run = (args) => Bun.spawnSync([docker, ...args], { env: dockerEnv, cwd: '/', stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
+  const listed = run(['ps', '-a', '--filter', 'label=com.docker.compose.project=' + project, '--format', '{{.ID}}']);
+  if (listed.exitCode !== 0) return 'its test database (Compose project ' + project + ') could not be checked';
+  if (listed.stdout.toString().trim()) return 'its test database (Compose project ' + project + ') still has containers';
+  const running = run(['ps', '-q']);
+  if (running.exitCode !== 0) return 'running containers could not be listed';
+  const ids = running.stdout.toString().split('\n').filter(Boolean);
+  if (ids.length) {
+    const mounts = run(['inspect', '--format', '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', ...ids]);
+    if (mounts.exitCode !== 0) return 'running containers could not be checked for mounts of the leftover directory';
+    const inTree = within([o.worktree, quarantine]);
+    if (mounts.stdout.toString().split('\n').some((source) => inTree(source) || (source && inside(source, o.worktree))))
+      return 'a running container mounts the leftover directory';
+  }
+  return null;
+};
+// Runs on the quarantined directory, so nothing can reach it by its old path
+// between this proof and the delete.
+const contentBlocker = (dir, archive) => {
+  physical(dir);
+  const identity = fs.lstatSync(dir, { bigint: true });
+  if (!identity.isDirectory() || `${identity.dev}:${identity.ino}` !== o.directoryIdentity) return 'the leftover directory identity changed';
+  if (mountsInside(dir)) return 'a mounted path is inside the leftover directory';
   const index = path.join(archive, 'residual-' + crypto.randomUUID() + '.index');
-  const tree = (args, stdin) => runGit(o.worktree, ['--git-dir=' + o.commonDirectory, '--work-tree=' + o.worktree, ...args], stdin, { GIT_INDEX_FILE: index });
+  const tree = (args, stdin) => runGit(dir, ['--git-dir=' + o.commonDirectory, '--work-tree=' + dir, ...args], stdin, { GIT_INDEX_FILE: index });
   try {
     tree(['read-tree', head]);
     const deleted = tree(['ls-files', '-z', '--deleted']);
@@ -244,28 +310,13 @@ const residualBlocker = (archive) => {
   } finally {
     try { fs.unlinkSync(index); } catch (error) { if (!gone(error)) throw error; }
   }
-  if (treeUser()) return 'a live process is using the leftover directory';
-  const docker = Bun.which('docker');
-  if (docker) {
-    const project = 'ficus-test-' + crypto.createHash('sha256').update(o.worktree).digest('hex').slice(0, 8);
-    const dockerEnv = { ...process.env };
-    for (const key of Object.keys(dockerEnv)) if (key.startsWith('COMPOSE_')) delete dockerEnv[key];
-    const listed = Bun.spawnSync([docker, 'ps', '-a', '--filter', 'label=com.docker.compose.project=' + project, '--format', '{{.ID}}'], { env: dockerEnv, cwd: '/', stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
-    if (listed.exitCode !== 0 && exists(path.join(o.worktree, '.test-db-port')))
-      return 'its test database (Compose project ' + project + ') could not be checked';
-    if (listed.exitCode === 0 && listed.stdout.toString().trim())
-      return 'its test database (Compose project ' + project + ') still has containers';
-    const running = Bun.spawnSync([docker, 'ps', '-q'], { env: dockerEnv, cwd: '/', stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
-    const ids = running.exitCode === 0 ? running.stdout.toString().split('\n').filter(Boolean) : [];
-    if (ids.length) {
-      const mounts = Bun.spawnSync([docker, 'inspect', '--format', '{{range .Mounts}}{{.Source}}{{"\\n"}}{{end}}', ...ids], { env: dockerEnv, cwd: '/', stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 30000 });
-      if (mounts.exitCode !== 0) return 'running containers could not be checked for mounts of the leftover directory';
-      if (mounts.stdout.toString().split('\n').some((source) => inTree(source) || (source && inside(source, o.worktree))))
-        return 'a running container mounts the leftover directory';
-    }
-  }
+  if (treeUser([dir, o.worktree])) return 'a live process of the runtime user is using the leftover directory';
   return null;
 };
+const removalBegan = (terminal) => exists(path.join(active, 'removal-started')) ||
+  // Runners before the removal-started record wrote a failed receipt only after
+  // removal began; reconcile's own tombstones are marked reconciled.
+  (terminal.status === 'failed' && terminal.reconciled !== true);
 const replay = () => {
   if (mode !== 'reconcile') return readReceipt(receipt);
   physical(active);
@@ -276,7 +327,8 @@ const replay = () => {
     // operation. Once none does, seal the interruption with the same immutable
     // failed tombstone as an undispatched claim and settle from runtime state.
     if (fs.statSync(active).uid !== process.getuid()) fail('The operation marker has another owner');
-    if (operationIsLive()) return uncertain('No terminal receipt; a live process still holds the operation. Keep the reuse fence.');
+    const holder = liveHolder();
+    if (holder) return uncertain('No terminal receipt; ' + holder + '. Keep the reuse fence.');
     publish(receipt, { status: 'failed', reason: 'Interrupted operation sealed: its runner ended without a terminal receipt and no live process holds it', operationId, digest, reconciled: true });
   }
   const terminal = readReceipt(receipt);
@@ -290,22 +342,46 @@ const replay = () => {
     if (result.terminalReceiptHash !== terminalReceiptHash) fail('Terminal receipt changed');
     return result;
   }
+  // A reconcile interrupted between quarantine and delete restores the directory
+  // and proves everything again; a partly deleted quarantine is still a subset.
+  if (exists(quarantine)) {
+    const moved = fs.lstatSync(quarantine, { bigint: true });
+    if (exists(o.worktree) || !moved.isDirectory() || `${moved.dev}:${moved.ino}` !== o.directoryIdentity)
+      return uncertain('An unexpected reclaim directory ' + quarantine + ' exists. Keep the reuse fence.');
+    fs.renameSync(quarantine, o.worktree);
+    syncDirectory(path.dirname(o.worktree));
+  }
   const state = treeState();
   const registrations = git(repository, 'worktree', 'list', '--porcelain', '-z').split('\0\0');
   const registered = registrations.some((record) => record.split('\0')[0] === `worktree ${o.worktree}`);
   let result;
   if (aliased) {
-    // Only reached through a tombstone this reconcile wrote itself (see below).
+    if (!terminal.aliased)
+      return uncertain('The recorded repository path ' + o.repository + ' now resolves to ' + repository + ' and this operation was sealed before that; ownership is unproven. Keep the reuse fence.');
     result = { status: 'retained', reason: 'Undispatched operation sealed without removal: the recorded repository path ' + o.repository + ' now resolves to ' + repository + ', so ownership is unproven; automatic removal stopped and the worktree was left untouched' };
   } else if (state === 'missing' && !exists(o.gitDirectory) && !registered) {
     result = { status: 'succeeded', reason: 'Terminal failed operation reconciled: owned directory and private Git directory are absent; no registration remains' };
+  } else if (state === 'present' && !exists(o.gitDirectory) && !registered && !removalBegan(terminal)) {
+    // Something other than this operation removed the private Git directory (for
+    // example a manual prune). Nothing proves which files are leftovers.
+    result = { status: 'retained', reason: 'Operation sealed before its removal began; the private Git directory and registration were already gone, so the directory was retained untouched for an operator to inspect; automatic removal stopped' };
   } else if (state === 'present' && !exists(o.gitDirectory) && !registered) {
-    const blocker = residualBlocker(active);
-    if (blocker) return uncertain('Removal stopped part-way and the leftover files are not provably regenerable: ' + blocker + '. Keep the reuse fence.');
+    const partial = 'Removal stopped part-way and the leftover files are not provably regenerable: ';
+    const blocker = preflightBlocker();
+    if (blocker) return uncertain(partial + blocker + '. Keep the reuse fence.');
     if (treeState() !== 'present') return uncertain('The leftover directory changed during reconciliation. Keep the reuse fence.');
-    try { fs.rmSync(o.worktree, { recursive: true }); }
-    catch (error) { return uncertain('Leftover removal did not finish (' + String(error.code || 'error') + '); the next reconcile proves safety again before retrying. Keep the reuse fence.'); }
-    if (exists(o.worktree)) return uncertain('Leftover removal did not finish; the next reconcile proves safety again before retrying. Keep the reuse fence.');
+    fs.renameSync(o.worktree, quarantine);
+    syncDirectory(path.dirname(o.worktree));
+    let late;
+    try { late = contentBlocker(quarantine, active); }
+    catch (error) { late = error && error.operatorReason ? error.message : 'the leftover directory could not be inspected'; }
+    if (late) {
+      if (!exists(o.worktree)) { fs.renameSync(quarantine, o.worktree); syncDirectory(path.dirname(o.worktree)); }
+      return uncertain(partial + late + '. Keep the reuse fence.');
+    }
+    try { fs.rmSync(quarantine, { recursive: true }); }
+    catch (error) { return uncertain('Leftover removal did not finish (' + String(error.code || 'error') + '); the next reconcile restores the directory and proves safety again before retrying. Keep the reuse fence.'); }
+    if (exists(quarantine)) return uncertain('Leftover removal did not finish; the next reconcile restores the directory and proves safety again before retrying. Keep the reuse fence.');
     result = { status: 'succeeded', reason: 'Terminal failed operation reconciled: removal had stopped part-way; the leftover files were unchanged tracked files or ignored output and were removed; branch retained' };
   } else if (state === 'present' && exists(o.gitDirectory) && registered && !exists(path.join(o.worktree, '.git'))) {
     return uncertain('Removal stopped part-way before Git removed its private worktree directory; keep the reuse fence. After checking the leftovers, an operator can run git worktree prune in ' + o.repository + ' and reconcile again.');
@@ -332,14 +408,17 @@ const settle = () => {
 // Our own earlier seal (settled, or interrupted before its settlement) resumes;
 // any other marker behind an alias stays uncertain.
 if (aliased && exists(active) && (exists(path.join(active, 'reconciliation.json')) ||
-    (exists(receipt) && readReceipt(receipt).reconciled === true))) { emit(settle()); process.exit(0); }
+    (exists(receipt) && readReceipt(receipt).aliased === true))) { emit(settle()); process.exit(0); }
 if (aliased && exists(active)) {
   emit(uncertain('The recorded repository path ' + o.repository + ' now resolves to ' + repository + ' and this operation has a marker there; ownership is unproven. Keep the reuse fence.'));
   process.exit(0);
 }
-if (aliased && operationIsLive()) {
-  emit(uncertain('The recorded repository path ' + o.repository + ' now resolves to ' + repository + ' and a live process still holds this operation. Keep the reuse fence.'));
-  process.exit(0);
+if (aliased) {
+  const holder = liveHolder();
+  if (holder) {
+    emit(uncertain('The recorded repository path ' + o.repository + ' now resolves to ' + repository + ' and ' + holder + '. Keep the reuse fence.'));
+    process.exit(0);
+  }
 }
 if (exists(active)) { emit(settle()); process.exit(0); }
 if (mode === 'probe') fail('No terminal cleanup receipt; keep the reuse fence');
@@ -354,7 +433,7 @@ if (mode === 'reconcile') {
   // Use the legacy failed status for the cancellation tombstone. An older
   // dispatcher must keep its fence, never treat this as a retryable preflight
   // retention and clear the operation. Reconcile publishes separate settlement.
-  publish(receipt, { status: 'failed', reason: 'Undispatched operation sealed without removal; automatic removal stopped', operationId, digest, reconciled: true });
+  publish(receipt, { status: 'failed', reason: 'Undispatched operation sealed without removal; automatic removal stopped', operationId, digest, reconciled: true, ...(aliased ? { aliased: true } : {}) });
   emit(settle());
   process.exit(0);
 }
@@ -512,6 +591,10 @@ try {
   const finalIdentity = fs.lstatSync(o.worktree, { bigint: true });
   if (`${finalIdentity.dev}:${finalIdentity.ino}` !== o.directoryIdentity) fail('Worktree directory identity changed');
   checkEvidence();
+  // Durable proof for reconcile that this operation's own removal began.
+  const started = fs.openSync(path.join(active, 'removal-started'), 'wx', 0o600);
+  try { fs.fsyncSync(started); } finally { fs.closeSync(started); }
+  syncDirectory(active);
   removalStarted = true;
   git(o.repository, 'worktree', 'remove', '--', o.worktree);
   if (exists(o.worktree) || exists(o.gitDirectory)) fail('Removal left an owned residual; inspect before reuse');
