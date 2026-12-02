@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
-import { eq, inArray, like } from 'drizzle-orm'
+import { eq, inArray, like, sql } from 'drizzle-orm'
 import { workflowDefinitionSchema, type WorkflowDefinition } from '@ficus/shared'
 import { brief } from '@ficus/shared/test-fixtures/workflow-review'
-import { db, agents, agentTypes, inbox, squads, workStreamFlowRuns, workStreams } from '../../db'
+import { db, agents, agentTypes, inbox, squads, workStreamFlowRuns, workStreamWaits, workStreams } from '../../db'
 import { identityMiddleware } from '../../middleware/identity'
 import {
   assignRole,
@@ -18,6 +18,8 @@ import {
 import { Agent } from '../../entities/Agent'
 import { agentsRouter } from '../../routes/agents'
 import { messageTextForModel } from '../chat/message-context'
+import { runSquadAdmissionMaintenance } from '../work-streams/admission'
+import { pauseWorkStream } from '../work-streams/pause'
 import { advanceFlow, attachFlow, getFlow } from './execution'
 import { REVIEW_CONSULTATION_FORBIDDEN_MESSAGE, REVIEW_NOT_OPEN_MESSAGE } from './review-consultation'
 
@@ -201,13 +203,26 @@ test('a closed gate, a non-producing agent and a person who cannot decide are re
   expect(send).not.toHaveBeenCalled()
 })
 
-test('a queued stream does not offer amend, which Core would refuse there', async () => {
-  await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, streamId))
+test('a stream parked behind its open gate after the blocked grace still offers amend', async () => {
+  // The gate's wait has been open longer than the default 30-minute grace, so maintenance parks the stream.
+  await db
+    .update(workStreamWaits)
+    .set({ openedAt: sql`clock_timestamp() - interval '31 minutes'` })
+    .where(eq(workStreamWaits.workStreamId, streamId))
+  const { parked } = await runSquadAdmissionMaintenance(squadId, { loadAgent: async () => null })
+  expect(parked.map((stream) => stream.id)).toEqual([streamId])
+  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, streamId))
+  expect(stream).toMatchObject({ status: 'queued', pause: null })
   expect((await message(admin, producer, consultation())).status).toBe(200)
-  expect(sentMetadata().reviewConsultation!.amend).toEqual({
-    available: false,
-    reason: 'Resume queued work before amending its attempt.',
-  })
+  expect(sentMetadata().reviewConsultation!.amend).toEqual({ available: true })
+})
+
+test('a paused stream is not open for consultation', async () => {
+  await pauseWorkStream(streamId)
+  const paused = await message(admin, producer, consultation())
+  expect(paused.status).toBe(409)
+  expect((await paused.json()).code).toBe('REVIEW_NOT_OPEN')
+  expect(send).not.toHaveBeenCalled()
 })
 
 test('a retried send that was already accepted is replayed even if the review closed since', async () => {

@@ -627,13 +627,17 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       }
     }
     if (command.expectedVersion !== run.version) throw new WorkflowError('Stale flow version', 409)
-    if (stream.status === 'queued' && command.action === 'amend')
-      throw new WorkflowError('Resume queued work before amending its attempt', 409)
+    // Amend is accepted on queued work. An open approval gate is a blocking wait, so admission parks the
+    // stream as queued once the squad's blocked grace passes and never promotes it while the gate is
+    // open; refusing here would end amend after that grace. Amend dispatches nothing and uses no
+    // capacity, and the kernel accepts it only for a result waiting at an open human gate. Paused
+    // streams were refused above.
     if (
       stream.status === 'queued' &&
       step?.kind === 'agent' &&
       command.action !== 'revise' &&
-      command.action !== 'rework'
+      command.action !== 'rework' &&
+      command.action !== 'amend'
     )
       throw new WorkflowError('Resume queued work before advancing its active step', 409)
     if (

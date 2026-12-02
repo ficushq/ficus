@@ -95,12 +95,7 @@ export async function resolveReviewConsultation(
       stepId: source.stepId,
       revision: workflowResultRevision(source),
     })),
-    // Core refuses an amend on queued work, so the agent is not told it can amend there.
-    amend:
-      stream.status === 'queued'
-        ? { available: false, reason: 'Resume queued work before amending its attempt.' }
-        : refused && !refused.ok
-          ? { available: false, reason: refused.reason }
-          : { available: true },
+    // Queued work stays amendable: a gate left open past the blocked grace parks its stream as queued.
+    amend: refused && !refused.ok ? { available: false, reason: refused.reason } : { available: true },
   }
 }
