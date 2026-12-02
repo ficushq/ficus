@@ -166,6 +166,13 @@ export type TransitionOutcome =
       /** Structural classification, persisted with the terminal write. */ failure?: ExecutionFailure
       /** The original thrown error, when the failure site has it (routing only, never persisted). */
       cause?: unknown
+      /**
+       * Whether fail() hands this failure to execution recovery (a bounded retry
+       * wake or a visible hold). Carried on execution.failed so listeners (the
+       * owner notice) describe what recovery actually does, not a guess from
+       * the reason code. Absent from other failure sites.
+       */
+      recoveryCounted?: boolean
     }
   | { kind: 'stopped' }
   | { kind: 'force-stopped'; reason?: string }
@@ -1006,6 +1013,9 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             ...payload,
             ...(this.failureClass ? { failureClass: this.failureClass } : {}),
             ...(this.failureReason ? { failureReason: this.failureReason } : {}),
+            ...(outcome.kind === 'failed' && outcome.recoveryCounted !== undefined
+              ? { recoveryCounted: outcome.recoveryCounted }
+              : {}),
           }
         )
       } else if (outcome.kind === 'stopped' || outcome.kind === 'sandbox-recovery-cancelled') {
@@ -1126,16 +1136,23 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     if (requestValidation) error = new ProviderRequestValidationError().message
     const attemptIdentity = this.runnerClaimToken ?? this.runStartedAt?.toISOString() ?? 'queued'
     const cause = recovery?.cause
+    const { isUnexplainedExecutionFailure, EXECUTION_RECOVERY_OPERATION } =
+      await import('../services/recovery/executions')
+    // Decided before the terminal write so execution.failed can say whether
+    // recovery takes this failure; it depends only on inputs known here.
+    const counted = requestValidation || (!recovery?.explained && isUnexplainedExecutionFailure(error, failure, cause))
     const terminalized = await this.transitionTo(
-      { kind: 'failed', error, ...(failure ? { failure } : {}), ...(cause !== undefined ? { cause } : {}) },
+      {
+        kind: 'failed',
+        error,
+        ...(failure ? { failure } : {}),
+        ...(cause !== undefined ? { cause } : {}),
+        recoveryCounted: counted,
+      },
       { admissionLease }
     )
     if (terminalized) {
-      const { isUnexplainedExecutionFailure, EXECUTION_RECOVERY_OPERATION } =
-        await import('../services/recovery/executions')
       const resumed = await this.resumedRunFailureContext()
-      const counted =
-        requestValidation || (!recovery?.explained && isUnexplainedExecutionFailure(error, failure, cause))
       let record: import('../services/recovery/store').RecoveryRecord | undefined = recovery?.heldRecord
       if (counted) {
         const { recordRecoveryFailure } = await import('../services/recovery/store')

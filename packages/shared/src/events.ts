@@ -103,6 +103,8 @@ export type EventMap = {
     status: string
     failureClass?: string | null
     failureReason?: string | null
+    /** Whether Execution.fail handed the failure to execution recovery (retry wake or hold). */
+    recoveryCounted?: boolean
   }
   'execution.stopped': { executionId: string; agentId: string; status: string }
 

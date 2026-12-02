@@ -36,6 +36,7 @@ import type { Machine } from '../machines/queries'
 import { BoxPortBusyError } from '../machines/box-port-busy'
 import { BoxHostMemoryPressureError } from '../machines/box-host-memory-pressure'
 import { streamManager } from '../streaming/buffer'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { MachineUnavailableError, resolvePlacement } from '../machines/placement'
 import { MachineNotReadyError } from '../machines/queries'
 import { removeSession } from './session-state'
@@ -859,6 +860,53 @@ describe('durable startup retry', () => {
     } finally {
       runner.mockRestore()
       await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+    }
+  })
+
+  it('tells execution.failed listeners whether recovery took the failure, by what fail() did', async () => {
+    // Same failure class and reason for both; only the SSH timeout is counted.
+    const cases = [
+      { error: ensureTimeout, delays: SANDBOX_SSH_TIMEOUT_RETRY_DELAYS_MS, counted: true },
+      {
+        error: () => attachAdmissionEffectPhase(portBusy(), 'sandbox-ensure'),
+        delays: BOX_PORT_BUSY_RETRY_DELAYS_MS,
+        counted: false,
+      },
+    ]
+    for (const { error, delays, counted } of cases) {
+      const runner = spyOn(runners, 'createRunner').mockImplementation(async () => {
+        throw error()
+      })
+      const events: Array<{ executionId: string; failureReason?: string | null; recoveryCounted?: boolean }> = []
+      const unsubscribe = eventEmitter.on('execution.failed', (payload) => {
+        events.push(payload)
+      })
+      try {
+        let execution = await agent.queueExecution({ message: 'Keep this request' })
+        const id = execution.id
+        for (let i = 0; i <= delays.length; i++) {
+          expect(await execution.start()).toBe(true)
+          await execution.run()
+          execution = await Execution.mustFind(id)
+          await db
+            .update(executions)
+            .set({ startupRetryAt: new Date(0) })
+            .where(eq(executions.id, id))
+        }
+        expect(execution.status).toBe('failed')
+        expect(execution.failureReason).toBe('phase_sandbox-ensure')
+        expect(events.filter((event) => event.executionId === id)).toEqual([
+          expect.objectContaining({ failureReason: 'phase_sandbox-ensure', recoveryCounted: counted }),
+        ])
+        const episodes = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+        expect(episodes).toHaveLength(counted ? 1 : 0)
+      } finally {
+        unsubscribe()
+        runner.mockRestore()
+        await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, agent.id))
+        // The counted case queues a recovery retry execution for this agent.
+        await db.delete(executions).where(eq(executions.agentId, agent.id))
+      }
     }
   })
 

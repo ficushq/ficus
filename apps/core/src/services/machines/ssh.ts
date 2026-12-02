@@ -325,7 +325,7 @@ export function createSshStreamer(deps?: {
                 // best-effort
               }
             }
-            reject(new SshTimeoutError(`ssh stream timed out after ${timeoutMs}ms`))
+            reject(new SshTimeoutError(`ssh stream timed out after ${timeoutMs}ms`, timeoutMs))
           }, timeoutMs)
         })
 
