@@ -391,6 +391,12 @@ export interface SessionUsage {
 export interface Message {
   /** Chat presentation: an intervention waiting for consumption; derived on API reads. */
   queued?: boolean
+  /**
+   * Derived on API reads: this pending row is the opening message of a turn that ended before the
+   * message reached the agent (Stop held it back). It is still the latest message, and can be edited
+   * unless other queued input is ahead of it (`queuedBefore`), which would reach the agent first.
+   */
+  heldBack?: { queuedBefore: boolean }
   id: string
   agentId: string
   role: MessageRole

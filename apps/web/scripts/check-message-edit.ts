@@ -65,6 +65,8 @@ try {
       await page.goto(url)
       await latestBubble(page).waitFor()
       await page.mouse.move(5, 5)
+      // Let a fade-out from the earlier hover finish before checking that it is hidden.
+      await page.waitForTimeout(400)
       assert.equal(await pencil(page).count(), 1, `${label}: expected one pencil`)
       const row = await pencil(page).evaluate((el) => el.closest('[data-message-id]')?.getAttribute('data-message-id'))
       assert.deepEqual(new Set(row?.split(' ')), new Set(['m2']), `${label}: the pencil is not on the latest message`)

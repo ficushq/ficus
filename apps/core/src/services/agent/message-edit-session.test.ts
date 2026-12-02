@@ -113,6 +113,33 @@ describe('applyMessageEditToSession', () => {
     expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'edited question'])
   })
 
+  it('rewinds for a second edit when Stop held the first back before it ran', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const originalEntry = userEntryId(f, 'typo')
+    // The first edit's turn was stopped before it claimed its message: the session was never rewound.
+    // The second edit carries the first edit's session entry.
+    const carried = { messageId: 'first-edit-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('applied')
+    await turn(f, 'fixed question, again', 'fixed')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
+  it('leaves the session alone for a second edit when the first already rewound it', async () => {
+    const f = await fixture()
+    await turn(f, 'first question', 'first')
+    await turn(f, 'typo question', 'typo')
+    const originalEntry = userEntryId(f, 'typo')
+    // The first edit's run rewound the session, then Stop released its claim before prompting.
+    const first = { messageId: 'original-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'first-edit-row', first)).toBe('applied')
+    const carried = { messageId: 'first-edit-row', sessionEntryId: originalEntry, executionId: 'execution-1' }
+    expect(await applyMessageEditToSession(f.session, 'second-edit-row', carried)).toBe('entry-missing')
+    await turn(f, 'fixed question, again', 'fixed')
+    expect(userTexts(f.requests.at(-1)!)).toEqual(['first question', 'fixed question, again'])
+  })
+
   it('rewinds to the root when the original was the first message', async () => {
     const f = await fixture()
     await turn(f, 'original question', 'original')

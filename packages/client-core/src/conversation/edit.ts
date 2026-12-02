@@ -41,18 +41,17 @@ function sentAt(message: Pick<Message, 'createdAt'>): number {
 }
 
 /**
- * Whether `message` is one Stop held back before it reached the agent: queued now, but the opening
- * message of its own turn (no earlier message carries that turn), not input queued into a turn.
+ * Whether `message` is one Stop held back before it reached the agent: the server marks the opening
+ * message of a turn that ended without delivering it (`heldBack`). Input queued into a turn never is.
  */
-function stoppedBeforeDelivery(message: Message, all: readonly Message[]): boolean {
-  const executionId = message.metadata?.executionId
-  if (!message.queued || !message.pending || !executionId) return false
-  return !all.some(
-    (other) =>
-      other.id !== message.id &&
-      other.role === 'human' &&
-      other.metadata?.executionId === executionId &&
-      sentAt(other) < sentAt(message)
+function stoppedBeforeDelivery(message: Message): boolean {
+  return message.pending && Boolean(message.heldBack)
+}
+
+/** Input claimed for delivery but not confirmed: it may already be in the agent's session. */
+function claimedInput(messages: readonly Message[], except: string): boolean {
+  return messages.some(
+    (message) => message.id !== except && message.role === 'human' && message.pending && Boolean(message.injectedAt)
   )
 }
 
@@ -89,7 +88,7 @@ export function editableMessageId(
     if (message.role !== 'human') continue
     if (message.queued) {
       // Held back by Stop: this is the latest message, whether or not it can be edited.
-      if (stoppedBeforeDelivery(message, messages)) {
+      if (stoppedBeforeDelivery(message)) {
         latest = message
         stopped = true
         break
@@ -104,12 +103,14 @@ export function editableMessageId(
   }
   if (!latest) return null
   if (latest.metadata?.source !== 'user_chat' || latest.metadata.sender?.userId !== userId) return null
+  // Like the server: nothing may be on its way into the session.
+  if (claimedInput(visible, latest.id)) return null
   if (stopped) {
     // A claimed row may already be in the agent's session; the stopping run settles that.
     if (latest.injectedAt) return null
+    // Queued input from before it (the server checks all of it, loaded or not) would reach the agent first.
+    if (latest.heldBack?.queuedBefore) return null
     const sent = sentAt(latest)
-    // Queued input from before it would reach the agent ahead of the edited text.
-    if (visible.some((message) => message.role === 'human' && message.pending && sentAt(message) < sent)) return null
     // Nothing of its turn reached the agent, so only that turn's own rows (the stop notice) may follow.
     const prefix = `${latest.metadata.executionId}:`
     const otherOutput = visible.some(

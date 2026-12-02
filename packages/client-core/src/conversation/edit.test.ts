@@ -158,7 +158,7 @@ describe('editableMessageId', () => {
     const notice = (group: string) =>
       message('assistant', '[System] Agent was interrupted.', { systemMessageKey: `interrupted:${group}` })
 
-    /** The opening message of a turn Stop ended before it reached the agent: pending, and queued now. */
+    /** The opening message of a turn Stop ended before it reached the agent: pending, queued, held back. */
     function stoppedOpening(text: string, userId = me, extra: Partial<Message> = {}) {
       return message(
         'human',
@@ -169,9 +169,18 @@ describe('editableMessageId', () => {
           deliveryMode: 'steer',
           executionId: `exec-${text}`,
         },
-        { pending: true, queued: true, ...extra }
+        { pending: true, queued: true, heldBack: { queuedBefore: false }, ...extra }
       )
     }
+
+    /** Input queued into a turn: queued, never held back. */
+    const queuedInto = (text: string, executionId: string, extra: Partial<Message> = {}) =>
+      message(
+        'human',
+        text,
+        { source: 'user_chat', sender: { userId: me, name: 'Me' }, deliveryMode: 'steer', executionId },
+        { pending: true, queued: true, ...extra }
+      )
 
     test('keeps the latest message editable when Stop landed after it reached the agent', () => {
       const [question, reply] = turn('question')
@@ -210,20 +219,37 @@ describe('editableMessageId', () => {
       expect(
         editableMessageId([...first, stoppedOpening('claimed', me, { injectedAt: new Date() })], me, 'idle')
       ).toBeNull()
-      // Two held-back messages: the later one is the latest, but the earlier would be delivered first.
-      expect(editableMessageId([...first, stoppedOpening('one'), stoppedOpening('two')], me, 'idle')).toBeNull()
+      // Queued input ahead of it would reach the agent first; the server says so, loaded or not.
+      const one = stoppedOpening('one')
+      const two = stoppedOpening('two', me, { heldBack: { queuedBefore: true } })
+      expect(editableMessageId([...first, one, two], me, 'idle')).toBeNull()
+      expect(editableMessageId([...first, two], me, 'idle')).toBeNull()
     })
 
     test('skips interrupts queued into the stopped turn, which stay ordinary queued input', () => {
       const first = turn('first')
       const typo = stoppedOpening('typo')
-      const interrupt = message(
-        'human',
-        'interrupt',
-        { source: 'user_chat', sender: { userId: me, name: 'Me' }, deliveryMode: 'steer', executionId: 'exec-typo' },
-        { pending: true, queued: true }
-      )
+      const interrupt = queuedInto('interrupt', 'exec-typo')
       expect(editableMessageId([...first, typo, interrupt], me, 'idle')).toBe('human-typo')
+    })
+
+    test('never offers input queued into a turn without a message of its own', () => {
+      // A continuation or resume has no opening message: its first queued input is not one either,
+      // even while it runs and even after Stop.
+      const first = turn('first')
+      const followUp = queuedInto('follow-up', 'exec-continuation')
+      expect(editableMessageId([...first, followUp], me, 'active')).toBe('human-first')
+      expect(editableMessageId([...first, followUp], me, 'idle')).toBe('human-first')
+    })
+
+    test('offers nothing while other input is claimed for delivery', () => {
+      // A claim left by a stopped run may already be in the session; the server refuses until it settles.
+      const first = turn('first')
+      const claimed = queuedInto('claimed interrupt', 'exec-first', { injectedAt: new Date() })
+      expect(editableMessageId([...first, claimed], me, 'idle')).toBeNull()
+      const typo = stoppedOpening('typo')
+      const stale = queuedInto('stale claim', 'exec-typo', { injectedAt: new Date() })
+      expect(editableMessageId([...first, typo, stale], me, 'idle')).toBeNull()
     })
   })
 

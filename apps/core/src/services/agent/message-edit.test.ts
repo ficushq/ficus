@@ -21,6 +21,7 @@ import { Execution } from '../../entities/Execution'
 import { InvalidAttachmentError } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
 import { WorkStreamPausedError } from '../work-streams/pause'
+import { withChatQueueState } from '../chat/queued-messages'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { editLatestMessage, MessageEditError } from './message-edit'
 import { sessionDeliveryStreamGroup } from './pending-delivery'
@@ -681,6 +682,78 @@ describe('editLatestMessage', () => {
       await stopped.execution.requestStopWithSignal()
       expect(await refusal(edit(older.messageId, 'nope'))).toBe('not_editable')
       expect((await edit(stopped.messageId, 'fixed question')).message.content).toBe('fixed question')
+    })
+
+    it('carries the rewind of an edit that Stop held back into the next edit', async () => {
+      // Fix a typo, stop before the edit runs, fix it again.
+      const original = await finished(await deliveredTurn('typo question'))
+      const firstEdit = await edit(original.messageId, 'fixed question')
+      const firstTurn = await Execution.find(firstEdit.executionId)
+      expect(await firstTurn!.requestStopWithSignal()).toBe(true)
+
+      const secondEdit = await edit(firstEdit.message.id, 'fixed question, again')
+
+      // The session never left the original turn, so the second edit still rewinds past it.
+      expect(secondEdit.message.metadata?.editOf).toEqual({
+        messageId: firstEdit.message.id,
+        sessionEntryId: original.entryId,
+        executionId: original.execution.id,
+      })
+      expect(secondEdit.replacedMessageIds).toEqual([firstEdit.message.id])
+      expect(await historyIds()).toEqual([secondEdit.message.id])
+      const claimed = await agent.claimInitialPendingMessagesForSessionDelivery({
+        generation: crypto.randomUUID(),
+        executionId: secondEdit.executionId,
+      })
+      expect(claimed.map((message) => [message.content, message.metadata?.editOf?.sessionEntryId])).toEqual([
+        ['fixed question, again', original.entryId],
+      ])
+    })
+
+    it('never takes input queued into a turn without a message of its own for its opening message', async () => {
+      const earlier = await finished(await deliveredTurn('earlier question'))
+      // A continuation: no message, but it works and writes output.
+      const continuation = await agent.queueExecution({})
+      await continuation.start()
+      const before = await agent.recordMessage({
+        role: 'assistant',
+        content: 'continuing',
+        metadata: { executionId: continuation.id, streamGroupId: `${continuation.id}:run:1` },
+      })
+      const interrupt = await agent.sendMessage('queued interrupt', {
+        metadata: { source: 'user_chat', sender: alice },
+        deliveryMode: 'steer',
+      })
+      expect(interrupt.queued).toBe(true)
+      const after = await agent.recordMessage({
+        role: 'assistant',
+        content: 'still continuing',
+        metadata: { executionId: continuation.id, streamGroupId: `${continuation.id}:run:1` },
+      })
+      await interruptNotice(`${continuation.id}:run:1`)
+      await continuation.stop()
+      const interruptRow = (await agent.listPendingHumanMessages()).find((m) => m.content === 'queued interrupt')!
+
+      expect(await refusal(edit(interruptRow.id, 'nope'))).toBe('not_editable')
+      // Nothing it wrote was hidden, and the chat does not mark the interrupt as held back.
+      for (const id of [before.id, after.id]) expect((await row(id)).metadata.replacedAt).toBeUndefined()
+      const [shown] = await withChatQueueState(agent.id, [interruptRow])
+      expect(shown!.queued).toBe(true)
+      expect(shown!.heldBack).toBeUndefined()
+      // The older delivered message stays refused: the continuation's output followed it.
+      expect(await refusal(edit(earlier.messageId, 'nope'))).toBe('not_editable')
+    })
+
+    it('marks a held-back opening message on chat reads, and whether queued input is ahead of it', async () => {
+      const first = await undeliveredTurn('first')
+      await first.execution.requestStopWithSignal()
+      const second = await undeliveredTurn('second')
+      await second.execution.requestStopWithSignal()
+      const shown = await withChatQueueState(agent.id, (await agent.listMessages()).messages)
+      expect(shown.map((message) => [message.content, message.queued, message.heldBack])).toEqual([
+        ['first', true, { queuedBefore: false }],
+        ['second', true, { queuedBefore: true }],
+      ])
     })
 
     it('refuses a message whose turn is still active', async () => {

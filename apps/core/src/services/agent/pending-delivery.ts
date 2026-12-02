@@ -166,7 +166,7 @@ export type SessionDeliveryReceipts =
  * search the full history, not just the compacted branch.
  * Legacy claims have no durable identity; conservatively release them, never guess an ack.
  * Returns the messages acknowledged from the session file (the session holds them, but no live
- * event recorded them), so a stopping runner can tie its notice to the entry they reached.
+ * event recorded them), in session order, so a stopping runner can tie its notice to the newest entry.
  */
 export async function reconcileSessionDeliveries(
   agentId: string,
@@ -249,7 +249,12 @@ export async function reconcileSessionDeliveries(
       if (updated[0]) eventEmitter.emit('message.updated', messageEventData(mapMessage(updated[0])))
     }
   }
-  return acknowledged
+  // In session order, so the last one is the newest input the session holds.
+  const position = new Map(entries.map((entry, index) => [entry.id, index]))
+  return acknowledged.sort(
+    (a, b) =>
+      (position.get(a.metadata?.sessionEntryId ?? '') ?? -1) - (position.get(b.metadata?.sessionEntryId ?? '') ?? -1)
+  )
 }
 
 /**

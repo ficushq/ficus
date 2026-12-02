@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, lt, ne, sql } from 'drizzle-orm'
 import type { Message } from '@ficus/shared'
 import { db, chatSendReceipts, executions, messages, type DbTx } from '../../db'
 import { isActiveExecutionStatus } from '../execution/status'
@@ -53,6 +53,72 @@ async function activeOpening(tx: typeof db | DbTx, agentId: string, executionId:
   return { active: true, openingId: first && first.content === (execution.message ?? '') ? first.id : undefined }
 }
 
+/**
+ * Whether a pending row is the opening message of a turn that ended without delivering it: Stop held it
+ * back. Identified like {@link activeOpening}: the turn's `turn` receipt names it, or (sends without a
+ * receipt) it is the turn's first human row and carries the turn's text. A turn queued without a message
+ * (a continuation, a resume, Send now) has no opening message, so input queued into it never qualifies.
+ */
+export async function isHeldBackOpening(
+  tx: typeof db | DbTx,
+  row: Pick<Message, 'id' | 'agentId' | 'role' | 'pending' | 'content' | 'metadata'>,
+  disposition: string | null | undefined
+): Promise<boolean> {
+  const executionId = row.metadata?.executionId
+  if (row.role !== 'human' || !row.pending || !executionId || disposition === 'intervention') return false
+  const [execution] = await tx
+    .select({ status: executions.status, message: executions.message })
+    .from(executions)
+    .where(and(eq(executions.id, executionId), eq(executions.agentId, row.agentId)))
+  if (!execution || isActiveExecutionStatus(execution.status) || execution.message == null) return false
+  if (disposition === 'turn') return true
+  const [first] = await tx
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(eq(messages.agentId, row.agentId), eq(messages.role, 'human'), eq(messages.activityExecutionId, executionId))
+    )
+    .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder))
+    .limit(1)
+  return first?.id === row.id && row.content === execution.message
+}
+
+/** Whether queued input sent before `row` is waiting: it would reach the agent ahead of an edit of `row`. */
+export async function hasQueuedInputBefore(
+  tx: typeof db | DbTx,
+  row: Pick<Message, 'id' | 'agentId' | 'createdAt'>
+): Promise<boolean> {
+  const [earlier] = await tx
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, row.agentId),
+        eq(messages.role, 'human'),
+        eq(messages.pending, true),
+        ne(messages.id, row.id),
+        lt(messages.createdAt, new Date(row.createdAt))
+      )
+    )
+    .limit(1)
+  return Boolean(earlier)
+}
+
+/** The accepted send receipt's disposition for a message, if it has one. */
+export async function receiptDisposition(tx: typeof db | DbTx, agentId: string, messageId: string) {
+  const [receipt] = await tx
+    .select({ disposition: chatSendReceipts.disposition })
+    .from(chatSendReceipts)
+    .where(
+      and(
+        eq(chatSendReceipts.agentId, agentId),
+        eq(chatSendReceipts.messageId, messageId),
+        eq(chatSendReceipts.state, 'accepted')
+      )
+    )
+  return receipt?.disposition
+}
+
 /** Whether one pending row is queued input, by the same rule chat history uses. */
 export async function isQueuedIntervention(
   tx: typeof db | DbTx,
@@ -105,7 +171,9 @@ export async function withChatQueueState(agentId: string, history: Message[]): P
         }
         return opening
       })
-      return { ...message, queued }
+      if (!queued || !(await isHeldBackOpening(db, message, dispositions.get(message.id))))
+        return { ...message, queued }
+      return { ...message, queued, heldBack: { queuedBefore: await hasQueuedInputBefore(db, message) } }
     })
   )
 }

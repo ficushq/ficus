@@ -1608,9 +1608,10 @@ export abstract class AgentRunner {
    * this execution's ID, which ties it to the turn even when nothing reached the session.
    */
   private interruptedReplyGroup(recovered: readonly Message[]): string {
+    // Recovered rows come in session order: the last is the newest input the session holds.
     const newest = recovered
       .filter((message) => message.metadata?.executionId === this.execution.id && message.metadata.sessionEntryId)
-      .sort((a, b) => Date.parse(b.metadata!.consumedAt ?? '') - Date.parse(a.metadata!.consumedAt ?? ''))[0]
+      .at(-1)
     const entryId = newest?.metadata?.sessionEntryId
     return entryId ? sessionDeliveryStreamGroup(this.execution.id, entryId) : this.persistence.currentStreamGroupId
   }
