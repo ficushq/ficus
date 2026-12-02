@@ -69,7 +69,7 @@ const BUILD_COMMAND_TIMEOUT_MS = 300_000
 const STDERR_TAIL_BYTES = 16 * 1024
 
 /** Builder-only subprocesses. No tenant install/download path. Only a bounded stderr tail is kept, for the
- * redacted failure report of scripts/bigbrain/build-artifact.ts. */
+ * redacted failure reports of scripts/bigbrain/build-artifact.ts and prepare-native-smoke.ts. */
 const runBuild: BuildRunner = async (argv, cwd) => {
   const child = Bun.spawn(argv, {
     cwd,
@@ -369,26 +369,40 @@ export async function verifyBigbrainArtifact(root: string): Promise<BigbrainArti
   }
 }
 
-/** CI/development preparation only, before the smoke test starts. No implicit test/runtime installs. */
+/** CI/development preparation only, before the smoke test starts. No implicit test/runtime installs.
+ * Any failure is rethrown as an ArtifactBuildError naming the stage that was running, with the original
+ * error (a BuildCommandError for a failed tar or bun install) as its cause, for the redacted report of
+ * scripts/bigbrain/prepare-native-smoke.ts. A partly prepared output directory is removed. */
 export async function prepareBigbrainNativeSmoke(options: {
   artifactDir: string
   outDir: string
   run?: BuildRunner
 }): Promise<void> {
-  const manifest = await verifyBigbrainArtifact(options.artifactDir)
-  const run = options.run ?? runBuild
-  await mkdir(options.outDir, { mode: 0o700 })
+  const progress = { stage: 'verify-artifact' }
   try {
-    for (const argv of [
-      ['tar', '-xf', join(options.artifactDir, 'source.tar')],
-      ['bun', 'install', '--frozen-lockfile', '--ignore-scripts'],
-    ]) {
-      if ((await run(argv, options.outDir)).code !== 0) throw new Error('artifact_build_failed')
+    const manifest = await verifyBigbrainArtifact(options.artifactDir)
+    const run = options.run ?? runBuild
+    progress.stage = 'create-output'
+    // Not recursive: an existing directory is refused here and never removed by the cleanup below.
+    await mkdir(options.outDir, { mode: 0o700 })
+    try {
+      for (const [stage, argv] of [
+        ['extract-upstream-source', ['tar', '-xf', join(options.artifactDir, 'source.tar')]],
+        ['install-upstream-dependencies', ['bun', 'install', '--frozen-lockfile', '--ignore-scripts']],
+      ] as const) {
+        progress.stage = stage
+        const result = await run([...argv], options.outDir)
+        if (result.code !== 0)
+          throw new BuildCommandError({ command: [...argv], exitCode: result.code, stderr: result.stderr })
+      }
+      progress.stage = 'verify-installed-lockfile'
+      if (hash(await readFile(join(options.outDir, 'bun.lock'))) !== manifest.files['upstream-bun.lock'])
+        throw new Error('artifact_invalid: installed bun.lock does not match the artifact upstream-bun.lock')
+    } catch (error) {
+      await rm(options.outDir, { recursive: true, force: true })
+      throw error
     }
-    if (hash(await readFile(join(options.outDir, 'bun.lock'))) !== manifest.files['upstream-bun.lock'])
-      throw new Error('artifact_invalid')
-  } catch {
-    await rm(options.outDir, { recursive: true, force: true })
-    throw new Error('artifact_build_failed')
+  } catch (error) {
+    throw new ArtifactBuildError(progress.stage, error)
   }
 }
