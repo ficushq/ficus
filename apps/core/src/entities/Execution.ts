@@ -1717,7 +1717,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
         // once its budget is spent) or opens the visible hold at once, so the
         // stream never sits admitted and idle (startupRetryExhaustion).
         const retryCode = startupRetryCode(err)
-        const exhaustion = startupFailure && retryCode ? startupRetryExhaustion(retryCode) : undefined
+        const exhaustion = startupFailure && retryCode ? startupRetryExhaustion(retryCode, err) : undefined
         const setupFailure = classifySetupFailure(err)
         // Record where setup stopped and the redacted cause chain, not only the
         // innermost message, so the next platform refusal is diagnosable.

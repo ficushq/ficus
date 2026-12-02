@@ -52,7 +52,7 @@ const portBusy = () =>
     'Failed to listen on 127.0.0.1:51276: Address already in use\nusers:(("sshd",pid=4242,fd=3))',
     'provision'
   )
-const capacity = (reason: 'quota' | 'unknown') =>
+const capacity = (reason: 'busy' | 'quota' | 'starting' | 'unknown') =>
   new HostCapacityUnavailableError({ allowed: false, machineId: crypto.randomUUID(), reason })
 
 /**
@@ -113,20 +113,49 @@ describe('startup retry exhaustion policy', () => {
   })
 
   it('decides every allowlisted code, holding at once only where retrying cannot help', () => {
-    for (const code of STARTUP_RETRY_CODES) expect([code, startupRetryExhaustion(code)]).toEqual([code, EXPECTED[code]])
+    for (const code of STARTUP_RETRY_CODES) {
+      expect([code, startupRetryExhaustion(code)]).toEqual([code, EXPECTED[code]])
+      expect([code, startupRetryExhaustion(code, SAMPLES[code]())]).toEqual([code, EXPECTED[code]])
+    }
+  })
+
+  it('retries host capacity that could not be determined, and holds only after the 30-minute capacity wait', () => {
+    const wrapped = (error: Error) =>
+      attachAdmissionEffectPhase(new Error('ensure', { cause: error }), 'sandbox-ensure')
+    // 'unknown' (including a capacity read that threw) is declined without any wait.
+    expect(startupRetryExhaustion('machine_capacity', capacity('unknown'))).toBe('recovery-retry')
+    expect(startupRetryExhaustion('machine_capacity', wrapped(capacity('unknown')))).toBe('recovery-retry')
+    for (const reason of ['busy', 'quota', 'starting'] as const) {
+      expect([reason, startupRetryExhaustion('machine_capacity', capacity(reason))]).toEqual([reason, 'recovery-hold'])
+      expect([reason, startupRetryExhaustion('machine_capacity', wrapped(capacity(reason)))]).toEqual([
+        reason,
+        'recovery-hold',
+      ])
+    }
   })
 })
 
 /**
  * One representative per code family; each runs through the real execution
  * startup catch with only the runner replaced. Every family is a
- * recovery-retry or a recovery-hold family per EXPECTED.
+ * recovery-retry or a recovery-hold family per EXPECTED, unless it names its
+ * own decision because its error refines the code's (host capacity unknown).
  */
-const FAMILIES: Array<{ family: string; code: StartupRetryCode; error?: () => Error }> = [
+const FAMILIES: Array<{
+  family: string
+  code: StartupRetryCode
+  error?: () => Error
+  exhaustion?: StartupRetryExhaustion
+}> = [
   { family: 'database connection', code: '53300' },
   { family: 'machine readiness', code: 'machine_bootstrapping' },
   { family: 'host capacity wait', code: 'machine_capacity' },
-  { family: 'host capacity unknown', code: 'machine_capacity', error: () => capacity('unknown') },
+  {
+    family: 'host capacity unknown',
+    code: 'machine_capacity',
+    error: () => capacity('unknown'),
+    exhaustion: 'recovery-retry',
+  },
   { family: 'bash busy', code: 'box_bash_busy' },
   { family: 'readiness pending', code: 'sandbox_readiness_pending' },
   { family: 'stop unverified', code: 'box_stop_unverified' },
@@ -137,8 +166,15 @@ const FAMILIES: Array<{ family: string; code: StartupRetryCode; error?: () => Er
   { family: 'SSH timeout', code: 'sandbox_ssh_timeout' },
 ]
 
+const familyExhaustion = ({ code, exhaustion }: (typeof FAMILIES)[number]) => exhaustion ?? EXPECTED[code]
+
 it('the family tests cover every exhaustion decision and every code prefix family', () => {
-  expect(new Set(FAMILIES.map(({ code }) => EXPECTED[code]))).toEqual(new Set(['recovery-retry', 'recovery-hold']))
+  expect(new Set(FAMILIES.map(familyExhaustion))).toEqual(new Set(['recovery-retry', 'recovery-hold']))
+  for (const family of FAMILIES)
+    expect([family.family, startupRetryExhaustion(family.code, (family.error ?? SAMPLES[family.code])())]).toEqual([
+      family.family,
+      familyExhaustion(family),
+    ])
   const family = (code: string) =>
     /^[0-9A-Z_]+$/.test(code) ? 'database' : code.startsWith('machine_') ? 'machine' : code
   expect(new Set(FAMILIES.map(({ code }) => family(code)))).toEqual(new Set(STARTUP_RETRY_CODES.map(family)))
@@ -244,8 +280,8 @@ describe('exhausted startup retries never leave a stream admitted and idle', () 
     if (!hold) expect(failed.find((event) => event.executionId === execution.id)?.recoveryHold).toBeUndefined()
   }
 
-  const retryFamilies = FAMILIES.filter(({ code }) => EXPECTED[code] === 'recovery-retry')
-  const holdFamilies = FAMILIES.filter(({ code }) => EXPECTED[code] === 'recovery-hold')
+  const retryFamilies = FAMILIES.filter((family) => familyExhaustion(family) === 'recovery-retry')
+  const holdFamilies = FAMILIES.filter((family) => familyExhaustion(family) === 'recovery-hold')
 
   it.each(retryFamilies.map(({ family, code, error }) => [family, code, error] as const))(
     '%s: exhausted, then a bounded recovery wake starts the retained request and recovers',

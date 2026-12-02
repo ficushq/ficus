@@ -150,9 +150,11 @@ const STARTUP_RETRY_EXHAUSTION: Record<StartupRetryCode, StartupRetryExhaustion>
   machine_registered: 'recovery-retry',
   machine_bootstrapping: 'recovery-retry',
   machine_unreachable: 'recovery-retry',
-  // Thirty minutes without host capacity, or capacity that cannot be
-  // determined at all: the failure already says to check host capacity and
-  // active startup owners, and another wake would only start a new 30-minute wait.
+  // Thirty minutes without host capacity: the failure already says to check
+  // host capacity and active startup owners, and another wake would only start
+  // a new 30-minute wait. A refusal whose capacity could not be determined at
+  // all (reason 'unknown', including a capacity read that threw) never waited,
+  // so startupRetryExhaustion gives it a bounded recovery retry instead.
   machine_capacity: 'recovery-hold',
   box_bash_busy: 'recovery-retry',
   sandbox_readiness_pending: 'recovery-retry',
@@ -167,8 +169,16 @@ const STARTUP_RETRY_EXHAUSTION: Record<StartupRetryCode, StartupRetryExhaustion>
   [SANDBOX_SSH_TIMEOUT_RETRY_CODE]: 'recovery-retry',
 }
 
-/** What recovery does when this startup retry code's schedule is spent. */
-export function startupRetryExhaustion(code: StartupRetryCode): StartupRetryExhaustion {
+/**
+ * What recovery does when this startup retry code's schedule is spent. The
+ * error refines the per-code table where one code covers two situations: a
+ * host capacity refusal with reason 'unknown' is declined by
+ * retryStartupFailure at once, without the 30-minute capacity wait, so like a
+ * dropped database connection it gets a bounded recovery retry, and a visible
+ * hold only once the recovery attempt budget is spent.
+ */
+export function startupRetryExhaustion(code: StartupRetryCode, error?: unknown): StartupRetryExhaustion {
+  if (code === 'machine_capacity' && capacityRefusalDetails(error).reason === 'unknown') return 'recovery-retry'
   return STARTUP_RETRY_EXHAUSTION[code]
 }
 
