@@ -24,8 +24,8 @@ definition:
     - id: implement
       participant: engineer
       instructions: >-
-        Implement the requested change and run appropriate validation. Provide the reviewer with requirements,
-        the diff, and evidence.
+        Implement the requested change and run appropriate validation. Commit the work and provide the reviewer
+        with requirements and evidence; Ficus shows reviewers the changes from the stream's branch.
       output: Committed implementation and validation evidence.
       outcomes:
         completed:

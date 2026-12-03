@@ -456,6 +456,28 @@ describe('local merge delivery', () => {
     expect(instructions).not.toContain('create or reuse its PR')
   })
 
+  test('a pending merge review tells the delivery participant to commit and wait, never to merge yet', () => {
+    const metadata = { completion: { mode: 'local-merge', localMergeFallback: fallback }, git: { branch: 'work/x' } }
+    const pending = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
+      mergeReview: { required: true },
+    })!
+    expect(pending).toContain('Merge review pending: a person must approve')
+    expect(pending).toContain('attach no diff')
+    expect(pending.indexOf('Merge review pending')).toBeLessThan(pending.indexOf('Procedure: (1)'))
+    const approved = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
+      mergeReview: { required: true, approvedHeadCommit: 'a'.repeat(40), approvedByName: 'Noah' },
+    })!
+    expect(approved).toContain(
+      `Merge review: approved for commit ${'a'.repeat(40)} by Noah. Merge exactly that commit.`
+    )
+    expect(approved).not.toContain('Merge review pending')
+    // Neither text appears when no review is needed.
+    const none = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
+      mergeReview: { required: false },
+    })!
+    expect(none).not.toContain('Merge review')
+  })
+
   test('streams without a fallback get byte-for-byte the same pull request instructions', () => {
     const metadata = { codeHost: { integration: 'github', repository: 'owner/repo' }, completion: { mode: 'pr-merge' } }
     const withoutCompletion = { codeHost: metadata.codeHost }

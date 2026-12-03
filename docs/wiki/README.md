@@ -96,7 +96,7 @@ Key invariants:
 - **The manager owns ongoing coordination.** A consultant can start work and hand ownership to the squad manager while keeping the user conversation separate.
 - **Flow participants are created lazily.** Do not pre-spawn future-step agents or mix legacy assignment/completion flags into flow creation.
 
-See [Workflows, flows, and squads](workflows.md) and the shipped definitions in `config/workflows/`. Legacy streams without a flow still use assignment-based orchestration and squad-preset workflow instructions; those instructions do not override an explicit workflow.
+See [Workflows, flows, and squads](workflows.md) and the shipped definitions in `config/workflows/`. Every human review on a stream with a repository shows the changes Core computed from its branch, and a pull request flow that delivers by local merge needs a person's approval of the exact commit first: see [Review changes and the reviewed local merge](review-changes.md). Legacy streams without a flow still use assignment-based orchestration and squad-preset workflow instructions; those instructions do not override an explicit workflow.
 
 ## Agent Runners
 

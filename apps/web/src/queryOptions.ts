@@ -226,6 +226,18 @@ export const queries = {
       }),
     run: (id: string) =>
       queryOptions({ queryKey: queryKeys.workflows.run(id), queryFn: () => client.workflows.run(id) }),
+    /**
+     * The Changes snapshot Core computed for a review wait. Polls every 3 seconds while it is being
+     * computed and every 30 while an open review is on screen, so a moved head shows up; reading it
+     * starts the server's own throttled head check.
+     */
+    reviewChanges: (workStreamId: string, waitId: string) =>
+      queryOptions({
+        queryKey: queryKeys.workflows.reviewChanges(workStreamId, waitId),
+        queryFn: () => client.workStreams.reviewChanges(workStreamId, waitId),
+        refetchInterval: (query) =>
+          query.state.data?.status === 'pending' ? 3_000 : query.state.data?.open ? 30_000 : false,
+      }),
     /** A handoff file's bytes; attachments never change, so one fetch serves every later view. */
     attachment: (workStreamId: string, attachmentId: string) =>
       queryOptions({

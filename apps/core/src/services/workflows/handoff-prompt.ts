@@ -29,7 +29,7 @@ type HandoffStream = {
 
 /** Reviewers read handoff files inline, so deliverables are attached rather than pasted or only named. */
 const ATTACH_GUIDANCE =
-  'Attach the documents your result refers to (design docs, reports, plans, screenshots) by adding --attach <path> to the advance command, once per file (at most 10, 10 MB each); reviewers read them alongside your handoff. An image or file already stored by Ficus (a chat image, chat file or inbox attachment) is attached by ID instead, with no copy: --attach-image IMAGE_ID, --attach-agent-file FILE_ATTACHMENT_ID or --attach-inbox-attachment INBOX_ATTACHMENT_ID. Keep evidence a concise summary that names each attached file; do not paste their contents.'
+  'Attach the documents your result refers to (design docs, reports, plans, screenshots) by adding --attach <path> to the advance command, once per file (at most 10, 10 MB each); reviewers read them alongside your handoff. An image or file already stored by Ficus (a chat image, chat file or inbox attachment) is attached by ID instead, with no copy: --attach-image IMAGE_ID, --attach-agent-file FILE_ATTACHMENT_ID or --attach-inbox-attachment INBOX_ATTACHMENT_ID. Keep evidence a concise summary that names each attached file; do not paste their contents. Never attach or paste a diff, a patch or copies of changed source files: Ficus computes the changes from the stream’s branch itself and shows them to reviewers, so commit your work instead.'
 
 /**
  * Step instructions in pull request flows speak of a change request. When the stream resolved to
@@ -37,7 +37,13 @@ const ATTACH_GUIDANCE =
  */
 export function localMergeStepNotice(mode: WorkflowRun['definition']['completion']['mode'], metadata: unknown): string {
   if (mode === 'local-merge' || effectiveCompletionMode(mode, metadata) !== 'local-merge') return ''
-  return 'Delivery for this stream: local merge, because no code host is bound. Where these instructions mention a change request or pull request, prepare the committed, reviewed branch for a local merge into its base branch instead; do not push or open a pull request.'
+  const review =
+    mode === 'pr-merge'
+      ? ' A person reviews the changes, which Ficus computes from your committed branch, before anything is merged.'
+      : mode === 'pr-auto-merge'
+        ? " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from your committed branch, before anything is merged."
+        : ''
+  return `Delivery for this stream: local merge, because no code host is bound. Where these instructions mention a change request or pull request, prepare the committed, reviewed branch for a local merge into its base branch instead; do not push or open a pull request.${review}`
 }
 
 /** The stored files an assignment can read: the stream's inputs and what its incoming attempts attached. */

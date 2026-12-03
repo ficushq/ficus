@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
+  mayDecideWorkflowGate,
   mayRespondToWorkStreamWaits,
   codeHostDeliveryLabel,
   readDeliveryState,
@@ -30,6 +31,8 @@ import { queries } from '../queryOptions'
 import { Badge, type BadgeColor } from './Badge'
 import { ExpandableMarkdown } from './ExpandableMarkdown'
 import { WorkflowReviewModal } from './WorkflowReviewModal'
+import { DeliveryReviewModal, openDeliveryWaitId } from './DeliveryReviewModal'
+import { useReviewChanges } from './ReviewChanges'
 import { AttemptLimitActions } from './AttemptLimitActions'
 import { ChatIcon, PullRequestIcon } from './icons'
 
@@ -54,6 +57,9 @@ export function WorkflowReviewCallout({
   const gates = openHumanGates(stream, run, focusWaitId)
   const deliveryApproval =
     run.state.status === 'completion-ready' && run.state.definition.completion.mode === 'review-approval'
+  // A human-merged flow delivering by local merge: a person reviews the changes before the merge.
+  const mergeReview = run.state.status === 'completion-ready' && !deliveryApproval && run.mergeReview?.required
+  if (mergeReview) return <MergeReviewCard stream={stream} run={run} />
   const deliveryCheck = run.state.status === 'completion-ready' && !deliveryApproval
   if (deliveryCheck) return <DeliveryCheck stream={stream} run={run} />
   if (!gates.length && !deliveryApproval) return null
@@ -307,6 +313,55 @@ function HumanGateCard({
   )
 }
 
+/**
+ * The merge review card: open, it leads to the review screen; approved, it says the delivering agent
+ * now merges that exact commit locally and finishes.
+ */
+function MergeReviewCard({ stream, run }: { stream: WorkStream; run: RunDetail }) {
+  const { can, identity } = usePermissions(stream.squadId)
+  const [open, setOpen] = useState(false)
+  const review = run.mergeReview!
+  const waitId = review.waitId
+  const wait = run.openWaits?.find((entry) => entry.id === waitId)
+  const canDecide = mayDecideWorkflowGate(identity, can('workstreams:review'), stream.assignedReviewerIds, {
+    kind: 'human-approval',
+    approver: 'assigned-reviewers',
+  })
+  if (!waitId)
+    return review.approval ? (
+      <section aria-label="Merge approved" className="p-4 rounded-xl bg-surface-secondary space-y-2">
+        <h3 className="text-sm font-medium text-primary">Merge approved</h3>
+        <p className="text-sm text-secondary">
+          Merge approved for <code className="font-mono">{review.approval.headCommit.slice(0, 7)}</code>
+          {review.approval.approvedByName ? ` by ${review.approval.approvedByName}` : ''}. The delivering agent merges
+          it locally and finishes.
+        </p>
+      </section>
+    ) : null
+  return (
+    <section aria-label="Review before merge" className="p-4 rounded-xl bg-surface-secondary space-y-3">
+      <header className="flex flex-wrap items-center gap-2">
+        <Badge color="review">{canDecide ? 'Your review' : 'Awaiting review'}</Badge>
+        <h3 className="text-sm font-medium text-primary">Review before merge</h3>
+      </header>
+      <p className="text-sm text-secondary">
+        {wait?.message ??
+          'This work is ready to merge with a local merge. Review the changes, then approve the merge or request changes.'}
+      </p>
+      <button
+        type="button"
+        className="ficus-button ficus-button-primary px-3 py-2 text-sm rounded-md"
+        onClick={() => setOpen(true)}
+      >
+        {canDecide ? 'Review and decide' : 'View review'}
+      </button>
+      {open && (
+        <DeliveryReviewModal stream={stream} run={run} waitId={waitId} isOpen={open} onClose={() => setOpen(false)} />
+      )}
+    </section>
+  )
+}
+
 function DeliveryApproval({
   stream,
   run,
@@ -341,6 +396,10 @@ function DeliveryApproval({
   const canDecide = identity?.type === 'user' && mayRespondToWorkStreamWaits(can)
   const pending = finish.isPending || sendBack.isPending
   const failure = finish.error ?? sendBack.error
+  // With a repository, the full review screen shows the changes Core computed beside the handoff.
+  const waitId = openDeliveryWaitId(run)
+  const { data: changes } = useReviewChanges(stream.id, waitId)
+  const [reviewing, setReviewing] = useState(false)
   return (
     <section aria-label="Delivery approval" className="p-4 rounded-xl bg-surface-secondary space-y-3">
       <header className="flex flex-wrap items-center gap-2">
@@ -357,6 +416,26 @@ function DeliveryApproval({
         attempts={reworkAttempt ? [reworkAttempt] : []}
         onOpenAgent={onOpenAgent}
       />
+      {changes && waitId && (
+        <>
+          <button
+            type="button"
+            className="ficus-button ficus-button-secondary px-3 py-2 text-sm rounded-md"
+            onClick={() => setReviewing(true)}
+          >
+            Review and decide
+          </button>
+          {reviewing && (
+            <DeliveryReviewModal
+              stream={stream}
+              run={run}
+              waitId={waitId}
+              isOpen={reviewing}
+              onClose={() => setReviewing(false)}
+            />
+          )}
+        </>
+      )}
       {canDecide ? (
         sendingBack ? (
           <div className="space-y-2">

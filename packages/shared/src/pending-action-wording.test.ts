@@ -30,6 +30,8 @@ describe('pendingActionWaitPhrase', () => {
     expect(pendingActionWaitPhrase(waitAction('review'))).toBe('review needed')
     const delivery = waitAction('delivery', { type: 'workstream-blocked' }, { deliveryApproval: true })
     expect(pendingActionWaitPhrase(delivery)).toBe('approve delivery')
+    const merge = waitAction('merge', { type: 'workstream-blocked' }, { deliveryApproval: true, mergeReview: true })
+    expect(pendingActionWaitPhrase(merge)).toBe('review before merge')
     const decision = waitAction('decision', { type: 'workstream-blocked', wait: { resolutionHandler: 'workflow' } })
     expect(pendingActionWaitPhrase(decision)).toBe('decision needed')
     for (const action of [gate, delivery, decision]) expect(pendingActionWaitPhrase(action)).not.toContain('blocked')

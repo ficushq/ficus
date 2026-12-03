@@ -236,12 +236,18 @@ export async function assembleScenarioPrompt(
             participantId: type.id,
             workStreamId: scenario.flow.workStreamId,
             deliveryInstructions: scenario.flow.deliveryMode
-              ? (
-                  await importFrom<typeof import('../workflows/completion-prompt')>(
+              ? await (async () => {
+                  const prompts = await importFrom<typeof import('../workflows/completion-prompt')>(
                     variant,
                     src('services/workflows/completion-prompt.ts')
                   )
-                ).flowCompletionInstructions(scenario.flow.deliveryMode)
+                  const instructions = prompts.flowCompletionInstructions(scenario.flow!.deliveryMode!)
+                  // A baseline without the merge review has no such guidance and shows the plain procedure.
+                  const review = scenario.flow!.mergeReviewPending
+                    ? (prompts as { LOCAL_MERGE_REVIEW_GUIDANCE?: string }).LOCAL_MERGE_REVIEW_GUIDANCE
+                    : undefined
+                  return review ? `${review}\n\n${instructions}` : instructions
+                })()
               : null,
           }
         : null,

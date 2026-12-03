@@ -335,6 +335,21 @@ export async function evaluatePendingAction(
           )
         canRespond = basis !== null
         if (basis === 'owner' || basis === 'admin') workflowGateFallbackBasis = basis
+      } else if (data.mergeReview && run.state.status === 'completion-ready') {
+        // A merge review is decided by the same rule as an approval gate limited to assigned reviewers.
+        const canReview = await isWorkflowReviewer(identity.userId, squadId)
+        const gate = { kind: 'human-approval' as const, approver: 'assigned-reviewers' as const }
+        let basis = workflowGateDecisionBasis(identity, canReview, stream.assignedReviewerIds, gate)
+        if (!basis && canReview)
+          basis = workflowGateDecisionBasis(
+            identity,
+            canReview,
+            stream.assignedReviewerIds,
+            gate,
+            await workflowGateFallbackFor(identity, stream)
+          )
+        canRespond = basis !== null
+        if (basis === 'owner' || basis === 'admin') workflowGateFallbackBasis = basis
       } else if (run.state.status === 'completion-ready' && run.state.definition.completion.mode === 'review-approval')
         canRespond =
           (await hasPermission(identity, 'workstreams:respond', squadId)) ||

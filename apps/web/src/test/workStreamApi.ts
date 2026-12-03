@@ -2,7 +2,7 @@ import { apiUnavailable, type ApiRoutes } from './apiMock'
 
 /**
  * Reads a rendered work stream makes for itself: its detail (with and without metrics), tracked
- * resources, workflow run, recent activity and the squad's reviewers (who Progress names approvers
+ * resources, workflow run, a review's Changes snapshot, recent activity and the squad's reviewers (who Progress names approvers
  * by), plus the squad list its links resolve against and the squad's agents and agent types its
  * review names authors by. A test that seeds or
  * passes the stream it is about and does not exercise these gets them unavailable, the way an
@@ -13,6 +13,7 @@ export const workStreamReads: ApiRoutes = {
   '/api/workstreams/:id': apiUnavailable,
   '/api/workstreams/:id/tracked': apiUnavailable,
   '/api/workflows/runs/:id': apiUnavailable,
+  '/api/workstreams/:id/reviews/:waitId/changes': apiUnavailable,
   '/api/workflows/reviewers': apiUnavailable,
   '/api/activity': apiUnavailable,
   '/api/squads/:id/agents': apiUnavailable,

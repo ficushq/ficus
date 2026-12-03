@@ -166,6 +166,23 @@ describe('ReviewForm', () => {
   })
 })
 
+describe('WorkflowDecision · merge review before a local merge', () => {
+  it('is read-only here and links to the web review, since the farm cannot show the changes', async () => {
+    const run = workflowRun('delivery', { version: 12 })
+    ;(run.state.definition.completion as { mode: string }).mode = 'pr-merge'
+    run.mergeReview = { required: true, waitId: 'merge-wait' }
+    const api = fakeApi({
+      workflowRun: () => Promise.resolve(run),
+      getWorkStream: () => Promise.resolve(stream()),
+    })
+    const { container } = await render(<WorkflowDecision workStreamId="ws-1" explainWhenIdle />, api)
+    expect(container.textContent).toContain('Review the changes in the Ficus web app before this merge')
+    expect(container.textContent).toContain('Review the changes and decide')
+    expect(container.querySelector('a[href*="ws=ws-1"]')).not.toBeNull()
+    expect(api.finishWorkflow).not.toHaveBeenCalled()
+  })
+})
+
 describe('WorkflowDecision · delivery approval', () => {
   const setup = (extra: Parameters<typeof fakeApi>[0] = {}) =>
     fakeApi({

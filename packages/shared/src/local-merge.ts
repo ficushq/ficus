@@ -73,13 +73,37 @@ export function effectiveCompletion<T extends Pick<WorkflowCompletion, 'mode'>>(
   return mode === completion.mode ? completion : { ...completion, mode }
 }
 
+/**
+ * Whether this stream's local merge must be approved by a person before anything is merged. `mode`
+ * is the flow definition's own mode and `policies` the squad's live `metadata.policies`.
+ *
+ * - A pr-merge flow that resolved to local merge always needs the review: its flow asks for a
+ *   human-merged delivery, and without a code host nobody else would see the change.
+ * - A pr-auto-merge flow that resolved to local merge needs it unless `allowAutoMerge` is
+ *   explicitly true, exactly as auto-merge on a code host needs that policy.
+ * - A flow that selects local-merge explicitly, and every other mode, is unchanged.
+ */
+export function localMergeNeedsReview(
+  mode: WorkflowCompletion['mode'],
+  metadata: unknown,
+  policies: { allowAutoMerge?: unknown } | null | undefined
+): boolean {
+  if (mode !== 'pr-merge' && mode !== 'pr-auto-merge') return false
+  if (effectiveCompletionMode(mode, metadata) !== 'local-merge') return false
+  return mode === 'pr-merge' || policies?.allowAutoMerge !== true
+}
+
 /** People-facing explanation of a fallback, used in create warnings and delivery instructions. */
 export function describeLocalMergeFallback(fallback: Pick<LocalMergeFallback, 'from' | 'reason'>): string {
   const why =
     fallback.reason === 'no-github-connection'
       ? 'this squad has no GitHub account connected'
       : "this stream's repository has no supported code-host remote"
-  return `This flow delivers with ${fallback.from}, but ${why}, so this stream delivers by local merge instead: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git. Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${fallback.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : ', or connecting a GitHub account before the local merge,'} switches it back to ${fallback.from}.`
+  const review =
+    fallback.from === 'pr-merge'
+      ? ' A person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged.'
+      : " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged."
+  return `This flow delivers with ${fallback.from}, but ${why}, so this stream delivers by local merge instead: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git.${review} Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${fallback.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : ', or connecting a GitHub account before the local merge,'} switches it back to ${fallback.from}.`
 }
 
 /** The create-time notice for a stream that resolved to local merge; empty otherwise. */

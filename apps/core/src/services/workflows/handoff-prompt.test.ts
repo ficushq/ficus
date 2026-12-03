@@ -44,6 +44,8 @@ test('handoffs retain requirements, show actual workspace, and provide a schema-
   expect(prompt).toContain(
     'Keep evidence a concise summary that names each attached file; do not paste their contents.'
   )
+  // The diff a reviewer sees is computed by Ficus; an agent never supplies one.
+  expect(prompt).toContain('Never attach or paste a diff, a patch or copies of changed source files')
   expect(prompt).not.toContain('Incoming results:')
   expect(prompt).not.toContain('Open return requests:')
   expect(prompt).not.toContain('Parallel agents')
@@ -305,6 +307,7 @@ test('step prompts of a pull request flow that resolved to local merge never ask
     },
   }
   expect(localMergeStepNotice('pr-merge', resolved)).toContain('do not push or open a pull request')
+  expect(localMergeStepNotice('pr-merge', resolved)).toContain('A person reviews the changes')
   // GitHub-bound and unresolved streams get no extra text at all.
   expect(localMergeStepNotice('pr-merge', { completion: { mode: 'pr-merge' } })).toBe('')
   expect(

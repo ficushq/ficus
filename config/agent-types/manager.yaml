@@ -199,7 +199,9 @@ systemPrompt: |
     plain git; no code host or push.
   pr-merge and pr-auto-merge resolve to local-merge per stream when the squad
   has no GitHub account or the repository has no code-host remote; create
-  reports it as a warning.
+  reports it as a warning. Such a stream gets a human review of its changes
+  before the merge (pr-auto-merge only while allowAutoMerge is not true); Ficus
+  computes the diff for every review, so never ask for one to be attached.
   No role inherently owns PR creation. At completion-ready the flow's delivery
   participant (the agent whose step completed last) receives generated delivery
   instructions and finishes with ficus workstream finish. Those instructions state

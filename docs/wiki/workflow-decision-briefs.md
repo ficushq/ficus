@@ -91,6 +91,10 @@ The web review screen and the Farm decision card name people and effects in plai
 
 An older agent-origin gate with no brief retains its existing instructions, handoff and attachment layout. Missing older source links also retain legacy rendering rather than guessing provenance. Known non-agent arrivals use the explicit carry-forward/none behavior above. Reads never mutate an existing gate.
 
+### Changes tab
+
+On a stream with a repository, every review screen (approval gates, the final delivery review and the merge review before a local merge) has a **Changes** tab right after the primary tab, showing the diff Core computed from the stream's branch: the base and head commits, totals, and a per-file diff, with binary and large files summarized and truncation named. The final delivery review opens its own screen (`DeliveryReviewModal`) with the delivering attempt's handoff, the Changes tab and that attempt's files. Agents never attach a diff. See [Review changes and the reviewed local merge](review-changes.md).
+
 ## Chatting with the producing agent and amending while a gate is open
 
 The review screen shows the conversation of the **producing agent**: the agent bound to each agent attempt that feeds the open gate (decision steps pass through, as for the brief). It is the same agent and session as **Open chat**; no agent is created, and the first message wakes a dormant agent in its existing session. A gate fed by several agents (a join) shows a picker. Gates with no producing agent keep the layout without chat.
@@ -167,6 +171,8 @@ CHROMIUM_PATH=/path/to/chromium SCREENSHOT_DIR=/path/outside/repository bun scri
 ```
 
 It checks first/repeat/blocked/carry-forward/none/legacy, explicit agent return and restarted-human cases at narrow/wide sizes in both appearances, attachment access, long-ID wrapping, disabled controls and clearance. It closes its browser and server in `finally`. Do not use private live gates or customer content for fixtures.
+
+`bun scripts/check-review-changes.ts` (same environment variables) checks the Changes tab: a normal diff, an empty and a truncated one, an unavailable snapshot, and the merge review screen including changes updated while it is open, at 390 px and 1280 px in both appearances.
 
 `bun scripts/check-workflow-review-chat.ts` (same environment variables) checks the inline chat at 390 px and 1280 px in both appearances: the chat scrolls on its own while the notes, outcomes and composer stay on screen, review messages carry the consultation, the phone **Brief / Chat** switch, and an amendment's marker, change list and **Mark as reviewed**.
 

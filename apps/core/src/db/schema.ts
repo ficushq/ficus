@@ -2080,6 +2080,52 @@ export const workStreamWaits = pgTable(
   ]
 )
 
+/**
+ * The Changes snapshot of one human review wait: the diff Core computed in the squad runtime between
+ * the stream's recorded base and its head. Written only by Core (`review-changes-store.ts`); there is
+ * no path for an agent to supply it. Rewritten while the review is open and the head or base moves,
+ * frozen once the review closes. A merge review (local merge of a human-merged flow) also stores the
+ * person's approval of an exact head commit here; finish compares the stream's head with it.
+ */
+export const workStreamReviewChanges = pgTable(
+  'work_stream_review_changes',
+  {
+    waitId: uuid('wait_id')
+      .primaryKey()
+      .references(() => workStreamWaits.id, { onDelete: 'cascade' }),
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    // 'pending' | 'ready' | 'unavailable'
+    status: text('status').$type<'pending' | 'ready' | 'unavailable'>().notNull().default('pending'),
+    // A ReviewChangesUnavailableReason code when unavailable.
+    reason: text('reason'),
+    // 'receipt' | 'metadata': where the repository and branch came from.
+    targetSource: text('target_source'),
+    baseBranch: text('base_branch'),
+    branch: text('branch'),
+    baseCommit: varchar('base_commit', { length: 40 }),
+    headCommit: varchar('head_commit', { length: 40 }),
+    previousHeadCommit: varchar('previous_head_commit', { length: 40 }),
+    // 'setup' | 'merge-base': which rule chose the base commit.
+    baseSource: text('base_source'),
+    // Totals, flags and the file list without patch text.
+    summary: jsonb('summary').$type<Record<string, unknown>>(),
+    // File index to patch text, bounded by REVIEW_CHANGES_LIMITS.
+    patches: jsonb('patches').$type<Record<string, string>>(),
+    revision: integer('revision').notNull().default(0),
+    computedAt: timestamp('computed_at', { withTimezone: true }),
+    checkedAt: timestamp('checked_at', { withTimezone: true }),
+    approvedHeadCommit: varchar('approved_head_commit', { length: 40 }),
+    approvedByUserId: uuid('approved_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    approvedAt: timestamp('approved_at', { withTimezone: true }),
+    approvalSupersededAt: timestamp('approval_superseded_at', { withTimezone: true }),
+    approvalSupersededReason: text('approval_superseded_reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_work_stream_review_changes_stream').on(table.workStreamId)]
+)
+
 /** Runtime-owned recovery accounting; never accepts attempt counts from an agent request. */
 export const recoveryEpisodes = pgTable(
   'recovery_episodes',

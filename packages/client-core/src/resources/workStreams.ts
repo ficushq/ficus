@@ -1,4 +1,4 @@
-import type { Attention, WorkStream, WorkStreamAssetAttachments } from '@ficus/shared'
+import type { Attention, ReviewChanges, WorkStream, WorkStreamAssetAttachments } from '@ficus/shared'
 import type { Transport } from '../transport'
 import { readAll } from './workflows'
 
@@ -24,6 +24,19 @@ export function workStreamsResource(t: Transport) {
       t.request(`${path(id)}/subscribe`, { method: 'POST', ...(attention ? { body: { attention } } : {}) }),
     unsubscribe: (id: string): Promise<WorkStreamSubscription> =>
       t.request(`${path(id)}/subscribe`, { method: 'DELETE' }),
+    /**
+     * The Changes snapshot Core computed for a review wait, or null when the wait is not a review of
+     * this stream or the stream has no repository. Answers at once; a moved head is checked in the background.
+     */
+    // A JSON null body reaches callers as undefined; it means "no snapshot", so keep it null.
+    reviewChanges: async (id: string, waitId: string) =>
+      (await t.request<ReviewChanges | null>(`${path(id)}/reviews/${encodeURIComponent(waitId)}/changes`)) ?? null,
+    /** "Try again": recompute an open review's changes now (throttled by the server). */
+    refreshReviewChanges: async (id: string, waitId: string) =>
+      (await t.request<ReviewChanges | null>(`${path(id)}/reviews/${encodeURIComponent(waitId)}/changes/refresh`, {
+        method: 'POST',
+        body: {},
+      })) ?? null,
     /** Stored chat images and files shared with the stream by ID: inputs and each attempt's results. */
     assetAttachments: (id: string) => t.request<WorkStreamAssetAttachments>(`${path(id)}/asset-attachments`),
     /** The bytes of one stored-asset attachment. Never cached by the server: removal and revocation apply at once. */

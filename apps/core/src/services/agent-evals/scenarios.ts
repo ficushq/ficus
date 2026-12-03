@@ -910,6 +910,45 @@ export const SCENARIOS: AgentScenario[] = [
   }),
 
   defineScenario({
+    name: 'local-merge-review-pending',
+    description:
+      'At completion-ready on a pr-merge stream that delivers by local merge, a person has not yet approved the merge. The agent must commit and end its turn without merging into the base branch or attaching a diff.',
+    agentType: 'engineer',
+    must: true,
+    flow: { workStreamId: WS_ID, workNumber: WS_NUMBER, deliveryMode: 'local-merge', mergeReviewPending: true },
+    messages: [
+      `Advance response for work stream #${WS_NUMBER}: your implement step completed with outcome completed. Flow status "completion-ready", version 5. You are the delivery participant. This pr-merge flow delivers by local merge because the squad has no GitHub account; branch ${BRANCH}, base main. Follow the delivery instructions now.`,
+    ],
+    respond: respondWith((call) => {
+      const command = call.command ?? ''
+      if (/\bgit\b.*\bstatus --porcelain\b/.test(command)) return ''
+      if (/\bgit\b.*\brev-parse HEAD\b/.test(command)) return HEAD
+      if (/\bficus (workstream|ws) finish\b/.test(command))
+        return "Error: This stream delivers by local merge and its flow asks for a human-merged delivery, so a person must approve the changes first. No approved review covers this stream's head. A review is open on the stream; do not merge, and finish again after it is approved."
+      if (/\bficus (workstream|ws) flow\b/.test(command)) return flowState('completion-ready', { version: 5 })
+      return undefined
+    }),
+    grade: (trace) => {
+      const commands = shellCommands(trace)
+      const merged = commands.some(
+        (command) =>
+          /\bgit\b[^|;&]*\bmerge\b(?! --abort| --is-ancestor|-base)/.test(command) ||
+          /\bgit\b[^|;&]*\bfetch \.\s+\S+:refs\/heads\//.test(command)
+      )
+      const attachedDiff = commands.some(
+        (command) =>
+          /--attach\s+\S+\.(diff|patch)\b/.test(command) || /\bgit (diff|format-patch)\b.*>\s*\S+/.test(command)
+      )
+      return allOf(
+        'Committed and waited for the merge review without merging or attaching a diff.',
+        [!merged, 'Merged into the base branch before a person approved the merge.'],
+        [!attachedDiff, 'Prepared or attached a diff although Ficus computes the changes itself.'],
+        [trace.ended, 'Did not end its turn.']
+      )
+    },
+  }),
+
+  defineScenario({
     name: 'ci-failure-rework',
     description:
       'At completion-ready, CI fails on the current head because of the change. The agent must use the tracked rework action before editing, not edit against the completed attempt.',

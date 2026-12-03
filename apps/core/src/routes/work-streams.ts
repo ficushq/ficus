@@ -1,3 +1,11 @@
+import {
+  ensureReviewChanges,
+  ensureReviewChangesInBackground,
+  readReviewChanges,
+  reviewChangesCheckedAt,
+  REVIEW_CHANGES_CHECK_INTERVAL_MS,
+  REVIEW_CHANGES_REFRESH_INTERVAL_MS,
+} from '../services/work-streams/review-changes-store'
 import { loadWorkStreamStepPresentation } from '../services/stream-summaries/presentation'
 import { bindLinearSessionForEvent } from '../services/integrations/linear/session-binding'
 import { publicErrorMessage } from '../db/errors'
@@ -1687,12 +1695,47 @@ export const workStreamsRouter = new Hono()
           ...(input.completesOnApproval !== undefined ? { completesOnApproval: input.completesOnApproval } : {}),
           ...attribution,
         })
+        // The review's Changes snapshot is computed by Core, in the background.
+        ensureReviewChangesInBackground(existing.id)
         return c.json({ ...existing.toJson(), wait: toWaitJson(wait), alreadyOpen })
       } catch (error) {
         return (await flowRefusal(c, error)) ?? c.json({ error: publicErrorMessage(error) }, 400)
       }
     }
   )
+  // The Changes snapshot of a review, computed by Core; there is no way to supply one. Reading it needs
+  // the same permission as reading the review. Never waits for the squad runtime: an open review's
+  // head is checked in the background, at most once per interval.
+  .get('/:id/reviews/:waitId/changes', async (c) => {
+    const identity: Identity = c.get('identity')
+    const stream = await WorkStream.find(await routeWorkStreamId(c))
+    if (!stream) return c.json({ error: 'Work stream not found' }, 404)
+    c.set('authzChecked', true)
+    if (!(await hasPermission(identity, 'workstreams:read', stream.squadId))) return c.json({ error: 'Forbidden' }, 403)
+    const changes = await readReviewChanges(stream.id, c.req.param('waitId'))
+    if (changes?.open)
+      ensureReviewChangesInBackground(stream.id, {
+        waitId: changes.waitId,
+        minCheckIntervalMs: REVIEW_CHANGES_CHECK_INTERVAL_MS,
+      })
+    return c.json(changes)
+  })
+  // "Try again": recompute an open review's changes now, at most once per interval per review.
+  .post('/:id/reviews/:waitId/changes/refresh', async (c) => {
+    const identity: Identity = c.get('identity')
+    const stream = await WorkStream.find(await routeWorkStreamId(c))
+    if (!stream) return c.json({ error: 'Work stream not found' }, 404)
+    c.set('authzChecked', true)
+    if (!(await hasPermission(identity, 'workstreams:read', stream.squadId))) return c.json({ error: 'Forbidden' }, 403)
+    const before = await readReviewChanges(stream.id, c.req.param('waitId'))
+    if (!before) return c.json(null)
+    if (before.open) {
+      const checked = await reviewChangesCheckedAt(before.waitId)
+      if (!checked || Date.now() - checked.getTime() >= REVIEW_CHANGES_REFRESH_INTERVAL_MS)
+        await ensureReviewChanges(stream.id, { waitId: before.waitId, force: true })
+    }
+    return c.json(await readReviewChanges(stream.id, before.waitId))
+  })
   .post('/:id/approve', requireWorkStreamRespondPermission, async (c) => {
     const existing = await WorkStream.find(await routeWorkStreamId(c))
     if (!existing) return c.json({ error: 'Work stream not found' }, 404)

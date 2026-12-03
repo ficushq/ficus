@@ -17,6 +17,9 @@ export const queryKeys = {
     reviewers: (squadId: string) => ['workflows', 'reviewers', squadId] as const,
     list: () => ['workflows', 'list'] as const,
     run: (id: string) => ['workflows', 'run', id] as const,
+    /** A review's Changes snapshot; under `workflows` so every work stream event refreshes it. */
+    reviewChanges: (workStreamId: string, waitId: string) =>
+      ['workflows', 'review-changes', workStreamId, waitId] as const,
     templateDiff: (id: string) => ['workflows', 'template-diff', id] as const,
   },
   /** Immutable handoff file bytes: outside `workflows` so run invalidations never refetch them. */

@@ -1,6 +1,21 @@
 import { loadReviewContexts } from './review-context'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
-import { deliveryInstructionsForFlow } from './completion-prompt'
+import {
+  currentMergeApproval,
+  isCurrentMergeApprovalMessage,
+  mergeReviewState,
+  MERGE_REVIEW_APPROVAL_SOURCE,
+  streamNeedsMergeReview,
+  supersedeMergeApproval,
+  type MergeApproval,
+} from './merge-review'
+import {
+  ensureReviewChanges,
+  ensureReviewChangesInBackground,
+  readStreamGitTarget,
+} from '../work-streams/review-changes-store'
+import { resolveReviewHead } from '../work-streams/review-changes'
+import { deliveryInstructionsForFlow, mergeReviewGuidance } from './completion-prompt'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { isWorkflowReviewer, workflowGateFallbackFor } from './reviewers'
 import {
@@ -282,14 +297,27 @@ export async function dispatchFlow(
 ) {
   if (!run.activated || stream.pause || ['done', 'canceled'].includes(stream.status)) return
   const deliveryReference = flowWaitReference(stream.id, 'delivery', 0)
-  if (run.state.status === 'completion-ready' && run.state.definition.completion.mode === 'review-approval') {
+  const completionReady = run.state.status === 'completion-ready'
+  const reviewApproval = completionReady && run.state.definition.completion.mode === 'review-approval'
+  // A human-merged flow that delivers by local merge: a person approves the exact commit first.
+  // The squad policy is read live, so turning allowAutoMerge on or off takes effect on the next pass.
+  const mergeReview =
+    completionReady &&
+    !reviewApproval &&
+    (await streamNeedsMergeReview(tx, stream, run)) &&
+    !(await currentMergeApproval(tx, stream.id))
+  if (reviewApproval || mergeReview) {
     if (!(await listOpenWaits(tx, stream.id)).some((wait) => wait.referenceId === deliveryReference))
       await openWait(tx, {
         workStreamId: stream.id,
         type: 'manual',
         resolutionHandler: 'workflow',
         referenceId: deliveryReference,
-        message: 'The work is complete and needs human delivery approval. Review the results, then complete delivery.',
+        message: mergeReview
+          ? effectiveCompletionMode(run.state.definition.completion.mode, stream.metadata) === 'local-merge'
+            ? `This work is ready to merge into ${await mergeBaseBranch(tx, stream)} with a local merge. Review the changes, then approve the merge or request changes.`
+            : 'A review of these changes opened before a pull request was bound to this stream. Review the changes, then approve or request changes before it can finish.'
+          : 'The work is complete and needs human delivery approval. Review the results, then complete delivery.',
       })
     return
   }
@@ -327,6 +355,17 @@ export async function dispatchFlow(
   await tx.update(workStreams).set({ assigneeAgentId: primary }).where(eq(workStreams.id, stream.id))
   if (primary && primary !== previousAssignee) await resetContinuationCycle(tx, stream.id, primary)
 }
+/** The base branch a local merge goes into, for the merge review's wording. */
+async function mergeBaseBranch(tx: DbTx, stream: Stream): Promise<string> {
+  const [registered] = await tx
+    .select({ ownership: workStreamWorktrees.ownership })
+    .from(workStreamWorktrees)
+    .where(eq(workStreamWorktrees.workStreamId, stream.id))
+  const git = ((stream.metadata as { git?: { baseBranch?: unknown } } | null)?.git ?? {}) as { baseBranch?: unknown }
+  const branch = registered?.ownership?.baseBranch ?? (typeof git.baseBranch === 'string' ? git.baseBranch : '')
+  return branch ? `'${branch}'` : 'its base branch'
+}
+
 /** A readable name for the audit trail: the person's name or email, or the agent's name. */
 async function actorDisplayName(store: DbTx, identity: Identity): Promise<string> {
   if (identity.type === 'user') {
@@ -565,6 +604,8 @@ export async function ensureFlowDispatch(id: string): Promise<boolean> {
     if (stream && run) await dispatchFlow(tx, stream, run, callbacks)
   })
   callbacks.forEach((callback) => callback())
+  // A review that just opened (or whose head moved) gets its Changes snapshot.
+  ensureReviewChangesInBackground(id)
   await deliverFlow(id)
   const { reconcileOutputDeliveries } = await import('../integrations/outputs/runtime')
   await reconcileOutputDeliveries(id)
@@ -608,7 +649,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       : command.action === 'revise'
         ? !canRevise && !(identity.type === 'agent' && canRespond)
         : command.action === 'rework'
-          ? !canRevise && !canDecideDelivery && !(identity.type === 'agent' && canRespond)
+          ? // A reviewer may decide a merge review; the exact rule runs on the locked run.
+            !canRevise && !canDecideDelivery && !canReview && !(identity.type === 'agent' && canRespond)
           : !canReview && !canRespond && !canUpdate
   )
     throw new WorkflowError('Forbidden', 403)
@@ -692,8 +734,20 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     )
       throw new WorkflowError('Only the active participant of an adaptive flow can revise future work', 403)
     if (command.action === 'rework') {
-      const decidingDelivery =
-        canDecideDelivery && (await listOpenWaits(tx, id)).some((wait) => isDeliveryApprovalWait(id, wait))
+      const deliveryWaitOpen = (await listOpenWaits(tx, id)).some((wait) => isDeliveryApprovalWait(id, wait))
+      // A person who may decide a merge review may also request changes from it.
+      const decidingMergeReview =
+        deliveryWaitOpen &&
+        identity.type === 'user' &&
+        mayDecideFlowGate(
+          identity,
+          canReview,
+          stream,
+          { kind: 'human-approval', approver: 'assigned-reviewers' },
+          gateFallback
+        ) &&
+        (await streamNeedsMergeReview(tx, stream, run))
+      const decidingDelivery = (canDecideDelivery && deliveryWaitOpen) || decidingMergeReview
       // The delivery participant may rework even when changeEventsTo points the rework at an
       // attempt another agent owns (the engineer's implement attempt in reviewed flows).
       const deliveryOwner = completionDeliveryOwner(run)
@@ -774,6 +828,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         if (isDeliveryApprovalWait(id, wait))
           await closeOpenWaits(tx, { workStreamId: id, waitId: wait.id }, 'sent_back', { note: command.feedback })
       }
+      // Reworked changes need a new review before any local merge.
+      await supersedeMergeApproval(tx, id, 'rework')
     }
     if (command.action === 'revise' && !canRevise) {
       const previous = run.state.definition
@@ -909,6 +965,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     }
   })
   callbacks.forEach((callback) => callback())
+  // A gate or delivery review this command opened, or an amend, gets a current Changes snapshot.
+  ensureReviewChangesInBackground(id)
   // Attempt-end trigger: stop what the ended attempts' commands left running.
   // In the background (the box allows a grace period) and never failing the advance.
   if (endedAttempts.length > 0)
@@ -1149,6 +1207,71 @@ async function localMergeRemote(
   }
 }
 
+/**
+ * Finish's merge review check, before any merge proof: a current approval must exist and the
+ * stream's live head, read in the squad runtime, must be the approved commit. A refusal opens the
+ * review (or a new one, for a moved head) before it is returned, so the caller can see it.
+ */
+async function requireCurrentMergeApproval(id: string, stream: { metadata: unknown; squadId: string }) {
+  const approval = await currentMergeApproval(db, id)
+  if (!approval) {
+    await ensureFlowDispatch(id)
+    await ensureReviewChanges(id)
+    throw new WorkflowError(
+      "This stream delivers by local merge and its flow asks for a human-merged delivery, so a person must approve the changes first. No approved review covers this stream's head. A review is open on the stream; do not merge, and finish again after it is approved.",
+      409
+    )
+  }
+  let head: string | undefined
+  try {
+    const target = await readStreamGitTarget(id, stream.metadata)
+    const { exec } = await squadRepositoryExec(stream.squadId)
+    head = await resolveReviewHead(exec, target)
+  } catch {
+    head = undefined
+  }
+  if (!head)
+    throw new WorkflowError(
+      "The stream's branch head could not be read in the squad runtime, so the approved review could not be checked. Try again.",
+      409
+    )
+  if (head !== approval.headCommit) {
+    const target = await readStreamGitTarget(id, stream.metadata)
+    await refuseStaleMergeApproval(id, approval, head, target.baseBranch ?? 'the base branch')
+  }
+  // The branch is still the approved commit, so the approval stays: only the record is wrong.
+  const recorded = (stream.metadata as { git?: { commit?: unknown } } | null)?.git?.commit
+  if (typeof recorded === 'string' && recorded !== approval.headCommit)
+    throw new WorkflowError(
+      `git.commit records ${recorded}, but the approved commit and the stream's head are ${approval.headCommit}. Record the approved commit with ficus workstream set-meta ${id} git.commit ${approval.headCommit}, then finish again.`,
+      409
+    )
+  return approval
+}
+
+/** A pull request bound after the merge review opened: the review still needs its decision. */
+async function requirePullRequestMergeApproval(id: string) {
+  const approval = await currentMergeApproval(db, id)
+  if (approval) return approval
+  await ensureFlowDispatch(id)
+  await ensureReviewChanges(id)
+  throw new WorkflowError(
+    "A review of this stream's changes opened before a pull request was bound to it, so a person must approve the changes before it can finish. The review is open on the stream; finish again after it is approved.",
+    409
+  )
+}
+
+/** The approval does not cover what would be delivered: retire it, open a new review, refuse. */
+async function refuseStaleMergeApproval(id: string, approval: MergeApproval, head: string, baseBranch: string) {
+  await supersedeMergeApproval(db, id, 'head-moved')
+  await ensureFlowDispatch(id)
+  await ensureReviewChanges(id)
+  throw new WorkflowError(
+    `The approved review covers commit ${approval.headCommit}, but the stream's head is ${head}. A new review has been opened for the current head; wait for its decision. If ${head} is already in ${baseBranch}, tell the owner; do not rewrite the base branch.`,
+    409
+  )
+}
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
   let stream = await WorkStream.mustFind(id)
   if (
@@ -1189,8 +1312,15 @@ export async function finishFlow(id: string, version: number, identity: Identity
     const fallback = await resolveLocalMergeFallback(stream.squadId, mode, metadata)
     if (fallback) {
       await recordCompletion(completionMetadata(metadata, definitionMode, fallback))
+      // A flow that now needs a merge review gets it at once, with its changes.
+      await ensureFlowDispatch(id)
+      await ensureReviewChanges(id)
+      const recorded = (await WorkStream.mustFind(id)).metadata
+      const reviewed = await streamNeedsMergeReview(db, { id, squadId: stream.squadId, metadata: recorded }, run)
       throw new WorkflowError(
-        `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
+        reviewed
+          ? `${describeLocalMergeFallback(fallback)} A review of this stream's changes is open: commit all your work, do not merge, and end your turn. You are told when a person approves the exact commit to merge; read the updated delivery instructions with ficus workstream flow ${id}, then merge that commit and finish again.`
+          : `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
         409
       )
     }
@@ -1235,6 +1365,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
       throw new WorkflowError('Keep this reviewer available until the pull request merges or closes', 409)
   }
   if (mode === 'local-merge') {
+    // A human-merged flow delivering by local merge: a person must have approved exactly the commit
+    // being delivered. Checked before the merge proof so each refusal names the real problem.
+    const approval = (await streamNeedsMergeReview(db, stream, run))
+      ? await requireCurrentMergeApproval(id, stream)
+      : undefined
     let proven: Awaited<ReturnType<typeof proveLocalMerge>>
     try {
       proven = await proveLocalMerge(id, stream.squadId, metadata)
@@ -1242,6 +1377,10 @@ export async function finishFlow(id: string, version: number, identity: Identity
       if (error instanceof LocalMergeUnprovenError) throw new WorkflowError(error.message, 409)
       throw error
     }
+    // What was proven merged must be what was approved; the recorded commit was checked above, so
+    // what is left is a worktree head that moved.
+    if (approval && proven.proof.deliveredHead !== approval.headCommit)
+      await refuseStaleMergeApproval(id, approval, proven.proof.deliveredHead, proven.baseBranch)
     deliveredHead = proven.proof.deliveredHead
     // Record the verified merge, then re-read so the finish permit hashes the stored metadata.
     await db
@@ -1255,6 +1394,16 @@ export async function finishFlow(id: string, version: number, identity: Identity
               commit: proven.proof.commit,
               ...(proven.mergeCommit ? { mergeCommit: proven.mergeCommit } : {}),
               baseHead: proven.proof.baseHead,
+              ...(approval
+                ? {
+                    review: {
+                      headCommit: approval.headCommit,
+                      approvedByUserId: approval.approvedByUserId,
+                      approvedAt: approval.approvedAt.toISOString(),
+                      waitId: approval.waitId,
+                    },
+                  }
+                : {}),
               verifiedAt: new Date().toISOString(),
             },
           }
@@ -1263,6 +1412,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
       .where(eq(workStreams.id, id))
     stream = await WorkStream.mustFind(id)
   }
+  // A merge review that opened before a pull request was bound still needs its person.
+  const pullRequestReview =
+    PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode) && (await streamNeedsMergeReview(db, stream, run))
+      ? await requirePullRequestMergeApproval(id)
+      : undefined
   if (['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
@@ -1335,6 +1489,15 @@ export async function finishFlow(id: string, version: number, identity: Identity
         }
         matchedBy = 'commit'
       }
+      // A merge review that opened before this pull request was bound: whether the pull request matched
+      // by branch name or by commit, the commit it merged must be the one a person approved.
+      if (pullRequestReview && change.headSha !== pullRequestReview.headCommit)
+        await refuseStaleMergeApproval(
+          id,
+          pullRequestReview,
+          change.headSha ?? 'unknown',
+          typeof metadata.git?.baseBranch === 'string' ? metadata.git.baseBranch : 'the base branch'
+        )
       // Additional designated delivery pull requests only add a merge requirement: branch identity
       // and the delivered head stay the primary change request's alone.
       const verified: Parameters<typeof recordDeliveryVerification>[1] = []
@@ -1487,7 +1650,13 @@ export async function flowWorkerContext(agentId: string) {
     participantId: binding.participantId,
     state: run.state,
     deliveryInstructions: stream
-      ? deliveryInstructionsForFlow(stream, run, await stackNotice(db, stream), agentId)
+      ? deliveryInstructionsForFlow(
+          stream,
+          run,
+          await stackNotice(db, stream),
+          agentId,
+          mergeReviewGuidance(await mergeReviewState(db, stream, run))
+        )
       : undefined,
   }
 }
@@ -1551,6 +1720,7 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
     const { isCurrentIntegrationDelivery } = await import('../integrations/outputs/runtime')
     return isCurrentIntegrationDelivery(db, metadata.integrationDeliveryId, message.recipientId, message.id)
   }
+  if (metadata?.source === MERGE_REVIEW_APPROVAL_SOURCE) return isCurrentMergeApprovalMessage(message)
   if (metadata?.source === 'delivery-readiness') {
     const { isCurrentDeliveryReadinessMessage } = await import('./delivery-readiness')
     return isCurrentDeliveryReadinessMessage(message)
@@ -1599,6 +1769,8 @@ export async function reopenFlow(tx: DbTx, id: string) {
   const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id)).for('update')
   if (!run?.activated) return
   const state = reopenWorkflowRun(run.state)
+  // A reopened stream delivers again, so an earlier merge approval no longer covers it.
+  await supersedeMergeApproval(tx, id, 'reopened')
   await tx
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })

@@ -15,6 +15,7 @@ import type {
   WorkStreamWait,
   IntegrationOutputDescriptor,
   IntegrationDeliveryView,
+  WorkflowMergeReview,
 } from '@ficus/shared'
 
 export interface WorkflowCatalogEntry extends WorkflowPreset {
@@ -93,6 +94,8 @@ export interface WorkflowRunDetail {
    * that predate stored-asset references; read with `workStreams.downloadAssetAttachment`.
    */
   assetAttachments?: Record<string, WorkStreamAssetAttachment[]>
+  /** Present when this stream's local merge needs a person's approval of the exact commit. */
+  mergeReview?: WorkflowMergeReview
 }
 
 /** Read a whole response body; the transport's stream reader is the one binary seam both hosts implement. */
@@ -179,6 +182,12 @@ export function workflowsResource(t: Transport) {
         activeAttemptId: number | null
         outcomeUpdates?: WorkflowOutcomeBinding[]
       }>(`${runPath(id)}/advance`, { method: 'POST', body: { command, requestId } }),
+    /** A person approves a reviewed local merge for the exact head commit the review showed. */
+    approveMergeReview: (id: string, input: { version: number; headCommit: string; note?: string }) =>
+      t.request<{ approved: true; headCommit: string; waitId: string }>(`${runPath(id)}/merge-review/approve`, {
+        method: 'POST',
+        body: input,
+      }),
     finish: (id: string, version: number) =>
       t.request<WorkStream>(`${runPath(id)}/finish`, { method: 'POST', body: { version } }),
     createStream: (input: CreateWorkStreamInput) =>

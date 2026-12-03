@@ -17,7 +17,9 @@ ficus workstream finish STREAM_ID --version CURRENT_VERSION
 `flow` returns the stream's current steps, attempts, incoming handoff sources,
 evidence, return requests, and version. `advance` submits an outcome or an
 authorized return, amendment, delegation, or revision. `finish` checks the completion policy
-once the graph is complete. All three take a **work stream ID**; `ficus ws` is an
+once the graph is complete. A pull request flow that delivers by local merge is refused at
+`finish` until a person has approved the exact head commit in its merge review, and again when the
+head moved after that approval (see [review changes](../review-changes.md)). All three take a **work stream ID**; `ficus ws` is an
 alias for `ficus workstream`. `ficus workflow` manages reusable presets/templates.
 
 When an **agent** completion's effective outcome or authorized explicit return sends its result into human approval, include `decisionBrief` alongside `evidence` (complete) or `feedback` (return). Its fields are `decision` (500 characters), `recommendation` (1,000), `approvalEffect` (2,400), `risks` (1,600), and `changesSinceLastReview` (2,000; required after an earlier decision on that gate). All fields use readable prose. Non-agent routing does not acquire an authoring requirement. See the [decision brief contract](../workflow-decision-briefs.md) for a complete command, validation, source/round provenance and carry-forward behavior. The CLI preflights running completions and explicit returns before posting, and before uploading completion attachments; the server remains authoritative.

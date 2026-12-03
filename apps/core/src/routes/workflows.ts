@@ -1,5 +1,10 @@
 import { loadReviewContexts } from '../services/workflows/review-context'
-import { deliveryInstructionsForFlow, deliveryParticipantView } from '../services/workflows/completion-prompt'
+import {
+  deliveryInstructionsForFlow,
+  deliveryParticipantView,
+  mergeReviewGuidance,
+} from '../services/workflows/completion-prompt'
+import { approveMergeReview, mergeReviewApprovalSchema, mergeReviewState } from '../services/workflows/merge-review'
 import { workflowWarnings, withWarnings } from '../services/workflows/decision-step-warnings'
 import { listWorkflowReviewers } from '../services/workflows/reviewers'
 import { outputDeliveryHistory, outputDeliveryHistoryPage } from '../services/integrations/outputs/runtime'
@@ -124,15 +129,17 @@ export const workflowsRouter = new Hono()
       if (!run?.activated) return c.json(null)
       const withDeliveries = c.req.valid('query').integrationDeliveries !== '0'
       // Independent reads; none of them calls a provider (the history uses stored proof only).
-      const [notice, openWaits, integrationDeliveries, usage, files, reviewContexts, assets] = await Promise.all([
-        stackNotice(db, stream),
-        listOpenWaits(db, stream.id),
-        withDeliveries ? outputDeliveryHistory(stream.id) : undefined,
-        getFlowUsage(stream.id, run.state),
-        listWorkflowAttachments(stream.id, run.state),
-        loadReviewContexts(db, stream.id, run.state, { attemptAgents: run.attemptAgents, createdAt: run.createdAt }),
-        listStreamAssets(stream.id),
-      ])
+      const [notice, openWaits, integrationDeliveries, usage, files, reviewContexts, assets, mergeReview] =
+        await Promise.all([
+          stackNotice(db, stream),
+          listOpenWaits(db, stream.id),
+          withDeliveries ? outputDeliveryHistory(stream.id) : undefined,
+          getFlowUsage(stream.id, run.state),
+          listWorkflowAttachments(stream.id, run.state),
+          loadReviewContexts(db, stream.id, run.state, { attemptAgents: run.attemptAgents, createdAt: run.createdAt }),
+          listStreamAssets(stream.id),
+          mergeReviewState(db, stream, run),
+        ])
       return c.json({
         workStreamId: run.workStreamId,
         source: run.source.source,
@@ -141,8 +148,16 @@ export const workflowsRouter = new Hono()
         workStreamStatus: stream.status,
         attemptAgents: run.attemptAgents,
         activeOutcomes: activeOutcomeBindings(run),
-        deliveryInstructions: deliveryInstructionsForFlow(stream, run, notice, viewerAgentId(identity)),
+        deliveryInstructions: deliveryInstructionsForFlow(
+          stream,
+          run,
+          notice,
+          viewerAgentId(identity),
+          mergeReviewGuidance(mergeReview)
+        ),
         deliveryParticipant: deliveryParticipantView(run, viewerAgentId(identity)) ?? null,
+        // Present only when this stream's local merge needs a person's approval.
+        ...(mergeReview.required ? { mergeReview } : {}),
         openWaits: openWaits.map((wait) =>
           toWaitJson(
             wait,
@@ -296,7 +311,8 @@ export const workflowsRouter = new Hono()
             currentStream,
             current,
             await stackNotice(db, currentStream),
-            viewer
+            viewer,
+            mergeReviewGuidance(await mergeReviewState(db, currentStream, current))
           )
           const deliveryParticipant = deliveryParticipantView(current, viewer) ?? null
           if (deliveryInstructions && current.state.definition.completion.mode === 'deliverable') {
@@ -332,6 +348,15 @@ export const workflowsRouter = new Hono()
     const stream = await WorkStream.find(c.req.param('streamId'))
     if (!stream) return c.json({ error: 'Work stream not found' }, 404)
     return c.json(await finishFlow(stream.id, c.req.valid('json').version, identity))
+  })
+  // A person approves a reviewed local merge for the exact head commit they reviewed.
+  .post('/runs/:streamId/merge-review/approve', zValidator('json', mergeReviewApprovalSchema), async (c) => {
+    c.set('authzChecked', true)
+    const identity = c.get('identity')
+    if (!identity) return c.json({ error: 'Unauthorized' }, 401)
+    const stream = await WorkStream.find(c.req.param('streamId'))
+    if (!stream) return c.json({ error: 'Work stream not found' }, 404)
+    return c.json(await approveMergeReview(stream.id, c.req.valid('json'), identity))
   })
   .post(
     '/parse',

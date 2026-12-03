@@ -46,6 +46,12 @@ try {
   await page.route('**/api/**', (route) => {
     // Source modules under /src/api/ are not backend calls.
     if (!new URL(route.request().url()).pathname.startsWith('/api/')) return route.continue()
+    // The fixture stream has no repository, so its reviews have no Changes snapshot.
+    if (
+      route.request().method() === 'GET' &&
+      /^\/api\/workstreams\/[^/]+\/reviews\/[^/]+\/changes$/.test(new URL(route.request().url()).pathname)
+    )
+      return route.fulfill({ json: null })
     errors.push(`Unexpected backend request: ${route.request().method()} ${new URL(route.request().url()).pathname}`)
     return route.abort()
   })

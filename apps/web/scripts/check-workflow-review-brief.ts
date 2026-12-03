@@ -31,6 +31,12 @@ try {
   })
   await page.route('**/api/**', (route) => {
     if (!new URL(route.request().url()).pathname.startsWith('/api/')) return route.continue()
+    // The fixture stream has no repository, so its reviews have no Changes snapshot.
+    if (
+      route.request().method() === 'GET' &&
+      /^\/api\/workstreams\/[^/]+\/reviews\/[^/]+\/changes$/.test(new URL(route.request().url()).pathname)
+    )
+      return route.fulfill({ json: null })
     if (
       route.request().method() === 'GET' &&
       new URL(route.request().url()).pathname === '/api/workflows/runs/brief-fixture/attachments/synthetic-design'

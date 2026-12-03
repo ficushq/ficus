@@ -1024,6 +1024,12 @@ export interface WorkStreamActionData {
    */
   deliveryApproval?: true
   /**
+   * Server-classified: this delivery approval is a merge review, the review a person gives before a
+   * stream that asked for a human-merged delivery is merged locally. Clients open the review screen
+   * (with its Changes tab) rather than approving in place. Omitted otherwise and by older servers.
+   */
+  mergeReview?: true
+  /**
    * Server-classified: this wait is a workflow paused at its attempt limit. Raise limit (the
    * `raise-limit` flow command at `flowVersion`) unblocks it. Omitted otherwise and by older servers.
    */

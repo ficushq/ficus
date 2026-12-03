@@ -1,4 +1,5 @@
 import { StructuredInputActions } from './StructuredInputActions'
+import { ReviewChanges, useReviewChanges } from './ReviewChanges'
 import { WorktreeCleanupSettings } from './WorktreeCleanupSettings'
 import { workStreamTitle, workStreamWaitActor } from '@ficus/shared'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
@@ -271,6 +272,9 @@ export function WorkStreamDetailModal({
     ? actionableFocusedWait
     : (openWaits.find((wait) => wait.type === 'review') ?? openWaits.find((wait) => wait.type === 'manual'))
   const reviewWait = calloutWait?.type === 'review' ? calloutWait : undefined
+  // The diff Core computed for this review, when the stream has a repository.
+  const { data: reviewChanges } = useReviewChanges(workStream.id, reviewWait?.id)
+  const [showChanges, setShowChanges] = useState(false)
   const manualWait = calloutWait?.type === 'manual' ? calloutWait : undefined
   const needsResponse = !!calloutWait && calloutWait.resolutionHandler !== 'workflow'
   const missingFocusedWait = !!focusWaitId && !actionableFocusedWait && focusedWait?.type !== 'question'
@@ -471,6 +475,14 @@ export function WorkStreamDetailModal({
                 >
                   {reviewWait.completesOnApproval ? 'Send back' : 'Send checkpoint back'}
                 </button>
+                {reviewChanges && (
+                  <button
+                    onClick={() => setShowChanges(true)}
+                    className="ficus-button ficus-button-secondary px-2 py-1 text-xs font-medium rounded-lg"
+                  >
+                    View changes
+                  </button>
+                )}
               </div>
             ) : (
               <button
@@ -958,6 +970,17 @@ export function WorkStreamDetailModal({
           </span>
         </div>
       </div>
+      {reviewWait && reviewChanges && (
+        <Modal
+          isOpen={showChanges}
+          onClose={() => setShowChanges(false)}
+          title="Changes"
+          size="workspace"
+          closeOnEscape
+        >
+          <ReviewChanges workStreamId={workStream.id} waitId={reviewWait.id} />
+        </Modal>
+      )}
       <WorkStreamApprovalConfirmation
         isOpen={showApprovalConfirmation}
         completionMode={workStream.completionMode}

@@ -1531,3 +1531,38 @@ test('a gate fed by two agents offers a picker between their conversations', asy
     await f.cleanup()
   }
 })
+
+test('a gate on a stream with a repository shows Core-computed changes in their own tab after the handoff', async () => {
+  const f = await fixture()
+  seedPeople(f.queryClient)
+  f.queryClient.setQueryData(queryKeys.workflows.reviewChanges(stream.id, 'gate-wait'), {
+    waitId: 'gate-wait',
+    workStreamId: stream.id,
+    status: 'ready',
+    base: { commit: 'a'.repeat(40), branch: 'main', source: 'setup' },
+    head: { commit: 'b'.repeat(40), branch: 'work/438' },
+    revision: 0,
+    open: true,
+    totals: { files: 1, additions: 1, deletions: 0 },
+    filesOmitted: 0,
+    truncated: false,
+    headContainedInBase: false,
+    files: [{ path: 'src/trusted.ts', status: 'added', additions: 1, deletions: 0, patch: 'included' }],
+    patches: { 0: '@@ -0,0 +1 @@\n+export const trusted = true\n' },
+  })
+  try {
+    await f.render(<WorkflowReviewModal stream={stream} focusWaitId="gate-wait" onClose={() => {}} />)
+    const tabs = [...f.doc.querySelectorAll('[role="tab"]')]
+    expect(tabs.map((tab) => tab.textContent).slice(0, 2)).toEqual(['Handoff', 'Changes (1)'])
+    await f.dom.act(async () => {
+      tabs[1]!.dispatchEvent(new f.dom.window.MouseEvent('click', { bubbles: true }))
+    })
+    const panel = f.doc.querySelector('[role="tabpanel"]')!
+    expect(panel.textContent).toContain('Comparing main at aaaaaaa with work/438 at bbbbbbb')
+    expect(panel.textContent).toContain('export const trusted = true')
+    // The diff gets the full width, not the prose column.
+    expect(panel.querySelector('[data-review-changes]')!.closest('.max-w-\\[72ch\\]')).toBeNull()
+  } finally {
+    await f.cleanup()
+  }
+})
