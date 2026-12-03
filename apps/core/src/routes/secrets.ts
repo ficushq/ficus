@@ -1,5 +1,9 @@
 import { isRetiredDeploymentKey } from '../services/secrets/retired-deployment'
 import { getGitHubAuthorDefaults } from '../services/integrations/github/author-defaults'
+import { FICUS_FALLBACK_GIT_IDENTITY } from '../services/sandbox/git-identity-fallback'
+import { isHostRuntime } from '../services/sandbox/runtime'
+import { getHostBaseEnv } from '../services/sandbox/host/env'
+import { readOperatorGitAuthor } from '../services/sandbox/host/git-identity'
 import { isChannelCredential } from '../services/integrations/channels/settings'
 import { Hono } from 'hono'
 import { requireSecretKeyPermission, requireSecretListAccess } from '../middleware/require-secret-permission'
@@ -78,7 +82,16 @@ app.get('/git-author-defaults', requireSecretListAccess(), async (c) => {
   )
     return c.json({ error: 'Forbidden' }, 403)
   c.header('Cache-Control', 'no-store')
-  return c.json({ github: (await getGitHubAuthorDefaults()) ?? null })
+  return c.json({
+    github: (await getGitHubAuthorDefaults()) ?? null,
+    // The author used when no account is connected and the Git Author settings are empty.
+    fallback: {
+      gitUserName: FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
+      gitUserEmail: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
+    },
+    // Host runtime only: this computer's own git config, which the page offers to copy into the settings.
+    local: isHostRuntime() ? readOperatorGitAuthor(getHostBaseEnv()) : null,
+  })
 })
 
 /** Get a secret's decrypted value */

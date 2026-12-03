@@ -270,18 +270,18 @@ describe('host sandboxed coding tools', () => {
     expect(resolved).toEqual([SQUAD])
   })
 
-  test('bash skips the squad git author when the operator’s git config names one', async () => {
+  test('bash commits as the squad git author even when the operator’s git config names one', async () => {
     useLoginGitConfig('[user]\n\tname = Real Person\n\temail = real@example.com\n')
     const resolved: Array<string | undefined> = []
     setHostGitIdentityResolverForTest(async (squadId) => {
       resolved.push(squadId)
-      return {}
+      return { gitUserName: 'Octo Cat', gitUserEmail: 'octo@example.com' }
     })
     const bash = createHostSandboxedCodingTools('', 'agent_a1', 'tok', SQUAD, 'exec-1', 'agent-7').find(
       (t) => t.key === 'bash'
     )!
-    expect(await run(bash, { command: 'git config user.name' })).toContain('Real Person')
-    expect(resolved).toEqual([])
+    expect(await run(bash, { command: 'git var GIT_AUTHOR_IDENT' })).toContain('Octo Cat <octo@example.com>')
+    expect(resolved).toEqual([SQUAD])
   })
 
   test('bash output beyond the display limit is not written to disk', async () => {

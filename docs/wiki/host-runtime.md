@@ -85,28 +85,24 @@ worker boot, ficus re-materializes every granted squad's SSH config once
 
 ### Git author
 
-Host shells commit with the operator's own git config, at every level: system,
-global and each repository's own `[user]` section. The container runtimes'
-`GIT_AUTHOR_*` / `GIT_COMMITTER_*` are deliberately not exported here, because
-they outrank every config file and would replace the person's identity on
-every commit.
-
-When that config sets no `user.name` or no `user.email` (a fresh machine),
-agent and `exec` shells get `GIT_CONFIG_SYSTEM` pointing at a generated
-`<HOME_DIR>/host/git/identity-<hash>.gitconfig`. That file sets the author the
-other runtimes would use for the squad, from the same chain
+Agent and `exec` shells on the host commit as the author the other runtimes
+use, from the same chain
 ([commit author resolution](secret-store.md#commit-author-resolution)): the
-squad's `githubIdentity` metadata, the `GIT_USER_*` secrets, then the
-connected GitHub account's author. Only when none of those names one does it
-fall back to `Ficus` / `ficus@noreply.ficus.sh`. The file then `[include]`s
-the real system config, so it sits at git's lowest precedence: the real
-system config, global config and a repository's own `[user]` all still win,
-and only the missing half comes from the squad. Commits then succeed without
-git's "Author identity unknown" error or its "configured automatically"
-warning. An identity in git's own env (`GIT_AUTHOR_*` with `GIT_COMMITTER_*`,
-or `EMAIL` for the email) also counts as configured. The human web terminal
-never gets the generated file, since commits typed there are the person's
-own. Implemented in `apps/core/src/services/sandbox/host/git-identity.ts`.
+squad's `githubIdentity` metadata, then the connected GitHub account, then the
+Git Author settings, then `Ficus` / `ficus@noreply.ficus.sh`. It is exported as
+git's own `GIT_AUTHOR_*` / `GIT_COMMITTER_*`, which outrank every git config
+file. Your own git config, and a repository's `[user]` section, therefore do
+not decide who an agent's commits are from, and your config files are never
+edited.
+
+To have agents commit as you, open **Settings → Administration → Git** and
+choose **Use this computer's git config**. It copies the name and email your
+git config resolves outside any repository into the Git Author settings;
+**Use Ficus default** clears them again. A connected GitHub account still
+comes first.
+
+The human web terminal gets none of this, since commits typed there are the
+person's own. Implemented in `apps/core/src/services/sandbox/host/git-identity.ts`.
 
 The env is built synchronously for every command while the chain reads the
 database, so the resolved author is cached per squad. The agent bash tool and
@@ -114,15 +110,8 @@ the host manager's ensure and exec paths resolve it before spawning: the first
 command for a squad waits for it (at most five seconds, then uses the Ficus
 author until it lands), and after that the cached author is refreshed in the
 background once it is a minute old. A change to the squad identity, the
-secrets or the GitHub connection therefore reaches host commits within about a
-minute. Files are named by their content, so a changed author gets a new file
-and commands already running keep reading the old one.
-
-Edge cases: a login env with `GIT_CONFIG_NOSYSTEM` set skips the system scope,
-so nothing applies there. Whether the operator's config names an author is
-checked once per login env, so an identity removed after Core starts brings
-the squad author in only after a restart; an identity added later always
-wins.
+settings or the GitHub connection therefore reaches host commits within about a
+minute.
 
 ### Agent identity
 

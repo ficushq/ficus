@@ -349,8 +349,8 @@ export function buildHostCommandEnv(
     squadId?: string
     base?: Record<string, string>
     /**
-     * Give commits the squad's resolved author (the Ficus author as the last
-     * resort) when the operator's git config names none (see ./git-identity.ts).
+     * Commit as the squad's resolved author (the Ficus author as the last
+     * resort), whatever the operator's git config says (see ./git-identity.ts).
      * Default true; a human's interactive terminal passes false, because
      * commits typed there are the person's own.
      */
@@ -359,7 +359,7 @@ export function buildHostCommandEnv(
 ): Record<string, string> {
   const base = opts.base ?? getHostBaseEnv()
   const env: Record<string, string> = { ...base }
-  if (opts.gitIdentityFallback !== false) Object.assign(env, hostGitIdentityEnv(base, opts.squadId))
+  if (opts.gitIdentityFallback !== false) Object.assign(env, hostGitIdentityEnv(opts.squadId))
   const wrapperPrefix = opts.squadId
     ? `${join(getSquadWorkspacePath(opts.squadId), INTEGRATION_BIN_RELATIVE_PATH)}:`
     : ''

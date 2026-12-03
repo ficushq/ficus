@@ -171,8 +171,7 @@ export class HostSandboxManager implements ISandboxManager {
     this.baseEnv = deps.baseEnv ?? getHostBaseEnv
     this.createBrowserEngine = deps.createBrowserEngine ?? (() => createHostBrowserBackend())
     this.ingestFn = deps.ingestWorkspaceFiles ?? null
-    this.primeGitIdentity =
-      deps.primeGitIdentity ?? ((squadId, base) => primeHostGitIdentity(squadId, { base: base ?? this.baseEnv() }))
+    this.primeGitIdentity = deps.primeGitIdentity ?? ((squadId) => primeHostGitIdentity(squadId))
   }
 
   // --- Lifecycle ---

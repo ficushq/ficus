@@ -74,8 +74,15 @@ export async function restartSystem(): Promise<void> {
   await apiFetch('/system/restart', { method: 'POST' })
 }
 
-export function getGitAuthorDefaults(): Promise<{
+export interface GitAuthorDefaults {
+  /** The connected GitHub account's author, which outranks the Git Author settings. */
   github: { gitUserName: string; gitUserEmail: string; login: string } | null
-}> {
+  /** The author used when no account is connected and the settings are empty. Absent from an older server. */
+  fallback?: { gitUserName: string; gitUserEmail: string }
+  /** Host runtime only: this computer's own git config; null on other runtimes. */
+  local?: { gitUserName?: string; gitUserEmail?: string } | null
+}
+
+export function getGitAuthorDefaults(): Promise<GitAuthorDefaults> {
   return apiFetch('/secrets/git-author-defaults')
 }

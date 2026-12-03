@@ -3,7 +3,14 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { queries } from '../../queryOptions'
 import { queryKeys, integrationQueryKeys } from '../../queryKeys'
-import { getSecret, setSecret, deleteSecret, restartSystem, type SecretValidation } from '../../api/secrets'
+import {
+  getSecret,
+  setSecret,
+  deleteSecret,
+  restartSystem,
+  type GitAuthorDefaults,
+  type SecretValidation,
+} from '../../api/secrets'
 import { ApiError } from '../../api/client'
 import { useRestartPolling } from './useRestartPolling'
 import { usePermissions } from '../../hooks/usePermissions'
@@ -109,7 +116,7 @@ export function SecretsSection({ scope = 'git' }: { scope?: 'git' | 'machines' }
         <h3 className="text-lg font-semibold text-primary">{scope === 'git' ? 'Git' : 'exe.dev credentials'}</h3>
         <p className="text-sm text-muted mt-1">
           {scope === 'git'
-            ? 'Default commit author for agents. Leave overrides unset to use the connected GitHub account; squads can override these values.'
+            ? 'Commit author for agents. A squad’s own identity comes first, then the connected GitHub account, then the values here, which default to the Ficus author.'
             : 'Configure the account key used to provision exe.dev machines. The private key is encrypted at rest.'}
         </p>
       </div>
@@ -197,6 +204,13 @@ export function SecretsSection({ scope = 'git' }: { scope?: 'git' | 'machines' }
                             : undefined
                       }
                       inheritedLogin={gitDefaults?.github?.login}
+                      fallbackValue={
+                        secret.key === 'GIT_USER_NAME'
+                          ? gitDefaults?.fallback?.gitUserName
+                          : secret.key === 'GIT_USER_EMAIL'
+                            ? gitDefaults?.fallback?.gitUserEmail
+                            : undefined
+                      }
                       canWrite={canWriteSecrets}
                       onChanged={(didRequireRestart) => {
                         queryClient.invalidateQueries({ queryKey: queryKeys.secrets.all })
@@ -211,6 +225,17 @@ export function SecretsSection({ scope = 'git' }: { scope?: 'git' | 'machines' }
           </div>
         )
       })}
+      {scope === 'git' && gitDefaults && (
+        <GitAuthorSource
+          defaults={gitDefaults}
+          isSet={(key) => metadata.some((secret) => secret.key === key && secret.isSet)}
+          canWrite={canWriteSecrets}
+          onChanged={() => {
+            queryClient.invalidateQueries({ queryKey: queryKeys.secrets.all })
+            queryClient.invalidateQueries({ queryKey: integrationQueryKeys.all })
+          }}
+        />
+      )}
     </div>
   )
 }
@@ -230,6 +255,86 @@ function ManagedSecretRow({ name, description }: { name: string; description: st
   )
 }
 
+const author = (value?: { gitUserName?: string; gitUserEmail?: string } | null) =>
+  [value?.gitUserName, value?.gitUserEmail ? `<${value.gitUserEmail}>` : undefined].filter(Boolean).join(' ')
+
+/**
+ * One-click sources for the Git Author settings: the Ficus default (clears both), and on the host
+ * runtime this computer's own git config (copies it in). The values shown are what each would use.
+ */
+function GitAuthorSource({
+  defaults,
+  isSet,
+  canWrite,
+  onChanged,
+}: {
+  defaults: GitAuthorDefaults
+  isSet: (key: string) => boolean
+  canWrite: boolean
+  onChanged: () => void
+}) {
+  const local = defaults.local
+  const anySet = isSet('GIT_USER_NAME') || isSet('GIT_USER_EMAIL')
+  const apply = useMutation({
+    mutationFn: async (source: { gitUserName?: string; gitUserEmail?: string }) => {
+      // A half the source does not name is cleared, so it falls back to the Ficus default.
+      for (const [key, value] of [
+        ['GIT_USER_NAME', source.gitUserName],
+        ['GIT_USER_EMAIL', source.gitUserEmail],
+      ] as const) {
+        if (value) await setSecret(key, value)
+        else if (isSet(key)) await deleteSecret(key)
+      }
+    },
+    onSettled: onChanged,
+  })
+  if (!defaults.fallback) return null
+  return (
+    <div className="ficus-section px-4 py-3 space-y-2" data-setting-target="git-author-source">
+      {defaults.github && (
+        <p className="text-sm text-secondary">
+          Commits use the connected GitHub account (@{defaults.github.login}). The values above apply only if it is
+          disconnected.
+        </p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className="ficus-button ficus-button-secondary px-3 py-1.5 text-sm font-medium disabled:opacity-50"
+          disabled={!canWrite || !anySet || apply.isPending}
+          onClick={() => apply.mutate({})}
+        >
+          Use Ficus default
+        </button>
+        {local && (
+          <button
+            type="button"
+            className="ficus-button ficus-button-secondary px-3 py-1.5 text-sm font-medium disabled:opacity-50"
+            disabled={!canWrite || !author(local) || apply.isPending}
+            onClick={() => apply.mutate(local)}
+          >
+            Use this computer’s git config
+          </button>
+        )}
+      </div>
+      <p className="text-xs text-muted">
+        Ficus default: <span className="font-mono">{author(defaults.fallback)}</span>
+      </p>
+      {local && (
+        <p className="text-xs text-muted">
+          This computer:{' '}
+          {author(local) ? <span className="font-mono">{author(local)}</span> : 'no git author is configured'}
+        </p>
+      )}
+      {apply.error && (
+        <p role="alert" className="text-sm text-status-danger-600 dark:text-status-danger-400">
+          {apply.error.message}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function SecretRow({
   secretKey,
   name,
@@ -240,6 +345,7 @@ function SecretRow({
   sensitive = true,
   inheritedValue,
   inheritedLogin,
+  fallbackValue,
   canWrite,
   onChanged,
 }: {
@@ -250,8 +356,11 @@ function SecretRow({
   updatedAt: string | null
   requiresRestart?: boolean
   sensitive?: boolean
+  /** The connected GitHub account's value for this row. It is used instead of the row while connected. */
   inheritedValue?: string
   inheritedLogin?: string
+  /** What is used while the row is empty and no account is connected. */
+  fallbackValue?: string
   canWrite: boolean
   onChanged: (didRequireRestart: boolean) => void
 }) {
@@ -351,7 +460,15 @@ function SecretRow({
                   : 'bg-status-review-100 dark:bg-status-review-900/30 text-status-review-700 dark:text-status-review-400'
               )}
             >
-              {isSet ? (inheritedValue ? 'Override' : 'Set') : inheritedValue ? 'GitHub default' : 'Not set'}
+              {inheritedValue
+                ? isSet
+                  ? 'Set, not used'
+                  : 'GitHub account'
+                : isSet
+                  ? 'Set'
+                  : fallbackValue
+                    ? 'Ficus default'
+                    : 'Not set'}
             </span>
             {requiresRestart && (
               <span className="text-xs text-muted" title="Changing this requires a system restart">
@@ -360,13 +477,19 @@ function SecretRow({
             )}
           </div>
           <p className="text-xs text-muted mt-0.5">{description}</p>
-          {inheritedValue && (
+          {inheritedValue ? (
             <p className="text-xs text-secondary mt-1">
-              GitHub default (@{inheritedLogin}): <span className="font-mono">{inheritedValue}</span>
-              {isSet
-                ? '. Clear the override to use this default.'
-                : '. Used automatically unless overridden for a squad.'}
+              GitHub account (@{inheritedLogin}): <span className="font-mono">{inheritedValue}</span>. Used for commits
+              while this account is connected
+              {isSet ? '; the value saved here applies only without one.' : ', unless a squad sets its own.'}
             </p>
+          ) : (
+            !isSet &&
+            fallbackValue && (
+              <p className="text-xs text-secondary mt-1">
+                Ficus default: <span className="font-mono">{fallbackValue}</span>. Used until you set a value.
+              </p>
+            )
           )}
           {mode === 'view' && feedback && (
             <p
@@ -409,7 +532,7 @@ function SecretRow({
               </>
             )}
             <button onClick={handleEdit} className="ficus-button ficus-button-ghost px-2 py-1 text-xs font-medium">
-              {isSet ? 'Edit' : inheritedValue ? 'Override' : 'Set'}
+              {isSet ? 'Edit' : 'Set'}
             </button>
             {isSet && (
               <>
@@ -454,7 +577,7 @@ function SecretRow({
                 if (e.key === 'Enter') handleSave()
                 if (e.key === 'Escape') handleCancel()
               }}
-              placeholder={inheritedValue ?? (isSet ? 'Enter new value...' : 'Enter value...')}
+              placeholder={fallbackValue ?? (isSet ? 'Enter new value...' : 'Enter value...')}
               className="ficus-field flex-1 text-sm bg-surface-secondary border border-th-border rounded px-2 py-1 text-primary placeholder:text-placeholder  focus:ring-1 focus:ring-accent"
               autoFocus
             />

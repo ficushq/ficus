@@ -641,8 +641,9 @@ connection and selection commands.
 Legacy `GITHUB_USER`, `GITHUB_TOKEN`, `GH_TOKEN`, and per-squad token-secret
 configuration are retired. Reconnect through Integrations; historical stored
 values are not automatically deleted. Git commit author name and email are
-separate from authentication: configure global overrides under **Settings >
-Git**, or squad overrides under its **Integrations** settings.
+separate from authentication: they come from the connected GitHub account, or
+from **Settings > Git** when none is connected, and a squad can set its own
+under its **Integrations** settings.
 
 ### Optional services and keys
 

@@ -177,7 +177,7 @@ describe('HostSandboxManager', () => {
     expect(await manager.execStatus('agent_a1', ['true'])).toBe(0)
     expect(primed).toEqual([SQUAD, SQUAD, SQUAD])
 
-    // End to end with the real cache: an operator with no git identity gets the squad's author.
+    // End to end with the real cache: commands commit as the squad's author.
     setHostGitIdentityResolverForTest(async (squadId) =>
       squadId === SQUAD ? { gitUserName: 'Octo Cat', gitUserEmail: 'octo@example.com' } : {}
     )
@@ -190,11 +190,11 @@ describe('HostSandboxManager', () => {
       }),
     })
     await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
-    const out = await manager.exec('agent_a1', ['sh', '-c', 'git config user.name; git config user.email'])
-    expect(out.toString()).toBe('Octo Cat\nocto@example.com\n')
+    const out = await manager.exec('agent_a1', ['sh', '-c', "git var GIT_AUTHOR_IDENT | cut -d'>' -f1"])
+    expect(out.toString()).toBe('Octo Cat <octo@example.com\n')
   })
 
-  test('an operator whose git config names an author never waits on the squad identity chain', async () => {
+  test('an operator whose git config names an author still commits as the squad author', async () => {
     let resolutions = 0
     setHostGitIdentityResolverForTest(async () => {
       resolutions++
@@ -210,10 +210,10 @@ describe('HostSandboxManager', () => {
       }),
     })
     await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
-    const out = await manager.exec('agent_a1', ['sh', '-c', 'git config user.name; git config user.email'])
-    expect(await manager.execStatus('agent_a1', ['true'])).toBe(0)
-    expect(out.toString()).toBe('Real Person\nreal@example.com\n')
-    expect(resolutions).toBe(0)
+    const out = await manager.exec('agent_a1', ['sh', '-c', "git var GIT_AUTHOR_IDENT | cut -d'>' -f1"])
+    expect(out.toString()).toBe('Octo Cat <octo@example.com\n')
+    // Resolved once and cached: ensure and exec share it.
+    expect(resolutions).toBe(1)
   })
 
   test('exec adds per-command env only to that command', async () => {
