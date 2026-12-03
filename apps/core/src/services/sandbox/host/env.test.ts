@@ -17,9 +17,11 @@ import {
   FALLBACK_PATH,
   buildHostCommandEnv,
   buildHostPreamble,
+  ensureBunFallbackShim,
   ensureCliShim,
   getHostBaseEnv,
   hostBinDir,
+  hostFallbackBinDir,
   parseNulSeparatedEnv,
   resetHostBaseEnvCache,
   resolveHostApiUrl,
@@ -94,6 +96,43 @@ describe('host env', () => {
     expect(env.LANG).toBe('xx')
   })
 
+  test('snapshotLoginEnv takes PATH, and only PATH, from the interactive login shell', () => {
+    // ~/.zshrc is where bun, nvm and conda put themselves on PATH, and where people export API keys.
+    const calls: string[][] = []
+    const fakeSpawnSync = ((args: string[]) => {
+      calls.push(args.slice(1, -1))
+      const interactive = args.includes('-i')
+      return {
+        exitCode: 0,
+        stdout: Buffer.from(
+          interactive
+            ? `__FICUS_ENV__\0PATH=/home/me/.bun/bin:/login/bin\0RC_ONLY_API_KEY=secret\0LANG=rc\0`
+            : `__FICUS_ENV__\0PATH=/login/bin\0LANG=login\0`
+        ),
+        stderr: Buffer.from(''),
+      }
+    }) as unknown as typeof Bun.spawnSync
+    const env = snapshotLoginEnv({ seed: { HOME: home, SHELL: '/bin/zsh' }, spawnSync: fakeSpawnSync })
+    expect(calls).toEqual([
+      ['-l', '-c'],
+      ['-l', '-i', '-c'],
+    ])
+    expect(env).toEqual({ HOME: home, SHELL: '/bin/zsh', PATH: '/home/me/.bun/bin:/login/bin', LANG: 'login' })
+  })
+
+  test('snapshotLoginEnv keeps the login PATH when the interactive shell fails', () => {
+    const fakeSpawnSync = ((args: string[]) =>
+      args.includes('-i')
+        ? { exitCode: 1, stdout: Buffer.from(''), stderr: Buffer.from('bad option: -i') }
+        : {
+            exitCode: 0,
+            stdout: Buffer.from(`__FICUS_ENV__\0PATH=/login/bin\0`),
+            stderr: Buffer.from(''),
+          }) as unknown as typeof Bun.spawnSync
+    const env = snapshotLoginEnv({ seed: { HOME: home }, spawnSync: fakeSpawnSync })
+    expect(env.PATH).toBe('/login/bin')
+  })
+
   test('snapshotLoginEnv falls back to seed + FALLBACK_PATH when the shell fails', () => {
     const env = snapshotLoginEnv({ seed: { HOME: home }, shell: '/definitely/not/a/shell' })
     expect(env).toEqual({ HOME: home, PATH: FALLBACK_PATH })
@@ -122,14 +161,15 @@ describe('host env', () => {
         stderr: Buffer.from(''),
       }
     })
+    // One snapshot is two shell runs: the login environment, then the interactive PATH.
     const first = getHostBaseEnv()
-    expect(calls).toBe(1)
+    expect(calls).toBe(2)
     const second = getHostBaseEnv()
-    expect(calls).toBe(1)
+    expect(calls).toBe(2)
     expect(second).toEqual(first)
     resetHostBaseEnvCache()
     getHostBaseEnv()
-    expect(calls).toBe(2)
+    expect(calls).toBe(4)
   })
 
   test('getHostBaseEnv returns a fresh copy each call so callers cannot mutate the cache', () => {
@@ -178,6 +218,30 @@ describe('host env', () => {
     const body = readFileSync(shim!, 'utf8')
     expect(body).toContain('#!/bin/sh')
     expect(body).toContain(`exec '/opt/bun' '${cli}' "$@"`)
+  })
+
+  test('ensureBunFallbackShim writes an executable bun shim outside the shim dir', () => {
+    const shim = ensureBunFallbackShim({ bunPath: '/Applications/Ficus Dev.app/Contents/Resources/bun/bin/bun' })
+    expect(shim).toBe(join(hostFallbackBinDir(), 'bun'))
+    expect(statSync(shim).mode & 0o777).toBe(0o755)
+    expect(readFileSync(shim, 'utf8')).toBe(
+      `#!/bin/sh\nexec '/Applications/Ficus Dev.app/Contents/Resources/bun/bin/bun' "$@"\n`
+    )
+    // Never beside `ficus`: that directory is first on PATH and would shadow the operator's bun.
+    expect(existsSync(join(hostBinDir(), 'bun'))).toBe(false)
+  })
+
+  test('a command finds the fallback bun only when the operator PATH has none', () => {
+    ensureBunFallbackShim({ bunPath: process.execPath })
+    // Resolved in-process: this checks PATH order and never runs bun.
+    const which = (base: Record<string, string>) => Bun.which('bun', { PATH: buildHostCommandEnv({ base }).PATH })
+    const empty = join(home, 'no-bun')
+    mkdirSync(empty)
+    expect(which({ PATH: `${empty}:/usr/bin:/bin` })).toBe(join(hostFallbackBinDir(), 'bun'))
+    const own = join(home, 'own-bun')
+    mkdirSync(own)
+    writeFileSync(join(own, 'bun'), '#!/bin/sh\n', { mode: 0o755 })
+    expect(which({ PATH: `${own}:/usr/bin:/bin` })).toBe(join(own, 'bun'))
   })
 
   test('ensureCliShim escapes single quotes in interpolated paths', () => {
@@ -246,7 +310,7 @@ describe('host env', () => {
     writeFileSync(join(home, 'ssh', SQUAD, 'config'), '')
     const env = buildHostCommandEnv({ base: { PATH: '/bin', HOME: home }, ficusToken: 'tok', squadId: SQUAD })
     expect(env.PATH).toBe(
-      `${hostBinDir()}:${join(home, 'workspaces', 'squads', SQUAD, '.ficus', 'integration-bin')}:/bin`
+      `${hostBinDir()}:${join(home, 'workspaces', 'squads', SQUAD, '.ficus', 'integration-bin')}:/bin:${hostFallbackBinDir()}`
     )
     expect(env.FICUS_TOKEN).toBe('tok')
     expect(env.FICUS_SQUAD_ID).toBe(SQUAD)

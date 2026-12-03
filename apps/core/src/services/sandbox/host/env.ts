@@ -11,7 +11,7 @@ import { integrationWrapperPreamble, INTEGRATION_BIN_RELATIVE_PATH } from '@ficu
 
 import { randomBytes, randomUUID } from 'crypto'
 import { chmodSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { basename, dirname, join } from 'path'
 import { getHomeDir } from '../../../lib/utils/home'
 import { getCliHostPath } from '../../../lib/utils/cli-help'
 import { getSquadSshPath } from '../../squad/ssh'
@@ -87,6 +87,32 @@ const ENV_SENTINEL = '__FICUS_ENV__'
 // by the login shell's `printf`, not by this JS string.
 const LOGIN_ENV_SCRIPT = `printf '${ENV_SENTINEL}\\0'; env -0 2>/dev/null || env`
 
+/** Run the shell with `flags` and return the environment it ends up with. Throws on any failure. */
+function dumpShellEnv(
+  spawnSync: typeof Bun.spawnSync,
+  shell: string,
+  flags: string[],
+  seed: Record<string, string>,
+  timeoutMs: number
+): Record<string, string> {
+  const result = spawnSync([shell, ...flags, LOGIN_ENV_SCRIPT], {
+    env: seed,
+    // Nothing to read: a startup file that prompts gets end-of-file instead of waiting.
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    timeout: timeoutMs,
+  })
+  if (result.exitCode !== 0) throw new Error(`login shell exited ${result.exitCode}: ${result.stderr.toString()}`)
+  const raw = result.stdout.toString()
+  const marker = `${ENV_SENTINEL}\0`
+  const idx = raw.lastIndexOf(marker)
+  if (idx === -1)
+    throw new Error('login shell output missing env sentinel (a startup banner may have corrupted the dump)')
+  const dump = raw.slice(idx + marker.length)
+  return dump.includes('\0') ? parseNulSeparatedEnv(dump) : parseNulSeparatedEnv(dump.replace(/\n/g, '\0'))
+}
+
 function snapshotLoginEnvDetailed(
   opts: {
     seed?: Record<string, string>
@@ -98,29 +124,30 @@ function snapshotLoginEnvDetailed(
   const seed = opts.seed ?? seedEnv()
   const shell = opts.shell ?? seed.SHELL ?? '/bin/bash'
   const spawnSync = opts.spawnSync ?? Bun.spawnSync
+  const timeoutMs = opts.timeoutMs ?? 10_000
+  let parsed: Record<string, string>
   try {
-    const result = spawnSync([shell, '-l', '-c', LOGIN_ENV_SCRIPT], {
-      env: seed,
-      stdout: 'pipe',
-      stderr: 'pipe',
-      timeout: opts.timeoutMs ?? 10_000,
-    })
-    if (result.exitCode !== 0) throw new Error(`login shell exited ${result.exitCode}: ${result.stderr.toString()}`)
-    const raw = result.stdout.toString()
-    const marker = `${ENV_SENTINEL}\0`
-    const idx = raw.lastIndexOf(marker)
-    if (idx === -1)
-      throw new Error('login shell output missing env sentinel (a startup banner may have corrupted the dump)')
-    const dump = raw.slice(idx + marker.length)
-    const parsed = dump.includes('\0') ? parseNulSeparatedEnv(dump) : parseNulSeparatedEnv(dump.replace(/\n/g, '\0'))
-    if (!parsed.PATH) parsed.PATH = FALLBACK_PATH
-    // The login-shell snapshot contributes PATH and profile exports, but IDENTITY
-    // keys must always win over whatever the profile set — see IDENTITY_KEYS above.
-    return { env: { ...parsed, ...pick(seed, IDENTITY_KEYS) }, ok: true }
+    parsed = dumpShellEnv(spawnSync, shell, ['-l', '-c'], seed, timeoutMs)
   } catch (err) {
     log.warn(`Host runtime: login-shell env snapshot failed (${shell}); using seed + fallback PATH:`, err)
     return { env: { ...seed, PATH: FALLBACK_PATH }, ok: false }
   }
+  // PATH alone also comes from an INTERACTIVE login shell. Tools that install themselves into the
+  // interactive startup file (bun, nvm, n, conda and pnpm all write to ~/.zshrc or ~/.bashrc) are
+  // on the PATH the person sees in a terminal, and a login-only shell never reads that file.
+  // Nothing else is taken from it: the other exports there (often API keys) stay out of agent
+  // shells, as before. A shell that rejects `-i`, or a startup file that fails or hangs without a
+  // terminal, keeps the login PATH.
+  try {
+    const interactivePath = dumpShellEnv(spawnSync, shell, ['-l', '-i', '-c'], seed, timeoutMs).PATH
+    if (interactivePath) parsed.PATH = interactivePath
+  } catch (err) {
+    log.debug(`Host runtime: interactive PATH snapshot failed (${shell}); using the login PATH:`, err)
+  }
+  if (!parsed.PATH) parsed.PATH = FALLBACK_PATH
+  // The login-shell snapshot contributes PATH and profile exports, but IDENTITY
+  // keys must always win over whatever the profile set — see IDENTITY_KEYS above.
+  return { env: { ...parsed, ...pick(seed, IDENTITY_KEYS) }, ok: true }
 }
 
 export function snapshotLoginEnv(
@@ -194,18 +221,46 @@ export function ensureCliShim(opts: { cliHostPath?: string; bunPath?: string } =
     )
     return null
   }
-  const bunPath = opts.bunPath ?? process.execPath
-  const dir = hostBinDir()
+  const shim = join(hostBinDir(), 'ficus')
+  writeShim(shim, `#!/bin/sh\nexec ${shellQuote(opts.bunPath ?? process.execPath)} ${shellQuote(cliHostPath)} "$@"\n`)
+  return shim
+}
+
+/**
+ * Atomic replace: a shim is on every agent's PATH, so a concurrent exec must
+ * never observe the truncated/partial file a plain overwrite exposes. Write a
+ * scratch file in the SAME directory (same filesystem, so the rename is
+ * atomic), chmod it before it becomes visible, then rename it into place.
+ */
+function writeShim(shim: string, content: string): void {
+  const dir = dirname(shim)
   mkdirSync(dir, { recursive: true })
-  const shim = join(dir, 'ficus')
-  // Atomic replace: `ficus` is on every agent's PATH, so a concurrent exec must
-  // never observe the truncated/partial file a plain overwrite exposes. Write a
-  // scratch file in the SAME directory (same filesystem, so the rename is
-  // atomic), chmod it before it becomes visible, then rename over `ficus`.
-  const tmpShim = join(dir, `.ficus.tmp-${randomUUID()}`)
-  writeFileSync(tmpShim, `#!/bin/sh\nexec ${shellQuote(bunPath)} ${shellQuote(cliHostPath)} "$@"\n`)
-  chmodSync(tmpShim, 0o755)
-  renameSync(tmpShim, shim)
+  const scratch = join(dir, `.${basename(shim)}.tmp-${randomUUID()}`)
+  writeFileSync(scratch, content)
+  chmodSync(scratch, 0o755)
+  renameSync(scratch, shim)
+}
+
+/** Holds only the `bun` shim below. It goes LAST on PATH, unlike {@link hostBinDir}. */
+export function hostFallbackBinDir(): string {
+  return join(getHomeDir(), 'host', 'fallback-bin')
+}
+
+/**
+ * Write `<HOME_DIR>/host/fallback-bin/bun`, a shim for the bun binary the core
+ * runs under, and return its path.
+ *
+ * Core runs `bun` inside a squad's runtime for its own work: repository setup
+ * and worktree cleanup. On the host runtime that runtime is the operator's
+ * login PATH, which has no bun on a Ficus Desktop install (Desktop ships its
+ * own, outside PATH) and none when bun's installer only wrote to an
+ * interactive shell profile. The directory is appended after the operator's
+ * PATH, so a bun the operator installed still wins and this one is found only
+ * when there is no other.
+ */
+export function ensureBunFallbackShim(opts: { bunPath?: string } = {}): string {
+  const shim = join(hostFallbackBinDir(), 'bun')
+  writeShim(shim, `#!/bin/sh\nexec ${shellQuote(opts.bunPath ?? process.execPath)} "$@"\n`)
   return shim
 }
 
@@ -308,7 +363,8 @@ export function buildHostCommandEnv(
   const wrapperPrefix = opts.squadId
     ? `${join(getSquadWorkspacePath(opts.squadId), INTEGRATION_BIN_RELATIVE_PATH)}:`
     : ''
-  env.PATH = `${hostBinDir()}:${wrapperPrefix}${base.PATH ?? FALLBACK_PATH}`
+  // The bun fallback goes last: it is for Core's own commands when the operator's PATH has no bun.
+  env.PATH = `${hostBinDir()}:${wrapperPrefix}${base.PATH ?? FALLBACK_PATH}:${hostFallbackBinDir()}`
   env.FICUS_API_URL = resolveHostApiUrl()
   if (opts.squadId) env.FICUS_SQUAD_ID = opts.squadId
   const appUrl = resolvePublicAppUrl()

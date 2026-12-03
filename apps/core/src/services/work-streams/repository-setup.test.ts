@@ -675,3 +675,37 @@ test('the ownership receipt records the base branch local merge verifies against
   )
   expect(receipt).toMatchObject({ branch: 'work/owned', baseBranch: 'main', baseSource: 'local' })
 })
+
+test('a setup that fails after creating the worktree removes the worktree and the branch it made', async () => {
+  // The runtime has no bun: the step that identifies the new worktree fails after `git worktree add`.
+  const withoutBun: RepositoryExec = (args, options) =>
+    args[0] === 'bun' ? Promise.reject(new Error('Executable not found in $PATH: "bun"')) : exec(args, options)
+  const receipts: unknown[] = []
+  await expect(
+    prepareRepository(withoutBun, root, { repository: 'repo', baseBranch: 'main' }, 'half-made', {}, (receipt) =>
+      receipts.push(receipt)
+    )
+  ).rejects.toThrow('Executable not found')
+  expect(receipts).toHaveLength(0)
+  expect(await Bun.file(join(root, 'worktrees/half-made/README')).exists()).toBe(false)
+  expect((await exec(['git', '-C', repo, 'worktree', 'list', '--porcelain'])).match(/^worktree /gm)).toHaveLength(1)
+  expect((await exec(['git', '-C', repo, 'branch', '--list', 'work/half-made'])).trim()).toBe('')
+})
+
+test('a failed setup keeps a branch it did not create', async () => {
+  await exec(['git', '-C', repo, 'branch', 'existing', 'main'])
+  const withoutBun: RepositoryExec = (args, options) =>
+    args[0] === 'bun' ? Promise.reject(new Error('Executable not found in $PATH: "bun"')) : exec(args, options)
+  await expect(
+    prepareRepository(
+      withoutBun,
+      root,
+      { repository: 'repo', branch: 'existing', baseBranch: 'main' },
+      'kept',
+      {},
+      () => {}
+    )
+  ).rejects.toThrow('Executable not found')
+  expect((await exec(['git', '-C', repo, 'worktree', 'list', '--porcelain'])).match(/^worktree /gm)).toHaveLength(1)
+  expect((await exec(['git', '-C', repo, 'branch', '--list', 'existing'])).trim()).toBe('existing')
+})

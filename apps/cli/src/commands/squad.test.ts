@@ -405,6 +405,25 @@ describe('squad CLI commands', () => {
       }
     })
 
+    it('prints all metadata when no key is given', async () => {
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({
+        id: 'squad-1',
+        metadata: { policies: { allowDirectMerge: true }, note: 'kept' },
+      })
+
+      await run(['squad', 'get-meta', 'squad-1'])
+
+      expect(apiGet).toHaveBeenCalledWith('/api/squads/squad-1')
+      expect(outputError).not.toHaveBeenCalled()
+      expect(output).toHaveBeenCalledWith(
+        JSON.stringify({ policies: { allowDirectMerge: true }, note: 'kept' }, null, 2)
+      )
+      ;(output as ReturnType<typeof mock>).mockClear()
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({ id: 'squad-1' })
+      await run(['squad', 'get-meta', 'squad-1'])
+      expect(output).toHaveBeenCalledWith('{}')
+    })
+
     it('rejects missing or malformed metadata paths', async () => {
       ;(isJsonMode as ReturnType<typeof mock>).mockReturnValue(true)
       ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({ id: 'squad-1', metadata: {} })

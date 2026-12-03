@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs'
 import { Command, InvalidArgumentError } from 'commander'
 import { isScalar, parseDocument, visit } from 'yaml'
-import { describeZodIssue, workflowSourceSchema } from '@ficus/shared'
+import { describeZodIssue, schemaNamedPathParts, workflowSourceSchema } from '@ficus/shared'
 
 const MAX_INPUT_BYTES = 1024 * 1024
 export interface StructuredInputOptions {
@@ -128,6 +128,8 @@ export async function readStructuredInput(
   return parseObject(await readBounded(createReadStream(source.value as string), 'file'))
 }
 // Only fixed schema field names are safe to print. Participant/step IDs and unknown keys are caller data.
+// The schema being validated says which parts of a path it names; this list covers paths it cannot
+// follow (for example into a union member chosen by a custom check).
 const safeFields = new Set(
   'decisionBrief decision recommendation approvalEffect risks changesSinceLastReview action expectedVersion attemptId outcome evidence feedback resume targetStepId resumeAt operations op reason active participant task kind id definition customizations schemaVersion name description scope squadId participants steps entry routing limits completion mode agentTypeId instructions output outcomes input questions routes when otherwise unavailable type question op probability equals minConfidence level levels label options approver tier tiers delegates session next parallel join returnTo afterRework maxStepAttempts maxDelegations maxParallelAttempts onLimit followChanges changeEventsTo step ids changes transition revision'.split(
     ' '
@@ -150,11 +152,16 @@ export function validateStructuredInput<T>(
   const result = schema.safeParse(value)
   if (result.success) return result.data
   const issues = result.error.issues.slice(0, 5).map((issue) => {
+    const named = schemaNamedPathParts(schema, issue.path)
     const path =
       issue.path
         .slice(0, 8)
-        .map((part) =>
-          typeof part === 'number' ? `[${part}]` : typeof part === 'string' && safeFields.has(part) ? part : '[key]'
+        .map((part, index) =>
+          typeof part === 'number'
+            ? `[${part}]`
+            : typeof part === 'string' && (named[index] || safeFields.has(part))
+              ? part
+              : '[key]'
         )
         .join('.')
         .replace(/\.\[/g, '[') || 'root'
