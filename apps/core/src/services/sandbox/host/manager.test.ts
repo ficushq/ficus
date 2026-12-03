@@ -375,6 +375,30 @@ describe('HostSandboxManager', () => {
     }
   })
 
+  test('host terminals do not open with macOS bash telling the person to switch to zsh', async () => {
+    // Managed Bash is deliberate (see above); on macOS /bin/bash greets every interactive shell with Apple's
+    // "default interactive shell is now zsh" notice unless this variable is set.
+    await manager.ensureSandbox('agent_a1', { workspacePath: '', squadId: SQUAD })
+    const pty = manager.spawnShell('agent_a1', 80, 24)
+    expect(pty).not.toBeNull()
+    if (!pty) return
+    let data = ''
+    pty.onData((d) => {
+      data += d
+    })
+    const timer = setTimeout(() => pty.kill(), 3000)
+    try {
+      const exited = new Promise<void>((resolve) => pty.onExit(() => resolve()))
+      pty.write('printf "silenced=%s\\n" "$BASH_SILENCE_DEPRECATION_WARNING"; exit\r')
+      await exited
+      expect(data).toContain('silenced=1')
+      expect(data).not.toContain('default interactive shell is now zsh')
+    } finally {
+      clearTimeout(timer)
+      pty.kill()
+    }
+  })
+
   test('spawnShell on an untracked sandbox returns null', () => {
     expect(manager.spawnShell('agent_nope', 80, 24)).toBeNull()
   })
