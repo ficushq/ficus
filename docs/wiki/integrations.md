@@ -103,7 +103,7 @@ For compatibility, a server-level `OPENAI_API_KEY` environment variable still ha
 
 ### Git commit author defaults
 
-With GitHub connected and enabled, Ficus loads the selected account's public name and email for Git commits. If the profile has no public name, it uses the login; if the email is private, it uses the account's GitHub noreply address. Settings → Git shows these defaults beside the global author overrides, and squad GitHub settings show the squad account's defaults and the inherited values. Clearing an override restores inheritance. The priority for each field is squad override, global override, connected GitHub account, then host Git configuration.
+With GitHub connected and enabled, Ficus loads the selected account's public name and email for Git commits. If the profile has no public name, it uses the login; if the email is private, it uses the account's GitHub noreply address. Settings → Git shows the connected account beside the Git Author settings, and squad GitHub settings show the squad account's defaults and the values a blank field would use. The priority for each field is the squad's own identity, the connected GitHub account, the Git Author settings, then the Ficus author (`Ficus` / `ficus@noreply.ficus.sh`). On the host runtime the page also offers to copy this computer's git config into the Git Author settings.
 
 Profile details are cached briefly; disabling or changing an account still checks the live integration assignment. New sandbox executions receive the resolved identity. Existing running processes retain their environment until restarted.
 

@@ -35,24 +35,26 @@ export interface ResolveGitIdentityInput {
   metadata?: Record<string, unknown> | null
   getSecret: (key: string) => string | undefined
   githubDefaults?: GitIdentity
-  hostGitUserName?: string
-  hostGitUserEmail?: string
 }
 
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
 }
 
-function readGitConfig(key: 'user.name' | 'user.email'): string | undefined {
-  const result = Bun.spawnSync(['git', 'config', '--global', key], {
-    env: process.env,
-    stdout: 'pipe',
-    stderr: 'ignore',
-  })
-  if (result.exitCode !== 0) return undefined
-  return nonEmptyString(result.stdout.toString())
-}
-
+/**
+ * Who authors a commit, first match per half (name and email resolve separately):
+ *
+ *  1. the squad's own `githubIdentity` metadata;
+ *  2. the connected GitHub account;
+ *  3. the instance's Git Author settings (the `GIT_USER_*` secrets);
+ *  4. the Ficus author, marked as `fallback`.
+ *
+ * A connected GitHub account outranks the Git Author settings on every runtime:
+ * the settings are the author for an instance with no account, not an override
+ * of one. A squad that needs a different author than its account sets (1).
+ * The machine's own git config is never read here; on the host runtime a person
+ * can copy it into the Git Author settings from the settings page.
+ */
 export function resolveGitIdentityFromMetadata(input: ResolveGitIdentityInput): GitIdentity {
   const candidate = input.metadata?.githubIdentity
   const metadataIdentity: SquadGitIdentityMetadata | undefined =
@@ -60,17 +62,15 @@ export function resolveGitIdentityFromMetadata(input: ResolveGitIdentityInput): 
       ? (candidate as SquadGitIdentityMetadata)
       : undefined
 
-  const inherited = chosenHalves(input.githubDefaults)
+  const github = chosenHalves(input.githubDefaults)
   const gitUserName =
     nonEmptyString(metadataIdentity?.gitUserName) ||
-    nonEmptyString(input.getSecret('GIT_USER_NAME')) ||
-    inherited?.gitUserName ||
-    input.hostGitUserName
+    github?.gitUserName ||
+    nonEmptyString(input.getSecret('GIT_USER_NAME'))
   const gitUserEmail =
     nonEmptyString(metadataIdentity?.gitUserEmail) ||
-    nonEmptyString(input.getSecret('GIT_USER_EMAIL')) ||
-    inherited?.gitUserEmail ||
-    input.hostGitUserEmail
+    github?.gitUserEmail ||
+    nonEmptyString(input.getSecret('GIT_USER_EMAIL'))
   const identity: GitIdentity = {
     gitUserName: gitUserName || FICUS_FALLBACK_GIT_IDENTITY.gitUserName,
     gitUserEmail: gitUserEmail || FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
@@ -131,8 +131,6 @@ export async function resolveDefaultGitIdentity(squadId?: string | null) {
     defaults: resolveGitIdentityFromMetadata({
       githubDefaults: github,
       getSecret: (key) => getSecretStore().get(key),
-      hostGitUserName: readGitConfig('user.name'),
-      hostGitUserEmail: readGitConfig('user.email'),
     }),
   }
 }
@@ -147,10 +145,9 @@ export async function resolveGitIdentity(squadId?: string | null): Promise<GitId
     metadata = squad?.metadata as Record<string, unknown> | undefined
   }
 
-  const identity = resolveGitIdentityFromMetadata({
+  return resolveGitIdentityFromMetadata({
     metadata,
-    githubDefaults: (await resolveDefaultGitIdentity(squadId)).defaults,
+    githubDefaults: await getGitHubAuthorDefaults(squadId),
     getSecret: (key) => store.get(key),
   })
-  return identity
 }

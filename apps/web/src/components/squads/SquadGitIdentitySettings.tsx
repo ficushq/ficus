@@ -63,8 +63,8 @@ export function SquadGitIdentitySettings({ squadId }: { squadId: string }) {
         {authorDefaults && (
           <p className="text-xs text-secondary">
             Leave blank to use {authorDefaults.defaults.gitUserName ?? 'the default name'} ·{' '}
-            {authorDefaults.defaults.gitUserEmail ?? 'the default email'}. Global author overrides take precedence over
-            GitHub defaults.
+            {authorDefaults.defaults.gitUserEmail ?? 'the default email'}. The connected GitHub account takes precedence
+            over the instance’s Git Author settings.
           </p>
         )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

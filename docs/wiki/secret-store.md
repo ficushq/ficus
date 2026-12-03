@@ -134,18 +134,19 @@ ficus squad set-meta <squad-id> githubIdentity '{"gitUserName":"Squad Bot","gitU
 
 ### Commit author resolution
 
-Docker, Kubernetes and VM boxes (and, beneath the operator's git config, the host runtime) get their commit author from `resolveGitIdentity` (`apps/core/src/services/sandbox/git-identity.ts`). Each of the name and the email is resolved on its own, and the first source that sets it wins:
+Every runtime gets its commit author from `resolveGitIdentity` (`apps/core/src/services/sandbox/git-identity.ts`). Each of the name and the email is resolved on its own, and the first source that sets it wins:
 
 1. The squad's `githubIdentity` metadata.
-2. The `GIT_USER_NAME` / `GIT_USER_EMAIL` secrets.
-3. The author defaults of the squad's GitHub connection.
-4. The global git config of the machine running Core.
-5. The Ficus fallback: `Ficus` / `ficus@noreply.ficus.sh`.
+2. The author defaults of the squad's GitHub connection.
+3. The Git Author settings (the `GIT_USER_NAME` / `GIT_USER_EMAIL` secrets).
+4. The Ficus fallback: `Ficus` / `ficus@noreply.ficus.sh`.
 
-The fallback only fills a half that nothing else set, so a connected GitHub account or any configured source behaves exactly as before. It exists so a box on an install with no GitHub connection and no git config can still commit.
+A connected GitHub account outranks the Git Author settings: they are the author for an instance with no account, not an override of one. A squad that needs a different author than its account sets its own identity (source 1). The git config of the machine running Core is not a source on any runtime.
 
-A chosen half (sources 1 to 4) reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box, so a stale repository `[user]` cannot reattribute it. A fallback half must not do that, because nobody chose it: a repository's own `[user]` or a `~/.gitconfig` seeded in the box should still win. It travels as `FICUS_GIT_FALLBACK_NAME` / `FICUS_GIT_FALLBACK_EMAIL` instead, and the sandbox server (`fallbackGitConfigEnv` in `packages/sandbox-server/src/services/env.ts`) points each command's `GIT_CONFIG_SYSTEM` at a generated file that sets the fallback and includes the image's real system config. That is git's lowest precedence, so system, global and repository config all win over it. If the real system config path cannot be found, the fallback goes through git's own env so commits still succeed. Boxes running a sandbox server older than this change ignore the fallback names and behave as before.
+The fallback only fills a half that nothing else set. It exists so a box on an install with no GitHub connection and no configured author can still commit.
 
-The host runtime (Ficus Desktop) uses the same chain, but underneath the operator's own git config: agents commit with that config, and the resolved author (or the fallback) fills only a half it leaves unset. See [Git author on the host runtime](host-runtime.md#git-author).
+In Docker, Kubernetes and VM boxes, a chosen half (sources 1 to 3) reaches the box as `GIT_AUTHOR_*`, `GIT_COMMITTER_*` and `GIT_USER_*`, which outrank every git config file in the box, so a stale repository `[user]` cannot reattribute it. A fallback half must not do that, because nobody chose it: a repository's own `[user]` or a `~/.gitconfig` seeded in the box should still win. It travels as `FICUS_GIT_FALLBACK_NAME` / `FICUS_GIT_FALLBACK_EMAIL` instead, and the sandbox server (`fallbackGitConfigEnv` in `packages/sandbox-server/src/services/env.ts`) points each command's `GIT_CONFIG_SYSTEM` at a generated file that sets the fallback and includes the image's real system config. That is git's lowest precedence, so system, global and repository config all win over it. If the real system config path cannot be found, the fallback goes through git's own env so commits still succeed. Boxes running a sandbox server older than this change ignore the fallback names and behave as before.
+
+On the host runtime (Ficus Desktop) every half, the Ficus fallback included, is exported as `GIT_AUTHOR_*` / `GIT_COMMITTER_*`, so agents never commit as the operator by accident. See [Git author on the host runtime](host-runtime.md#git-author).
 
 Repository credentials always come from an assigned [GitHub integration connection](github-integrations.md). Legacy `GH_TOKEN`, `GITHUB_TOKEN`, and token-key metadata overrides are no longer consumed.

@@ -30,8 +30,6 @@ describe('resolveGitIdentityFromMetadata', () => {
         GIT_USER_NAME: 'Global Bot',
         GIT_USER_EMAIL: 'global@example.com',
       }),
-      hostGitUserName: 'Host User',
-      hostGitUserEmail: 'host@example.com',
     })
 
     expect(identity).toEqual({
@@ -57,7 +55,7 @@ describe('resolveGitIdentityFromMetadata', () => {
     expect(identity).not.toHaveProperty('githubToken')
   })
 
-  it('gives squad git identity precedence over global and host config', () => {
+  it('gives squad git identity precedence over the Git Author settings', () => {
     const identity = resolveGitIdentityFromMetadata({
       metadata: {
         githubIdentity: {
@@ -69,26 +67,16 @@ describe('resolveGitIdentityFromMetadata', () => {
         GIT_USER_NAME: 'Global Bot',
         GIT_USER_EMAIL: 'global@example.com',
       }),
-      hostGitUserName: 'Host User',
-      hostGitUserEmail: 'host@example.com',
     })
 
     expect(identity.gitUserName).toBe('Squad Bot')
     expect(identity.gitUserEmail).toBe('squad@example.com')
   })
 
-  it('uses host git identity without accepting ambient credentials', () => {
-    const identity = resolveGitIdentityFromMetadata({
-      metadata: {},
-      getSecret: secretStore({}),
-      hostGitUserName: 'Host User',
-      hostGitUserEmail: 'host@example.com',
-    })
-
-    expect(identity).toEqual({
-      gitUserName: 'Host User',
-      gitUserEmail: 'host@example.com',
-    })
+  it('never reads the machine’s own git config', () => {
+    // The core process's ~/.gitconfig used to be a tier here; it is not one on any runtime.
+    const identity = resolveGitIdentityFromMetadata({ metadata: {}, getSecret: secretStore({}) })
+    expect(identity.fallback).toEqual({ gitUserName: true, gitUserEmail: true })
   })
 })
 
@@ -101,8 +89,8 @@ describe('Ficus fallback identity', () => {
   })
 
   it('fills only the half that did not resolve', () => {
-    expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })).toEqual({
-      gitUserName: 'Host User',
+    expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({ GIT_USER_NAME: 'Settings Name' }) })).toEqual({
+      gitUserName: 'Settings Name',
       gitUserEmail: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
       fallback: { gitUserName: false, gitUserEmail: true },
     })
@@ -116,14 +104,14 @@ describe('Ficus fallback identity', () => {
   })
 
   it('a fallback inherited from the defaults pass stays a fallback', () => {
-    const defaults = resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })
+    const defaults = resolveGitIdentityFromMetadata({ getSecret: secretStore({ GIT_USER_NAME: 'Settings Name' }) })
     expect(
       resolveGitIdentityFromMetadata({
         metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } },
         getSecret: secretStore({}),
         githubDefaults: defaults,
       })
-    ).toEqual({ gitUserName: 'Host User', gitUserEmail: 'squad@example.com' })
+    ).toEqual({ gitUserName: 'Settings Name', gitUserEmail: 'squad@example.com' })
     expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), githubDefaults: defaults }).fallback).toEqual({
       gitUserName: false,
       gitUserEmail: true,
@@ -132,12 +120,12 @@ describe('Ficus fallback identity', () => {
 
   it('a fallback half reaches the box only as FICUS_GIT_FALLBACK_*, never as git’s own identity env', () => {
     const env = gitIdentityEnv(
-      resolveGitIdentityFromMetadata({ getSecret: secretStore({}), hostGitUserName: 'Host User' })
+      resolveGitIdentityFromMetadata({ getSecret: secretStore({ GIT_USER_NAME: 'Settings Name' }) })
     )
     expect(env).toEqual({
-      GIT_USER_NAME: 'Host User',
-      GIT_AUTHOR_NAME: 'Host User',
-      GIT_COMMITTER_NAME: 'Host User',
+      GIT_USER_NAME: 'Settings Name',
+      GIT_AUTHOR_NAME: 'Settings Name',
+      GIT_COMMITTER_NAME: 'Settings Name',
       FICUS_GIT_FALLBACK_EMAIL: FICUS_FALLBACK_GIT_IDENTITY.gitUserEmail,
     })
   })
@@ -147,7 +135,6 @@ describe('Ficus fallback identity', () => {
       { metadata: { githubIdentity: { gitUserName: 'Squad', gitUserEmail: 'squad@example.com' } } },
       { getSecret: secretStore({ GIT_USER_NAME: 'Squad', GIT_USER_EMAIL: 'squad@example.com' }) },
       { githubDefaults: { gitUserName: 'Squad', gitUserEmail: 'squad@example.com' } },
-      { hostGitUserName: 'Squad', hostGitUserEmail: 'squad@example.com' },
     ]
     for (const source of sources) {
       expect(resolveGitIdentityFromMetadata({ getSecret: secretStore({}), ...source })).toEqual({
@@ -231,20 +218,29 @@ describe('gitIdentityEnv', () => {
   })
 })
 
-test('GitHub defaults beat host config while explicit global and squad overrides win per field', () => {
-  const base = {
-    githubDefaults: { gitUserName: 'GitHub Name', gitUserEmail: 'github@example.com' },
-    hostGitUserName: 'Host',
-    hostGitUserEmail: 'host@example.com',
-    getSecret: secretStore({}),
-  }
-  expect(resolveGitIdentityFromMetadata(base)).toEqual(base.githubDefaults)
-  expect(resolveGitIdentityFromMetadata({ ...base, getSecret: secretStore({ GIT_USER_NAME: 'Override' }) })).toEqual({
-    gitUserName: 'Override',
-    gitUserEmail: 'github@example.com',
+test('the connected GitHub account beats the Git Author settings, and a squad identity beats both, per field', () => {
+  const settings = secretStore({ GIT_USER_NAME: 'Settings Name', GIT_USER_EMAIL: 'settings@example.com' })
+  const github = { gitUserName: 'GitHub Name', gitUserEmail: 'github@example.com' }
+  // No account connected: the settings are the author.
+  expect(resolveGitIdentityFromMetadata({ getSecret: settings })).toEqual({
+    gitUserName: 'Settings Name',
+    gitUserEmail: 'settings@example.com',
   })
+  // Connected: the account wins over the settings.
+  expect(resolveGitIdentityFromMetadata({ getSecret: settings, githubDefaults: github })).toEqual(github)
+  // An account that names only one half leaves the other to the settings.
   expect(
-    resolveGitIdentityFromMetadata({ ...base, metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } } })
+    resolveGitIdentityFromMetadata({
+      getSecret: settings,
+      githubDefaults: { ...github, gitUserEmail: 'ignored@example.com', fallback: { gitUserEmail: true } },
+    })
+  ).toEqual({ gitUserName: 'GitHub Name', gitUserEmail: 'settings@example.com' })
+  expect(
+    resolveGitIdentityFromMetadata({
+      getSecret: settings,
+      githubDefaults: github,
+      metadata: { githubIdentity: { gitUserEmail: 'squad@example.com' } },
+    })
   ).toEqual({ gitUserName: 'GitHub Name', gitUserEmail: 'squad@example.com' })
 })
 
