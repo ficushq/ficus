@@ -563,7 +563,10 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('--reviewer <userId>', 'Assign a reviewer user ID (can repeat)', collect, [])
     .option('--depends-on <wsId[:condition]>', `Dependency work stream (can repeat). ${DEPENDS_ON_HELP}`, collect, [])
     .option('--priority <priority>', `Scheduling priority: ${WORK_STREAM_PRIORITIES.join(', ')} (default: normal)`)
-    .option('--repository <path>', 'Create or validate a worktree from this repository in the squad workspace')
+    .option(
+      '--repository <path>',
+      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a pull request flow delivers it by local merge'
+    )
     .option(
       '--auto-cleanup-worktree <true|false>',
       'Reclaim an owned worktree after delivery (new streams: true); set false to retain unless removal is already in flight'
@@ -849,7 +852,10 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('--clear-reviewers', 'Clear the reviewer filter; anyone with review permission may decide')
     .option('-m, --message <msg>', 'Handoff message (included in assignment notifications)')
     .option('-f, --file <path>', 'Attach file path (can repeat)', collect, [])
-    .option('--repository <path>', 'Create or validate a worktree from this repository in the squad workspace')
+    .option(
+      '--repository <path>',
+      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a pull request flow delivers it by local merge'
+    )
     .option(
       '--auto-cleanup-worktree <true|false>',
       'Reclaim an owned worktree after delivery (new streams: true); set false to retain unless removal is already in flight'
