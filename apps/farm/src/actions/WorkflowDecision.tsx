@@ -153,13 +153,17 @@ export function WorkflowDecision({
         <p className="g-action-note">
           {stream.pause
             ? 'This work is paused. Resume it to make this decision.'
-            : run.state.status === 'paused'
-              ? 'The flow hit a limit and needs a flow revision, which you can make in the Ficus web app.'
-              : 'The flow owns this step. Review it in the Ficus web app.'}
+            : run.mergeReview?.required && run.state.status === 'completion-ready'
+              ? 'Review the changes in the Ficus web app before this merge: the farm cannot show them.'
+              : run.state.status === 'paused'
+                ? 'The flow hit a limit and needs a flow revision, which you can make in the Ficus web app.'
+                : 'The flow owns this step. Review it in the Ficus web app.'}
         </p>
         <a className="g-button g-button-quiet g-verb" href={webStreamUrl(stream.squadId, stream.id)}>
           <span className="g-verb-label">Open in Ficus</span>
-          <span className="g-verb-help">See the whole work stream</span>
+          <span className="g-verb-help">
+            {run.mergeReview?.required ? 'Review the changes and decide' : 'See the whole work stream'}
+          </span>
         </a>
       </div>
     )

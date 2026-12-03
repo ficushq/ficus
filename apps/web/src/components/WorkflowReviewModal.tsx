@@ -62,7 +62,9 @@ import { ExpandableMarkdown } from './ExpandableMarkdown'
 import { MarkdownContent } from './MarkdownContent'
 import { Modal } from './Modal'
 import { WorkStreamViewModal } from './WorkStreamViewModal'
-import { AttachmentView, HANDOFF_TAB, ReviewTabs } from './WorkflowReviewAttachments'
+import { AttachmentView, CHANGES_TAB, HANDOFF_TAB, ReviewTabs } from './WorkflowReviewAttachments'
+import { ReviewChanges, reviewChangesTabLabel, useReviewChanges } from './ReviewChanges'
+import { DeliveryReviewModal, openDeliveryWaitId } from './DeliveryReviewModal'
 import { WorkflowReviewChat } from './WorkflowReviewChat'
 import { WorkflowRevisionChanges } from './WorkflowRevisionChanges'
 import { ChatIcon, PullRequestIcon, WorkStreamIcon } from './icons'
@@ -343,6 +345,11 @@ function ReviewLayout({
     : { id: HANDOFF_TAB, label: 'Handoff' }
   const [tab, setTab] = useState(primary.id)
   const openFile = attachments.find((attachment) => attachment.id === tab)
+  // The diff Core computed for this gate's review, when the stream has a repository.
+  const { data: changes } = useReviewChanges(stream.id, gate.gateWait?.id)
+  const showChanges = !!changes && !!gate.gateWait
+  const changesOpen = showChanges && tab === CHANGES_TAB
+  const selectedTab = openFile?.id ?? (changesOpen ? CHANGES_TAB : primary.id)
   const tabsId = useId()
   const documentColumn = useRef<HTMLDivElement>(null)
   const selectTab = (id: string) => {
@@ -438,7 +445,7 @@ function ReviewLayout({
     handoff
   )
   const documentContent =
-    !hasBriefDisplay && attachments.length === 0 ? (
+    !hasBriefDisplay && attachments.length === 0 && !showChanges ? (
       handoff
     ) : (
       <>
@@ -446,13 +453,19 @@ function ReviewLayout({
           idPrefix={tabsId}
           attachments={attachments}
           primary={primary}
-          selected={openFile?.id ?? primary.id}
+          {...(showChanges ? { changes: { label: reviewChangesTabLabel(changes) } } : {})}
+          selected={selectedTab}
           onSelect={selectTab}
         />
-        <div role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-tab-${openFile?.id ?? primary.id}`}>
+        <div role="tabpanel" id={`${tabsId}-panel`} aria-labelledby={`${tabsId}-tab-${selectedTab}`}>
           {openFile ? (
             <div className="mx-auto w-full max-w-[72ch] px-5 pb-16 pt-6 sm:px-8 sm:pt-8">
               <AttachmentView key={openFile.id} workStreamId={stream.id} attachment={openFile} />
+            </div>
+          ) : changesOpen ? (
+            // Full width: diffs need the room the prose column does not.
+            <div className="w-full px-5 pb-16 pt-6 sm:px-8 sm:pt-8">
+              <ReviewChanges workStreamId={stream.id} waitId={gate.gateWait!.id} />
             </div>
           ) : (
             primaryContent
@@ -1171,6 +1184,10 @@ export function WorkflowReviewLauncher({
     )
   if (!stream || (run === undefined && !runFailed)) return null
   const attempt = run ? focusedHumanGate(stream, run, focusWaitId) : undefined
+  // The final delivery decision (a merge review, or review-approval) has its own review screen.
+  const deliveryWaitId = run && run.state.status === 'completion-ready' ? openDeliveryWaitId(run) : undefined
+  if (!showWorkStream && !attempt && run && deliveryWaitId && (!focusWaitId || focusWaitId === deliveryWaitId))
+    return <DeliveryReviewModal stream={stream} run={run} waitId={deliveryWaitId} isOpen onClose={onClose} />
   if (showWorkStream || !attempt)
     return (
       <WorkStreamViewModal

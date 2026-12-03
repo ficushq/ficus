@@ -84,6 +84,14 @@ export interface ReviewChanges {
   mergeApproval?: ReviewChangesMergeApproval
 }
 
+/** A stream's merge review as the run API reports it: present only when a person must approve the merge. */
+export interface WorkflowMergeReview {
+  required: boolean
+  /** The open merge review wait, while one is open. */
+  waitId?: string
+  approval?: { headCommit: string; approvedAt: string; approvedByUserId: string | null; approvedByName?: string }
+}
+
 /** Error code for an approval whose reviewed head is no longer the snapshot's head. */
 export const REVIEW_CHANGES_UPDATED_CODE = 'REVIEW_CHANGES_UPDATED'
 

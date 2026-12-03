@@ -87,6 +87,8 @@ interface StreamShape {
   status: WorkStreamStatus
   assigneeAgentId: string | null
   agentIds: string[] | null
+  /** Read for `metadata.completion.mode`, which tells an approved merge review from review-approval. */
+  metadata?: unknown
 }
 
 export interface DerivedStateDeps {

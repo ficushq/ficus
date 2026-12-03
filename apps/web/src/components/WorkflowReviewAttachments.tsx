@@ -10,6 +10,8 @@ import { DocumentSkeleton } from './loading/Skeleton'
 
 /** The handoff tab's id; attachment tabs use their attachment id. */
 export const HANDOFF_TAB = 'handoff'
+/** The Changes tab: the diff Core computed for the review. */
+export const CHANGES_TAB = 'changes'
 
 /** How long a programmatic download's blob URL stays alive. */
 const DOWNLOAD_URL_LIFETIME_MS = 60_000
@@ -22,18 +24,24 @@ export function ReviewTabs({
   idPrefix,
   attachments,
   primary = { id: HANDOFF_TAB, label: 'Handoff' },
+  changes,
   selected,
   onSelect,
 }: {
   idPrefix: string
   attachments: Array<Pick<ReviewDocument, 'id' | 'filename' | 'detail'> & { label?: string | null }>
   primary?: { id: string; label: string }
+  /** The Changes tab, right after the primary one so its place never moves as files are attached. */
+  changes?: { label: string }
   selected: string
   onSelect: (id: string) => void
 }) {
   // A stored share's label names its tab; the filename stays in the tooltip's detail.
   const tabs = [
     { ...primary, title: undefined as string | undefined },
+    ...(changes
+      ? [{ id: CHANGES_TAB, label: changes.label, title: "Changes Ficus computed from the stream's branch" }]
+      : []),
     ...attachments.map((attachment) => ({
       id: attachment.id,
       label: attachmentTitle({ filename: attachment.filename, label: attachment.label ?? null }),

@@ -276,7 +276,9 @@ describe('finish enforces the approval', () => {
     await merge()
     expect((await finishFlow(id, version, legacy)).status).toBe('done')
     const stored = await WorkStream.mustFind(id)
-    expect(stored.metadata.delivery.localMerge.review).toMatchObject({
+    expect(
+      (stored.metadata as { delivery: { localMerge: { review: unknown } } }).delivery.localMerge.review
+    ).toMatchObject({
       headCommit: head,
       approvedByUserId: reviewer.id,
     })
