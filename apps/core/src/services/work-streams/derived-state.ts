@@ -222,6 +222,9 @@ export async function computeDerivedStates(
           wait.referenceId === flowWaitReference(stream.id, 'delivery', 0)
       )
       if (approval) delivery = { ...delivery, approvalWaitId: approval.id }
+      // A merge review a person already approved: the agent now merges, like any local merge.
+      else if ((stream.metadata as { completion?: { mode?: unknown } } | null)?.completion?.mode === 'local-merge')
+        delivery = undefined
     }
 
     let derivedState: WorkStreamDerivedState

@@ -646,7 +646,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       : command.action === 'revise'
         ? !canRevise && !(identity.type === 'agent' && canRespond)
         : command.action === 'rework'
-          ? !canRevise && !canDecideDelivery && !(identity.type === 'agent' && canRespond)
+          ? // A reviewer may decide a merge review; the exact rule runs on the locked run.
+            !canRevise && !canDecideDelivery && !canReview && !(identity.type === 'agent' && canRespond)
           : !canReview && !canRespond && !canUpdate
   )
     throw new WorkflowError('Forbidden', 403)

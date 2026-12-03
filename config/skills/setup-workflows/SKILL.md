@@ -78,7 +78,9 @@ authority. Do not enable those policies without the user's authorization.
 `local-merge` merges into the local base branch with plain git and needs no code
 host; pull request modes already resolve to it per stream when the squad has no
 GitHub account or the repository has no code-host remote, so do not switch a flow
-to `local-merge` only because GitHub is missing.
+to `local-merge` only because GitHub is missing. Such a stream still gets a human
+review of the changes Ficus computes before the merge (for `pr-auto-merge`, only
+while `allowAutoMerge` is not true), and finish refuses a merge no approval covers.
 For non-PR results, prefer `deliverable`; use `review-approval` when a human
 must approve final delivery.
 

@@ -443,6 +443,12 @@ export async function listPendingActions(options: PendingActionListOptions = {})
         ? { noActiveAssignedReviewer: true as const }
         : {}),
       ...(isDeliveryApprovalWait(ws.id, wait) ? { deliveryApproval: true as const } : {}),
+      // The delivery approval of a flow that is not review-approval is a merge review before a local merge.
+      ...(isDeliveryApprovalWait(ws.id, wait) &&
+      wait.resolutionHandler === 'workflow' &&
+      runsByStream.get(ws.id)?.state.definition.completion.mode !== 'review-approval'
+        ? { mergeReview: true as const }
+        : {}),
       ...(limitPause ? { attemptLimit: { ...limitPause, flowVersion: limitRun!.version } } : {}),
       focus: { kind: 'workstream-wait', workStreamId: ws.id, waitId: wait.id },
       assigneeAgentId,

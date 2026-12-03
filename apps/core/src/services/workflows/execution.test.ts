@@ -3713,6 +3713,25 @@ test('review interruption reads are bounded to the latest 200 stream-lifetime fa
 
 describe('local merge delivery', () => {
   const sha = (value: string) => value.trim()
+  /** A person approves the stream's current head for its reviewed local merge. */
+  async function approveLocalMerge(id: string) {
+    const { ensureReviewChanges } = await import('../work-streams/review-changes-store')
+    const { approveMergeReview } = await import('./merge-review')
+    const { workStreamReviewChanges } = await import('../../db')
+    await ensureFlowDispatch(id)
+    await ensureReviewChanges(id)
+    const [snapshot] = await db
+      .select()
+      .from(workStreamReviewChanges)
+      .where(eq(workStreamReviewChanges.workStreamId, id))
+    const reviewer = await createTestAdmin({ prefix })
+    await approveMergeReview(
+      id,
+      { version: (await getFlow(id))!.version, headCommit: snapshot!.headCommit! },
+      { type: 'user', userId: reviewer.id }
+    )
+  }
+
   async function localRepository() {
     const { mkdtemp, realpath, writeFile } = await import('node:fs/promises')
     const { tmpdir } = await import('node:os')
@@ -3982,6 +4001,8 @@ describe('local merge delivery', () => {
       await advance(merged, 'completed')
       await advance(merged, 'approved')
       await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, merged))
+      // A pr-merge flow delivering by local merge needs a person's approval of the head first.
+      await approveLocalMerge(merged)
       expect((await finishFlow(merged, 2, actor)).status).toBe('done')
       expect((await WorkStream.mustFind(merged)).completionMode).toBe('local-merge')
     } finally {
@@ -4035,7 +4056,7 @@ describe('local merge delivery', () => {
       // No remote at all: no pull request could open, so the stream stays a local merge, under
       // the reason that now holds, and finish asks for the merge rather than a pull request.
       const noRemote = await ready()
-      await expect(finishFlow(noRemote, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
+      await expect(finishFlow(noRemote, 2, actor)).rejects.toThrow('a person must approve the changes first')
       const kept = await WorkStream.mustFind(noRemote)
       expect(kept.completionMode).toBe('local-merge')
       expect(kept.metadata.completion).toMatchObject({
@@ -4045,12 +4066,15 @@ describe('local merge delivery', () => {
       // A remote that is clearly not GitHub keeps local merge too.
       await repo.git('remote', 'add', 'origin', 'https://gitlab.example.com/example/repo.git')
       const otherHost = await ready()
-      await expect(finishFlow(otherHost, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
+      await expect(finishFlow(otherHost, 2, actor)).rejects.toThrow('a person must approve the changes first')
       expect((await WorkStream.mustFind(otherHost)).metadata.completion).toMatchObject({
         mode: 'local-merge',
         localMergeFallback: { reason: 'no-code-host-remote' },
       })
-      // Once merged locally, both finish as local merges.
+      // Once approved, finish asks for the merge; once merged locally, both finish as local merges.
+      await approveLocalMerge(noRemote)
+      await approveLocalMerge(otherHost)
+      await expect(finishFlow(noRemote, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       expect((await finishFlow(noRemote, 2, actor)).status).toBe('done')
       expect((await finishFlow(otherHost, 2, actor)).status).toBe('done')
@@ -4148,6 +4172,7 @@ describe('local merge delivery', () => {
         mode: 'local-merge',
         localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
       })
+      await approveLocalMerge(id)
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       expect((await finishFlow(id, 2, actor)).status).toBe('done')
     } finally {

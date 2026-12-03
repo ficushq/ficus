@@ -19,6 +19,7 @@ import {
   deliveryPullRequests,
   workflowFollowsChanges,
   effectiveCompletionMode,
+  localMergeNeedsReview,
   type WorkflowRun,
   type IntegrationOutputFact,
   type CodeHostDeliveryReason,
@@ -156,6 +157,9 @@ function classifyPrimaryDeliveryPresentation(
   // finishes, like any other non-pull-request mode, so it falls through to undefined below.
   const mode = effectiveCompletionMode(state.definition.completion.mode, metadata)
   if (mode === 'review-approval') return { kind: 'approval' }
+  // ...unless its flow asks for a human-merged delivery: then a person reviews before the merge.
+  if (mode === 'local-merge' && localMergeNeedsReview(state.definition.completion.mode, metadata, policies))
+    return { kind: 'approval' }
   // Reviewers wait for lifecycle events, not permission to merge or green CI.
   // Completion still verifies live state in finishFlow; an event is not a finish permit.
   if (mode === 'pr-review')

@@ -123,7 +123,10 @@ work; a multi-step flow can assign that responsibility elsewhere.
 - `local-merge`: merge the branch into the local base branch with plain git,
   never pushing and never touching a checkout with uncommitted changes; finish
   verifies containment locally. Pull request modes resolve to it when no code
-  host is usable; follow the generated delivery instructions.
+  host is usable; follow the generated delivery instructions. A pull request
+  mode that resolved to it waits for a person to approve the exact commit before
+  the merge (pr-auto-merge only without `allowAutoMerge`); Ficus computes the
+  changes for that review, so never attach a diff.
 
 Record generic `metadata.codeHost` bindings for integration events and completion
 checks. GitHub is currently supported. Use the squad-assigned integration for

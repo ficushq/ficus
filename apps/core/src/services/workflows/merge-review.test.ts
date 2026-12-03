@@ -1,0 +1,404 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { and, eq, inArray, like } from 'drizzle-orm'
+import { REVIEW_CHANGES_UPDATED_CODE, workflowPresetSchema, type WorkflowDefinition } from '@ficus/shared'
+import { agents, agentTypes, db, inbox, squads, workStreamReviewChanges, workStreams, workStreamWaits } from '../../db'
+import { Agent } from '../../entities/Agent'
+import { WorkStream } from '../../entities/WorkStream'
+import { assignRole, cleanupTestRbac, createTestRole, createTestUser } from '../../test-utils/rbac'
+import { ensureReviewChanges, readReviewChanges } from '../work-streams/review-changes-store'
+import { listOpenWaits } from '../work-streams/waits'
+import { advanceFlow, attachFlow, dispatchFlow, ensureFlowDispatch, finishFlow, getFlow, reopenFlow } from './execution'
+import * as localMerge from './local-merge'
+import { approveMergeReview, currentMergeApproval } from './merge-review'
+import { flowWaitReference } from './wait-policy'
+import { listPendingActions } from '../agents/actions'
+import { evaluatePendingAction } from '../agents/pending-action-policy'
+import { EMPTY_USER_ATTENTION } from '../attention/resolver'
+import { classifyDeliveryPresentation } from './delivery-state'
+
+/**
+ * A pull request flow that delivers by local merge needs a person to approve the exact commit
+ * before finish accepts the merge. Real git in a temporary repository stands in for the squad
+ * runtime; the database is real.
+ */
+
+const prefix = `merge-review-${randomUUID()}`
+const agentTypeId = `${prefix}-worker`
+let squadId: string
+let flow: WorkflowDefinition
+let reviewer: { id: string }
+let outsider: { id: string }
+let send: { mockRestore(): void }
+let stop: { mockRestore(): void }
+const legacy = { type: 'legacy' } as const
+
+let root: string
+let repository: string
+let setupCommit: string
+let head: string
+let runtime: ReturnType<typeof spyOn<typeof localMerge, 'squadRepositoryExec'>>
+
+const exec = async (args: string[]) => {
+  const child = Bun.spawn(args, {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+  })
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  if (code !== 0) throw new Error(err)
+  return out
+}
+const git = (...args: string[]) =>
+  exec(['git', '-C', repository, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args]).then((out) =>
+    out.trim()
+  )
+async function commitOnBranch(file: string) {
+  await git('checkout', '-q', 'work/local')
+  await writeFile(join(repository, file), `${file}\n`)
+  await git('add', file)
+  await git('commit', '-qm', file)
+  const sha = await git('rev-parse', 'HEAD')
+  await git('checkout', '-q', 'main')
+  return sha
+}
+
+beforeAll(async () => {
+  flow = workflowPresetSchema.parse(
+    Bun.YAML.parse(
+      await Bun.file(new URL('../../../../../config/workflows/builder-reviewer.yaml', import.meta.url)).text()
+    )
+  ).definition
+  for (const participant of Object.values(flow.participants)) participant.agentTypeId = agentTypeId
+  await db.insert(agentTypes).values({
+    id: agentTypeId,
+    name: 'Flow worker',
+    model: 'anthropic:claude-sonnet-4-5',
+    systemPrompt: 'Worker',
+    extraScopes: ['workstreams:respond'],
+  })
+  const [squad] = await db.insert(squads).values({ name: prefix, purpose: 'Merge review fixtures' }).returning()
+  squadId = squad!.id
+  send = spyOn(Agent.prototype, 'sendMessage').mockResolvedValue({ success: true, status: 'queued', queued: true })
+  stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+  reviewer = await createTestUser({ prefix })
+  outsider = await createTestUser({ prefix })
+  const reviewRole = await createTestRole({ prefix, permissions: ['workstreams:review', 'workstreams:read'] })
+  await assignRole({ userId: reviewer.id, roleId: reviewRole.id, scope: 'squad', squadId })
+})
+afterAll(async () => {
+  send?.mockRestore()
+  stop?.mockRestore()
+  if (squadId) {
+    const owned = await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, squadId))
+    if (owned.length)
+      await db.delete(inbox).where(
+        inArray(
+          inbox.recipientId,
+          owned.map((a) => a.id)
+        )
+      )
+    await db.delete(workStreams).where(eq(workStreams.squadId, squadId))
+    await db.delete(agents).where(eq(agents.squadId, squadId))
+    await db.delete(squads).where(eq(squads.id, squadId))
+  }
+  await cleanupTestRbac(prefix)
+  await db.delete(agentTypes).where(eq(agentTypes.id, agentTypeId))
+})
+
+beforeEach(async () => {
+  root = await realpath(await mkdtemp(join(tmpdir(), 'ficus-merge-review-')))
+  repository = join(root, 'repo')
+  await exec(['git', 'init', '-q', '-b', 'main', repository])
+  await writeFile(join(repository, 'a'), 'a\n')
+  await git('add', 'a')
+  await git('commit', '-qm', 'a')
+  setupCommit = await git('rev-parse', 'HEAD')
+  await git('branch', 'work/local')
+  head = await commitOnBranch('b')
+  runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({ exec, workspace: root })
+  await setPolicies({})
+})
+afterEach(async () => {
+  runtime.mockRestore()
+  await rm(root, { recursive: true, force: true })
+})
+
+async function setPolicies(policies: Record<string, unknown>) {
+  await db.update(squads).set({ metadata: { policies } }).where(eq(squads.id, squadId))
+}
+
+/** A builder-reviewer stream whose pull request flow resolved to local merge, at completion-ready. */
+async function readyStream(mode: 'pr-merge' | 'pr-auto-merge' | 'local-merge' = 'pr-merge', extraGit = {}) {
+  const definition = structuredClone(flow)
+  definition.completion.mode = mode
+  const id = await db.transaction(async (tx) => {
+    const [stream] = await tx.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
+    const run = await attachFlow(tx, stream!, { kind: 'inline', definition })
+    await dispatchFlow(tx, stream!, run, [])
+    return stream!.id
+  })
+  const fallback = { from: mode, reason: 'no-github-connection', resolvedAt: '2026-12-03T00:00:00.000Z' }
+  await db
+    .update(workStreams)
+    .set({
+      metadata: {
+        completion: mode === 'local-merge' ? { mode } : { mode: 'local-merge', localMergeFallback: fallback },
+        git: { repository, branch: 'work/local', baseBranch: 'main', ...extraGit },
+      },
+    })
+    .where(eq(workStreams.id, id))
+  for (const outcome of ['completed', 'approved']) {
+    const run = (await getFlow(id))!
+    await advanceFlow(
+      id,
+      {
+        expectedVersion: run.version,
+        attemptId: run.state.activeAttemptId,
+        action: 'complete',
+        outcome,
+        evidence: 'Done',
+      },
+      randomUUID(),
+      legacy
+    )
+  }
+  await ensureFlowDispatch(id)
+  await ensureReviewChanges(id)
+  return { id, version: (await getFlow(id))!.version }
+}
+
+const deliveryWait = async (id: string) =>
+  (await listOpenWaits(db, id)).find((wait) => wait.referenceId === flowWaitReference(id, 'delivery', 0))
+const approve = (id: string, version: number, headCommit = head, userId = reviewer.id) =>
+  approveMergeReview(id, { version, headCommit }, { type: 'user', userId })
+const wakes = (id: string) =>
+  db
+    .select()
+    .from(inbox)
+    .where(like(inbox.idempotencyKey, `flow:${id}:merge-approved:%`))
+const merge = () => git('merge', '-q', '--no-edit', 'work/local')
+
+describe('the merge review opens at completion-ready', () => {
+  test('a pr-merge flow resolved to local merge opens the review with a Changes snapshot of the head', async () => {
+    const { id } = await readyStream()
+    const wait = await deliveryWait(id)
+    expect(wait?.message).toContain("ready to merge into 'main' with a local merge")
+    const changes = await readReviewChanges(id, wait!.id)
+    expect(changes).toMatchObject({
+      status: 'ready',
+      head: { commit: head },
+      base: { commit: setupCommit },
+      open: true,
+    })
+    expect(changes!.files!.map((file) => file.path)).toEqual(['b'])
+  })
+
+  test('the Action Center shows a merge review that reviewers may decide, and the stream awaits approval', async () => {
+    const { id } = await readyStream()
+    const action = (await listPendingActions()).find((a) => 'workStreamId' in a.data && a.data.workStreamId === id)!
+    expect(action.data).toMatchObject({ deliveryApproval: true, mergeReview: true })
+    const context = { attention: EMPTY_USER_ATTENTION }
+    const actionsRole = await createTestRole({ prefix, permissions: ['actions:read'] })
+    await assignRole({ userId: reviewer.id, roleId: actionsRole.id, scope: 'squad', squadId })
+    await assignRole({ userId: outsider.id, roleId: actionsRole.id, scope: 'squad', squadId })
+    expect((await evaluatePendingAction({ type: 'user', userId: reviewer.id }, action, context)).canRespond).toBe(true)
+    expect((await evaluatePendingAction({ type: 'user', userId: outsider.id }, action, context)).canRespond).toBe(false)
+    const run = (await getFlow(id))!
+    const stream = await WorkStream.mustFind(id)
+    expect(classifyDeliveryPresentation(run.state, stream.metadata, [], {})).toMatchObject({ kind: 'approval' })
+    expect(classifyDeliveryPresentation(run.state, { completion: { mode: 'pr-merge' } }, [], {})?.kind).not.toBe(
+      'approval'
+    )
+  })
+
+  test('pr-auto-merge needs the review unless allowAutoMerge is explicitly true, read live', async () => {
+    await setPolicies({ allowAutoMerge: false })
+    const { id } = await readyStream('pr-auto-merge')
+    expect(await deliveryWait(id)).toBeDefined()
+    // Turning the policy on clears the open review on the next dispatch.
+    await setPolicies({ allowAutoMerge: true })
+    await ensureFlowDispatch(id)
+    expect(await deliveryWait(id)).toBeUndefined()
+  })
+
+  test('pr-auto-merge with allowAutoMerge true merges and finishes without any person', async () => {
+    await setPolicies({ allowAutoMerge: true })
+    const { id, version } = await readyStream('pr-auto-merge')
+    expect(await deliveryWait(id)).toBeUndefined()
+    await merge()
+    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+  })
+
+  test('pr-auto-merge without the policy is refused at finish exactly like pr-merge', async () => {
+    const { id, version } = await readyStream('pr-auto-merge')
+    expect(await deliveryWait(id)).toBeDefined()
+    await merge()
+    await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')
+  })
+
+  test('an explicitly selected local-merge flow is unchanged: no review, finish proves the merge', async () => {
+    const { id, version } = await readyStream('local-merge')
+    expect(await deliveryWait(id)).toBeUndefined()
+    await merge()
+    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+  })
+})
+
+describe('finish enforces the approval', () => {
+  test('merged without a review: refused, the stream stays active and the review is open', async () => {
+    const { id, version } = await readyStream()
+    await merge()
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal).toMatchObject({ status: 409 })
+    expect(refusal.message).toContain('No approved review covers this stream')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    expect(await deliveryWait(id)).toBeDefined()
+  })
+
+  test('not merged and no review: the refusal names the review and never says merge it first', async () => {
+    const { id, version } = await readyStream()
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal.message).toContain('a person must approve the changes first')
+    expect(refusal.message).not.toContain('merge it first')
+  })
+
+  test('approved head merged: finish completes and records the review with the verified merge', async () => {
+    const { id, version } = await readyStream()
+    await approve(id, version)
+    await merge()
+    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+    const stored = await WorkStream.mustFind(id)
+    expect(stored.metadata.delivery.localMerge.review).toMatchObject({
+      headCommit: head,
+      approvedByUserId: reviewer.id,
+    })
+  })
+
+  test('a review on an older commit: refused naming both commits, superseded, and a new review opened', async () => {
+    const { id, version } = await readyStream()
+    const firstWait = (await deliveryWait(id))!
+    await approve(id, version)
+    const newer = await commitOnBranch('c')
+    await merge()
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal).toMatchObject({ status: 409 })
+    expect(refusal.message).toContain(`covers commit ${head}, but the stream's head is ${newer}`)
+    expect(refusal.message).not.toContain('merge them')
+    expect(await currentMergeApproval(db, id)).toBeUndefined()
+    const reopened = (await deliveryWait(id))!
+    expect(reopened.id).not.toBe(firstWait.id)
+    // A stream set up by hand records no setup commit, so once its head is in the base there is no
+    // base to compare with; the new review still records the head a person can approve.
+    expect(await readReviewChanges(id, reopened.id)).toMatchObject({
+      status: 'unavailable',
+      reason: 'base-missing',
+      head: { commit: newer },
+    })
+    await approve(id, version, newer)
+    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+  })
+
+  test('a recorded git.commit other than the approved commit is refused', async () => {
+    const { id, version } = await readyStream('pr-merge', { commit: setupCommit })
+    await approve(id, version)
+    await merge()
+    await expect(finishFlow(id, version, legacy)).rejects.toThrow(`covers commit ${head}`)
+  })
+
+  test('an unreadable head refuses finish and keeps the approval', async () => {
+    const { id, version } = await readyStream()
+    await approve(id, version)
+    runtime.mockRejectedValue(new Error('runtime down'))
+    await expect(finishFlow(id, version, legacy)).rejects.toThrow('could not be read in the squad runtime')
+    expect(await currentMergeApproval(db, id)).toMatchObject({ headCommit: head })
+  })
+})
+
+describe('approving the merge review', () => {
+  test('agents, people outside the reviewers, stale versions and other heads are refused', async () => {
+    const { id, version } = await readyStream()
+    await expect(
+      approveMergeReview(id, { version, headCommit: head }, { type: 'agent', agentId: randomUUID() } as never)
+    ).rejects.toMatchObject({ status: 403 })
+    await expect(approve(id, version, head, outsider.id)).rejects.toMatchObject({ status: 403 })
+    await expect(approve(id, version + 1)).rejects.toThrow('Stale flow version')
+    await expect(approve(id, version, setupCommit)).rejects.toMatchObject({ code: REVIEW_CHANGES_UPDATED_CODE })
+    expect(await wakes(id)).toHaveLength(0)
+  })
+
+  test('a head that moved since the snapshot is refused and the snapshot refreshed', async () => {
+    const { id, version } = await readyStream()
+    const wait = (await deliveryWait(id))!
+    const newer = await commitOnBranch('c')
+    await expect(approve(id, version)).rejects.toMatchObject({ code: REVIEW_CHANGES_UPDATED_CODE })
+    expect(await readReviewChanges(id, wait.id)).toMatchObject({
+      head: { commit: newer },
+      previousHeadCommit: head,
+      revision: 1,
+    })
+    await approve(id, version, newer)
+    expect(await currentMergeApproval(db, id)).toMatchObject({ headCommit: newer })
+  })
+
+  test('a review without a recorded head cannot be approved', async () => {
+    const { id, version } = await readyStream()
+    const wait = (await deliveryWait(id))!
+    await db
+      .update(workStreamReviewChanges)
+      .set({ headCommit: null })
+      .where(eq(workStreamReviewChanges.waitId, wait.id))
+    await expect(approve(id, version)).rejects.toThrow('branch head could not be read')
+  })
+
+  test('approval closes the review, stores the commit, wakes the delivery participant once and keeps the version', async () => {
+    const { id, version } = await readyStream()
+    const wait = (await deliveryWait(id))!
+    await approve(id, version)
+    const [closed] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, wait.id))
+    expect(closed).toMatchObject({ resolution: 'approved', resolvedByUserId: reviewer.id })
+    expect(closed!.resolutionNote).toContain(`Approved commit ${head}`)
+    expect((await getFlow(id))!.version).toBe(version)
+    const sent = await wakes(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.content).toContain(`approved commit ${head}`)
+    expect(sent[0]!.content).toContain('Merge exactly this commit')
+    await expect(approve(id, version)).rejects.toThrow('No merge review is open')
+    expect(await wakes(id)).toHaveLength(1)
+    expect(await deliveryWait(id)).toBeUndefined()
+  })
+})
+
+describe('changes requested and reopening', () => {
+  test('a deciding person requests changes: the work returns, the approval is superseded, and a new review opens', async () => {
+    const { id, version } = await readyStream()
+    const run = (await getFlow(id))!
+    const reviewAttempt = run.state.attempts.at(-1)!
+    await advanceFlow(
+      id,
+      { expectedVersion: version, attemptId: reviewAttempt.id, action: 'rework', feedback: 'Rename the file' },
+      randomUUID(),
+      { type: 'user', userId: reviewer.id }
+    )
+    const [sentBack] = await db
+      .select()
+      .from(workStreamWaits)
+      .where(and(eq(workStreamWaits.workStreamId, id), eq(workStreamWaits.resolution, 'sent_back')))
+    expect(sentBack?.resolutionNote).toBe('Rename the file')
+    expect((await getFlow(id))!.state.status).toBe('running')
+  })
+
+  test('rework and reopening supersede an approval', async () => {
+    const { id, version } = await readyStream()
+    await approve(id, version)
+    await db.transaction((tx) => reopenFlow(tx, id))
+    expect(await currentMergeApproval(db, id)).toBeUndefined()
+  })
+})
