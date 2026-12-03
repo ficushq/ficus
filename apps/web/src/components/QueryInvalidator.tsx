@@ -157,7 +157,7 @@ function createRosterThrottle(
  *
  * - the agent summary rows (`GET /agents?view=summary`): every agent on the instance, shown as a
  *   status dot beside a work stream or a head count on a squad card;
- * - the Action Center list: Core already sends its own `actions` frame whenever a person's
+ * - the Needs you list: Core already sends its own `actions` frame whenever a person's
  *   actions change (see the `actions` subscription), so the tick is only a backstop.
  *
  * On a busy instance a tick arrives every two to three seconds around the clock. Refetching both
@@ -215,7 +215,7 @@ function QueryInvalidatorEffects({
     // so reusing a memoized instance would leave the replayed subscriptions inert.
     const coalescer = createQueryInvalidationCoalescer(queryClient)
     coalescerRef.current = coalescer
-    // Slot reconnect repair must not delay Action Center's independent open
+    // Slot reconnect repair must not delay the independent Needs you open
     // snapshot. Its own coalescer also replays invalidations landing mid-fetch.
     const slotCoalescer = createQueryInvalidationCoalescer(queryClient)
     slotCoalescerRef.current = slotCoalescer
@@ -223,7 +223,7 @@ function QueryInvalidatorEffects({
     const rosterThrottle = createRosterThrottle(invalidate)
     const tickThrottle = createRosterThrottle(invalidate, statusTickWindowMs)
     const unsubscribes = [
-      // ── Action Center content-free reconciliation ───────────────
+      // ── Needs you content-free reconciliation ───────────────────
       subscribe('actions', () => {
         // Core sends this empty snapshot immediately after subscribing. When an
         // authenticated open is waiting on its old-Core fallback, this frame is
@@ -262,7 +262,7 @@ function QueryInvalidatorEffects({
         // roster renders lastMessageAt/lastMessagePreview so it must refresh,
         // but nothing else here can be affected — this used to arrive as
         // `agent.updated` and drag the agent's whole query family plus the
-        // artifact and Action Center caches along with it, per message.
+        // artifact and Needs you caches along with it, per message.
         if (event === 'agent.new-message') {
           if (data.squadId) {
             rosterThrottle.queue(queryKeys.squads.agents(data.squadId))
@@ -549,7 +549,7 @@ function QueryInvalidatorEffects({
     slotCoalescerRef.current?.queue(agentSlotHoldQueryKeys.all)
     slotCoalescerRef.current?.queue(queryKeys.squads.all)
     // A reconnect may have missed activity events; badges must not stay stale until the fallback
-    // interval. This rides the independent repair coalescer so it never delays the Action Center.
+    // interval. This rides the independent repair coalescer so it never delays Needs you.
     slotCoalescerRef.current?.queue(assistantQueryKeys.activityPrefix)
     slotCoalescerRef.current?.queue(queryKeys.system.storageStatus())
     slotCoalescerRef.current?.queue(queryKeys.system.storage())

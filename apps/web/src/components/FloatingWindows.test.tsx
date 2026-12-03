@@ -1101,30 +1101,23 @@ test('dialogs open over floating windows and the Assistant, never under them', a
   }
 })
 
-test('the inbox and Action Center dropdowns open over floating windows and the Assistant, and a press on a window closes them', async () => {
+test('the inbox dropdown opens over floating windows and the Assistant, and a press on a window closes it', async () => {
   const { UnifiedAssistant } = await import('./UnifiedAssistant')
   const { InboxPopup } = await import('./InboxPopup')
   const { InboxPopupProvider } = await import('./InboxPopupProvider')
-  const { ActionCenterPanel } = await import('./ActionCenterPanel')
-  const { useState } = await import('react')
-  function ActionCenter() {
-    const [open, setOpen] = useState(true)
-    return <ActionCenterPanel isOpen={open} onClose={() => setOpen(false)} actions={[]} isLoading={false} />
-  }
   const t = await setup(
     <>
       <UnifiedAssistant dependencies={{ ConversationComponent: () => <div data-assistant-conversation /> }} />
       <InboxPopupProvider>
         <InboxPopup />
       </InboxPopupProvider>
-      <ActionCenter />
     </>,
     {
       url: '/?chat=open',
       stored: {
         assistantZ: 3,
         windows: [
-          // Both placed over the top-right corner, where the dropdowns open.
+          // Both placed over the top-right corner, where the dropdown opens.
           { agentId: A, rect: { x: 800, y: 20, w: 420, h: 500 }, z: 1 },
           { agentId: B, rect: { x: 960, y: 0, w: 440, h: 600 }, z: 2 },
         ],
@@ -1147,24 +1140,19 @@ test('the inbox and Action Center dropdowns open over floating windows and the A
       z(top) > z(below) ||
       (z(top) === z(below) && !!(below.compareDocumentPosition(top) & Node.DOCUMENT_POSITION_FOLLOWING))
     const inbox = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="Inbox"][data-state="open"]')
-    const actionCenter = () =>
-      document.querySelector<HTMLElement>('[role="dialog"][aria-label="Action Center"][data-state="open"]')
     const layers = t.windows()
     expect(layers).toHaveLength(3)
     expect(layers).toContain(document.querySelector<HTMLElement>('[role="dialog"][aria-label="Assistant"]')!)
-    for (const dropdown of [inbox()!, actionCenter()!]) {
-      // Drawn at the document level, not inside some stacking context a window could cover.
-      expect(dropdown.parentElement).toBe(document.body)
-      for (const layer of layers) expect(paintsAbove(dropdown, layer)).toBe(true)
-    }
+    // Drawn at the document level, not inside some stacking context a window could cover.
+    expect(inbox()!.parentElement).toBe(document.body)
+    for (const layer of layers) expect(paintsAbove(inbox()!, layer)).toBe(true)
     // Under the header, 12px in from the right edge of the 1400px window.
     expect(inbox()!.style.top).toBe('56px')
     expect(Number.parseFloat(inbox()!.style.left) + inbox()!.offsetWidth).toBe(1400 - 12)
 
-    // A press on a window is outside both: it closes them instead of being swallowed under them.
+    // A press on a window is outside it: it closes it instead of being swallowed under it.
     await t.press(t.windowFor(B)!.querySelector('[data-transcript]')!)
     expect(inbox()).toBeNull()
-    expect(actionCenter()).toBeNull()
   } finally {
     globalThis.fetch = originalFetch
     await t.cleanup()

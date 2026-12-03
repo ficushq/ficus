@@ -12,7 +12,6 @@ import { QuestionInput } from './QuestionInput'
 import { AgentQuestionCard } from './AgentQuestionCard'
 import { RejectionModal } from './RejectionModal'
 import { ChevronDownIcon, ChevronRightIcon } from './icons'
-import { useActionCenter } from './ActionCenterContext'
 import { MarkdownContent } from './MarkdownContent'
 import { MultilineResponseField } from './MultilineResponseField'
 import { WorkStreamFileList } from './WorkStreamFileCard'
@@ -130,7 +129,6 @@ export function ActionItem({
   }, [focused])
   const [showWsModal, setShowWsModal] = useState(false)
   const queryClient = useQueryClient()
-  const { closeActionCenter } = useActionCenter()
 
   const isWorkStreamAction = action.type === 'workstream-review' || action.type === 'workstream-blocked'
   const deliveryGate = action.type === 'workstream-delivery' ? (action.data as WorkStreamDeliveryActionData) : null
@@ -255,10 +253,7 @@ export function ActionItem({
             ) : (
               <Link
                 to={linkTo}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  closeActionCenter()
-                }}
+                onClick={(e) => e.stopPropagation()}
                 className="font-medium text-sm text-primary hover:text-accent-light line-clamp-2 w-fit max-w-full"
               >
                 {title}
@@ -455,7 +450,6 @@ function ActionInlineControl({
   continueAgent: { mutate: () => void; isPending: boolean }
 }) {
   const location = useLocation()
-  const { closeActionCenter } = useActionCenter()
   const [showDecision, setShowDecision] = useState(false)
 
   let control: ReactNode = null
@@ -491,7 +485,6 @@ function ActionInlineControl({
           pathname: location.pathname,
           search: assistantConversationSearch(location.search, data.conversationId, data.taskId),
         }}
-        onClick={closeActionCenter}
         aria-label={`Answer ${data.taskLabel} in Assistant`}
         className={clsx('ficus-button ficus-button-primary inline-flex items-center', INLINE_ACTION_SIZE)}
       >
@@ -583,7 +576,6 @@ function SquadQuestionActionContent({
   onComplete: () => void | Promise<void>
 }) {
   const data = action.data as SquadQuestionActionData
-  const { closeActionCenter } = useActionCenter()
 
   const mutation = useMutation({
     mutationFn: (answer: string) => sendAgentMessage(data.agentId, answer),
@@ -604,7 +596,6 @@ function SquadQuestionActionContent({
       />
       <Link
         to={`/squads/${data.squadId}?agent=${data.agentId}`}
-        onClick={closeActionCenter}
         className="ficus-button ficus-button-secondary inline-flex min-h-10 items-center px-3 py-2 text-sm"
       >
         View Thread
@@ -638,7 +629,6 @@ function AgentQuestionActionContent({
 }) {
   const data = action.data as AgentQuestionActionData
   const navigate = useNavigate()
-  const { closeActionCenter } = useActionCenter()
   const retryMutation = useMutation({
     mutationFn: () => retryAgentQuestionAnswerDelivery(data.questionId),
     onSuccess: onComplete,
@@ -704,10 +694,7 @@ function AgentQuestionActionContent({
     answeredAt: null,
   }
 
-  const goToAgent = () => {
-    closeActionCenter()
-    navigate(agentThreadPath(data.agentId, data.squadId))
-  }
+  const goToAgent = () => navigate(agentThreadPath(data.agentId, data.squadId))
 
   return (
     <AgentQuestionCard

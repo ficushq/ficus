@@ -1,7 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ActionItem } from './ActionItem'
 import { actionErrorMessage } from '../lib/actionError'
-import { ActionCenterContext } from './ActionCenterContext'
 import { continueHaltedAgents } from '../api/agents'
 import { queryKeys } from '../queryKeys'
 import { WORK_STREAM_STATUS_ROLE, type PendingAction, type AgentErrorActionData } from '@ficus/shared'
@@ -18,11 +17,10 @@ interface ActionCenterContentProps {
   isError?: boolean
   error?: unknown
   onRetry?: () => void
-  onClose?: () => void
   focusActionId?: string
   /**
-   * Show each section subheading's item count. The Feed's Needs you section hides them because its
-   * collapsible header already shows the total; the Action Center panel and /actions keep them.
+   * Show each section subheading's item count. The Feed's Needs you hides them because its
+   * collapsible header already shows the total.
    */
   showSectionCounts?: boolean
   /** Injectable transport seam for isolated component tests. */
@@ -46,7 +44,6 @@ export function ActionCenterContent({
   isError = false,
   error,
   onRetry,
-  onClose,
   focusActionId,
   showSectionCounts = true,
   continueHaltedActions = continueHaltedAgents,
@@ -72,7 +69,7 @@ export function ActionCenterContent({
   const workstreamReviews = actions.filter(isWorkStreamReview)
   const workstreamBlocked = actions.filter((a) => a.type === 'workstream-blocked' && !isWorkStreamReview(a))
 
-  const errorMessage = error instanceof Error ? error.message : 'Action Center is unavailable.'
+  const errorMessage = error instanceof Error ? error.message : 'Needs you is unavailable.'
   const permissionError = /(?:^|\b)403(?:\b|:)|forbidden/i.test(errorMessage)
   const content = isLoading ? (
     <LoadingSurface label="Loading actions" className="space-y-2">
@@ -159,19 +156,13 @@ export function ActionCenterContent({
     </div>
   )
 
-  const shown = liveMotion ? (
+  return liveMotion ? (
     <LiveListMotion resetKey={JSON.stringify([liveMotionKey, isLoading, isError])} arrivedOnMount={liveMotionArrived}>
       {content}
     </LiveListMotion>
   ) : (
     content
   )
-
-  if (onClose) {
-    return <ActionCenterContext.Provider value={{ closeActionCenter: onClose }}>{shown}</ActionCenterContext.Provider>
-  }
-
-  return shown
 }
 
 /** One card; with live motion, inside a positioned, rounded row LiveListMotion can move and highlight. */

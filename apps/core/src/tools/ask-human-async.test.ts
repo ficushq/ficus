@@ -176,7 +176,7 @@ describe('async ask_human unroutable audience', () => {
     )
     const text = result.content[0]?.type === 'text' ? result.content[0].text : ''
     expect(text).not.toStartWith('Error:')
-    expect(text).toContain('no direct Action Center recipient was found')
+    expect(text).toContain('no direct recipient was found to show it to in Needs you')
     expect(text).toContain('still visible and answerable')
     expect(text).not.toContain('system inbox')
     expect(result.details).toMatchObject({ questionId: record.id, async: true })
@@ -562,7 +562,7 @@ test('the shared result leaves Assistant pending labels and conversational answe
   )
   const text = result.content[0]?.type === 'text' ? result.content[0].text : ''
   expect(text).toContain('Do not repeat the question in chat')
-  expect(text).not.toContain('Action Center')
+  expect(text).not.toContain('Needs you')
   expect(text).not.toContain('question id')
   expect(text).not.toContain('Record an answer received elsewhere')
   expect(text).not.toContain('ficus agent-question')

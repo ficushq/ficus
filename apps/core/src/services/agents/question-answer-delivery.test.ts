@@ -267,7 +267,7 @@ describe('question answer delivery outbox', () => {
     // Refused before answers to replaced attempts were passed on: a retry now passes it on.
     const replaced = questionDeliveryFailureAlertContent({ agentId, lastError: FLOW_WAIT_SUPERSEDED_MESSAGE })
     expect(replaced).toBe(
-      'An accepted answer was not delivered to agent agent-1: the workflow attempt the question was asked from was replaced before the answer arrived. Retry from the Action Center to pass it to whoever now holds that work, with a note saying who asked.'
+      'An accepted answer was not delivered to agent agent-1: the workflow attempt the question was asked from was replaced before the answer arrived. Retry from Needs you to pass it to whoever now holds that work, with a note saying who asked.'
     )
 
     // After the stream ends this alert is the only notice, so it says plainly the answer went nowhere.
@@ -283,7 +283,7 @@ describe('question answer delivery outbox', () => {
     expect(canceled).toContain('so it was not delivered to the agent')
     for (const content of [finished, canceled]) {
       expect(content).not.toContain('replaced')
-      expect(content).not.toContain('Retry from the Action Center')
+      expect(content).not.toContain('Retry from Needs you')
     }
     expect(replaced).not.toContain('work stream had already')
 
@@ -291,15 +291,15 @@ describe('question answer delivery outbox', () => {
     const nobody = questionDeliveryFailureAlertContent({ agentId, lastError: ANSWER_NO_RECIPIENT_MESSAGE })
     expect(nobody).toContain('so nobody was left to receive it')
     expect(nobody).toContain('Retrying will not deliver it')
-    expect(nobody).not.toContain('Retry from the Action Center')
+    expect(nobody).not.toContain('Retry from Needs you')
 
     expect(
       questionDeliveryFailureAlertContent({ agentId, lastError: 'Agent agent-1 is terminating.\n  at stack' })
     ).toBe(
-      'An accepted answer could not be delivered to agent agent-1: Agent agent-1 is terminating. Retry from the Action Center after resolving the target agent state.'
+      'An accepted answer could not be delivered to agent agent-1: Agent agent-1 is terminating. Retry from Needs you after resolving the target agent state.'
     )
     expect(questionDeliveryFailureAlertContent({ agentId, lastError: null })).toBe(
-      'An accepted answer could not be delivered to agent agent-1. Retry from the Action Center after resolving the target agent state.'
+      'An accepted answer could not be delivered to agent agent-1. Retry from Needs you after resolving the target agent state.'
     )
   })
 

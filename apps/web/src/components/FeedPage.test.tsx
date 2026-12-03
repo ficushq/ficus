@@ -14,6 +14,7 @@ let actionsLoading = false
 let actionsError = false
 let actionsFetching = false
 let squadFilters: string[] = []
+let focusedActionId: string | undefined
 let invalidatedQueries: unknown[] = []
 let finishInvalidations: Array<() => void> = []
 let currentQueryClient: ReturnType<typeof createTrackingQueryClient> | null = null
@@ -46,22 +47,26 @@ const dependencies = {
     refetch: () => Promise.resolve(),
   }),
   useSquadFilters: () => squadFilters,
+  useFocusedActionId: () => focusedActionId,
   WorkStreamListAll: () => <div data-test-slot="feed">Work stream fixture</div>,
   ActionCenterContent: ({
     actions,
     isLoading,
     showSectionCounts,
     liveMotionArrived,
+    focusActionId,
   }: {
     actions: PendingAction[]
     isLoading: boolean
     showSectionCounts?: boolean
     liveMotionArrived?: boolean
+    focusActionId?: string
   }) => (
     <div
       data-test-slot="actions"
       data-show-section-counts={String(showSectionCounts)}
       data-live-arrived={String(liveMotionArrived)}
+      data-focus={focusActionId ?? ''}
     >
       {isLoading ? 'Loading actions' : null}
       {actions.map((action) => (
@@ -188,6 +193,7 @@ describe('FeedPage', () => {
     actionsError = false
     actionsFetching = false
     squadFilters = []
+    focusedActionId = undefined
     invalidatedQueries = []
     finishInvalidations = []
   })
@@ -418,6 +424,99 @@ describe('FeedPage', () => {
     expect(html).not.toContain('ficus-review')
     // Updates share the squad filter, but never receive actions or depend on their loading state.
     expect(visitSquads).toEqual([['squad-2']])
+  })
+
+  test('focuses the Needs-you item a link opened', () => {
+    pendingActions = [action({ id: 'action-1' }), action({ id: 'action-2' })]
+    focusedActionId = 'action-2'
+
+    const html = renderFeedPage()
+
+    expect(html).toContain('data-focus="action-2"')
+    expect(html).toContain('2 pending')
+  })
+
+  test('shows a focused item the squad filter would hide, and keeps the filter for the rest', () => {
+    pendingActions = [
+      action({ id: 'ficus-review', squadId: 'squad-1' }),
+      action({ id: 'source-review', squadId: 'squad-2' }),
+      action({ id: 'other-source-review', squadId: 'squad-2' }),
+    ]
+    squadFilters = ['squad-1']
+    focusedActionId = 'source-review'
+
+    const html = renderFeedPage()
+
+    expect(html).toContain('data-focus="source-review"')
+    expect(html).toContain('2 pending')
+    // In its usual place, after the squad-1 item it was listed after.
+    expect(html.indexOf('>ficus-review<')).toBeLessThan(html.indexOf('>source-review<'))
+    expect(html).not.toContain('other-source-review')
+  })
+
+  test('a focused item that is no longer pending focuses nothing and the Feed shows normally', () => {
+    pendingActions = [action({ id: 'ficus-review', squadId: 'squad-1' })]
+    focusedActionId = 'answered-review'
+    expect(renderFeedPage()).toContain('data-focus=""')
+    expect(renderFeedPage()).toContain('1 pending')
+
+    pendingActions = []
+    const empty = renderFeedPage()
+    expect(empty).toContain('You’re all caught up')
+    expect(empty).not.toContain('data-test-slot="actions"')
+
+    // Nor does a stale focus stop the squad filter from saying what it hides.
+    pendingActions = [action({ id: 'source-review', squadId: 'squad-2' })]
+    squadFilters = ['squad-1']
+    expect(renderFeedPage()).toContain('Nothing pending in the selected squads')
+  })
+
+  test('reads the focused item from the URL beside the squad filter', () => {
+    pendingActions = [
+      action({ id: 'ficus-review', squadId: 'squad-1' }),
+      action({ id: 'source-review', squadId: 'squad-2' }),
+    ]
+    const { useSquadFilters: _squads, useFocusedActionId: _focus, ...urlDependencies } = dependencies
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/?squad=squad-2&action=ficus-review']}>
+        <ReactQueryHooksProvider hooks={reactQueryOverrides}>
+          {withQueryClient(<FeedPage dependencies={urlDependencies} />)}
+        </ReactQueryHooksProvider>
+      </MemoryRouter>
+    )
+
+    expect(html).toContain('data-focus="ficus-review"')
+    expect(html).toContain('source-review')
+    expect(html).toContain('2 pending')
+  })
+
+  test('focusing an item reopens a collapsed Needs you', async () => {
+    pendingActions = [action({ id: 'action-1' }), action({ id: 'action-2' })]
+    const dom = await installDom()
+    const { root, container } = dom.createRoot()
+    const render = () =>
+      dom.act(async () => {
+        root.render(
+          <ReactQueryHooksProvider hooks={reactQueryOverrides}>
+            {withQueryClient(<FeedPage dependencies={dependencies} />)}
+          </ReactQueryHooksProvider>
+        )
+      })
+    await render()
+    const details = container.querySelector('details')!
+    details.open = false
+
+    focusedActionId = 'action-2'
+    await render()
+    expect(details.open).toBe(true)
+    expect(container.querySelector('[data-test-slot="actions"]')?.getAttribute('data-focus')).toBe('action-2')
+
+    // A stale focus leaves a collapsed Needs you as it is.
+    details.open = false
+    focusedActionId = 'answered'
+    await render()
+    expect(details.open).toBe(false)
+    await dom.act(async () => root.unmount())
   })
 
   test('pulling down at the top refreshes feed work stream and action queries', async () => {

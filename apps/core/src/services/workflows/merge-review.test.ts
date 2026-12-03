@@ -354,6 +354,54 @@ describe('finish enforces the approval', () => {
     expect(await deliveryWait(id)).toBeUndefined()
   })
 
+  test('a pull request matched by commit rather than branch name must still merge the approved commit', async () => {
+    const bindPullRequest = async (id: string) => {
+      const stream = await WorkStream.mustFind(id)
+      await db
+        .update(workStreams)
+        .set({
+          metadata: {
+            ...(stream.metadata as object),
+            codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 8 } },
+          },
+        })
+        .where(eq(workStreams.id, id))
+    }
+    const { codeHostingRegistry } = await import('../integrations/code-hosting')
+    const adapter = codeHostingRegistry.adapterFor('github')!
+    let prHead = head
+    // Pushed under another branch name: finish proves the head commit is the stream's work instead.
+    const lookup = spyOn(adapter, 'changeRequest').mockImplementation(
+      async () =>
+        ({
+          merged: true,
+          closed: true,
+          headSha: prHead,
+          headBranch: 'renamed-on-push',
+          baseBranch: 'main',
+        }) as never
+    )
+    try {
+      const approved = await readyStream()
+      await approve(approved.id, approved.version)
+      await bindPullRequest(approved.id)
+      expect((await finishFlow(approved.id, approved.version, legacy)).status).toBe('done')
+
+      // A later commit, pushed and merged under another name, is not what the person approved.
+      const later = await readyStream()
+      await approve(later.id, later.version)
+      prHead = await commitOnBranch('c')
+      await bindPullRequest(later.id)
+      const refusal = await finishFlow(later.id, later.version, legacy).catch((error) => error)
+      expect(refusal).toMatchObject({ status: 409 })
+      expect(refusal.message).toContain(`covers commit ${head}, but the stream's head is ${prHead}`)
+      expect((await WorkStream.mustFind(later.id)).status).toBe('active')
+      expect(await currentMergeApproval(db, later.id)).toBeUndefined()
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
   test('binding a merged pull request after the review opened does not remove the review', async () => {
     const { id, version } = await readyStream()
     expect(await deliveryWait(id)).toBeDefined()

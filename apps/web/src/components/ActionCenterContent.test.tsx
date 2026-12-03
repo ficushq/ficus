@@ -169,7 +169,7 @@ describe('ActionCenterContent bulk continuation', () => {
       return [...document.querySelectorAll('h3')].map((heading) => heading.textContent)
     }
 
-    test('shows each subheading count by default for the Action Center panel and /actions', async () => {
+    test('shows each subheading count by default', async () => {
       expect(await renderHeadings()).toEqual(['Halted agents2', 'Questions1'])
     })
 
@@ -267,7 +267,7 @@ describe('ActionCenterContent live motion', () => {
         )
       })
     try {
-      // The Action Center panel and /actions pass no key: their cards stay as they are.
+      // Without a key the cards stay as they are.
       await render([haltedAction('agent-error:one', true)])
       expect(container.querySelector('[data-live-row]')).toBeNull()
       await dom.act(async () => root.unmount())

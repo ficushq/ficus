@@ -6,7 +6,6 @@ import type { Agent } from '@ficus/shared'
 import { AppHeader } from '../../src/components/AppNav'
 import { InboxPopupProvider } from '../../src/components/InboxPopupProvider'
 import { InboxPopup } from '../../src/components/InboxPopup'
-import { ActionCenter } from '../../src/components/ActionCenter'
 import { ThemeProvider } from '../../src/providers/ThemeProvider'
 import { PermissionsProvider } from '../../src/hooks/usePermissions'
 import { useDesktopShellChrome } from '../../src/hooks/useDesktopShellChrome'
@@ -80,9 +79,8 @@ export function Fixture() {
         </div>
       </main>
       <UnifiedAssistant dependencies={{ ConversationComponent: AssistantConversation as never }} />
-      {/* The header dropdowns, opened by their app events. */}
+      {/* The header dropdown, opened by its app event. */}
       <InboxPopup />
-      <ActionCenter />
       <TemplateDiffDialog
         isOpen={diff}
         onClose={() => setDiff(false)}

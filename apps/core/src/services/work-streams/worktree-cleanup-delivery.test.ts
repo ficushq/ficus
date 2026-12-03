@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import {
   CodeHostingRegistry,
   type CodeHostingAdapter,
@@ -22,6 +22,7 @@ function fixture(
     contains?: boolean
     baseBranch?: string
     headBranch?: string
+    branchHead?: string
   } = {}
 ) {
   const adapter: CodeHostingAdapter = {
@@ -47,6 +48,8 @@ function fixture(
   const exec = async (args: string[]) => {
     calls.push(args)
     if (args.includes('get-url')) return overrides.remote ?? 'git@github.com:example/repo.git\n'
+    if (args.includes('check-ref-format')) return ''
+    if (args[0] === 'sh' && args[2]?.includes('rev-parse')) return `${overrides.branchHead ?? head}\n`
     throw new Error('Unexpected command')
   }
   return { registry: new CodeHostingRegistry([adapter]), exec, calls, targets }
@@ -64,6 +67,126 @@ test('merged squash delivery uses the exact recoverable PR head, not local ances
   ).toBe(head)
   expect(f.targets).toEqual([{ changeRequest: 42 }])
   expect(f.calls.some((args) => args.includes('merge-base') || args.includes('ls-remote'))).toBe(false)
+})
+
+test('a delivery matched by name never reads the local branch', async () => {
+  const f = fixture({ branchHead: 'b'.repeat(40) })
+  expect(
+    await delivery.verifyWorktreeCleanupDelivery(
+      { squadId: 'squad', metadata, mode: 'pr-merge', deliveredHead: head, repository: '/workspace/repo' },
+      f.exec,
+      f.registry
+    )
+  ).toBe(head)
+  expect(f.calls.every((args) => args.includes('get-url'))).toBe(true)
+})
+
+describe('a delivery pull request finish matched by commit', () => {
+  const key = 'github:example/repo:pull_request:42'
+  const record = {
+    state: 'merged',
+    at: '2026-12-03T00:00:00.000Z',
+    headSha: head,
+    matchedBy: 'commit',
+    headBranch: 'renamed',
+  }
+  const matched = (entry: Record<string, unknown> = record) => ({
+    ...metadata,
+    delivery: { pullRequests: { [key]: entry } },
+  })
+  const verify = (entry: Record<string, unknown> | null, f: ReturnType<typeof fixture>) =>
+    delivery.verifyWorktreeCleanupDelivery(
+      {
+        squadId: 'squad',
+        metadata: entry ? matched(entry) : metadata,
+        mode: 'pr-auto-merge',
+        deliveredHead: head,
+        repository: '/workspace/repo',
+      },
+      f.exec,
+      f.registry
+    )
+
+  test('is proven when the recorded match and the stream branch still name the delivered head', async () => {
+    const f = fixture({ headBranch: 'renamed' })
+    expect(await verify(record, f)).toBe(head)
+    expect(f.targets).toEqual([{ changeRequest: 42 }])
+    expect(f.calls).toContainEqual(['git', '-C', '/workspace/repo', 'check-ref-format', 'refs/heads/feature'])
+    expect(f.calls.some((args) => args[0] === 'sh' && args.at(-1) === 'feature')).toBe(true)
+  })
+
+  test('retains the worktree when the stream branch moved after delivery', async () => {
+    const f = fixture({ headBranch: 'renamed', branchHead: 'b'.repeat(40) })
+    await expect(verify(record, f)).rejects.toThrow('The stream branch has moved since its commit-matched delivery')
+    const missing = fixture({ headBranch: 'renamed', branchHead: 'missing' })
+    await expect(verify(record, missing)).rejects.toThrow('The stream branch has moved')
+  })
+
+  for (const [name, entry] of [
+    ['no recorded match', null],
+    ['a match recorded by name', { ...record, matchedBy: undefined }],
+    ['a match recorded for an earlier head', { ...record, headSha: 'b'.repeat(40) }],
+    ['a match recorded for another head branch', { ...record, headBranch: 'other' }],
+    ['a match whose recorded state is not merged', { ...record, state: 'open' }],
+  ] as const) {
+    test(`retains the worktree with ${name}`, async () => {
+      const f = fixture({ headBranch: 'renamed' })
+      const error = await verify(entry, f).catch((e) => e)
+      expect(error).toBeInstanceOf(delivery.WorktreeDeliveryUnprovenError)
+      expect(error.message).toContain('no commit match was recorded for this exact head')
+      // The branch is never read without a recorded match.
+      expect(f.calls.every((args) => args.includes('get-url'))).toBe(true)
+    })
+  }
+
+  test('reads the stream branch head with real git', async () => {
+    const { mkdtemp, realpath, rm, writeFile } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'ficus-cleanup-commit-')))
+    const run = async (args: string[]) => {
+      const child = Bun.spawn(args, {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+      })
+      const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
+      if (code !== 0) throw new Error(`failed: ${args.join(' ')}`)
+      return out
+    }
+    const git = (...args: string[]) =>
+      run(['git', '-C', dir, '-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args]).then((out) => out.trim())
+    try {
+      await run(['git', 'init', '-q', '-b', 'feature', dir])
+      await git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
+      await writeFile(join(dir, 'a'), 'a\n')
+      await git('add', 'a')
+      await git('commit', '-qm', 'a')
+      const delivered = await git('rev-parse', 'HEAD')
+      const f = fixture({ headBranch: 'renamed', headSha: delivered, remoteHead: delivered })
+      const input = {
+        squadId: 'squad',
+        metadata: { ...matched({ ...record, headSha: delivered }), git: { ...metadata.git, repository: dir } },
+        mode: 'pr-auto-merge',
+        deliveredHead: delivered,
+        repository: dir,
+      }
+      expect(await delivery.verifyWorktreeCleanupDelivery(input, run, f.registry)).toBe(delivered)
+      await writeFile(join(dir, 'b'), 'b\n')
+      await git('add', 'b')
+      await git('commit', '-qm', 'b')
+      await expect(delivery.verifyWorktreeCleanupDelivery(input, run, f.registry)).rejects.toThrow(
+        'The stream branch has moved since its commit-matched delivery'
+      )
+      await git('checkout', '-q', '--detach')
+      await git('branch', '-qD', 'feature')
+      await expect(delivery.verifyWorktreeCleanupDelivery(input, run, f.registry)).rejects.toThrow(
+        'The stream branch has moved since its commit-matched delivery'
+      )
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 for (const defect of [

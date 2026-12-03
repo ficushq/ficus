@@ -216,6 +216,13 @@ export const deliveryPullRequestStateSchema = z.strictObject({
   at: z.string().max(64),
   headSha: z.string().max(64).optional(),
   eventId: z.uuid().optional(),
+  /**
+   * How finish matched the pull request to the stream: `commit` when its head branch has another
+   * name and its head commit was proven to be the stream's work instead. Absent means by branch.
+   */
+  matchedBy: z.literal('commit').optional(),
+  /** The pull request's head branch when it was matched by commit. */
+  headBranch: z.string().max(255).optional(),
 })
 export const workStreamDeliveryStateSchema = z.strictObject({
   pullRequests: z.record(z.string(), deliveryPullRequestStateSchema),
@@ -237,6 +244,9 @@ export interface DeliveryPullRequestView {
   state: 'open' | 'merged' | 'closed'
   at?: string
   headSha?: string
+  /** Set when finish matched the pull request to the stream by its head commit, not its branch name. */
+  matchedBy?: 'commit'
+  headBranch?: string
 }
 export interface TrackedResourcesView {
   resources: Array<

@@ -12,7 +12,7 @@ describe('getWorkStreamLink', () => {
     ).toBe('/squads/sq-1/work?ws=ws-1')
   })
 
-  test('prefers an encoded exact action path', () => {
+  test("prefers the exact action, focused in the Feed's Needs you", () => {
     expect(
       getWorkStreamLink({
         squadId: 'sq-1',
@@ -20,7 +20,7 @@ describe('getWorkStreamLink', () => {
         waitId: 'manual-full-2',
         actionId: 'workstream-blocked:ws-1:manual-full-2',
       })
-    ).toBe('/actions/workstream-blocked%3Aws-1%3Amanual-full-2')
+    ).toBe('/?action=workstream-blocked%3Aws-1%3Amanual-full-2')
   })
 
   test('returns null when workStreamId is missing', () => {

@@ -193,7 +193,7 @@ agent is completely done (post-completion feedback, next-task context).
 Sending a mid-build spec change as a follow-up means the agent builds the
 whole thing to the old spec first.
 
-## Your inbox, agent questions, and the Action Center
+## Your inbox, agent questions, and Needs you
 
 You have an inbox too — check it when supervising:
 
@@ -207,7 +207,7 @@ ficus action list                    # pending actions requiring human/operator 
 
 Agents that hit a decision they can't make **ask an async question and keep
 working** (their status shows `waiting-input` when truly halted). These
-surface in the Action Center and via:
+surface in the Feed's Needs you section and via:
 
 ```bash
 ficus aq list <agentId>              # an agent's open questions

@@ -87,6 +87,7 @@ import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { recordDeliveryVerification } from '../work-streams/delivery-pull-requests'
+import { ChangeRequestCommitUnprovenError, verifyChangeRequestCommit } from './change-request-commit'
 import { recordChangeRequestBinding } from '../work-streams/change-request-binding'
 import {
   completionMetadata,
@@ -1141,6 +1142,44 @@ async function proveLocalMerge(id: string, squadId: string, metadata: Record<str
 }
 
 /**
+ * Prove that a delivery pull request pushed from a differently named branch carries this stream's
+ * work, with local git in the stream's repository. Like the local merge proof, the repository,
+ * branch, worktree and base commit come from the ownership receipt when there is one.
+ */
+async function proveChangeRequestCommit(
+  id: string,
+  squadId: string,
+  metadata: Record<string, any>,
+  change: { headBranch: string; headSha?: string }
+) {
+  const git = (metadata.git ?? {}) as Record<string, unknown>
+  const [registered] = await db
+    .select({ ownership: workStreamWorktrees.ownership })
+    .from(workStreamWorktrees)
+    .where(eq(workStreamWorktrees.workStreamId, id))
+  const owned = registered?.ownership
+  const repository = owned?.repository ?? git.repository
+  const branch = owned?.branch ?? git.branch
+  // A receipt is authoritative: editable metadata names the worktree only for hand-set-up streams.
+  const worktree = registered ? owned?.worktree : git.worktree
+  const baseCommit = owned?.baseCommit ?? git.baseCommit
+  if (typeof repository !== 'string' || !repository)
+    throw new ChangeRequestCommitUnprovenError(
+      `The pull request's head branch '${change.headBranch}' is not this stream's branch, and the stream has no recorded repository to compare commits`
+    )
+  const { exec, workspace } = await squadRepositoryExec(squadId)
+  return verifyChangeRequestCommit(exec, {
+    workspace,
+    repository,
+    headSha: change.headSha,
+    headBranch: change.headBranch,
+    ...(typeof branch === 'string' && branch ? { branch } : {}),
+    ...(typeof worktree === 'string' && worktree ? { worktree } : {}),
+    ...(typeof baseCommit === 'string' && baseCommit ? { baseCommit } : {}),
+  })
+}
+
+/**
  * What the stream's repository offers a pull request, read with git in the squad runtime: 'github'
  * when its selected remote could be GitHub, 'none' when it has no such remote or one that is clearly
  * not GitHub, 'unknown' when the repository cannot be read. The repository comes from the ownership
@@ -1424,8 +1463,34 @@ export async function finishFlow(id: string, version: number, identity: Identity
           `Could not verify delivery pull request ${reference.repository}#${reference.changeRequest.number} through the ${reference.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
           409
         )
+      const liveState = (pr: { merged: boolean; closed?: boolean }) =>
+        pr.merged ? ('merged' as const) : pr.closed ? ('closed' as const) : ('open' as const)
+      const primaryKey = deliveryPullRequests(metadata).find((resource) => resource.source === 'delivery')?.key
+      // The live answer replaces state derived from webhooks, even when finish refuses below: a
+      // merged pull request must not keep showing open after missed events.
+      if (primaryKey)
+        await recordDeliveryVerification(id, [
+          { key: primaryKey, state: liveState(change), ...(change.headSha ? { headSha: change.headSha } : {}) },
+        ])
       if (!change.merged) throw new WorkflowError('The change request must be merged before completion', 409)
       if (change.headSha && /^[a-f0-9]{40}$/.test(change.headSha)) deliveredHead = change.headSha
+      if (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)
+        throw new WorkflowError('Change request does not match this work stream branch', 409)
+      // A head branch pushed under another name still delivers this stream when its head commit is
+      // provably the stream's work; the record says it matched by commit, not by name.
+      let matchedBy: 'commit' | undefined
+      if (metadata.git?.branch && change.headBranch !== metadata.git.branch) {
+        try {
+          await proveChangeRequestCommit(id, stream.squadId, metadata, change)
+        } catch (error) {
+          if (error instanceof ChangeRequestCommitUnprovenError)
+            throw new WorkflowError(`Change request does not match this work stream branch: ${error.message}`, 409)
+          throw error
+        }
+        matchedBy = 'commit'
+      }
+      // A merge review that opened before this pull request was bound: whether the pull request matched
+      // by branch name or by commit, the commit it merged must be the one a person approved.
       if (pullRequestReview && change.headSha !== pullRequestReview.headCommit)
         await refuseStaleMergeApproval(
           id,
@@ -1433,17 +1498,17 @@ export async function finishFlow(id: string, version: number, identity: Identity
           change.headSha ?? 'unknown',
           typeof metadata.git?.baseBranch === 'string' ? metadata.git.baseBranch : 'the base branch'
         )
-      if (
-        (metadata.git?.branch && change.headBranch !== metadata.git.branch) ||
-        (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)
-      )
-        throw new WorkflowError('Change request does not match this work stream branch', 409)
       // Additional designated delivery pull requests only add a merge requirement: branch identity
       // and the delivered head stay the primary change request's alone.
-      const verified: Array<{ key: string; state: 'merged'; headSha?: string }> = []
+      const verified: Parameters<typeof recordDeliveryVerification>[1] = []
       for (const resource of deliveryPullRequests(metadata)) {
         if (resource.source === 'delivery') {
-          verified.push({ key: resource.key, state: 'merged', ...(change.headSha ? { headSha: change.headSha } : {}) })
+          verified.push({
+            key: resource.key,
+            state: 'merged',
+            ...(change.headSha ? { headSha: change.headSha } : {}),
+            ...(matchedBy ? { matchedBy, headBranch: change.headBranch } : {}),
+          })
           continue
         }
         // No adapter means no evidence, and no evidence means not merged.
@@ -1461,11 +1526,19 @@ export async function finishFlow(id: string, version: number, identity: Identity
             `Delivery pull request ${resource.repository}#${resource.number} could not be verified through the ${resource.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
             409
           )
-        if (!additional.merged)
+        if (!additional.merged) {
+          await recordDeliveryVerification(id, [
+            {
+              key: resource.key,
+              state: liveState(additional),
+              ...(additional.headSha ? { headSha: additional.headSha } : {}),
+            },
+          ])
           throw new WorkflowError(
             `Delivery pull request ${resource.repository}#${resource.number} must be merged before completion`,
             409
           )
+        }
         verified.push({
           key: resource.key,
           state: 'merged',

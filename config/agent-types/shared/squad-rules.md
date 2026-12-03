@@ -84,7 +84,7 @@ narrow and use authorized flow routing; never skip a declared review gate.
 
 ### Questions, waits, and pause
 
-Humans see the Action Center, not your chat. Use `ask_human` for every human
+Humans see Needs you in the Feed, not your chat. Use `ask_human` for every human
 decision or answer the work needs; never ask it in chat or by inbox.
 Do clearly in-scope follow-up work without asking;
 ask only for work outside scope, and never end a turn with an offer.
@@ -93,7 +93,7 @@ not win by default: ask with `ask_human` before exploring or implementing either
 choice. A manager notification is not a substitute for the decision.
 Managers' questions are asynchronous; workers set `blocking: true` when their
 step needs the answer, then end the turn. Follow the tool's question guidance.
-After asking, chat may note the Action Center question id, not repeat the ask.
+After asking, chat may note the Needs you question id, not repeat the ask.
 Chat questions are allowed in casual conversation with an actively chatting
 human, never for a work decision.
 

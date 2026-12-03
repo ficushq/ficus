@@ -1,6 +1,6 @@
-# Action Center
+# Needs you
 
-The Action Center is the per-user list of work that currently needs attention. `GET /api/actions/pending` is authoritative for action identity, visibility, response capability, priority, and order. Clients display the returned order rather than reconstructing or re-sorting actions.
+Needs you is the per-user list of work that currently needs attention, shown at the top of the Feed. It replaced the separate Action Center page, and some code and API names (`ActionCenterContent`, `broadcastActionCenterInvalidation`) still use the old name. `GET /api/actions/pending` is authoritative for action identity, visibility, response capability, priority, and order. Clients display the returned order rather than reconstructing or re-sorting actions.
 
 ## Data flow
 
@@ -20,7 +20,7 @@ squad chat list (pending-question markers)
 agent-question lifecycle event
   -> durable direct attention recipients + compatible owner + authorized readers
   |
-  +-> attention applied (kind not mute -> Action Center; kind = notify -> push)
+  +-> attention applied (kind not mute -> Needs you; kind = notify -> push)
   |
   +-> permission-shaped audience only, attention NOT applied
         -> targeted actions.invalidated WebSocket frame with data: {}
@@ -34,11 +34,11 @@ The `actions.invalidated` frame is only a content-free reconciliation hint. It c
 
 ## Attention, visibility, and capability
 
-Action Center items and push derive recipients from durable direct-attention records (consumed execution participants and attributable work-stream requesters), a compatible squadless personal owner, and every authorized reader whose ATTENTION has not silenced that source. Attention is two independent kinds per squad and per work stream — `decisions` (questions, review waits, manual waits, halted agents) and `progress` (active work in the feed, completions) — each at `mute`, `show`, or `notify`. A work stream's own levels override its squad's; with no row anywhere the effective levels are `show`/`show`, so everything a user is permitted to see is listed and nothing interrupts. An item is VISIBLE when the viewer holds `actions:read` and the relevant kind is not `mute`; it is PUSHED only when that kind is `notify`. A subscription is no longer required for visibility. Disabled and unauthorized users are filtered. `agents:read` alone never adds an Action Center item, push, or socket invalidation, and merely opening an agent's chat never subscribes anyone.
+Needs you items and push derive recipients from durable direct-attention records (consumed execution participants and attributable work-stream requesters), a compatible squadless personal owner, and every authorized reader whose ATTENTION has not silenced that source. Attention is two independent kinds per squad and per work stream — `decisions` (questions, review waits, manual waits, halted agents) and `progress` (active work in the feed, completions) — each at `mute`, `show`, or `notify`. A work stream's own levels override its squad's; with no row anywhere the effective levels are `show`/`show`, so everything a user is permitted to see is listed and nothing interrupts. An item is VISIBLE when the viewer holds `actions:read` and the relevant kind is not `mute`; it is PUSHED only when that kind is `notify`. A subscription is no longer required for visibility. Disabled and unauthorized users are filtered. `agents:read` alone never adds an Action Center item, push, or socket invalidation, and merely opening an agent's chat never subscribes anyone.
 
 Targeted `actions.invalidated` frames use a wider, permission-shaped audience: every enabled user with `actions:read` on the affected squad, plus the question's direct recipients and compatible personal owner. Attention levels are deliberately not applied there — the frame carries no content, so over-targeting costs one refetch while under-targeting would leave a real recipient's list stale.
 
-Chat/history visibility is deliberately separate: anyone with canonical `agents:read` on the current agent sees that agent's open questions and answered/dismissed history through the by-agent API, regardless of attention routing. Conversely, a direct attention recipient without `agents:read` receives the Action Center item but cannot read the agent's chat history. The physical `audience_resolution`/`agent_question_recipients` schema names are legacy-compatible storage for this attention-routing state.
+Chat/history visibility is deliberately separate: anyone with canonical `agents:read` on the current agent sees that agent's open questions and answered/dismissed history through the by-agent API, regardless of attention routing. Conversely, a direct attention recipient without `agents:read` receives the Needs you item but cannot read the agent's chat history. The physical `audience_resolution`/`agent_question_recipients` schema names are legacy-compatible storage for this attention-routing state.
 
 Read permission and attention determine visibility; mutation permission determines `canRespond`. `canRespond` for `agent-question` follows canonical current-agent `agents:run` plus the addressable lifecycle/scope transaction fence. Visibility does not imply response capability. Clients consume `canRespond` rather than applying a contradictory standalone permission gate. Counts, badges, and cards therefore remain scoped to the current user.
 
@@ -113,11 +113,12 @@ Concurrent waits are not interchangeable. Exact stale or contradictory targets d
 
 Mounted web surfaces are:
 
-- `/feed`, through `FeedPage` and `ActionCenterContent`;
-- `/actions` and `/actions/:encodedActionId`, through `ActionsPage`;
+- the Feed's Needs you (`/`), through `FeedPage` and `ActionCenterContent`;
 - the desktop and bottom-navigation badge in `AppNav`.
 
-An exact action ID focuses the exact card. A structured `waitId` is passed into work-stream detail and never falls back to a sibling wait.
+There is no separate Action Center page. Every web link to one pending action (in-app notices, inbox messages, push notifications and the farm) opens the Feed with `?action=<encoded action ID>` (`feedActionPath` in `apps/web/src/lib/feedActionPath.ts`). The retired `/actions` and `/actions/:encodedActionId` routes only redirect there (`ActionsRedirect`), so older links keep working.
+
+An exact action ID focuses the exact card: Needs you reopens if it was collapsed, and the card expands, scrolls into view and is highlighted. When the Feed's squad filter would hide the focused card, the filter is kept and that card alone is shown anyway. A focused ID that is no longer pending focuses nothing and the Feed shows normally. A structured `waitId` is passed into work-stream detail and never falls back to a sibling wait.
 
 ### Expo
 
@@ -165,7 +166,7 @@ The new topic and event are additive. Older clients do not subscribe and continu
 
 The web Feed separates pending actions from informational updates:
 
-- **Needs you / Action Center** is the only home for questions and review requests,
+- **Needs you** is the only home for questions and review requests,
   regardless of when they arrived. Seeing an action never resolves or dismisses it.
 - **Updates** lists missed and live work-stream completions in one section. Rows
   stay for the current visit, including after their seen state is saved. New arrivals
@@ -191,7 +192,7 @@ the visit. When more pages remain, the header uses the first page's server
 **Dismiss** is an explicit acknowledgement, separate from exposure. It snapshots all
 completion rows currently loaded in the displayed list (including every fetched page,
 offscreen rows and a collapsed section), saves their exact-revision receipts, then
-hides Updates for the visit. Unfetched pages, filtered-out rows, Action Center items,
+hides Updates for the visit. Unfetched pages, filtered-out rows, Needs you items,
 and Assistant unread state are untouched. Assistant pointers shown at Dismiss are
 hidden for the rest of the visit, not marked read: each is kept with the tab's visit
 (session storage) at the latest update sequence it had, so it stays hidden across a
@@ -213,7 +214,7 @@ not part of that snapshot and keeps the section visible. A remounted Feed leaves
 dismissed rows out because their receipts are saved; a fresh visit still fetches all
 remaining unseen completions.
 
-The optional **New** indicator for Action Center actions is deferred. Those actions
+The optional **New** indicator for Needs you actions is deferred. Those actions
 retain their existing pending counts and response semantics; this completion-receipt
 pipeline must not be reused to resolve actions or consume Assistant unread state.
 

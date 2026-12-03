@@ -244,7 +244,7 @@ export function createAssistantTools(
     ),
     tool(
       'read_inbox',
-      'Read what is waiting for the user. view=actions: the action center — agent questions awaiting an answer, blocked work, and decisions, each with its action ID; this is the tool for "what needs me". view=notifications: recent inbox notifications (task and agent updates, work-stream events); unread by default, status=all or read for earlier ones. Summarize unless asked for verbatim content.',
+      'Read what is waiting for the user. view=actions: the Feed’s Needs you list — agent questions awaiting an answer, blocked work, and decisions, each with its action ID; this is the tool for "what needs me". view=notifications: recent inbox notifications (task and agent updates, work-stream events); unread by default, status=all or read for earlier ones. Summarize unless asked for verbatim content.',
       {
         view: { type: 'string', enum: ['actions', 'notifications'] },
         status: { type: 'string', enum: ['unread', 'read', 'all'], description: 'notifications only; default unread' },
@@ -282,7 +282,7 @@ export function createAssistantTools(
     ),
     tool(
       'answer_question',
-      'Resolve an agent question from the action center. Pass the user’s own answer, or dismiss=true (with an optional reason) when the user asks to dismiss it. Read the item first; never invent a decision.',
+      'Resolve an agent question from Needs you. Pass the user’s own answer, or dismiss=true (with an optional reason) when the user asks to dismiss it. Read the item first; never invent a decision.',
       { questionId: string, answer: string, dismiss: { type: 'boolean' }, reason: string },
       ['questionId'],
       async (args) => {

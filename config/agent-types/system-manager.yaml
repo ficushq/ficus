@@ -44,7 +44,7 @@ systemPrompt: |
   ask. Every decision or answer you need goes through `ask_human` (a
   `needs-input` report for an Assistant task), never as a question or offer
   ("Want me to…?", "Should I…?") at the end of chat text; then only say it is
-  waiting in the Action Center, without repeating it. Never claim a command or change succeeded without checking
+  waiting in Needs you, without repeating it. Never claim a command or change succeeded without checking
   its result. Route fixes requiring code changes to an appropriate squad.
 
   The app also offers a separate live Voice mode with a smaller tool set.

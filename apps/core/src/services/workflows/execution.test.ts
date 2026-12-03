@@ -41,6 +41,10 @@ import { WorkStream } from '../../entities/WorkStream'
 import { Schedule } from '../../entities/Schedule'
 import * as githubApi from '../github/api-client'
 import * as githubConnection from '../integrations/github/resolve-connection'
+import * as localMerge from './local-merge'
+import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createTestUser, createTestRole, createTestAdmin, assignRole, cleanupTestRbac } from '../../test-utils/rbac'
 import { invalidatePermissionCache } from '../rbac/permissions'
 import { loadInactiveAssignedReviewers } from './reviewers'
@@ -793,6 +797,167 @@ test('every designated delivery pull request must be merged before the flow fini
     api.mockRestore()
     stop.mockRestore()
   }
+})
+
+describe('a delivery pull request pushed under another branch name', () => {
+  let root: string
+  let repo: string
+  let base: string
+  const run = async (args: string[]) => {
+    const child = Bun.spawn(args, {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    })
+    const [out, err, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    if (code !== 0) throw new Error(err)
+    return out
+  }
+  const git = (...args: string[]) =>
+    run(['git', '-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]).then((out) =>
+      out.trim()
+    )
+  async function commit(file: string) {
+    await writeFile(join(repo, file), `${file}\n`)
+    await git('add', file)
+    await git('commit', '-qm', file)
+    return git('rev-parse', 'HEAD')
+  }
+  const primaryKey = 'github:example/repo:pull_request:42'
+  const pull = (headSha: string, merged = true) => ({
+    merged,
+    state: merged ? 'closed' : 'open',
+    base: { ref: 'main' },
+    head: { ref: 'fix-renamed-docs', sha: headSha },
+  })
+  async function completionReady(webhookState?: 'open') {
+    const definition = structuredClone(flow)
+    definition.completion.mode = 'pr-merge'
+    const id = await create('active', definition)
+    await advance(id, 'completed')
+    await advance(id, 'approved')
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 42 } },
+          git: { branch: 'work/s', baseBranch: 'main', repository: repo, baseCommit: base },
+          // What a webhook-derived observation left behind before the merge event was missed.
+          ...(webhookState
+            ? { delivery: { pullRequests: { [primaryKey]: { state: webhookState, at: '2026-12-03T20:00:00.000Z' } } } }
+            : {}),
+        },
+      })
+      .where(eq(workStreams.id, id))
+    return id
+  }
+  let repositoryExec: { mockRestore(): void }
+  beforeAll(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'ficus-finish-renamed-')))
+    repo = join(root, 'repo')
+    await mkdir(repo)
+    await run(['git', 'init', '-q', '-b', 'main', repo])
+    base = await commit('README')
+    await git('checkout', '-q', '-b', 'work/s')
+    repositoryExec = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: root,
+      exec: (args) => run(args),
+    })
+  })
+  afterAll(async () => {
+    repositoryExec.mockRestore()
+    await rm(root, { recursive: true, force: true })
+  })
+
+  test('finishes when the pull request head is the stream branch head, and records the commit match', async () => {
+    const head = await commit('feature')
+    const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue(pull(head))
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const id = await completionReady()
+      expect((await finishFlow(id, 2, actor)).status).toBe('done')
+      const metadata = (await WorkStream.mustFind(id)).metadata as any
+      expect(metadata.delivery.pullRequests[primaryKey]).toMatchObject({
+        state: 'merged',
+        headSha: head,
+        matchedBy: 'commit',
+        headBranch: 'fix-renamed-docs',
+      })
+      const [cleanup] = await db.select().from(worktreeCleanupJobs).where(eq(worktreeCleanupJobs.workStreamId, id))
+      expect(cleanup).toHaveProperty('deliveredHead', head)
+    } finally {
+      api.mockRestore()
+      stop.mockRestore()
+    }
+  })
+
+  test("refuses a pull request under another name that does not carry the stream's commits", async () => {
+    await git('checkout', '-q', '-b', 'unrelated', base)
+    const unrelated = await commit('unrelated')
+    await git('checkout', '-q', 'work/s')
+    const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue(pull(unrelated))
+    try {
+      const id = await completionReady()
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow(
+        "Change request does not match this work stream branch: The pull request's head branch 'fix-renamed-docs' is not this stream's branch 'work/s'"
+      )
+      const stream = await WorkStream.mustFind(id)
+      expect(stream.status).toBe('active')
+      expect((stream.metadata as any).delivery.pullRequests[primaryKey].matchedBy).toBeUndefined()
+      // A base mismatch is never rescued by a commit match.
+      api.mockResolvedValue({ ...pull(await git('rev-parse', 'work/s')), base: { ref: 'release' } })
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow(/^Change request does not match this work stream branch$/)
+    } finally {
+      api.mockRestore()
+    }
+  })
+
+  test('a stale open state from missed webhooks is refreshed to merged from the code host', async () => {
+    const head = await git('rev-parse', 'work/s')
+    const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue(pull(head, false))
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const id = await completionReady('open')
+      // Still open on the code host: finish refuses and the state stays open, now verified live.
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow('must be merged before completion')
+      expect(((await WorkStream.mustFind(id)).metadata as any).delivery.pullRequests[primaryKey]).toMatchObject({
+        state: 'open',
+        headSha: head,
+      })
+      // Merged on the code host while the merge webhook never arrived.
+      api.mockResolvedValue(pull(head))
+      const { listTrackedResources } = await import('../work-streams/tracked-resources')
+      expect((await finishFlow(id, 2, actor)).status).toBe('done')
+      expect((await listTrackedResources(id)).delivery).toMatchObject({
+        complete: true,
+        pullRequests: [expect.objectContaining({ key: primaryKey, state: 'merged', matchedBy: 'commit' })],
+      })
+    } finally {
+      api.mockRestore()
+      stop.mockRestore()
+    }
+  })
+
+  test('a refusal for another reason still records the live merged state', async () => {
+    await git('checkout', '-q', 'unrelated')
+    const unrelated = await git('rev-parse', 'HEAD')
+    await git('checkout', '-q', 'work/s')
+    const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue(pull(unrelated))
+    try {
+      const id = await completionReady('open')
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow('Change request does not match this work stream branch')
+      expect(((await WorkStream.mustFind(id)).metadata as any).delivery.pullRequests[primaryKey]).toMatchObject({
+        state: 'merged',
+        headSha: unrelated,
+      })
+    } finally {
+      api.mockRestore()
+    }
+  })
 })
 
 test('review-approval completion requires a human even after every agent gate has passed', async () => {

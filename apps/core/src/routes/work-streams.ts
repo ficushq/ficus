@@ -1595,12 +1595,20 @@ export const workStreamsRouter = new Hono()
 
     try {
       const fallbackBefore = localMergeFallbackWarnings(existing.metadata)
+      const metadataBefore = existing.metadata
       await existing.update(input, { actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined) })
       // Repository setup can switch a pull request flow to local merge; say so, as create does.
       const fallbackAfter = input.repository ? localMergeFallbackWarnings(existing.metadata) : []
+      const warnings = fallbackAfter.length && fallbackAfter.join() !== fallbackBefore.join() ? fallbackAfter : []
+      // Binding a delivery pull request from another branch is allowed, but finish then has to prove it by commit.
+      if (input.metadata !== undefined) {
+        const { changeRequestBranchWarning } = await import('../services/work-streams/change-request-binding')
+        const branchWarning = await changeRequestBranchWarning(metadataBefore, existing.metadata, existing.squadId)
+        if (branchWarning) warnings.push(branchWarning)
+      }
       return c.json({
         ...existing.toJson(),
-        ...(fallbackAfter.length && fallbackAfter.join() !== fallbackBefore.join() ? { warnings: fallbackAfter } : {}),
+        ...(warnings.length ? { warnings } : {}),
       })
     } catch (error) {
       if (error instanceof WorktreeCleanupConflictError)
