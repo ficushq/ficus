@@ -53,18 +53,6 @@ installs the CLI and Bun if needed, asks where agents should run, shows its
 plan, then builds and starts your instance. The first run can take several
 minutes.
 
-### First steps
-
-Create your admin account, in the app or at the URL that setup prints, then
-follow the onboarding flow. It walks you through connecting an AI provider and
-creating your first squad, with optional steps for GitHub, a chat channel, and
-the mobile app.
-
-The [first-task guide](https://docs.ficus.sh/start/first-task/) walks through a
-first piece of work. The [setup guide](docs/wiki/setup.md#local-setup) covers
-runtime choices, headless installation, and troubleshooting. If you'd rather not
-host it yourself, [Ficus Cloud](https://ficus.sh) runs it for you.
-
 <details>
 <summary>Other installation options</summary>
 
@@ -99,6 +87,26 @@ ficus skill install ficus --agent claude-code --global   # or --agent pi | codex
 
 </details>
 
+### First steps
+
+Create your admin account, in the app or at the URL that setup prints, then
+follow the onboarding flow. It walks you through connecting an AI provider and
+creating your first squad, with optional steps for GitHub, a chat channel, and
+the mobile app.
+
+The [first-task guide](https://docs.ficus.sh/start/first-task/) walks through a
+first piece of work. The [setup guide](docs/wiki/setup.md#local-setup) covers
+runtime choices, headless installation, and troubleshooting. If you'd rather not
+host it yourself, [Ficus Cloud](https://ficus.sh) runs it for you.
+
+### Mobile app
+
+Get Ficus for iPhone and iPad on the
+[App Store](https://apps.apple.com/app/ficus-mobile/id6817527183); Google Play
+is coming soon. The onboarding flow shows how to connect it to your instance, so
+you can follow work and answer from your phone. Push notifications for
+self-hosted servers [need Ficus Pro](https://docs.ficus.sh/connect/mobile/).
+
 ## How it works
 
 1. **Give a squad a goal.** Talk it through with the squad's manager, which
@@ -128,12 +136,8 @@ ficus skill install ficus --agent claude-code --global   # or --agent pi | codex
 - **Stay involved when it matters.** The Feed collects the questions and reviews
   that need you, and notifications tell you when something is waiting. Answer
   from the web app, the Mac app, your phone, or the CLI.
-- **Take it with you.** The [mobile app](https://ficus.sh/mobile/) puts your
-  Feed, squads, and chats on your phone, with push notifications when something
-  needs you. Get it on the
-  [App Store](https://apps.apple.com/app/ficus-mobile/id6817527183); Google Play
-  is coming soon. Push for self-hosted servers
-  [needs Ficus Pro](https://docs.ficus.sh/connect/mobile/).
+- **Take it with you.** The [mobile app](#mobile-app) puts your Feed, squads,
+  and chats on your phone, with push notifications when something needs you.
 - **Use the models you already have.** Use a Claude plan through Claude Code or
   a ChatGPT plan, add API keys for Anthropic, OpenAI, Google, OpenRouter, and
   others, or point Ficus at any OpenAI-compatible endpoint.
