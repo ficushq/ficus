@@ -3,6 +3,21 @@
  * are registered before any command modules are imported.
  */
 import { afterEach, mock } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import * as os from 'node:os'
+import { join } from 'node:path'
+
+// Every test runs in a scratch home. The CLI keeps its registry, auth store and identity under
+// ~/.ficus, and a test that forgets to pass its own path would otherwise change the real one
+// (see test-home.test.ts). An inherited registry override is dropped for the same reason.
+const scratchHome = mkdtempSync(join(os.tmpdir(), 'ficus-cli-test-home-'))
+process.env.HOME = scratchHome
+delete process.env.FICUS_LOCAL_SERVER_STATE
+process.on('exit', () => rmSync(scratchHome, { recursive: true, force: true }))
+// Bun reads HOME once at startup, so os.homedir() is replaced as well.
+const scratchOs = { ...os, homedir: () => scratchHome }
+mock.module('node:os', () => ({ ...scratchOs, default: scratchOs }))
+mock.module('os', () => ({ ...scratchOs, default: scratchOs }))
 
 const isJsonMode = mock(() => false)
 const isQuietMode = mock(() => false)
