@@ -2268,6 +2268,22 @@ describe('workstream CLI commands', () => {
       })
     })
 
+    it('prints the warnings a metadata write returns', async () => {
+      const updated = {
+        id: 'stream-1',
+        warnings: ["Pull request acme/widgets#7 comes from branch 'renamed', not this stream's branch 'work/x'."],
+      }
+      ;(apiPatch as ReturnType<typeof mock>).mockResolvedValue(updated)
+
+      await run(['workstream', 'set-meta', 'stream-1', 'codeHost.changeRequest', '{"number":7}'])
+
+      expect(output).toHaveBeenLastCalledWith(
+        updated,
+        'Set codeHost.changeRequest={"number":7} on work stream stream-1\n' +
+          "Warning: Pull request acme/widgets#7 comes from branch 'renamed', not this stream's branch 'work/x'."
+      )
+    })
+
     it('preserves concurrent unrelated writes with an observable request barrier', async () => {
       const arrived = Promise.withResolvers<void>()
       const requests: Record<string, unknown>[] = []

@@ -80,3 +80,38 @@ export async function recordChangeRequestBinding(
   }
   return changed
 }
+
+/**
+ * A warning for a newly bound delivery change request whose head branch is not the stream's
+ * branch. Finish then accepts it only when its head commit is provably the stream's work, so the
+ * person binding it hears that now rather than at finish. Best effort: no binding change, no
+ * branch to compare, or a failed lookup returns nothing.
+ */
+export async function changeRequestBranchWarning(
+  before: unknown,
+  after: unknown,
+  squadId: string,
+  registry?: import('../integrations/code-hosting/registry').CodeHostingRegistry
+): Promise<string | undefined> {
+  const { resolveCodeHostReference } = await import('@ficus/shared')
+  const previous = resolveCodeHostReference(before)
+  const current = resolveCodeHostReference(after)
+  if (!current?.changeRequest) return undefined
+  if (
+    previous?.changeRequest?.number === current.changeRequest.number &&
+    previous.repository.toLowerCase() === current.repository.toLowerCase()
+  )
+    return undefined
+  const git = (after as { git?: { branch?: unknown } } | null)?.git
+  const branch = typeof git?.branch === 'string' && git.branch ? git.branch : undefined
+  if (!branch) return undefined
+  try {
+    const resolved = registry ?? (await import('../integrations/code-hosting')).codeHostingRegistry
+    const adapter = resolved.adapterFor(current.integration)
+    const change = await adapter?.changeRequest(current, squadId)
+    if (!change || change.headBranch === branch) return undefined
+    return `Pull request ${current.repository}#${current.changeRequest.number} comes from branch '${change.headBranch}', not this stream's branch '${branch}'. Finish accepts it only when its head commit is this stream's branch head (or one of its commits) in the stream's repository; prefer pushing the stream's branch under its own name, for example git push -u origin ${branch}.`
+  } catch {
+    return undefined
+  }
+}
