@@ -32,7 +32,14 @@ export type ReviewChangesFileStatus = 'added' | 'modified' | 'deleted' | 'rename
 
 /** Whether a file's patch text is stored, and when it is not, why. */
 export type ReviewChangesPatchState =
-  'included' | 'binary' | 'too-large' | 'over-limit' | 'no-content-change' | 'submodule'
+  | 'included'
+  | 'binary'
+  | 'too-large'
+  | 'over-limit'
+  | 'no-content-change'
+  | 'submodule'
+  /** Git could not show this file's diff, for example a path that is not valid UTF-8. */
+  | 'unreadable'
 
 export interface ReviewChangesFile {
   path: string

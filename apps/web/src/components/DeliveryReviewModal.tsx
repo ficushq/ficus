@@ -158,7 +158,10 @@ function MergeDecision({
   const { can, identity } = usePermissions(stream.squadId)
   const refresh = useWorkflowRefresh(stream)
   const [notes, setNotes] = useState('')
+  // Approving without a diff on screen takes an explicit acknowledgement.
+  const [withoutDiff, setWithoutDiff] = useState(false)
   const head = changes?.head?.commit
+  const diffShown = changes?.status === 'ready'
   // The head this person has looked at. A later head needs an explicit acknowledgement first.
   const [seenHead, setSeenHead] = useState<string | undefined>(head)
   if (head && !seenHead) setSeenHead(head)
@@ -211,6 +214,17 @@ function MergeDecision({
           </button>
         </div>
       )}
+      {head && !diffShown && (
+        <label className="flex items-start gap-2 text-sm text-secondary">
+          <input
+            type="checkbox"
+            checked={withoutDiff}
+            onChange={(event) => setWithoutDiff(event.target.checked)}
+            className="mt-0.5"
+          />
+          <span>The changes are not shown, so I am approving commit {short(head)} without seeing its diff.</span>
+        </label>
+      )}
       <label className="block text-xs font-medium text-secondary">
         Notes
         <textarea
@@ -224,7 +238,7 @@ function MergeDecision({
         <button
           type="button"
           className="ficus-button ficus-button-primary rounded-md px-3 py-2 text-sm disabled:opacity-50"
-          disabled={pending || !head || updated}
+          disabled={pending || !head || updated || (!diffShown && !withoutDiff)}
           onClick={() => approve.mutate()}
         >
           {approve.isPending ? 'Approving…' : head ? `Approve merge of ${short(head)}` : 'Approve merge'}

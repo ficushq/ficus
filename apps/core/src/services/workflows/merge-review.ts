@@ -42,17 +42,41 @@ export async function squadPolicies(dbx: DbHandle, squadId: string): Promise<{ a
   return policies && typeof policies === 'object' ? (policies as { allowAutoMerge?: unknown }) : {}
 }
 
-/** Whether this stream, as it is now, needs a merge review before its local merge. */
+/**
+ * Whether this stream, as it is now, needs a person to approve its changes before it can finish:
+ * a reviewed local merge (`localMergeNeedsReview`), or a stream whose merge review already opened.
+ *
+ * The second case stops metadata from removing a review: binding a pull request in `codeHost` turns
+ * the stream back into pull request delivery, and an unrelated merged pull request would then let it
+ * finish with nobody having approved anything. Once the review has opened, only a person ends it,
+ * unless the squad allows auto-merge for a pr-auto-merge flow.
+ */
 export async function streamNeedsMergeReview(
   dbx: DbHandle,
-  stream: Pick<Stream, 'squadId' | 'metadata'>,
+  stream: Pick<Stream, 'id' | 'squadId' | 'metadata'>,
   run: Pick<Run, 'state'>
 ): Promise<boolean> {
-  return localMergeNeedsReview(
-    run.state.definition.completion.mode,
-    stream.metadata,
-    await squadPolicies(dbx, stream.squadId)
-  )
+  const mode = run.state.definition.completion.mode
+  const policies = await squadPolicies(dbx, stream.squadId)
+  if (localMergeNeedsReview(mode, stream.metadata, policies)) return true
+  if (mode !== 'pr-merge' && mode !== 'pr-auto-merge') return false
+  if (mode === 'pr-auto-merge' && policies.allowAutoMerge === true) return false
+  return mergeReviewOpened(dbx, stream.id)
+}
+
+/** Whether a merge review was ever opened for this stream: its delivery wait exists, open or closed. */
+async function mergeReviewOpened(dbx: DbHandle, streamId: string): Promise<boolean> {
+  const [wait] = await dbx
+    .select({ id: workStreamWaits.id })
+    .from(workStreamWaits)
+    .where(
+      and(
+        eq(workStreamWaits.workStreamId, streamId),
+        eq(workStreamWaits.referenceId, flowWaitReference(streamId, 'delivery', 0))
+      )
+    )
+    .limit(1)
+  return !!wait
 }
 
 export interface MergeApproval {
@@ -245,6 +269,20 @@ export async function approveMergeReview(id: string, rawInput: unknown, identity
       .where(eq(workStreamFlowRuns.workStreamId, id))
       .for('update')
     if (!stream) throw new WorkflowError('Work stream not found', 404)
+    // Reviewers may have been reassigned since the check above: decide again on the locked stream.
+    if (
+      !mayDecideFlowGate(
+        identity,
+        canReview,
+        stream,
+        { kind: 'human-approval', approver: 'assigned-reviewers' },
+        fallback
+      )
+    )
+      throw new WorkflowError(
+        'Only a reviewer of this work stream can approve its merge: an assigned reviewer when it has any',
+        403
+      )
     const { wait: current } = await checkOpenReview(tx, id, stream, run, input)
     const now = new Date()
     await tx

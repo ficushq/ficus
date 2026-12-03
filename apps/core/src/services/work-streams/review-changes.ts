@@ -31,6 +31,18 @@ export type CompleteStreamGitTarget = StreamGitTarget & { repository: string; ba
 
 const SHA = /^[a-f0-9]{40}$/
 
+/**
+ * The repository's refs, config and attributes belong to the agent that works in it. Anything that
+ * could change what git reports for a commit without changing the commit is switched off here:
+ * replace refs and grafts never apply, on every git call in this module (env reaches the `sh -c`
+ * scripts too).
+ */
+const PINNED_ENV = { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' }
+/** `exec` with the pinned environment added to every call. */
+export function pinnedGitExec(exec: RepositoryExec): RepositoryExec {
+  return (args, options) => exec(args, { ...options, env: { ...options?.env, ...PINNED_ENV } })
+}
+
 export function isCompleteGitTarget(target: StreamGitTarget | undefined): target is CompleteStreamGitTarget {
   return !!target?.repository && !!target.baseBranch
 }
@@ -75,6 +87,7 @@ export async function resolveReviewHead(
   target: Pick<StreamGitTarget, 'repository' | 'branch' | 'worktree'>,
   signal?: AbortSignal
 ): Promise<string | undefined> {
+  exec = pinnedGitExec(exec)
   if (target.repository && target.branch) {
     const head = await revParse(exec, target.repository, `refs/heads/${target.branch}`, signal)
     if (head) return head
@@ -97,6 +110,7 @@ export async function chooseReviewBase(
   | { commit: string; source: 'setup' | 'merge-base'; headContainedInBase: boolean }
   | { commit?: undefined; headContainedInBase: boolean }
 > {
+  exec = pinnedGitExec(exec)
   let baseRef = `refs/heads/${target.baseBranch}`
   if (target.baseSource === 'remote') {
     const remoteRef = `refs/remotes/${target.remote ?? 'origin'}/${target.baseBranch}`
@@ -155,8 +169,35 @@ export const REVIEW_CHANGES_BUDGET_MS = 30_000
  * configuration and would run arbitrary programs or change what the reviewer is shown. Literal
  * pathspecs keep a path such as `:(glob)*` from being read as magic.
  */
-const GIT = ['--no-pager', '--literal-pathspecs', '-c', 'core.quotepath=off', '-c', 'diff.noprefix=false']
-const DIFF = ['--no-ext-diff', '--no-textconv', '--no-color', '-M']
+const GIT = [
+  '--no-pager',
+  '--no-replace-objects',
+  '--literal-pathspecs',
+  '-c',
+  'core.quotepath=off',
+  '-c',
+  'core.bigFileThreshold=2g',
+  '-c',
+  'diff.noprefix=false',
+  '-c',
+  'diff.mnemonicPrefix=false',
+  '-c',
+  'diff.relative=false',
+  '-c',
+  'diff.ignoreSubmodules=none',
+]
+// Pinned on the command line too, because repository config could otherwise hide a gitlink, limit
+// the diff to a subdirectory or rename the prefixes the parser and the screen rely on.
+const DIFF = [
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+  '--no-relative',
+  '--ignore-submodules=none',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+  '-M',
+]
 const shellArgs = (args: string[]) => args.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(' ')
 
 const STATUS: Record<string, ReviewChangesFileStatus> = {
@@ -173,6 +214,8 @@ interface RawEntry {
   path: string
   previousPath?: string
   submodule: boolean
+  /** The old and new blob, all zeros when the side does not exist. */
+  blobs: [string, string]
 }
 
 /** Parse `git diff --raw -z`, dropping a trailing record cut by the listing cap. */
@@ -183,7 +226,7 @@ function parseRaw(output: string): RawEntry[] {
   while (i < parts.length) {
     const header = parts[i]
     if (!header?.startsWith(':')) break
-    const [oldMode, newMode, , , code] = header.slice(1).split(' ')
+    const [oldMode, newMode, oldBlob, newBlob, code] = header.slice(1).split(' ')
     const letter = code?.[0] ?? ''
     const pair = letter === 'R' || letter === 'C'
     const first = parts[i + 1]
@@ -195,6 +238,7 @@ function parseRaw(output: string): RawEntry[] {
       path: pair ? second! : first,
       ...(pair ? { previousPath: first } : {}),
       submodule: oldMode === '160000' || newMode === '160000',
+      blobs: [oldBlob ?? '', newBlob ?? ''],
     })
     i += pair ? 3 : 2
   }
@@ -207,9 +251,15 @@ function parseNumstat(output: string): Array<{ additions: number | null; deletio
   const counts: Array<{ additions: number | null; deletions: number | null }> = []
   let i = 0
   while (i < parts.length - 1) {
-    const [added, deleted, path] = parts[i]!.split('\t')
-    if (added === undefined || deleted === undefined || path === undefined) break
-    // A rename has an empty path field followed by the old and new path.
+    // The path is everything after the second tab: a path may itself start with a tab.
+    const record = parts[i]!
+    const first = record.indexOf('\t')
+    const second = first < 0 ? -1 : record.indexOf('\t', first + 1)
+    if (second < 0) break
+    const added = record.slice(0, first)
+    const deleted = record.slice(first + 1, second)
+    const path = record.slice(second + 1)
+    // A rename or copy has nothing after the second tab; the old and new path follow.
     const step = path === '' ? 3 : 1
     if (i + step >= parts.length) break
     counts.push({
@@ -219,6 +269,20 @@ function parseNumstat(output: string): Array<{ additions: number | null; deletio
     i += step
   }
   return counts
+}
+
+/** Added and removed lines of a unified patch, ignoring its file headers. */
+function countPatchLines(patch: string) {
+  let additions = 0
+  let deletions = 0
+  let inHunk = false
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('@@')) inHunk = true
+    else if (!inHunk) continue
+    else if (line.startsWith('+')) additions++
+    else if (line.startsWith('-')) deletions++
+  }
+  return { additions, deletions }
 }
 
 function parseShortstat(output: string) {
@@ -270,7 +334,8 @@ export async function computeReviewChanges(
     signal.addEventListener('abort', () => reject(new Unavailable('timed-out')), { once: true })
   )
   aborted.catch(() => undefined)
-  const run: RepositoryExec = (args, execOptions) => Promise.race([exec(args, { ...execOptions, signal }), aborted])
+  const pinned = pinnedGitExec(exec)
+  const run: RepositoryExec = (args, execOptions) => Promise.race([pinned(args, { ...execOptions, signal }), aborted])
   let head: string | undefined
   try {
     return await compute()
@@ -330,17 +395,21 @@ export async function computeReviewChanges(
         deletions,
         patch: entry.submodule
           ? 'submodule'
-          : additions === null
-            ? 'binary'
-            : changed > limits.maxFileChangedLines
-              ? 'too-large'
-              : changed === 0
-                ? 'no-content-change'
-                : 'included',
+          : // A path git printed in an encoding other than UTF-8 cannot be passed back to git intact.
+            entry.path.includes('\uFFFD') || entry.previousPath?.includes('\uFFFD')
+            ? 'unreadable'
+            : additions === null
+              ? 'binary'
+              : changed > limits.maxFileChangedLines
+                ? 'too-large'
+                : changed === 0
+                  ? 'no-content-change'
+                  : 'included',
       })
     }
     const filesOmitted = Math.max(0, totals.files - listed)
-    const patches = await readPatches(git, range, files)
+    const forceText = await textMarkedBinary(repo, files, entries)
+    const patches = await readPatches(git, range, files, forceText)
     let uncommittedPaths: number | undefined
     if (target.worktree) {
       try {
@@ -379,7 +448,35 @@ export async function computeReviewChanges(
    * patch, cut one byte past the per-file cap, followed by a NUL: a text patch never contains one
    * (git treats such content as binary), so splitting on NUL matches outputs to files by position.
    */
-  async function readPatches(git: string[], range: string[], files: ReviewChangesFile[]) {
+  /**
+   * Files git reported as binary although neither side has a NUL byte in its first 8000 bytes, git's
+   * own test: repository attributes (`-diff`) or `core.bigFileThreshold` made git skip their text.
+   * Their patch is read with `--text`, so the reviewer sees what the commit contains.
+   */
+  async function textMarkedBinary(repo: string, files: ReviewChangesFile[], entries: RawEntry[]): Promise<Set<number>> {
+    const candidates = files.flatMap((file, index) => (file.patch === 'binary' ? [index] : []))
+    const forced = new Set<number>()
+    if (!candidates.length) return forced
+    const blobs = candidates.flatMap((index) => entries[index]!.blobs)
+    const script =
+      'repo=$1; shift\n' +
+      'for blob in "$@"; do\n' +
+      '  case "$blob" in *[!0]*) n=$(git -C "$repo" --no-replace-objects cat-file blob "$blob" | head -c 8000 | tr -dc \'\\000\' | wc -c);;\n' +
+      '    *) n=0;; esac\n' +
+      '  [ "$n" -gt 0 ] && printf 1 || printf 0\n' +
+      'done'
+    const flags = (await run(['sh', '-c', script, 'ficus-review-changes', repo, ...blobs])).trim()
+    if (flags.length !== blobs.length) return forced
+    candidates.forEach((index, position) => {
+      if (flags[position * 2] === '0' && flags[position * 2 + 1] === '0') {
+        forced.add(index)
+        files[index]!.patch = 'included'
+      }
+    })
+    return forced
+  }
+
+  async function readPatches(git: string[], range: string[], files: ReviewChangesFile[], forceText: Set<number>) {
     const patches: Record<string, string> = {}
     let total = 0
     const pending = files.map((file, index) => ({ file, index })).filter(({ file }) => file.patch === 'included')
@@ -396,12 +493,14 @@ export async function computeReviewChanges(
         pathBytes += bytes
         cursor++
       }
+      // Each file's patch is base64 on its own line. A patch may contain any byte, a NUL included (git
+      // decides "binary" from the first 8000 bytes only), so no byte inside it can be a separator.
       const script =
         'repo=$1; base=$2; head=$3; cap=$4; shift 4\n' +
-        'while [ "$#" -gt 1 ]; do old=$1; new=$2; shift 2\n' +
-        `  if [ -n "$old" ]; then git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} -U3 "$base" "$head" -- "$old" "$new" | head -c "$cap"\n` +
-        `  else git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} -U3 "$base" "$head" -- "$new" | head -c "$cap"; fi\n` +
-        "  printf '\\0'\n" +
+        'while [ "$#" -gt 2 ]; do text=$1; old=$2; new=$3; shift 3\n' +
+        `  if [ -n "$old" ]; then git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$old" "$new" | head -c "$cap" | base64 | tr -d '\\n'\n` +
+        `  else git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$new" | head -c "$cap" | base64 | tr -d '\\n'; fi\n` +
+        "  printf '\\n'\n" +
         'done'
       const output = await run([
         'sh',
@@ -412,13 +511,37 @@ export async function computeReviewChanges(
         range[0]!,
         range[1]!,
         String(limits.maxFilePatchBytes + 1),
-        ...batch.flatMap(({ file }) => [file.previousPath ?? '', file.path]),
+        ...batch.flatMap(({ file, index }) => [
+          forceText.has(index) ? '--text' : '',
+          file.previousPath ?? '',
+          file.path,
+        ]),
       ])
-      const texts = output.split('\0')
+      const lines = output.split('\n')
+      // One line per file and a final newline: anything else means the output cannot be matched to
+      // the files with certainty, so nothing from this batch is shown.
+      if (
+        lines.length !== batch.length + 1 ||
+        lines.at(-1) !== '' ||
+        lines.some((line) => /[^A-Za-z0-9+/=]/.test(line))
+      )
+        throw new Unavailable('git-error')
       batch.forEach(({ file, index }, position) => {
-        const patch = texts[position] ?? ''
-        const bytes = Buffer.byteLength(patch)
-        if (!patch) file.patch = 'no-content-change'
+        const raw = Buffer.from(lines[position]!, 'base64')
+        const patch = raw.toString('utf8')
+        const bytes = raw.byteLength
+        if (forceText.has(index) && bytes && bytes <= limits.maxFilePatchBytes) {
+          // Counted here: numstat reported this file as binary.
+          const counted = countPatchLines(patch)
+          file.additions = counted.additions
+          file.deletions = counted.deletions
+          if (counted.additions + counted.deletions > limits.maxFileChangedLines) {
+            file.patch = 'too-large'
+            return
+          }
+        }
+        // Counted lines but no patch text: git could not show this file, which is not "no change".
+        if (!bytes) file.patch = 'unreadable'
         else if (bytes > limits.maxFilePatchBytes) file.patch = 'too-large'
         else if (total + bytes > limits.maxTotalPatchBytes) {
           file.patch = 'over-limit'

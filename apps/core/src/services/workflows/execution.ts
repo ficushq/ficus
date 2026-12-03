@@ -313,7 +313,9 @@ export async function dispatchFlow(
         resolutionHandler: 'workflow',
         referenceId: deliveryReference,
         message: mergeReview
-          ? `This work is ready to merge into ${await mergeBaseBranch(tx, stream)} with a local merge. Review the changes, then approve the merge or request changes.`
+          ? effectiveCompletionMode(run.state.definition.completion.mode, stream.metadata) === 'local-merge'
+            ? `This work is ready to merge into ${await mergeBaseBranch(tx, stream)} with a local merge. Review the changes, then approve the merge or request changes.`
+            : 'A review of these changes opened before a pull request was bound to this stream. Review the changes, then approve or request changes before it can finish.'
           : 'The work is complete and needs human delivery approval. Review the results, then complete delivery.',
       })
     return
@@ -1198,7 +1200,26 @@ async function requireCurrentMergeApproval(id: string, stream: { metadata: unkno
     const target = await readStreamGitTarget(id, stream.metadata)
     await refuseStaleMergeApproval(id, approval, head, target.baseBranch ?? 'the base branch')
   }
+  // The branch is still the approved commit, so the approval stays: only the record is wrong.
+  const recorded = (stream.metadata as { git?: { commit?: unknown } } | null)?.git?.commit
+  if (typeof recorded === 'string' && recorded !== approval.headCommit)
+    throw new WorkflowError(
+      `git.commit records ${recorded}, but the approved commit and the stream's head are ${approval.headCommit}. Record the approved commit with ficus workstream set-meta ${id} git.commit ${approval.headCommit}, then finish again.`,
+      409
+    )
   return approval
+}
+
+/** A pull request bound after the merge review opened: the review still needs its decision. */
+async function requirePullRequestMergeApproval(id: string) {
+  const approval = await currentMergeApproval(db, id)
+  if (approval) return approval
+  await ensureFlowDispatch(id)
+  await ensureReviewChanges(id)
+  throw new WorkflowError(
+    "A review of this stream's changes opened before a pull request was bound to it, so a person must approve the changes before it can finish. The review is open on the stream; finish again after it is approved.",
+    409
+  )
 }
 
 /** The approval does not cover what would be delivered: retire it, open a new review, refuse. */
@@ -1256,7 +1277,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
       await ensureFlowDispatch(id)
       await ensureReviewChanges(id)
       const recorded = (await WorkStream.mustFind(id)).metadata
-      const reviewed = await streamNeedsMergeReview(db, { squadId: stream.squadId, metadata: recorded }, run)
+      const reviewed = await streamNeedsMergeReview(db, { id, squadId: stream.squadId, metadata: recorded }, run)
       throw new WorkflowError(
         reviewed
           ? `${describeLocalMergeFallback(fallback)} A review of this stream's changes is open: commit all your work, do not merge, and end your turn. You are told when a person approves the exact commit to merge; read the updated delivery instructions with ficus workstream flow ${id}, then merge that commit and finish again.`
@@ -1317,13 +1338,10 @@ export async function finishFlow(id: string, version: number, identity: Identity
       if (error instanceof LocalMergeUnprovenError) throw new WorkflowError(error.message, 409)
       throw error
     }
-    // What was proven merged must be what was approved: the recorded commit and the worktree head.
-    if (approval) {
-      const delivered = [proven.proof.commit, proven.proof.deliveredHead].find(
-        (commit) => commit !== approval.headCommit
-      )
-      if (delivered) await refuseStaleMergeApproval(id, approval, delivered, proven.baseBranch)
-    }
+    // What was proven merged must be what was approved; the recorded commit was checked above, so
+    // what is left is a worktree head that moved.
+    if (approval && proven.proof.deliveredHead !== approval.headCommit)
+      await refuseStaleMergeApproval(id, approval, proven.proof.deliveredHead, proven.baseBranch)
     deliveredHead = proven.proof.deliveredHead
     // Record the verified merge, then re-read so the finish permit hashes the stored metadata.
     await db
@@ -1355,6 +1373,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
       .where(eq(workStreams.id, id))
     stream = await WorkStream.mustFind(id)
   }
+  // A merge review that opened before a pull request was bound still needs its person.
+  const pullRequestReview =
+    PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode) && (await streamNeedsMergeReview(db, stream, run))
+      ? await requirePullRequestMergeApproval(id)
+      : undefined
   if (['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
@@ -1403,6 +1426,13 @@ export async function finishFlow(id: string, version: number, identity: Identity
         )
       if (!change.merged) throw new WorkflowError('The change request must be merged before completion', 409)
       if (change.headSha && /^[a-f0-9]{40}$/.test(change.headSha)) deliveredHead = change.headSha
+      if (pullRequestReview && change.headSha !== pullRequestReview.headCommit)
+        await refuseStaleMergeApproval(
+          id,
+          pullRequestReview,
+          change.headSha ?? 'unknown',
+          typeof metadata.git?.baseBranch === 'string' ? metadata.git.baseBranch : 'the base branch'
+        )
       if (
         (metadata.git?.branch && change.headBranch !== metadata.git.branch) ||
         (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)

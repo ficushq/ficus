@@ -50,6 +50,10 @@ export function summarizedReason(file: ReviewChangesFile): string | undefined {
       return file.status === 'renamed' ? 'Renamed without changes' : 'No content changes'
     case 'submodule':
       return 'Submodule changed'
+    case 'unreadable':
+      return file.path.includes('\uFFFD')
+        ? 'Could not be shown: the file name is not valid UTF-8'
+        : 'Could not be shown: git did not return a diff for this file'
     default:
       return undefined
   }
@@ -77,7 +81,8 @@ export function ReviewChanges({ workStreamId, waitId }: { workStreamId: string; 
         </div>
       }
     >
-      {error ? (
+      {/* A failed background refresh keeps the changes already on screen. */}
+      {error && !data ? (
         <p className="text-sm text-muted">
           The changes could not be loaded. Close and reopen this review to try again.
         </p>

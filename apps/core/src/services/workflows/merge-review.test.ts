@@ -30,8 +30,8 @@ const prefix = `merge-review-${randomUUID()}`
 const agentTypeId = `${prefix}-worker`
 let squadId: string
 let flow: WorkflowDefinition
-let reviewer: { id: string }
-let outsider: { id: string }
+let reviewer: { id: string; token: string }
+let outsider: { id: string; token: string }
 let send: { mockRestore(): void }
 let stop: { mockRestore(): void }
 const legacy = { type: 'legacy' } as const
@@ -347,7 +347,47 @@ describe('finish enforces the approval', () => {
     const { id, version } = await readyStream('pr-merge', { commit: setupCommit })
     await approve(id, version)
     await merge()
-    await expect(finishFlow(id, version, legacy)).rejects.toThrow(`covers commit ${head}`)
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal.message).toContain(`git.commit records ${setupCommit}`)
+    // The branch is still the approved commit, so the approval is kept and no new review opens.
+    expect(await currentMergeApproval(db, id)).toMatchObject({ headCommit: head })
+    expect(await deliveryWait(id)).toBeUndefined()
+  })
+
+  test('binding a merged pull request after the review opened does not remove the review', async () => {
+    const { id, version } = await readyStream()
+    expect(await deliveryWait(id)).toBeDefined()
+    const stream = await WorkStream.mustFind(id)
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          ...(stream.metadata as object),
+          codeHost: { integration: 'github', repository: 'example/unrelated', changeRequest: { number: 7 } },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    const { codeHostingRegistry } = await import('../integrations/code-hosting')
+    const adapter = codeHostingRegistry.adapterFor('github')!
+    const lookup = spyOn(adapter, 'changeRequest').mockResolvedValue({
+      merged: true,
+      closed: true,
+      headSha: 'f'.repeat(40),
+      headBranch: 'work/local',
+      baseBranch: 'main',
+    } as never)
+    try {
+      await ensureFlowDispatch(id)
+      // The review stays open although the stream now delivers by pull request.
+      expect(await deliveryWait(id)).toBeDefined()
+      await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes')
+      expect((await WorkStream.mustFind(id)).status).toBe('active')
+      // An approval for the branch head does not cover a pull request with a different head.
+      await approve(id, version)
+      await expect(finishFlow(id, version, legacy)).rejects.toThrow(`covers commit ${head}`)
+    } finally {
+      lookup.mockRestore()
+    }
   })
 
   test('an unreadable head refuses finish and keeps the approval', async () => {
@@ -410,6 +450,33 @@ describe('approving the merge review', () => {
     await expect(approve(id, version)).rejects.toThrow('No merge review is open')
     expect(await wakes(id)).toHaveLength(1)
     expect(await deliveryWait(id)).toBeUndefined()
+  })
+})
+
+describe('the approve route', () => {
+  test('takes a person session, validates the body and answers refusals with their status and code', async () => {
+    const { Hono } = await import('hono')
+    const { identityMiddleware } = await import('../../middleware/identity')
+    const { workflowsRouter } = await import('../../routes/workflows')
+    const { authHeaders } = await import('../../test-utils/rbac')
+    const app = new Hono().use('*', identityMiddleware).route('/api/workflows', workflowsRouter)
+    const { id, version } = await readyStream()
+    const post = (token: string, body: unknown) =>
+      app.request(`/api/workflows/runs/${id}/merge-review/approve`, {
+        method: 'POST',
+        headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    expect((await post(reviewer.token, { version, headCommit: 'abc' })).status).toBe(400)
+    expect((await post(outsider.token, { version, headCommit: head })).status).toBe(403)
+    const moved = await post(reviewer.token, { version, headCommit: setupCommit })
+    expect(moved.status).toBe(409)
+    expect(await moved.json()).toMatchObject({ code: REVIEW_CHANGES_UPDATED_CODE })
+    const approved = await post(reviewer.token, { version, headCommit: head })
+    expect(approved.status).toBe(200)
+    expect(await approved.json()).toMatchObject({ approved: true, headCommit: head })
+    const run = await app.request(`/api/workflows/runs/${id}`, { headers: authHeaders(reviewer.token) })
+    expect((await run.json()).mergeReview).toMatchObject({ required: true, approval: { headCommit: head } })
   })
 })
 

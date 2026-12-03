@@ -323,3 +323,31 @@ test('a person who may not decide sees the review read-only with the reason', as
     await f.cleanup()
   }
 })
+
+test('a merge cannot be approved from an unavailable diff without saying so', async () => {
+  const f = await mergeHarness(['workstreams:review'])
+  try {
+    f.queryClient.setQueryData(queryKeys.workflows.reviewChanges(stream.id, 'merge-wait'), {
+      waitId: 'merge-wait',
+      workStreamId: stream.id,
+      status: 'unavailable',
+      reason: 'timed-out',
+      message: 'Computing the changes took too long and was stopped. Try again.',
+      head: { commit: head, branch: 'work/feature' },
+      revision: 0,
+      open: true,
+    })
+    await f.render(
+      <DeliveryReviewModal stream={stream} run={mergeRun()} waitId="merge-wait" isOpen onClose={() => {}} />
+    )
+    const approve = () =>
+      [...f.doc.querySelectorAll('button')].find((b) => b.textContent === 'Approve merge of bbbbbbb')!
+    expect(approve().disabled).toBe(true)
+    const acknowledge = f.doc.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    expect(acknowledge.closest('label')!.textContent).toContain('without seeing its diff')
+    await f.click(acknowledge)
+    expect(approve().disabled).toBe(false)
+  } finally {
+    await f.cleanup()
+  }
+})
