@@ -108,8 +108,14 @@ try {
     await keyboard(230)
     const fieldBox = await box(search)
     assert.ok(fieldBox.y >= 8 && fieldBox.y + fieldBox.height < 230, `${view}: a short viewport clips search`)
+    // The results must still show at least one whole row, measured from the real row rather than
+    // a fixed pixel count, so platform font metrics cannot pass a list that shows a sliver.
     const shortList = await box(list)
-    assert.ok(shortList.height > 24 && shortList.y + shortList.height < 230, `${view}: a short viewport clips results`)
+    const rowHeight = (await box(list.getByRole('option').first())).height
+    assert.ok(
+      shortList.height >= rowHeight && shortList.y + shortList.height < 230,
+      `${view}: a short viewport clips results (${Math.round(shortList.height)}px for ${Math.round(rowHeight)}px rows)`
+    )
     await keyboard(null)
     await page.waitForFunction((el) => el.closest('[data-popover]')!.getBoundingClientRect().top > 20, input)
     assert.ok(await input.evaluate((el) => el === document.activeElement && el.isConnected))
