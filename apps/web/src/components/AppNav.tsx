@@ -129,9 +129,7 @@ export function AppHeader({ usePendingActions: usePendingActionsProp = usePendin
                 // Feed should be active on both / and /feed
                 const isActive =
                   item.to === '/'
-                    ? location.pathname === '/' ||
-                      location.pathname === '/feed' ||
-                      location.pathname.startsWith('/actions')
+                    ? location.pathname === '/' || location.pathname === '/feed'
                     : location.pathname.startsWith(item.to)
                 const showActionBadge = item.to === '/' && (actionsError || (actionCount ?? 0) > 0)
                 // Squads is a split button, like the composer's send mode: the link, then an
@@ -296,7 +294,7 @@ export function MobileBottomNav({
           // Feed should be active on both / and /feed
           const isActive =
             item.to === '/'
-              ? location.pathname === '/' || location.pathname === '/feed' || location.pathname.startsWith('/actions')
+              ? location.pathname === '/' || location.pathname === '/feed'
               : location.pathname.startsWith(item.to)
           const showActionBadge = item.to === '/' && (actionsError || (actionCount ?? 0) > 0)
           const showInboxBadge = item.to === '/inbox' && unreadInboxCount > 0

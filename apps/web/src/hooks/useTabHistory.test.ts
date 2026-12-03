@@ -15,13 +15,14 @@ describe('useTabHistory store', () => {
     expect(getTabKey('/')).toBe('feed')
     expect(getTabKey('/feed')).toBe('feed')
     expect(getTabKey('/feed/today')).toBe('feed')
-    expect(getTabKey('/actions')).toBe('feed')
-    expect(getTabKey('/actions/123')).toBe('feed')
     expect(getTabKey('/squads')).toBe('squads')
     expect(getTabKey('/squads/abc?tab=agents')).toBe('squads')
     // The retired chat page only redirects, so it is no tab of its own.
     expect(getTabKey('/chat')).toBeNull()
     expect(getTabKey('/chat/agent-1')).toBeNull()
+    // The retired Action Center page only redirects to the Feed, so it is no tab either.
+    expect(getTabKey('/actions')).toBeNull()
+    expect(getTabKey('/actions/123')).toBeNull()
     expect(getTabKey('/inbox')).toBe('inbox')
     expect(getTabKey('/schedules')).toBe('schedules')
     expect(getTabKey('/settings')).toBe('settings')
