@@ -82,6 +82,21 @@ test("a pull request without the stream's commits is refused", async () => {
   await expect(verify(base)).rejects.toThrow("contains none of this stream's commits")
 })
 
+test('a commit the stream only inherited by merging the base branch is refused', async () => {
+  await commit('mine', 'one\n')
+  // Another stream's work, merged into main, then main merged into this stream's branch.
+  await git('checkout', '-q', '-b', 'other', base)
+  const other = await commit('theirs', 'x\n')
+  await git('checkout', '-q', 'main')
+  await git('merge', '-q', '--no-ff', '-m', 'merge other', 'other')
+  await git('checkout', '-q', 'work/s')
+  await git('merge', '-q', '--no-edit', 'main')
+  await expect(verify(other)).rejects.toThrow("cannot be proven to be this stream's work")
+  // The merge commit itself is the stream's own head, so it still matches.
+  const head = await git('rev-parse', 'HEAD')
+  expect(await verify(head)).toEqual({ streamHead: head, relation: 'head' })
+})
+
 test('a head commit missing from the repository, a missing branch, or no head sha is refused', async () => {
   await commit('feature', 'one\n')
   await expect(verify('f'.repeat(40))).rejects.toThrow("is not in this stream's repository")

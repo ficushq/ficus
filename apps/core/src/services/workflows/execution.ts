@@ -1102,7 +1102,8 @@ async function proveChangeRequestCommit(
   const owned = registered?.ownership
   const repository = owned?.repository ?? git.repository
   const branch = owned?.branch ?? git.branch
-  const worktree = owned?.worktree ?? git.worktree
+  // A receipt is authoritative: editable metadata names the worktree only for hand-set-up streams.
+  const worktree = registered ? owned?.worktree : git.worktree
   const baseCommit = owned?.baseCommit ?? git.baseCommit
   if (typeof repository !== 'string' || !repository)
     throw new ChangeRequestCommitUnprovenError(

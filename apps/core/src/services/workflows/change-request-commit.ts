@@ -7,8 +7,8 @@ export class ChangeRequestCommitUnprovenError extends Error {}
 /**
  * Prove, with local git in the stream's own repository, that a delivery pull request whose head
  * branch has a different name still carries this stream's work: its head commit must be the
- * stream's branch (or worktree) head, or be reachable from it while containing at least one commit
- * made after the base the stream started from. A pull request that holds none of the stream's
+ * stream's branch (or worktree) head, or one of the commits on its first-parent history since the
+ * base the stream started from. A pull request that holds none of the stream's
  * commits, or commits the stream's branch does not have, is refused.
  *
  * The repository, branch, worktree and base commit come from the ownership receipt when there is
@@ -97,11 +97,19 @@ export async function verifyChangeRequestCommit(
   if (baseCommit && (await contains(headSha, baseCommit)) !== false)
     refuse(`${mismatch}, and its head commit ${headSha} contains none of this stream's commits`)
   for (const head of heads) if (head === headSha) return { streamHead: head, relation: 'head' }
-  // Reachable from the stream's head is only proof when the base anchor rules out a commit the
-  // stream merely inherited.
+  // An earlier commit is proof only when it is on the stream's own first-parent history since the
+  // base: reachability alone would also match commits the stream inherited by merging the base
+  // branch, such as another stream's merged work.
   if (baseCommit)
-    for (const head of heads)
-      if ((await contains(headSha, head)) === true) return { streamHead: head, relation: 'ancestor' }
+    for (const head of heads) {
+      let own: string[]
+      try {
+        own = (await exec(['git', '-C', repo, 'rev-list', '--first-parent', `${baseCommit}..${head}`])).split('\n')
+      } catch {
+        continue
+      }
+      if (own.some((line) => line.trim() === headSha)) return { streamHead: head, relation: 'ancestor' }
+    }
   return refuse(
     `${mismatch}, and its head commit ${headSha} is not this stream's branch head${
       baseCommit ? ' or one of its commits' : ''

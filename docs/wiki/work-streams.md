@@ -354,9 +354,9 @@ timing, or connection state for the binding to exist.
 finish no longer refuses on the name alone. It proves the PR is the stream's work with local git
 in the stream's repository (repository, branch, worktree and base commit from the ownership
 receipt when there is one): the PR head commit must equal the stream's branch or worktree head,
-or be reachable from it while not being contained in the base commit the branch was created
-from. A PR that holds none of the stream's commits, commits the stream's branch does not have,
-or a head commit missing from the repository still fails with `Change request does not match
+or be one of the commits on its first-parent history since the base commit the branch was
+created from. A PR that holds none of the stream's commits, commits the stream's branch does not
+have, a commit the branch only inherited by merging the base branch, or a head commit missing from the repository still fails with `Change request does not match
 this work stream branch: <reason>`. A base-branch mismatch is always refused. A commit match is
 recorded on the primary entry of `metadata.delivery.pullRequests` as `matchedBy: "commit"` with
 the PR's `headBranch`. Binding such a PR with `set-meta` returns a warning saying so. Worktree
