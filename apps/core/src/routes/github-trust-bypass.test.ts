@@ -17,6 +17,7 @@ import { usersRouter } from './users'
 import { rolesRouter } from './roles'
 import { resolveGitHubAuthorTrust } from '../services/integrations/github/feedback-trust'
 import type { Identity } from '../services/rbac/permissions'
+import { cleanupTestRbac, createTestAdmin } from '../test-utils/rbac'
 
 async function fixture() {
   const adminId = crypto.randomUUID()
@@ -246,6 +247,26 @@ test('agent invitation routes cannot return human registration credentials', asy
   try {
     expect((await h.request(h.agent, `/users/${h.targetId}/invite?delivery=link`, 'POST')).status).toBe(403)
     expect((await h.request(h.agent, `/users/${h.targetId}/invite`, 'POST')).status).toBe(403)
+  } finally {
+    await h.close()
+  }
+})
+
+test('the setup password finishes a pending admin with a link, and mints nothing else', async () => {
+  const h = await fixture()
+  try {
+    // The setup password signs in only while no admin holds a passkey. Finish-setup uses it to mint the
+    // pending admin's own registration link: an account with the system admin role and no passkey.
+    const prefix = `finish-admin-${crypto.randomUUID().slice(0, 8)}`
+    const pending = await createTestAdmin({ prefix, canonicalAdmin: true })
+    const bootstrap = h.appFor({ type: 'legacy' })
+    const finished = await h.request(bootstrap, `/users/${pending.id}/invite?delivery=link`, 'POST')
+    expect(finished.status).toBe(200)
+    expect(((await finished.json()) as { inviteUrl?: string }).inviteUrl).toContain('token=')
+    // Any other account still needs a person, as before.
+    expect((await h.request(bootstrap, `/users/${h.targetId}/invite?delivery=link`, 'POST')).status).toBe(403)
+    expect((await h.request(h.agent, `/users/${pending.id}/invite?delivery=link`, 'POST')).status).toBe(403)
+    await cleanupTestRbac(prefix)
   } finally {
     await h.close()
   }

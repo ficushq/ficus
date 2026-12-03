@@ -353,8 +353,14 @@ usersRouter.post('/', requirePermission('users:create'), async (c) => {
  * already accepted. It is not a `users:update`-shaped profile edit.
  */
 usersRouter.post('/:id/invite', requirePermission('users:create'), async (c) => {
-  // Registration links/codes confer actual HUMAN sessions, not delegated agent authority.
-  await withGitHubTrustMutation(c.get('identity'), c.req.param('id'), async () => undefined, { credentials: true })
+  // Registration links/codes confer actual HUMAN sessions, not delegated agent authority. One exception: the setup
+  // password, which signs in only while no admin holds a passkey, finishes an admin account still waiting for its
+  // first one ("Finish creating your admin account" mints that account's own link). Nothing else gets past here.
+  const identity = c.get('identity') as Identity | undefined
+  // (The passkey check below refuses an account that already has one.)
+  const finishingAdminSetup = identity?.type === 'legacy' && (await systemAdminUserIds()).has(c.req.param('id'))
+  if (!finishingAdminSetup)
+    await withGitHubTrustMutation(identity, c.req.param('id'), async () => undefined, { credentials: true })
   const delivery = c.req.query('delivery') ?? 'email'
   if (delivery !== 'email' && delivery !== 'link') return c.json({ error: 'Unknown invitation delivery mode' }, 400)
   const user = await User.findById(c.req.param('id'))

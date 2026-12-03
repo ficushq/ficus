@@ -137,6 +137,14 @@ describe('GET /api/auth/status', () => {
 // question "would POST /register/email accept SOME stranger's address?" — mirroring
 // isEmailAllowed (open when requireInvite is false; otherwise only already-invited
 // users and allowed domains get through).
+describe('GET /api/auth/status — setup link', () => {
+  it('says the setup link can carry a device request to approve after the first admin', async () => {
+    const res = await buildApp().request('/api/auth/status')
+    expect(res.status).toBe(200)
+    expect(((await res.json()) as { setupLinkDeviceRequest?: unknown }).setupLinkDeviceRequest).toBe(true)
+  })
+})
+
 describe('GET /api/auth/status — canSelfRegister', () => {
   afterEach(async () => {
     await updateAuthSettings({ allowedDomains: [], requireInvite: true })
