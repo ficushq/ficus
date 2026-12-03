@@ -233,10 +233,8 @@ describe('host env', () => {
 
   test('a command finds the fallback bun only when the operator PATH has none', () => {
     ensureBunFallbackShim({ bunPath: process.execPath })
-    const which = (base: Record<string, string>) =>
-      Bun.spawnSync(['sh', '-c', 'command -v bun'], { env: buildHostCommandEnv({ base }) })
-        .stdout.toString()
-        .trim()
+    // Resolved in-process: this checks PATH order and never runs bun.
+    const which = (base: Record<string, string>) => Bun.which('bun', { PATH: buildHostCommandEnv({ base }).PATH })
     const empty = join(home, 'no-bun')
     mkdirSync(empty)
     expect(which({ PATH: `${empty}:/usr/bin:/bin` })).toBe(join(hostFallbackBinDir(), 'bun'))
