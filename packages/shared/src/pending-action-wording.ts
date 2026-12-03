@@ -23,6 +23,7 @@ export const WAIT_PHRASES = {
   answer: 'needs your answer',
   review: 'review needed',
   approveDelivery: 'approve delivery',
+  reviewBeforeMerge: 'review before merge',
   decision: 'decision needed',
   attemptLimit: 'attempt limit reached',
   manualHold: 'blocked on your input',
@@ -54,6 +55,7 @@ export function pendingActionWaitPhrase(action: PendingAction): string {
       const data = action.data as WorkStreamActionData
       // A workflow approval gate is stored as a manual wait but presents as a review.
       if (WORK_STREAM_WAIT_STATE[workStreamWaitDisplayType(data.wait)] === 'in_review') return WAIT_PHRASES.review
+      if (data.mergeReview) return WAIT_PHRASES.reviewBeforeMerge
       if (data.deliveryApproval) return WAIT_PHRASES.approveDelivery
       if (data.attemptLimit) return WAIT_PHRASES.attemptLimit
       if (data.wait.resolutionHandler === 'workflow') return WAIT_PHRASES.decision

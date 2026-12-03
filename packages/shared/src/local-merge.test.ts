@@ -3,6 +3,7 @@ import {
   effectiveCompletion,
   effectiveCompletionMode,
   localMergeFallbackWarnings,
+  localMergeNeedsReview,
   readLocalMergeFallback,
   remoteIsClearlyNotGitHub,
   setupFoundNoCodeHostRemote,
@@ -96,4 +97,32 @@ test('only repository setup observations say a stream has no code-host remote', 
   )
   expect(setupFoundNoCodeHostRemote({ git: { repository: '/w/repo', remote: 'origin' } })).toBe(false)
   expect(setupFoundNoCodeHostRemote({})).toBe(false)
+})
+
+test('a pr-merge flow resolved to local merge always needs a review before the merge', () => {
+  expect(localMergeNeedsReview('pr-merge', resolved, {})).toBe(true)
+  expect(localMergeNeedsReview('pr-merge', resolved, { allowAutoMerge: true })).toBe(true)
+})
+
+test('a pr-auto-merge flow resolved to local merge needs a review unless allowAutoMerge is explicitly true', () => {
+  const auto = { completion: { mode: 'local-merge', localMergeFallback: { ...fallback, from: 'pr-auto-merge' } } }
+  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: true })).toBe(false)
+  expect(localMergeNeedsReview('pr-auto-merge', auto, {})).toBe(true)
+  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: false })).toBe(true)
+  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: 'true' })).toBe(true)
+  expect(localMergeNeedsReview('pr-auto-merge', auto, null)).toBe(true)
+})
+
+test('no review is added to pull request delivery, an explicit local-merge flow or any other mode', () => {
+  expect(localMergeNeedsReview('pr-merge', {}, {})).toBe(false)
+  const bound = { ...resolved, codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 1 } } }
+  expect(localMergeNeedsReview('pr-merge', bound, {})).toBe(false)
+  for (const mode of ['local-merge', 'direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
+    expect(localMergeNeedsReview(mode, resolved, {})).toBe(false)
+})
+
+test('the fallback notice says a person approves the changes before the merge', () => {
+  expect(localMergeFallbackWarnings(resolved)[0]).toContain('A person reviews the changes')
+  const auto = { completion: { mode: 'local-merge', localMergeFallback: { ...fallback, from: 'pr-auto-merge' } } }
+  expect(localMergeFallbackWarnings(auto)[0]).toContain("Unless the squad's policies.allowAutoMerge is true")
 })

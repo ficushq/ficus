@@ -92,6 +92,7 @@ export type { IntegrationAuthorizationStart, IntegrationDeviceAuthorizationStatu
 
 export * from './code-hosting'
 export * from './local-merge'
+export * from './review-changes'
 
 export * from './assistant-editors'
 
