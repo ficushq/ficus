@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import { resolveBranchChangeRequest, type BranchChangeRequestCandidate } from '@ficus/shared'
 import { db, squads, workStreams } from '../../db'
-import { recordChangeRequestBinding } from './change-request-binding'
+import { changeRequestBranchWarning, recordChangeRequestBinding } from './change-request-binding'
+import { CodeHostingRegistry, type CodeHostingAdapter } from '../integrations/code-hosting/registry'
 
 const prefix = `change-request-binding-${randomUUID()}`
 let squadId: string
@@ -155,5 +156,37 @@ describe('recording the resolved binding', () => {
       const row = (await db.select().from(workStreams).where(eq(workStreams.id, stream!.id)))[0]!
       expect((row.metadata as Record<string, unknown>).codeHost).toBeUndefined()
     }
+  })
+})
+
+describe('binding a delivery pull request from another branch', () => {
+  const registry = (headBranch: string | null) =>
+    new CodeHostingRegistry([
+      {
+        integration: 'github',
+        validateRepository: () => true,
+        changeRequest: async () => (headBranch === null ? null : { merged: false, headBranch, baseBranch: 'main' }),
+      } as unknown as CodeHostingAdapter,
+    ])
+  const unbound = { codeHost: { integration: 'github', repository: 'owner/repo' }, git: { branch: 'work/x' } }
+  const bound = (number: number) => ({ ...unbound, codeHost: { ...unbound.codeHost, changeRequest: { number } } })
+
+  test('warns when the newly bound pull request comes from a branch with another name', async () => {
+    const warning = await changeRequestBranchWarning(unbound, bound(42), 'squad', registry('renamed'))
+    expect(warning).toContain(
+      "Pull request owner/repo#42 comes from branch 'renamed', not this stream's branch 'work/x'"
+    )
+    expect(warning).toContain('git push -u origin work/x')
+    // Rebinding to another pull request is a new binding too.
+    expect(await changeRequestBranchWarning(bound(41), bound(42), 'squad', registry('renamed'))).toBeDefined()
+  })
+
+  test('stays quiet for a matching branch, an unchanged binding, no branch, or a failed lookup', async () => {
+    expect(await changeRequestBranchWarning(unbound, bound(42), 'squad', registry('work/x'))).toBeUndefined()
+    expect(await changeRequestBranchWarning(bound(42), bound(42), 'squad', registry('renamed'))).toBeUndefined()
+    const branchless = { codeHost: bound(42).codeHost }
+    expect(await changeRequestBranchWarning({}, branchless, 'squad', registry('renamed'))).toBeUndefined()
+    expect(await changeRequestBranchWarning(unbound, bound(42), 'squad', registry(null))).toBeUndefined()
+    expect(await changeRequestBranchWarning(unbound, unbound, 'squad', registry('renamed'))).toBeUndefined()
   })
 })

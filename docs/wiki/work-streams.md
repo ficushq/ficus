@@ -344,10 +344,23 @@ with the wrong base are never chosen). When the branch carries nothing, the stre
 branch, or the candidates do not identify one pull request, finish fails with the exact
 shape-matching manual bind command — `ficus workstream set-meta <id> codeHost.changeRequest
 '{"number":N,"url":"<pr url>"}'` for canonical streams, `github.pr` for legacy
-`metadata.github` streams, and a full `codeHost` object for unconfigured ones. The manual bind
-is therefore needed only when the delivery PR comes from a different branch (or to replace a
-wrong binding), and finish does not depend on webhooks, event timing, or connection state for
-the binding to exist.
+`metadata.github` streams, and a full `codeHost` object for unconfigured ones. Push the
+stream's branch under its own name (`git push -u origin <metadata.git.branch>`); the manual bind
+is then needed only to replace a wrong binding, and finish does not depend on webhooks, event
+timing, or connection state for the binding to exist.
+
+**A delivery PR from a differently named branch.** When the bound PR's head branch is not
+`metadata.git.branch` (for example the branch was pushed as `git push origin work/x:other-name`),
+finish no longer refuses on the name alone. It proves the PR is the stream's work with local git
+in the stream's repository (repository, branch, worktree and base commit from the ownership
+receipt when there is one): the PR head commit must equal the stream's branch or worktree head,
+or be reachable from it while not being contained in the base commit the branch was created
+from. A PR that holds none of the stream's commits, commits the stream's branch does not have,
+or a head commit missing from the repository still fails with `Change request does not match
+this work stream branch: <reason>`. A base-branch mismatch is always refused. A commit match is
+recorded on the primary entry of `metadata.delivery.pullRequests` as `matchedBy: "commit"` with
+the PR's `headBranch`. Binding such a PR with `set-meta` returns a warning saying so. Worktree
+cleanup still requires a name match, so a stream finished by commit keeps its worktree.
 
 - `POST /api/workstreams/:id/tracked` accepts `{ url, delivery: true }` or
   `{ resource, delivery: true }` (only valid when the resource is a pull
@@ -366,14 +379,16 @@ the binding to exist.
   `direct-merge` ignores flagged delivery PRs entirely.
 - What is observed about each delivery PR is recorded in
   `metadata.delivery.pullRequests[<key>]` as
-  `{ state: "open" | "merged" | "closed", at, headSha?, eventId? }`. Merge,
+  `{ state: "open" | "merged" | "closed", at, headSha?, eventId?, matchedBy?, headBranch? }`. Merge,
   close, and reopen events (`pull_request.merged`, `pull_request.closed`,
   `pull_request.updated` with `action: "reopened"`) update this under the
   stream's row lock, keyed by the matching delivery PR's
   `integration:repository:kind:number` key; a newer `occurredAt` always wins
   over a stale one. `ficus workstream finish` re-verifies every delivery PR live
-  against the code hosting adapter and records the result, independent of
-  whatever was last observed from events. Unobserved is treated as open —
+  against the code hosting adapter and records the live state (merged, closed or
+  open) before deciding, so a merged PR whose webhook was missed stops showing
+  open in `ficus workstream tracked` even when finish then refuses for another
+  reason. Unobserved is treated as open —
   delivery is only complete on positive evidence.
 - `GET /api/workstreams/:id/tracked` (and the web tracked panel, which reads
   that endpoint) is the only surface that returns the summary

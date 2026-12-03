@@ -49,6 +49,16 @@ describe('delivery binding self-check', () => {
     expect(check).toContain('binds automatically when the code host reports it')
     expect(check).toContain('fork pull requests never match')
     expect(check).toContain('only when the delivery pull request comes from a different branch')
+    expect(check).toContain("finish accepts such a pull request only when its head commit is this stream's branch head")
+  })
+
+  test('PR delivery guidance says to push the stream branch under its own name', () => {
+    for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+      const text = flowCompletionInstructions(mode)
+      expect(text).toContain('Push this stream’s branch under its own name (git push -u origin <metadata.git.branch>')
+      expect(text).toContain('never push it to a remote branch with another name')
+      expect(text).toContain('head commit is this stream’s branch head (or one of its commits)')
+    }
   })
 
   test('a branchless stream is told the manual bind is required; legacy shapes get github.pr', () => {

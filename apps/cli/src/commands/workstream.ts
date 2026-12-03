@@ -1437,10 +1437,17 @@ only when a human actually answered elsewhere, never an inferred answer.
     .addHelpText('after', arrayHelp)
     .action(async (id, key, value) => {
       try {
-        const updated = await apiPatch<WorkStream>(`/api/workstreams/${encodeURIComponent(id)}`, {
-          metadata: buildMetadataDelta(key, parseMetadataValue(value)),
-        })
-        output(updated, `Set ${key}=${value} on work stream ${id.slice(0, 8)}`)
+        const updated = await apiPatch<WorkStream & { warnings?: string[] }>(
+          `/api/workstreams/${encodeURIComponent(id)}`,
+          { metadata: buildMetadataDelta(key, parseMetadataValue(value)) }
+        )
+        output(
+          updated,
+          [
+            `Set ${key}=${value} on work stream ${id.slice(0, 8)}`,
+            ...(updated.warnings ?? []).map((warning) => `Warning: ${warning}`),
+          ].join('\n')
+        )
       } catch (error) {
         outputError(error as Error)
       }

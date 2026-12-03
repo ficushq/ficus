@@ -28,6 +28,8 @@ export function deliveryView(metadata: unknown): TrackedResourcesView['delivery'
       state: observed?.state ?? 'open',
       ...(observed?.at ? { at: observed.at } : {}),
       ...(observed?.headSha ? { headSha: observed.headSha } : {}),
+      ...(observed?.matchedBy ? { matchedBy: observed.matchedBy } : {}),
+      ...(observed?.matchedBy && observed.headBranch ? { headBranch: observed.headBranch } : {}),
     }
   })
   return {
@@ -104,10 +106,13 @@ export function deliveryPullRequestHead(metadata: unknown, event: Event): string
   return headSha && /^[a-f0-9]{40,64}$/.test(headSha) ? headSha : undefined
 }
 
-/** Record the live merge evidence gathered at completion. Squad row first, then the stream row. */
+/**
+ * Record the live state gathered at completion, merged or not, so state derived from missed or
+ * late webhooks is corrected even when finish then refuses. Squad row first, then the stream row.
+ */
 export async function recordDeliveryVerification(
   streamId: string,
-  results: Array<{ key: string; state: DeliveryState; headSha?: string }>
+  results: Array<{ key: string; state: DeliveryState; headSha?: string; matchedBy?: 'commit'; headBranch?: string }>
 ): Promise<void> {
   if (!results.length) return
   const at = new Date().toISOString()
@@ -124,12 +129,25 @@ export async function recordDeliveryVerification(
     let changed = false
     for (const result of results) {
       const headSha = readString(result.headSha, 64)
+      const headBranch = result.matchedBy ? readString(result.headBranch, 255) : undefined
       // `at` is a fresh verification timestamp on every call, so it cannot be part of the
-      // comparison: state and head sha are what the verification actually asserts.
+      // comparison: state, head sha and how it was matched are what the verification asserts.
       const current = pullRequests[result.key]
-      if (current?.state === result.state && current.headSha === headSha) continue
+      if (
+        current?.state === result.state &&
+        current.headSha === headSha &&
+        current.matchedBy === result.matchedBy &&
+        current.headBranch === headBranch
+      )
+        continue
       changed = true
-      pullRequests[result.key] = { state: result.state, at, ...(headSha ? { headSha } : {}) }
+      pullRequests[result.key] = {
+        state: result.state,
+        at,
+        ...(headSha ? { headSha } : {}),
+        ...(result.matchedBy ? { matchedBy: result.matchedBy } : {}),
+        ...(headBranch ? { headBranch } : {}),
+      }
     }
     // Re-verifying evidence the row already carries must not touch it: the write would bump
     // `updatedAt` and wake every work-stream watcher for nothing.
