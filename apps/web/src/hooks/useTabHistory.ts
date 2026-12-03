@@ -1,7 +1,7 @@
 export type TabKey = 'feed' | 'squads' | 'inbox' | 'schedules' | 'settings'
 
 export const TAB_ROOTS: ReadonlyArray<{ key: TabKey; root: string; prefixes: string[] }> = [
-  { key: 'feed', root: '/', prefixes: ['/feed', '/actions'] },
+  { key: 'feed', root: '/', prefixes: ['/feed'] },
   { key: 'squads', root: '/squads', prefixes: ['/squads'] },
   { key: 'inbox', root: '/inbox', prefixes: ['/inbox'] },
   { key: 'schedules', root: '/schedules', prefixes: ['/schedules'] },
@@ -21,13 +21,7 @@ const lastPathByTab = new Map<TabKey, string>()
 export function getTabKey(pathWithSearch: string): TabKey | null {
   const pathname = pathWithSearch.split('?')[0] || '/'
 
-  if (
-    pathname === '/' ||
-    pathname === '/feed' ||
-    pathname.startsWith('/feed/') ||
-    pathname === '/actions' ||
-    pathname.startsWith('/actions/')
-  ) {
+  if (pathname === '/' || pathname === '/feed' || pathname.startsWith('/feed/')) {
     return 'feed'
   }
 
