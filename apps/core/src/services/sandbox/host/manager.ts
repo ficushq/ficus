@@ -22,7 +22,7 @@ import { WorkspaceWatcher, isSafeWatchPattern } from '@ficus/sandbox-server/watc
 import type { ISandboxManager, SandboxExecOptions, SandboxOptions, SandboxRuntime, SpawnHook } from '../types'
 import { getSquadIdFromSandbox, sandboxExecAbortReason } from '../types'
 import { hostWorkspaceLayout, type WorkspaceLayout, type WorkspaceLayoutContext } from '../workspace-layout'
-import { buildHostCommandEnv, ensureCliShim, getHostBaseEnv } from './env'
+import { buildHostCommandEnv, ensureBunFallbackShim, ensureCliShim, getHostBaseEnv } from './env'
 import { ensureHostTerminalBootstrap } from './terminal-bootstrap'
 import { primeHostGitIdentity } from './git-identity'
 import { ensureSshFamilyShims } from './ssh-shims'
@@ -185,6 +185,7 @@ export class HostSandboxManager implements ISandboxManager {
     mkdirSync(workRoot, { recursive: true })
     if (!this.shimEnsured) {
       ensureCliShim()
+      ensureBunFallbackShim()
       ensureSshFamilyShims()
       this.shimEnsured = true
     }

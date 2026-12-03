@@ -54,11 +54,20 @@ runtime mounts into its sandbox, so nothing is copied.
 Agent shells never inherit the core's process env. At first use the core
 snapshots the user's login shell (`$SHELL -l`) from an identity-only seed
 (HOME, USER, SHELL, TERM, LANG, TZ, TMPDIR) and uses that as the base — so
-your PATH and profile exports apply, and the core's secrets do not. A change
+your PATH and profile exports apply, and the core's secrets do not. `PATH`
+also includes what your interactive startup file (`~/.zshrc`, `~/.bashrc`)
+adds, so tools installed there are found. A change
 to your profile needs a core restart. Each command also gets a `ficus` shim on
 PATH (`<HOME_DIR>/host/bin`) and, for squads, `GIT_SSH_COMMAND` pointing at the
 squad's ssh config plus the squad's `.ficus/.env` sourced from the storage
 workspace.
+
+Core runs `bun` in the squad's runtime for its own work (repository setup and
+worktree cleanup). A Ficus Desktop install ships its own Bun outside PATH, and
+Bun's installer only edits interactive shell profiles, so the login PATH often
+has none. `<HOME_DIR>/host/fallback-bin` therefore holds a `bun` shim for the
+Bun the core runs under and is appended to the END of PATH: a Bun you installed
+yourself is found first, and this one only when there is no other.
 
 For squads, `FICUS_SQUAD_SSH_DIR` names the squad's SSH directory, and `ssh`,
 `scp`, and `rsync` on PATH are ficus shims that transparently use that config
@@ -209,9 +218,13 @@ stops them taking effect.
 
 - The login-shell snapshot runs `$SHELL -l -c`, so anything exported from the
   operator's LOGIN files (`~/.zprofile`/`~/.zlogin`/`~/.profile`, plus their
-  system-wide counterparts) DOES reach agent shells. `~/.zshrc` is not part of
-  that snapshot. Web terminals use the managed Bash initialization described
-  above. The guarantee is "no core-process secrets", not "no secrets".
+  system-wide counterparts) DOES reach agent shells. From the interactive
+  startup file (`~/.zshrc`, `~/.bashrc`) only `PATH` is taken, through a second
+  `$SHELL -l -i -c` snapshot: Bun, nvm, n and conda put themselves on `PATH`
+  there, so agents find the tools a terminal finds, while the other exports in
+  that file (often API keys) stay out. Web terminals use the managed Bash
+  initialization described above. The guarantee is "no core-process secrets",
+  not "no secrets".
 - There is no cross-agent isolation on host: every squad agent and
   `squad_bash` run as the same unix user on one filesystem, so an agent's
   private dir (`<HOME_DIR>/private/<sandboxId>`) is readable by every other
