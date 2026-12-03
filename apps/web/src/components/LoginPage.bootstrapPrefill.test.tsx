@@ -29,6 +29,7 @@ let isAuthenticated = false
 let loginCalls: { url: string; body: unknown }[] = []
 let loginShouldSucceed = true
 let requireCsrf = false
+let providerLogins: string[] = []
 
 mock.module('@simplewebauthn/browser', () => ({
   startRegistration: async () => ({}),
@@ -57,6 +58,8 @@ describe('LoginPage — bootstrap password prefill via URL fragment', () => {
     loginCalls = []
     loginShouldSucceed = true
     requireCsrf = false
+    providerLogins = []
+    win.sessionStorage.clear()
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url.includes('/auth/login')) {
@@ -79,7 +82,14 @@ describe('LoginPage — bootstrap password prefill via URL fragment', () => {
     ;({ container, root } = dom.createRoot())
     await dom.act(async () => {
       root.render(
-        <LoginPage auth={{ authStatus, isAuthenticated, login: async () => {}, loginWithToken: async () => {} }} />
+        <LoginPage
+          auth={{
+            authStatus,
+            isAuthenticated,
+            login: async (password: string) => void providerLogins.push(password),
+            loginWithToken: async () => {},
+          }}
+        />
       )
     })
     // Flush the auto-login's fetch + state updates.
@@ -201,15 +211,30 @@ describe('LoginPage — bootstrap password prefill via URL fragment', () => {
     expect(container.textContent).toContain("didn't work")
   })
 
-  test('fragment present but the instance already has users: ignored entirely, normal flow, no auto-login', async () => {
+  test('fragment present while an admin account waits for its first passkey: signs in once, for finish-setup', async () => {
+    // Users exist but no admin holds a passkey (mode stays 'password'): a first-admin attempt whose passkey
+    // step failed. The setup password signs in, and the app then shows "Finish creating your admin account".
     authStatus = { authEnabled: true, mode: 'password', hasUsers: true, hasAdminUser: true }
-    const password = 'irrelevant'
+    const password = 'p@ss+word/1'
 
     await renderAt(`http://localhost/#setup=${encodeURIComponent(password)}`)
 
+    expect(providerLogins).toEqual([password])
     expect(loginCalls.length).toBe(0)
-    expect(container.textContent).toContain('Login')
-    expect(container.querySelector('input[type="password"]')).not.toBeNull()
+    expect(win.location.hash).toBe('')
+  })
+
+  test('a setup link that carries a device request signs in with the password alone and keeps the request', async () => {
+    authStatus = { authEnabled: true, mode: 'password', hasUsers: false, hasAdminUser: false }
+    const password = 'p@ss+word/1'
+
+    await renderAt(`http://localhost/#setup=${encodeURIComponent(password)}&device_request=CODE-1`)
+
+    expect(loginCalls.length).toBe(1)
+    expect(loginCalls[0]?.body).toEqual({ password })
+    expect(win.location.hash).toBe('')
+    const { takeFirstAdminDestination } = await import('../lib/firstAdminContinuation')
+    expect(takeFirstAdminDestination()).toBe('/settings?section=devices#device_request=CODE-1')
   })
 
   test("fragment present but mode isn't 'password': ignored entirely, normal flow, no auto-login", async () => {
@@ -223,20 +248,21 @@ describe('LoginPage — bootstrap password prefill via URL fragment', () => {
     expect(container.textContent).toContain('Create the first admin account')
   })
 
-  test('fragment present but the gate is closed (already has users): the fragment is still stripped on mount, even though nothing is auto-logged in', async () => {
+  test('fragment present but the gate is closed (an admin holds a passkey): the fragment is still stripped on mount, even though nothing is auto-logged in', async () => {
     // Review fix: the credential-hygiene claim is universal — a `#setup=`
     // link opened against an instance that doesn't need it (already has
     // users, or invite-passkey mode) must not leave the password sitting in
     // the address bar / a bookmark just because the auto-LOGIN itself is
     // correctly skipped.
-    authStatus = { authEnabled: true, mode: 'password', hasUsers: true, hasAdminUser: true }
+    authStatus = { authEnabled: true, mode: 'passkey', hasUsers: true, hasAdminUser: true }
     const password = 'irrelevant-but-must-not-linger'
 
     await renderAt(`http://localhost/#setup=${encodeURIComponent(password)}`)
 
     expect(win.location.hash).toBe('')
     expect(loginCalls.length).toBe(0)
-    expect(container.textContent).toContain('Login')
+    expect(providerLogins).toEqual([])
+    expect(container.textContent).toContain('Sign in to Ficus')
   })
 
   test('fragment present but mode is passkey (no bootstrap gate to close): the fragment is still stripped on mount', async () => {

@@ -190,6 +190,9 @@ authRouter.get('/status', async (c) => {
     // Whether the first admin must give (and verify) an email. Only managed cloud instances require
     // one; everywhere else the owner may skip it and gets the no-email placeholder address.
     firstAdminEmailRequired: firstAdminEmailRequired(),
+    // The web app accepts `#setup=<password>&device_request=<code>`: after the first admin's passkey is saved, the
+    // same tab approves that device instead of opening onboarding. Ficus Desktop sets up a local instance with it.
+    setupLinkDeviceRequest: true,
     // Whether POST /register/email could succeed for SOME address a stranger types.
     // This is the ONLY signup-policy signal exposed anonymously: the login page needs
     // it to decide whether to offer "Create account", and the allowed-domain list

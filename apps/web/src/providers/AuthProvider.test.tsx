@@ -79,6 +79,7 @@ describe('AuthProvider first-admin funnel', () => {
     refreshSession: () => Promise<void>
   }
   let seenPathname: string
+  let seenLocation = ''
 
   function Probe() {
     seen = useAuth()
@@ -92,7 +93,9 @@ describe('AuthProvider first-admin funnel', () => {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const { MemoryRouter, useLocation } = await import('react-router')
     function LocationProbe() {
-      seenPathname = useLocation().pathname
+      const location = useLocation()
+      seenPathname = location.pathname
+      seenLocation = location.pathname + location.search + location.hash
       return null
     }
     await act(async () => {
@@ -172,6 +175,24 @@ describe('AuthProvider first-admin funnel', () => {
       await seen.loginWithToken(true)
     })
 
+    expect(seenPathname).toBe('/onboarding')
+  })
+
+  test('a first admin from a setup link that carried a device request approves that device, once', async () => {
+    respond = serve({ ...baseStatus, mode: 'passkey', hasUsers: true, hasAdminUser: true }, { validSession: true })
+    await mount()
+    const { rememberFirstAdminDeviceRequest } = await import('../lib/firstAdminContinuation')
+    rememberFirstAdminDeviceRequest('CODE 1')
+
+    await act(async () => {
+      await seen.loginWithToken(true)
+    })
+    expect(seenLocation).toBe('/settings?section=devices#device_request=CODE%201')
+
+    // The request is used up: a later first registration in this tab goes to onboarding.
+    await act(async () => {
+      await seen.loginWithToken(true)
+    })
     expect(seenPathname).toBe('/onboarding')
   })
 

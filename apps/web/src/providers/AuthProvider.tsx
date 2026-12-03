@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router'
 import type { AuthStatus, AuthValidation } from '../api/auth'
 import { apiUrl, authFetch, clearStoredToken, getApiHost } from '../api/client'
 import { CSRF_HEADER } from '@ficus/shared/http-headers'
+import { takeFirstAdminDestination } from '../lib/firstAdminContinuation'
 
 interface AuthContextValue {
   /** Changes at every explicit session boundary, even when already signed in. */
@@ -255,7 +256,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(await readSession().catch(() => null))
       setIsAuthenticated(true)
       if (isFirstRegistration) {
-        navigate('/onboarding', { replace: true })
+        // Onboarding, unless the setup link carried a device to approve first (see firstAdminContinuation).
+        navigate(takeFirstAdminDestination(), { replace: true })
       }
     },
     [queryClient, refreshAuthStatus, readSession, navigate]
