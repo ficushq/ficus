@@ -85,7 +85,7 @@ const SNAPSHOTS: Record<string, ReviewChanges> = {
   truncated: changes({
     truncated: true,
     filesOmitted: 37,
-    totals: { files: 539, additions: 12000, deletions: 800 },
+    totals: { files: 40, additions: 12000, deletions: 800 },
     files: [
       { path: 'src/server/routes.ts', status: 'modified', additions: 1, deletions: 1, patch: 'included' },
       { path: 'src/generated/a.ts', status: 'modified', additions: 400, deletions: 0, patch: 'over-limit' },

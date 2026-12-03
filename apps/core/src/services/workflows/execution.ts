@@ -1255,8 +1255,12 @@ export async function finishFlow(id: string, version: number, identity: Identity
       // A flow that now needs a merge review gets it at once, with its changes.
       await ensureFlowDispatch(id)
       await ensureReviewChanges(id)
+      const recorded = (await WorkStream.mustFind(id)).metadata
+      const reviewed = await streamNeedsMergeReview(db, { squadId: stream.squadId, metadata: recorded }, run)
       throw new WorkflowError(
-        `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
+        reviewed
+          ? `${describeLocalMergeFallback(fallback)} A review of this stream's changes is open: commit all your work, do not merge, and end your turn. You are told when a person approves the exact commit to merge; read the updated delivery instructions with ficus workstream flow ${id}, then merge that commit and finish again.`
+          : `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
         409
       )
     }

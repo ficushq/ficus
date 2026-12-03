@@ -263,6 +263,41 @@ describe('finish enforces the approval', () => {
     expect(await deliveryWait(id)).toBeDefined()
   })
 
+  test('a never-resolved pull request flow converted at finish is told to wait for the review, not to merge', async () => {
+    const { id, version } = await readyStream()
+    // As if created before local merge existed: no fallback recorded yet, and the squad has no GitHub account.
+    await db
+      .update(workStreams)
+      .set({
+        metadata: { completion: { mode: 'pr-merge' }, git: { repository, branch: 'work/local', baseBranch: 'main' } },
+      })
+      .where(eq(workStreams.id, id))
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal).toMatchObject({ status: 409 })
+    expect(refusal.message).toContain('this squad has no GitHub account connected')
+    expect(refusal.message).toContain('A review of this stream')
+    expect(refusal.message).toContain('do not merge')
+    expect(refusal.message).not.toContain('merge locally')
+    expect(await deliveryWait(id)).toBeDefined()
+  })
+
+  test('a converted pr-auto-merge flow that the squad lets merge itself keeps the plain instruction', async () => {
+    await setPolicies({ allowAutoMerge: true })
+    const { id, version } = await readyStream('pr-auto-merge')
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          completion: { mode: 'pr-auto-merge' },
+          git: { repository, branch: 'work/local', baseBranch: 'main' },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    const refusal = await finishFlow(id, version, legacy).catch((error) => error)
+    expect(refusal.message).toContain('merge locally, then finish again')
+    expect(await deliveryWait(id)).toBeUndefined()
+  })
+
   test('not merged and no review: the refusal names the review and never says merge it first', async () => {
     const { id, version } = await readyStream()
     const refusal = await finishFlow(id, version, legacy).catch((error) => error)
