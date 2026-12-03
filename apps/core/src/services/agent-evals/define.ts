@@ -66,6 +66,11 @@ export interface ScenarioFlow {
   workNumber: number
   /** Adds the variant's delivery instructions for this mode as the `## Workflow delivery` section. */
   deliveryMode?: DeliveryMode
+  /**
+   * A reviewed local merge still waiting for a person: the variant's merge review guidance (when it
+   * has one) leads the delivery instructions, as Core puts it there before the merge procedure.
+   */
+  mergeReviewPending?: boolean
 }
 
 export interface AgentScenario {
