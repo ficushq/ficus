@@ -28,7 +28,7 @@ import { posix as path } from 'node:path'
 import { and, eq, or, sql } from 'drizzle-orm'
 import { db, squads, workStreams } from '../../db'
 import { createLogger } from '../../lib/infra/logger'
-import type { RepositoryExec, WorktreeOwnership } from './repository-setup'
+import { DELETE_CREATED_BRANCH, type RepositoryExec, type WorktreeOwnership } from './repository-setup'
 import { removeOwnedWorktree } from './worktree-cleanup-runtime'
 
 const log = createLogger('work-stream-create')
@@ -42,18 +42,6 @@ export interface ProvisioningRollback {
   branch: 'deleted' | 'retained' | 'pre-existing'
   reason: string
 }
-
-/**
- * Delete `refs/heads/<branch>` only if it is still at `base`, in one box command.
- * `git branch -D` refuses a branch checked out in any worktree; plumbing such as
- * `update-ref -d` would not. Prints one word: deleted, moved, missing or in-use.
- */
-const DELETE_CREATED_BRANCH = [
-  'repo=$1; branch=$2; base=$3',
-  'head=$(git -C "$repo" rev-parse --verify --quiet "refs/heads/$branch^{commit}") || { echo missing; exit 0; }',
-  '[ "$head" = "$base" ] || { echo moved; exit 0; }',
-  'if git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then echo deleted; else echo in-use; fi',
-].join('\n')
 
 const BRANCH_KEPT: Record<string, string> = {
   moved: 'Branch moved since this create made it',

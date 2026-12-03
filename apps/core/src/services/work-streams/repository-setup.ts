@@ -34,6 +34,18 @@ export const githubFetchCredentialConfig = [
   `credential.https://github.com.helper=!f() { if [ "$1" = get ]; then printf 'username=x-access-token\\npassword=%s\\n' "$${GITHUB_FETCH_TOKEN_ENV}"; fi; }; f`,
 ] as const
 
+/**
+ * Delete `refs/heads/<branch>` only if it is still at `base`, in one box command.
+ * `git branch -D` refuses a branch checked out in any worktree; plumbing such as
+ * `update-ref -d` would not. Prints one word: deleted, moved, missing or in-use.
+ */
+export const DELETE_CREATED_BRANCH = [
+  'repo=$1; branch=$2; base=$3',
+  'head=$(git -C "$repo" rev-parse --verify --quiet "refs/heads/$branch^{commit}") || { echo missing; exit 0; }',
+  '[ "$head" = "$base" ] || { echo moved; exit 0; }',
+  'if git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then echo deleted; else echo in-use; fi',
+].join('\n')
+
 /** Recognize resource identity, never credentials or an account selection. */
 export function codeHostFromRemote(remote: string): { integration: string; repository: string } | undefined {
   const match =
@@ -262,33 +274,59 @@ export async function prepareRepository(
     } finally {
       if (!branchExists && baseSource === 'remote') await git('update-ref', '-d', fetchedRef)
     }
-    if (recordOwnership) {
-      const gitDirectory = (
-        await physical((await exec(['git', '-C', target, 'rev-parse', '--path-format=absolute', '--git-dir'])).trim())
-      ).trim()
-      if (gitDirectory === common || !gitDirectory.startsWith(`${common}/worktrees/`))
-        throw new Error('Created worktree has unexpected Git storage; ownership not recorded')
-      const directoryIdentity = (
-        await exec([
-          'bun',
-          '-e',
-          'const s = require("node:fs").lstatSync(process.argv[1], {bigint:true}); if (!s.isDirectory() || s.isSymbolicLink()) process.exit(1); console.log(`${s.dev}:${s.ino}`)',
-          target,
-        ])
-      ).trim()
-      if (!/^\d+:\d+$/.test(directoryIdentity)) throw new Error('Could not identify created worktree')
-      await recordOwnership({
-        workspace: root,
-        repository: repo,
-        commonDirectory: common,
-        gitDirectory,
-        worktree: target,
-        directoryIdentity,
-        branch,
-        // The base the worktree was set up against: local merge verifies against this, not editable metadata.
-        baseBranch: base,
-        ...provisionedBase,
-      })
+    try {
+      if (recordOwnership) {
+        const gitDirectory = (
+          await physical((await exec(['git', '-C', target, 'rev-parse', '--path-format=absolute', '--git-dir'])).trim())
+        ).trim()
+        if (gitDirectory === common || !gitDirectory.startsWith(`${common}/worktrees/`))
+          throw new Error('Created worktree has unexpected Git storage; ownership not recorded')
+        const directoryIdentity = (
+          await exec([
+            'bun',
+            '-e',
+            'const s = require("node:fs").lstatSync(process.argv[1], {bigint:true}); if (!s.isDirectory() || s.isSymbolicLink()) process.exit(1); console.log(`${s.dev}:${s.ino}`)',
+            target,
+          ])
+        ).trim()
+        if (!/^\d+:\d+$/.test(directoryIdentity)) throw new Error('Could not identify created worktree')
+        await recordOwnership({
+          workspace: root,
+          repository: repo,
+          commonDirectory: common,
+          gitDirectory,
+          worktree: target,
+          directoryIdentity,
+          branch,
+          // The base the worktree was set up against: local merge verifies against this, not editable metadata.
+          baseBranch: base,
+          ...provisionedBase,
+        })
+      }
+    } catch (error) {
+      // No receipt was recorded, so nothing would ever clean up what this call just made. Like
+      // create-rollback.ts, only the stream-unique default path is removed: a caller-chosen path
+      // may have been adopted by a repeat of the same create. Best effort, and never instead of
+      // the setup's own error.
+      if (!input.worktree) {
+        try {
+          // Without --force: a tree that somehow gained changes is kept.
+          await git('worktree', 'remove', '--', target)
+          if (!branchExists && provisionedBase)
+            await exec([
+              'sh',
+              '-c',
+              DELETE_CREATED_BRANCH,
+              'ficus-setup-undo',
+              repo,
+              branch,
+              provisionedBase.baseCommit,
+            ])
+        } catch {
+          /* Left in place; the setup error below says what failed. */
+        }
+      }
+      throw error
     }
   }
   const priorGit = (metadata.git as Record<string, unknown> | undefined) ?? {}
