@@ -106,6 +106,14 @@ try {
     assert.ok((await box(search)).y > 0 && (await box(search)).y < 140, `${view}: search scrolled away`)
     await shot(`${view}-picker-open`)
     await keyboard(230)
+    // The picker refits on the next frame after the viewport resize, not inside the event, and a
+    // headless Chrome need not paint one between two Playwright calls. Wait for its own edge.
+    await page
+      .waitForFunction((el) => el.closest('[data-popover]')!.getBoundingClientRect().bottom <= 223, input)
+      .catch(async () => {
+        const { y, height } = await box(panel)
+        assert.fail(`${view}: picker did not refit the short viewport (bottom at ${Math.round(y + height)}px)`)
+      })
     const fieldBox = await box(search)
     assert.ok(fieldBox.y >= 8 && fieldBox.y + fieldBox.height < 230, `${view}: a short viewport clips search`)
     // The results must still show at least one whole row, measured from the real row rather than
@@ -114,7 +122,7 @@ try {
     const rowHeight = (await box(list.getByRole('option').first())).height
     assert.ok(
       shortList.height >= rowHeight && shortList.y + shortList.height < 230,
-      `${view}: a short viewport clips results (${Math.round(shortList.height)}px for ${Math.round(rowHeight)}px rows)`
+      `${view}: a short viewport clips results (${Math.round(shortList.height)}px tall from ${Math.round(shortList.y)}px, ${Math.round(rowHeight)}px rows)`
     )
     await keyboard(null)
     await page.waitForFunction((el) => el.closest('[data-popover]')!.getBoundingClientRect().top > 20, input)
