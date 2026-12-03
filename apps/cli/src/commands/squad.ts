@@ -880,14 +880,14 @@ export function registerSquadCommands(program: Command) {
     })
 
   squad
-    .command('get-meta <id> <key>')
-    .description('Get a metadata value from a squad using a dot path')
+    .command('get-meta <id> [key]')
+    .description('Get a metadata value from a squad using a dot path, or all of its metadata without one')
     .addHelpText('after', arrayHelp)
     .action(async (id, key) => {
       try {
-        parseMetadataPath(key)
+        if (key !== undefined) parseMetadataPath(key)
         const sq = await apiGet<Squad>(`/api/squads/${id}`)
-        const value = getMetadataValue(sq.metadata ?? {}, key)
+        const value = key === undefined ? (sq.metadata ?? {}) : getMetadataValue(sq.metadata ?? {}, key)
         output(isJsonMode() ? value : JSON.stringify(value, null, 2))
       } catch (error) {
         outputError(error as Error)

@@ -55,27 +55,43 @@ function unionOptions(schema: z.ZodType): readonly z.ZodType[] | undefined {
   return schema instanceof z.ZodUnion ? (schema.options as readonly z.ZodType[]) : undefined
 }
 
+/** One step down a path: whether the schema itself names `part`, and the schema for what is under it. */
+function descend(schema: z.ZodType | undefined, part: PropertyKey): { named: boolean; next: z.ZodType | undefined } {
+  const node = schema && unwrapZodSchema(schema)
+  if (typeof part === 'number')
+    return { named: true, next: node instanceof z.ZodArray ? (node.element as z.ZodType) : undefined }
+  const key = String(part)
+  const shape = node && objectShape(node)
+  const option = node && unionOptions(node)?.find((candidate) => objectShape(candidate)?.[key])
+  const field = shape?.[key] ?? (option && objectShape(option)?.[key])
+  if (field) return { named: true, next: field as z.ZodType }
+  return { named: false, next: node instanceof z.ZodRecord ? (node.valueType as z.ZodType) : undefined }
+}
+
+/**
+ * For each part of an issue path, whether the schema names it (a declared field, or a list
+ * index) rather than the input choosing it (a record key such as a participant ID, or an
+ * unknown field). Callers that must not echo input print only the named parts. Anything that
+ * is not a Zod schema names nothing.
+ */
+export function schemaNamedPathParts(schema: unknown, path: readonly PropertyKey[]): boolean[] {
+  let current = schema instanceof z.ZodType ? schema : undefined
+  return path.map((part) => {
+    const { named, next } = descend(current, part)
+    current = next
+    return named
+  })
+}
+
 /** `steps[1].outcomes.'approved'.next`: schema field names as-is, input-chosen keys quoted. */
 function describePath(schema: z.ZodType | undefined, path: Path): string {
   let text = ''
   for (const part of path) {
-    const node = schema && unwrapZodSchema(schema)
-    if (typeof part === 'number') {
-      text += `[${part}]`
-      schema = node instanceof z.ZodArray ? (node.element as z.ZodType) : undefined
-      continue
-    }
-    const key = String(part)
-    const shape = node && objectShape(node)
-    const option = node && unionOptions(node)?.find((candidate) => objectShape(candidate)?.[key])
-    const field = shape?.[key] ?? (option && objectShape(option)?.[key])
-    if (field) {
-      text += text ? `.${key}` : key
-      schema = field as z.ZodType
-    } else {
-      text += text ? `.'${key}'` : `'${key}'`
-      schema = node instanceof z.ZodRecord ? (node.valueType as z.ZodType) : undefined
-    }
+    const { named, next } = descend(schema, part)
+    schema = next
+    if (typeof part === 'number') text += `[${part}]`
+    else if (named) text += text ? `.${String(part)}` : String(part)
+    else text += text ? `.'${String(part)}'` : `'${String(part)}'`
   }
   return text
 }

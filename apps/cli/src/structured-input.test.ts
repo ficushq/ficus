@@ -90,6 +90,22 @@ describe('step validation errors', () => {
     expect(run).not.toThrow(/'approval'/)
   })
 
+  it('names every schema field in the path, not only the ones on a fixed list', () => {
+    const value = inline({ ...gate, output: 'x' })
+    ;(value.definition.routing as { delegation: string }).delegation = 'none'
+    expect(() => validateStructuredInput(workflowSourceSchema, value)).toThrow(
+      'definition.routing.delegation: value must be one of: disabled, allowed'
+    )
+  })
+
+  it('still hides keys the caller chose, such as a participant ID', () => {
+    const value = inline({ ...gate, output: 'x' })
+    ;(value.definition.participants as Record<string, unknown>).architect = { agentTypeId: 7 }
+    const run = () => validateStructuredInput(workflowSourceSchema, value)
+    expect(run).toThrow('definition.participants[key].agentTypeId: value must be text')
+    expect(run).not.toThrow(/architect/)
+  })
+
   it('describes other schema problems with allowed values instead of a bare code', () => {
     const value = inline({ ...gate, output: 'x' })
     ;(value.definition.routing as { mode: string }).mode = 'strict'

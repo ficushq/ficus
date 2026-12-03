@@ -973,6 +973,7 @@ ficus ws approve ws-123 -m "Approved. Follow-ups for a future stream: add rate-l
 ```bash
 ficus workstream set-meta <id> ledger.current.sequence 7
 ficus workstream get-meta <id> ledger.current.sequence
+ficus workstream get-meta <id>                          # all metadata
 ficus workstream unset-meta <id> ledger.current.sequence
 ```
 

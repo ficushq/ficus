@@ -2354,6 +2354,25 @@ describe('workstream CLI commands', () => {
       }
     })
 
+    it('prints all metadata when no key is given', async () => {
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({
+        id: 'stream-1',
+        metadata: { policies: { allowDirectMerge: true }, note: 'kept' },
+      })
+
+      await run(['workstream', 'get-meta', 'stream-1'])
+
+      expect(apiGet).toHaveBeenCalledWith('/api/workstreams/stream-1')
+      expect(outputError).not.toHaveBeenCalled()
+      expect(output).toHaveBeenCalledWith(
+        JSON.stringify({ policies: { allowDirectMerge: true }, note: 'kept' }, null, 2)
+      )
+      ;(output as ReturnType<typeof mock>).mockClear()
+      ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({ id: 'stream-1' })
+      await run(['workstream', 'get-meta', 'stream-1'])
+      expect(output).toHaveBeenCalledWith('{}')
+    })
+
     it('rejects missing or malformed metadata paths', async () => {
       ;(isJsonMode as ReturnType<typeof mock>).mockReturnValue(true)
       ;(apiGet as ReturnType<typeof mock>).mockResolvedValue({ id: 'stream-1', metadata: {} })

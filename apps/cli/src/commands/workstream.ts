@@ -1454,14 +1454,14 @@ only when a human actually answered elsewhere, never an inferred answer.
       }
     })
 
-  ws.command('get-meta <id> <key>')
-    .description('Get a metadata value from a work stream using a dot path')
+  ws.command('get-meta <id> [key]')
+    .description('Get a metadata value from a work stream using a dot path, or all of its metadata without one')
     .addHelpText('after', arrayHelp)
     .action(async (id, key) => {
       try {
-        parseMetadataPath(key)
+        if (key !== undefined) parseMetadataPath(key)
         const stream = await apiGet<WorkStream>(`/api/workstreams/${encodeURIComponent(id)}`)
-        const value = getMetadataValue(stream.metadata ?? {}, key)
+        const value = key === undefined ? (stream.metadata ?? {}) : getMetadataValue(stream.metadata ?? {}, key)
         output(isJsonMode() ? value : JSON.stringify(value, null, 2))
       } catch (error) {
         outputError(error as Error)
