@@ -141,7 +141,8 @@ export function SettingsNavigation({
             if (area === 'personal') selectArea(personal[0]?.id ?? 'account')
             else if (administration[0]?.items[0]) selectArea(administration[0].items[0].id)
           }}
-          className="mb-4 shrink-0"
+          // A search spans both areas, so above the keyboard the area tabs give their row to the results.
+          className={clsx('mb-4 shrink-0', search.trim() && '[[data-keyboard-viewport]_&]:hidden')}
         />
       )}
       <input
