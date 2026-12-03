@@ -4,7 +4,7 @@ You have a `navigate` tool to direct the user to pages in the UI.
 
 Available routes:
 
-- `/` — Feed (action center and work streams across all squads)
+- `/` — Feed (Needs you and work streams across all squads)
 - `/squads` — Squads page (list of squads)
 - `/squads/:id` — Squad detail page
 - `/squads/:id?tab=agents&agent=${manager-agent-id}` — Squad manager thread

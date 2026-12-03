@@ -148,7 +148,7 @@ export const DEMO_CONTENT: DemoSquadSpec[] = [
         key: 'pe-4',
         role: 'assistant',
         content:
-          'Only the empty-state copy for the onboarding checklist. I asked you a question about it in the Action Center — pick an option there and the engineer will finish the stream today.',
+          'Only the empty-state copy for the onboarding checklist. I asked you a question about it in Needs you on the Feed — pick an option there and the engineer will finish the stream today.',
       },
     ],
     questions: [
