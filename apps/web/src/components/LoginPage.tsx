@@ -7,13 +7,16 @@ import { PasskeyRecoveryRequest } from './auth/PasskeyRecoveryRequest'
 import { FicusLogo } from './FicusLogo'
 import { desktopInstance } from '../lib/desktop'
 import { CSRF_HEADER } from '@ficus/shared/http-headers'
+import { rememberFirstAdminDeviceRequest } from '../lib/firstAdminContinuation'
 
 // The managed-instance "Open instance" link
 // carries the tenant's bootstrap admin password as a URL FRAGMENT —
 // `#setup=<encoded password>` — never a query param: a query string is sent
 // to the server (access logs), kept in browser history, and can leak via
 // Referer to any third-party resource the page loads. A fragment is neither.
-const BOOTSTRAP_FRAGMENT_PATTERN = /^#setup=(.+)$/
+// An app setting the instance up for someone (Ficus Desktop) may add its own device request after the password,
+// `#setup=<password>&device_request=<code>`, so the new admin approves that device next (see firstAdminContinuation).
+const BOOTSTRAP_FRAGMENT_PATTERN = /^#setup=([^&]+)(?:&device_request=([^&]+))?$/
 
 type BootstrapFragment = { kind: 'none' } | { kind: 'invalid' } | { kind: 'password'; password: string }
 
@@ -23,7 +26,9 @@ function readBootstrapFragment(): BootstrapFragment {
   const match = BOOTSTRAP_FRAGMENT_PATTERN.exec(window.location.hash)
   if (!match) return { kind: 'none' }
   try {
-    return { kind: 'password', password: decodeURIComponent(match[1]!) }
+    const password = decodeURIComponent(match[1]!)
+    if (match[2]) rememberFirstAdminDeviceRequest(decodeURIComponent(match[2]))
+    return { kind: 'password', password }
   } catch {
     return { kind: 'invalid' }
   }
@@ -203,6 +208,20 @@ function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; depende
       }
     })()
   }, [needsBootstrapPassword, bootstrapFragment])
+
+  // An admin account whose passkey step never finished: users exist, but none holds a passkey, so the server is
+  // still in password mode. The setup link signs in with the password, and the app then shows "Finish creating your
+  // admin account" in place of this page. Once, like the first-admin auto-login above.
+  const finishesAdminSetup = !!authStatus && authStatus.hasUsers && authStatus.mode === 'password' && !isAuthenticated
+  const finishLoginRef = useRef(false)
+  useEffect(() => {
+    if (finishLoginRef.current || !finishesAdminSetup || bootstrapFragment.kind !== 'password') return
+    finishLoginRef.current = true
+    setLoading(true)
+    void login(bootstrapFragment.password)
+      .catch(() => setError("That sign-in link didn't work — enter the instance password below."))
+      .finally(() => setLoading(false))
+  }, [finishesAdminSetup, bootstrapFragment, login])
 
   if (authStatus && !authStatus.hasUsers) {
     return (
