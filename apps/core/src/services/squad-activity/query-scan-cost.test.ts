@@ -44,7 +44,11 @@ function planNodes(plan: any): any[] {
 }
 /** Blocks read through shared buffers and, for a temporary table, local ones. */
 function buffers(plan: any): number {
-  return plan['Shared Hit Blocks'] + plan['Shared Read Blocks'] + plan['Local Hit Blocks'] + plan['Local Read Blocks']
+  return plan['Shared Hit Blocks'] + plan['Shared Read Blocks'] + localBuffers(plan)
+}
+/** Blocks read through local buffers: only a temporary table, so only a shadow fixture. */
+function localBuffers(plan: any): number {
+  return plan['Local Hit Blocks'] + plan['Local Read Blocks']
 }
 async function withoutIndex(index: string, query: SQL, session: Session = db) {
   const rollback = new Error('restore index')
@@ -292,7 +296,13 @@ test('Active work last events probe each participant once instead of scanning it
   expect(probes).toHaveLength(1)
   expect(probes[0]['Actual Loops']).toBe(streams)
   expect(probes[0]['Actual Rows']).toBeLessThanOrEqual(1)
-  expect(buffers(plan)).toBeLessThan(streams * 6)
+  // Only the temporary squad_activity is read through local buffers, so this counts every activity
+  // block the query read, anywhere in the plan. Each probe descends the index to its participant's
+  // newest entry and checks that row's heap page (4 blocks measured, one more when the entry starts
+  // the next leaf); a probe that reads and sorts a participant's 600-row history reads about 600.
+  // The participant lookup reads the shared work_streams and workflow_bindings, whose size depends
+  // on what earlier tests left there, so it is not counted: 2,000 unrelated streams added 165 blocks.
+  expect(localBuffers(plan)).toBeLessThan(streams * 6)
 })
 
 /**
