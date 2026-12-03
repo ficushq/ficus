@@ -213,7 +213,10 @@ describe('the merge review opens at completion-ready', () => {
     expect((await evaluatePendingAction({ type: 'user', userId: outsider.id }, action, context)).canRespond).toBe(false)
     const run = (await getFlow(id))!
     const stream = await WorkStream.mustFind(id)
-    expect(classifyDeliveryPresentation(run.state, stream.metadata, [], {})).toMatchObject({ kind: 'approval' })
+    expect(classifyDeliveryPresentation(run.state, stream.metadata, [], {})).toEqual({
+      kind: 'approval',
+      mergeReview: true,
+    })
     expect(classifyDeliveryPresentation(run.state, { completion: { mode: 'pr-merge' } }, [], {})?.kind).not.toBe(
       'approval'
     )
@@ -545,6 +548,29 @@ describe('changes requested and reopening', () => {
       .where(and(eq(workStreamWaits.workStreamId, id), eq(workStreamWaits.resolution, 'sent_back')))
     expect(sentBack?.resolutionNote).toBe('Rename the file')
     expect((await getFlow(id))!.state.status).toBe('running')
+  })
+
+  test('an agent refused rework while the merge review is open is told that its reviewers may request changes', async () => {
+    const { id, version } = await readyStream()
+    const run = (await getFlow(id))!
+    const reviewAttempt = run.state.attempts.at(-1)!
+    // The builder owns neither the review attempt nor delivery, so it may not send the work back.
+    const builder = run.attemptAgents[String(run.state.attempts[0]!.id)]!
+    expect(builder).not.toBe(run.attemptAgents[String(reviewAttempt.id)])
+    await expect(
+      advanceFlow(
+        id,
+        { expectedVersion: version, attemptId: reviewAttempt.id, action: 'rework', feedback: 'Rename the file' },
+        randomUUID(),
+        { type: 'agent', agentId: builder, squadId }
+      )
+    ).rejects.toMatchObject({
+      status: 403,
+      message: expect.stringContaining(
+        'a delivery approver while final delivery approval is open, a reviewer of this work stream while its merge review is open (an assigned reviewer when it has any), or a flow manager can request rework.'
+      ),
+    })
+    expect((await getFlow(id))!.version).toBe(version)
   })
 
   test('rework and reopening supersede an approval', async () => {
