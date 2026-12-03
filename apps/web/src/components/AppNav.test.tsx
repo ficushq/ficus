@@ -105,9 +105,9 @@ describe('MobileBottomNav rendering', () => {
     const header = renderWithProviders(<AppHeader usePendingActions={useLoadingActions} />)
     const mobile = renderWithProviders(<MobileBottomNav usePendingActions={useLoadingActions} />)
 
-    expect(header).not.toContain('Action Center loading')
+    expect(header).not.toContain('Needs you loading')
     expect(header).not.toContain('>…</span>')
-    expect(mobile).not.toContain('Action Center loading')
+    expect(mobile).not.toContain('Needs you loading')
     expect(mobile).not.toContain('>…</span>')
   })
 
@@ -116,9 +116,9 @@ describe('MobileBottomNav rendering', () => {
     const header = renderWithProviders(<AppHeader usePendingActions={useRefreshingActions} />)
     const mobile = renderWithProviders(<MobileBottomNav usePendingActions={useRefreshingActions} />)
 
-    expect(header).not.toContain('Action Center loading')
+    expect(header).not.toContain('Needs you loading')
     expect(header).not.toContain('>…</span>')
-    expect(mobile).not.toContain('Action Center loading')
+    expect(mobile).not.toContain('Needs you loading')
     expect(mobile).not.toContain('>…</span>')
   })
 
@@ -129,10 +129,10 @@ describe('MobileBottomNav rendering', () => {
   })
 
   test('keeps Feed active for an exact action deep link on desktop and mobile', () => {
-    const path = '/actions/workstream-review%3Aws-1%3Await-1'
+    const path = '/?action=workstream-review%3Aws-1%3Await-1'
     const header = renderWithProviders(<AppHeader usePendingActions={useFixturePendingActions} />, path)
     const mobile = renderWithProviders(<MobileBottomNav usePendingActions={useFixturePendingActions} />, path)
-    expect(header).toMatch(/<a class="[^"]*text-accent-light[^"]*" href="\/"[^>]*>Feed/)
+    expect(header).toMatch(/<a [^>]*class="[^"]*text-accent-light[^"]*" href="\/"[^>]*>Feed/)
     expect(mobile).toContain('text-accent-light')
   })
 
@@ -142,9 +142,9 @@ describe('MobileBottomNav rendering', () => {
     const header = renderWithProviders(<AppHeader usePendingActions={useFailedActions} />)
     const mobile = renderWithProviders(<MobileBottomNav usePendingActions={useFailedActions} />)
 
-    expect(header).toContain('aria-label="Action Center unavailable"')
+    expect(header).toContain('aria-label="Needs you unavailable"')
     expect(header).toContain('>!</span>')
-    expect(mobile).toContain('aria-label="Action Center unavailable"')
+    expect(mobile).toContain('aria-label="Needs you unavailable"')
     expect(mobile).toContain('>!</span>')
   })
 

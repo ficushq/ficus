@@ -124,10 +124,9 @@ before it `EntityReferencePreview`'s), with no positioning dependency:
 - A trigger hidden by a breakpoint closes its popover (`anchor`), except a non-dismissible one, which
   stays at its last placement.
 
-Header dropdowns (the inbox popup and the Action Center) are `Panel`s placed against the viewport's
-top-right corner rather than their trigger, with `HEADER_DROPDOWN_PLACEMENT` (`components/headerDropdown.ts`):
-the inbox also opens from its `I` shortcut while its nav button is hidden, and the Action Center has no
-button. A `Popover` whose `anchor` ref is empty hangs from that corner, `gap` below it and `alignOffset` in
+The header dropdown (the inbox popup) is a `Panel` placed against the viewport's top-right corner rather
+than its trigger, with `HEADER_DROPDOWN_PLACEMENT` (`components/headerDropdown.ts`): the inbox also opens
+from its `I` shortcut while its nav button is hidden. A `Popover` whose `anchor` ref is empty hangs from that corner, `gap` below it and `alignOffset` in
 from it.
 
 ## Portal, layers and animation

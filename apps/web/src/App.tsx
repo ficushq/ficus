@@ -25,7 +25,7 @@ import { InboxPopup } from './components/InboxPopup'
 import { InboxPopupProvider } from './components/InboxPopupProvider'
 import { FloatingWindowsProvider } from './components/FloatingWindows'
 import { WorkflowReviewDeepLink, WorkflowReviewRoute } from './components/WorkflowReviewModal'
-import { ActionsPage } from './components/ActionsPage'
+import { ActionsRedirect } from './components/ActionsRedirect'
 import { InboxPage } from './components/InboxPage'
 import { SchedulesPage } from './components/SchedulesPage'
 import { VoiceWorkspacePage } from './components/VoiceWorkspacePage'
@@ -166,8 +166,9 @@ export default function App() {
                 <Route path="/squads/:squadId/manager" element={<SquadManagerChatPage />} />
                 <Route path="/squads/:squadId/consultant" element={<SquadConsultantChatPage />} />
                 <Route path="/squads/:squadId/:tab?" element={<SquadDetailPage />} />
-                <Route path="/actions" element={<ActionsPage />} />
-                <Route path="/actions/:actionId" element={<ActionsPage />} />
+                {/* The retired Action Center page: pending actions are the Feed's Needs you. */}
+                <Route path="/actions" element={<ActionsRedirect />} />
+                <Route path="/actions/:actionId" element={<ActionsRedirect />} />
                 <Route path="/work-streams/:workStreamId/review" element={<WorkflowReviewRoute />} />
                 <Route path="/inbox" element={<InboxPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
@@ -182,9 +183,6 @@ export default function App() {
           </div>
 
           <MobileBottomNav />
-
-          {/* Action Center panel */}
-          {/* <ActionCenter /> */}
 
           {/* Inbox popup - triggered from header (desktop) */}
           <InboxPopup />

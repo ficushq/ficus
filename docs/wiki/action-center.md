@@ -111,11 +111,12 @@ Concurrent waits are not interchangeable. Exact stale or contradictory targets d
 
 Mounted web surfaces are:
 
-- `/feed`, through `FeedPage` and `ActionCenterContent`;
-- `/actions` and `/actions/:encodedActionId`, through `ActionsPage`;
+- the Feed's Needs you (`/`), through `FeedPage` and `ActionCenterContent`;
 - the desktop and bottom-navigation badge in `AppNav`.
 
-An exact action ID focuses the exact card. A structured `waitId` is passed into work-stream detail and never falls back to a sibling wait.
+There is no separate Action Center page. Every web link to one pending action (in-app notices, inbox messages, push notifications and the farm) opens the Feed with `?action=<encoded action ID>` (`feedActionPath` in `apps/web/src/lib/feedActionPath.ts`). The retired `/actions` and `/actions/:encodedActionId` routes only redirect there (`ActionsRedirect`), so older links keep working.
+
+An exact action ID focuses the exact card: Needs you reopens if it was collapsed, and the card expands, scrolls into view and is highlighted. When the Feed's squad filter would hide the focused card, the filter is kept and that card alone is shown anyway. A focused ID that is no longer pending focuses nothing and the Feed shows normally. A structured `waitId` is passed into work-stream detail and never falls back to a sibling wait.
 
 ### Expo
 

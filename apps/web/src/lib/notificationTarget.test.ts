@@ -31,12 +31,18 @@ test('external or malformed destinations fall back to the app root on the base p
   expect(resolveNotificationTarget({}, 'https://ficus.example', '/')).toBe('/')
 })
 
-test('exact Action Center targets still take precedence over a generic URL', () => {
+test('an exact pending action, focused in the Feed, still takes precedence over a generic URL', () => {
   expect(
     resolveNotificationTarget(
       { url: 'https://ficus.example/inbox', actionId: 'workstream-blocked:ws1:wait1' },
       'https://ficus.example',
       '/'
     )
-  ).toBe('/actions/workstream-blocked%3Aws1%3Await1')
+  ).toBe('/?action=workstream-blocked%3Aws1%3Await1')
+})
+
+test('the focused Feed link keeps a deployment base path', () => {
+  expect(resolveNotificationTarget({ actionId: 'agent-question:q1' }, 'https://home.example', '/ficus/')).toBe(
+    '/ficus/?action=agent-question%3Aq1'
+  )
 })

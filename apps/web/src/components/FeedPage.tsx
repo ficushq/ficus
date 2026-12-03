@@ -1,5 +1,6 @@
 import { FeedVisitSummary } from './FeedVisitSummary'
-import { type ComponentProps, type ComponentType, useCallback, useState } from 'react'
+import { type ComponentProps, type ComponentType, useCallback, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router'
 import { useQueryClient } from '../reactQueryHooks'
 import { WorkStreamListAll } from './WorkStreamListAll'
 import { ActionCenterContent } from './ActionCenterContent'
@@ -13,16 +14,24 @@ import { FEED_DISCLOSURE_CHEVRON_CLASS, FEED_DISCLOSURE_HEADER_CLASS } from './f
 import { useURLStringArrayState } from '../hooks/useURLState'
 import { filterPendingActionsBySquads } from '../lib/pendingActionSquads'
 import { useAdjustOnChange } from '../hooks/useAdjustOnChange'
+import { FEED_ACTION_PARAM } from '../lib/feedActionPath'
 
 /** The Feed's squad filter, shared through the `squad` URL param with the work stream list's Filters menu. */
 function useFeedSquadFilters(): string[] {
   return useURLStringArrayState('squad')[0]
 }
 
+/** The Needs-you item a link opened (`?action=<id>`, see `feedActionPath`), if any. */
+function useFeedFocusedActionId(): string | undefined {
+  const [searchParams] = useSearchParams()
+  return searchParams.get(FEED_ACTION_PARAM) || undefined
+}
+
 interface FeedPageDependencies {
   FeedVisitSummary: typeof FeedVisitSummary
   usePendingActions: typeof usePendingActions
   useSquadFilters: () => string[]
+  useFocusedActionId: () => string | undefined
   WorkStreamListAll: ComponentType<ComponentProps<typeof WorkStreamListAll>>
   ActionCenterContent: ComponentType<ComponentProps<typeof ActionCenterContent>>
 }
@@ -36,6 +45,7 @@ export function FeedPage({ dependencies = {} }: FeedPageProps) {
     FeedVisitSummary: VisitSummary = FeedVisitSummary,
     usePendingActions: usePendingActionsHook = usePendingActions,
     useSquadFilters = useFeedSquadFilters,
+    useFocusedActionId = useFeedFocusedActionId,
     WorkStreamListAll: WorkStreamList = WorkStreamListAll,
     ActionCenterContent: ActionCenter = ActionCenterContent,
   } = dependencies
@@ -45,27 +55,45 @@ export function FeedPage({ dependencies = {} }: FeedPageProps) {
   const { actions: allActions, status: actionsStatus } = pendingActionsPresentation(pendingQuery)
   // The squad filter is display-only: every section shows the selected squads' share of the same data.
   const squadFilters = useSquadFilters()
-  const actions = filterPendingActionsBySquads(allActions, squadFilters)
+  const inSelectedSquads = filterPendingActionsBySquads(allActions, squadFilters)
+  // A link to one item (`?action=<id>`) focuses it: its card opens, scrolls into view and is highlighted.
+  // When the squad filter would hide it, the filter is kept as the user set it and the item alone is shown
+  // anyway, in its usual place. A focused id that is no longer pending focuses nothing.
+  const focusActionId = useFocusedActionId()
+  const focusedBypassesFilter =
+    focusActionId !== undefined &&
+    !inSelectedSquads.some((action) => action.id === focusActionId) &&
+    allActions.some((action) => action.id === focusActionId)
+  const actions = focusedBypassesFilter
+    ? allActions.filter((action) => action.id === focusActionId || inSelectedSquads.includes(action))
+    : inSelectedSquads
+  const focusedIsShown = focusActionId !== undefined && actions.some((action) => action.id === focusActionId)
   const hiddenByFilter = allActions.length > actions.length
   const { error, refetch } = pendingQuery
   const actionsLoading = actionsStatus === 'loading'
   const actionsError = actionsStatus === 'error'
   // Needs you shows a disabled header while it is empty, so its list mounts when the first item
   // arrives. That item arrived live (and is highlighted) only when the loaded list was empty under
-  // the same squad filter just before: not on first load, and not because the filter changed.
-  const squadFilterKey = JSON.stringify(squadFilters)
+  // the same view just before: not on first load, and not because the filter (or a focused item
+  // shown past it) changed.
+  const viewKey = JSON.stringify(focusedBypassesFilter ? [squadFilters, focusActionId] : squadFilters)
   const hasActions = actions.length > 0
   const [firstActionArrivedLive, setFirstActionArrivedLive] = useState(false)
-  useAdjustOnChange([actionsStatus, hasActions, squadFilterKey] as const, (previous) => {
-    const [previousStatus, previouslyHadActions, previousFilterKey] = previous ?? []
+  useAdjustOnChange([actionsStatus, hasActions, viewKey] as const, (previous) => {
+    const [previousStatus, previouslyHadActions, previousViewKey] = previous ?? []
     setFirstActionArrivedLive(
       previousStatus === 'ready' &&
         previouslyHadActions === false &&
-        previousFilterKey === squadFilterKey &&
+        previousViewKey === viewKey &&
         actionsStatus === 'ready' &&
         hasActions
     )
   })
+  // Opening an item reopens Needs you if it was collapsed, before the card scrolls itself into view.
+  const needsYouRef = useRef<HTMLDetailsElement>(null)
+  useEffect(() => {
+    if (focusedIsShown && needsYouRef.current) needsYouRef.current.open = true
+  }, [focusActionId, focusedIsShown])
 
   const refreshFeed = useCallback(async () => {
     await Promise.all([
@@ -84,7 +112,7 @@ export function FeedPage({ dependencies = {} }: FeedPageProps) {
       <VisitSummary squadIds={squadFilters} />
 
       {actionsError || actions.length > 0 ? (
-        <details open className="mb-4 group">
+        <details ref={needsYouRef} open className="mb-4 group">
           <summary
             className={clsx(
               'ficus-button ficus-button-ghost flex cursor-pointer list-none items-center gap-2 py-2 text-left marker:hidden [&::-webkit-details-marker]:hidden',
@@ -113,7 +141,8 @@ export function FeedPage({ dependencies = {} }: FeedPageProps) {
               error={error}
               onRetry={() => void refetch()}
               showSectionCounts={false}
-              liveMotionKey={squadFilterKey}
+              focusActionId={focusedIsShown ? focusActionId : undefined}
+              liveMotionKey={viewKey}
               liveMotionArrived={firstActionArrivedLive}
             />
           </div>

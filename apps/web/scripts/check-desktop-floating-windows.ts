@@ -1,7 +1,7 @@
 /** DB-free Chromium layout regression for Ficus Desktop's inset title bar, not native macOS verification.
  * Floating agent chat windows, the assistant window and dialogs must keep out of the band where macOS
  * draws the window buttons, while windowed; fullscreen and browsers keep the whole screen. Dialogs and the
- * header dropdowns (the inbox and the Action Center) must draw over open floating windows and the Assistant,
+ * header dropdown (the inbox) must draw over open floating windows and the Assistant,
  * in browsers and in Desktop.
  * CHROMIUM_PATH=/path/to/chromium bun apps/web/scripts/check-desktop-floating-windows.ts
  * SCREENSHOT_DIR optionally saves the Desktop, fullscreen and browser views.
@@ -255,12 +255,6 @@ try {
       panel: () => page.locator('#inbox-popup[data-state="open"]'),
       shot: 'inbox',
     },
-    {
-      name: 'Action Center',
-      event: 'open-action-center',
-      panel: () => page.locator('[role="dialog"][aria-label="Action Center"][data-state="open"]'),
-      shot: 'action-center',
-    },
   ]
   const dropdownsOnTop = async (view: string) => {
     for (const { name, event, panel, shot } of DROPDOWNS) {
@@ -338,7 +332,7 @@ try {
 
   assert.deepEqual(errors, [])
   console.log(
-    'PASS Desktop floating windows: saved and snapped windows, the assistant and dialogs stay below the inset title bar; drag preview, picker and drag stay below it; fullscreen and browsers use the whole screen; the template diff, field diff and upload conflict dialogs and the inbox and Action Center dropdowns draw over open windows and the Assistant in browsers and Desktop, and a press on the Assistant closes the dropdowns. Native macOS window buttons are not tested.'
+    'PASS Desktop floating windows: saved and snapped windows, the assistant and dialogs stay below the inset title bar; drag preview, picker and drag stay below it; fullscreen and browsers use the whole screen; the template diff, field diff and upload conflict dialogs and the inbox dropdown draw over open windows and the Assistant in browsers and Desktop, and a press on the Assistant closes the dropdown. Native macOS window buttons are not tested.'
   )
 } finally {
   await browser?.close()
