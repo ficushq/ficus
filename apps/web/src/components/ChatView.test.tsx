@@ -1,5 +1,5 @@
 import { PermissionsProvider } from '../hooks/usePermissions'
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
 import { acquireDomHarness } from '../test/domHarness'
 import { restPointerOn } from '../test/hoverTimer'
 import { expectHoverMenuContract } from '../test/hoverMenuContract'
@@ -1264,10 +1264,15 @@ describe('ChatView monitor-source and sender label', () => {
 })
 
 describe('ChatView timestamps', () => {
-  const base = new Date()
-  base.setHours(12, 0, 0, 0)
+  // ChatView labels day dividers against its own `new Date()` at render, so the
+  // fixtures and that render must share one clock: pin it to a fixed local noon
+  // instead of reading the real time, which can cross midnight mid-test.
+  const NOW = new Date(2026, 8, 29, 12, 0, 0)
   const at = (minutes: number, dayOffset = 0) =>
-    new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, 12, minutes, 10)
+    new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() + dayOffset, 12, minutes, 10)
+
+  beforeEach(() => setSystemTime(NOW))
+  afterEach(() => setSystemTime())
 
   function timed(message: Message, date: Date): Message {
     return { ...message, createdAt: date.toISOString() } as Message
