@@ -12,7 +12,18 @@ export class ChangeRequestCommitUnprovenError extends Error {}
  * commits, or commits the stream's branch does not have, is refused.
  *
  * The repository, branch, worktree and base commit come from the ownership receipt when there is
- * one (the caller decides), exactly as the local merge proof does.
+ * one (the caller decides), exactly as the local merge proof does. Without a receipt they come from
+ * editable metadata, so both the repository and the worktree must resolve (symlinks included)
+ * inside the squad workspace; otherwise the HEAD of any checkout on the box could pass as the
+ * stream's head.
+ *
+ * The first-parent rule assumes the stream's branch was never rebased onto a newer base. After
+ * such a rebase, `<baseCommit>..<head>` also walks the base branch's first-parent commits made
+ * since the stream started. That is accepted on purpose: GitHub's merge, squash and rebase
+ * strategies all create new commits on the base branch, so none of those commits is ever another
+ * pull request's head. Only a repository whose base branch receives fast-forward pushes of other
+ * branches could have a pull request whose head is such a commit; tightening this would need the
+ * base branch's history at the time the stream started, which local git does not keep reliably.
  */
 export async function verifyChangeRequestCommit(
   exec: RepositoryExec,
@@ -47,7 +58,19 @@ export async function verifyChangeRequestCommit(
   } catch {
     return refuse(`${mismatch}, and the stream's repository ${input.repository} is not available to compare commits`)
   }
-  if (repo !== root && !repo.startsWith(`${root}/`)) refuse('The recorded repository is outside the squad workspace')
+  const inside = (dir: string) => dir === root || dir.startsWith(`${root}/`)
+  if (!inside(repo)) refuse('The recorded repository is outside the squad workspace')
+  // A worktree that no longer exists is skipped (the branch may still prove the head); one that
+  // exists outside the workspace is refused, never read.
+  let worktree: string | undefined
+  if (input.worktree) {
+    try {
+      worktree = await physical(input.worktree)
+    } catch {
+      worktree = undefined
+    }
+    if (worktree && !inside(worktree)) refuse('The recorded worktree is outside the squad workspace')
+  }
   const read = async (args: string[]) => {
     try {
       const out = (await exec(args)).trim()
@@ -69,8 +92,8 @@ export async function verifyChangeRequestCommit(
     ])
     if (branchHead) heads.add(branchHead)
   }
-  if (input.worktree) {
-    const worktreeHead = await read(['git', '-C', input.worktree, 'rev-parse', '--verify', 'HEAD^{commit}'])
+  if (worktree) {
+    const worktreeHead = await read(['git', '-C', worktree, 'rev-parse', '--verify', 'HEAD^{commit}'])
     if (worktreeHead) heads.add(worktreeHead)
   }
   if (!heads.size) return refuse(`${mismatch}, and the stream's branch no longer exists locally to compare commits`)

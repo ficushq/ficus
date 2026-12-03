@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { RepositoryExec } from '../work-streams/repository-setup'
@@ -32,7 +32,7 @@ async function commit(file: string, content: string) {
   await git('commit', '-qm', file)
   return git('rev-parse', 'HEAD')
 }
-const verify = (headSha: string | undefined, extra: { baseCommit?: string; branch?: string } = {}) =>
+const verify = (headSha: string | undefined, extra: { baseCommit?: string; branch?: string; worktree?: string } = {}) =>
   verifyChangeRequestCommit(exec, {
     workspace: root,
     repository: repo,
@@ -122,4 +122,51 @@ test('a repository outside the squad workspace is refused', async () => {
   } finally {
     await rm(workspace, { recursive: true, force: true })
   }
+})
+
+test('a worktree inside the squad workspace proves the head even when the branch is gone, and a missing one is skipped', async () => {
+  const head = await commit('feature', 'one\n')
+  const worktree = join(root, 'worktree')
+  await git('worktree', 'add', '-q', '--detach', worktree, head)
+  expect(await verify(head, { branch: 'gone', worktree })).toEqual({ streamHead: head, relation: 'head' })
+  // A worktree that no longer exists is skipped; the branch still proves the head.
+  expect(await verify(head, { worktree: join(root, 'removed') })).toEqual({ streamHead: head, relation: 'head' })
+})
+
+test('a worktree outside the squad workspace is refused, even through a symlink', async () => {
+  const head = await commit('feature', 'one\n')
+  // A checkout elsewhere on the box whose HEAD is the pull request's head commit.
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'ficus-change-request-outside-')))
+  try {
+    const worktree = join(outside, 'checkout')
+    await git('worktree', 'add', '-q', '--detach', worktree, head)
+    await expect(verify(head, { branch: 'gone', worktree })).rejects.toThrow(
+      'The recorded worktree is outside the squad workspace'
+    )
+    // Refused even when the branch alone would have proven the head.
+    await expect(verify(head, { worktree })).rejects.toThrow('The recorded worktree is outside the squad workspace')
+    const link = join(root, 'link')
+    await symlink(worktree, link)
+    await expect(verify(head, { branch: 'gone', worktree: link })).rejects.toThrow(
+      'The recorded worktree is outside the squad workspace'
+    )
+  } finally {
+    await rm(outside, { recursive: true, force: true })
+  }
+})
+
+test("after a rebase onto a newer base, the base branch's first-parent commits since the stream started are accepted", async () => {
+  // Pins the documented assumption: the first-parent walk from the recorded base commit cannot
+  // tell the stream's own commits from base branch commits the branch was rebased onto. GitHub's
+  // merge strategies never make those commits another pull request's head.
+  const original = await commit('mine', 'one\n')
+  await git('checkout', '-q', 'main')
+  const newer = await commit('upstream', 'x\n')
+  await git('checkout', '-q', 'work/s')
+  await git('rebase', '-q', 'main')
+  const head = await git('rev-parse', 'HEAD')
+  expect(head).not.toBe(original)
+  expect(await verify(newer)).toEqual({ streamHead: head, relation: 'ancestor' })
+  // The stream's commit from before the rebase is no longer on its history and is refused.
+  await expect(verify(original)).rejects.toThrow("cannot be proven to be this stream's work")
 })
