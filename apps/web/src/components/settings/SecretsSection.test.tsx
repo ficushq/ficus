@@ -26,6 +26,8 @@ function render({
   exeBacked,
   permissions = ['secrets:write'],
   github = null,
+  fallback = { gitUserName: 'Ficus', gitUserEmail: 'ficus@noreply.ficus.sh' },
+  local = null,
   scope = 'git',
 }: {
   scope?: 'git' | 'machines'
@@ -35,9 +37,11 @@ function render({
   exeBacked?: boolean
   permissions?: string[]
   github?: { login: string; gitUserName: string; gitUserEmail: string } | null
+  fallback?: { gitUserName: string; gitUserEmail: string }
+  local?: { gitUserName?: string; gitUserEmail?: string } | null
 }): string {
   const qc = new QueryClient()
-  qc.setQueryData(integrationQueryKeys.gitAuthorDefaults(), { github })
+  qc.setQueryData(integrationQueryKeys.gitAuthorDefaults(), { github, fallback, local })
   qc.setQueryData(queryKeys.secrets.list(), { secrets, managedKeys, managed, exeBacked })
   qc.setQueryData(queryKeys.auth.permissions(undefined), { permissions })
   return renderToStaticMarkup(
@@ -210,20 +214,58 @@ test('deployment tokens are managed in integration cards, not the Secrets & Keys
   expect(SECRET_REGISTRY.filter((entry) => entry.key.startsWith('DEPLOY_'))).toHaveLength(0)
 })
 
-test('Git author rows show inherited GitHub identity and identify saved overrides', () => {
+test('Git author rows say the connected GitHub account is used, and that a saved value is not', () => {
   const github = {
     login: 'test-user',
     gitUserName: 'Test User',
     gitUserEmail: '123+test-user@users.noreply.github.com',
   }
-  const inherited = render({ github })
-  expect(row(inherited, 'Git Author Name')).toContain('GitHub default (@test-user)')
-  expect(row(inherited, 'Git Author Name')).toContain('Test User')
-  expect(row(inherited, 'Git Author Email')).toContain(github.gitUserEmail)
-  expect(row(inherited, 'Git Author Name')).toContain('Used automatically')
-  const overridden = render({
+  const connected = render({ github })
+  expect(row(connected, 'Git Author Name')).toContain('GitHub account (@test-user)')
+  expect(row(connected, 'Git Author Name')).toContain('Test User')
+  expect(row(connected, 'Git Author Email')).toContain(github.gitUserEmail)
+  expect(row(connected, 'Git Author Name')).toContain('while this account is connected')
+  expect(connected).toContain('Commits use the connected GitHub account (@test-user)')
+  const alsoSet = render({
     github,
     secrets: [{ key: 'GIT_USER_NAME', isSet: true, updatedAt: null, updatedBy: null }],
   })
-  expect(row(overridden, 'Git Author Name')).toContain('Clear the override to use this default')
+  expect(row(alsoSet, 'Git Author Name')).toContain('Set, not used')
+  expect(row(alsoSet, 'Git Author Name')).toContain('applies only without one')
+  expect(alsoSet).not.toContain('Override')
+})
+
+test('without a GitHub account an empty Git author row shows the Ficus default it will use', () => {
+  const empty = render({})
+  expect(row(empty, 'Git Author Name')).toContain('Ficus default')
+  expect(row(empty, 'Git Author Name')).toContain('>Ficus<')
+  expect(row(empty, 'Git Author Email')).toContain('ficus@noreply.ficus.sh')
+  expect(empty).not.toContain('Not set')
+  expect(empty).not.toContain('Commits use the connected GitHub account')
+  const saved = render({ secrets: [{ key: 'GIT_USER_NAME', isSet: true, updatedAt: null, updatedBy: null }] })
+  expect(row(saved, 'Git Author Name')).not.toContain('Ficus default')
+})
+
+test('the Ficus default button is offered everywhere, this computer’s git config only on the host runtime', () => {
+  const elsewhere = render({})
+  expect(elsewhere).toContain('Use Ficus default')
+  expect(elsewhere).toContain('Ficus &lt;ficus@noreply.ficus.sh&gt;')
+  expect(elsewhere).not.toContain('git config')
+  // Nothing saved: there is nothing to reset.
+  expect(elsewhere).toMatch(/<button[^>]*disabled=""[^>]*>Use Ficus default/)
+
+  const host = render({
+    local: { gitUserName: 'Real Person', gitUserEmail: 'real@example.com' },
+    secrets: [{ key: 'GIT_USER_NAME', isSet: true, updatedAt: null, updatedBy: null }],
+  })
+  expect(host).toContain('Use this computer’s git config')
+  expect(host).toContain('Real Person &lt;real@example.com&gt;')
+  expect(host).not.toMatch(/<button[^>]*disabled=""[^>]*>Use Ficus default/)
+
+  const noIdentity = render({ local: {} })
+  expect(noIdentity).toContain('no git author is configured')
+  expect(noIdentity).toMatch(/<button[^>]*disabled=""[^>]*>Use this computer’s git config/)
+
+  const readOnly = render({ local: { gitUserName: 'Real Person' }, permissions: [] })
+  expect(readOnly).toMatch(/<button[^>]*disabled=""[^>]*>Use this computer’s git config/)
 })
