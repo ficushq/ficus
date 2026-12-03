@@ -44,6 +44,27 @@ test('policy, binding and tracking determine setup versus external, not PR exist
   expect(classifyDeliveryPresentation(run('review-approval'), {}, [])).toEqual({ kind: 'approval' })
   expect(classifyDeliveryPresentation({ ...run(), status: 'running' }, metadata, [])).toBeUndefined()
 })
+test('a merge review is an approval marked as a merge review; review-approval and an allowed auto-merge are not', () => {
+  const fallback = (from: 'pr-merge' | 'pr-auto-merge') => ({
+    completion: {
+      mode: 'local-merge',
+      localMergeFallback: { from, reason: 'no-github-connection', resolvedAt: '2026-12-03T00:00:00.000Z' },
+    },
+  })
+  expect(classifyDeliveryPresentation(run('pr-merge'), fallback('pr-merge'), [])).toEqual({
+    kind: 'approval',
+    mergeReview: true,
+  })
+  expect(classifyDeliveryPresentation(run('pr-auto-merge'), fallback('pr-auto-merge'), [], {})).toEqual({
+    kind: 'approval',
+    mergeReview: true,
+  })
+  // The squad lets the flow merge itself: no person reviews, so nothing is presented.
+  expect(
+    classifyDeliveryPresentation(run('pr-auto-merge'), fallback('pr-auto-merge'), [], { allowAutoMerge: true })
+  ).toBeUndefined()
+  expect(classifyDeliveryPresentation(run('review-approval'), {}, [])).toEqual({ kind: 'approval' })
+})
 test('only positive current-head provider facts identify a human gate', () => {
   expect(
     classifyDeliveryPresentation(run(), metadata, [event('pull_request.updated', { mergeState: 'clean' })])

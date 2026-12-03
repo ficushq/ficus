@@ -1,6 +1,7 @@
 import {
   codeHostDeliveryLabel,
   DELIVERY_STATUS_LABELS,
+  MERGE_REVIEW_STATUS_LABEL,
   MANUAL_WAIT_ACTOR_STATE,
   selectWorkStreamPresentationState,
   workStreamWaitActor,
@@ -14,6 +15,7 @@ import {
   type WorkStreamPresentationFacts,
   type WorkStreamPresentationState,
   workStreamSlotWaitLabel,
+  workStreamDeliveryLabel,
   type StatusRole,
   type PendingAction,
   type WorkStreamActionData,
@@ -105,12 +107,13 @@ export function externalDeliveryLabel(explanation?: WorkStreamDeliveryExplanatio
   return codeHostDeliveryLabel({ kind: 'external', explanation })
 }
 
-/** Refine only the selected delivery state; waits/pause/failures keep their precedence. */
+/**
+ * Refine only the selected delivery state (a code-host reason, or a merge review); waits/pause/failures
+ * keep their precedence.
+ */
 export function workStreamStatusLabel(workStream: WorkStreamPresentationFacts): string {
   const state = getWsDisplayState(workStream)
-  if (state === 'delivery_external' || state === 'delivery_failure' || state === 'delivery_setup') {
-    return codeHostDeliveryLabel(workStream.delivery) ?? WS_STATUS_LABELS[state]
-  }
+  if (state.startsWith('delivery_')) return workStreamDeliveryLabel(workStream.delivery) ?? WS_STATUS_LABELS[state]
   if (state === 'waiting_for_slot') return workStreamSlotWaitLabel(workStream.slotWait)
   return WS_STATUS_LABELS[state]
 }
@@ -191,6 +194,16 @@ export function workStreamActionPresentationState(action: PendingAction): WorkSt
     default:
       return null
   }
+}
+
+/**
+ * The label for a work-stream pending action in `state` (from `workStreamActionPresentationState`),
+ * matching its row: a merge review reads "Review Before Merge" rather than the generic delivery approval.
+ */
+export function workStreamActionStatusLabel(action: PendingAction, state: WorkStreamPresentationState): string {
+  if (state === 'delivery_approval' && (action.data as WorkStreamActionData).mergeReview)
+    return MERGE_REVIEW_STATUS_LABEL
+  return WS_STATUS_LABELS[state]
 }
 
 /** Queued work with a retained wait or pause has released its admission slot. */

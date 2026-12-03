@@ -406,3 +406,67 @@ test('kanban row callouts use the same specific delivery labels as lists and bad
     queryClient.clear()
   }
 })
+
+test('a merge review reads Review Before Merge in the list and on its kanban card; other delivery approvals keep Approve Delivery', async () => {
+  const approvalWait = {
+    id: 'delivery-wait',
+    workStreamId: 'x',
+    type: 'manual' as const,
+    resolutionHandler: 'workflow' as const,
+    referenceId: null,
+    message: null,
+    createdBy: 'system' as const,
+    createdByAgentId: null,
+    createdByUserId: null,
+    completesOnApproval: false,
+    openedAt: now.toISOString(),
+    closedAt: null,
+    resolution: null,
+    resolutionNote: null,
+  }
+  const awaiting = (id: string, mergeReview: boolean): WorkStream => ({
+    ...stream(id),
+    derivedState: 'in_review',
+    openWaits: [{ ...approvalWait, workStreamId: id }],
+    delivery: { kind: 'approval', approvalWaitId: 'delivery-wait', ...(mergeReview ? { mergeReview: true } : {}) },
+  })
+  const workStreams = [awaiting('merge', true), awaiting('approval', false)]
+  const statusOf = (container: ParentNode, title: string, cards: string) =>
+    [...container.querySelectorAll<HTMLElement>(cards)].find((card) => card.textContent?.includes(title))
+      ?.textContent ?? ''
+
+  for (const view of ['list', 'kanban'] as const) {
+    const dom = await acquireDomHarness({ url: `http://localhost/squads/${squad.id}`, api })
+    dom.window.localStorage.setItem(`ficus.wsView.${squad.id}`, view)
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    queryClient.setQueryData(queries.squads.agents(squad.id).queryKey, [])
+    const rendered = dom.createRoot()
+    try {
+      await dom.act(async () =>
+        rendered.root.render(
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter>
+              <WorkStreamList squadId={squad.id} workStreams={workStreams} />
+            </MemoryRouter>
+          </QueryClientProvider>
+        )
+      )
+      const document = dom.window.document
+      const rows = view === 'kanban' ? '[role="button"][tabindex="0"]' : 'li, [role="row"], a, [role="button"]'
+      const merge = statusOf(document, 'Stream merge', rows)
+      const approval = statusOf(document, 'Stream approval', rows)
+      expect(merge).toContain('Review Before Merge')
+      expect(merge).not.toContain('Approve Delivery')
+      expect(approval).toContain('Approve Delivery')
+      expect(approval).not.toContain('Review Before Merge')
+      if (view === 'kanban') {
+        expect(merge).toContain('Review Before Merge — click to open')
+        // The column holds both kinds of delivery approval, so it keeps its generic name.
+        expect(document.body.textContent).toContain('Approve Delivery (2)')
+      }
+    } finally {
+      await dom.cleanup()
+      queryClient.clear()
+    }
+  }
+})
