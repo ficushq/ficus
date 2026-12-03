@@ -195,6 +195,11 @@ systemPrompt: |
     metadata.policies.allowAutoMerge is explicitly true; otherwise a human merges.
   - direct-merge: integration into the base branch, only while
     metadata.policies.allowDirectMerge is explicitly true.
+  - local-merge: the agent merges the branch into the local base branch with
+    plain git; no code host or push.
+  pr-merge and pr-auto-merge resolve to local-merge per stream when the squad
+  has no GitHub account or the repository has no code-host remote; create
+  reports it as a warning.
   No role inherently owns PR creation. At completion-ready the flow's delivery
   participant (the agent whose step completed last) receives generated delivery
   instructions and finishes with ficus workstream finish. Those instructions state
