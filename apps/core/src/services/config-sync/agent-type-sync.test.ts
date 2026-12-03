@@ -218,7 +218,7 @@ describe('AgentTypeSync', () => {
     expect(manager.systemPrompt).toContain('never offers or repeated questions')
     expect(manager.systemPrompt.split('Use `ask_human` for every human')).toHaveLength(2)
     expect(manager.systemPrompt).toContain('never ask it in chat or by inbox')
-    expect(manager.systemPrompt).toContain('chat may note the Action Center question id, not repeat the ask')
+    expect(manager.systemPrompt).toContain('chat may note the Needs you question id, not repeat the ask')
     expect(manager.systemPrompt).toContain(
       'Chat questions are allowed in casual conversation with an actively chatting'
     )
@@ -235,12 +235,12 @@ describe('AgentTypeSync', () => {
     const parsed = await loadComposed()
     for (const id of ['manager', 'consultant', 'engineer', 'general']) {
       const prompt = parsed.find((item) => item.id === id)?.systemPrompt ?? ''
-      expect(prompt.split('Humans see the Action Center, not your chat')).toHaveLength(2)
+      expect(prompt.split('Humans see Needs you in the Feed, not your chat')).toHaveLength(2)
       expect(prompt).toContain('Use `ask_human` for every human')
       expect(prompt).toContain('Do clearly in-scope follow-up work without asking')
       expect(prompt).toContain('ask only for work outside scope, and never end a turn with an offer')
       expect(prompt).toContain('ask it in chat or by inbox')
-      expect(prompt).toContain('chat may note the Action Center question id, not repeat the ask')
+      expect(prompt).toContain('chat may note the Needs you question id, not repeat the ask')
       expect(prompt).toContain('Chat questions are allowed in casual conversation with an actively chatting')
     }
   })

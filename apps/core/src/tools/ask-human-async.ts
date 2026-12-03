@@ -334,7 +334,7 @@ export function createAsyncAskHumanTool(
             type: 'text' as const,
             text:
               record.audienceResolution === 'unroutable'
-                ? `Question recorded (${record.id.slice(0, 8)}), but no direct Action Center recipient was found; the question is still visible and answerable by everyone who can read this agent.${blockingNote}${questionGuidance}`
+                ? `Question recorded (${record.id.slice(0, 8)}), but no direct recipient was found to show it to in Needs you; the question is still visible and answerable by everyone who can read this agent.${blockingNote}${questionGuidance}`
                 : `Question recorded (${record.id.slice(0, 8)}): ${summary}. The answer will arrive as an inbox message.${blockingNote}${blocking && openedWaitWorkStreamIds.length > 0 ? ' End your turn while the affected work waits; do not poll.' : ' You can continue other work in the meantime.'}${cannotBlockNote}${questionGuidance}`,
           },
         ],

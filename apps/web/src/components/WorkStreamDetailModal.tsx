@@ -160,7 +160,7 @@ export function WorkStreamDetailModal({
   workStreamMap?: Map<string, WorkStream>
   onSelectWorkStream?: (id: string) => void
   focusWaitId?: string
-  /** Authoritative action capability when opened from Action Center. */
+  /** Authoritative action capability when opened from Needs you. */
   actionCanRespond?: boolean
   onClose: () => void
 }) {

@@ -10,7 +10,7 @@ import { AgentQuestionCard } from './AgentQuestionCard'
  * A work stream's open `question` wait, answerable in place. The wait itself
  * is read-only (the answer lifecycle clears it), so this resolves the wait's
  * question through the asking agent's own question list — visible to anyone
- * with read access to that agent, whether or not Action Center attention was
+ * with read access to that agent, whether or not Needs you attention was
  * routed to them — and renders the same answer form the agent thread uses.
  */
 export function WorkStreamQuestionWait({

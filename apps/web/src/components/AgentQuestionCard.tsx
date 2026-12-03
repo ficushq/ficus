@@ -20,7 +20,7 @@ interface Props {
   onAnswered?: () => void | Promise<void>
   /** Called if an optimistic answer request fails. */
   onAnswerError?: () => void
-  /** Optional second button (e.g. Action Center "Confirm + go to agent"). */
+  /** Optional second button (e.g. Needs you "Confirm + go to agent"). */
   secondaryAction?: { label: string; onAnswered: () => void | Promise<void> }
 }
 

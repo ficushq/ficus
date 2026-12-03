@@ -5,8 +5,8 @@ import { WorkStreamDetailModal } from './WorkStreamDetailModal'
 
 /**
  * Opens a WorkStreamDetailModal in-place from a workStreamId + squadId. Fetches the work stream,
- * the squad's agents, and (when the caller doesn't already have it) the squad name. Used by the
- * Action Center and by inbox-delivery chat messages.
+ * the squad's agents, and (when the caller doesn't already have it) the squad name. Used by
+ * Needs you and by inbox-delivery chat messages.
  */
 export function WorkStreamViewModal({
   workStreamId,
