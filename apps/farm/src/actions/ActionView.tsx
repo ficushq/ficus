@@ -26,9 +26,9 @@ export interface ActionViewProps {
   onResolved?: () => void
 }
 
-/** The web app's page for an action, for anything the farm can't handle in place. */
+/** The action focused in the web app's Feed (Needs you), for anything the farm can't handle in place. */
 export function webActionUrl(actionId: string): string {
-  return webAppUrl(`/actions/${encodeURIComponent(actionId)}`)
+  return webAppUrl(`/?action=${encodeURIComponent(actionId)}`)
 }
 
 /** Web-app URL that opens a saved Assistant conversation (mirrors ActionItem's assistantConversationSearch). */

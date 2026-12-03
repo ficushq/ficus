@@ -127,10 +127,20 @@ describe('needs-you notice content', () => {
 })
 
 describe('needs-you notice destination', () => {
-  test('a question or a plain wait opens the item in the Action Center', () => {
-    expect(needsYouNoticeDestination(questionAction('q1'), at('/squads'))).toBe('/actions/agent-question%3Aq1')
+  test("a question or a plain wait opens the item focused in the Feed's Needs you", () => {
+    expect(needsYouNoticeDestination(questionAction('q1'), at('/squads?agent=a1'))).toBe('/?action=agent-question%3Aq1')
     expect(needsYouNoticeDestination(waitAction('w1'), at('/'))).toBe(
-      `/actions/${encodeURIComponent('workstream-review:ws-uuid-8:w1')}`
+      `/?action=${encodeURIComponent('workstream-review:ws-uuid-8:w1')}`
+    )
+  })
+
+  test('on the Feed it keeps the squad filter, and only the filter', () => {
+    expect(needsYouNoticeDestination(questionAction('q1'), at('/?squad=s1,s2&action=old&review=8'))).toBe(
+      '/?squad=s1%2Cs2&action=agent-question%3Aq1'
+    )
+    // Another page's squad param is not the Feed's filter.
+    expect(needsYouNoticeDestination(questionAction('q1'), at('/activity?squad=s1'))).toBe(
+      '/?action=agent-question%3Aq1'
     )
   })
 
@@ -143,9 +153,12 @@ describe('needs-you notice destination', () => {
 })
 
 describe('needs-you item already open', () => {
-  test('the item in the Action Center', () => {
-    expect(isNeedsYouItemOpen(questionAction('q1'), at('/actions/agent-question%3Aq1'))).toBe(true)
-    expect(isNeedsYouItemOpen(questionAction('q1'), at('/actions/agent-question%3Aq2'))).toBe(false)
+  test("the item focused in the Feed's Needs you", () => {
+    expect(isNeedsYouItemOpen(questionAction('q1'), at('/?action=agent-question%3Aq1'))).toBe(true)
+    expect(isNeedsYouItemOpen(questionAction('q1'), at('/?squad=s1&action=agent-question%3Aq1'))).toBe(true)
+    expect(isNeedsYouItemOpen(questionAction('q1'), at('/?action=agent-question%3Aq2'))).toBe(false)
+    expect(isNeedsYouItemOpen(questionAction('q1'), at('/'))).toBe(false)
+    expect(isNeedsYouItemOpen(questionAction('q1'), at('/activity?action=agent-question%3Aq1'))).toBe(false)
   })
 
   test("the asking agent's conversation, by squad id or slug", () => {

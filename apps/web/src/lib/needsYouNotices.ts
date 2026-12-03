@@ -9,6 +9,7 @@ import {
 } from '@ficus/shared'
 import { workStreamActionPresentationState } from './workStreamStatusPresentation'
 import { workflowReviewPath } from './workflowReview'
+import { FEED_ACTION_PARAM, feedActionPath } from './feedActionPath'
 import { noAgentTypeNames, type AgentTypeName } from './agentDisplay'
 
 /**
@@ -166,8 +167,9 @@ interface Place {
 
 /**
  * Where clicking the notice goes: a workflow gate's review over the current page (what Review does
- * in Needs you), otherwise the item itself in the Action Center, focused and expanded with its
- * answer or decision controls (the same exact target a push notification for it opens).
+ * in Needs you), otherwise the item itself in the Feed's Needs you, focused and expanded with its
+ * answer or decision controls (the same exact target a push notification for it opens). On the Feed
+ * already, its squad filter is kept; the focused item shows even if the filter would hide it.
  */
 export function needsYouNoticeDestination(action: PendingAction, here: Place): string {
   if (isWorkflowReviewGate(action)) {
@@ -176,7 +178,12 @@ export function needsYouNoticeDestination(action: PendingAction, here: Place): s
     for (const [key, value] of review) params.set(key, value)
     return `${here.pathname}?${params}`
   }
-  return `/actions/${encodeURIComponent(action.id)}`
+  const squadFilter = isFeed(here.pathname) ? new URLSearchParams(here.search).get('squad') : null
+  return feedActionPath(action.id, squadFilter ? `squad=${encodeURIComponent(squadFilter)}` : '')
+}
+
+function isFeed(pathname: string): boolean {
+  return pathname === '/'
 }
 
 function workStreamRefs(action: PendingAction): string[] {
@@ -193,19 +200,13 @@ function workStreamRefs(action: PendingAction): string[] {
 
 /**
  * True when the user already has this item open, so a notice would only repeat what is on screen:
- * the item in the Action Center, the review or detail of its work stream, or, for a question, the
- * asking agent's conversation (where the question shows above the composer).
+ * the item focused in the Feed's Needs you, the review or detail of its work stream, or, for a
+ * question, the asking agent's conversation (where the question shows above the composer).
  */
 export function isNeedsYouItemOpen(action: PendingAction, here: Place): boolean {
-  let actionPath: string
-  try {
-    actionPath = decodeURIComponent(here.pathname)
-  } catch {
-    actionPath = here.pathname
-  }
-  if (actionPath === `/actions/${action.id}`) return true
-
   const params = new URLSearchParams(here.search)
+  if (isFeed(here.pathname) && params.get(FEED_ACTION_PARAM) === action.id) return true
+
   const refs = workStreamRefs(action)
   if (refs.length && ['review', 'ws'].some((key) => refs.includes(params.get(key) ?? ''))) return true
 

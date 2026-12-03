@@ -39,9 +39,8 @@ const MIGRATED = [
   'components/AssistantConversations.tsx',
   'components/settings/SettingsNavigation.tsx',
   'voice/VoiceCompanionWidget.tsx',
-  // Header dropdowns that drew their own z-40 scrim and z-50 sheet, under floating windows and the Assistant.
+  // A header dropdown that drew its own z-40 scrim and z-50 sheet, under floating windows and the Assistant.
   'components/InboxPopup.tsx',
-  'components/ActionCenterPanel.tsx',
   // Found by this guard: hand-built menus with no dismissal at all.
   'components/ChatDrawer.tsx',
 ]

@@ -76,7 +76,7 @@ describe('ActionView', () => {
     const future = { ...agentErrorAction(), id: 'robot-sings:1', type: 'robot-sings' } as unknown as PendingAction
     const { container } = await render(<ActionView action={future} />, fakeApi())
     expect(container.textContent).toContain("doesn't know this kind of request")
-    expect(container.querySelector('a')?.getAttribute('href')).toBe('/actions/robot-sings%3A1')
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('/?action=robot-sings%3A1')
   })
 
   it('links a view-only unknown type to the web app instead of the permission line', async () => {
@@ -90,7 +90,7 @@ describe('ActionView', () => {
     expect(container.textContent).not.toContain("don't have permission")
     expect(container.textContent).toContain("doesn't know this kind of request")
     expect(container.textContent).toContain('See it in the web app')
-    expect(container.querySelector('a')?.getAttribute('href')).toBe('/actions/robot-sings%3A2')
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('/?action=robot-sings%3A2')
   })
 
   describe('pull request review and merge gates', () => {

@@ -34,7 +34,7 @@ import { TOGGLE_ASSISTANT_EVENT } from '@ficus/shared/browser-keys'
 
 /** Every notification count (Feed, Inbox, Assistant) shares the theme's badge color. */
 const NAV_BADGE_CLASS = 'bg-badge text-on-badge'
-/** The Feed badge's "!" means the Action Center failed to load: a danger state, not a count. */
+/** The Feed badge's "!" means Needs you failed to load: a danger state, not a count. */
 const NAV_BADGE_ERROR_CLASS = 'bg-status-danger-500 text-on-strong'
 
 type NavDependencies = {
@@ -170,7 +170,7 @@ export function AppHeader({ usePendingActions: usePendingActionsProp = usePendin
                     {item.label}
                     {showActionBadge && (
                       <span
-                        aria-label={actionsError ? 'Action Center unavailable' : undefined}
+                        aria-label={actionsError ? 'Needs you unavailable' : undefined}
                         className={clsx(
                           'absolute -top-1 -right-1 text-[10px] font-bold rounded-full min-w-[16px] h-4 flex items-center justify-center px-1',
                           actionsError ? NAV_BADGE_ERROR_CLASS : NAV_BADGE_CLASS
@@ -326,7 +326,7 @@ export function MobileBottomNav({
               {item.icon}
               {badgeCount !== 0 && (
                 <span
-                  aria-label={showActionBadge && actionsError ? 'Action Center unavailable' : undefined}
+                  aria-label={showActionBadge && actionsError ? 'Needs you unavailable' : undefined}
                   className={clsx(
                     'absolute top-1.5 left-1/2 translate-x-1/2 text-[10px] font-bold rounded-full min-w-4 h-4 flex items-center justify-center px-1',
                     showActionBadge && actionsError ? NAV_BADGE_ERROR_CLASS : NAV_BADGE_CLASS

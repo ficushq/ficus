@@ -150,7 +150,7 @@ test('more than three new items show the newest three', async () => {
 })
 
 test('no notice for an item the user already has open', async () => {
-  const view = await mount({ path: '/actions/agent-question%3Aq1' })
+  const view = await mount({ path: '/?action=agent-question%3Aq1' })
   await view.setPending([])
   await view.setPending([questionAction('q1')])
   expect(view.cards()).toHaveLength(0)
@@ -200,7 +200,7 @@ test('clicking a notice opens the item, the same destination as Needs you', asyn
   await view.setPending([])
   await view.setPending([questionAction('q1')])
   await view.act(async () => (view.cards()[0]!.querySelector('button') as HTMLButtonElement).click())
-  expect(view.location()).toBe('/actions/agent-question%3Aq1')
+  expect(view.location()).toBe('/?action=agent-question%3Aq1')
   expect(view.cards()).toHaveLength(0)
 })
 
