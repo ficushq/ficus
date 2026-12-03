@@ -426,6 +426,8 @@ export class HostSandboxManager implements ISandboxManager {
     }
     // Human terminals use managed Bash: login profiles run before managed PATH is restored.
     env.SHELL = '/bin/bash'
+    // macOS /bin/bash otherwise opens every terminal telling the person to switch to zsh (Apple's documented switch).
+    env.BASH_SILENCE_DEPRECATION_WARNING = '1'
     try {
       const rc = ensureHostTerminalBootstrap(state.squadId, env.HOME ?? '/')
       return ptySpawn('/bin/bash', ['--noprofile', '--rcfile', rc, '-i'], {
