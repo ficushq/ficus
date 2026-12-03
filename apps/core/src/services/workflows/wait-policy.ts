@@ -40,3 +40,12 @@ export function isAttemptLimitFlowWait(
     wait.referenceId !== flowWaitReference(wait.workStreamId, 'delivery', 0)
   )
 }
+
+/**
+ * A wait a person decides by reviewing the work: a human-approval (or person-decided) step, the final
+ * delivery approval (a review-approval completion, or a merge review before a local merge), and a
+ * review wait on a stream without a flow. Each gets a Changes snapshot computed by Core.
+ */
+export function isReviewWait(id: string, wait: WorkStreamWaitRow): boolean {
+  return isHumanFlowWait(wait) || isDeliveryApprovalWait(id, wait) || wait.type === 'review'
+}

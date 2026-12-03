@@ -8,7 +8,11 @@ export type RepositorySetupInput = Pick<
   CreateWorkStreamInput,
   'repository' | 'gitRemote' | 'worktree' | 'branch' | 'baseBranch' | 'baseSource'
 >
-export type RepositoryExec = (args: string[], options?: { env?: Record<string, string> }) => Promise<string>
+/** Runs a command in the squad runtime. `signal` stops it (see SandboxExecOptions). */
+export type RepositoryExec = (
+  args: string[],
+  options?: { env?: Record<string, string>; signal?: AbortSignal }
+) => Promise<string>
 /** The squad's authorized GitHub credential, or undefined when none is assigned. */
 export type ResolveGitHubToken = () => Promise<string | undefined>
 

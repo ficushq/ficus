@@ -32,12 +32,7 @@ export type ReviewChangesFileStatus = 'added' | 'modified' | 'deleted' | 'rename
 
 /** Whether a file's patch text is stored, and when it is not, why. */
 export type ReviewChangesPatchState =
-  | 'included'
-  | 'binary'
-  | 'too-large'
-  | 'over-limit'
-  | 'no-content-change'
-  | 'submodule'
+  'included' | 'binary' | 'too-large' | 'over-limit' | 'no-content-change' | 'submodule'
 
 export interface ReviewChangesFile {
   path: string
@@ -93,7 +88,8 @@ export interface ReviewChanges {
 export const REVIEW_CHANGES_UPDATED_CODE = 'REVIEW_CHANGES_UPDATED'
 
 const REASON_TEXT: Record<ReviewChangesUnavailableReason, string> = {
-  'repository-missing': "The stream's repository is not available in the squad workspace, so its changes cannot be shown.",
+  'repository-missing':
+    "The stream's repository is not available in the squad workspace, so its changes cannot be shown.",
   'branch-missing': "The stream's branch no longer exists in the repository, so its changes cannot be shown.",
   'base-missing': 'The base this stream was set up from could not be found, so its changes cannot be shown.',
   'runtime-unavailable': "The squad's runtime could not be reached, so the changes could not be computed. Try again.",

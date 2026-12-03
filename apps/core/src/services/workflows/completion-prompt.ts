@@ -56,9 +56,31 @@ export const LOCAL_MERGE_GUIDANCE = [
   '(3) If no working tree has the base checked out, merge in a clean temporary integration worktree: record OLD from `git -C <repository> rev-parse refs/heads/<base>`, run `git -C <repository> worktree add --detach <worktree>-merge OLD`, then `git -C <worktree>-merge merge --no-edit H`; record M from `git -C <worktree>-merge rev-parse HEAD`, and move the base only with `git -C <repository> fetch . M:refs/heads/<base>`. Git refuses that when the base is checked out in any working tree (including mid-rebase or mid-bisect) or when M is not a fast-forward of the current base, so it cannot move a branch in use or one that moved meanwhile. A non-fast-forward refusal means the base moved: start again from step 2. A "checked out at" refusal means a working tree is using the base (perhaps mid-rebase or mid-bisect, which step 2 shows as detached): stop and ask the owner with a blocking question, as in step 4, instead of retrying. Never use `git update-ref` or `git branch -f` on the base. Remove the temporary worktree with `git -C <repository> worktree remove <worktree>-merge`.',
   '(4) If a working tree has the base checked out (for example the user’s working copy), run `git -C <checkout> status --porcelain` there. If it prints anything, stop: do not merge or move the branch. Tell the owner which checkout has uncommitted changes and ask a blocking question to commit or set them aside themselves, then check again. A clean status does not cover ignored files (such as .env), and a merge can replace one silently when H adds a tracked file at the same path, so also compare `git -C <checkout> diff --name-only --diff-filter=A HEAD...H` with `git -C <checkout> ls-files --others --ignored --exclude-standard`: on any path in both, stop and ask the owner the same way. Only when both checks are clear, merge in that checkout with `git -C <checkout> merge --no-edit H`, so its files stay in step with the branch; record M from `git -C <checkout> rev-parse HEAD`.',
   '(5) On a merge conflict or refusal, run `git merge --abort` in the tree where you merged, remove any temporary worktree, and request tracked rework to resolve the conflict on this stream’s branch; never resolve conflicts directly on the base.',
-  '(6) Record both commits with their full SHAs: `ficus workstream set-meta <ws-id> git.commit H` and `ficus workstream set-meta <ws-id> git.mergeCommit M`. Flow finish verifies with local git, against the base recorded at setup, that H and this stream’s current branch and worktree heads are contained in the local base branch, and records the verified merge under metadata.delivery.localMerge.',
+  '(6) Record both commits with their full SHAs: `ficus workstream set-meta <ws-id> git.commit H` and `ficus workstream set-meta <ws-id> git.mergeCommit M`. Flow finish verifies with local git, against the base recorded at setup, that H and this stream’s current branch and worktree heads are contained in the local base branch, and records the verified merge under metadata.delivery.localMerge. When a person had to approve the merge, finish also checks that the approved commit is this stream’s current head and the recorded H.',
   'When the stream’s worktree was set up from a freshly fetched remote base, merging it also brings those upstream commits into the local base branch; nothing is lost, but say so in your delivery evidence.',
 ].join(' ')
+
+/** What the delivery instructions say about a merge review; see `localMergeNeedsReview`. */
+export interface MergeReviewGuidanceState {
+  required: boolean
+  approvedHeadCommit?: string
+  approvedByName?: string
+}
+
+/**
+ * While a person has not yet approved a reviewed local merge. Placed before the merge procedure so the
+ * delivery participant reads it first; finish refuses the merge without the approval regardless.
+ */
+export const LOCAL_MERGE_REVIEW_GUIDANCE = [
+  'Merge review pending: a person must approve this stream’s changes before anything is merged into the base branch. Ficus opened the review and computes the changes from this stream’s branch itself, so attach no diff, patch or copies of changed files.',
+  'Commit all deliverable work in this stream’s worktree and confirm `git status --porcelain` prints nothing, then end your turn without merging. You are told when the review is decided: an approval names the exact commit to merge, and requested changes arrive as tracked rework.',
+  'Do not run any step of the procedure below until the approval arrives; finish refuses a local merge that no approved review covers.',
+].join(' ')
+
+/** The approved-merge notice: merge exactly the approved commit. */
+export function localMergeApprovedGuidance(state: MergeReviewGuidanceState): string {
+  return `Merge review: approved for commit ${state.approvedHeadCommit}${state.approvedByName ? ` by ${state.approvedByName}` : ''}. Merge exactly that commit. If your branch head is a different commit, do not merge: finish refuses and a new review is needed.`
+}
 
 /** Delivery guidance is shared by every flow participant, independent of squad or agent type. */
 export function flowCompletionInstructions(mode: WorkflowDefinition['completion']['mode']): string {
@@ -156,7 +178,9 @@ export function changeEventsElsewhere(completion: WorkflowDefinition['completion
 export function deliveryOwnerStatement(
   completion: WorkflowDefinition['completion'],
   owner: DeliveryOwner,
-  viewerAgentId?: string
+  viewerAgentId?: string,
+  /** A reviewed local merge that no person has approved yet. */
+  reviewPending = false
 ): string {
   const where = `step ${owner.stepId}, attempt ${owner.attemptId}, participant ${owner.participantId}`
   const pullRequest = completion.mode === 'pr-merge' || completion.mode === 'pr-auto-merge'
@@ -166,7 +190,7 @@ export function deliveryOwnerStatement(
   if (viewerAgentId === owner.agentId)
     return humanFinish
       ? `Delivery participant: you (${where}). Delivery is your job: present the result and evidence as these instructions describe; under review-approval a human approves and finishes delivery.${elsewhere}`
-      : `Delivery participant: you (${where}). Ficus routes this stream's delivery to you${events}, and delivery is your job: follow these delivery instructions and finish the stream yourself; do not wait for another agent to deliver it.${elsewhere}`
+      : `Delivery participant: you (${where}). Ficus routes this stream's delivery to you${events}, and delivery is your job: follow these delivery instructions and ${reviewPending ? 'merge and finish the stream yourself after a person approves the changes' : 'finish the stream yourself'}; do not wait for another agent to deliver it.${elsewhere}`
   return `Delivery participant: agent ${owner.agentId} (${where}). Ficus routes this stream's delivery to that agent${events}; it follows these delivery instructions${humanFinish ? ' and a human approves and finishes delivery' : ' and finishes the stream'}.${elsewhere}`
 }
 
@@ -178,7 +202,7 @@ export function deliveryInstructionsForRun(
   /** Present when the stream was built on a dependency's unmerged branch: its delivery hold. */
   stackNotice?: string,
   /** The resolved delivery participant and, when an agent is reading, that agent's id. */
-  delivery?: { owner?: DeliveryOwner; viewerAgentId?: string }
+  delivery?: { owner?: DeliveryOwner; viewerAgentId?: string; mergeReview?: MergeReviewGuidanceState }
 ): string | undefined {
   if (stream.status !== 'active' || stream.pause || state.status !== 'completion-ready') return undefined
   // A pull request flow with no usable code host delivers by local merge; say so before the steps.
@@ -189,11 +213,14 @@ export function deliveryInstructionsForRun(
       ? describeLocalMergeFallback(fallback)
       : ''
   const selfCheck = deliveryBindingSelfCheck(stream, completion.mode)
+  const review = completion.mode === 'local-merge' && delivery?.mergeReview?.required ? delivery.mergeReview : undefined
+  const reviewPending = !!review && !review.approvedHeadCommit
   return [
     // First, so a delivery hold is read before the mode's own merge steps.
     stackNotice ?? '',
     fallbackNotice,
-    delivery?.owner ? deliveryOwnerStatement(completion, delivery.owner, delivery.viewerAgentId) : '',
+    delivery?.owner ? deliveryOwnerStatement(completion, delivery.owner, delivery.viewerAgentId, reviewPending) : '',
+    review ? (reviewPending ? LOCAL_MERGE_REVIEW_GUIDANCE : localMergeApprovedGuidance(review)) : '',
     flowCompletionInstructions(completion.mode) + (selfCheck ? `\n\n${selfCheck}` : ''),
     `When the condition is met: ficus workstream finish ${stream.id} --version ${version}.`,
   ]
@@ -218,10 +245,29 @@ export function deliveryInstructionsForFlow(
   stream: { id: string; status: string; pause?: unknown; metadata?: unknown },
   run: { state: WorkflowRun; version: number; attemptAgents: Record<string, string> },
   stackNotice?: string,
-  viewerAgentId?: string
+  viewerAgentId?: string,
+  /** The stream's merge review, from `mergeReviewState`; omitted when the caller has not read it. */
+  mergeReview?: MergeReviewGuidanceState
 ): string | undefined {
   return deliveryInstructionsForRun(stream, run.state, run.version, stackNotice, {
     owner: completionDeliveryOwner(run),
     viewerAgentId,
+    ...(mergeReview ? { mergeReview } : {}),
   })
+}
+
+/** The guidance form of a stream's merge review state. */
+export function mergeReviewGuidance(state: {
+  required: boolean
+  approval?: { headCommit: string; approvedByName?: string }
+}): MergeReviewGuidanceState {
+  return {
+    required: state.required,
+    ...(state.approval
+      ? {
+          approvedHeadCommit: state.approval.headCommit,
+          ...(state.approval.approvedByName ? { approvedByName: state.approval.approvedByName } : {}),
+        }
+      : {}),
+  }
 }
