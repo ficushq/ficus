@@ -221,13 +221,11 @@ export function createHostBashTool(
       },
       async () => {
         // The env is built synchronously in spawnHook, so the squad's git
-        // author must already be cached (see host/git-identity.ts). spawnHook
-        // builds from this same base env, and an operator whose git config
-        // already names an author skips the resolution.
+        // author must already be cached (see host/git-identity.ts).
         const store = feedback.getStore()
         const base = getHostBaseEnv()
         if (store) store.base = base
-        await primeHostGitIdentity(opts.squadId, { base })
+        await primeHostGitIdentity(opts.squadId)
         try {
           return await execute(...args)
         } catch (error) {
