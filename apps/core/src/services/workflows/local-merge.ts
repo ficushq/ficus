@@ -3,6 +3,7 @@ import {
   hasDeliveryPullRequestBinding,
   resolveCodeHostReference,
   readLocalMergeFallback,
+  remoteIsClearlyNotGitHub,
   type LocalMergeFallback,
   type WorkflowCompletion,
 } from '@ficus/shared'
@@ -40,20 +41,72 @@ export async function resolveLocalMergeFallback(
   deps: LocalMergeResolutionDeps = defaultDeps,
   now: Date = new Date()
 ): Promise<LocalMergeFallback | undefined> {
+  const resolved = await resolveFallback(squadId, mode, metadata, options, deps, now)
+  return resolved === 'lookup-failed' ? undefined : resolved
+}
+
+/**
+ * The fallback repository setup records on a stream that already has a flow: a fallback, null to
+ * clear any recorded one, or undefined to keep the recorded one. A failed account lookup keeps it,
+ * as finish does, so a setup re-run during an outage never turns a local merge back into a pull
+ * request flow (nor a pull request flow into a local merge).
+ */
+export async function resolveSetupLocalMergeFallback(
+  squadId: string,
+  mode: WorkflowCompletion['mode'],
+  metadata: unknown,
+  options: { setupFoundNoCodeHostRemote?: boolean } = {},
+  deps: LocalMergeResolutionDeps = defaultDeps,
+  now: Date = new Date()
+): Promise<LocalMergeFallback | null | undefined> {
+  const resolved = await resolveFallback(squadId, mode, metadata, options, deps, now)
+  return resolved === 'lookup-failed' ? undefined : (resolved ?? null)
+}
+
+async function resolveFallback(
+  squadId: string,
+  mode: WorkflowCompletion['mode'],
+  metadata: unknown,
+  options: { setupFoundNoCodeHostRemote?: boolean },
+  deps: LocalMergeResolutionDeps,
+  now: Date
+): Promise<LocalMergeFallback | undefined | 'lookup-failed'> {
   if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return undefined
   if (hasDeliveryPullRequestBinding(metadata)) return undefined
   const from = mode as LocalMergeFallback['from']
   const resolvedAt = now.toISOString()
-  let hasAccount: boolean
+  let hasAccount: boolean | undefined
   try {
     hasAccount = await deps.hasGitHubAccount(squadId)
   } catch {
-    hasAccount = true
+    hasAccount = undefined
   }
-  if (!hasAccount) return { from, reason: 'no-github-connection', resolvedAt }
+  if (hasAccount === false) return { from, reason: 'no-github-connection', resolvedAt }
+  // Setup's observation holds whatever the account state is: no code host can carry a pull request.
   if (options.setupFoundNoCodeHostRemote && !resolveCodeHostReference(metadata))
     return { from, reason: 'no-code-host-remote', resolvedAt }
-  return undefined
+  return hasAccount === undefined ? 'lookup-failed' : undefined
+}
+
+/**
+ * Whether a repository could deliver through GitHub: its selected remote exists and is not clearly
+ * a non-GitHub host. A repository without that remote, or whose push URLs are all clearly not
+ * GitHub, answers false, the same observation repository setup makes. Throws when git cannot read
+ * the repository; callers treat that as doubt.
+ */
+export async function repositoryHasPossibleGitHubRemote(
+  exec: RepositoryExec,
+  repository: string,
+  remote: string
+): Promise<boolean> {
+  const git = (...args: string[]) => exec(['git', '-C', repository, ...args])
+  const remotes = (await git('remote')).split('\n').map((name) => name.trim())
+  if (!remotes.includes(remote)) return false
+  const urls = (await git('remote', 'get-url', '--push', '--all', remote))
+    .split('\n')
+    .map((url) => url.trim())
+    .filter(Boolean)
+  return urls.some((url) => !remoteIsClearlyNotGitHub(url))
 }
 
 /**

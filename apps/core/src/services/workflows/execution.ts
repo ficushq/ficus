@@ -76,6 +76,7 @@ import { recordChangeRequestBinding } from '../work-streams/change-request-bindi
 import {
   completionMetadata,
   LocalMergeUnprovenError,
+  repositoryHasPossibleGitHubRemote,
   resolveLocalMergeFallback,
   squadRepositoryExec,
   verifyLocalMerge,
@@ -1081,6 +1082,34 @@ async function proveLocalMerge(id: string, squadId: string, metadata: Record<str
   return { proof, repository, baseBranch, mergeCommit: proof.mergeCommit }
 }
 
+/**
+ * What the stream's repository offers a pull request, read with git in the squad runtime: 'github'
+ * when its selected remote could be GitHub, 'none' when it has no such remote or one that is clearly
+ * not GitHub, 'unknown' when the repository cannot be read. The repository comes from the ownership
+ * receipt when there is one, as for the local merge proof.
+ */
+async function localMergeRemote(
+  id: string,
+  squadId: string,
+  metadata: Record<string, any>
+): Promise<'github' | 'none' | 'unknown'> {
+  const git = (metadata.git ?? {}) as Record<string, unknown>
+  const [registered] = await db
+    .select({ ownership: workStreamWorktrees.ownership })
+    .from(workStreamWorktrees)
+    .where(eq(workStreamWorktrees.workStreamId, id))
+  const repository = registered?.ownership?.repository ?? git.repository
+  if (typeof repository !== 'string' || !repository) return 'unknown'
+  // Repository setup selects origin unless told otherwise, and records the remote it used.
+  const remote = typeof git.remote === 'string' && git.remote ? git.remote : 'origin'
+  try {
+    const { exec } = await squadRepositoryExec(squadId)
+    return (await repositoryHasPossibleGitHubRemote(exec, repository, remote)) ? 'github' : 'none'
+  } catch {
+    return 'unknown'
+  }
+}
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
   let stream = await WorkStream.mustFind(id)
   if (
@@ -1128,19 +1157,31 @@ export async function finishFlow(id: string, version: number, identity: Identity
     }
   } else if (mode === 'local-merge' && readLocalMergeFallback(metadata)?.reason === 'no-github-connection') {
     // A GitHub account connected since the fallback: deliver by pull request again, unless the
-    // work is already merged locally, which stays a finished local merge rather than being undone.
+    // work is already merged locally, which stays a finished local merge rather than being undone,
+    // or the repository has no remote that could be GitHub, so no pull request could ever open.
     if (await squadHasGitHubAccount(stream.squadId)) {
       const merged = await proveLocalMerge(id, stream.squadId, metadata).then(
         () => true,
         () => false
       )
-      if (!merged) {
+      const remote = merged ? undefined : await localMergeRemote(id, stream.squadId, metadata)
+      if (remote === 'github') {
         await recordCompletion(completionMetadata(metadata, definitionMode, null))
         throw new WorkflowError(
           `A GitHub account is now connected to this squad, so this stream delivers with ${definitionMode} again instead of a local merge. Read the updated delivery instructions with ficus workstream flow ${id}, then finish again.`,
           409
         )
       }
+      // Recorded under the reason that still holds, so later finishes stop re-checking. A
+      // repository git cannot read is doubt, and doubt keeps the recorded fallback unchanged.
+      if (remote === 'none')
+        await recordCompletion(
+          completionMetadata(metadata, definitionMode, {
+            ...readLocalMergeFallback(metadata)!,
+            reason: 'no-code-host-remote',
+            resolvedAt: new Date().toISOString(),
+          })
+        )
     }
   }
   if (mode === 'review-approval' && identity.type !== 'user')
