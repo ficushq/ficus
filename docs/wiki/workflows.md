@@ -601,7 +601,10 @@ without this runtime check.
 Only a newly platform-provisioned dedicated worktree qualifies. Metadata-only or
 manually created paths are not ownership evidence. Before removal, the platform
 revalidates canonical Git identity, authoritative delivered head, live merge
-status and remote recoverability (including squash merges).
+status and remote recoverability (including squash merges). A delivery PR whose
+head branch has another name qualifies only through the commit match finish
+recorded for that exact head, and only while the stream's branch still points at
+it (see "A delivery PR from a differently named branch" in work-streams.md).
 
 Legacy work-stream `files` records are preserved, not detached or moved by cleanup.
 A nonempty list no longer blocks cleanup merely because it exists: each entry must

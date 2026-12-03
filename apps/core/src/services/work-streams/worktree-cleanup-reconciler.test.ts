@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, expect, test, spyOn } from 'bun:test'
+import { beforeEach, afterEach, describe, expect, test, spyOn } from 'bun:test'
 import { mkdtemp, mkdir, realpath, rm, writeFile, symlink, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +8,9 @@ import { WorkStream } from '../../entities/WorkStream'
 import { prepareRepository, type WorktreeOwnership } from './repository-setup'
 import { claimWorktreeCleanup } from './worktree-cleanup-store'
 import * as reconciler from './worktree-cleanup-reconciler'
-import { WorktreeDeliveryUnprovenError } from './worktree-cleanup-delivery'
+import { verifyWorktreeCleanupDelivery, WorktreeDeliveryUnprovenError } from './worktree-cleanup-delivery'
+import { cleanupDeliveryBinding } from './worktree-cleanup-store'
+import { CodeHostingRegistry, type CodeHostingAdapter } from '../integrations/code-hosting/registry'
 let root: string, squadId: string, streamId: string, head: string
 let ownership: WorktreeOwnership
 let metadata: Record<string, unknown>
@@ -569,6 +571,92 @@ test('a delivery refusal persists its sanitized reason and keeps the worktree; u
     'Delivery or runtime verification is unavailable. No removal was dispatched; cleanup will retry.'
   )
   expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
+})
+
+describe('a delivery pull request pushed under another branch name', () => {
+  // Finish proved the PR head commit is this stream's work and recorded the match by commit.
+  const deliver = async (pullRequest: { headBranch: string; matchedBy?: 'commit' }) => {
+    const delivered = {
+      ...metadata,
+      codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 42 } },
+      delivery: {
+        pullRequests: {
+          'github:example/repo:pull_request:42': {
+            state: 'merged',
+            at: new Date().toISOString(),
+            headSha: head,
+            ...(pullRequest.matchedBy ? { matchedBy: pullRequest.matchedBy, headBranch: pullRequest.headBranch } : {}),
+          },
+        },
+      },
+    }
+    await db.update(workStreams).set({ metadata: delivered }).where(eq(workStreams.id, streamId))
+    await db
+      .update(worktreeCleanupJobs)
+      .set({ deliveryMetadata: cleanupDeliveryBinding(delivered) })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+    const registry = new CodeHostingRegistry([
+      {
+        integration: 'github',
+        validateRepository: () => true,
+        changeRequest: async () => ({
+          merged: true,
+          headSha: head,
+          headBranch: pullRequest.headBranch,
+          baseBranch: 'main',
+        }),
+        recoveryHead: async () => head,
+      } as unknown as CodeHostingAdapter,
+    ])
+    return {
+      verify: (input: Parameters<typeof verifyWorktreeCleanupDelivery>[0], run: typeof exec) =>
+        verifyWorktreeCleanupDelivery(input, run, registry),
+    }
+  }
+
+  test('is cleaned up when the worktree is still at the delivered head', async () => {
+    await processJob(await deliver({ headBranch: 'renamed', matchedBy: 'commit' }))
+    expect(await job()).toMatchObject({ status: 'succeeded' })
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(false)
+  })
+
+  test('is retained when the stream branch moved after delivery', async () => {
+    await writeFile(join(ownership.worktree, 'later'), 'after delivery\n')
+    await exec(['git', '-C', ownership.worktree, 'add', 'later'])
+    await exec([
+      'git',
+      '-C',
+      ownership.worktree,
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-m',
+      'later',
+    ])
+    await processJob(await deliver({ headBranch: 'renamed', matchedBy: 'commit' }))
+    expect(await job()).toMatchObject({
+      status: 'deferred',
+      operationId: null,
+      reason:
+        'Delivery is not proven: The stream branch has moved since its commit-matched delivery. No removal was dispatched; cleanup will retry.',
+    })
+    expect(await Bun.file(join(ownership.worktree, 'later')).exists()).toBe(true)
+  })
+
+  test('is retained when finish recorded no commit match for it', async () => {
+    await processJob(await deliver({ headBranch: 'renamed' }))
+    expect(await job()).toMatchObject({ status: 'deferred', operationId: null })
+    expect((await job()).reason).toContain('no commit match was recorded for this exact head')
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
+  })
+
+  test('a delivery matched by name is cleaned up as before', async () => {
+    await processJob(await deliver({ headBranch: 'feature' }))
+    expect(await job()).toMatchObject({ status: 'succeeded' })
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(false)
+  })
 })
 
 for (const status of ['done', 'canceled'] as const) {

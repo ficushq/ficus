@@ -1,3 +1,4 @@
+import { primaryDeliveryPullRequest, readDeliveryState } from '@ficus/shared'
 import type { CodeHostingRegistry, RecoveryTarget } from '../integrations/code-hosting/registry'
 import { codeHostFromRemote, type RepositoryExec } from './repository-setup'
 
@@ -59,8 +60,16 @@ export async function verifyWorktreeCleanupDelivery(
   } else {
     if (!reference.changeRequest) refuse('Delivery change request is missing')
     const change = await adapter.changeRequest(reference, input.squadId)
-    if (!change?.merged || change.headSha !== head || change.headBranch !== git!.branch || change.baseBranch !== base)
+    if (!change?.merged || change.headSha !== head || change.baseBranch !== base)
       refuse('Merged change request no longer proves this exact delivered head')
+    if (change!.headBranch !== git!.branch)
+      await verifyCommitMatchedDelivery(
+        input,
+        { branch: git!.branch as string, headBranch: change!.headBranch },
+        head!,
+        exec,
+        refuse
+      )
     target = { changeRequest: reference.changeRequest!.number }
   }
   const remoteHead = await adapter.recoveryHead(reference, input.squadId, target)
@@ -71,6 +80,49 @@ export async function verifyWorktreeCleanupDelivery(
       refuse('Remote base does not retain the delivered commit')
   } else if (remoteHead !== head) refuse('Remote recovery head differs from delivered head')
   return head!
+}
+
+/**
+ * A delivery pull request pushed from a branch with another name proves this stream's delivery
+ * only through what finish recorded when it proved the commit: the primary delivery entry must say
+ * `matchedBy: 'commit'` for this exact merged head and this head branch. The stream's own branch
+ * must also still point at that head, so a match recorded for a head that has since moved never
+ * counts. The removal runner separately requires the worktree on that branch at that head with no
+ * uncommitted or unpushed work.
+ */
+async function verifyCommitMatchedDelivery(
+  input: { metadata: Record<string, unknown>; repository: string },
+  names: { branch: string; headBranch: string },
+  head: string,
+  exec: RepositoryExec,
+  refuse: (reason: string) => never
+): Promise<void> {
+  const primary = primaryDeliveryPullRequest(input.metadata)
+  const recorded = primary ? readDeliveryState(input.metadata).pullRequests[primary.key] : undefined
+  if (
+    recorded?.matchedBy !== 'commit' ||
+    recorded.state !== 'merged' ||
+    recorded.headSha !== head ||
+    recorded.headBranch !== names.headBranch
+  )
+    refuse('Merged change request comes from another branch and no commit match was recorded for this exact head')
+  let branchHead: string
+  try {
+    await exec(['git', '-C', input.repository, 'check-ref-format', `refs/heads/${names.branch}`])
+    branchHead = (
+      await exec([
+        'sh',
+        '-c',
+        'git -C "$1" rev-parse --verify --quiet "refs/heads/$2^{commit}" || printf missing',
+        'ficus-cleanup',
+        input.repository,
+        names.branch,
+      ])
+    ).trim()
+  } catch {
+    return refuse('The stream branch could not be read; retain the worktree')
+  }
+  if (branchHead !== head) refuse('The stream branch has moved since its commit-matched delivery')
 }
 
 /**
