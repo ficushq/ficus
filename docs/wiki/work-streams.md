@@ -360,7 +360,11 @@ have, a commit the branch only inherited by merging the base branch, or a head c
 this work stream branch: <reason>`. A base-branch mismatch is always refused. A commit match is
 recorded on the primary entry of `metadata.delivery.pullRequests` as `matchedBy: "commit"` with
 the PR's `headBranch`. Binding such a PR with `set-meta` returns a warning saying so. Worktree
-cleanup still requires a name match, so a stream finished by commit keeps its worktree.
+cleanup accepts that record in place of a branch-name match only while it still describes this
+delivery: the live PR must be merged with the delivered head and the recorded `headBranch`, the
+recorded `headSha` must be the delivered head, and the stream's branch must still point at it.
+If any of these moved (for example a commit added to the branch after finish), the worktree is
+retained, as are uncommitted or unpushed changes and every other cleanup refusal.
 
 - `POST /api/workstreams/:id/tracked` accepts `{ url, delivery: true }` or
   `{ resource, delivery: true }` (only valid when the resource is a pull
