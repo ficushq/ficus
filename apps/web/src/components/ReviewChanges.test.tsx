@@ -351,3 +351,34 @@ test('a merge cannot be approved from an unavailable diff without saying so', as
     await f.cleanup()
   }
 })
+
+test('a refusal is read as updated changes by its REVIEW_CHANGES_UPDATED code, not by its message text', async () => {
+  let reads = 0
+  let refusal: { error: string; code?: string } = { error: 'The head moved on.', code: 'REVIEW_CHANGES_UPDATED' }
+  const f = await mergeHarness(['workstreams:review'], {
+    'POST /api/workflows/runs/:id/merge-review/approve': () => Response.json(refusal, { status: 409 }),
+    '/api/workstreams/:id/reviews/:waitId/changes': () => {
+      reads++
+      return readyChanges()
+    },
+  })
+  try {
+    await f.render(
+      <DeliveryReviewModal stream={stream} run={mergeRun()} waitId="merge-wait" isOpen onClose={() => {}} />
+    )
+    await f.settle()
+    const approve = () =>
+      [...f.doc.querySelectorAll('button')].find((b) => b.textContent === 'Approve merge of bbbbbbb')!
+    // The code alone, with message text that never mentions the update, reloads the changes.
+    await f.click(approve())
+    await f.settle()
+    expect(reads).toBe(1)
+    // The old message text without the code is an ordinary refusal: nothing is reloaded.
+    refusal = { error: 'The changes were updated since you opened this review' }
+    await f.click(approve())
+    await f.settle()
+    expect(reads).toBe(1)
+  } finally {
+    await f.cleanup()
+  }
+})
