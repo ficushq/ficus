@@ -159,7 +159,8 @@ async function readyStream(
   stored: 'current' | 'pre-rename' = 'current'
 ) {
   const definition = structuredClone(flow)
-  definition.completion.mode = mode
+  // local-merge is a former name that parsing never produces, so it is outside the mode type.
+  definition.completion.mode = mode as never
   const id = await db.transaction(async (tx) => {
     const [stream] = await tx.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
     const run = await attachFlow(tx, stream!, { kind: 'inline', definition })

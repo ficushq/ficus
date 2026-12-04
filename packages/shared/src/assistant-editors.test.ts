@@ -176,6 +176,12 @@ test('model-facing tool parameters keep the zod 3 contract', () => {
   expect(contractDifferences(baseline.edit, assistantEditorEditParameters)).toEqual([])
 })
 
+test('the model sees only current delivery mode names', () => {
+  const edit = JSON.stringify(assistantEditorEditParameters)
+  expect(edit).toContain('"reviewed-merge","auto-merge"')
+  for (const former of ['local-merge', 'pr-merge', 'pr-auto-merge']) expect(edit).not.toContain(`"${former}"`)
+})
+
 test('the contract check notices removed fields, requirements and descriptions', () => {
   const schema = { type: 'object', properties: { a: { type: 'string', description: 'A' } }, required: ['a'] }
   expect(contractDifferences(schema, { ...schema, required: [] })).toEqual([`$.required: ["a"] became []`])

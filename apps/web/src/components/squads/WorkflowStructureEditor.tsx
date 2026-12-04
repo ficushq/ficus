@@ -656,8 +656,6 @@ export function WorkflowCompletionEditor({
               'Merges without a person only while the squad explicitly allows automatic merge; otherwise a person approves it. Through a pull request, or by a local merge when the stream’s repository has no code host; each stream shows which. Ficus still waits for a verified merge before completion.',
             'direct-merge':
               'The squad must explicitly allow direct merge. Ficus verifies the recorded commit is in the remote base branch.',
-            // Never produced by parsing (local-merge is read as auto-merge); kept so every mode has text.
-            'local-merge': 'Read as auto-merge.',
           }[definition.completion.mode]
         }
       </p>

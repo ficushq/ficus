@@ -1973,7 +1973,6 @@
                         "reviewed-merge",
                         "auto-merge",
                         "direct-merge",
-                        "local-merge",
                         "review-approval"
                       ]
                     },

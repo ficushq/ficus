@@ -28,6 +28,8 @@ const preRename = (from: string, reason = 'no-github-connection') => ({
 test('local-merge is read as auto-merge and is no longer a mode a stream reports', () => {
   expect(workflowCompletionSchema.parse({ mode: 'local-merge' })).toEqual({ mode: 'auto-merge' })
   expect(WORK_STREAM_COMPLETION_MODES).not.toContain('local-merge')
+  // Parsing never produces it, so the mode enum lists only current names.
+  expect(workflowCompletionSchema.shape.mode.out.options).not.toContain('local-merge' as never)
 })
 
 test('a recorded local merge makes a merge-mode stream follow the local merge procedure', () => {
@@ -182,10 +184,12 @@ test('no review is added to pull request delivery or any other mode', () => {
 
 test('a flow that selected local-merge itself behaves as auto-merge merging locally', () => {
   const explicit = { completion: { mode: 'local-merge' } }
-  expect(mergeMethod('local-merge', explicit)).toBe('local')
-  expect(effectiveCompletionMode('local-merge', explicit)).toBe('local-merge')
+  // As stored before the rename; parsing never produces it, so it is not in the mode type.
+  const former = 'local-merge' as unknown as WorkflowCompletion['mode']
+  expect(mergeMethod(former, explicit)).toBe('local')
+  expect(effectiveCompletionMode(former, explicit)).toBe('local-merge')
   // Streams already running on such a flow keep its former behaviour until they finish: no review.
-  expect(localMergeNeedsReview('local-merge', explicit, {})).toBe(false)
+  expect(localMergeNeedsReview(former, explicit, {})).toBe(false)
   expect(localMergeNeedsReview('auto-merge', explicit, { allowAutoMerge: false })).toBe(false)
   expect(localMergeWarnings('auto-merge', explicit)[0]).toContain('no review is needed')
   // A code host that repository setup recorded (any GitHub remote) does not end the local merge, in
@@ -201,6 +205,32 @@ test('a flow that selected local-merge itself behaves as auto-merge merging loca
       'pull-request'
     )
   }
+})
+
+test('a finished stream whose local merge finish verified shows a local merge', () => {
+  const codeHost = { integration: 'github', repository: 'o/r' }
+  const localMerge = { repository: '/repo', baseBranch: 'main', commit: 'a'.repeat(40), baseHead: 'b'.repeat(40) }
+  // A no-code-host-remote stream whose repository later got a code host, and a merge record that
+  // migration 0280 left malformed: the effective mode says pull request, but the merge was local.
+  const laterCodeHost = {
+    completion: { mode: 'reviewed-merge', merge: { ...merge, reason: 'no-code-host-remote' } },
+    codeHost,
+  }
+  const malformed = {
+    completion: { mode: 'local-merge', localMergeFallback: { from: 'pr-merge', reason: 'other' } },
+    codeHost,
+  }
+  for (const metadata of [laterCodeHost, malformed, { completion: { mode: 'auto-merge' }, codeHost }]) {
+    expect(mergeMethod('reviewed-merge', metadata)).toBe('pull-request')
+    expect(mergeMethod('reviewed-merge', { ...metadata, delivery: { localMerge } })).toBe('local')
+  }
+  // A bound delivery pull request still wins, and a malformed record is not a merge.
+  const bound = { ...laterCodeHost, codeHost: { ...codeHost, changeRequest: { number: 3 } }, delivery: { localMerge } }
+  expect(mergeMethod('reviewed-merge', bound)).toBe('pull-request')
+  expect(mergeMethod('reviewed-merge', { ...laterCodeHost, delivery: { localMerge: 'yes' } })).toBe('pull-request')
+  // Modes that do not merge, or name their own method, are unaffected.
+  expect(mergeMethod('direct-merge', { delivery: { localMerge } })).toBe(undefined)
+  expect(mergeMethod('deliverable', { delivery: { localMerge } })).toBe(undefined)
 })
 
 test('the local merge notice names the flow mode and says a person approves the changes before the merge', () => {
