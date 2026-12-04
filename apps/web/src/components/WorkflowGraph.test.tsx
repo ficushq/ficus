@@ -741,6 +741,12 @@ test('a reviewed-merge stream that merges locally shows how the stream merges', 
       )
     )
     expect(dom.window.document.body.textContent).toContain('Reviewed merge · local merge')
+    // A run an older server still sends with a former name shows its current label, never "undefined".
+    const former = createBlankWorkflow()
+    former.completion.mode = 'pr-merge' as never
+    await dom.act(async () => root.root.render(<WorkflowGraph definition={former} metadata={{}} />))
+    expect(dom.window.document.body.textContent).toContain('Reviewed merge')
+    expect(dom.window.document.body.textContent).not.toContain('undefined')
   } finally {
     await dom.cleanup()
   }

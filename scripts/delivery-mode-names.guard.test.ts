@@ -35,6 +35,9 @@ const ALLOWED = new Set([
   'apps/core/src/services/workflows/local-merge.test.ts',
   'apps/core/src/services/workflows/merge-review.test.ts',
   'apps/cli/src/commands/workstream.test.ts',
+  'apps/web/src/components/WorkStreamApprovalConfirmation.test.tsx',
+  'apps/web/src/components/WorkStreamList.test.tsx',
+  'apps/web/src/components/WorkflowGraph.test.tsx',
   'scripts/delivery-mode-names.guard.test.ts',
   // Recorded agent output, kept as it was recorded.
   'apps/core/src/services/agent-evals/recordings/2026-11-19-17-06-49.json',

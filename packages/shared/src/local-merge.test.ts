@@ -66,7 +66,7 @@ test('the shape written before the rename reads the same as the current one', ()
   // A stream whose flow selected local-merge itself is an auto-merge stream that merges locally.
   expect(readLocalMergeResolution({ completion: { mode: 'local-merge' } })).toEqual({
     method: 'local',
-    reason: 'no-code-host-remote',
+    reason: 'flow-selected-local-merge',
     resolvedAt: '',
   })
   expect(preRenameLocalMergeMode({ completion: { mode: 'local-merge' } })).toBe('auto-merge')
@@ -186,9 +186,19 @@ test('a flow that selected local-merge itself behaves as auto-merge merging loca
   expect(effectiveCompletionMode('local-merge', explicit)).toBe('local-merge')
   expect(localMergeNeedsReview('local-merge', explicit, {})).toBe(true)
   expect(localMergeNeedsReview('local-merge', explicit, { allowAutoMerge: true })).toBe(false)
-  // Binding a code host switches it to a pull request, as for any repository without a remote.
-  const hosted = { ...explicit, codeHost: { integration: 'github', repository: 'o/r' } }
-  expect(mergeMethod('local-merge', hosted)).toBe('pull-request')
+  // A code host that repository setup recorded (any GitHub remote) does not end the local merge, in
+  // either stored shape; only a bound delivery pull request does.
+  const codeHost = { integration: 'github', repository: 'o/r' }
+  const migrated = {
+    completion: { mode: 'auto-merge', merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' } },
+  }
+  for (const metadata of [explicit, migrated]) {
+    expect(mergeMethod('auto-merge', { ...metadata, codeHost })).toBe('local')
+    expect(effectiveCompletionMode('auto-merge', { ...metadata, codeHost })).toBe('local-merge')
+    expect(mergeMethod('auto-merge', { ...metadata, codeHost: { ...codeHost, changeRequest: { number: 3 } } })).toBe(
+      'pull-request'
+    )
+  }
 })
 
 test('the local merge notice names the flow mode and says a person approves the changes before the merge', () => {

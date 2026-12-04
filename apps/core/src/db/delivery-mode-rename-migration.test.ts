@@ -129,7 +129,10 @@ test('0280 renames every stored delivery mode once, keeps revisions and timestam
       },
     })
     expect((await metadataOf(explicit.id)).metadata).toEqual({
-      completion: { mode: 'auto-merge', merge: { method: 'local', reason: 'no-code-host-remote', resolvedAt: '' } },
+      completion: {
+        mode: 'auto-merge',
+        merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' },
+      },
     })
     expect((await metadataOf(untouched.id)).metadata).toEqual({ nextSteps: 'Then switch to pr-merge.' })
     expect(String((await metadataOf(local.id)).updated_at)).toBe(String((await metadataOf(untouched.id)).updated_at))

@@ -1,5 +1,5 @@
 import { inArray } from 'drizzle-orm'
-import type { WorkStreamDeliveryPresentation, WorkStreamWait } from '@ficus/shared'
+import { canonicalCompletionMode, type WorkStreamDeliveryPresentation, type WorkStreamWait } from '@ficus/shared'
 import { db, squads } from '../../db'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 
@@ -48,7 +48,7 @@ export function isAutomatedReviewGate(
   if (allowAutoMerge !== true) return false
   const metadata = (stream.metadata ?? {}) as Record<string, unknown>
   const completion = (metadata.completion ?? {}) as Record<string, unknown>
-  if (completion.mode !== 'auto-merge') return false
+  if (canonicalCompletionMode(completion.mode) !== 'auto-merge') return false
   return !!codeHostingRegistry.resolve(stream.metadata)?.reference.changeRequest
 }
 

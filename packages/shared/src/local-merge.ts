@@ -8,8 +8,12 @@ import type { WorkflowCompletion } from './workflows'
  *   request can be opened or verified. An unhealthy account is still an account.
  * - `no-code-host-remote`: repository setup found no remote, or a remote that is clearly not a
  *   code host (a local path or a non-GitHub host). Unrecognised GitHub-like URLs do not count.
+ * - `flow-selected-local-merge`: the stream started on a flow that selected local-merge, which is
+ *   now read as auto-merge. It keeps merging locally until a delivery pull request is bound; a code
+ *   host that repository setup recorded does not end it. Written only by migration 0280 and the
+ *   reader of the pre-rename shape, never for a new stream.
  */
-export type LocalMergeReason = 'no-github-connection' | 'no-code-host-remote'
+export type LocalMergeReason = 'no-github-connection' | 'no-code-host-remote' | 'flow-selected-local-merge'
 
 /**
  * Recorded at `metadata.completion.merge` while a reviewed-merge or auto-merge stream merges
@@ -24,7 +28,11 @@ export interface LocalMergeResolution {
 /** How a merge-mode stream merges, decided per stream. */
 export type WorkStreamMergeMethod = 'pull-request' | 'local'
 
-const REASONS: readonly LocalMergeReason[] = ['no-github-connection', 'no-code-host-remote']
+const REASONS: readonly LocalMergeReason[] = [
+  'no-github-connection',
+  'no-code-host-remote',
+  'flow-selected-local-merge',
+]
 
 /**
  * The stored local merge record, or undefined when absent or malformed. Also reads the shapes
@@ -32,7 +40,8 @@ const REASONS: readonly LocalMergeReason[] = ['no-github-connection', 'no-code-h
  * migration did not reach behaves the same:
  * - `mode: 'local-merge'` with a `localMergeFallback` naming the flow's former mode;
  * - `mode: 'local-merge'` alone, a flow that selected local-merge itself, which is now auto-merge
- *   merging locally for the reason `no-code-host-remote` (binding a code host switches it).
+ *   merging locally for the reason `flow-selected-local-merge` (binding a delivery pull request
+ *   switches it).
  */
 export function readLocalMergeResolution(metadata: unknown): LocalMergeResolution | undefined {
   const completion = readCompletion(metadata)
@@ -46,7 +55,7 @@ export function readLocalMergeResolution(metadata: unknown): LocalMergeResolutio
   const legacy = readPreRenameRecord(completion)
   if (legacy) return { method: 'local', reason: legacy.reason, resolvedAt: legacy.resolvedAt }
   if (completion.mode === 'local-merge' && completion.localMergeFallback === undefined)
-    return { method: 'local', reason: 'no-code-host-remote', resolvedAt: '' }
+    return { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' }
   return undefined
 }
 
@@ -170,12 +179,14 @@ export function describeLocalMerge(
   const why =
     resolution.reason === 'no-github-connection'
       ? 'this squad has no GitHub account connected'
-      : "this stream's repository has no supported code-host remote"
+      : resolution.reason === 'flow-selected-local-merge'
+        ? 'this stream started when its flow selected local-merge'
+        : "this stream's repository has no supported code-host remote"
   const review =
     mode === 'reviewed-merge'
       ? ' A person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged.'
       : " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged."
-  return `This flow delivers with ${mode}. Because ${why}, this stream merges locally instead of through a pull request: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git.${review} Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${resolution.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : ', or connecting a GitHub account before the local merge,'} switches it to a pull request.`
+  return `This flow delivers with ${mode}. Because ${why}, this stream merges locally instead of through a pull request: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git.${review} Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${resolution.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : resolution.reason === 'no-github-connection' ? ', or connecting a GitHub account before the local merge,' : ''} switches it to a pull request.`
 }
 
 /** The create-time notice for a stream that merges locally; empty otherwise. */

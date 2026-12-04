@@ -14,8 +14,11 @@ import {
   resolveWorktreeEvidence,
   type WorktreeRemovalInput,
 } from './worktree-cleanup-runtime'
-import { effectiveCompletionMode } from '@ficus/shared'
-import { verifyWorktreeCleanupDelivery, WorktreeDeliveryUnprovenError } from './worktree-cleanup-delivery'
+import {
+  cleanupDeliveryMode,
+  verifyWorktreeCleanupDelivery,
+  WorktreeDeliveryUnprovenError,
+} from './worktree-cleanup-delivery'
 import type { RepositoryExec } from './repository-setup'
 
 const log = createLogger('worktree-cleanup')
@@ -145,8 +148,7 @@ export async function processWorktreeCleanup(
       const head = await deps.verify(
         {
           metadata: stream.metadata,
-          // The procedure the stream followed: a locally merged stream is verified with local git.
-          mode: effectiveCompletionMode(stream.completionMode, stream.metadata),
+          mode: cleanupDeliveryMode(stream),
           deliveredHead: job.deliveredHead,
           repository: registered.ownership.repository,
           squadId: stream.squadId,

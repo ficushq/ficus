@@ -1,6 +1,7 @@
 import { useId, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
+  canonicalCompletionMode,
   mayRespondToWorkStreamWaits,
   type WorkStreamCompletionMode,
   type WorkStreamMergeMethod,
@@ -35,7 +36,9 @@ export function approvalConfirmationMessage(
   if (!completesOnApproval) {
     return 'Harvesting closes this checkpoint and the work stream keeps growing. It does not complete the work stream.'
   }
-  return mergeMethod === 'local' ? LOCAL_MERGE_MESSAGE : APPROVAL_MESSAGES[completionMode]
+  if (mergeMethod === 'local') return LOCAL_MERGE_MESSAGE
+  // An older server may still send a former mode name; read it as the current one.
+  return APPROVAL_MESSAGES[canonicalCompletionMode(completionMode)] ?? APPROVAL_MESSAGES['reviewed-merge']
 }
 
 export interface ReviewFormProps {

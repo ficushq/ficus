@@ -51,9 +51,9 @@ export function upgradeFlowDeliveryModes(value: unknown): unknown {
  *   becomes `{ mode: <current name of from>, merge: { method: 'local', reason, resolvedAt } }`,
  *   keeping every other key (such as completedAt);
  * - `{ mode: 'local-merge' }` with no record is a stream whose flow selected local-merge: it becomes
- *   `{ mode: 'auto-merge', merge: { method: 'local', reason: 'no-code-host-remote', resolvedAt: '' } }`,
- *   so it keeps merging locally until a code host is bound (and, being auto-merge, needs a person
- *   unless the squad allows auto-merge);
+ *   `{ mode: 'auto-merge', merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' } }`,
+ *   so it keeps merging locally until a delivery pull request is bound (a code host that repository
+ *   setup recorded does not end it);
  * - a malformed record is left as it is.
  * Nothing else in the stream's metadata changes.
  */
@@ -66,7 +66,7 @@ export function upgradeStreamCompletion(metadata: unknown): unknown {
       completion: {
         ...completion,
         mode: 'auto-merge',
-        merge: { method: 'local', reason: 'no-code-host-remote', resolvedAt: '' },
+        merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' },
       },
     }
   if (completion.mode === 'local-merge' && object(record)) {
@@ -112,7 +112,11 @@ export async function backfillDeliveryModeNames(connection: postgres.ReservedSql
   await rewrite(connection, 'work_streams', ['id'], ['metadata'], upgradeStreamCompletion, NEEDLES)
 }
 
-/** Pages by key over candidate rows only, writes only changed values and touches no timestamp. */
+/**
+ * Keyset-paged over the table's primary key (so each page walks the key index from where the last
+ * one stopped, as 0196 does), reading candidate rows only. Writes only changed values and touches no
+ * timestamp.
+ */
 async function rewrite(
   connection: postgres.ReservedSql,
   table: string,
@@ -121,28 +125,31 @@ async function rewrite(
   transform: (value: unknown) => unknown,
   needles: string[]
 ): Promise<void> {
-  const rowKey = keys.map((key) => `${key}::text`).join(" || ':' || ")
+  const keyList = keys.join(', ')
   const candidate = columns
     .flatMap((column) => needles.map((needle) => `${column}::text LIKE '%${needle}%'`))
     .join(' OR ')
-  let cursor = ''
+  let after: unknown[] | null = null
   while (true) {
-    const rows = await connection.unsafe<(JsonObject & { row_id: string })[]>(
-      `SELECT (${rowKey}) AS row_id, ${columns.join(',')} FROM ${table}
-       WHERE (${rowKey}) > $1 AND (${candidate}) ORDER BY (${rowKey}) LIMIT 250 FOR UPDATE`,
-      [cursor]
+    const afterKey = after ? `(${keyList}) > (${keys.map((_, index) => `$${index + 1}`).join(', ')})` : 'true'
+    const rows: JsonObject[] = await connection.unsafe(
+      `SELECT ${keyList}, ${columns.join(', ')} FROM ${table}
+       WHERE ${afterKey} AND (${candidate}) ORDER BY ${keyList} LIMIT 250 FOR UPDATE`,
+      (after ?? []) as never
     )
     if (!rows.length) break
     for (const row of rows) {
       for (const column of columns) {
         const next = transform(row[column])
         if (JSON.stringify(next) !== JSON.stringify(row[column]))
-          await connection.unsafe(`UPDATE ${table} SET ${column}=$1::text::jsonb WHERE (${rowKey})=$2`, [
-            next === null ? null : JSON.stringify(next),
-            row.row_id,
-          ])
+          await connection.unsafe(
+            `UPDATE ${table} SET ${column}=$1::text::jsonb WHERE ${keys.map((key, index) => `${key} = $${index + 2}`).join(' AND ')}`,
+            [next === null ? null : JSON.stringify(next), ...keys.map((key) => row[key])] as never
+          )
       }
-      cursor = row.row_id
     }
+    if (rows.length < 250) break
+    const last = rows.at(-1)!
+    after = keys.map((key) => last[key])
   }
 }

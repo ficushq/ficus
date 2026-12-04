@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import type { WorkStreamCompletionMode, WorkStreamMergeMethod } from '@ficus/shared'
+import { canonicalCompletionMode, type WorkStreamCompletionMode, type WorkStreamMergeMethod } from '@ficus/shared'
 import { useStableRef } from '../hooks/useStableRef'
 import { Modal } from './Modal'
 
@@ -24,7 +24,9 @@ export function approvalConfirmationMessage(
   if (!completesOnApproval) {
     return 'Approving closes this checkpoint and the work stream continues. It does not complete the work stream.'
   }
-  return mergeMethod === 'local' ? LOCAL_MERGE_MESSAGE : APPROVAL_MESSAGES[completionMode]
+  if (mergeMethod === 'local') return LOCAL_MERGE_MESSAGE
+  // An older server may still send a former mode name; read it as the current one.
+  return APPROVAL_MESSAGES[canonicalCompletionMode(completionMode)] ?? APPROVAL_MESSAGES['reviewed-merge']
 }
 
 interface WorkStreamApprovalConfirmationProps {

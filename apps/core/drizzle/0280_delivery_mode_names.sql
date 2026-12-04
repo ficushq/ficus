@@ -3,8 +3,9 @@
 -- squad metadata, schedules, flow runs and their recorded commands, and editor drafts). A stream that merges
 -- locally keeps its flow's mode in completion.mode, with the record at completion.merge = { method: 'local',
 -- reason, resolvedAt } instead of completion.mode = 'local-merge' plus completion.localMergeFallback. A flow
--- that selected local-merge itself becomes auto-merge (a decision by the product owner): its streams keep
--- merging locally until a code host is bound, and need a person's review unless allowAutoMerge is true.
+-- that selected local-merge itself becomes auto-merge, as the product owner chose when this change was designed:
+-- its existing streams record merge.reason = 'flow-selected-local-merge' and keep merging locally until a delivery
+-- pull request is bound (a code host recorded by repository setup does not end it).
 -- The rewrite is TypeScript (src/db/delivery-mode-rename-backfill.ts, which lists the tables and columns): the
 -- migrator runs it just before the statement below, inside this migration's transaction. It pages by key,
 -- reads only rows that contain a former name, writes only changed values, touches no timestamp, and finds

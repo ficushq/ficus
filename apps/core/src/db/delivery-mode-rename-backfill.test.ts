@@ -66,7 +66,7 @@ test('stream completion: the three stored shapes, every other key kept', () => {
     completion: {
       mode: 'auto-merge',
       completedAt: 'x',
-      merge: { method: 'local', reason: 'no-code-host-remote', resolvedAt: '' },
+      merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' },
     },
   })
   // A malformed record is left for the readers, which treat it as no local merge.

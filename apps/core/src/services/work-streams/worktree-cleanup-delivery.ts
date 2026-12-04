@@ -1,4 +1,9 @@
-import { primaryDeliveryPullRequest, readDeliveryState } from '@ficus/shared'
+import {
+  effectiveCompletionMode,
+  primaryDeliveryPullRequest,
+  readDeliveryState,
+  type WorkStreamCompletionMode,
+} from '@ficus/shared'
 import type { CodeHostingRegistry, RecoveryTarget } from '../integrations/code-hosting/registry'
 import { codeHostFromRemote, type RepositoryExec } from './repository-setup'
 
@@ -162,4 +167,13 @@ async function verifyLocalMergeCleanup(
   if (status === 'missing') refuse('Local base branch no longer exists')
   if (status !== '0') refuse('Local base branch does not contain the delivered commit')
   return head
+}
+
+/**
+ * The delivery procedure cleanup verifies: local git for a stream that finish verified as a local
+ * merge (metadata.delivery.localMerge) or that still merges locally, the stream's own mode otherwise.
+ */
+export function cleanupDeliveryMode(stream: { completionMode: WorkStreamCompletionMode; metadata: unknown }) {
+  if ((stream.metadata as { delivery?: { localMerge?: unknown } } | null)?.delivery?.localMerge) return 'local-merge'
+  return effectiveCompletionMode(stream.completionMode, stream.metadata)
 }

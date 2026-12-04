@@ -1873,6 +1873,11 @@ describe('WorkStreamDetailModal', async () => {
     expect(html).toContain('Auto-merge')
   })
 
+  test('a former mode name from an older server shows its current label', async () => {
+    const html = await renderWorkStreamDetailModal(workStream({ completionMode: 'pr-auto-merge' as never }))
+    expect(html).toContain('Auto-merge')
+  })
+
   test('shows how a merge-mode stream merges beside its mode', async () => {
     const pr = await renderWorkStreamDetailModal(
       workStream({ completionMode: 'reviewed-merge', mergeMethod: 'pull-request' })

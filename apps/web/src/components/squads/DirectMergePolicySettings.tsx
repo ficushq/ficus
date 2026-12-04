@@ -117,7 +117,7 @@ export function DirectMergePolicySettings({ squadId }: Props) {
             className="mt-1"
           />
           <span>
-            <span className="block text-sm font-medium text-primary">Allow PR auto-merge</span>
+            <span className="block text-sm font-medium text-primary">Allow auto-merge</span>
             <span className="block text-xs text-muted">
               When enabled, work streams whose flow completes with <code>auto-merge</code> merge without a person:
               through GitHub-native auto-merge, or a local merge when the repository has no code host. GitHub still

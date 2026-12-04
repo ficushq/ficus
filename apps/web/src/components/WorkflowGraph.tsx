@@ -30,7 +30,7 @@ import {
   type WorkflowDefinition,
   type WorkflowRun,
 } from '@ficus/shared'
-import { mergeMethod } from '@ficus/shared'
+import { canonicalCompletionMode, mergeMethod } from '@ficus/shared'
 import {
   fitWorkflowGraph,
   placeNewWorkflowNodes,
@@ -307,7 +307,7 @@ export function WorkflowGraph({
     if (arrangeRequest) arrangeRef.current()
   }, [arrangeRequest, arrangeRef])
   const completionLabel =
-    {
+    ({
       deliverable: 'Deliverable',
       'review-approval': 'Human approval',
       'reviewed-merge': 'Reviewed merge',
@@ -315,7 +315,8 @@ export function WorkflowGraph({
       'auto-merge': 'Auto-merge',
       'direct-merge': 'Direct merge',
       'local-merge': 'Auto-merge',
-    }[definition.completion.mode] +
+      // An older server may still send a former name; read it as the current one.
+    }[canonicalCompletionMode(definition.completion.mode)] ?? definition.completion.mode) +
     // A running stream shows how it merges: with no code host, a merge-mode stream merges locally.
     (metadata && mergeMethod(definition.completion.mode, metadata) === 'local' ? ' · local merge' : '')
   const hasFinish = graph.nodes.some((node) => node.kind === 'finish')

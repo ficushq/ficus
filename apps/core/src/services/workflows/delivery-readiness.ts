@@ -6,6 +6,7 @@ import {
   workStreamRef,
   type CodeHostReference,
   type WorkflowRun,
+  canonicalCompletionMode,
 } from '@ficus/shared'
 import { db, squads, workStreamFlowRuns, workStreams } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
@@ -169,7 +170,8 @@ export function deliveryMergeReadiness(
   policies?: { allowAutoMerge?: boolean }
 ): DeliveryReadiness {
   if (state.status !== 'completion-ready') return { ready: false, reason: 'not-completion-ready' }
-  if (state.definition.completion.mode !== 'auto-merge') return { ready: false, reason: 'not-auto-merge' }
+  if (canonicalCompletionMode(state.definition.completion.mode) !== 'auto-merge')
+    return { ready: false, reason: 'not-auto-merge' }
   const presentation = classifyDeliveryPresentation(state, metadata, events, policies)
   if (presentation?.kind !== 'external' || presentation.explanation?.codeHostReason !== 'awaiting-merge')
     return { ready: false, reason: 'not-merge-ready' }

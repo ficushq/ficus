@@ -12,6 +12,8 @@ import {
   workflowDelegationHasRun,
   type WorkflowAttempt,
   type WorkflowRun,
+  canonicalCompletionMode,
+  isMergeCompletionMode,
 } from '@ficus/shared'
 import { changeEventsElsewhere } from './completion-prompt'
 
@@ -41,7 +43,7 @@ function reachesCompletionWithoutAgent(state: WorkflowRun, target: Transition, s
 export function deliveryOwnershipInstructions(
   state: WorkflowRun,
   attempt: WorkflowAttempt,
-  /** The stream's metadata, so a pull request flow that resolved to local merge is described as such. */
+  /** The stream's metadata, so a merge-mode stream that merges locally is described as such. */
   metadata?: unknown
 ): string[] {
   const step = effectiveWorkflowStep(state, attempt)
@@ -52,10 +54,16 @@ export function deliveryOwnershipInstructions(
   if (!outcomes.length) return []
   const completion = effectiveCompletion(state.definition.completion, metadata)
   const pullRequest = completion.mode === 'reviewed-merge' || completion.mode === 'auto-merge'
+  // Name the flow's own mode and, for the merge modes, how this stream merges, as the delivery
+  // instructions do; the effective mode (local-merge) is only the name of the procedure.
+  const flowMode = canonicalCompletionMode(state.definition.completion.mode)
+  const policy = isMergeCompletionMode(flowMode)
+    ? `${flowMode}, ${completion.mode === 'local-merge' ? 'by local merge' : 'through a pull request'}`
+    : flowMode
   const others = activeWorkflowAttempts(state).some((entry) => entry.id !== attempt.id)
   return [
     [
-      `Delivery: if you complete with outcome ${outcomes.join(' or ')}, no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: ${completion.mode}).`,
+      `Delivery: if you complete with outcome ${outcomes.join(' or ')}, no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: ${policy}).`,
       completion.mode === 'review-approval'
         ? 'Delivery is your job: follow the deliveryInstructions in the advance response (also shown by ficus workstream flow) and present the result and evidence; under review-approval a human approves and finishes delivery.'
         : `Ficus then routes the stream's delivery to you${pullRequest ? ', including the delivery pull request’s merge and close events' : ''}, and delivery is your job: follow the deliveryInstructions in the advance response (also shown by ficus workstream flow) and finish the stream yourself; do not wait for another agent to deliver it.${completion.mode === 'local-merge' && completion !== state.definition.completion ? ' For a reviewed-merge or auto-merge stream that merges locally, a person may first have to approve the exact commit: the deliveryInstructions say so, and you merge only after that approval.' : ''}`,

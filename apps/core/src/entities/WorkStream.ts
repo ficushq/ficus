@@ -975,7 +975,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ownerAgentId = squadRow?.managerAgentId ?? null
     }
 
-    // Read outside the squad lock, and only for pull request flows: whether the squad has any
+    // Read outside the squad lock, and only for reviewed-merge and auto-merge flows: whether the squad has any
     // GitHub account. A failed lookup keeps pull request delivery, exactly as before.
     const hasGitHubAccount = await timing.time('validate', async () => {
       try {
@@ -1461,7 +1461,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ? undefined
       : await prepareWorktreeAttachmentCheck(this.squadId, this.id, prospectiveMetadata)
 
-    // Repository setup decides whether a pull request flow can use a code host; resolve that
+    // Repository setup decides whether a reviewed-merge or auto-merge stream can use a code host; resolve that
     // outside the squad lock, then record it with the setup.
     let setupCompletion: Record<string, unknown> | undefined
     if (prepared) {

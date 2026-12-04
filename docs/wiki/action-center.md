@@ -103,7 +103,7 @@ A review wait's `completesOnApproval` is part of its identity:
 - `false`: a checkpoint; approval resolves the wait and work continues.
 - `true`: a completing review; approval resolves the wait and completes the stream.
 
-A workflow's final delivery approval arrives as a `workstream-blocked` action with `deliveryApproval: true`. When it is a merge review (a pull request flow delivering by local merge, see [review changes](review-changes.md)) it also carries `mergeReview: true`, reads **review before merge**, and Review opens the delivery review screen with the Changes tab; it is decided there, never in place. Who may decide it follows the approval-gate rule for assigned reviewers.
+A workflow's final delivery approval arrives as a `workstream-blocked` action with `deliveryApproval: true`. When it is a merge review (a `reviewed-merge` or `auto-merge` stream that merges locally, see [review changes](review-changes.md)) it also carries `mergeReview: true`, reads **review before merge**, and Review opens the delivery review screen with the Changes tab; it is decided there, never in place. Who may decide it follows the approval-gate rule for assigned reviewers.
 
 Concurrent waits are not interchangeable. Exact stale or contradictory targets do not fall back to sibling waits. HTTP 404/409 settlement is presented as no longer pending and triggers reconciliation.
 

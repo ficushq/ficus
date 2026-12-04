@@ -27,6 +27,7 @@ import {
   type WorkStreamDeliveryExplanation,
   type WorkStreamDeliveryGateFacts,
   type WorkStreamDeliveryPresentation,
+  canonicalCompletionMode,
 } from '@ficus/shared'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
 
@@ -34,7 +35,7 @@ import { deliveryView } from '../work-streams/delivery-pull-requests'
 export function awaitsCodeHostDelivery(state: WorkflowRun, metadata: unknown): boolean {
   return (
     state.status === 'completion-ready' &&
-    ['pr-review', 'reviewed-merge', 'auto-merge'].includes(state.definition.completion.mode) &&
+    ['pr-review', 'reviewed-merge', 'auto-merge'].includes(canonicalCompletionMode(state.definition.completion.mode)) &&
     workflowFollowsChanges(state.definition.completion) &&
     !!codeHostingRegistry.resolve(metadata)?.reference.changeRequest
   )
@@ -155,7 +156,7 @@ function classifyPrimaryDeliveryPresentation(
   policies?: { allowAutoMerge?: boolean }
 ): GateResult | undefined {
   if (state.status !== 'completion-ready') return undefined
-  // A pull request flow that resolved to local merge has no external wait: the agent merges and
+  // A merge-mode stream that merges locally has no external wait: the agent merges and
   // finishes, like any other non-pull-request mode, so it falls through to undefined below.
   const mode = effectiveCompletionMode(state.definition.completion.mode, metadata)
   if (mode === 'review-approval') return { kind: 'approval' }

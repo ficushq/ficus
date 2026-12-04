@@ -74,6 +74,10 @@ async function resolve(
 ): Promise<LocalMergeResolution | undefined | 'lookup-failed'> {
   if (!isMergeCompletionMode(mode)) return undefined
   if (hasDeliveryPullRequestBinding(metadata)) return undefined
+  // A stream that started on a flow which selected local-merge keeps its local merge whatever the
+  // account or remote says; only a bound delivery pull request ends it.
+  const recorded = readLocalMergeResolution(metadata)
+  if (recorded?.reason === 'flow-selected-local-merge') return recorded
   const resolvedAt = now.toISOString()
   let hasAccount: boolean | undefined
   try {

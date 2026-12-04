@@ -1,7 +1,7 @@
 import { StructuredInputActions } from './StructuredInputActions'
 import { ReviewChanges, useReviewChanges } from './ReviewChanges'
 import { WorktreeCleanupSettings } from './WorktreeCleanupSettings'
-import { workStreamTitle, workStreamWaitActor } from '@ficus/shared'
+import { canonicalCompletionMode, workStreamTitle, workStreamWaitActor } from '@ficus/shared'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { WorkStreamNowLine } from './WorkStreamSummary'
 import { workStreamWaitBadge } from '../lib/workStreamStatusPresentation'
@@ -744,8 +744,13 @@ export function WorkStreamDetailModal({
               <div>
                 <label className="text-xs font-medium text-secondary">Completion</label>
                 <div className="mt-0.5 flex flex-wrap gap-1.5">
-                  <Badge color={WS_COMPLETION_MODE_BADGE_COLORS[workStream.completionMode]}>
-                    {WS_COMPLETION_MODE_LABELS[workStream.completionMode]}
+                  <Badge
+                    color={
+                      WS_COMPLETION_MODE_BADGE_COLORS[canonicalCompletionMode(workStream.completionMode)] ?? 'neutral'
+                    }
+                  >
+                    {WS_COMPLETION_MODE_LABELS[canonicalCompletionMode(workStream.completionMode)] ??
+                      workStream.completionMode}
                   </Badge>
                   {workStream.mergeMethod && (
                     <Badge color="neutral">{WS_MERGE_METHOD_LABELS[workStream.mergeMethod]}</Badge>

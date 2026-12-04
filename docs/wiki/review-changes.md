@@ -1,6 +1,6 @@
 # Review changes and the reviewed local merge
 
-Every human review on a stream with a repository shows the changes Core computed itself, in a **Changes** tab beside the handoff (or decision brief) and the attached files. A pull request flow that delivers by local merge additionally needs a person to approve the exact commit before anything is merged, and finish enforces it.
+Every human review on a stream with a repository shows the changes Core computed itself, in a **Changes** tab beside the handoff (or decision brief) and the attached files. A `reviewed-merge` stream that merges locally, or an `auto-merge` one while `allowAutoMerge` is not true, additionally needs a person to approve the exact commit before anything is merged, and finish enforces it.
 
 ## Which reviews get a Changes snapshot
 

@@ -3984,6 +3984,57 @@ describe('local merge delivery', () => {
     }
   })
 
+  test('a stream of a flow that selected local-merge keeps merging locally in a repository with a GitHub remote', async () => {
+    const localMerge = await import('./local-merge')
+    const { rm } = await import('node:fs/promises')
+    const repo = await localRepository()
+    await repo.git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      exec: repo.exec,
+      workspace: repo.root,
+    })
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    const [squad] = await db.select({ metadata: squads.metadata }).from(squads).where(eq(squads.id, squadId))
+    await db
+      .update(squads)
+      .set({ metadata: { ...(squad!.metadata as object), policies: { allowAutoMerge: true } } })
+      .where(eq(squads.id, squadId))
+    try {
+      assumeGitHubAccount()
+      // As an older Core stored it, and as migration 0280 rewrote it; setup recorded the GitHub remote.
+      for (const completion of [
+        { mode: 'local-merge' },
+        { mode: 'auto-merge', merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' } },
+      ]) {
+        const definition = structuredClone(flow)
+        definition.completion.mode = 'local-merge' as never
+        const id = await create('active', definition)
+        await advance(id, 'completed')
+        await advance(id, 'approved')
+        const metadata = {
+          completion,
+          codeHost: { integration: 'github', repository: 'example/repo' },
+          git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main', commit: repo.head },
+        }
+        await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
+        const stream = await WorkStream.mustFind(id)
+        expect(stream.completionMode).toBe('auto-merge')
+        expect(stream.mergeMethod).toBe('local')
+        // Already merged locally by its agent: finish proves it with local git, and asks for no pull request.
+        await repo.git('merge', '-q', '--no-edit', 'work/local')
+        expect((await finishFlow(id, 2, actor)).status).toBe('done')
+        expect((await WorkStream.mustFind(id)).metadata.delivery).toMatchObject({
+          localMerge: { repository: repo.repository, baseBranch: 'main', commit: repo.head },
+        })
+      }
+    } finally {
+      await db.update(squads).set({ metadata: squad!.metadata }).where(eq(squads.id, squadId))
+      runtime.mockRestore()
+      stop.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
   test('a pull request flow resolves to local merge at creation only when no code host is usable', async () => {
     const pr = structuredClone(flow)
     pr.completion.mode = 'reviewed-merge'

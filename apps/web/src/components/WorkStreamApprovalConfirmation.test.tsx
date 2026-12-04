@@ -51,6 +51,16 @@ describe('WorkStreamApprovalConfirmation', () => {
     )
   })
 
+  test('a former mode name from an older server reads as its current name', () => {
+    expect(approvalConfirmationMessage('pr-merge' as never, true)).toBe(
+      approvalConfirmationMessage('reviewed-merge', true)
+    )
+    expect(approvalConfirmationMessage('pr-auto-merge' as never, true)).toBe(
+      approvalConfirmationMessage('auto-merge', true)
+    )
+    expect(approvalConfirmationMessage('something-new' as never, true)).toBeTruthy()
+  })
+
   test('checkpoint approval says the stream continues', async () => {
     const { window } = await renderConfirmation({ completesOnApproval: false })
 

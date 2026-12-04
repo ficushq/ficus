@@ -572,7 +572,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('--priority <priority>', `Scheduling priority: ${WORK_STREAM_PRIORITIES.join(', ')} (default: normal)`)
     .option(
       '--repository <path>',
-      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a pull request flow delivers it by local merge'
+      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a reviewed-merge or auto-merge flow merges it locally'
     )
     .option(
       '--auto-cleanup-worktree <true|false>',
@@ -861,7 +861,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('-f, --file <path>', 'Attach file path (can repeat)', collect, [])
     .option(
       '--repository <path>',
-      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a pull request flow delivers it by local merge'
+      'Create or validate a worktree from this repository in the squad workspace. A repository with no code-host remote needs no special flow: a reviewed-merge or auto-merge flow merges it locally'
     )
     .option(
       '--auto-cleanup-worktree <true|false>',

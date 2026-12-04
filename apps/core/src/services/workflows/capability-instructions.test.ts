@@ -267,12 +267,27 @@ describe('delivery participant in the step handoff', () => {
     const review = complete(build, 'completed')
     const reviewer = flowCapabilityInstructions(review, running(review))
     expect(reviewer).toContain(
-      "Delivery: if you complete with outcome 'approved', no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: auto-merge)."
+      "Delivery: if you complete with outcome 'approved', no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: auto-merge, through a pull request)."
     )
     expect(reviewer).toContain('including the delivery pull request’s merge and close events')
     expect(reviewer).toContain('finish the stream yourself; do not wait for another agent to deliver it')
     // A return outcome never makes the reviewer the delivery participant.
     expect(reviewer).not.toContain("'changes-requested'")
+  })
+
+  test('a reviewed-merge stream that merges locally is told its flow mode and the method, never local-merge', () => {
+    const definition = createBlankWorkflow()
+    definition.completion = { mode: 'reviewed-merge' }
+    const run = createWorkflowRun(definition)
+    const metadata = {
+      completion: {
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-github-connection', resolvedAt: '' },
+      },
+    }
+    const text = flowCapabilityInstructions(run, run.attempts[0]!, run.version, metadata)
+    expect(text).toContain('(delivery policy: reviewed-merge, by local merge).')
+    expect(text).not.toContain('delivery policy: local-merge')
   })
 
   test('a Solo step delivers when it completes', () => {
