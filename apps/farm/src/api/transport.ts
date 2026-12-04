@@ -1,6 +1,7 @@
 import {
   HttpResponseError,
   parseRetryAfter,
+  readApiErrorCode,
   readApiErrorMessage,
   type RequestOptions,
   type Transport,
@@ -37,7 +38,8 @@ export function createFarmTransport(fetchImpl: Fetch = (...args) => fetch(...arg
         throw new HttpResponseError(
           res.status,
           await readApiErrorMessage(res),
-          parseRetryAfter(res.headers.get('Retry-After'))
+          parseRetryAfter(res.headers.get('Retry-After')),
+          await readApiErrorCode(res)
         )
       if (res.status === 204) return undefined as T
       if (!(res.headers.get('Content-Type') ?? '').includes('application/json')) return undefined as T

@@ -135,6 +135,8 @@ function designatedPullRequestsMerged(metadata: unknown, events: DeliveryEvent[]
 type ObservedPullRequest = { repository: string; number: number; state: 'open' | 'merged' | 'closed' }
 type GateResult = {
   kind: 'approval' | 'review' | 'merge' | 'external' | 'setup' | 'failure' | 'merged'
+  /** An `approval` that is a merge review before a local merge. */
+  mergeReview?: true
   explanation?: WorkStreamDeliveryExplanation & {
     /** This gate's own pull request, with its last observed state. */
     pullRequest?: ObservedPullRequest
@@ -159,7 +161,7 @@ function classifyPrimaryDeliveryPresentation(
   if (mode === 'review-approval') return { kind: 'approval' }
   // ...unless its delivery mode needs a person (mergeRequiresPerson): then a person reviews before the merge.
   if (mode === 'local-merge' && localMergeNeedsReview(state.definition.completion.mode, metadata, policies))
-    return { kind: 'approval' }
+    return { kind: 'approval', mergeReview: true }
   // Reviewers wait for lifecycle events, not permission to merge or green CI.
   // Completion still verifies live state in finishFlow; an event is not a finish permit.
   if (mode === 'pr-review')
@@ -459,7 +461,8 @@ export function classifyDeliveryPresentation(
 }
 
 /**
- * Publish the kind with only the explanation fields its consumers render:
+ * Publish the kind with only the explanation fields its consumers render (and, for an
+ * approval, whether it is a merge review):
  * setup reasons for `setup`, canonical reasons for `failure`/`external`,
  * gate facts and pull requests for `setup`/`external`.
  * Pull request states prefer the classifier's observed evidence over the
@@ -475,6 +478,7 @@ function explainPresentation(
     return winner.explanation?.codeHostReason
       ? { kind, explanation: { codeHostReason: winner.explanation.codeHostReason } }
       : { kind }
+  if (kind === 'approval' && winner.mergeReview) return { kind, mergeReview: true }
   if (kind !== 'setup' && kind !== 'external') return { kind }
   const explanation: WorkStreamDeliveryExplanation = {}
   if (winner.explanation?.codeHostReason) {

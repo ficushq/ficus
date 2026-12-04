@@ -43,8 +43,8 @@ import {
 import { webStatus } from '../lib/statusPresentation'
 import {
   workStreamActionPresentationState,
+  workStreamActionStatusLabel,
   WS_STATUS_ICONS,
-  WS_STATUS_LABELS,
 } from '../lib/workStreamStatusPresentation'
 import { useAdjustOnChange } from '../hooks/useAdjustOnChange'
 import { useAgentTypeNames } from '../hooks/useAgentTypeNames'
@@ -77,7 +77,11 @@ interface ActionStatusPresentation {
 function actionStatusPresentation(action: PendingAction): ActionStatusPresentation {
   const state = workStreamActionPresentationState(action)
   if (state)
-    return { icon: WS_STATUS_ICONS[state], role: WORK_STREAM_STATUS_ROLE[state], label: WS_STATUS_LABELS[state] }
+    return {
+      icon: WS_STATUS_ICONS[state],
+      role: WORK_STREAM_STATUS_ROLE[state],
+      label: workStreamActionStatusLabel(action, state),
+    }
   return (
     NON_WORK_STREAM_ACTION_STATUS[action.type as keyof typeof NON_WORK_STREAM_ACTION_STATUS] ?? {
       icon: '•',

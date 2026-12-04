@@ -613,8 +613,14 @@ export async function ensureFlowDispatch(id: string): Promise<boolean> {
   return true
 }
 
-/** Who may request completion-ready rework and which attempt it must reference. */
-function reworkRefusal(run: { state: WorkflowRun; attemptAgents: Record<string, string> }): string {
+/**
+ * Who may request completion-ready rework and which attempt it must reference. `mergeReviewOpen` adds
+ * the reviewers who may request changes from an open merge review, named as the merge review names them.
+ */
+function reworkRefusal(
+  run: { state: WorkflowRun; attemptAgents: Record<string, string> },
+  mergeReviewOpen = false
+): string {
   const owner = completionDeliveryOwner(run)
   const expected = workflowReworkAttempt(run.state)
   const expectedOwner = expected && run.attemptAgents[String(expected.id)]
@@ -624,6 +630,9 @@ function reworkRefusal(run: { state: WorkflowRun; attemptAgents: Record<string, 
       ? `the agent that owns attempt ${expected.id} (agent ${expectedOwner})`
       : undefined,
     'a delivery approver while final delivery approval is open',
+    mergeReviewOpen
+      ? 'a reviewer of this work stream while its merge review is open (an assigned reviewer when it has any)'
+      : undefined,
     'or a flow manager',
   ].filter(Boolean)
   const reference =
@@ -756,7 +765,11 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         identity.type === 'agent' &&
         (run.attemptAgents[String(command.attemptId)] === identity.agentId ||
           deliveryOwner?.agentId === identity.agentId)
-      if (!canRevise && !decidingDelivery && !agentMayRework) throw new WorkflowError(reworkRefusal(run), 403)
+      if (!canRevise && !decidingDelivery && !agentMayRework)
+        throw new WorkflowError(
+          reworkRefusal(run, deliveryWaitOpen && (await streamNeedsMergeReview(tx, stream, run))),
+          403
+        )
     } else if (command.action !== 'revise' && command.action !== 'amend' && command.action !== 'raise-limit') {
       if (step?.kind === 'decision') {
         if (!attempt?.decision?.awaitingPerson)

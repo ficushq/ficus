@@ -15,6 +15,7 @@ import {
   isWorkStreamParked,
   workStreamStatusLabel,
   workStreamActionPresentationState,
+  workStreamActionStatusLabel,
   workStreamWaitBadge,
 } from './workStreamStatusPresentation'
 import { BADGE_COLORS } from '../components/Badge'
@@ -75,6 +76,34 @@ describe('delivery-external label derivation', () => {
       'Delivery Setup Required'
     )
     expect(workStreamStatusLabel({ status: 'active', openWaits: [{ type: 'review' }] })).toBe('In Review')
+  })
+
+  test('a merge review says Review Before Merge; every other delivery approval keeps Approve Delivery', () => {
+    const approvalWait = { id: 'delivery', type: 'manual' as const, resolutionHandler: 'workflow' as const }
+    const approval = (mergeReview?: true) =>
+      workStreamStatusLabel({
+        status: 'active',
+        openWaits: [approvalWait],
+        delivery: { kind: 'approval', approvalWaitId: 'delivery', ...(mergeReview ? { mergeReview } : {}) },
+      })
+    expect(approval(true)).toBe('Review Before Merge')
+    expect(approval()).toBe('Approve Delivery')
+    // The delivery fact names it even when the row carries no approval wait.
+    expect(
+      workStreamStatusLabel({ status: 'active', openWaits: [], delivery: { kind: 'approval', mergeReview: true } })
+    ).toBe('Review Before Merge')
+    // Only an approval is a merge review: another kind keeps its own label.
+    expect(
+      workStreamStatusLabel({ status: 'active', openWaits: [], delivery: { kind: 'merge', mergeReview: true } })
+    ).toBe('Merge Pull Request')
+    // A higher-precedence wait still wins over the merge review.
+    expect(
+      workStreamStatusLabel({
+        status: 'active',
+        openWaits: [{ type: 'question' }, approvalWait],
+        delivery: { kind: 'approval', approvalWaitId: 'delivery', mergeReview: true },
+      })
+    ).toBe('Waiting on Answer')
   })
 
   test('a setup-blocked stream whose pull request already merged says to finish, not to merge', () => {
@@ -174,6 +203,24 @@ describe('work-stream pending action presentation', () => {
       })
     ).toBe('delivery_approval')
     expect(workStreamActionPresentationState(action('workstream-blocked', { wait: wait({}) }))).toBe('blocked')
+  })
+
+  test('a merge review action carries the same label as its row; other delivery approvals keep theirs', () => {
+    const delivery = wait({ id: 'delivery', resolutionHandler: 'workflow', flowAttemptId: null })
+    const label = (data: Partial<WorkStreamActionData>) => {
+      const pending = action('workstream-blocked', { wait: delivery, ...data })
+      return workStreamActionStatusLabel(pending, workStreamActionPresentationState(pending)!)
+    }
+    expect(label({ deliveryApproval: true, mergeReview: true })).toBe('Review Before Merge')
+    expect(label({ deliveryApproval: true, mergeReview: true })).toBe(
+      workStreamStatusLabel({
+        status: 'active',
+        openWaits: [delivery],
+        delivery: { kind: 'approval', approvalWaitId: 'delivery', mergeReview: true },
+      })
+    )
+    expect(label({ deliveryApproval: true })).toBe('Approve Delivery')
+    expect(label({})).toBe('Blocked')
   })
 
   test('code-host delivery gates map to their delivery state; other actions have none', () => {

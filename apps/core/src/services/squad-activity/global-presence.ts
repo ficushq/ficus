@@ -1,7 +1,5 @@
 import {
   ACTIVITY_WORK_STREAM_CARD_LIMIT,
-  DELIVERY_STATUS_LABELS,
-  codeHostDeliveryLabel,
   resolveCodeHostReference,
   viewerCanActOnWait,
   workStreamNeedsHumanAttention,
@@ -14,6 +12,7 @@ import {
   type WorkStreamViewer,
   type WorkStreamViewerFacts,
   workStreamDeliveryCiState,
+  workStreamDeliveryLabel,
 } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -49,15 +48,6 @@ export async function projectSquadActivityPresence(
 
 /** Aggregate CI from delivery tracking only (shared with clients as `workStreamDeliveryCiState`). */
 export const deliveryCiState = workStreamDeliveryCiState
-
-function deliveryLabel(delivery: WorkStreamDeliveryPresentation | undefined): string | null {
-  if (!delivery) return null
-  return (
-    codeHostDeliveryLabel(delivery) ??
-    DELIVERY_STATUS_LABELS[`delivery_${delivery.kind}` as keyof typeof DELIVERY_STATUS_LABELS] ??
-    null
-  )
-}
 
 function primaryPullRequest(
   metadata: unknown,
@@ -247,7 +237,7 @@ async function buildWorkStreamCards(
       needsYou: needsYou.has(stream.id),
       pullRequest: primaryPullRequest(stream.metadata, delivery),
       ci: deliveryCiState(delivery),
-      deliveryLabel: deliveryLabel(delivery),
+      deliveryLabel: workStreamDeliveryLabel(delivery),
       workingAgentIds: workingByStream.get(stream.id) ?? [],
       lastEventAt: lastEventAt(stream),
       // Already computed for needsYou above: no extra read.
