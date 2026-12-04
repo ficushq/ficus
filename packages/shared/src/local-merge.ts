@@ -1,6 +1,6 @@
 import { deliveryPullRequests, resolveCodeHostReference } from './code-hosting'
 import { canonicalCompletionMode, isMergeCompletionMode, type MergeCompletionMode } from './completion-modes'
-import type { WorkflowCompletion } from './workflows'
+import type { EffectiveCompletionMode, WorkflowCompletion } from './workflows'
 
 /**
  * Why a reviewed-merge or auto-merge stream merges locally instead of through a pull request:
@@ -106,10 +106,7 @@ export function hasDeliveryPullRequestBinding(metadata: unknown): boolean {
  * flow's mode. (A GitHub account connected later is re-evaluated at finish, which needs I/O.)
  * Former mode names are read as the current ones.
  */
-export function effectiveCompletionMode(
-  mode: WorkflowCompletion['mode'],
-  metadata: unknown
-): WorkflowCompletion['mode'] {
+export function effectiveCompletionMode(mode: WorkflowCompletion['mode'], metadata: unknown): EffectiveCompletionMode {
   const current = canonicalCompletionMode(mode)
   if (!isMergeCompletionMode(current)) return current
   const resolution = readLocalMergeResolution(metadata)
@@ -120,7 +117,10 @@ export function effectiveCompletionMode(
 }
 
 /** `completion` with its mode replaced by the effective one, for consumers that take the whole object. */
-export function effectiveCompletion<T extends Pick<WorkflowCompletion, 'mode'>>(completion: T, metadata: unknown): T {
+export function effectiveCompletion<T extends Pick<WorkflowCompletion, 'mode'>>(
+  completion: T,
+  metadata: unknown
+): Omit<T, 'mode'> & { mode: EffectiveCompletionMode } {
   const mode = effectiveCompletionMode(completion.mode, metadata)
   return mode === completion.mode ? completion : { ...completion, mode }
 }

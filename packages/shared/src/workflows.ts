@@ -247,26 +247,29 @@ export const workflowLimitsSchema = z.strictObject({
 // This is a flow definition contract, not an expansion of the legacy stream API.
 // Deliverable completion must remain unavailable there until runtime gates exist.
 // The former names pr-merge, pr-auto-merge and local-merge are read as reviewed-merge, auto-merge
-// and auto-merge, so parsing never produces them. local-merge stays in the type only as the name of
-// the local merge procedure that effectiveCompletionMode returns for a stream that merges locally.
+// and auto-merge, so parsing never produces them and the enum (which the assistant editor's model
+// sees) lists only current names. The local merge procedure that effectiveCompletionMode returns
+// for a stream that merges locally has its own type, EffectiveCompletionMode.
 export const workflowCompletionSchema = z.strictObject({
   mode: z.preprocess(
     canonicalCompletionMode,
-    z.enum([
-      'deliverable',
-      'pr-review',
-      'reviewed-merge',
-      'auto-merge',
-      'direct-merge',
-      'local-merge',
-      'review-approval',
-    ])
+    z.enum(['deliverable', 'pr-review', 'reviewed-merge', 'auto-merge', 'direct-merge', 'review-approval'])
   ),
   followChanges: z.boolean().optional(),
   changeEventsTo: z.union([z.literal('delivery-owner'), z.strictObject({ step: identifier })]).optional(),
 })
 
 export type WorkflowCompletion = z.infer<typeof workflowCompletionSchema>
+
+/**
+ * The delivery procedure a stream follows: its flow's mode, or `local-merge` for a reviewed-merge or
+ * auto-merge stream that merges locally (see `effectiveCompletionMode`). `local-merge` is never a
+ * mode a flow selects, so it is not in `WorkflowCompletion['mode']`.
+ */
+export type EffectiveCompletionMode = WorkflowCompletion['mode'] | 'local-merge'
+
+/** A flow's completion with its mode replaced by the effective one (see `effectiveCompletion`). */
+export type EffectiveCompletion = Omit<WorkflowCompletion, 'mode'> & { mode: EffectiveCompletionMode }
 
 /**
  * Whether a flow follows code-host changes (CI, reviews, pushes, and the delivery pull request's

@@ -317,5 +317,5 @@ test('step prompts of a merge-mode stream that merges locally never ask for a pu
     })
   ).toBe('')
   // A flow stored with the former local-merge reads as auto-merge, and with no record it opens a pull request.
-  expect(localMergeStepNotice('local-merge', {})).toBe('')
+  expect(localMergeStepNotice('local-merge' as never, {})).toBe('')
 })

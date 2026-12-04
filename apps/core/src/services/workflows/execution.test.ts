@@ -3946,7 +3946,7 @@ describe('local merge delivery', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'local-merge'
+      definition.completion.mode = 'local-merge' as never
       const id = await create('active', definition)
       await advance(id, 'completed')
       await advance(id, 'approved')
@@ -4326,7 +4326,7 @@ describe('local merge delivery', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'local-merge'
+      definition.completion.mode = 'local-merge' as never
       const id = await create('active', definition)
       await advance(id, 'completed')
       await advance(id, 'approved')

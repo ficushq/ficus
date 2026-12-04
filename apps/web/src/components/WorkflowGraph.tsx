@@ -314,7 +314,6 @@ export function WorkflowGraph({
       'pr-review': 'PR merged or closed',
       'auto-merge': 'Auto-merge',
       'direct-merge': 'Direct merge',
-      'local-merge': 'Auto-merge',
       // An older server may still send a former name; read it as the current one.
     }[canonicalCompletionMode(definition.completion.mode)] ?? definition.completion.mode) +
     // A running stream shows how it merges: with no code host, a merge-mode stream merges locally.

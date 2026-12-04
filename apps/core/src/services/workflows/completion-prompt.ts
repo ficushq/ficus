@@ -8,7 +8,8 @@ import {
   isMergeCompletionMode,
   readLocalMergeResolution,
   trackedResourceLabel,
-  type WorkflowDefinition,
+  type EffectiveCompletion,
+  type EffectiveCompletionMode,
   type WorkflowRun,
 } from '@ficus/shared'
 import { completionDeliveryOwner, type DeliveryOwner } from '../integrations/outputs/routing-audience'
@@ -46,9 +47,8 @@ export const CI_NOTIFICATION_GUIDANCE =
 
 /**
  * How the delivery participant merges a stream locally. Ficus merges nothing itself; a reviewed-merge
- * or auto-merge stream with no usable code host (after any required review), or a flow that kept the
- * retired local-merge mode, authorizes the delivering agent to update the local base branch, and
- * nothing more.
+ * or auto-merge stream that merges locally (see `effectiveCompletionMode`), after any required review,
+ * authorizes the delivering agent to update the local base branch, and nothing more.
  */
 export const LOCAL_MERGE_GUIDANCE = [
   'Merge this stream’s branch (metadata.git.branch) into its local base branch (metadata.git.baseBranch) in the source repository (metadata.git.repository) with plain local git. No code host, remote, or pull request is involved, and nothing is pushed: a local merge never pushes, even when the repository has a remote.',
@@ -91,8 +91,8 @@ export function localMergeApprovedGuidance(state: MergeReviewGuidanceState): str
  * `flowMode` is the flow's own mode, which the policy line names together with how it merges.
  */
 export function flowCompletionInstructions(
-  mode: WorkflowDefinition['completion']['mode'],
-  flowMode: WorkflowDefinition['completion']['mode'] = mode
+  mode: EffectiveCompletionMode,
+  flowMode: EffectiveCompletionMode = mode
 ): string {
   const guidance = {
     'pr-review':
@@ -116,7 +116,7 @@ export function flowCompletionInstructions(
     'local-merge': LOCAL_MERGE_GUIDANCE,
     'direct-merge':
       'Read the current squad metadata.policies.allowDirectMerge before merging or pushing to the base branch. It must be explicitly true; a missing flag means permission is not granted. Do not enable that policy yourself. If permission is absent and the explicit human authorization below does not apply, ask the owner to authorize a revision to reviewed-merge; do not silently change the flow or merge directly. If allowed, integrate the configured work-stream commit using a clean base checkout or integration worktree, preserving other work, and push the base branch. Record codeHost.integration, codeHost.repository, git.baseBranch, and git.commit (the full deliverable SHA). Flow finish verifies that the commit is included in the remote base branch.',
-  } satisfies Record<WorkflowDefinition['completion']['mode'], string>
+  } satisfies Record<EffectiveCompletionMode, string>
 
   const pr = mode === 'reviewed-merge' || mode === 'auto-merge'
   const policy = isMergeCompletionMode(flowMode)
@@ -147,7 +147,7 @@ export function flowCompletionInstructions(
  */
 export function deliveryBindingSelfCheck(
   stream: { id: string; metadata?: unknown },
-  mode: WorkflowDefinition['completion']['mode']
+  mode: EffectiveCompletionMode
 ): string {
   if (mode !== 'reviewed-merge' && mode !== 'auto-merge') return ''
   const described = describeCodeHostReference(stream.metadata)
@@ -177,7 +177,7 @@ export function deliveryBindingSelfCheck(
 }
 
 /** Where change events (CI, reviews, comments) go when they do not go to the delivery participant. */
-export function changeEventsElsewhere(completion: WorkflowDefinition['completion'], stepId: string): string {
+export function changeEventsElsewhere(completion: EffectiveCompletion, stepId: string): string {
   const target = completion.changeEventsTo
   return typeof target === 'object' && target.step !== stepId
     ? ` Change events (CI results, reviews, comments) go to step ${target.step} instead, which completion-ready rework reopens. The delivery participant can still request that rework itself: send action rework with the latest completed ${target.step} attempt as attemptId, even when another agent owns that attempt.`
@@ -189,7 +189,7 @@ export function changeEventsElsewhere(completion: WorkflowDefinition['completion
  * events (`completionDeliveryOwner`), and tell the reader when that participant is them.
  */
 export function deliveryOwnerStatement(
-  completion: WorkflowDefinition['completion'],
+  completion: EffectiveCompletion,
   owner: DeliveryOwner,
   viewerAgentId?: string,
   /** A reviewed local merge that no person has approved yet. */
