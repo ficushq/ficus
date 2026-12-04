@@ -77,8 +77,30 @@ export interface WorkStreamDeliveryPresentation {
   kind: DeliveryPresentationKind
   /** The one operational approval wait represented by this gate; other waits retain precedence. */
   approvalWaitId?: string
+  /**
+   * Server-classified: this `approval` is a merge review, the review a person gives before a stream
+   * whose flow asked for a human-merged delivery is merged locally. Omitted otherwise and by older servers.
+   */
+  mergeReview?: true
   /** Explanatory facts, attached only when the server owns them. */
   explanation?: WorkStreamDeliveryExplanation
+}
+
+/** The status of a merge review, the same words as its Needs-you phrase (`WAIT_PHRASES.reviewBeforeMerge`). */
+export const MERGE_REVIEW_STATUS_LABEL = 'Review Before Merge'
+
+/**
+ * The status label for a stream's delivery: the code-host refinement when there is one, "Review Before
+ * Merge" for a merge review, else the kind's generic label. Null for a kind this client does not know.
+ */
+export function workStreamDeliveryLabel(delivery?: WorkStreamDeliveryPresentation): string | null {
+  if (!delivery) return null
+  if (delivery.kind === 'approval' && delivery.mergeReview === true) return MERGE_REVIEW_STATUS_LABEL
+  return (
+    codeHostDeliveryLabel(delivery) ??
+    DELIVERY_STATUS_LABELS[`delivery_${delivery.kind}` as keyof typeof DELIVERY_STATUS_LABELS] ??
+    null
+  )
 }
 
 /** Shared row-label refinement. Call only after selecting the canonical presentation state.
@@ -387,8 +409,7 @@ export function workStreamSlotWaitLabel(slotWait: WorkStreamSlotWait | undefined
  */
 export function workStreamSecondaryDeliveryLabel(workStream: WorkStreamPresentationFacts): string | null {
   if (selectWorkStreamPresentationState(workStream) !== 'in_progress' || !workStream.delivery) return null
-  const state = `delivery_${workStream.delivery.kind}` as keyof typeof DELIVERY_STATUS_LABELS
-  return codeHostDeliveryLabel(workStream.delivery) ?? DELIVERY_STATUS_LABELS[state] ?? null
+  return workStreamDeliveryLabel(workStream.delivery)
 }
 
 /**

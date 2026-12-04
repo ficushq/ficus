@@ -107,6 +107,17 @@ test('proxy HTML errors are concise through both API clients without losing JSON
   ).toBe(`API error: 400: ${details}`)
 })
 
+// The web transport carries this code on HttpResponseError (DeliveryReviewModal matches it in ReviewChanges.test.tsx).
+test('a refusal keeps the error code its JSON body names, so callers match the code and not the message', async () => {
+  const { readApiErrorCode } = await import('@ficus/client-core')
+  const refusal = () =>
+    Response.json({ error: 'The changes were updated', code: 'REVIEW_CHANGES_UPDATED' }, { status: 409 })
+  expect(await readApiErrorCode(refusal())).toBe('REVIEW_CHANGES_UPDATED')
+  expect(await readApiErrorCode(Response.json({ error: 'No code' }, { status: 409 }))).toBeUndefined()
+  expect(await readApiErrorCode(Response.json({ error: 'x', code: 7 }, { status: 409 }))).toBeUndefined()
+  expect(await readApiErrorCode(new Response('code', { status: 502 }))).toBeUndefined()
+})
+
 test('schema validation errors preserve nested issue paths for assistant tool retries', async () => {
   const { readApiErrorMessage } = await import('@ficus/client-core')
   const issues = [

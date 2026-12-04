@@ -11,6 +11,7 @@ import type {
   WorkStreamStatus,
   WorkStreamWait,
 } from './types'
+import { WAIT_PHRASES } from './pending-action-wording'
 import {
   codeHostDeliveryLabel,
   AGENT_STATUS_ROLE,
@@ -22,6 +23,7 @@ import {
   selectSandboxPresentationState,
   selectWorkStreamPresentationState,
   workStreamNeedsHumanAttention,
+  workStreamDeliveryLabel,
   workStreamSecondaryDeliveryLabel,
   workStreamSlotWaitLabel,
   type AgentPresentationState,
@@ -502,6 +504,33 @@ describe('deferred refresh with managed toolchain work', () => {
         toolchain: { status: toolchain },
       })
     ).toBe(expected)
+  })
+})
+
+describe('workStreamDeliveryLabel', () => {
+  test('a merge review says Review Before Merge, in the words Needs you uses; other approvals keep Approve Delivery', () => {
+    expect(workStreamDeliveryLabel({ kind: 'approval', mergeReview: true })).toBe('Review Before Merge')
+    expect(workStreamDeliveryLabel({ kind: 'approval', mergeReview: true })!.toLowerCase()).toBe(
+      WAIT_PHRASES.reviewBeforeMerge
+    )
+    expect(workStreamDeliveryLabel({ kind: 'approval' })).toBe('Approve Delivery')
+    expect(workStreamDeliveryLabel({ kind: 'approval', approvalWaitId: 'w' })).toBe('Approve Delivery')
+  })
+
+  test('other kinds keep their code-host refinement or generic label; nothing and unknown kinds have none', () => {
+    expect(workStreamDeliveryLabel({ kind: 'merge', mergeReview: true })).toBe('Merge Pull Request')
+    expect(workStreamDeliveryLabel({ kind: 'failure', explanation: { codeHostReason: 'ci-failed' } })).toBe('CI failed')
+    expect(workStreamDeliveryLabel({ kind: 'external' })).toBe('Awaiting Code Host')
+    expect(workStreamDeliveryLabel(undefined)).toBeNull()
+    expect(workStreamDeliveryLabel({ kind: 'future' as never })).toBeNull()
+  })
+
+  test('the running secondary label names a merge review the same way', () => {
+    const running = { status: 'active' as const, derivedState: 'in_progress' as const, openWaits: [] }
+    expect(workStreamSecondaryDeliveryLabel({ ...running, delivery: { kind: 'approval', mergeReview: true } })).toBe(
+      'Review Before Merge'
+    )
+    expect(workStreamSecondaryDeliveryLabel({ ...running, delivery: { kind: 'approval' } })).toBe('Approve Delivery')
   })
 })
 

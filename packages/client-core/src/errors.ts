@@ -3,7 +3,9 @@ export class HttpResponseError extends Error {
     public readonly status: number,
     message: string,
     /** How long the server asked the client to wait (Retry-After), in milliseconds. */
-    public readonly retryAfterMs?: number
+    public readonly retryAfterMs?: number,
+    /** The stable error code the server named (`{ code }` in its JSON body), for matching without the message text. */
+    public readonly code?: string
   ) {
     super(message)
     this.name = 'HttpResponseError'
@@ -12,6 +14,18 @@ export class HttpResponseError extends Error {
 
 export function isHttpResponseError(error: unknown, status?: number): error is HttpResponseError {
   return error instanceof HttpResponseError && (status === undefined || error.status === status)
+}
+
+/** The stable error code a failed API Response names in its JSON body (`{ error, code }`), when it names one. */
+export async function readApiErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    if (!(response.headers.get('Content-Type') ?? '').includes('application/json')) return undefined
+    const body = (await response.clone().json()) as unknown
+    const code = body && typeof body === 'object' ? (body as Record<string, unknown>).code : undefined
+    return typeof code === 'string' && code ? code : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**

@@ -3,6 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   mayDecideWorkflowGate,
   mayRespondToWorkStreamWaits,
+  REVIEW_CHANGES_UPDATED_CODE,
   workflowReworkAttempt,
   type WorkStream,
 } from '@ficus/shared'
@@ -18,8 +19,6 @@ import { Modal } from './Modal'
 import { ReviewChanges, reviewChangesTabLabel, useReviewChanges } from './ReviewChanges'
 import { AttachmentView, CHANGES_TAB, HANDOFF_TAB, ReviewTabs } from './WorkflowReviewAttachments'
 
-/** The server's refusal when the head moved since the screen was opened. */
-const UPDATED_MESSAGE = 'The changes were updated since you opened this review'
 const short = (sha: string) => sha.slice(0, 7)
 
 /** The open final delivery wait of a completion-ready run: the merge review or the review-approval wait. */
@@ -175,7 +174,7 @@ function MergeDecision({
         ...(notes.trim() ? { note: notes.trim() } : {}),
       }),
     onError: (error) => {
-      if (isHttpResponseError(error, 409) && error.message.includes(UPDATED_MESSAGE)) onChangesUpdated()
+      if (isHttpResponseError(error, 409) && error.code === REVIEW_CHANGES_UPDATED_CODE) onChangesUpdated()
     },
     onSuccess: () => {
       refresh()

@@ -1,5 +1,5 @@
 import type { Transport, RequestOptions } from '@ficus/client-core'
-import { HttpResponseError, parseRetryAfter, readApiErrorMessage } from '@ficus/client-core'
+import { HttpResponseError, parseRetryAfter, readApiErrorCode, readApiErrorMessage } from '@ficus/client-core'
 import { authFetch, apiUrl, getWsUrl } from './client'
 
 /** Translate a client-core RequestOptions into a browser fetch init (cookie + CSRF added by authFetch). */
@@ -33,7 +33,8 @@ export const webTransport: Transport = {
       throw new HttpResponseError(
         res.status,
         await readApiErrorMessage(res),
-        parseRetryAfter(res.headers.get('Retry-After'))
+        parseRetryAfter(res.headers.get('Retry-After')),
+        await readApiErrorCode(res)
       )
     if (res.status === 204) return undefined as T
     const contentType = res.headers.get('Content-Type') ?? ''
