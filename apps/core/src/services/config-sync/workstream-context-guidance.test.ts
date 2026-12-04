@@ -189,12 +189,12 @@ describe('role-independent delivery guidance', () => {
       expect(base).toContain('A PR link, passing CI, or review approval is')
       expect(base.split('When owner instructions conflict, newer text does')).toHaveLength(2)
       const { flowCompletionInstructions } = await import('../workflows/completion-prompt')
-      for (const mode of ['deliverable', 'review-approval', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+      for (const mode of ['deliverable', 'review-approval', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
         const generated = flowCompletionInstructions(mode)
         const composed = `${base}\n\n${generated}`
-        expect(composed.split(`Delivery policy: ${mode}.`)).toHaveLength(2)
+        expect(composed.split(`Delivery policy: ${mode}`)).toHaveLength(2)
         expect(generated).toContain('The flow, not an agent role, assigns delivery')
-        expect(generated.includes('metadata.policies.allowAutoMerge')).toBe(mode === 'pr-auto-merge')
+        expect(generated.includes('metadata.policies.allowAutoMerge')).toBe(mode === 'auto-merge')
         expect(generated.includes('metadata.policies.allowDirectMerge')).toBe(mode === 'direct-merge')
         // The rework procedure and CI-reading rule moved from squad-rules into the generated
         // instructions: the composed prompt carries each exactly once, and the static rules
@@ -205,7 +205,7 @@ describe('role-independent delivery guidance', () => {
         if (mode !== 'review-approval' && mode !== 'deliverable' && mode !== 'direct-merge')
           expect(composed.split('Each CI notification reports one workflow run')).toHaveLength(2)
         expect(composed.split('Rework at completion-ready')).toHaveLength(2)
-        if (mode === 'pr-auto-merge') {
+        if (mode === 'auto-merge') {
           expect(composed).toContain('enable native auto-merge now')
           expect(composed).toContain('GitHub required CI and external PR approvals may still be pending')
           expect(composed).toContain('Do not add an independent reviewer to a Solo flow or skip a declared gate')
@@ -229,7 +229,7 @@ describe('role-independent delivery guidance', () => {
       const config = Bun.YAML.parse(await readRepoFile(`config/workflows/${preset}.yaml`)) as {
         definition: { completion: { mode: string } }
       }
-      expect(config.definition.completion.mode).toBe('pr-merge')
+      expect(config.definition.completion.mode).toBe('reviewed-merge')
     }
   })
 
@@ -237,10 +237,10 @@ describe('role-independent delivery guidance', () => {
     const configured: WorkflowSource = {
       kind: 'preset',
       id: 'solo-coding',
-      customizations: [{ op: 'set-completion', completion: { mode: 'pr-auto-merge', followChanges: true } }],
+      customizations: [{ op: 'set-completion', completion: { mode: 'auto-merge', followChanges: true } }],
     }
     expect(creationWorkflow(undefined, configured)).toEqual(configured)
-    for (const mode of ['pr-merge', 'direct-merge', 'review-approval', 'deliverable'] as const) {
+    for (const mode of ['reviewed-merge', 'direct-merge', 'review-approval', 'deliverable'] as const) {
       const explicit: WorkflowSource = {
         kind: 'preset',
         id: 'solo-coding',
@@ -250,7 +250,7 @@ describe('role-independent delivery guidance', () => {
     }
     expect(configured.customizations[0]).toEqual({
       op: 'set-completion',
-      completion: { mode: 'pr-auto-merge', followChanges: true },
+      completion: { mode: 'auto-merge', followChanges: true },
     })
   })
 
@@ -269,7 +269,7 @@ describe('role-independent delivery guidance', () => {
     expect(procedure).toContain('"admin merge when CI passes" still requires CI to pass')
     expect(procedure).toContain('never describe bypassed checks as passed')
     const editor = await readRepoFile('apps/core/src/services/assistant-editors/index.ts')
-    expect(editor).not.toContain('pr-auto-merge enables auto-merge after checks')
+    expect(editor).not.toContain('auto-merge enables auto-merge after checks')
     expect(editor).toContain(
       'after required internal workflow validation/review and explicit current allowAutoMerge=true'
     )

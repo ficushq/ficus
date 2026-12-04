@@ -14,7 +14,11 @@ import {
   resolveWorktreeEvidence,
   type WorktreeRemovalInput,
 } from './worktree-cleanup-runtime'
-import { verifyWorktreeCleanupDelivery, WorktreeDeliveryUnprovenError } from './worktree-cleanup-delivery'
+import {
+  cleanupDeliveryMode,
+  verifyWorktreeCleanupDelivery,
+  WorktreeDeliveryUnprovenError,
+} from './worktree-cleanup-delivery'
 import type { RepositoryExec } from './repository-setup'
 
 const log = createLogger('worktree-cleanup')
@@ -144,7 +148,7 @@ export async function processWorktreeCleanup(
       const head = await deps.verify(
         {
           metadata: stream.metadata,
-          mode: stream.completionMode,
+          mode: cleanupDeliveryMode(stream),
           deliveredHead: job.deliveredHead,
           repository: registered.ownership.repository,
           squadId: stream.squadId,

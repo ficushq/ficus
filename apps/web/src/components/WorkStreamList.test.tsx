@@ -63,7 +63,7 @@ function workStream(overrides: Partial<WorkStream> = {}): WorkStream {
     files: [],
     response: null,
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: now,
     updatedAt: now,
     ...overrides,
@@ -1866,18 +1866,39 @@ describe('WorkStreamDetailModal', async () => {
     expect(html).toContain('feature/base')
   })
 
-  test('renders pr-auto-merge completion mode with a readable label', async () => {
-    const html = await renderWorkStreamDetailModal(workStream({ completionMode: 'pr-auto-merge' }))
+  test('renders auto-merge completion mode with a readable label', async () => {
+    const html = await renderWorkStreamDetailModal(workStream({ completionMode: 'auto-merge' }))
 
     expect(html).toContain('Completion')
-    expect(html).toContain('PR (auto-merge)')
+    expect(html).toContain('Auto-merge')
+  })
+
+  test('a former mode name from an older server shows its current label', async () => {
+    const html = await renderWorkStreamDetailModal(workStream({ completionMode: 'pr-auto-merge' as never }))
+    expect(html).toContain('Auto-merge')
+  })
+
+  test('shows how a merge-mode stream merges beside its mode', async () => {
+    const pr = await renderWorkStreamDetailModal(
+      workStream({ completionMode: 'reviewed-merge', mergeMethod: 'pull-request' })
+    )
+    expect(pr).toContain('Reviewed merge')
+    expect(pr).toContain('Pull request')
+    expect(pr).not.toContain('Local merge')
+    const local = await renderWorkStreamDetailModal(
+      workStream({ completionMode: 'reviewed-merge', mergeMethod: 'local' })
+    )
+    expect(local).toContain('Reviewed merge')
+    expect(local).toContain('Local merge')
+    const other = await renderWorkStreamDetailModal(workStream({ completionMode: 'deliverable' }))
+    expect(other).not.toContain('Pull request')
   })
 
   test('renders completion mode badge even when branch and base branch are unset', async () => {
     const html = await renderWorkStreamDetailModal(workStream())
 
     expect(html).toContain('Completion')
-    expect(html).toContain('pr-merge')
+    expect(html).toContain('Reviewed merge')
     expect(html).not.toContain('Base Branch')
   })
 

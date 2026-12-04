@@ -224,7 +224,7 @@ describe('work-stream derived state', () => {
       )
     ).definition
     for (const participant of Object.values(definition.participants)) participant.agentTypeId = testAgentTypeId
-    definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    definition.completion = { mode: 'auto-merge', followChanges: true }
     // The stalled wire shape: an open bound PR, no dependsOn, no waits, no running attempt.
     const ws = await createStream('own delivery PR', {
       metadata: { codeHost: { integration: 'github', repository: 'acme/synthetic', changeRequest: { number: 4242 } } },

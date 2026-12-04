@@ -725,25 +725,28 @@ test('manual graph actions preserve existing coordinates and place additions wit
   }
 })
 
-test('a pull request flow that resolved to local merge shows how the stream actually delivers', async () => {
+test('a reviewed-merge stream that merges locally shows how the stream merges', async () => {
   const definition = createBlankWorkflow()
-  definition.completion.mode = 'pr-merge'
-  const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+  definition.completion.mode = 'reviewed-merge'
+  const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
   const dom = await acquireDomHarness({ url: 'http://localhost/flow-local-merge' })
   const root = dom.createRoot()
   try {
     await dom.act(async () => root.root.render(<WorkflowGraph definition={definition} metadata={{}} />))
-    expect(dom.window.document.body.textContent).toContain('Human merge')
+    expect(dom.window.document.body.textContent).toContain('Reviewed merge')
+    expect(dom.window.document.body.textContent).not.toContain('local merge')
     await dom.act(async () =>
       root.root.render(
-        <WorkflowGraph
-          definition={definition}
-          metadata={{ completion: { mode: 'local-merge', localMergeFallback: fallback } }}
-        />
+        <WorkflowGraph definition={definition} metadata={{ completion: { mode: 'reviewed-merge', merge } }} />
       )
     )
-    expect(dom.window.document.body.textContent).toContain('Local merge')
-    expect(dom.window.document.body.textContent).not.toContain('Human merge')
+    expect(dom.window.document.body.textContent).toContain('Reviewed merge · local merge')
+    // A run an older server still sends with a former name shows its current label, never "undefined".
+    const former = createBlankWorkflow()
+    former.completion.mode = 'pr-merge' as never
+    await dom.act(async () => root.root.render(<WorkflowGraph definition={former} metadata={{}} />))
+    expect(dom.window.document.body.textContent).toContain('Reviewed merge')
+    expect(dom.window.document.body.textContent).not.toContain('undefined')
   } finally {
     await dom.cleanup()
   }

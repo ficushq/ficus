@@ -1,6 +1,6 @@
 # Review changes and the reviewed local merge
 
-Every human review on a stream with a repository shows the changes Core computed itself, in a **Changes** tab beside the handoff (or decision brief) and the attached files. A pull request flow that delivers by local merge additionally needs a person to approve the exact commit before anything is merged, and finish enforces it.
+Every human review on a stream with a repository shows the changes Core computed itself, in a **Changes** tab beside the handoff (or decision brief) and the attached files. A `reviewed-merge` stream that merges locally, or an `auto-merge` one while `allowAutoMerge` is not true, additionally needs a person to approve the exact commit before anything is merged, and finish enforces it.
 
 ## Which reviews get a Changes snapshot
 
@@ -42,13 +42,13 @@ A stream has a repository when its ownership receipt names one, or, for a stream
 
 `localMergeNeedsReview` in `packages/shared/src/local-merge.ts` is the one rule:
 
-- a `pr-merge` flow that resolved to local merge always needs the review;
-- a `pr-auto-merge` flow that resolved to local merge needs it unless the squad's `metadata.policies.allowAutoMerge` is explicitly `true`, read live at dispatch and at finish;
-- a flow that selects `local-merge` explicitly, and every other mode, is unchanged.
+- a `reviewed-merge` stream that merges locally always needs the review;
+- an `auto-merge` stream that merges locally needs it unless the squad's `metadata.policies.allowAutoMerge` is explicitly `true`, read live at dispatch and at finish (`mergeRequiresPerson` states this policy once);
+- every other mode is unchanged. A flow that used to select `local-merge` is now `auto-merge`; streams already running on it when it was converted (`merge.reason: 'flow-selected-local-merge'`) need no review until they finish (see [Workflows: former names](workflows.md#former-names)).
 
 **Opening.** At completion-ready, while no current approval exists, Core opens the delivery approval wait with "This work is ready to merge into `<base>` with a local merge" and computes its Changes snapshot. The delivery instructions tell the delivering agent to commit, attach no diff and end its turn without merging. The Action Center marks it `mergeReview` ("review before merge"), and the stream's delivery fact carries `mergeReview: true`, so its row in the work list reads **Review Before Merge** too; Farm shows it read-only with a link to the web review.
 
-**Once opened, only a person closes it.** Binding a pull request in `codeHost` after the review opened turns the stream back into pull request delivery, but the review stays open and finish still needs an approval, now of the pull request's head: metadata alone cannot remove a review (except for a `pr-auto-merge` flow once the squad allows auto-merge).
+**Once opened, only a person closes it.** Binding a pull request in `codeHost` after the review opened turns the stream back into pull request delivery, but the review stays open and finish still needs an approval, now of the pull request's head: metadata alone cannot remove a review (except for an `auto-merge` flow once the squad allows auto-merge).
 
 **Deciding.** The review screen shows the delivering attempt's handoff, the Changes tab and the attempt's files. Approving needs a person who may decide an approval gate limited to assigned reviewers (review permission, an assigned reviewer when the stream has any, with the owner or admin fallback). The approve command carries the run version and the head commit on screen; Core refuses a head other than the snapshot's with the error code `REVIEW_CHANGES_UPDATED`, which the web screen matches by code (the transport keeps it on `HttpResponseError.code`) to reload the changes, confirms the live head in the squad runtime (failing closed when it cannot be read), records the approval on the snapshot, closes the wait as approved and wakes the delivery participant once with the exact commit to merge. The run version does not change. When the Changes tab could not compute the diff, the screen asks the person to confirm they are approving the commit without seeing it. Request changes is the existing `rework` action, which returns the work to the delivering step and supersedes any approval; the next completion opens a new review. While the review is open, a refused `rework` names its reviewers among those who may request it.
 

@@ -1,10 +1,11 @@
 import {
-  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  canonicalCompletionMode,
   hasDeliveryPullRequestBinding,
+  isMergeCompletionMode,
   resolveCodeHostReference,
-  readLocalMergeFallback,
+  readLocalMergeResolution,
   remoteIsClearlyNotGitHub,
-  type LocalMergeFallback,
+  type LocalMergeResolution,
   type WorkflowCompletion,
 } from '@ficus/shared'
 import type { RepositoryExec } from '../work-streams/repository-setup'
@@ -23,57 +24,60 @@ const defaultDeps: LocalMergeResolutionDeps = {
 }
 
 /**
- * Decide whether a stream whose flow completes with a pull request mode must deliver by local merge
- * instead, because no code host can carry that pull request:
+ * Decide whether a reviewed-merge or auto-merge stream must merge locally instead of through a pull
+ * request, because no code host can carry that pull request:
  * - the squad has no GitHub account assigned in any state (`no-github-connection`), or
  * - repository setup just observed no remote, or a remote that is clearly not GitHub, and no code
  *   host is bound (`no-code-host-remote`). Only setup passes that observation; agent-written git
  *   metadata never triggers it.
  *
  * Nothing changes when the flow uses another mode, when a delivery pull request is bound, or when
- * the account lookup fails: doubt keeps the flow's pull request mode, exactly as before.
+ * the account lookup fails: doubt keeps the pull request, exactly as before.
  */
-export async function resolveLocalMergeFallback(
+export async function resolveLocalMerge(
   squadId: string,
   mode: WorkflowCompletion['mode'],
   metadata: unknown,
   options: { setupFoundNoCodeHostRemote?: boolean } = {},
   deps: LocalMergeResolutionDeps = defaultDeps,
   now: Date = new Date()
-): Promise<LocalMergeFallback | undefined> {
-  const resolved = await resolveFallback(squadId, mode, metadata, options, deps, now)
+): Promise<LocalMergeResolution | undefined> {
+  const resolved = await resolve(squadId, mode, metadata, options, deps, now)
   return resolved === 'lookup-failed' ? undefined : resolved
 }
 
 /**
- * The fallback repository setup records on a stream that already has a flow: a fallback, null to
- * clear any recorded one, or undefined to keep the recorded one. A failed account lookup keeps it,
- * as finish does, so a setup re-run during an outage never turns a local merge back into a pull
- * request flow (nor a pull request flow into a local merge).
+ * The local merge record repository setup writes on a stream that already has a flow: a record,
+ * null to clear any recorded one, or undefined to keep the recorded one. A failed account lookup
+ * keeps it, as finish does, so a setup re-run during an outage never turns a local merge back into
+ * a pull request (nor a pull request into a local merge).
  */
-export async function resolveSetupLocalMergeFallback(
+export async function resolveSetupLocalMerge(
   squadId: string,
   mode: WorkflowCompletion['mode'],
   metadata: unknown,
   options: { setupFoundNoCodeHostRemote?: boolean } = {},
   deps: LocalMergeResolutionDeps = defaultDeps,
   now: Date = new Date()
-): Promise<LocalMergeFallback | null | undefined> {
-  const resolved = await resolveFallback(squadId, mode, metadata, options, deps, now)
+): Promise<LocalMergeResolution | null | undefined> {
+  const resolved = await resolve(squadId, mode, metadata, options, deps, now)
   return resolved === 'lookup-failed' ? undefined : (resolved ?? null)
 }
 
-async function resolveFallback(
+async function resolve(
   squadId: string,
   mode: WorkflowCompletion['mode'],
   metadata: unknown,
   options: { setupFoundNoCodeHostRemote?: boolean },
   deps: LocalMergeResolutionDeps,
   now: Date
-): Promise<LocalMergeFallback | undefined | 'lookup-failed'> {
-  if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return undefined
+): Promise<LocalMergeResolution | undefined | 'lookup-failed'> {
+  if (!isMergeCompletionMode(mode)) return undefined
   if (hasDeliveryPullRequestBinding(metadata)) return undefined
-  const from = mode as LocalMergeFallback['from']
+  // A stream that started on a flow which selected local-merge keeps its local merge whatever the
+  // account or remote says; only a bound delivery pull request ends it.
+  const recorded = readLocalMergeResolution(metadata)
+  if (recorded?.reason === 'flow-selected-local-merge') return recorded
   const resolvedAt = now.toISOString()
   let hasAccount: boolean | undefined
   try {
@@ -81,10 +85,10 @@ async function resolveFallback(
   } catch {
     hasAccount = undefined
   }
-  if (hasAccount === false) return { from, reason: 'no-github-connection', resolvedAt }
+  if (hasAccount === false) return { method: 'local', reason: 'no-github-connection', resolvedAt }
   // Setup's observation holds whatever the account state is: no code host can carry a pull request.
   if (options.setupFoundNoCodeHostRemote && !resolveCodeHostReference(metadata))
-    return { from, reason: 'no-code-host-remote', resolvedAt }
+    return { method: 'local', reason: 'no-code-host-remote', resolvedAt }
   return hasAccount === undefined ? 'lookup-failed' : undefined
 }
 
@@ -110,18 +114,20 @@ export async function repositoryHasPossibleGitHubRemote(
 }
 
 /**
- * The `metadata.completion` value for a flow mode. A fallback is kept only while it still applies
- * to the flow's mode; `fallback` replaces whatever was stored (null clears it).
+ * The `metadata.completion` value for a flow mode: always the flow's own mode, plus the local merge
+ * record while the stream is a reviewed-merge or auto-merge stream that merges locally. `resolution`
+ * replaces whatever was stored (null clears it); undefined keeps the stored record.
  */
 export function completionMetadata(
   metadata: unknown,
   mode: WorkflowCompletion['mode'],
-  fallback?: LocalMergeFallback | null
-): { mode: string; localMergeFallback?: LocalMergeFallback } {
-  const kept = fallback === undefined ? readLocalMergeFallback(metadata) : (fallback ?? undefined)
-  if (!kept || !PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return { mode }
-  // A revision between pull request modes keeps the reason; the record names the current mode.
-  return { mode: 'local-merge', localMergeFallback: { ...kept, from: mode as LocalMergeFallback['from'] } }
+  resolution?: LocalMergeResolution | null
+): { mode: WorkflowCompletion['mode']; merge?: LocalMergeResolution } {
+  const current = canonicalCompletionMode(mode)
+  const kept = resolution === undefined ? readLocalMergeResolution(metadata) : (resolution ?? undefined)
+  if (!kept || !isMergeCompletionMode(current)) return { mode: current }
+  // A revision between the merge modes keeps the record: the reason is about the repository.
+  return { mode: current, merge: { method: 'local', reason: kept.reason, resolvedAt: kept.resolvedAt } }
 }
 
 export class LocalMergeUnprovenError extends Error {}

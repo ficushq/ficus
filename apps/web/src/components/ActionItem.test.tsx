@@ -45,7 +45,7 @@ const action = {
     waitId: 'legacy-wait-id',
     assigneeAgentId: null,
     assigneeName: null,
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     prompt: { type: 'text', message: 'Review this' },
     wait: {
       id: 'wait-full-1',

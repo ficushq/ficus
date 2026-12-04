@@ -7,8 +7,8 @@ import {
   completionMetadata,
   LocalMergeUnprovenError,
   repositoryHasPossibleGitHubRemote,
-  resolveLocalMergeFallback,
-  resolveSetupLocalMergeFallback,
+  resolveLocalMerge,
+  resolveSetupLocalMerge,
   verifyLocalMerge,
 } from './local-merge'
 
@@ -109,22 +109,22 @@ const deps = (hasGitHub: boolean | Error) => ({
 })
 const now = new Date('2026-12-02T00:00:00Z')
 const resolve = (
-  mode: Parameters<typeof resolveLocalMergeFallback>[1],
+  mode: Parameters<typeof resolveLocalMerge>[1],
   metadata: unknown,
   hasGitHub: boolean | Error,
   setupFoundNoCodeHostRemote?: boolean
-) => resolveLocalMergeFallback('s', mode, metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
+) => resolveLocalMerge('s', mode, metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
 
-test('a squad with no GitHub account at all delivers pull request flows by local merge', async () => {
-  expect(await resolve('pr-merge', {}, false)).toEqual({
-    from: 'pr-merge',
+test('a squad with no GitHub account at all merges reviewed-merge and auto-merge streams locally', async () => {
+  expect(await resolve('reviewed-merge', {}, false)).toEqual({
+    method: 'local',
     reason: 'no-github-connection',
     resolvedAt: now.toISOString(),
   })
   const githubRepo = { git: { repository: '/w/repo' }, codeHost: { integration: 'github', repository: 'o/r' } }
-  expect(await resolve('pr-auto-merge', githubRepo, false)).toMatchObject({ reason: 'no-github-connection' })
+  expect(await resolve('auto-merge', githubRepo, false)).toMatchObject({ reason: 'no-github-connection' })
   // A failed lookup is doubt, and doubt keeps the pull request mode.
-  expect(await resolve('pr-merge', {}, new Error('settings unavailable'))).toBeUndefined()
+  expect(await resolve('reviewed-merge', {}, new Error('settings unavailable'))).toBeUndefined()
 })
 
 test('a squad with GitHub keeps pull request delivery unless setup found no code-host remote', async () => {
@@ -132,42 +132,42 @@ test('a squad with GitHub keeps pull request delivery unless setup found no code
     git: { repository: '/w/repo', remote: 'origin' },
     codeHost: { integration: 'github', repository: 'o/r' },
   }
-  expect(await resolve('pr-merge', github, true)).toBeUndefined()
-  expect(await resolve('pr-merge', {}, true)).toBeUndefined()
+  expect(await resolve('reviewed-merge', github, true)).toBeUndefined()
+  expect(await resolve('reviewed-merge', {}, true)).toBeUndefined()
   // Agent-written git metadata without a codeHost is not an observation: bind it, as before.
   expect(
-    await resolve('pr-merge', { git: { repository: '/w/repo', branch: 'b', baseBranch: 'main' } }, true)
+    await resolve('reviewed-merge', { git: { repository: '/w/repo', branch: 'b', baseBranch: 'main' } }, true)
   ).toBeUndefined()
   // Setup found no remote (or one that is clearly not GitHub) and no code host is bound.
-  expect(await resolve('pr-merge', { git: { repository: '/w/repo' } }, true, true)).toEqual({
-    from: 'pr-merge',
+  expect(await resolve('reviewed-merge', { git: { repository: '/w/repo' } }, true, true)).toEqual({
+    method: 'local',
     reason: 'no-code-host-remote',
     resolvedAt: now.toISOString(),
   })
   expect(
-    await resolve('pr-merge', { git: { repository: '/w/repo' }, codeHost: github.codeHost }, true, true)
+    await resolve('reviewed-merge', { git: { repository: '/w/repo' }, codeHost: github.codeHost }, true, true)
   ).toBeUndefined()
 })
 
 test('bound pull requests and other modes never resolve', async () => {
   const bound = { codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 4 } } }
-  expect(await resolve('pr-merge', bound, false)).toBeUndefined()
-  for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review', 'local-merge'] as const)
+  expect(await resolve('reviewed-merge', bound, false)).toBeUndefined()
+  for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review'] as const)
     expect(await resolve(mode, {}, false)).toBeUndefined()
 })
 
-test('a setup re-run keeps the recorded fallback when the account lookup fails, and decides otherwise', async () => {
+test('a setup re-run keeps the recorded local merge when the account lookup fails, and decides otherwise', async () => {
   const setup = (metadata: unknown, hasGitHub: boolean | Error, setupFoundNoCodeHostRemote?: boolean) =>
-    resolveSetupLocalMergeFallback('s', 'pr-merge', metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
+    resolveSetupLocalMerge('s', 'reviewed-merge', metadata, { setupFoundNoCodeHostRemote }, deps(hasGitHub), now)
   const github = {
     git: { repository: '/w/repo', remote: 'origin' },
     codeHost: { integration: 'github', repository: 'o/r' },
   }
-  // Doubt: undefined keeps whatever the stream has recorded, never clearing or adding a fallback.
+  // Doubt: undefined keeps whatever the stream has recorded, never clearing or adding a local merge.
   expect(await setup(github, new Error('settings unavailable'))).toBeUndefined()
   // Setup's own observation still holds without the account answer.
   expect(await setup({ git: { repository: '/w/repo' } }, new Error('settings unavailable'), true)).toEqual({
-    from: 'pr-merge',
+    method: 'local',
     reason: 'no-code-host-remote',
     resolvedAt: now.toISOString(),
   })
@@ -176,7 +176,7 @@ test('a setup re-run keeps the recorded fallback when the account lookup fails, 
   expect(await setup(github, false)).toMatchObject({ reason: 'no-github-connection' })
   const bound = { codeHost: { ...github.codeHost, changeRequest: { number: 4 } } }
   expect(await setup(bound, new Error('settings unavailable'))).toBeNull()
-  expect(await resolveSetupLocalMergeFallback('s', 'deliverable', github, {}, deps(new Error('down')), now)).toBeNull()
+  expect(await resolveSetupLocalMerge('s', 'deliverable', github, {}, deps(new Error('down')), now)).toBeNull()
 })
 
 test('a repository could deliver through GitHub only when its selected remote might be GitHub', async () => {
@@ -239,16 +239,21 @@ test('the worktree head must be merged too, and a recorded merge commit is kept 
   await expect(verifyLocalMerge(exec, input)).rejects.toThrow('that are not merged into')
 })
 
-test('completion metadata records, keeps and clears the fallback with the flow mode', () => {
-  const fallback = { from: 'pr-merge' as const, reason: 'no-github-connection' as const, resolvedAt: 'x' }
-  expect(completionMetadata({}, 'pr-merge', fallback)).toEqual({ mode: 'local-merge', localMergeFallback: fallback })
+test('completion metadata keeps the flow mode and records, keeps and clears the local merge beside it', () => {
+  const merge = { method: 'local' as const, reason: 'no-github-connection' as const, resolvedAt: 'x' }
+  expect(completionMetadata({}, 'reviewed-merge', merge)).toEqual({ mode: 'reviewed-merge', merge })
   // Unchanged GitHub-connected streams are written exactly as before.
-  expect(completionMetadata({}, 'pr-merge')).toEqual({ mode: 'pr-merge' })
-  expect(completionMetadata({}, 'pr-merge', null)).toEqual({ mode: 'pr-merge' })
-  const stored = { completion: { mode: 'local-merge', localMergeFallback: fallback } }
-  expect(completionMetadata(stored, 'pr-auto-merge')).toEqual({
-    mode: 'local-merge',
-    localMergeFallback: { ...fallback, from: 'pr-auto-merge' },
-  })
+  expect(completionMetadata({}, 'reviewed-merge')).toEqual({ mode: 'reviewed-merge' })
+  expect(completionMetadata({}, 'reviewed-merge', null)).toEqual({ mode: 'reviewed-merge' })
+  const stored = { completion: { mode: 'reviewed-merge', merge } }
+  expect(completionMetadata(stored, 'auto-merge')).toEqual({ mode: 'auto-merge', merge })
   expect(completionMetadata(stored, 'deliverable')).toEqual({ mode: 'deliverable' })
+  // The shape an older Core wrote is rewritten in the current one, and former names are never written.
+  const preRename = {
+    completion: {
+      mode: 'local-merge',
+      localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: 'x' },
+    },
+  }
+  expect(completionMetadata(preRename, 'pr-merge' as never)).toEqual({ mode: 'reviewed-merge', merge })
 })

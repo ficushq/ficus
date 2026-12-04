@@ -743,7 +743,7 @@ for (const type of ['workstream-blocked', 'workstream-review']) {
               prompt: { type: 'text', message: 'Please check this change' },
               wait: { id: 'wait', message: 'Please check this change', completesOnApproval: false },
               focus: { waitId: 'wait' },
-              completionMode: 'pr-merge',
+              completionMode: 'reviewed-merge',
             },
           },
         ])

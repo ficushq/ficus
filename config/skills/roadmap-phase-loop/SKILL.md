@@ -31,7 +31,7 @@ do not maintain a competing manual scheduler or duplicate status ledgers.
 For same-repository code phases of one design, prefer `--depends-on <parent-id>:ready`
 with platform-owned stacking rather than waiting for a human merge between phases.
 The parent must have implemented its work, reached `completion-ready` under
-`pr-merge` or `pr-auto-merge`, and have a bound delivery PR (or already be done).
+`reviewed-merge` or `auto-merge`, and have a bound delivery PR (or already be done).
 A PR opened during implementation is not enough. Human-only PR merges gate
 delivery, not downstream implementation; do not infer an implementation approval
 gate from the merge policy. Other waits and declared flow gates still apply.
@@ -87,7 +87,7 @@ research phases need no worktree; changes to plan documents in a repository do.
    or create separate reminder schedules to bypass waits or pauses.
 7. At completion-ready, the delivery owner follows the configured policy and
    finishes through `ficus workstream finish`. A passing review does not prove a
-   merge. For `pr-merge`, wait for the verified human merge; auto/direct merge
+   merge. For `reviewed-merge`, wait for the verified human merge; auto/direct merge
    require their explicit policy authorization and may not bypass protections.
 
 When feedback changes a phase, keep the same stream and use its return paths or
@@ -120,7 +120,7 @@ metadata. Refresh the initiative against its original base as needed, then run
 cross-phase verification before final integration. The final delivery follows
 its own configured policy and the requester's approval requirements.
 
-If the initiative requires human merges for every phase, select `pr-merge` in
+If the initiative requires human merges for every phase, select `reviewed-merge` in
 those flows and the final integration flow. This delivery choice does not itself
 require serial `:done` implementation dependencies; choose conditions using the
 prerequisite criteria above. Preserve all selected human review/merge gates.

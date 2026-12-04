@@ -41,7 +41,7 @@ async function stream(squadId: string, connectionId: string, status: 'completion
     })
     .returning()
   const definition = createBlankWorkflow()
-  definition.completion = { mode: 'pr-merge', followChanges: true }
+  definition.completion = { mode: 'reviewed-merge', followChanges: true }
   await db.insert(workStreamFlowRuns).values({
     workStreamId: row!.id,
     activated: true,

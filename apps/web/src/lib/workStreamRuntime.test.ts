@@ -20,7 +20,7 @@ const baseWs = {
   files: [],
   response: null,
   metadata: {},
-  completionMode: 'pr-merge',
+  completionMode: 'reviewed-merge',
   createdAt: new Date('2026-01-01T00:00:00Z'),
   updatedAt: new Date('2026-01-01T00:00:00Z'),
 } as unknown as WorkStream

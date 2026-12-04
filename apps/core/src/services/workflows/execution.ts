@@ -93,7 +93,7 @@ import {
   completionMetadata,
   LocalMergeUnprovenError,
   repositoryHasPossibleGitHubRemote,
-  resolveLocalMergeFallback,
+  resolveLocalMerge,
   squadRepositoryExec,
   verifyLocalMerge,
 } from './local-merge'
@@ -104,11 +104,12 @@ import {
   WorkStreamStackedDeliveryHoldError,
 } from '../work-streams/dependency-edges'
 import {
-  describeLocalMergeFallback,
+  canonicalCompletionMode,
+  describeLocalMerge,
   effectiveCompletionMode,
-  readLocalMergeFallback,
+  isMergeCompletionMode,
+  readLocalMergeResolution,
   mayDecideWorkflowGate,
-  PULL_REQUEST_MERGE_COMPLETION_MODES,
   resolveBranchChangeRequest,
   type WorkflowGateFallback,
 } from '@ficus/shared'
@@ -211,10 +212,10 @@ export async function attachFlow(
 ) {
   await checkWorkflowScope(source, stream.squadId, stream.requestingUserId, tx)
   const resolved = await resolveStoredWorkflow(source, tx)
-  const fallback =
+  const localMerge =
     options.hasGitHubAccount === undefined
       ? null
-      : ((await resolveLocalMergeFallback(
+      : ((await resolveLocalMerge(
           stream.squadId,
           resolved.definition.completion.mode,
           stream.metadata,
@@ -242,7 +243,7 @@ export async function attachFlow(
     .set({
       metadata: {
         ...(stream.metadata as object),
-        completion: completionMetadata(stream.metadata, resolved.definition.completion.mode, fallback),
+        completion: completionMetadata(stream.metadata, resolved.definition.completion.mode, localMerge),
       },
     })
     .where(eq(workStreams.id, stream.id))
@@ -299,7 +300,7 @@ export async function dispatchFlow(
   const deliveryReference = flowWaitReference(stream.id, 'delivery', 0)
   const completionReady = run.state.status === 'completion-ready'
   const reviewApproval = completionReady && run.state.definition.completion.mode === 'review-approval'
-  // A human-merged flow that delivers by local merge: a person approves the exact commit first.
+  // A merge-mode stream that merges locally and needs a person: a person approves the exact commit first.
   // The squad policy is read live, so turning allowAutoMerge on or off takes effect on the next pass.
   const mergeReview =
     completionReady &&
@@ -861,7 +862,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         weakens ||
         (state.revisions?.at(-1)?.affectedAttemptIds?.length ?? 0) > 0 ||
         command.active !== 'keep' ||
-        state.definition.completion.mode !== previous.completion.mode ||
+        canonicalCompletionMode(state.definition.completion.mode) !==
+          canonicalCompletionMode(previous.completion.mode) ||
         (state.definition.limits.maxStepAttempts ?? Infinity) > (previous.limits.maxStepAttempts ?? Infinity) ||
         state.definition.limits.maxDelegations > previous.limits.maxDelegations ||
         (state.definition.limits.maxParallelAttempts ?? Infinity) > (previous.limits.maxParallelAttempts ?? Infinity) ||
@@ -947,7 +949,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       .set({
         metadata: {
           ...(stream.metadata as object),
-          // Keeps a recorded local-merge fallback while the flow still completes by pull request.
+          // Keeps a recorded local merge while the flow is still a reviewed-merge or auto-merge flow.
           completion: completionMetadata(stream.metadata, state.definition.completion.mode),
         },
       })
@@ -1109,7 +1111,7 @@ export async function guardFlowMutation(
     )
 }
 
-/** Doubt (a failed lookup) keeps the recorded fallback: never switch policy on an error. */
+/** Doubt (a failed lookup) keeps the recorded local merge: never switch method on an error. */
 async function squadHasGitHubAccount(squadId: string): Promise<boolean> {
   try {
     const { hasGitHubAssignment } = await import('../integrations/github/resolve-connection')
@@ -1231,7 +1233,7 @@ async function requireCurrentMergeApproval(id: string, stream: { metadata: unkno
     await ensureFlowDispatch(id)
     await ensureReviewChanges(id)
     throw new WorkflowError(
-      "This stream delivers by local merge and its flow asks for a human-merged delivery, so a person must approve the changes first. No approved review covers this stream's head. A review is open on the stream; do not merge, and finish again after it is approved.",
+      "This stream merges locally and its delivery mode needs a review, so a person must approve the changes first. No approved review covers this stream's head. A review is open on the stream; do not merge, and finish again after it is approved.",
       409
     )
   }
@@ -1305,7 +1307,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
     throw error
   }
   let deliveredHead: string | undefined
-  const definitionMode = run.state.definition.completion.mode
+  const definitionMode = canonicalCompletionMode(run.state.definition.completion.mode)
   let metadata = stream.metadata as Record<string, any>
   const mode = effectiveCompletionMode(definitionMode, metadata)
   const recordCompletion = (completion: Record<string, unknown>) =>
@@ -1317,14 +1319,14 @@ export async function finishFlow(id: string, version: number, identity: Identity
         )}::jsonb)`,
       })
       .where(eq(workStreams.id, id))
-  if (PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) {
-    // Last chance for a pull request flow that was never resolved (created before local merge
+  if (isMergeCompletionMode(mode)) {
+    // Last chance for a merge-mode stream that was never resolved (created before local merge
     // existed, or by an event and never set up) in a squad with no GitHub account at all. It
     // records the switch and does not finish on this call: the delivery participant was following
     // pull request instructions until now. A squad with any GitHub account is never converted here.
-    const fallback = await resolveLocalMergeFallback(stream.squadId, mode, metadata)
-    if (fallback) {
-      await recordCompletion(completionMetadata(metadata, definitionMode, fallback))
+    const localMerge = await resolveLocalMerge(stream.squadId, mode, metadata)
+    if (localMerge) {
+      await recordCompletion(completionMetadata(metadata, definitionMode, localMerge))
       // A flow that now needs a merge review gets it at once, with its changes.
       await ensureFlowDispatch(id)
       await ensureReviewChanges(id)
@@ -1332,13 +1334,14 @@ export async function finishFlow(id: string, version: number, identity: Identity
       const reviewed = await streamNeedsMergeReview(db, { id, squadId: stream.squadId, metadata: recorded }, run)
       throw new WorkflowError(
         reviewed
-          ? `${describeLocalMergeFallback(fallback)} A review of this stream's changes is open: commit all your work, do not merge, and end your turn. You are told when a person approves the exact commit to merge; read the updated delivery instructions with ficus workstream flow ${id}, then merge that commit and finish again.`
-          : `${describeLocalMergeFallback(fallback)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
+          ? `${describeLocalMerge(mode, localMerge)} A review of this stream's changes is open: commit all your work, do not merge, and end your turn. You are told when a person approves the exact commit to merge; read the updated delivery instructions with ficus workstream flow ${id}, then merge that commit and finish again.`
+          : `${describeLocalMerge(mode, localMerge)} Read the updated delivery instructions with ficus workstream flow ${id}, merge locally, then finish again.`,
         409
       )
     }
-  } else if (mode === 'local-merge' && readLocalMergeFallback(metadata)?.reason === 'no-github-connection') {
-    // A GitHub account connected since the fallback: deliver by pull request again, unless the
+  } else if (mode === 'local-merge' && readLocalMergeResolution(metadata)?.reason === 'no-github-connection') {
+    // A GitHub account connected since the local merge was recorded: merge through a pull request
+    // again, unless the
     // work is already merged locally, which stays a finished local merge rather than being undone,
     // or the repository has no remote that could be GitHub, so no pull request could ever open.
     if (await squadHasGitHubAccount(stream.squadId)) {
@@ -1350,16 +1353,16 @@ export async function finishFlow(id: string, version: number, identity: Identity
       if (remote === 'github') {
         await recordCompletion(completionMetadata(metadata, definitionMode, null))
         throw new WorkflowError(
-          `A GitHub account is now connected to this squad, so this stream delivers with ${definitionMode} again instead of a local merge. Read the updated delivery instructions with ficus workstream flow ${id}, then finish again.`,
+          `A GitHub account is now connected to this squad, so this ${definitionMode} stream merges through a pull request again instead of a local merge. Read the updated delivery instructions with ficus workstream flow ${id}, then finish again.`,
           409
         )
       }
       // Recorded under the reason that still holds, so later finishes stop re-checking. A
-      // repository git cannot read is doubt, and doubt keeps the recorded fallback unchanged.
+      // repository git cannot read is doubt, and doubt keeps the recorded local merge unchanged.
       if (remote === 'none')
         await recordCompletion(
           completionMetadata(metadata, definitionMode, {
-            ...readLocalMergeFallback(metadata)!,
+            ...readLocalMergeResolution(metadata)!,
             reason: 'no-code-host-remote',
             resolvedAt: new Date().toISOString(),
           })
@@ -1378,7 +1381,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
       throw new WorkflowError('Keep this reviewer available until the pull request merges or closes', 409)
   }
   if (mode === 'local-merge') {
-    // A human-merged flow delivering by local merge: a person must have approved exactly the commit
+    // A reviewed local merge: a person must have approved exactly the commit
     // being delivered. Checked before the merge proof so each refusal names the real problem.
     const approval = (await streamNeedsMergeReview(db, stream, run))
       ? await requireCurrentMergeApproval(id, stream)
@@ -1427,10 +1430,10 @@ export async function finishFlow(id: string, version: number, identity: Identity
   }
   // A merge review that opened before a pull request was bound still needs its person.
   const pullRequestReview =
-    PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode) && (await streamNeedsMergeReview(db, stream, run))
+    isMergeCompletionMode(mode) && (await streamNeedsMergeReview(db, stream, run))
       ? await requirePullRequestMergeApproval(id)
       : undefined
-  if (['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(mode)) {
+  if (['reviewed-merge', 'auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
     let { reference, adapter } = binding

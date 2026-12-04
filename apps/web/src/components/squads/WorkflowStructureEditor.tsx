@@ -625,29 +625,22 @@ export function WorkflowCompletionEditor({
             })
           }
         >
-          {[
-            'deliverable',
-            'review-approval',
-            'pr-review',
-            'pr-merge',
-            'pr-auto-merge',
-            'direct-merge',
-            'local-merge',
-          ].map((mode) => (
-            <option key={mode} value={mode}>
-              {
+          {['deliverable', 'review-approval', 'pr-review', 'reviewed-merge', 'auto-merge', 'direct-merge'].map(
+            (mode) => (
+              <option key={mode} value={mode}>
                 {
-                  deliverable: 'Verified deliverable',
-                  'review-approval': 'Human delivery approval',
-                  'pr-merge': 'Human merges the change',
-                  'pr-review': 'PR review',
-                  'pr-auto-merge': 'Automatic merge',
-                  'direct-merge': 'Direct merge',
-                  'local-merge': 'Local merge',
-                }[mode]
-              }
-            </option>
-          ))}
+                  {
+                    deliverable: 'Verified deliverable',
+                    'review-approval': 'Human delivery approval',
+                    'reviewed-merge': 'Reviewed merge',
+                    'pr-review': 'PR review',
+                    'auto-merge': 'Auto-merge',
+                    'direct-merge': 'Direct merge',
+                  }[mode]
+                }
+              </option>
+            )
+          )}
         </select>
       </label>
       <p className="text-xs text-muted">
@@ -657,13 +650,14 @@ export function WorkflowCompletionEditor({
               'Finish when all active paths, direct-return requests, and blocking waits are settled. No extra review or merge is implied.',
             'review-approval': 'A human must approve final delivery, even after all agent steps finish.',
             'pr-review': 'Keep the reviewer available until the existing pull request merges or closes.',
-            'pr-merge': 'Wait for a human to merge the change request. Ficus verifies the merge independently.',
-            'pr-auto-merge':
-              'The squad must explicitly allow automatic merge. Ficus still waits for a verified merge before completion.',
+            'reviewed-merge':
+              'A person approves the merge, through a pull request, or by a local merge after a review when the stream’s repository has no code host. Each stream shows which. Ficus verifies the merge independently.',
+            'auto-merge':
+              'Merges without a person only while the squad explicitly allows automatic merge; otherwise a person approves it. Through a pull request, or by a local merge when the stream’s repository has no code host; each stream shows which. Ficus still waits for a verified merge before completion.',
             'direct-merge':
               'The squad must explicitly allow direct merge. Ficus verifies the recorded commit is in the remote base branch.',
-            'local-merge':
-              'Merge into the local base branch with plain git, no code host or push. Ficus verifies the commit is in that branch, and never touches uncommitted work.',
+            // Never produced by parsing (local-merge is read as auto-merge); kept so every mode has text.
+            'local-merge': 'Read as auto-merge.',
           }[definition.completion.mode]
         }
       </p>

@@ -32,7 +32,7 @@ export function makeStream(overrides: Partial<WorkStream> = {}): WorkStream {
     metadata: {},
     createdAt: EPOCH,
     updatedAt: EPOCH,
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     ...overrides,
   }
 }

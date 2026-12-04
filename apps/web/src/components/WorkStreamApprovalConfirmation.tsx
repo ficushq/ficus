@@ -1,33 +1,38 @@
 import { useEffect, useRef } from 'react'
-import type { WorkStreamCompletionMode } from '@ficus/shared'
+import { canonicalCompletionMode, type WorkStreamCompletionMode, type WorkStreamMergeMethod } from '@ficus/shared'
 import { useStableRef } from '../hooks/useStableRef'
 import { Modal } from './Modal'
 
 const APPROVAL_MESSAGES: Record<WorkStreamCompletionMode, string> = {
   'pr-review': 'The review work stream completes after its pull request merges or closes.',
   deliverable: 'Approving accepts the requested deliverable.',
-  'pr-merge':
+  'reviewed-merge':
     'Approving completes this work stream even if its pull request has not merged. It does not merge the pull request.',
-  'pr-auto-merge':
+  'auto-merge':
     'Approving completes this work stream. It does not merge the pull request. If configured and eligible, auto-merge proceeds separately.',
   'review-approval': 'Approving completes this work stream based on review approval.',
   'direct-merge': 'Approving completes this work stream under its direct-merge workflow.',
-  'local-merge': 'Approving completes this work stream under its local-merge workflow.',
 }
+const LOCAL_MERGE_MESSAGE = 'Approving completes this work stream with a local merge.'
 
 export function approvalConfirmationMessage(
   completionMode: WorkStreamCompletionMode,
-  completesOnApproval: boolean
+  completesOnApproval: boolean,
+  /** How a reviewed-merge or auto-merge stream merges; a local merge has its own wording. */
+  mergeMethod?: WorkStreamMergeMethod
 ): string {
   if (!completesOnApproval) {
     return 'Approving closes this checkpoint and the work stream continues. It does not complete the work stream.'
   }
-  return APPROVAL_MESSAGES[completionMode]
+  if (mergeMethod === 'local') return LOCAL_MERGE_MESSAGE
+  // An older server may still send a former mode name; read it as the current one.
+  return APPROVAL_MESSAGES[canonicalCompletionMode(completionMode)] ?? APPROVAL_MESSAGES['reviewed-merge']
 }
 
 interface WorkStreamApprovalConfirmationProps {
   isOpen: boolean
   completionMode: WorkStreamCompletionMode
+  mergeMethod?: WorkStreamMergeMethod
   completesOnApproval: boolean
   isPending: boolean
   error: string | null
@@ -38,6 +43,7 @@ interface WorkStreamApprovalConfirmationProps {
 export function WorkStreamApprovalConfirmation({
   isOpen,
   completionMode,
+  mergeMethod,
   completesOnApproval,
   isPending,
   error,
@@ -81,7 +87,9 @@ export function WorkStreamApprovalConfirmation({
   return (
     <Modal isOpen={isOpen} onClose={() => !isPending && onCancel()} title={title}>
       <div className="space-y-4">
-        <p className="text-sm text-secondary">{approvalConfirmationMessage(completionMode, completesOnApproval)}</p>
+        <p className="text-sm text-secondary">
+          {approvalConfirmationMessage(completionMode, completesOnApproval, mergeMethod)}
+        </p>
         {error && <p className="text-sm text-status-danger-600 dark:text-status-danger-400">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2">
           <button

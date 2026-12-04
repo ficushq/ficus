@@ -18,7 +18,7 @@ import {
   MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES,
 } from './image-attachments'
 
-const completionModes = ['pr-merge', 'pr-auto-merge', 'review-approval', 'direct-merge'] as const
+const completionModes = ['reviewed-merge', 'auto-merge', 'review-approval', 'direct-merge'] as const
 
 describe('squad creation defaults', () => {
   it('preserves omitted members for preset inheritance while keeping an explicit empty list', () => {

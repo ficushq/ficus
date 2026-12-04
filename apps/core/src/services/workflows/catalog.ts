@@ -2,6 +2,7 @@ import { integrationOutputRegistry } from '../integrations/outputs/registry'
 import { createHash } from 'node:crypto'
 import { eq, inArray } from 'drizzle-orm'
 import {
+  formerCompletionModeName,
   isWorkerAgentType,
   resolveWorkflow,
   workflowPresetSchema,
@@ -51,6 +52,17 @@ function canonical(value: unknown): string {
   ) {
     const { agentTypeId, ...settings } = value as Record<string, unknown>
     value = { ...settings, profile: agentTypeId }
+  }
+  // The same for the delivery mode rename: a completion is hashed with its mode's former name
+  // (pr-merge, pr-auto-merge), so either spelling has the revision it had before the rename.
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    'mode' in value &&
+    typeof value.mode === 'string' &&
+    Object.keys(value).every((key) => ['mode', 'followChanges', 'changeEventsTo'].includes(key))
+  ) {
+    value = { ...value, mode: formerCompletionModeName(value.mode as string) }
   }
   if (value !== null && typeof value === 'object')
     return `{${Object.entries(value)

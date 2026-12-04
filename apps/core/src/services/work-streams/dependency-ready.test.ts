@@ -105,7 +105,7 @@ describe('ready dependencies', () => {
     options: { pullRequest?: number; mode?: WorkflowDefinition['completion']['mode'] } = {}
   ) {
     const definition = createBlankWorkflow()
-    definition.completion.mode = options.mode ?? 'pr-merge'
+    definition.completion.mode = options.mode ?? 'reviewed-merge'
     const state = { ...createWorkflowRun(definition), status }
     await db
       .insert(workStreamFlowRuns)

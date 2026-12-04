@@ -60,7 +60,7 @@ test('merged squash delivery uses the exact recoverable PR head, not local ances
   const f = fixture()
   expect(
     await delivery.verifyWorktreeCleanupDelivery(
-      { squadId: 'squad', metadata, mode: 'pr-auto-merge', deliveredHead: head, repository: '/workspace/repo' },
+      { squadId: 'squad', metadata, mode: 'auto-merge', deliveredHead: head, repository: '/workspace/repo' },
       f.exec,
       f.registry
     )
@@ -73,7 +73,7 @@ test('a delivery matched by name never reads the local branch', async () => {
   const f = fixture({ branchHead: 'b'.repeat(40) })
   expect(
     await delivery.verifyWorktreeCleanupDelivery(
-      { squadId: 'squad', metadata, mode: 'pr-merge', deliveredHead: head, repository: '/workspace/repo' },
+      { squadId: 'squad', metadata, mode: 'reviewed-merge', deliveredHead: head, repository: '/workspace/repo' },
       f.exec,
       f.registry
     )
@@ -99,7 +99,7 @@ describe('a delivery pull request finish matched by commit', () => {
       {
         squadId: 'squad',
         metadata: entry ? matched(entry) : metadata,
-        mode: 'pr-auto-merge',
+        mode: 'auto-merge',
         deliveredHead: head,
         repository: '/workspace/repo',
       },
@@ -167,7 +167,7 @@ describe('a delivery pull request finish matched by commit', () => {
       const input = {
         squadId: 'squad',
         metadata: { ...matched({ ...record, headSha: delivered }), git: { ...metadata.git, repository: dir } },
-        mode: 'pr-auto-merge',
+        mode: 'auto-merge',
         deliveredHead: delivered,
         repository: dir,
       }
@@ -214,7 +214,7 @@ for (const defect of [
         {
           squadId: 'squad',
           metadata,
-          mode: 'pr-merge',
+          mode: 'reviewed-merge',
           deliveredHead: defect === 'missing-delivered-head' ? null : head,
           repository: '/workspace/repo',
         },
@@ -284,7 +284,7 @@ function privateGitHub(token: string | undefined) {
 const privateInput = {
   squadId: 'squad',
   metadata,
-  mode: 'pr-merge',
+  mode: 'reviewed-merge',
   deliveredHead: head,
   repository: '/workspace/repo',
 }
@@ -389,6 +389,33 @@ test('local merge is proven by local containment in the base branch, with no cod
     ).rejects.toThrow('Local base branch does not contain the delivered commit')
     await git('merge', '-q', '--no-edit', 'feature')
     expect(await delivery.verifyWorktreeCleanupDelivery(input, run, registry)).toBe(delivered)
+    // A finished stream of a flow that selected local-merge (now auto-merge), in a repository whose
+    // GitHub remote setup recorded as codeHost, with no delivery pull request: verified locally.
+    const codeHost = { integration: 'github', repository: 'example/repo' }
+    for (const streamMetadata of [
+      {
+        ...local,
+        codeHost,
+        completion: {
+          mode: 'auto-merge',
+          merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' },
+        },
+      },
+      { ...local, codeHost, completion: { mode: 'auto-merge' }, delivery: { localMerge: { commit: delivered } } },
+    ]) {
+      const mode = delivery.cleanupDeliveryMode({ completionMode: 'auto-merge', metadata: streamMetadata })
+      expect(mode).toBe('local-merge')
+      expect(
+        await delivery.verifyWorktreeCleanupDelivery({ ...input, metadata: streamMetadata, mode }, run, registry)
+      ).toBe(delivered)
+    }
+    // A pull request stream is still verified through its code host.
+    expect(
+      delivery.cleanupDeliveryMode({
+        completionMode: 'auto-merge',
+        metadata: { ...local, codeHost: { ...codeHost, changeRequest: { number: 4 } } },
+      })
+    ).toBe('auto-merge')
     expect(await delivery.verifyWorktreeCleanupDelivery({ ...edited, baseBranch: 'main' }, run, registry)).toBe(
       delivered
     )

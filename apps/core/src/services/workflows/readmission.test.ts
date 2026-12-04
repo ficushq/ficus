@@ -323,7 +323,7 @@ test('completion-ready PR-event waiting does not reopen or resume a completed at
   )
   const before = (await getFlow(id))!
   // PR completion policy waits externally without reopening its delivery participant.
-  before.state.definition.completion.mode = 'pr-auto-merge'
+  before.state.definition.completion.mode = 'auto-merge'
   await db.update(workStreamFlowRuns).set({ state: before.state }).where(eq(workStreamFlowRuns.workStreamId, id))
   expect(before.state.status).toBe('completion-ready')
   await parkWorkStream(id, { removeSandbox: async () => {} })

@@ -789,7 +789,7 @@ test('collapsed workflow is a compact summary; expansion groups secondary detail
   }
 })
 
-for (const mode of ['deliverable', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+for (const mode of ['deliverable', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
   test(`delivery action stays in the leading attention callout with truthful copy: ${mode}`, async () => {
     const value = deliveryRun()
     value.state.definition.completion.mode = mode
@@ -836,7 +836,7 @@ test('terminal unassigned human workflows have no empty management section', asy
 
 test('PR completion modes ask for the pull request review; checking delivery stays a quiet fallback', async () => {
   const value = deliveryRun()
-  value.state.definition.completion.mode = 'pr-merge'
+  value.state.definition.completion.mode = 'reviewed-merge'
   const f = await fixture(value, ['workstreams:respond'])
   const finish = spyOn(client.workflows, 'finish').mockResolvedValue(undefined as never)
   try {

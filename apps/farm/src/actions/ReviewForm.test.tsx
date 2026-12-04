@@ -51,7 +51,7 @@ describe('ReviewForm', () => {
       { id: 'workstream-review:ws-1:wait-1' } as PendingAction,
     ])
     const { container, invalidated } = await render(
-      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="pr-merge" canRespond />,
+      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="reviewed-merge" canRespond />,
       api,
       queryClient
     )
@@ -73,7 +73,7 @@ describe('ReviewForm', () => {
         workStreamId="ws-1"
         squadId="squad-1"
         wait={wait({ completesOnApproval: false })}
-        completionMode="pr-merge"
+        completionMode="reviewed-merge"
         canRespond
       />,
       api
@@ -87,7 +87,7 @@ describe('ReviewForm', () => {
   it('prunes (sends back) only once a note is written', async () => {
     const api = fakeApi({ resolveWorkStreamWait: resolved })
     const { container, invalidated } = await render(
-      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="pr-merge" canRespond />,
+      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="reviewed-merge" canRespond />,
       api
     )
     await click(button(container, 'Prune'))
@@ -122,7 +122,7 @@ describe('ReviewForm', () => {
         Promise.resolve({ permissions: ['squads:read'], identity: { type: 'user', userId: 'u' } }),
     })
     const { container } = await render(
-      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="pr-merge" />,
+      <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="reviewed-merge" />,
       api
     )
     expect(api.getMyPermissions).toHaveBeenCalledWith('squad-1')
@@ -136,7 +136,7 @@ describe('ReviewForm', () => {
         getMyPermissions: () => Promise.resolve({ permissions: [permission], identity: { type: 'user', userId: 'u' } }),
       })
       const { container } = await render(
-        <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="pr-merge" />,
+        <ReviewForm workStreamId="ws-1" squadId="squad-1" wait={wait()} completionMode="reviewed-merge" />,
         api
       )
       expect(hasButton(container, 'Harvest')).toBe(true)
@@ -169,7 +169,7 @@ describe('ReviewForm', () => {
 describe('WorkflowDecision · merge review before a local merge', () => {
   it('is read-only here and links to the web review, since the farm cannot show the changes', async () => {
     const run = workflowRun('delivery', { version: 12 })
-    ;(run.state.definition.completion as { mode: string }).mode = 'pr-merge'
+    ;(run.state.definition.completion as { mode: string }).mode = 'reviewed-merge'
     run.mergeReview = { required: true, waitId: 'merge-wait' }
     const api = fakeApi({
       workflowRun: () => Promise.resolve(run),

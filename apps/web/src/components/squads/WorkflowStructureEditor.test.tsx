@@ -273,3 +273,24 @@ test('approval options explain assigned-reviewer fallback and keep explicit any-
     await dom.cleanup()
   }
 })
+
+test('the completion policy offers reviewed-merge and auto-merge, and never local-merge', async () => {
+  const dom = await acquireDomHarness({ url: 'http://localhost/edit-flow' })
+  const definition = createBlankWorkflow()
+  definition.completion = { mode: 'reviewed-merge' }
+  const { root } = dom.createRoot()
+  try {
+    await dom.act(async () => root.render(<WorkflowStructureEditor definition={definition} onChange={() => {}} />))
+    const select = document.querySelector<HTMLSelectElement>('select[aria-label="Completion policy"]')!
+    const values = [...select.options].map((option) => option.value)
+    expect(values).toContain('reviewed-merge')
+    expect(values).toContain('auto-merge')
+    expect(values).not.toContain('local-merge')
+    expect(values.some((value) => value.startsWith('pr-') && value !== 'pr-review')).toBe(false)
+    expect([...select.options].find((option) => option.value === 'reviewed-merge')!.textContent).toBe('Reviewed merge')
+    expect(select.value).toBe('reviewed-merge')
+    expect(document.body.textContent).toContain('Each stream shows which')
+  } finally {
+    await dom.cleanup()
+  }
+})

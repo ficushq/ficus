@@ -30,7 +30,7 @@ import {
   type WorkflowDefinition,
   type WorkflowRun,
 } from '@ficus/shared'
-import { effectiveCompletionMode } from '@ficus/shared'
+import { canonicalCompletionMode, mergeMethod } from '@ficus/shared'
 import {
   fitWorkflowGraph,
   placeNewWorkflowNodes,
@@ -306,16 +306,19 @@ export function WorkflowGraph({
   useEffect(() => {
     if (arrangeRequest) arrangeRef.current()
   }, [arrangeRequest, arrangeRef])
-  const completionLabel = {
-    deliverable: 'Deliverable',
-    'review-approval': 'Human approval',
-    'pr-merge': 'Human merge',
-    'pr-review': 'PR merged or closed',
-    'pr-auto-merge': 'Auto merge',
-    'direct-merge': 'Direct merge',
-    'local-merge': 'Local merge',
-    // A running stream shows how it actually delivers: a pull request flow with no code host merges locally.
-  }[metadata ? effectiveCompletionMode(definition.completion.mode, metadata) : definition.completion.mode]
+  const completionLabel =
+    ({
+      deliverable: 'Deliverable',
+      'review-approval': 'Human approval',
+      'reviewed-merge': 'Reviewed merge',
+      'pr-review': 'PR merged or closed',
+      'auto-merge': 'Auto-merge',
+      'direct-merge': 'Direct merge',
+      'local-merge': 'Auto-merge',
+      // An older server may still send a former name; read it as the current one.
+    }[canonicalCompletionMode(definition.completion.mode)] ?? definition.completion.mode) +
+    // A running stream shows how it merges: with no code host, a merge-mode stream merges locally.
+    (metadata && mergeMethod(definition.completion.mode, metadata) === 'local' ? ' · local merge' : '')
   const hasFinish = graph.nodes.some((node) => node.kind === 'finish')
   useLayoutEffect(() => {
     const element = finishContent.current

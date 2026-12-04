@@ -81,7 +81,7 @@ function stream(
     handoffMessage: null,
     files: [],
     metadata: {},
-    completionMode: 'pr-auto-merge',
+    completionMode: 'auto-merge',
     createdAt: minutesAgo(180),
     updatedAt: minutesAgo(3),
     runtime: { totalMs: 42 * 60_000, activeCount: 0, computedAt: minutesAgo(0) },

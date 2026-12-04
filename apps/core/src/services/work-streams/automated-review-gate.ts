@@ -1,5 +1,5 @@
 import { inArray } from 'drizzle-orm'
-import type { WorkStreamDeliveryPresentation, WorkStreamWait } from '@ficus/shared'
+import { canonicalCompletionMode, type WorkStreamDeliveryPresentation, type WorkStreamWait } from '@ficus/shared'
 import { db, squads } from '../../db'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 
@@ -28,8 +28,8 @@ function hasOpenReviewWait(derived: AutomatedReviewGateFacts | undefined): boole
  *   yet required of a human). The presentation comes from live integration
  *   evidence, never from the `metadata.github.ci` notification watermark
  *   ledger. It also implies the tracked change request binding below.
- * - `completion.mode === 'pr-auto-merge'` — the flow completes by auto-merge.
- *   `pr-merge`/`direct-merge` always end in a human or agent merge action.
+ * - `completion.mode === 'auto-merge'` — the flow completes by auto-merge.
+ *   `reviewed-merge`/`direct-merge` always end in a human or agent merge action.
  * - the squad `policies.allowAutoMerge === true` — without the policy the
  *   delivery instructions forbid enabling native auto-merge and leave the PR
  *   open for a human merge, so the review wait stays human-actionable.
@@ -48,7 +48,7 @@ export function isAutomatedReviewGate(
   if (allowAutoMerge !== true) return false
   const metadata = (stream.metadata ?? {}) as Record<string, unknown>
   const completion = (metadata.completion ?? {}) as Record<string, unknown>
-  if (completion.mode !== 'pr-auto-merge') return false
+  if (canonicalCompletionMode(completion.mode) !== 'auto-merge') return false
   return !!codeHostingRegistry.resolve(stream.metadata)?.reference.changeRequest
 }
 

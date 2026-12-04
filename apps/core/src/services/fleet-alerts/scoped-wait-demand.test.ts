@@ -344,7 +344,7 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
         if (mode === 'completion-ready') {
           state.status = 'completion-ready'
           state.attempts[0]!.status = 'completed'
-          state.definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+          state.definition.completion = { mode: 'auto-merge', followChanges: true }
         }
         await db
           .update(workStreamFlowRuns)
@@ -373,7 +373,7 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
       if (mode === 'completion-ready') {
         state.status = 'completion-ready'
         state.attempts[0]!.status = 'completed'
-        state.definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+        state.definition.completion = { mode: 'auto-merge', followChanges: true }
       }
       await db
         .update(workStreamFlowRuns)

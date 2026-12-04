@@ -46,7 +46,7 @@ definition:
         changes-requested:
           returnTo: implement
   completion:
-    mode: pr-merge
+    mode: reviewed-merge
     followChanges: true
     # CI results, pushes and review comments reopen implement; merges still reach the finishing reviewer.
     changeEventsTo:

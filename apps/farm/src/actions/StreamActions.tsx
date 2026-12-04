@@ -35,6 +35,7 @@ export function StreamActions({
           squadId={stream.squadId}
           wait={callout}
           completionMode={stream.completionMode}
+          mergeMethod={stream.mergeMethod}
           message={callout.message ?? stream.handoffMessage}
           onOpenAgent={onOpenAgent}
         />

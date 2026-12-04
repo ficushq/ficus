@@ -39,7 +39,12 @@ import type {
   WorkStreamPrompt,
   QuestionData,
 } from '@ficus/shared'
-import { effectiveCompletionMode, type WorkflowCompletion } from '@ficus/shared'
+import {
+  canonicalCompletionMode,
+  effectiveCompletionMode,
+  isMergeCompletionMode,
+  type WorkflowCompletion,
+} from '@ficus/shared'
 import { listActionableAgentQuestions } from './questions'
 import { listErrorHaltedAgents, errorHaltReason, ERROR_HALT_QUESTION_IDS } from './resume'
 import { WorkStream } from '../../entities/WorkStream'
@@ -103,13 +108,16 @@ async function listDeliveryGateActions(): Promise<PendingAction[]> {
         inArray(workStreams.status, ['active', 'queued'])
       )
     )
-  const candidates = rows.filter(
-    ({ ws, completionMode }) =>
+  const candidates = rows.filter(({ ws, completionMode: stored }) => {
+    // Read in either spelling, so a run still stored with a former name is found.
+    const completionMode = canonicalCompletionMode(stored)
+    return (
       !ws.pause &&
-      ['pr-merge', 'pr-auto-merge'].includes(completionMode ?? '') &&
-      // A pull request flow that resolved to local merge has no pull request to act on.
+      isMergeCompletionMode(completionMode) &&
+      // A merge-mode stream that merges locally has no pull request to act on.
       effectiveCompletionMode(completionMode as WorkflowCompletion['mode'], ws.metadata) === completionMode
-  )
+    )
+  })
   if (candidates.length === 0) return []
   const ids = candidates.map(({ ws }) => ws.id)
   const [deliveries, waits] = await Promise.all([loadDeliveryPresentations(db, ids), listOpenWaitsForStreams(ids)])
@@ -430,6 +438,7 @@ export async function listPendingActions(options: PendingActionListOptions = {})
       }
     }
 
+    const entity = new WorkStream(ws)
     const data: WorkStreamActionData = {
       workStreamId: ws.id,
       workStreamNumber: ws.number,
@@ -454,7 +463,8 @@ export async function listPendingActions(options: PendingActionListOptions = {})
       assigneeAgentId,
       assigneeName,
       ...(assigneeAgentTypeId ? { assigneeAgentTypeId } : {}),
-      completionMode: new WorkStream(ws).completionMode,
+      completionMode: entity.completionMode,
+      ...(entity.mergeMethod ? { mergeMethod: entity.mergeMethod } : {}),
       prompt,
     }
 

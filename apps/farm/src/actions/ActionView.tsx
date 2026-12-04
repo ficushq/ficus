@@ -86,6 +86,7 @@ export function ActionView({ action, onFocusStream, onOpenAssistant, onOpenAgent
             squadId={typed.data.squadId}
             wait={typed.data.wait}
             completionMode={typed.data.completionMode}
+            mergeMethod={typed.data.mergeMethod}
             message={typed.data.wait.message ?? typed.data.prompt.message}
             canRespond={action.canRespond}
             onOpenAgent={onOpenAgent}

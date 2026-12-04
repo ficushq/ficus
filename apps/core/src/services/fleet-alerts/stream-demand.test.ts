@@ -47,7 +47,7 @@ test('whole-stream waits block demand; attempt waits and human gates do not hide
 test('linked PR delivery is external, but missing PR setup remains actionable', () => {
   const stream = candidate()
   stream.state.status = 'completion-ready'
-  for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+  for (const mode of ['reviewed-merge', 'auto-merge'] as const) {
     stream.state.definition.completion = { mode, followChanges: true }
     stream.metadata = {}
     expect(hasRunnableStreamDemand(stream)).toBe(true)
@@ -79,7 +79,7 @@ test('an attempt agent supervising background work is not stalled; other attempt
 test('stream-level demand without a flow attempt owner honors any stream agent supervising work', () => {
   const stream = { ...candidate(), supervisingAgents: ['engineer'] }
   stream.state.status = 'completion-ready'
-  stream.state.definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+  stream.state.definition.completion = { mode: 'auto-merge', followChanges: true }
   expect(hasRunnableStreamDemand(stream)).toBe(false)
   stream.supervisingAgents = []
   expect(hasRunnableStreamDemand(stream)).toBe(true)

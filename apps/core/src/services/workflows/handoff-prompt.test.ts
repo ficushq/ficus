@@ -108,7 +108,7 @@ test('parallel guidance only appears for an active branch or concurrent attempts
 
 test('delivery instructions are available only for current active completion work, preserving merge authority', () => {
   const state = createWorkflowRun(createBlankWorkflow())
-  state.definition.completion.mode = 'pr-auto-merge'
+  state.definition.completion.mode = 'auto-merge'
   expect(deliveryInstructionsForRun({ ...stream, status: 'active' }, state, 0)).toBeUndefined()
   state.status = 'completion-ready'
   const instructions = deliveryInstructionsForRun({ ...stream, status: 'active' }, state, 4)!
@@ -298,24 +298,24 @@ test('an agent that already has the unchanged brief gets the step without it, an
   expect(rework).toContain('Rework request:\nSupport multi-hop routes.')
 })
 
-test('step prompts of a pull request flow that resolved to local merge never ask for a pull request', async () => {
+test('step prompts of a merge-mode stream that merges locally never ask for a pull request', async () => {
   const { localMergeStepNotice } = await import('./handoff-prompt')
   const resolved = {
     completion: {
-      mode: 'local-merge',
-      localMergeFallback: { from: 'pr-merge', reason: 'no-code-host-remote', resolvedAt: '2026-12-02T00:00:00.000Z' },
+      mode: 'reviewed-merge',
+      merge: { method: 'local', reason: 'no-code-host-remote', resolvedAt: '2026-12-02T00:00:00.000Z' },
     },
   }
-  expect(localMergeStepNotice('pr-merge', resolved)).toContain('do not push or open a pull request')
-  expect(localMergeStepNotice('pr-merge', resolved)).toContain('A person reviews the changes')
+  expect(localMergeStepNotice('reviewed-merge', resolved)).toContain('do not push or open a pull request')
+  expect(localMergeStepNotice('reviewed-merge', resolved)).toContain('A person reviews the changes')
   // GitHub-bound and unresolved streams get no extra text at all.
-  expect(localMergeStepNotice('pr-merge', { completion: { mode: 'pr-merge' } })).toBe('')
+  expect(localMergeStepNotice('reviewed-merge', { completion: { mode: 'reviewed-merge' } })).toBe('')
   expect(
-    localMergeStepNotice('pr-merge', {
+    localMergeStepNotice('reviewed-merge', {
       ...resolved,
       codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 1 } },
     })
   ).toBe('')
-  // An explicit local-merge flow has the delivery instructions; its steps need no notice.
+  // A flow stored with the former local-merge reads as auto-merge, and with no record it opens a pull request.
   expect(localMergeStepNotice('local-merge', {})).toBe('')
 })

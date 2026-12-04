@@ -35,7 +35,7 @@ const oldSoloCoding = (): WorkflowPreset =>
           outcomes: { completed: { next: 'finish' } },
         },
       ],
-      completion: { mode: 'pr-merge', followChanges: true },
+      completion: { mode: 'reviewed-merge', followChanges: true },
     },
   })
 const renamedSoloCoding = (): WorkflowPreset => {

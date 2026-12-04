@@ -17,7 +17,7 @@ function setupStream(explanation?: WorkStreamDeliveryExplanation, overrides: Par
     // The server's legacy derived vocabulary maps delivery_setup onto 'blocked'.
     derivedState: 'blocked',
     openWaits: [],
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     metadata: {
       codeHost: {
         integration: 'github',
@@ -71,7 +71,7 @@ test('sparse facts degrade to the generic explanation without empty rows', () =>
   const html = renderToStaticMarkup(<WorkStreamDeliverySetupCallout stream={setupStream()} />)
   expect(html).toContain('delivery setup is incomplete')
   expect(html).toContain('It completes once its delivery pull request is merged.')
-  expect(html).not.toContain('pr-merge')
+  expect(html).not.toContain('reviewed-merge')
   expect(html).toContain('Check the delivery requirements on the linked pull request')
   expect(html).not.toContain('branch protection')
   expect(html).not.toContain('set-meta')

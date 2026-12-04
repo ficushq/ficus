@@ -789,6 +789,7 @@ function WorkStreamReviewActionContent({
       <WorkStreamApprovalConfirmation
         isOpen={showApprovalConfirmation}
         completionMode={data.completionMode}
+        mergeMethod={data.mergeMethod}
         completesOnApproval={completesOnApproval}
         isPending={approveMutation.isPending}
         error={approveMutation.isError ? actionErrorMessage(approveMutation.error) : null}

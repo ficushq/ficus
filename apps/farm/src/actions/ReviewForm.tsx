@@ -1,6 +1,12 @@
 import { useId, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { mayRespondToWorkStreamWaits, type WorkStreamCompletionMode, type WorkStreamWait } from '@ficus/shared'
+import {
+  canonicalCompletionMode,
+  mayRespondToWorkStreamWaits,
+  type WorkStreamCompletionMode,
+  type WorkStreamMergeMethod,
+  type WorkStreamWait,
+} from '@ficus/shared'
 import { useStableRef } from '../hooks/useStableRef'
 import { useActionsApi } from './ActionsApiProvider'
 import { settleStreamWait } from './cache'
@@ -11,21 +17,28 @@ import { ActionText, ErrorNote, VerbButton } from './ui'
 const APPROVAL_MESSAGES: Record<WorkStreamCompletionMode, string> = {
   'pr-review': 'The review work stream completes after its pull request merges or closes.',
   deliverable: 'Harvesting accepts the requested deliverable.',
-  'pr-merge':
+  'reviewed-merge':
     'Harvesting completes this work stream even if its pull request has not merged. It does not merge the pull request.',
-  'pr-auto-merge':
+  'auto-merge':
     'Harvesting completes this work stream. It does not merge the pull request. If configured and eligible, auto-merge proceeds separately.',
   'review-approval': 'Harvesting completes this work stream based on review approval.',
   'direct-merge': 'Harvesting completes this work stream under its direct-merge workflow.',
-  'local-merge': 'Harvesting completes this work stream under its local-merge workflow.',
 }
+const LOCAL_MERGE_MESSAGE = 'Harvesting completes this work stream with a local merge.'
 
 /** What approving really does (mirrors the web's approvalConfirmationMessage). */
-export function approvalConfirmationMessage(completionMode: WorkStreamCompletionMode, completesOnApproval: boolean) {
+export function approvalConfirmationMessage(
+  completionMode: WorkStreamCompletionMode,
+  completesOnApproval: boolean,
+  /** How a reviewed-merge or auto-merge stream merges; a local merge has its own wording. */
+  mergeMethod?: WorkStreamMergeMethod
+) {
   if (!completesOnApproval) {
     return 'Harvesting closes this checkpoint and the work stream keeps growing. It does not complete the work stream.'
   }
-  return APPROVAL_MESSAGES[completionMode]
+  if (mergeMethod === 'local') return LOCAL_MERGE_MESSAGE
+  // An older server may still send a former mode name; read it as the current one.
+  return APPROVAL_MESSAGES[canonicalCompletionMode(completionMode)] ?? APPROVAL_MESSAGES['reviewed-merge']
 }
 
 export interface ReviewFormProps {
@@ -34,6 +47,7 @@ export interface ReviewFormProps {
   /** The open review wait. */
   wait: WorkStreamWait
   completionMode: WorkStreamCompletionMode
+  mergeMethod?: WorkStreamMergeMethod
   /** Shown above the buttons; defaults to the wait's own message. */
   message?: string | null
   /** Authoritative capability (PendingAction.canRespond); otherwise checked from squad permissions. */
@@ -67,6 +81,7 @@ function ManualReview({
   squadId,
   wait,
   completionMode,
+  mergeMethod,
   message,
   canRespond: actionCanRespond,
   onResolved,
@@ -103,7 +118,7 @@ function ManualReview({
         <p className="g-action-note">You can see this review but don't have permission to decide it.</p>
       ) : mode === 'confirm' ? (
         <div className="g-confirm" role="group" aria-label={completes ? 'Confirm harvest' : 'Confirm checkpoint'}>
-          <p className="g-action-note">{approvalConfirmationMessage(completionMode, completes)}</p>
+          <p className="g-action-note">{approvalConfirmationMessage(completionMode, completes, mergeMethod)}</p>
           <div className="g-action-row">
             <VerbButton
               verb="Yes, harvest"

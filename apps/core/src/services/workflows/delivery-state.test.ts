@@ -9,7 +9,7 @@ import type { WorkStreamDeliveryGateFacts, WorkflowRun } from '@ficus/shared'
 import { workBucket, workStreamNeedsHumanAttention } from '@ficus/shared'
 
 const metadata = { codeHost: { integration: 'github', repository: 'acme/repo', changeRequest: { number: 42 } } }
-const run = (mode = 'pr-merge', followChanges = true) =>
+const run = (mode = 'reviewed-merge', followChanges = true) =>
   ({ status: 'completion-ready', definition: { completion: { mode, followChanges } } }) as WorkflowRun
 const event = (
   output: string,
@@ -37,7 +37,7 @@ test('policy, binding and tracking determine setup versus external, not PR exist
     kind: 'setup',
     explanation: { setupReason: 'unbound' },
   })
-  expect(classifyDeliveryPresentation(run('pr-merge', false), metadata, [])).toEqual({
+  expect(classifyDeliveryPresentation(run('reviewed-merge', false), metadata, [])).toEqual({
     kind: 'setup',
     explanation: { setupReason: 'not-following-changes', pullRequests: [{ number: 42, state: 'open' }] },
   })
@@ -45,23 +45,23 @@ test('policy, binding and tracking determine setup versus external, not PR exist
   expect(classifyDeliveryPresentation({ ...run(), status: 'running' }, metadata, [])).toBeUndefined()
 })
 test('a merge review is an approval marked as a merge review; review-approval and an allowed auto-merge are not', () => {
-  const fallback = (from: 'pr-merge' | 'pr-auto-merge') => ({
+  const local = (mode: 'reviewed-merge' | 'auto-merge') => ({
     completion: {
-      mode: 'local-merge',
-      localMergeFallback: { from, reason: 'no-github-connection', resolvedAt: '2026-12-03T00:00:00.000Z' },
+      mode,
+      merge: { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-03T00:00:00.000Z' },
     },
   })
-  expect(classifyDeliveryPresentation(run('pr-merge'), fallback('pr-merge'), [])).toEqual({
+  expect(classifyDeliveryPresentation(run('reviewed-merge'), local('reviewed-merge'), [])).toEqual({
     kind: 'approval',
     mergeReview: true,
   })
-  expect(classifyDeliveryPresentation(run('pr-auto-merge'), fallback('pr-auto-merge'), [], {})).toEqual({
+  expect(classifyDeliveryPresentation(run('auto-merge'), local('auto-merge'), [], {})).toEqual({
     kind: 'approval',
     mergeReview: true,
   })
   // The squad lets the flow merge itself: no person reviews, so nothing is presented.
   expect(
-    classifyDeliveryPresentation(run('pr-auto-merge'), fallback('pr-auto-merge'), [], { allowAutoMerge: true })
+    classifyDeliveryPresentation(run('auto-merge'), local('auto-merge'), [], { allowAutoMerge: true })
   ).toBeUndefined()
   expect(classifyDeliveryPresentation(run('review-approval'), {}, [])).toEqual({ kind: 'approval' })
 })
@@ -70,9 +70,7 @@ test('only positive current-head provider facts identify a human gate', () => {
     classifyDeliveryPresentation(run(), metadata, [event('pull_request.updated', { mergeState: 'clean' })])
   ).toEqual({ kind: 'merge' })
   expect(
-    classifyDeliveryPresentation(run('pr-auto-merge'), metadata, [
-      event('pull_request.updated', { mergeState: 'clean' }),
-    ])
+    classifyDeliveryPresentation(run('auto-merge'), metadata, [event('pull_request.updated', { mergeState: 'clean' })])
   ).toEqual({
     kind: 'external',
     explanation: {
@@ -161,10 +159,10 @@ test('branch identity, draft state, bot requests, and old review commits cannot 
 })
 test('auto-merge policy fallback requires a human only with positive merge readiness', () => {
   const clean = [event('pull_request.updated', { mergeState: 'clean' })]
-  expect(classifyDeliveryPresentation(run('pr-auto-merge'), metadata, clean, { allowAutoMerge: false })).toEqual({
+  expect(classifyDeliveryPresentation(run('auto-merge'), metadata, clean, { allowAutoMerge: false })).toEqual({
     kind: 'merge',
   })
-  expect(classifyDeliveryPresentation(run('pr-auto-merge'), metadata, [], { allowAutoMerge: false })).toEqual({
+  expect(classifyDeliveryPresentation(run('auto-merge'), metadata, [], { allowAutoMerge: false })).toEqual({
     kind: 'external',
     explanation: { pullRequests: [{ number: 42, state: 'open' }] },
   })
@@ -317,7 +315,7 @@ test('explanations key pull requests by repository, prefer live pending checks, 
     pullRequest: { number: 42, headSha: 'b'.repeat(40) },
   })
   expect(
-    classifyDeliveryPresentation(run('pr-auto-merge'), twoRepos, [
+    classifyDeliveryPresentation(run('auto-merge'), twoRepos, [
       event('pull_request.updated', { mergeState: 'clean' }),
       otherMerged,
     ])?.explanation?.pullRequests
@@ -327,7 +325,7 @@ test('explanations key pull requests by repository, prefer live pending checks, 
   ])
   // A still-running check outranks an older snapshot rollup that claimed success.
   expect(
-    classifyDeliveryPresentation(run('pr-auto-merge'), metadata, [
+    classifyDeliveryPresentation(run('auto-merge'), metadata, [
       event('pull_request.updated', { mergeState: 'clean', checksState: 'success' }),
       event('pull_request.ci_completed', { state: 'in_progress' }, 'a'.repeat(40), '2026-09-21T11:00:00Z'),
     ])?.explanation?.gates?.checksState
@@ -561,7 +559,7 @@ describe('a known required human review survives stale or superseding non-review
   )
   const ciGreen = observed(event('pull_request.ci_completed', { state: 'success', ci: { workflowId: '7' } }), 10)
   const classify = (events: DeliveryEvent[]) =>
-    classifyDeliveryPresentation(run('pr-auto-merge'), metadata, events, { allowAutoMerge: true })
+    classifyDeliveryPresentation(run('auto-merge'), metadata, events, { allowAutoMerge: true })
 
   test('the #362 facts classify as a human PR review while CI is pending and after it settles', () => {
     expect(
@@ -721,7 +719,7 @@ describe('authoritative code-host label reasons', () => {
   for (const row of cases)
     test(JSON.stringify(row.data), () => {
       const result = classifyDeliveryPresentation(
-        run('pr-auto-merge'),
+        run('auto-merge'),
         metadata,
         [event('pull_request.updated', row.data)],
         { allowAutoMerge: true }
@@ -761,7 +759,7 @@ describe('authoritative code-host label reasons', () => {
         observedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       }
       expect(
-        classifyDeliveryPresentation(run('pr-auto-merge'), metadata, [stale])?.explanation?.codeHostReason
+        classifyDeliveryPresentation(run('auto-merge'), metadata, [stale])?.explanation?.codeHostReason
       ).toBeUndefined()
     }
   })
@@ -780,7 +778,7 @@ describe('authoritative code-host label reasons', () => {
 })
 
 test('a newer explicit unknown check rollup cannot resurrect an older pending CI label', () => {
-  const result = classifyDeliveryPresentation(run('pr-auto-merge'), metadata, [
+  const result = classifyDeliveryPresentation(run('auto-merge'), metadata, [
     event('pull_request.updated', { mergeState: 'blocked' }),
     event('pull_request.ci_completed', { state: 'in_progress' }, 'a'.repeat(40), '2026-09-21T11:00:00Z'),
     event(
@@ -806,7 +804,7 @@ test('awaiting automatic merge requires readiness of every designated PR, not on
       pullRequest: { number: 8, headSha: 'b'.repeat(40) },
       ...data,
     })
-    const result = classifyDeliveryPresentation(run('pr-auto-merge'), multiple, [primary, secondary], {
+    const result = classifyDeliveryPresentation(run('auto-merge'), multiple, [primary, secondary], {
       allowAutoMerge: true,
     })
     expect(result?.kind).toBe('external')
@@ -817,17 +815,17 @@ test('awaiting automatic merge requires readiness of every designated PR, not on
     pullRequest: { number: 8, headSha: 'b'.repeat(40) },
   })
   expect(
-    classifyDeliveryPresentation(run('pr-auto-merge'), multiple, [primary, secondary], { allowAutoMerge: true })
+    classifyDeliveryPresentation(run('auto-merge'), multiple, [primary, secondary], { allowAutoMerge: true })
       ?.explanation?.codeHostReason
   ).toBe('awaiting-merge')
 })
 
 describe('merge-completed flows without followChanges', () => {
-  const inline = (mode: 'pr-merge' | 'pr-auto-merge') =>
+  const inline = (mode: 'reviewed-merge' | 'auto-merge') =>
     ({ status: 'completion-ready', definition: { completion: { mode } } }) as WorkflowRun
 
   test('a stored definition lacking followChanges awaits the code host instead of reporting setup', () => {
-    for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+    for (const mode of ['reviewed-merge', 'auto-merge'] as const) {
       expect(awaitsCodeHostDelivery(inline(mode), metadata)).toBe(true)
       expect(classifyDeliveryPresentation(inline(mode), metadata, [])?.kind).toBe('external')
     }
@@ -835,7 +833,7 @@ describe('merge-completed flows without followChanges', () => {
 
   test('an already-merged pull request reads as merged, not as a merge still to do', () => {
     const merged = event('pull_request.snapshot', { pullRequestState: 'merged' })
-    expect(classifyDeliveryPresentation(inline('pr-merge'), metadata, [merged])).toEqual({
+    expect(classifyDeliveryPresentation(inline('reviewed-merge'), metadata, [merged])).toEqual({
       kind: 'external',
       explanation: { codeHostReason: 'merged', pullRequests: [{ number: 42, state: 'merged' }] },
     })
@@ -843,7 +841,7 @@ describe('merge-completed flows without followChanges', () => {
 
   test('an explicit opt-out that already merged says so in its setup explanation', () => {
     const merged = event('pull_request.snapshot', { pullRequestState: 'merged' })
-    expect(classifyDeliveryPresentation(run('pr-merge', false), metadata, [merged])).toEqual({
+    expect(classifyDeliveryPresentation(run('reviewed-merge', false), metadata, [merged])).toEqual({
       kind: 'setup',
       explanation: {
         setupReason: 'not-following-changes',
@@ -858,12 +856,12 @@ describe('merge-completed flows without followChanges', () => {
         pullRequests: { 'github:acme/repo:pull_request:42': { state: 'merged', at: '2026-09-21T10:00:00Z' } },
       },
     }
-    expect(classifyDeliveryPresentation(run('pr-merge', false), recorded, [])?.explanation?.codeHostReason).toBe(
+    expect(classifyDeliveryPresentation(run('reviewed-merge', false), recorded, [])?.explanation?.codeHostReason).toBe(
       'merged'
     )
     const closed = event('pull_request.closed', { pullRequestState: 'closed' })
     expect(
-      classifyDeliveryPresentation(run('pr-merge', false), metadata, [closed])?.explanation?.codeHostReason
+      classifyDeliveryPresentation(run('reviewed-merge', false), metadata, [closed])?.explanation?.codeHostReason
     ).toBeUndefined()
   })
 })

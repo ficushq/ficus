@@ -36,7 +36,7 @@ const definition: WorkflowDefinition = {
       outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
     },
   ],
-  completion: { mode: 'pr-merge' },
+  completion: { mode: 'reviewed-merge' },
 }
 
 const run = {

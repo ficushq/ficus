@@ -2,70 +2,122 @@ import { expect, test } from 'bun:test'
 import {
   effectiveCompletion,
   effectiveCompletionMode,
-  localMergeFallbackWarnings,
   localMergeNeedsReview,
-  readLocalMergeFallback,
+  localMergeWarnings,
+  mergeMethod,
+  mergeRequiresPerson,
+  preRenameLocalMergeMode,
+  readLocalMergeResolution,
   remoteIsClearlyNotGitHub,
   setupFoundNoCodeHostRemote,
 } from './local-merge'
 import { workflowCompletionSchema, type WorkflowCompletion } from './workflows'
 import { WORK_STREAM_COMPLETION_MODES } from './types'
 
-const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
-const resolved = { completion: { mode: 'local-merge', localMergeFallback: fallback } }
-
-test('local-merge is a completion mode everywhere modes are listed', () => {
-  expect(workflowCompletionSchema.parse({ mode: 'local-merge' })).toEqual({ mode: 'local-merge' })
-  expect(WORK_STREAM_COMPLETION_MODES).toContain('local-merge')
+const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+const resolved = { completion: { mode: 'reviewed-merge', merge } }
+const autoResolved = { completion: { mode: 'auto-merge', merge } }
+// The shape an older Core wrote before the delivery modes were renamed.
+const preRename = (from: string, reason = 'no-github-connection') => ({
+  completion: {
+    mode: 'local-merge',
+    localMergeFallback: { from, reason, resolvedAt: '2026-12-02T00:00:00.000Z' },
+  },
 })
 
-test('a recorded fallback makes a pull request flow deliver by local merge', () => {
-  expect(effectiveCompletionMode('pr-merge', resolved)).toBe('local-merge')
-  const completion: WorkflowCompletion = { mode: 'pr-merge', followChanges: true }
+test('local-merge is read as auto-merge and is no longer a mode a stream reports', () => {
+  expect(workflowCompletionSchema.parse({ mode: 'local-merge' })).toEqual({ mode: 'auto-merge' })
+  expect(WORK_STREAM_COMPLETION_MODES).not.toContain('local-merge')
+})
+
+test('a recorded local merge makes a merge-mode stream follow the local merge procedure', () => {
+  expect(effectiveCompletionMode('reviewed-merge', resolved)).toBe('local-merge')
+  const completion: WorkflowCompletion = { mode: 'reviewed-merge', followChanges: true }
   expect(effectiveCompletion(completion, resolved)).toEqual({ mode: 'local-merge', followChanges: true })
-  expect(localMergeFallbackWarnings(resolved)).toEqual([expect.stringContaining('no GitHub account connected')])
+  expect(localMergeWarnings('reviewed-merge', resolved)).toEqual([
+    expect.stringContaining('no GitHub account connected'),
+  ])
+  expect(mergeMethod('reviewed-merge', resolved)).toBe('local')
+  expect(mergeMethod('auto-merge', autoResolved)).toBe('local')
 })
 
-test('streams without a fallback, other modes and mismatched records are unchanged', () => {
-  const pr: WorkflowCompletion = { mode: 'pr-merge' }
+test('streams without a record, other modes and malformed records are unchanged', () => {
+  const pr: WorkflowCompletion = { mode: 'reviewed-merge' }
   // Identity, not just equality: GitHub-connected streams see the very same object.
-  expect(effectiveCompletion(pr, { completion: { mode: 'pr-merge' } })).toBe(pr)
-  expect(effectiveCompletionMode('pr-auto-merge', resolved)).toBe('pr-auto-merge')
+  expect(effectiveCompletion(pr, { completion: { mode: 'reviewed-merge' } })).toBe(pr)
+  expect(mergeMethod('reviewed-merge', { completion: { mode: 'reviewed-merge' } })).toBe('pull-request')
   expect(effectiveCompletionMode('deliverable', resolved)).toBe('deliverable')
-  expect(effectiveCompletionMode('pr-merge', { completion: { localMergeFallback: { from: 'pr-merge' } } })).toBe(
-    'pr-merge'
+  expect(mergeMethod('deliverable', resolved)).toBe(undefined)
+  expect(mergeMethod('direct-merge', resolved)).toBe(undefined)
+  expect(effectiveCompletionMode('reviewed-merge', { completion: { merge: { method: 'local' } } })).toBe(
+    'reviewed-merge'
   )
-  expect(readLocalMergeFallback({ completion: { localMergeFallback: { ...fallback, reason: 'other' } } })).toBe(
-    undefined
-  )
-  expect(localMergeFallbackWarnings({})).toEqual([])
+  expect(readLocalMergeResolution({ completion: { merge: { ...merge, reason: 'other' } } })).toBe(undefined)
+  expect(readLocalMergeResolution({ completion: { merge: { ...merge, method: 'pull-request' } } })).toBe(undefined)
+  expect(localMergeWarnings('reviewed-merge', {})).toEqual([])
+  expect(localMergeWarnings('deliverable', resolved)).toEqual([])
 })
 
-test('a delivery pull request bound later wins over the fallback', () => {
+test('the shape written before the rename reads the same as the current one', () => {
+  expect(readLocalMergeResolution(preRename('pr-merge'))).toEqual(readLocalMergeResolution(resolved))
+  expect(preRenameLocalMergeMode(preRename('pr-merge'))).toBe('reviewed-merge')
+  expect(preRenameLocalMergeMode(preRename('pr-auto-merge'))).toBe('auto-merge')
+  expect(preRenameLocalMergeMode(resolved)).toBe(undefined)
+  // A stream whose flow selected local-merge itself is an auto-merge stream that merges locally.
+  expect(readLocalMergeResolution({ completion: { mode: 'local-merge' } })).toEqual({
+    method: 'local',
+    reason: 'flow-selected-local-merge',
+    resolvedAt: '',
+  })
+  expect(preRenameLocalMergeMode({ completion: { mode: 'local-merge' } })).toBe('auto-merge')
+  expect(readLocalMergeResolution(preRename('direct-merge'))).toBe(undefined)
+  expect(readLocalMergeResolution(preRename('pr-merge', 'other'))).toBe(undefined)
+})
+
+test('a former mode name and its current name get identical answers', () => {
+  const policies = [{}, { allowAutoMerge: true }, { allowAutoMerge: false }, null]
+  for (const metadata of [resolved, autoResolved, preRename('pr-merge'), preRename('pr-auto-merge'), {}]) {
+    for (const [former, current] of [
+      ['pr-merge', 'reviewed-merge'],
+      ['pr-auto-merge', 'auto-merge'],
+    ] as const) {
+      const asFormer = former as unknown as WorkflowCompletion['mode']
+      expect(effectiveCompletionMode(asFormer, metadata)).toBe(effectiveCompletionMode(current, metadata))
+      expect(mergeMethod(asFormer, metadata)).toBe(mergeMethod(current, metadata))
+      for (const policy of policies) {
+        expect(localMergeNeedsReview(asFormer, metadata, policy)).toBe(localMergeNeedsReview(current, metadata, policy))
+        expect(mergeRequiresPerson(asFormer, policy)).toBe(mergeRequiresPerson(current, policy))
+      }
+    }
+  }
+  // A pull request stream keeps its own mode, in its current spelling.
+  expect(effectiveCompletionMode('pr-merge' as unknown as WorkflowCompletion['mode'], {})).toBe('reviewed-merge')
+})
+
+test('a delivery pull request bound later wins over the local merge', () => {
   const bound = {
     ...resolved,
     codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 7 } },
   }
-  expect(effectiveCompletionMode('pr-merge', bound)).toBe('pr-merge')
-  expect(localMergeFallbackWarnings(bound)).toEqual([])
+  expect(effectiveCompletionMode('reviewed-merge', bound)).toBe('reviewed-merge')
+  expect(mergeMethod('reviewed-merge', bound)).toBe('pull-request')
+  expect(localMergeWarnings('reviewed-merge', bound)).toEqual([])
   const tracked = {
     ...resolved,
     tracked: [{ integration: 'github', repository: 'o/r', kind: 'pull_request', number: 8, delivery: true }],
   }
-  expect(effectiveCompletionMode('pr-merge', tracked)).toBe('pr-merge')
+  expect(effectiveCompletionMode('reviewed-merge', tracked)).toBe('reviewed-merge')
 })
 
 test('a repository without a code-host remote returns to pull request delivery once a code host is bound', () => {
-  const noRemote = {
-    completion: { mode: 'local-merge', localMergeFallback: { ...fallback, reason: 'no-code-host-remote' } },
-  }
-  expect(effectiveCompletionMode('pr-merge', noRemote)).toBe('local-merge')
+  const noRemote = { completion: { mode: 'reviewed-merge', merge: { ...merge, reason: 'no-code-host-remote' } } }
+  expect(effectiveCompletionMode('reviewed-merge', noRemote)).toBe('local-merge')
   expect(
-    effectiveCompletionMode('pr-merge', { ...noRemote, codeHost: { integration: 'github', repository: 'o/r' } })
-  ).toBe('pr-merge')
+    effectiveCompletionMode('reviewed-merge', { ...noRemote, codeHost: { integration: 'github', repository: 'o/r' } })
+  ).toBe('reviewed-merge')
   // A squad without GitHub needs more than a codeHost: finish re-evaluates the account itself.
   expect(
-    effectiveCompletionMode('pr-merge', { ...resolved, codeHost: { integration: 'github', repository: 'o/r' } })
+    effectiveCompletionMode('reviewed-merge', { ...resolved, codeHost: { integration: 'github', repository: 'o/r' } })
   ).toBe('local-merge')
 })
 
@@ -99,30 +151,64 @@ test('only repository setup observations say a stream has no code-host remote', 
   expect(setupFoundNoCodeHostRemote({})).toBe(false)
 })
 
-test('a pr-merge flow resolved to local merge always needs a review before the merge', () => {
-  expect(localMergeNeedsReview('pr-merge', resolved, {})).toBe(true)
-  expect(localMergeNeedsReview('pr-merge', resolved, { allowAutoMerge: true })).toBe(true)
+test('a reviewed-merge stream that merges locally always needs a review before the merge', () => {
+  expect(localMergeNeedsReview('reviewed-merge', resolved, {})).toBe(true)
+  expect(localMergeNeedsReview('reviewed-merge', resolved, { allowAutoMerge: true })).toBe(true)
 })
 
-test('a pr-auto-merge flow resolved to local merge needs a review unless allowAutoMerge is explicitly true', () => {
-  const auto = { completion: { mode: 'local-merge', localMergeFallback: { ...fallback, from: 'pr-auto-merge' } } }
-  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: true })).toBe(false)
-  expect(localMergeNeedsReview('pr-auto-merge', auto, {})).toBe(true)
-  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: false })).toBe(true)
-  expect(localMergeNeedsReview('pr-auto-merge', auto, { allowAutoMerge: 'true' })).toBe(true)
-  expect(localMergeNeedsReview('pr-auto-merge', auto, null)).toBe(true)
+test('an auto-merge stream that merges locally needs a review unless allowAutoMerge is explicitly true', () => {
+  expect(localMergeNeedsReview('auto-merge', autoResolved, { allowAutoMerge: true })).toBe(false)
+  expect(localMergeNeedsReview('auto-merge', autoResolved, {})).toBe(true)
+  expect(localMergeNeedsReview('auto-merge', autoResolved, { allowAutoMerge: false })).toBe(true)
+  expect(localMergeNeedsReview('auto-merge', autoResolved, { allowAutoMerge: 'true' })).toBe(true)
+  expect(localMergeNeedsReview('auto-merge', autoResolved, null)).toBe(true)
 })
 
-test('no review is added to pull request delivery, an explicit local-merge flow or any other mode', () => {
-  expect(localMergeNeedsReview('pr-merge', {}, {})).toBe(false)
+test('only reviewed-merge, and auto-merge without the policy, require a person to merge', () => {
+  expect(mergeRequiresPerson('reviewed-merge', { allowAutoMerge: true })).toBe(true)
+  expect(mergeRequiresPerson('auto-merge', {})).toBe(true)
+  expect(mergeRequiresPerson('auto-merge', { allowAutoMerge: true })).toBe(false)
+  for (const mode of ['direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
+    expect(mergeRequiresPerson(mode, {})).toBe(false)
+})
+
+test('no review is added to pull request delivery or any other mode', () => {
+  expect(localMergeNeedsReview('reviewed-merge', {}, {})).toBe(false)
   const bound = { ...resolved, codeHost: { integration: 'github', repository: 'o/r', changeRequest: { number: 1 } } }
-  expect(localMergeNeedsReview('pr-merge', bound, {})).toBe(false)
-  for (const mode of ['local-merge', 'direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
+  expect(localMergeNeedsReview('reviewed-merge', bound, {})).toBe(false)
+  for (const mode of ['direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
     expect(localMergeNeedsReview(mode, resolved, {})).toBe(false)
 })
 
-test('the fallback notice says a person approves the changes before the merge', () => {
-  expect(localMergeFallbackWarnings(resolved)[0]).toContain('A person reviews the changes')
-  const auto = { completion: { mode: 'local-merge', localMergeFallback: { ...fallback, from: 'pr-auto-merge' } } }
-  expect(localMergeFallbackWarnings(auto)[0]).toContain("Unless the squad's policies.allowAutoMerge is true")
+test('a flow that selected local-merge itself behaves as auto-merge merging locally', () => {
+  const explicit = { completion: { mode: 'local-merge' } }
+  expect(mergeMethod('local-merge', explicit)).toBe('local')
+  expect(effectiveCompletionMode('local-merge', explicit)).toBe('local-merge')
+  // Streams already running on such a flow keep its former behaviour until they finish: no review.
+  expect(localMergeNeedsReview('local-merge', explicit, {})).toBe(false)
+  expect(localMergeNeedsReview('auto-merge', explicit, { allowAutoMerge: false })).toBe(false)
+  expect(localMergeWarnings('auto-merge', explicit)[0]).toContain('no review is needed')
+  // A code host that repository setup recorded (any GitHub remote) does not end the local merge, in
+  // either stored shape; only a bound delivery pull request does.
+  const codeHost = { integration: 'github', repository: 'o/r' }
+  const migrated = {
+    completion: { mode: 'auto-merge', merge: { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '' } },
+  }
+  for (const metadata of [explicit, migrated]) {
+    expect(mergeMethod('auto-merge', { ...metadata, codeHost })).toBe('local')
+    expect(effectiveCompletionMode('auto-merge', { ...metadata, codeHost })).toBe('local-merge')
+    expect(mergeMethod('auto-merge', { ...metadata, codeHost: { ...codeHost, changeRequest: { number: 3 } } })).toBe(
+      'pull-request'
+    )
+  }
+})
+
+test('the local merge notice names the flow mode and says a person approves the changes before the merge', () => {
+  const [notice] = localMergeWarnings('reviewed-merge', resolved)
+  expect(notice).toContain('This flow delivers with reviewed-merge.')
+  expect(notice).toContain('merges locally instead of through a pull request')
+  expect(notice).toContain('A person reviews the changes')
+  expect(localMergeWarnings('auto-merge', autoResolved)[0]).toContain(
+    "Unless the squad's policies.allowAutoMerge is true"
+  )
 })

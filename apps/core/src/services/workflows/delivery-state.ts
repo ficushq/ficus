@@ -27,6 +27,7 @@ import {
   type WorkStreamDeliveryExplanation,
   type WorkStreamDeliveryGateFacts,
   type WorkStreamDeliveryPresentation,
+  canonicalCompletionMode,
 } from '@ficus/shared'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
 
@@ -34,7 +35,7 @@ import { deliveryView } from '../work-streams/delivery-pull-requests'
 export function awaitsCodeHostDelivery(state: WorkflowRun, metadata: unknown): boolean {
   return (
     state.status === 'completion-ready' &&
-    ['pr-review', 'pr-merge', 'pr-auto-merge'].includes(state.definition.completion.mode) &&
+    ['pr-review', 'reviewed-merge', 'auto-merge'].includes(canonicalCompletionMode(state.definition.completion.mode)) &&
     workflowFollowsChanges(state.definition.completion) &&
     !!codeHostingRegistry.resolve(metadata)?.reference.changeRequest
   )
@@ -155,11 +156,11 @@ function classifyPrimaryDeliveryPresentation(
   policies?: { allowAutoMerge?: boolean }
 ): GateResult | undefined {
   if (state.status !== 'completion-ready') return undefined
-  // A pull request flow that resolved to local merge has no external wait: the agent merges and
+  // A merge-mode stream that merges locally has no external wait: the agent merges and
   // finishes, like any other non-pull-request mode, so it falls through to undefined below.
   const mode = effectiveCompletionMode(state.definition.completion.mode, metadata)
   if (mode === 'review-approval') return { kind: 'approval' }
-  // ...unless its flow asks for a human-merged delivery: then a person reviews before the merge.
+  // ...unless its delivery mode needs a person (mergeRequiresPerson): then a person reviews before the merge.
   if (mode === 'local-merge' && localMergeNeedsReview(state.definition.completion.mode, metadata, policies))
     return { kind: 'approval', mergeReview: true }
   // Reviewers wait for lifecycle events, not permission to merge or green CI.
@@ -168,7 +169,7 @@ function classifyPrimaryDeliveryPresentation(
     return awaitsCodeHostDelivery(state, metadata)
       ? { kind: 'external' }
       : { kind: 'setup', explanation: { setupReason: 'unbound' } }
-  if (!['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(mode)) return undefined
+  if (!['reviewed-merge', 'auto-merge', 'direct-merge'].includes(mode)) return undefined
   const git = (metadata as { git?: { commit?: string; branch?: string; baseBranch?: string } } | null)?.git
   if (mode === 'direct-merge') {
     const factsComplete =
@@ -384,7 +385,7 @@ function classifyPrimaryDeliveryPresentation(
     aggregate?.data.mergeState === 'clean' &&
     fresh(aggregate) &&
     !pending &&
-    (mode === 'pr-merge' || policies?.allowAutoMerge === false)
+    (mode === 'reviewed-merge' || policies?.allowAutoMerge === false)
   )
     return { kind: 'merge', explanation: observedPullRequest() }
   const finalGates = gateFacts(pending, fresh(snapshot))
@@ -429,7 +430,7 @@ export function classifyDeliveryPresentation(
   const primary = classifyPrimaryDeliveryPresentation(state, metadata, events, policies)
   if (!primary) return undefined
   const aggregate =
-    ['pr-merge', 'pr-auto-merge'].includes(effectiveCompletionMode(state.definition.completion.mode, metadata)) &&
+    ['reviewed-merge', 'auto-merge'].includes(effectiveCompletionMode(state.definition.completion.mode, metadata)) &&
     primary.kind !== 'setup'
   const gates = aggregate
     ? [

@@ -153,7 +153,7 @@ function action(overrides: Partial<PendingAction> = {}): PendingAction {
       squadName: 'Ficus',
       assigneeAgentId: null,
       assigneeName: null,
-      completionMode: 'pr-merge',
+      completionMode: 'reviewed-merge',
       prompt: 'Please review',
     },
     ...overrides,

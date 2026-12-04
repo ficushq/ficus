@@ -79,7 +79,7 @@ describe('declarative workflows', () => {
     })
     expect(definition.steps[0]!.outcomes.completed).toEqual({ next: 'implement' })
     expect(definition.steps[1]!.outcomes.completed).toEqual({ next: 'review' })
-    expect(definition.completion.mode).toBe('pr-merge')
+    expect(definition.completion.mode).toBe('reviewed-merge')
   })
 
   test('two architect participants can use different tiers and sessions', async () => {
@@ -495,13 +495,13 @@ test('engineering recommendations resolve to ready-to-use styles and never provi
     for (const participant of Object.values(definition.participants))
       expect(await Bun.file(`${root}/config/agent-types/${participant.agentTypeId}.yaml`).exists()).toBe(true)
   }
-  expect((await preset('solo-coding')).definition.completion).toEqual({ mode: 'pr-merge', followChanges: true })
+  expect((await preset('solo-coding')).definition.completion).toEqual({ mode: 'reviewed-merge', followChanges: true })
   // Reviewed presets send change events (CI, pushes, review comments) straight to the engineer;
   // delivery events (merged, closed) still reach the reviewer that finishes the stream.
   for (const id of ['reviewed-coding', 'engineering', 'engineering-design-approval']) {
     const { definition } = await preset(id)
     expect(definition.completion).toEqual({
-      mode: 'pr-merge',
+      mode: 'reviewed-merge',
       followChanges: true,
       changeEventsTo: { step: 'implement' },
     })
@@ -714,7 +714,7 @@ test('Engineering with design approval gates implementation on a human design ap
   expectCodingDelegation(definition)
   expect(definition.limits.maxStepAttempts).toBeUndefined()
   expect(definition.completion).toEqual({
-    mode: 'pr-merge',
+    mode: 'reviewed-merge',
     followChanges: true,
     changeEventsTo: { step: 'implement' },
   })
@@ -777,8 +777,8 @@ test('the code-host- and tracked- id prefixes stay reserved even when change fol
 })
 
 describe('merge-completed flows follow code-host changes by default', () => {
-  test('pr-merge and pr-auto-merge follow when followChanges is absent; explicit values win', () => {
-    for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+  test('reviewed-merge and auto-merge follow when followChanges is absent; explicit values win', () => {
+    for (const mode of ['reviewed-merge', 'auto-merge'] as const) {
       expect(workflowFollowsChanges({ mode })).toBe(true)
       expect(workflowFollowsChanges({ mode, followChanges: true })).toBe(true)
       expect(workflowFollowsChanges({ mode, followChanges: false })).toBe(false)
@@ -791,30 +791,77 @@ describe('merge-completed flows follow code-host changes by default', () => {
 
   test('the default is read, not written: a resolved inline definition keeps followChanges absent', () => {
     const flow = createBlankWorkflow()
-    flow.completion = { mode: 'pr-merge' }
+    flow.completion = { mode: 'reviewed-merge' }
     const parsed = workflowDefinitionSchema.parse(flow)
-    expect(parsed.completion).toEqual({ mode: 'pr-merge' })
+    expect(parsed.completion).toEqual({ mode: 'reviewed-merge' })
     expect(workflowFollowsChanges(parsed.completion)).toBe(true)
   })
 
   test('the code hosting graph node appears for the default and disappears for an explicit opt-out', () => {
     const flow = createBlankWorkflow()
-    flow.completion = { mode: 'pr-merge' }
+    flow.completion = { mode: 'reviewed-merge' }
     const edge = layoutWorkflowGraph(flow).edges.find((candidate) => candidate.from === 'code-host:delivery')
     expect(edge).toMatchObject({ to: 'finish', label: 'code hosting events → delivery owner' })
-    flow.completion = { mode: 'pr-merge', followChanges: false }
+    flow.completion = { mode: 'reviewed-merge', followChanges: false }
     expect(layoutWorkflowGraph(flow).nodes.some((node) => node.id === 'code-host:delivery')).toBe(false)
   })
 
   test('only an explicit opt-out on a merge-completed flow warns', () => {
-    expect(workflowCompletionWarnings({ completion: { mode: 'pr-merge' } })).toEqual([])
-    expect(workflowCompletionWarnings({ completion: { mode: 'pr-merge', followChanges: true } })).toEqual([])
+    expect(workflowCompletionWarnings({ completion: { mode: 'reviewed-merge' } })).toEqual([])
+    expect(workflowCompletionWarnings({ completion: { mode: 'reviewed-merge', followChanges: true } })).toEqual([])
     expect(workflowCompletionWarnings({ completion: { mode: 'deliverable', followChanges: false } })).toEqual([])
     const [warning, ...rest] = workflowCompletionWarnings({
-      completion: { mode: 'pr-auto-merge', followChanges: false },
+      completion: { mode: 'auto-merge', followChanges: false },
     })
     expect(rest).toEqual([])
-    expect(warning).toContain('completion.followChanges is false with completion mode pr-auto-merge')
+    expect(warning).toContain('completion.followChanges is false with completion mode auto-merge')
     expect(warning).toContain('ficus workstream finish')
+  })
+})
+
+describe('former delivery mode names', () => {
+  const FORMER = [
+    ['pr-merge', 'reviewed-merge'],
+    ['pr-auto-merge', 'auto-merge'],
+    ['local-merge', 'auto-merge'],
+  ] as const
+
+  test('a definition, a set-completion customization and a preset file read former names as current ones', async () => {
+    for (const [former, current] of FORMER) {
+      const flow = createBlankWorkflow()
+      flow.completion = { mode: former as never, followChanges: true }
+      const asFormer = workflowDefinitionSchema.parse(flow)
+      flow.completion = { mode: current, followChanges: true }
+      expect(asFormer).toEqual(workflowDefinitionSchema.parse(flow))
+
+      const record = await catalog()
+      const customized = resolveWorkflow(
+        {
+          kind: 'preset',
+          id: record.id,
+          customizations: [{ op: 'set-completion', completion: { mode: former } }],
+        },
+        record
+      )
+      expect(customized.definition.completion).toEqual({ mode: current })
+
+      const text = await Bun.file(`${root}/config/workflows/solo-coding.yaml`).text()
+      const file = workflowPresetSchema.parse(Bun.YAML.parse(text.replace('mode: reviewed-merge', `mode: ${former}`)))
+      expect(file.definition.completion.mode).toBe(current)
+    }
+  })
+
+  test('followChanges defaults to true for every spelling of a merge mode', () => {
+    for (const [former, current] of FORMER.filter(([former]) => former !== 'local-merge')) {
+      expect(workflowFollowsChanges({ mode: former as never })).toBe(true)
+      expect(workflowFollowsChanges({ mode: current })).toBe(true)
+    }
+  })
+
+  test('no bundled preset file uses a former name', async () => {
+    for (const file of new Bun.Glob('*.yaml').scanSync(`${root}/config/workflows`)) {
+      const text = await Bun.file(`${root}/config/workflows/${file}`).text()
+      expect(text).not.toMatch(/mode:\s*(pr-merge|pr-auto-merge|local-merge)\b/)
+    }
   })
 })

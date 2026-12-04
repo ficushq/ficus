@@ -5,7 +5,7 @@ import type { AssistantRoutingCorrection, AssistantRoutingHint, AssistantRouting
 import type { QuestionAnswerCardData } from './question-answers'
 import type { WorkflowReviewConsultation } from './workflow-result-revisions'
 import type { WorkStreamAssetAttachment } from './workstream-asset-attachments'
-import type { LocalMergeFallback } from './local-merge'
+import type { LocalMergeResolution, WorkStreamMergeMethod } from './local-merge'
 export * from './grants'
 // Schema field definition for task type schemas
 export interface SchemaFieldDef {
@@ -1044,6 +1044,8 @@ export interface WorkStreamActionData {
   /** The assignee's type, so clients lead with it ("Engineer") instead of its name. Omitted by older servers. */
   assigneeAgentTypeId?: string
   completionMode: WorkStreamCompletionMode
+  /** How a reviewed-merge or auto-merge stream merges; omitted for other modes and by older servers. */
+  mergeMethod?: WorkStreamMergeMethod
   prompt: WorkStreamPrompt
 }
 
@@ -1628,13 +1630,13 @@ export interface WorkStreamTerminalFailure {
 export const WORK_STREAM_PRIORITIES = ['critical', 'high', 'normal', 'low'] as const
 export type WorkStreamPriority = (typeof WORK_STREAM_PRIORITIES)[number]
 export type WorkStreamPromptType = 'text' | 'select' | 'multi_select'
+/** Current names only; former names are accepted on input by workStreamCompletionModeSchema. */
 export const WORK_STREAM_COMPLETION_MODES = [
   'pr-review',
-  'pr-merge',
-  'pr-auto-merge',
+  'reviewed-merge',
+  'auto-merge',
   'review-approval',
   'direct-merge',
-  'local-merge',
   'deliverable',
 ] as const
 export type WorkStreamCompletionMode = (typeof WORK_STREAM_COMPLETION_MODES)[number]
@@ -1666,10 +1668,11 @@ export interface WorkStreamMetadataReserved {
   /** Follow-up work or improvements discovered while completing the stream. */
   nextSteps?: string
   completion?: {
+    /** Always the flow's own delivery mode; never rewritten by how the stream merges. */
     mode?: WorkStreamCompletionMode
     completedAt?: string
-    /** Present when a pull request flow resolved to local-merge because no code host is usable. */
-    localMergeFallback?: LocalMergeFallback
+    /** Present while a reviewed-merge or auto-merge stream merges locally because no code host is usable. */
+    merge?: LocalMergeResolution
   }
 }
 
@@ -1838,7 +1841,9 @@ export interface WorkStream {
   /** @deprecated Historical creation response. New streams start participants lazily through flows. */
   spawnedAgents?: WorkStreamAgentSummary[]
   // Derived fields (resolved from metadata)
-  completionMode: WorkStreamCompletionMode // always resolved — defaults to 'pr-merge'
+  completionMode: WorkStreamCompletionMode // always resolved — defaults to 'reviewed-merge'
+  /** How a reviewed-merge or auto-merge stream merges, through a pull request or locally; absent for other modes. */
+  mergeMethod?: WorkStreamMergeMethod
   branch?: string
   worktree?: string
   baseBranch?: string

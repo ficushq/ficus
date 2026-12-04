@@ -36,7 +36,7 @@ test('a new code hosting adapter supplies delivery evidence and events without c
   }
   const registry = new CodeHostingRegistry([adapter, githubCodeHostingAdapter])
   const flow = createBlankWorkflow()
-  flow.completion = { mode: 'pr-merge', followChanges: true }
+  flow.completion = { mode: 'reviewed-merge', followChanges: true }
   const metadata = {
     codeHost: { integration: adapter.integration, repository: 'group/subgroup/repo', changeRequest: { number: 7 } },
   }
@@ -80,7 +80,7 @@ test('a new code hosting adapter supplies delivery evidence and events without c
 test('GitHub merged and closed always reach the delivery owner; other PR and issue events follow changeEventsTo', () => {
   const registry = new CodeHostingRegistry([githubCodeHostingAdapter])
   const flow = createBlankWorkflow()
-  flow.completion = { mode: 'pr-merge', followChanges: true, changeEventsTo: { step: flow.entry } }
+  flow.completion = { mode: 'reviewed-merge', followChanges: true, changeEventsTo: { step: flow.entry } }
   const metadata = {
     codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { number: 7 } },
     tracked: [
@@ -113,7 +113,7 @@ test('GitHub merged and closed always reach the delivery owner; other PR and iss
   expect(Object.keys(explicit).filter((key) => key.startsWith('linear:'))).toHaveLength(7)
   // Explicit delivery-owner and the omitted default both send every event to the delivery owner.
   for (const changeEventsTo of ['delivery-owner' as const, undefined]) {
-    const definition = { ...flow, completion: { mode: 'pr-merge' as const, followChanges: true, changeEventsTo } }
+    const definition = { ...flow, completion: { mode: 'reviewed-merge' as const, followChanges: true, changeEventsTo } }
     expect(Object.values(routes(definition)).every((to) => to === 'delivery-owner')).toBe(true)
   }
 })
@@ -199,7 +199,7 @@ test('tracked issue subscriptions reject malformed identities and do not cross r
 test('delivery feedback covers the code-host binding and flagged tracked pull requests only', () => {
   const registry = new CodeHostingRegistry([githubCodeHostingAdapter])
   const flow = createBlankWorkflow()
-  flow.completion = { mode: 'pr-merge', followChanges: true }
+  flow.completion = { mode: 'reviewed-merge', followChanges: true }
   const flagged = { integration: 'github', repository: 'Acme/Other', kind: 'pull_request', number: 21, delivery: true }
   const plain = { integration: 'github', repository: 'acme/other', kind: 'pull_request', number: 22 }
   const issue = { integration: 'github', repository: 'acme/widgets', kind: 'issue', number: 23 }
@@ -317,7 +317,7 @@ test('subscriptionTargetsResource compares literal matches case/whitespace-insen
 test('tracked resources fan out with stable identity-hashed ids and never duplicate delivery/legacy bindings', () => {
   const registry = new CodeHostingRegistry([githubCodeHostingAdapter])
   const flow = createBlankWorkflow()
-  flow.completion = { mode: 'pr-merge', followChanges: true }
+  flow.completion = { mode: 'reviewed-merge', followChanges: true }
   const metadata = {
     codeHost: { integration: 'github', repository: 'acme/widgets', changeRequest: { number: 34 } },
     github: { repo: 'acme/widgets', issue: 12 },
@@ -400,7 +400,7 @@ test('tracked fan-out is delegated to the tracked-resource adapters, not the cod
 test('a Linear issue link is never delivery feedback, even beside a link claiming a Linear pull request', () => {
   const registry = new CodeHostingRegistry([githubCodeHostingAdapter])
   const flow = createBlankWorkflow()
-  flow.completion = { mode: 'pr-merge', followChanges: true }
+  flow.completion = { mode: 'reviewed-merge', followChanges: true }
   const issue = { integration: 'linear', repository: 'eng', kind: 'issue', number: 12, externalId: 'issue-uuid' }
   // Linear has no pull requests, but stored metadata could still claim one and flag it for delivery.
   const flagged = { ...issue, kind: 'pull_request', delivery: true }
@@ -420,10 +420,10 @@ test('a Linear issue link is never delivery feedback, even beside a link claimin
   }
 })
 
-test('an inline pr-merge flow without followChanges subscribes, sending merges and changes to the delivery owner', () => {
+test('an inline reviewed-merge flow without followChanges subscribes, sending merges and changes to the delivery owner', () => {
   const registry = new CodeHostingRegistry([githubCodeHostingAdapter])
   const metadata = { codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { number: 56 } } }
-  for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+  for (const mode of ['reviewed-merge', 'auto-merge'] as const) {
     // Exactly the stored shape of the reported inline flow: no followChanges, no changeEventsTo.
     const flow = { ...createBlankWorkflow(), completion: { mode } }
     const subscriptions = registry.subscriptions(flow, metadata)

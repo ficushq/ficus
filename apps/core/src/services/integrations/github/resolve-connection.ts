@@ -213,7 +213,7 @@ export async function resolveInstanceGitHubConnection(connectionId?: string) {
 /**
  * Whether the squad has a GitHub account assigned at all, in any state: pending, unhealthy,
  * awaiting reauthorization or disabled all count. Used only to decide that a squad has no GitHub
- * (so pull request flows deliver by local merge); an account that is merely unusable right now
+ * (so reviewed-merge and auto-merge streams merge locally); an account that is merely unusable right now
  * must not change a stream's delivery policy. Never returns credentials.
  */
 export async function hasGitHubAssignment(squadId: string): Promise<boolean> {

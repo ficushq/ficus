@@ -240,7 +240,7 @@ export const WORK_STREAM_PRESENTATION_CASES: PresentationCase[] = [
     label: 'Review Pull Request',
   },
   {
-    // The #362 wire shape: pr-auto-merge, GitHub requires an approval, no waits,
+    // The #362 wire shape: auto-merge, GitHub requires an approval, no waits,
     // and the legacy derived vocabulary still says waiting_on_dependency.
     name: 'required human PR review under auto-merge',
     facts: { ...active, derivedState: 'waiting_on_dependency', delivery: { kind: 'review' } },

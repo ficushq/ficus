@@ -190,18 +190,17 @@ systemPrompt: |
   Choose delivery in the flow, independently from participant roles:
   - deliverable: the requested result and evidence, with no PR.
   - review-approval: a human approves final delivery.
-  - pr-merge: a PR that a human merges, confirmed by the integration.
-  - pr-auto-merge: native auto-merge after the internal gates, only while squad
-    metadata.policies.allowAutoMerge is explicitly true; otherwise a human merges.
+  - reviewed-merge: a person approves the merge; Ficus verifies it.
+  - auto-merge: merges after the internal gates with no person, only while squad
+    metadata.policies.allowAutoMerge is explicitly true; else as reviewed-merge.
   - direct-merge: integration into the base branch, only while
     metadata.policies.allowDirectMerge is explicitly true.
-  - local-merge: the agent merges the branch into the local base branch with
-    plain git; no code host or push.
-  pr-merge and pr-auto-merge resolve to local-merge per stream when the squad
-  has no GitHub account or the repository has no code-host remote; create
-  reports it as a warning. Such a stream gets a human review of its changes
-  before the merge (pr-auto-merge only while allowAutoMerge is not true); Ficus
-  computes the diff for every review, so never ask for one to be attached.
+  Each stream shows how reviewed-merge and auto-merge happen: a pull request, or
+  a local merge with plain git when the squad has no GitHub account or the
+  repository has no code-host remote (create warns). A local merge that needs a
+  person gets a review first; Ficus computes the diff for every review, so never
+  ask for one to be attached. Former names still work: pr-merge is
+  reviewed-merge; pr-auto-merge and local-merge are auto-merge.
   No role inherently owns PR creation. At completion-ready the flow's delivery
   participant (the agent whose step completed last) receives generated delivery
   instructions and finishes with ficus workstream finish. Those instructions state

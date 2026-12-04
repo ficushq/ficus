@@ -4,6 +4,7 @@ import { integrationSubscriptionSchema, integrationDataPathSchema } from './inte
 import { decisionQuestionsSchema } from './decisions'
 import { decisionConditionIssue, decisionConditionSchema } from './decision-conditions'
 import { explainedUnion } from './union-issues'
+import { canonicalCompletionMode, isMergeCompletionMode } from './completion-modes'
 
 /** Words a local ID cannot be: `finish` is the terminal destination, the others are object internals. */
 export const WORKFLOW_RESERVED_IDS = ['finish', 'constructor', 'prototype'] as const
@@ -245,24 +246,27 @@ export const workflowLimitsSchema = z.strictObject({
 
 // This is a flow definition contract, not an expansion of the legacy stream API.
 // Deliverable completion must remain unavailable there until runtime gates exist.
+// The former names pr-merge, pr-auto-merge and local-merge are read as reviewed-merge, auto-merge
+// and auto-merge, so parsing never produces them. local-merge stays in the type only as the name of
+// the local merge procedure that effectiveCompletionMode returns for a stream that merges locally.
 export const workflowCompletionSchema = z.strictObject({
-  mode: z.enum([
-    'deliverable',
-    'pr-review',
-    'pr-merge',
-    'pr-auto-merge',
-    'direct-merge',
-    'local-merge',
-    'review-approval',
-  ]),
+  mode: z.preprocess(
+    canonicalCompletionMode,
+    z.enum([
+      'deliverable',
+      'pr-review',
+      'reviewed-merge',
+      'auto-merge',
+      'direct-merge',
+      'local-merge',
+      'review-approval',
+    ])
+  ),
   followChanges: z.boolean().optional(),
   changeEventsTo: z.union([z.literal('delivery-owner'), z.strictObject({ step: identifier })]).optional(),
 })
 
 export type WorkflowCompletion = z.infer<typeof workflowCompletionSchema>
-
-/** Completion modes that finish only when a delivery pull request merges, so they must observe it. */
-export const PULL_REQUEST_MERGE_COMPLETION_MODES: readonly WorkflowCompletion['mode'][] = ['pr-merge', 'pr-auto-merge']
 
 /**
  * Whether a flow follows code-host changes (CI, reviews, pushes, and the delivery pull request's
@@ -272,7 +276,7 @@ export const PULL_REQUEST_MERGE_COMPLETION_MODES: readonly WorkflowCompletion['m
  * written before it (including in-flight streams) follow without a revision.
  */
 export function workflowFollowsChanges(completion: Pick<WorkflowCompletion, 'mode' | 'followChanges'>): boolean {
-  return completion.followChanges ?? PULL_REQUEST_MERGE_COMPLETION_MODES.includes(completion.mode)
+  return completion.followChanges ?? isMergeCompletionMode(completion.mode)
 }
 
 /**
@@ -282,7 +286,7 @@ export function workflowFollowsChanges(completion: Pick<WorkflowCompletion, 'mod
  */
 export function workflowCompletionWarnings(definition: { completion: WorkflowCompletion }): string[] {
   const { mode, followChanges } = definition.completion
-  if (followChanges !== false || !PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return []
+  if (followChanges !== false || !isMergeCompletionMode(mode)) return []
   return [
     `completion.followChanges is false with completion mode ${mode}: this flow will not observe its delivery pull request, so a merge will not complete the stream and nobody is told. Someone must run ficus workstream finish after the merge. Remove followChanges (it defaults to true for ${mode}) to follow the pull request automatically.`,
   ]

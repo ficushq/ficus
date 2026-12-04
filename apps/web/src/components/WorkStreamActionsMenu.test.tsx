@@ -267,7 +267,7 @@ test('a PR-mode stream ready for delivery offers Check delivery now in More acti
   cache.setQueryData(queryKeys.workflows.run(stream.id), {
     workStreamId: stream.id,
     version: 5,
-    state: { status: 'completion-ready', definition: { completion: { mode: 'pr-auto-merge' } } },
+    state: { status: 'completion-ready', definition: { completion: { mode: 'auto-merge' } } },
   })
   const finish = spyOn(client.workflows, 'finish').mockResolvedValue(undefined as never)
   const root = dom.createRoot()

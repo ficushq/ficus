@@ -82,7 +82,7 @@ import {
   type Attention,
 } from '@ficus/shared'
 import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } from '@ficus/shared'
-import { localMergeFallbackWarnings } from '@ficus/shared'
+import { localMergeWarnings } from '@ficus/shared'
 import {
   WorkStream,
   SquadArchivedError,
@@ -1185,7 +1185,7 @@ export const workStreamsRouter = new Hono()
         ...stream.toJson(),
         ...withWarnings([
           ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
-          ...localMergeFallbackWarnings(stream.metadata),
+          ...localMergeWarnings(stream.completionMode, stream.metadata),
         ]),
         ...(identity.type === 'agent' ? { observing: await isObservingWorkStream(stream.id, identity.agentId) } : {}),
       }
@@ -1213,7 +1213,7 @@ export const workStreamsRouter = new Hono()
             ...(replayedKey
               ? withWarnings([
                   ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
-                  ...localMergeFallbackWarnings(existing.metadata),
+                  ...localMergeWarnings(existing.completionMode, existing.metadata),
                 ])
               : {}),
             ...(replayedKey ? { reusedFromIdempotencyKey: true } : { reusedFromEvent: true }),
@@ -1594,12 +1594,13 @@ export const workStreamsRouter = new Hono()
     }
 
     try {
-      const fallbackBefore = localMergeFallbackWarnings(existing.metadata)
+      const localMergeBefore = localMergeWarnings(existing.completionMode, existing.metadata)
       const metadataBefore = existing.metadata
       await existing.update(input, { actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined) })
-      // Repository setup can switch a pull request flow to local merge; say so, as create does.
-      const fallbackAfter = input.repository ? localMergeFallbackWarnings(existing.metadata) : []
-      const warnings = fallbackAfter.length && fallbackAfter.join() !== fallbackBefore.join() ? fallbackAfter : []
+      // Repository setup can switch a merge-mode stream to a local merge; say so, as create does.
+      const localMergeAfter = input.repository ? localMergeWarnings(existing.completionMode, existing.metadata) : []
+      const warnings =
+        localMergeAfter.length && localMergeAfter.join() !== localMergeBefore.join() ? localMergeAfter : []
       // Binding a delivery pull request from another branch is allowed, but finish then has to prove it by commit.
       if (input.metadata !== undefined) {
         const { changeRequestBranchWarning } = await import('../services/work-streams/change-request-binding')

@@ -6,6 +6,7 @@ import {
   type WorkStreamDependencyCondition,
   type WorkStreamDependencyEdgeState,
   type WorkflowRun,
+  isMergeCompletionMode,
 } from '@ficus/shared'
 import { workStreamFlowRuns, workStreams, workStreamWaits } from '../../db/schema'
 import type { DbHandle } from './waits'
@@ -30,8 +31,6 @@ export type DependencyEdges = Record<string, WorkStreamDependencyEdgeState>
 /** The stored edge object for one dependency ID. */
 const edgeOf = (dependencyId: string) => sql`(${workStreams.dependencyEdges}->(${dependencyId}::text))`
 
-const PULL_REQUEST_MODES = ['pr-merge', 'pr-auto-merge']
-
 /** The dependency's work is implemented and its delivery pull request is open. */
 export function isDependencyReady(
   status: string | undefined,
@@ -40,7 +39,7 @@ export function isDependencyReady(
 ): boolean {
   if (status !== 'active' && status !== 'queued') return false
   if (!run?.activated || run.state.status !== 'completion-ready') return false
-  if (!PULL_REQUEST_MODES.includes(run.state.definition.completion.mode)) return false
+  if (!isMergeCompletionMode(run.state.definition.completion.mode)) return false
   return !!resolveCodeHostReference(metadata)?.changeRequest
 }
 

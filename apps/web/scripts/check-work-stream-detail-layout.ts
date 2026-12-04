@@ -284,6 +284,29 @@ try {
       'Dependency conditions wrap inside the modal'
     )
     if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, `dependencies-${width}.png`) })
+    // The stream shows its delivery mode and, beside it, how it merges, in both themes.
+    for (const [method, label] of [
+      ['pull-request', 'Pull request'],
+      ['local', 'Local merge'],
+    ] as const) {
+      for (const theme of ['', '&dark']) {
+        await page.goto(server.resolvedUrls!.local[0]! + `detail-fixture?merge=${method}${theme}`)
+        const details = page.locator('details[aria-label="Work stream details"]')
+        await details.locator(':scope > summary').click()
+        const completion = details.locator('label', { hasText: 'Completion' }).locator('xpath=..')
+        await completion.getByText('Reviewed merge', { exact: true }).waitFor()
+        assert.equal(await completion.getByText(label, { exact: true }).isVisible(), true, `${method} badge`)
+        assert.equal(
+          await completion.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+          true,
+          'Mode and merge method badges fit their cell'
+        )
+        if (screenshotDir)
+          await completion.screenshot({
+            path: resolve(screenshotDir, `merge-method-${method}${theme ? '-dark' : ''}-${width}.png`),
+          })
+      }
+    }
     await page.goto(server.resolvedUrls!.local[0]! + 'detail-fixture?graph')
     await page.getByRole('img', { name: /Dependency graph/ }).waitFor()
     assert.equal(await page.locator('path[data-condition="ready"][data-satisfied="true"]').count(), 1)

@@ -365,8 +365,8 @@ describe('AgentTypeSync', () => {
   test('manager delivery policy preserves human authority without role-specific completion', async () => {
     const prompt = (await sync.loadFromDir()).find((row) => row.id === 'manager')!.systemPrompt
     for (const text of [
-      'pr-merge',
-      'pr-auto-merge',
+      'reviewed-merge',
+      'auto-merge',
       'review-approval',
       'direct-merge',
       'allowAutoMerge',
