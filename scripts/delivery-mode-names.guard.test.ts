@@ -26,6 +26,8 @@ const ALLOWED = new Set([
   'packages/shared/src/completion-modes.test.ts',
   'packages/shared/src/local-merge.test.ts',
   'packages/shared/src/workflows.test.ts',
+  // Proves the assistant editor's model-facing schema names none of them.
+  'packages/shared/src/assistant-editors.test.ts',
   'apps/core/src/db/delivery-mode-rename-backfill.test.ts',
   'apps/core/src/db/delivery-mode-rename-migration.test.ts',
   'apps/core/src/db/terminal-completion-backfill-migration.test.ts',
