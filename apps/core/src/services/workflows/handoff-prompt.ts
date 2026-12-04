@@ -8,6 +8,7 @@ import {
   workflowDecisionRevisionNote,
   canonicalCompletionMode,
   effectiveCompletionMode,
+  readLocalMergeResolution,
   type WorkflowAttempt,
   type WorkflowRun,
   type WorkflowProducerReviewContext,
@@ -43,11 +44,13 @@ export function localMergeStepNotice(
   const mode = canonicalCompletionMode(flowMode)
   if (effectiveCompletionMode(mode, metadata) !== 'local-merge') return ''
   const review =
-    mode === 'reviewed-merge'
-      ? ' A person reviews the changes, which Ficus computes from your committed branch, before anything is merged.'
-      : mode === 'auto-merge'
-        ? " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from your committed branch, before anything is merged."
-        : ''
+    readLocalMergeResolution(metadata)?.reason === 'flow-selected-local-merge'
+      ? ''
+      : mode === 'reviewed-merge'
+        ? ' A person reviews the changes, which Ficus computes from your committed branch, before anything is merged.'
+        : mode === 'auto-merge'
+          ? " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from your committed branch, before anything is merged."
+          : ''
   return `Delivery for this stream: local merge, because no code host is bound. Where these instructions mention a change request or pull request, prepare the committed, reviewed branch for a local merge into its base branch instead; do not push or open a pull request.${review}`
 }
 

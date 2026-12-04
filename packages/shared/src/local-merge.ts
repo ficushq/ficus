@@ -9,8 +9,9 @@ import type { WorkflowCompletion } from './workflows'
  * - `no-code-host-remote`: repository setup found no remote, or a remote that is clearly not a
  *   code host (a local path or a non-GitHub host). Unrecognised GitHub-like URLs do not count.
  * - `flow-selected-local-merge`: the stream started on a flow that selected local-merge, which is
- *   now read as auto-merge. It keeps merging locally until a delivery pull request is bound; a code
- *   host that repository setup recorded does not end it. Written only by migration 0280 and the
+ *   now read as auto-merge. It keeps that flow's behaviour until it finishes: it merges locally with
+ *   no review until a delivery pull request is bound; a code host that repository setup recorded
+ *   does not end it. Written only by migration 0280 and the
  *   reader of the pre-rename shape, never for a new stream.
  */
 export type LocalMergeReason = 'no-github-connection' | 'no-code-host-remote' | 'flow-selected-local-merge'
@@ -158,6 +159,8 @@ export function mergeRequiresPerson(
  *   human-approved merge, and without a code host nobody else would see the change.
  * - An auto-merge stream that merges locally needs it unless `allowAutoMerge` is explicitly true,
  *   exactly as auto-merge on a code host needs that policy.
+ * - A stream that started on a flow which selected local-merge (reason `flow-selected-local-merge`)
+ *   keeps that flow's old behaviour until it finishes: no review, as the product owner decided.
  * - Every other mode, and the local merge procedure name itself, never needs one here.
  */
 export function localMergeNeedsReview(
@@ -168,6 +171,7 @@ export function localMergeNeedsReview(
   const current = canonicalCompletionMode(mode)
   if (!isMergeCompletionMode(current)) return false
   if (effectiveCompletionMode(current, metadata) !== 'local-merge') return false
+  if (readLocalMergeResolution(metadata)?.reason === 'flow-selected-local-merge') return false
   return mergeRequiresPerson(current, policies)
 }
 
@@ -183,9 +187,11 @@ export function describeLocalMerge(
         ? 'this stream started when its flow selected local-merge'
         : "this stream's repository has no supported code-host remote"
   const review =
-    mode === 'reviewed-merge'
-      ? ' A person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged.'
-      : " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged."
+    resolution.reason === 'flow-selected-local-merge'
+      ? " It keeps its flow's former behaviour until it finishes, so no review is needed before the merge."
+      : mode === 'reviewed-merge'
+        ? ' A person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged.'
+        : " Unless the squad's policies.allowAutoMerge is true, a person reviews the changes, which Ficus computes from the branch, and approves the exact commit before anything is merged."
   return `This flow delivers with ${mode}. Because ${why}, this stream merges locally instead of through a pull request: the delivery participant merges the stream's branch into its local base branch and finish verifies that with local git.${review} Binding a pull request later (codeHost.changeRequest, or a tracked delivery pull request)${resolution.reason === 'no-code-host-remote' ? ' or a code host (codeHost)' : resolution.reason === 'no-github-connection' ? ', or connecting a GitHub account before the local merge,' : ''} switches it to a pull request.`
 }
 

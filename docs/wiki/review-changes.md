@@ -44,7 +44,7 @@ A stream has a repository when its ownership receipt names one, or, for a stream
 
 - a `reviewed-merge` stream that merges locally always needs the review;
 - an `auto-merge` stream that merges locally needs it unless the squad's `metadata.policies.allowAutoMerge` is explicitly `true`, read live at dispatch and at finish (`mergeRequiresPerson` states this policy once);
-- every other mode is unchanged. A flow that used to select `local-merge` is now `auto-merge` (see [Workflows: former names](workflows.md#former-names)).
+- every other mode is unchanged. A flow that used to select `local-merge` is now `auto-merge`; streams already running on it when it was converted (`merge.reason: 'flow-selected-local-merge'`) need no review until they finish (see [Workflows: former names](workflows.md#former-names)).
 
 **Opening.** At completion-ready, while no current approval exists, Core opens the delivery approval wait with "This work is ready to merge into `<base>` with a local merge" and computes its Changes snapshot. The delivery instructions tell the delivering agent to commit, attach no diff and end its turn without merging. The Action Center marks it `mergeReview` ("review before merge"), and the stream's delivery fact carries `mergeReview: true`, so its row in the work list reads **Review Before Merge** too; Farm shows it read-only with a link to the web review.
 

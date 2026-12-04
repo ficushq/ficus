@@ -3934,7 +3934,7 @@ describe('local merge delivery', () => {
 
   test('finish verifies the merge with local git: a clear 409 until merged, then done with cleanup queued', async () => {
     // A flow that selected local-merge is read as auto-merge, and a stream an older Core marked
-    // local-merge merges locally; without allowAutoMerge a person approves the merge first.
+    // local-merge keeps that flow's behaviour until it finishes: a local merge with no review.
     const localMerge = await import('./local-merge')
     const { rm } = await import('node:fs/promises')
     const repo = await localRepository()
@@ -3955,8 +3955,6 @@ describe('local merge delivery', () => {
         git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main', commit: repo.head },
       }
       await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
-      await expect(finishFlow(id, 2, actor)).rejects.toThrow('a person must approve the changes first')
-      await approveLocalMerge(id)
       const refusal = await finishFlow(id, 2, actor).catch((error) => error)
       expect(refusal).toMatchObject({ status: 409 })
       expect(refusal.message).toContain(
@@ -3997,7 +3995,7 @@ describe('local merge delivery', () => {
     const [squad] = await db.select({ metadata: squads.metadata }).from(squads).where(eq(squads.id, squadId))
     await db
       .update(squads)
-      .set({ metadata: { ...(squad!.metadata as object), policies: { allowAutoMerge: true } } })
+      .set({ metadata: { ...(squad!.metadata as object), policies: { allowAutoMerge: false } } })
       .where(eq(squads.id, squadId))
     try {
       assumeGitHubAccount()
@@ -4020,7 +4018,8 @@ describe('local merge delivery', () => {
         const stream = await WorkStream.mustFind(id)
         expect(stream.completionMode).toBe('auto-merge')
         expect(stream.mergeMethod).toBe('local')
-        // Already merged locally by its agent: finish proves it with local git, and asks for no pull request.
+        // Already merged locally by its agent: finish proves it with local git, asks for no pull request,
+        // and, keeping the flow's old behaviour, needs no review even without allowAutoMerge.
         await repo.git('merge', '-q', '--no-edit', 'work/local')
         expect((await finishFlow(id, 2, actor)).status).toBe('done')
         expect((await WorkStream.mustFind(id)).metadata.delivery).toMatchObject({
@@ -4355,7 +4354,6 @@ describe('local merge delivery', () => {
           },
         })
         .where(eq(workStreams.id, id))
-      await approveLocalMerge(id)
       await expect(finishFlow(id, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       expect((await finishFlow(id, 2, actor)).status).toBe('done')

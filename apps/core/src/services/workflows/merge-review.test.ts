@@ -283,7 +283,7 @@ describe('the merge review opens at completion-ready', () => {
     await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')
   })
 
-  test('a flow that selected local-merge itself is now auto-merge: a review unless allowAutoMerge is true', async () => {
+  test('a stream already running on a flow that selected local-merge is auto-merge and merges locally', async () => {
     await setPolicies({ allowAutoMerge: true })
     const allowed = await readyStream('local-merge')
     expect(await deliveryWait(allowed.id)).toBeUndefined()
@@ -293,9 +293,17 @@ describe('the merge review opens at completion-ready', () => {
     expect((await finishFlow(allowed.id, allowed.version, legacy)).status).toBe('done')
   })
 
-  test('without the policy, a flow that selected local-merge itself waits for a person', async () => {
+  test('without the policy, a stream already running on a flow that selected local-merge keeps its old behaviour: no review', async () => {
     await setPolicies({ allowAutoMerge: false })
     const { id, version } = await readyStream('local-merge')
+    expect(await deliveryWait(id)).toBeUndefined()
+    await merge()
+    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+  })
+
+  test('a new stream of a converted flow follows auto-merge: a review without the policy', async () => {
+    await setPolicies({ allowAutoMerge: false })
+    const { id, version } = await readyStream('auto-merge')
     expect(await deliveryWait(id)).toBeDefined()
     await merge()
     await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')

@@ -184,8 +184,10 @@ test('a flow that selected local-merge itself behaves as auto-merge merging loca
   const explicit = { completion: { mode: 'local-merge' } }
   expect(mergeMethod('local-merge', explicit)).toBe('local')
   expect(effectiveCompletionMode('local-merge', explicit)).toBe('local-merge')
-  expect(localMergeNeedsReview('local-merge', explicit, {})).toBe(true)
-  expect(localMergeNeedsReview('local-merge', explicit, { allowAutoMerge: true })).toBe(false)
+  // Streams already running on such a flow keep its former behaviour until they finish: no review.
+  expect(localMergeNeedsReview('local-merge', explicit, {})).toBe(false)
+  expect(localMergeNeedsReview('auto-merge', explicit, { allowAutoMerge: false })).toBe(false)
+  expect(localMergeWarnings('auto-merge', explicit)[0]).toContain('no review is needed')
   // A code host that repository setup recorded (any GitHub remote) does not end the local merge, in
   // either stored shape; only a bound delivery pull request does.
   const codeHost = { integration: 'github', repository: 'o/r' }
