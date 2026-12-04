@@ -126,14 +126,26 @@ export function effectiveCompletion<T extends Pick<WorkflowCompletion, 'mode'>>(
 }
 
 /**
- * How a stream merges: for reviewed-merge and auto-merge, `local` while the local merge applies
- * and `pull-request` otherwise; undefined for every other mode, including direct-merge, which
- * names its own method.
+ * How a stream merges: for reviewed-merge and auto-merge, `local` while the local merge applies or
+ * once finish has recorded a verified local merge (`metadata.delivery.localMerge`, which worktree
+ * cleanup also trusts), and `pull-request` otherwise; undefined for every other mode, including
+ * direct-merge, which names its own method. The recorded merge is what happened, so a finished
+ * stream keeps showing it even if a code host was recorded for the repository afterwards; a bound
+ * delivery pull request still wins, as it does everywhere else.
  */
 export function mergeMethod(mode: WorkflowCompletion['mode'], metadata: unknown): WorkStreamMergeMethod | undefined {
   const current = canonicalCompletionMode(mode)
   if (!isMergeCompletionMode(current)) return undefined
+  if (hasRecordedLocalMerge(metadata) && !hasDeliveryPullRequestBinding(metadata)) return 'local'
   return effectiveCompletionMode(current, metadata) === 'local-merge' ? 'local' : 'pull-request'
+}
+
+function hasRecordedLocalMerge(metadata: unknown): boolean {
+  if (!metadata || typeof metadata !== 'object') return false
+  const delivery = (metadata as Record<string, unknown>).delivery
+  if (!delivery || typeof delivery !== 'object') return false
+  const localMerge = (delivery as Record<string, unknown>).localMerge
+  return !!localMerge && typeof localMerge === 'object'
 }
 
 /**
