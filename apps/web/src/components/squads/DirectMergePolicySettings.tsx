@@ -119,10 +119,10 @@ export function DirectMergePolicySettings({ squadId }: Props) {
           <span>
             <span className="block text-sm font-medium text-primary">Allow PR auto-merge</span>
             <span className="block text-xs text-muted">
-              When enabled, work streams whose flow completes with <code>auto-merge</code> merge without a person: through
-              GitHub-native auto-merge, or a local merge when the repository has no code host. GitHub still enforces
-              branch protection, required checks, and required approvals. When disabled, a person approves those merges,
-              as with <code>reviewed-merge</code>.
+              When enabled, work streams whose flow completes with <code>auto-merge</code> merge without a person:
+              through GitHub-native auto-merge, or a local merge when the repository has no code host. GitHub still
+              enforces branch protection, required checks, and required approvals. When disabled, a person approves
+              those merges, as with <code>reviewed-merge</code>.
             </span>
           </span>
         </label>
