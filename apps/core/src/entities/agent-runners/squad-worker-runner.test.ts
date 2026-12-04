@@ -795,7 +795,7 @@ describe('SquadWorkerRunner typeContext injection', () => {
     } as any)
     const flowContext = spyOn(workflowExecution, 'flowWorkerContext')
     spies.push(flowContext)
-    for (const mode of ['deliverable', 'review-approval', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+    for (const mode of ['deliverable', 'review-approval', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
       for (const phase of ['running', 'completion-ready'] as const) {
         flowContext.mockResolvedValue({
           participantId: 'generalist',
@@ -820,21 +820,21 @@ describe('SquadWorkerRunner typeContext injection', () => {
           expect(systemPrompt).toContain('deliveryInstructions from the response')
           continue
         }
-        expect(systemPrompt).toContain(`Delivery policy: ${mode}.`)
+        expect(systemPrompt).toMatch(new RegExp(`Delivery policy: ${mode}[.,]`))
         expect(systemPrompt).toContain('The flow, not an agent role, assigns delivery')
         expect(systemPrompt).toContain('ficus workstream finish')
-        expect(systemPrompt.includes('metadata.policies.allowAutoMerge')).toBe(mode === 'pr-auto-merge')
+        expect(systemPrompt.includes('metadata.policies.allowAutoMerge')).toBe(mode === 'auto-merge')
         expect(systemPrompt.includes('metadata.policies.allowDirectMerge')).toBe(mode === 'direct-merge')
-        if (mode === 'pr-auto-merge' || mode === 'direct-merge') {
+        if (mode === 'auto-merge' || mode === 'direct-merge') {
           expect(systemPrompt).toContain('a missing flag means permission is not granted')
           expect(systemPrompt).toContain('Do not enable that policy yourself')
         }
-        if (mode === 'pr-auto-merge') {
+        if (mode === 'auto-merge') {
           expect(systemPrompt).toContain('leave the PR open for a human merge')
           expect(systemPrompt).toContain('by default, do not use --admin')
           expect(systemPrompt).toContain('explicit, direct human instruction in trusted chat')
         }
-        if (mode === 'direct-merge') expect(systemPrompt).toContain('authorize a revision to pr-merge')
+        if (mode === 'direct-merge') expect(systemPrompt).toContain('authorize a revision to reviewed-merge')
         if (mode === 'deliverable') expect(systemPrompt).toContain('No PR, repository mutation, or additional reviewer')
       }
     }

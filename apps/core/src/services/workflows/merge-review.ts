@@ -1,5 +1,11 @@
 import { and, desc, eq, isNotNull, isNull } from 'drizzle-orm'
-import { localMergeNeedsReview, REVIEW_CHANGES_UPDATED_CODE, workStreamRef } from '@ficus/shared'
+import {
+  isMergeCompletionMode,
+  localMergeNeedsReview,
+  mergeRequiresPerson,
+  REVIEW_CHANGES_UPDATED_CODE,
+  workStreamRef,
+} from '@ficus/shared'
 import { z } from 'zod'
 import {
   db,
@@ -49,7 +55,8 @@ export async function squadPolicies(dbx: DbHandle, squadId: string): Promise<{ a
  * The second case stops metadata from removing a review: binding a pull request in `codeHost` turns
  * the stream back into pull request delivery, and an unrelated merged pull request would then let it
  * finish with nobody having approved anything. Once the review has opened, only a person ends it,
- * unless the squad allows auto-merge for a pr-auto-merge flow.
+ * unless the merge no longer needs a person (`mergeRequiresPerson`: an auto-merge flow whose squad
+ * allows auto-merge).
  */
 export async function streamNeedsMergeReview(
   dbx: DbHandle,
@@ -59,8 +66,7 @@ export async function streamNeedsMergeReview(
   const mode = run.state.definition.completion.mode
   const policies = await squadPolicies(dbx, stream.squadId)
   if (localMergeNeedsReview(mode, stream.metadata, policies)) return true
-  if (mode !== 'pr-merge' && mode !== 'pr-auto-merge') return false
-  if (mode === 'pr-auto-merge' && policies.allowAutoMerge === true) return false
+  if (!isMergeCompletionMode(mode) || !mergeRequiresPerson(mode, policies)) return false
   return mergeReviewOpened(dbx, stream.id)
 }
 

@@ -278,7 +278,7 @@ test('a decision step cannot be the target of a revision loop', () => {
 
 test('deleting the code-hosting target keeps a merge-completed flow following, and stops other modes', () => {
   for (const [mode, expected] of [
-    ['pr-merge', { mode: 'pr-merge' }],
+    ['reviewed-merge', { mode: 'reviewed-merge' }],
     ['deliverable', { mode: 'deliverable', followChanges: false }],
   ] as const) {
     const definition = parallelDeletionFixture(['audience', 'competitors'])

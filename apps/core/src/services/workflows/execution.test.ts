@@ -692,7 +692,7 @@ test('PR and direct-merge delivery require independently fetched merge evidence'
   const api = spyOn(githubApi, 'githubApiGet')
   const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
   try {
-    for (const mode of ['pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+    for (const mode of ['reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
       for (const canonical of [false, true]) {
         const definition = structuredClone(flow)
         definition.completion.mode = mode
@@ -745,7 +745,7 @@ test('every designated delivery pull request must be merged before the flow fini
   const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
   try {
     const definition = structuredClone(flow)
-    definition.completion.mode = 'pr-merge'
+    definition.completion.mode = 'reviewed-merge'
     const id = await create('active', definition)
     await advance(id, 'completed')
     await advance(id, 'approved')
@@ -836,7 +836,7 @@ describe('a delivery pull request pushed under another branch name', () => {
   })
   async function completionReady(webhookState?: 'open') {
     const definition = structuredClone(flow)
-    definition.completion.mode = 'pr-merge'
+    definition.completion.mode = 'reviewed-merge'
     const id = await create('active', definition)
     await advance(id, 'completed')
     await advance(id, 'approved')
@@ -1111,7 +1111,7 @@ describe('parallel dispatch and pause', () => {
   test('finish names an invalid code host binding instead of claiming the fields are missing', async () => {
     assumeGitHubAccount()
     const definition = structuredClone(flow)
-    definition.completion.mode = 'pr-merge'
+    definition.completion.mode = 'reviewed-merge'
     const id = await create('active', definition)
     await advance(id, 'completed')
     await advance(id, 'approved')
@@ -1119,7 +1119,7 @@ describe('parallel dispatch and pause', () => {
       .update(workStreams)
       .set({
         metadata: {
-          completion: { mode: 'pr-merge' },
+          completion: { mode: 'reviewed-merge' },
           codeHost: {
             integration: 'github',
             repository: 'example/repo',
@@ -1134,13 +1134,13 @@ describe('parallel dispatch and pause', () => {
     await db
       .update(workStreams)
       .set({
-        metadata: { completion: { mode: 'pr-merge' }, codeHost: { integration: 'bitbucket', repository: 'x/y' } },
+        metadata: { completion: { mode: 'reviewed-merge' }, codeHost: { integration: 'bitbucket', repository: 'x/y' } },
       })
       .where(eq(workStreams.id, id))
     await expect(finishFlow(id, 2, actor)).rejects.toThrow("codeHost.integration 'bitbucket' is not a supported")
     await db
       .update(workStreams)
-      .set({ metadata: { completion: { mode: 'pr-merge' } } })
+      .set({ metadata: { completion: { mode: 'reviewed-merge' } } })
       .where(eq(workStreams.id, id))
     await expect(finishFlow(id, 2, actor)).rejects.toThrow(
       'Set codeHost.integration and codeHost.repository to a supported code hosting integration before completion'
@@ -1155,7 +1155,7 @@ describe('parallel dispatch and pause', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
+      definition.completion.mode = 'reviewed-merge'
       const id = await create('active', definition)
       await advance(id, 'completed')
       await advance(id, 'approved')
@@ -1164,7 +1164,7 @@ describe('parallel dispatch and pause', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             codeHost: { integration: 'github', repository: 'example/repo' },
           },
         })
@@ -1182,7 +1182,7 @@ describe('parallel dispatch and pause', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             codeHost: { integration: 'github', repository: 'example/repo' },
             git: { branch: 'feature', baseBranch: 'main' },
           },
@@ -1225,7 +1225,7 @@ describe('parallel dispatch and pause', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             github: { repo: 'example/repo' },
             git: { branch: 'feature' },
           },
@@ -1239,7 +1239,7 @@ describe('parallel dispatch and pause', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 42 } },
             git: { branch: 'feature' },
           },
@@ -1264,7 +1264,7 @@ describe('parallel dispatch and pause', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
+      definition.completion.mode = 'reviewed-merge'
       const id = await create('active', definition)
       await advance(id, 'completed')
       await advance(id, 'approved')
@@ -1272,7 +1272,7 @@ describe('parallel dispatch and pause', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             github: { repo: 'example/repo' },
             git: { branch: 'feature', baseBranch: 'main' },
           },
@@ -2239,7 +2239,7 @@ test('finishing the stream ends the delivery participant question currency', asy
 
 test('only completed PR workflows with a linked change and event routing suppress idle nudges', async () => {
   const definition = structuredClone(flow)
-  definition.completion = { mode: 'pr-merge', followChanges: true }
+  definition.completion = { mode: 'reviewed-merge', followChanges: true }
   const id = await create('active', definition)
   const metadata = { codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { number: 1 } } }
   expect((await externalDeliveryStreamIds(db, [{ id, metadata }])).size).toBe(0)
@@ -3933,6 +3933,8 @@ describe('local merge delivery', () => {
   }
 
   test('finish verifies the merge with local git: a clear 409 until merged, then done with cleanup queued', async () => {
+    // A flow that selected local-merge is read as auto-merge, and a stream an older Core marked
+    // local-merge merges locally; without allowAutoMerge a person approves the merge first.
     const localMerge = await import('./local-merge')
     const { rm } = await import('node:fs/promises')
     const repo = await localRepository()
@@ -3953,6 +3955,8 @@ describe('local merge delivery', () => {
         git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main', commit: repo.head },
       }
       await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow('a person must approve the changes first')
+      await approveLocalMerge(id)
       const refusal = await finishFlow(id, 2, actor).catch((error) => error)
       expect(refusal).toMatchObject({ status: 409 })
       expect(refusal.message).toContain(
@@ -3963,7 +3967,8 @@ describe('local merge delivery', () => {
       const done = await finishFlow(id, 2, actor)
       expect(done.status).toBe('done')
       const stored = await WorkStream.mustFind(id)
-      expect(stored.completionMode).toBe('local-merge')
+      expect(stored.completionMode).toBe('auto-merge')
+      expect(stored.mergeMethod).toBe('local')
       expect(stored.metadata.delivery).toMatchObject({
         localMerge: { repository: repo.repository, baseBranch: 'main', commit: repo.head },
       })
@@ -3981,7 +3986,7 @@ describe('local merge delivery', () => {
 
   test('a pull request flow resolves to local merge at creation only when no code host is usable', async () => {
     const pr = structuredClone(flow)
-    pr.completion.mode = 'pr-merge'
+    pr.completion.mode = 'reviewed-merge'
     const attach = (hasGitHubAccount: boolean | undefined, metadata: Record<string, unknown> = {}) =>
       db
         .transaction(async (tx) => {
@@ -3993,19 +3998,22 @@ describe('local merge delivery', () => {
     // No GitHub account: local merge, recorded and visible.
     const offline = await attach(false)
     expect(offline.metadata.completion).toMatchObject({
-      mode: 'local-merge',
-      localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
+      mode: 'reviewed-merge',
+      merge: { method: 'local', reason: 'no-github-connection' },
     })
-    expect(offline.completionMode).toBe('local-merge')
+    expect(offline.completionMode).toBe('reviewed-merge')
+    expect(offline.mergeMethod).toBe('local')
     // GitHub connected with a GitHub repository, or before any repository setup: exactly as before.
     const github = { integration: 'github', repository: 'example/repo' }
     expect((await attach(true, { codeHost: github, git: { repository: '/w/repo' } })).metadata.completion).toEqual({
-      mode: 'pr-merge',
+      mode: 'reviewed-merge',
     })
-    expect((await attach(true)).metadata.completion).toEqual({ mode: 'pr-merge' })
-    expect((await attach(undefined)).metadata.completion).toEqual({ mode: 'pr-merge' })
+    expect((await attach(true)).metadata.completion).toEqual({ mode: 'reviewed-merge' })
+    expect((await attach(undefined)).metadata.completion).toEqual({ mode: 'reviewed-merge' })
     // GitHub connected and git metadata without a codeHost: unchanged, the agent binds it as before.
-    expect((await attach(true, { git: { repository: '/w/repo' } })).metadata.completion).toEqual({ mode: 'pr-merge' })
+    expect((await attach(true, { git: { repository: '/w/repo' } })).metadata.completion).toEqual({
+      mode: 'reviewed-merge',
+    })
     // GitHub connected, and repository setup found no remote.
     const noRemote = await db.transaction(async (tx) => {
       const [stream] = await tx
@@ -4021,10 +4029,10 @@ describe('local merge delivery', () => {
       return stream!.id
     })
     expect((await WorkStream.mustFind(noRemote)).metadata.completion).toMatchObject({
-      mode: 'local-merge',
-      localMergeFallback: { reason: 'no-code-host-remote' },
+      mode: 'reviewed-merge',
+      merge: { method: 'local', reason: 'no-code-host-remote' },
     })
-    // A delivery pull request bound later switches the stream back to its pull request mode.
+    // A delivery pull request bound later switches the stream to a pull request.
     await db
       .update(workStreams)
       .set({
@@ -4034,7 +4042,8 @@ describe('local merge delivery', () => {
         },
       })
       .where(eq(workStreams.id, offline.id))
-    expect((await WorkStream.mustFind(offline.id)).completionMode).toBe('pr-merge')
+    expect((await WorkStream.mustFind(offline.id)).completionMode).toBe('reviewed-merge')
+    expect((await WorkStream.mustFind(offline.id)).mergeMethod).toBe('pull-request')
   })
 
   test('repository setup on a queued stream resolves the delivery policy from what it detected', async () => {
@@ -4047,16 +4056,16 @@ describe('local merge delivery', () => {
     )
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
+      definition.completion.mode = 'reviewed-merge'
       // A local repository with no remote: local merge, from the current branch as base.
       const offline = await WorkStream.mustFind(await create('queued', definition))
-      expect(offline.metadata.completion).toEqual({ mode: 'pr-merge' })
+      expect(offline.metadata.completion).toEqual({ mode: 'reviewed-merge' })
       await offline.update({ repository: 'repo' })
       const local = await WorkStream.mustFind(offline.id)
       expect(local.metadata.git).toMatchObject({ baseBranch: 'main', baseSource: 'local' })
       expect(local.metadata.completion).toMatchObject({
-        mode: 'local-merge',
-        localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-github-connection' },
       })
       // GitHub connected and a GitHub remote: unchanged pull request delivery.
       await repo.git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
@@ -4065,15 +4074,15 @@ describe('local merge delivery', () => {
       await online.update({ repository: 'repo', baseBranch: 'main', baseSource: 'local', branch: 'work/online' })
       const github = await WorkStream.mustFind(online.id)
       expect(github.metadata.codeHost).toEqual({ integration: 'github', repository: 'example/repo' })
-      expect(github.metadata.completion).toEqual({ mode: 'pr-merge' })
-      expect(github.completionMode).toBe('pr-merge')
+      expect(github.metadata.completion).toEqual({ mode: 'reviewed-merge' })
+      expect(github.completionMode).toBe('reviewed-merge')
     } finally {
       setup.mockRestore()
       await rm(repo.root, { recursive: true, force: true })
     }
   })
 
-  test('repository setup on a stream with a recorded fallback keeps it when the account lookup fails', async () => {
+  test('repository setup on a stream with a recorded local merge keeps it when the account lookup fails', async () => {
     const { rm } = await import('node:fs/promises')
     const repositorySetup = await import('../work-streams/repository-setup')
     const repo = await localRepository()
@@ -4082,10 +4091,10 @@ describe('local merge delivery', () => {
       async (_squad, input, key, metadata, record) =>
         repositorySetup.prepareRepository(repo.exec, repo.root, input, key, metadata, record)
     )
-    const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
-    const recorded = { completion: { mode: 'local-merge', localMergeFallback: fallback } }
+    const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+    const recorded = { completion: { mode: 'reviewed-merge', merge } }
     const definition = structuredClone(flow)
-    definition.completion.mode = 'pr-merge'
+    definition.completion.mode = 'reviewed-merge'
     const setUp = async (branch: string) => {
       const id = await create('queued', definition)
       await db.update(workStreams).set({ metadata: recorded }).where(eq(workStreams.id, id))
@@ -4095,20 +4104,21 @@ describe('local merge delivery', () => {
       return WorkStream.mustFind(id)
     }
     try {
-      // The lookup fails: the recorded fallback stays, exactly as finish would keep it.
+      // The lookup fails: the recorded local merge stays, exactly as finish would keep it.
       githubAccount = spyOn(githubConnection, 'hasGitHubAssignment').mockRejectedValue(
         new Error('settings unavailable')
       )
       const doubt = await setUp('work/doubt')
       expect(doubt.metadata.codeHost).toEqual({ integration: 'github', repository: 'example/repo' })
       expect(doubt.metadata.completion).toEqual(recorded.completion)
-      expect(doubt.completionMode).toBe('local-merge')
+      expect(doubt.completionMode).toBe('reviewed-merge')
+      expect(doubt.mergeMethod).toBe('local')
       // A definite answer still decides: GitHub connected with a GitHub remote clears it, as before.
       githubAccount.mockRestore()
       assumeGitHubAccount()
       const online = await setUp('work/online')
-      expect(online.metadata.completion).toEqual({ mode: 'pr-merge' })
-      expect(online.completionMode).toBe('pr-merge')
+      expect(online.metadata.completion).toEqual({ mode: 'reviewed-merge' })
+      expect(online.completionMode).toBe('reviewed-merge')
     } finally {
       setup.mockRestore()
       await rm(repo.root, { recursive: true, force: true })
@@ -4118,17 +4128,17 @@ describe('local merge delivery', () => {
   test('finish never converts a stream in a squad with a GitHub account: it asks for the binding, as before', async () => {
     assumeGitHubAccount()
     const definition = structuredClone(flow)
-    definition.completion.mode = 'pr-merge'
+    definition.completion.mode = 'reviewed-merge'
     const id = await create('active', definition)
     await advance(id, 'completed')
     await advance(id, 'approved')
     const metadata = {
-      completion: { mode: 'pr-merge' },
+      completion: { mode: 'reviewed-merge' },
       git: { repository: '/w/repo', branch: 'work/x', baseBranch: 'main' },
     }
     await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, id))
     await expect(finishFlow(id, 2, actor)).rejects.toThrow('Set codeHost.integration and codeHost.repository')
-    expect((await WorkStream.mustFind(id)).metadata.completion).toEqual({ mode: 'pr-merge' })
+    expect((await WorkStream.mustFind(id)).metadata.completion).toEqual({ mode: 'reviewed-merge' })
   })
 
   test('an account connected before the local merge switches the stream back to pull request delivery', async () => {
@@ -4142,13 +4152,13 @@ describe('local merge delivery', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
-      const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+      definition.completion.mode = 'reviewed-merge'
+      const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
       const metadata = {
-        completion: { mode: 'local-merge', localMergeFallback: fallback },
+        completion: { mode: 'reviewed-merge', merge },
         git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main' },
       }
-      // Not merged yet, with a GitHub remote: the fallback is cleared and the agent is told to
+      // Not merged yet, with a GitHub remote: the local merge is cleared and the agent is told to
       // deliver by pull request.
       await repo.git('remote', 'add', 'origin', 'git@github.com:example/repo.git')
       const pending = await create('active', definition)
@@ -4158,18 +4168,18 @@ describe('local merge delivery', () => {
       assumeGitHubAccount()
       const refusal = await finishFlow(pending, 2, actor).catch((error) => error)
       expect(refusal).toMatchObject({ status: 409 })
-      expect(refusal.message).toContain('delivers with pr-merge again')
-      expect((await WorkStream.mustFind(pending)).metadata.completion).toEqual({ mode: 'pr-merge' })
+      expect(refusal.message).toContain('this reviewed-merge stream merges through a pull request again')
+      expect((await WorkStream.mustFind(pending)).metadata.completion).toEqual({ mode: 'reviewed-merge' })
       // Already merged locally: it finishes as a local merge rather than being undone.
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       const merged = await create('active', definition)
       await advance(merged, 'completed')
       await advance(merged, 'approved')
       await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, merged))
-      // A pr-merge flow delivering by local merge needs a person's approval of the head first.
+      // A reviewed-merge flow delivering by local merge needs a person's approval of the head first.
       await approveLocalMerge(merged)
       expect((await finishFlow(merged, 2, actor)).status).toBe('done')
-      expect((await WorkStream.mustFind(merged)).completionMode).toBe('local-merge')
+      expect((await WorkStream.mustFind(merged)).mergeMethod).toBe('local')
     } finally {
       runtime.mockRestore()
       stop.mockRestore()
@@ -4189,11 +4199,11 @@ describe('local merge delivery', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
-      const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+      definition.completion.mode = 'reviewed-merge'
+      const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
       // The ownership receipt names the repository; the editable metadata points elsewhere.
       const metadata = {
-        completion: { mode: 'local-merge', localMergeFallback: fallback },
+        completion: { mode: 'reviewed-merge', merge },
         git: { repository: `${repo.root}/elsewhere`, branch: 'work/local', baseBranch: 'main' },
       }
       const ready = async () => {
@@ -4223,18 +4233,19 @@ describe('local merge delivery', () => {
       const noRemote = await ready()
       await expect(finishFlow(noRemote, 2, actor)).rejects.toThrow('a person must approve the changes first')
       const kept = await WorkStream.mustFind(noRemote)
-      expect(kept.completionMode).toBe('local-merge')
+      expect(kept.completionMode).toBe('reviewed-merge')
+      expect(kept.mergeMethod).toBe('local')
       expect(kept.metadata.completion).toMatchObject({
-        mode: 'local-merge',
-        localMergeFallback: { from: 'pr-merge', reason: 'no-code-host-remote' },
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-code-host-remote' },
       })
       // A remote that is clearly not GitHub keeps local merge too.
       await repo.git('remote', 'add', 'origin', 'https://gitlab.example.com/example/repo.git')
       const otherHost = await ready()
       await expect(finishFlow(otherHost, 2, actor)).rejects.toThrow('a person must approve the changes first')
       expect((await WorkStream.mustFind(otherHost)).metadata.completion).toMatchObject({
-        mode: 'local-merge',
-        localMergeFallback: { reason: 'no-code-host-remote' },
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-code-host-remote' },
       })
       // Once approved, finish asks for the merge; once merged locally, both finish as local merges.
       await approveLocalMerge(noRemote)
@@ -4293,6 +4304,7 @@ describe('local merge delivery', () => {
           },
         })
         .where(eq(workStreams.id, id))
+      await approveLocalMerge(id)
       await expect(finishFlow(id, 2, actor)).rejects.toThrow("not contained in local base branch 'main'")
       await repo.git('merge', '-q', '--no-edit', 'work/local')
       expect((await finishFlow(id, 2, actor)).status).toBe('done')
@@ -4315,7 +4327,7 @@ describe('local merge delivery', () => {
     const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
     try {
       const definition = structuredClone(flow)
-      definition.completion.mode = 'pr-merge'
+      definition.completion.mode = 'reviewed-merge'
       const id = await create('active', definition)
       await advance(id, 'completed')
       await advance(id, 'approved')
@@ -4323,19 +4335,19 @@ describe('local merge delivery', () => {
         .update(workStreams)
         .set({
           metadata: {
-            completion: { mode: 'pr-merge' },
+            completion: { mode: 'reviewed-merge' },
             git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main' },
           },
         })
         .where(eq(workStreams.id, id))
-      // The fixture squad has no GitHub account, so finish resolves the fallback instead of failing forever.
+      // The fixture squad has no GitHub account, so finish records a local merge instead of failing forever.
       const refusal = await finishFlow(id, 2, actor).catch((error) => error)
       expect(refusal).toMatchObject({ status: 409 })
       expect(refusal.message).toContain('this squad has no GitHub account connected')
       expect(refusal.message).toContain(`ficus workstream flow ${id}`)
       expect((await WorkStream.mustFind(id)).metadata.completion).toMatchObject({
-        mode: 'local-merge',
-        localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-github-connection' },
       })
       await approveLocalMerge(id)
       await repo.git('merge', '-q', '--no-edit', 'work/local')

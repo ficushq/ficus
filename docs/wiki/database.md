@@ -210,6 +210,10 @@ Migration config lives in `apps/core/drizzle.config.ts`:
 
 The journal retains the former final migration timestamp, `1788986460108`. Databases on the preceding released schema apply the consolidated migration once. Databases that already applied all thirteen original migrations skip it without changing their ledger or replaying DDL. Partially migrated versions of that unreleased branch are not supported by this consolidation. Future migrations should be generated normally after this snapshot.
 
+### Data-only migrations
+
+Some migrations rewrite stored JSON with TypeScript instead of SQL. Their SQL file holds a comment block and one marker statement, and the migrator (`apps/core/src/db/migrator.ts`) runs the backfill just before that statement, inside the migration's transaction. `0196_ficus_stored_text` (`stored-text-backfill.ts`) and `0280_delivery_mode_names` (`delivery-mode-rename-backfill.ts`, which renames `pr-merge`/`pr-auto-merge`/`local-merge` to `reviewed-merge`/`auto-merge` in stored flows and moves a stream's local merge record to `metadata.completion.merge`) work this way. Their transforms are frozen copies that import no runtime helpers.
+
 ### Running migrations
 
 Migrations run **automatically on API startup**. For manual control:

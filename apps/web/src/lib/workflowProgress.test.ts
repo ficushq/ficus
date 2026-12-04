@@ -46,7 +46,7 @@ function definition(steps: WorkflowStep[], entry = steps[0]!.id): WorkflowDefini
     routing: { mode: 'guided', returnTo: 'declared-only', delegation: 'disabled' },
     limits: { maxDelegations: 0, onLimit: 'request-owner-input' },
     steps,
-    completion: { mode: 'pr-auto-merge' },
+    completion: { mode: 'auto-merge' },
   }
 }
 

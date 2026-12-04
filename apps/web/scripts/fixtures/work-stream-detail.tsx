@@ -45,11 +45,17 @@ const run = {
   usage: { total: usage, unattributed: usage, steps: { execute: usage }, attempts: { '1': usage } },
 }
 if (new URLSearchParams(location.search).has('delivery')) {
-  stream.completionMode = 'pr-auto-merge'
-  run.state.definition.completion.mode = 'pr-auto-merge'
+  stream.completionMode = 'auto-merge'
+  run.state.definition.completion.mode = 'auto-merge'
   run.state.status = 'completion-ready'
   run.state.attempts[0]!.status = 'completed'
   run.state.completedStepIds = ['execute']
+}
+// A reviewed-merge stream that merges through a pull request (?merge=pull-request) or locally (?merge=local).
+const mergeMethod = new URLSearchParams(location.search).get('merge')
+if (mergeMethod === 'local' || mergeMethod === 'pull-request') {
+  Object.assign(stream, { completionMode: 'reviewed-merge', mergeMethod })
+  run.state.definition.completion.mode = 'reviewed-merge'
 }
 if (new URLSearchParams(location.search).has('paused')) {
   Object.assign(stream, {

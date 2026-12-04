@@ -25,7 +25,7 @@ const squad: Squad = {
   updatedAt: now,
 }
 
-/** The #234 fact shape: completion-ready pr-merge with a bound, approved PR whose head is unsigned. */
+/** The #234 fact shape: completion-ready reviewed-merge with a bound, approved PR whose head is unsigned. */
 function deliveryWorkStream(delivery?: WorkStreamDeliveryPresentation): WorkStream {
   return {
     id: 'ws-1',
@@ -51,7 +51,7 @@ function deliveryWorkStream(delivery?: WorkStreamDeliveryPresentation): WorkStre
         changeRequest: { number: 51, url: 'https://github.com/intentional/design/pull/51' },
       },
     },
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: now,
     updatedAt: now,
     ...(delivery ? { delivery } : {}),

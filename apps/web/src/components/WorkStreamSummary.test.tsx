@@ -70,7 +70,7 @@ function workStream(overrides: Partial<WorkStream> = {}): WorkStream {
     handoffMessage: null,
     files: [],
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: minutesAgo(60),
     updatedAt: minutesAgo(2),
     step: 'Implement',

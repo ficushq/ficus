@@ -260,14 +260,14 @@ describe('delivery participant in the step handoff', () => {
 
   test('in a With Review flow the reviewer is told it delivers on approval and the builder is not', async () => {
     const definition = await preset('builder-reviewer')
-    definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    definition.completion = { mode: 'auto-merge', followChanges: true }
     const build = createWorkflowRun(definition)
     const builder = flowCapabilityInstructions(build, running(build))
     expect(builder).not.toContain('delivery participant for this stream')
     const review = complete(build, 'completed')
     const reviewer = flowCapabilityInstructions(review, running(review))
     expect(reviewer).toContain(
-      "Delivery: if you complete with outcome 'approved', no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: pr-auto-merge)."
+      "Delivery: if you complete with outcome 'approved', no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: auto-merge)."
     )
     expect(reviewer).toContain('including the delivery pull request’s merge and close events')
     expect(reviewer).toContain('finish the stream yourself; do not wait for another agent to deliver it')

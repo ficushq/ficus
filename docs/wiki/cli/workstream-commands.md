@@ -207,12 +207,12 @@ API create/update bodies accept `repository`, `gitRemote`, `worktree`, `branch`,
 `baseBranch`, and `baseSource` (`remote` by default when the remote exists, `local`
 otherwise) with the same behavior. No schema migration is required.
 
-Repository setup also settles how a pull request flow delivers. When the stream's
-flow completes with `pr-merge` or `pr-auto-merge` but the squad has no GitHub
-account at all, or setup finds no remote or one that is clearly not GitHub (a local
-path or another domain), the stream delivers by `local-merge` instead; create and
-update return a warning saying so and the stream records
-`metadata.completion.localMergeFallback`. Such a remote is also recorded as
+Repository setup also settles how a `reviewed-merge` or `auto-merge` stream merges.
+When the squad has no GitHub account at all, or setup finds no remote or one that is
+clearly not GitHub (a local path or another domain), the stream merges locally
+instead of through a pull request; create and update return a warning saying so, the
+stream records `metadata.completion.merge` (`{ method: 'local', reason, resolvedAt }`)
+and reports `mergeMethod: local`. Such a remote is also recorded as
 `metadata.git.remoteCodeHost: none`. An unrecognised GitHub-like URL, such as an
 SSH host alias, keeps pull request delivery, and so does an account that exists but
 is unhealthy. The setup's base branch is part of the worktree's ownership receipt,
@@ -859,7 +859,7 @@ ficus workstream track ws-123 --url https://github.com/owner/repo/pull/35 --deli
 
 Tracking a PR this way never changes the work stream's primary delivery PR
 (`metadata.codeHost.changeRequest`); it adds a followed resource without
-affecting `pr-merge`/`pr-auto-merge` completion, unless `--delivery` flags it,
+affecting `reviewed-merge`/`auto-merge` completion, unless `--delivery` flags it,
 in which case `ficus workstream finish` additionally requires it to be merged.
 `--delivery` combined with `--issue` or `--event` is rejected — an issue is
 never a delivery change request, and an event's resource kind isn't known

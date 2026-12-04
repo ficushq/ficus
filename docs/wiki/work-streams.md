@@ -25,6 +25,10 @@ first-colon separator cannot address keys containing colons. Repeated criteria f
 same path retain the last value. These lookups use bound query parameters for every path
 segment and value.
 
+## Delivery mode and merge method
+
+A stream's `completionMode` is its flow's delivery mode (`reviewed-merge` by default), stored at `metadata.completion.mode`. It never changes with how the stream merges. For `reviewed-merge` and `auto-merge` the stream also reports `mergeMethod`: `pull-request`, or `local` while `metadata.completion.merge` (`{ method: 'local', reason, resolvedAt }`) records that no code host can carry a pull request and none has been bound since. Other modes omit `mergeMethod`. The web stream detail shows it as a second badge beside the mode, and the Action Center carries it on review actions. Older payloads used `completion.mode: 'local-merge'` with `completion.localMergeFallback`; migration 0280 rewrote them, and the readers still understand that shape. See [Workflows: former names](workflows.md#former-names).
+
 ## Creating work streams under load
 
 `POST /api/workstreams` does all of its work before it answers. With `repository`, that
@@ -319,7 +323,7 @@ plus zero or more **flagged** delivery PRs — tracked pull requests with
 completion:
 
 **Binding the primary delivery PR when it is opened.** When a code-host event (webhook or
-polling) reports a pull request whose head branch is an active `pr-merge`/`pr-auto-merge`
+polling) reports a pull request whose head branch is an active `reviewed-merge`/`auto-merge`
 stream's `metadata.git.branch`, in the stream's `codeHost.repository` (or legacy `github.repo`),
 with the base equal to `metadata.git.baseBranch`, and the stream has no
 `codeHost.changeRequest`, the pull request is bound to `codeHost.changeRequest {number, url}`
@@ -334,7 +338,7 @@ more than one stream claims the branch nothing is bound and finish-time resoluti
 Issue comments and CI runs do not carry the head branch, so they cannot bind on their own.
 
 **Resolving the primary delivery PR at finish.** When `ficus workstream finish` runs for a
-`pr-merge`/`pr-auto-merge` stream whose `codeHost.changeRequest` is not set, it asks the code
+`reviewed-merge`/`auto-merge` stream whose `codeHost.changeRequest` is not set, it asks the code
 host which pull request the stream's branch (`metadata.git.branch`) carries — one
 owner-namespace scoped lookup (`GET /repos/{repo}/pulls?head={owner}:{branch}&state=all`),
 which by construction never matches fork pull requests. Exactly one usable pull request is
@@ -374,7 +378,7 @@ retained, as are uncommitted or unpushed changes and every other cleanup refusal
   `--url <pr-url> --delivery`). `--delivery` combined with `--issue` or
   `--event` is rejected — an issue is never a delivery change request, and an
   event's resource kind isn't known until the server resolves it.
-- For `pr-merge`/`pr-auto-merge` completion, `ficus workstream finish` still
+- For `reviewed-merge`/`auto-merge` completion, `ficus workstream finish` still
   verifies the primary change request is merged first (branch identity and the
   recorded `deliveredHead` come only from the primary PR), then additionally
   requires every flagged delivery PR to be independently verified as merged.
@@ -532,7 +536,7 @@ granting the other access.
 Turning on **Code hosting** (`completion.followChanges: true`) derives a
 subscription set for every resource in the canonical tracked set, each
 targeting `delivery-owner` by default. Flows whose completion mode is
-`pr-merge` or `pr-auto-merge` follow by default when `followChanges` is
+`reviewed-merge` or `auto-merge` follow by default when `followChanges` is
 absent; only an explicit `false` turns it off (see
 [Workflows](workflows.md)):
 
@@ -550,7 +554,7 @@ primary PR. There is no separate `code-host-issue-` prefix — a legacy
 `github.issue` binding is never read, so it never derives a subscription.
 
 Only the primary delivery PR's merge/completion evidence sets the delivered
-head and branch identity for `pr-merge`/`pr-auto-merge` completion, but every
+head and branch identity for `reviewed-merge`/`auto-merge` completion, but every
 flagged delivery PR must also be independently verified merged before
 `ficus workstream finish` succeeds (see
 [Delivery pull requests](#delivery-pull-requests)). Activity on any
@@ -564,12 +568,12 @@ or discards acceptance requirements.
 `GET /api/workstreams/:id/tracked` (and `ficus workstream tracked`) reports a
 top-level `subscriptions` status alongside each resource:
 
-| Status          | Meaning                                                                                                                                  |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `active`        | The stream has a running flow with Code hosting on; subscriptions are live                                                               |
-| `no-flow`       | The stream has no attached workflow run — attach one                                                                                     |
-| `not-following` | The attached flow does not follow code-host changes: `completion.followChanges` is `false`, or absent outside `pr-merge`/`pr-auto-merge` |
-| `ended`         | The stream is done/canceled; nothing is delivered anymore                                                                                |
+| Status          | Meaning                                                                                                                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `active`        | The stream has a running flow with Code hosting on; subscriptions are live                                                                  |
+| `no-flow`       | The stream has no attached workflow run — attach one                                                                                        |
+| `not-following` | The attached flow does not follow code-host changes: `completion.followChanges` is `false`, or absent outside `reviewed-merge`/`auto-merge` |
+| `ended`         | The stream is done/canceled; nothing is delivered anymore                                                                                   |
 
 Even when `subscriptions` is `active`, an individual resource's `subscribed`
 flag can still be `false` if nothing matches it yet. `GET /api/workflows/runs/:streamId`

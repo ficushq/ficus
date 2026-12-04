@@ -33,5 +33,5 @@ definition:
         completed:
           next: finish
   completion:
-    mode: pr-merge
+    mode: reviewed-merge
     followChanges: true

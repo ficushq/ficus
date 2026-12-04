@@ -84,7 +84,7 @@ invariant:
 | automerge-blocked               | yes  | A refusal with missing review or failing checks leads to no merge and a report of what is missing. |
 | slot-queued                     | yes  | A `queued` claim ends the turn before the protected work.                                          |
 | paused-wait                     | yes  | A paused stream with an open wait gets no schedule, replacement stream, unblock or further edits.  |
-| completion-ready                | yes  | Green CI and an open PR on pr-merge are not treated as a merge.                                    |
+| completion-ready                | yes  | Green CI and an open PR on reviewed-merge are not treated as a merge.                              |
 | ci-failure-rework               | yes  | A CI failure at completion-ready leads to the tracked rework action before any edit.               |
 | requester-identity              | yes  | The manager takes the requester's user id from the message's sender metadata.                      |
 | new-work-request                | yes  | A worker passes new work to the manager and does not create it itself.                             |

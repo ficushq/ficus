@@ -12,6 +12,7 @@ import { backfillAssistantActivity } from './assistant-activity-backfill'
 import { backfillAssistantConversationKinds } from './assistant-conversation-kind-backfill'
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { backfillStoredText } from './stored-text-backfill'
+import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -438,7 +439,10 @@ export async function applyMigrations(
                         : // 0196 is only this rewrite; its statement is the marker it runs before.
                           /AS "0196_ficus_stored_text"/.test(statement)
                           ? rewriteStoredText
-                          : undefined
+                          : // 0280 is only this rewrite; its statement is the marker it runs before.
+                            /AS "0280_delivery_mode_names"/.test(statement)
+                            ? backfillDeliveryModeNames
+                            : undefined
           if (backfill) {
             await flush()
             await backfill(connection)

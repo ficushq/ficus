@@ -76,10 +76,12 @@ import type {
   WorkStreamDependencyInput,
 } from '@ficus/shared'
 import {
-  effectiveCompletionMode,
-  PULL_REQUEST_MERGE_COMPLETION_MODES,
-  readLocalMergeFallback,
+  canonicalCompletionMode,
+  isMergeCompletionMode,
+  mergeMethod,
+  preRenameLocalMergeMode,
   setupFoundNoCodeHostRemote as setupFoundNoCodeHostRemoteIn,
+  type WorkStreamMergeMethod,
 } from '@ficus/shared'
 import {
   assertNoStackedDeliveryHold,
@@ -642,27 +644,31 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   }
 
   /**
-   * Resolved completion mode for this work stream. Defaults to 'pr-merge' if unset
-   * or if the stored value is unrecognized.
+   * The flow's own completion mode for this work stream, in its current name. It never changes with
+   * how the stream merges: see `mergeMethod`, and `effectiveCompletionMode` for the procedure it
+   * follows. Defaults to 'reviewed-merge' if unset or if the stored value is unrecognized.
    */
   get completionMode(): WorkStreamCompletionMode {
-    const stored = (this.metadata?.completion as Record<string, unknown> | undefined)?.mode
+    // Written before the rename, a merge-mode stream that merged locally stored local-merge and kept
+    // its own mode in the record; a flow that selected local-merge itself is now auto-merge.
+    const preRename = preRenameLocalMergeMode(this.metadata)
+    if (preRename) return preRename
+    const stored = canonicalCompletionMode((this.metadata?.completion as Record<string, unknown> | undefined)?.mode)
     if (
-      stored === 'pr-merge' ||
-      stored === 'pr-auto-merge' ||
+      stored === 'reviewed-merge' ||
+      stored === 'auto-merge' ||
       stored === 'review-approval' ||
       stored === 'direct-merge' ||
       stored === 'deliverable'
     ) {
       return stored
     }
-    if (stored === 'local-merge') {
-      // A pull request flow that fell back to local merge returns to its own mode once a delivery
-      // pull request is bound; a malformed record keeps local-merge, which needs local proof.
-      const fallback = readLocalMergeFallback(this.metadata)
-      return fallback ? effectiveCompletionMode(fallback.from, this.metadata) : 'local-merge'
-    }
-    return 'pr-merge'
+    return 'reviewed-merge'
+  }
+
+  /** Whether this stream merges through a pull request or locally; undefined for modes that do not merge. */
+  get mergeMethod(): WorkStreamMergeMethod | undefined {
+    return mergeMethod(this.completionMode, this.metadata)
   }
 
   get branch(): string | undefined {
@@ -975,7 +981,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       try {
         const { resolveStoredWorkflow } = await import('../services/workflows/catalog')
         const mode = (await resolveStoredWorkflow(source)).definition.completion.mode
-        if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(mode)) return undefined
+        if (!isMergeCompletionMode(mode)) return undefined
         const { hasGitHubAssignment } = await import('../services/integrations/github/resolve-connection')
         return await hasGitHubAssignment(input.squadId)
       } catch {
@@ -1464,13 +1470,13 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         .from(workStreamFlowRuns)
         .where(eq(workStreamFlowRuns.workStreamId, this.id))
       if (flow?.activated) {
-        const { completionMetadata, resolveSetupLocalMergeFallback } = await import('../services/workflows/local-merge')
+        const { completionMetadata, resolveSetupLocalMerge } = await import('../services/workflows/local-merge')
         const mode = flow.state.definition.completion.mode
-        // A failed account lookup keeps the recorded fallback, as finish does.
+        // A failed account lookup keeps the recorded local merge, as finish does.
         setupCompletion = completionMetadata(
           prepared,
           mode,
-          await resolveSetupLocalMergeFallback(this.squadId, mode, prepared, {
+          await resolveSetupLocalMerge(this.squadId, mode, prepared, {
             setupFoundNoCodeHostRemote: setupFoundNoCodeHostRemoteIn(prepared),
           })
         )
@@ -2950,6 +2956,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       completedAt: this.completedAt,
       // Derived from metadata (see getters above)
       completionMode: this.completionMode,
+      ...(this.mergeMethod ? { mergeMethod: this.mergeMethod } : {}),
       branch: this.branch,
       worktree: this.worktree,
       baseBranch: this.baseBranch,

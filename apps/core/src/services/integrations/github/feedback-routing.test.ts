@@ -191,7 +191,7 @@ async function fixture(action: 'notify-manager' | 'notify-consultant' | 'start-w
         .returning()
       if (flow) {
         const definition = createBlankWorkflow()
-        if (branch) definition.completion.mode = 'pr-merge'
+        if (branch) definition.completion.mode = 'reviewed-merge'
         definition.subscriptions = [
           {
             id: 'feedback',
@@ -4881,7 +4881,7 @@ describe('delivery readiness with the author filter ON', () => {
         })
         .returning()
       const definition = createBlankWorkflow()
-      definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+      definition.completion = { mode: 'auto-merge', followChanges: true }
       const initial = createWorkflowRun(definition)
       const { advanceWorkflowRun } = await import('@ficus/shared')
       const state = advanceWorkflowRun(initial, {

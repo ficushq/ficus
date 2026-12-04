@@ -444,7 +444,8 @@ describe('scenario premises hold in the assembled prompt', () => {
       expect(systemPrompt.length).toBeGreaterThan(5_000)
       expect(systemPrompt).not.toMatch(/\{\{[\w.]+\}\}/)
       if (scenario.flow) expect(systemPrompt).toContain('## Workflow contract')
-      if (scenario.flow?.deliveryMode) expect(systemPrompt).toContain(`Delivery policy: ${scenario.flow.deliveryMode}.`)
+      if (scenario.flow?.deliveryMode)
+        expect(systemPrompt).toContain(`Delivery policy: ${scenario.flow.flowMode ?? scenario.flow.deliveryMode}`)
     }
   })
 

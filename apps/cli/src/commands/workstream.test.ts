@@ -824,7 +824,7 @@ describe('workstream CLI commands', () => {
         id: '11111111-1111-4111-8111-111111111111',
         title: 'Implement feature',
         status: 'pending',
-        warnings: ['completion.followChanges is false with completion mode pr-merge: fixture'],
+        warnings: ['completion.followChanges is false with completion mode reviewed-merge: fixture'],
       }
       ;(apiPost as ReturnType<typeof mock>).mockResolvedValue(created)
 
@@ -832,7 +832,7 @@ describe('workstream CLI commands', () => {
 
       expect(output).toHaveBeenCalledWith(
         created,
-        'Created work stream 11111111: Implement feature\nWarning: completion.followChanges is false with completion mode pr-merge: fixture'
+        'Created work stream 11111111: Implement feature\nWarning: completion.followChanges is false with completion mode reviewed-merge: fixture'
       )
     })
 
@@ -1595,11 +1595,31 @@ describe('workstream CLI commands', () => {
       expect(apiPost).not.toHaveBeenCalled()
     })
 
-    it('accepts pr-auto-merge as an update completion mode', async () => {
-      await run(['workstream', 'update', 'ws-1', '--completion-mode', 'pr-auto-merge'])
+    it('accepts auto-merge as an update completion mode', async () => {
+      await run(['workstream', 'update', 'ws-1', '--completion-mode', 'auto-merge'])
 
       const body = (apiPatch as ReturnType<typeof mock>).mock.calls[0][1]
-      expect(body).toEqual(expect.objectContaining({ completionMode: 'pr-auto-merge' }))
+      expect(body).toEqual(expect.objectContaining({ completionMode: 'auto-merge' }))
+    })
+
+    it('accepts the former completion mode names, sends the current ones and says so on stderr', async () => {
+      const errors = spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        for (const [former, current] of [
+          ['pr-merge', 'reviewed-merge'],
+          ['pr-auto-merge', 'auto-merge'],
+          ['local-merge', 'auto-merge'],
+        ]) {
+          ;(apiPatch as ReturnType<typeof mock>).mockClear()
+          errors.mockClear()
+          await run(['workstream', 'update', 'ws-1', '--completion-mode', former])
+          const body = (apiPatch as ReturnType<typeof mock>).mock.calls[0][1]
+          expect(body).toEqual(expect.objectContaining({ completionMode: current }))
+          expect(errors).toHaveBeenCalledWith(`Note: completion mode '${former}' is now '${current}'.`)
+        }
+      } finally {
+        errors.mockRestore()
+      }
     })
 
     it('omits completion and git fields from the update payload when flags are absent', async () => {
@@ -1624,7 +1644,7 @@ describe('workstream CLI commands', () => {
       expect(outputError).toHaveBeenCalledWith(
         expect.objectContaining({
           message:
-            'Invalid --completion-mode: invalid. Must be one of: pr-review, pr-merge, pr-auto-merge, review-approval, direct-merge, local-merge, deliverable',
+            'Invalid --completion-mode: invalid. Must be one of: pr-review, reviewed-merge, auto-merge, review-approval, direct-merge, deliverable',
         })
       )
       expect(exitSpy).toHaveBeenCalledWith(1)

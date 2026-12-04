@@ -54,7 +54,7 @@ function stream(): WorkStream {
     files: [],
     response: null,
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: now,
     updatedAt: now,
   } as unknown as WorkStream
@@ -86,7 +86,7 @@ const definition: WorkflowDefinition = {
       outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
     },
   ],
-  completion: { mode: 'pr-merge' },
+  completion: { mode: 'reviewed-merge' },
 }
 
 const run = {

@@ -645,7 +645,7 @@ describe('work-streams routes', () => {
       expect(ws.metadata.git.baseBranch).toBe('develop')
     })
 
-    it('accepts pr-auto-merge completion mode', async () => {
+    it('accepts auto-merge completion mode', async () => {
       // With GitHub connected, a pull request flow is created exactly as before.
       const github = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
       try {
@@ -654,13 +654,13 @@ describe('work-streams routes', () => {
         const res = await postJson('/api/workstreams', {
           squadId: testSquadId,
           title: `${testPrefix} auto-merge-mode-test`,
-          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-auto-merge' } } },
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'auto-merge' } } },
         })
 
         expect(res.status).toBe(201)
         const ws = await res.json()
-        expect(ws.completionMode).toBe('pr-auto-merge')
-        expect(ws.metadata.completion).toEqual({ mode: 'pr-auto-merge' })
+        expect(ws.completionMode).toBe('auto-merge')
+        expect(ws.metadata.completion).toEqual({ mode: 'auto-merge' })
         expect(ws.warnings).toBeUndefined()
       } finally {
         github.mockRestore()
@@ -682,11 +682,11 @@ describe('work-streams routes', () => {
         const pr = await postJson('/api/workstreams', {
           squadId: testSquadId,
           title: `${testPrefix} pr-lookup-fails`,
-          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-merge' } } },
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'reviewed-merge' } } },
         })
         expect(pr.status).toBe(201)
         expect(lookup).toHaveBeenCalledTimes(1)
-        expect((await pr.json()).metadata.completion).toEqual({ mode: 'pr-merge' })
+        expect((await pr.json()).metadata.completion).toEqual({ mode: 'reviewed-merge' })
       } finally {
         lookup.mockRestore()
       }
@@ -698,19 +698,43 @@ describe('work-streams routes', () => {
       const res = await postJson('/api/workstreams', {
         squadId: testSquadId,
         title: `${testPrefix} local-merge-fallback`,
-        workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-merge' } } },
+        workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'reviewed-merge' } } },
       })
       expect(res.status).toBe(201)
       const ws = await res.json()
-      expect(ws.completionMode).toBe('local-merge')
+      expect(ws.completionMode).toBe('reviewed-merge')
+      expect(ws.mergeMethod).toBe('local')
       expect(ws.metadata.completion).toMatchObject({
-        mode: 'local-merge',
-        localMergeFallback: { from: 'pr-merge', reason: 'no-github-connection' },
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-github-connection' },
       })
       expect(ws.warnings).toEqual([expect.stringContaining('this squad has no GitHub account connected')])
-      // The flow itself keeps its pull request policy for when a pull request is bound.
+      // The flow keeps its own mode; binding a pull request later switches the method.
       const { getFlow } = await import('../services/workflows/execution')
-      expect((await getFlow(ws.id))!.state.definition.completion.mode).toBe('pr-merge')
+      expect((await getFlow(ws.id))!.state.definition.completion.mode).toBe('reviewed-merge')
+    })
+
+    it('accepts an inline flow written with a former mode name and stores and reports the current one', async () => {
+      const github = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
+      try {
+        const definition = createBlankWorkflow()
+        definition.participants.worker!.agentTypeId = testAgentTypeId
+        const res = await postJson('/api/workstreams', {
+          squadId: testSquadId,
+          title: `${testPrefix} former-mode-inline`,
+          workflow: { kind: 'inline', definition: { ...definition, completion: { mode: 'pr-merge' } } },
+        })
+        expect(res.status).toBe(201)
+        const ws = await res.json()
+        expect(ws.completionMode).toBe('reviewed-merge')
+        expect(ws.mergeMethod).toBe('pull-request')
+        expect(ws.metadata.completion).toEqual({ mode: 'reviewed-merge' })
+        expect(JSON.stringify(ws)).not.toContain('pr-merge')
+        const { getFlow } = await import('../services/workflows/execution')
+        expect((await getFlow(ws.id))!.state.definition.completion.mode).toBe('reviewed-merge')
+      } finally {
+        github.mockRestore()
+      }
     })
 
     it('warns when a merge-completed flow explicitly opts out of following its pull request', async () => {
@@ -723,13 +747,13 @@ describe('work-streams routes', () => {
           title: `${testPrefix} ${title}`,
           workflow: { kind: 'inline', definition: { ...definition, completion } },
         })
-      const optedOut = await create({ mode: 'pr-merge', followChanges: false }, 'follow-opt-out')
+      const optedOut = await create({ mode: 'reviewed-merge', followChanges: false }, 'follow-opt-out')
       expect(optedOut.status).toBe(201)
       expect((await optedOut.json()).warnings).toEqual([
-        expect.stringContaining('completion.followChanges is false with completion mode pr-merge'),
+        expect.stringContaining('completion.followChanges is false with completion mode reviewed-merge'),
       ])
       // Omitting the field follows by default, so there is nothing to warn about.
-      const followed = await create({ mode: 'pr-merge' }, 'follow-default')
+      const followed = await create({ mode: 'reviewed-merge' }, 'follow-default')
       expect(followed.status).toBe(201)
       expect((await followed.json()).warnings).toBeUndefined()
       github.mockRestore()
@@ -827,7 +851,7 @@ describe('work-streams routes', () => {
         { assigneeAgentId: testAgentId },
         { assigneeAgentIndex: 0 },
         { agentModelOverrides: {} },
-        { completionMode: 'pr-merge' },
+        { completionMode: 'reviewed-merge' },
       ]) {
         const res = await postJson('/api/workstreams', {
           squadId: testSquadId,
@@ -940,13 +964,13 @@ describe('work-streams routes', () => {
       const auto = await storedLegacyWorkStream({
         squadId: testSquadId,
         title: `${testPrefix} automated gate`,
-        completionMode: 'pr-auto-merge',
+        completionMode: 'auto-merge',
         metadata: {
           codeHost: { integration: 'github', repository: 'acme/widgets', changeRequest: { number: 7 } },
         },
       })
       const definition = createBlankWorkflow()
-      definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+      definition.completion = { mode: 'auto-merge', followChanges: true }
       await db.insert(workStreamFlowRuns).values({
         workStreamId: auto.id,
         activated: true,
@@ -2822,15 +2846,26 @@ describe('work-streams routes', () => {
       expect(ws.metadata.github.issue).toBe('42')
     })
 
-    it('updates to pr-auto-merge completion mode', async () => {
+    it('updates to auto-merge completion mode', async () => {
       const created = await storedLegacyWorkStream({ squadId: testSquadId, title: `${testPrefix} Auto merge update` })
+
+      const res = await patchJson(`/api/workstreams/${created.id}`, { completionMode: 'auto-merge' })
+
+      expect(res.status).toBe(200)
+      const ws = await res.json()
+      expect(ws.completionMode).toBe('auto-merge')
+      expect(ws.metadata.completion.mode).toBe('auto-merge')
+    })
+
+    it('accepts a former completion mode name in a legacy update and stores the current one', async () => {
+      const created = await storedLegacyWorkStream({ squadId: testSquadId, title: `${testPrefix} Former mode update` })
 
       const res = await patchJson(`/api/workstreams/${created.id}`, { completionMode: 'pr-auto-merge' })
 
       expect(res.status).toBe(200)
       const ws = await res.json()
-      expect(ws.completionMode).toBe('pr-auto-merge')
-      expect(ws.metadata.completion.mode).toBe('pr-auto-merge')
+      expect(ws.completionMode).toBe('auto-merge')
+      expect(ws.metadata.completion.mode).toBe('auto-merge')
     })
 
     it('rejects invalid completion mode updates', async () => {

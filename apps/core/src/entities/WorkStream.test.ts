@@ -521,7 +521,7 @@ describe('WorkStream entity', () => {
   })
 
   describe('review lifecycle (typed waits)', () => {
-    it.each(['review-approval', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const)(
+    it.each(['review-approval', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const)(
       'Approve closes the wait AND terminalizes in one transaction (%s)',
       async (completionMode) => {
         const ws = await storedLegacyWorkStream({
@@ -1199,10 +1199,10 @@ describe('WorkStream entity', () => {
       expect(ws.toJson().completedAt).toBeUndefined()
     })
 
-    it('defaults completionMode to pr-merge when unset', async () => {
+    it('defaults completionMode to reviewed-merge when unset', async () => {
       const ws = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} Default mode` })
 
-      expect(ws.completionMode).toBe('pr-merge')
+      expect(ws.completionMode).toBe('reviewed-merge')
       expect(ws.branch).toBeUndefined()
       expect(ws.baseBranch).toBeUndefined()
     })
@@ -1227,15 +1227,15 @@ describe('WorkStream entity', () => {
       })
     })
 
-    it('reads pr-auto-merge from a stored legacy stream', async () => {
+    it('reads auto-merge from a stored legacy stream', async () => {
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
         title: `${testPrefix} Auto merge mode`,
-        completionMode: 'pr-auto-merge',
+        completionMode: 'auto-merge',
       })
 
-      expect(ws.completionMode).toBe('pr-auto-merge')
-      expect(ws.metadata).toEqual({ completion: { mode: 'pr-auto-merge' } })
+      expect(ws.completionMode).toBe('auto-merge')
+      expect(ws.metadata).toEqual({ completion: { mode: 'auto-merge' } })
     })
 
     it('updates typed fields without clobbering unrelated metadata', async () => {
@@ -1243,7 +1243,7 @@ describe('WorkStream entity', () => {
         squadId: testSquad.id,
         title: `${testPrefix} Preserve metadata`,
         metadata: { github: { issue: '123' } },
-        completionMode: 'pr-merge',
+        completionMode: 'reviewed-merge',
       })
 
       await ws.update({ completionMode: 'direct-merge', baseBranch: 'main' })
@@ -1263,7 +1263,7 @@ describe('WorkStream entity', () => {
         title: `${testPrefix} Metadata precedence`,
         metadata: {
           github: { issue: '7', repo: 'keep/repo' },
-          completion: { mode: 'pr-merge' },
+          completion: { mode: 'reviewed-merge' },
           labels: ['old'],
           outside: 'keep',
         },
@@ -1283,14 +1283,48 @@ describe('WorkStream entity', () => {
       })
     })
 
-    it('returns pr-merge default for unrecognized stored mode', async () => {
+    it('returns reviewed-merge default for unrecognized stored mode', async () => {
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
         title: `${testPrefix} Unknown mode`,
         metadata: { completion: { mode: 'something-else' } },
       })
 
-      expect(ws.completionMode).toBe('pr-merge')
+      expect(ws.completionMode).toBe('reviewed-merge')
+    })
+
+    it('reports the flow mode and how the stream merges, in either stored shape', async () => {
+      const resolvedAt = '2026-12-02T00:00:00.000Z'
+      const read = async (completion: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+        const ws = await storedLegacyWorkStream({
+          squadId: testSquad.id,
+          title: `${testPrefix} merge method`,
+          metadata: { completion, ...extra },
+        })
+        return { mode: ws.completionMode, method: ws.mergeMethod, json: ws.toJson() }
+      }
+      expect(await read({ mode: 'reviewed-merge' })).toMatchObject({ mode: 'reviewed-merge', method: 'pull-request' })
+      const local = await read({
+        mode: 'reviewed-merge',
+        merge: { method: 'local', reason: 'no-github-connection', resolvedAt },
+      })
+      expect(local).toMatchObject({ mode: 'reviewed-merge', method: 'local' })
+      expect(local.json).toMatchObject({ completionMode: 'reviewed-merge', mergeMethod: 'local' })
+      // Written by an older Core: the former names and the pre-rename local merge record.
+      expect(await read({ mode: 'pr-auto-merge' })).toMatchObject({ mode: 'auto-merge', method: 'pull-request' })
+      expect(
+        await read({
+          mode: 'local-merge',
+          localMergeFallback: { from: 'pr-merge', reason: 'no-code-host-remote', resolvedAt },
+        })
+      ).toMatchObject({ mode: 'reviewed-merge', method: 'local' })
+      // A flow that selected local-merge is an auto-merge stream that merges locally.
+      expect(await read({ mode: 'local-merge' })).toMatchObject({ mode: 'auto-merge', method: 'local' })
+      // Other modes have no merge method, and an unset mode is the reviewed-merge default.
+      const deliverable = await read({ mode: 'deliverable' })
+      expect(deliverable).toMatchObject({ mode: 'deliverable', method: undefined })
+      expect(deliverable.json).not.toHaveProperty('mergeMethod')
+      expect(await read({})).toMatchObject({ mode: 'reviewed-merge', method: 'pull-request' })
     })
 
     it('toJson() exposes derived typed fields', async () => {

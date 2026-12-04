@@ -22,7 +22,7 @@ async function renderConfirmation(props: Partial<React.ComponentProps<typeof Wor
     root?.render(
       <WorkStreamApprovalConfirmation
         isOpen
-        completionMode="pr-merge"
+        completionMode="reviewed-merge"
         completesOnApproval
         isPending={false}
         error={null}
@@ -37,10 +37,10 @@ async function renderConfirmation(props: Partial<React.ComponentProps<typeof Wor
 
 describe('WorkStreamApprovalConfirmation', () => {
   test('copy accurately distinguishes every completion mode', () => {
-    expect(approvalConfirmationMessage('pr-merge', true)).toBe(
+    expect(approvalConfirmationMessage('reviewed-merge', true)).toBe(
       'Approving completes this work stream even if its pull request has not merged. It does not merge the pull request.'
     )
-    expect(approvalConfirmationMessage('pr-auto-merge', true)).toBe(
+    expect(approvalConfirmationMessage('auto-merge', true)).toBe(
       'Approving completes this work stream. It does not merge the pull request. If configured and eligible, auto-merge proceeds separately.'
     )
     expect(approvalConfirmationMessage('review-approval', true)).toBe(
@@ -86,7 +86,7 @@ describe('WorkStreamApprovalConfirmation', () => {
       root?.render(
         <WorkStreamApprovalConfirmation
           isOpen
-          completionMode="pr-merge"
+          completionMode="reviewed-merge"
           isPending
           error={null}
           onCancel={onCancel}
@@ -102,7 +102,7 @@ describe('WorkStreamApprovalConfirmation', () => {
       root?.render(
         <WorkStreamApprovalConfirmation
           isOpen
-          completionMode="pr-merge"
+          completionMode="reviewed-merge"
           isPending={false}
           error="Approval failed"
           onCancel={onCancel}

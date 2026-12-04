@@ -245,7 +245,11 @@ export function writeReviewDraft(key: string, value: string): void {
 }
 
 /** Completion modes whose delivery is a pull request the squad finishes on merge. */
-export const PULL_REQUEST_COMPLETION_MODES: ReadonlySet<string> = new Set(['pr-merge', 'pr-auto-merge', 'direct-merge'])
+export const PULL_REQUEST_COMPLETION_MODES: ReadonlySet<string> = new Set([
+  'reviewed-merge',
+  'auto-merge',
+  'direct-merge',
+])
 
 /** A deep link that opens a work stream's review surface over the Feed. */
 export function workflowReviewPath(workStreamRef: string, waitId?: string): string {

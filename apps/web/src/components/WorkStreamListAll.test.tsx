@@ -35,7 +35,7 @@ const finished: WorkStream[] = Array.from({ length: 30 }, (_, index) => {
     files: [],
     response: null,
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: completedAt,
     updatedAt: completedAt,
     completedAt,

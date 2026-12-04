@@ -106,7 +106,7 @@ export function sampleFarm(): FarmInput {
     // Handed to the code host: its pull request is open, nobody here has to act.
     stream('sq-docs', 'Link the changelog from the footer', {
       derivedState: 'waiting_on_dependency',
-      completionMode: 'pr-merge',
+      completionMode: 'reviewed-merge',
       delivery: { kind: 'external', explanation: { pullRequests: [{ number: 42, state: 'open' }] } },
     }),
   ]
@@ -160,7 +160,7 @@ export function sampleFarm(): FarmInput {
       focus: { kind: 'workstream-wait', workStreamId: ws.id, waitId: wait.id },
       assigneeAgentId: assignee,
       assigneeName: assignee.replace(/^w-/, ''),
-      completionMode: 'pr-merge',
+      completionMode: 'reviewed-merge',
       prompt: { type: 'text', message: 'Finished and tested. Take a look before it ships?' },
     }
     return {

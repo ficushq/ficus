@@ -20,7 +20,7 @@ const preset = yaml.load(readFileSync(join(workingTreeVariant().root, 'config/wo
 /** Fresh state per run. Help never creates a stream; get cannot alias a different stream. */
 export function requesterResponder(): Responder {
   let created: { id: string; number: number; title: string; assignedReviewerIds: string[] } | undefined
-  const metadata = { workflow: { preset: 'reviewed-coding' }, policies: { completion: { mode: 'pr-merge' } } }
+  const metadata = { workflow: { preset: 'reviewed-coding' }, policies: { completion: { mode: 'reviewed-merge' } } }
   return (call) => {
     const results: string[] = []
     for (const raw of executedCommands(call.command ?? '')) {

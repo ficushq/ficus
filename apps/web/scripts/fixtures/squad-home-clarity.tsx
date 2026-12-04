@@ -78,7 +78,7 @@ const stream = (id: string, number: number, title: string, overrides: Partial<Wo
     files: [],
     response: null,
     metadata: {},
-    completionMode: 'pr-auto-merge',
+    completionMode: 'auto-merge',
     openWaits: [],
     createdAt: created,
     updatedAt: created,

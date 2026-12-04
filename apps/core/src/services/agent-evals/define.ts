@@ -58,14 +58,20 @@ export type HistoryEntry =
   | { call: { name: string; args: Record<string, unknown> }; result: ScenarioText; isError?: boolean }
 
 export type DeliveryMode =
-  'pr-merge' | 'pr-auto-merge' | 'pr-review' | 'deliverable' | 'review-approval' | 'direct-merge' | 'local-merge'
+  'reviewed-merge' | 'auto-merge' | 'pr-review' | 'deliverable' | 'review-approval' | 'direct-merge' | 'local-merge'
 
 export interface ScenarioFlow {
   workStreamId: string
   /** Short work number shown to the agent, for example 1250. */
   workNumber: number
-  /** Adds the variant's delivery instructions for this mode as the `## Workflow delivery` section. */
+  /**
+   * Adds the variant's delivery instructions for this procedure as the `## Workflow delivery`
+   * section: a flow mode, or `local-merge` for a reviewed-merge or auto-merge stream that merges
+   * locally (then `flowMode` names the flow's own mode).
+   */
   deliveryMode?: DeliveryMode
+  /** The flow's own mode when `deliveryMode` is the local merge procedure. */
+  flowMode?: 'reviewed-merge' | 'auto-merge'
   /**
    * A reviewed local merge still waiting for a person: the variant's merge review guidance (when it
    * has one) leads the delivery instructions, as Core puts it there before the merge procedure.

@@ -26,9 +26,9 @@ test('workflow warnings add the explicit opt-out of following a merge-completed 
   const none = () => []
   const flow = (completion: WorkflowDefinition['completion']) =>
     ({ ...steps(['agent']), completion }) as WorkflowDefinition
-  expect(workflowWarnings(flow({ mode: 'pr-merge' }), none)).toEqual([])
-  expect(workflowWarnings(flow({ mode: 'pr-auto-merge', followChanges: false }), none)).toEqual([
-    expect.stringContaining('completion.followChanges is false with completion mode pr-auto-merge'),
+  expect(workflowWarnings(flow({ mode: 'reviewed-merge' }), none)).toEqual([])
+  expect(workflowWarnings(flow({ mode: 'auto-merge', followChanges: false }), none)).toEqual([
+    expect.stringContaining('completion.followChanges is false with completion mode auto-merge'),
   ])
   // A partial editor draft without completion still reports decision steps only.
   expect(workflowWarnings(steps(['decision']), none)).toHaveLength(1)

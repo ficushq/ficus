@@ -64,7 +64,7 @@ function workStream(overrides: Partial<WorkStream> = {}): WorkStream {
     files: [],
     response: null,
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     createdAt: now,
     updatedAt: now,
     ...overrides,

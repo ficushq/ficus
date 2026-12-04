@@ -124,23 +124,27 @@ export const WS_PRIORITY_BADGE_COLORS: Record<WorkStreamPriority, BadgeColor> = 
 }
 
 export const WS_COMPLETION_MODE_BADGE_COLORS: Record<WorkStream['completionMode'], BadgeColor> = {
-  'pr-merge': 'accent-2',
+  'reviewed-merge': 'accent-2',
   'pr-review': 'accent-3',
-  'pr-auto-merge': 'accent-3',
+  'auto-merge': 'accent-3',
   'review-approval': 'accent-4',
   'direct-merge': 'accent-5',
-  'local-merge': 'accent-5',
   deliverable: 'neutral',
 }
 
 export const WS_COMPLETION_MODE_LABELS: Record<WorkStream['completionMode'], string> = {
-  'pr-merge': 'pr-merge',
+  'reviewed-merge': 'Reviewed merge',
   'pr-review': 'PR review',
-  'pr-auto-merge': 'PR (auto-merge)',
+  'auto-merge': 'Auto-merge',
   'review-approval': 'review-approval',
   'direct-merge': 'direct-merge',
-  'local-merge': 'Local merge',
   deliverable: 'Deliverable',
+}
+
+/** How a reviewed-merge or auto-merge stream merges, shown beside its mode. */
+export const WS_MERGE_METHOD_LABELS: Record<NonNullable<WorkStream['mergeMethod']>, string> = {
+  'pull-request': 'Pull request',
+  local: 'Local merge',
 }
 
 // --- Modal component ---
@@ -739,10 +743,13 @@ export function WorkStreamDetailModal({
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-4">
               <div>
                 <label className="text-xs font-medium text-secondary">Completion</label>
-                <div className="mt-0.5">
+                <div className="mt-0.5 flex flex-wrap gap-1.5">
                   <Badge color={WS_COMPLETION_MODE_BADGE_COLORS[workStream.completionMode]}>
                     {WS_COMPLETION_MODE_LABELS[workStream.completionMode]}
                   </Badge>
+                  {workStream.mergeMethod && (
+                    <Badge color="neutral">{WS_MERGE_METHOD_LABELS[workStream.mergeMethod]}</Badge>
+                  )}
                 </div>
               </div>
               {githubRepository && (
@@ -984,6 +991,7 @@ export function WorkStreamDetailModal({
       <WorkStreamApprovalConfirmation
         isOpen={showApprovalConfirmation}
         completionMode={workStream.completionMode}
+        mergeMethod={workStream.mergeMethod}
         completesOnApproval={reviewWait?.completesOnApproval ?? true}
         isPending={respondMutation.isPending}
         error={respondMutation.isError ? actionErrorMessage(respondMutation.error) : null}

@@ -112,21 +112,22 @@ work; a multi-step flow can assign that responsibility elsewhere.
 
 - `deliverable`: finish the requested result with evidence.
 - `review-approval`: a human approves delivery through flow finish.
-- `pr-merge`: create or reuse the PR; a human merges it.
-- `pr-auto-merge`: after required internal workflow validation/review and explicit
+- `reviewed-merge`: create or reuse the PR; a human merges it.
+- `auto-merge`: after required internal workflow validation/review and explicit
   current `allowAutoMerge=true`, enable provider-native auto-merge while external
   CI/PR approval may remain pending. If GitHub refuses only because the PR is
   already mergeable, perform the equivalent head-constrained normal merge under
   the conditions below. Never bypass protections; wait for actual merge.
 - `direct-merge`: requires explicit squad policy and verified inclusion of the
   delivered commit in the remote base branch.
-- `local-merge`: merge the branch into the local base branch with plain git,
-  never pushing and never touching a checkout with uncommitted changes; finish
-  verifies containment locally. Pull request modes resolve to it when no code
-  host is usable; follow the generated delivery instructions. A pull request
-  mode that resolved to it waits for a person to approve the exact commit before
-  the merge (pr-auto-merge only without `allowAutoMerge`); Ficus computes the
-  changes for that review, so never attach a diff.
+- Local merge: a `reviewed-merge` or `auto-merge` stream with no usable code host
+  merges locally (the stream shows `mergeMethod: local` and the delivery policy
+  line says "by local merge"). Merge the branch into the local base branch with
+  plain git, never pushing and never touching a checkout with uncommitted
+  changes; finish verifies containment locally. Follow the generated delivery
+  instructions: a person first approves the exact commit (for auto-merge, only
+  without `allowAutoMerge`); Ficus computes the changes for that review, so
+  never attach a diff.
 
 Record generic `metadata.codeHost` bindings for integration events and completion
 checks. GitHub is currently supported. Use the squad-assigned integration for
@@ -152,7 +153,7 @@ reference material only and receive no updates. A stale
 primary delivery PR without changing completion, unless `--pr ... --delivery`
 (or `--url ... --delivery`) flags it as an additional delivery pull request:
 `ficus workstream finish` then also requires that PR to be independently
-verified merged, on top of the primary PR, before `pr-merge`/`pr-auto-merge`
+verified merged, on top of the primary PR, before `reviewed-merge`/`auto-merge`
 can complete (`409 Delivery pull request <repo>#<n> must be merged before
 completion` otherwise). `--delivery` only applies to pull requests. `ficus
 workstream tracked <ws-id>` lists everything tracked, which pull requests

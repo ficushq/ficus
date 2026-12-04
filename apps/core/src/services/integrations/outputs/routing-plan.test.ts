@@ -303,7 +303,7 @@ test('query-only branch discovery requires an actual future subscription audienc
     await db.update(workStreams).set({ metadata }).where(eq(workStreams.id, streamId))
     const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, streamId))
     const state = run!.state
-    state.definition.completion = { ...state.definition.completion, mode: 'pr-merge', followChanges: false }
+    state.definition.completion = { ...state.definition.completion, mode: 'reviewed-merge', followChanges: false }
     state.definition.subscriptions = []
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, streamId))
     const event = await h.event()

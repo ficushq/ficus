@@ -15,7 +15,7 @@ function stream(id: string, dependsOn: string[] = []): WorkStream {
     status: 'queued',
     priority: 'normal',
     effectivePriority: 'normal',
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     assigneeAgentId: null,
     ownerAgentId: null,
     creatorAgentId: null,

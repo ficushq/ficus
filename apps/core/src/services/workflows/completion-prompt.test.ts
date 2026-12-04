@@ -18,7 +18,7 @@ import {
 } from '@ficus/shared'
 
 const stream = (id: string, metadata?: unknown) => ({ id, metadata })
-const run = (mode: 'pr-merge' | 'pr-auto-merge' | 'deliverable') => {
+const run = (mode: 'reviewed-merge' | 'auto-merge' | 'deliverable') => {
   const definition = createBlankWorkflow()
   definition.completion.mode = mode
   const state = createWorkflowRun(definition)
@@ -28,7 +28,7 @@ const run = (mode: 'pr-merge' | 'pr-auto-merge' | 'deliverable') => {
 
 describe('delivery binding self-check', () => {
   test('absent binding names the exact integration/repository repair', () => {
-    const check = deliveryBindingSelfCheck(stream('11111111-1111-4111-8111-111111111111'), 'pr-merge')
+    const check = deliveryBindingSelfCheck(stream('11111111-1111-4111-8111-111111111111'), 'reviewed-merge')
     expect(check).toContain('codeHost is not configured for this work stream')
     expect(check).toContain(
       `ficus workstream set-meta 11111111-1111-4111-8111-111111111111 codeHost '{"integration":"github","repository":"<owner/repo>"}'`
@@ -39,7 +39,7 @@ describe('delivery binding self-check', () => {
     const id = '22222222-2222-4222-8222-222222222222'
     const check = deliveryBindingSelfCheck(
       stream(id, { codeHost: { integration: 'github', repository: 'owner/repo' }, git: { branch: 'work/x' } }),
-      'pr-auto-merge'
+      'auto-merge'
     )
     expect(check).toContain('codeHost.changeRequest is absent')
     expect(check).toContain(
@@ -53,7 +53,7 @@ describe('delivery binding self-check', () => {
   })
 
   test('PR delivery guidance says to push the stream branch under its own name', () => {
-    for (const mode of ['pr-merge', 'pr-auto-merge'] as const) {
+    for (const mode of ['reviewed-merge', 'auto-merge'] as const) {
       const text = flowCompletionInstructions(mode)
       expect(text).toContain('Push this stream’s branch under its own name (git push -u origin <metadata.git.branch>')
       expect(text).toContain('never push it to a remote branch with another name')
@@ -65,13 +65,13 @@ describe('delivery binding self-check', () => {
     const id = '44444444-4444-4444-8444-444444444444'
     const branchless = deliveryBindingSelfCheck(
       stream(id, { codeHost: { integration: 'github', repository: 'owner/repo' } }),
-      'pr-merge'
+      'reviewed-merge'
     )
     expect(branchless).toContain('records no branch (metadata.git.branch)')
     expect(branchless).toContain('bind it manually')
     const legacy = deliveryBindingSelfCheck(
       stream(id, { github: { repo: 'owner/repo' }, git: { branch: 'work/x' } }),
-      'pr-merge'
+      'reviewed-merge'
     )
     expect(legacy).toContain(`ficus workstream set-meta ${id} github.pr '{"number":<pr-number>,"url":"<pr-url>"}'`)
   })
@@ -82,13 +82,13 @@ describe('delivery binding self-check', () => {
         stream('id-1', {
           codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { number: 7 } },
         }),
-        'pr-merge'
+        'reviewed-merge'
       )
     ).toContain('bound to owner/repo#7')
     expect(
       deliveryBindingSelfCheck(
         stream('id-2', { codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { extra: 1 } } }),
-        'pr-merge'
+        'reviewed-merge'
       )
     ).toContain('codeHost metadata is invalid')
   })
@@ -105,18 +105,18 @@ describe('delivery instructions composition', () => {
     const id = '33333333-3333-4333-8333-333333333333'
     const instructions = deliveryInstructionsForRun(
       { id, status: 'active', metadata: { codeHost: { integration: 'github', repository: 'owner/repo' } } },
-      run('pr-merge'),
+      run('reviewed-merge'),
       4
     )
-    expect(instructions).toContain('Delivery policy: pr-merge')
+    expect(instructions).toContain('Delivery policy: reviewed-merge, through a pull request.')
     expect(instructions).toContain('codeHost.changeRequest is absent')
     expect(instructions).toContain(`When the condition is met: ficus workstream finish ${id} --version 4.`)
     expect(deliveryInstructionsForRun({ id, status: 'active', metadata: {} }, run('deliverable'), 4)).not.toContain(
       'Delivery binding self-check'
     )
-    expect(deliveryInstructionsForRun({ id, status: 'done' }, run('pr-merge'), 4)).toBeUndefined()
+    expect(deliveryInstructionsForRun({ id, status: 'done' }, run('reviewed-merge'), 4)).toBeUndefined()
     expect(
-      deliveryInstructionsForRun({ id, status: 'active', pause: { reason: 'hold' } }, run('pr-merge'), 4)
+      deliveryInstructionsForRun({ id, status: 'active', pause: { reason: 'hold' } }, run('reviewed-merge'), 4)
     ).toBeUndefined()
   })
 })
@@ -135,7 +135,7 @@ describe('the delivery participant is named at completion-ready', () => {
   /** A two-step build then review flow, as the builder-reviewer preset ships it, approved by the reviewer. */
   function withReview() {
     const definition = createBlankWorkflow()
-    definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    definition.completion = { mode: 'auto-merge', followChanges: true }
     const build = definition.steps[0]!
     definition.participants.reviewer = structuredClone(definition.participants.worker!)
     build.outcomes = { completed: { next: 'review' } }
@@ -192,7 +192,7 @@ describe('the delivery participant is named at completion-ready', () => {
   })
 
   test('the opening no longer suggests delivery belongs to someone else', () => {
-    for (const mode of ['deliverable', 'review-approval', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+    for (const mode of ['deliverable', 'review-approval', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
       const text = flowCompletionInstructions(mode)
       expect(text).toContain('The flow, not an agent role, assigns delivery')
       expect(text).toContain('If that is you, delivery is your job whatever your role.')
@@ -203,7 +203,7 @@ describe('the delivery participant is named at completion-ready', () => {
 describe('auto-merge enabling versus delivery', () => {
   test('generated enabling instructions stay unavailable until all declared internal gates complete', () => {
     const definition = createBlankWorkflow()
-    definition.completion.mode = 'pr-auto-merge'
+    definition.completion.mode = 'auto-merge'
     definition.participants.reviewer = { agentTypeId: 'reviewer', session: 'fresh-per-attempt' }
     definition.steps[0]!.outcomes.completed = { next: 'review' }
     definition.steps.push(
@@ -256,7 +256,7 @@ describe('auto-merge enabling versus delivery', () => {
 
   test('Solo reaches delivery through its own evidence without inserting an independent review', () => {
     const definition = createBlankWorkflow()
-    definition.completion.mode = 'pr-auto-merge'
+    definition.completion.mode = 'auto-merge'
     const initial = createWorkflowRun(definition)
     const ready = advanceWorkflowRun(initial, {
       action: 'complete',
@@ -272,7 +272,7 @@ describe('auto-merge enabling versus delivery', () => {
   })
 
   test('internal workflow prerequisites precede enabling, not external GitHub gates', () => {
-    const instructions = flowCompletionInstructions('pr-auto-merge')
+    const instructions = flowCompletionInstructions('auto-merge')
     expect(instructions).toContain(
       'required validation, self-review, and any declared independent review or human-approval gates'
     )
@@ -288,7 +288,7 @@ describe('auto-merge enabling versus delivery', () => {
   })
 
   test('squad policy and a reviewed head do not themselves grant human or bypass authority', () => {
-    const instructions = flowCompletionInstructions('pr-auto-merge')
+    const instructions = flowCompletionInstructions('auto-merge')
     for (const text of [
       'current squad metadata.policies.allowAutoMerge',
       'explicitly true',
@@ -306,7 +306,7 @@ describe('auto-merge enabling versus delivery', () => {
   })
 
   test('all merge modes scope bypass authority to a direct human instruction and its conditions', () => {
-    for (const mode of ['pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+    for (const mode of ['reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
       const instructions = flowCompletionInstructions(mode)
       for (const text of [
         'by default, do not use --admin',
@@ -331,7 +331,7 @@ describe('auto-merge enabling versus delivery', () => {
   })
 
   test('an already-mergeable refusal permits an equivalent head-constrained merge under every condition', () => {
-    const instructions = flowCompletionInstructions('pr-auto-merge')
+    const instructions = flowCompletionInstructions('auto-merge')
     expect(instructions).toContain(ALREADY_MERGEABLE_REFUSAL_GUIDANCE)
     for (const text of [
       'GitHub refuses to enable native auto-merge when the pull request is already mergeable (merge state CLEAN)',
@@ -356,26 +356,26 @@ describe('auto-merge enabling versus delivery', () => {
     expect(instructions).not.toContain('the provider rejects auto-merge, leave the PR open')
   })
 
-  test('the already-mergeable exception belongs to pr-auto-merge only', () => {
-    for (const mode of ['pr-merge', 'direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
+  test('the already-mergeable exception belongs to auto-merge only', () => {
+    for (const mode of ['reviewed-merge', 'direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
       expect(flowCompletionInstructions(mode)).not.toContain('Already-mergeable refusal')
   })
 
   test('provider state, not a historical autoMergeRequest, proves delivery', () => {
-    const instructions = flowCompletionInstructions('pr-auto-merge')
+    const instructions = flowCompletionInstructions('auto-merge')
     expect(instructions).toContain('autoMergeRequest can be null after an immediate merge')
     expect(instructions).toContain('inspect the live merged state rather than treating null as a failed enable')
   })
 
   test('explicit other modes retain their distinct authority and delivery conditions', () => {
-    expect(flowCompletionInstructions('pr-merge')).toContain(
+    expect(flowCompletionInstructions('reviewed-merge')).toContain(
       'By default, leave merging to the human; do not merge it yourself unless'
     )
     expect(flowCompletionInstructions('direct-merge')).toContain('metadata.policies.allowDirectMerge')
     expect(flowCompletionInstructions('direct-merge')).toContain('commit is included in the remote base branch')
     expect(flowCompletionInstructions('review-approval')).toContain('A human must invoke flow finish')
     expect(flowCompletionInstructions('deliverable')).toContain('No PR, repository mutation, or additional reviewer')
-    for (const mode of ['pr-merge', 'direct-merge', 'review-approval', 'deliverable'] as const)
+    for (const mode of ['reviewed-merge', 'direct-merge', 'review-approval', 'deliverable'] as const)
       expect(flowCompletionInstructions(mode)).not.toContain('enable native auto-merge now')
   })
 })
@@ -384,7 +384,7 @@ describe('completion-ready rework and CI reading arrive with the delivery instru
   // The always-loaded squad rules keep only the invariant (never edit a completed attempt; use the
   // tracked rework action). The procedure and the CI-reading rule live here, where they are used.
   test('every mode that can change its deliverable explains tracked rework once', () => {
-    for (const mode of ['deliverable', 'review-approval', 'pr-merge', 'pr-auto-merge', 'direct-merge'] as const) {
+    for (const mode of ['deliverable', 'review-approval', 'reviewed-merge', 'auto-merge', 'direct-merge'] as const) {
       const text = flowCompletionInstructions(mode)
       expect(text.split(COMPLETION_READY_REWORK_GUIDANCE)).toHaveLength(2)
     }
@@ -399,7 +399,7 @@ describe('completion-ready rework and CI reading arrive with the delivery instru
   })
 
   test('only pull request modes explain how to read CI notifications', () => {
-    for (const mode of ['pr-merge', 'pr-auto-merge'] as const)
+    for (const mode of ['reviewed-merge', 'auto-merge'] as const)
       expect(flowCompletionInstructions(mode).split(CI_NOTIFICATION_GUIDANCE)).toHaveLength(2)
     for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review'] as const)
       expect(flowCompletionInstructions(mode)).not.toContain('Each CI notification reports one workflow run')
@@ -407,7 +407,7 @@ describe('completion-ready rework and CI reading arrive with the delivery instru
   })
 
   test('the agent reading completion-ready instructions receives the rework procedure', () => {
-    const state = run('pr-auto-merge')
+    const state = run('auto-merge')
     const text = deliveryInstructionsForRun({ id: '55555555-5555-4555-8555-555555555555', status: 'active' }, state, 3)!
     expect(text).toContain(COMPLETION_READY_REWORK_GUIDANCE)
     expect(text).toContain(CI_NOTIFICATION_GUIDANCE)
@@ -424,12 +424,12 @@ test('PR review policy keeps the reviewer available without granting merge autho
 
 describe('local merge delivery', () => {
   const id = '44444444-4444-4444-8444-444444444444'
-  const fallback = { from: 'pr-merge', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
+  const merge = { method: 'local', reason: 'no-github-connection', resolvedAt: '2026-12-02T00:00:00.000Z' }
 
   test('explains the merge procedure, its safety rules, its authority and rework, without pull requests', () => {
-    const text = flowCompletionInstructions('local-merge')
-    expect(text).toContain('Delivery policy: local-merge')
-    expect(text).toContain('local-merge never pushes')
+    const text = flowCompletionInstructions('local-merge', 'reviewed-merge')
+    expect(text).toContain('Delivery policy: reviewed-merge, by local merge.')
+    expect(text).toContain('a local merge never pushes')
     expect(text).toContain('never discard, overwrite, or desynchronize uncommitted work')
     expect(text).toContain('fetch . M:refs/heads/<base>')
     expect(text).toContain('Never use `git update-ref` or `git branch -f` on the base')
@@ -447,45 +447,77 @@ describe('local merge delivery', () => {
     expect(text).not.toContain('Merge authority: by default, do not use --admin')
   })
 
-  test('a pull request flow that resolved to local merge is told so, with local instructions only', () => {
-    const metadata = { completion: { mode: 'local-merge', localMergeFallback: fallback }, git: { branch: 'work/x' } }
-    const instructions = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)!
-    expect(instructions).toContain('This flow delivers with pr-merge, but this squad has no GitHub account connected')
-    expect(instructions).toContain('Delivery policy: local-merge')
+  test('a reviewed-merge stream that merges locally is told so, with local instructions only', () => {
+    const metadata = { completion: { mode: 'reviewed-merge', merge }, git: { branch: 'work/x' } }
+    const instructions = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('reviewed-merge'), 2)!
+    expect(instructions).toContain(
+      'This flow delivers with reviewed-merge. Because this squad has no GitHub account connected, this stream merges locally instead of through a pull request'
+    )
+    expect(instructions).toContain('Delivery policy: reviewed-merge, by local merge.')
     expect(instructions).not.toContain('Delivery binding self-check')
     expect(instructions).not.toContain('create or reuse its PR')
   })
 
   test('a pending merge review tells the delivery participant to commit and wait, never to merge yet', () => {
-    const metadata = { completion: { mode: 'local-merge', localMergeFallback: fallback }, git: { branch: 'work/x' } }
-    const pending = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
-      mergeReview: { required: true },
-    })!
+    const metadata = { completion: { mode: 'reviewed-merge', merge }, git: { branch: 'work/x' } }
+    const pending = deliveryInstructionsForRun(
+      { id, status: 'active', metadata },
+      run('reviewed-merge'),
+      2,
+      undefined,
+      {
+        mergeReview: { required: true },
+      }
+    )!
     expect(pending).toContain('Merge review pending: a person must approve')
     expect(pending).toContain('attach no diff')
     expect(pending.indexOf('Merge review pending')).toBeLessThan(pending.indexOf('Procedure: (1)'))
-    const approved = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
-      mergeReview: { required: true, approvedHeadCommit: 'a'.repeat(40), approvedByName: 'Noah' },
-    })!
+    const approved = deliveryInstructionsForRun(
+      { id, status: 'active', metadata },
+      run('reviewed-merge'),
+      2,
+      undefined,
+      {
+        mergeReview: { required: true, approvedHeadCommit: 'a'.repeat(40), approvedByName: 'Noah' },
+      }
+    )!
     expect(approved).toContain(
       `Merge review: approved for commit ${'a'.repeat(40)} by Noah. Merge exactly that commit.`
     )
     expect(approved).not.toContain('Merge review pending')
     // Neither text appears when no review is needed.
-    const none = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2, undefined, {
+    const none = deliveryInstructionsForRun({ id, status: 'active', metadata }, run('reviewed-merge'), 2, undefined, {
       mergeReview: { required: false },
     })!
     expect(none).not.toContain('Merge review')
   })
 
   test('streams without a fallback get byte-for-byte the same pull request instructions', () => {
-    const metadata = { codeHost: { integration: 'github', repository: 'owner/repo' }, completion: { mode: 'pr-merge' } }
+    const metadata = {
+      codeHost: { integration: 'github', repository: 'owner/repo' },
+      completion: { mode: 'reviewed-merge' },
+    }
     const withoutCompletion = { codeHost: metadata.codeHost }
-    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)).toBe(
-      deliveryInstructionsForRun({ id, status: 'active', metadata: withoutCompletion }, run('pr-merge'), 2)
+    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('reviewed-merge'), 2)).toBe(
+      deliveryInstructionsForRun({ id, status: 'active', metadata: withoutCompletion }, run('reviewed-merge'), 2)
     )
-    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('pr-merge'), 2)).toContain(
-      'Delivery policy: pr-merge'
+    expect(deliveryInstructionsForRun({ id, status: 'active', metadata }, run('reviewed-merge'), 2)).toContain(
+      'Delivery policy: reviewed-merge'
     )
   })
+})
+
+test('no delivery instruction text names a former delivery mode', () => {
+  for (const mode of [
+    'deliverable',
+    'pr-review',
+    'reviewed-merge',
+    'auto-merge',
+    'direct-merge',
+    'local-merge',
+    'review-approval',
+  ] as const) {
+    const text = flowCompletionInstructions(mode, mode === 'local-merge' ? 'auto-merge' : mode)
+    expect(text).not.toMatch(/\bpr-(auto-)?merge\b/)
+  }
 })

@@ -32,6 +32,7 @@ import {
 import { output, outputTable, outputError, isJsonMode, setOutputOptions } from '../output'
 import {
   WORK_STREAM_COMPLETION_MODES,
+  canonicalCompletionMode,
   WORK_STREAM_PRIORITIES,
   workStreamSlotWaitLabel,
   type WorkStreamSlotWait,
@@ -273,6 +274,12 @@ function formatInvalidCompletionModeMessage(value: string): string {
 
 function validateWorkStreamCompletionMode(value: string | undefined): WorkStreamCompletionMode | undefined {
   if (value === undefined) return undefined
+  // Former names (pr-merge, pr-auto-merge, local-merge) still work; the request carries the current one.
+  const current = canonicalCompletionMode(value)
+  if (current !== value && isWorkStreamCompletionMode(current)) {
+    console.error(`Note: completion mode '${value}' is now '${current}'.`)
+    return current
+  }
   if (!isWorkStreamCompletionMode(value)) {
     outputError(new Error(formatInvalidCompletionModeMessage(value)))
     process.exit(1)
@@ -869,7 +876,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     )
     .option(
       '--completion-mode <mode>',
-      "Completion mode: 'pr-review' (until PR merge/closure), 'pr-merge' (default), 'pr-auto-merge', 'review-approval', 'direct-merge', or 'local-merge'"
+      "Completion mode: 'pr-review' (until PR merge/closure), 'reviewed-merge' (default), 'auto-merge', 'review-approval', 'direct-merge', or 'deliverable'. Each stream merges through a pull request, or locally when its repository has no code host"
     )
     .action(async (id, options) => {
       try {

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { isAutomatedReviewGate, type AutomatedReviewGateFacts } from './automated-review-gate'
 
 const metadata = {
-  completion: { mode: 'pr-auto-merge' },
+  completion: { mode: 'auto-merge' },
   codeHost: { integration: 'github', repository: 'acme/widgets', changeRequest: { number: 7 } },
 }
 const derived: AutomatedReviewGateFacts = {
@@ -47,10 +47,10 @@ describe('isAutomatedReviewGate', () => {
     expect(isAutomatedReviewGate({ metadata }, derived, false)).toBe(false)
   })
 
-  test('false for pr-merge and direct-merge completions even while the code host works', () => {
-    expect(isAutomatedReviewGate({ metadata: { ...metadata, completion: { mode: 'pr-merge' } } }, derived, true)).toBe(
-      false
-    )
+  test('false for reviewed-merge and direct-merge completions even while the code host works', () => {
+    expect(
+      isAutomatedReviewGate({ metadata: { ...metadata, completion: { mode: 'reviewed-merge' } } }, derived, true)
+    ).toBe(false)
     expect(
       isAutomatedReviewGate({ metadata: { ...metadata, completion: { mode: 'direct-merge' } } }, derived, true)
     ).toBe(false)
@@ -58,12 +58,12 @@ describe('isAutomatedReviewGate', () => {
 
   test('requires a tracked change request; the legacy github metadata shape resolves too', () => {
     const noChangeRequest = {
-      completion: { mode: 'pr-auto-merge' },
+      completion: { mode: 'auto-merge' },
       codeHost: { integration: 'github', repository: 'acme/widgets' },
     }
     expect(isAutomatedReviewGate({ metadata: noChangeRequest }, derived, true)).toBe(false)
     const legacyGithub = {
-      completion: { mode: 'pr-auto-merge' },
+      completion: { mode: 'auto-merge' },
       github: { repo: 'acme/widgets', pr: { number: 7 } },
     }
     expect(isAutomatedReviewGate({ metadata: legacyGithub }, derived, true)).toBe(true)

@@ -411,7 +411,7 @@ describe('GET /api/actions/pending delivery gates', () => {
       })
       .where(eq(workStreams.id, stream.id))
     const definition = createBlankWorkflow()
-    definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    definition.completion = { mode: 'auto-merge', followChanges: true }
     await db.insert(workStreamFlowRuns).values({
       workStreamId: stream.id,
       activated: true,

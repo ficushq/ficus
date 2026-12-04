@@ -63,24 +63,26 @@ can perform several steps. Separate participant IDs give independent sessions
 even when they use the same agent type/model.
 
 Choose delivery separately from the participant sequence. `completion.mode` keeps
-`pr-merge`, `pr-auto-merge`, and `direct-merge`; it also supports `deliverable`,
+`reviewed-merge`, `auto-merge`, and `direct-merge`; it also supports `deliverable`,
 `review-approval`, and `pr-review` (review an existing pull request and stay on
 it until it merges or closes). Solo Coding, Reviewed Coding, Planned Coding, and Engineering with design approval
-default to `pr-merge`; their
+default to `reviewed-merge`; their
 sources can use a `set-completion` customization without duplicating the steps.
 Preserve the full squad workflow source, including `set-completion` customizations;
 explicit user or flow delivery choices override the default. Inherit the squad
 source by omitting a source at creation, or pass the full agreed source; selecting
 only a preset ID does not carry the squad's customizations.
-`pr-auto-merge` still requires the squad's explicit `allowAutoMerge` policy;
+`auto-merge` still requires the squad's explicit `allowAutoMerge` policy;
 `direct-merge` requires `allowDirectMerge`. Selecting a mode does not grant that
 authority. Do not enable those policies without the user's authorization.
-`local-merge` merges into the local base branch with plain git and needs no code
-host; pull request modes already resolve to it per stream when the squad has no
-GitHub account or the repository has no code-host remote, so do not switch a flow
-to `local-merge` only because GitHub is missing. Such a stream still gets a human
-review of the changes Ficus computes before the merge (for `pr-auto-merge`, only
-while `allowAutoMerge` is not true), and finish refuses a merge no approval covers.
+`reviewed-merge` and `auto-merge` name the outcome, not the method: each stream
+merges through a pull request, or locally with plain git when the squad has no
+GitHub account or the repository has no code-host remote, and shows which. Nothing
+needs changing for a squad without GitHub. A local merge that needs a person (always
+for `reviewed-merge`, for `auto-merge` while `allowAutoMerge` is not true) gets a
+review of the changes Ficus computes first, and finish refuses a merge no approval
+covers. The former names `pr-merge`, `pr-auto-merge` and `local-merge` still parse
+(as `reviewed-merge`, `auto-merge`, `auto-merge`); write the current names.
 For non-PR results, prefer `deliverable`; use `review-approval` when a human
 must approve final delivery.
 
@@ -291,7 +293,7 @@ definition:
       output: The committed change and its test evidence.
       outcomes:
         done: { next: finish }
-  completion: { mode: pr-merge }
+  completion: { mode: reviewed-merge }
 FICUS_FLOW
 ```
 
@@ -304,8 +306,8 @@ unblock never approves the gate; only its outcome does.
 ## Integration events
 
 For linked PR and issue updates, enable **Code hosting** in the workflow editor
-(`completion.followChanges: true`). `pr-merge` and `pr-auto-merge` flows follow
-by default when `followChanges` is omitted, so an inline `completion: { mode: pr-merge }` observes its merge; do not
+(`completion.followChanges: true`). `reviewed-merge` and `auto-merge` flows follow
+by default when `followChanges` is omitted, so an inline `completion: { mode: reviewed-merge }` observes its merge; do not
 set `followChanges: false` on them unless someone will finish the stream by hand
 after the merge (Ficus warns when you do). For other modes, set it explicitly.
 Then bind the stream's `metadata.codeHost` with

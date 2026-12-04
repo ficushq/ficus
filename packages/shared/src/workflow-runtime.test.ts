@@ -75,7 +75,7 @@ describe('workflow transition kernel', () => {
     expect(active(state)).toBe('review')
     state = complete(state, 'approved')
     expect(state.status).toBe('completion-ready')
-    expect(state.definition.completion.mode).toBe('pr-merge')
+    expect(state.definition.completion.mode).toBe('reviewed-merge')
     expect(state.completedStepIds).toEqual(['design', 'implement', 'review'])
   })
 

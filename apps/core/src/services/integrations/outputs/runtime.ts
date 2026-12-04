@@ -19,6 +19,7 @@ import {
   type IntegrationSubscription,
   type IntegrationOutputFact,
   type EventRuleDecisions,
+  STORED_MERGE_COMPLETION_MODE_NAMES,
 } from '@ficus/shared'
 import {
   db,
@@ -417,7 +418,11 @@ async function routeOutputEvent(event: Event, only?: string[]) {
           sql`${workStreamFlowRuns.state}->'definition'->'subscriptions' @> ${JSON.stringify([{ source: { integration: event.integration, output: event.fact.output, version: event.fact.version } }])}::jsonb`,
           // Mirrors workflowFollowsChanges: explicit true, or absent on a merge-completed flow.
           sql`${workStreamFlowRuns.state}->'definition'->'completion'->>'followChanges' = 'true'`,
-          sql`(${workStreamFlowRuns.state}->'definition'->'completion'->'followChanges' IS NULL AND ${workStreamFlowRuns.state}->'definition'->'completion'->>'mode' IN ('pr-merge', 'pr-auto-merge'))`
+          // Both spellings of the merge modes, so a run still stored with a former name is found.
+          sql`(${workStreamFlowRuns.state}->'definition'->'completion'->'followChanges' IS NULL AND ${workStreamFlowRuns.state}->'definition'->'completion'->>'mode' IN (${sql.join(
+            STORED_MERGE_COMPLETION_MODE_NAMES.map((mode) => sql`${mode}`),
+            sql`, `
+          )}))`
         ),
         or(
           lte(workStreamFlowRuns.createdAt, event.createdAt),

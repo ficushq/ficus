@@ -59,7 +59,7 @@ test('database delivery watch -> plugin parser -> durable cursor -> serialized a
     })
     .returning()
   const definition = createBlankWorkflow()
-  definition.completion = { mode: 'pr-merge', followChanges: true }
+  definition.completion = { mode: 'reviewed-merge', followChanges: true }
   await db.insert(workStreamFlowRuns).values({
     workStreamId: row!.id,
     activated: true,
@@ -365,7 +365,7 @@ test('a polled snapshot turning clean wakes the completion-ready delivery partic
   try {
     const definition = createBlankWorkflow()
     definition.participants.worker!.agentTypeId = agentTypeId
-    definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    definition.completion = { mode: 'auto-merge', followChanges: true }
     const id = await db.transaction(async (tx) => {
       const [stream] = await tx
         .insert(workStreams)
@@ -491,8 +491,8 @@ test('a polled snapshot turning clean wakes the completion-ready delivery partic
 })
 
 for (const state of ['MERGED', 'CLOSED'] as const)
-  test(`an inline pr-merge flow whose pull request is already ${state.toLowerCase()} ${state === 'MERGED' ? 'wakes its delivery participant once to finish' : 'is never reported merged'}`, async () => {
-    // Synthetic fixture reproducing the reported gap: an inline flow stored as completion { mode: pr-merge }
+  test(`an inline reviewed-merge flow whose pull request is already ${state.toLowerCase()} ${state === 'MERGED' ? 'wakes its delivery participant once to finish' : 'is never reported merged'}`, async () => {
+    // Synthetic fixture reproducing the reported gap: an inline flow stored as completion { mode: reviewed-merge }
     // (no followChanges), and a pull request that merged before any merge event reached the stream.
     const agentTypeId = `missed-merge-${crypto.randomUUID()}`
     await db.insert(agentTypes).values({
@@ -550,7 +550,7 @@ for (const state of ['MERGED', 'CLOSED'] as const)
     try {
       const definition = createBlankWorkflow()
       definition.participants.worker!.agentTypeId = agentTypeId
-      definition.completion = { mode: 'pr-merge' }
+      definition.completion = { mode: 'reviewed-merge' }
       const id = await db.transaction(async (tx) => {
         const [stream] = await tx
           .insert(workStreams)
@@ -587,7 +587,7 @@ for (const state of ['MERGED', 'CLOSED'] as const)
       )
       const ready = (await getFlow(id))!
       expect(ready.state.status).toBe('completion-ready')
-      expect(ready.state.definition.completion).toEqual({ mode: 'pr-merge' })
+      expect(ready.state.definition.completion).toEqual({ mode: 'reviewed-merge' })
       const participant = ready.attemptAgents['1']!
 
       // The default makes the stream a delivery watch, so the poller reads the pull request live.

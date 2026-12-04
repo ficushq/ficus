@@ -16,17 +16,17 @@ import { Badge } from './Badge'
 /** What each code-host completion mode needs before the stream can complete. */
 const MODE_REQUIREMENTS: Partial<Record<WorkStream['completionMode'], string>> = {
   'pr-review': 'It completes once the reviewed pull request is merged or closed.',
-  'pr-merge': 'It completes once its delivery pull request is merged.',
-  'pr-auto-merge': 'It completes once its delivery pull request merges automatically.',
+  'reviewed-merge': 'It completes once its delivery pull request is merged.',
+  'auto-merge': 'It completes once its delivery pull request merges automatically.',
   'direct-merge': 'It completes once its commit is merged into the base branch.',
-  'local-merge': 'It completes once its commit is merged into the local base branch.',
 }
+const LOCAL_MERGE_REQUIREMENT = 'It completes once its commit is merged into the local base branch.'
 
 /** Branch protection can block for many reasons; signed commits are only the most common surprise. */
 const PROTECTION_STEP =
   'If the rule requires signed commits, add an SSH key as a Signing Key at github.com/settings/keys and push a signed head commit. Otherwise resolve the rule on GitHub, or merge through the GitHub UI if your policy allows it.'
 
-type SetupStream = Pick<WorkStream, 'id' | 'number' | 'squadId' | 'completionMode' | 'metadata'> &
+type SetupStream = Pick<WorkStream, 'id' | 'number' | 'squadId' | 'completionMode' | 'mergeMethod' | 'metadata'> &
   WorkStreamPresentationFacts
 
 /**
@@ -40,7 +40,8 @@ export function WorkStreamDeliverySetupCallout({ stream }: { stream: SetupStream
   const explanation = stream.delivery?.explanation
   const setupReason = explanation?.setupReason
   const gates = explanation?.gates
-  const requirement = MODE_REQUIREMENTS[stream.completionMode]
+  const requirement =
+    stream.mergeMethod === 'local' ? LOCAL_MERGE_REQUIREMENT : MODE_REQUIREMENTS[stream.completionMode]
   // Server-owned: every designated delivery pull request was observed merged.
   const alreadyMerged = setupReason === 'not-following-changes' && explanation?.codeHostReason === 'merged'
 

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import {
   deliveryPullRequests,
-  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  isMergeCompletionMode,
   workStreamRef,
   type CodeHostReference,
   type WorkflowRun,
@@ -26,7 +26,7 @@ import {
 /**
  * Delivery readiness wake.
  *
- * A completion-ready `pr-auto-merge` delivery participant ends its turn while it
+ * A completion-ready `auto-merge` delivery participant ends its turn while it
  * waits for an exact-head approval and green CI, because enabling auto-merge
  * early would let GitHub's retained (stale) approvals merge a later head. When
  * code-host evidence then makes the pull request actionable, this module sends
@@ -156,7 +156,7 @@ function currentFact(current: DeliveryEvent[], field: string): unknown {
 }
 
 /**
- * Whether code-host evidence makes a completion-ready `pr-auto-merge` delivery actionable for its
+ * Whether code-host evidence makes a completion-ready `auto-merge` delivery actionable for its
  * participant: the shared classifier reports every designated pull request merge-ready
  * (`awaiting-merge`: clean, fresh, no pending or failed checks, no requested changes), each open
  * pull request has an approval submitted on its exact current head, and at least one of them does
@@ -169,7 +169,7 @@ export function deliveryMergeReadiness(
   policies?: { allowAutoMerge?: boolean }
 ): DeliveryReadiness {
   if (state.status !== 'completion-ready') return { ready: false, reason: 'not-completion-ready' }
-  if (state.definition.completion.mode !== 'pr-auto-merge') return { ready: false, reason: 'not-auto-merge' }
+  if (state.definition.completion.mode !== 'auto-merge') return { ready: false, reason: 'not-auto-merge' }
   const presentation = classifyDeliveryPresentation(state, metadata, events, policies)
   if (presentation?.kind !== 'external' || presentation.explanation?.codeHostReason !== 'awaiting-merge')
     return { ready: false, reason: 'not-merge-ready' }
@@ -227,7 +227,7 @@ export function deliveryMissedMerge(
   policies?: { allowAutoMerge?: boolean }
 ): MergedDeliveryPullRequest[] | undefined {
   if (state.status !== 'completion-ready') return undefined
-  if (!PULL_REQUEST_MERGE_COMPLETION_MODES.includes(state.definition.completion.mode)) return undefined
+  if (!isMergeCompletionMode(state.definition.completion.mode)) return undefined
   const presentation = classifyDeliveryPresentation(state, metadata, events, policies)
   if (presentation?.kind !== 'external' || presentation.explanation?.codeHostReason !== 'merged') return undefined
   const references = designatedReferences(metadata)

@@ -10,7 +10,7 @@ function stream(overrides: Partial<WorkStream> & Pick<WorkStream, 'id'>): WorkSt
     status: 'queued',
     priority: 'normal',
     effectivePriority: overrides.priority ?? 'normal',
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     assigneeAgentId: null,
     ownerAgentId: null,
     creatorAgentId: null,

@@ -1,6 +1,6 @@
 import { FLOW_START_ID } from './workflowGraph'
 import {
-  PULL_REQUEST_MERGE_COMPLETION_MODES,
+  isMergeCompletionMode,
   workflowDefinitionSchema,
   workflowParticipantSchema,
   workflowStepSchema,
@@ -265,7 +265,7 @@ export function removeWorkflowStep(definition: WorkflowDefinition, id: string) {
     delete draft.completion.changeEventsTo
     // A merge-completed flow keeps its default (following, to the delivery owner): it cannot finish
     // without observing its pull request. Other modes stop following, as before.
-    if (PULL_REQUEST_MERGE_COMPLETION_MODES.includes(draft.completion.mode)) delete draft.completion.followChanges
+    if (isMergeCompletionMode(draft.completion.mode)) delete draft.completion.followChanges
     else draft.completion.followChanges = false
   }
   if (draft.entry === id) draft.entry = onward && onward !== 'finish' ? onward : (draft.steps[0]?.id ?? '')

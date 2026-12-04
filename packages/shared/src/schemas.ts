@@ -8,6 +8,7 @@ import { workflowSourceSchema, workflowEventTriggerSchema } from './workflows'
 import { squadEventRulesSchema } from './squad-event-rules'
 import { squadLinearSettingsSchema } from './linear-settings'
 import { AGENT_STATUSES, WORK_STREAM_COMPLETION_MODES, WORK_STREAM_PRIORITIES } from './types'
+import { canonicalCompletionMode } from './completion-modes'
 import { IMAGE_ATTACHMENT_MIME_TYPES, MAX_IMAGE_ATTACHMENTS_PER_MESSAGE } from './image-attachments'
 import { reportableAssistantTaskStatusSchema } from './assistant-activity'
 import { WORK_STREAM_DEPENDENCY_CONDITIONS } from './work-stream-dependencies'
@@ -320,7 +321,11 @@ export const workStreamDependencyInputSchema = z.union([
   z.strictObject({ id: z.string().min(1), condition: workStreamDependencyConditionSchema.optional() }),
 ])
 export const workStreamPromptTypeSchema = z.enum(['text', 'select', 'multi_select'])
-export const workStreamCompletionModeSchema = z.enum(WORK_STREAM_COMPLETION_MODES)
+/** Accepts the former names pr-merge, pr-auto-merge and local-merge and reads them as reviewed-merge, auto-merge and auto-merge. */
+export const workStreamCompletionModeSchema = z.preprocess(
+  canonicalCompletionMode,
+  z.enum(WORK_STREAM_COMPLETION_MODES)
+)
 export const workStreamSourceLinkKindSchema = z.enum([
   'memory_document',
   'agent_thread',

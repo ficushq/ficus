@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import {
+  STORED_MERGE_COMPLETION_MODE_NAMES,
   resolveBranchChangeRequest,
   resolveCodeHostReference,
   type CodeHostReference,
@@ -12,8 +13,11 @@ import { integrationOutputRegistry } from './registry'
 
 const log = createLogger('delivery-pr-binding')
 
-/** Only these completion modes deliver through a change request that finish verifies. */
-const PR_COMPLETION_MODES = ['pr-merge', 'pr-auto-merge']
+/**
+ * Only the merge modes deliver through a change request that finish verifies. Matched in both
+ * spellings, so a run still stored with a former name (pr-merge, pr-auto-merge) is found.
+ */
+const PR_COMPLETION_MODES = STORED_MERGE_COMPLETION_MODE_NAMES
 
 /** The head identity a pull-request event reports about the pull request it names. */
 export interface ChangeRequestHead {

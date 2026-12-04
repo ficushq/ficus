@@ -10,6 +10,7 @@ import {
   agentTypes,
   squads,
   workStreams,
+  workStreamFlowRuns,
   inbox,
   integrationOutputEvents,
   integrationOutputDeliveries,
@@ -104,7 +105,7 @@ async function create(
 ) {
   const flow = createBlankWorkflow()
   flow.participants.worker!.agentTypeId = prefix
-  flow.completion = { mode: options.mode ?? 'pr-merge', followChanges: true }
+  flow.completion = { mode: options.mode ?? 'reviewed-merge', followChanges: true }
   return db.transaction(async (tx) => {
     const [stream] = await tx
       .insert(workStreams)
@@ -266,6 +267,20 @@ describe('binding a delivery pull request when it is observed', () => {
     const id = await create('work/opened')
     await publish(opened(pull(101, { head: 'work/opened' })))
     expect(await changeRequest(id)).toEqual({ number: 101, url: `https://github.com/${repository}/pull/101` })
+    expect(await routed(id)).toEqual(['code-host-updated'])
+  })
+
+  test('a run still stored with a former mode name binds and routes like a current one', async () => {
+    const id = await create('work/former-name')
+    // As an older Core wrote it: pr-merge, with followChanges left to its default.
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        state: sql`jsonb_set(${workStreamFlowRuns.state}, '{definition,completion}', '{"mode":"pr-merge"}'::jsonb)`,
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, id))
+    await publish(opened(pull(131, { head: 'work/former-name' })))
+    expect(await changeRequest(id)).toEqual({ number: 131, url: `https://github.com/${repository}/pull/131` })
     expect(await routed(id)).toEqual(['code-host-updated'])
   })
 

@@ -487,6 +487,10 @@ jobs:
         run: bun test ../scripts/agent-prompt-guardrails.test.ts
         working-directory: .github
 
+      - name: Validate that former delivery mode names do not come back
+        run: bun test ../scripts/delivery-mode-names.guard.test.ts
+        working-directory: .github
+
       - name: Validate integration credential guidance
         run: bun test ../scripts/integration-credential-guidance.test.ts
         working-directory: .github

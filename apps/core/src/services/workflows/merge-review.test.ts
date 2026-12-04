@@ -3,9 +3,19 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { and, eq, inArray, like } from 'drizzle-orm'
+import { and, eq, inArray, like, sql } from 'drizzle-orm'
 import { REVIEW_CHANGES_UPDATED_CODE, workflowPresetSchema, type WorkflowDefinition } from '@ficus/shared'
-import { agents, agentTypes, db, inbox, squads, workStreamReviewChanges, workStreams, workStreamWaits } from '../../db'
+import {
+  agents,
+  agentTypes,
+  db,
+  inbox,
+  squads,
+  workStreamFlowRuns,
+  workStreamReviewChanges,
+  workStreams,
+  workStreamWaits,
+} from '../../db'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser } from '../../test-utils/rbac'
@@ -135,8 +145,19 @@ async function setPolicies(policies: Record<string, unknown>) {
   await db.update(squads).set({ metadata: { policies } }).where(eq(squads.id, squadId))
 }
 
-/** A builder-reviewer stream whose pull request flow resolved to local merge, at completion-ready. */
-async function readyStream(mode: 'pr-merge' | 'pr-auto-merge' | 'local-merge' = 'pr-merge', extraGit = {}) {
+const FORMER = { 'reviewed-merge': 'pr-merge', 'auto-merge': 'pr-auto-merge', 'local-merge': 'local-merge' } as const
+
+/**
+ * A builder-reviewer stream that merges locally, at completion-ready. `stored: 'pre-rename'` writes
+ * the flow run and the stream as an older Core did: the flow's mode under its former name and the
+ * stream's completion as `local-merge` plus `localMergeFallback` (or, for a flow that selected
+ * local-merge itself, just `local-merge`).
+ */
+async function readyStream(
+  mode: 'reviewed-merge' | 'auto-merge' | 'local-merge' = 'reviewed-merge',
+  extraGit = {},
+  stored: 'current' | 'pre-rename' = 'current'
+) {
   const definition = structuredClone(flow)
   definition.completion.mode = mode
   const id = await db.transaction(async (tx) => {
@@ -145,12 +166,27 @@ async function readyStream(mode: 'pr-merge' | 'pr-auto-merge' | 'local-merge' = 
     await dispatchFlow(tx, stream!, run, [])
     return stream!.id
   })
-  const fallback = { from: mode, reason: 'no-github-connection', resolvedAt: '2026-12-03T00:00:00.000Z' }
+  const resolvedAt = '2026-12-03T00:00:00.000Z'
+  const preRename = stored === 'pre-rename' || mode === 'local-merge'
+  if (preRename)
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        state: sql`jsonb_set(${workStreamFlowRuns.state}, '{definition,completion,mode}', ${JSON.stringify(FORMER[mode])}::jsonb)`,
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, id))
   await db
     .update(workStreams)
     .set({
       metadata: {
-        completion: mode === 'local-merge' ? { mode } : { mode: 'local-merge', localMergeFallback: fallback },
+        completion: !preRename
+          ? { mode, merge: { method: 'local', reason: 'no-github-connection', resolvedAt } }
+          : mode === 'local-merge'
+            ? { mode }
+            : {
+                mode: 'local-merge',
+                localMergeFallback: { from: FORMER[mode], reason: 'no-github-connection', resolvedAt },
+              },
         git: { repository, branch: 'work/local', baseBranch: 'main', ...extraGit },
       },
     })
@@ -187,7 +223,7 @@ const wakes = (id: string) =>
 const merge = () => git('merge', '-q', '--no-edit', 'work/local')
 
 describe('the merge review opens at completion-ready', () => {
-  test('a pr-merge flow resolved to local merge opens the review with a Changes snapshot of the head', async () => {
+  test('a reviewed-merge flow resolved to local merge opens the review with a Changes snapshot of the head', async () => {
     const { id } = await readyStream()
     const wait = await deliveryWait(id)
     expect(wait?.message).toContain("ready to merge into 'main' with a local merge")
@@ -214,14 +250,14 @@ describe('the merge review opens at completion-ready', () => {
     const run = (await getFlow(id))!
     const stream = await WorkStream.mustFind(id)
     expect(classifyDeliveryPresentation(run.state, stream.metadata, [], {})).toMatchObject({ kind: 'approval' })
-    expect(classifyDeliveryPresentation(run.state, { completion: { mode: 'pr-merge' } }, [], {})?.kind).not.toBe(
+    expect(classifyDeliveryPresentation(run.state, { completion: { mode: 'reviewed-merge' } }, [], {})?.kind).not.toBe(
       'approval'
     )
   })
 
-  test('pr-auto-merge needs the review unless allowAutoMerge is explicitly true, read live', async () => {
+  test('auto-merge needs the review unless allowAutoMerge is explicitly true, read live', async () => {
     await setPolicies({ allowAutoMerge: false })
-    const { id } = await readyStream('pr-auto-merge')
+    const { id } = await readyStream('auto-merge')
     expect(await deliveryWait(id)).toBeDefined()
     // Turning the policy on clears the open review on the next dispatch.
     await setPolicies({ allowAutoMerge: true })
@@ -229,26 +265,76 @@ describe('the merge review opens at completion-ready', () => {
     expect(await deliveryWait(id)).toBeUndefined()
   })
 
-  test('pr-auto-merge with allowAutoMerge true merges and finishes without any person', async () => {
+  test('auto-merge with allowAutoMerge true merges and finishes without any person', async () => {
     await setPolicies({ allowAutoMerge: true })
-    const { id, version } = await readyStream('pr-auto-merge')
+    const { id, version } = await readyStream('auto-merge')
     expect(await deliveryWait(id)).toBeUndefined()
     await merge()
     expect((await finishFlow(id, version, legacy)).status).toBe('done')
   })
 
-  test('pr-auto-merge without the policy is refused at finish exactly like pr-merge', async () => {
-    const { id, version } = await readyStream('pr-auto-merge')
+  test('auto-merge without the policy is refused at finish exactly like reviewed-merge', async () => {
+    const { id, version } = await readyStream('auto-merge')
     expect(await deliveryWait(id)).toBeDefined()
     await merge()
     await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')
   })
 
-  test('an explicitly selected local-merge flow is unchanged: no review, finish proves the merge', async () => {
-    const { id, version } = await readyStream('local-merge')
-    expect(await deliveryWait(id)).toBeUndefined()
+  test('a flow that selected local-merge itself is now auto-merge: a review unless allowAutoMerge is true', async () => {
+    await setPolicies({ allowAutoMerge: true })
+    const allowed = await readyStream('local-merge')
+    expect(await deliveryWait(allowed.id)).toBeUndefined()
+    expect((await WorkStream.mustFind(allowed.id)).completionMode).toBe('auto-merge')
+    expect((await WorkStream.mustFind(allowed.id)).mergeMethod).toBe('local')
     await merge()
-    expect((await finishFlow(id, version, legacy)).status).toBe('done')
+    expect((await finishFlow(allowed.id, allowed.version, legacy)).status).toBe('done')
+  })
+
+  test('without the policy, a flow that selected local-merge itself waits for a person', async () => {
+    await setPolicies({ allowAutoMerge: false })
+    const { id, version } = await readyStream('local-merge')
+    expect(await deliveryWait(id)).toBeDefined()
+    await merge()
+    await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')
+  })
+})
+
+describe('a flow and stream stored with the former names behave as the current ones', () => {
+  test('pr-merge stored by an older Core: the review opens, finish refuses without an approval and for an older commit', async () => {
+    const { id, version } = await readyStream('reviewed-merge', {}, 'pre-rename')
+    expect((await getFlow(id))!.state.definition.completion.mode).toBe('pr-merge' as never)
+    const stream = await WorkStream.mustFind(id)
+    expect(stream.completionMode).toBe('reviewed-merge')
+    expect(stream.mergeMethod).toBe('local')
+    const wait = await deliveryWait(id)
+    expect(wait?.message).toContain('with a local merge')
+    await merge()
+    await expect(finishFlow(id, version, legacy)).rejects.toThrow('a person must approve the changes first')
+    const approvedOld = head
+    await approve(id, version, approvedOld)
+    const newer = await commitOnBranch('later.txt')
+    await merge()
+    await expect(finishFlow(id, (await getFlow(id))!.version, legacy)).rejects.toThrow(
+      `covers commit ${approvedOld}, but the stream's head is ${newer}`
+    )
+  })
+
+  test('pr-merge stored by an older Core finishes for the approved head', async () => {
+    const { id, version } = await readyStream('reviewed-merge', {}, 'pre-rename')
+    await approve(id, version)
+    await merge()
+    expect((await finishFlow(id, (await getFlow(id))!.version, legacy)).status).toBe('done')
+  })
+
+  test('pr-auto-merge stored by an older Core: no review with allowAutoMerge, a review without it', async () => {
+    await setPolicies({ allowAutoMerge: true })
+    const allowed = await readyStream('auto-merge', {}, 'pre-rename')
+    expect(await deliveryWait(allowed.id)).toBeUndefined()
+    await merge()
+    expect((await finishFlow(allowed.id, allowed.version, legacy)).status).toBe('done')
+    await setPolicies({ allowAutoMerge: false })
+    const { id } = await readyStream('auto-merge', {}, 'pre-rename')
+    expect(await deliveryWait(id)).toBeDefined()
   })
 })
 
@@ -269,7 +355,10 @@ describe('finish enforces the approval', () => {
     await db
       .update(workStreams)
       .set({
-        metadata: { completion: { mode: 'pr-merge' }, git: { repository, branch: 'work/local', baseBranch: 'main' } },
+        metadata: {
+          completion: { mode: 'reviewed-merge' },
+          git: { repository, branch: 'work/local', baseBranch: 'main' },
+        },
       })
       .where(eq(workStreams.id, id))
     const refusal = await finishFlow(id, version, legacy).catch((error) => error)
@@ -281,14 +370,14 @@ describe('finish enforces the approval', () => {
     expect(await deliveryWait(id)).toBeDefined()
   })
 
-  test('a converted pr-auto-merge flow that the squad lets merge itself keeps the plain instruction', async () => {
+  test('a converted auto-merge flow that the squad lets merge itself keeps the plain instruction', async () => {
     await setPolicies({ allowAutoMerge: true })
-    const { id, version } = await readyStream('pr-auto-merge')
+    const { id, version } = await readyStream('auto-merge')
     await db
       .update(workStreams)
       .set({
         metadata: {
-          completion: { mode: 'pr-auto-merge' },
+          completion: { mode: 'auto-merge' },
           git: { repository, branch: 'work/local', baseBranch: 'main' },
         },
       })
@@ -344,7 +433,7 @@ describe('finish enforces the approval', () => {
   })
 
   test('a recorded git.commit other than the approved commit is refused', async () => {
-    const { id, version } = await readyStream('pr-merge', { commit: setupCommit })
+    const { id, version } = await readyStream('reviewed-merge', { commit: setupCommit })
     await approve(id, version)
     await merge()
     const refusal = await finishFlow(id, version, legacy).catch((error) => error)

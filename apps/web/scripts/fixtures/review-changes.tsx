@@ -119,7 +119,7 @@ const stream = {
 
 function run(): WorkflowRunDetail {
   const definition = createBlankWorkflow()
-  definition.completion = { mode: 'pr-merge' }
+  definition.completion = { mode: 'reviewed-merge' }
   const state = createWorkflowRun(definition)
   Object.assign(state.attempts[0]!, {
     status: 'completed',

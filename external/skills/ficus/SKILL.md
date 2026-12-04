@@ -93,15 +93,17 @@ for rework, and waits at joins. When the graph is finished the flow is
 `ficus ws finish <id> --version <v>`. Finish checks the delivery policy
 (`completion.mode`) independently:
 
-| Mode              | Finish succeeds when                                             |
-| ----------------- | ---------------------------------------------------------------- |
-| `deliverable`     | Required work is done and blocking waits are resolved            |
-| `review-approval` | A human approved final delivery                                  |
-| `pr-review`       | The reviewed pull request has merged or closed                   |
-| `pr-merge`        | The pull request is verified merged; a human merges it           |
-| `pr-auto-merge`   | The squad allows auto-merge, and the merge is verified           |
-| `direct-merge`    | The squad allows it, and the commit is in the remote base branch |
-| `local-merge`     | The commit is merged into the local base branch (no GitHub)      |
+| Mode              | Finish succeeds when                                                            |
+| ----------------- | ------------------------------------------------------------------------------- |
+| `deliverable`     | Required work is done and blocking waits are resolved                           |
+| `review-approval` | A human approved final delivery                                                 |
+| `pr-review`       | The reviewed pull request has merged or closed                                  |
+| `reviewed-merge`  | A person approved the merge, and the merge is verified                          |
+| `auto-merge`      | The squad allows auto-merge (else as reviewed-merge), and the merge is verified |
+| `direct-merge`    | The squad allows it, and the commit is in the remote base branch                |
+
+`reviewed-merge` and `auto-merge` merge through a pull request, or locally into
+the base branch when the repository has no code host; the stream shows which.
 
 A passing review or green CI is not a merge. A stream that waits on another
 stream's pull request shows a delivery hold until that dependency merges.

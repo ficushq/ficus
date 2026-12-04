@@ -340,7 +340,7 @@ test('delivery guidance arrives on completion-ready advance/read and disappears 
     },
   ]
   flow.entry = 'approve'
-  flow.completion.mode = 'pr-merge'
+  flow.completion.mode = 'reviewed-merge'
   const [stream] = await db
     .insert(workStreams)
     .values({ squadId, title: `${prefix}-delivery` })
@@ -438,7 +438,7 @@ test('the advance response and flow output name the delivery participant and tel
   ).definition
   flow.participants.builder!.agentTypeId = profile
   flow.participants.reviewer!.agentTypeId = profile
-  flow.completion = { mode: 'pr-auto-merge', followChanges: true }
+  flow.completion = { mode: 'auto-merge', followChanges: true }
   const builder = await Agent.create({ agentTypeId: profile, squadId })
   const reviewer = await Agent.create({ agentTypeId: profile, squadId })
   await db
@@ -665,12 +665,12 @@ test('resolving a merge-completed flow warns only for an explicit followChanges:
       })
     ).json()) as { definition: WorkflowDefinition; warnings?: string[] }
   // The default is read at runtime, never written into the resolved definition.
-  const followed = await resolve({ mode: 'pr-merge' })
-  expect(followed.definition.completion).toEqual({ mode: 'pr-merge' })
+  const followed = await resolve({ mode: 'reviewed-merge' })
+  expect(followed.definition.completion).toEqual({ mode: 'reviewed-merge' })
   expect(followed.warnings).toBeUndefined()
-  const optedOut = await resolve({ mode: 'pr-merge', followChanges: false })
+  const optedOut = await resolve({ mode: 'reviewed-merge', followChanges: false })
   expect(optedOut.warnings).toEqual([
-    expect.stringContaining('completion.followChanges is false with completion mode pr-merge'),
+    expect.stringContaining('completion.followChanges is false with completion mode reviewed-merge'),
   ])
 })
 

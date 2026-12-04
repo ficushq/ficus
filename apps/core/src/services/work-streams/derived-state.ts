@@ -3,6 +3,7 @@ import {
   WORK_STREAM_WAIT_DISPLAY_PRECEDENCE,
   WORK_STREAM_WAIT_STATE,
   isWorkflowHumanGateWait,
+  mergeMethod,
   workflowReviewBlockingWaits,
   workStreamWaitDisplayType,
   selectWorkStreamPresentationState,
@@ -12,6 +13,7 @@ import {
   type WorkStreamStatus,
   type WorkStreamTerminalFailure,
   type WorkStreamWait,
+  type WorkflowCompletion,
 } from '@ficus/shared'
 import { db } from '../../db'
 import { executions } from '../../db/schema'
@@ -87,7 +89,7 @@ interface StreamShape {
   status: WorkStreamStatus
   assigneeAgentId: string | null
   agentIds: string[] | null
-  /** Read for `metadata.completion.mode`, which tells an approved merge review from review-approval. */
+  /** Read for `metadata.completion`, which tells an approved merge review (a local merge) from review-approval. */
   metadata?: unknown
 }
 
@@ -225,7 +227,13 @@ export async function computeDerivedStates(
       )
       if (approval) delivery = { ...delivery, approvalWaitId: approval.id }
       // A merge review a person already approved: the agent now merges, like any local merge.
-      else if ((stream.metadata as { completion?: { mode?: unknown } } | null)?.completion?.mode === 'local-merge')
+      else if (
+        mergeMethod(
+          (stream.metadata as { completion?: { mode?: WorkflowCompletion['mode'] } } | null)?.completion?.mode ??
+            'reviewed-merge',
+          stream.metadata
+        ) === 'local'
+      )
         delivery = undefined
     }
 

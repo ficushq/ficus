@@ -111,7 +111,7 @@ export function streamAction(
     focus: { kind: 'workstream-wait', workStreamId: w.workStreamId, waitId: w.id },
     assigneeAgentId: 'agent-1',
     assigneeName: 'Sprout',
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     prompt: { type: 'text', message: w.message ?? '' },
     ...dataExtra,
   }
@@ -175,7 +175,7 @@ export function stream(overrides: Partial<WorkStream> = {}): WorkStream {
     handoffMessage: null,
     files: [],
     metadata: {},
-    completionMode: 'pr-merge',
+    completionMode: 'reviewed-merge',
     ...overrides,
   } as WorkStream
 }

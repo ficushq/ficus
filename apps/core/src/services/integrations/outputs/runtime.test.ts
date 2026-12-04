@@ -177,9 +177,9 @@ async function create(
     codeHostTarget?: string
     tracked?: TrackedResource[]
     reviewed?: boolean
-    mode?: 'pr-auto-merge'
+    mode?: 'auto-merge'
     /** An inline merge-completed flow exactly as an agent writes it: no followChanges, no changeEventsTo. */
-    inlineMerge?: { mode: 'pr-merge' | 'pr-auto-merge'; followChanges?: false }
+    inlineMerge?: { mode: 'reviewed-merge' | 'auto-merge'; followChanges?: false }
   } = {}
 ) {
   const flow = options.reviewed
@@ -2625,7 +2625,7 @@ test('a tracked PR merge notifies but does not alter the designated delivery PR'
   )
   // The blank fixture completes on a deliverable; this stream delivers through its PR.
   const stored = (await getFlow(id))!
-  stored.state.definition.completion.mode = 'pr-merge'
+  stored.state.definition.completion.mode = 'reviewed-merge'
   const { workStreamFlowRuns } = await import('../../../db')
   await db.update(workStreamFlowRuns).set({ state: stored.state }).where(eq(workStreamFlowRuns.workStreamId, id))
   const before = await WorkStream.mustFind(id)
@@ -3180,7 +3180,7 @@ test('new delivery presentation evidence invalidates watchers once without chang
     { type: 'legacy' }
   )
   const stored = (await getFlow(id))!
-  stored.state.definition.completion.mode = 'pr-merge'
+  stored.state.definition.completion.mode = 'reviewed-merge'
   const { workStreamFlowRuns } = await import('../../../db')
   await db.update(workStreamFlowRuns).set({ state: stored.state }).where(eq(workStreamFlowRuns.workStreamId, id))
   const { eventEmitter } = await import('../../../lib/infra/event-emitter')
@@ -3799,7 +3799,7 @@ describe('delivery readiness wake', () => {
   const clean = (number: number, extra: Record<string, unknown> = {}) =>
     native('pull_request', { action: 'edited', pull_request: pull(number, { mergeable_state: 'clean', ...extra }) })
   async function completionReady(number: number) {
-    const id = await create(number, { codeHost: true, mode: 'pr-auto-merge' })
+    const id = await create(number, { codeHost: true, mode: 'auto-merge' })
     const run = (await getFlow(id))!
     await advanceFlow(
       id,
@@ -3915,7 +3915,7 @@ describe('delivery readiness wake', () => {
 })
 
 describe('inline merge-completed flows without followChanges', () => {
-  async function completionReady(number: number, inlineMerge: { mode: 'pr-merge'; followChanges?: false }) {
+  async function completionReady(number: number, inlineMerge: { mode: 'reviewed-merge'; followChanges?: false }) {
     const id = await create(number, { codeHost: true, inlineMerge })
     const run = (await getFlow(id))!
     expect(run.state.definition.completion).toEqual(inlineMerge)
@@ -3930,7 +3930,7 @@ describe('inline merge-completed flows without followChanges', () => {
   }
 
   test('subscribe to the delivery pull request, route its merge to the delivery participant, and finish', async () => {
-    const id = await completionReady(906, { mode: 'pr-merge' })
+    const id = await completionReady(906, { mode: 'reviewed-merge' })
     // The stored definition never gained the field, yet the stream follows its pull request.
     expect((await listTrackedResources(id)).subscriptions).toBe('active')
     await publish(fact(906, { output: 'pull_request.merged' }))
@@ -3955,7 +3955,7 @@ describe('inline merge-completed flows without followChanges', () => {
   })
 
   test('an explicit followChanges: false does not follow or receive the merge', async () => {
-    const id = await completionReady(907, { mode: 'pr-merge', followChanges: false })
+    const id = await completionReady(907, { mode: 'reviewed-merge', followChanges: false })
     expect((await listTrackedResources(id)).subscriptions).toBe('not-following')
     await publish(fact(907, { output: 'pull_request.merged' }))
     expect(await deliveries(id)).toEqual([])

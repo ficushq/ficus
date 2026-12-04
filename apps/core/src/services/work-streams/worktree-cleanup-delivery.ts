@@ -32,7 +32,7 @@ export async function verifyWorktreeCleanupDelivery(
   if (!head || !/^[a-f0-9]{40}$/.test(head)) refuse('No authoritative delivered head was captured; retain the worktree')
   if (input.mode === 'local-merge') return verifyLocalMergeCleanup(input, head!, exec, refuse)
   const binding = registry.resolve(input.metadata)
-  if (!binding || !['pr-merge', 'pr-auto-merge', 'direct-merge'].includes(input.mode))
+  if (!binding || !['reviewed-merge', 'auto-merge', 'direct-merge'].includes(input.mode))
     refuse('Cleanup requires independently verified code-host delivery')
   const { reference, adapter } = binding!
   const git = input.metadata.git as Record<string, unknown> | undefined

@@ -241,7 +241,10 @@ export async function assembleScenarioPrompt(
                     variant,
                     src('services/workflows/completion-prompt.ts')
                   )
-                  const instructions = prompts.flowCompletionInstructions(scenario.flow!.deliveryMode!)
+                  const instructions = prompts.flowCompletionInstructions(
+                    scenario.flow!.deliveryMode!,
+                    scenario.flow!.flowMode ?? scenario.flow!.deliveryMode!
+                  )
                   // A baseline without the merge review has no such guidance and shows the plain procedure.
                   const review = scenario.flow!.mergeReviewPending
                     ? (prompts as { LOCAL_MERGE_REVIEW_GUIDANCE?: string }).LOCAL_MERGE_REVIEW_GUIDANCE

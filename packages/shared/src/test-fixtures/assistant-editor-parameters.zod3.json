@@ -1970,8 +1970,8 @@
                       "enum": [
                         "deliverable",
                         "pr-review",
-                        "pr-merge",
-                        "pr-auto-merge",
+                        "reviewed-merge",
+                        "auto-merge",
                         "direct-merge",
                         "local-merge",
                         "review-approval"

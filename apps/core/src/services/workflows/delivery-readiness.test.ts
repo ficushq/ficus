@@ -14,7 +14,7 @@ import { sourceReviewFacts, type DeliveryEvent } from './delivery-state'
 const metadata = { codeHost: { integration: 'github', repository: 'acme/repo', changeRequest: { number: 42 } } }
 const HEAD = 'a'.repeat(40)
 const OLD = 'b'.repeat(40)
-const run = (mode = 'pr-auto-merge', status: WorkflowRun['status'] = 'completion-ready') =>
+const run = (mode = 'auto-merge', status: WorkflowRun['status'] = 'completion-ready') =>
   ({ status, definition: { completion: { mode, followChanges: true } } }) as WorkflowRun
 const fresh = new Date().toISOString()
 const at = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString()
@@ -196,7 +196,7 @@ describe('delivery merge readiness', () => {
     })
     const failed = event('pull_request.ci_completed', { state: 'failure', ci: { workflowId: 'lint' } }, HEAD, at(0))
     expect(deliveryMergeReadiness(run(), metadata, [approval(), greenCi(), clean(), failed]).ready).toBe(false)
-    expect(deliveryMergeReadiness(run('pr-auto-merge', 'running'), metadata, [approval(), clean()])).toEqual({
+    expect(deliveryMergeReadiness(run('auto-merge', 'running'), metadata, [approval(), clean()])).toEqual({
       ready: false,
       reason: 'not-completion-ready',
     })
@@ -204,8 +204,8 @@ describe('delivery merge readiness', () => {
     expect(
       deliveryMergeReadiness(run(), metadata, [approval(), greenCi(), clean()], { allowAutoMerge: false })
     ).toEqual({ ready: false, reason: 'not-merge-ready' })
-    // A human merges pr-merge deliveries; the participant waits for the merged event as today.
-    expect(deliveryMergeReadiness(run('pr-merge'), metadata, [approval(), greenCi(), clean()])).toEqual({
+    // A human merges reviewed-merge deliveries; the participant waits for the merged event as today.
+    expect(deliveryMergeReadiness(run('reviewed-merge'), metadata, [approval(), greenCi(), clean()])).toEqual({
       ready: false,
       reason: 'not-auto-merge',
     })
@@ -283,16 +283,16 @@ describe('delivery readiness wake', () => {
 
 describe('missed merge reconciliation', () => {
   /** An inline merge-completed flow stored without followChanges, as written before the default. */
-  const inline = (mode = 'pr-merge', status: WorkflowRun['status'] = 'completion-ready') =>
+  const inline = (mode = 'reviewed-merge', status: WorkflowRun['status'] = 'completion-ready') =>
     ({ status, definition: { completion: { mode } } }) as WorkflowRun
   /** The delivery poller's live snapshot: the only evidence when no merge event was routed. */
   const polled = (state: string) => event('pull_request.snapshot', { pullRequestState: state }, HEAD, at(1))
   const pr = { repository: 'acme/repo', number: 42, url: 'https://github.com/acme/repo/pull/42' }
 
-  test('a merge known only from the poller is reported for pr-merge and pr-auto-merge', () => {
+  test('a merge known only from the poller is reported for reviewed-merge and auto-merge', () => {
     expect(deliveryMissedMerge(inline(), metadata, [polled('merged')])).toEqual([pr])
-    expect(deliveryMissedMerge(inline('pr-auto-merge'), metadata, [polled('merged')])).toEqual([pr])
-    expect(deliveryMissedMerge(run('pr-merge'), metadata, [polled('merged')])).toEqual([pr])
+    expect(deliveryMissedMerge(inline('auto-merge'), metadata, [polled('merged')])).toEqual([pr])
+    expect(deliveryMissedMerge(run('reviewed-merge'), metadata, [polled('merged')])).toEqual([pr])
   })
 
   test('a closed-unmerged or open pull request is never reported merged', () => {
@@ -307,7 +307,7 @@ describe('missed merge reconciliation', () => {
   })
 
   test('only completion-ready merge-completed flows qualify', () => {
-    expect(deliveryMissedMerge(inline('pr-merge', 'running'), metadata, [polled('merged')])).toBeUndefined()
+    expect(deliveryMissedMerge(inline('reviewed-merge', 'running'), metadata, [polled('merged')])).toBeUndefined()
     expect(deliveryMissedMerge(inline('pr-review'), metadata, [polled('merged')])).toBeUndefined()
     expect(deliveryMissedMerge(inline('deliverable'), metadata, [polled('merged')])).toBeUndefined()
   })

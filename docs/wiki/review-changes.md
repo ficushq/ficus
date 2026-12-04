@@ -42,13 +42,13 @@ A stream has a repository when its ownership receipt names one, or, for a stream
 
 `localMergeNeedsReview` in `packages/shared/src/local-merge.ts` is the one rule:
 
-- a `pr-merge` flow that resolved to local merge always needs the review;
-- a `pr-auto-merge` flow that resolved to local merge needs it unless the squad's `metadata.policies.allowAutoMerge` is explicitly `true`, read live at dispatch and at finish;
-- a flow that selects `local-merge` explicitly, and every other mode, is unchanged.
+- a `reviewed-merge` stream that merges locally always needs the review;
+- an `auto-merge` stream that merges locally needs it unless the squad's `metadata.policies.allowAutoMerge` is explicitly `true`, read live at dispatch and at finish (`mergeRequiresPerson` states this policy once);
+- every other mode is unchanged. A flow that used to select `local-merge` is now `auto-merge` (see [Workflows: former names](workflows.md#former-names)).
 
 **Opening.** At completion-ready, while no current approval exists, Core opens the delivery approval wait with "This work is ready to merge into `<base>` with a local merge" and computes its Changes snapshot. The delivery instructions tell the delivering agent to commit, attach no diff and end its turn without merging. The Action Center marks it `mergeReview` ("review before merge"); Farm shows it read-only with a link to the web review.
 
-**Once opened, only a person closes it.** Binding a pull request in `codeHost` after the review opened turns the stream back into pull request delivery, but the review stays open and finish still needs an approval, now of the pull request's head: metadata alone cannot remove a review (except for a `pr-auto-merge` flow once the squad allows auto-merge).
+**Once opened, only a person closes it.** Binding a pull request in `codeHost` after the review opened turns the stream back into pull request delivery, but the review stays open and finish still needs an approval, now of the pull request's head: metadata alone cannot remove a review (except for an `auto-merge` flow once the squad allows auto-merge).
 
 **Deciding.** The review screen shows the delivering attempt's handoff, the Changes tab and the attempt's files. Approving needs a person who may decide an approval gate limited to assigned reviewers (review permission, an assigned reviewer when the stream has any, with the owner or admin fallback). The approve command carries the run version and the head commit on screen; Core refuses a head other than the snapshot's (`REVIEW_CHANGES_UPDATED`), confirms the live head in the squad runtime (failing closed when it cannot be read), records the approval on the snapshot, closes the wait as approved and wakes the delivery participant once with the exact commit to merge. The run version does not change. When the Changes tab could not compute the diff, the screen asks the person to confirm they are approving the commit without seeing it. Request changes is the existing `rework` action, which returns the work to the delivering step and supersedes any approval; the next completion opens a new review.
 

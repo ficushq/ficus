@@ -1,0 +1,15 @@
+-- Delivery modes are named for their outcome: pr-merge becomes reviewed-merge and pr-auto-merge becomes
+-- auto-merge in every stored flow (definitions, customizations, preset templates and held-back merge bases,
+-- squad metadata, schedules, flow runs and their recorded commands, and editor drafts). A stream that merges
+-- locally keeps its flow's mode in completion.mode, with the record at completion.merge = { method: 'local',
+-- reason, resolvedAt } instead of completion.mode = 'local-merge' plus completion.localMergeFallback. A flow
+-- that selected local-merge itself becomes auto-merge (a decision by the product owner): its streams keep
+-- merging locally until a code host is bound, and need a person's review unless allowAutoMerge is true.
+-- The rewrite is TypeScript (src/db/delivery-mode-rename-backfill.ts, which lists the tables and columns): the
+-- migrator runs it just before the statement below, inside this migration's transaction. It pages by key,
+-- reads only rows that contain a former name, writes only changed values, touches no timestamp, and finds
+-- nothing on a second run. Workflow revisions are unchanged for the renamed modes (catalog hashes them in
+-- their pr- spelling); a workflow converted from local-merge gets a new revision, because its definition changed.
+-- Rollback: the previous release does not read reviewed-merge or auto-merge (its finish would verify no merge),
+-- so this release must be rolled forward, not back, unless the former names are restored first.
+SELECT 'delivery modes use outcome names' AS "0280_delivery_mode_names";

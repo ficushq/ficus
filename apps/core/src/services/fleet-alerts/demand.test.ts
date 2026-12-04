@@ -282,7 +282,7 @@ describe('actionable squad demand', () => {
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, id))
     expect((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count).toBe(1)
     state.status = 'completion-ready'
-    state.definition.completion = { mode: 'pr-auto-merge', followChanges: true }
+    state.definition.completion = { mode: 'auto-merge', followChanges: true }
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, id))
     expect((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count).toBe(1)
     await db
