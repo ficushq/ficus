@@ -18,8 +18,8 @@ import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
  *
  * Gemini 4 Argon: the same introductory 2 / 10 / 0.10 price also ended on 2026-11-30, and Google
  * lists 4 / 20 / 0.20 from 2026-12-01 on both pages, batch at half. OpenCode Console, OpenCode Go,
- * OpenRouter, Radius and Vercel AI Gateway publish that price for Argon too. GitHub Copilot has not
- * published a price after its promotion yet, so its Argon entry stays at the catalog price.
+ * OpenRouter, Radius and Vercel AI Gateway publish that price for Argon too, and GitHub Copilot
+ * publishes 4 / 20 / 0.20 for Argon with no promotion note (checked 2026-12-05).
  */
 
 const lookupCatalog: ModelLookup = (provider, model) =>
@@ -56,6 +56,7 @@ const argonIds = [
   ['google', 'gemini-4-argon', argon],
   ['google-vertex', 'gemini-4-argon', argon],
   ['openrouter', 'google/gemini-4-argon', argon],
+  ['github-copilot', 'gemini-4-argon', argon],
   ['openrouter', 'google/gemini-4-argon:batch', argonBatch],
   ['opencode', 'gemini-4-argon', argon],
   ['opencode-go', 'gemini-4-argon', argon],
@@ -150,11 +151,12 @@ describe('Gemini 4 Argon list price', () => {
     expect(lookupCatalog('google', 'gemini-4-argon')?.cost.cacheWrite).toBe(0)
   })
 
-  test('GitHub Copilot keeps the catalog price until it publishes a post-promotion price', () => {
+  test("GitHub Copilot uses its published post-promotion price, not the catalog's 2 / 10 / 0.10", () => {
     expect(lookupCatalog('github-copilot', 'gemini-4-argon')?.cost).toMatchObject({
-      input: 2,
-      output: 10,
-      cacheRead: 0.1,
+      input: 4,
+      output: 20,
+      cacheRead: 0.2,
+      cacheWrite: 0,
     })
   })
 
