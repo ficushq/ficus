@@ -59,10 +59,10 @@ index cf5c45f435e643c5487c90509ce8938fc1bbec18..a4edeaf0be53fef1c0bc76a4ad3f4257
      // Qwen Token Plan: the per-plan variable first, then the region variable both plans used to share.
      const envMap = {
 diff --git a/dist/model-catalog.js b/dist/model-catalog.js
-index 4f60fc355a4df8441975357168b92de11427e141..a5430273e41d9988d85060595661f3b95b79eedc 100644
+index 4f60fc355a4df8441975357168b92de11427e141..5ed3db1ba44406e3a3e9945520fddf57c6b3dfde 100644
 --- a/dist/model-catalog.js
 +++ b/dist/model-catalog.js
-@@ -4,8 +4,60 @@ function flattenModelCatalog(groups, type) {
+@@ -4,8 +4,62 @@ function flattenModelCatalog(groups, type) {
          .filter((model) => model.type === type)
          .map((model) => [model.id, model]));
  }
@@ -75,7 +75,8 @@ index 4f60fc355a4df8441975357168b92de11427e141..a5430273e41d9988d85060595661f3b9
 +// as the catalog has them. Gateway entries follow each gateway's own published price; on
 +// 2026-12-01 GitHub Copilot, OpenCode Console, OpenRouter and Vercel AI Gateway list Google's
 +// price for Carbon, and OpenCode Console, OpenCode Go, OpenRouter, Radius and Vercel AI Gateway
-+// list it for Argon. GitHub Copilot has not published an Argon price after its promotion yet.
++// list it for Argon. GitHub Copilot published the same Argon price after its promotion ended
++// (checked 2026-12-05).
 +const FICUS_CHAT_PRICE_CORRECTIONS = {
 +    google: {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
@@ -93,6 +94,7 @@ index 4f60fc355a4df8441975357168b92de11427e141..a5430273e41d9988d85060595661f3b9
 +    },
 +    "github-copilot": {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
++        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
 +    },
 +    opencode: {
 +        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
