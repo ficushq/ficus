@@ -659,6 +659,52 @@ describe('flow lifecycle and authority', () => {
       stop.mockRestore()
     }
   })
+  test('canceling settles the running attempt in the cancel transaction, and reopening starts cleanly from it', async () => {
+    const id = await create()
+    await advance(id, 'completed')
+    const before = (await getFlow(id))!
+    expect(before.state.activeAttemptId).toBe(2)
+    const [assignment] = (await messages(id)).filter((message) => message.recipientId === before.attemptAgents['2'])
+    expect(await isCurrentFlowMessage(assignment!)).toBe(true)
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const stream = await WorkStream.mustFind(id)
+      await stream.cancel()
+      expect(stream.status).toBe('canceled')
+      const canceled = (await getFlow(id))!
+      expect(canceled.state.attempts.map((attempt) => [attempt.stepId, attempt.status])).toEqual([
+        ['build', 'completed'],
+        ['review', 'canceled'],
+      ])
+      expect(activeWorkflowAttempts(canceled.state)).toEqual([])
+      expect(canceled.state.activeAttemptId).toBeNull()
+      expect(canceled.state.pendingStarts).toEqual([])
+      expect(canceled.state.version).toBe(before.version + 1)
+      expect(canceled.version).toBe(canceled.state.version)
+      expect(await isCurrentFlowMessage(assignment!)).toBe(false)
+      // A repeated cancel is a no-op on the settled flow.
+      await (await WorkStream.mustFind(id)).cancel()
+      expect((await getFlow(id))!.version).toBe(canceled.version)
+
+      await (await WorkStream.mustFind(id)).reopen()
+      await ensureFlowDispatch(id)
+      const reopened = (await getFlow(id))!
+      expect(reopened.state.status).toBe('running')
+      expect(reopened.state.attempts.map((attempt) => [attempt.stepId, attempt.status])).toEqual([
+        ['build', 'completed'],
+        ['review', 'canceled'],
+        ['build', 'running'],
+      ])
+      expect(reopened.state.activeAttemptId).toBe(3)
+      expect(reopened.state.attempts[2]!.freshSession).toBe(true)
+      expect(reopened.state.version).toBe(canceled.version + 1)
+      expect(reopened.attemptAgents['3']).toBeDefined()
+      expect(reopened.attemptAgents['3']).not.toBe(before.attemptAgents['1'])
+      expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(reopened.attemptAgents['3']!)
+    } finally {
+      stop.mockRestore()
+    }
+  })
 })
 
 test('saved schedule definitions create only the active participant when triggered', async () => {

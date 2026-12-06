@@ -43,6 +43,7 @@ import {
   type WorkflowOutcomeBinding,
   advanceWorkflowRun,
   reopenWorkflowRun,
+  cancelWorkflowRun,
   createWorkflowRun,
   workflowCommandSchema,
   type WorkflowCommand,
@@ -1779,6 +1780,18 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
     activeWorkflowAttempts(run.state).some((attempt) => attempt.id === metadata.attemptId) &&
     run.attemptAgents[String(metadata.attemptId)] === message.recipientId
   )
+}
+
+/** Settle the flow's live attempts in the transaction that cancels the stream; a no-op when nothing is live. */
+export async function cancelFlow(tx: DbTx, id: string) {
+  const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id)).for('update')
+  if (!run?.activated) return
+  const state = cancelWorkflowRun(run.state)
+  if (!state) return
+  await tx
+    .update(workStreamFlowRuns)
+    .set({ state, version: state.version, updatedAt: new Date() })
+    .where(eq(workStreamFlowRuns.workStreamId, id))
 }
 
 export async function reopenFlow(tx: DbTx, id: string) {

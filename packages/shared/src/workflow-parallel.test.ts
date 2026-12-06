@@ -6,6 +6,7 @@ import {
   createWorkflowRun,
   advanceWorkflowRun,
   reopenWorkflowRun,
+  cancelWorkflowRun,
   type WorkflowRun,
 } from './workflow-runtime'
 
@@ -69,6 +70,45 @@ test('concurrency queues branch starts without allocating attempts until capacit
   expect(activeWorkflowAttempts(run)[0]!.sourceAttemptIds).toEqual([1])
   run = complete(run, 'qa')
   expect(active(run)).toEqual(['deliver'])
+})
+test('canceling settles running branches, queued starts and open joins; reopen starts a fresh pass', () => {
+  const flow = definition()
+  flow.limits.maxParallelAttempts = 1
+  const run = complete(createWorkflowRun(flow), 'execute')
+  expect(active(run)).toEqual(['security'])
+  expect(run.pendingStarts!.map((entry) => entry.stepId)).toEqual(['qa'])
+
+  const canceled = cancelWorkflowRun(run)!
+  expect(run.attempts[1]!.status).toBe('running')
+  expect(canceled.attempts.map((entry) => [entry.stepId, entry.status])).toEqual([
+    ['execute', 'completed'],
+    ['security', 'canceled'],
+  ])
+  expect(active(canceled)).toEqual([])
+  expect(canceled.activeAttemptId).toBeNull()
+  expect(canceled.pendingStarts).toEqual([])
+  expect(canceled.joins![0]!.status).toBe('canceled')
+  expect(canceled.version).toBe(run.version + 1)
+  expect(canceled.status).toBe(run.status)
+  expect(canceled.completedStepIds).toEqual(run.completedStepIds)
+  expect(canceled.attempts[0]).toEqual(run.attempts[0]!)
+  expect(cancelWorkflowRun(canceled)).toBeNull()
+
+  const reopened = reopenWorkflowRun(canceled)
+  expect(active(reopened)).toEqual(['execute'])
+  expect(reopened.activeAttemptId).toBe(3)
+  expect(reopened.attempts.at(-1)!.freshSession).toBe(true)
+  expect(reopened.attemptEpoch).toBe(2)
+  expect(reopened.pendingStarts).toEqual([])
+  expect(reopened.version).toBe(canceled.version + 1)
+})
+test('canceling a flow with nothing live changes nothing', () => {
+  let run = complete(createWorkflowRun(definition()), 'execute')
+  run = complete(run, 'security')
+  run = complete(run, 'qa')
+  run = complete(run, 'deliver')
+  expect(run.status).toBe('completion-ready')
+  expect(cancelWorkflowRun(run)).toBeNull()
 })
 test('branch-local rework cannot be resolved by its sibling; prior reviews stay recorded', () => {
   let run = complete(createWorkflowRun(definition()), 'execute')

@@ -1174,6 +1174,28 @@ export function validateWorkflowDecisionBrief(run: WorkflowRun, command: Workflo
   return targets
 }
 
+/**
+ * Canceling the stream settles the live part of its flow so no reader mistakes it for work in progress:
+ * running attempts become canceled, open joins close and queued starts are dropped. Completed results,
+ * return obligations and the run status stay as recorded; reopen starts the next pass from here.
+ * Returns null when nothing is live, so callers write only a real change.
+ */
+export function cancelWorkflowRun(previous: WorkflowRun): WorkflowRun | null {
+  const live =
+    activeWorkflowAttempts(previous).length > 0 ||
+    (previous.pendingStarts?.length ?? 0) > 0 ||
+    (previous.joins ?? []).some((join) => join.status === 'open') ||
+    previous.activeAttemptId !== null
+  if (!live) return null
+  const state = structuredClone(previous)
+  for (const active of activeWorkflowAttempts(state)) active.status = 'canceled'
+  for (const join of state.joins ?? []) if (join.status === 'open') join.status = 'canceled'
+  state.pendingStarts = []
+  state.activeAttemptId = null
+  state.version++
+  return state
+}
+
 /** Explicit reopen keeps the audit trail but starts a new bounded pass through the flow. */
 export function reopenWorkflowRun(previous: WorkflowRun): WorkflowRun {
   const state = structuredClone(previous)
