@@ -478,34 +478,55 @@ for (const association of ['assignee', 'crew', 'binding', 'origin'] as const) {
   })
 }
 
+async function unsettledFlow(workStreamId: string, unsettled: 'attempt' | 'pending-start') {
+  const { definition } = workflowPresetSchema.parse(
+    Bun.YAML.parse(await Bun.file(new URL('../../../../../config/workflows/solo-coding.yaml', import.meta.url)).text())
+  )
+  const source = resolveWorkflow({ kind: 'inline', definition })
+  const state = createWorkflowRun(definition)
+  if (unsettled === 'pending-start') {
+    state.attempts[0]!.status = 'canceled'
+    state.activeAttemptId = null
+    state.pendingStarts = [{ stepId: 'implement' }]
+  }
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId,
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'a'.repeat(64),
+    source,
+    state,
+    createdBy: 'fixture',
+  })
+  return state
+}
+
 for (const unsettled of ['attempt', 'pending-start'] as const) {
-  test(`terminal dependent with an unsettled ${unsettled} retains protection`, async () => {
-    const other = await dependent('canceled')
-    const { definition } = workflowPresetSchema.parse(
-      Bun.YAML.parse(
-        await Bun.file(new URL('../../../../../config/workflows/solo-coding.yaml', import.meta.url)).text()
-      )
-    )
-    const source = resolveWorkflow({ kind: 'inline', definition })
-    const state = createWorkflowRun(definition)
-    if (unsettled === 'pending-start') {
-      state.attempts[0]!.status = 'canceled'
-      state.activeAttemptId = null
-      state.pendingStarts = [{ stepId: 'implement' }]
-    }
-    await db.insert(workStreamFlowRuns).values({
-      workStreamId: other.id,
-      createRequestId: crypto.randomUUID(),
-      createRequestHash: 'a'.repeat(64),
-      source,
-      state,
-      createdBy: 'fixture',
-    })
+  test(`done dependent with an unsettled ${unsettled} retains protection`, async () => {
+    const other = await dependent('done')
+    const state = await unsettledFlow(other.id, unsettled)
     expect(await claim()).toBeNull()
     state.attempts[0]!.status = 'canceled'
     state.activeAttemptId = null
     state.pendingStarts = []
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, other.id))
+    expect(await claim()).not.toBeNull()
+  })
+
+  // Cancel leaves flow attempts as they were, so this state never settles on its own.
+  test(`canceled dependent with a leftover ${unsettled} releases protection; its live execution still holds it`, async () => {
+    const other = await dependent('canceled')
+    await unsettledFlow(other.id, unsettled)
+    await db.update(workStreams).set({ agentIds: [] }).where(eq(workStreams.id, streamId))
+    const [execution] = await db
+      .insert(executions)
+      .values({
+        agentId,
+        status: 'running',
+        flowContext: { workStreamId: other.id, attemptId: 1, stepId: 'implement' },
+      })
+      .returning()
+    expect(await claim()).toBeNull()
+    await db.update(executions).set({ status: 'stopped' }).where(eq(executions.id, execution.id))
     expect(await claim()).not.toBeNull()
   })
 }
