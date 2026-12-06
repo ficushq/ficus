@@ -154,14 +154,16 @@ function recoveryRef(target: RecoveryTarget): string | null {
 export const githubCodeHostingAdapter: CodeHostingAdapter = {
   integration: 'github',
   validateRepository,
-  async changeRequest(reference, squadId) {
+  async changeRequest(reference, squadId, options = {}) {
     if (!reference.changeRequest) return null
     const pr = await githubApiGet<{
       merged: boolean
       state: string
       base: { ref: string }
       head: { ref: string; sha?: string }
-    }>(`/repos/${reference.repository}/pulls/${reference.changeRequest.number}`, squadId, reference.connectionId)
+    }>(`/repos/${reference.repository}/pulls/${reference.changeRequest.number}`, squadId, reference.connectionId, {
+      distinguishUnavailable: options.distinguishUnavailable === true,
+    })
     return pr
       ? {
           merged: pr.merged,
@@ -182,11 +184,12 @@ export const githubCodeHostingAdapter: CodeHostingAdapter = {
     )
     return pulls === null ? null : branchChangeRequests(pulls)
   },
-  async containsCommit(reference, squadId, base, commit) {
+  async containsCommit(reference, squadId, base, commit, options = {}) {
     const comparison = await githubApiGet<{ status: string }>(
       `/repos/${reference.repository}/compare/${encodeURIComponent(base)}...${commit}`,
       squadId,
-      reference.connectionId
+      reference.connectionId,
+      { distinguishUnavailable: options.distinguishUnavailable === true }
     )
     return !!comparison && ['identical', 'behind'].includes(comparison.status)
   },
@@ -198,7 +201,8 @@ export const githubCodeHostingAdapter: CodeHostingAdapter = {
     const found = await githubApiGet<{ ref?: unknown; object?: { sha?: unknown; type?: unknown } }>(
       `/repos/${reference.repository}/git/ref/${ref.split('/').map(encodeURIComponent).join('/')}`,
       squadId,
-      reference.connectionId
+      reference.connectionId,
+      { distinguishUnavailable: true }
     )
     const sha = found?.object?.sha
     return !Array.isArray(found) &&

@@ -16,12 +16,22 @@ import { subscriptionTargetsResource, trackedResourceRegistry } from '../tracked
 /** An exact code-host reference that keeps a delivered commit recoverable after local removal. */
 export type RecoveryTarget = { changeRequest: number } | { branch: string }
 
+export interface CodeHostReadOptions {
+  /**
+   * Throw when the code host could not answer (no usable credential, network, rate limit, 5xx),
+   * so null means only that the provider explicitly reported the resource missing or unreadable.
+   * The thrown error carries a short sanitized `reason` code such as `http_502`.
+   */
+  distinguishUnavailable?: boolean
+}
+
 export interface CodeHostingAdapter {
   integration: string
   validateRepository(repository: string): boolean
   changeRequest(
     reference: CodeHostReference,
-    squadId: string
+    squadId: string,
+    options?: CodeHostReadOptions
   ): Promise<{ merged: boolean; closed?: boolean; headBranch: string; baseBranch: string; headSha?: string } | null>
   /**
    * The pull requests a provider reports for one head branch (`state=all`). The GitHub filter is
@@ -33,11 +43,19 @@ export interface CodeHostingAdapter {
     squadId: string,
     headBranch: string
   ): Promise<BranchChangeRequestCandidate[] | null>
-  containsCommit(reference: CodeHostReference, squadId: string, base: string, commit: string): Promise<boolean>
+  containsCommit(
+    reference: CodeHostReference,
+    squadId: string,
+    base: string,
+    commit: string,
+    options?: CodeHostReadOptions
+  ): Promise<boolean>
   /**
    * The commit the code host currently advertises for one exact recovery reference (a change
    * request's head ref, or a branch), read with the squad's connection so private repositories
-   * work without git credentials in the sandbox. Null when the reference is unavailable.
+   * work without git credentials in the sandbox. Null when the code host explicitly reports the
+   * reference missing, unreadable or not a commit; throws, with a sanitized `reason` code, when the
+   * code host could not answer at all, so a transient failure is never mistaken for a missing ref.
    */
   recoveryHead(reference: CodeHostReference, squadId: string, target: RecoveryTarget): Promise<string | null>
   subscriptions(reference: CodeHostReference): IntegrationSubscription[]
