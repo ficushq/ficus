@@ -605,6 +605,15 @@ runtime to be available to prove its identity; otherwise it returns a conflict
 without changing the binding. Unchanged retention settings remain editable
 without this runtime check.
 
+For pull request delivery, cleanup re-reads the merged pull request and its exact
+head ref (`refs/pull/<n>/head`, which survives deletion of the head branch) through
+the squad's code-host connection, and both must name the delivered head. Refusal
+reasons name what was observed: the pull request's merged state, head and base
+against what cleanup expects, or which ref had no commit or a different one. When
+the code host could not answer at all (no usable credential, rate limit, network
+or 5xx), the reason says so with a short code such as `http_502` instead of
+reporting the delivery as disproven. Every refusal keeps the worktree and retries.
+
 Only a newly platform-provisioned dedicated worktree qualifies. Metadata-only or
 manually created paths are not ownership evidence. Before removal, the platform
 revalidates canonical Git identity, authoritative delivered head, live merge

@@ -299,12 +299,19 @@ test('a private repository is proven through the squad connection, never a git c
 })
 
 test('a private repository fails closed with a sanitized reason when the connection cannot read it', async () => {
-  for (const token of [undefined, 'wrong-token']) {
+  for (const [token, reason] of [
+    [undefined, 'Change request 42 could not be read: the code host did not answer (no_token)'],
+    [
+      'wrong-token',
+      "Merged change request no longer proves this exact delivered head: change request 42 was not found or the squad's connection cannot read it",
+    ],
+  ] as const) {
     const f = privateGitHub(token)
     const error = await delivery.verifyWorktreeCleanupDelivery(privateInput, f.exec, f.registry).catch((e) => e)
     expect(error).toBeInstanceOf(delivery.WorktreeDeliveryUnprovenError)
-    expect(error.message).toBe('Merged change request no longer proves this exact delivered head')
-    expect(error.message).not.toContain('token')
+    expect(error.message).toBe(reason)
+    expect(error.message).not.toContain('private-token')
+    expect(error.message).not.toContain('wrong-token')
     for (const spy of spies.splice(0)) spy.mockRestore()
   }
 })
@@ -433,4 +440,175 @@ test('local merge is proven by local containment in the base branch, with no cod
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+/**
+ * GitHub as it answered for two merged deliveries whose head branches were deleted after merge:
+ * the single pull request read and the hidden refs/pull/<n>/head ref both still name the exact
+ * delivered head, while the branch ref is gone. `overrides` replaces one route's answer.
+ */
+function mergedGitHub(
+  pr: { repository: string; number: number; branch: string; head: string },
+  overrides: Record<string, () => Response> = {},
+  token: string | null = 'squad-token'
+) {
+  spies.push(
+    spyOn(resolveConnection, 'resolveGitHubConnection').mockResolvedValue(
+      (token ? { credential: { accessToken: token } } : undefined) as any
+    )
+  )
+  const api = `https://api.github.com/repos/${pr.repository}`
+  const routes: Record<string, () => Response> = {
+    [`${api}/pulls/${pr.number}`]: () =>
+      Response.json({
+        number: pr.number,
+        state: 'closed',
+        merged: true,
+        merge_commit_sha: 'f'.repeat(40),
+        head: { ref: pr.branch, sha: pr.head, repo: { full_name: pr.repository } },
+        base: { ref: 'main', sha: 'e'.repeat(40) },
+      }),
+    [`${api}/git/ref/pull/${pr.number}/head`]: () =>
+      Response.json({ ref: `refs/pull/${pr.number}/head`, object: { sha: pr.head, type: 'commit' } }),
+    [`${api}/git/ref/heads/${pr.branch}`]: () => Response.json({ message: 'Not Found' }, { status: 404 }),
+    ...overrides,
+  }
+  const urls: string[] = []
+  spies.push(
+    spyOn(globalThis, 'fetch').mockImplementation((async (input: URL) => {
+      const url = String(input)
+      urls.push(url)
+      return (routes[url] ?? (() => Response.json({ message: 'Not Found' }, { status: 404 })))()
+    }) as any)
+  )
+  const exec = async (args: string[]) => {
+    if (args.includes('get-url')) return `https://github.com/${pr.repository}.git\n`
+    throw new Error('Unexpected command')
+  }
+  const input = {
+    squadId: 'squad',
+    mode: 'auto-merge',
+    deliveredHead: pr.head,
+    repository: '/workspace/repo',
+    metadata: {
+      git: { repository: '/workspace/repo', branch: pr.branch, baseBranch: 'main', remote: 'origin' },
+      codeHost: { integration: 'github', repository: pr.repository, changeRequest: { number: pr.number } },
+      delivery: {
+        pullRequests: {
+          [`github:${pr.repository}:pull_request:${pr.number}`]: { state: 'merged', headSha: pr.head },
+        },
+      },
+    },
+  }
+  const verify = () =>
+    delivery.verifyWorktreeCleanupDelivery(input, exec, new CodeHostingRegistry([githubCodeHostingAdapter]))
+  return { urls, verify, api }
+}
+
+const mobile = {
+  repository: 'ficushq/ficus-mobile',
+  number: 235,
+  branch: 'work/913239eb-279a-4c61-9991-af70e0767f3a',
+  head: '2d62e2d4e9ee0306f5defaf32863208e9d4cc111',
+}
+const core = {
+  repository: 'ficushq/ficus',
+  number: 1187,
+  branch: 'work/01c1806b-9f64-4622-ae78-c84c442deead',
+  head: 'df8fe7c4e6881d0468a378b2a953b5c09dc81775',
+}
+const unavailable =
+  (status: number, headers: Record<string, string> = {}) =>
+  () =>
+    new Response('{"message":"unavailable"}', { status, headers })
+
+describe('a merged delivery whose head branch was deleted after merge', () => {
+  for (const pr of [mobile, core])
+    test(`is proven through the pull request and its pull ref (${pr.repository} pull request ${pr.number})`, async () => {
+      const f = mergedGitHub(pr)
+      expect(await f.verify()).toBe(pr.head)
+      expect(f.urls).toEqual([`${f.api}/pulls/${pr.number}`, `${f.api}/git/ref/pull/${pr.number}/head`])
+    })
+
+  test('a pull request read GitHub could not answer refuses as unavailable, not as a disproven head', async () => {
+    for (const [answer, code] of [
+      [unavailable(502), 'http_502'],
+      [unavailable(403, { 'x-ratelimit-remaining': '0' }), 'http_403'],
+      [unavailable(401), 'http_401'],
+    ] as const) {
+      for (const spy of spies.splice(0)) spy.mockRestore()
+      const f = mergedGitHub(mobile, { [`https://api.github.com/repos/ficushq/ficus-mobile/pulls/235`]: answer })
+      const error = await f.verify().catch((e) => e)
+      expect(error).toBeInstanceOf(delivery.WorktreeDeliveryUnprovenError)
+      expect(error.message).toBe(`Change request 235 could not be read: the code host did not answer (${code})`)
+    }
+  })
+
+  test('a pull ref read GitHub could not answer names the ref and the failure', async () => {
+    const f = mergedGitHub(core, {
+      'https://api.github.com/repos/ficushq/ficus/git/ref/pull/1187/head': unavailable(503),
+    })
+    const error = await f.verify().catch((e) => e)
+    expect(error).toBeInstanceOf(delivery.WorktreeDeliveryUnprovenError)
+    expect(error.message).toBe(
+      'Exact remote recovery reference (the head ref of change request 1187) could not be read: the code host did not answer (http_503)'
+    )
+  })
+
+  test('no usable squad credential refuses with that reason and never a token', async () => {
+    const f = mergedGitHub(core, {}, null)
+    const error = await f.verify().catch((e) => e)
+    expect(error.message).toBe('Change request 1187 could not be read: the code host did not answer (no_token)')
+    expect(f.urls).toEqual([])
+  })
+})
+
+describe('GitHub that does not prove the exact delivered head still retains the worktree', () => {
+  const other = '0123456789ab'.padEnd(40, 'c')
+  const pull = (body: Record<string, unknown>) => () =>
+    Response.json({
+      state: 'closed',
+      merged: true,
+      head: { ref: core.branch, sha: core.head },
+      base: { ref: 'main' },
+      ...body,
+    })
+  const cases: Array<[string, Record<string, () => Response>, string]> = [
+    [
+      'the pull request head moved',
+      { 'https://api.github.com/repos/ficushq/ficus/pulls/1187': pull({ head: { ref: core.branch, sha: other } }) },
+      'Merged change request no longer proves this exact delivered head: change request 1187 reports merged true, head 0123456789ab, base "main"; cleanup expects merged true, head df8fe7c4e688, base "main"',
+    ],
+    [
+      'the pull request was closed unmerged against another base',
+      { 'https://api.github.com/repos/ficushq/ficus/pulls/1187': pull({ merged: false, base: { ref: 'release' } }) },
+      'Merged change request no longer proves this exact delivered head: change request 1187 reports merged false, head df8fe7c4e688, base "release"; cleanup expects merged true, head df8fe7c4e688, base "main"',
+    ],
+    [
+      'the pull request is gone or unreadable',
+      { 'https://api.github.com/repos/ficushq/ficus/pulls/1187': unavailable(404) },
+      "Merged change request no longer proves this exact delivered head: change request 1187 was not found or the squad's connection cannot read it",
+    ],
+    [
+      'the pull ref is missing',
+      { 'https://api.github.com/repos/ficushq/ficus/git/ref/pull/1187/head': unavailable(404) },
+      'Exact remote recovery reference is unavailable: the code host reports no commit at the head ref of change request 1187',
+    ],
+    [
+      'the pull ref names another commit',
+      {
+        'https://api.github.com/repos/ficushq/ficus/git/ref/pull/1187/head': () =>
+          Response.json({ ref: 'refs/pull/1187/head', object: { sha: other, type: 'commit' } }),
+      },
+      'Remote recovery head differs from delivered head: the head ref of change request 1187 is at 0123456789ab, delivered df8fe7c4e688',
+    ],
+  ]
+  for (const [name, overrides, reason] of cases)
+    test(`when ${name}`, async () => {
+      const error = await mergedGitHub(core, overrides)
+        .verify()
+        .catch((e) => e)
+      expect(error).toBeInstanceOf(delivery.WorktreeDeliveryUnprovenError)
+      expect(error.message).toBe(reason)
+    })
 })

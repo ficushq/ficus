@@ -9,6 +9,24 @@ import { codeHostFromRemote, type RepositoryExec } from './repository-setup'
 
 export class WorktreeDeliveryUnprovenError extends Error {}
 
+/** A commit for a refusal reason: 12 hex characters, or a fixed word, never raw provider text. */
+function shortSha(value: unknown): string {
+  if (typeof value !== 'string' || !value) return 'none'
+  return /^[a-f0-9]{40}$/.test(value) ? value.slice(0, 12) : 'malformed'
+}
+
+/** A branch name for a refusal reason, quoted and bounded so it cannot forge the surrounding text. */
+function quoted(value: unknown): string {
+  if (typeof value !== 'string' || !value) return 'none'
+  return JSON.stringify(value.length > 100 ? `${value.slice(0, 100)}...` : value)
+}
+
+/** The sanitized reason code an adapter attaches when the code host could not answer. */
+function unavailableReason(error: unknown): string {
+  const reason = (error as { reason?: unknown } | null)?.reason
+  return typeof reason === 'string' && /^[a-z0-9_]{1,40}$/.test(reason) ? reason : 'unavailable'
+}
+
 /** Revalidate live delivery and recovery of the exact head captured at finish.
  * PR refs preserve squash-merged feature commits without requiring ancestry.
  *
@@ -59,14 +77,36 @@ export async function verifyWorktreeCleanupDelivery(
   const base = git?.baseBranch
   if (typeof base !== 'string' || !base || typeof git?.branch !== 'string')
     refuse('Delivery branch bindings are incomplete')
+  // A code host that could not answer (credential, network, rate limit, 5xx) refuses with that
+  // fact and its reason code, so a transient failure never reads as a disproven delivery.
+  async function read<T>(what: string, call: () => Promise<T>): Promise<T> {
+    try {
+      return await call()
+    } catch (error) {
+      return refuse(`${what} could not be read: the code host did not answer (${unavailableReason(error)})`)
+    }
+  }
   let target: RecoveryTarget
+  let targetName: string
   if (input.mode === 'direct-merge') {
     target = { branch: base as string }
+    targetName = `branch ${quoted(base)}`
   } else {
     if (!reference.changeRequest) refuse('Delivery change request is missing')
-    const change = await adapter.changeRequest(reference, input.squadId)
-    if (!change?.merged || change.headSha !== head || change.baseBranch !== base)
-      refuse('Merged change request no longer proves this exact delivered head')
+    const number = reference.changeRequest!.number
+    const change = await read(`Change request ${number}`, () =>
+      adapter.changeRequest(reference, input.squadId, { distinguishUnavailable: true })
+    )
+    if (!change)
+      refuse(
+        `Merged change request no longer proves this exact delivered head: change request ${number} was not found or the squad's connection cannot read it`
+      )
+    if (!change!.merged || change!.headSha !== head || change!.baseBranch !== base)
+      refuse(
+        `Merged change request no longer proves this exact delivered head: change request ${number} reports ` +
+          `merged ${change!.merged === true}, head ${shortSha(change!.headSha)}, base ${quoted(change!.baseBranch)}; ` +
+          `cleanup expects merged true, head ${shortSha(head)}, base ${quoted(base)}`
+      )
     if (change!.headBranch !== git!.branch)
       await verifyCommitMatchedDelivery(
         input,
@@ -75,15 +115,27 @@ export async function verifyWorktreeCleanupDelivery(
         exec,
         refuse
       )
-    target = { changeRequest: reference.changeRequest!.number }
+    target = { changeRequest: number }
+    targetName = `the head ref of change request ${number}`
   }
-  const remoteHead = await adapter.recoveryHead(reference, input.squadId, target)
-  if (!remoteHead || !/^[a-f0-9]{40}$/.test(remoteHead)) refuse('Exact remote recovery reference is unavailable')
+  const remoteHead = await read(`Exact remote recovery reference (${targetName})`, () =>
+    adapter.recoveryHead(reference, input.squadId, target)
+  )
+  if (!remoteHead || !/^[a-f0-9]{40}$/.test(remoteHead))
+    refuse(`Exact remote recovery reference is unavailable: the code host reports no commit at ${targetName}`)
   if (input.mode === 'direct-merge') {
     // Verify containment in the immutable advertised commit, not a moving base.
-    if (!(await adapter.containsCommit(reference, input.squadId, remoteHead!, head!)))
-      refuse('Remote base does not retain the delivered commit')
-  } else if (remoteHead !== head) refuse('Remote recovery head differs from delivered head')
+    const contained = await read(`Containment of the delivered commit in ${targetName}`, () =>
+      adapter.containsCommit(reference, input.squadId, remoteHead!, head!, { distinguishUnavailable: true })
+    )
+    if (!contained)
+      refuse(
+        `Remote base does not retain the delivered commit: ${targetName} at ${shortSha(remoteHead)} does not contain ${shortSha(head)}`
+      )
+  } else if (remoteHead !== head)
+    refuse(
+      `Remote recovery head differs from delivered head: ${targetName} is at ${shortSha(remoteHead)}, delivered ${shortSha(head)}`
+    )
   return head!
 }
 
