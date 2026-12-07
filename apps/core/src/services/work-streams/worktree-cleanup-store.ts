@@ -119,14 +119,18 @@ export async function claimWorktreeCleanup(
     const dependents = otherStreams.filter((other) => other.id !== id && (other.dependsOn ?? []).includes(id))
     if (dependents.some((other) => !['done', 'canceled'].includes(other.status)))
       return defer('Another live work stream depends on this worktree; cleanup will retry')
-    if (dependents.length) {
+    // Cancel stops a stream's executions but leaves its flow attempts as they were, so a canceled
+    // dependent's "running" attempt never settles. Its executions stay fenced below, and reopening it
+    // makes it nonterminal, which the check above already defers on; only done dependents' flows count.
+    const delivered = dependents.filter((other) => other.status === 'done')
+    if (delivered.length) {
       const runs = await tx
         .select({ state: workStreamFlowRuns.state })
         .from(workStreamFlowRuns)
         .where(
           inArray(
             workStreamFlowRuns.workStreamId,
-            dependents.map((other) => other.id)
+            delivered.map((other) => other.id)
           )
         )
       if (

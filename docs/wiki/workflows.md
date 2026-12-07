@@ -593,10 +593,13 @@ Successful committed delivery creates a durable cleanup intent. A separate
 startup/periodic worker attempts prompt asynchronous cleanup after associated
 executions settle, with bounded retries. This does not delay or undo delivered
 `done`. Dependencies protect the tree while a dependent is nonterminal (including
-paused, parked, queued, or externally waiting work), or while its flow attempts,
-pending starts, or associated executions have not settled. A settled `done` or
-`canceled` dependent's old dependency link no longer blocks retries; the link
-remains in history. Explicit worktree/source-repository attachments still block
+paused, parked, queued, or externally waiting work), while a `done` dependent's
+flow attempts or pending starts have not settled, or while any dependent's
+associated executions have not settled. Cancel leaves flow attempts as they
+were, so a `canceled` dependent's leftover running attempt does not block
+cleanup; its executions are still fenced. A settled `done` or `canceled`
+dependent's old dependency link no longer blocks retries; the link remains in
+history. Explicit worktree/source-repository attachments still block
 cleanup even on terminal streams. During uncertain removal, dependent restarts
 and mutations are fenced too. Unrelated executions continue. Undeclared cross-stream shell access is outside this
 cooperative model: register shared use and do not interfere with cleanup paths.
@@ -606,6 +609,15 @@ removal. A new binding during an uncertain/completed cleanup may require the
 runtime to be available to prove its identity; otherwise it returns a conflict
 without changing the binding. Unchanged retention settings remain editable
 without this runtime check.
+
+For pull request delivery, cleanup re-reads the merged pull request and its exact
+head ref (`refs/pull/<n>/head`, which survives deletion of the head branch) through
+the squad's code-host connection, and both must name the delivered head. Refusal
+reasons name what was observed: the pull request's merged state, head and base
+against what cleanup expects, or which ref had no commit or a different one. When
+the code host could not answer at all (no usable credential, rate limit, network
+or 5xx), the reason says so with a short code such as `http_502` instead of
+reporting the delivery as disproven. Every refusal keeps the worktree and retries.
 
 Only a newly platform-provisioned dedicated worktree qualifies. Metadata-only or
 manually created paths are not ownership evidence. Before removal, the platform
