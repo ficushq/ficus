@@ -2,6 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import coreManifest from '../../../package.json'
 import { smokeConfiguredExtensions } from '../../smoke-configured-extensions'
 import { expectCleanExit, runCapturedProcess } from '../../test-utils/captured-process'
 
@@ -27,8 +28,8 @@ describe('smokeConfiguredExtensions', () => {
 
     expect(manifest.dependencies).toEqual({ typescript: '^5.7.0' })
     expect(manifest.peerDependencies).toEqual({
-      '@earendil-works/pi-coding-agent': '1.8.0',
-      '@earendil-works/pi-tui': '1.8.0',
+      '@earendil-works/pi-coding-agent': coreManifest.dependencies['@earendil-works/pi-coding-agent'],
+      '@earendil-works/pi-tui': coreManifest.dependencies['@earendil-works/pi-tui'],
       '@sinclair/typebox': '^0.34.48',
     })
     expect(manifest.peerDependenciesMeta).toEqual({

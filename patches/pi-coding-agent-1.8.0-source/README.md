@@ -8,6 +8,8 @@ The bash overlay retains Pi's Windows environment command transport. Its opt-out
 
 The separate pi-ai patch was refreshed against the hash-verified v1.8.0 package. The six auth and retry files still need their Ficus changes; the upstream retry additions remain intact. All 16 Gemini 4 Carbon and Argon corrections now match the published catalog (including OpenRouter batch), so the model catalog is no longer patched. Cache-write prices were never overridden and follow the upstream catalog.
 
+For the next release, use the [coordinated Pi upgrade command](../../docs/wiki/pi-upgrades.md).
+
 ## Earlier ports
 
 Pi 1.6.1 port: the ten overlays were three-way merged from the 1.6.0 overlays against upstream v1.6.1. No Ficus change was absorbed upstream, so every patch is retained. `agent.ts`, `loader.ts`, `index.ts`, `sdk.ts`, `read.ts` and `src/index.ts` are unchanged upstream. `agent-session.ts` (bash results now carry `fullOutputError`) and `session-manager.ts` (`loadEntriesFromFile` scans only newly read text, and `buildContextEntries` pushes entries in a loop) merged cleanly; Ficus's unterminated-`deliveryId` discard in `loadEntriesFromFile` sits after the scan loop and is unchanged. Two files needed manual resolution:

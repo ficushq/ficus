@@ -105,6 +105,7 @@
     "k8s:sandbox:kill": "bash -c 'NS=${1:?Pass an instance namespace suffix}; KUBECONFIG=~/.kube/tau-config kubectl -n tau-sandboxes-$NS delete pods --all --force; echo \"All sandbox pods killed in tau-sandboxes-$NS\"' --",
     "k8s:nodes": "KUBECONFIG=~/.kube/tau-config kubectl get nodes -o wide",
     "k8s:ingress": "KUBECONFIG=~/.kube/tau-config kubectl -n ingress-nginx get svc ingress-nginx-controller",
+    "pi:upgrade": "bun scripts/upgrade-pi.ts",
     "patch:pi-coding-agent": "bash scripts/regenerate-pi-coding-agent-patch.sh",
     "test:core:fifo-restart": "bun --config=./bunfig.fifo-restart.toml test ./apps/core/src/db/message-enqueue-order-restart.standalone.ts",
     "dev:docs": "bun run --filter @ficus/docs dev",

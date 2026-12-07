@@ -1,0 +1,9 @@
+{
+  "version": "1.8.0",
+  "ref": "867444aa64f64a5dd69efe74a620530fa5fd37ea",
+  "tarballSha1": {
+    "pi-coding-agent": "510c76f32e26bfffe91f18b82f3dd3c036504b63",
+    "pi-ai": "6f3fe857985aa52dd7fa96d4975a044785800f9b",
+    "pi-agent-core": "79bafe00fc36450ddb3ca3a567e3d48243f27c4d"
+  }
+}
