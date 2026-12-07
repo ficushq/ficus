@@ -11,6 +11,8 @@ const patched = packages.slice(0, 3)
 const from = '1.8.0'
 const to = '1.9.0'
 const sourcePath = 'packages/agent/src/agent.ts'
+const retryGuard = 'src/entities/AgentSession.retry-patch.test.ts'
+const extensionGuard = 'src/services/machines/artifact-extension-smoke.test.ts'
 const overlay = (version: string) => `patches/pi-coding-agent-${version}-source`
 const patchPath = (name: string, version: string) => `patches/@earendil-works%2F${name}@${version}.patch`
 const base = 'identity: upstream\nline 2\nline 3\nline 4\nline 5\nline 6\n'
@@ -60,7 +62,18 @@ function commit(cwd: string) {
   return git(cwd, 'rev-parse', 'HEAD')
 }
 
-async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' | 'skew' | 'guard') {
+type FixtureKind =
+  | 'clean'
+  | 'conflict'
+  | 'absorbed'
+  | 'ai-conflict'
+  | 'skew'
+  | 'guard'
+  | 'missing-guard'
+  | 'early-exit-guard'
+  | 'extension-guard'
+
+async function fixture(kind: FixtureKind) {
   const root = mkdtempSync(join(tmpdir(), 'pi-upgrade-test-'))
   const upstream = join(root, 'upstream')
   const repo = join(root, 'ficus')
@@ -159,6 +172,10 @@ async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' |
     })
     write(repo, 'apps/core/package.json', {
       name: 'core',
+      scripts: {
+        test: 'bun ../../scripts/run-core-tests.ts',
+        'test:db:down': 'bun ./cleanup-fixture.ts',
+      },
       dependencies: Object.fromEntries(packages.map((name) => [scope + name, from])),
     })
     const peers = { [`${scope}pi-tui`]: from, [`${scope}pi-coding-agent`]: from }
@@ -173,7 +190,7 @@ async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' |
     write(repo, `${overlay(from)}/README.md`, 'Historical port evidence.\n')
     write(repo, `${overlay(from)}/bun.lock`, '{"configVersion": 0}\n')
     for (const name of patched) write(repo, patchPath(name, from), patch)
-    // This fixture substitutes only the upstream compiler/published-output build. Git porting,
+    // Stub the published-output build here. Git porting,
     // npm lock migration, the staged checkout, Bun lock resolution and fresh patched install are real.
     write(
       repo,
@@ -203,8 +220,48 @@ async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' |
       })
     `
     )
-    for (const path of piRuntimeGuards) {
-      write(repo, `apps/core/${path}`, `import { test } from 'bun:test'; test('fixture runtime guard', () => {})\n`)
+    // Use the real test entrypoints and completion logic with a small Core inventory.
+    for (const path of [
+      'scripts/run-core-tests.ts',
+      'scripts/test-runner.ts',
+      'scripts/subprocess-shard-seconds.ts',
+      'scripts/subprocess-weight-drift.ts',
+      'packages/shared/src/testDbCapacity.ts',
+      'packages/shared/src/testDbLifecycle.ts',
+      'packages/shared/src/testDbLock.ts',
+      'packages/shared/src/testDbPort.ts',
+      'packages/shared/src/testChildEnv.ts',
+    ]) {
+      write(repo, path, readFileSync(join(import.meta.dir, '..', path), 'utf8'))
+    }
+    write(
+      repo,
+      '.github/workflows/ci.yml',
+      `jobs:
+      subprocess-shards:
+        steps:
+          - name: Run real-subprocess tests
+            run: bun run test ${extensionGuard}
+    `
+    )
+    const cleanupMarker = join(root, 'core-cleanup-completed')
+    write(repo, 'apps/core/cleanup-fixture.ts', `await Bun.write(${JSON.stringify(cleanupMarker)}, 'done')\n`)
+    for (const path of new Set([...piRuntimeGuards, extensionGuard])) {
+      if (path === retryGuard) {
+        if (kind === 'missing-guard') continue
+        if (kind === 'early-exit-guard') {
+          write(repo, `apps/core/${path}`, 'process.exit(0)\n')
+          continue
+        }
+      }
+      const fails = kind === 'extension-guard' && path === extensionGuard
+      write(
+        repo,
+        `apps/core/${path}`,
+        `import { test, expect } from 'bun:test'
+        test('fixture runtime guard', () => expect(${JSON.stringify(fails ? 'missing extension' : 'code-ast loaded')}).toBe('code-ast loaded'))
+      `
+      )
     }
     const child = Bun.spawn(
       [process.execPath, 'install', '--lockfile-only', '--ignore-scripts', '--registry', registry.url.href],
@@ -218,7 +275,7 @@ async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' |
     const stderr = await new Response(child.stderr).text()
     if ((await child.exited) !== 0) throw new Error(stderr)
     commit(repo)
-    return { repo, ref, cleanup, options: { upstream, registry: registry.url.href } }
+    return { repo, ref, cleanup, cleanupMarker, options: { upstream, registry: registry.url.href } }
   } catch (error) {
     await cleanup()
     throw error
@@ -226,10 +283,11 @@ async function fixture(kind: 'clean' | 'conflict' | 'absorbed' | 'ai-conflict' |
 }
 
 test('ports all four packages deterministically and verifies a fresh patched frozen install', async () => {
-  const { repo, ref, cleanup, options } = await fixture('clean')
+  const { repo, ref, cleanup, cleanupMarker, options } = await fixture('clean')
   try {
     const head = git(repo, 'rev-parse', 'HEAD')
     await upgradePi(repo, to, options)
+    expect(readFileSync(cleanupMarker, 'utf8')).toBe('done')
     git(repo, 'add', '.')
     const first = git(repo, 'diff', '--cached', '--no-ext-diff')
     expect(first).toContain('upstream safeguard')
@@ -244,7 +302,9 @@ test('ports all four packages deterministically and verifies a fresh patched fro
       expect(readFileSync(join(repo, patchPath(name, to)), 'utf8')).toContain('+identity: Ficus')
     }
     git(repo, 'restore', '--source', head, '--staged', '--worktree', '.')
+    rmSync(cleanupMarker)
     await upgradePi(repo, to, options)
+    expect(readFileSync(cleanupMarker, 'utf8')).toBe('done')
     git(repo, 'add', '.')
     expect(git(repo, 'diff', '--cached', '--no-ext-diff')).toEqual(first)
   } finally {
@@ -258,13 +318,20 @@ test.each([
   ['ai-conflict', /pi-ai patch conflict/i],
   ['skew', /package skew.*pi-ai/i],
   ['guard', /guard regression.*ci-pi-patch-gate/i],
+  [
+    'missing-guard',
+    /guard regression[\s\S]*No such file or directory: src\/entities\/AgentSession.retry-patch.test.ts/i,
+  ],
+  ['early-exit-guard', /guard regression[\s\S]*without exactly one final summary/i],
+  ['extension-guard', /guard regression[\s\S]*artifact-extension-smoke.test.ts[\s\S]*missing extension/i],
 ] as const)(
   'leaves the checkout untouched on %s',
   async (kind, diagnostic) => {
-    const { repo, cleanup, options } = await fixture(kind)
+    const { repo, cleanup, cleanupMarker, options } = await fixture(kind)
     try {
       await expect(upgradePi(repo, to, options)).rejects.toThrow(diagnostic)
       expect(git(repo, 'status', '--porcelain', '--untracked-files=all')).toBe('')
+      if (kind.endsWith('-guard')) expect(readFileSync(cleanupMarker, 'utf8')).toBe('done')
     } finally {
       await cleanup()
     }

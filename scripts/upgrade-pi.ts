@@ -36,6 +36,7 @@ export const piRuntimeGuards = [
   'src/services/agent/claude-subscription.test.ts',
   'src/services/agent/session-delivery-receipts.test.ts',
   'src/services/inference-usage/catalog-prices.test.ts',
+  'src/services/machines/artifact-extension-smoke.test.ts',
 ]
 
 type Release = { version: string; ref: string; tarballSha1: Record<(typeof patched)[number], string> }
@@ -256,6 +257,7 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
     throw new Error('first install this checkout with bun install --frozen-lockfile')
 
   const scratch = mkdtempSync(join(tmpdir(), 'ficus-pi-upgrade-'))
+  let retainScratchForCleanup = false
   try {
     const stage = join(scratch, 'ficus')
     const source = join(scratch, 'upstream')
@@ -380,12 +382,31 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
       'guard regression: ci-pi-patch-gate.test.ts',
       env
     )
-    await bun(
-      join(stage, 'apps/core'),
-      ['--no-install', 'test', ...piRuntimeGuards.map((path) => `./${path}`)],
+    const coreDir = join(stage, 'apps/core')
+    // Never borrow an ambient database or another checkout's test DB ownership.
+    const guardEnv = { ...env, DATABASE_URL: undefined, FICUS_TEST_DB_OWNER: undefined }
+    // Use the same strict selection, subprocess isolation, and final-summary checks as Core CI.
+    const guard = await bun(
+      coreDir,
+      ['run', 'test', ...piRuntimeGuards],
       'guard regression: focused Pi runtime tests; inspect the behavior before changing expectations',
-      env
-    )
+      guardEnv
+    ).catch((error: unknown) => ({ error }))
+    try {
+      await bun(coreDir, ['run', 'test:db:down'], 'staged Core test database cleanup failed', guardEnv)
+    } catch (error) {
+      // Keep the Compose project path available for the documented cleanup command.
+      retainScratchForCleanup = true
+      throw new Error(
+        [
+          ...(typeof guard === 'string' ? [] : [guard.error]),
+          error,
+          `Retry bun run test:db:down from ${coreDir} before removing the temporary checkout.`,
+        ].join('\n'),
+        { cause: error }
+      )
+    }
+    if (typeof guard !== 'string') throw guard.error
 
     await requireClean(root, head)
     const added = [overlay(version), ...patched.map((name) => patchPath(name, version))]
@@ -423,7 +444,7 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
       `Pi ${from.version} → ${version}: all three patches, frozen install and guards verified. Review git diff before committing.`
     )
   } finally {
-    rmSync(scratch, { recursive: true, force: true })
+    if (!retainScratchForCleanup) rmSync(scratch, { recursive: true, force: true })
   }
 }
 

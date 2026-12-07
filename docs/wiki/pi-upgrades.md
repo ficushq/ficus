@@ -16,7 +16,8 @@ bun run pi:upgrade "$TARGET_VERSION"
 
 Set `TARGET_VERSION` to one exact, newer published version, without a `v`
 prefix or a range. Use the Bun version in `.bun-version`, Node.js 24 (minimum
-22.19), Git, Bash, `curl`, `tar` and GNU checksum tools. The command downloads
+22.19), Git, Bash, `curl`, `tar`, GNU checksum tools and Docker with Compose
+for project-scoped test cleanup. The command downloads
 packages from the public npm registry and fetches `v<TARGET_VERSION>` from
 `earendil-works/pi`. The builds execute upstream build scripts, so run this in
 an isolated checkout with no production credentials or deployment access.
@@ -26,8 +27,12 @@ overlays from the pinned baseline, ports the existing pi-ai patch against the
 checksum-verified tarball, and migrates the upstream build lock. The existing
 regenerator still checks pristine output against published packages and
 requires two byte-identical overlay builds and generated patches. The candidate
-also has to pass the no-drift gate, the focused provider, catalog, model and
-session tests, and a fresh `bun install --frozen-lockfile --ignore-scripts`.
+also has to pass the no-drift gate and a fresh
+`bun install --frozen-lockfile --ignore-scripts`. The focused Core package runner
+checks the provider, catalog, model and session tests and the configured
+code-ast extension in both source and bundled form. A missing test or incomplete
+run stops the upgrade. The command tears down the temporary checkout's test DB
+project whether the tests pass or fail; it does not use an inherited database URL.
 The command checks all four resolved package versions against the registry
 integrities and rejects mixed versions, including nested copies in `bun.lock`.
 
@@ -53,6 +58,9 @@ a setup issue, but should route these cases to engineering:
 - Pristine output mismatch, changed build inputs, or a failing guard:
   investigate the upstream build, API, behavior or catalog. Do not edit a test
   expectation just to get the command to pass.
+- Test DB cleanup failure: retry `bun run test:db:down` from the printed
+  temporary Core directory before removing the temporary checkout. No candidate
+  files are copied back if cleanup fails.
 
 If upstream really makes a Ficus change redundant, record the exact release
 and replacement behavior in the new overlay README, with the upstream source
