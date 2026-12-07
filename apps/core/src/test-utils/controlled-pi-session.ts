@@ -20,7 +20,8 @@ export async function controlledPiSession(root: string, manager = SessionManager
     modelsPath: null,
     refreshOnCreate: false,
   })
-  const model = runtime.getModel('anthropic', 'claude-sonnet-4-5')!
+  const model = runtime.getModel('anthropic', 'claude-sonnet-4-6')
+  if (!model) throw new Error('The Pi catalog is missing the controlled session fixture model')
   const requests: Context[] = []
   const requestDeliveryIds: Array<Array<string | undefined>> = []
   const queueWaiters: Array<{ count: number; resolve: () => void }> = []

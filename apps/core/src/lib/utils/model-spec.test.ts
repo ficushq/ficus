@@ -34,17 +34,17 @@ describe('model-spec', () => {
 
   describe('parseModelSpec', () => {
     it('parses provider:model format', () => {
-      expect(parseModelSpec('anthropic:claude-sonnet-4-5')).toEqual({
+      expect(parseModelSpec('anthropic:claude-sonnet-4-6')).toEqual({
         provider: 'anthropic',
-        modelId: 'claude-sonnet-4-5',
+        modelId: 'claude-sonnet-4-6',
         thinkingLevel: undefined,
       })
     })
 
     it('parses provider/model format', () => {
-      expect(parseModelSpec('anthropic/claude-sonnet-4-5')).toEqual({
+      expect(parseModelSpec('anthropic/claude-sonnet-4-6')).toEqual({
         provider: 'anthropic',
-        modelId: 'claude-sonnet-4-5',
+        modelId: 'claude-sonnet-4-6',
         thinkingLevel: undefined,
       })
     })
@@ -78,7 +78,7 @@ describe('model-spec', () => {
     })
 
     it('rejects model without provider', () => {
-      expect(() => parseModelSpec('claude-sonnet-4-5')).toThrow("must be 'provider:model-id'")
+      expect(() => parseModelSpec('claude-sonnet-4-6')).toThrow("must be 'provider:model-id'")
     })
   })
 
@@ -100,15 +100,15 @@ describe('model-spec', () => {
 
   describe('validateModelSpec', () => {
     it('validates known provider/model', () => {
-      expect(validateModelSpec('anthropic:claude-sonnet-4-5')).toEqual({
+      expect(validateModelSpec('anthropic:claude-sonnet-4-6')).toEqual({
         provider: 'anthropic',
-        modelId: 'claude-sonnet-4-5',
+        modelId: 'claude-sonnet-4-6',
         thinkingLevel: undefined,
       })
     })
 
     it('rejects unknown provider', () => {
-      expect(() => validateModelSpec('fake:claude-sonnet-4-5')).toThrow("Unknown provider 'fake'")
+      expect(() => validateModelSpec('fake:claude-sonnet-4-6')).toThrow("Unknown provider 'fake'")
     })
   })
 
@@ -118,7 +118,7 @@ describe('model-spec', () => {
     })
 
     it('returns true for models whose registry input modalities include image', () => {
-      expect(supportsImageInput('anthropic:claude-sonnet-4-5')).toBe(true)
+      expect(supportsImageInput('anthropic:claude-sonnet-4-6')).toBe(true)
     })
 
     it('uses the selected single model spec rather than other priority-list fallbacks', () => {
@@ -128,7 +128,7 @@ describe('model-spec', () => {
 
   describe('tryImageInputSupport', () => {
     it('reports known models like supportsImageInput', () => {
-      expect(tryImageInputSupport('anthropic:claude-sonnet-4-5')).toEqual({ supportsImages: true })
+      expect(tryImageInputSupport('anthropic:claude-sonnet-4-6')).toEqual({ supportsImages: true })
       expect(tryImageInputSupport('zai:glm-5.2:high')).toEqual({ supportsImages: false })
     })
 
@@ -142,7 +142,8 @@ describe('model-spec', () => {
 
   describe('isKnownModelSpec', () => {
     it('is true only for specs the current catalog knows', () => {
-      expect(isKnownModelSpec('anthropic:claude-sonnet-4-5:high')).toBe(true)
+      expect(isKnownModelSpec('anthropic:claude-sonnet-4-6:high')).toBe(true)
+      expect(isKnownModelSpec('anthropic:claude-sonnet-4-5')).toBe(false)
       expect(isKnownModelSpec('openai-codex:gpt-5.4-mini')).toBe(false)
       expect(isKnownModelSpec('not a spec')).toBe(false)
     })
@@ -161,7 +162,7 @@ describe('model-spec', () => {
 
     it('uses verified endpoint families for Google, DeepSeek, and Xiaomi', () => {
       for (const [spec, endpoint] of [
-        ['openrouter:google/gemini-2.5-pro:high', 'google-ai-studio'],
+        ['openrouter:google/gemini-4-carbon:high', 'google-ai-studio'],
         ['openrouter:deepseek/deepseek-v4-flash', 'streamlake'],
         ['openrouter:xiaomi/mimo-v2.6-pro', 'xiaomi'],
       ] as const) {
@@ -200,18 +201,18 @@ describe('model-spec', () => {
     }
 
     it('turns message threads off for Anthropic agent models', () => {
-      const { model } = resolveAgentModelSpec('anthropic:claude-sonnet-4-5')
+      const { model } = resolveAgentModelSpec('anthropic:claude-sonnet-4-6')
       expect(model.baseUrl).toContain('api.anthropic.com')
       expect((model.compat as { supportsMessageThreads?: boolean }).supportsMessageThreads).toBe(false)
     })
 
     it('sends full requests without the thread beta or thread field', async () => {
       // Control: Pi's registry model on api.anthropic.com opts into threads by default.
-      const registry = await captureRequest(resolveModelSpec('anthropic:claude-sonnet-4-5'))
+      const registry = await captureRequest(resolveModelSpec('anthropic:claude-sonnet-4-6'))
       expect(registry.beta).toContain('message-threads')
       expect(registry.body.thread).toEqual({ type: 'create' })
 
-      const { model } = resolveAgentModelSpec('anthropic:claude-sonnet-4-5')
+      const { model } = resolveAgentModelSpec('anthropic:claude-sonnet-4-6')
       const request = await captureRequest(model)
       expect(request.beta).not.toContain('message-threads')
       expect(request.body.thread).toBeUndefined()
@@ -225,9 +226,9 @@ describe('model-spec', () => {
 
   describe('resolveModelSpec', () => {
     it('resolves a model with provider + id', () => {
-      const model = resolveModelSpec('anthropic:claude-sonnet-4-5')
+      const model = resolveModelSpec('anthropic:claude-sonnet-4-6')
       expect(model.provider).toBe('anthropic')
-      expect(model.id).toBe('claude-sonnet-4-5')
+      expect(model.id).toBe('claude-sonnet-4-6')
     })
 
     it('resolves a model with thinking level', () => {
@@ -242,7 +243,7 @@ describe('model-spec', () => {
 describe('model priority lists', () => {
   describe('splitModelPriorityList', () => {
     it('returns a single-element list for a single spec', () => {
-      expect(splitModelPriorityList('anthropic:claude-sonnet-4-5')).toEqual(['anthropic:claude-sonnet-4-5'])
+      expect(splitModelPriorityList('anthropic:claude-sonnet-4-6')).toEqual(['anthropic:claude-sonnet-4-6'])
     })
 
     it('splits a comma-separated list and trims whitespace', () => {
@@ -252,7 +253,7 @@ describe('model priority lists', () => {
     })
 
     it('drops empty entries', () => {
-      expect(splitModelPriorityList('anthropic:claude-sonnet-4-5,, ,')).toEqual(['anthropic:claude-sonnet-4-5'])
+      expect(splitModelPriorityList('anthropic:claude-sonnet-4-6,, ,')).toEqual(['anthropic:claude-sonnet-4-6'])
     })
 
     it('rejects an empty/whitespace-only string', () => {
@@ -271,33 +272,33 @@ describe('model priority lists', () => {
     })
 
     it('treats a single spec as a one-element list (backward compat)', () => {
-      expect(parseModelPriorityList('anthropic:claude-sonnet-4-5')).toEqual([
-        { provider: 'anthropic', modelId: 'claude-sonnet-4-5', thinkingLevel: undefined },
+      expect(parseModelPriorityList('anthropic:claude-sonnet-4-6')).toEqual([
+        { provider: 'anthropic', modelId: 'claude-sonnet-4-6', thinkingLevel: undefined },
       ])
     })
 
     it('propagates parse errors for an invalid candidate', () => {
-      expect(() => parseModelPriorityList('anthropic:claude-sonnet-4-5,bad')).toThrow("must be 'provider:model-id'")
+      expect(() => parseModelPriorityList('anthropic:claude-sonnet-4-6,bad')).toThrow("must be 'provider:model-id'")
     })
   })
 
   describe('validateModelSpecList', () => {
     it('validates every candidate structurally (provider + model known)', () => {
-      const parsed = validateModelSpecList('zai:glm-5.2:high,anthropic:claude-sonnet-4-5')
+      const parsed = validateModelSpecList('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
       expect(parsed).toEqual([
         { provider: 'zai', modelId: 'glm-5.2', thinkingLevel: 'high' },
-        { provider: 'anthropic', modelId: 'claude-sonnet-4-5', thinkingLevel: undefined },
+        { provider: 'anthropic', modelId: 'claude-sonnet-4-6', thinkingLevel: undefined },
       ])
     })
 
     it('validates a single spec (backward compat)', () => {
-      expect(validateModelSpecList('anthropic:claude-sonnet-4-5')).toEqual([
-        { provider: 'anthropic', modelId: 'claude-sonnet-4-5', thinkingLevel: undefined },
+      expect(validateModelSpecList('anthropic:claude-sonnet-4-6')).toEqual([
+        { provider: 'anthropic', modelId: 'claude-sonnet-4-6', thinkingLevel: undefined },
       ])
     })
 
     it('rejects when any candidate has an unknown provider', () => {
-      expect(() => validateModelSpecList('anthropic:claude-sonnet-4-5,fake:claude-sonnet-4-5')).toThrow(
+      expect(() => validateModelSpecList('anthropic:claude-sonnet-4-6,fake:claude-sonnet-4-6')).toThrow(
         "Unknown provider 'fake'"
       )
     })
@@ -310,9 +311,9 @@ describe('model priority lists', () => {
   describe('usableModelSpecList', () => {
     it('skips an entry the catalog no longer knows and keeps the usable ones in order', () => {
       expect(
-        usableModelSpecList('anthropic:removed-model,anthropic:claude-sonnet-4-5:high,anthropic:claude-haiku-4-5')
+        usableModelSpecList('anthropic:removed-model,anthropic:claude-sonnet-4-6:high,anthropic:claude-haiku-4-5')
       ).toEqual({
-        chain: 'anthropic:claude-sonnet-4-5:high,anthropic:claude-haiku-4-5',
+        chain: 'anthropic:claude-sonnet-4-6:high,anthropic:claude-haiku-4-5',
         skipped: [
           { spec: 'anthropic:removed-model', reason: "Unknown model 'removed-model' for provider 'anthropic'" },
         ],
@@ -320,8 +321,8 @@ describe('model priority lists', () => {
     })
 
     it('returns a fully known chain unchanged with nothing skipped', () => {
-      expect(usableModelSpecList('anthropic:claude-sonnet-4-5, zai:glm-5.2')).toEqual({
-        chain: 'anthropic:claude-sonnet-4-5,zai:glm-5.2',
+      expect(usableModelSpecList('anthropic:claude-sonnet-4-6, zai:glm-5.2')).toEqual({
+        chain: 'anthropic:claude-sonnet-4-6,zai:glm-5.2',
         skipped: [],
       })
     })

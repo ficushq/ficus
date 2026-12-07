@@ -24,7 +24,7 @@ describe('AgentRunner.completeNormally() keeps the execution held until it is te
     const agentTypeId = `settling-${crypto.randomUUID()}`
     await AgentType.create({
       id: agentTypeId,
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Settling Hold Test Agent',
       systemPrompt: 'You are a test agent.',
     })

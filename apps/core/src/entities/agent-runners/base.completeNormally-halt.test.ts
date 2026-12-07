@@ -30,7 +30,7 @@ describe('AgentRunner.completeNormally() hook-halt transitionTo path', () => {
     const agentTypeId = `halt-branch-${crypto.randomUUID()}`
     await AgentType.create({
       id: agentTypeId,
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Halt Branch Test Agent',
       systemPrompt: 'You are a test agent.',
     })

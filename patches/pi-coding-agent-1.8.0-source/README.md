@@ -1,6 +1,14 @@
-# Ficus's pi 1.6.1 patch sources
+# Ficus's Pi 1.8.0 patch sources
 
-Upstream release: `earendil-works/pi` at `ef4a1cfcca62b77ad3558337ff3e1c7f6beeadfe` (`v1.6.1`).
+Upstream release: `earendil-works/pi` at `867444aa64f64a5dd69efe74a620530fa5fd37ea` (`v1.8.0`).
+
+The ten overlays were three-way merged against v1.8.0. The agent-core queue patch is byte-identical to the previous patch. In `agent-session.ts`, the host delivery ID is threaded both into `_startRun()` and into the shared `_queuePrompt()` path so that Pi's new post-auth race check can queue an input without losing its identity. The updated SDK still exports `loadExtensions`, which Ficus uses to load only configured paths, not to discover extensions in the host's home or current directory.
+
+The bash overlay retains Pi's Windows environment command transport. Its opt-out changes only full output persistence, not process spawning. The session manager retains Pi's lazy directory creation and default directory for a file opened without a directory override; Core explicitly passes its agent-owned directory when opening or continuing persistent sessions.
+
+The separate pi-ai patch was refreshed against the hash-verified v1.8.0 package. The six auth and retry files still need their Ficus changes; the upstream retry additions remain intact. All 16 Gemini 4 Carbon and Argon corrections now match the published catalog (including OpenRouter batch), so the model catalog is no longer patched. Cache-write prices were never overridden and follow the upstream catalog.
+
+## Earlier ports
 
 Pi 1.6.1 port: the ten overlays were three-way merged from the 1.6.0 overlays against upstream v1.6.1. No Ficus change was absorbed upstream, so every patch is retained. `agent.ts`, `loader.ts`, `index.ts`, `sdk.ts`, `read.ts` and `src/index.ts` are unchanged upstream. `agent-session.ts` (bash results now carry `fullOutputError`) and `session-manager.ts` (`loadEntriesFromFile` scans only newly read text, and `buildContextEntries` pushes entries in a loop) merged cleanly; Ficus's unterminated-`deliveryId` discard in `loadEntriesFromFile` sits after the scan loop and is unchanged. Two files needed manual resolution:
 
@@ -40,12 +48,12 @@ Regenerate from a clean checkout of that upstream commit:
 PI_MONO_DIR=/path/to/pristine/pi bun run patch:pi-coding-agent --write
 ```
 
-Omit `--write` to verify the committed patch without changing it. Node.js 22.19 or newer and Bun are required. CI uses Node 24. Run `bun install` in this repository first: the sanitizer dataflow gate needs the TypeScript 5 compiler API from the root `node_modules`.
+Omit `--write` to verify the committed patch without changing it. Node.js 22.19 or newer and Bun are required. CI uses Node 24. Run `bun install` in this repository first: the sanitizer dataflow gate needs the TypeScript compiler API from the root `node_modules`.
 
-The script installs with the build-only `bun.lock` here and lifecycle scripts disabled. This lock was migrated by Bun (`bun pm migrate`, with `configVersion` kept at 0 as before) from upstream's v1.6.1 `package-lock.json` and pins the isolated build dependencies explicitly, including upstream's compiler pin (TypeScript 7.0.2; 0.99 replaced the TypeScript native preview and `tsx`). Disposable-clone package scripts use Bun in place of upstream's recursive npm calls; application manifests are not changed by regeneration.
+The script installs with the build-only `bun.lock` here and lifecycle scripts disabled. This lock was migrated by Bun (`bun pm migrate`, with `configVersion` kept at 0 as before) from upstream's v1.8.0 `package-lock.json` and pins the isolated build dependencies explicitly, including upstream's compiler pin (TypeScript 7.0.2; 0.99 replaced the TypeScript native preview and `tsx`). Disposable-clone package scripts use Bun in place of upstream's recursive npm calls; application manifests are not changed by regeneration.
 
 The checks require pristine source outputs to match the verified published package, both independent overlay builds and patches to be byte-identical, sanitizer dataflow to pass, and all files outside the output allowlist to remain unchanged. The patch applies to the unbundled SDK used by Ficus, not pi's standalone CLI bundles.
 
-The separate pi-ai patch retains the two hard-plan-limit retry classifiers (upstream 1.6.1 has not absorbed them; the upstream subscription-sharing and Zhipu 1308 classifiers are retained alongside our hard-limit classifiers) and the Claude subscription credential refusal. For 1.6.0 every hunk still applies; only the `env-api-keys.js` hunk's context changed (upstream added a Qwen Token Plan comment after it), so it was reapplied by hand and the patch regenerated from the patched 1.6.0 package. Keep the refreshed upstream model catalog intact.
+The separate pi-ai patch is checked with `git apply --check` against the same hash-verified published tarball used for the offline model data. When updating it, apply the still-required hunks to a pristine unpacked tarball and regenerate the diff from that tarball. Keep upstream retry additions and catalog data intact.
 
 The queue-control overlay in `packages/agent/src/agent.ts` adds a public `updateQueuedMessage` operation. It serializes edits, pauses consumption while the host transaction commits, leaves the queue intact on failure, and refuses already-drained messages. Moves retain an out-of-band FIFO key and the original message object, including images. `AgentSession.updateQueuedMessage` resolves host delivery IDs and refreshes its queue display; these IDs and ordering keys never enter model content. The additional agent-core patch is built twice and checked against its published package with an exact four-file output allowlist. Clear-all refuses an in-flight queue edit before changing either SDK queue or display state.

@@ -1102,7 +1102,7 @@ describe('squads routes', () => {
       const agentTypeId = `${testPrefix}-agent-type`
       await AgentType.create({
         id: agentTypeId,
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         name: 'Override Test Agent',
         systemPrompt: 'You are a test agent.',
       })
@@ -1113,14 +1113,14 @@ describe('squads routes', () => {
         headers: { 'Content-Type': 'application/json', ...authHeaders(admin.token) },
         body: JSON.stringify({
           agentTypeId,
-          model: 'anthropic:claude-sonnet-4-5:high',
+          model: 'anthropic:claude-sonnet-4-6:high',
         }),
       })
 
       expect(res.status).toBe(201)
       const agent = await res.json()
-      expect(agent.modelOverride).toBe('anthropic:claude-sonnet-4-5:high')
-      expect(agent.configuredModel).toBe('anthropic:claude-sonnet-4-5:high')
+      expect(agent.modelOverride).toBe('anthropic:claude-sonnet-4-6:high')
+      expect(agent.configuredModel).toBe('anthropic:claude-sonnet-4-6:high')
     })
   })
 
@@ -1311,7 +1311,7 @@ describe('squads routes', () => {
     it('returns agents for a squad', async () => {
       await AgentType.upsert({
         id: 'engineer',
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         name: 'Engineer',
         systemPrompt: 'You are an engineer.',
       })
@@ -1322,11 +1322,11 @@ describe('squads routes', () => {
       })
 
       const engineer = await squad.spawnAgent('engineer', {
-        model: 'anthropic:claude-sonnet-4-5:high',
+        model: 'anthropic:claude-sonnet-4-6:high',
       })
       const dormant = await squad.spawnAgent('engineer')
       await dormant.update({ status: 'dormant', dormantAt: new Date() })
-      const terminated = await squad.spawnAgent('engineer', { model: 'anthropic:claude-sonnet-4-5:low' })
+      const terminated = await squad.spawnAgent('engineer', { model: 'anthropic:claude-sonnet-4-6:low' })
       await terminated.update({ status: 'terminated', terminatedAt: new Date() })
 
       const res = await app.request(`/api/squads/${squad.id}/agents?includeRecentlyTerminated=true`, {
@@ -1340,15 +1340,15 @@ describe('squads routes', () => {
       const engineerResult = agentList.find((a: any) => a.id === engineer.id)
       expect(engineerResult).toBeDefined()
       expect(engineerResult.agentTypeId).toBe('engineer')
-      expect(engineerResult.modelOverride).toBe('anthropic:claude-sonnet-4-5:high')
-      expect(engineerResult.configuredModel).toBe('anthropic:claude-sonnet-4-5:high')
+      expect(engineerResult.modelOverride).toBe('anthropic:claude-sonnet-4-6:high')
+      expect(engineerResult.configuredModel).toBe('anthropic:claude-sonnet-4-6:high')
       expect(agentList.find((a: any) => a.id === dormant.id)).toMatchObject({ status: 'dormant' })
       expect(agentList.find((a: any) => a.id === terminated.id)).toBeUndefined()
 
       const terminatedResult = (body as any).recentlyTerminated.find((a: any) => a.id === terminated.id)
       expect(terminatedResult).toBeDefined()
-      expect(terminatedResult.modelOverride).toBe('anthropic:claude-sonnet-4-5:low')
-      expect(terminatedResult.configuredModel).toBe('anthropic:claude-sonnet-4-5:low')
+      expect(terminatedResult.modelOverride).toBe('anthropic:claude-sonnet-4-6:low')
+      expect(terminatedResult.configuredModel).toBe('anthropic:claude-sonnet-4-6:low')
     })
 
     it('paginates recently terminated agents without limiting active agents', async () => {
