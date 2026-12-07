@@ -546,18 +546,18 @@ describe('AgentTypeSync', () => {
     const yaml = [
       'id: fallback-test',
       'name: Fallback Test',
-      'model: "zai:glm-5.2:high,anthropic:claude-sonnet-4-5"',
+      'model: "zai:glm-5.2:high,anthropic:claude-sonnet-4-6"',
       'systemPrompt: You are a test agent.',
     ].join('\n')
     const parsed = sync.parse(yaml, 'fallback-test.yaml')
-    expect(parsed.model).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-5')
+    expect(parsed.model).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
   })
 
   test('parse rejects an unknown provider in a priority list', () => {
     const yaml = [
       'id: bad-fallback',
       'name: Bad Fallback',
-      'model: "zai:glm-5.2:high,fake:claude-sonnet-4-5"',
+      'model: "zai:glm-5.2:high,fake:claude-sonnet-4-6"',
       'systemPrompt: You are a test agent.',
     ].join('\n')
     expect(() => sync.parse(yaml, 'bad-fallback.yaml')).toThrow("Unknown provider 'fake'")
@@ -608,7 +608,7 @@ describe('AgentTypeSync', () => {
 })
 
 test('retired flowPrompt config points authors to the shared expertise prompt', () => {
-  const base = 'id: worker\nname: Worker\nmodel: anthropic:claude-sonnet-4-5\nsystemPrompt: Domain expertise\n'
+  const base = 'id: worker\nname: Worker\nmodel: anthropic:claude-sonnet-4-6\nsystemPrompt: Domain expertise\n'
   expect(sync.parse(base, 'worker.yaml').systemPrompt).toBe('Domain expertise')
   expect(() => sync.parse(base + 'flowPrompt: Separate expertise\n', 'worker.yaml')).toThrow('flowPrompt was removed')
 })
