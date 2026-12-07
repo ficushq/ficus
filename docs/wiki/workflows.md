@@ -272,6 +272,8 @@ Pause retains the admission slot unless the stream is parked. Park releases capa
 
 Normal re-admission of an unpaused flow resumes its existing running attempts, including assignments previously returned inline. Admission commits a durable resume notice; it does not recreate participants, resend consumed assignments, reset retry budgets, or reopen completed delivery steps waiting for PR events. Existing waits and queued slot waits still gate that notice. Repeated dispatch or reconciliation does not create another resume; only a new queued-to-active transition can do so.
 
+Canceling a stream settles its flow in the same transaction as the status change (`cancelFlow` and `cancelWorkflowRun`): running attempts become `canceled`, open parallel joins close, `pendingStarts` empties and `activeAttemptId` clears, with one flow version bump. Completed results, return obligations and the run status stay as recorded, so readers of flow state never mistake a canceled stream for live work. Reopening starts the next pass from that settled state exactly as from `done`: the entry step gets a new attempt in a fresh session. Migration `0281_settle_canceled_flow_runs` applied the same settlement once to streams canceled before this behaviour.
+
 ```sh
 ficus workstream pause STREAM_ID --reason "Hold while I check the result"
 ficus workstream resume STREAM_ID

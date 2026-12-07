@@ -1691,6 +1691,9 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           note: 'stream canceled',
           closedAt: now,
         })
+        // Running attempts and queued starts would otherwise read as live work forever.
+        const { cancelFlow } = await import('../services/workflows/execution')
+        await cancelFlow(tx, this.id)
       }
       // Durable crew teardown. The post-commit cleanup below is the fast path;
       // this request is what survives a restart between commit and that call.
