@@ -368,10 +368,12 @@ Rendering components:
 ```txt
 apps/web/src/components/artifacts/ArtifactRenderer.tsx
 apps/web/src/components/artifacts/PresentationRenderer.tsx
+apps/web/src/components/artifacts/PresentationChart.tsx
 ```
 
 Safety behavior:
 
+- Vega loads only when a chart is rendered, and the PWA service worker precaches the chart code. Chart specs with external resource references are blocked.
 - Markdown is rendered through the shared renderer path and should not execute arbitrary scripts.
 - HTML entries and presentation HTML blocks render in sandboxed iframes.
 - Iframes allow scripts but not same-origin privileges.
