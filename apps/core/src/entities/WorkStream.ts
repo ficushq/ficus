@@ -478,6 +478,14 @@ function withTerminalCompletion(
   return next
 }
 
+type VerifiedWorkStreamSource = {
+  gitHubBase: import('../services/work-streams/repository-setup').VerifiedGitHubBase
+  /** Provider recheck after provisioning, always outside database locks. */
+  recheckBeforeCommit: () => Promise<void>
+  /** Provider authority locks that must precede the squad lock. No provider I/O. */
+  beforeSquadLock: (tx: DbTransaction) => Promise<void>
+}
+
 export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput> implements WorkStreamRow {
   // Row fields
   declare number: number
@@ -806,6 +814,8 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     options: {
       /** Runs in the creation transaction, after the row exists and before the flow can dispatch. */
       inTransaction?: (tx: DbTransaction, created: typeof workStreams.$inferSelect) => Promise<void>
+      /** Internal preconditions for creation from a verified provider source. */
+      verifiedSource?: VerifiedWorkStreamSource
       /** Per-phase timer; when absent, create logs its own timing line. */
       timing?: WorkStreamCreateTimer
       /** Claim this idempotency key before provisioning anything. */
@@ -838,6 +848,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     options: {
       inTransaction?: (tx: DbTransaction, created: typeof workStreams.$inferSelect) => Promise<void>
       idempotency?: CreateIdempotencyInput
+      verifiedSource?: VerifiedWorkStreamSource
       signal?: AbortSignal
     },
     timing: WorkStreamCreateTimer
@@ -900,7 +911,10 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
   private static async provisionAndInsert(
     input: CreateWorkStreamInput,
-    options: { inTransaction?: (tx: DbTransaction, created: typeof workStreams.$inferSelect) => Promise<void> },
+    options: {
+      inTransaction?: (tx: DbTransaction, created: typeof workStreams.$inferSelect) => Promise<void>
+      verifiedSource?: VerifiedWorkStreamSource
+    },
     timing: WorkStreamCreateTimer,
     claim: CreateClaim | undefined,
     onProvisioned: (provisioned: { streamId: string; ownership: WorktreeOwnership }) => void
@@ -950,7 +964,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           ownership = receipt
           onProvisioned({ streamId, ownership: receipt })
         },
-        { timing }
+        { timing, verifiedGitHubBase: options.verifiedSource?.gitHubBase }
       )
 
     const resolvedMetadata = mergedMetadata
@@ -990,10 +1004,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     })
     const setupFoundNoCodeHostRemote = !!input.repository && setupFoundNoCodeHostRemoteIn(mergedMetadata)
 
+    await options.verifiedSource?.recheckBeforeCommit()
     const transactionStarted = timing.now()
     let lockWait = 0
     const row = await db
       .transaction(async (tx) => {
+        await options.verifiedSource?.beforeSquadLock(tx)
         const lockStarted = timing.now()
         await tx.select({ id: squads.id }).from(squads).where(eq(squads.id, input.squadId)).for('update')
         lockWait = timing.now() - lockStarted

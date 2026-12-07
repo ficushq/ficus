@@ -184,6 +184,8 @@ export const trackedResourceObjectSchema = z.strictObject({
   externalId: z.string().min(1).max(200).optional(),
   // Only meaningful for kind 'pull_request'; flags a tracked PR as a delivery change request.
   delivery: z.literal(true).optional(),
+  /** Evidence-only links remain visible without creating flow subscriptions. */
+  followChanges: z.literal(false).optional(),
   /** Linear only: the agent session bound to this stream for the issue (a copy; Core's session table is authoritative). */
   agentSession: z
     .strictObject({

@@ -136,17 +136,28 @@ export async function githubApiGet<T>(
   path: string,
   squadId: string,
   connectionId?: string,
-  options: { distinguishUnavailable?: boolean; confirmedMissingOnly?: boolean } = {}
+  options: {
+    distinguishUnavailable?: boolean
+    confirmedMissingOnly?: boolean
+    signal?: AbortSignal
+    reconcileConnection?: boolean
+  } = {}
 ): Promise<T | null> {
   const unavailable = (reason: string) => {
     if (options.distinguishUnavailable || options.confirmedMissingOnly) throw new GitHubApiUnavailableError(reason)
     return null
   }
-  const token = (await resolveGitHubConnection(squadId, connectionId))?.credential.accessToken
+  if (options.signal?.aborted) return unavailable('aborted')
+  const connection =
+    options.reconcileConnection === false
+      ? await resolveGitHubConnection(squadId, connectionId, { reconcile: false })
+      : await resolveGitHubConnection(squadId, connectionId)
+  const token = connection?.credential.accessToken
   if (!token) return unavailable('no_token')
   let url = new URL(path, GITHUB_API_BASE)
   if (url.origin !== GITHUB_API_BASE) throw new Error('invalid_github_api_path')
-  const signal = AbortSignal.timeout(15_000)
+  const timeout = AbortSignal.timeout(15_000)
+  const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
   for (let redirects = 0; ; redirects++) {
     let res: Response
     try {

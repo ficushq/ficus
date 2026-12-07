@@ -10,6 +10,7 @@ import { Command } from 'commander'
 import {
   WORKFLOW_ATTEMPT_ATTACHMENT_LIMIT,
   advanceWorkflowRun,
+  dependabotBlockerReportSchema,
   workflowAmendEligibility,
   workflowCommandSchema,
   workflowAttemptLimitPause,
@@ -81,6 +82,25 @@ export function registerWorkstreamFlowCommands(
         deps.output(await deps.apiGet(`/api/workflows/runs/${encodeURIComponent(id)}`))
       })
     )
+  if (!legacy)
+    addStructuredInputOptions(command.command('report-dependabot-blocker <id>'))
+      .description('Route a corroborated current-head blocker from your active Dependabot batch review')
+      .option('--dry-run', 'Verify and preview routing without recording a repair or notification')
+      .addHelpText(
+        'after',
+        '\nReport fields: expectedVersion, attemptId, prNumber, headSha, baseSha, reviewId, kind (pin-integrity, patch-port, or compatibility), scope (prerequisite or equivalent-adoption), location (path and line), and evidence ({type: "ci", runId, jobId}, {type: "ficus-ntn-pin"}, or {type: "ficus-pi-patch"}). See the GitHub integration setup for eligibility and result reasons.'
+      )
+      .action((id: string, options: StructuredInputOptions & { dryRun?: boolean }) =>
+        run(async () => {
+          const report = validateStructuredInput(dependabotBlockerReportSchema, await readStructuredInput(options))
+          deps.output(
+            await deps.apiPost(`/api/workstreams/${encodeURIComponent(id)}/dependabot-blockers`, {
+              report,
+              dryRun: options.dryRun === true,
+            })
+          )
+        })
+      )
   addStructuredInputOptions(command.command('advance <id>', { hidden: legacy }))
     .description('Complete, return, amend, delegate, rework, revise, or raise-limit a flow using a versioned command')
     .option(

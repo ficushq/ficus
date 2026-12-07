@@ -337,6 +337,7 @@ describe('delivery participant in the step handoff', () => {
     'builder-reviewer':
       'build:agent:builder:completed>review|review:agent:reviewer:approved>finish,changes-requested<build',
     'code-review': 'review:agent:reviewer:completed>finish',
+    'dependabot-batch-review': 'review:agent:reviewer:completed>finish',
     'engineering-design-approval':
       'design:agent:architect:completed>design-approval|design-approval:human-approval:-:approved>implement,changes-requested<design|implement:agent:engineer:completed>review|review:agent:reviewer:approved>finish,changes-requested<implement',
     engineering:

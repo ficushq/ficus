@@ -119,6 +119,17 @@ The CLI still supports an explicitly supplied bearer credential and bootstrap `F
 
 Connect GitHub through **Settings → Integrations → GitHub**, install the GitHub App on the required repositories, and select or inherit the account in the squad's **Integrations** settings. Account connection alone does not grant repository access. Legacy `GITHUB_USER`, `GITHUB_TOKEN`, `GH_TOKEN`, and per-squad token-secret settings are retired; reconnect historical configurations. Git author name/email overrides remain separate under **Settings → Git**. See [GitHub account connections](github-integrations.md).
 
+`FICUS_DEPENDABOT_REPAIR_POLICIES` is an operator-controlled Core environment
+setting, unset by default. It accepts a JSON array of up to 24 exact squad,
+connection, repository ID/name, base, workspace checkout and pinned workflow
+revision mappings. Each has up to 12 audited CI workflow/job/step entries and
+an optional `ficusPins` flag (default `false`). Unknown fields, duplicate repo
+identities within a squad, wildcards and malformed values disable the entire
+setting. An empty array or removal disables automatic repair routing without
+changing existing records. See the
+[Dependabot repair setup](github-integrations.md#reviewed-dependabot-version-bump-repairs)
+for the complete mapping and the dry run.
+
 Agent-model accounts belong to **AI Providers**. **Integrations → OpenAI API services** supplies Realtime voice, audio transcription, and embeddings independently of ChatGPT/model accounts. **Assistant & Memory** controls the Voice assistant, Voice dictation, and Semantic memory search features and exposes the same API-service connection. For services-only setup, use the integration card rather than exporting `OPENAI_API_KEY`, which retains legacy model-provider discovery behavior.
 
 **Integrations → Google Cloud** supplies message read-aloud through Google Text-to-Speech. Configure service-account JSON there, or set the server's `GOOGLE_APPLICATION_CREDENTIALS` path for Application Default Credentials; the integration must be enabled in either case. This is separate from the Assistant's OpenAI Realtime conversation. API-service and Google speech credential changes apply to new requests without a restart.

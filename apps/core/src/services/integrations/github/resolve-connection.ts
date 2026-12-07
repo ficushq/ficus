@@ -11,9 +11,10 @@ import { parseGitHubConfiguration } from '@ficus/shared/oauth-providers/github/c
 async function assignedGitHubConnection(
   squadId: string,
   expectedConnectionId: string | undefined,
-  requireFreshValidation: boolean
+  requireFreshValidation: boolean,
+  reconcile = true
 ) {
-  await reconcileSquadIntegration(squadId, 'github')
+  if (reconcile) await reconcileSquadIntegration(squadId, 'github')
   const [row] = await db
     .select({ connection: integrationConnections })
     .from(integrationConnectionAssignments)
@@ -95,8 +96,12 @@ export async function resolveGitHubAuthorAssignment(squadId: string) {
 }
 
 /** Runtime authority comes only from the squad's live, validated assignment. */
-export async function resolveGitHubConnection(squadId: string, expectedConnectionId?: string) {
-  const connection = await assignedGitHubConnection(squadId, expectedConnectionId, true)
+export async function resolveGitHubConnection(
+  squadId: string,
+  expectedConnectionId?: string,
+  options: { reconcile?: boolean } = {}
+) {
+  const connection = await assignedGitHubConnection(squadId, expectedConnectionId, true, options.reconcile)
   if (!connection) return undefined
   const store = getSecretStore()
   await store.refreshKey(connection.credentialRef)

@@ -758,3 +758,114 @@ of managed relay support.
 
 References: [GitHub Dependabot webhook](https://docs.github.com/en/webhooks/webhook-events-and-payloads#dependabot_alert)
 and [REST exact-alert authorization](https://docs.github.com/en/rest/dependabot/alerts#get-a-dependabot-alert).
+
+## Reviewed Dependabot version-bump repairs
+
+Automatic repair work is **off by default**. This is separate from Dependabot
+security alerts. A webhook or CI event cannot create a repair on its own. The
+active reviewer in the `dependabot-batch-review` preset can report one confirmed
+repository-change blocker after publishing a factual GitHub review on that PR's
+exact head. The report grants no GitHub approval, rerun, merge, close, branch
+push, or release authority.
+
+### Set up an opted-in repository
+
+1. Deploy Core and the CLI with this feature and the database migration. Keep
+   the policy unset until the repository owner has authorized the exact scope.
+2. Confirm the squad's current default GitHub connection under **Integrations**
+   or with `ficus integration list --squad SQUAD_ID --provider github`. The
+   account must be authorized for the repository and must be the account that
+   posts the batch's reviews. Core verifies its numeric GitHub user ID.
+3. Confirm the checkout is at the configured workspace-relative path. `origin`
+   must resolve to exactly one GitHub HTTPS fetch URL and one GitHub push URL,
+   both for that repository. Fetch must use the selected connection. The repair
+   branches from the freshly fetched, reviewed remote base SHA, never a local
+   fallback. Reconcile prior manual adoptions before enabling: track the
+   original bot PR on each adoption (without `--delivery`), or add its canonical
+   PR URL as a source. Leave the separate delivery PR binding intact.
+4. Inspect `ficus --json workflow get dependabot-batch-review` and
+   `ficus --json workflow get reviewed-coding`. Use their `revision` values.
+   Both presets must be enabled and match their shipped definition; custom
+   copies and inline lookalikes do not qualify. An updated preset needs a
+   deliberate policy revision and a fresh batch.
+5. Set [`FICUS_DEPENDABOT_REPAIR_POLICIES`](configuration.md#integration-credentials-and-optional-services) in Core's
+   environment. For initial Ficus setup, map **only** the authorized Ficus squad
+   and its verified GitHub connection to `ficushq/ficus` (repository ID
+   `1365257444`), `main`, and checkout `ficus-main`. Other repositories listed
+   in GitHub routing are not opted in. This example enables the two Ficus static
+   proofs and leaves CI evidence off until a workflow is audited:
+
+   ```json
+   [
+     {
+       "squadId": "<Ficus squad UUID>",
+       "connectionId": "<default Ficus GitHub connection UUID>",
+       "repositoryId": 1365257444,
+       "repository": "ficushq/ficus",
+       "base": "main",
+       "checkout": "ficus-main",
+       "batchRevision": "<dependabot-batch-review revision>",
+       "repairRevision": "<reviewed-coding revision>",
+       "ci": [],
+       "ficusPins": true
+     }
+   ]
+   ```
+
+   To accept CI evidence, add explicitly audited entries under `ci`. Each entry
+   has the numeric GitHub workflow `id`, workflow file `path`, its Git blob OID
+   `blobSha`, `checkout` (`head` or `merge`), exact job `job` and exact failing
+   repository validation `step`. Use the Actions workflow API for the ID and
+   `git rev-parse MAIN_SHA:.github/workflows/ci.yml` for the reviewed workflow
+   blob. Audit that the job checks out the specified basis and that the named
+   step actually validates the repository. Do not select startup, checkout,
+   cache, registry/network, billing, permission or cleanup steps. A workflow
+   change needs a new audit and pin. `merge` only accepts a synthetic merge
+   whose parents are the reviewed base and head and whose tree equals the
+   reviewed head's tree. Missing run-to-PR association, newer run or attempt,
+   unknown checkout basis, and incomplete or infrastructure-only results
+   are ordinary review cases, not automatic repairs.
+
+6. Keep the existing `pull_request.review_requested` **Notify manager** rule.
+   For the opted-in repository the manager creates a single non-coding batch
+   with `ficus workstream create "Review Dependabot updates for ficushq/ficus" --squad SQUAD_ID --workflow dependabot-batch-review --from-event EVENT_ID`.
+   Attach each subsequent admitted Dependabot review request to the same batch
+   using `ficus workstream track BATCH_ID --event EVENT_ID`. The manager still
+   handles other review requests normally and decides any standing green-PR
+   authority separately. There is no backfill or change to the author filter.
+7. Have the active reviewer start with the
+   [dry-run command](cli/workstream-commands.md#report-a-dependabot-blocker).
+   The dry run checks the same reporter, origin, provider evidence, workflow and
+   existing associations. It makes no repair, worktree, GitHub write, or inbox
+   notice. It does not fetch Git or guarantee later provisioning or admission.
+   The [recorded fixture](dependabot-repair-dry-run.md) exercises this route
+   without GitHub or live work streams.
+
+### What happens after a report
+
+| Evidence or state                                                                                       | Result                                                                                                         |
+| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| Fresh, corroborated deterministic blocker; no linked repair/adoption                                    | `created` (`would-create` in a dry run). A full squad queues it normally.                                      |
+| Current head already bound, or a manual adoption/prerequisite is already in flight                      | `existing`; no additional work or notice.                                                                      |
+| Same source, distinct freshly reviewed head on an eligible live repair                                  | `refreshed` (`would-refresh` in a dry run). At most two updates; no branch, base, attempt or review reset.     |
+| A reverted head, same head with a new base, paused repair, exhausted refresh limit, or checkout refusal | `skipped` / `needs-owner`. Leave the ordinary batch verdict intact.                                            |
+| Completed, canceled or deleted managed repair                                                           | `skipped` / `terminal`; no automatic reopen or replacement.                                                    |
+| Ambiguous related work                                                                                  | `skipped` / `ambiguous-adoption`; reconcile the linked candidate.                                              |
+| Closed, merged, moved, untracked, uncorroborated or unverified source                                   | `skipped`; review again only if the source remains relevant. `provider-unavailable` means defer, not rerun CI. |
+
+The optional Ficus proofs compare immutable base and head blobs: `ficus-ntn-pin`
+checks the resolved `ntn` version and integrity against the shipped Notion setup
+pin, and `ficus-pi-patch` checks a bumped Pi version against a retained patch
+binding and its blob. Neither runs a repository command or depends on which
+updater has already landed. If the invariant cannot be demonstrated in the
+supported format, defer to ordinary review or a configured CI job.
+
+The original PR is stored as an evidence-only link. Repairs use their own managed
+branch and independently reviewed delivery PR, with fresh exact-head full
+applicable CI and normal GitHub protection. Recheck the original before work and
+delivery; a changed source is not authority to work on the new version. Report a
+**prerequisite** separately from **equivalent adoption**. Only the latter claims
+the entire intended bump and its guards are included, and the owner still
+reconciles the original PR. Remove the mapping (or unset the setting) to disable
+new reports. Existing records, ordinary batch reviews, and already-created repair
+work remain intact.

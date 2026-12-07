@@ -1,3 +1,6 @@
+import { bodyLimit } from 'hono/body-limit'
+import { reportDependabotBlocker } from '../services/work-streams/dependabot-repair'
+import { WorkflowError } from '../services/workflows/catalog'
 import {
   ensureReviewChanges,
   ensureReviewChangesInBackground,
@@ -64,6 +67,7 @@ import {
   approveWorkStreamSchema,
   InvalidDependencyConditionError,
   createWorkStreamSchema,
+  dependabotBlockerRequestSchema,
   updateWorkStreamSchema,
   resolveWorkStreamWaitSchema,
   requestReviewWorkStreamSchema,
@@ -1491,6 +1495,27 @@ export const workStreamsRouter = new Hono()
       await unsubscribeFromWorkStream(id, identity.userId)
       const resolved = await resolveStreamSubscription(id, stream.squadId, identity)
       return c.json({ ...resolved, count: await countWorkStreamSubscribers(id) })
+    }
+  )
+  .post(
+    '/:id/dependabot-blockers',
+    requireEntityPermission('workstreams:respond', async (c) => routeWorkStreamSquadId(c)),
+    bodyLimit({ maxSize: 4096 }),
+    zValidator('json', dependabotBlockerRequestSchema),
+    async (c) => {
+      extendIdleTimeout(c, 0)
+      const { report, dryRun } = c.req.valid('json')
+      try {
+        return c.json(
+          await reportDependabotBlocker(await routeWorkStreamId(c), c.get('identity')!, report, {
+            dryRun,
+            signal: c.req.raw.signal,
+          })
+        )
+      } catch (error) {
+        if (error instanceof WorkflowError) return c.json({ error: error.message }, error.status)
+        throw error
+      }
     }
   )
   // --- Tracked links (issues and pull requests this stream follows alongside its delivery) ---

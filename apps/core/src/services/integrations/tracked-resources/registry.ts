@@ -65,7 +65,7 @@ export class TrackedResourceRegistry {
   subscriptions(metadata: unknown): IntegrationSubscription[] {
     const out: IntegrationSubscription[] = []
     for (const resource of resolveTrackedResources(metadata)) {
-      if (resource.source !== 'tracked') continue
+      if (resource.source !== 'tracked' || resource.followChanges === false) continue
       const adapter = this.adapters.get(resource.integration)
       if (!adapter?.validateRepository(resource.repository)) continue
       out.push(...adapter.trackedSubscriptions(resource))

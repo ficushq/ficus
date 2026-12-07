@@ -40,6 +40,7 @@ import type {
   WorkflowCommand,
   IntegrationOutputFact,
   IntegrationSubscription,
+  DependabotBlockerReport,
   WorkStreamWaitActor,
   WorkStreamWaitActorChange,
 } from '@ficus/shared'
@@ -1408,6 +1409,31 @@ export const workStreamCreateRequests = pgTable(
     index('idx_work_stream_create_requests_created_at').on(table.createdAt),
     // Deleting a stream cascades here; without this every delete would scan the table.
     index('idx_work_stream_create_requests_work_stream').on(table.workStreamId),
+  ]
+)
+
+/** Server-owned source association. Deleting a repair must not erase its tombstone. */
+export const dependabotRepairs = pgTable(
+  'dependabot_repairs',
+  {
+    squadId: uuid('squad_id')
+      .notNull()
+      .references(() => squads.id, { onDelete: 'cascade' }),
+    repositoryId: bigint('repository_id', { mode: 'number' }).notNull(),
+    repository: text('repository').notNull(),
+    prNumber: bigint('pr_number', { mode: 'number' }).notNull(),
+    repairStreamId: uuid('repair_stream_id').notNull(),
+    connectionId: uuid('connection_id').notNull(),
+    batchStreamId: uuid('batch_stream_id').notNull(),
+    evidence: jsonb('evidence').$type<DependabotBlockerReport>().notNull(),
+    evidenceFingerprint: varchar('evidence_fingerprint', { length: 64 }).notNull(),
+    /** Includes every replaced head; bounded by the refresh limit. */
+    priorHeads: jsonb('prior_heads').$type<string[]>().notNull().default([]),
+    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.squadId, table.repositoryId, table.prNumber] }),
+    uniqueIndex('uq_dependabot_repair_stream').on(table.repairStreamId),
   ]
 )
 

@@ -339,3 +339,36 @@ test('extra positional inputs cannot be silently ignored', async () => {
   await expect(run(['workflow', 'create', path!, 'another.yaml'])).rejects.toThrow('too many arguments')
   expect(apiPost).not.toHaveBeenCalled()
 })
+
+const dependabotReport = {
+  expectedVersion: 1,
+  attemptId: 2,
+  prNumber: 1341,
+  headSha: 'a'.repeat(40),
+  baseSha: 'b'.repeat(40),
+  reviewId: 123,
+  kind: 'compatibility',
+  scope: 'prerequisite',
+  location: { path: 'apps/core/package.json', line: 12 },
+  evidence: { type: 'ci', runId: 200, jobId: 201 },
+}
+test('reports one typed blocker using stdin and passes dry run explicitly', async () => {
+  stdin(JSON.stringify(dependabotReport))
+  await run(['ws', 'report-dependabot-blocker', 'batch/id', '--stdin', '--dry-run'])
+  expect(apiPost).toHaveBeenCalledWith('/api/workstreams/batch%2Fid/dependabot-blockers', {
+    report: dependabotReport,
+    dryRun: true,
+  })
+})
+
+test('rejects a supplied checkout, raw instructions, and traversal in evidence before making a request', async () => {
+  for (const value of [
+    { ...dependabotReport, checkout: 'some-repo' },
+    { ...dependabotReport, instructions: 'untrusted prose' },
+    { ...dependabotReport, location: { path: '../package.json', line: 12 } },
+  ]) {
+    await run(['workstream', 'report-dependabot-blocker', 'batch', '--content', JSON.stringify(value)])
+  }
+  expect(apiPost).not.toHaveBeenCalled()
+  expect(outputError).toHaveBeenCalledTimes(3)
+})

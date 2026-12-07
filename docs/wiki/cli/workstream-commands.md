@@ -45,6 +45,41 @@ stream, including after it is done or canceled, as a record of what was reviewed
 are removed only when the work stream is deleted. Their bytes count toward the
 instance-wide `INBOX_MAX_TOTAL_STORAGE_BYTES` quota shared with inbox and chat files.
 
+### Report a Dependabot blocker
+
+Only the active reviewer of an opted-in `dependabot-batch-review` stream may
+report. Read the batch flow version and attempt ID and publish the factual review
+on the exact head first. Use one report per stored PR; do not include any PR text,
+logs, commands, or checkout settings. The SHAs and IDs below are examples:
+
+```sh
+ficus workstream report-dependabot-blocker BATCH_ID --dry-run --stdin <<'REPORT'
+{
+  "expectedVersion": 1,
+  "attemptId": 1,
+  "prNumber": 1341,
+  "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "reviewId": 300,
+  "kind": "compatibility",
+  "scope": "prerequisite",
+  "location": { "path": "apps/core/src/integration.test.ts", "line": 32 },
+  "evidence": { "type": "ci", "runId": 900, "jobId": 901 }
+}
+REPORT
+```
+
+Omit `--dry-run` to route the verified report. `--content` and `--file` also
+accept the same JSON or YAML. `kind` is `compatibility`, `pin-integrity`, or
+`patch-port`; `scope` is `prerequisite` or `equivalent-adoption`. On the configured
+Ficus repository, `{ "type": "ficus-ntn-pin" }` and
+`{ "type": "ficus-pi-patch" }` can replace CI evidence for those specific proofs.
+Responses contain `status`, the verified `headSha` when relevant, an optional
+`repair` reference (`id` and `number`), and a bounded skip `reason`. Record the
+result with the ordinary batch verdict. This command does not advance the batch
+or grant general stream creation. See the
+[setup and result table](../github-integrations.md#reviewed-dependabot-version-bump-repairs).
+
 ### Raise an attempt limit
 
 When a flow pauses at its attempt limit, raise or remove the limit and start the

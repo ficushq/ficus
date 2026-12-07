@@ -248,6 +248,7 @@ export const CLI_COMMAND_PERMISSIONS: Readonly<Record<string, readonly string[]>
   // input/review, or resolve waits are open to bound workers (workstreams:respond) and
   // stay listed.
   'workstream create': ['workstreams:create'],
+  'workstream report-dependabot-blocker': ['workstreams:respond'],
   'workstream resolve-input': ['workstreams:respond', 'workstreams:update'],
   'workstream wait-actor': ['workstreams:update'],
   'workstream pause': ['workstreams:update'],

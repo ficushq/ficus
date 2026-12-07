@@ -1,0 +1,19 @@
+[
+  {
+    "prNumber": 1241,
+    "status": "existing"
+  },
+  {
+    "prNumber": 1242,
+    "status": "existing"
+  },
+  {
+    "prNumber": 1243,
+    "status": "skipped",
+    "reason": "terminal"
+  },
+  {
+    "prNumber": 1341,
+    "status": "would-create"
+  }
+]

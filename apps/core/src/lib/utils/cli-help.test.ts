@@ -133,7 +133,14 @@ describe('permission filtering', () => {
     expect(withheld).toMatch(/squad create, [^;]*\bspawn\b/)
     expect(withheld).toContain('inbox send-system')
     // Commands a worker uses on its own streams are not withheld.
-    for (const usable of ['advance', 'finish', 'request-input', 'set-meta', 'resolve-input'])
+    for (const usable of [
+      'advance',
+      'finish',
+      'request-input',
+      'set-meta',
+      'resolve-input',
+      'report-dependabot-blocker',
+    ])
       expect(withheld).not.toMatch(new RegExp(`workstream [^;]*\\b${usable}\\b`))
   })
 

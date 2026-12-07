@@ -16,6 +16,9 @@ export type RepositoryExec = (
 /** The squad's authorized GitHub credential, or undefined when none is assigned. */
 export type ResolveGitHubToken = () => Promise<string | undefined>
 
+/** Internal only: precondition for a repair opened from a verified GitHub base. */
+export type VerifiedGitHubBase = { repository: string; connectionId: string; baseSha: string }
+
 export type { WorktreeOwnership } from '@ficus/shared'
 
 type RecordOwnership = (ownership: WorktreeOwnership) => unknown
@@ -117,7 +120,8 @@ export async function prepareRepository(
   metadata: Record<string, unknown>,
   recordOwnership?: RecordOwnership,
   validateTarget?: (target: string, repository: string) => unknown,
-  resolveGitHubToken?: ResolveGitHubToken
+  resolveGitHubToken?: ResolveGitHubToken,
+  verifiedGitHubBase?: VerifiedGitHubBase
 ): Promise<Record<string, unknown>> {
   const physical = (dir: string) => exec(['sh', '-c', 'cd -- "$1" && pwd -P', 'ficus-worktree', dir])
   const root = (await physical(workspace)).trim()
@@ -151,6 +155,18 @@ export async function prepareRepository(
     const fetchIdentity = codeHostFromRemote(fetchUrl)
     if (detected && fetchIdentity && detected.repository.toLowerCase() !== fetchIdentity.repository.toLowerCase())
       throw new Error('Remote fetch and push repositories differ; select a remote targeting one repository')
+  }
+  if (verifiedGitHubBase) {
+    const fetchUrls = (await git('remote', 'get-url', '--all', remote)).split('\n')
+    if (
+      input.baseSource !== 'remote' ||
+      fetchUrls.length !== 1 ||
+      fetchUrls[0] !== fetchUrl ||
+      !fetchUrl.startsWith('https://github.com/') ||
+      codeHostFromRemote(fetchUrl)?.repository.toLowerCase() !== verifiedGitHubBase.repository ||
+      detected?.repository.toLowerCase() !== verifiedGitHubBase.repository
+    )
+      throw new Error('The repair checkout must fetch and push only the verified GitHub repository')
   }
   const explicit = metadata.codeHost as { integration?: string; repository?: string } | undefined
   if (
@@ -220,6 +236,7 @@ export async function prepareRepository(
   // Test existence without treating an invalid checkout as permission to replace it.
   const exists = await pathExists(target)
   if (exists) {
+    if (verifiedGitHubBase) throw new Error('A verified repair needs a new worktree')
     if ((await physical(target)).trim() !== target) throw new Error('Worktree path must not be a symlink')
     const at = (...args: string[]) => exec(['git', '-C', target, ...args]).then((out) => out.trim())
     if (
@@ -238,6 +255,7 @@ export async function prepareRepository(
     } catch {
       /* New branch. */
     }
+    if (verifiedGitHubBase && branchExists) throw new Error('A verified repair needs a new branch')
     // A private ref isolates this fetch from concurrent fetches (including FETCH_HEAD).
     // Keep it alive until add finishes, and pass the resolved OID, never a mutable ref.
     const fetchedRef = `refs/ficus/provisioning/${crypto.randomUUID()}`
@@ -250,11 +268,17 @@ export async function prepareRepository(
           try {
             await fetchRemoteBranchToRef(exec, {
               repo,
-              remote,
+              remote: verifiedGitHubBase ? fetchUrl : remote,
               fetchUrl,
               branch: base,
               ref: fetchedRef,
-              resolveGitHubToken,
+              resolveGitHubToken: verifiedGitHubBase
+                ? async () => {
+                    const token = await resolveGitHubToken?.()
+                    if (!token) throw new Error('The verified GitHub connection is no longer available')
+                    return token
+                  }
+                : resolveGitHubToken,
             })
             baseCommit = await git('rev-parse', '--verify', `${fetchedRef}^{commit}`)
           } catch {
@@ -265,6 +289,8 @@ export async function prepareRepository(
             )
           }
         }
+        if (verifiedGitHubBase && baseCommit !== verifiedGitHubBase.baseSha)
+          throw new Error('The remote base moved since review; a fresh batch review is required')
         provisionedBase = { baseCommit, baseSource }
       }
       await git(
@@ -434,7 +460,7 @@ export async function setupWorkStreamRepository(
   key: string,
   metadata: Record<string, unknown>,
   recordOwnership?: RecordOwnership,
-  options: { timing?: WorkStreamCreateTimer } = {}
+  options: { timing?: WorkStreamCreateTimer; verifiedGitHubBase?: VerifiedGitHubBase } = {}
 ) {
   const { ensureSquadSandboxForCommands } = await import('../sandbox/squad-sandbox-fast-path')
   const { getSandboxManager } = await import('../sandbox/factory')
@@ -466,8 +492,10 @@ export async function setupWorkStreamRepository(
       // the squad's default live, validated GitHub assignment, nothing wider.
       async () => {
         const { resolveGitHubConnection } = await import('../integrations/github/resolve-connection')
-        return (await resolveGitHubConnection(squadId))?.credential.accessToken
-      }
+        return (await resolveGitHubConnection(squadId, options.verifiedGitHubBase?.connectionId))?.credential
+          .accessToken
+      },
+      options.verifiedGitHubBase
     )
   } catch (error) {
     throw new RepositorySetupError(`Repository setup failed: ${error instanceof Error ? error.message : String(error)}`)

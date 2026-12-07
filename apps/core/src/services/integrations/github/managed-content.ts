@@ -605,7 +605,7 @@ export async function withheldGitHubMemoryDocuments(
 export async function isGitHubEventUsableForSquad(
   event: typeof integrationOutputEvents.$inferSelect,
   squadId: string,
-  executor: typeof db = db
+  executor: typeof db | import('../../../db').DbTx = db
 ): Promise<boolean> {
   if (event.integration !== 'github') return true
   if (!(await authorFilterStates(executor, [squadId])).get(squadId)) return true

@@ -38,6 +38,7 @@ import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
   deliveryPullRequests,
+  resolveCodeHostReference,
   workflowIncomingAttempts,
   type WorkflowAttempt,
   type WorkflowOutcomeBinding,
@@ -62,6 +63,7 @@ import {
 } from '@ficus/shared'
 import {
   db,
+  dependabotRepairs,
   agents,
   agentTypes,
   modelTiers,
@@ -723,6 +725,13 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       }
     }
     if (command.expectedVersion !== run.version) throw new WorkflowError('Stale flow version', 409)
+    if (command.action === 'revise') {
+      const [repair] = await tx
+        .select({ id: dependabotRepairs.repairStreamId })
+        .from(dependabotRepairs)
+        .where(eq(dependabotRepairs.repairStreamId, id))
+      if (repair) throw new WorkflowError('A managed Dependabot repair must keep its pinned reviewed workflow', 409)
+    }
     // Amend is accepted on queued work. An open approval gate is a blocking wait, so admission parks the
     // stream as queued once the squad's blocked grace passes and never promotes it while the gate is
     // open; refusing here would end amend after that grace. Amend dispatches nothing and uses no
@@ -1311,6 +1320,32 @@ export async function finishFlow(id: string, version: number, identity: Identity
   const definitionMode = canonicalCompletionMode(run.state.definition.completion.mode)
   let metadata = stream.metadata as Record<string, any>
   const mode = effectiveCompletionMode(definitionMode, metadata)
+  const [repair] = await db.select().from(dependabotRepairs).where(eq(dependabotRepairs.repairStreamId, id))
+  const [repairTree] = repair
+    ? await db
+        .select({ ownership: workStreamWorktrees.ownership })
+        .from(workStreamWorktrees)
+        .where(eq(workStreamWorktrees.workStreamId, id))
+    : []
+  if (repair) {
+    const host = resolveCodeHostReference(metadata)
+    if (
+      !repairTree ||
+      mode !== 'reviewed-merge' ||
+      host?.integration !== 'github' ||
+      host.repository.toLowerCase() !== repair.repository ||
+      deliveryPullRequests(metadata).some(
+        (pr) =>
+          pr.integration === 'github' &&
+          pr.repository.toLowerCase() === repair.repository &&
+          pr.number === repair.prNumber
+      )
+    )
+      throw new WorkflowError(
+        'A managed Dependabot repair requires its own reviewed GitHub pull request, not the original bot pull request',
+        409
+      )
+  }
   const recordCompletion = (completion: Record<string, unknown>) =>
     db
       .update(workStreams)
@@ -1320,7 +1355,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
         )}::jsonb)`,
       })
       .where(eq(workStreams.id, id))
-  if (isMergeCompletionMode(mode)) {
+  if (!repair && isMergeCompletionMode(mode)) {
     // Last chance for a merge-mode stream that was never resolved (created before local merge
     // existed, or by an event and never set up) in a squad with no GitHub account at all. It
     // records the switch and does not finish on this call: the delivery participant was following
@@ -1451,15 +1486,21 @@ export async function finishFlow(id: string, version: number, identity: Identity
       // pull request the stream's branch carries (owner-namespace scoped, so forks never match)
       // and persist the answer. The manual bind remains an override, not a required step.
       if (!reference.changeRequest) {
-        const branch = typeof metadata.git?.branch === 'string' ? metadata.git.branch.trim() : ''
+        const branch =
+          repairTree?.ownership.branch ?? (typeof metadata.git?.branch === 'string' ? metadata.git.branch.trim() : '')
         const resolution = resolveBranchChangeRequest({
           branch: branch || undefined,
           baseBranch:
-            typeof metadata.git?.baseBranch === 'string' && metadata.git.baseBranch.trim()
+            repairTree?.ownership.baseBranch ??
+            (typeof metadata.git?.baseBranch === 'string' && metadata.git.baseBranch.trim()
               ? metadata.git.baseBranch.trim()
-              : undefined,
+              : undefined),
           repository: reference.repository,
-          candidates: branch ? await adapter.changeRequestsByHead(reference, stream.squadId, branch) : [],
+          candidates: branch
+            ? ((await adapter.changeRequestsByHead(reference, stream.squadId, branch))?.filter(
+                (candidate) => candidate.number !== repair?.prNumber
+              ) ?? null)
+            : [],
         })
         if (resolution.status !== 'chosen')
           throw new WorkflowError(codeHostingRegistry.explainMissingChangeRequest(id, metadata, resolution))
@@ -1472,6 +1513,13 @@ export async function finishFlow(id: string, version: number, identity: Identity
         ;({ reference, adapter } = resolved)
       }
       if (!reference.changeRequest) throw new WorkflowError('Delivery change request resolution produced no binding')
+      if (
+        repair &&
+        (reference.integration !== 'github' ||
+          reference.repository.toLowerCase() !== repair.repository ||
+          reference.changeRequest.number === repair.prNumber)
+      )
+        throw new WorkflowError('The original Dependabot pull request is evidence, not this repair’s delivery', 409)
       const change = await adapter.changeRequest(reference, stream.squadId)
       // A null lookup is a distinct failure class from an unmerged change request: the binding
       // exists but cannot be verified at all, so the repair is connection/access, not merging.
@@ -1480,6 +1528,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
           `Could not verify delivery pull request ${reference.repository}#${reference.changeRequest.number} through the ${reference.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
           409
         )
+      if (
+        repairTree &&
+        (change.headBranch !== repairTree.ownership.branch || change.baseBranch !== repairTree.ownership.baseBranch)
+      )
+        throw new WorkflowError('The Dependabot repair pull request must use its managed branch and base', 409)
       const liveState = (pr: { merged: boolean; closed?: boolean }) =>
         pr.merged ? ('merged' as const) : pr.closed ? ('closed' as const) : ('open' as const)
       const primaryKey = deliveryPullRequests(metadata).find((resource) => resource.source === 'delivery')?.key
