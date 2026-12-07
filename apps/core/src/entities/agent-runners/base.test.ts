@@ -924,7 +924,7 @@ describe('AgentRunner (base class)', () => {
       const syntheticValue = `CANARY_SECRET_${randomUUID()}`
       const originalEncryptionKey = process.env.FICUS_ENCRYPTION_KEY
       const originalSecretRows = await db.select().from(secretRows)
-      spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-5')
+      spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-6')
 
       const survivalRunner = new (class extends TestRunner {
         protected override async onComplete(
@@ -1017,7 +1017,7 @@ describe('AgentRunner (base class)', () => {
     })
 
     it('records one already_executed audit per stored key from base session options', async () => {
-      spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-5')
+      spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-6')
 
       const options = await (runner as any).buildBaseSessionOptions({
         systemPrompt: 'system prompt',
@@ -1469,7 +1469,7 @@ describe('AgentRunner (base class)', () => {
       const testAgentTypeId = `runner-followup-${crypto.randomUUID()}`
       await AgentType.create({
         id: testAgentTypeId,
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         name: 'Runner Follow-up Test Agent',
         systemPrompt: 'You are a test agent.',
       })
@@ -1573,7 +1573,7 @@ describe('AgentRunner (base class)', () => {
       const testAgentTypeId = `runner-stranded-followup-${crypto.randomUUID()}`
       await AgentType.create({
         id: testAgentTypeId,
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         name: 'Runner Stranded Follow-up Test Agent',
         systemPrompt: 'You are a test agent.',
       })
@@ -3877,7 +3877,7 @@ describe('buildBaseSessionOptions tool policy', () => {
     const agentRef: { current: any } = { current: agent }
     const execution = makeExecution({ agentId: agent.id }, agentRef)
     const runner = new TestRunner(execution, agent, agentType, new MockAgentSession())
-    spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-5')
+    spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-6')
     return runner
   }
 
@@ -3943,7 +3943,7 @@ describe('inference usage attribution', () => {
       agentRef
     )
     const runner = new TestRunner(execution, agent, makeAgentType(), new MockAgentSession())
-    spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-5')
+    spyOn(agent, 'getEffectiveModelSpec').mockResolvedValue('anthropic:claude-sonnet-4-6')
     return { runner, agent, execution }
   }
 

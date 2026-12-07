@@ -15,14 +15,14 @@ describe('AgentSession', () => {
     // Selection runs at create time; stub it to a configured single spec so the
     // test does not depend on real provider auth.
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
 
     const session = await AgentSession.create({
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       systemPrompt: 'You are a test agent.',
     })
 
@@ -33,15 +33,15 @@ describe('AgentSession', () => {
 
   it('pins Pi cache warming and Anthropic message threads to the Pi 1.5.0 behavior', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
 
     try {
       const session = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a test agent.',
       })
 
@@ -63,7 +63,7 @@ describe('AgentSession', () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
       selected: 'openai-codex:gpt-5.6-sol',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', usable: false, reason: 'auth-missing' },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', usable: false, reason: 'auth-missing' },
         { spec: 'openai-codex:gpt-5.6-sol', provider: 'openai-codex', modelId: 'gpt-5.6-sol', usable: true },
       ],
     })
@@ -71,11 +71,11 @@ describe('AgentSession', () => {
     const resolveSpy = spyOn(modelSpec, 'resolveAgentModelSpec')
 
     await AgentSession.create({
-      model: 'anthropic:claude-sonnet-4-5,openai-codex:gpt-5.6-sol',
+      model: 'anthropic:claude-sonnet-4-6,openai-codex:gpt-5.6-sol',
       systemPrompt: 'You are a test agent.',
     })
 
-    expect(selSpy).toHaveBeenCalledWith('anthropic:claude-sonnet-4-5,openai-codex:gpt-5.6-sol', undefined)
+    expect(selSpy).toHaveBeenCalledWith('anthropic:claude-sonnet-4-6,openai-codex:gpt-5.6-sol', undefined)
     // The full priority list must NOT be passed to resolveAgentModelSpec — only
     // the single selected spec.
     expect(resolveSpy).toHaveBeenCalledWith('openai-codex:gpt-5.6-sol')
@@ -116,9 +116,9 @@ describe('AgentSession', () => {
 
   it('uses squad-namespaced cwd when sandbox.squadId is set', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
 
@@ -133,7 +133,7 @@ describe('AgentSession', () => {
 
     try {
       await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a test agent.',
         sandbox: {
           sandboxId: 'test-sandbox',
@@ -153,9 +153,9 @@ describe('AgentSession', () => {
 
   it('passes the stored-tool-result callback into the tool output wrapper', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
     const wrapSpy = spyOn(toolOutputRedaction, 'wrapToolsWithOutputRedaction')
@@ -163,7 +163,7 @@ describe('AgentSession', () => {
 
     try {
       const session = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a test agent.',
         tools: {
           core: [
@@ -193,9 +193,9 @@ describe('AgentSession', () => {
 
   it('screens tool results with the firewall after redaction, for the session’s agent', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
     const redactSpy = spyOn(toolOutputRedaction, 'wrapToolsWithOutputRedaction')
@@ -212,7 +212,7 @@ describe('AgentSession', () => {
 
     try {
       const session = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a test agent.',
         tools: { core: [tool('webfetch'), tool('bash'), tool('read')] },
       })
@@ -242,15 +242,15 @@ describe('AgentSession', () => {
 
   it('exposes the Pi agent beforeToolCall hook target for stored-secret containment', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
 
     try {
       const session = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a test agent.',
       })
 
@@ -269,9 +269,9 @@ describe('AgentSession', () => {
 
   it('attaches precompaction for a stored session but skips it when precompaction:false', async () => {
     const selSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnvWithSwitchBack').mockReturnValue({
-      selected: 'anthropic:claude-sonnet-4-5',
+      selected: 'anthropic:claude-sonnet-4-6',
       candidates: [
-        { spec: 'anthropic:claude-sonnet-4-5', provider: 'anthropic', modelId: 'claude-sonnet-4-5', usable: true },
+        { spec: 'anthropic:claude-sonnet-4-6', provider: 'anthropic', modelId: 'claude-sonnet-4-6', usable: true },
       ],
     })
     const agentId = crypto.randomUUID()
@@ -279,7 +279,7 @@ describe('AgentSession', () => {
     try {
       // Default: a stored session wires the background precompaction controller.
       const enabled = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: ' ',
         storage: { agentId },
       })
@@ -289,7 +289,7 @@ describe('AgentSession', () => {
       // Opt-out: a throwaway compaction session must not wire precompaction, so
       // creating it can never spuriously start/abort a background bake.
       const disabled = await AgentSession.create({
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: ' ',
         storage: { agentId },
         precompaction: false,

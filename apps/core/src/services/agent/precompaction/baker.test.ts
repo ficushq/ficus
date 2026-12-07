@@ -272,7 +272,7 @@ describe('createPiCompactionBaker', () => {
 
     await expect(bake([], signal)).resolves.toEqual({
       compaction: result,
-      modelKey: 'zai/glm-5-turbo/200000',
+      modelKey: 'zai/glm-5-turbo/202752',
     })
     expect(compact.mock.calls.length - compactCallsBefore).toBe(2)
     expect(session.setModel).toHaveBeenCalledTimes(1)
@@ -342,7 +342,7 @@ describe('createPiCompactionBaker', () => {
 
     await expect(bake([], signal)).resolves.toEqual({
       compaction: result,
-      modelKey: 'zai/glm-5-turbo/200000',
+      modelKey: 'zai/glm-5-turbo/202752',
     })
     expect(compact.mock.calls.length - compactCallsBefore).toBe(2)
     expect(anthropicCommit).not.toHaveBeenCalled()

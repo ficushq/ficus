@@ -15,7 +15,7 @@ class TestAgentTypeSync extends AgentTypeSync {
 const VALID_YAML = `
 id: test-agent
 name: Test Agent
-model: anthropic:claude-sonnet-4-5
+model: anthropic:claude-sonnet-4-6
 systemPrompt: You are a test agent.
 `
 
@@ -64,7 +64,7 @@ describe('ConfigSync', () => {
     writeFileSync(
       join(tmpDir, 'test.yaml'),
       VALID_YAML.replace('Test Agent', 'Updated Agent')
-        .replace('anthropic:claude-sonnet-4-5', 'openai/gpt-4.1-mini')
+        .replace('anthropic:claude-sonnet-4-6', 'openai/gpt-4.1-mini')
         .replace('You are a test agent.', 'You are an updated test agent.')
     )
 
@@ -101,7 +101,7 @@ describe('ConfigSync', () => {
 
     let rows = await db.select().from(agentTypes).where(eq(agentTypes.id, 'test-agent'))
     expect(rows[0].name).toBe('Admin Name')
-    expect(rows[0].model).toBe('anthropic:claude-sonnet-4-5')
+    expect(rows[0].model).toBe('anthropic:claude-sonnet-4-6')
     expect(rows[0].yamlFieldOverrides).toEqual(['name'])
 
     await sync.revertTemplateFields('test-agent', ['name'])
@@ -125,7 +125,7 @@ describe('ConfigSync', () => {
     await db.insert(agentTypes).values({
       id: 'admin-agent',
       name: 'Admin Agent',
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       systemPrompt: 'test',
     })
     const result = await sync.sync()

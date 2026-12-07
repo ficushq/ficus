@@ -16,7 +16,7 @@ function sseResponse(): Response {
 
 describe('OpenRouter outbound routing', () => {
   test('serializes the verified Google endpoint family into the actual request body', async () => {
-    const { model } = resolveAgentModelSpec('openrouter:google/gemini-2.5-pro:high')
+    const { model } = resolveAgentModelSpec('openrouter:google/gemini-4-carbon:high')
     let requestBody: any
     const fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       requestBody = JSON.parse(String(init?.body))

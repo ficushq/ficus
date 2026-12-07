@@ -20,7 +20,7 @@ describe('AgentRunner settlement failure text', () => {
     const agentTypeId = `settlement-failure-${crypto.randomUUID()}`
     await AgentType.create({
       id: agentTypeId,
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Settlement Failure Test Agent',
       systemPrompt: 'You are a test agent.',
     })
