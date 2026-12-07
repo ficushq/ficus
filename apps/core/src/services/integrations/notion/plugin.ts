@@ -1,6 +1,7 @@
 import type { IntegrationPluginV1, OAuth2Authorization } from '../plugin'
 import type { ProviderValidation } from '../types'
 import { npmGlobalInstallLines } from '../npm-global-install'
+import { builtNotionCliRelease } from './built-cli-release' with { type: 'macro' }
 import {
   parseOAuthCredential,
   serializeOAuthCredential,
@@ -14,17 +15,13 @@ import {
   type NotionConnectionConfiguration,
 } from '@ficus/shared/oauth-providers/notion/config'
 
-/**
- * Pinned `ntn` release; keep in step with apps/core/package.json and the npm dist.integrity below.
- * Tests import NOTION_CLI_VERSION rather than repeating the literal, so an ntn bump changes only these two
- * lines beside package.json and bun.lock; plugin.test.ts fails fast when they drift from the lockfile.
- */
-export const NOTION_CLI_VERSION = '0.23.35'
-const CLI_INTEGRITY = 'ZeQhqoFgSOUJcQpv3e31bcGoqFqpP4KArOcgCZ/J6sKag/Vg3E8Z8vJ05TKaRczgQ+Fh6klBpJCcP+mSclETJw=='
+const { version: NOTION_CLI_VERSION, integrity } = builtNotionCliRelease()
+export { NOTION_CLI_VERSION }
+
 /**
  * Download, verify and install `ntn` in a strict subshell inside a temporary directory, so a digest
  * mismatch (or any failed command) stops the step before `npm install` and the subshell's non-zero
- * status reaches the joined setup.sh. Mirrors deploymentCliSetup.
+ * status reaches the joined setup.sh. Fetch the tarball directly without an npm metadata lookup.
  */
 export function notionCliSetupScript(version: string, integrity: string): string {
   return [
@@ -33,14 +30,16 @@ export function notionCliSetupScript(version: string, integrity: string): string
     'tmp=$(mktemp -d)',
     'trap \'rm -rf -- "$tmp"\' EXIT',
     'cd "$tmp"',
-    `archive=$(npm pack --silent ntn@${version})`,
+    'archive=ntn.tgz',
+    `curl --fail --silent --show-error --location --retry 2 --max-time 120 --proto '=https' --output "$archive" 'https://registry.npmjs.org/ntn/-/ntn-${version}.tgz'`,
     `actual=$(node -e "const fs=require('fs'),c=require('crypto');process.stdout.write(c.createHash('sha512').update(fs.readFileSync(process.argv[1])).digest('base64'))" "$archive")`,
-    `test "$actual" = "${integrity}"`,
+    `test "$actual" = "${integrity}" || { echo "Notion CLI archive digest mismatch" >&2; exit 1; }`,
+    'export npm_config_offline=true npm_config_update_notifier=false',
     ...npmGlobalInstallLines('ntn'),
     ')',
   ].join('\n')
 }
-const CLI_SETUP_SCRIPT = notionCliSetupScript(NOTION_CLI_VERSION, CLI_INTEGRITY)
+const CLI_SETUP_SCRIPT = notionCliSetupScript(NOTION_CLI_VERSION, integrity)
 
 type NotionPlugin = Omit<
   IntegrationPluginV1<NotionConnectionConfiguration, OAuthCredentialBundleV1>,

@@ -23,7 +23,8 @@ test('shipped ntn setup step rejects a tampered archive before installing and cl
   // The step's own failure is contained, so the caller's next line still runs;
   // effective-toolchain.ts turns that failure into a non-zero setup.sh.
   expectCleanExit(outcome)
-  expect(outcome.stderr).not.toContain('npm install')
+  expect(outcome.stderr).toContain('Notion CLI archive digest mismatch')
+  expect(sandbox.downloads()).toHaveLength(1)
   expect(sandbox.installs()).toEqual([])
   expect(sandbox.installedBinary()).toBe(ORIGINAL_BINARY)
   expect(sandbox.leftovers()).toEqual({ temp: [], work: [] })
@@ -42,9 +43,10 @@ test('ntn setup step installs an archive whose digest matches and cleans tempora
 
   expectCleanExit(await sandbox.run(notionCliSetupScript('9.9.9', sha512Base64(archive))))
 
+  expect(sandbox.downloads()).toEqual(['https://registry.npmjs.org/ntn/-/ntn-9.9.9.tgz'])
   expect(sandbox.installs()).toHaveLength(1)
   expect(sandbox.installs()[0]).toMatch(
-    /^install --global --prefix .*\/project\/npm --no-audit --no-fund \.\/fixture\.tgz$/
+    /^install --global --prefix .*\/project\/npm --no-audit --no-fund \.\/ntn\.tgz$/
   )
   expect(sandbox.installedBinary()).toBe(INSTALLED_BINARY)
   expect(sandbox.leftovers()).toEqual({ temp: [], work: [] })
