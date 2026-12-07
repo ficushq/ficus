@@ -52,6 +52,42 @@ it('persists out-of-band delivery identity on real SDK array-valued initial, ste
   }
 })
 
+it('preserves delivery IDs when two idle prompts race to start a run', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-delivery-race-'))
+  const fixture = await controlledPiSession(root)
+  const { session } = fixture
+  const phases: string[] = []
+  const first = session.prompt('first', { deliveryId: 'first' })
+  const second = session.prompt('second', {
+    deliveryId: 'second',
+    streamingBehavior: 'followUp',
+    preflightResult: (phase) => phases.push(phase),
+  })
+  // Keep both rejection handlers attached even while the first model call is held open.
+  const outcomes = Promise.allSettled([first, second])
+  try {
+    await fixture.waitForRequest(1)
+    await second
+    expect(phases).toEqual(['queued'])
+    fixture.reply(0)
+    await fixture.waitForRequest(2)
+    fixture.reply(1)
+    await first
+    expect(fixture.requestDeliveryIds).toEqual([['first'], ['first', 'second']])
+    expect(
+      session.sessionManager
+        .getPersistedEntries()
+        .filter((entry) => entry.type === 'message' && entry.message.role === 'user')
+        .map((entry) => entry.deliveryId)
+    ).toEqual(['first', 'second'])
+  } finally {
+    await session.abort()
+    await outcomes
+    session.dispose()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 it('retains only host identity through sanitizer replacement, multi-block content and attachments', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-sanitize-delivery-'))
   const fixture = await controlledPiSession(root)

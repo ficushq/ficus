@@ -76,7 +76,7 @@ export function recordSpeechSynthesis(text: string, attribution: InferenceAttrib
 export async function reformatForSpeech(text: string, attribution: InferenceAttribution): Promise<string> {
   try {
     const { pi: session } = await AgentSession.create({
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       systemPrompt: SPEECH_REFORMAT_PROMPT,
       usage: { feature: 'tts-reformat', attribution: () => attribution },
     })

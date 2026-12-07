@@ -81,7 +81,7 @@ describe('agents service', () => {
 
     await AgentType.create({
       id: testAgentTypeId,
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Test Agent Type',
       systemPrompt: 'You are a test agent.',
     })
@@ -89,7 +89,7 @@ describe('agents service', () => {
     // Ensure manager agent type exists for lifecycle guard tests
     await AgentType.upsert({
       id: 'manager',
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Manager',
       systemPrompt: 'You are a manager agent.',
     })
@@ -367,14 +367,14 @@ describe('agents service', () => {
     it('uses agent type model when no overrides are set', async () => {
       const agent = await Agent.create({ agentTypeId: testAgentTypeId })
 
-      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5')
+      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-6')
       expect(agent.toJson().modelOverride).toBeNull()
     })
 
     it('resolves tier-only types and serializes safely before selection', async () => {
       await db
         .insert(modelTiers)
-        .values({ slug: 'tier-only-resolution', label: 'Test', chain: 'anthropic:claude-sonnet-4-5' })
+        .values({ slug: 'tier-only-resolution', label: 'Test', chain: 'anthropic:claude-sonnet-4-6' })
         .onConflictDoNothing()
       await db.insert(agentTypes).values({
         id: 'tier-only-agent',
@@ -384,7 +384,7 @@ describe('agents service', () => {
         systemPrompt: 'test',
       })
       const agent = await Agent.create({ agentTypeId: 'tier-only-agent' })
-      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5')
+      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-6')
       expect(() => agent.toJson()).not.toThrow()
       expect(agent.getSelectedOrConfiguredModelSpec()).toBeUndefined()
       await db.delete(agents).where(eq(agents.id, agent.id))
@@ -395,27 +395,27 @@ describe('agents service', () => {
     it('composes effective model from per-agent overrides', async () => {
       const agent = await Agent.create({
         agentTypeId: testAgentTypeId,
-        modelOverride: 'anthropic:claude-sonnet-4-5:high',
+        modelOverride: 'anthropic:claude-sonnet-4-6:high',
       })
 
-      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5:high')
+      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-6:high')
     })
 
     it('uses full model spec override with thinking level', async () => {
       const agent = await Agent.create({
         agentTypeId: testAgentTypeId,
-        modelOverride: 'anthropic:claude-sonnet-4-5:low',
+        modelOverride: 'anthropic:claude-sonnet-4-6:low',
       })
 
-      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5:low')
+      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-6:low')
     })
 
     it('skips an agent type chain entry the catalog no longer knows and logs it', async () => {
       const agent = await Agent.create({ agentTypeId: testAgentTypeId })
       const warn = spyOn(console, 'warn').mockImplementation(() => {})
       try {
-        expect(await agent.getEffectiveModelSpec('anthropic:removed-model,anthropic:claude-sonnet-4-5')).toBe(
-          'anthropic:claude-sonnet-4-5'
+        expect(await agent.getEffectiveModelSpec('anthropic:removed-model,anthropic:claude-sonnet-4-6')).toBe(
+          'anthropic:claude-sonnet-4-6'
         )
         expect(warn.mock.calls.flat().map(String).join(' ')).toContain('Skipping model chain entries')
       } finally {
@@ -435,7 +435,7 @@ describe('agents service', () => {
     it('still rejects an unknown model in a saved override', async () => {
       const agent = await Agent.create({ agentTypeId: testAgentTypeId })
       await expect(
-        agent.update({ modelOverride: 'anthropic:removed-model,anthropic:claude-sonnet-4-5' })
+        agent.update({ modelOverride: 'anthropic:removed-model,anthropic:claude-sonnet-4-6' })
       ).rejects.toThrow("Unknown model 'removed-model'")
     })
 
@@ -465,7 +465,7 @@ describe('agents service', () => {
       await agent.update({ tierOverride: tierSlug })
       expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-opus-4-5')
       // The runner's own base chain (its agent type or workflow participant) does not win over it.
-      expect(await agent.getEffectiveModelSpec('anthropic:claude-sonnet-4-5')).toBe('anthropic:claude-opus-4-5')
+      expect(await agent.getEffectiveModelSpec('anthropic:claude-sonnet-4-6')).toBe('anthropic:claude-opus-4-5')
 
       const before = (await db.select().from(agents).where(eq(agents.id, agent.id)))[0]!
       await db
@@ -500,7 +500,7 @@ describe('agents service', () => {
       ).rejects.toThrow('not both')
 
       await agent.update({ modelOverride: null, tierOverride: null })
-      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-5')
+      expect(await agent.getEffectiveModelSpec()).toBe('anthropic:claude-sonnet-4-6')
     })
 
     it('rejects unknown and disabled tiers at write time', async () => {
@@ -821,7 +821,7 @@ describe('agents service', () => {
       const otherTypeId = `${testPrefix}-other`
       await AgentType.create({
         id: otherTypeId,
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         name: 'Other Agent Type',
         systemPrompt: 'Other agent.',
       })

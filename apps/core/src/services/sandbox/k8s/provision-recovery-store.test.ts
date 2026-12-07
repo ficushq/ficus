@@ -60,7 +60,7 @@ import { validateModelSpecList } from '../../../lib/utils/model-spec'
 import { PostgresProvisionRecoveryStore, PROVISION_RECOVERY_BATCH_SIZE } from './provision-recovery-store'
 
 const now = new Date('2026-08-09T01:00:00Z')
-const TEST_MODEL = 'anthropic:claude-sonnet-4-5'
+const TEST_MODEL = 'anthropic:claude-sonnet-4-6'
 const EXPECTED_CLAIM_BATCH_LIMIT = 8
 let agentId: string
 let typeId: string

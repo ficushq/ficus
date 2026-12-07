@@ -1,6 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
+import { describe, it, expect, beforeAll, afterAll, spyOn } from 'bun:test'
+import { getModels } from '@earendil-works/pi-ai/compat'
 import { Hono } from 'hono'
-import { ttsRouter } from './tts'
+import { reformatForSpeech, ttsRouter } from './tts'
+import { AgentSession } from '../entities/AgentSession'
 import { db } from '../db'
 import { messages, agents, agentTypes } from '../db/schema'
 import { eq } from 'drizzle-orm'
@@ -154,4 +156,16 @@ describe('POST /api/tts', () => {
     const body = await res.json()
     expect(body.error).toContain('no text')
   })
+})
+
+it('selects a speech reformatting model that exists in the installed catalog', async () => {
+  const create = spyOn(AgentSession, 'create').mockRejectedValue(new Error('No live model calls in this test'))
+  try {
+    await reformatForSpeech('original text', {})
+    expect(create).toHaveBeenCalledTimes(1)
+    const spec = create.mock.calls[0]![0].model
+    expect(getModels('anthropic').map(({ id }) => `anthropic:${id}`)).toContain(spec)
+  } finally {
+    create.mockRestore()
+  }
 })

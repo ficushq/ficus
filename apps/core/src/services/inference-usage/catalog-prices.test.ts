@@ -5,14 +5,12 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
 
 /**
- * Guards the list-price corrections in the Ficus patch to the pi catalog
- * (patches/@earendil-works%2Fpi-ai@1.6.1.patch, dist/model-catalog.js). The ledger reads prices
- * from that catalog in two ways: pi's own `usage.cost.total` (pi runs `calculateCost` with the
- * catalog model at stream time) and `runtime.getModel` for calls without a cost. Both must see
- * the corrected price.
+ * Pi 1.8.0's bundled catalog carries the post-promotion list prices without Ficus overrides.
+ * Both Pi's own `usage.cost.total` and Core's model lookup for calls without a provider cost
+ * must use those prices.
  *
- * Gemini 4 Carbon: the bundled catalog still carries the introductory 2 in / 10 out / 0.10 cached
- * price that ended on 2026-11-30. Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
+ * Gemini 4 Carbon: the introductory 2 in / 10 out / 0.10 cached price ended on 2026-11-30.
+ * Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
  * and on Vertex AI (global), and batch at half that. GitHub Copilot, OpenCode Console, OpenRouter
  * and Vercel AI Gateway each publish that same 4 / 20 / 0.20 price for Carbon from 2026-12-01.
  *
@@ -73,24 +71,18 @@ async function createRuntime() {
 }
 
 describe('Gemini 4 Carbon list price', () => {
-  test.each(carbonIds)('%s %s uses the corrected price', (provider, model, price) => {
+  test.each(carbonIds)('%s %s uses the post-promotion price', (provider, model, price) => {
     expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
   })
 
-  test('fields the correction does not name keep the catalog value', () => {
-    // OpenRouter lists its own cache-write price; the correction only changes input, output and cache reads.
-    expect(lookupCatalog('openrouter', 'google/gemini-4-carbon')?.cost.cacheWrite).toBe(0.1875)
-    expect(lookupCatalog('google', 'gemini-4-carbon')?.cost.cacheWrite).toBe(0)
-  })
-
-  test('the model runtime Core prices with sees the corrected price', async () => {
+  test('the model runtime Core prices with sees the post-promotion price', async () => {
     const runtime = await createRuntime()
     for (const [provider, model, price] of carbonIds) {
       expect(runtime.getModel(provider, model)?.cost).toMatchObject(price)
     }
   })
 
-  test("pi's per-call cost (usage.cost.total) uses the corrected price", () => {
+  test("pi's per-call cost (usage.cost.total) uses the post-promotion price", () => {
     const model = lookupCatalog('google', 'gemini-4-carbon')!
     const usage = {
       input: 1_000_000,
@@ -103,7 +95,7 @@ describe('Gemini 4 Carbon list price', () => {
     expect(calculateCost(model, usage).total).toBeCloseTo(24.2, 9)
   })
 
-  test('the ledger prices a Carbon call without a cost at the corrected list price', () => {
+  test('the ledger prices a Carbon call without a cost at the post-promotion list price', () => {
     for (const [provider, model, price] of carbonIds) {
       if (price !== carbon) continue
       const priced = priceUsage(
@@ -141,17 +133,11 @@ describe('Gemini 4 Carbon list price', () => {
 })
 
 describe('Gemini 4 Argon list price', () => {
-  test.each(argonIds)('%s %s uses the corrected price', (provider, model, price) => {
+  test.each(argonIds)('%s %s uses the post-promotion price', (provider, model, price) => {
     expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
   })
 
-  test('fields the correction does not name keep the catalog value', () => {
-    expect(lookupCatalog('openrouter', 'google/gemini-4-argon')?.cost.cacheWrite).toBe(0.1875)
-    expect(lookupCatalog('openrouter', 'google/gemini-4-argon:batch')?.cost.cacheWrite).toBe(0.1875)
-    expect(lookupCatalog('google', 'gemini-4-argon')?.cost.cacheWrite).toBe(0)
-  })
-
-  test("GitHub Copilot uses its published post-promotion price, not the catalog's 2 / 10 / 0.10", () => {
+  test('GitHub Copilot uses its published post-promotion price', () => {
     expect(lookupCatalog('github-copilot', 'gemini-4-argon')?.cost).toMatchObject({
       input: 4,
       output: 20,
@@ -160,14 +146,14 @@ describe('Gemini 4 Argon list price', () => {
     })
   })
 
-  test('the model runtime Core prices with sees the corrected price', async () => {
+  test('the model runtime Core prices with sees the post-promotion price', async () => {
     const runtime = await createRuntime()
     for (const [provider, model, price] of argonIds) {
       expect(runtime.getModel(provider, model)?.cost).toMatchObject(price)
     }
   })
 
-  test("pi's per-call cost (usage.cost.total) uses the corrected price", () => {
+  test("pi's per-call cost (usage.cost.total) uses the post-promotion price", () => {
     const model = lookupCatalog('google-vertex', 'gemini-4-argon')!
     const usage = {
       input: 1_000_000,
@@ -180,7 +166,7 @@ describe('Gemini 4 Argon list price', () => {
     expect(calculateCost(model, usage).total).toBeCloseTo(24.2, 9)
   })
 
-  test('the ledger prices an Argon call without a cost at the corrected list price', () => {
+  test('the ledger prices an Argon call without a cost at the post-promotion list price', () => {
     for (const [provider, model, price] of argonIds) {
       const priced = priceUsage(
         {
@@ -197,4 +183,16 @@ describe('Gemini 4 Argon list price', () => {
       expect(priced.costNanodollars).toBe(expected)
     }
   })
+})
+
+test('cache writes follow the bundled provider rates, separate from the post-promotion list-price changes', async () => {
+  const runtime = await createRuntime()
+  for (const id of ['gemini-4-carbon', 'gemini-4-argon']) {
+    expect(lookupCatalog('google', id)?.cost.cacheWrite).toBe(0)
+    for (const suffix of ['', ':batch']) {
+      const model = `google/${id}${suffix}`
+      expect(lookupCatalog('openrouter', model)?.cost.cacheWrite).toBe(0.375)
+      expect(runtime.getModel('openrouter', model)?.cost.cacheWrite).toBe(0.375)
+    }
+  }
 })
