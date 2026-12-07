@@ -1,4 +1,4 @@
-import { gitObjectShaSchema, repairEvidencePathSchema } from '@ficus/shared'
+import { gitObjectShaSchema, repairEvidencePathSchema } from '@ficus/shared/dependabot-repair'
 import { z } from 'zod'
 
 export const DEPENDABOT_BATCH_PRESET = 'dependabot-batch-review'

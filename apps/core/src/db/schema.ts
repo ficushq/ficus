@@ -1,4 +1,5 @@
 import type { AgentQuestionAnswerForward, StructuredManualWait } from '@ficus/shared'
+import type { DependabotBlockerReport } from '@ficus/shared/dependabot-repair'
 import type { RecoveryState } from '../services/recovery/policy'
 import { sql } from 'drizzle-orm'
 import {
@@ -40,7 +41,6 @@ import type {
   WorkflowCommand,
   IntegrationOutputFact,
   IntegrationSubscription,
-  DependabotBlockerReport,
   WorkStreamWaitActor,
   WorkStreamWaitActorChange,
 } from '@ficus/shared'

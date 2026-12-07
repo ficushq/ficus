@@ -4,10 +4,9 @@ import {
   resolveCodeHostReference,
   trackedResourceSchema,
   type CreateWorkStreamInput,
-  type DependabotBlockerReport,
-  type DependabotRepairResult,
   type TrackedResource,
 } from '@ficus/shared'
+import type { DependabotBlockerReport, DependabotRepairResult } from '@ficus/shared/dependabot-repair'
 import { and, eq, ne, sql } from 'drizzle-orm'
 import {
   db,

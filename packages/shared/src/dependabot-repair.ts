@@ -1,3 +1,4 @@
+// Used by Core and the CLI. Keep these runtime schemas out of the browser barrel.
 import { z } from 'zod'
 
 export const gitObjectShaSchema = z.string().regex(/^[0-9a-f]{40}$/)

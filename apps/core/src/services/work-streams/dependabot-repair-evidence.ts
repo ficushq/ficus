@@ -1,4 +1,4 @@
-import type { DependabotBlockerReport } from '@ficus/shared'
+import type { DependabotBlockerReport } from '@ficus/shared/dependabot-repair'
 import { eq } from 'drizzle-orm'
 import { db, dependabotRepairs } from '../../db'
 

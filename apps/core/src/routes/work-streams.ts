@@ -68,7 +68,6 @@ import {
   approveWorkStreamSchema,
   InvalidDependencyConditionError,
   createWorkStreamSchema,
-  dependabotBlockerRequestSchema,
   updateWorkStreamSchema,
   resolveWorkStreamWaitSchema,
   requestReviewWorkStreamSchema,
@@ -86,6 +85,7 @@ import {
   DEFAULT_ATTENTION,
   type Attention,
 } from '@ficus/shared'
+import { dependabotBlockerRequestSchema } from '@ficus/shared/dependabot-repair'
 import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } from '@ficus/shared'
 import { localMergeWarnings } from '@ficus/shared'
 import {

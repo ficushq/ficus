@@ -1,4 +1,4 @@
-import type { DependabotBlockerReport } from '@ficus/shared'
+import type { DependabotBlockerReport } from '@ficus/shared/dependabot-repair'
 import { z } from 'zod'
 
 const coreManifest = 'apps/core/package.json'

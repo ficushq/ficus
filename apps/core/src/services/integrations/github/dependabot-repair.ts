@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { DependabotBlockerReport, DependabotRepairResult } from '@ficus/shared'
+import type { DependabotBlockerReport, DependabotRepairResult } from '@ficus/shared/dependabot-repair'
 import type { DependabotRepairPolicy } from './dependabot-repair-policy'
 import { verifyFicusPinMismatch } from './dependabot-repair-pins'
 

@@ -4,12 +4,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import {
-  advanceWorkflowRun,
-  workflowPresetSchema,
-  resolveTrackedResources,
-  type DependabotRepairResult,
-} from '@ficus/shared'
+import { advanceWorkflowRun, workflowPresetSchema, resolveTrackedResources } from '@ficus/shared'
+import type { DependabotRepairResult } from '@ficus/shared/dependabot-repair'
 import { eq, inArray, sql } from 'drizzle-orm'
 import { Hono } from 'hono'
 import {

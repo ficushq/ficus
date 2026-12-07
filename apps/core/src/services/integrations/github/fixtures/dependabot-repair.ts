@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { DependabotBlockerReport } from '@ficus/shared'
+import type { DependabotBlockerReport } from '@ficus/shared/dependabot-repair'
 import type { DependabotRepairPolicy } from '../dependabot-repair-policy'
 import type { GitHubEvidenceReader } from '../dependabot-repair'
 

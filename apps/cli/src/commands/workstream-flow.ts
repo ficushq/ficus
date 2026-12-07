@@ -10,7 +10,6 @@ import { Command } from 'commander'
 import {
   WORKFLOW_ATTEMPT_ATTACHMENT_LIMIT,
   advanceWorkflowRun,
-  dependabotBlockerReportSchema,
   workflowAmendEligibility,
   workflowCommandSchema,
   workflowAttemptLimitPause,
@@ -18,6 +17,7 @@ import {
   type WorkflowRun,
   type WorkStreamAssetSource,
 } from '@ficus/shared'
+import { dependabotBlockerReportSchema } from '@ficus/shared/dependabot-repair'
 import { apiGet, apiPost, apiPostForm } from '../client'
 import { cliCommandIdempotencyKey } from '@ficus/shared/node'
 import { output, outputError } from '../output'
