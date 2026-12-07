@@ -151,6 +151,17 @@ function recoveryRef(target: RecoveryTarget): string | null {
   return valid ? `heads/${branch}` : null
 }
 
+type GitHubPullRepository = { id?: number; full_name?: string } | null
+function pullRepositoryIdentity(repo?: GitHubPullRepository) {
+  return repo &&
+    Number.isSafeInteger(repo.id) &&
+    repo.id! > 0 &&
+    typeof repo.full_name === 'string' &&
+    validateRepository(repo.full_name)
+    ? { id: repo.id!, name: repo.full_name.toLowerCase() }
+    : undefined
+}
+
 export const githubCodeHostingAdapter: CodeHostingAdapter = {
   integration: 'github',
   validateRepository,
@@ -159,18 +170,22 @@ export const githubCodeHostingAdapter: CodeHostingAdapter = {
     const pr = await githubApiGet<{
       merged: boolean
       state: string
-      base: { ref: string }
-      head: { ref: string; sha?: string }
+      base: { ref: string; repo?: GitHubPullRepository }
+      head: { ref: string; sha?: string; repo?: GitHubPullRepository }
     }>(`/repos/${reference.repository}/pulls/${reference.changeRequest.number}`, squadId, reference.connectionId, {
       distinguishUnavailable: options.distinguishUnavailable === true,
     })
-    return pr
+    const headRepository = pullRepositoryIdentity(pr?.head?.repo)
+    const baseRepository = pullRepositoryIdentity(pr?.base?.repo)
+    return pr?.head && pr.base
       ? {
           merged: pr.merged,
           closed: pr.state === 'closed',
           headBranch: pr.head.ref,
           baseBranch: pr.base.ref,
           ...(pr.head.sha ? { headSha: pr.head.sha } : {}),
+          ...(headRepository ? { headRepository } : {}),
+          ...(baseRepository ? { baseRepository } : {}),
         }
       : null
   },

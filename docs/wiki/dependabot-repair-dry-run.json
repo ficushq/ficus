@@ -1,19 +1,40 @@
 [
   {
     "prNumber": 1241,
+    "evidence": "ficus-pi-patch",
+    "policy": "static-only",
     "status": "existing"
   },
   {
     "prNumber": 1242,
+    "evidence": "ficus-ntn-pin",
+    "policy": "static-only",
     "status": "existing"
   },
   {
     "prNumber": 1243,
+    "evidence": "ci",
+    "policy": "static-only",
+    "status": "skipped",
+    "reason": "uncorroborated"
+  },
+  {
+    "prNumber": 1243,
+    "evidence": "ci",
+    "policy": "audited-ci",
     "status": "skipped",
     "reason": "terminal"
   },
   {
     "prNumber": 1341,
+    "evidence": "ficus-pi-patch",
+    "policy": "static-only",
+    "status": "would-create"
+  },
+  {
+    "prNumber": 1342,
+    "evidence": "ficus-ntn-pin",
+    "policy": "static-only",
     "status": "would-create"
   }
 ]

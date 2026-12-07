@@ -2,17 +2,20 @@
 
 The route fixture uses the `ficushq/ficus` repository name, numeric repository
 identity, and `main` base, but a disposable squad, account, Git checkout and
-PostgreSQL database. Its GitHub responses are local fixtures, including the
-exact-head source PR, review, workflow run and failed validation step. The
-fixture uses the same authenticated report endpoint and routing as a live dry
-run. It does not contact GitHub, run a model, or change live streams.
+PostgreSQL database. GitHub responses are local fixtures. The Pi and `ntn`
+inputs reproduce the lock and manifest shapes from the original bumps; the
+compatibility input has a fixture CI run with a failed repository validation
+step. The fixture uses the same authenticated report endpoint and routing as a
+live dry run. It does not contact GitHub, run a model, or change live streams.
 
-| Fixture PR | Routed result          | Why                                               |
-| ---------- | ---------------------- | ------------------------------------------------- |
-| 1241       | `existing`             | Legacy tracked PR on active adoption work.        |
-| 1242       | `existing`             | Canonical source URL on queued adoption work.     |
-| 1243       | `skipped` / `terminal` | Historical adoption analogue already finished.    |
-| 1341       | `would-create`         | Fresh exact-head blocker with no associated work. |
+| Fixture PR | Policy      | Evidence         | Routed result                | Why                                                                                                            |
+| ---------- | ----------- | ---------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| 1241       | Static only | `ficus-pi-patch` | `existing`                   | The manifest still names the old patch; Bun pruned the obsolete lock keys. Active adoption is already linked.  |
+| 1242       | Static only | `ficus-ntn-pin`  | `existing`                   | The locked development dependency moved, but the shipped setup pin did not. Queued adoption is already linked. |
+| 1243       | Static only | CI               | `skipped` / `uncorroborated` | Compatibility evidence needs an audited CI rule.                                                               |
+| 1243       | Audited CI  | CI               | `skipped` / `terminal`       | The historical adoption analogue already finished.                                                             |
+| 1341       | Static only | `ficus-pi-patch` | `would-create`               | Fresh Pi blocker with no associated work.                                                                      |
+| 1342       | Static only | `ficus-ntn-pin`  | `would-create`               | Fresh `ntn` blocker with no associated work.                                                                   |
 
 The route test (`apps/core/src/routes/work-streams.dependabot-repair.test.ts`)
 asserts that dry run created no bindings, owned worktrees, or Git checkouts. A

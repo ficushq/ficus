@@ -115,7 +115,9 @@ export function flowMessage(
   briefSeenInAttempt?: number,
   assets?: AssignmentAssets,
   /** Answers to this agent's earlier questions in the stream that were passed on after its step ended. */
-  lateAnswers?: string
+  lateAnswers?: string,
+  /** Current server-owned source facts for a managed repair, independent of incoming result prose. */
+  repairEvidence?: string
 ) {
   const seen = briefSeenInAttempt !== undefined
   const step = effectiveWorkflowStep(run.state, attempt)
@@ -179,6 +181,9 @@ export function flowMessage(
     step.kind === 'decision' ? step.instructions : `${step.instructions}\nExpected output: ${step.output}`,
     workspace.length ? workspace.map(([label, value]) => `${label}: ${value}`).join('\n') : '',
     stackNotice ?? '',
+    repairEvidence
+      ? `Latest verified Dependabot source evidence (the managed Git base is unchanged):\n${repairEvidence}`
+      : '',
     attempt.feedback ? `Rework request:\n${attempt.feedback}` : '',
     lateAnswers ?? '',
     results.length ? `Incoming results:\n\n${results.join('\n\n')}` : '',

@@ -26,6 +26,10 @@ import {
 } from './attempt-limit'
 import { flowMessage, workStreamBriefDigest } from './handoff-prompt'
 import {
+  readDependabotRepairEvidence,
+  renderDependabotRepairEvidence,
+} from '../work-streams/dependabot-repair-evidence'
+import {
   waitsForAttempt,
   isCurrentQuestionAttempt,
   isCurrentWaitAttempt,
@@ -89,6 +93,7 @@ import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
 import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
+import type { CodeHostChangeRequest, CodeHostRepositoryIdentity } from '../integrations/code-hosting/registry'
 import { recordDeliveryVerification } from '../work-streams/delivery-pull-requests'
 import { ChangeRequestCommitUnprovenError, verifyChangeRequestCommit } from './change-request-commit'
 import { recordChangeRequestBinding } from '../work-streams/change-request-binding'
@@ -492,6 +497,8 @@ async function dispatchFlowAttempt(
   // held the work after its step ended; a reused agent sees them once, in this assignment.
   const { lateAnswersNotice } = await import('../agents/question-answer-routing')
   const lateAnswers = await lateAnswersNotice(tx, stream.id, binding!.agentId, attempt.id)
+  const repair = await readDependabotRepairEvidence(tx, stream.id)
+  const repairEvidence = repair ? renderDependabotRepairEvidence(repair.repository, repair) : undefined
   // dispatchFlow reloads the run between parallel siblings; update that current state.
   run.state.attempts.find((entry) => entry.id === attempt.id)!.briefContext = briefContext
   await tx
@@ -550,7 +557,8 @@ async function dispatchFlowAttempt(
         ],
         briefSeenInAttempt,
         await assignmentAssets(tx, stream.id, run.state, attempt),
-        lateAnswers
+        lateAnswers,
+        repairEvidence
       ),
     }
     await tx.update(workStreamFlowRuns).set({ state: run.state }).where(eq(workStreamFlowRuns.workStreamId, stream.id))
@@ -571,7 +579,8 @@ async function dispatchFlowAttempt(
         ],
         briefSeenInAttempt,
         await assignmentAssets(tx, stream.id, run.state, attempt),
-        lateAnswers
+        lateAnswers,
+        repairEvidence
       ),
       metadata: { workStreamId: stream.id, squadId: stream.squadId, source: 'workflow', attemptId: attempt.id },
       wakeEligible: true,
@@ -1473,6 +1482,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
     let { reference, adapter } = binding
+    if (repair) reference = { ...reference, connectionId: repair.connectionId }
     if (mode === 'direct-merge') {
       const head = metadata.git?.commit,
         base = metadata.git?.baseBranch
@@ -1482,6 +1492,25 @@ export async function finishFlow(id: string, version: number, identity: Identity
         throw new WorkflowError('The deliverable commit must be included in the base branch', 409)
       deliveredHead = head
     } else {
+      const verifyManagedTarget = (change: CodeHostChangeRequest | null) => {
+        if (!repair || !repairTree) return
+        const sameRepository = (repo: CodeHostRepositoryIdentity | undefined) =>
+          repo?.id === repair.repositoryId && repo.name === repair.repository
+        if (
+          !change ||
+          !sameRepository(change.headRepository) ||
+          !sameRepository(change.baseRepository) ||
+          change.headBranch !== repairTree.ownership.branch ||
+          change.baseBranch !== repairTree.ownership.baseBranch ||
+          !change.headSha ||
+          !/^[a-f0-9]{40}$/.test(change.headSha)
+        )
+          throw new WorkflowError(
+            'The Dependabot repair pull request must use its managed branch and base in the verified GitHub repository',
+            409
+          )
+      }
+      let inferredChange: { number: number; value: CodeHostChangeRequest | null } | undefined
       // Finish-time resolution: when the binding has no change request, ask the code host which
       // pull request the stream's branch carries (owner-namespace scoped, so forks never match)
       // and persist the answer. The manual bind remains an override, not a required step.
@@ -1504,6 +1533,15 @@ export async function finishFlow(id: string, version: number, identity: Identity
         })
         if (resolution.status !== 'chosen')
           throw new WorkflowError(codeHostingRegistry.explainMissingChangeRequest(id, metadata, resolution))
+        if (repair) {
+          // The list is a hint. Do not persist a managed binding until the exact PR proves both repository identities.
+          const value = await adapter.changeRequest(
+            { ...reference, changeRequest: resolution.candidate },
+            stream.squadId
+          )
+          verifyManagedTarget(value)
+          inferredChange = { number: resolution.candidate.number, value }
+        }
         await recordChangeRequestBinding(id, reference, resolution.candidate)
         // Re-read so the finish permit hashes the stored metadata, exactly like merge evidence.
         stream = await WorkStream.mustFind(id)
@@ -1520,7 +1558,13 @@ export async function finishFlow(id: string, version: number, identity: Identity
           reference.changeRequest.number === repair.prNumber)
       )
         throw new WorkflowError('The original Dependabot pull request is evidence, not this repair’s delivery', 409)
-      const change = await adapter.changeRequest(reference, stream.squadId)
+      const change =
+        inferredChange?.number === reference.changeRequest.number
+          ? inferredChange.value
+          : await adapter.changeRequest(
+              repair ? { ...reference, connectionId: repair.connectionId } : reference,
+              stream.squadId
+            )
       // A null lookup is a distinct failure class from an unmerged change request: the binding
       // exists but cannot be verified at all, so the repair is connection/access, not merging.
       if (!change)
@@ -1528,11 +1572,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
           `Could not verify delivery pull request ${reference.repository}#${reference.changeRequest.number} through the ${reference.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
           409
         )
-      if (
-        repairTree &&
-        (change.headBranch !== repairTree.ownership.branch || change.baseBranch !== repairTree.ownership.baseBranch)
-      )
-        throw new WorkflowError('The Dependabot repair pull request must use its managed branch and base', 409)
+      verifyManagedTarget(change)
       const liveState = (pr: { merged: boolean; closed?: boolean }) =>
         pr.merged ? ('merged' as const) : pr.closed ? ('closed' as const) : ('open' as const)
       const primaryKey = deliveryPullRequests(metadata).find((resource) => resource.source === 'delivery')?.key
@@ -1571,7 +1611,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
       // Additional designated delivery pull requests only add a merge requirement: branch identity
       // and the delivered head stay the primary change request's alone.
       const verified: Parameters<typeof recordDeliveryVerification>[1] = []
-      for (const resource of deliveryPullRequests(metadata)) {
+      const deliveryResources = deliveryPullRequests(metadata)
+      for (const resource of deliveryResources) {
         if (resource.source === 'delivery') {
           verified.push({
             key: resource.key,
@@ -1618,6 +1659,19 @@ export async function finishFlow(id: string, version: number, identity: Identity
       // Record before the finish permit is computed, then re-read so the permit hashes stored metadata.
       await recordDeliveryVerification(id, verified)
       stream = await WorkStream.mustFind(id)
+      if (repair) {
+        const target = resolveCodeHostReference(stream.metadata)
+        if (
+          target?.integration !== 'github' ||
+          target.repository.toLowerCase() !== repair.repository ||
+          target.changeRequest?.number !== reference.changeRequest.number ||
+          workflowFingerprint(deliveryPullRequests(stream.metadata)) !== workflowFingerprint(deliveryResources)
+        )
+          throw new WorkflowError(
+            'The repair delivery binding changed during verification; check it and finish again',
+            409
+          )
+      }
     }
   }
   try {

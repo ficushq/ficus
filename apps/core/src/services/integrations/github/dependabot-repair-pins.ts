@@ -8,10 +8,11 @@ const piFamily = ['pi-ai', 'pi-agent-core', 'pi-coding-agent', 'pi-tui'].map((na
 const version = z.string().regex(/^\d{1,8}\.\d{1,8}\.\d{1,8}$/)
 const integrity = /^sha512-[A-Za-z0-9+/]{86}==$/
 const stringMap = z.record(z.string(), z.string())
-const manifest = z.object({ dependencies: stringMap, patchedDependencies: stringMap.optional() })
+const manifest = z.object({ dependencies: stringMap.optional(), devDependencies: stringMap.optional() })
 const patchManifest = z.object({ patchedDependencies: stringMap })
 const lockfile = z.object({
   packages: z.record(z.string(), z.array(z.unknown())),
+  workspaces: z.record(z.string(), manifest),
   patchedDependencies: stringMap.optional(),
 })
 type Locked = z.infer<typeof lockfile>
@@ -53,7 +54,16 @@ export async function verifyFicusPinMismatch(blob: ReadBlob, report: DependabotB
       if (!locked || !core || !binding) return null
       try {
         const lock = lockfile.parse(Bun.JSONC.parse(locked.text))
-        const dependencies = manifest.parse(JSON.parse(core.text)).dependencies
+        const group = ntn ? 'devDependencies' : 'dependencies'
+        const dependencies = manifest.parse(JSON.parse(core.text))[group]
+        const lockedDependencies = lock.workspaces['apps/core']?.[group]
+        const names = ntn ? ['ntn'] : piFamily
+        if (
+          !dependencies ||
+          !lockedDependencies ||
+          names.some((name) => lockedDependencies[name] !== dependencies[name])
+        )
+          return null
         if (ntn) return { lock, dependencies, binding, patches: null }
         return {
           lock,
@@ -100,13 +110,15 @@ export async function verifyFicusPinMismatch(blob: ReadBlob, report: DependabotB
     const oldKey = `${name}@${before}`
     const newKey = `${name}@${after}`
     const path = `patches/${name.replace('/', '%2F')}@${before}.patch`
+    const retainedLockPath = head.lock.patchedDependencies?.[oldKey]
     if (
       base.patches[oldKey] !== path ||
       base.lock.patchedDependencies?.[oldKey] !== path ||
       head.patches[oldKey] !== path ||
-      head.lock.patchedDependencies?.[oldKey] !== path ||
-      head.patches[newKey] ||
-      head.lock.patchedDependencies?.[newKey]
+      // Bun drops the old lock entry when the bump no longer resolves that version.
+      (retainedLockPath !== undefined && retainedLockPath !== path) ||
+      head.patches[newKey] !== undefined ||
+      head.lock.patchedDependencies?.[newKey] !== undefined
     )
       continue
     const [prior, retained] = await Promise.all([blob(report.baseSha, path), blob(report.headSha, path)])

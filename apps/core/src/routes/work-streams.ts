@@ -1,5 +1,6 @@
 import { bodyLimit } from 'hono/body-limit'
 import { reportDependabotBlocker } from '../services/work-streams/dependabot-repair'
+import { readDependabotRepairEvidence } from '../services/work-streams/dependabot-repair-evidence'
 import { WorkflowError } from '../services/workflows/catalog'
 import {
   ensureReviewChanges,
@@ -1296,8 +1297,10 @@ export const workStreamsRouter = new Hono()
             .catch(() => null)
         : null
       const identity = c.get('identity') as Identity | undefined
+      const dependabotRepair = await readDependabotRepairEvidence(db, stream.id)
       const json = {
         ...stream.toJson(),
+        ...(dependabotRepair ? { dependabotRepair } : {}),
         ...(identity?.type === 'agent' ? { observing: await isObservingWorkStream(stream.id, identity.agentId) } : {}),
         runtime,
         requestingUserName,

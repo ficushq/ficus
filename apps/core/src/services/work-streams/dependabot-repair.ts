@@ -49,6 +49,7 @@ import { CreateInProgressError, WorkStreamCreateReplayError } from './create-ide
 import { RepositorySetupError } from './repository-setup'
 import { resolveEventTrackedResource, TrackedResourceError } from './tracked-resources'
 import { waitsForAttempt } from './wait-scope'
+import { renderDependabotRepairEvidence } from './dependabot-repair-evidence'
 
 type Store = typeof db | DbTx
 type Stream = typeof workStreams.$inferSelect
@@ -271,19 +272,6 @@ async function manualAdoption(
   return { stream, unambiguous } satisfies Candidate
 }
 
-function evidenceText(policy: DependabotRepairPolicy, report: DependabotBlockerReport) {
-  const { location, evidence } = report
-  const corroboration =
-    evidence.type === 'ci' ? `GitHub workflow run ${evidence.runId}, job ${evidence.jobId}` : evidence.type
-  return [
-    `Original pull request: ${prUrl(policy, report.prNumber)}`,
-    `Exact-head review: ${prUrl(policy, report.prNumber)}#pullrequestreview-${report.reviewId}`,
-    `Reviewed head: ${report.headSha}. Reviewed ${policy.base} base: ${report.baseSha}.`,
-    `Blocker: ${report.kind}. Intended scope: ${report.scope}. Evidence location: ${location.path}:${location.line}.`,
-    `Corroboration: ${corroboration}.`,
-  ].join('\n')
-}
-
 function repairInput(
   policy: DependabotRepairPolicy,
   report: DependabotBlockerReport,
@@ -298,7 +286,8 @@ function repairInput(
     requestingUserId: batch.requestingUserId ?? undefined,
     title: `Repair the Dependabot adoption blocker for ${policy.repository} PR ${report.prNumber}`,
     description:
-      `Source batch: work stream ${batch.number}.\n${evidenceText(policy, report)}\n\n` +
+      `Source batch: work stream ${batch.number}. Original pull request: ${url}.\n\n` +
+      'Read the latest verified source facts in your assignment or in dependabotRepair from ficus --json workstream get for this repair. The reviewed source base can change; it does not replace the managed Git base.\n\n' +
       'Recheck that the original PR is open, its verified head and base still match, and the blocker has not been superseded or adopted. Check on start, before editing, and again before delivery. Stop and tell the owner if any check fails. A changed head is not new authority unless the batch verifies it and issues an update; never switch this branch or base automatically.\n\n' +
       'Inspect trusted base repository documentation and tooling. Prefer the deterministic updater if present and applicable; verify its output. Otherwise make a focused compatibility or pin repair without weakening checks. For Pi verify all four pins, overlays, patch bindings and guards together; for ntn verify version, integrity and lifecycle behavior together.\n\n' +
       'Use a separate draft delivery PR from this managed branch. Keep it draft until fresh, full applicable checks pass on its exact head, including all three Core subprocess shards when applicable. Follow independent review, CLA and normal GitHub protections. Leave the original bot PR open, linked as evidence only: no bot-branch push, original PR approval, merge, rerun, close or deployment. Report whether this is only a prerequisite or prove equivalent adoption of all targeted versions and guards; the owner reconciles the original.',
@@ -454,7 +443,12 @@ export async function reportDependabotBlocker(
           const owner = await guard(tx)
           const binding = await observed(tx)
           if (binding) {
-            const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, binding.repairStreamId))
+            // Dispatch also locks the repair row. Its assignment either reads the new receipt or
+            // commits first, making the active assignee visible to the refresh notification.
+            const query = tx.select().from(workStreams).where(eq(workStreams.id, binding.repairStreamId))
+            const [stream] = await (dryRun ? query : query.for('update'))
+            if (signal?.aborted || performance.now() - finalCheck > finalCheckLifetimeMs)
+              throw new RouteChanged('source-changed')
             if (!stream || terminal(stream))
               return { result: { ...skip('terminal'), ...safe, ...(stream ? { repair: reference(stream) } : {}) } }
             const repair = reference(stream)
@@ -487,7 +481,7 @@ export async function reportDependabotBlocker(
                   subject: 'Dependabot blocker reverified on a new head',
                   wakeEligible: false,
                   recordOnly: true,
-                  content: `Repair work stream ${stream.number}: a fresh batch review verified the following facts. This does not reset any attempt or change the managed base. Stop if the new source no longer matches or the existing repair is no longer appropriate.\n\n${evidenceText(policy, report)}`,
+                  content: `Repair work stream ${stream.number}: a fresh batch review verified the following facts. This does not reset any attempt or change the managed base. Stop if the new source no longer matches or the existing repair is no longer appropriate.\n\n${renderDependabotRepairEvidence(policy.repository, report)}`,
                   metadata: { workStreamId: stream.id, workStreamNumber: stream.number, squadId: batch.squadId },
                 },
                 `dependabot-repair:${stream.id}:${report.headSha}:${recipientId}`,

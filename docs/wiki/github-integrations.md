@@ -854,15 +854,20 @@ push, or release authority.
 | Closed, merged, moved, untracked, uncorroborated or unverified source                                   | `skipped`; review again only if the source remains relevant. `provider-unavailable` means defer, not rerun CI. |
 
 The optional Ficus proofs compare immutable base and head blobs: `ficus-ntn-pin`
-checks the resolved `ntn` version and integrity against the shipped Notion setup
-pin, and `ficus-pi-patch` checks a bumped Pi version against a retained patch
-binding and its blob. Neither runs a repository command or depends on which
+checks the resolved Core `ntn` development dependency and integrity against the
+shipped Notion setup pin. `ficus-pi-patch` checks a bumped Pi version against a
+retained manifest patch binding and unchanged patch bytes, even when Bun has
+removed the now-unused old patch entry from the head lock. Neither runs a repository command or depends on which
 updater has already landed. If the invariant cannot be demonstrated in the
 supported format, defer to ordinary review or a configured CI job.
 
-The original PR is stored as an evidence-only link. Repairs use their own managed
-branch and independently reviewed delivery PR, with fresh exact-head full
-applicable CI and normal GitHub protection. Recheck the original before work and
+The original PR is stored as an evidence-only link. The latest source facts
+appear in new assignments and as `dependabotRepair` in
+`ficus --json workstream get REPAIR_ID`. A refresh does not start queued work or
+change the managed base. Repairs use their own managed branch and independently
+reviewed delivery PR, with fresh exact-head full applicable CI and normal GitHub
+protection. Finish verifies both PR repositories against the pinned repository
+on the verified GitHub connection; matching branch names on a fork do not count. Recheck the original before work and
 delivery; a changed source is not authority to work on the new version. Report a
 **prerequisite** separately from **equivalent adoption**. Only the latter claims
 the entire intended bump and its guards are included, and the owner still

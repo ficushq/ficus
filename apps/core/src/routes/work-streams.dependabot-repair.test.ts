@@ -39,7 +39,11 @@ import * as admission from '../services/work-streams/admission'
 import * as execution from '../services/workflows/execution'
 import { codeHostingRegistry } from '../services/integrations/code-hosting'
 import { workflowRevision } from '../services/workflows/catalog'
-import { blockerFixture, policy as sample } from '../services/integrations/github/fixtures/dependabot-repair'
+import {
+  blockerFixture,
+  staticPinFixture,
+  policy as sample,
+} from '../services/integrations/github/fixtures/dependabot-repair'
 
 const app = new Hono()
 app.use('*', identityMiddleware)
@@ -279,6 +283,7 @@ beforeEach(async () => {
   spies.push(
     spyOn(sandbox, 'getSandboxManager').mockReturnValue({
       exec: async (_sandbox: string, args: string[]) => Buffer.from(await exec(args)),
+      removeSandbox: async () => {},
     } as unknown as ISandboxManager)
   )
 })
@@ -377,7 +382,8 @@ test('disabled, wrong role/attempt, stale version, untracked and injected fields
 })
 
 test('the Ficus dry run previews fresh repair and suppresses historical adoption analogues without writes', async () => {
-  await track([1241, 1242, 1243, 1341])
+  await track([1241, 1242, 1243, 1341, 1342])
+  process.env[envKey] = JSON.stringify([{ ...configured, ci: [] }])
   const statuses = [
     [
       1241,
@@ -391,7 +397,27 @@ test('the Ficus dry run previews fresh repair and suppresses historical adoption
       { tracked: [{ integration: 'github', repository: sample.repository, kind: 'pull_request', number: 1243 }] },
     ],
   ] as const
-  const expected: Array<{ prNumber: number; status: string; reason?: string }> = []
+  const expected: Array<{ prNumber: number; evidence: string; policy: string; status: string; reason?: string }> = []
+  async function preview(
+    prNumber: number,
+    evidence: 'ficus-ntn-pin' | 'ficus-pi-patch' | 'ci',
+    policy: 'static-only' | 'audited-ci' = 'static-only'
+  ) {
+    fixture =
+      evidence === 'ci'
+        ? blockerFixture(prNumber, undefined, base)
+        : staticPinFixture(evidence, prNumber, undefined, base)
+    fixture.review.user.id = 123
+    const answer = await result(await post(true))
+    expected.push({
+      prNumber,
+      evidence,
+      policy,
+      status: answer.status,
+      ...(answer.reason ? { reason: answer.reason } : {}),
+    })
+    return answer
+  }
   for (const [prNumber, status, metadata] of statuses) {
     const [stream] = await db
       .insert(workStreams)
@@ -405,19 +431,19 @@ test('the Ficus dry run previews fresh repair and suppresses historical adoption
         },
       })
       .returning()
-    fixture = blockerFixture(prNumber, undefined, base)
-    fixture.review.user.id = 123
-    const answer = await result(await post(true))
-    expect(answer.repair?.id).toBe(stream!.id)
-    expect(answer.status).toBe(status === 'done' ? 'skipped' : 'existing')
-    if (status === 'done') expect(answer.reason).toBe('terminal')
-    expected.push({ prNumber, status: answer.status, ...(answer.reason ? { reason: answer.reason } : {}) })
+    if (prNumber === 1243) {
+      expect(await preview(prNumber, 'ci')).toEqual({ status: 'skipped', reason: 'uncorroborated' })
+      process.env[envKey] = JSON.stringify([configured])
+      const answer = await preview(prNumber, 'ci', 'audited-ci')
+      expect(answer).toMatchObject({ status: 'skipped', reason: 'terminal', repair: { id: stream!.id } })
+      process.env[envKey] = JSON.stringify([{ ...configured, ci: [] }])
+    } else {
+      const answer = await preview(prNumber, prNumber === 1241 ? 'ficus-pi-patch' : 'ficus-ntn-pin')
+      expect(answer).toMatchObject({ status: 'existing', repair: { id: stream!.id } })
+    }
   }
-  fixture = blockerFixture(1341, undefined, base)
-  fixture.review.user.id = 123
-  const fresh = await result(await post(true))
-  expect(fresh.status).toBe('would-create')
-  expected.push({ prNumber: 1341, status: fresh.status })
+  expect((await preview(1341, 'ficus-pi-patch')).status).toBe('would-create')
+  expect((await preview(1342, 'ficus-ntn-pin')).status).toBe('would-create')
   expect(await bindings()).toHaveLength(0)
   expect(await owned()).toHaveLength(0)
   expect(await worktrees()).toEqual([])
@@ -501,9 +527,8 @@ test('a mismatched source connection, a held event, or a different checkout cann
   expect(await worktrees()).toEqual([])
 })
 
-test('a reviewed repair cannot claim the original bot PR as its delivery', async () => {
-  const created = await result(await post())
-  const id = created.repair!.id
+async function prepareDelivery(delivery?: number) {
+  const id = (await result(await post())).repair!.id
   const run = (await execution.getFlow(id))!
   const implemented = advanceWorkflowRun(run.state, {
     action: 'complete',
@@ -523,22 +548,136 @@ test('a reviewed repair cannot claim the original bot PR as its delivery', async
     .update(workStreamFlowRuns)
     .set({ state: reviewed, version: 2 })
     .where(eq(workStreamFlowRuns.workStreamId, id))
+  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
   await db
     .update(workStreams)
     .set({
       status: 'active',
       agentIds: [reviewerId],
+      autoCleanupWorktree: false,
       metadata: {
+        ...(stream!.metadata as object),
         codeHost: {
           integration: 'github',
           repository: sample.repository,
           connectionId: connection.id,
-          changeRequest: { number: 1243 },
+          ...(delivery ? { changeRequest: { number: delivery } } : {}),
         },
       },
     })
     .where(eq(workStreams.id, id))
-  await expect(execution.finishFlow(id, 2, { type: 'agent', agentId: reviewerId, squadId })).rejects.toThrow(
+  const finish = () => execution.finishFlow(id, 2, { type: 'agent', agentId: reviewerId, squadId })
+  return { id, finish }
+}
+
+test('a reviewed repair cannot claim the original bot PR as its delivery', async () => {
+  const { finish } = await prepareDelivery(1243)
+  await expect(finish()).rejects.toThrow(
     'requires its own reviewed GitHub pull request, not the original bot pull request'
   )
+})
+
+test.each(['explicit', 'inferred'] as const)(
+  'managed %s delivery rejects matching-name forks, wrong base IDs and missing identity',
+  async (binding) => {
+    const number = 1344
+    const { id, finish } = await prepareDelivery(binding === 'explicit' ? number : undefined)
+    const worktree = join(root, 'worktrees', id)
+    await exec([
+      'git',
+      '-C',
+      worktree,
+      '-c',
+      'user.name=Fixture',
+      '-c',
+      'user.email=fixture@example.invalid',
+      'commit',
+      '--allow-empty',
+      '-m',
+      'repair',
+    ])
+    const sha = (await exec(['git', '-C', worktree, 'rev-parse', 'HEAD'])).trim()
+    const repository = { id: sample.repositoryId, full_name: 'FicusHQ/Ficus' }
+    const branch = `work/${id}`
+    const base = { ref: 'main', repo: repository }
+    const head = { ref: branch, sha, repo: repository }
+    const path = `/repos/${sample.repository}/pulls/${number}`
+    const listPath = `/repos/${sample.repository}/pulls?head=${encodeURIComponent(`ficushq:${branch}`)}&state=all`
+    fixture.answers.set(listPath, [{ number, base, head, state: 'closed', merged_at: '2026-12-01T00:00:00Z' }])
+    const pr = { number, base, head, state: 'closed', merged: true }
+    for (const change of [
+      { ...pr, head: { ...head, repo: { id: 77, full_name: 'another/ficus' } } },
+      { ...pr, base: { ...base, repo: { id: 77, full_name: repository.full_name } } },
+      { ...pr, head: { ...head, repo: null } },
+    ]) {
+      fixture.answers.set(path, change)
+      await expect(finish()).rejects.toThrow('must use its managed branch and base in the verified GitHub repository')
+    }
+    if (binding === 'inferred') {
+      const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+      expect(Reflect.get(stream!.metadata as object, 'codeHost')).not.toHaveProperty('changeRequest')
+    }
+    // Even an editable alternate connection cannot redirect the actual provider read.
+    const [ready] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+    const metadata = ready!.metadata as { codeHost: Record<string, unknown> }
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          ...metadata,
+          codeHost: { ...metadata.codeHost, connectionId: crypto.randomUUID() },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    fixture.answers.set(path, pr)
+    expect(await finish()).toMatchObject({ status: 'done' })
+  }
+)
+
+test('a queued refresh is visible on the stream and in the next engineer and reviewer assignments', async () => {
+  const id = (await result(await post())).repair!.id
+  const originalHead = fixture.report.headSha
+  const refreshedHead = 'c'.repeat(40)
+  const refreshedBase = 'd'.repeat(40)
+  fixture = blockerFixture(1243, refreshedHead, refreshedBase)
+  fixture.review.user.id = 123
+  expect(await result(await post())).toMatchObject({ status: 'refreshed' })
+  const response = await app.request(`/api/workstreams/${id}`, { headers: authHeaders(reviewerToken) })
+  expect(await response.json()).toMatchObject({
+    status: 'queued',
+    dependabotRepair: { headSha: refreshedHead, baseSha: refreshedBase },
+    metadata: { git: { baseCommit: base } },
+  })
+  expect((await execution.getFlow(id))!.attemptAgents).toEqual({})
+  // Simulate admission and persist real assignments without delivering the inbox or running a model.
+  await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+  async function dispatch(attemptId: number) {
+    const run = (await execution.getFlow(id))!
+    await db.transaction(async (tx) => {
+      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id))
+      await execution.dispatchFlow(tx, stream!, run, [])
+    })
+    const [assignment] = await db
+      .select()
+      .from(inbox)
+      .where(eq(inbox.idempotencyKey, `flow:${id}:${attemptId}`))
+    expect(assignment?.content).toContain(refreshedHead)
+    expect(assignment?.content).toContain(refreshedBase)
+    expect(assignment?.content).not.toContain(originalHead)
+    return assignment!.recipientId
+  }
+  const engineer = await dispatch(1)
+  const run = (await execution.getFlow(id))!
+  const reviewed = advanceWorkflowRun(run.state, {
+    action: 'complete',
+    expectedVersion: 0,
+    attemptId: 1,
+    outcome: 'completed',
+    evidence: 'Committed the repair in the fixture.',
+  })
+  await db
+    .update(workStreamFlowRuns)
+    .set({ state: reviewed, version: 1 })
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+  expect(await dispatch(2)).not.toBe(engineer)
 })

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { verifyDependabotBlocker } from './dependabot-repair'
 import { dependabotRepairPolicies } from './dependabot-repair-policy'
-import { blockerFixture, fixtureBlob, head, base, policy } from './fixtures/dependabot-repair'
+import { blockerFixture, head, base, policy, staticPinFixture, piPatchPath } from './fixtures/dependabot-repair'
 
 const check = (fixture = blockerFixture()) => verifyDependabotBlocker(fixture.read, policy, 38, fixture.report)
 
@@ -98,80 +98,29 @@ test('only a proven equivalent synthetic merge tree corroborates a merge-checkou
   })
 })
 
-test('the static ntn proof detects an exact shipped version and integrity mismatch regardless of updater presence', async () => {
-  const f = blockerFixture()
-  f.report.kind = 'pin-integrity'
-  f.report.evidence = { type: 'ficus-ntn-pin' }
-  const plugin = 'apps/core/src/services/integrations/notion/plugin.ts'
-  f.report.location.path = plugin
-  const before = '0.23.31'
-  const after = '0.23.32'
-  const digestA = 'A'.repeat(86) + '=='
-  const digestB = 'B'.repeat(86) + '=='
-  const pin = (v: string, digest: string) =>
-    `export const NOTION_CLI_VERSION = '${v}'\nconst CLI_INTEGRITY = '${digest}'\nconst script = notionCliSetupScript(NOTION_CLI_VERSION, CLI_INTEGRITY)\n`
-  const put = (ref: string, path: string, text: string) =>
-    f.answers.set(`/repos/${policy.repository}/contents/${path}?ref=${ref}`, fixtureBlob(text))
-  for (const [ref, v, digest] of [
-    [base, before, digestA],
-    [head, after, digestB],
-  ] as const) {
-    put(ref, 'bun.lock', JSON.stringify({ packages: { ntn: [`ntn@${v}`, '', {}, `sha512-${digest}`] } }))
-    put(ref, 'apps/core/package.json', JSON.stringify({ dependencies: { ntn: v } }))
-    put(ref, plugin, pin(before, digestA))
+test.each(['ficus-ntn-pin', 'ficus-pi-patch'] as const)(
+  '%s corroborates the bumped blobs without requiring either updater',
+  async (kind) => {
+    for (const tools of [[], ['ntn'], ['pi'], ['ntn', 'pi']] as Array<Array<'ntn' | 'pi'>>) {
+      const fixture = staticPinFixture(kind, 1243, head, base, { tools })
+      expect(await verifyDependabotBlocker(fixture.read, { ...policy, ci: [] }, 38, fixture.report)).toEqual({
+        status: 'verified',
+      })
+    }
+    const coherent = staticPinFixture(kind, 1243, head, base, { ported: true })
+    expect(await check(coherent)).toEqual({ status: 'skipped', reason: 'uncorroborated' })
   }
-  for (const [ntn, pi] of [
-    [false, false],
-    [true, false],
-    [false, true],
-    [true, true],
-  ]) {
-    for (const [present, file] of [
-      [ntn, 'scripts/update-ntn.ts'],
-      [pi, 'scripts/update-pi.ts'],
-    ] as const)
-      if (present) put(base, file, 'updater fixture')
-      else f.answers.delete(`/repos/${policy.repository}/contents/${file}?ref=${base}`)
-    expect((await check(f)).status).toBe('verified')
-  }
-  put(head, plugin, pin(after, digestB))
-  expect(await check(f)).toEqual({ status: 'skipped', reason: 'uncorroborated' })
-  put(head, plugin, pin(before, digestA))
-  expect(await verifyDependabotBlocker(f.read, { ...policy, ficusPins: false }, 38, f.report)).toEqual({
-    status: 'skipped',
-    reason: 'uncorroborated',
-  })
-})
+)
 
-test('the Pi proof requires an exact retained patch and does not route a coherent patch port', async () => {
-  const f = blockerFixture()
-  f.report.kind = 'patch-port'
-  f.report.evidence = { type: 'ficus-pi-patch' }
-  f.report.location.path = 'bun.lock'
-  const family = ['pi-ai', 'pi-agent-core', 'pi-coding-agent', 'pi-tui'].map((name) => `@earendil-works/${name}`)
-  const before = '1.7.0'
-  const after = '1.8.0'
-  const patch = (version: string) => `patches/@earendil-works%2Fpi-ai@${version}.patch`
-  const binding = (v: string) => ({ [`${family[0]}@${v}`]: patch(v) })
-  const put = (ref: string, path: string, text: string) =>
-    f.answers.set(`/repos/${policy.repository}/contents/${path}?ref=${ref}`, fixtureBlob(text))
-  const write = (ref: string, version: string, patchVersion: string) => {
-    const dependencies = Object.fromEntries(family.map((name) => [name, version]))
-    const packages = Object.fromEntries(
-      family.map((name) => [name, [`${name}@${version}`, '', {}, 'sha512-' + 'A'.repeat(86) + '==']])
-    )
-    put(ref, 'apps/core/package.json', JSON.stringify({ dependencies }))
-    put(ref, 'package.json', JSON.stringify({ patchedDependencies: binding(patchVersion) }))
-    put(ref, 'bun.lock', JSON.stringify({ packages, patchedDependencies: binding(patchVersion) }))
-    put(ref, patch(patchVersion).split('/').map(encodeURIComponent).join('/'), 'exact patch bytes')
-  }
-  write(base, before, before)
-  write(head, after, before)
-  expect((await check(f)).status).toBe('verified')
-  put(head, patch(before).split('/').map(encodeURIComponent).join('/'), 'changed patch bytes')
-  expect((await check(f)).status).toBe('skipped')
-  write(head, after, after)
-  expect((await check(f)).status).toBe('skipped')
+test('the Pi proof requires byte-identical shipped patches rather than just a stale manifest key', async () => {
+  const f = staticPinFixture('ficus-pi-patch', 1243)
+  for (const patch of [
+    piPatchPath,
+    piPatchPath.replace('pi-ai', 'pi-agent-core'),
+    piPatchPath.replace('pi-ai', 'pi-coding-agent'),
+  ])
+    f.put(head, patch, 'edited patch bytes')
+  expect(await check(f)).toEqual({ status: 'skipped', reason: 'uncorroborated' })
 })
 
 test('malformed, wildcard, or duplicate policies enable nothing', () => {

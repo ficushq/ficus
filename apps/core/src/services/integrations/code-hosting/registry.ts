@@ -25,6 +25,21 @@ export interface CodeHostReadOptions {
   distinguishUnavailable?: boolean
 }
 
+export interface CodeHostRepositoryIdentity {
+  id: number
+  name: string
+}
+
+export interface CodeHostChangeRequest {
+  merged: boolean
+  closed?: boolean
+  headBranch: string
+  baseBranch: string
+  headSha?: string
+  headRepository?: CodeHostRepositoryIdentity
+  baseRepository?: CodeHostRepositoryIdentity
+}
+
 export interface CodeHostingAdapter {
   integration: string
   validateRepository(repository: string): boolean
@@ -32,7 +47,7 @@ export interface CodeHostingAdapter {
     reference: CodeHostReference,
     squadId: string,
     options?: CodeHostReadOptions
-  ): Promise<{ merged: boolean; closed?: boolean; headBranch: string; baseBranch: string; headSha?: string } | null>
+  ): Promise<CodeHostChangeRequest | null>
   /**
    * The pull requests a provider reports for one head branch (`state=all`). The GitHub filter is
    * owner-namespace scoped, so forks reusing the branch name never appear. Null means the lookup
