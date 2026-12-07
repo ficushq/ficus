@@ -1,22 +1,12 @@
 import { expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { expectCleanExit, expectFailedExit, runCapturedProcess } from '../../../test-utils/captured-process'
 import { sha512Base64 } from '../../../test-utils/fake-npm-setup-sandbox'
 
-const repoRoot = join(import.meta.dir, '../../../../../..')
-
-// Build from a disposable copy of the production plugin and its source dependencies,
-// so the test can change the lock and then delete the entire build input tree.
-function bundleFixture() {
-  const root = mkdtempSync(join(tmpdir(), 'ficus-notion-bundle-'))
-  const source = join(root, 'source')
-  const runtime = join(root, 'runtime')
+function copyBuildInputs(source: string) {
   const integrations = join(source, 'apps/core/src/services/integrations')
-  const lockfile = join(source, 'bun.lock')
-  mkdirSync(integrations, { recursive: true })
-  mkdirSync(runtime)
   for (const file of [
     'notion/plugin.ts',
     'notion/built-cli-release.ts',
@@ -27,13 +17,52 @@ function bundleFixture() {
     mkdirSync(dirname(target), { recursive: true })
     cpSync(join(import.meta.dir, '..', file), target)
   }
-  symlinkSync(join(repoRoot, 'node_modules'), join(source, 'node_modules'))
-  writeFileSync(
-    join(source, 'entry.ts'),
-    `import { notionPlugin } from './apps/core/src/services/integrations/notion/plugin'
-console.log(JSON.stringify(notionPlugin.sandbox))`
-  )
+  // Resolve from the Core importer, then copy only the two package inputs. The
+  // workspace package contributes source and its exports map, not its node_modules.
+  const modules = join(source, 'apps/core/node_modules')
+  const parser = dirname(Bun.resolveSync('jsonc-parser/package.json', import.meta.dir))
+  const sharedRegistry = Bun.resolveSync('@ficus/shared/oauth-providers', import.meta.dir)
+  const shared = join(dirname(sharedRegistry), '../..')
+  const parserTarget = join(modules, 'jsonc-parser')
+  const sharedTarget = join(modules, '@ficus/shared')
+  mkdirSync(sharedTarget, { recursive: true })
+  cpSync(realpathSync(parser), parserTarget, { recursive: true, dereference: true })
+  cpSync(join(shared, 'package.json'), join(sharedTarget, 'package.json'))
+  cpSync(join(shared, 'src'), join(sharedTarget, 'src'), { recursive: true, dereference: true })
+  const physicalModules = join(realpathSync(source), 'apps/core/node_modules')
+  expect(realpathSync(parserTarget)).toBe(join(physicalModules, 'jsonc-parser'))
+  expect(realpathSync(sharedTarget)).toBe(join(physicalModules, '@ficus/shared'))
+}
 
+// The build inputs can be deleted before launching the bundles from a separate directory.
+function bundleFixture() {
+  const root = mkdtempSync(join(tmpdir(), 'ficus-notion-bundle-'))
+  const source = join(root, 'source')
+  const runtime = join(root, 'runtime')
+  const home = join(root, 'home')
+  const cache = join(home, 'cache')
+  const lockfile = join(source, 'bun.lock')
+  const dispose = () => rmSync(root, { recursive: true, force: true })
+  try {
+    mkdirSync(runtime)
+    mkdirSync(cache, { recursive: true })
+    copyBuildInputs(source)
+    writeFileSync(
+      join(source, 'entry.ts'),
+      `import { notionPlugin } from './apps/core/src/services/integrations/notion/plugin'
+console.log(JSON.stringify(notionPlugin.sandbox))`
+    )
+  } catch (error) {
+    dispose()
+    throw error
+  }
+
+  const bun = (args: string[], cwd: string) =>
+    runCapturedProcess([process.execPath, '--no-install', '--no-env-file', ...args], {
+      cwd,
+      env: { HOME: home, BUN_INSTALL_CACHE_DIR: cache },
+      timeoutMs: 3000,
+    })
   return {
     writeLock(packages: string) {
       writeFileSync(
@@ -45,17 +74,17 @@ console.log(JSON.stringify(notionPlugin.sandbox))`
       }`
       )
     },
-    build: (name: string) =>
-      runCapturedProcess([process.execPath, 'build', 'entry.ts', '--target=bun', '--outfile', join(runtime, name)], {
-        cwd: source,
-        timeoutMs: 3000,
-      }),
-    run: (name: string) => runCapturedProcess([process.execPath, name], { cwd: runtime, timeoutMs: 3000 }),
+    build: (name: string) => bun(['build', 'entry.ts', '--target=bun', '--outfile', join(runtime, name)], source),
+    run: (name: string) => bun([name], runtime),
     removeSource() {
       rmSync(source, { recursive: true })
       expect(existsSync(lockfile)).toBe(false)
     },
-    dispose: () => rmSync(root, { recursive: true, force: true }),
+    expectOnlyOutputs(names: string[]) {
+      expect(readdirSync(runtime).sort()).toEqual([...names].sort())
+      expect(readdirSync(cache)).toEqual([])
+    },
+    dispose,
   }
 }
 
@@ -82,6 +111,7 @@ test('a lockfile-only ntn bump changes the shipped setup and readiness without a
       expect(setupSteps[0].script).toContain(`test "$actual" = "${digest}"`)
       expect(readiness).toEqual([{ id: 'notion-cli', command: 'ntn --version', expectedSubstring: version }])
     }
+    fixture.expectOnlyOutputs(builds.map(({ name }) => name))
   } finally {
     fixture.dispose()
   }
@@ -103,6 +133,7 @@ test('the build rejects missing, ambiguous and malformed ntn resolutions', async
       expectFailedExit(bundled)
       expect(bundled.stderr).toContain(failure)
     }
+    fixture.expectOnlyOutputs([])
   } finally {
     fixture.dispose()
   }
