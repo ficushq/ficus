@@ -19,8 +19,8 @@ import {
  * Tests import NOTION_CLI_VERSION rather than repeating the literal, so an ntn bump changes only these two
  * lines beside package.json and bun.lock; plugin.test.ts fails fast when they drift from the lockfile.
  */
-export const NOTION_CLI_VERSION = '0.23.31'
-const CLI_INTEGRITY = 'on+q3N+63ur3IufBL4n6DmgpQ4AeTHjoY2JGdHIoumQ3QqypHyNsjXEz9BK5rMcVNQbBtTlbsarB6YTWJsM36w=='
+export const NOTION_CLI_VERSION = '0.23.35'
+const CLI_INTEGRITY = 'ZeQhqoFgSOUJcQpv3e31bcGoqFqpP4KArOcgCZ/J6sKag/Vg3E8Z8vJ05TKaRczgQ+Fh6klBpJCcP+mSclETJw=='
 /**
  * Download, verify and install `ntn` in a strict subshell inside a temporary directory, so a digest
  * mismatch (or any failed command) stops the step before `npm install` and the subshell's non-zero
