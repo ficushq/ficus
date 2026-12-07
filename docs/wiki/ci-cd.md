@@ -45,9 +45,9 @@ jobs:
   the event's range the same way the macOS gate does and picks the checks the
   change touches. Each check is listed in
   [`apps/web/scripts/rendered-checks.ts`](../../apps/web/scripts/rendered-checks.ts)
-  with its fixture page. What it covers is computed rather than listed by hand:
-  every file the check and its fixture import, followed through `apps/web`,
-  `apps/farm` and the workspace packages' sources, stylesheets included (Bun's
+  with its fixture page or production entrypoints. What it covers is computed
+  rather than listed by hand: every file the check and its entrypoints import,
+  followed through `apps/web`, `apps/farm` and workspace packages, stylesheets included (Bun's
   bundler reads the graph in about five seconds for all checks). A changed
   component, CSS file or piece of wording therefore selects every check that
   renders it, and a new import is covered as soon as it is added. A few paths no
@@ -87,8 +87,8 @@ every page.
 
 `test / gates` runs `apps/web/scripts/rendered-checks.test.ts`, which fails
 when a `check-*.ts` file is missing from the mapping, a mapped script no longer
-exists, or an entry names a fixture its script does not load. A new check needs
-only its entry; its covered paths follow from its imports.
+exists, or an entry names a fixture its script does not load. The paths a check
+covers follow from its imports and those of the fixture or production entrypoints.
 
 Run them locally from `apps/web` (set `CHROMIUM_PATH` when Playwright's own
 Chromium is not installed):
@@ -102,6 +102,14 @@ bun scripts/run-rendered-checks.ts                                # every check
 
 Each check also runs on its own (`bun scripts/check-<name>.ts`); `SCREENSHOT_DIR`
 saves its screenshots when a CI failure needs a closer look.
+
+`check-pwa-offline-navigation.ts` builds the production web app and runs its
+service worker in Chromium at `/` and `/ficus/`. It waits for the worker to take
+control before shutting down the fixture server. Fresh tabs must still boot the
+entry page and render in-scope deep links, while API, sibling app and out-of-base
+navigations must not get the Ficus shell. This checks a previously installed
+precache, not first-run offline setup. The shell does not make uncached API data
+or live Voice sessions available offline.
 
 ## Dependency installation
 

@@ -11,7 +11,7 @@ import { bypassesServiceWorker, isUncachedApi } from './swRoutes'
 // (plus hourly while visible) and only auto-applies on open/resume before interaction.
 // Foreground updates use the in-app banner instead of an unexpected reload.
 
-import { precacheAndRoute, cleanupOutdatedCaches } from 'workbox-precaching'
+import { precacheAndRoute, cleanupOutdatedCaches, matchPrecache } from 'workbox-precaching'
 
 declare const self: ServiceWorkerGlobalScope
 
@@ -50,11 +50,12 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url)
 
   if (request.method !== 'GET') return
-  if (url.origin !== self.location.origin) return
+  if (url.origin !== self.location.origin || !url.pathname.startsWith(BASE_PATH)) return
   if (url.pathname.startsWith(p('/ws'))) return
   // Docs, the farm and squads' deployed apps (/api/app/) are their own: no app shell, no API cache.
   if (bypassesServiceWorker(url.pathname, BASE_PATH)) return
 
+  if (url.pathname === p('/api')) return
   if (url.pathname.startsWith(p('/api/'))) {
     if (url.pathname.includes('/stream')) return
     if (isUncachedApi(url.pathname, BASE_PATH)) return
@@ -130,7 +131,8 @@ async function handleNavigationRequest(request: Request): Promise<Response> {
   try {
     return await fetch(request)
   } catch {
-    const cached = (await caches.match(BASE_PATH)) || (await caches.match(p('/index.html')))
+    // Resolve the revisioned index.html key from this worker's precache manifest.
+    const cached = await matchPrecache(p('/index.html'))
     if (cached) return cached
     return new Response('Offline', { status: 503 })
   }
