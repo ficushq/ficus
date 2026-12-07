@@ -77,8 +77,7 @@ it('preserves delivery IDs when two idle prompts race to start a run', async () 
     expect(
       session.sessionManager
         .getPersistedEntries()
-        .filter((entry) => entry.type === 'message' && entry.message.role === 'user')
-        .map((entry) => entry.deliveryId)
+        .flatMap((entry) => (entry.type === 'message' && entry.message.role === 'user' ? [entry.deliveryId] : []))
     ).toEqual(['first', 'second'])
   } finally {
     await session.abort()
