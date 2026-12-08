@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { piRuntimeGuards, upgradePi } from '../scripts/upgrade-pi'
+import { piRuntimeGuards, upgradePi, upstreamEnvAllowlist } from '../scripts/upgrade-pi'
 
 const scope = '@earendil-works/'
 const packages = ['pi-ai', 'pi-agent-core', 'pi-coding-agent', 'pi-tui']
@@ -154,6 +154,7 @@ async function fixture(kind: FixtureKind) {
       return new Response('not found', { status: 404 })
     },
   })
+  const regeneratorEnv = join(root, 'regenerator-env')
   const cleanup = async () => {
     await registry.stop(true)
     rmSync(root, { recursive: true, force: true })
@@ -196,6 +197,7 @@ async function fixture(kind: FixtureKind) {
       repo,
       'scripts/regenerate-pi-coding-agent-patch.sh',
       `set -eu
+      env > ${JSON.stringify(regeneratorEnv)}
       test "$1" = --write
       test "$(git -C "$PI_MONO_DIR" rev-parse HEAD)" = '${ref}'
       grep -qx 'upstream safeguard' '${overlay(to)}/${sourcePath}'
@@ -275,7 +277,7 @@ async function fixture(kind: FixtureKind) {
     const stderr = await new Response(child.stderr).text()
     if ((await child.exited) !== 0) throw new Error(stderr)
     commit(repo)
-    return { repo, ref, cleanup, cleanupMarker, options: { upstream, registry: registry.url.href } }
+    return { repo, ref, cleanup, cleanupMarker, regeneratorEnv, options: { upstream, registry: registry.url.href } }
   } catch (error) {
     await cleanup()
     throw error
@@ -283,11 +285,32 @@ async function fixture(kind: FixtureKind) {
 }
 
 test('ports all four packages deterministically and verifies a fresh patched frozen install', async () => {
-  const { repo, ref, cleanup, cleanupMarker, options } = await fixture('clean')
+  const { repo, ref, cleanup, cleanupMarker, regeneratorEnv, options } = await fixture('clean')
+  const secret = 'FICUS_PI_UPGRADE_FIXTURE_TOKEN'
+  process.env[secret] = 'must not reach upstream builds'
   try {
     const head = git(repo, 'rev-parse', 'HEAD')
+    // An ignored file keeps its directory in the old overlay; every other emptied directory goes.
+    const ignored = join(repo, overlay(from), 'packages/coding-agent/node_modules/.cache/keep')
+    write(repo, ignored.slice(repo.length + 1), 'ignored\n')
+    expect(git(repo, 'status', '--porcelain', '--untracked-files=all')).toBe('')
     await upgradePi(repo, to, options)
     expect(readFileSync(cleanupMarker, 'utf8')).toBe('done')
+    expect(readFileSync(ignored, 'utf8')).toBe('ignored\n')
+    expect(existsSync(join(repo, overlay(from), 'packages/agent'))).toBe(false)
+    expect(existsSync(join(repo, overlay(from), 'README.md'))).toBe(false)
+
+    // The regenerator (and the upstream builds it runs) sees only the allowlist plus its own inputs.
+    const names = [...readFileSync(regeneratorEnv, 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)=/gm)].map(
+      ([, name]) => name!
+    )
+    expect(names).toContain('PATH')
+    expect(names).toContain('PI_MONO_DIR')
+    expect(names).toContain('BUN_INSTALL_CACHE_DIR')
+    expect(names).not.toContain(secret)
+    const shell = ['PWD', 'OLDPWD', 'SHLVL', '_']
+    const allowed = new Set<string>([...upstreamEnvAllowlist, 'PI_MONO_DIR', 'BUN_INSTALL_CACHE_DIR', ...shell])
+    expect(names.filter((name) => !allowed.has(name))).toEqual([])
     git(repo, 'add', '.')
     const first = git(repo, 'diff', '--cached', '--no-ext-diff')
     expect(first).toContain('upstream safeguard')
@@ -301,13 +324,22 @@ test('ports all four packages deterministically and verifies a fresh patched fro
       expect(existsSync(join(repo, patchPath(name, from)))).toBe(false)
       expect(readFileSync(join(repo, patchPath(name, to)), 'utf8')).toContain('+identity: Ficus')
     }
-    git(repo, 'restore', '--source', head, '--staged', '--worktree', '.')
+    // The documented recovery for a partial copy-back: restore tracked files, then drop new patch files.
+    git(repo, 'reset', '-q')
+    git(repo, 'restore', '.')
+    git(repo, 'clean', '-fdq', 'patches')
+    expect(git(repo, 'rev-parse', 'HEAD')).toBe(head)
+    expect(git(repo, 'status', '--porcelain', '--untracked-files=all')).toBe('')
     rmSync(cleanupMarker)
+    rmSync(join(repo, overlay(from), 'packages/coding-agent'), { recursive: true })
     await upgradePi(repo, to, options)
     expect(readFileSync(cleanupMarker, 'utf8')).toBe('done')
+    // With nothing ignored left inside it, the old overlay disappears entirely.
+    expect(existsSync(join(repo, overlay(from)))).toBe(false)
     git(repo, 'add', '.')
     expect(git(repo, 'diff', '--cached', '--no-ext-diff')).toEqual(first)
   } finally {
+    delete process.env[secret]
     await cleanup()
   }
 }, 20_000)

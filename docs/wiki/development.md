@@ -192,6 +192,7 @@ ports.
 | `bun run lint`                            | Lint all packages with ESLint                                                 |
 | `bun run format`                          | ESLint `--fix` plus Prettier over markdown                                    |
 | `bun run typecheck`                       | Type-check all packages                                                       |
+| `bun run typecheck:scripts`               | Type-check root scripts listed in `tsconfig.scripts.json`                     |
 | `bun run submodules`                      | Initialize/update git submodules (extensions, etc.)                           |
 | `bun run sandbox:build:docker`            | Rebuild the Docker sandbox image (sysbox/socket mode)                         |
 | `bun run sandbox:kill <id>`               | Kill a sandbox container so it restarts next run                              |

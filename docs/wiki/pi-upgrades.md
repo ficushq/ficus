@@ -21,6 +21,11 @@ for project-scoped test cleanup. The command downloads
 packages from the public npm registry and fetches `v<TARGET_VERSION>` from
 `earendil-works/pi`. The builds execute upstream build scripts, so run this in
 an isolated checkout with no production credentials or deployment access.
+The regenerator and the upstream build lock migration get an allowlisted
+environment (`upstreamEnvAllowlist` in `scripts/upgrade-pi.ts`: `PATH`, `HOME`,
+`TMPDIR`, locale, terminal, time zone, proxy and CA settings), so tokens in the
+calling shell do not reach upstream scripts. The allowlist does not sandbox the
+filesystem, which is why the checkout still needs to be isolated.
 
 The command works on a temporary copy. It three-way merges the reviewed source
 overlays from the pinned baseline, ports the existing pi-ai patch against the
@@ -39,9 +44,24 @@ integrities and rejects mixed versions, including nested copies in `bun.lock`.
 Exit `0` means reviewable changes are in the checkout: the Core and extension
 pins, all three patch bindings and artifacts, the versioned overlays with port
 notes and build lock, `patches/pi-release.json` (used by regeneration and CI),
-and the workspace `bun.lock`. The command does not commit, push, publish or
-install into the original checkout. Review the diff, then use normal PR review
-and applicable CI before delivery. The focused checks here do not replace CI.
+and the workspace `bun.lock`. When the copy-back finishes, the old overlay
+directory is gone, apart from any directory that still holds ignored files.
+The command does not commit, push, publish or install into the original
+checkout. Review the diff, then use normal PR review and applicable CI before
+delivery. The focused checks here do not replace CI.
+
+### Reviewing an upgrade PR
+
+The pins in `patches/pi-release.json` decide what regeneration and CI trust, so
+check them independently on every upgrade PR instead of trusting the command's
+output:
+
+- `tarballSha1` for `pi-ai`, `pi-coding-agent` and `pi-agent-core` should
+  match `npm view @earendil-works/<package>@<version> dist.shasum` for the
+  target version.
+- `ref` should be the commit the upstream `v<version>` tag points to, as shown
+  by `git ls-remote https://github.com/earendil-works/pi.git 'refs/tags/v<version>*'`
+  (for an annotated tag, compare with the peeled `^{}` line).
 
 ## When automation stops
 
@@ -61,6 +81,21 @@ a setup issue, but should route these cases to engineering:
 - Test DB cleanup failure: retry `bun run test:db:down` from the printed
   temporary Core directory before removing the temporary checkout. No candidate
   files are copied back if cleanup fails.
+
+The final copy-back into the checkout runs only after every check passes, but
+it is not atomic. If it stops partway (for example, the disk fills or the
+process is killed), the checkout can hold a mix of old and new files. The
+command only starts from a clean commit, so run this from the checkout root to
+get back to that commit, then retry:
+
+```sh
+git restore .
+git clean -fd patches
+```
+
+`git restore .` brings back the edited and removed tracked files, and
+`git clean -fd patches` removes the new overlay and patch files. Ignored files
+are left alone.
 
 If upstream really makes a Ficus change redundant, record the exact release
 and replacement behavior in the new overlay README, with the upstream source

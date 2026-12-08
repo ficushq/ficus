@@ -71,6 +71,20 @@ function validateTypecheckGate(
     errors.push('the test job must run the workflow guard fail closed')
   }
 
+  // Root scripts and .github tests sit outside every workspace, so `bun run typecheck` never sees them.
+  const scriptGates = job?.steps?.filter((step) => step.name === 'Typecheck repository scripts')
+  if (
+    scriptGates?.length !== 1 ||
+    scriptGates[0].run !== 'bun run typecheck:scripts' ||
+    scriptGates[0].if !== undefined ||
+    scriptGates[0]['continue-on-error'] !== undefined
+  ) {
+    errors.push('the test job must typecheck the repository scripts fail closed')
+  }
+  if (scripts?.['typecheck:scripts'] !== 'tsc --noEmit -p tsconfig.scripts.json') {
+    errors.push('the repository scripts typecheck must use tsconfig.scripts.json')
+  }
+
   if (gates?.length !== 1) {
     errors.push('the test job must contain exactly one active typecheck gate')
     return errors
@@ -150,6 +164,47 @@ describe('CI typecheck gate', () => {
     Object.assign(gate!, mutation)
 
     expect(validateTypecheckGate(candidate)).toContain(expectedError)
+  })
+
+  test.each([
+    ['missing', (steps: Step[]) => steps.filter((step) => step.name !== 'Typecheck repository scripts')],
+    [
+      'conditional',
+      (steps: Step[]) =>
+        steps.map((step) => (step.name === 'Typecheck repository scripts' ? { ...step, if: 'false' } : step)),
+    ],
+    [
+      'advisory',
+      (steps: Step[]) =>
+        steps.map((step) =>
+          step.name === 'Typecheck repository scripts' ? { ...step, 'continue-on-error': true } : step
+        ),
+    ],
+    [
+      'non-failing',
+      (steps: Step[]) =>
+        steps.map((step) =>
+          step.name === 'Typecheck repository scripts' ? { ...step, run: 'bun run typecheck:scripts || true' } : step
+        ),
+    ],
+  ])('rejects a %s repository scripts typecheck', (_name, mutate) => {
+    const candidate = structuredClone(workflow)
+    const job = candidate.jobs!['test-typecheck']
+    job.steps = mutate(job.steps ?? [])
+
+    expect(validateTypecheckGate(candidate)).toEqual(['the test job must typecheck the repository scripts fail closed'])
+  })
+
+  test('the repository scripts typecheck covers the Pi upgrade command and its fixture test', () => {
+    expect(validateTypecheckGate(workflow, { ...packageJson.scripts, 'typecheck:scripts': 'tsc --noEmit' })).toEqual([
+      'the repository scripts typecheck must use tsconfig.scripts.json',
+    ])
+    const config = JSON.parse(readFileSync(join(repoRoot, 'tsconfig.scripts.json'), 'utf8')) as {
+      compilerOptions?: { types?: string[] }
+      files?: string[]
+    }
+    expect(config.compilerOptions?.types).toEqual(['bun'])
+    expect(config.files).toEqual(expect.arrayContaining(['scripts/upgrade-pi.ts', '.github/pi-upgrade.test.ts']))
   })
 
   test('reports runner and cgroup memory context before typechecking', () => {
@@ -436,8 +491,11 @@ finish_measurement candidate "$sha" 0 "$log"`,
   test('rejects workspace package-list drift in the root script', () => {
     const candidate = structuredClone(workflow)
 
-    expect(validateTypecheckGate(candidate, { typecheck: 'bun run --filter @ficus/shared typecheck' })).toEqual([
-      'the root typecheck script must cover every workspace',
-    ])
+    expect(
+      validateTypecheckGate(candidate, {
+        ...packageJson.scripts,
+        typecheck: 'bun run --filter @ficus/shared typecheck',
+      })
+    ).toEqual(['the root typecheck script must cover every workspace'])
   })
 })

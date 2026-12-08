@@ -644,6 +644,12 @@ jobs:
           CORE_TYPECHECK_NODE_OPTIONS: --max-old-space-size=6144
         run: bun run typecheck
 
+      # Root scripts and .github tests belong to no workspace, so the step above
+      # never sees them. tsconfig.scripts.json lists the ones checked here
+      # (the Pi upgrade command and its fixture test).
+      - name: Typecheck repository scripts
+        run: bun run typecheck:scripts
+
       - name: Build CLI
         run: bun run build:cli
 

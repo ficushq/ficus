@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "types": ["bun"]
+  },
+  "files": ["scripts/upgrade-pi.ts", ".github/pi-upgrade.test.ts"]
+}
