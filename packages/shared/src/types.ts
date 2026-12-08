@@ -59,6 +59,11 @@ export function joinLabelsInProse(labels: readonly string[]): string {
   return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
 }
 
+/**
+ * Whether text already ends a sentence (. ? ! … and their full-width forms, also before a closing
+ * quote or bracket), so a formatter that adds a full stop after an option label can skip it
+ * instead of printing "Ship it now?.".
+ */
 export function endsWithSentencePunctuation(text: string): boolean {
   return /[.?!…‽。？！]["'”’)\]]*$/.test(text.trimEnd())
 }
