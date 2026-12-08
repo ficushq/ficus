@@ -1,4 +1,10 @@
-import { endsWithSentencePunctuation, recommendedQuestionOption, type Agent, type QuestionItem } from '@ficus/shared'
+import {
+  endsWithSentencePunctuation,
+  joinLabelsInProse,
+  recommendedQuestionOptions,
+  type Agent,
+  type QuestionItem,
+} from '@ficus/shared'
 import { getAgent } from '../api/agents'
 import { getAgentLabel, noAgentTypeNames, type AgentTypeName } from '../lib/agentDisplay'
 import type { PendingVoiceMessage, VoiceAssistantRuntime } from './useRealtimeVoiceAssistant'
@@ -15,15 +21,20 @@ function getAgentDisplayName(agent: Agent, typeNames: AgentTypeName): string {
 function formatQuestion(question: QuestionItem, index: number): string {
   const options = question.options?.map((option) => option.label ?? option.value).filter(Boolean)
   const optionText = options?.length ? ` Options: ${options.join(', ')}.` : ''
-  // Agents now give their recommendation as an option field rather than in the question text.
-  const recommended = recommendedQuestionOption(question)
-  const recommendedLabel = recommended ? (recommended.label ?? recommended.value) : ''
-  // A label that already ends a sentence ("Ship it now?") gets no extra full stop when no reason follows it.
-  const recommendedText = recommended
-    ? recommended.reason
-      ? ` Recommended: ${recommendedLabel} (${recommended.reason}).`
-      : ` Recommended: ${recommendedLabel}${endsWithSentencePunctuation(recommendedLabel) ? '' : '.'}`
-    : ''
+  // Agents give their recommendation as an option field rather than in the question text. A
+  // multi-select question may recommend several options, read out together: "Recommended: A and B."
+  const recommended = recommendedQuestionOptions(question)
+  const recommendedList = joinLabelsInProse(
+    recommended.map((option) => {
+      const label = option.label ?? option.value
+      return option.reason ? `${label} (${option.reason})` : label
+    })
+  )
+  // A list ending in a label that already ends a sentence ("Ship it now?") gets no extra full stop;
+  // a closing reason in brackets always does.
+  const last = recommended[recommended.length - 1]
+  const endsSentence = last !== undefined && !last.reason && endsWithSentencePunctuation(last.label ?? last.value)
+  const recommendedText = recommended.length ? ` Recommended: ${recommendedList}${endsSentence ? '' : '.'}` : ''
   const optionalText = question.optional ? ' Optional.' : ''
   const contextText = question.context?.trim() ? ` Context: ${question.context.trim()}` : ''
   return `${index + 1}. ${question.question}${contextText}${optionText}${recommendedText}${optionalText}`

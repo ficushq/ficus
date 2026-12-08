@@ -334,10 +334,14 @@ describe('async ask_human recommended option', () => {
       ),
     }
   }
-  const ask = (t: ReturnType<typeof tool>['tool'], options: unknown[]) =>
+  const ask = (
+    t: ReturnType<typeof tool>['tool'],
+    options: unknown[],
+    type: 'text' | 'select' | 'multi-select' = 'select'
+  ) =>
     t.execute(
       'call-1',
-      { questions: [{ id: 'env', type: 'select', question: 'Where should I deploy?', options }] },
+      { questions: [{ id: 'env', type, question: 'Where should I deploy?', options }] },
       undefined,
       undefined,
       {} as any
@@ -348,6 +352,9 @@ describe('async ask_human recommended option', () => {
     expect(schema).toContain('"recommended"')
     expect(schema).toContain('"reason"')
     expect(schema).toContain('It is not preselected')
+    expect(schema).toContain(
+      'At most one option on select and text questions; on multi-select, mark each option you recommend'
+    )
     expect(schema).toContain('One-line plain-text reason for your recommendation (no Markdown)')
     expect(schema).toContain('Expected whenever you recommend an option')
     expect(schema).toContain('"maxLength":200')
@@ -369,15 +376,73 @@ describe('async ask_human recommended option', () => {
     ])
   })
 
-  test('rejects more than one recommended option with a clear error', async () => {
+  test('rejects more than one recommended option on a select question with a clear error', async () => {
     const { tool: t, createQuestion } = tool()
     const result = await ask(t, [
       { value: 'staging', recommended: true },
       { value: 'prod', recommended: true },
     ])
     expect(result.details).toEqual({
-      error: "Question 'env': at most one option can be recommended, but 2 were ('staging', 'prod')",
+      error:
+        "Question 'env': a select question can recommend at most one option, but 2 were ('staging', 'prod'); " +
+        'only multi-select questions may recommend several',
     })
+    expect(createQuestion).not.toHaveBeenCalled()
+  })
+
+  test('rejects more than one recommended suggestion on a text question', async () => {
+    const { tool: t, createQuestion } = tool()
+    const result = await ask(
+      t,
+      [
+        { value: 'staging', recommended: true },
+        { value: 'prod', recommended: true },
+      ],
+      'text'
+    )
+    expect(result.details).toEqual({
+      error:
+        "Question 'env': a text question can recommend at most one option, but 2 were ('staging', 'prod'); " +
+        'only multi-select questions may recommend several',
+    })
+    expect(createQuestion).not.toHaveBeenCalled()
+  })
+
+  test('records every recommended option of a multi-select question with its own reason', async () => {
+    const { tool: t, createQuestion } = tool()
+    const result = await ask(
+      t,
+      [
+        { value: 'staging', label: 'Staging', recommended: true, reason: '  The release build passed there. ' },
+        { value: 'canary', recommended: true },
+        { value: 'prod', recommended: true, reason: 'Customers are waiting.' },
+        { value: 'skip', recommended: false },
+      ],
+      'multi-select'
+    )
+    expect(result.content[0]?.type === 'text' && result.content[0].text).toStartWith('Question recorded')
+    const data = createQuestion.mock.calls[0]?.[1] as { questions: { options: unknown[]; default?: unknown }[] }
+    expect(data.questions[0]?.options).toEqual([
+      { value: 'staging', label: 'Staging', recommended: true, reason: 'The release build passed there.' },
+      { value: 'canary', recommended: true },
+      { value: 'prod', recommended: true, reason: 'Customers are waiting.' },
+      { value: 'skip' },
+    ])
+    // Recommendations stay display only: nothing becomes a default answer.
+    expect(data.questions[0]?.default).toBeUndefined()
+  })
+
+  test('checks each reason of a multi-select recommendation', async () => {
+    const { tool: t, createQuestion } = tool()
+    const result = await ask(
+      t,
+      [
+        { value: 'staging', recommended: true, reason: 'Fine.' },
+        { value: 'prod', recommended: true, reason: 'First.\nSecond.' },
+      ],
+      'multi-select'
+    )
+    expect(result.details).toEqual({ error: "Question 'env': the reason for option 'prod' must be one line" })
     expect(createQuestion).not.toHaveBeenCalled()
   })
 
@@ -386,7 +451,7 @@ describe('async ask_human recommended option', () => {
     const result = await ask(t, [{ value: 'staging' }, { value: 'prod', reason: 'Faster.' }])
     expect(result.details).toEqual({
       error:
-        "Question 'env': option 'prod' has a reason but is not recommended; a reason belongs only on the recommended option",
+        "Question 'env': option 'prod' has a reason but is not recommended; a reason belongs only on a recommended option",
     })
     expect(createQuestion).not.toHaveBeenCalled()
   })
@@ -510,7 +575,8 @@ test('question guidance arrives with the tool and the recorded question', async 
     executionId: 'execution-1',
     flushPersistence: async () => {},
   })
-  expect(tool.description).toContain('set recommended true on that one option with a one-line plain-text reason')
+  expect(tool.description).toContain('set recommended true on that option with a one-line plain-text reason')
+  expect(tool.description).toContain('on multi-select, mark each option you recommend')
   expect(tool.description).not.toContain('your recommendation, and name the evidence')
   expect(tool.description).toContain('not a manual wait or inbox message')
   expect(tool.description).toContain('Set blocking true when your current step needs the answer')

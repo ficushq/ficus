@@ -99,6 +99,37 @@ describe('ask_human renderer', () => {
     expect(args).toContain('Recommended because: The build passed there.')
     expect(args).not.toContain('title=')
   })
+
+  it('marks every recommended option of a multi-select question, each reason naming its option', () => {
+    const args = renderToStaticMarkup(
+      <ToolArgsView
+        renderers={agentToolRenderers}
+        toolName="ask_human"
+        args={JSON.stringify({
+          questions: [
+            {
+              id: 'checks',
+              type: 'multi-select',
+              question: 'Which checks?',
+              options: [
+                { value: 'unit', recommended: true },
+                { value: 'lint' },
+                { value: 'e2e', label: 'End to end', recommended: true, reason: 'The sign-in page changed.' },
+                { value: 'perf', recommended: true, reason: 'The query plan changed.' },
+              ],
+            },
+          ],
+        })}
+      />
+    )
+    expect(args).toContain('unit<span class="ml-1 font-medium text-primary">· Recommended</span>')
+    expect(args).toContain('End to end<span class="ml-1 font-medium text-primary">· Recommended</span>')
+    expect(args).toContain('perf<span class="ml-1 font-medium text-primary">· Recommended</span>')
+    expect(args).not.toContain('lint<span')
+    expect(args).toContain('Recommended End to end because: The sign-in page changed.')
+    expect(args).toContain('Recommended perf because: The query plan changed.')
+    expect(args).not.toContain('Recommended unit because')
+  })
 })
 
 describe('dispatch renderer', () => {

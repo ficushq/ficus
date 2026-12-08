@@ -31,10 +31,11 @@ export interface QuestionOption {
   label?: string
   /**
    * The asking agent's recommended choice, marked "Recommended" on the question card. Display
-   * only: it is never preselected, and the person still chooses. At most one option per question.
+   * only: it is never preselected, and the person still chooses. Select and text questions
+   * recommend at most one option; a multi-select question may recommend several.
    */
   recommended?: boolean
-  /** One-line reason for the recommendation, shown with it. Only on the recommended option. */
+  /** One-line reason for the recommendation, shown with it. Only on a recommended option. */
   reason?: string
 }
 
@@ -42,18 +43,22 @@ export interface QuestionOption {
 export const QUESTION_RECOMMENDATION_REASON_MAX_LENGTH = 200
 
 /**
- * The option a question recommends, if any. ask_human accepts at most one; should stored data
- * ever carry more, only the first is treated as recommended.
+ * Every option a question recommends, in option order. ask_human accepts several only on a
+ * multi-select question; select and text questions carry at most one.
  */
-export function recommendedQuestionOption(question: Pick<QuestionItem, 'options'>): QuestionOption | undefined {
-  return question.options?.find((option) => option.recommended === true)
+export function recommendedQuestionOptions(question: Pick<QuestionItem, 'options'>): QuestionOption[] {
+  return question.options?.filter((option) => option.recommended === true) ?? []
 }
 
 /**
- * Whether text already ends a sentence (. ? ! … and their full-width forms, also before a closing
- * quote or bracket), so a formatter that adds a full stop after an option label can skip it
- * instead of printing "Ship it now?.".
+ * Joins labels into natural prose: "A", "A and B", "A, B and C". Used where recommendations are
+ * read out or projected as text.
  */
+export function joinLabelsInProse(labels: readonly string[]): string {
+  if (labels.length <= 1) return labels[0] ?? ''
+  return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+}
+
 export function endsWithSentencePunctuation(text: string): boolean {
   return /[.?!…‽。？！]["'”’)\]]*$/.test(text.trimEnd())
 }
