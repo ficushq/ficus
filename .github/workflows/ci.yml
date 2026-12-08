@@ -495,6 +495,10 @@ jobs:
         run: bun test ../scripts/integration-credential-guidance.test.ts
         working-directory: .github
 
+      - name: Validate the web precache check
+        run: bun test ../scripts/check-web-precache.test.ts
+        working-directory: .github
+
       - name: Validate integration execution type boundaries
         run: bun test ./integration-execution-types.test.ts
         working-directory: .github
@@ -663,6 +667,13 @@ jobs:
       # placeholder present, a relative manifest.
       - name: Check the web build is base-path independent
         run: bun scripts/check-web-dist-base.ts
+
+      # If the entry chunk is left out of the service worker precache, the
+      # installed app opens offline with no JavaScript. vite-plugin-pwa only
+      # fails the build for a file over the size limit; this also catches app
+      # JS or CSS dropped by an exclusion glob or a precache config change.
+      - name: Check the service worker precaches the whole app shell
+        run: bun scripts/check-web-precache.ts
 
   # Dedicated runner for the real-subprocess flake family: these apps/core
   # test files spawn real bun subprocesses / real builds / full migration

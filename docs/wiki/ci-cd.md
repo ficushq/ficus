@@ -112,6 +112,18 @@ out-of-base navigations must not get the Ficus shell. This checks a previously i
 precache, not first-run offline setup. The shell does not make uncached API data
 or live Voice sessions available offline.
 
+If the entry chunk is left out of the service worker precache, the installed app
+opens offline with no JavaScript. vite-plugin-pwa fails the build only for a file
+over `maximumFileSizeToCacheInBytes` (5 MiB), and a too-broad `globIgnores`
+pattern drops files without any message, so after `bun run --filter web build`
+the `test / typecheck` job runs `bun scripts/check-web-precache.ts`. It reads the precache
+manifest in `apps/web/dist/sw.js` and fails when the entry chunk or anything else
+`index.html` loads at startup is missing, or when any other built `.js` or `.css`
+file is missing without matching a deliberate exclusion. The size limit and the
+exclusions live in `apps/web/pwaPrecache.ts`, which `vite.config.ts` also reads,
+so a new exclusion goes there. On success it prints the headroom each entry
+asset has under the limit.
+
 ## Dependency installation
 
 Jobs run `bun install --frozen-lockfile` with no dependency cache. Do not add
