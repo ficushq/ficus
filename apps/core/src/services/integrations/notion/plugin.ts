@@ -31,7 +31,7 @@ export function notionCliSetupScript(version: string, integrity: string): string
     'trap \'rm -rf -- "$tmp"\' EXIT',
     'cd "$tmp"',
     'archive=ntn.tgz',
-    `curl --fail --silent --show-error --location --retry 2 --max-time 120 --proto '=https' --output "$archive" 'https://registry.npmjs.org/ntn/-/ntn-${version}.tgz'`,
+    `curl --fail --silent --show-error --location --retry 2 --max-time 120 --proto '=https' --proto-redir '=https' --output "$archive" 'https://registry.npmjs.org/ntn/-/ntn-${version}.tgz'`,
     `actual=$(node -e "const fs=require('fs'),c=require('crypto');process.stdout.write(c.createHash('sha512').update(fs.readFileSync(process.argv[1])).digest('base64'))" "$archive")`,
     `test "$actual" = "${integrity}" || { echo "Notion CLI archive digest mismatch" >&2; exit 1; }`,
     'export npm_config_offline=true npm_config_update_notifier=false',
