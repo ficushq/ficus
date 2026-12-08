@@ -31,23 +31,31 @@ describe('mapping', () => {
   })
 
   test.each(RENDERED_CHECKS.map((check) => [check.script, check] as const))(
-    '%s names the fixture its page loads',
+    '%s names the fixture its page loads, or its production entrypoints',
     (_, check) => {
-      expect(existsSync(resolve(webRoot, check.fixture))).toBe(true)
       const source = readFileSync(resolve(scriptsDir, check.script), 'utf8')
       const loaded = [...new Set(source.match(/scripts\/fixtures\/[\w.-]+\.tsx?/g) ?? [])]
-      expect(loaded).toEqual([check.fixture])
+      if ('fixture' in check) {
+        expect(loaded).toEqual([check.fixture])
+        expect(existsSync(resolve(webRoot, check.fixture))).toBe(true)
+      } else {
+        expect(loaded).toEqual([])
+        expect(check.buildEntries.length).toBeGreaterThan(0)
+        for (const entry of check.buildEntries) expect(existsSync(resolve(webRoot, entry))).toBe(true)
+      }
       expect(check.seconds).toBeGreaterThan(0)
     }
   )
 
   test.each(RENDERED_CHECKS.map((check) => [check.script, check] as const))(
-    '%s covers the check, its fixture and the components it renders',
+    '%s covers the check, its entrypoints and the components it renders',
     (_, check) => {
       const covered = coverage.get(check.script)!
       expect(covered.has(`apps/web/scripts/${check.script}`)).toBe(true)
-      expect(covered.has(`apps/web/${check.fixture}`)).toBe(true)
-      // Every fixture renders real components with the real stylesheet.
+      for (const entry of 'fixture' in check ? [check.fixture] : check.buildEntries) {
+        expect(covered.has(`apps/web/${entry}`)).toBe(true)
+      }
+      // Every check renders real components with the real stylesheet.
       expect([...covered].some((path) => /^apps\/web\/src\/.*\.tsx$/.test(path))).toBe(true)
       expect([...covered].some((path) => /^apps\/web\/src\/.*\.css$/.test(path))).toBe(true)
       for (const path of covered) expect(path.startsWith('..') || path.includes('node_modules/')).toBe(false)
@@ -87,6 +95,12 @@ describe('selection', () => {
       'check-work-stream-detail-layout.ts',
     ])
     expect(selected('apps/web/scripts/check-spend-layout.ts')).toEqual(['check-spend-layout.ts'])
+  })
+
+  test('changes to the production worker and its route rules select the offline navigation check', () => {
+    for (const path of ['apps/web/src/sw.ts', 'apps/web/src/swRoutes.ts']) {
+      expect(selected(path)).toEqual(['check-pwa-offline-navigation.ts'])
+    }
   })
 
   test('changes nothing renders select nothing', () => {
