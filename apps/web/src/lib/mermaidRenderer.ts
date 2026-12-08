@@ -33,7 +33,7 @@ export function renderMermaid(source: string, dark: boolean): Promise<string> {
         USE_PROFILES: { svg: true, svgFilters: true },
         RETURN_DOM_FRAGMENT: true,
       })
-      const diagram = fragment.firstElementChild as SVGSVGElement | null
+      const diagram = fragment?.firstElementChild as SVGSVGElement | null | undefined
       if (diagram?.tagName.toLowerCase() !== 'svg') throw new Error('Mermaid did not produce an SVG diagram')
       // Mermaid draws at width 100% up to its natural width (the inline max-width).
       const naturalWidth = Number.parseFloat(diagram.style.maxWidth)

@@ -6,10 +6,10 @@ import { runCapturedProcess, type ProcessOutcome } from './captured-process'
 
 /**
  * A throwaway directory tree for running an integration setup script with a
- * fake `npm`, so integrity checks can be exercised without the network.
+ * fake `curl` and `npm`, so integrity checks can be exercised without the network.
  *
- * `npm pack` writes `tarball` into the current directory and prints its name;
- * `npm install` records its arguments and replaces the installed binary. A
+ * `curl` copies the fixture tarball to the requested path; `npm install` checks
+ * that it was handed those bytes, records its arguments and replaces the installed binary. A
  * pre-existing binary is planted first, so a test can prove a rejected archive
  * left it untouched.
  *
@@ -20,6 +20,8 @@ import { runCapturedProcess, type ProcessOutcome } from './captured-process'
 export interface FakeNpmSetupSandbox {
   /** Run `script` with bash, as the toolchain adapters run setup.sh. */
   run(script: string): Promise<ProcessOutcome>
+  /** URL of every download, one line each. */
+  downloads(): string[]
   /** Arguments of every `npm install` call, one line each. */
   installs(): string[]
   /** Content of `$DEVBOX_PROJECT_ROOT/npm/bin/<binary>`. */
@@ -50,18 +52,32 @@ export function createFakeNpmSetupSandbox(binary: string, tarball: string): Fake
   const work = join(root, 'work')
   const project = join(root, 'project')
   const installLog = join(root, 'npm-install.log')
+  const downloadLog = join(root, 'curl.log')
   for (const path of [bin, temp, work, join(project, 'npm/bin')]) mkdirSync(path, { recursive: true })
   writeFileSync(join(project, 'npm/bin', binary), ORIGINAL_BINARY)
   writeFileSync(join(root, 'tarball'), tarball)
+  writeFileSync(
+    join(bin, 'curl'),
+    [
+      '#!/bin/sh',
+      'set -eu',
+      'while [ "$1" != --output ]; do shift; done',
+      'test "$#" -eq 3',
+      `printf '%s\\n' "$3" >> '${downloadLog}'`,
+      `cp '${join(root, 'tarball')}' "$2"`,
+    ].join('\n') + '\n',
+    { mode: 0o755 }
+  )
   writeFileSync(join(bin, 'node'), `#!/bin/sh\nexec '${process.execPath}' "$@"\n`, { mode: 0o755 })
   writeFileSync(
     join(bin, 'npm'),
     [
       '#!/bin/sh',
       'case "$1" in',
-      `  pack) cp '${join(root, 'tarball')}' fixture.tgz; printf 'fixture.tgz\\n' ;;`,
       '  install)',
       `    printf '%s\\n' "$*" >> '${installLog}'`,
+      '    for archive do :; done',
+      `    cmp -s '${join(root, 'tarball')}' "$archive" || exit 98`,
       '    for retired in "$DEVBOX_PROJECT_ROOT/npm/lib/node_modules"/.*-????????; do',
       '      if [ -d "$retired" ]; then echo "npm error code ENOTEMPTY" >&2; exit 217; fi',
       '    done',
@@ -80,7 +96,8 @@ export function createFakeNpmSetupSandbox(binary: string, tarball: string): Fake
         env: { HOME: root, TMPDIR: temp, PATH: `${bin}:/usr/bin:/bin`, DEVBOX_PROJECT_ROOT: project },
         timeoutMs: 10_000,
       }),
-    installs: () => (existsSync(installLog) ? readFileSync(installLog, 'utf8').trim().split('\n') : []),
+    downloads: () => readLog(downloadLog),
+    installs: () => readLog(installLog),
     installedBinary: () => readFileSync(join(project, 'npm/bin', binary), 'utf8'),
     plantInterruptedInstall: (packageName) => {
       const modules = join(project, 'npm/lib/node_modules')
@@ -95,4 +112,8 @@ export function createFakeNpmSetupSandbox(binary: string, tarball: string): Fake
     exists: (name) => existsSync(join(root, name)),
     dispose: () => rmSync(root, { recursive: true, force: true }),
   }
+}
+
+function readLog(path: string): string[] {
+  return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n') : []
 }

@@ -432,7 +432,8 @@ jobs:
       - name: Verify deterministic Pi patch regeneration has no drift
         run: |
           git clone --quiet https://github.com/earendil-works/pi.git "$RUNNER_TEMP/pi-mono"
-          git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach 867444aa64f64a5dd69efe74a620530fa5fd37ea
+          pi_ref="$(node -p 'require("./patches/pi-release.json").ref')"
+          git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach "$pi_ref"
           PI_MONO_DIR="$RUNNER_TEMP/pi-mono" bash scripts/regenerate-pi-coding-agent-patch.sh
 
       - name: Validate macOS portability gate
@@ -495,6 +496,10 @@ jobs:
         run: bun test ../scripts/integration-credential-guidance.test.ts
         working-directory: .github
 
+      - name: Validate the web precache check
+        run: bun test ../scripts/check-web-precache.test.ts
+        working-directory: .github
+
       - name: Validate integration execution type boundaries
         run: bun test ./integration-execution-types.test.ts
         working-directory: .github
@@ -537,7 +542,7 @@ jobs:
         working-directory: .github
 
       - name: Validate Pi patch gate
-        run: bun test ./ci-pi-patch-gate.test.ts
+        run: bun test ./ci-pi-patch-gate.test.ts ./pi-upgrade.test.ts
         working-directory: .github
 
       - name: Validate sandbox executor CI gate
@@ -663,6 +668,13 @@ jobs:
       # placeholder present, a relative manifest.
       - name: Check the web build is base-path independent
         run: bun scripts/check-web-dist-base.ts
+
+      # If the entry chunk is left out of the service worker precache, the
+      # installed app opens offline with no JavaScript. vite-plugin-pwa only
+      # fails the build for a file over the size limit; this also catches app
+      # JS or CSS dropped by an exclusion glob or a precache config change.
+      - name: Check the service worker precaches the whole app shell
+        run: bun scripts/check-web-precache.ts
 
   # Dedicated runner for the real-subprocess flake family: these apps/core
   # test files spawn real bun subprocesses / real builds / full migration
@@ -1231,6 +1243,7 @@ jobs:
           src/services/amtp/node-conformance-process.test.ts
           src/services/amtp/node-conformance-whoami.test.ts
           src/services/amtp/node-conformance.test.ts
+          src/services/integrations/notion/cli-bundle.test.ts
           src/services/integrations/notion/cli.e2e.test.ts
           src/services/integrations/notion/core-lifecycle.e2e.test.ts
           src/services/integrations/execution-wrappers.test.ts

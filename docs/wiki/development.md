@@ -76,6 +76,10 @@ git config --global --list | grep -E '(sign|gpg)'
 # Should show commit.gpgsign=true, gpg.format=ssh, etc.
 ```
 
+## Upgrading Pi
+
+Use the [coordinated Pi upgrade command](pi-upgrades.md) to keep the four Pi packages, Ficus patches and lockfiles in sync.
+
 ## The dev loop
 
 `bun run setup` builds Core and the web app, then starts the API and worker

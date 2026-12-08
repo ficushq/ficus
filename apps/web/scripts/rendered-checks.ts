@@ -3,11 +3,11 @@
  *
  * CI runs a check on a pull request only when the change touches something it renders, so every
  * check must be listed here (`rendered-checks.test.ts` fails otherwise). An entry names the
- * check's fixture page; the covered paths are computed, not listed by hand: they are every file
- * the check and its fixture import, followed through the web app, the farm and the workspace
- * packages (Bun's bundler reads the graph, stylesheets included). A component, its wording or its
- * CSS changing therefore selects every check that renders it, and a new import is covered the
- * moment it is added.
+ * check's fixture page or production entrypoints; the covered paths are computed, not listed by
+ * hand: they are every file the check and its entrypoints import, followed through the web app,
+ * the farm and the workspace packages (Bun's bundler reads the graph, stylesheets included).
+ * A component, its wording or its CSS changing therefore selects every check that renders it,
+ * and a new import is covered the moment it is added.
  *
  * `seconds` is the check's duration on a CI runner (rounded up to 5 from a full run on 27 November
  * 2026). It only balances the CI shards; a wrong value makes a shard slower, never skips a check.
@@ -20,14 +20,12 @@ import { isAbsolute, relative, resolve } from 'node:path'
 export const webRoot = resolve(import.meta.dir, '..')
 export const repoRoot = resolve(webRoot, '../..')
 
-export interface RenderedCheck {
+export type RenderedCheck = {
   /** File name in apps/web/scripts. */
   script: string
-  /** Fixture module the check's page loads, relative to apps/web. */
-  fixture: string
   /** Rough duration on a CI runner, for balancing shards. */
   seconds: number
-}
+} & ({ fixture: string } | { buildEntries: readonly string[] })
 
 export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-activity-work.ts', fixture: 'scripts/fixtures/activity-work.tsx', seconds: 10 },
@@ -68,6 +66,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   },
   { script: 'check-phone-reach-guide.ts', fixture: 'scripts/fixtures/phone-reach.tsx', seconds: 15 },
   { script: 'check-public-voice-setup.ts', fixture: 'scripts/fixtures/public-voice-setup.tsx', seconds: 10 },
+  { script: 'check-pwa-offline-navigation.ts', buildEntries: ['src/main.tsx', 'src/sw.ts'], seconds: 45 },
   { script: 'check-question-recommended.ts', fixture: 'scripts/fixtures/question-recommended.tsx', seconds: 30 },
   { script: 'check-review-changes.ts', fixture: 'scripts/fixtures/review-changes.tsx', seconds: 30 },
   { script: 'check-reply-suggestions-layout.ts', fixture: 'scripts/fixtures/reply-suggestions.tsx', seconds: 15 },
@@ -156,13 +155,13 @@ async function importGraph(entry: string, target: 'bun' | 'browser'): Promise<st
   )
 }
 
-/** Every repository file the check and its fixture import, sorted. */
+/** Every repository file the check and its entrypoints import, sorted. */
 export async function coveredPaths(check: RenderedCheck): Promise<string[]> {
+  const entries = 'fixture' in check ? [check.fixture] : check.buildEntries
+  const inputs = await importGraph(`scripts/${check.script}`, 'bun')
+  for (const entry of entries) inputs.push(...(await importGraph(entry, 'browser')))
   const files = new Set<string>()
-  for (const path of [
-    ...(await importGraph(`scripts/${check.script}`, 'bun')),
-    ...(await importGraph(check.fixture, 'browser')),
-  ]) {
+  for (const path of inputs) {
     if (path.startsWith('..') || path.includes('node_modules/')) continue
     if (existsSync(resolve(repoRoot, path))) files.add(path)
   }

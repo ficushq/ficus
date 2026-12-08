@@ -6,6 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import path from 'path'
 import { VitePWA } from 'vite-plugin-pwa'
 import { DEV_ACCESS_COOKIE, DEV_ACCESS_HEADER, requestHasDevAccess, stripDevAccessCookie } from './devAccess'
+import { PRECACHE_GLOB_IGNORES, PRECACHE_MAX_FILE_BYTES } from './pwaPrecache'
 import { fnv1a } from './src/theme/fnv'
 
 const DEV_BACKEND_CONTROL_PATH = '/__ficus_dev'
@@ -508,20 +509,10 @@ export default defineConfig(({ mode, command }) => {
         injectRegister: false,
         strategies: 'injectManifest',
         injectManifest: {
-          // Keep both the app entry and lazy feature chunks available offline.
-          // Split large eager imports rather than dropping app code from the precache.
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          // The link-preview image is for crawlers, not the offline shell.
-          // The farm is built into dist/farm but is its own app: never precache it.
-          // pdf.js (~0.5 MB) only loads when someone opens a PDF attachment, so installed
-          // apps shouldn't download it in the background; PDF preview needs the network.
-          globIgnores: [
-            '**/voice/dtln/dtln.js',
-            '**/social-preview.png',
-            'farm/**',
-            '**/assets/pdf-*.js',
-            '**/assets/pdf.worker*',
-          ],
+          // Both live in pwaPrecache.ts, which scripts/check-web-precache.ts also
+          // reads to fail CI when an app asset is left out of the precache.
+          maximumFileSizeToCacheInBytes: PRECACHE_MAX_FILE_BYTES,
+          globIgnores: PRECACHE_GLOB_IGNORES,
         },
         srcDir: 'src',
         filename: 'sw.ts',

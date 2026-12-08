@@ -99,7 +99,8 @@
         "concurrently": "^10.0.7",
         "dotenv": "^18.0.10",
         "drizzle-kit": "0.31.11",
-        "ntn": "0.23.31",
+        "jsonc-parser": "^3.3.1",
+        "ntn": "0.23.36",
         "typescript": "^6.0.3",
       },
     },
@@ -2574,7 +2575,7 @@
 
     "nth-check": ["nth-check@2.1.1", "", { "dependencies": { "boolbase": "^1.0.0" } }, "sha512-lqjrjmaOoAnWfMmBPL+XNnynZh2+swxiX3WUE0s4yEHI6m+AwrK2UZOimIRl3X/4QctVqS8AiZjFqyOGrMXb/w=="],
 
-    "ntn": ["ntn@0.23.31", "", { "os": [ "linux", "win32", "darwin", ], "cpu": [ "x64", "arm64", ], "bin": { "ntn": "bin/ntn" } }, "sha512-on+q3N+63ur3IufBL4n6DmgpQ4AeTHjoY2JGdHIoumQ3QqypHyNsjXEz9BK5rMcVNQbBtTlbsarB6YTWJsM36w=="],
+    "ntn": ["ntn@0.23.36", "", { "os": [ "linux", "win32", "darwin", ], "cpu": [ "x64", "arm64", ], "bin": { "ntn": "bin/ntn" } }, "sha512-vUSXSAdOZ7WnEtONRTEkDoo3Z8x9M2gwq8oWybZLhxnudYW72/SHsAS0ckHfWscmEdPz/lNIfHCeKuRaDt6+EQ=="],
 
     "oauth4webapi": ["oauth4webapi@3.8.5", "", {}, "sha512-A8jmyUckVhRJj5lspguklcl90Ydqk61H3dcU0oLhH3Yv13KpAliKTt5hknpGGPZSSfOwGyraNEFmofDYH+1kSg=="],
 

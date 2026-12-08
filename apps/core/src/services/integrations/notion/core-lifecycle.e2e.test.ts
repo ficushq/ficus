@@ -337,7 +337,7 @@ for(const [m,k] of [[net,'connect'],[net,'createConnection'],[tls,'connect']]){c
         }
         readinessCount += 1
         expect(desired.config.packages).toContain('nodejs@24.12.0')
-        expect(desired.config.setupScript).toContain(`npm pack --silent ntn@${NOTION_CLI_VERSION}`)
+        expect(desired.config.setupScript).toContain(`https://registry.npmjs.org/ntn/-/ntn-${NOTION_CLI_VERSION}.tgz`)
         expect(desired.readiness).toContainEqual({
           id: 'notion-cli',
           command: 'ntn --version',
