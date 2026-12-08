@@ -4,14 +4,14 @@
  * several seconds), as long as the user has not touched the app since opening or resuming it. Once
  * they have, the update waits behind the banner and the page never reloads under them.
  *
- * Runs the production build and its real service worker in Chromium at `/` and `/ficus/`. One build
- * stands in for both deploys: the server swaps build A's id for build B's in everything it sends,
- * which changes `sw.js` and the page bundle exactly the way a new build does (the precache install
- * refetches every entry either way), and it adds latency to every `assets/` response so the install
- * finishes well after the old 3 second window.
+ * Runs two production builds of the same source (A, then B as the new deploy; chunk hashes cascade
+ * from the build id, so nearly every asset URL changes, as in a real deploy) and their real service
+ * worker in Chromium at `/` and `/ficus/`. While B is served, every `assets/` response is delayed
+ * so its precache install finishes well after the old 3 second window. Only changed URLs are
+ * fetched: Workbox skips a precache entry it already has.
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
@@ -23,14 +23,16 @@ const buildB = 'pwa-update-check-b'
 /** The window before this change; a check that applies sooner would not show the new behaviour. */
 const oldWindowMs = 3_000
 /** Target install time for the new worker: past the old window, well inside the new one. */
-const targetInstallMs = 7_000
+const targetInstallMs = 5_000
 const bannerText = 'A new version is available'
 
 /** Which build the server is deploying; the test flips it to fake a deploy. */
 type Deploy = { build: 'a' | 'b' }
 
-/** Serves `dist` as build A, or as build B with `assetDelayMs` added to every `assets/` response. */
-function startServer(dist: string, indexHtml: string, deploy: Deploy, assetDelayMs: number) {
+type Build = { dist: string; indexHtml: string }
+
+/** Serves build A, or build B with `assetDelayMs` added to every `assets/` response. */
+function startServer(builds: Record<Deploy['build'], Build>, deploy: Deploy, assetDelayMs: number) {
   return Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -42,10 +44,10 @@ function startServer(dist: string, indexHtml: string, deploy: Deploy, assetDelay
       if (path === 'api/auth/status') return Response.json({ authEnabled: false }, { headers })
       if (path === 'api' || path.startsWith('api/'))
         return Response.json({ error: 'Fixture API' }, { status: 404, headers })
-      const asB = (text: string) => (deploy.build === 'b' ? text.replaceAll(buildA, buildB) : text)
+      const { dist, indexHtml } = builds[deploy.build]
       if (path === '' || path === 'index.html') {
         // Mirror Core's runtime base rewrite for this root build, including the precache fetch.
-        const html = asB(indexHtml)
+        const html = indexHtml
           .replace(/\b(src|href|content)="\/(?!\/)/g, (_match, attribute) => `${attribute}="${base}`)
           .replaceAll('__FICUS_BASE_PATH__', base)
           .replaceAll('__FICUS_ORIGIN__', origin + base.slice(0, -1))
@@ -55,9 +57,6 @@ function startServer(dist: string, indexHtml: string, deploy: Deploy, assetDelay
       if (!(await file.exists())) return new Response('Not found', { status: 404, headers })
       // Only build B is slow, so the old worker's install is quick and the new one's is late.
       if (path.startsWith('assets/') && deploy.build === 'b') await Bun.sleep(assetDelayMs)
-      if (/\.(js|mjs|html|webmanifest)$/.test(path)) {
-        return new Response(asB(await file.text()), { headers: { ...headers, 'Content-Type': file.type } })
-      }
       return new Response(file, { headers })
     },
   })
@@ -163,41 +162,35 @@ async function interactionKeepsTheBanner(
   }
 }
 
-/** The per-asset delay that makes the precache install take about `targetInstallMs`. */
-async function assetDelayFor(dist: string) {
+/** Precached `assets/` URLs in a build's worker manifest. */
+async function precachedAssets(dist: string) {
   const worker = await Bun.file(join(dist, 'sw.js')).text()
-  const assets = new Set(worker.match(/assets\/[\w.-]+\.\w+/g) ?? [])
-  assert(assets.size >= 10, `expected the precache manifest in sw.js to list the built assets, found ${assets.size}`)
-  return { count: assets.size, delayMs: Math.ceil(targetInstallMs / assets.size) }
+  return new Set(worker.match(/assets\/[\w.-]+\.\w+/g) ?? [])
 }
 
-/** Fails loudly if the build id is not where the A-to-B swap needs it, instead of testing nothing. */
-async function assertBuildIdIsSwappable(dist: string) {
-  assert((await Bun.file(join(dist, 'sw.js')).text()).includes(buildA), 'sw.js must contain the build id')
-  const assets = await readdir(join(dist, 'assets'))
-  let found = false
-  for (const name of assets.filter((asset) => asset.endsWith('.js'))) {
-    if ((await Bun.file(join(dist, 'assets', name)).text()).includes(buildA)) found = true
-  }
-  assert(found, 'the page bundle must contain the build id')
-}
-
-const dist = await mkdtemp(join(tmpdir(), 'ficus-pwa-update-check-'))
-try {
-  const build = Bun.spawn(['bun', 'run', 'vite', 'build', '--outDir', dist, '--emptyOutDir', '--logLevel', 'warn'], {
+async function buildWeb(outDir: string, buildId: string) {
+  const build = Bun.spawn(['bun', 'run', 'vite', 'build', '--outDir', outDir, '--emptyOutDir', '--logLevel', 'warn'], {
     cwd: webRoot,
-    env: { ...process.env, APP_BASE_PATH: '/', FICUS_BUILD_ID: buildA },
+    env: { ...process.env, APP_BASE_PATH: '/', FICUS_BUILD_ID: buildId },
     stdin: 'ignore',
     stdout: 'inherit',
     stderr: 'inherit',
   })
-  assert.equal(await build.exited, 0, 'production web build failed')
-  await assertBuildIdIsSwappable(dist)
-  const { count, delayMs } = await assetDelayFor(dist)
-  console.log(`${count} precached assets, ${delayMs} ms added to each during the second deploy's install.`)
+  assert.equal(await build.exited, 0, `production web build ${buildId} failed`)
+  return { dist: outDir, indexHtml: await Bun.file(join(outDir, 'index.html')).text() }
+}
+
+const root = await mkdtemp(join(tmpdir(), 'ficus-pwa-update-check-'))
+try {
+  const builds = { a: await buildWeb(join(root, 'a'), buildA), b: await buildWeb(join(root, 'b'), buildB) }
+  const before = await precachedAssets(builds.a.dist)
+  const changed = [...(await precachedAssets(builds.b.dist))].filter((asset) => !before.has(asset)).length
+  assert(changed >= 10, `the second build must change most precached assets, it changed ${changed}`)
+  const delayMs = Math.ceil(targetInstallMs / changed)
+  console.log(`${changed} precached assets changed; ${delayMs} ms added to each while the new worker installs.`)
 
   const deploy: Deploy = { build: 'a' }
-  const server = startServer(dist, await Bun.file(join(dist, 'index.html')).text(), deploy, delayMs)
+  const server = startServer(builds, deploy, delayMs)
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH })
   try {
     const interactions = {
@@ -234,5 +227,5 @@ try {
     await server.stop(true)
   }
 } finally {
-  await rm(dist, { recursive: true, force: true })
+  await rm(root, { recursive: true, force: true })
 }
