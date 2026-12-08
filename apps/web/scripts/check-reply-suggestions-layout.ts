@@ -117,13 +117,20 @@ try {
       results.push({ label, scrolled: { ...scrolled, messages: undefined } })
       const pinned = scrolled.chips[0]!
       assert.ok(Math.abs(pinned.bottom - firstChip.bottom) <= 1, `${label}: the replies did not stay pinned`)
-      assert.ok(
-        scrolled.messages.some((message) => message.top < pinned.bottom && message.bottom > pinned.top),
-        `${label}: nothing scrolls under the replies`
-      )
+      // The message most under the replies' row. Probe inside it, not at a fixed height: where the
+      // messages and the gaps between them fall depends on the platform's fonts.
+      const overlap = (message: { top: number; bottom: number }) =>
+        Math.min(message.bottom, pinned.bottom) - Math.max(message.top, pinned.top)
+      const under = scrolled.messages.reduce((best, message) => (overlap(message) > overlap(best) ? message : best))
+      assert.ok(overlap(under) > 0, `${label}: nothing scrolls under the replies`)
+      const probe = {
+        x: under.left + 8,
+        y: (Math.max(under.top, pinned.top) + Math.min(under.bottom, pinned.bottom)) / 2,
+      }
+      assert.ok(probe.x < pinned.left, `${label}: no room beside the replies to probe the message`)
       const beside = await page.evaluate(
         ({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-message-id]') != null,
-        { x: scrolled.transcript.left + 24, y: (pinned.top + pinned.bottom) / 2 }
+        probe
       )
       assert.ok(beside, `${label}: the messages beside the replies are covered`)
       const onChip = await page.evaluate(
