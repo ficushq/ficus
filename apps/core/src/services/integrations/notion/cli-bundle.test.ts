@@ -120,13 +120,21 @@ test('a lockfile-only ntn bump changes the shipped setup and readiness without a
 test('the build rejects missing, ambiguous and malformed ntn resolutions', async () => {
   const fixture = bundleFixture()
   const entry = resolution('0.99.1', sha512Base64('first tarball'))
+  // Each malformed tuple breaks exactly one field of a valid entry, so its case fails
+  // only on the check that guards that field.
+  const fields = JSON.parse(entry) as unknown[]
+  const malformed = (index: number, value: unknown) => JSON.stringify(fields.with(index, value))
+  const notExactDefault = 'expected an exact default-registry ntn version'
   try {
     for (const [packages, failure] of [
       ['', 'no ntn resolution'],
-      ['"ntn": ["ntn@latest", "", {}, "wrong"],', 'expected an exact default-registry ntn version'],
+      [`"ntn": ${malformed(0, 'ntn@latest')},`, notExactDefault],
+      [`"ntn": ${malformed(1, 'https://registry.example.com/')},`, notExactDefault],
+      [`"ntn": ${JSON.stringify([...fields, ''])},`, notExactDefault],
+      [`"ntn": ${JSON.stringify(fields.slice(0, 3))},`, notExactDefault],
       [`"ntn": ${entry}, "ntn": ${entry},`, 'duplicate "ntn"'],
       [`"ntn": ${entry}, "core/ntn": ${entry},`, 'ambiguous ntn resolution'],
-      [`"ntn": ${resolution('0.99.1', 'invalid')},`, 'invalid SHA-512 integrity'],
+      [`"ntn": ${malformed(3, 'sha512-invalid')},`, 'invalid SHA-512 integrity'],
     ] as const) {
       fixture.writeLock(packages)
       const bundled = await fixture.build('invalid.js')
