@@ -501,6 +501,33 @@ describe('editLatestMessage', () => {
     expect(original.metadata.replacedAt).toBeUndefined()
   })
 
+  it('edits without waiting when the reply finishes between the read and the stop request', async () => {
+    const latest = await deliveredTurn('question')
+    const requestStop = Execution.prototype.requestStopWithSignal
+    const spy = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (
+      this: Execution,
+      options?: { releaseQueuedInterrupts?: boolean }
+    ) {
+      // The runner settles the turn after the edit read it as running, before the stop lands.
+      await (await Execution.mustFind(this.id)).stop()
+      return requestStop.call(this, options)
+    })
+    try {
+      // A short settle window: a stop that moved the finished turn back to stopping would time out.
+      const result = await editLatestMessage(
+        agent,
+        latest.messageId,
+        { userId: alice.userId, senderName: alice.name, content: 'edited' },
+        { settleTimeoutMs: 40, pollMs: 10 }
+      )
+      expect(result.message.content).toBe('edited')
+    } finally {
+      spy.mockRestore()
+    }
+    await latest.execution.reload()
+    expect(latest.execution.status).toBe('stopped')
+  })
+
   it('reports a reply that does not stop in time and changes nothing', async () => {
     const latest = await deliveredTurn('question')
     const result = editLatestMessage(

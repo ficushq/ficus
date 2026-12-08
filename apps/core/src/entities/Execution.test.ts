@@ -418,6 +418,69 @@ describe('Execution entity', () => {
       }
     })
 
+    it('requestStopWithSignal moves a running execution to stopping and signals the worker', async () => {
+      const execution = await testAgent.queueExecution({ message: 'test' })
+      await execution.start()
+
+      const updated: string[] = []
+      const off = eventEmitter.on('execution.updated', (data) => updated.push(data.status))
+      const received: string[] = []
+      const unlisten = await listen('agent_control', (payload) => {
+        received.push(payload)
+      })
+
+      try {
+        expect(await execution.requestStopWithSignal()).toBe(true)
+        expect(execution.status).toBe('stopping')
+        expect((await Execution.mustFind(execution.id)).status).toBe('stopping')
+        expect(updated).toEqual(['stopping'])
+
+        await new Promise((r) => setTimeout(r, 300))
+        expect(received.map((payload) => JSON.parse(payload))).toEqual([
+          { action: 'stop', agentId: testAgent.id, executionId: execution.id },
+        ])
+      } finally {
+        off()
+        await unlisten()
+      }
+    })
+
+    it('requestStopWithSignal leaves a turn that finished after it was read finished, without signalling', async () => {
+      const execution = await testAgent.queueExecution({ message: 'test' })
+      await execution.start()
+      // The caller read the turn as running; the worker completes it before the stop request lands.
+      await (await Execution.mustFind(execution.id)).complete()
+      expect(execution.status).toBe('running')
+
+      const received: string[] = []
+      const unlisten = await listen('agent_control', (payload) => {
+        received.push(payload)
+      })
+
+      try {
+        expect(await execution.requestStopWithSignal()).toBe(false)
+        expect(execution.status).toBe('completed')
+        expect((await Execution.mustFind(execution.id)).status).toBe('completed')
+        await testAgent.reload()
+        expect(testAgent.status).toBe('idle')
+
+        await new Promise((r) => setTimeout(r, 300))
+        expect(received).toEqual([])
+      } finally {
+        await unlisten()
+      }
+    })
+
+    it('requestStopWithSignal stops a turn that was requeued after it was read as running', async () => {
+      const execution = await testAgent.queueExecution({ message: 'test' })
+      await execution.start()
+      await (await Execution.mustFind(execution.id)).requeue()
+      expect(execution.status).toBe('running')
+
+      expect(await execution.requestStopWithSignal()).toBe(true)
+      expect((await Execution.mustFind(execution.id)).status).toBe('stopped')
+    })
+
     it('supersede marks execution as completed without updating agent', async () => {
       const execution = await testAgent.queueExecution({ message: 'test' })
       await execution.start()
