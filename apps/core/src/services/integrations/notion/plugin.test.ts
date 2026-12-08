@@ -47,6 +47,8 @@ describe('notionPlugin', () => {
     expect(plugin.sandbox.setupSteps[0].script).toContain(
       `https://registry.npmjs.org/ntn/-/ntn-${NOTION_CLI_VERSION}.tgz`
     )
+    // Neither the request nor a redirect may leave HTTPS.
+    expect(plugin.sandbox.setupSteps[0].script).toContain("--proto '=https' --proto-redir '=https'")
     expect(plugin.sandbox.protectedBindings).toEqual([
       { name: 'NOTION_WORKSPACE_ID', source: { kind: 'configuration', field: 'workspaceId' } },
     ])
