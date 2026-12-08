@@ -44,6 +44,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
     seconds: 15,
   },
   { script: 'check-feed-updates.ts', fixture: 'scripts/fixtures/feed-updates.tsx', seconds: 15 },
+  { script: 'check-file-viewer-wrap.ts', fixture: 'scripts/fixtures/file-viewer-wrap.tsx', seconds: 15 },
   {
     script: 'check-history-search-placement.ts',
     fixture: 'scripts/fixtures/history-search-placement.tsx',
