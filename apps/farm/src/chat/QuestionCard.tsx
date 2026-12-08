@@ -1,6 +1,6 @@
 import { useId, useState } from 'react'
 import clsx from 'clsx'
-import { recommendedQuestionOption, type QuestionData, type QuestionItem } from '@ficus/shared'
+import { recommendedQuestionOptions, type QuestionData, type QuestionItem } from '@ficus/shared'
 import { OptionText, RecommendedTag } from '../actions/RecommendedOption'
 import {
   MULTI_SELECT_HINT,
@@ -63,8 +63,10 @@ function Field({
   const text = typeof value === 'string' ? value : ''
   const selected = Array.isArray(value) ? value : []
   const suggestions = question.type === 'text' ? (question.options ?? []) : []
-  // Marked only, never preselected: the person still chooses.
-  const recommended = recommendedQuestionOption(question)
+  // Marked only, never preselected: the person still chooses. A multi-select question may recommend
+  // several options; a text question recommends at most one suggestion.
+  const recommendedOptions = recommendedQuestionOptions(question)
+  const recommended = question.type === 'text' ? recommendedOptions[0] : undefined
   const reasonId = `${labelId}-recommendation`
 
   return (
@@ -139,7 +141,7 @@ function Field({
               />
               <OptionText
                 label={option.label ?? option.value}
-                recommended={option === recommended}
+                recommended={recommendedOptions.includes(option)}
                 reason={option.reason}
               />
             </label>
@@ -166,7 +168,7 @@ function Field({
                 />
                 <OptionText
                   label={option.label ?? option.value}
-                  recommended={option === recommended}
+                  recommended={recommendedOptions.includes(option)}
                   reason={option.reason}
                 />
               </label>

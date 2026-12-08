@@ -1,7 +1,7 @@
 import { useVoiceEnabled } from '../hooks/useVoiceEnabled'
 import clsx from 'clsx'
 import { useCallback, useRef, useState } from 'react'
-import { recommendedQuestionOption, type QuestionData, type QuestionItem, type QuestionOption } from '@ficus/shared'
+import { recommendedQuestionOptions, type QuestionData, type QuestionItem, type QuestionOption } from '@ficus/shared'
 import { useVoiceRecorder, type RecorderState } from '../hooks/useVoiceRecorder'
 import { useVoiceKeyboardShortcuts } from '../hooks/useVoiceKeyboardShortcuts'
 import { useStableRef } from '../hooks/useStableRef'
@@ -20,7 +20,8 @@ function RecommendedTag() {
 }
 
 /**
- * An option's label, with the Recommended tag and its one-line reason when it is the recommended one.
+ * An option's label, with the Recommended tag and its one-line reason when it is recommended (a
+ * multi-select question may recommend several).
  * The reason sits inside the option's label, so it is already part of the control's accessible name.
  */
 function OptionLabel({ option, recommended }: { option: QuestionOption; recommended: boolean }) {
@@ -385,8 +386,12 @@ function QuestionField({
   const [meFocused, setMeFocused] = useState(false)
   const localTextarea = useRef<HTMLTextAreaElement | null>(null)
   const suggestions = question.type === 'text' ? (question.options ?? []) : []
-  const recommended = recommendedQuestionOption(question)
-  // Suggestion chips show the reason below the row, outside the button, so it is linked as a description.
+  // A multi-select question may recommend several options, each tagged with its own reason.
+  const recommendedOptions = recommendedQuestionOptions(question)
+  const isRecommended = (option: QuestionOption) => recommendedOptions.includes(option)
+  // A text question suggests at most one recommended answer. Suggestion chips show its reason below
+  // the row, outside the button, so it is linked as a description.
+  const recommended = question.type === 'text' ? recommendedOptions[0] : undefined
   const reasonId = `question-${question.id}-recommendation`
 
   return (
@@ -543,7 +548,7 @@ function QuestionField({
                 disabled={disabled}
                 className="text-accent focus:ring-accent"
               />
-              <OptionLabel option={option} recommended={option === recommended} />
+              <OptionLabel option={option} recommended={isRecommended(option)} />
             </label>
           ))}
           <label
@@ -608,7 +613,7 @@ function QuestionField({
                   disabled={disabled}
                   className="text-accent focus:ring-accent rounded"
                 />
-                <OptionLabel option={option} recommended={option === recommended} />
+                <OptionLabel option={option} recommended={isRecommended(option)} />
               </label>
             )
           })}

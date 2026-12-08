@@ -17,8 +17,8 @@ const QuestionOptionSchema = Type.Object({
   recommended: Type.Optional(
     Type.Boolean({
       description:
-        'Mark the one option you recommend; the card labels it Recommended. It is not preselected. ' +
-        'At most one option per question.',
+        'Mark the option you recommend; the card labels it Recommended. It is not preselected. ' +
+        'At most one option on select and text questions; on multi-select, mark each option you recommend.',
     })
   ),
   reason: Type.Optional(
@@ -26,7 +26,7 @@ const QuestionOptionSchema = Type.Object({
       maxLength: QUESTION_RECOMMENDATION_REASON_MAX_LENGTH,
       description:
         'One-line plain-text reason for your recommendation (no Markdown), shown with it. Expected whenever ' +
-        'you recommend an option. Only on the recommended option.',
+        'you recommend an option. Only on a recommended option.',
     })
   ),
 })
@@ -102,20 +102,22 @@ type AskParams = {
 
 /**
  * Validates and normalizes a question's options: `recommended` is kept only when true, `reason`
- * is trimmed and kept only on the recommended option. Returns an error message when the
- * recommendation is malformed.
+ * is trimmed and kept only on a recommended option. A multi-select question may recommend any
+ * number of options; select and text questions recommend at most one, since only one answer can
+ * be picked. Returns an error message when the recommendation is malformed.
  */
 function normalizeOptions(
   questionId: string,
+  type: QuestionType,
   options: QuestionOption[] | undefined
 ): { options: QuestionOption[] | undefined } | { error: string } {
   if (!options) return { options }
   const recommended = options.filter((option) => option.recommended === true)
-  if (recommended.length > 1) {
+  if (recommended.length > 1 && type !== 'multi-select') {
     return {
       error:
-        `Question '${questionId}': at most one option can be recommended, but ${recommended.length} were ` +
-        `(${recommended.map((option) => `'${option.value}'`).join(', ')})`,
+        `Question '${questionId}': a ${type} question can recommend at most one option, but ${recommended.length} were ` +
+        `(${recommended.map((option) => `'${option.value}'`).join(', ')}); only multi-select questions may recommend several`,
     }
   }
   const normalized: QuestionOption[] = []
@@ -124,7 +126,7 @@ function normalizeOptions(
     const isRecommended = option.recommended === true
     if (reason && !isRecommended) {
       return {
-        error: `Question '${questionId}': option '${option.value}' has a reason but is not recommended; a reason belongs only on the recommended option`,
+        error: `Question '${questionId}': option '${option.value}' has a reason but is not recommended; a reason belongs only on a recommended option`,
       }
     }
     if (/[\r\n]/.test(reason)) {
@@ -186,8 +188,9 @@ const DESCRIPTION_TAIL =
   'in plain words (for example "May I restart the service once?"). ' +
   "For simple questions use type 'text', optionally with options as suggested answers; for choices " +
   "use 'select' or 'multi-select' with options and the trade-off, and name the evidence. " +
-  'When you recommend a choice, set recommended true on that one option with a one-line plain-text reason, ' +
-  'instead of writing the recommendation into the question or context.'
+  'When you recommend a choice, set recommended true on that option with a one-line plain-text reason, ' +
+  'instead of writing the recommendation into the question or context. Select and text questions recommend ' +
+  'at most one option; on multi-select, mark each option you recommend, each with its own reason.'
 
 const BLOCKING_DESCRIPTION =
   COMMON_DESCRIPTION +
@@ -239,7 +242,7 @@ export function createAsyncAskHumanTool(
           errors.push(`Question '${q.id}': context must be at most ${QUESTION_CONTEXT_MAX_LENGTH} characters`)
           continue
         }
-        const normalized = normalizeOptions(q.id, q.options)
+        const normalized = normalizeOptions(q.id, type, q.options)
         if ('error' in normalized) {
           errors.push(normalized.error)
           continue

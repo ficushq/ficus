@@ -202,6 +202,42 @@ test('spoken waiting-input prompts name the recommended option and its reason', 
   )
 })
 
+test('spoken waiting-input prompts name every recommended option of a multi-select question', async () => {
+  const { buildAgentWaitingInputPrompt } = await import('./agentInputAnnouncements')
+  const agent = waitingAgent('a1')
+  agent.questionData = {
+    questions: [
+      {
+        id: 'q1',
+        type: 'multi-select',
+        question: 'Which follow-ups?',
+        options: [
+          { value: 'docs', label: 'Docs', recommended: true, reason: 'The API changed.' },
+          { value: 'tests', label: 'Tests' },
+          { value: 'release', label: 'Release notes', recommended: true },
+        ],
+      },
+      {
+        id: 'q2',
+        type: 'multi-select',
+        question: 'Which checks?',
+        options: [
+          { value: 'unit', recommended: true },
+          { value: 'lint', recommended: true },
+          { value: 'e2e', recommended: true, reason: 'Sign-in changed' },
+        ],
+      },
+    ],
+  }
+  const prompt = buildAgentWaitingInputPrompt(agent)
+  expect(prompt).toContain(
+    '1. Which follow-ups? Options: Docs, Tests, Release notes. Recommended: Docs (The API changed.) and Release notes.\n'
+  )
+  expect(prompt).toContain(
+    '2. Which checks? Options: unit, lint, e2e. Recommended: unit, lint and e2e (Sign-in changed).'
+  )
+})
+
 test('spoken waiting-input prompts add no full stop after a recommended label that already ends a sentence', async () => {
   const { buildAgentWaitingInputPrompt } = await import('./agentInputAnnouncements')
   const agent = waitingAgent('a1')

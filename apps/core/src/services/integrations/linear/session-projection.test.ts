@@ -236,6 +236,53 @@ describe('Linear session projection', () => {
     })
   })
 
+  test('a multi-select question names every recommended option, each reason on its own line', () => {
+    const item = byKey(
+      snapshot({
+        questions: [
+          {
+            id: 'q2',
+            status: 'open',
+            data: {
+              questions: [
+                {
+                  id: 'follow-ups',
+                  type: 'multi-select',
+                  question: 'Which follow-ups should I take?',
+                  options: [
+                    { value: 'docs', label: 'Docs', recommended: true, reason: 'The API changed.' },
+                    { value: 'tests', label: 'Tests' },
+                    { value: 'notes', label: 'Release notes', recommended: true },
+                    { value: 'demo', label: 'Demo', recommended: true, reason: 'Sales asked for it.' },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      'question:q2:asked'
+    )!
+    expect(item.payload).toEqual({
+      content: {
+        type: 'elicitation',
+        body:
+          'Which follow-ups should I take?\n\n' +
+          'Recommended: Docs, Release notes and Demo.\n- Docs: The API changed.\n- Demo: Sales asked for it.\n\n' +
+          'Reply here or answer in Ficus.',
+      },
+      signal: 'select',
+      signalMetadata: {
+        options: [
+          { value: 'docs', label: 'Docs' },
+          { value: 'tests', label: 'Tests' },
+          { value: 'notes', label: 'Release notes' },
+          { value: 'demo', label: 'Demo' },
+        ],
+      },
+    })
+  })
+
   test('each question of several names its own recommendation, with or without a reason', () => {
     const item = byKey(
       snapshot({

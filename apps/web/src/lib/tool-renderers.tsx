@@ -562,9 +562,20 @@ const askHumanRenderer: ToolRenderer = {
                     </div>
                   )}
                   {(() => {
-                    // Shown as text, not a tooltip, so touch and keyboard readers see it too.
-                    const reason = str(options.find((opt) => opt.recommended === true)?.reason).trim()
-                    return reason ? <p className="text-xs text-muted mt-1">Recommended because: {reason}</p> : null
+                    // Shown as text, not a tooltip, so touch and keyboard readers see it too. A
+                    // multi-select question may recommend several options, so each reason names its option.
+                    const recommended = options.filter((opt) => opt.recommended === true)
+                    return recommended.map((opt, optionIndex) => {
+                      const reason = str(opt.reason).trim()
+                      if (!reason) return null
+                      return (
+                        <p key={optionIndex} className="text-xs text-muted mt-1">
+                          {recommended.length > 1
+                            ? `Recommended ${str(opt.label) || str(opt.value)} because: ${reason}`
+                            : `Recommended because: ${reason}`}
+                        </p>
+                      )
+                    })
                   })()}
                 </div>
               </div>

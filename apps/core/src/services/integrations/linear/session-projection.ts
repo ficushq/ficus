@@ -1,6 +1,7 @@
 import {
   endsWithSentencePunctuation,
-  recommendedQuestionOption,
+  joinLabelsInProse,
+  recommendedQuestionOptions,
   type QuestionData,
   type WorkStreamPause,
 } from '@ficus/shared'
@@ -155,15 +156,24 @@ export function selectableQuestion(data: QuestionData) {
 
 /**
  * "Recommended: <label>. <reason>" for a question's recommended option, so Linear shows the agent's pick.
- * A label that already ends a sentence ("Ship it now?") gets no extra full stop.
+ * A multi-select question may recommend several: "Recommended: A and B." then one "- A: <reason>" line
+ * per option that gives a reason. A label that already ends a sentence ("Ship it now?") gets no extra
+ * full stop.
  */
 function recommendationLine(item: QuestionData['questions'][number]): string | undefined {
-  const option = recommendedQuestionOption(item)
-  if (!option) return undefined
-  const label = option.label?.trim() || option.value
-  const reason = option.reason?.trim()
-  const end = endsWithSentencePunctuation(label) ? '' : '.'
-  return `Recommended: ${label}${end}${reason ? ` ${reason}` : ''}`
+  const recommended = recommendedQuestionOptions(item).map((option) => ({
+    label: option.label?.trim() || option.value,
+    reason: option.reason?.trim(),
+  }))
+  if (!recommended.length) return undefined
+  const labels = joinLabelsInProse(recommended.map((option) => option.label))
+  const end = endsWithSentencePunctuation(labels) ? '' : '.'
+  if (recommended.length === 1) {
+    const reason = recommended[0]!.reason
+    return `Recommended: ${labels}${end}${reason ? ` ${reason}` : ''}`
+  }
+  const reasons = recommended.flatMap((option) => (option.reason ? [`- ${option.label}: ${option.reason}`] : []))
+  return [`Recommended: ${labels}${end}`, ...reasons].join('\n')
 }
 
 /** The elicitation for a question: its text and context, the options, the recommendation, and how to answer. */

@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { isHttpResponseError } from '@ficus/client-core'
 import {
-  recommendedQuestionOption,
+  recommendedQuestionOptions,
   type AgentQuestionAnswerDelivery,
   type QuestionData,
   type QuestionItem,
@@ -365,8 +365,10 @@ function QuestionField({
     </div>
   ) : null
   const describedBy = question.context ? `${id}-context` : undefined
-  // Marked only, never preselected: the person still chooses.
-  const recommended = recommendedQuestionOption(question)
+  // Marked only, never preselected: the person still chooses. A multi-select question may recommend
+  // several options; a text question recommends at most one suggestion.
+  const recommendedOptions = recommendedQuestionOptions(question)
+  const recommended = question.type === 'text' ? recommendedOptions[0] : undefined
   const otherInput = (
     <input
       className="g-input g-question-other"
@@ -442,7 +444,7 @@ function QuestionField({
     ...(question.options ?? []).map((option) => ({
       value: option.value,
       label: option.label ?? option.value,
-      recommended: option === recommended,
+      recommended: recommendedOptions.includes(option),
       reason: option.reason,
     })),
     { value: OTHER_OPTION, label: OTHER_LABEL, recommended: false, reason: undefined },

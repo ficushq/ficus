@@ -139,28 +139,46 @@ test('a select question marks the recommended option and its reason without pres
   }
 })
 
-test('only the first recommended option is marked, and a recommendation needs no reason', async () => {
-  const dom = await renderQuestion({
-    questions: [
-      {
-        id: 'checks',
-        type: 'multi-select',
-        question: 'Which checks should I run?',
-        options: [
-          { value: 'unit', recommended: true },
-          { value: 'e2e', recommended: true, reason: 'Stored before the one-recommendation rule.' },
-        ],
-      },
-    ],
-  })
+test('a multi-select question marks every recommended option with its own reason, preselecting none', async () => {
+  const onSubmit = mock((_answer: string) => {})
+  const dom = await renderQuestion(
+    {
+      questions: [
+        {
+          id: 'checks',
+          type: 'multi-select',
+          question: 'Which checks should I run?',
+          options: [
+            { value: 'unit', recommended: true },
+            { value: 'lint' },
+            { value: 'e2e', recommended: true, reason: 'The change touches the sign-in page.' },
+            { value: 'perf', label: 'Performance', recommended: true, reason: 'The query plan changed.' },
+          ],
+        },
+      ],
+    },
+    onSubmit
+  )
   try {
     const document = dom.window.document
     const labels = [...document.querySelectorAll('label')].filter((label) => label.querySelector('input'))
-    expect(labels.map((label) => label.textContent)).toEqual(['unitRecommended', 'e2e', 'Other'])
-    expect(document.body.textContent).not.toContain('Stored before')
-    expect([...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].some((box) => box.checked)).toBe(
-      false
-    )
+    // A recommendation needs no reason; each reason stays with its own option.
+    expect(labels.map((label) => label.textContent)).toEqual([
+      'unitRecommended',
+      'lint',
+      'e2eRecommendedThe change touches the sign-in page.',
+      'PerformanceRecommendedThe query plan changed.',
+      'Other',
+    ])
+    const boxes = [...document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+    expect(boxes.some((box) => box.checked)).toBe(false)
+
+    // The person still chooses: recommendations are not answers.
+    const submit = [...document.querySelectorAll('button')].find((button) => button.textContent === 'Submit Answer')
+    expect(submit?.disabled).toBe(true)
+    await dom.act(async () => boxes[1]!.click())
+    await dom.act(async () => submit!.click())
+    expect(onSubmit).toHaveBeenCalledWith('lint')
   } finally {
     await dom.cleanup()
   }

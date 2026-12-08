@@ -282,10 +282,11 @@ describe('QuestionForm · recommended option', () => {
         id: 'extras',
         type: 'multi-select',
         question: 'Extras?',
-        // ask_human allows one; should stored data carry two, only the first is marked.
+        // A multi-select question may recommend several options, each with its own reason or none.
         options: [
           { value: 'basil', recommended: true },
-          { value: 'mint', recommended: true, reason: 'Second flag' },
+          { value: 'mint', recommended: true, reason: 'It keeps pests away.' },
+          { value: 'dill' },
         ],
       },
       {
@@ -324,12 +325,15 @@ describe('QuestionForm · recommended option', () => {
     expect(large.label.querySelector('.g-recommended-reason')?.textContent).toBe('The beds are already dug for it.')
     expect(optionFor(container, 'small').label.querySelector('.g-recommended')).toBeNull()
 
-    // Only the first flagged option is marked, and an option with no reason shows just the tag.
+    // Every recommended option of the multi-select question is marked with its own reason, and an
+    // option with no reason shows just the tag.
     const basil = optionFor(container, 'basil')
     expect(basil.label.querySelector('.g-recommended')).not.toBeNull()
     expect(basil.label.querySelector('.g-recommended-reason')).toBeNull()
-    expect(optionFor(container, 'mint').label.querySelector('.g-recommended')).toBeNull()
-    expect(container.textContent).not.toContain('Second flag')
+    const mint = optionFor(container, 'mint')
+    expect(mint.label.querySelector('.g-recommended')?.textContent).toBe('Recommended')
+    expect(mint.label.querySelector('.g-recommended-reason')?.textContent).toBe('It keeps pests away.')
+    expect(optionFor(container, 'dill').label.querySelector('.g-recommended')).toBeNull()
 
     // The text question's chip carries the tag; its reason sits below the chips and describes it.
     const dusk = chip(container, 'dusk')
@@ -339,7 +343,7 @@ describe('QuestionForm · recommended option', () => {
     expect(chip(container, 'At dawn').querySelector('.g-recommended')).toBeNull()
     expect(chip(container, 'At dawn').hasAttribute('aria-describedby')).toBe(false)
 
-    expect(container.querySelectorAll('.g-recommended')).toHaveLength(3)
+    expect(container.querySelectorAll('.g-recommended')).toHaveLength(4)
     expect([...container.querySelectorAll('input')].some((input) => input.checked)).toBe(false)
     expect(dusk.getAttribute('aria-pressed')).toBe('false')
     expect(byLabel(container, 'Water when?').value).toBe('')
@@ -351,14 +355,14 @@ describe('QuestionForm · recommended option', () => {
     const { container } = await render(<QuestionForm questionData={recommendedQuestions} source={agentSource} />, api)
 
     await click(optionFor(container, 'small').input)
-    await click(optionFor(container, 'mint').input)
+    await click(optionFor(container, 'dill').input)
     await click(chip(container, 'dusk'))
     expect(byLabel(container, 'Water when?').value).toBe('dusk')
     await click(button(container, 'Answer'))
 
     expect(api.answerAgentQuestion).toHaveBeenCalledWith(
       'q-1',
-      JSON.stringify({ size: 'small', extras: 'mint', when: 'dusk' }, null, 2)
+      JSON.stringify({ size: 'small', extras: 'dill', when: 'dusk' }, null, 2)
     )
   })
 

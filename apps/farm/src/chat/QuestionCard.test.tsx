@@ -52,10 +52,11 @@ const recommendedQuestions: QuestionData = {
       id: 'days',
       type: 'multi-select',
       question: 'Days',
-      // ask_human allows one; should stored data carry two, only the first is marked.
+      // A multi-select question may recommend several options, each with its own reason or none.
       options: [
         { value: 'mon', recommended: true },
-        { value: 'tue', recommended: true, reason: 'Second flag' },
+        { value: 'tue', recommended: true, reason: 'Rain is due on Wednesday.' },
+        { value: 'wed' },
       ],
     },
     {
@@ -79,12 +80,15 @@ describe('QuestionCard · recommended option', () => {
     expect(corn.label.querySelector('.g-recommended-reason')?.textContent).toBe('It suits the soil.')
     expect(optionFor(container, 'kale').label.querySelector('.g-recommended')).toBeNull()
 
-    // Only the first flagged option is marked, and an option with no reason shows just the tag.
+    // Every recommended option of the multi-select question is marked with its own reason, and an
+    // option with no reason shows just the tag.
     const mon = checkbox(container, 'mon')
     expect(mon.label.querySelector('.g-recommended')).not.toBeNull()
     expect(mon.label.querySelector('.g-recommended-reason')).toBeNull()
-    expect(checkbox(container, 'tue').label.querySelector('.g-recommended')).toBeNull()
-    expect(container.textContent).not.toContain('Second flag')
+    const tue = checkbox(container, 'tue')
+    expect(tue.label.querySelector('.g-recommended')?.textContent).toBe('Recommended')
+    expect(tue.label.querySelector('.g-recommended-reason')?.textContent).toBe('Rain is due on Wednesday.')
+    expect(checkbox(container, 'wed').label.querySelector('.g-recommended')).toBeNull()
 
     // The text question's chip carries the tag; its reason sits below the chips and describes it.
     const dusk = chip(container, 'dusk')
@@ -94,7 +98,7 @@ describe('QuestionCard · recommended option', () => {
     expect(chip(container, 'At dawn').querySelector('.g-recommended')).toBeNull()
     expect(chip(container, 'At dawn').hasAttribute('aria-describedby')).toBe(false)
 
-    expect(container.querySelectorAll('.g-recommended')).toHaveLength(3)
+    expect(container.querySelectorAll('.g-recommended')).toHaveLength(4)
     expect([...container.querySelectorAll('input')].some((input) => input.checked)).toBe(false)
     expect(dusk.getAttribute('aria-pressed')).toBe('false')
     expect(container.querySelector('textarea')!.value).toBe('')
@@ -105,12 +109,12 @@ describe('QuestionCard · recommended option', () => {
     const { container, submitted } = await renderCard(recommendedQuestions)
 
     await click(optionFor(container, 'kale').input)
-    await click(checkbox(container, 'tue').input)
+    await click(checkbox(container, 'wed').input)
     await click(chip(container, 'dusk'))
     expect(container.querySelector('textarea')!.value).toBe('dusk')
     await click(byText(container, 'button[type="submit"]', 'Submit answers'))
 
-    expect(submitted).toEqual([JSON.stringify({ crop: 'kale', days: 'tue', when: 'dusk' }, null, 2)])
+    expect(submitted).toEqual([JSON.stringify({ crop: 'kale', days: 'wed', when: 'dusk' }, null, 2)])
   })
 
   it('renders questions without a recommendation as before', async () => {
