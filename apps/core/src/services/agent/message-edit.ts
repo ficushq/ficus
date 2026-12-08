@@ -559,7 +559,8 @@ async function settleTargetTurn(
 ): Promise<boolean> {
   const active = await agent.getActiveExecution()
   if (!active || active.id !== executionId) return false
-  await active.requestStopWithSignal({ releaseQueuedInterrupts: true })
+  // The turn finished on its own after it was read: nothing was stopped and nothing to wait for.
+  if (!(await active.requestStopWithSignal({ releaseQueuedInterrupts: true }))) return false
   const deadline = Date.now() + settleTimeoutMs
   await active.reload()
   while (!active.isTerminal) {

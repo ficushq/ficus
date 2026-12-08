@@ -1343,9 +1343,25 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
   /**
    * Request stop (running → stopping). Worker will call stop() when ready.
    * Internal method - use requestStopWithSignal() from routes.
+   *
+   * Guarded on the row still being 'running': the caller decided from a status it read earlier,
+   * and the turn may have finished, failed or been requeued since. An unguarded write would move
+   * a finished execution back to 'stopping', where nothing ever settles it until it is reaped.
+   * Returns false when the guard missed; this instance is then reloaded with the current row.
    */
-  private async requestStop(): Promise<void> {
-    await this.update({ status: 'stopping' })
+  private async requestStop(): Promise<boolean> {
+    const [row] = await db
+      .update(executions)
+      .set({ status: 'stopping' })
+      .where(and(eq(executions.id, this.id), eq(executions.status, 'running')))
+      .returning()
+    if (!row) {
+      await this.reload()
+      return false
+    }
+    Object.assign(this, new Execution(row))
+    eventEmitter.emit('execution.updated', { executionId: this.id, agentId: this.agentId, status: this.status })
+    return true
   }
 
   /**
@@ -1362,24 +1378,29 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
 
   /**
    * Stop an execution. Handles queued and running states.
-   * Returns false if execution cannot be stopped.
+   * Returns false if the execution is no longer active, including when the turn finished after the
+   * caller read it; callers must not wait for a stop in that case.
    * @param options.releaseQueuedInterrupts - Send now: the worker takes the queued interrupts out of
    * the session before aborting, so the next turn delivers them after the interrupt notice.
    */
   async requestStopWithSignal(options: { releaseQueuedInterrupts?: boolean } = {}): Promise<boolean> {
-    if (!isActiveExecutionStatus(this.status)) {
-      return false
-    }
+    // A lost running → stopping guard reloads the row, so decide again from the fresh status. The
+    // bound only matters if the turn keeps being requeued and restarted under us; after it the stop
+    // is still signalled while the execution is active.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!isActiveExecutionStatus(this.status)) {
+        return false
+      }
 
-    if (this.status === 'queued' || this.status === 'waiting-maintenance' || this.status === 'waiting-sandbox') {
-      // Directly stop — no active session to notify
-      await this.stop()
-      return true
-    }
+      if (this.status === 'queued' || this.status === 'waiting-maintenance' || this.status === 'waiting-sandbox') {
+        // Directly stop — no active session to notify
+        await this.stop()
+        return true
+      }
 
-    if (this.status === 'running') {
-      await this.requestStop()
+      if (this.status !== 'running' || (await this.requestStop())) break
     }
+    if (!isActiveExecutionStatus(this.status)) return false
 
     const { notify } = await import('../lib/infra/local-events')
     await notify(

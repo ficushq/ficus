@@ -923,6 +923,8 @@ export const agentsRouter = new Hono()
       if (!execution) return c.json({ error: 'No active execution' }, 404)
 
       const success = await execution.requestStopWithSignal()
+      // The turn finished after it was read: there is nothing left to stop.
+      if (!success && !execution.isActive) return c.json({ error: 'No active execution' }, 404)
       if (!success) return c.json({ error: 'Failed to stop execution' }, 400)
 
       return c.json({ success: true })
