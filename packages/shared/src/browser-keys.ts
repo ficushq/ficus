@@ -73,7 +73,10 @@ export const PWA_JUST_APPLIED_STORAGE_KEY = 'ficus-pwa-just-applied'
 
 // --- sessionStorage -------------------------------------------------------
 
-/** `${fromVersion}->${toVersion}` of the last automatic PWA update, to stop reload loops. */
+/**
+ * `${fromVersion}->${toVersion}` of the last automatic PWA update, to stop reload loops. Stored under
+ * this prefix plus `:` and the app's base path (`/` or `/ficus/`), one entry per base.
+ */
 export const PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY = 'ficus-pwa-auto-apply-transition'
 /**
  * Provider an OAuth flow started with, consumed once by the callback page. Only labels a cancelled or

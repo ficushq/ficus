@@ -112,6 +112,19 @@ out-of-base navigations must not get the Ficus shell. This checks a previously i
 precache, not first-run offline setup. The shell does not make uncached API data
 or live Voice sessions available offline.
 
+`check-pwa-update-auto-apply.ts` builds the production web app twice from the
+same source with different build ids, the second standing in for a new deploy
+(chunk hashes follow the build id, so nearly every precached URL changes, and
+Workbox fetches only the changed ones). While the second build is served, every
+`assets/` response is delayed so the new worker's precache install takes about
+5 seconds. At `/` and `/ficus/` it checks that, after a resume with no
+interaction, the late update applies itself with exactly one reload, and that
+after a tap (at `/`) or a scroll (at `/ficus/`) the update waits behind the
+"A new version is available" banner and the page does not reload. The rules it
+checks live in `apps/web/src/lib/pwaUpdater.ts`: an update may apply itself up
+to 15 seconds after an open or resume, until the user taps, clicks, presses a
+key, types or scrolls.
+
 If the entry chunk is left out of the service worker precache, the installed app
 opens offline with no JavaScript. vite-plugin-pwa fails the build only for a file
 over `maximumFileSizeToCacheInBytes` (5 MiB), and a too-broad `globIgnores`

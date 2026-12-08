@@ -1,6 +1,13 @@
 import { describe, expect, mock, test, beforeEach, afterEach } from 'bun:test'
 import { acquireDomHarness } from '../test/domHarness'
-import { MIN_CHECK_INTERVAL_MS, installPwaUpdateChecks, isWithinAutoApplyWindow, shouldCheckNow } from './pwaUpdater'
+import {
+  INTERACTION_EVENTS,
+  MIN_CHECK_INTERVAL_MS,
+  RESUME_WINDOW_MS,
+  installPwaUpdateChecks,
+  isWithinAutoApplyWindow,
+  shouldCheckNow,
+} from './pwaUpdater'
 
 describe('shouldCheckNow (throttle)', () => {
   test('always checks on a genuine resume even within throttle window', () => {
@@ -36,8 +43,14 @@ describe('isWithinAutoApplyWindow', () => {
     expect(isWithinAutoApplyWindow({ ...base, visibilityState: 'hidden' })).toBe(false)
   })
 
+  test('still inside about 15 seconds after the resume, while the precache installs', () => {
+    expect(RESUME_WINDOW_MS).toBe(15_000)
+    expect(isWithinAutoApplyWindow({ ...base, now: base.lastResumeAt + 14_000 })).toBe(true)
+    expect(isWithinAutoApplyWindow({ ...base, now: base.lastResumeAt + RESUME_WINDOW_MS })).toBe(true)
+  })
+
   test('not outside the resume window (mid foreground use)', () => {
-    expect(isWithinAutoApplyWindow({ ...base, lastResumeAt: 10_000 - 5_000 })).toBe(false)
+    expect(isWithinAutoApplyWindow({ ...base, now: base.lastResumeAt + RESUME_WINDOW_MS + 1 })).toBe(false)
   })
 
   test('not if the user interacted since resuming', () => {
@@ -137,12 +150,64 @@ describe('installPwaUpdateChecks', () => {
     controller.dispose()
   })
 
-  test('auto-apply window closes once the resume window elapses', () => {
+  test('auto-apply window stays open 14 seconds in and closes once the resume window elapses', () => {
     const registration = createRegistration()
     const { controller } = install(registration)
 
-    currentTime += 10_000
+    currentTime += 14_000
+    expect(controller.isInAutoApplyWindow()).toBe(true)
+    currentTime += 2_000
     expect(controller.isInAutoApplyWindow()).toBe(false)
+    controller.dispose()
+  })
+
+  test.each([...INTERACTION_EVENTS])('a %s closes the auto-apply window', (type) => {
+    const registration = createRegistration()
+    const { controller } = install(registration)
+
+    currentTime += 5_000
+    dom.window.dispatchEvent(new dom.window.Event(type))
+    expect(controller.isInAutoApplyWindow()).toBe(false)
+    controller.dispose()
+  })
+
+  test('an interaction counts even when it does not bubble to the window', () => {
+    const registration = createRegistration()
+    const { controller } = install(registration)
+    const target = document.createElement('div')
+    document.body.append(target)
+    target.addEventListener('touchmove', (event) => event.stopPropagation())
+
+    currentTime += 1_000
+    target.dispatchEvent(new dom.window.Event('touchmove', { bubbles: true }))
+    expect(controller.isInAutoApplyWindow()).toBe(false)
+    target.remove()
+    controller.dispose()
+  })
+
+  test('a programmatic scroll is not an interaction', () => {
+    const registration = createRegistration()
+    const { controller } = install(registration)
+
+    currentTime += 1_000
+    dom.window.dispatchEvent(new dom.window.Event('scroll'))
+    document.dispatchEvent(new dom.window.Event('scroll'))
+    expect(controller.isInAutoApplyWindow()).toBe(true)
+    controller.dispose()
+  })
+
+  test('a resume after an interaction opens a new window', () => {
+    const registration = createRegistration()
+    const { controller } = install(registration)
+
+    currentTime += 1_000
+    dom.window.dispatchEvent(new dom.window.Event('keydown'))
+    expect(controller.isInAutoApplyWindow()).toBe(false)
+
+    currentTime += 60_000
+    dom.window.dispatchEvent(new dom.window.Event('pageshow'))
+    currentTime += 10_000
+    expect(controller.isInAutoApplyWindow()).toBe(true)
     controller.dispose()
   })
 

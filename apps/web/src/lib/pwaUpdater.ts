@@ -1,5 +1,19 @@
 export const MIN_CHECK_INTERVAL_MS = 30_000
-export const RESUME_WINDOW_MS = 3_000
+/**
+ * How long after an open or resume a waiting update may still apply itself, provided the user has
+ * not interacted since. Workbox installs the precache one entry at a time, so on a real network the
+ * new worker is often ready several seconds after the resume; a short window made those updates
+ * fall back to the banner.
+ */
+export const RESUME_WINDOW_MS = 15_000
+/**
+ * Events that count as the user interacting: a tap or click (pointerdown), a key press, typing (input,
+ * which also covers on-screen keyboards that send no usable keydown) and a scroll gesture (wheel,
+ * touchmove; keyboard scrolling is a key press and dragging a scrollbar is a pointerdown). The
+ * `scroll` event itself is left out on purpose: the app scrolls programmatically while it loads
+ * (transcripts jump to their newest message), which is not the user doing anything.
+ */
+export const INTERACTION_EVENTS = ['pointerdown', 'keydown', 'input', 'wheel', 'touchmove'] as const
 export const PERIODIC_CHECK_INTERVAL_MS = 5 * 60 * 1000
 export const SERVICE_WORKER_VERSION_TIMEOUT_MS = 3_000
 
@@ -129,13 +143,14 @@ export function installPwaUpdateChecks(
   const onInteraction = () => {
     lastInteractionAt = now()
   }
+  // Capture phase, so a component that stops propagation still counts as an interaction.
+  const interactionOptions: AddEventListenerOptions = { capture: true, passive: true }
 
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('focus', onFocus)
   window.addEventListener('online', onOnline)
   window.addEventListener('pageshow', onPageShow)
-  window.addEventListener('pointerdown', onInteraction, { passive: true })
-  window.addEventListener('keydown', onInteraction, { passive: true })
+  for (const type of INTERACTION_EVENTS) window.addEventListener(type, onInteraction, interactionOptions)
 
   const intervalId = setInterval(() => {
     if (document.visibilityState === 'visible') checkForUpdate()
@@ -148,8 +163,7 @@ export function installPwaUpdateChecks(
     window.removeEventListener('focus', onFocus)
     window.removeEventListener('online', onOnline)
     window.removeEventListener('pageshow', onPageShow)
-    window.removeEventListener('pointerdown', onInteraction)
-    window.removeEventListener('keydown', onInteraction)
+    for (const type of INTERACTION_EVENTS) window.removeEventListener(type, onInteraction, interactionOptions)
     clearInterval(intervalId)
   }
 

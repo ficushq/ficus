@@ -67,6 +67,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-phone-reach-guide.ts', fixture: 'scripts/fixtures/phone-reach.tsx', seconds: 15 },
   { script: 'check-public-voice-setup.ts', fixture: 'scripts/fixtures/public-voice-setup.tsx', seconds: 10 },
   { script: 'check-pwa-offline-navigation.ts', buildEntries: ['src/main.tsx', 'src/sw.ts'], seconds: 45 },
+  { script: 'check-pwa-update-auto-apply.ts', buildEntries: ['src/main.tsx', 'src/sw.ts'], seconds: 75 },
   { script: 'check-question-recommended.ts', fixture: 'scripts/fixtures/question-recommended.tsx', seconds: 30 },
   { script: 'check-review-changes.ts', fixture: 'scripts/fixtures/review-changes.tsx', seconds: 30 },
   { script: 'check-reply-suggestions-layout.ts', fixture: 'scripts/fixtures/reply-suggestions.tsx', seconds: 15 },

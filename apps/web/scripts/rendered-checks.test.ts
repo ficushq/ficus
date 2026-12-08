@@ -97,9 +97,15 @@ describe('selection', () => {
     expect(selected('apps/web/scripts/check-spend-layout.ts')).toEqual(['check-spend-layout.ts'])
   })
 
-  test('changes to the production worker and its route rules select the offline navigation check', () => {
+  test('changes to the production worker and its route rules select both PWA checks', () => {
     for (const path of ['apps/web/src/sw.ts', 'apps/web/src/swRoutes.ts']) {
-      expect(selected(path)).toEqual(['check-pwa-offline-navigation.ts'])
+      expect(selected(path)).toEqual(['check-pwa-offline-navigation.ts', 'check-pwa-update-auto-apply.ts'])
+    }
+  })
+
+  test('the page-side update flow selects the PWA update check', () => {
+    for (const path of ['apps/web/src/lib/pwaUpdater.ts', 'apps/web/src/lib/serviceWorker.ts']) {
+      expect(selected(path)).toContain('check-pwa-update-auto-apply.ts')
     }
   })
 
