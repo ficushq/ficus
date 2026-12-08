@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { verifyAgentSessionDataflow, verifySanitizerTypeAndExports } from './pi-agent-session-dataflow'
 
 const root = resolve(import.meta.dir, '..')
-const version = '1.8.0'
+const release = JSON.parse(readFileSync(resolve(root, 'patches/pi-release.json'), 'utf8'))
+const { version } = release
 const overlayRoot = resolve(root, `patches/pi-coding-agent-${version}-source`)
 const patchPath = (name: string) => `patches/@earendil-works%2F${name}@${version}.patch`
 const expectedSources = [
@@ -97,12 +98,22 @@ describe('Pi patch no-drift CI gate', () => {
         .map((line) => line.trim())
         .filter((line) => line.includes('scripts/regenerate-pi-coding-agent-patch.sh'))
     ).toEqual(['PI_MONO_DIR="$RUNNER_TEMP/pi-mono" bash scripts/regenerate-pi-coding-agent-patch.sh'])
-    const ref = script.match(/^EXPECTED_REF="([a-f0-9]{40})"$/m)?.[1]
-    expect(ref).toBeDefined()
-    expect(workflow).toContain(`git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach ${ref}`)
+    expect(release.ref).toMatch(/^[a-f0-9]{40}$/)
+    expect(workflow).toContain(`pi_ref="$(node -p 'require("./patches/pi-release.json").ref')"`)
+    expect(workflow).toContain('git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach "$pi_ref"')
+    expect(script).toContain('"$ROOT_DIR/patches/pi-release.json"')
+    for (const name of ['pi-ai', 'pi-coding-agent', 'pi-agent-core'])
+      expect(release.tarballSha1[name]).toMatch(/^[a-f0-9]{40}$/)
+    expect(script).toContain('verify_tarball "$ai_tarball" "$EXPECTED_AI_TARBALL_SHA1" pi-ai')
+    expect(script).toContain('verify_tarball "$coding_tarball" "$EXPECTED_CODING_AGENT_TARBALL_SHA1" pi-coding-agent')
+    expect(script).toContain('verify_tarball "$pack/agent/package.tgz" "$EXPECTED_AGENT_TARBALL_SHA1" pi-agent-core')
     expect(workflow).toContain('uses: actions/setup-node@v7')
     expect(workflow).toContain('node-version: 24')
     expect(workflow).toContain('bun test ./ci-pi-patch-gate.test.ts')
+    const committedSources = readdirSync(resolve(overlayRoot, 'packages'), { recursive: true, withFileTypes: true })
+      .filter((entry) => !entry.isDirectory())
+      .map((entry) => resolve(entry.parentPath, entry.name).slice(overlayRoot.length + 1))
+    expect(committedSources.sort()).toEqual([...expectedSources].sort())
     for (const file of expectedSources) expect(script).toContain(file)
     for (const file of expectedBuildOutputs) expect(script).toContain(file)
     expect(script).toContain('cmp "$GENERATED_PATCH_A" "$GENERATED_PATCH_B"')

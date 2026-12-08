@@ -4,19 +4,38 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PI_MONO_DIR="${PI_MONO_DIR:-$ROOT_DIR/../../pi-mono}"
 PACKAGE="@earendil-works/pi-coding-agent"
-EXPECTED_REF="867444aa64f64a5dd69efe74a620530fa5fd37ea"
-EXPECTED_AI_TARBALL_SHA1="6f3fe857985aa52dd7fa96d4975a044785800f9b"
-EXPECTED_CODING_AGENT_TARBALL_SHA1="510c76f32e26bfffe91f18b82f3dd3c036504b63"
-SOURCE_ROOT="$ROOT_DIR/patches/pi-coding-agent-1.8.0-source"
-PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-coding-agent@1.8.0.patch"
+WRITE_MODE=0
+
+if [[ $# -eq 1 && "$1" == "--write" ]]; then
+  WRITE_MODE=1
+elif [[ $# -gt 0 ]]; then
+  echo "Usage: $0 [--write]" >&2
+  exit 2
+fi
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1)'; then
+  echo "Pi patch regeneration requires Node.js >=22.19" >&2
+  exit 1
+fi
+
+# Use the same checked-in release coordinates as the upgrade command and CI checkout.
+coordinates="$(node -e '
+  const { version, ref, tarballSha1 } = require(process.argv[1]);
+  const hashes = [ref, ...["pi-ai", "pi-coding-agent", "pi-agent-core"].map(name => tarballSha1?.[name])];
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version) || hashes.some(hash => !/^[a-f0-9]{40}$/.test(hash))) {
+    throw new Error("Invalid Pi release coordinates in patches/pi-release.json");
+  }
+  console.log(version, ...hashes);
+' "$ROOT_DIR/patches/pi-release.json")"
+read -r EXPECTED_VERSION EXPECTED_REF EXPECTED_AI_TARBALL_SHA1 EXPECTED_CODING_AGENT_TARBALL_SHA1 EXPECTED_AGENT_TARBALL_SHA1 <<< "$coordinates"
+SOURCE_ROOT="$ROOT_DIR/patches/pi-coding-agent-$EXPECTED_VERSION-source"
+PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-coding-agent@$EXPECTED_VERSION.patch"
 TEMP_DIR="$(mktemp -d)"
 # Keep compiler module identities consistent across macOS /var aliases.
 TEMP_DIR="$(cd "$TEMP_DIR" && pwd -P)"
 trap 'rm -rf "$TEMP_DIR"' EXIT
-WRITE_MODE=0
 
-AGENT_PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-agent-core@1.8.0.patch"
-AI_PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-ai@1.8.0.patch"
+AGENT_PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-agent-core@$EXPECTED_VERSION.patch"
+AI_PATCH_ARTIFACT="$ROOT_DIR/patches/@earendil-works%2Fpi-ai@$EXPECTED_VERSION.patch"
 AGENT_OUTPUT_FILES=(dist/agent.js dist/agent.js.map dist/agent.d.ts dist/agent.d.ts.map)
 SOURCE_FILES=(
   packages/agent/src/agent.ts
@@ -68,17 +87,6 @@ OUTPUT_FILES=(
   dist/index.js.map
 )
 
-if [[ "${1:-}" == "--write" ]]; then
-  WRITE_MODE=1
-elif [[ $# -gt 0 ]]; then
-  echo "Usage: $0 [--write]" >&2
-  exit 2
-fi
-if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1)'; then
-  echo "Pi patch regeneration requires Node.js >=22.19" >&2
-  exit 1
-fi
-
 cd "$ROOT_DIR"
 if [[ "$(git -C "$PI_MONO_DIR" rev-parse HEAD)" != "$EXPECTED_REF" ]] ||
    [[ -n "$(git -C "$PI_MONO_DIR" status --porcelain --untracked-files=all)" ]]; then
@@ -88,10 +96,12 @@ fi
 for source_file in "${SOURCE_FILES[@]}"; do
   test -f "$SOURCE_ROOT/$source_file" || { echo "Missing source overlay: $source_file" >&2; exit 1; }
 done
-test -f "$PATCH_ARTIFACT" || { echo "Missing committed patch artifact" >&2; exit 1; }
+if [[ "$WRITE_MODE" -eq 0 ]]; then
+  test -f "$PATCH_ARTIFACT" && test -f "$AGENT_PATCH_ARTIFACT" || { echo "Missing committed patch artifact" >&2; exit 1; }
+fi
 
 FICUS_VERSION="$(node -p "require('./apps/core/package.json').dependencies['$PACKAGE']")"
-test "$FICUS_VERSION" = 1.8.0 || { echo "Expected Ficus dependency 1.8.0" >&2; exit 1; }
+test "$FICUS_VERSION" = "$EXPECTED_VERSION" || { echo "Expected Ficus dependency $EXPECTED_VERSION, got $FICUS_VERSION" >&2; exit 1; }
 
 manifest_outputs() {
   local root="$1"
@@ -113,6 +123,13 @@ manifest_unmodified() {
       [[ "$skip" -eq 1 ]] || sha256sum "$local_path"
     done
   )
+}
+
+verify_tarball() {
+  if [[ "$(sha1sum "$1" | cut -d' ' -f1)" != "$2" ]]; then
+    echo "Published $3@$FICUS_VERSION tarball does not match its pinned checksum" >&2
+    exit 1
+  fi
 }
 
 build_isolated() {
@@ -154,9 +171,9 @@ function update(dir) {
 update(root);
 NODE
   mkdir -p "$pack/ai" "$pack/coding"
-  local ai_tarball="$pack/ai/earendil-works-pi-ai-1.8.0.tgz"
+  local ai_tarball="$pack/ai/package.tgz"
   curl --fail --silent --show-error --location "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-$FICUS_VERSION.tgz" --output "$ai_tarball"
-  test "$(sha1sum "$ai_tarball" | cut -d' ' -f1)" = "$EXPECTED_AI_TARBALL_SHA1"
+  verify_tarball "$ai_tarball" "$EXPECTED_AI_TARBALL_SHA1" pi-ai
   tar -xzf "$ai_tarball" -C "$pack/ai"
   # pi-ai is a separate package patch; check it against the hash-verified tarball.
   git -C "$pack/ai/package" apply --check "$AI_PATCH_ARTIFACT"
@@ -164,15 +181,15 @@ NODE
   cp "$pack/ai/package/dist/providers/data/"*.json "$dir/packages/ai/src/providers/data/"
   cp "$pack/ai/package/dist/providers/data/.manifest.json" "$dir/packages/ai/src/providers/data/"
 
-  local coding_tarball="$pack/coding/earendil-works-pi-coding-agent-1.8.0.tgz"
+  local coding_tarball="$pack/coding/package.tgz"
   curl --fail --silent --show-error --location "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-$FICUS_VERSION.tgz" --output "$coding_tarball"
-  test "$(sha1sum "$coding_tarball" | cut -d' ' -f1)" = "$EXPECTED_CODING_AGENT_TARBALL_SHA1"
+  verify_tarball "$coding_tarball" "$EXPECTED_CODING_AGENT_TARBALL_SHA1" pi-coding-agent
   tar -xzf "$coding_tarball" -C "$pack/coding"
   mv "$pack/coding/package" "$pristine_package"
 
   mkdir -p "$pack/agent"
   curl --fail --silent --show-error --location "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-$FICUS_VERSION.tgz" --output "$pack/agent/package.tgz"
-  test "$(sha1sum "$pack/agent/package.tgz" | cut -d' ' -f1)" = "79bafe00fc36450ddb3ca3a567e3d48243f27c4d"
+  verify_tarball "$pack/agent/package.tgz" "$EXPECTED_AGENT_TARBALL_SHA1" pi-agent-core
   tar -xzf "$pack/agent/package.tgz" -C "$pack/agent"
   mv "$pack/agent/package" "$TEMP_DIR/$label-agent-pristine"
   (cd "$dir" && bun run build:offline)
@@ -220,7 +237,7 @@ generate_patch() {
   git -C "$candidate" config user.name tau-pi-regenerator
   git -C "$candidate" config user.email tau-pi-regenerator.invalid
   git -C "$candidate" add -f .
-  git -C "$candidate" commit --quiet -m pristine
+  git -C "$candidate" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit --quiet -m pristine
   for output in "${OUTPUT_FILES[@]}"; do
     cp "$source_package/$output" "$candidate/$output"
   done
