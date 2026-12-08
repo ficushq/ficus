@@ -54,6 +54,8 @@ export const SQUAD_CHAT_SIDEBAR_WIDTH_STORAGE_KEY = 'ficus-squad-chat-sidebar-wi
 /** '1' when the squad chat sidebar's Recent chats (consultants) group is collapsed. */
 export const SQUAD_CHAT_CONSULTANTS_COLLAPSED_STORAGE_KEY = 'ficus-squad-chat-consultants-collapsed'
 export const ASSISTANT_WINDOW_STORAGE_KEY = 'ficus-assistant-window'
+/** '1' when the workspace file viewer shows long lines unwrapped; absent means wrapped (the default). */
+export const WORKSPACE_FILE_NO_WRAP_STORAGE_KEY = 'ficus-workspace-file-no-wrap'
 /**
  * Floating agent chat windows (open windows with their geometry, stacking and minimized state, plus
  * each agent's last geometry), per signed-in identity: `${key}:${scope}`.

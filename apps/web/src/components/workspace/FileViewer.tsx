@@ -4,13 +4,18 @@
  * Read-only file viewer with syntax highlighting and image support.
  */
 
+import { useState } from 'react'
+import type { CSSProperties } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import clsx from 'clsx'
 import { isSandboxProvisioningFailure } from '@ficus/client-core'
+import { WORKSPACE_FILE_NO_WRAP_STORAGE_KEY } from '@ficus/shared/browser-keys'
 import type { FileContent } from '../../api/workspace'
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
+import { Prism as SyntaxHighlighter, createElement } from 'react-syntax-highlighter'
+import type { SyntaxHighlighterProps } from 'react-syntax-highlighter'
 import { syntaxTheme } from '../../theme/syntax'
 import { authFetch } from '../../api/client'
-import { DownloadIcon } from '../icons'
+import { DownloadIcon, WrapLinesIcon } from '../icons'
 import { WorkspaceImageViewer } from '../SquadWorkspaceImageViewer'
 import { DocumentSkeleton, SkeletonBlock, SkeletonLine } from '../loading/Skeleton'
 import { CopyPathButton } from './CopyPathButton'
@@ -130,6 +135,67 @@ function getLanguage(filePath: string): string {
   return extensionToLanguage[ext] || 'text'
 }
 
+/** Long lines wrap unless the user turned wrapping off; storage only remembers the opt-out. */
+function readWrapLines(): boolean {
+  try {
+    return window.localStorage.getItem(WORKSPACE_FILE_NO_WRAP_STORAGE_KEY) !== '1'
+  } catch {
+    return true
+  }
+}
+
+function writeWrapLines(wrap: boolean): void {
+  try {
+    if (wrap) window.localStorage.removeItem(WORKSPACE_FILE_NO_WRAP_STORAGE_KEY)
+    else window.localStorage.setItem(WORKSPACE_FILE_NO_WRAP_STORAGE_KEY, '1')
+  } catch {
+    // Storage can be unavailable (private or locked-down browsers); the choice just isn't remembered.
+  }
+}
+
+type HighlighterRenderer = NonNullable<SyntaxHighlighterProps['renderer']>
+type HighlighterNode = Parameters<HighlighterRenderer>[0]['rows'][number]
+
+/** Classes kept on wrapped rows so the token `display: inline` override below skips them. */
+const WRAPPED_LINE_CLASS = 'file-viewer-line'
+const WRAPPED_LINE_TEXT_CLASS = 'file-viewer-line-text'
+
+const wrappedLineStyle: CSSProperties = { display: 'flex', alignItems: 'baseline' }
+const wrappedLineTextStyle: CSSProperties = {
+  flex: '1 1 0%',
+  minWidth: 0,
+  // The theme's code style pins `white-space: pre`, which beats the highlighter's own wrapLongLines.
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
+}
+
+/**
+ * Renders each line as a flex row: the line number in a fixed gutter, then the line's text in one
+ * box that wraps. The highlighter's own wrapped rows put every token in the flex row as its own
+ * item, so a long line would wrap token by token, or (with the inline override) under the gutter.
+ */
+const renderWrappedRows: HighlighterRenderer = ({ rows, stylesheet, useInlineStyles }) =>
+  rows.map((row, index) => {
+    const children = row.children ?? []
+    const number = children[0]?.properties?.className?.includes('linenumber') ? children[0] : undefined
+    const text: HighlighterNode = {
+      type: 'element',
+      tagName: 'span',
+      properties: { className: [WRAPPED_LINE_TEXT_CLASS], style: wrappedLineTextStyle },
+      children: number ? children.slice(1) : children,
+    }
+    const node: HighlighterNode = {
+      ...row,
+      properties: {
+        ...row.properties,
+        className: [...(row.properties?.className ?? []), WRAPPED_LINE_CLASS],
+        style: { ...row.properties?.style, ...wrappedLineStyle },
+      },
+      children: number ? [number, text] : [text],
+    }
+    return createElement({ node, stylesheet, useInlineStyles, key: `code-line-${index}` })
+  })
+
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} bytes`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
@@ -137,6 +203,12 @@ function formatSize(bytes: number): string {
 }
 
 export function FileViewer({ source, filePath }: FileViewerProps) {
+  const [wrapLines, setWrapLines] = useState(readWrapLines)
+  const toggleWrapLines = () => {
+    const next = !wrapLines
+    setWrapLines(next)
+    writeWrapLines(next)
+  }
   const queryOpts = source.fileQuery(filePath)
   const {
     data: file,
@@ -227,12 +299,21 @@ export function FileViewer({ source, filePath }: FileViewerProps) {
 
   return (
     <div className="h-full flex flex-col">
-      <FileHeader path={filePath} size={file.size} language={language} source={source} />
-      <div className="flex-1 overflow-auto min-w-0 [&_code_span:not(.linenumber)]:inline!">
+      <FileHeader
+        path={filePath}
+        size={file.size}
+        language={language}
+        source={source}
+        wrapLines={wrapLines}
+        onToggleWrapLines={toggleWrapLines}
+      />
+      <div className="flex-1 overflow-auto min-w-0 [&_code_span:not(.linenumber):not(.file-viewer-line):not(.file-viewer-line-text)]:inline!">
         <SyntaxHighlighter
           language={language}
           style={syntaxTheme}
           showLineNumbers
+          wrapLongLines={wrapLines}
+          renderer={wrapLines ? renderWrappedRows : undefined}
           customStyle={{
             margin: 0,
             borderRadius: 0,
@@ -250,6 +331,8 @@ export function FileViewer({ source, filePath }: FileViewerProps) {
             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
             fontVariantNumeric: 'tabular-nums',
             boxSizing: 'content-box',
+            // In a wrapped row the number is a flex item: keep the gutter width on every line.
+            flexShrink: 0,
           }}
         >
           {file.content}
@@ -264,11 +347,16 @@ function FileHeader({
   size,
   language,
   source,
+  wrapLines,
+  onToggleWrapLines,
 }: {
   path: string
   size: number
   language?: string
   source: WorkspaceSource
+  /** Shown with a toggle only for text files, where wrapping applies. */
+  wrapLines?: boolean
+  onToggleWrapLines?: () => void
 }) {
   const handleDownload = () => {
     const downloadUrl = source.downloadUrl(path)
@@ -301,6 +389,21 @@ function FileHeader({
         {language && language !== 'text' && <span className="bg-surface-hover px-2 py-0.5 rounded">{language}</span>}
         <span>{formatSize(size)}</span>
         {source.agentPath && <CopyPathButton path={source.agentPath(path)} label="Copy path" />}
+        {wrapLines !== undefined && onToggleWrapLines && (
+          <button
+            type="button"
+            onClick={onToggleWrapLines}
+            aria-label="Wrap long lines"
+            aria-pressed={wrapLines}
+            title={wrapLines ? 'Wrap long lines: on' : 'Wrap long lines: off'}
+            className={clsx(
+              'ficus-button ficus-button-ghost p-1 rounded transition-colors',
+              wrapLines && 'text-accent-light'
+            )}
+          >
+            <WrapLinesIcon className="w-4 h-4" />
+          </button>
+        )}
         <button
           onClick={handleDownload}
           className="ficus-button ficus-button-ghost p-1 rounded transition-colors"

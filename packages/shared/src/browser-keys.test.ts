@@ -20,6 +20,7 @@ test('browser storage keys use the ficus names', () => {
   expect(keys.AGENT_TYPE_NAMES_STORAGE_KEY).toBe('ficus.agentTypeNames.v1')
   expect(keys.ASSISTANT_POSITION_STORAGE_KEY).toBe('ficus-assistant-position')
   expect(keys.SQUAD_CHAT_CONSULTANTS_COLLAPSED_STORAGE_KEY).toBe('ficus-squad-chat-consultants-collapsed')
+  expect(keys.WORKSPACE_FILE_NO_WRAP_STORAGE_KEY).toBe('ficus-workspace-file-no-wrap')
   expect(keys.VOICE_INPUT_MODE_STORAGE_KEY).toBe('ficus_voice_workspace_input_mode')
   expect(keys.PUSH_SUBSCRIPTION_ID_STORAGE_KEY).toBe('ficus_push_subscription_id')
   expect(keys.PWA_JUST_APPLIED_STORAGE_KEY).toBe('ficus-pwa-just-applied')
