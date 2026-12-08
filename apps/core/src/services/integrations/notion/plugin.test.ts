@@ -44,7 +44,9 @@ describe('notionPlugin', () => {
     expect(plugin.sandbox.packages).toEqual(['nodejs@24.12.0'])
     expect(plugin.sandbox.setupSteps).toHaveLength(1)
     expect(plugin.sandbox.setupSteps[0].id).toBe(`notion-cli@${NOTION_CLI_VERSION}`)
-    expect(plugin.sandbox.setupSteps[0].script).toContain(`npm pack --silent ntn@${NOTION_CLI_VERSION}`)
+    expect(plugin.sandbox.setupSteps[0].script).toContain(
+      `https://registry.npmjs.org/ntn/-/ntn-${NOTION_CLI_VERSION}.tgz`
+    )
     expect(plugin.sandbox.protectedBindings).toEqual([
       { name: 'NOTION_WORKSPACE_ID', source: { kind: 'configuration', field: 'workspaceId' } },
     ])
@@ -54,22 +56,34 @@ describe('notionPlugin', () => {
   })
 
   test('pins the same ntn version and tarball integrity as the Core dependency and lockfile', () => {
-    // A Dependabot ntn bump changes package.json and bun.lock but not plugin.ts;
-    // fail here, fast, instead of only in the CLI end-to-end tests.
+    // Read the real lock independently of the build macro, and compare with the manifest.
     const repoRoot = join(import.meta.dir, '../../../../../..')
     const packageJson = JSON.parse(readFileSync(join(repoRoot, 'apps/core/package.json'), 'utf8')) as {
       devDependencies: Record<string, string>
     }
-    const locked = readFileSync(join(repoRoot, 'bun.lock'), 'utf8').match(
-      /^ {4}"ntn": \["ntn@([^"]+)", .*"sha512-([^"]+)"\],$/m
-    )
-    expect(locked).not.toBeNull()
-    const [, lockedVersion, lockedIntegrity] = locked!
+    const lock = Bun.JSONC.parse(readFileSync(join(repoRoot, 'bun.lock'), 'utf8')) as {
+      packages: Record<string, [string, string, unknown, string]>
+    }
+    const [id, , , sri] = lock.packages['core/ntn'] ?? lock.packages.ntn!
+    const lockedVersion = id.replace(/^ntn@/, '')
+    const lockedIntegrity = sri.replace(/^sha512-/, '')
     expect(lockedVersion).toBe(packageJson.devDependencies.ntn)
 
-    const [setupStep] = createPlugin().sandbox.setupSteps
+    const {
+      setupSteps: [setupStep],
+      readiness,
+    } = createPlugin().sandbox
     expect(setupStep.id).toBe(`notion-cli@${lockedVersion}`)
     expect(setupStep.script).toContain(`test "$actual" = "${lockedIntegrity}"`)
+    expect(readiness).toEqual([{ id: 'notion-cli', command: 'ntn --version', expectedSubstring: lockedVersion }])
+  })
+
+  test('the pinned ntn package needs no npm registry lookups during local-archive installation', () => {
+    const installed = JSON.parse(readFileSync(Bun.resolveSync('ntn/package.json', import.meta.dir), 'utf8'))
+    expect(installed.version).toBe(NOTION_CLI_VERSION)
+    for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+      expect(Object.keys(installed[field] ?? {})).toEqual([])
+    }
   })
 
   test('strictly parses configuration and exposes only normalized workspace presentation', () => {

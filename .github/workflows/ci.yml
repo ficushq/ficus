@@ -1231,6 +1231,7 @@ jobs:
           src/services/amtp/node-conformance-process.test.ts
           src/services/amtp/node-conformance-whoami.test.ts
           src/services/amtp/node-conformance.test.ts
+          src/services/integrations/notion/cli-bundle.test.ts
           src/services/integrations/notion/cli.e2e.test.ts
           src/services/integrations/notion/core-lifecycle.e2e.test.ts
           src/services/integrations/execution-wrappers.test.ts
