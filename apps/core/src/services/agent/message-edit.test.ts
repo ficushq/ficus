@@ -113,6 +113,39 @@ async function refusal(promise: Promise<unknown>): Promise<string> {
   throw new Error('expected the edit to be refused')
 }
 
+/**
+ * Stand in for the runner's stop signal: mark the turn stopping, then record the request. `stopped`
+ * resolves only after the status change has committed, so a test that awaits it never reads the
+ * turn before the edit's stop has landed.
+ */
+function interceptStop(): { requests: unknown[]; stopped: Promise<void>; restore: () => void } {
+  const requests: unknown[] = []
+  let signal!: () => void
+  const stopped = new Promise<void>((resolve) => (signal = resolve))
+  const spy = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (
+    this: Execution,
+    options?: unknown
+  ) {
+    await this.update({ status: 'stopping' })
+    requests.push(options)
+    signal()
+    return true
+  })
+  return { requests, stopped, restore: () => spy.mockRestore() }
+}
+
+/**
+ * Wait until the edit has stopped `execution` (the runner's real stop signal marks it stopping). The
+ * edit claims the message before it stops the turn, so the claim is in place once this returns.
+ */
+async function untilStopping(execution: Execution): Promise<void> {
+  for (const deadline = Date.now() + 5_000; Date.now() < deadline;) {
+    if ((await Execution.find(execution.id))?.status === 'stopping') return
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  throw new Error(`execution ${execution.id} was never asked to stop`)
+}
+
 type EditInput = Parameters<typeof editLatestMessage>[2]
 
 const edit = (messageId: string, content: string, extra: Partial<EditInput> = {}) =>
@@ -159,23 +192,14 @@ describe('editLatestMessage', () => {
 
   it('stops a reply that is still running, the way the runner stops it, and answers the edited text', async () => {
     const latest = await deliveredTurn('original question')
-    const stopRequests: unknown[] = []
-    const spy = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (
-      this: Execution,
-      options?: unknown
-    ) {
-      stopRequests.push(options)
-      await this.update({ status: 'stopping' })
-      return true
-    })
+    const stop = interceptStop()
     const pending = edit(latest.messageId, 'edited question')
-    for (let tries = 0; stopRequests.length === 0 && tries < 200; tries++)
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    spy.mockRestore()
+    await stop.stopped
+    stop.restore()
     await latest.execution.reload()
     expect(latest.execution.status).toBe('stopping')
     // Queued interrupts are taken back first, so the stop does not deliver them into the old turn.
-    expect(stopRequests).toEqual([{ releaseQueuedInterrupts: true }])
+    expect(stop.requests).toEqual([{ releaseQueuedInterrupts: true }])
     // The runner's stop handler: the interrupt notice, keyed to the reply it cut off, then settle.
     const notice = await agent.recordMessage({
       role: 'assistant',
@@ -240,7 +264,7 @@ describe('editLatestMessage', () => {
     const queuedBefore = await agent.listPendingHumanMessages()
 
     const pending = edit(latest.messageId, 'edited question')
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await untilStopping(latest.execution)
     await latest.execution.stop()
     const result = await pending
 
@@ -316,7 +340,7 @@ describe('editLatestMessage', () => {
   it('refuses a second edit while the first is being applied, and a replaced message', async () => {
     const latest = await deliveredTurn('question')
     const first = edit(latest.messageId, 'first edit')
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await untilStopping(latest.execution)
     expect(await refusal(edit(latest.messageId, 'second edit'))).toBe('edit_in_progress')
     await latest.execution.stop()
     await first
@@ -326,7 +350,7 @@ describe('editLatestMessage', () => {
   it('tells someone else that the message is not theirs, not that an edit is under way', async () => {
     const latest = await deliveredTurn('question')
     const first = edit(latest.messageId, 'first edit')
-    await new Promise((resolve) => setTimeout(resolve, 40))
+    await untilStopping(latest.execution)
     expect(
       await refusal(
         editLatestMessage(agent, latest.messageId, { userId: bob.userId, senderName: bob.name, content: 'x' })
@@ -474,17 +498,10 @@ describe('editLatestMessage', () => {
 
   it('says the reply was stopped when the edit fails after stopping it', async () => {
     const latest = await deliveredTurn('question')
-    let stopRequested = false
-    const spy = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (
-      this: Execution
-    ) {
-      stopRequested = true
-      await this.update({ status: 'stopping' })
-      return true
-    })
+    const stop = interceptStop()
     const pending = edit(latest.messageId, 'edited')
-    for (let tries = 0; !stopRequested && tries < 200; tries++) await new Promise((resolve) => setTimeout(resolve, 10))
-    spy.mockRestore()
+    await stop.stopped
+    stop.restore()
     // While the reply stops, the agent starts going dormant, so the new turn cannot be accepted.
     await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
     await latest.execution.stop()
