@@ -109,6 +109,10 @@ function validateTypecheckGate(
   if (!web?.scripts?.typecheck?.split(' && ').includes('tsc --noEmit -p tsconfig.scripts.json')) {
     errors.push('the web typecheck must cover its scripts and rendered-check fixtures')
   }
+  // vite.config.ts and the modules it imports run in Node, outside the browser config's view.
+  if (!web?.scripts?.typecheck?.split(' && ').includes('tsc --noEmit -p tsconfig.node.json')) {
+    errors.push('the web typecheck must cover vite.config.ts and its imports')
+  }
   const core = manifests.find((manifest) => manifest.path === 'apps/core/package.json')
   if (core?.scripts?.typecheck !== 'NODE_OPTIONS="${CORE_TYPECHECK_NODE_OPTIONS:-${NODE_OPTIONS:-}}" tsc --noEmit') {
     errors.push('Core alone must consume the CI-only raised V8 ceiling')
@@ -384,7 +388,10 @@ finish_measurement candidate "$sha" 0 "$log"`,
       manifest.path === 'apps/web/package.json'
         ? {
             ...manifest,
-            scripts: { ...manifest.scripts, typecheck: 'tsc --noEmit && tsc --noEmit -p tsconfig.test.json' },
+            scripts: {
+              ...manifest.scripts,
+              typecheck: 'tsc --noEmit && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.node.json',
+            },
           }
         : manifest
     )
@@ -406,6 +413,24 @@ finish_measurement candidate "$sha" 0 "$log"`,
 
     expect(files).toContain('scripts/fixtures/work-stream-rows.tsx')
     expect(files.filter((file) => !included(file))).toEqual([])
+  })
+
+  test('rejects a web typecheck that skips the Vite config', () => {
+    const manifests = workspaceManifests.map((manifest) =>
+      manifest.path === 'apps/web/package.json'
+        ? {
+            ...manifest,
+            scripts: {
+              ...manifest.scripts,
+              typecheck: 'tsc --noEmit && tsc --noEmit -p tsconfig.test.json && tsc --noEmit -p tsconfig.scripts.json',
+            },
+          }
+        : manifest
+    )
+
+    expect(validateTypecheckGate(structuredClone(workflow), packageJson.scripts, manifests)).toEqual([
+      'the web typecheck must cover vite.config.ts and its imports',
+    ])
   })
 
   test('rejects workspace package-list drift in the root script', () => {

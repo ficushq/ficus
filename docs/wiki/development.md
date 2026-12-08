@@ -238,7 +238,13 @@ upgrade make their runtime assumptions explicit:
   client-core opt into `bun` separately in `tsconfig.test.json` for web test
   helpers and client-core tests, respectively.
 - `apps/web/tsconfig.node.json` includes `node` for `vite.config.ts`, which
-  runs outside the browser.
+  runs outside the browser. It is a composite project, so it must list every
+  local module the config imports (`devAccess.ts`, `pwaPrecache.ts`,
+  `src/theme/fnv.ts`) or `tsc` fails with TS6307. The web `typecheck` script
+  runs it, so CI catches an import that is missing from `include`.
+  `apps/web/tsconfig.json` does not reference it: `src/theme/fnv.ts` belongs
+  to both projects, and a reference would make `tsc --noEmit` expect a built
+  `fnv.d.ts` (TS6305).
 - `apps/web/tsconfig.scripts.json` type-checks `apps/web/scripts`, including
   the rendered checks and the fixtures they load, with `bun` types. The web
   `typecheck` script runs it, so CI's typecheck fails when a fixture calls an
