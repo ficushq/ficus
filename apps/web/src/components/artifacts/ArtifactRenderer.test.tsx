@@ -44,7 +44,7 @@ const presentationContent = {
 } as const
 
 describe('ArtifactRenderer', () => {
-  test('renders presentation sections and supported block content', () => {
+  test('renders other presentation blocks while the chart renderer loads', () => {
     const html = renderToStaticMarkup(
       <ArtifactRenderer entry={{ type: 'presentation', path: 'artifact.json' }} content={presentationContent} />
     )
@@ -54,6 +54,7 @@ describe('ArtifactRenderer', () => {
     expect(html).toContain('Calls')
     expect(html).toContain('42')
     expect(html).toContain('Ada')
+    expect(html).toContain('aria-label="Loading chart"')
     expect(html).toContain('Review missed calls')
     expect(html).toContain('Started')
   })
@@ -266,6 +267,7 @@ describe('ArtifactRenderer', () => {
 
     expect(html).toContain('Unable to render chart')
     expect(html).toContain('external URLs')
+    expect(html).not.toContain('Loading chart')
     expect(html).not.toContain('https://example.com/data.json')
   })
 

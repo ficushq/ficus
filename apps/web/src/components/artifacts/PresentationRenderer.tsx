@@ -1,5 +1,3 @@
-import { useThemeColors } from '../../theme/useThemeColors'
-import { chartThemeConfig } from '../../theme/chart'
 import type {
   CalloutBlock,
   ChartBlock,
@@ -12,10 +10,19 @@ import type {
   TimelineBlock,
 } from '@ficus/shared'
 import clsx from 'clsx'
-import { Component, useEffect, useId, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
-import type { VegaEmbedProps } from 'react-vega'
-import { VegaEmbed } from 'react-vega'
-import { loader as createVegaLoader, type Loader } from 'vega'
+import {
+  Component,
+  lazy,
+  Suspense,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react'
+import { CanvasSkeleton } from '../loading/Skeleton'
 import { MarkdownContent } from '../MarkdownContent'
 import {
   clampHtmlBlockHeight,
@@ -23,6 +30,9 @@ import {
   isPresentationHtmlHeightMessage,
 } from './PresentationHtmlBlockSizing'
 import { VOICE_HOLD_KEYDOWN_MESSAGE, VOICE_HOLD_KEYUP_MESSAGE } from '@ficus/shared/browser-keys'
+
+// Keep Vega out of startup and non-chart artifacts. Workbox still precaches this chunk.
+const PresentationChart = lazy(() => import('./PresentationChart'))
 
 export function PresentationRenderer({
   presentation,
@@ -129,8 +139,6 @@ function TableBlockView({ block }: { block: TableBlock }) {
 }
 
 function ChartBlockView({ block }: { block: ChartBlock }) {
-  const colors = useThemeColors()
-  const config = useMemo(() => chartThemeConfig(block.spec, colors), [block.spec, colors])
   const [renderError, setRenderError] = useState<string | null>(null)
 
   if (hasExternalUrlReference(block.spec)) {
@@ -149,14 +157,9 @@ function ChartBlockView({ block }: { block: ChartBlock }) {
   return (
     <ChartErrorBoundary>
       <div className="overflow-hidden rounded-lg border border-th-border bg-surface p-3">
-        <VegaEmbed
-          spec={block.spec as VegaEmbedProps['spec']}
-          options={{ actions: false, renderer: 'canvas', loader: blockingVegaLoader, config }}
-          onError={(error) =>
-            setRenderError(error instanceof Error ? error.message : 'The chart spec could not be rendered.')
-          }
-          className="w-full"
-        />
+        <Suspense fallback={<CanvasSkeleton label="Loading chart" />}>
+          <PresentationChart spec={block.spec} onError={setRenderError} />
+        </Suspense>
       </div>
     </ChartErrorBoundary>
   )
@@ -335,26 +338,6 @@ function hasExternalUrlReference(value: unknown): boolean {
     }
     return hasExternalUrlReference(child)
   })
-}
-
-const baseVegaLoader = createVegaLoader()
-const blockingVegaLoader: Loader = {
-  ...baseVegaLoader,
-  load(uri, options) {
-    if (isBlockedUri(uri)) return Promise.reject(new Error('External chart resources are blocked.'))
-    return baseVegaLoader.load(uri, options)
-  },
-  sanitize(uri, options) {
-    if (isBlockedUri(uri)) return Promise.reject(new Error('External chart links are blocked.'))
-    return baseVegaLoader.sanitize(uri, options)
-  },
-  http(uri) {
-    return Promise.reject(new Error(`External chart resource blocked: ${uri}`))
-  },
-}
-
-function isBlockedUri(uri: string) {
-  return !uri.startsWith('data:')
 }
 
 function toneClasses(tone: PresentationTone | undefined, variant: 'card' | 'callout') {
