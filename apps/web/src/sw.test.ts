@@ -58,6 +58,19 @@ describe('service-worker routes', () => {
     }
   })
 
+  test('health and readiness endpoints bypass the service worker, so offline they fail instead of getting the shell', () => {
+    for (const base of ['/', '/ficus/']) {
+      const at = (path: string) => base.replace(/\/$/, '') + path
+      for (const path of ['/health', '/health/', '/health/db', '/health/address-check/abc123', '/ready', '/ready/']) {
+        expect(bypassesServiceWorker(at(path), base)).toBe(true)
+      }
+      for (const path of ['/healthy', '/readyz', '/settings/health', '/squads/1/ready', '/api/health']) {
+        expect(bypassesServiceWorker(at(path), base)).toBe(false)
+      }
+    }
+    expect(bypassesServiceWorker('/health', '/ficus/')).toBe(false)
+  })
+
   test("never caches the farm's chat or settings APIs", () => {
     for (const base of ['/', '/ficus/']) {
       const at = (path: string) => base.replace(/\/$/, '') + path

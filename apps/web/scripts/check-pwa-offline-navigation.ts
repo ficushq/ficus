@@ -105,13 +105,19 @@ async function checkBase(browser: Browser, dist: string, base: string) {
         'api/app/example/preview',
         'docs/start/',
         'farm/beds',
+        'health',
+        'health/db',
+        'health/address-check/probe-token',
+        'ready',
       ]
       const urls = bypassed.map(at)
       if (base !== '/') urls.push(`${origin}/voice`, `${origin}${base.slice(0, -1)}-other/voice`)
       for (const url of urls) {
         await assert.rejects(navigate(deepLink, url), /net::ERR_CONNECTION_REFUSED/, `${url} must bypass the shell`)
       }
-      console.log(`${base} API, sibling and (for a nested base) out-of-base navigations did not receive the shell.`)
+      console.log(
+        `${base} API, sibling, health and (for a nested base) out-of-base navigations did not receive the shell.`
+      )
     } finally {
       await context.close()
     }
