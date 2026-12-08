@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { acquireDomHarness } from '../test/domHarness'
 import { mermaidConfig } from './mermaidConfig'
 
@@ -27,6 +27,38 @@ test('diagram directives cannot relax strict mode, enable HTML labels or loosen 
     await harness.cleanup()
   }
 }, 20_000)
+
+test('returns the sanitized SVG and rejects when DOMPurify returns no fragment', async () => {
+  const harness = await acquireDomHarness({ url: 'https://ficus.test' })
+  try {
+    const { default: mermaid } = await import('mermaid/dist/mermaid.esm.min.mjs')
+    const { default: DOMPurify } = await import('dompurify')
+    const { renderMermaid } = await import('./mermaidRenderer')
+    const source = 'flowchart TD\n  A --> B'
+    // Happy DOM lacks Mermaid's layout and does not parse SVG like a browser.
+    const fragment = document.createDocumentFragment()
+    const diagram = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    diagram.style.maxWidth = '400px'
+    fragment.append(diagram)
+    // Permit a null fragment in the test even with older DOMPurify types.
+    const fragmentSanitizer: {
+      sanitize(svg: string, config: { RETURN_DOM_FRAGMENT: true }): DocumentFragment | null
+    } = DOMPurify
+    const render = spyOn(mermaid, 'render').mockResolvedValue({ diagramType: 'flowchart', svg: '<svg></svg>' })
+    const sanitize = spyOn(fragmentSanitizer, 'sanitize').mockReturnValueOnce(fragment).mockReturnValueOnce(null)
+    try {
+      const svg = await renderMermaid(source, false)
+      expect(svg).toStartWith('<svg ')
+      expect(svg).toContain('min-width: 300px')
+      await expect(renderMermaid(source, false)).rejects.toThrow('Mermaid did not produce an SVG diagram')
+    } finally {
+      sanitize.mockRestore()
+      render.mockRestore()
+    }
+  } finally {
+    await harness.cleanup()
+  }
+})
 
 test('invalid source rejects, so the Markdown block keeps its source', async () => {
   const harness = await acquireDomHarness({ url: 'https://ficus.test' })
