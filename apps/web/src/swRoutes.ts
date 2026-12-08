@@ -15,6 +15,14 @@ export const SIBLING_APP_PATHS = ['/docs', '/farm'] as const
 export const DEPLOYED_APP_PREFIX = '/api/app/'
 
 /**
+ * Core's health and readiness endpoints, at the app's base: /health, its
+ * children (/health/db, /health/address-check/:token) and /ready. They report
+ * the server's own state, so the worker never answers for them: offline they
+ * must fail, not come back as the app shell's 200 HTML.
+ */
+export const HEALTH_PATHS = ['/health', '/ready'] as const
+
+/**
  * APIs the worker never caches: a sibling app's private data (the farm's chat,
  * DMs included, and its settings), which a page it controls could otherwise
  * leave in Cache Storage on a shared browser.
@@ -28,11 +36,13 @@ export function isUncachedApi(pathname: string, basePath: string): boolean {
 }
 
 /**
- * True when `pathname` is a sibling app's root or anything below it, or a
- * deployed app's, relative to the worker's scope.
+ * True when `pathname` is a sibling app's root or anything below it, a
+ * deployed app's, or a health endpoint's, relative to the worker's scope.
  */
 export function bypassesServiceWorker(pathname: string, basePath: string): boolean {
   const base = basePath.replace(/\/$/, '')
   if (pathname.startsWith(base + DEPLOYED_APP_PREFIX)) return true
-  return SIBLING_APP_PATHS.some((path) => pathname === base + path || pathname.startsWith(`${base}${path}/`))
+  return [...SIBLING_APP_PATHS, ...HEALTH_PATHS].some(
+    (path) => pathname === base + path || pathname.startsWith(`${base}${path}/`)
+  )
 }

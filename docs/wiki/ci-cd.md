@@ -106,8 +106,9 @@ saves its screenshots when a CI failure needs a closer look.
 `check-pwa-offline-navigation.ts` builds the production web app and runs its
 service worker in Chromium at `/` and `/ficus/`. It waits for the worker to take
 control before shutting down the fixture server. Fresh tabs must still boot the
-entry page and render in-scope deep links, while API, sibling app and out-of-base
-navigations must not get the Ficus shell. This checks a previously installed
+entry page and render in-scope deep links, while API, sibling app, health
+(`/health`, `/health/db`, `/health/address-check/:token`, `/ready`) and
+out-of-base navigations must not get the Ficus shell. This checks a previously installed
 precache, not first-run offline setup. The shell does not make uncached API data
 or live Voice sessions available offline.
 

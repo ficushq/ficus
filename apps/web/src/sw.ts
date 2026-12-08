@@ -52,7 +52,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return
   if (url.origin !== self.location.origin || !url.pathname.startsWith(BASE_PATH)) return
   if (url.pathname.startsWith(p('/ws'))) return
-  // Docs, the farm and squads' deployed apps (/api/app/) are their own: no app shell, no API cache.
+  // Docs, the farm, squads' deployed apps (/api/app/) and Core's health endpoints are their own: no app shell, no API cache.
   if (bypassesServiceWorker(url.pathname, BASE_PATH)) return
 
   if (url.pathname === p('/api')) return
