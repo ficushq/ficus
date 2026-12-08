@@ -68,8 +68,13 @@ async function getWorkerVersion(worker: ServiceWorker): Promise<string | null> {
  * server is flip-flopping between builds (e.g. a CDN edge-caching a stale
  * sw.js against a fresh index.html). Auto-applying again would reload-loop
  * forever, so the pair is remembered in sessionStorage across reloads.
+ *
+ * The key is per base path: `/` and `/ficus/` can share an origin and a tab but
+ * have separate workers, so an auto-apply at one must not hold back the other.
  */
-const AUTO_APPLY_TRANSITION_KEY = PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY
+function autoApplyTransitionKey(): string {
+  return `${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:${appBasePath()}`
+}
 
 function getSessionStorage(): Storage | null {
   try {
@@ -81,7 +86,7 @@ function getSessionStorage(): Storage | null {
 
 function hasAttemptedTransition(targetVersion: string): boolean {
   try {
-    return getSessionStorage()?.getItem(AUTO_APPLY_TRANSITION_KEY) === `${APP_VERSION}->${targetVersion}`
+    return getSessionStorage()?.getItem(autoApplyTransitionKey()) === `${APP_VERSION}->${targetVersion}`
   } catch {
     return false
   }
@@ -89,7 +94,7 @@ function hasAttemptedTransition(targetVersion: string): boolean {
 
 function recordTransitionAttempt(targetVersion: string): void {
   try {
-    getSessionStorage()?.setItem(AUTO_APPLY_TRANSITION_KEY, `${APP_VERSION}->${targetVersion}`)
+    getSessionStorage()?.setItem(autoApplyTransitionKey(), `${APP_VERSION}->${targetVersion}`)
   } catch {
     // Without storage the in-memory attempt set still bounds within-page retries.
   }

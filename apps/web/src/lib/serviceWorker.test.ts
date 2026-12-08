@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from 'bun:test'
+import { PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY } from '@ficus/shared/browser-keys'
 import { acquireDomHarness } from '../test/domHarness'
 
 const serviceWorker = await import('./serviceWorker')
@@ -339,6 +340,106 @@ describe('service worker update availability', () => {
     await flushVersionChecks()
 
     expect(serviceWorker.getServiceWorkerState().updateAvailable).toBe(true)
+  })
+
+  describe('an update that becomes ready late after the open', () => {
+    const openedAt = new Date('2026-12-08T12:00:00Z').getTime()
+
+    afterEach(() => setSystemTime())
+
+    /** Open visibly with nothing waiting, then let a worker finish installing `afterMs` later. */
+    async function openThenFinishInstall(afterMs: number, beforeReady?: () => void) {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+      window.sessionStorage.removeItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/`)
+      setSystemTime(openedAt)
+      const registration = createFakeRegistration(null)
+      let updateFound: Listener | undefined
+      ;(registration.addEventListener as ReturnType<typeof mock>).mockImplementation((event: string, cb: Listener) => {
+        if (event === 'updatefound') updateFound = cb
+      })
+      installNavigator(registration)
+      const seen: boolean[] = []
+      serviceWorker.onUpdateAvailable((available) => seen.push(available))
+
+      await serviceWorker.registerServiceWorker()
+      await flushVersionChecks()
+      const installing = createFakeWorker({ version: 'v-late', state: 'installing', activateOnSkipWaiting: true })
+      ;(registration as unknown as { installing: FakeWorker | null }).installing = installing
+      updateFound?.()
+
+      setSystemTime(openedAt + afterMs)
+      beforeReady?.()
+      installing.state = 'installed'
+      // Like a real registration, the worker stops being the waiting one once it activates.
+      Object.defineProperty(registration, 'waiting', {
+        get: () => (installing.state === 'installed' ? installing : null),
+        configurable: true,
+      })
+      ;(registration as unknown as { installing: FakeWorker | null }).installing = null
+      installing.listeners.get('statechange')?.forEach((cb) => cb())
+      await flushVersionChecks()
+      return { seen }
+    }
+
+    test('applies itself 10 seconds after the open when the user has not interacted', async () => {
+      const { seen } = await openThenFinishInstall(10_000)
+
+      expect(reloadMock).toHaveBeenCalledTimes(1)
+      expect(seen).not.toContain(true)
+    })
+
+    test('shows the banner and never reloads once the user has interacted', async () => {
+      const { seen } = await openThenFinishInstall(10_000, () => {
+        window.dispatchEvent(new window.Event('pointerdown'))
+      })
+
+      expect(reloadMock).not.toHaveBeenCalled()
+      expect(seen).toContain(true)
+      expect(serviceWorker.getServiceWorkerState().updateAvailable).toBe(true)
+    })
+
+    test('shows the banner when the worker is ready only after the window', async () => {
+      await openThenFinishInstall(16_000)
+
+      expect(reloadMock).not.toHaveBeenCalled()
+      expect(serviceWorker.getServiceWorkerState().updateAvailable).toBe(true)
+    })
+  })
+})
+
+describe('auto-apply transition guard per base path', () => {
+  test('an auto-apply recorded at / does not hold back the same versions at /ficus/', async () => {
+    const dom = await acquireDomHarness({
+      url: 'http://localhost/ficus/',
+      configureWindow: (w) =>
+        w.document.head.insertAdjacentHTML('beforeend', '<meta name="ficus-base-path" content="/ficus/">'),
+    })
+    serviceWorker.__resetServiceWorkerForTests()
+    const reloadMock = mock(() => {})
+    serviceWorker.__setReloadPageForTests(reloadMock)
+    serviceWorker.__setSkipWaitingTimeoutForTests(30)
+    try {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
+      const storage = window.sessionStorage
+      storage.removeItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/ficus/`)
+      storage.setItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/`, `${serviceWorker.APP_VERSION}->v-other-base`)
+      installNavigator(
+        createFakeRegistration(createFakeWorker({ version: 'v-other-base', activateOnSkipWaiting: true }))
+      )
+
+      await serviceWorker.registerServiceWorker()
+      await flushVersionChecks()
+
+      expect(reloadMock).toHaveBeenCalledTimes(1)
+      expect(storage.getItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/ficus/`)).toBe(
+        `${serviceWorker.APP_VERSION}->v-other-base`
+      )
+    } finally {
+      window.sessionStorage.removeItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/`)
+      window.sessionStorage.removeItem(`${PWA_AUTO_APPLY_TRANSITION_STORAGE_KEY}:/ficus/`)
+      serviceWorker.__resetServiceWorkerForTests()
+      await dom.cleanup()
+    }
   })
 })
 
