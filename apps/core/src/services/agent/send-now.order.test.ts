@@ -13,7 +13,7 @@ import type { SessionDeliveryOwner } from './pending-delivery'
 const INTERRUPTED = '[System] Agent was interrupted.'
 
 /**
- * The parts of a Pi session a stop touches. Pi (pi-agent-core 1.6.1) ends an aborted tool call
+ * The parts of a Pi session a stop touches. Pi (pi-agent-core 1.8.0) ends an aborted tool call
  * with an error result, then drains the steering queue and appends every queued steer to the
  * session before the aborted model call returns. The runner acknowledges each appended entry,
  * which stamps the row consumed. abort() reproduces that.

@@ -1,5 +1,5 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index e54a4db070ccad890d530adf8fcda5e8acc31cd9..aab2a39b53e4c9bb92b47f21c0796218ef2c08d2 100644
+index e54a4db..aab2a39 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
 @@ -871,8 +871,10 @@ export const streamSimple = (model, context, options) => {
@@ -16,7 +16,7 @@ index e54a4db070ccad890d530adf8fcda5e8acc31cd9..aab2a39b53e4c9bb92b47f21c0796218
  function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity) {
      // Copilot: Bearer auth.
 diff --git a/dist/api/openai-codex-responses.js b/dist/api/openai-codex-responses.js
-index 255f14d32f3330797bd17eb65718174426930ad1..f131f0b349594f433121946b6b8e93bd5a522ce2 100644
+index 0f4e1a0..00dccc6 100644
 --- a/dist/api/openai-codex-responses.js
 +++ b/dist/api/openai-codex-responses.js
 @@ -1,3 +1,4 @@
@@ -45,7 +45,7 @@ index 255f14d32f3330797bd17eb65718174426930ad1..f131f0b349594f433121946b6b8e93bd
                          const delayMs = BASE_DELAY_MS * 2 ** attempt;
                          await sleep(delayMs, options?.signal);
 diff --git a/dist/env-api-keys.js b/dist/env-api-keys.js
-index cf5c45f435e643c5487c90509ce8938fc1bbec18..a4edeaf0be53fef1c0bc76a4ad3f42576de5a549 100644
+index cf5c45f..a4edeaf 100644
 --- a/dist/env-api-keys.js
 +++ b/dist/env-api-keys.js
 @@ -72,7 +72,8 @@ function getApiKeyEnvVars(provider) {
@@ -58,77 +58,8 @@ index cf5c45f435e643c5487c90509ce8938fc1bbec18..a4edeaf0be53fef1c0bc76a4ad3f4257
      }
      // Qwen Token Plan: the per-plan variable first, then the region variable both plans used to share.
      const envMap = {
-diff --git a/dist/model-catalog.js b/dist/model-catalog.js
-index 4f60fc355a4df8441975357168b92de11427e141..5ed3db1ba44406e3a3e9945520fddf57c6b3dfde 100644
---- a/dist/model-catalog.js
-+++ b/dist/model-catalog.js
-@@ -4,8 +4,62 @@ function flattenModelCatalog(groups, type) {
-         .filter((model) => model.type === type)
-         .map((model) => [model.id, model]));
- }
--export function flattenChatModelCatalog(_provider, groups) {
--    return flattenModelCatalog(groups, "chat");
-+// Ficus: list-price corrections the bundled catalog has not picked up yet, in USD per million
-+// tokens, keyed by provider then model id. The introductory 2/10 price of Gemini 4 Carbon and
-+// Gemini 4 Argon ended on 2026-11-30; Google lists both at 4 in, 20 out and 0.20 cached input
-+// from 2026-12-01 (batch is half). Only the listed fields change; cacheWrite and any tiers stay
-+// as the catalog has them. Gateway entries follow each gateway's own published price; on
-+// 2026-12-01 GitHub Copilot, OpenCode Console, OpenRouter and Vercel AI Gateway list Google's
-+// price for Carbon, and OpenCode Console, OpenCode Go, OpenRouter, Radius and Vercel AI Gateway
-+// list it for Argon. GitHub Copilot published the same Argon price after its promotion ended
-+// (checked 2026-12-05).
-+const FICUS_CHAT_PRICE_CORRECTIONS = {
-+    google: {
-+        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    "google-vertex": {
-+        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    openrouter: {
-+        "google/gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "google/gemini-4-carbon:batch": { input: 2, output: 10, cacheRead: 0.1 },
-+        "google/gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "google/gemini-4-argon:batch": { input: 2, output: 10, cacheRead: 0.1 },
-+    },
-+    "github-copilot": {
-+        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    opencode: {
-+        "gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    "opencode-go": {
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    radius: {
-+        "gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+    "vercel-ai-gateway": {
-+        "google/gemini-4-carbon": { input: 4, output: 20, cacheRead: 0.2 },
-+        "google/gemini-4-argon": { input: 4, output: 20, cacheRead: 0.2 },
-+    },
-+};
-+function correctChatPrices(provider, models) {
-+    const corrections = FICUS_CHAT_PRICE_CORRECTIONS[provider];
-+    if (!corrections)
-+        return models;
-+    for (const [id, price] of Object.entries(corrections)) {
-+        const model = models[id];
-+        if (model?.cost)
-+            models[id] = { ...model, cost: { ...model.cost, ...price } };
-+    }
-+    return models;
-+}
-+export function flattenChatModelCatalog(provider, groups) {
-+    return correctChatPrices(provider, flattenModelCatalog(groups, "chat"));
- }
- export function flattenImageModelCatalog(_provider, groups) {
-     return flattenModelCatalog(groups, "image");
 diff --git a/dist/providers/anthropic.js b/dist/providers/anthropic.js
-index 320e78ada2c1fbd8a24ce74e0c26116925077b57..5321cdbde7dd350716dcbe494de358c7e6c45a45 100644
+index 320e78a..5321cdb 100644
 --- a/dist/providers/anthropic.js
 +++ b/dist/providers/anthropic.js
 @@ -1,9 +1,11 @@
@@ -186,7 +117,7 @@ index 320e78ada2c1fbd8a24ce74e0c26116925077b57..5321cdbde7dd350716dcbe494de358c7
          models: Object.values(ANTHROPIC_MODELS),
          api: anthropicMessagesApi(),
 diff --git a/dist/utils/retry.d.ts b/dist/utils/retry.d.ts
-index f59c2eca472e81072afe7eddf87c5823cffe50eb..78a6bb0413e32f9ce77dd4047281668ff8bc100d 100644
+index f59c2ec..78a6bb0 100644
 --- a/dist/utils/retry.d.ts
 +++ b/dist/utils/retry.d.ts
 @@ -1,3 +1,5 @@
@@ -196,7 +127,7 @@ index f59c2eca472e81072afe7eddf87c5823cffe50eb..78a6bb0413e32f9ce77dd4047281668f
  /**
   * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
 diff --git a/dist/utils/retry.js b/dist/utils/retry.js
-index a2b1fd3a5375e77cb49ecbcfc44f326233fabfcc..1585b3d5772cde894e8dd4236f6037fe9cc4a778 100644
+index 10ac5fe..4a3b38a 100644
 --- a/dist/utils/retry.js
 +++ b/dist/utils/retry.js
 @@ -1,3 +1,13 @@
@@ -229,7 +160,7 @@ index a2b1fd3a5375e77cb49ecbcfc44f326233fabfcc..1585b3d5772cde894e8dd4236f6037fe
      // Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
      // workspace admin. Only the admin can raise it.
      "subscription_sharing_workplace_individual_usage_limit_exceeded",
-@@ -255,7 +274,7 @@ export function isRetryableAssistantError(message) {
+@@ -262,7 +281,7 @@ export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
      const errorMessage = message.errorMessage;

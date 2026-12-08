@@ -672,7 +672,7 @@ describe('concurrency-limited pickup', () => {
   test('does not let a saturated provider block an unlimited provider', async () => {
     const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
     const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
-    const anthropicExecution = await fixture.queue(await fixture.createSquadAgent('anthropic:claude-sonnet-4-5'))
+    const anthropicExecution = await fixture.queue(await fixture.createSquadAgent('anthropic:claude-sonnet-4-6'))
 
     await fixture.expectPickup(firstExecution, 'started')
     await fixture.waitForPrompt(firstExecution.id)

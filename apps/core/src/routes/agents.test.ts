@@ -1198,7 +1198,7 @@ describe('agents whose stored model spec the catalog no longer knows', () => {
     agentTypeId = `stale-model-${crypto.randomUUID()}`
     await AgentType.create({
       id: agentTypeId,
-      model: 'anthropic:claude-sonnet-4-5',
+      model: 'anthropic:claude-sonnet-4-6',
       name: 'Stale',
       systemPrompt: 'Test',
     })
@@ -1250,7 +1250,7 @@ describe('agents whose stored model spec the catalog no longer knows', () => {
     const agent = await makeAgent()
     await db
       .update(agents)
-      .set({ modelOverride: `${STALE},anthropic:claude-sonnet-4-5` })
+      .set({ modelOverride: `${STALE},anthropic:claude-sonnet-4-6` })
       .where(eq(agents.id, agent.id))
 
     const res = await app.request(`/api/agents/${agent.id}`, { headers: authHeaders(admin.token) })
@@ -1276,7 +1276,7 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     await AgentType.create({
       id: testAgentTypeId,
       // priority-list default — override composes onto this
-      model: 'anthropic:claude-sonnet-4-5,zai:glm-5.2',
+      model: 'anthropic:claude-sonnet-4-6,zai:glm-5.2',
       name: 'Model Override Test Agent',
       systemPrompt: 'Test',
     })
@@ -1319,13 +1319,13 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     const res = await app.request(`/api/agents/${agent.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeaders(admin.token) },
-      body: JSON.stringify({ modelOverride: 'zai:glm-5.2:high,anthropic:claude-sonnet-4-5' }),
+      body: JSON.stringify({ modelOverride: 'zai:glm-5.2:high,anthropic:claude-sonnet-4-6' }),
     })
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.modelOverride).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-5')
-    expect(body.configuredModel).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-5')
+    expect(body.modelOverride).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
+    expect(body.configuredModel).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
   })
 
   it('rejects an invalid model override with 400 and does not persist it', async () => {
@@ -1360,7 +1360,7 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     const body = await res.json()
     expect(body.modelOverride).toBeNull()
     // falls back to the agent-type default
-    expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-5,zai:glm-5.2')
+    expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-6,zai:glm-5.2')
   })
 
   it('omitting modelOverride leaves it untouched', async () => {

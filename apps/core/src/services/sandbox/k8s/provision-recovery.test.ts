@@ -27,7 +27,7 @@ import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { Execution } from '../../../entities/Execution'
 import { validateModelSpecList } from '../../../lib/utils/model-spec'
 
-const TEST_MODEL = 'anthropic:claude-sonnet-4-5'
+const TEST_MODEL = 'anthropic:claude-sonnet-4-6'
 let agentId: string
 let typeId: string
 let scopeId: string

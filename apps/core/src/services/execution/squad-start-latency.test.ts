@@ -150,7 +150,7 @@ describe('squad execution start latency', () => {
       await AgentType.create({
         id: agentTypeId,
         name: 'Latency Worker',
-        model: 'anthropic:claude-sonnet-4-5',
+        model: 'anthropic:claude-sonnet-4-6',
         systemPrompt: 'You are a latency test worker.',
       })
 

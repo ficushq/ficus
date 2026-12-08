@@ -24,8 +24,8 @@ describe('provider concurrency runtime reconciliation/failover', () => {
   beforeEach(() => {
     concurrencyLimiter.reset()
     resetProviderHealthForTests()
-    originalAnthropicLimit = (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-5']
-    ;(concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-5'] = 10
+    originalAnthropicLimit = (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-6']
+    ;(concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-6'] = 10
   })
 
   afterEach(async () => {
@@ -36,8 +36,8 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     resetProviderHealthForTests()
     await mustComplete(drainAgentWrites(), 'failover-triggered agent writes did not drain')
     agentWriteCompletionHook = undefined
-    if (originalAnthropicLimit === undefined) delete (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-5']
-    else (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-5'] = originalAnthropicLimit
+    if (originalAnthropicLimit === undefined) delete (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-6']
+    else (concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-6'] = originalAnthropicLimit
 
     for (const executionId of createdExecutionIds.splice(0)) {
       concurrencyLimiter.release(executionId)
@@ -114,7 +114,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
   test('run reconciles the pickup slot to the session-selected provider', async () => {
     const { agent, execution } = await createRunningExecution('zai:glm-5.2')
     const mockSession = new MockAgentSession()
-    ;(mockSession as any).selectedSpec = 'anthropic:claude-sonnet-4-5'
+    ;(mockSession as any).selectedSpec = 'anthropic:claude-sonnet-4-6'
     const runner = new TestAgentRunner(
       execution,
       agent,
@@ -128,13 +128,13 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     await runner.run()
 
     expect(concurrencyLimiter.getInFlight('zai')).toBe(0)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(1)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(1)
     concurrencyLimiter.release(execution.id)
   })
 
   test('failover moves the slot from the exhausted provider to the selected replacement', async () => {
     const ZAI = 'zai:glm-5.2'
-    const ANTHROPIC = 'anthropic:claude-sonnet-4-5'
+    const ANTHROPIC = 'anthropic:claude-sonnet-4-6'
     const { agent, execution } = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const mockSession = new MockAgentSession()
     ;(mockSession as any).selectedSpec = ZAI
@@ -147,7 +147,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     const eligibleReplacement = {
       spec: ANTHROPIC,
       provider: 'anthropic',
-      modelId: 'claude-sonnet-4-5',
+      modelId: 'claude-sonnet-4-6',
       usable: true,
     }
     selectModelSpy = spyOn(modelSelection, 'selectModelSpecForCurrentEnv').mockReturnValue({
@@ -161,7 +161,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     expect(concurrencyLimiter.tryAcquire(execution.id, 'zai', 'glm-5.2')).toBe(true)
     expect(concurrencyLimiter.hasSlot(execution.id)).toBe(true)
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(1)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(0)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(0)
 
     const redispatched = Promise.withResolvers<void>()
     mockSession.pi.prompt = async (text, options) => {
@@ -176,7 +176,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     const reassign = concurrencyLimiter.reassign.bind(concurrencyLimiter)
     reassignSpy = spyOn(concurrencyLimiter, 'reassign').mockImplementation((executionId, provider, modelId) => {
       reassign(executionId, provider, modelId)
-      if (executionId === execution.id && provider === 'anthropic' && modelId === 'claude-sonnet-4-5') {
+      if (executionId === execution.id && provider === 'anthropic' && modelId === 'claude-sonnet-4-6') {
         transferCommitted.resolve()
       }
     })
@@ -185,14 +185,14 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     await mustComplete(transferCommitted.promise, 'replacement slot transfer was not committed')
 
     expect(reassignSpy).toHaveBeenCalledTimes(1)
-    expect(reassignSpy).toHaveBeenCalledWith(execution.id, 'anthropic', 'claude-sonnet-4-5')
+    expect(reassignSpy).toHaveBeenCalledWith(execution.id, 'anthropic', 'claude-sonnet-4-6')
     expect(selectModelSpy).toHaveBeenCalledWith(`${ZAI},${ANTHROPIC}`, expect.anything())
     expect(providerHealth.getHealth('zai')).toMatchObject({ state: 'exhausted', reason: 'rate-limit' })
     expect(providerHealth.isProviderHealthy('anthropic')).toBe(true)
     expect(mockSession.pi.setModelCalls).toHaveLength(1)
     expect(concurrencyLimiter.hasSlot(execution.id)).toBe(true)
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(0)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(1)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(1)
 
     await mustComplete(redispatched.promise, 'replacement prompt was not redispatched')
     await mustComplete(runner.waitForFailoverAttempts(1), 'successful failover attempt did not finish')
@@ -204,7 +204,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
 
   test('delayed replacement keeps the old slot until the model switch completes', async () => {
     const ZAI = 'zai:glm-5.2'
-    const ANTHROPIC = 'anthropic:claude-sonnet-4-5'
+    const ANTHROPIC = 'anthropic:claude-sonnet-4-6'
     const { agent, execution } = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const mockSession = new MockAgentSession()
     ;(mockSession as any).selectedSpec = ZAI
@@ -239,7 +239,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     mockSession.pi.simulateErrorEnd('rate limit exceeded')
     await mustComplete(switchStarted.promise, 'replacement model switch did not start')
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(1)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(0)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(0)
 
     finishSwitch.resolve()
     await mustComplete(transferCommitted.promise, 'delayed replacement slot transfer was not committed')
@@ -251,12 +251,12 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     expect(pendingAgentWrites.size).toBe(0)
     agentWriteCompletionHook = undefined
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(0)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(1)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(1)
   })
 
   test('replacement failure preserves the old slot and does not leak replacement ownership', async () => {
     const ZAI = 'zai:glm-5.2'
-    const ANTHROPIC = 'anthropic:claude-sonnet-4-5'
+    const ANTHROPIC = 'anthropic:claude-sonnet-4-6'
     const { agent, execution } = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const mockSession = new MockAgentSession()
     ;(mockSession as any).selectedSpec = ZAI
@@ -280,14 +280,14 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     await mustComplete(runner.waitForError(), 'replacement failure was not surfaced')
 
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(1)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(0)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(0)
     expect((await Agent.find(agent.id))?.selectedModel).not.toBe(ANTHROPIC)
   })
 
   test('concurrent failovers transfer atomically when replacement capacity is saturated and cancellation cleans up', async () => {
-    ;(concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-5'] = 1
+    ;(concurrencyLimiter as any).limits['anthropic/claude-sonnet-4-6'] = 1
     const ZAI = 'zai:glm-5.2'
-    const ANTHROPIC = 'anthropic:claude-sonnet-4-5'
+    const ANTHROPIC = 'anthropic:claude-sonnet-4-6'
     const first = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const second = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const firstSession = new MockAgentSession()
@@ -319,7 +319,7 @@ describe('provider concurrency runtime reconciliation/failover', () => {
     const reassign = concurrencyLimiter.reassign.bind(concurrencyLimiter)
     reassignSpy = spyOn(concurrencyLimiter, 'reassign').mockImplementation((executionId, provider, modelId) => {
       reassign(executionId, provider, modelId)
-      if (provider === 'anthropic' && modelId === 'claude-sonnet-4-5') transferred.add(executionId)
+      if (provider === 'anthropic' && modelId === 'claude-sonnet-4-6') transferred.add(executionId)
       if (transferred.size === 2) bothTransferred.resolve()
     })
     firstSession.pi.simulateErrorEnd('rate limit exceeded')
@@ -334,16 +334,16 @@ describe('provider concurrency runtime reconciliation/failover', () => {
 
     expect(transferred).toEqual(new Set([first.execution.id, second.execution.id]))
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(0)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(2)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(2)
     concurrencyLimiter.release(first.execution.id)
     expect(concurrencyLimiter.hasSlot(first.execution.id)).toBe(false)
     expect(concurrencyLimiter.hasSlot(second.execution.id)).toBe(true)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(1)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(1)
   })
 
   test('a repeated settled error does not duplicate replacement ownership', async () => {
     const ZAI = 'zai:glm-5.2'
-    const ANTHROPIC = 'anthropic:claude-sonnet-4-5'
+    const ANTHROPIC = 'anthropic:claude-sonnet-4-6'
     const { agent, execution } = await createRunningExecution(`${ZAI},${ANTHROPIC}`)
     const mockSession = new MockAgentSession()
     ;(mockSession as any).selectedSpec = ZAI
@@ -376,9 +376,9 @@ describe('provider concurrency runtime reconciliation/failover', () => {
 
     expect(reassignSpy).toHaveBeenCalledTimes(1)
     expect(concurrencyLimiter.getInFlight('zai', 'glm-5.2')).toBe(0)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(1)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(1)
     concurrencyLimiter.release(execution.id)
     expect(concurrencyLimiter.hasSlot(execution.id)).toBe(false)
-    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-5')).toBe(0)
+    expect(concurrencyLimiter.getInFlight('anthropic', 'claude-sonnet-4-6')).toBe(0)
   })
 })

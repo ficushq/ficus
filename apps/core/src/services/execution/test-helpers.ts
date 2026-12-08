@@ -355,7 +355,7 @@ export function makeAgent(overrides: Partial<Agent> = {}): Agent {
 export function makeAgentType(overrides: Partial<AgentType> = {}): AgentType {
   return {
     id: 'test-type',
-    model: 'anthropic:claude-sonnet-4-5',
+    model: 'anthropic:claude-sonnet-4-6',
     name: 'Test Agent',
     description: null,
     systemPrompt: 'You are a test agent.',

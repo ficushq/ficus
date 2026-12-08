@@ -4,7 +4,9 @@ import { resolve } from 'node:path'
 import { verifyAgentSessionDataflow, verifySanitizerTypeAndExports } from './pi-agent-session-dataflow'
 
 const root = resolve(import.meta.dir, '..')
-const overlayRoot = resolve(root, 'patches/pi-coding-agent-1.6.1-source')
+const version = '1.8.0'
+const overlayRoot = resolve(root, `patches/pi-coding-agent-${version}-source`)
+const patchPath = (name: string) => `patches/@earendil-works%2F${name}@${version}.patch`
 const expectedSources = [
   'packages/coding-agent/src/core/agent-session.ts',
   'packages/agent/src/agent.ts',
@@ -59,12 +61,12 @@ const expectedBuildOutputs = [
 const unchangedBuildOutputs = new Set(['dist/core/sdk.d.ts', 'dist/core/extensions/loader.d.ts.map'])
 const expectedPatchOutputs = expectedBuildOutputs.filter((file) => !unchangedBuildOutputs.has(file))
 
-function verifyPatchHeaders(patch: string): void {
+function verifyPatchHeaders(patch: string, expectedPaths: readonly string[]): void {
   if (/\/home\/|\.bun\/install\/cache/.test(patch)) throw new Error('patch contains a host-specific path')
   if (/^(deleted|new) file mode /m.test(patch)) throw new Error('patch changes file existence')
   const sections = patch.split(/^diff --git /m).slice(1)
   const paths = sections.map((section) => section.slice(0, section.indexOf('\n')).split(' ')[0]!.replace(/^a\//, ''))
-  if (JSON.stringify(paths.sort()) !== JSON.stringify([...expectedPatchOutputs].sort()))
+  if (JSON.stringify(paths.sort()) !== JSON.stringify([...expectedPaths].sort()))
     throw new Error('patch output allowlist mismatch')
   for (const section of sections) {
     const [header, ...lines] = section.split('\n')
@@ -88,13 +90,16 @@ describe('Pi patch no-drift CI gate', () => {
   test('uses only reviewed source overlays and emits an exact portable output allowlist', () => {
     const workflow = readFileSync(resolve(root, '.github/workflows/ci.yml'), 'utf8')
     const script = readFileSync(resolve(root, 'scripts/regenerate-pi-coding-agent-patch.sh'), 'utf8')
-    const patch = readFileSync(resolve(root, 'patches/@earendil-works%2Fpi-coding-agent@1.6.1.patch'), 'utf8')
+    const patch = readFileSync(resolve(root, patchPath('pi-coding-agent')), 'utf8')
     expect(
       workflow
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line.includes('scripts/regenerate-pi-coding-agent-patch.sh'))
     ).toEqual(['PI_MONO_DIR="$RUNNER_TEMP/pi-mono" bash scripts/regenerate-pi-coding-agent-patch.sh'])
+    const ref = script.match(/^EXPECTED_REF="([a-f0-9]{40})"$/m)?.[1]
+    expect(ref).toBeDefined()
+    expect(workflow).toContain(`git -C "$RUNNER_TEMP/pi-mono" checkout --quiet --detach ${ref}`)
     expect(workflow).toContain('uses: actions/setup-node@v7')
     expect(workflow).toContain('node-version: 24')
     expect(workflow).toContain('bun test ./ci-pi-patch-gate.test.ts')
@@ -119,14 +124,39 @@ describe('Pi patch no-drift CI gate', () => {
     expect(script.indexOf('cmp "$AGENT_PATCH_ARTIFACT" "$TEMP_DIR/run-a-agent.patch"', guardEnd)).toBeGreaterThan(
       guardEnd
     )
-    const agentPatch = readFileSync(resolve(root, 'patches/@earendil-works%2Fpi-agent-core@1.6.1.patch'), 'utf8')
-    expect([...agentPatch.matchAll(/^diff --git a\/(\S+) b\/\S+$/gm)].map((match) => match[1]).sort()).toEqual([
-      'dist/agent.d.ts',
-      'dist/agent.d.ts.map',
-      'dist/agent.js',
-      'dist/agent.js.map',
+    const agentPatch = readFileSync(resolve(root, patchPath('pi-agent-core')), 'utf8')
+    verifyPatchHeaders(agentPatch, ['dist/agent.d.ts', 'dist/agent.d.ts.map', 'dist/agent.js', 'dist/agent.js.map'])
+    verifyPatchHeaders(patch, expectedPatchOutputs)
+    expect(script).toContain('git -C "$pack/ai/package" apply --check "$AI_PATCH_ARTIFACT"')
+    const aiPatch = readFileSync(resolve(root, patchPath('pi-ai')), 'utf8')
+    verifyPatchHeaders(aiPatch, [
+      'dist/api/anthropic-messages.js',
+      'dist/api/openai-codex-responses.js',
+      'dist/env-api-keys.js',
+      'dist/providers/anthropic.js',
+      'dist/utils/retry.d.ts',
+      'dist/utils/retry.js',
     ])
-    verifyPatchHeaders(patch)
+  })
+
+  test('binds all three patches to the exact Pi package versions installed by Core', () => {
+    const manifest = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
+    const core = JSON.parse(readFileSync(resolve(root, 'apps/core/package.json'), 'utf8'))
+    const lockfile = Bun.JSONC.parse(readFileSync(resolve(root, 'bun.lock'), 'utf8')) as {
+      patchedDependencies: Record<string, string>
+      packages: Record<string, [string, ...unknown[]]>
+    }
+    const patched = ['pi-agent-core', 'pi-ai', 'pi-coding-agent']
+    for (const name of [...patched, 'pi-tui']) {
+      const pkg = `@earendil-works/${name}`
+      const pin = `${pkg}@${version}`
+      expect(core.dependencies[pkg]).toBe(version)
+      expect(lockfile.packages[pkg]?.[0]).toBe(pin)
+      if (patched.includes(name)) {
+        expect(manifest.patchedDependencies[pin]).toBe(patchPath(name))
+        expect(lockfile.patchedDependencies[pin]).toBe(patchPath(name))
+      }
+    }
   })
 
   test('preserves existing public runtime APIs while adding sanitizer exports', () => {
@@ -138,6 +168,7 @@ describe('Pi patch no-drift CI gate', () => {
       'resolveModelScopeWithDiagnostics,',
       'DefaultPackageManager',
       'DefaultResourceLoader,',
+      'loadExtensions,',
       'loadProjectContextFiles }',
       'AgentSessionRuntime,',
       'createAgentSessionRuntime,',
