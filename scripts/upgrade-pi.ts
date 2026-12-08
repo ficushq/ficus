@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -38,6 +39,44 @@ export const piRuntimeGuards = [
   'src/services/inference-usage/catalog-prices.test.ts',
   'src/services/machines/artifact-extension-smoke.test.ts',
 ]
+
+// Upstream build scripts run inside the regenerator. Give them only what Git, Bun, Node.js and curl
+// need (plus proxy and CA settings), so tokens or cloud credentials in the caller's environment stay out.
+export const upstreamEnvAllowlist = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'TZ',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+] as const
+
+const upstreamEnv = (extra: Record<string, string>) => ({
+  ...Object.fromEntries(
+    upstreamEnvAllowlist.flatMap((key) => (process.env[key] === undefined ? [] : [[key, process.env[key]]]))
+  ),
+  ...extra,
+})
+
+// Remove directories the previous overlay leaves empty. rmdir refuses non-empty directories, so
+// anything still holding an ignored file stays.
+function pruneEmptyDirectories(dir: string) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) pruneEmptyDirectories(join(dir, entry.name))
+  }
+  if (!readdirSync(dir).length) rmdirSync(dir)
+}
 
 type Release = { version: string; ref: string; tarballSha1: Record<(typeof patched)[number], string> }
 type Published = { shasum: string; integrity: string }
@@ -309,12 +348,18 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
     renameSync(join(stage, overlay(from.version)), join(stage, overlay(version)))
     const overlayCount = await mergeOverlays(stage, source, scratch, from, to)
     await portAiPatch(stage, scratch, inputs.registry, from, to)
-    const env = { ...process.env, BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache') }
+    const cache = { BUN_INSTALL_CACHE_DIR: join(scratch, 'bun-cache') }
+    const env = { ...process.env, ...cache }
     const lock = join(source, 'bun.lock')
     if (existsSync(lock) || existsSync(join(source, 'bun.lockb'))) {
       throw new Error('upstream build-lock format changed; review the build-only lock migration before upgrading')
     }
-    await bun(source, ['pm', 'migrate'], 'migrate upstream package-lock.json to the build-only Bun lock', env)
+    await bun(
+      source,
+      ['pm', 'migrate'],
+      'migrate upstream package-lock.json to the build-only Bun lock',
+      upstreamEnv(cache)
+    )
     const migrated = readFileSync(lock, 'utf8')
     // The reviewed regeneration build uses Bun's legacy layout (configVersion 0).
     const buildLock = migrated.replace(/^ {2}"configVersion": \d+,/m, '  "configVersion": 0,')
@@ -348,7 +393,7 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
       stage,
       ['bash', 'scripts/regenerate-pi-coding-agent-patch.sh', '--write'],
       'patch regeneration or source guard failed; review the upstream build, overlays and guard output',
-      { env: { ...env, PI_MONO_DIR: source } }
+      { env: upstreamEnv({ ...cache, PI_MONO_DIR: source }) }
     )
     rmSync(join(stage, 'node_modules'), { recursive: true })
 
@@ -440,6 +485,7 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
     for (const path of [...previousFiles, ...patched.map((name) => patchPath(name, from.version))]) {
       rmSync(join(root, path))
     }
+    pruneEmptyDirectories(join(root, overlay(from.version)))
     console.log(
       `Pi ${from.version} → ${version}: all three patches, frozen install and guards verified. Review git diff before committing.`
     )

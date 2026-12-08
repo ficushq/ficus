@@ -63,6 +63,7 @@
     "build:cli": "bun run --filter cli build",
     "build:web": "bun run --filter web build && bash scripts/sync-web-dist-if-configured.sh",
     "typecheck": "bun run --filter '*' typecheck",
+    "typecheck:scripts": "tsc --noEmit -p tsconfig.scripts.json",
     "test": "bun run --filter '*' test",
     "test:db:up": "bun run --filter core test:db:up",
     "test:db:down": "bun run --filter core test:db:down",
