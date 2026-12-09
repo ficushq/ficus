@@ -222,7 +222,7 @@ export function prepareInboxDelivery(
  * cannot forge an answer card through inbox metadata. The answerer's display name comes from the
  * server-derived sender. Not part of the prompt or its request hash.
  */
-function questionAnswerSummary(message: InboxMessage): { questionAnswer?: QuestionAnswerCardData } {
+export function questionAnswerSummary(message: InboxMessage): { questionAnswer?: QuestionAnswerCardData } {
   const meta = message.metadata ?? {}
   if (meta.source !== QUESTION_ANSWER_INBOX_SOURCE || message.senderType !== 'user') return {}
   const data = parseQuestionAnswerCardData(meta.questionAnswer)

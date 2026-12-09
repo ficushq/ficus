@@ -104,6 +104,16 @@ The clients validate held response names/expiry directly from raw JSON. Reads re
 
 Widget summary `top[]` rows carry the same optional boolean, including explicit false for clearing. Detailed native rows can use it without changing their aggregate protocol. Proven idle slot waits use the **existing** `externalWait` aggregate bucket; ordinary idle retains its historical aggregate bucket while its detailed label is neutral Idle. Vocabulary, total count and ranking algorithm are unchanged. Slot lifecycle events also refresh the existing coalesced Live Activity fanout: recomputation includes squad subscribers and direct subscribers to nonterminal streams in that squad, with effective attention, authorization, token checks and unchanged-state suppression still applied. No synthetic work-stream lifecycle event or agent wake is emitted.
 
+## Parked streams: waiting on someone or waiting for capacity
+
+`WorkStream.capacity?: WorkStreamCapacity` is additive, server-owned context on every unfinished, unpaused stream; it says which kind of waiting the stream is in (see [Arrivals and capacity](workflows.md#arrivals-and-capacity) for the rules). It never changes the stored status or the primary presentation state; clients render it with the shared helpers:
+
+- `workStreamCapacityLabel` reads **Waiting for capacity (2 of 5), 3 updates waiting** for `waiting_for_capacity` (the place in line, then the updates recorded for its agents when there are any), and **Holds no capacity** for `waiting_on_someone`; it returns nothing for streams that hold capacity. Web shows the first as the primary badge of a queued stream in place of **Queued** and its position, and the second in place of the independent **Parked** badge beside the wait's own label. Older servers omit the field, and the badges keep **Queued** and **Parked**.
+- Canonical ordering uses the field when present: only `waiting_for_capacity` streams take a queue position, so a wait on one branch of a parallel flow no longer hides the stream's place in line, exactly as admission treats it.
+- `awaitingCapacityLine` reads **3 messages held until this work stream has capacity (2 of 5)** for an agent chat's held-messages line, or **… held until this work stream can continue** when a wait holds the stream.
+
+The CLI prints the same facts as a `Capacity:` line on `ficus workstream get` and in the `park` response. Mobile receives the field and helpers when it next repacks `@ficus/shared` and `@ficus/client-core`; until then it keeps **Queued** and **Parked**.
+
 ## Live agent monitors and ordinary idle
 
 `WorkStream.hasActiveMonitor?: boolean` is the same kind of additive, server-owned context. It is true when an agent bound to the stream (the assignee or any `agentIds` member), or a direct subagent of one, has a background monitor in a live status (`starting`, `running` or `canceling`). An **otherwise idle** stream with `true` presents as `monitoring` (“Monitoring”), using the non-alarming `externalWait` palette: the agent is deliberately idle, waiting on events, not stalled. It never counts as needing human attention, sorts in the same tier as idle, and uses the existing `externalWait` native bucket. Web lists offer a Monitoring status filter and squad board column; the farm draws it as `waiting`.

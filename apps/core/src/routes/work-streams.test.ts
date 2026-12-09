@@ -3706,11 +3706,22 @@ describe('work-streams routes', () => {
       const detail = await (await apiFetch(`/api/workstreams/${second.id}`)).json()
       expect(detail.queuePosition).toBe(1)
       expect(detail.effectivePriority).toBe('high')
+      // The derived capacity field: never started, waiting for capacity, first of one in line.
+      expect(detail.capacity).toMatchObject({
+        state: 'waiting_for_capacity',
+        position: 1,
+        queueLength: 1,
+        pendingCount: 0,
+        started: false,
+      })
 
       // List annotation
       const list = await (await apiFetch(`/api/workstreams?squadId=${testSquadId}`)).json()
       const listedSecond = list.find((w: { id: string }) => w.id === second.id)
       expect(listedSecond.queuePosition).toBe(1)
+      expect(listedSecond.capacity?.state).toBe('waiting_for_capacity')
+      // The admitted stream holds capacity, and its idle crew has work it could do: working.
+      expect(list.find((w: { id: string }) => w.id === first.id).capacity?.state).toBe('working')
 
       // Park the admitted stream: it becomes queued, the higher-priority
       // queued stream takes the freed slot.

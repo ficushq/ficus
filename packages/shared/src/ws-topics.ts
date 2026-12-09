@@ -18,6 +18,9 @@ export const COLLECTION_TOPICS = [
   'machines',
   'onboarding',
   'squadActivity',
+  // What is recorded for a stream's agents (held messages). Its own topic so that clients that predate
+  // it never subscribe and never refetch per agent message. Collection only, scoped by squadId.
+  'workStreamArrivals',
   // The farm's multiplayer (people only): who's where, and chat.
   'presence',
   'farmChat',
@@ -123,6 +126,7 @@ export type TopicEventMap = {
   // Collection-only (no instance topic) — a single global "recompute now" signal.
   onboarding: Extract<keyof EventMap, 'onboarding.updated'>
   squadActivity: Extract<keyof EventMap, 'squadActivity.projected' | 'squadActivity.accessRevoked'>
+  workStreamArrivals: Extract<keyof EventMap, 'workStreamArrivals.changed'>
   presence: Extract<keyof EventMap, 'presence.snapshot' | 'presence.updated' | 'presence.left' | 'presence.waved'>
   farmChat: Extract<
     keyof EventMap,

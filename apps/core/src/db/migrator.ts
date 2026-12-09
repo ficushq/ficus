@@ -13,6 +13,7 @@ import { backfillAssistantConversationKinds } from './assistant-conversation-kin
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
+import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -455,6 +456,11 @@ export async function applyMigrations(
           }
         }
         await flush()
+        // 0282 creates the arrivals ledger; streams parked at deploy get their pending arrivals once
+        // the table, its foreign keys and its unique indexes all exist.
+        if (migration.sql.some((statement) => /CREATE TABLE "work_stream_arrivals"/.test(statement))) {
+          await backfillParkedStreamArrivals(connection)
+        }
         await insertLedger(connection, qualifiedLedger, migration)
       }
     })

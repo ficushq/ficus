@@ -1,4 +1,9 @@
-import { workStreamQueuedReviewLabel, type WorkStreamPresentationFacts } from '@ficus/shared'
+import {
+  workStreamCapacityLabel,
+  workStreamQueuedReviewLabel,
+  type WorkStreamCapacity,
+  type WorkStreamPresentationFacts,
+} from '@ficus/shared'
 import clsx from 'clsx'
 import { Badge } from './Badge'
 import { liveEmphasisProps } from '../lib/liveListMotion'
@@ -27,7 +32,7 @@ export function WorkStreamStatusBadges({
   className,
   liveEmphasis = false,
 }: {
-  workStream: WorkStreamPresentationFacts & { queuePosition?: number | null }
+  workStream: WorkStreamPresentationFacts & { queuePosition?: number | null; capacity?: WorkStreamCapacity | null }
   showPrimary?: boolean
   showQueuePosition?: boolean
   deliveryLabel?: WorkStreamDeliveryLabelMode
@@ -45,12 +50,20 @@ export function WorkStreamStatusBadges({
   const deliveryTag = deliveryLabel === 'none' ? null : workStreamDeliveryTag(workStream)
   const queuedReview = showQueuedReview ? workStreamQueuedReviewLabel(workStream) : null
   if (!showPrimary && !parked && !deliveryTag && !queuedReview) return null
+  // A parked stream with work to do says so, with its place in line and what waits for it; one
+  // waiting on someone keeps its wait label and is marked as holding no capacity. Older servers send
+  // no capacity field and keep "Queued" and "Parked".
+  const capacity = workStream.status === 'queued' ? workStream.capacity : null
+  const capacityLabel =
+    state === 'queued' && capacity?.state === 'waiting_for_capacity' ? workStreamCapacityLabel(capacity) : null
+  const holdsNoCapacity = parked && capacity?.state === 'waiting_on_someone'
   const label =
-    showQueuePosition && state === 'queued' && workStream.queuePosition != null
+    capacityLabel ??
+    (showQueuePosition && state === 'queued' && workStream.queuePosition != null
       ? `${workStreamStatusLabel(workStream)} — position ${workStream.queuePosition}`
-      : workStreamStatusLabel(workStream)
+      : workStreamStatusLabel(workStream))
   const title =
-    !showQueuePosition && workStream.status === 'queued' && workStream.queuePosition != null
+    !capacityLabel && !showQueuePosition && workStream.status === 'queued' && workStream.queuePosition != null
       ? `${label} (${workStream.queuePosition})`
       : label
   return (
@@ -91,7 +104,7 @@ export function WorkStreamStatusBadges({
           color="neutral"
           title="This work stream has released its squad concurrency slot. It can run again once its blockers or pause are cleared and capacity is available."
         >
-          Parked
+          {holdsNoCapacity ? 'Holds no capacity' : 'Parked'}
         </Badge>
       )}
     </span>

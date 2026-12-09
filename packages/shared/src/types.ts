@@ -1776,6 +1776,11 @@ export interface WorkStream {
   queuePosition?: number
   /** Queued but ineligible: at least one dependsOn entry is not done. Never auto-admitted in this state. */
   waitingOnDependencies?: boolean
+  /**
+   * Server-derived: which kind of waiting the stream is in and how many updates wait for its agents.
+   * Present on unfinished, unpaused streams; older servers omit it.
+   */
+  capacity?: import('./work-stream-capacity').WorkStreamCapacity
   assigneeAgentId: string | null
   ownerAgentId: string | null
   /** The agent that created this work stream (provenance). Null for user-created streams. */

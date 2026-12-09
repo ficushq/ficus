@@ -827,6 +827,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       await tx
         .insert(workStreamFlowTransitions)
         .values({ workStreamId: id, requestId, requestHash: fingerprint, command, actorKey: actor, ...receipt })
+      if (identity.type === 'user') {
+        const { recordPersonDecisionArrival } = await import('../work-streams/arrivals')
+        await recordPersonDecisionArrival(tx, { workStreamId: id, requestId, attemptId: command.attemptId })
+      }
       return { ...receipt, ...responseAssignments(id, run, requestId, identity) }
     }
     if ((command.action === 'complete' || command.action === 'return') && command.decisionBrief) {
@@ -979,6 +983,15 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     await tx
       .insert(workStreamFlowTransitions)
       .values({ workStreamId: id, requestId, requestHash: fingerprint, command, actorKey: actor, ...receipt })
+    // A person's command is recorded in the arrivals ledger as handled: the server applied it here.
+    if (identity.type === 'user') {
+      const { recordPersonDecisionArrival } = await import('../work-streams/arrivals')
+      await recordPersonDecisionArrival(tx, {
+        workStreamId: id,
+        requestId,
+        attemptId: 'attemptId' in command ? (command.attemptId ?? null) : null,
+      })
+    }
     const [dispatched] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
     endedAttempts = endedAgentAttempts(
       activeWorkflowAttempts(run.state),

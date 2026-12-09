@@ -183,6 +183,17 @@ export type EventMap = {
   'workStream.updated': { workStreamId: string; squadId: string }
   /** The stream's one-line summary changed. Content-free: clients refetch the stream. */
   'workStream.summaryUpdated': { workStreamId: string; squadId: string }
+  /**
+   * The stream's arrivals ledger changed: something was recorded for its agents, or held items
+   * settled. Content-free: the named agents' held-messages lines refetch, and a parked stream's rows.
+   */
+  'workStreamArrivals.changed': {
+    workStreamId: string
+    squadId: string
+    agentIds: string[]
+    /** The stream was parked when this changed, so its "updates waiting" count did too. */
+    parked?: boolean
+  }
   'workStream.assigned': { workStreamId: string; squadId: string; agentId: string; actorAgentId?: string | null }
   'workStream.agentAdded': { workStreamId: string; squadId: string; agentId: string }
   'workStream.agentRemoved': { workStreamId: string; squadId: string; agentId: string }

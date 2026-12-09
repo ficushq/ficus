@@ -1,4 +1,4 @@
-import type { ContentBlock, DeliveryMode, Message } from '@ficus/shared'
+import { awaitingCapacityLine, type ContentBlock, type DeliveryMode, type Message } from '@ficus/shared'
 import { isSystemNoticeBlock, type RenderedContentBlock, type SystemNoticeBlock } from './blocks'
 import { compareByKey, messageSortAt, ms } from './ordering'
 import type {
@@ -454,5 +454,19 @@ export function combine(
           ]
         : []
 
-  return [...regionA, ...workingItems, ...regionB, ...regionC]
+  return [...regionA, ...workingItems, ...regionB, ...regionC, ...heldItems(session)]
+}
+
+/**
+ * The held-messages line: one header and one entry per held item, oldest first, below everything the
+ * agent has accepted (its timeline and queued sends), so both apps place it identically.
+ */
+function heldItems(session: CombineSession): RenderItem[] {
+  const awaiting = session.awaitingCapacity
+  const label = awaitingCapacityLine(awaiting)
+  if (!awaiting || !label) return []
+  return [
+    { kind: 'held', id: '__held_capacity__', label, awaiting },
+    ...awaiting.items.map((item): RenderItem => ({ kind: 'held-item', id: `held:${item.id}`, item })),
+  ]
 }
