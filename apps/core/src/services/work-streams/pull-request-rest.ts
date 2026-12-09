@@ -3,6 +3,7 @@ import { effectiveCompletionMode, type WorkflowRun } from '@ficus/shared'
 import { workStreamFlowRuns, workStreams } from '../../db'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import type { DbHandle } from './waits'
+import { settledPrimaryKey } from '../workflows/delivery-passes'
 
 /**
  * A completion-ready stream that waits only for its pull request (docs/wiki/workflows.md, "Pause,
@@ -19,9 +20,9 @@ export const PULL_REQUEST_DELIVERY_MODES = ['reviewed-merge', 'auto-merge', 'pr-
 
 /**
  * Whether a flow rests on its pull request: activated, completion-ready under a pull request
- * delivery mode, with a delivery pull request bound whose delivery events reach the stream. A stream
- * without the binding or the subscription still has work (open the pull request) or would never
- * hear about it, so it does not rest here. Pure.
+ * delivery mode, with a delivery pull request bound whose delivery events reach the stream and that
+ * no earlier pass settled. A stream without the binding or the subscription still has work (open the
+ * pull request) or would never hear about it, so it does not rest here. Pure.
  */
 export function restsOnPullRequest(
   run: { activated: boolean; state: WorkflowRun } | undefined,
@@ -31,6 +32,10 @@ export function restsOnPullRequest(
   const mode = effectiveCompletionMode(run.state.definition.completion.mode, metadata)
   if (!(PULL_REQUEST_DELIVERY_MODES as readonly string[]).includes(mode)) return false
   if (!codeHostingRegistry.resolve(metadata)?.reference.changeRequest) return false
+  // A reopened stream still bound to the pull request an earlier pass settled has nothing to rest
+  // on: the server never finishes a pass on it, so it stays admitted until the binding moves to the
+  // pass's own pull request (delivery-passes.ts).
+  if (settledPrimaryKey(run.state, metadata)) return false
   return codeHostingRegistry
     .subscriptions(run.state.definition, metadata)
     .some((subscription) => codeHostingRegistry.isDeliveryEvent(subscription))

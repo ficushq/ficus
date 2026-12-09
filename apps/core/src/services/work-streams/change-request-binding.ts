@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm'
-import { db, squads, workStreams, type DbTx } from '../../db'
+import { db, squads, workStreamFlowRuns, workStreams, type DbTx } from '../../db'
+import { changeRequestKey, settledDeliveryKeys } from '../workflows/delivery-passes'
 
 /** Canonical shape, shared with query-only future-subscription planning. No metadata is persisted here. */
 export function changeRequestBindingMetadata(
@@ -35,13 +36,18 @@ export function changeRequestBindingMetadata(
  * codebase's squad-before-stream order, and never overwrites an existing binding: a manual
  * binding written concurrently always wins over the resolution. `stillMatches` re-checks, under
  * the lock, that the stream metadata still identifies this pull request.
+ *
+ * `replaceSettled` is the one exception: a bound pull request that the flow run records as settled
+ * by an earlier pass (a reopened stream, delivery-passes.ts) is replaced, because it can never
+ * deliver this pass. Checked under the lock, so a binding someone changed meanwhile is kept.
  */
 export async function recordChangeRequestBinding(
   streamId: string,
   reference: { integration: string; repository: string; connectionId?: string },
   chosen: { number: number; url?: string },
   stillMatches?: (metadata: unknown) => boolean,
-  admit?: (tx: DbTx) => Promise<boolean>
+  admit?: (tx: DbTx) => Promise<boolean>,
+  options: { replaceSettled?: boolean } = {}
 ): Promise<boolean> {
   const changed = await db.transaction(async (tx) => {
     if (admit && !(await admit(tx))) return false
@@ -58,7 +64,9 @@ export async function recordChangeRequestBinding(
     const codeHost = (record.codeHost ?? {}) as Record<string, unknown>
     const existing = codeHost.changeRequest as { number?: number } | undefined
     // Re-resolving what is already bound, or losing a race to a manual binding, changes nothing.
-    if (existing?.number != null) return existing.number === chosen.number
+    if (existing?.number != null && existing.number === chosen.number) return true
+    if (existing?.number != null && !(options.replaceSettled && (await boundSettled(tx, streamId, codeHost, existing))))
+      return false
     if (stillMatches && !stillMatches(locked.metadata)) return false
     await tx
       .update(workStreams)
@@ -114,4 +122,22 @@ export async function changeRequestBranchWarning(
   } catch {
     return undefined
   }
+}
+
+/** Whether the bound pull request is one the flow run records as settled by an earlier pass. */
+async function boundSettled(
+  tx: DbTx,
+  streamId: string,
+  codeHost: Record<string, unknown>,
+  existing: { number?: number }
+) {
+  if (typeof codeHost.integration !== 'string' || typeof codeHost.repository !== 'string' || existing.number == null)
+    return false
+  const [run] = await tx
+    .select({ state: workStreamFlowRuns.state })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, streamId))
+  if (!run) return false
+  const key = changeRequestKey({ integration: codeHost.integration, repository: codeHost.repository }, existing.number)
+  return settledDeliveryKeys(run.state).has(key)
 }

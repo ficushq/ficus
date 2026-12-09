@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm'
 import {
   effectiveCompletionMode,
   workStreamLabel,
@@ -14,6 +14,7 @@ import {
   agents,
   db,
   inbox,
+  mergeFinishRetries,
   squads,
   users,
   workflowBindings,
@@ -38,6 +39,7 @@ import {
 } from '../work-streams/waits'
 import { WorkflowError } from './catalog'
 import { currentMergeApproval } from './merge-review'
+import { settledPrimaryKey } from './delivery-passes'
 import {
   classifyDeliveryPresentation,
   deliveryEventsForReference,
@@ -112,10 +114,11 @@ export function observedDeliveryEnd(evidence: Evidence): 'merged' | 'closed' | u
   const reference = codeHostingRegistry.resolve(metadata)?.reference
   if (!mode || !reference?.changeRequest) return undefined
   const view = deliveryView(metadata)
-  // A pull request an earlier pass already merged or closed delivered that pass. After a reopen it
-  // stays bound and merged, so it would verify; only a delivery of this pass may finish it.
-  const settled = new Set((state.settledDeliveries ?? []).map((entry) => entry.key))
-  if (view.pullRequests.some((pullRequest) => settled.has(pullRequest.key))) return undefined
+  // A primary pull request an earlier pass already merged or closed delivered that pass. After a
+  // reopen it stays bound and merged, so it would verify; only a delivery of this pass may finish it.
+  // Another designated pull request an earlier pass merged (a docs pull request, say) stays merged
+  // and counts as merged: what this pass delivers is decided by the primary one.
+  if (settledPrimaryKey(state, metadata)) return undefined
   if (mode === 'pr-review') {
     const primary = view.pullRequests.find((pullRequest) => pullRequest.primary)
     if (primary && primary.state !== 'open') return primary.state
@@ -613,7 +616,7 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
   if (run.version !== evidence.version || !serverFinishMode(run.state, stream.metadata)) return 'not-applicable'
   const end = observedDeliveryEnd(evidence)
   if (!end) {
-    clearRetry(workStreamId)
+    await clearRetry(workStreamId)
     return 'not-merged'
   }
 
@@ -624,7 +627,7 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
   const cutoff = await decisionCutoff(db, workStreamId, evidence)
   const decided = await decidedHolds(db, workStreamId, cutoff)
   if (decided.length) {
-    clearRetry(workStreamId)
+    await clearRetry(workStreamId)
     return handOver(stream, run, decided)
   }
   if (await refusalAlreadySent(await mergeRefusalKey(workStreamId, run.version))) return 'refused'
@@ -640,16 +643,16 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
     })
   } catch (error) {
     if (error instanceof MergeHeldError) {
-      clearRetry(workStreamId)
+      await clearRetry(workStreamId)
       return reportHeld(stream, run, error.holds)
     }
     if (error instanceof MergeDecidedError) {
-      clearRetry(workStreamId)
+      await clearRetry(workStreamId)
       return handOver(stream, run, error.decided)
     }
     const { FINISH_REFUSED, FINISH_UNVERIFIED, FINISH_STACK_HELD } = await import('./execution')
     if (error instanceof WorkflowError && error.code === FINISH_REFUSED) {
-      clearRetry(workStreamId)
+      await clearRetry(workStreamId)
       // Verification records the live state it read, so the key is taken from what it left: the next
       // pass then finds this refusal and does not ask the code host again until something new arrives.
       await sendRefusal(stream, run, end, error.message, await mergeRefusalKey(workStreamId, run.version))
@@ -666,19 +669,19 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
       .from(workStreamFlowRuns)
       .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
     if (!now || !['active', 'queued'].includes(now.status) || now.pause || current?.version !== run.version) {
-      clearRetry(workStreamId)
+      await clearRetry(workStreamId)
       return 'not-applicable'
     }
     const reason = error instanceof Error ? error.message : String(error)
     const code = error instanceof WorkflowError ? error.code : undefined
     log.info('Server merge finish deferred', { workStreamId, reason })
-    const attempt = recordRetry(workStreamId)
+    const attempt = await recordRetry(workStreamId, run.version)
     // A stacked dependency is an expected wait that its own finish ends; doubt about the merge is not.
     if (code !== FINISH_STACK_HELD && attempt.escalate)
       await reportUnverified(stream, run, reason, code === FINISH_UNVERIFIED)
     return 'retry'
   }
-  clearRetry(workStreamId)
+  await clearRetry(workStreamId)
   const done = settled ?? { closed: [], questions: [] }
   for (const question of done.questions)
     eventEmitter.emit('agent-question.dismissed', {
@@ -789,12 +792,19 @@ async function candidateIds(ids?: string[]) {
  */
 export async function reconcileMergeFinishes(ids?: string[], options: { ignoreBackoff?: boolean } = {}) {
   const candidates = await candidateIds(ids)
+  // The backoff is kept only for streams that are still candidates and still observed merged.
+  await dropRetries(ids, candidates)
   if (!candidates.length) return
   const evidence = await loadDeliveryEvidence(db, candidates)
-  for (const entry of evidence) {
-    if (!observedDeliveryEnd(entry)) continue
+  const merged = evidence.filter((entry) => observedDeliveryEnd(entry))
+  await dropRetries(
+    evidence.map((entry) => entry.id),
+    merged.map((entry) => entry.id)
+  )
+  const waiting = options.ignoreBackoff ? new Set<string>() : await backingOff(merged)
+  for (const entry of merged) {
     // A stream whose last attempt was deferred waits out its backoff: no code-host call every pass.
-    if (!options.ignoreBackoff && backingOff(entry.id)) continue
+    if (waiting.has(entry.id)) continue
     try {
       await finishOnVerifiedMerge(entry.id)
     } catch (error) {
@@ -902,35 +912,84 @@ export function initMergeFinishHandlers() {
 export function resetMergeFinishHandlersForTest() {
   for (const off of unsubscribes.splice(0)) off()
   initialized = false
-  retries.clear()
 }
 
 /**
  * Deferred finishes back off: 15 seconds after the first, doubling to at most 30 minutes, so a
  * stream whose code host cannot confirm the merge is not asked about on every reconciler pass. The
- * schedule lives in this process; a restart retries once at once and backs off again from there.
- * After ESCALATE_AFTER consecutive deferrals the owner is told once per flow version.
+ * schedule is stored (`merge_finish_retries`), so a worker restart neither retries at once nor
+ * resets the count, and it counts one flow version: a new version starts again. After
+ * ESCALATE_AFTER consecutive deferrals the owner is told once per flow version. Rows go when the
+ * stream finishes, leaves candidacy or is no longer observed merged, and with the stream itself.
  */
 const BACKOFF_BASE_MS = 15_000
 const BACKOFF_MAX_MS = 30 * 60_000
 export const ESCALATE_AFTER = 6
-const retries = new Map<string, { failures: number; nextAt: number }>()
 let clock = () => Date.now()
 
-function recordRetry(workStreamId: string) {
-  const failures = (retries.get(workStreamId)?.failures ?? 0) + 1
+async function recordRetry(workStreamId: string, flowVersion: number) {
+  const [row] = await db
+    .insert(mergeFinishRetries)
+    .values({ workStreamId, flowVersion, failures: 1, nextAt: new Date(clock() + BACKOFF_BASE_MS) })
+    .onConflictDoUpdate({
+      target: mergeFinishRetries.workStreamId,
+      set: {
+        failures: sql`case when ${mergeFinishRetries.flowVersion} = ${flowVersion} then ${mergeFinishRetries.failures} + 1 else 1 end`,
+        flowVersion,
+        updatedAt: new Date(),
+      },
+    })
+    .returning({ failures: mergeFinishRetries.failures })
+  const failures = row?.failures ?? 1
   const delay = Math.min(BACKOFF_BASE_MS * 2 ** (failures - 1), BACKOFF_MAX_MS)
-  retries.set(workStreamId, { failures, nextAt: clock() + delay })
+  await db
+    .update(mergeFinishRetries)
+    .set({ nextAt: new Date(clock() + delay) })
+    .where(eq(mergeFinishRetries.workStreamId, workStreamId))
   return { failures, escalate: failures >= ESCALATE_AFTER }
 }
 
-function clearRetry(workStreamId: string) {
-  retries.delete(workStreamId)
+async function clearRetry(workStreamId: string) {
+  await db.delete(mergeFinishRetries).where(eq(mergeFinishRetries.workStreamId, workStreamId))
 }
 
-function backingOff(workStreamId: string) {
-  const entry = retries.get(workStreamId)
-  return !!entry && clock() < entry.nextAt
+/** Drop the backoff of streams in `scope` (every stream when undefined) that are not in `keep`. */
+async function dropRetries(scope: string[] | undefined, keep: string[]) {
+  if (scope && !scope.length) return
+  await db
+    .delete(mergeFinishRetries)
+    .where(
+      and(
+        scope ? inArray(mergeFinishRetries.workStreamId, scope) : undefined,
+        keep.length ? notInArray(mergeFinishRetries.workStreamId, keep) : undefined
+      )
+    )
+}
+
+/** The streams among these whose backoff for their current flow version has not run out. */
+async function backingOff(entries: Array<{ id: string; version: number }>) {
+  if (!entries.length) return new Set<string>()
+  const rows = await db
+    .select()
+    .from(mergeFinishRetries)
+    .where(
+      inArray(
+        mergeFinishRetries.workStreamId,
+        entries.map((entry) => entry.id)
+      )
+    )
+  const versions = new Map(entries.map((entry) => [entry.id, entry.version]))
+  return new Set(
+    rows
+      .filter((row) => row.flowVersion === versions.get(row.workStreamId) && clock() < row.nextAt.getTime())
+      .map((row) => row.workStreamId)
+  )
+}
+
+/** The stored backoff of one stream, for tests. */
+export async function mergeFinishRetryForTest(workStreamId: string) {
+  const [row] = await db.select().from(mergeFinishRetries).where(eq(mergeFinishRetries.workStreamId, workStreamId))
+  return row
 }
 
 /** Tests move the backoff clock instead of waiting. */

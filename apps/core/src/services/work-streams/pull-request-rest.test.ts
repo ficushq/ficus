@@ -22,6 +22,8 @@ import { advanceFlow, attachFlow, dispatchFlow, getFlow, isCurrentFlowMessage } 
 import { finishOnVerifiedMerge } from '../workflows/merge-finish'
 import { promoteEligibleQueuedStreams, runAdmissionReconcilerOnce, runSquadAdmissionMaintenance } from './admission'
 import { recordInboxArrival } from './arrivals'
+import { recordChangeRequestBinding } from './change-request-binding'
+import { restsOnPullRequest } from './pull-request-rest'
 import { computeWorkStreamCapacity } from './capacity'
 import { deliverStackNoticesForDependency, reconcileStackedStreams, recordDependencyHead } from './dependency-stacking'
 
@@ -150,12 +152,21 @@ async function waitingForPullRequest(
           ? {}
           : { delivery: { pullRequests: { [primaryKey]: { state: 'open', at: new Date().toISOString() } } } }),
       },
-      lastAdmittedAt: options.fresh ? new Date() : minutesAgo(GRACE + 5),
     })
+    .where(eq(workStreams.id, id))
+  await idleFor(id, options.fresh)
+  return id
+}
+
+/** The crew idle and (unless `fresh`) everything that would restart the grace older than the grace. */
+async function idleFor(id: string, fresh?: boolean) {
+  await db
+    .update(workStreams)
+    .set({ lastAdmittedAt: fresh ? new Date() : minutesAgo(GRACE + 5) })
     .where(eq(workStreams.id, id))
   await db
     .update(workStreamFlowRuns)
-    .set({ updatedAt: options.fresh ? new Date() : minutesAgo(GRACE + 5) })
+    .set({ updatedAt: fresh ? new Date() : minutesAgo(GRACE + 5) })
     .where(eq(workStreamFlowRuns.workStreamId, id))
   // The crew received its step assignments (the mocked turns never accept them).
   const crew = await db
@@ -174,7 +185,6 @@ async function waitingForPullRequest(
         isNull(inbox.deliveredAt)
       )
     )
-  return id
 }
 
 async function deliveryAgent(id: string) {
@@ -296,6 +306,44 @@ describe('a completion-ready stream waiting only for its pull request', () => {
     await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
     await promoteEligibleQueuedStreams(squadId)
     expect(await statusOf(id)).toBe('active')
+  })
+
+  test('a reopened stream still bound to the pull request its earlier pass settled does not rest; rebound, it rests on the new one', async () => {
+    const id = await waitingForPullRequest()
+    await db
+      .update(workStreams)
+      .set({
+        metadata: sql`jsonb_set(${workStreams.metadata}, ${`{delivery,pullRequests,${primaryKey},state}`}::text[], '"merged"')`,
+      })
+      .where(eq(workStreams.id, id))
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    await (await WorkStream.mustFind(id)).reopen()
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+    await advance(id, 'completed')
+    await advance(id, 'approved')
+    await idleFor(id)
+    const run = (await getFlow(id))!
+    expect(run.state.settledDeliveries).toEqual([expect.objectContaining({ key: primaryKey })])
+    // Nothing would finish it on PR 42, so it stays admitted where its participant can act.
+    expect(restsOnPullRequest(run, (await WorkStream.mustFind(id)).metadata)).toBe(false)
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('active')
+
+    // The next pass's pull request takes the binding, and the stream rests on it.
+    expect(
+      await recordChangeRequestBinding(
+        id,
+        { integration: 'github', repository: 'example/repo' },
+        { number: 43 },
+        undefined,
+        undefined,
+        { replaceSettled: true }
+      )
+    ).toBe(true)
+    expect(restsOnPullRequest(run, (await WorkStream.mustFind(id)).metadata)).toBe(true)
+    await idleFor(id)
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('queued')
   })
 
   test('a paused stream is left to its pause', async () => {

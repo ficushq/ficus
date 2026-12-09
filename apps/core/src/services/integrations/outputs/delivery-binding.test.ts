@@ -18,7 +18,11 @@ import {
   integrationConnectionAssignments,
 } from '../../../db'
 import { Agent } from '../../../entities/Agent'
-import { attachFlow, dispatchFlow } from '../../workflows/execution'
+import { advanceFlow, attachFlow, dispatchFlow, getFlow } from '../../workflows/execution'
+import { finishOnVerifiedMerge } from '../../workflows/merge-finish'
+import { WorkStream } from '../../../entities/WorkStream'
+import * as githubApi from '../../github/api-client'
+import * as githubConnection from '../github/resolve-connection'
 import type { VerifiedIngressEvent } from '../types'
 import type { IntegrationOutputAuthority } from './types'
 import { publishIntegrationOutputs } from './runtime'
@@ -256,7 +260,7 @@ describe('pull-request head identity', () => {
         { ...metadata, codeHost: { integration: 'github', repository, changeRequest: { number: 9 } } },
         head
       )
-    ).toEqual({ kind: 'bound', number: 9 })
+    ).toMatchObject({ kind: 'bound', number: 9 })
     // The legacy github shape resolves too, so it can bind (canonically) like finish does.
     expect(matchStreamBranch({ git: metadata.git, github: { repo: repository } }, head).kind).toBe('unbound')
   })
@@ -310,6 +314,62 @@ describe('binding a delivery pull request when it is observed', () => {
     await publish(opened(pull(105, { head: 'work/manual' })))
     expect(await changeRequest(id)).toEqual({ number: 104, url: `https://github.com/${repository}/pull/104` })
     expect(await routed(id)).toEqual([])
+  })
+
+  test('a reopened stream moves from the pull request its earlier pass merged to the new one, and the server finishes it', async () => {
+    const branch = 'work/reopened'
+    const merged = () => ({
+      merged: true,
+      state: 'closed',
+      base: { ref: 'main' },
+      head: { ref: branch, sha: 'a'.repeat(40) },
+      merged_at: new Date().toISOString(),
+    })
+    const api = spyOn(githubApi, 'githubApiGet').mockImplementation(((path: string) =>
+      Promise.resolve(path.includes('/pulls/') ? merged() : null)) as never)
+    const account = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
+    try {
+      const id = await create(branch)
+      const complete = async () => {
+        const run = (await getFlow(id))!
+        await advanceFlow(
+          id,
+          {
+            expectedVersion: run.version,
+            attemptId: run.state.activeAttemptId!,
+            action: 'complete',
+            outcome: 'completed',
+            evidence: 'Verified result',
+          },
+          randomUUID(),
+          { type: 'legacy' }
+        )
+      }
+      await complete()
+      // The first pass binds PR 120 when it opens and finishes on the server when it merges.
+      await publish(opened(pull(120, { head: branch })))
+      await publish(opened(pull(120, { head: branch, state: 'closed', merged: true }), 'closed'))
+      await finishOnVerifiedMerge(id)
+      expect((await WorkStream.mustFind(id)).status).toBe('done')
+      // Reopened, the stream stays bound to PR 120 until the next pass opens its own pull request.
+      await (await WorkStream.mustFind(id)).reopen()
+      await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+      await complete()
+      expect(((await changeRequest(id)) as { number: number }).number).toBe(120)
+      // A late event for the settled pull request never binds it again.
+      await publish(reviewed(pull(120, { head: branch, state: 'closed', merged: true })))
+      expect(((await changeRequest(id)) as { number: number }).number).toBe(120)
+      await publish(opened(pull(121, { head: branch })))
+      expect(await changeRequest(id)).toEqual({ number: 121, url: `https://github.com/${repository}/pull/121` })
+      expect(await finishOnVerifiedMerge(id)).toBe('not-merged')
+      await publish(opened(pull(121, { head: branch, state: 'closed', merged: true }), 'closed'))
+      await finishOnVerifiedMerge(id)
+      expect((await WorkStream.mustFind(id)).status).toBe('done')
+      expect(api.mock.calls.some(([path]) => String(path).endsWith('/pulls/121'))).toBe(true)
+    } finally {
+      api.mockRestore()
+      account.mockRestore()
+    }
   })
 
   test('fork heads, wrong bases, other repositories, closed-unmerged, and non-PR flows never bind', async () => {

@@ -161,6 +161,8 @@ export const githubCodeHostingAdapter: CodeHostingAdapter = {
       state: string
       base: { ref: string }
       head: { ref: string; sha?: string }
+      merged_at?: string | null
+      closed_at?: string | null
     }>(`/repos/${reference.repository}/pulls/${reference.changeRequest.number}`, squadId, reference.connectionId, {
       distinguishUnavailable: options.distinguishUnavailable === true,
     })
@@ -171,6 +173,8 @@ export const githubCodeHostingAdapter: CodeHostingAdapter = {
           headBranch: pr.head.ref,
           baseBranch: pr.base.ref,
           ...(pr.head.sha ? { headSha: pr.head.sha } : {}),
+          ...(typeof pr.merged_at === 'string' ? { mergedAt: pr.merged_at } : {}),
+          ...(typeof pr.closed_at === 'string' ? { closedAt: pr.closed_at } : {}),
         }
       : null
   },

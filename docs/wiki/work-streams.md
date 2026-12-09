@@ -332,13 +332,16 @@ identity. The event that bound it is routed to the stream, and earlier events fo
 request that arrived before the binding (for example a comment delivered ahead of the opened
 event) are routed then, so review feedback is not lost. The same policy as finish applies:
 fork heads, wrong bases, other repositories, and closed-unmerged pull requests never bind; an
-existing (including manual) binding is never overwritten; only streams the event's connection
+existing (including manual) binding is never overwritten, except one an earlier pass of a reopened
+stream settled (merged or closed before the reopen), which moves to the new pull request its next
+pass opens from the branch (a settled pull request never binds again); only streams the event's connection
 is authorized for are considered, so one squad never binds another squad's stream; and when
 more than one stream claims the branch nothing is bound and finish-time resolution decides.
 Issue comments and CI runs do not carry the head branch, so they cannot bind on their own.
 
 **Resolving the primary delivery PR at finish.** When `ficus workstream finish` runs for a
-`reviewed-merge`/`auto-merge` stream whose `codeHost.changeRequest` is not set, it asks the code
+`reviewed-merge`/`auto-merge` stream whose `codeHost.changeRequest` is not set (or is a pull
+request an earlier pass of a reopened stream settled, which is then left out of the answer), it asks the code
 host which pull request the stream's branch (`metadata.git.branch`) carries — one
 owner-namespace scoped lookup (`GET /repos/{repo}/pulls?head={owner}:{branch}&state=all`),
 which by construction never matches fork pull requests. Exactly one usable pull request is
