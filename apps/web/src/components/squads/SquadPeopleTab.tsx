@@ -13,6 +13,7 @@ import {
 import { queries } from '../../queryOptions'
 import { SegmentedControl } from '../SegmentedControl'
 import { formatRelativeTime } from '../WorkStreamDetailModal'
+import { formatSummaryAge, GENERATED_SUMMARY_TITLE } from '../WorkStreamSummary'
 import { timelineRowText } from './squadPeopleView'
 
 const WINDOW_LABELS: Record<SquadPeopleWindow, string> = { '24h': '24h', '7d': '7 days', '30d': '30 days' }
@@ -81,9 +82,18 @@ function PersonCard({
         </div>
       </div>
       {person.summary ? (
-        <p className="mt-3 text-sm text-primary" data-testid="squad-person-summary">
-          {person.summary.text}
-        </p>
+        <div className="mt-3">
+          <p className="text-sm text-primary" data-testid="squad-person-summary" title={GENERATED_SUMMARY_TITLE}>
+            {person.summary.text}
+          </p>
+          {/* Same age line as the work stream summaries, from when this summary was written. */}
+          <p className="mt-1 text-xs text-muted" data-testid="squad-person-summary-updated">
+            Generated summary ·{' '}
+            <time dateTime={person.summary.generatedAt} title={new Date(person.summary.generatedAt).toLocaleString()}>
+              updated {formatSummaryAge(person.summary.generatedAt)}
+            </time>
+          </p>
+        </div>
       ) : (
         <p className="mt-3 text-xs text-muted" data-testid="squad-person-summary-missing">
           {summariesEnabled

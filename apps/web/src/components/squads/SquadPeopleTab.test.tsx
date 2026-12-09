@@ -90,7 +90,7 @@ async function render(options: { summariesEnabled?: boolean; failRefetch?: boole
       </MemoryRouter>
     )
   )
-  return { container, client, requested }
+  return { container, client, requested, seeded }
 }
 
 describe('SquadPeopleTab', () => {
@@ -99,7 +99,7 @@ describe('SquadPeopleTab', () => {
   })
 
   test('shows each card with its summary and chips, defaulting to 7 days, timeline on demand', async () => {
-    const { container } = await render()
+    const { container, seeded } = await render()
     const checked = container.querySelector('[role="radio"][aria-checked="true"]')
     expect(checked?.textContent).toBe('7 days')
     expect(container.textContent).toContain('Alice Moss')
@@ -107,6 +107,11 @@ describe('SquadPeopleTab', () => {
     expect(container.querySelector('[data-testid="squad-person-summary"]')?.textContent).toBe(
       'They are shaping a bulletin board for each farm yard.'
     )
+    // The age comes from when the summary was written (3 minutes ago), not the person's last action (5).
+    const updated = container.querySelector('[data-testid="squad-person-summary-updated"]')
+    expect(updated?.textContent).toBe('Generated summary · updated 3 min ago')
+    expect(updated?.querySelector('time')?.getAttribute('dateTime')).toBe(seeded.people[0].summary!.generatedAt)
+    expect(container.textContent).toContain('Active 5m ago')
     expect(container.textContent).toContain('12 chats')
     expect(container.textContent).toContain('1 started')
     expect(container.textContent).not.toContain('0 reviews')

@@ -1,6 +1,6 @@
 # Squad People
 
-Each squad has a **People** tab (`/squads/<slug>/people`) with one card per person who was active in the squad in the selected window: their initials, name, last active time, a short summary of what they are working on, count chips (chats, answers, reviews, started) and an expandable timeline of what they did. The window toggle offers **24h**, **7 days** and **30 days**, defaulting to 7 days; the timeline, chips and summary all follow it.
+Each squad has a **People** tab (`/squads/<slug>/people`) with one card per person who was active in the squad in the selected window: their initials, name, last active time, a short summary of what they are working on (with "Generated summary · updated …" from the summary's own generation time, the same age line as [work stream summaries](work-stream-summaries.md)), count chips (chats, answers, reviews, started) and an expandable timeline of what they did. The window toggle offers **24h**, **7 days** and **30 days**, defaulting to 7 days; the timeline, chips and summary all follow it.
 
 Everything is per (squad, person). A person active in three squads has three separate views, and a squad's view never contains anything from another squad.
 
