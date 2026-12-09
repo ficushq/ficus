@@ -56,7 +56,7 @@ describe('GET /api/device/home', () => {
 
   test('answers with exactly what the separate routes answer, in one response', async () => {
     const after = since()
-    const response = await get(`/api/device/home?steps=1&finishedAfter=${encodeURIComponent(after)}&finishedLimit=7`)
+    const response = await get(`/api/device/home?finishedAfter=${encodeURIComponent(after)}&finishedLimit=7`)
     expect(response.status).toBe(200)
     const body = (await response.json()) as Record<string, unknown>
     const finishedPath = `/api/workstreams?statuses=done&limit=7&omitDescription=true&completedAfter=${encodeURIComponent(after)}`
@@ -88,8 +88,21 @@ describe('GET /api/device/home', () => {
     expect(body.pending).toEqual([])
   })
 
+  test('answers only the parts asked for', async () => {
+    const body = (await (await get('/api/device/home?parts=pending')).json()) as Record<string, unknown>
+    expect(Object.keys(body)).toEqual(['pending'])
+    expect(body.pending).toEqual(await (await get('/api/actions/pending')).json())
+    const two = (await (await get('/api/device/home?parts=presence,voice')).json()) as Record<string, unknown>
+    expect(Object.keys(two).sort()).toEqual(['presence', 'voice'])
+    // A caller without voice permission who asks only for voice is answered, with null.
+    const nobody = await createTestUser({ prefix })
+    const theirs = await get('/api/device/home?parts=voice', nobody.token)
+    expect(theirs.status).toBe(200)
+    expect(await theirs.json()).toEqual({ voice: null })
+  })
+
   test('refuses a malformed query', async () => {
-    for (const query of ['finishedAfter=yesterday', 'finishedLimit=0', 'finishedLimit=99', 'steps=yes'])
+    for (const query of ['finishedAfter=yesterday', 'finishedLimit=0', 'finishedLimit=99', 'parts=streams', 'parts='])
       expect((await get(`/api/device/home?${query}`)).status).toBe(400)
   })
 })
