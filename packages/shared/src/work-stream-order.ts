@@ -1,6 +1,7 @@
 import { selectWorkStreamPresentationState, type WorkStreamDeliveryPresentation } from './status-presentation'
 import { priorityRank } from './work-stream-priority'
 import type { WorkStreamDerivedState, WorkStreamPriority, WorkStreamStatus, WorkStreamWait } from './types'
+import type { WorkStreamCapacity } from './work-stream-capacity'
 
 export interface CanonicalWorkStreamOrderInput {
   pause?: unknown
@@ -20,6 +21,8 @@ export interface CanonicalWorkStreamOrderInput {
   effectivePriority?: WorkStreamPriority
   queuePosition?: number
   waitingOnDependencies?: boolean
+  /** Server-derived; when present it decides whether a parked stream is in line for capacity. */
+  capacity?: Pick<WorkStreamCapacity, 'state'>
   createdAt: Date | string
   completedAt?: Date | string | null
   updatedAt?: Date | string
@@ -107,6 +110,8 @@ function activeUrgency(item: CanonicalWorkStreamOrderInput): number {
 function queuedHasWait(item: CanonicalWorkStreamOrderInput): boolean {
   if (item.pause || item.derivedState === 'paused' || item.delivery) return true
   if (item.waitingOnDependencies === true) return true
+  // The server applies admission's own rule (a wait on one branch does not hold the others).
+  if (item.capacity) return item.capacity.state !== 'waiting_for_capacity'
   if (item.openWaits !== undefined) return item.openWaits.some((wait) => wait.closedAt === null)
   return item.derivedState !== undefined && WAIT_DERIVED_STATES.has(item.derivedState)
 }

@@ -1,6 +1,6 @@
 {
-  "id": "061e8db0-544a-4b44-acbe-e7992cc0d3f3",
-  "prevId": "51e20749-b01c-4dea-aaeb-27789de871dd",
+  "id": "3d30ea14-7dbc-497a-bfbb-6501f3cc5ae9",
+  "prevId": "43caebd6-d9e6-4282-93d9-3fac934cf01c",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -804,28 +804,6 @@
           "isUnique": false,
           "where": "\"agent_questions\".\"answer_delivery_status\" IN ('pending', 'delivering')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_agent_questions_squad_decided": {
-          "name": "idx_agent_questions_squad_decided",
-          "columns": [
-            {
-              "expression": "squad_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "COALESCE(\"answered_at\", \"dismissed_at\" AT TIME ZONE 'UTC')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"agent_questions\".\"answered_by_user_id\" IS NOT NULL OR \"agent_questions\".\"dismissed_by_user_id\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -23429,6 +23407,207 @@
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.work_stream_arrivals": {
+      "name": "work_stream_arrivals",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "work_stream_id": {
+          "name": "work_stream_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "varchar(40)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "varchar(20)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "inbox_message_id": {
+          "name": "inbox_message_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "integration_delivery_id": {
+          "name": "integration_delivery_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "flow_request_id": {
+          "name": "flow_request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "question_id": {
+          "name": "question_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recipient_agent_id": {
+          "name": "recipient_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempt_id": {
+          "name": "attempt_id",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wants_capacity": {
+          "name": "wants_capacity",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "varchar(20)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "arrived_at": {
+          "name": "arrived_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "idx_work_stream_arrivals_pending": {
+          "name": "idx_work_stream_arrivals_pending",
+          "columns": [
+            {
+              "expression": "work_stream_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "arrived_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"work_stream_arrivals\".\"state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_work_stream_arrivals_recipient_pending": {
+          "name": "idx_work_stream_arrivals_recipient_pending",
+          "columns": [
+            {
+              "expression": "recipient_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "arrived_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"work_stream_arrivals\".\"state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "work_stream_arrivals_inbox_message_id_inbox_id_fk": {
+          "name": "work_stream_arrivals_inbox_message_id_inbox_id_fk",
+          "tableFrom": "work_stream_arrivals",
+          "tableTo": "inbox",
+          "columnsFrom": [
+            "inbox_message_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "work_stream_arrivals_integration_delivery_id_integration_output_deliveries_id_fk": {
+          "name": "work_stream_arrivals_integration_delivery_id_integration_output_deliveries_id_fk",
+          "tableFrom": "work_stream_arrivals",
+          "tableTo": "integration_output_deliveries",
+          "columnsFrom": [
+            "integration_delivery_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "uq_work_stream_arrivals_inbox": {
+          "name": "uq_work_stream_arrivals_inbox",
+          "nullsNotDistinct": false,
+          "columns": [
+            "inbox_message_id"
+          ]
+        },
+        "uq_work_stream_arrivals_delivery": {
+          "name": "uq_work_stream_arrivals_delivery",
+          "nullsNotDistinct": false,
+          "columns": [
+            "integration_delivery_id"
+          ]
+        },
+        "uq_work_stream_arrivals_flow_request": {
+          "name": "uq_work_stream_arrivals_flow_request",
+          "nullsNotDistinct": false,
+          "columns": [
+            "work_stream_id",
+            "flow_request_id"
+          ]
+        }
+      },
       "policies": {},
       "checkConstraints": {},
       "isRLSEnabled": false

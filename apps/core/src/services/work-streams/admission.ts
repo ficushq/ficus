@@ -797,6 +797,10 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
       log.warn(`Admission reconciler failed for squad ${squadId}:`, err)
     }
   }
+  // Persist what delivered or superseded referents already say about pending arrivals, and tell
+  // open chats. Reads filter live, so this is bookkeeping, never what decides a held item.
+  const { settleArrivalsAndAnnounce } = await import('./arrivals')
+  await settleArrivalsAndAnnounce()
   try {
     const { reconcileStackedStreams } = await import('./dependency-stacking')
     await reconcileStackedStreams()

@@ -415,6 +415,14 @@ export const agentsRouter = new Hono()
     // Never expose another agent's queue entries, claim IDs, rank or capacity.
     return c.json(waits.map(({ waiterId, poolKey, queuedAt }) => ({ waiterId, poolKey, queuedAt })))
   })
+  // The held-messages line of the agent's chat: what was recorded for it while its work stream is
+  // parked. Same read permission as the conversation, which shows these items once delivered.
+  .get('/:id/awaiting-capacity', requireAgentReadPermission, async (c) => {
+    const agent = await Agent.find(c.req.param('id'))
+    if (!agent) return c.json({ error: 'Agent not found' }, 404)
+    const { awaitingCapacityForAgent } = await import('../services/work-streams/arrivals')
+    return c.json({ awaitingCapacity: await awaitingCapacityForAgent(agent.id) })
+  })
   .get('/:id/slot-holds', requireAgentReadPermission, async (c) => {
     const agent = await Agent.find(c.req.param('id'))
     if (!agent) return c.json({ error: 'Agent not found' }, 404)

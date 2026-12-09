@@ -6,7 +6,7 @@ import { Hono } from 'hono'
 import { eq, inArray, like } from 'drizzle-orm'
 import { workflowDefinitionSchema, type WorkflowDefinition } from '@ficus/shared'
 import { brief } from '@ficus/shared/test-fixtures/workflow-review'
-import { db, agents, agentTypes, inbox, squads, workStreams } from '../db'
+import { db, agents, agentTypes, inbox, squads, workStreamArrivals, workStreams } from '../db'
 import { Agent } from '../entities/Agent'
 import { WorkStream } from '../entities/WorkStream'
 import { identityMiddleware } from '../middleware/identity'
@@ -256,6 +256,13 @@ for (const kind of Object.keys(decisions) as Array<keyof typeof decisions>) {
     expect(response.status).toBe(200)
     expect(await status(id)).toBe('queued')
     expect(await delivered(id, decisions[kind].next)).toBe(false)
+    // The arrivals ledger records the person's decision as handled: the server applied it.
+    const ledger = await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.workStreamId, id))
+    expect(ledger.filter((row) => row.kind === 'person-decision').at(-1)).toMatchObject({
+      origin: 'person',
+      state: 'handled',
+      wantsCapacity: false,
+    })
     await freeSlot()
     await promoteEligibleQueuedStreams(squadId)
     expect(await status(id)).toBe('active')

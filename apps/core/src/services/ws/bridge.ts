@@ -128,6 +128,10 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
     return { topic: 'squads' }
   }
 
+  // Collection topic only: an instance topic would reach older clients watching a stream. The squadId
+  // in the payload scopes delivery through the normal squad ACL.
+  if (event === 'workStreamArrivals.changed') return { topic: 'workStreamArrivals' }
+
   // --- Work Stream events ---
   if (event === 'workStream.deleted') {
     // Include squadId for squad-scoped subscriptions

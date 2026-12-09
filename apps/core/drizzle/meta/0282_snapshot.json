@@ -1,5 +1,5 @@
 {
-  "id": "51e20749-b01c-4dea-aaeb-27789de871dd",
+  "id": "43caebd6-d9e6-4282-93d9-3fac934cf01c",
   "prevId": "c3c82eeb-1e1f-4a1f-8b44-3112245250ea",
   "version": "7",
   "dialect": "postgresql",
@@ -16567,24 +16567,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "idx_recovery_decisions_user_created": {
-          "name": "idx_recovery_decisions_user_created",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"recovery_decisions\".\"user_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "recovery_decisions_recovery_id_recovery_episodes_id_fk": {
           "name": "recovery_decisions_recovery_id_recovery_episodes_id_fk",
@@ -20762,96 +20745,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.squad_person_summaries": {
-      "name": "squad_person_summaries",
-      "schema": "",
-      "columns": {
-        "squad_id": {
-          "name": "squad_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "window": {
-          "name": "window",
-          "type": "varchar(8)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "text": {
-          "name": "text",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "generated_at": {
-          "name": "generated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "through": {
-          "name": "through",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "squad_person_summaries_squad_id_squads_id_fk": {
-          "name": "squad_person_summaries_squad_id_squads_id_fk",
-          "tableFrom": "squad_person_summaries",
-          "tableTo": "squads",
-          "columnsFrom": [
-            "squad_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "squad_person_summaries_user_id_users_id_fk": {
-          "name": "squad_person_summaries_user_id_users_id_fk",
-          "tableFrom": "squad_person_summaries",
-          "tableTo": "users",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "squad_person_summaries_squad_id_user_id_window_pk": {
-          "name": "squad_person_summaries_squad_id_user_id_window_pk",
-          "columns": [
-            "squad_id",
-            "user_id",
-            "window"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "squad_person_summaries_window": {
-          "name": "squad_person_summaries_window",
-          "value": "\"squad_person_summaries\".\"window\" IN ('24h', '7d', '30d')"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.squad_presets": {
       "name": "squad_presets",
       "schema": "",
@@ -23411,6 +23304,207 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.work_stream_arrivals": {
+      "name": "work_stream_arrivals",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "work_stream_id": {
+          "name": "work_stream_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "kind": {
+          "name": "kind",
+          "type": "varchar(40)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "origin": {
+          "name": "origin",
+          "type": "varchar(20)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "inbox_message_id": {
+          "name": "inbox_message_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "integration_delivery_id": {
+          "name": "integration_delivery_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "flow_request_id": {
+          "name": "flow_request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "question_id": {
+          "name": "question_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recipient_agent_id": {
+          "name": "recipient_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempt_id": {
+          "name": "attempt_id",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wants_capacity": {
+          "name": "wants_capacity",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "state": {
+          "name": "state",
+          "type": "varchar(20)",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'pending'"
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "arrived_at": {
+          "name": "arrived_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "idx_work_stream_arrivals_pending": {
+          "name": "idx_work_stream_arrivals_pending",
+          "columns": [
+            {
+              "expression": "work_stream_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "arrived_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"work_stream_arrivals\".\"state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "idx_work_stream_arrivals_recipient_pending": {
+          "name": "idx_work_stream_arrivals_recipient_pending",
+          "columns": [
+            {
+              "expression": "recipient_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "arrived_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"work_stream_arrivals\".\"state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "work_stream_arrivals_inbox_message_id_inbox_id_fk": {
+          "name": "work_stream_arrivals_inbox_message_id_inbox_id_fk",
+          "tableFrom": "work_stream_arrivals",
+          "tableTo": "inbox",
+          "columnsFrom": [
+            "inbox_message_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "work_stream_arrivals_integration_delivery_id_integration_output_deliveries_id_fk": {
+          "name": "work_stream_arrivals_integration_delivery_id_integration_output_deliveries_id_fk",
+          "tableFrom": "work_stream_arrivals",
+          "tableTo": "integration_output_deliveries",
+          "columnsFrom": [
+            "integration_delivery_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "uq_work_stream_arrivals_inbox": {
+          "name": "uq_work_stream_arrivals_inbox",
+          "nullsNotDistinct": false,
+          "columns": [
+            "inbox_message_id"
+          ]
+        },
+        "uq_work_stream_arrivals_delivery": {
+          "name": "uq_work_stream_arrivals_delivery",
+          "nullsNotDistinct": false,
+          "columns": [
+            "integration_delivery_id"
+          ]
+        },
+        "uq_work_stream_arrivals_flow_request": {
+          "name": "uq_work_stream_arrivals_flow_request",
+          "nullsNotDistinct": false,
+          "columns": [
+            "work_stream_id",
+            "flow_request_id"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.work_stream_asset_attachments": {
       "name": "work_stream_asset_attachments",
       "schema": "",
@@ -24573,22 +24667,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "idx_work_stream_review_changes_approved_by_user": {
-          "name": "idx_work_stream_review_changes_approved_by_user",
-          "columns": [
-            {
-              "expression": "approved_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"work_stream_review_changes\".\"approved_by_user_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -24888,22 +24966,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_work_stream_waits_resolved_by_user": {
-          "name": "idx_work_stream_waits_resolved_by_user",
-          "columns": [
-            {
-              "expression": "closed_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"work_stream_waits\".\"resolved_by_user_id\" IS NOT NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}

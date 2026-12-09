@@ -141,6 +141,15 @@ OPEN WAITS on an `active`/`queued` stream plus a derived display.
    └────────────┘          └──────────┘
 ```
 
+A parked (`queued`, unpaused) stream is either **waiting for capacity**
+(admission would admit it when a slot frees; it has a place in line) or
+**waiting on someone** (a wait or an unfinished dependency holds it). An active
+stream is either **working** or **resting** (holding a slot with nothing to do
+until someone acts). The server derives this as the `capacity` field from the
+same rule admission uses, and records everything that arrives for a stream (answers, decisions,
+mail, code-host events) in its arrivals ledger; see
+[arrivals and capacity](../workflows.md#arrivals-and-capacity).
+
 ## Common Patterns
 
 ### Human-in-the-Loop

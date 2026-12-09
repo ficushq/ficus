@@ -53,6 +53,9 @@ export const queryKeys = {
     messages: (agentId: string) => [...queryKeys.agents.all, 'messages', agentId] as const,
     messagesInfinite: (agentId: string) => [...queryKeys.agents.all, 'messages', agentId, 'infinite'] as const,
     context: (agentId: string) => [...queryKeys.agents.all, agentId, 'context'] as const,
+    /** The held-messages line of an agent's chat; the prefix reaches every agent's. */
+    awaitingCapacityPrefix: () => [...queryKeys.agents.all, 'awaitingCapacity'] as const,
+    awaitingCapacity: (agentId: string) => [...queryKeys.agents.all, 'awaitingCapacity', agentId] as const,
     scopes: (agentId: string) => [...queryKeys.agents.detail(agentId), 'scopes'] as const,
     sandboxStatus: (agentId: string) => [...queryKeys.agents.all, agentId, 'sandboxStatus'] as const,
     sandboxProcesses: (agentId: string) => [...queryKeys.agents.all, agentId, 'sandboxProcesses'] as const,

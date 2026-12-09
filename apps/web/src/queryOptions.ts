@@ -54,6 +54,7 @@ import {
   getActiveExecution,
   getAgentContext,
   getAgentSandboxStatus,
+  getAgentAwaitingCapacity,
   getAgentSandboxProcesses,
   listAgentScopes,
   getDeliverySuggestion,
@@ -352,6 +353,11 @@ export const queries = {
       queryOptions({
         queryKey: queryKeys.agents.sandboxStatus(agentId),
         queryFn: () => getAgentSandboxStatus(agentId),
+      }),
+    awaitingCapacity: (agentId: string) =>
+      queryOptions({
+        queryKey: queryKeys.agents.awaitingCapacity(agentId),
+        queryFn: () => getAgentAwaitingCapacity(agentId),
       }),
     children: (parentId: string) =>
       queryOptions({

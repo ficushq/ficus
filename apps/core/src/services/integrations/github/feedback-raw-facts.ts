@@ -250,7 +250,7 @@ export async function preserveRawGitHubActionFacts(
     .from(integrationOutputDeliveries)
     .where(eq(integrationOutputDeliveries.eventId, source.id))
   for (const delivery of deliveries.filter((row) => !['delivered', 'superseded'].includes(row.status))) {
-    await tx
+    const [copy] = await tx
       .insert(integrationOutputDeliveries)
       .values({
         eventId: variant.id,
@@ -260,6 +260,24 @@ export async function preserveRawGitHubActionFacts(
         reason: GITHUB_FACTUAL_PARENT_OBSOLETE,
       })
       .onConflictDoNothing()
+      .returning({ id: integrationOutputDeliveries.id })
+    if (!copy) continue
+    // The factual copy is a pending event for the stream like its parent was.
+    const [stream] = await tx
+      .select({ squadId: workStreams.squadId })
+      .from(workStreams)
+      .where(eq(workStreams.id, delivery.workStreamId))
+    const { recordDeliveryArrival, emitArrivalsChanged } = await import('../../work-streams/arrivals')
+    const arrival = stream
+      ? await recordDeliveryArrival(tx, {
+          deliveryId: copy.id,
+          workStreamId: delivery.workStreamId,
+          squadId: stream.squadId,
+          fact: variant.fact,
+          audience: [],
+        })
+      : null
+    afterCommit.push(() => emitArrivalsChanged([arrival]))
   }
   const notices = await tx
     .select({
@@ -387,6 +405,17 @@ async function persistFactualNotification(
           )
         )
   if (!winner) throw new Error('Factual notification idempotency payload mismatch')
+  if (inserted) {
+    const { recordInboxArrival, emitArrivalsChanged } = await import('../../work-streams/arrivals')
+    const arrival = await recordInboxArrival(tx, {
+      id: inserted.id,
+      recipientType: 'agent',
+      recipientId,
+      senderType: 'system',
+      metadata: { ...metadata, source: metadata.source ?? 'integration-notification' },
+    })
+    afterCommit.push(() => emitArrivalsChanged([arrival]))
+  }
   if (inserted)
     afterCommit.push(() =>
       eventEmitter.emit('inbox.messageReceived', {

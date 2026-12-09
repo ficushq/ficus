@@ -1,6 +1,7 @@
 import { SelectionPopup } from './ThemedPopup'
 import { QUEUED_DELIVERY_OPTIONS } from '../lib/queuedDelivery'
 import { ChatDropOverlay } from './ChatDropOverlay'
+import { HeldMessageEntry, HeldMessagesHeader } from './HeldMessages'
 import { isFileDrag, isTextEntry } from '../lib/dropScope'
 import { useToolRenderers } from '../lib/ToolRenderersContext'
 import { ConversationSkeleton } from './loading/Skeleton'
@@ -2627,6 +2628,15 @@ export function ChatView({
                   />
                 </div>
               )
+            }
+
+            if (item.kind === 'held') {
+              run.prevGroupEntry = null
+              return <HeldMessagesHeader key={item.id} label={item.label} />
+            }
+
+            if (item.kind === 'held-item') {
+              return <HeldMessageEntry key={item.id} item={item.item} />
             }
 
             if (item.kind === 'queued') {
