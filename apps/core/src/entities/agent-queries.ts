@@ -301,12 +301,12 @@ export const agentSelectColumns = Object.freeze({
   lastMessagePreview: agents.lastMessagePreview,
 })
 
-/** Names taken in a squad. See Agent.takenNamesInSquad. */
+/** Names held by a squad's non-terminated agents. See Agent.takenNamesInSquad. */
 export async function takenNamesInSquad(squadId: string): Promise<string[]> {
   const rows = await db
     .select({ name: sql<string | null>`${agents.metadata}->>'name'` })
     .from(agents)
-    .where(eq(agents.squadId, squadId))
+    .where(and(eq(agents.squadId, squadId), inArray(agents.status, [...ADDRESSABLE_AGENT_STATUSES])))
   return rows.map((row) => row.name).filter((name): name is string => !!name)
 }
 

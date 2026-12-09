@@ -159,6 +159,7 @@ import {
 } from './agent-queries'
 
 const modelLog = createLogger('agent-model')
+const agentLog = createLogger('agent')
 
 export type { AgentRow }
 
@@ -378,10 +379,11 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * Create a new agent.
    */
   /**
-   * Names already assigned to agents in a squad — used to keep auto-generated names unique per squad.
-   * Includes terminated agents on purpose: they persist in inbox/message history and are referred to
-   * by name, so reusing a dead agent's name would reintroduce temporal ambiguity. Only once the whole
-   * pool is exhausted does generateAgentName fall back to reuse.
+   * Names held in a squad, one entry per holder, used to keep auto-generated names unique per squad.
+   * Only agents that are not terminated hold their name: every status except `terminated` counts,
+   * so dormant agents (which can still be woken and addressed) keep theirs reserved. A terminated
+   * agent's name returns to the pool, which keeps squads with many short-lived workflow workers
+   * from exhausting it. When every pool name is held, generateAgentName shares the least-held one.
    */
   static async takenNamesInSquad(squadId: string): Promise<string[]> {
     return takenNamesInSquad(squadId)
@@ -395,6 +397,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     if (name == null) {
       const taken = input.squadId ? await Agent.takenNamesInSquad(input.squadId) : undefined
       name = generateAgentName(taken)
+      if (taken?.includes(name)) {
+        agentLog.warn('Every generated agent name is held in this squad; sharing the least-held name', {
+          squadId: input.squadId,
+          name,
+        })
+      }
     }
     const metadata: AgentMetadata = { name, ...input.metadata, resourceGeneration: crypto.randomUUID() }
 

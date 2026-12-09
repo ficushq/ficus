@@ -290,18 +290,21 @@ function pick<T>(arr: readonly T[]): T {
 }
 
 /**
- * Generate a random single-word agent name.
+ * Generate a single-word agent name.
  *
- * Pass `taken` (names already used in the addressing scope, e.g. a squad) to get a name not in that
- * set — so agents are uniquely identifiable by name within their squad. Only once every pool name is
- * taken do we fall back to reuse (names stay disambiguated by purpose + id at that point).
+ * Pass `taken` (names held in the addressing scope, e.g. a squad's non-terminated agents, one entry
+ * per holder) to get a random name nobody in that scope holds, so agents stay uniquely identifiable
+ * by name. When every pool name is held, a name must be shared: the result is the name with the
+ * fewest holders, ties broken by pool order, so the outcome is deterministic and collisions stay
+ * spread evenly. Names in `taken` that are not in the pool are ignored.
  */
 export function generateAgentName(taken?: Iterable<string>): string {
-  if (taken) {
-    const used = new Set(taken)
-    const available = NAMES.filter((name) => !used.has(name))
-    if (available.length > 0) return pick(available)
-    // Pool exhausted for this scope — reuse a name rather than fail.
-  }
-  return pick(NAMES)
+  if (!taken) return pick(NAMES)
+  const holders = new Map<string, number>()
+  for (const name of taken) holders.set(name, (holders.get(name) ?? 0) + 1)
+  const available = NAMES.filter((name) => !holders.has(name))
+  if (available.length > 0) return pick(available)
+  let best = NAMES[0]
+  for (const name of NAMES) if (holders.get(name)! < holders.get(best)!) best = name
+  return best
 }
