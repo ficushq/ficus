@@ -344,17 +344,21 @@ describe('merge review', () => {
     expect(merge({ headCommit: 'not-a-commit', baseBranch: null, totals: null }).review).toEqual(none)
   })
 
-  test('is not ready before completion or on a stream that is not active', () => {
+  test('is not ready before completion or while paused, and is ready while parked', () => {
     const changes = { headCommit: HEAD, baseBranch: 'main', totals: null }
     expect(merge(changes, atGate(flow('reviewed-merge'))).review).toMatchObject({ kind: 'merge', ready: false })
-    const queued = build(completionReady(flow('reviewed-merge')), {
-      stream: { id: STREAM, status: 'queued', paused: false },
-      openWaits: [deliveryWait()],
-      waitId: DELIVERY_WAIT,
-      mergeReview: { required: true, waitId: DELIVERY_WAIT },
-      changes,
-    })
-    expect(queued.review).toMatchObject({ kind: 'merge', ready: false, headCommit: HEAD })
+    const on = (stream: { status: string; paused: boolean }) =>
+      build(completionReady(flow('reviewed-merge')), {
+        stream: { id: STREAM, ...stream },
+        openWaits: [deliveryWait()],
+        waitId: DELIVERY_WAIT,
+        mergeReview: { required: true, waitId: DELIVERY_WAIT },
+        changes,
+      }).review
+    // A parked stream (queued) is approved like an active one: the review is the wait that parked it.
+    expect(on({ status: 'queued', paused: false })).toMatchObject({ kind: 'merge', ready: true, headCommit: HEAD })
+    expect(on({ status: 'queued', paused: true })).toMatchObject({ kind: 'merge', ready: false })
+    expect(on({ status: 'active', paused: true })).toMatchObject({ kind: 'merge', ready: false })
   })
 
   test('wins over delivery only for the wait the merge review names', () => {

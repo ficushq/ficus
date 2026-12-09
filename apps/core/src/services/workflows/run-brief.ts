@@ -137,8 +137,9 @@ function briefReview(input: WorkflowRunBriefInput): WorkflowBriefReview | null {
     return {
       waitId: wait.id,
       kind: 'merge',
-      // A merge is approved only on active work, for the exact head the review shows.
-      ready: completionReady && stream.status === 'active' && !!headCommit,
+      // A merge is approved for the exact head the review shows. Parked work (queued) counts:
+      // the review is the wait that parked it. `decidable` already rules out paused and ended work.
+      ready: completionReady && !!headCommit,
       headCommit,
       baseBranch: input.changes?.baseBranch ?? null,
       changes: input.changes?.totals ?? null,
