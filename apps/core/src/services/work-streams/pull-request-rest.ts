@@ -34,8 +34,9 @@ export function restsOnPullRequest(
   if (!codeHostingRegistry.resolve(metadata)?.reference.changeRequest) return false
   // A reopened stream still bound to the pull request an earlier pass settled has nothing to rest
   // on: the server never finishes a pass on it, so it stays admitted until the binding moves to the
-  // pass's own pull request (delivery-passes.ts).
-  if (settledPrimaryKey(run.state, metadata)) return false
+  // pass's own pull request (delivery-passes.ts). A pr-review stream never moves (the reviewed pull
+  // request is not its own branch's), so it rests on the reviewed one as it always did.
+  if (mode !== 'pr-review' && settledPrimaryKey(run.state, metadata)) return false
   return codeHostingRegistry
     .subscriptions(run.state.definition, metadata)
     .some((subscription) => codeHostingRegistry.isDeliveryEvent(subscription))

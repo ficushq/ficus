@@ -3,7 +3,7 @@ useEnabledIntegrationFixtures('github')
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { eq, inArray, sql } from 'drizzle-orm'
-import { createBlankWorkflow, type WorkflowDefinition } from '@ficus/shared'
+import { createBlankWorkflow, resolveCodeHostReference, type WorkflowDefinition } from '@ficus/shared'
 import {
   db,
   agents,
@@ -28,6 +28,7 @@ import type { IntegrationOutputAuthority } from './types'
 import { publishIntegrationOutputs } from './runtime'
 import { githubOutputAdapter } from './github'
 import { changeRequestHeadFromFact, matchStreamBranch } from './delivery-binding'
+import { recordChangeRequestBinding } from '../../work-streams/change-request-binding'
 
 const prefix = `delivery-binding-${randomUUID()}`
 const repository = `${prefix}/repo`
@@ -149,6 +150,26 @@ async function routed(id: string) {
     .from(integrationOutputDeliveries)
     .where(eq(integrationOutputDeliveries.workStreamId, id))
   return rows.map((row) => row.subscriptionId).sort()
+}
+/** The pull request a stream is bound to, read through both the canonical and the legacy shape. */
+async function boundNumber(id: string) {
+  const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+  return resolveCodeHostReference(stream!.metadata)?.changeRequest?.number
+}
+/**
+ * As a reopen leaves it: the bound pull request settled by the earlier pass, and the reopen time
+ * recorded unless the stream was reopened by a Core that did not record it yet.
+ */
+async function settle(id: string, number: number, options: { reopenedAt?: boolean } = {}) {
+  const entry = { key: `github:${repository}:pull_request:${number}`, state: 'merged' }
+  const reopenedAt =
+    options.reopenedAt === false ? sql`` : sql` || jsonb_build_object('reopenedAt', ${new Date().toISOString()}::text)`
+  await db
+    .update(workStreamFlowRuns)
+    .set({
+      state: sql`${workStreamFlowRuns.state} || jsonb_build_object('settledDeliveries', ${JSON.stringify([entry])}::jsonb)${reopenedAt}`,
+    })
+    .where(eq(workStreamFlowRuns.workStreamId, id))
 }
 const publish = (
   event: VerifiedIngressEvent,
@@ -329,7 +350,21 @@ describe('binding a delivery pull request when it is observed', () => {
       Promise.resolve(path.includes('/pulls/') ? merged() : null)) as never)
     const account = spyOn(githubConnection, 'hasGitHubAssignment').mockResolvedValue(true)
     try {
-      const id = await create(branch)
+      // The first pass delivered through PR 120, bound and observed merged (publishing those events is
+      // covered above and would only make this test slow).
+      const id = await create(branch, { changeRequest: 120 })
+      await db
+        .update(workStreams)
+        .set({
+          metadata: sql`${workStreams.metadata} || ${JSON.stringify({
+            delivery: {
+              pullRequests: {
+                [`github:${repository}:pull_request:120`]: { state: 'merged', at: new Date().toISOString() },
+              },
+            },
+          })}::jsonb`,
+        })
+        .where(eq(workStreams.id, id))
       const complete = async () => {
         const run = (await getFlow(id))!
         await advanceFlow(
@@ -346,9 +381,6 @@ describe('binding a delivery pull request when it is observed', () => {
         )
       }
       await complete()
-      // The first pass binds PR 120 when it opens and finishes on the server when it merges.
-      await publish(opened(pull(120, { head: branch })))
-      await publish(opened(pull(120, { head: branch, state: 'closed', merged: true }), 'closed'))
       await finishOnVerifiedMerge(id)
       expect((await WorkStream.mustFind(id)).status).toBe('done')
       // Reopened, the stream stays bound to PR 120 until the next pass opens its own pull request.
@@ -370,6 +402,58 @@ describe('binding a delivery pull request when it is observed', () => {
       api.mockRestore()
       account.mockRestore()
     }
+  })
+
+  test('a reopened stream moves only to a pull request of this pass: open, or merged and newer', async () => {
+    const branch = 'work/rebind-negative'
+    const id = await create(branch, { changeRequest: 141 })
+    await settle(id, 141)
+    await publish(opened(pull(142, { head: branch, headRepository: 'someone/fork' })))
+    await publish(opened(pull(143, { head: branch, base: 'release' })))
+    await publish(opened(pull(144, { head: branch, state: 'closed' }), 'closed'))
+    // A late review on an older merged pull request from the branch that was never bound.
+    await publish(reviewed(pull(139, { head: branch, state: 'closed', merged: true })))
+    expect(await boundNumber(id)).toBe(141)
+    await publish(opened(pull(145, { head: branch, state: 'closed', merged: true }), 'closed'))
+    expect(await boundNumber(id)).toBe(145)
+  })
+
+  test('a stream reopened before the reopen time was recorded moves only to an open pull request', async () => {
+    const branch = 'work/rebind-legacy-reopen'
+    const id = await create(branch, { changeRequest: 151 })
+    await settle(id, 151, { reopenedAt: false })
+    // Nothing dates a merged pull request against that reopen, so it could be the earlier pass's.
+    await publish(opened(pull(152, { head: branch, state: 'closed', merged: true }), 'closed'))
+    expect(await boundNumber(id)).toBe(151)
+    await publish(opened(pull(153, { head: branch })))
+    expect(await boundNumber(id)).toBe(153)
+  })
+
+  test('a binding no earlier pass settled is never replaced, in the canonical or the legacy github shape', async () => {
+    const reference = { integration: 'github', repository }
+    const canonical = await create('work/rebind-unsettled', { changeRequest: 171 })
+    expect(await recordChangeRequestBinding(canonical, reference, { number: 172 }, { replaceSettled: true })).toBe(
+      false
+    )
+    expect(await boundNumber(canonical)).toBe(171)
+
+    const legacy = await create('work/rebind-github-shape')
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          git: { branch: 'work/rebind-github-shape', baseBranch: 'main' },
+          github: { repo: repository, pr: { number: 161 } },
+        },
+      })
+      .where(eq(workStreams.id, legacy))
+    await publish(opened(pull(162, { head: 'work/rebind-github-shape' })))
+    expect(await recordChangeRequestBinding(legacy, reference, { number: 162 }, { replaceSettled: true })).toBe(false)
+    expect(await boundNumber(legacy)).toBe(161)
+    // Settled by an earlier pass, the legacy binding moves like a canonical one.
+    await settle(legacy, 161)
+    await publish(opened(pull(163, { head: 'work/rebind-github-shape' })))
+    expect(await boundNumber(legacy)).toBe(163)
   })
 
   test('fork heads, wrong bases, other repositories, closed-unmerged, and non-PR flows never bind', async () => {

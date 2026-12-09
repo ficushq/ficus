@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { workflowPresetSchema, type WorkflowDefinition } from '@ficus/shared'
@@ -49,6 +49,7 @@ import {
 import { requestStructuredInput, resolveStructuredInput } from '../recovery/structured-input'
 import { answerAgentQuestion, dismissAgentQuestion } from '../agents/questions'
 import { eventEmitter } from '../../lib/infra/event-emitter'
+import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 
 const prefix = `merge-finish-${randomUUID()}`
 const agentTypeId = `${prefix}-worker`
@@ -224,14 +225,41 @@ async function observe(id: string, key: string, state: 'merged' | 'closed' | 'op
 }
 
 /** A pull request as the head-branch lookup lists it. */
-const branchPull = (number: number, state: 'merged' | 'open') => ({
+const branchPull = (
+  number: number,
+  state: 'merged' | 'open' | 'closed',
+  options: { headRepository?: string; base?: string } = {}
+) => ({
   number,
   state: state === 'open' ? 'open' : 'closed',
   merged_at: state === 'merged' ? new Date().toISOString() : null,
   html_url: `https://github.com/example/repo/pull/${number}`,
-  head: { ref: 'work/s', repo: { full_name: 'example/repo' } },
-  base: { ref: 'main' },
+  head: { ref: 'work/s', repo: { full_name: options.headRepository ?? 'example/repo' } },
+  base: { ref: options.base ?? 'main' },
 })
+
+/**
+ * The code host for an agent's finish on a reopened stream: the branch lists `listed`, each pull
+ * request reads as `states` says (merged when unlisted), and `compare` answers containment.
+ */
+function codeHost(
+  listed: ReturnType<typeof branchPull>[],
+  options: { states?: Record<number, 'merged' | 'open'>; compare?: string; branchHead?: string } = {}
+) {
+  api.mockImplementation(((path: string) => {
+    if (path.includes('pulls?head=')) return Promise.resolve(listed)
+    if (path.includes('/compare/')) return Promise.resolve(options.compare ? { status: options.compare } : null)
+    if (path.includes('/git/ref/'))
+      return Promise.resolve(
+        options.branchHead ? { ref: 'refs/heads/work/s', object: { sha: options.branchHead, type: 'commit' } } : null
+      )
+    const number = Number(path.split('/pulls/')[1])
+    const later = new Date(Date.now() + 60_000).toISOString()
+    return Promise.resolve(
+      options.states?.[number] === 'open' ? pull('open') : pull('merged', { merged_at: later, closed_at: later })
+    )
+  }) as never)
+}
 
 function boundNumber(stream: WorkStream) {
   return (stream.metadata as { codeHost?: { changeRequest?: { number?: number } } }).codeHost?.changeRequest?.number
@@ -1064,6 +1092,129 @@ describe('streams the server leaves alone', () => {
     await observe(id, 'github:example/repo:pull_request:43', 'merged')
     expect(await finishOnVerifiedMerge(id)).toBe('finished')
     expect((await WorkStream.mustFind(id)).status).toBe('done')
+  })
+})
+
+describe('a reopened stream at finish', () => {
+  /** Reopened after its earlier pass merged PR 42; the stream's branch has moved past that merge. */
+  async function reopened() {
+    const id = await completionReady()
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    await reopenToCompletionReady(id)
+    return id
+  }
+  async function agentFinish(id: string, head: string | undefined) {
+    const read = spyOn(deliveryPasses, 'readStreamHead').mockResolvedValue(head)
+    try {
+      await finishFlow(id, (await getFlow(id))!.version, actor)
+    } finally {
+      read.mockRestore()
+    }
+  }
+
+  test('never moves to a fork, a wrong base, a closed-unmerged or an older merged pull request', async () => {
+    const id = await reopened()
+    codeHost(
+      [
+        branchPull(42, 'merged'),
+        branchPull(41, 'merged'),
+        branchPull(43, 'merged', { headRepository: 'someone/fork' }),
+        branchPull(44, 'merged', { base: 'release' }),
+        branchPull(45, 'closed'),
+      ],
+      { compare: 'diverged' }
+    )
+    await expect(agentFinish(id, 'b'.repeat(40))).rejects.toThrow('delivered an earlier pass')
+    expect(boundNumber(await WorkStream.mustFind(id))).toBe(42)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+  })
+
+  test("prefers the pass's own open pull request to an older merged one", async () => {
+    const id = await reopened()
+    codeHost([branchPull(42, 'merged'), branchPull(41, 'merged'), branchPull(46, 'open')], { states: { 46: 'open' } })
+    await expect(agentFinish(id, 'b'.repeat(40))).rejects.toThrow('must be merged before completion')
+    expect(boundNumber(await WorkStream.mustFind(id))).toBe(46)
+  })
+
+  test('reopened before the reopen time was recorded, it moves only to an open pull request', async () => {
+    const id = await reopened()
+    await db.execute(sql`update work_stream_flow_runs set state = state - 'reopenedAt' where work_stream_id = ${id}`)
+    codeHost([branchPull(42, 'merged'), branchPull(43, 'merged')], { compare: 'diverged' })
+    await expect(agentFinish(id, 'b'.repeat(40))).rejects.toThrow('delivered an earlier pass')
+    expect(boundNumber(await WorkStream.mustFind(id))).toBe(42)
+    codeHost([branchPull(42, 'merged'), branchPull(43, 'open')], { states: { 43: 'open' } })
+    await expect(agentFinish(id, 'b'.repeat(40))).rejects.toThrow('must be merged before completion')
+    expect(boundNumber(await WorkStream.mustFind(id))).toBe(43)
+  })
+
+  test('a pass that changed nothing finishes when its branch head is already in the base', async () => {
+    // The branch was fast-forwarded to the base after the earlier merge.
+    const id = await reopened()
+    codeHost([branchPull(42, 'merged')], { compare: 'behind' })
+    await agentFinish(id, 'c'.repeat(40))
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+    expect(api.mock.calls.some(([path]) => String(path).includes(`/compare/main...${'c'.repeat(40)}`))).toBe(true)
+  })
+
+  test('with the local head unreadable, the branch head on the code host decides', async () => {
+    const id = await reopened()
+    codeHost([branchPull(42, 'merged')], { compare: 'identical', branchHead: 'c'.repeat(40) })
+    await agentFinish(id, undefined)
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+    const other = await reopened()
+    codeHost([branchPull(42, 'merged')], { compare: 'identical' })
+    await expect(agentFinish(other, undefined)).rejects.toThrow('could not be read')
+  })
+
+  test('a pull request an earlier pass closed, reopened on the code host and merged, finishes the pass', async () => {
+    const id = await completionReady({ observed: 'open' })
+    await (await WorkStream.mustFind(id)).cancel()
+    await observe(id, primaryKey, 'closed')
+    await reopenToCompletionReady(id)
+    expect((await getFlow(id))!.state.settledDeliveries).toEqual([
+      expect.objectContaining({ key: primaryKey, state: 'closed' }),
+    ])
+    // Reopened on the code host and merged: the server finishes on it like any merge of this pass.
+    await observe(id, primaryKey, 'open')
+    await observe(id, primaryKey, 'merged')
+    codeHost([branchPull(42, 'merged')])
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+  })
+
+  test("an agent's finish sees the reopen of a pull request closed by an earlier pass even when no event did", async () => {
+    const id = await completionReady({ observed: 'open' })
+    await (await WorkStream.mustFind(id)).cancel()
+    await observe(id, primaryKey, 'closed')
+    await reopenToCompletionReady(id)
+    codeHost([branchPull(42, 'merged')], { compare: 'diverged' })
+    await agentFinish(id, 'b'.repeat(40))
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+  })
+
+  test('a reopened pr-review stream rests on the reviewed pull request again', async () => {
+    const id = await completionReady({ mode: 'pr-review' })
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    await reopenToCompletionReady(id)
+    // Delivery events reach a flow that follows the pull request.
+    await db.execute(
+      sql`update work_stream_flow_runs set state = jsonb_set(state, '{definition,completion,followChanges}', 'true') where work_stream_id = ${id}`
+    )
+    // It never rebinds (the reviewed pull request is not its own branch), so nothing else would let it park.
+    expect(restsOnPullRequest(await getFlow(id), (await WorkStream.mustFind(id)).metadata)).toBe(true)
+    expect(await finishOnVerifiedMerge(id)).toBe('not-merged')
+  })
+
+  test('the reopen time comes from the database clock, not the host clock', async () => {
+    const id = await completionReady()
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    setSystemTime(new Date('2001-01-01T00:00:00Z'))
+    try {
+      await (await WorkStream.mustFind(id)).reopen()
+    } finally {
+      setSystemTime()
+    }
+    const reopenedAt = Date.parse((await getFlow(id))!.state.reopenedAt!)
+    expect(Math.abs(reopenedAt - Date.now())).toBeLessThan(60_000)
   })
 })
 
