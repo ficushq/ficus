@@ -70,6 +70,8 @@ interface ActivityWorkStreamCard {
 }
 ```
 
+`GET /api/device/home` answers a small always-on client's whole home screen in one response: `{ presence, pending, finished, voice, publicUrl }`, each part the body of the route that owns it (`/api/activity/presence`, `/api/actions/pending`, `/api/workstreams?statuses=done…`, `/api/voice/status`, `/api/public-url`), read with the caller's own credentials so each route's permission checks apply. Query: `steps=1` (as below), `finishedAfter` (ISO time; without it `finished` is null) and `finishedLimit` (1 to 20, default 7). `presence` and `pending` are required, so a refusal from either is the response; any other part is null when its route refuses.
+
 `GET /api/activity/presence?steps=1` also puts each card's flow Progress list on it as `steps`: the same `{ id, name, state, label }` entries as `GET /api/workflows/runs/:streamId/brief`, read for the returned cards in one query. It is for a client that shows a stream's steps without a second request (Ficus Paper). A stream whose flow has not started has no `steps`, and without the parameter no card does.
 
 - Cards cover exactly the streams `streamCount` counts: queued and active streams in squads where the viewer has `workstreams:read`, minus streams whose progress the viewer muted. They are ordered by `needsYou` first, then newest `lastEventAt`, and capped at `ACTIVITY_WORK_STREAM_CARD_LIMIT` (12, twice what the strip shows); `streamCount` still counts every stream.
