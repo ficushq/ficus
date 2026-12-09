@@ -1231,6 +1231,11 @@ async function startup(): Promise<void> {
 
   // Initialize agent cleanup handlers (auto-terminate when work streams complete)
   registerCleanupHandlers()
+  // A merged stream held by an outside wait or a stacked dependency finishes when that hold closes.
+  {
+    const { initMergeFinishHandlers } = await import('./services/workflows/merge-finish')
+    initMergeFinishHandlers()
+  }
   // Work-stream admission: promote queued streams when slots free, with a
   // periodic reconciler as the backstop for missed promotion events
   // (registered like the queue watchdog above).
