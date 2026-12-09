@@ -88,6 +88,9 @@ export function classifyInboxArrival(
   let kind = KIND_BY_SOURCE[source] ?? 'message'
   // Only the server writes answers as a person; an agent's mail is mail, whatever it claims.
   if (kind === 'answer' && row.senderType === 'agent') kind = 'message'
+  // The server's hand-off notice for a stream without a flow is its step assignment: admission
+  // sends it, so it must not count as new work that asks for capacity again.
+  if (kind === 'message' && row.senderType === 'system' && row.metadata?.event === 'assigned') kind = 'assignment'
   const origin: WorkStreamArrivalOrigin =
     kind === 'code-host-event' || row.senderType === 'remote'
       ? 'external'
@@ -524,17 +527,25 @@ async function inboxArrivalHold(store: DbHandle, arrival: ArrivalRow, stream: St
 export async function streamsWantingCapacity(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
   const wanted = new Set<string>()
   if (!workStreamIds.length) return wanted
-  const arrivals = await store
-    .select()
-    .from(workStreamArrivals)
-    .where(
-      and(
-        inArray(workStreamArrivals.workStreamId, workStreamIds),
-        eq(workStreamArrivals.wantsCapacity, true),
-        livePending
+  // An arrival asks for capacity once: when the stream is admitted after it arrived, the admission
+  // batch offered it. If it could not be delivered (its GitHub proof awaits renewal, its recipient
+  // is also held by a paused stream), it waits for the ordinary paths or the next admission instead
+  // of re-admitting the stream every time idle parking gives the slot back.
+  const arrivals = (
+    await store
+      .select({ arrival: workStreamArrivals })
+      .from(workStreamArrivals)
+      .innerJoin(workStreams, eq(workStreams.id, workStreamArrivals.workStreamId))
+      .where(
+        and(
+          inArray(workStreamArrivals.workStreamId, workStreamIds),
+          eq(workStreamArrivals.wantsCapacity, true),
+          sql`${workStreamArrivals.arrivedAt} > coalesce(${workStreams.lastAdmittedAt}, '-infinity'::timestamptz)`,
+          livePending
+        )
       )
-    )
-    .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
+      .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
+  ).map((row) => row.arrival)
   if (!arrivals.length) return wanted
   const ids = [...new Set(arrivals.map((arrival) => arrival.workStreamId))]
   const [streams, runs] = await Promise.all([

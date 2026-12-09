@@ -149,8 +149,12 @@ export async function heldEventReachesSomeone(
   subscription: IntegrationSubscription,
   managerId: string | null
 ): Promise<boolean> {
-  for (const target of outputRecipients(run, stream, subscription, managerId ?? undefined))
+  for (const target of outputRecipients(run, stream, subscription, managerId ?? undefined)) {
+    // A terminated agent will never receive it; it must not ask for capacity on its behalf.
+    const [agent] = await store.select({ status: agents.status }).from(agents).where(eq(agents.id, target.agentId))
+    if (!agent || agent.status === 'terminated') continue
     if (!(await recipientBlocked(store, stream, run, subscription, target.agentId))) return true
+  }
   return false
 }
 
