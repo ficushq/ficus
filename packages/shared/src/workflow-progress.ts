@@ -1,23 +1,24 @@
+import { activityAgentLabel } from './squad-activity'
+import { workStreamSlotWaitLabel } from './status-presentation'
+import type { WorkStreamSlotWait, WorkStreamWait } from './types'
+import type { WorkStreamViewer } from './work-stream-time'
 import {
-  activeWorkflowAttempts,
-  activityAgentLabel,
-  isEarlierWorkflowStep,
   mayDecideWorkflowGate,
   workflowGateAssignedDeciders,
   workflowGateFallbackForViewer,
   workflowGateHasNoActiveAssignedReviewer,
-  workStreamSlotWaitLabel,
+} from './workflow-gate-deciders'
+import {
+  activeWorkflowAttempts,
+  isEarlierWorkflowStep,
   type WorkflowAttempt,
   type WorkflowRun,
-  type WorkflowStep,
-  type WorkStreamSlotWait,
-  type WorkStreamViewer,
-  type WorkStreamWait,
-} from '@ficus/shared'
-import type { AgentTypeName } from './agentDisplay'
+} from './workflow-runtime'
+import type { WorkflowStep } from './workflows'
 
 /**
- * The compact Progress list in the work stream modal.
+ * The compact Progress list in the work stream modal, shared so Core's run brief
+ * (`GET /api/workflows/runs/:streamId/brief`) lists the same steps with the same states and labels.
  *
  * Listing rule. Steps are listed in the order the flow first reaches them from its entry, following
  * each step's forward outcomes (`next` and `parallel`). Each step appears once and shows its latest
@@ -40,21 +41,25 @@ import type { AgentTypeName } from './agentDisplay'
 
 export type WorkflowProgressState = 'done' | 'active' | 'waiting' | 'rework' | 'queued' | 'upcoming' | 'not-run'
 
-export interface WorkflowProgressStep {
+/** A step's place and state, without who does it: all a viewer-independent surface needs. */
+export interface WorkflowStepProgress {
   id: string
   name: string
   state: WorkflowProgressState
   /** Plain words for the state, shown beside the step. */
   label: string
+  /** The agent bound to the step's latest attempt, when one is. */
+  agentId?: string
+  /** Listed as one branch of a parallel fork. */
+  parallel?: boolean
+}
+
+export interface WorkflowProgressStep extends WorkflowStepProgress {
   /**
    * Who does the step: an agent role, the decision model, or for a human approval "You" when the
    * viewer decides it, else the assigned reviewers by name, else "Reviewer".
    */
   who: string
-  /** The agent bound to the step's latest attempt, when one is. */
-  agentId?: string
-  /** Listed as one branch of a parallel fork. */
-  parallel?: boolean
 }
 
 export type WorkflowProgress =
@@ -62,13 +67,17 @@ export type WorkflowProgress =
   /** The flow branches: only the steps under way now (possibly none). */
   | { kind: 'current'; steps: WorkflowProgressStep[]; total: number; done: number }
 
-export interface WorkflowProgressContext {
+/** The stream facts a step's state depends on; none of them depends on who is looking. */
+export interface WorkflowStepProgressContext {
   /** The stream's lifecycle status. */
   status: string
-  openWaits: WorkStreamWait[]
+  openWaits: Array<Pick<WorkStreamWait, 'flowAttemptId'>>
   attemptAgents: Record<string, string>
   paused?: boolean
   slotWait?: WorkStreamSlotWait
+}
+
+export interface WorkflowProgressContext extends WorkflowStepProgressContext {
   /** The stream's assigned reviewers (user IDs), who decide its assigned-reviewers approvals. */
   assignedReviewerIds?: string[]
   /** Those of them who can no longer decide; when that is all of them, an admin or the owner with review permission can decide. */
@@ -80,7 +89,7 @@ export interface WorkflowProgressContext {
   /** Who is looking; undefined while their permissions load, which never says "You". */
   viewer?: WorkStreamViewer
   /** The configured agent type names; without them a participant's type id is title-cased. */
-  typeNames?: AgentTypeName
+  typeNames?: (agentTypeId: string) => string | undefined
 }
 
 /** `design-approval` → `Design approval`, unless the step has a display name. */
@@ -216,7 +225,7 @@ function stepWho(
 function stepsRunningAgain(
   run: WorkflowRun,
   order: Array<{ id: string }>,
-  context: WorkflowProgressContext
+  context: WorkflowStepProgressContext
 ): Set<string> {
   const again = new Set<string>()
   if (['done', 'canceled'].includes(context.status)) return again
@@ -256,9 +265,9 @@ function isRework(run: WorkflowRun, attempt: WorkflowAttempt): boolean {
 function stepState(
   step: WorkflowStep,
   run: WorkflowRun,
-  context: WorkflowProgressContext,
+  context: WorkflowStepProgressContext,
   runsAgain: ReadonlySet<string> = new Set()
-): Pick<WorkflowProgressStep, 'state' | 'label' | 'agentId'> {
+): Pick<WorkflowStepProgress, 'state' | 'label' | 'agentId'> {
   const pass = run.attempts.slice(run.attemptEpoch ?? 0).filter((attempt) => attempt.stepId === step.id)
   const latest = pass.at(-1)
   const agentId = latest ? context.attemptAgents[latest.id] : undefined
@@ -303,29 +312,25 @@ function stepState(
   return withAgent('upcoming', 'Upcoming')
 }
 
-export function workflowProgress(run: WorkflowRun, context: WorkflowProgressContext): WorkflowProgress {
+/**
+ * Every step with its state. `listed` says the flow reads honestly as a list: the steps are then in
+ * listing order (see the rule above). Otherwise the flow has true alternatives and the steps are all
+ * of them, in definition order.
+ */
+export function workflowStepProgress(
+  run: WorkflowRun,
+  context: WorkflowStepProgressContext
+): { listed: boolean; steps: WorkflowStepProgress[] } {
   const steps = run.definition.steps
   const order = workflowListOrder(steps, run.definition.entry)
   const runsAgain = order ? stepsRunningAgain(run, order, context) : new Set<string>()
-  const describe = (step: WorkflowStep, parallel = false): WorkflowProgressStep => {
-    const state = stepState(step, run, context, runsAgain)
-    return {
-      id: step.id,
-      name: workflowStepDisplayName(step),
-      who: stepWho(step, state.state, run, context),
-      ...state,
-      ...(parallel ? { parallel } : {}),
-    }
-  }
-  if (!order) {
-    const described = steps.map((step) => describe(step))
-    return {
-      kind: 'current',
-      steps: described.filter((step) => ['active', 'waiting', 'rework', 'queued'].includes(step.state)),
-      total: described.length,
-      done: described.filter((step) => step.state === 'done').length,
-    }
-  }
+  const describe = (step: WorkflowStep, parallel = false): WorkflowStepProgress => ({
+    id: step.id,
+    name: workflowStepDisplayName(step),
+    ...stepState(step, run, context, runsAgain),
+    ...(parallel ? { parallel } : {}),
+  })
+  if (!order) return { listed: false, steps: steps.map((step) => describe(step)) }
   const byId = new Map(steps.map((step) => [step.id, step]))
   const listed = new Set(order.map((entry) => entry.id))
   // Steps the forward walk never reaches run only by explicit routing; list them once they have.
@@ -333,10 +338,26 @@ export function workflowProgress(run: WorkflowRun, context: WorkflowProgressCont
     (step) => !listed.has(step.id) && run.attempts.slice(run.attemptEpoch ?? 0).some((a) => a.stepId === step.id)
   )
   return {
-    kind: 'list',
+    listed: true,
     steps: [
       ...order.map((entry) => describe(byId.get(entry.id)!, entry.parallel)),
       ...ranElsewhere.map((step) => describe(step)),
     ],
+  }
+}
+
+export function workflowProgress(run: WorkflowRun, context: WorkflowProgressContext): WorkflowProgress {
+  const byId = new Map(run.definition.steps.map((step) => [step.id, step]))
+  const { listed, steps } = workflowStepProgress(run, context)
+  const described = steps.map((step): WorkflowProgressStep => ({
+    ...step,
+    who: stepWho(byId.get(step.id)!, step.state, run, context),
+  }))
+  if (listed) return { kind: 'list', steps: described }
+  return {
+    kind: 'current',
+    steps: described.filter((step) => ['active', 'waiting', 'rework', 'queued'].includes(step.state)),
+    total: described.length,
+    done: described.filter((step) => step.state === 'done').length,
   }
 }

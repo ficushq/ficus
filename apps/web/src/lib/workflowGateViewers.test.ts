@@ -12,6 +12,7 @@ import {
   createWorkflowRun,
   workflowDefinitionSchema,
   type WorkflowGateApprover,
+  workflowProgress,
   workStreamPersonWait,
   type WorkStream,
   type WorkStreamViewer,
@@ -19,7 +20,6 @@ import {
 } from '@ficus/shared'
 import type { WorkflowRunDetail } from '@ficus/client-core'
 import { workStreamPeekFacts } from '../components/WorkStreamSummary'
-import { workflowProgress } from './workflowProgress'
 import { humanGateContext } from './workflowReview'
 
 /** execute (agent) → design-approval (human approval with this approver), waiting on the approval. */

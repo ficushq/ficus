@@ -191,7 +191,7 @@ cost, tokens, executions and the usage breakdown, assigned agents, the form to t
 worktree cleanup, raw metadata and the wait history. Nothing is dropped from the modal: anything
 moved is at most one click deeper than before.
 
-**Progress** (`WorkStreamProgress`, rule in `lib/workflowProgress.ts`) lists the flow's steps
+**Progress** (`WorkStreamProgress`, rule in `packages/shared/src/workflow-progress.ts`) lists the flow's steps
 without opening the graph, each with its state (done, in progress, waiting, returned for rework,
 queued, upcoming, or not run once the stream has ended) and who does it: the participant's agent
 type, "Decision model", or for a human approval "You" when the viewer may decide it (review

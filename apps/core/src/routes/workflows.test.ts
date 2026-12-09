@@ -1,4 +1,4 @@
-import { attachFlow } from '../services/workflows/execution'
+import { advanceFlow, attachFlow } from '../services/workflows/execution'
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
@@ -606,6 +606,131 @@ test('flow inspection exposes effective active outcomes separately from the init
     expect(inspected.state.attempts[0].step).toEqual(flow.steps[0])
   } finally {
     await db.delete(workStreams).where(eq(workStreams.id, stream!.id))
+  }
+})
+
+test('the run brief is stream-read authorized and gives the steps and the named review, not the run', async () => {
+  await db.update(agentTypes).set({ model: 'anthropic:claude-sonnet-4-5' }).where(eq(agentTypes.id, profile))
+  const flow = structuredClone(definition)
+  flow.steps = [
+    {
+      ...flow.steps[0]!,
+      id: 'implement',
+      instructions: 'x'.repeat(40_000),
+      outcomes: { completed: { next: 'approve' } },
+    },
+    {
+      id: 'approve',
+      kind: 'human-approval',
+      name: 'Approve design',
+      approver: 'reviewers',
+      instructions: 'x'.repeat(40_000),
+      output: 'A verdict.',
+      outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+    },
+  ]
+  flow.entry = 'implement'
+  flow.completion = { mode: 'review-approval' }
+  const [stream] = await db.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
+  const [bare] = await db.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
+  const brief = async (query = '', user: TestUser | null = admin, id = stream!.id) => {
+    const response = await request(`/runs/${id}/brief${query}`, user ?? undefined)
+    return { status: response.status, text: await response.text() }
+  }
+  try {
+    await db.transaction(async (tx) => {
+      await attachFlow(tx, stream!, { kind: 'inline', definition: flow })
+    })
+    expect((await brief('', null)).status).toBe(401)
+    expect((await brief('', outsider)).status).toBe(403)
+    expect((await brief('', admin, randomUUID())).status).toBe(404)
+    expect(await brief('', admin, bare!.id)).toEqual({ status: 200, text: 'null' })
+
+    // The agent's step, with a long result; then a person decides the approval through the API.
+    await advanceFlow(
+      stream!.id,
+      {
+        expectedVersion: 0,
+        attemptId: 1,
+        action: 'complete',
+        outcome: 'completed',
+        evidence: 'y'.repeat(40_000),
+        resume: false,
+        decisionBrief: {
+          decision: 'Approve the design for the retry change.',
+          recommendation: 'Approve it, because every retry test passes.',
+          approvalEffect: 'Approval permits the release.',
+          risks: 'Each retried request does one extra lookup.',
+        },
+      },
+      randomUUID(),
+      { type: 'legacy' }
+    )
+    const detail = await (await request(`/runs/${stream!.id}`, admin)).json()
+    const gate = detail.openWaits.find((wait: { workflowHumanGate?: boolean }) => wait.workflowHumanGate)
+    const steps = [
+      { id: 'implement', name: 'Implement', state: 'done', label: null },
+      { id: 'approve', name: 'Approve design', state: 'current', label: 'Waiting for review' },
+    ]
+    const plain = await brief()
+    expect(plain.status).toBe(200)
+    expect(JSON.parse(plain.text)).toEqual({
+      workStreamId: stream!.id,
+      version: 1,
+      status: 'running',
+      listed: true,
+      steps,
+      review: null,
+    })
+    // A wait that is not an open review of this stream names no review.
+    expect(JSON.parse((await brief(`?wait=${randomUUID()}`)).text).review).toBeNull()
+    const gated = await brief(`?wait=${gate.id}`)
+    expect(gated.text.length).toBeLessThan(16 * 1024)
+    expect(JSON.stringify(detail).length).toBeGreaterThan(100_000)
+    expect(JSON.parse(gated.text)).toEqual({
+      workStreamId: stream!.id,
+      version: 1,
+      status: 'running',
+      listed: true,
+      steps,
+      review: {
+        waitId: gate.id,
+        kind: 'gate',
+        ready: true,
+        attemptId: 2,
+        revised: false,
+        outcomes: [
+          { key: 'approved', label: 'Approve', effect: 'Completes the work stream', forward: true },
+          {
+            key: 'changes-requested',
+            label: 'Request changes',
+            effect: 'Returns to the API test worker with your notes',
+            forward: false,
+          },
+        ],
+        reviewedRevisions: [{ attemptId: 1, revision: 1 }],
+      },
+    })
+
+    // Approved: the gate's wait is closed, and the final delivery approval is the review to decide.
+    const approved = await request(`/runs/${stream!.id}/advance`, admin, 'POST', {
+      requestId: randomUUID(),
+      command: { expectedVersion: 1, attemptId: 2, action: 'complete', outcome: 'approved', evidence: '' },
+    })
+    expect(approved.status).toBe(200)
+    expect(JSON.parse((await brief(`?wait=${gate.id}`)).text).review).toBeNull()
+    const ready = await (await request(`/runs/${stream!.id}`, admin)).json()
+    const delivery = ready.openWaits.find((wait: { flowAttemptId: number | null }) => wait.flowAttemptId == null)
+    expect(JSON.parse((await brief(`?wait=${delivery.id}`)).text)).toEqual({
+      workStreamId: stream!.id,
+      version: 2,
+      status: 'completion-ready',
+      listed: true,
+      steps: steps.map((step) => ({ ...step, state: 'done', label: null })),
+      review: { waitId: delivery.id, kind: 'delivery', ready: true },
+    })
+  } finally {
+    await db.delete(workStreams).where(inArray(workStreams.id, [stream!.id, bare!.id]))
   }
 })
 

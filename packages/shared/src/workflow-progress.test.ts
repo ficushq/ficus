@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'bun:test'
-import type { WorkflowAttempt, WorkflowDefinition, WorkflowRun, WorkflowStep, WorkStreamWait } from '@ficus/shared'
-import { workflowDefinitionSchema } from '@ficus/shared'
+import type { WorkStreamWait } from './types'
+import type { WorkflowAttempt, WorkflowRun } from './workflow-runtime'
+import { workflowDefinitionSchema, type WorkflowDefinition, type WorkflowStep } from './workflows'
 import {
   workflowListOrder,
   workflowProgress,
   workflowStepDisplayName,
   type WorkflowProgressContext,
-} from './workflowProgress'
+} from './workflow-progress'
 
 const agent = (id: string, participant: string, outcomes: WorkflowStep['outcomes'], name?: string): WorkflowStep =>
   ({

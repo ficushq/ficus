@@ -166,4 +166,6 @@ export * from './workflow-gate-deciders'
 
 export * from './workflow-review-presentation'
 export * from './workflow-review-labels'
+export * from './workflow-progress'
+export * from './workflow-run-brief'
 export * from './public-voice-progress'
