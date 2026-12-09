@@ -599,8 +599,15 @@ export function registerAgentCommands(program: Command) {
     .description('Resume an agent halted by a provider/rate-limit error')
     .action(async (id) => {
       try {
-        const result = await apiPost<{ resumed: boolean }>(`/api/agents/${id}/continue`)
-        output(result, result.resumed ? `Resumed agent ${id.slice(0, 8)}` : `Agent ${id.slice(0, 8)} was not halted`)
+        const result = await apiPost<{ resumed: boolean; heldUntilAdmission?: boolean }>(`/api/agents/${id}/continue`)
+        output(
+          result,
+          !result.resumed
+            ? `Agent ${id.slice(0, 8)} was not halted`
+            : result.heldUntilAdmission
+              ? `Resumed agent ${id.slice(0, 8)}; its work stream is parked, so it continues when the stream is admitted`
+              : `Resumed agent ${id.slice(0, 8)}`
+        )
       } catch (error) {
         outputError(error as Error)
       }
@@ -653,8 +660,13 @@ export function registerAgentCommands(program: Command) {
     .description('Resume every error-halted agent you can run (use after a provider recovers)')
     .action(async () => {
       try {
-        const result = await apiPost<{ resumed: number }>(`/api/agents/continue-halted`)
-        output(result, `Resumed ${result.resumed} halted agent(s)`)
+        const result = await apiPost<{ resumed: number; held?: number }>(`/api/agents/continue-halted`)
+        output(
+          result,
+          result.held
+            ? `Resumed ${result.resumed} halted agent(s); ${result.held} of them wait for their parked work stream to be admitted`
+            : `Resumed ${result.resumed} halted agent(s)`
+        )
       } catch (error) {
         outputError(error as Error)
       }

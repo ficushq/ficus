@@ -9,6 +9,7 @@ export {
   resolveRoleSummaries,
   getAccessibleSquadIds,
   permissionMatches,
+  isPersonIdentity,
   type Identity,
   type UserIdentity,
   type AgentIdentity,

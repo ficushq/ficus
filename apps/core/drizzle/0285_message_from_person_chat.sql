@@ -1,0 +1,1 @@
+ALTER TABLE "messages" ADD COLUMN "from_person_chat" boolean DEFAULT false NOT NULL;

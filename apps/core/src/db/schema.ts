@@ -444,6 +444,11 @@ export const executions = pgTable(
     message: text('message'),
     imageIds: uuid('image_ids').array(),
     wakeEligible: boolean('wake_eligible').notNull().default(true),
+    /**
+     * Set only by the chat routes for a request authenticated as a person: the one kind of turn that may
+     * start for an agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
+     */
+    startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
     flowContext: jsonb('flow_context').$type<{ workStreamId: string; attemptId: number; stepId: string }>(),
     error: text('error'),
@@ -520,6 +525,11 @@ export const messages = pgTable(
     // Stored by Postgres so repair indexes can return IDs without reading message JSON.
     activityExecutionId: text('activity_execution_id').generatedAlwaysAs(sql`metadata->>'executionId'`),
     pending: boolean('pending').notNull().default(false),
+    /**
+     * Server-owned: a person sent this in a direct chat (the chat routes, for a request authenticated as
+     * a person). A turn that opens with it may start while the agent's work stream is parked.
+     */
+    fromPersonChat: boolean('from_person_chat').notNull().default(false),
     injectedAt: timestamp('injected_at'),
     // Nullable only while startup performs the bounded legacy backfill.
     enqueueOrder: bigint('enqueue_order', { mode: 'bigint' }).default(

@@ -146,7 +146,10 @@ A parked (`queued`, unpaused) stream is either **waiting for capacity**
 **waiting on someone** (a wait or an unfinished dependency holds it). Something
 that arrives for a parked stream which no open wait would hold on an admitted
 one, such as a failed CI run while its merge review is open, makes it wait for
-capacity, and its agent receives it on admission in one turn. An active
+capacity, and its agent receives it on admission in one turn. Nothing
+automatic runs a parked stream's agent: answers, unblocks, mail and events
+wait for admission; only a person chatting with the agent directly gets a
+turn at once, and the agent may record its step result in that turn. An active
 stream is either **working** or **resting** (holding a slot with nothing to do
 until someone acts). The server derives this as the `capacity` field from the
 same rule admission uses, and records everything that arrives for a stream (answers, decisions,

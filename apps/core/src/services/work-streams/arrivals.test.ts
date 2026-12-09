@@ -336,6 +336,62 @@ test('capacity says which kind of waiting a stream is in, by the rule admission 
   expect((await computeWorkStreamCapacity([{ id, squadId }])).get(id)).toBeUndefined()
 })
 
+// Phase 3 review follow-up: inbox-backed code-host notices ask for capacity on the same terms as a
+// delivered event, and are held by a wait their recipient has.
+test('an inbox CI notice for a successful run asks for no capacity; a failed one asks unless a wait holds it', async () => {
+  const { streamsWantingCapacity } = await import('./arrivals')
+  const { openWait } = await import('./waits')
+  const { id, agentId } = await parkedStream()
+  const [event] = await db
+    .insert(integrationOutputEvents)
+    .values({
+      integration: 'github',
+      sourceKey: randomUUID(),
+      eventKey: randomUUID(),
+      authority: { kind: 'connection', squadId } as never,
+      fact: {
+        output: 'pull_request.ci_completed',
+        version: 1,
+        eventKey: 'e',
+        resourceKey: 'r',
+        occurredAt: new Date().toISOString(),
+        data: { state: 'success' },
+        subject: 'CI passed on PR 12',
+        body: 'all green',
+      },
+    })
+    .returning()
+  const notice = (key: string, metadata: Record<string, unknown>) =>
+    InboxMessage.sendOnce(
+      {
+        recipientType: 'agent',
+        recipientId: agentId,
+        senderType: 'system',
+        subject: 'CI',
+        content: 'CI finished.',
+        metadata: { workStreamId: id, ...metadata },
+        deferDelivery: true,
+      },
+      `${prefix}:${key}:${randomUUID()}`
+    )
+  const arrival = async (messageId: string) =>
+    (await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.inboxMessageId, messageId)))[0]
+
+  const green = await notice('green', { source: 'workflow-run', conclusion: 'success' })
+  expect(await arrival(green.message.id)).toMatchObject({ kind: 'code-host-event', wantsCapacity: false })
+  const greenEvent = await notice('green-event', { source: 'integration-notification', integrationEventId: event!.id })
+  expect(await arrival(greenEvent.message.id)).toMatchObject({ kind: 'code-host-event', wantsCapacity: false })
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(false)
+
+  const red = await notice('red', { source: 'workflow-run', conclusion: 'failure' })
+  expect(await arrival(red.message.id)).toMatchObject({ kind: 'code-host-event', wantsCapacity: true })
+  // Behind an unrelated wait on the recipient it is held, as a delivered event would be.
+  const { wait } = await openWait(db, { workStreamId: id, type: 'manual', message: 'Hold on.' })
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(false)
+  await db.update(workStreamWaits).set({ closedAt: new Date() }).where(eq(workStreamWaits.id, wait.id))
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(true)
+})
+
 test('an inbox attemptId the int4 column cannot hold is ignored, never failing the send', () => {
   expect(attemptIdOf(3)).toBe(3)
   for (const value of [1.5, 0, -2, 2_147_483_648, Number.MAX_SAFE_INTEGER + 2, '3', null, undefined])

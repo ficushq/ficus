@@ -33,7 +33,7 @@ import {
   type TestAgentToken,
   type TestUser,
 } from '../test-utils/rbac'
-import { attachFlow, getFlow, PARKED_AGENT_STEP_REFUSAL } from '../services/workflows/execution'
+import { attachFlow, getFlow, PARKED_AGENT_RESULT_RECORDED } from '../services/workflows/execution'
 import { getSettingsStore } from '../services/settings'
 import { listOpenWaits } from '../services/work-streams/waits'
 import { parkWorkStream, runSquadAdmissionMaintenance } from '../services/work-streams/admission'
@@ -349,21 +349,29 @@ test('amend stays refused on a paused stream, including one parked by a pause', 
   expect((await getFlow(streamId))!.state.attempts[0]!.resultRevision ?? 1).toBe(1)
 })
 
-test('the agent of a running step on parked (queued) work is told it is waiting for a slot', async () => {
+test('the agent of a running step on parked (queued) work records its result and is told to end its turn', async () => {
   await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, streamId))
-  const response = await advance(bound.token, {
-    action: 'complete',
-    expectedVersion: await version(),
-    attemptId: 1,
-    outcome: 'completed',
-    evidence: 'Design evidence, commit abc1234.',
-    decisionBrief: brief,
-  })
-  expect(response.status).toBe(409)
-  const { error } = await response.json()
-  expect(error).toBe(PARKED_AGENT_STEP_REFUSAL)
-  expect(error).not.toMatch(/resume (queued|parked|before)/i)
-  expect((await getFlow(streamId))!.state.attempts).toHaveLength(1)
+  // The squad has no capacity, so the result is recorded and the stream stays parked.
+  await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
+  try {
+    const response = await advance(bound.token, {
+      action: 'complete',
+      expectedVersion: await version(),
+      attemptId: 1,
+      outcome: 'completed',
+      evidence: 'Design evidence, commit abc1234.',
+      decisionBrief: brief,
+    })
+    expect(response.status).toBe(200)
+    const body = await response.json()
+    expect(body.parkedNotice).toBe(PARKED_AGENT_RESULT_RECORDED)
+    expect(body.parkedNotice).not.toMatch(/resume (queued|parked|before)/i)
+    expect(body.assignments).toBeUndefined()
+    expect((await getFlow(streamId))!.state.attempts[0]).toMatchObject({ status: 'completed' })
+    expect((await streamRow()).status).toBe('queued')
+  } finally {
+    await db.update(squads).set({ maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
+  }
 })
 
 test('a decision on a stale revision is refused with nothing decided; the latest revision is recorded', async () => {

@@ -711,6 +711,12 @@ The response says which kind of waiting the parked stream is now in, for example
 `ficus workstream get` prints the same fact as its `Capacity:` line for every
 unfinished, unpaused stream (see [arrivals and capacity](../workflows.md#arrivals-and-capacity)).
 
+Once parked, the stream's agents do not run until it is admitted again: answers,
+unblocks, inbox mail and events are held for them, and only a person chatting
+with an agent directly starts a turn. An agent may still record its step result
+with `ficus workstream advance` (`complete` or `return`); the response carries a
+`parkedNotice` and nothing further is assigned until admission.
+
 ---
 
 ### reopen
