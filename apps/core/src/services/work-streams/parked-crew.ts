@@ -1,5 +1,6 @@
 import { SYSTEM_RECIPIENT_ID, workStreamRef, type ParkedWorkStreamChat } from '@ficus/shared'
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm'
+import { z } from 'zod'
 import { db, executionAdmissionReservations, executions, workStreams, type DbTx } from '../../db'
 import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -349,10 +350,17 @@ export async function restoreStrandedSetAsideExecutions(
 
 /** Whether this execution is marked as a person's turn and its agent is bound to a parked started flow. */
 export async function executionIsPersonTurnOnParkedStream(executionId: string, agentId: string): Promise<boolean> {
-  const [row] = await db.execute<{ yes: boolean }>(sql`
-    SELECT (execution.started_by_person_chat AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)}) AS yes
-    FROM executions AS execution WHERE execution.id = ${executionId}`)
-  return row?.yes === true
+  if (!z.uuid().safeParse(executionId).success || !z.uuid().safeParse(agentId).success) return false
+  try {
+    const [row] = await db.execute<{ yes: boolean }>(sql`
+      SELECT (execution.started_by_person_chat AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)}) AS yes
+      FROM executions AS execution WHERE execution.id = ${executionId}::uuid`)
+    return row?.yes === true
+  } catch (error) {
+    // Unknown: keep the runner's usual prompt rather than fail the turn.
+    log.warn(`Could not read whether execution ${executionId} is a person's turn on a parked stream`, error)
+    return false
+  }
 }
 
 /**
