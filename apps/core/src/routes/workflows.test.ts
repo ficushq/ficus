@@ -727,7 +727,8 @@ test('the run brief is stream-read authorized and gives the steps and the named 
       status: 'completion-ready',
       listed: true,
       steps: steps.map((step) => ({ ...step, state: 'done', label: null })),
-      review: { waitId: delivery.id, kind: 'delivery', ready: true },
+      // A request for changes on the delivery reworks the worker's attempt.
+      review: { waitId: delivery.id, kind: 'delivery', ready: true, reworkAttemptId: 1 },
     })
   } finally {
     await db.delete(workStreams).where(inArray(workStreams.id, [stream!.id, bare!.id]))
