@@ -40,13 +40,13 @@ import {
  * may refuse to enable auto-merge; the delivery instructions then let the
  * participant itself perform the equivalent head-constrained normal merge.
  *
- * Missed-merge reconciliation shares the same wake. When the authorized code-host
- * poller observes every designated delivery pull request merged, but no merge event
- * reached the flow (the stream was not following changes when the merge happened,
- * or the event was lost), the delivery participant receives ONE wake per flow version
- * telling it to finish, exactly where a merged event would have gone. Ficus still
- * finishes nothing itself: `finish` verifies the merge live with the code host, and
- * a pull request closed without merging is never reported as merged.
+ * A merge is the server's to finish (merge-finish.ts): every evaluation first runs the
+ * server's finish, which verifies the merge live with the code host exactly as `finish`
+ * does, for active and parked streams. Missed-merge reconciliation still shares the
+ * wake as a fallback for what the server did not take (a flow version that moved):
+ * when the poller observes every designated delivery pull request merged but no merge
+ * event reached the flow, the delivery participant receives ONE wake per flow version
+ * telling it to finish. A pull request closed without merging is never reported as merged.
  */
 
 const log = createLogger('delivery-readiness')
@@ -399,8 +399,13 @@ async function wakeForMissedMerge(
  */
 export async function wakeDeliveryParticipantIfReady(
   workStreamId: string
-): Promise<'woken' | 'duplicate' | 'not-ready' | 'not-eligible' | 'failed'> {
+): Promise<'woken' | 'duplicate' | 'not-ready' | 'not-eligible' | 'failed' | 'finished' | 'held'> {
   try {
+    // A merge is the server's to finish; the participant hears only when that needs judgement.
+    const { finishOnVerifiedMerge } = await import('./merge-finish')
+    const finish = await finishOnVerifiedMerge(workStreamId)
+    if (finish === 'finished' || finish === 'held') return finish
+    if (finish === 'refused' || finish === 'retry') return 'not-eligible'
     const evidence = await loadEvidence(workStreamId)
     const readiness = currentReadiness(evidence)
     if (!readiness) return await wakeForMissedMerge(workStreamId, evidence)

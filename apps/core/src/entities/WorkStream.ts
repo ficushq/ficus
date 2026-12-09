@@ -30,7 +30,7 @@ import { parseTrackedMetadata, validateTrackedMetadata } from '../services/work-
 import { resolveCreationWorkflow } from '../services/workflows/creation-source'
 import { notifyFlowWaitResolution } from '../services/work-streams/wait-scope'
 import { eq, desc, and, sql, inArray, type SQL } from 'drizzle-orm'
-import { db, squads, workStreams, uuidPrefixCondition, AmbiguousPrefixError } from '../db'
+import { db, squads, workStreams, uuidPrefixCondition, AmbiguousPrefixError, type DbTx } from '../db'
 import {
   users,
   feedCompletionViews,
@@ -1348,6 +1348,16 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     opts: {
       actorAgentId?: string | null
       flowCompletion?: { version: number; metadataHash: string; deliveredHead?: string }
+      /**
+       * Moving to done only: runs in the completing transaction, after the row locks and before the
+       * open-waits check, with the stream's open waits. The server's merge finish closes the crew's
+       * own waits here and throws when a hold from outside the crew must keep the stream open.
+       */
+      settleOpenWaits?: (
+        tx: DbTx,
+        stream: typeof workStreams.$inferSelect,
+        openWaits: Awaited<ReturnType<typeof listOpenWaits>>
+      ) => Promise<void>
     } = {}
   ): Promise<this> {
     const safe = {
@@ -1586,6 +1596,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       // — review, manual, question, dependency — blocks completion. `cancel`
       // remains the force-clear path (abandonment discards conversations).
       if (nextStatus === 'done' && locked.status !== 'done') {
+        if (opts.settleOpenWaits) await opts.settleOpenWaits(tx, locked, await listOpenWaits(tx, this.id))
         const openWaits = await listOpenWaits(tx, this.id)
         if (openWaits.length > 0) {
           throw new WorkStreamOpenWaitsError(openWaits.map((w) => ({ id: w.id, type: w.type })))

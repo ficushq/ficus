@@ -85,6 +85,10 @@ export function localMergeApprovedGuidance(state: MergeReviewGuidanceState): str
   return `Merge review: approved for commit ${state.approvedHeadCommit}${state.approvedByName ? ` by ${state.approvedByName}` : ''}. Merge exactly that commit. If your branch head is a different commit, do not merge: finish refuses and a new review is needed.`
 }
 
+/** The server finishes a pull request delivery on a verified merge (merge-finish.ts). */
+const SERVER_MERGE_FINISH_GUIDANCE =
+  'When the PR merges, Ficus verifies the merge with the code host and finishes the stream itself, also while it is parked, and closes any questions or input requests the crew left open; you are told only if that verification refuses, and then you decide what the refusal needs. Finishing yourself after a confirmed merge is still allowed.'
+
 /**
  * Delivery guidance is shared by every flow participant, independent of squad or agent type. `mode`
  * selects the procedure (the effective mode, `local-merge` for a stream that merges locally) and
@@ -96,13 +100,14 @@ export function flowCompletionInstructions(
 ): string {
   const guidance = {
     'pr-review':
-      'Review the existing pull request and post the review. Keep this work stream open and remain its dedicated reviewer for follow-up comments, new commits, and re-review requests. After completing the review steps, wait for integration events; do not poll, merge, or close the PR just to finish this work stream. The same delivery agent receives further events at completion-ready. The stream may be parked to release capacity while retaining the reviewer and conversation. Only finish after the code host confirms the reviewed PR has merged or closed. This policy grants no authority to modify or merge the PR.',
+      'Review the existing pull request and post the review. Keep this work stream open and remain its dedicated reviewer for follow-up comments, new commits, and re-review requests. After completing the review steps, wait for integration events; do not poll, merge, or close the PR just to finish this work stream. The same delivery agent receives further events at completion-ready. The stream may be parked to release capacity while retaining the reviewer and conversation. When the reviewed PR merges or closes, Ficus verifies that with the code host and finishes the stream itself, closing any questions you left open; you are told only if that verification refuses. Never finish before the code host confirms the reviewed PR has merged or closed. This policy grants no authority to modify or merge the PR.',
     deliverable:
       'Deliver the requested result with verification evidence. No PR, repository mutation, or additional reviewer is required by this completion mode.',
     'review-approval':
       'Present the completed result and evidence to the human for delivery approval. A human must invoke flow finish; a participant cannot approve delivery on their behalf.',
     'reviewed-merge':
-      'Prepare and push the configured branch and create or reuse its PR. By default, leave merging to the human; do not merge it yourself unless the explicit human authorization below applies. Wait until the configured code hosting integration confirms that the PR is merged before finishing the flow.',
+      'Prepare and push the configured branch and create or reuse its PR. By default, leave merging to the human; do not merge it yourself unless the explicit human authorization below applies. Wait until the configured code hosting integration confirms that the PR is merged before finishing the flow. ' +
+      SERVER_MERGE_FINISH_GUIDANCE,
     'auto-merge': [
       'Prepare and push the configured branch and create or reuse its PR.',
       'Read the current squad metadata.policies.allowAutoMerge before enabling the provider’s native auto-merge. It must be explicitly true; a missing flag means permission is not granted. Do not enable that policy yourself.',
@@ -112,6 +117,7 @@ export function flowCompletionInstructions(
       ALREADY_MERGEABLE_REFUSAL_GUIDANCE,
       'If the provider refuses auto-merge for any other reason, leave the PR open for a human merge and explain the fallback to the owner unless the explicit human authorization below applies.',
       'Enabling auto-merge is not completion: wait until the configured code hosting integration confirms the PR is merged before finishing the flow. GitHub autoMergeRequest can be null after an immediate merge; inspect the live merged state rather than treating null as a failed enable.',
+      SERVER_MERGE_FINISH_GUIDANCE,
     ].join(' '),
     'local-merge': LOCAL_MERGE_GUIDANCE,
     'direct-merge':
