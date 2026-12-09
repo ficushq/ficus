@@ -75,6 +75,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-sandbox-processes.ts', fixture: 'scripts/fixtures/sandbox-processes.tsx', seconds: 15 },
   { script: 'check-spend-layout.ts', fixture: 'scripts/fixtures/spend.tsx', seconds: 10 },
   { script: 'check-squad-cards.ts', fixture: 'scripts/fixtures/squad-cards.tsx', seconds: 120 },
+  { script: 'check-squad-people.ts', fixture: 'scripts/fixtures/squad-people.tsx', seconds: 15 },
   { script: 'check-squad-chat-header-layout.ts', fixture: 'scripts/fixtures/squad-chat-header.tsx', seconds: 15 },
   { script: 'check-squad-home-clarity.ts', fixture: 'scripts/fixtures/squad-home-clarity.tsx', seconds: 35 },
   { script: 'check-storage-banner-layout.ts', fixture: 'scripts/fixtures/storage-banner.tsx', seconds: 20 },

@@ -7,7 +7,7 @@ import { acquireDomHarness } from '../../test/domHarness'
 import type { ApiRequest } from '../../test/apiMock'
 import { SQUAD_TABS } from '../../lib/squadNavigation'
 import { SquadPeopleTab } from './SquadPeopleTab'
-import { timelineRowText } from './squadPeopleView'
+import { countChipLabel, timelineRowText } from './squadPeopleView'
 
 const squadId = '00000000-0000-4000-8000-000000000001'
 const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
@@ -114,6 +114,8 @@ describe('SquadPeopleTab', () => {
     expect(container.textContent).toContain('Active 5m ago')
     expect(container.textContent).toContain('12 chats')
     expect(container.textContent).toContain('1 started')
+    expect(container.textContent).toContain('1 answer')
+    expect(container.textContent).not.toContain('1 answers')
     expect(container.textContent).not.toContain('0 reviews')
     expect(container.querySelectorAll('[data-testid="squad-person-timeline-row"]')).toHaveLength(0)
     const toggle = [...container.querySelectorAll('button')].find((button) =>
@@ -175,6 +177,11 @@ describe('timelineRowText', () => {
       timelineRowText(item({ count: 1, agent: { id: 'a', agentTypeId: 'manager', name: null, purpose: null } }))
     ).toBe('1 message with a manager')
     expect(timelineRowText(item({ kind: 'review_approved' }))).toBe('Approved a review')
+    expect(countChipLabel('chats', 1)).toBe('1 chat')
+    expect(countChipLabel('answers', 1)).toBe('1 answer')
+    expect(countChipLabel('reviews', 1)).toBe('1 review')
+    expect(countChipLabel('chats', 12)).toBe('12 chats')
+    expect(countChipLabel('started', 1)).toBe('1 started')
     expect(timelineRowText(item({ kind: 'github_feedback_decision', detail: 'allow_trust' }))).toBe(
       'Decided on GitHub feedback (allow trust)'
     )

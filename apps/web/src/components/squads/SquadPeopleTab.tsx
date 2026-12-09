@@ -14,7 +14,7 @@ import { queries } from '../../queryOptions'
 import { SegmentedControl } from '../SegmentedControl'
 import { formatRelativeTime } from '../WorkStreamDetailModal'
 import { formatSummaryAge, GENERATED_SUMMARY_TITLE } from '../WorkStreamSummary'
-import { timelineRowText } from './squadPeopleView'
+import { countChipLabel, timelineRowText } from './squadPeopleView'
 
 const WINDOW_LABELS: Record<SquadPeopleWindow, string> = { '24h': '24h', '7d': '7 days', '30d': '30 days' }
 
@@ -22,7 +22,7 @@ function TimelineRow({ item, squadSlug }: { item: SquadPersonTimelineItem; squad
   return (
     <li className="flex items-baseline gap-2 text-sm" data-testid="squad-person-timeline-row">
       <span className="shrink-0 text-xs text-muted tabular-nums w-16">{formatRelativeTime(item.at)}</span>
-      <span className="min-w-0 text-secondary">
+      <span className="min-w-0 flex-1 text-secondary wrap-break-word">
         {timelineRowText(item)}
         {item.workStream && (
           <>
@@ -61,14 +61,11 @@ function PersonCard({
   summariesEnabled: boolean
 }) {
   const [open, setOpen] = useState(false)
-  const chips: Array<[string, number]> = [
-    ['chats', person.counts.chats],
-    ['answers', person.counts.answers],
-    ['reviews', person.counts.reviews],
-    ['started', person.counts.started],
-  ]
+  const chips = (['chats', 'answers', 'reviews', 'started'] as const).map(
+    (kind) => [kind, person.counts[kind]] as const
+  )
   return (
-    <article className="rounded-xl border border-default bg-surface p-4" data-testid="squad-person-card">
+    <article className="min-w-0 rounded-xl border border-th-border bg-surface p-4" data-testid="squad-person-card">
       <div className="flex items-center gap-3">
         <span
           aria-hidden="true"
@@ -83,7 +80,11 @@ function PersonCard({
       </div>
       {person.summary ? (
         <div className="mt-3">
-          <p className="text-sm text-primary" data-testid="squad-person-summary" title={GENERATED_SUMMARY_TITLE}>
+          <p
+            className="text-sm text-primary wrap-break-word"
+            data-testid="squad-person-summary"
+            title={GENERATED_SUMMARY_TITLE}
+          >
             {person.summary.text}
           </p>
           {/* Same age line as the work stream summaries, from when this summary was written. */}
@@ -104,9 +105,9 @@ function PersonCard({
       <div className="mt-3 flex flex-wrap gap-1.5">
         {chips
           .filter(([, count]) => count > 0)
-          .map(([label, count]) => (
-            <span key={label} className="rounded-full bg-surface-secondary px-2 py-0.5 text-xs text-secondary">
-              {count} {label}
+          .map(([kind, count]) => (
+            <span key={kind} className="rounded-full bg-surface-secondary px-2 py-0.5 text-xs text-secondary">
+              {countChipLabel(kind, count)}
             </span>
           ))}
       </div>
@@ -165,7 +166,7 @@ export function SquadPeopleTab({ squadId, squadSlug }: { squadId: string; squadS
       ) : !data?.people.length ? (
         <p className="text-sm text-muted">No one has been active in this squad in the last {WINDOW_LABELS[window]}.</p>
       ) : (
-        <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {data.people.map((person) => (
             <PersonCard
               key={person.userId}
