@@ -103,16 +103,19 @@ export function computeEffectivePriorities(streams: PriorityGraphStream[]): Map<
 }
 
 /**
- * Admission order: highest effective priority first, ties broken by createdAt
- * (oldest first), then id for total determinism. Callers must pass entries
- * with the effective priority already resolved.
+ * Admission order: highest effective priority first; within the same effective
+ * priority a stream whose pending work came from a person (`personFirst`) goes
+ * first; then createdAt (oldest first), then id for total determinism. Callers
+ * must pass entries with the effective priority already resolved.
  */
 export function compareByEffectivePriorityThenCreatedAt(
-  a: { id: string; effective: WorkStreamPriority; createdAt: Date },
-  b: { id: string; effective: WorkStreamPriority; createdAt: Date }
+  a: { id: string; effective: WorkStreamPriority; createdAt: Date; personFirst?: boolean },
+  b: { id: string; effective: WorkStreamPriority; createdAt: Date; personFirst?: boolean }
 ): number {
   const rankDiff = priorityRank(b.effective) - priorityRank(a.effective)
   if (rankDiff !== 0) return rankDiff
+  const personDiff = Number(!!b.personFirst) - Number(!!a.personFirst)
+  if (personDiff !== 0) return personDiff
   const timeDiff = a.createdAt.getTime() - b.createdAt.getTime()
   if (timeDiff !== 0) return timeDiff
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0

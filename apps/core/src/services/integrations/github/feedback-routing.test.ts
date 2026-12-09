@@ -40,7 +40,6 @@ import {
   reconcileOutputDeliveries,
   outputDeliveryHistory,
   isCurrentIntegrationNotification,
-  isCurrentIntegrationDelivery,
 } from '../outputs/runtime'
 import * as renewal from './feedback-renewal'
 import { prepareGitHubOutputOutcome } from './feedback-routing'
@@ -1533,7 +1532,7 @@ test('retained ordinary pre-flow mail refuses acceptance while its original stre
   }
 })
 
-test('parked independent owner has an actual canonical receipt, not settlement or a substitute owner', async () => {
+test('a parked crew holds GitHub feedback for its worker; an independent owner gets no notice or receipt', async () => {
   const h = await fixture()
   try {
     const id = await h.stream(true)
@@ -1550,26 +1549,18 @@ test('parked independent owner has an actual canonical receipt, not settlement o
     await h.trust()
     h.useRealSend()
     const eventId = await publishIntegrationOutput('github', h.fact(), h.authority)
+    await reconcileOutputDeliveries(id)
     const [delivery] = await db
       .select()
       .from(integrationOutputDeliveries)
       .where(eq(integrationOutputDeliveries.eventId, eventId!))
-    const [notice] = await db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))
-    expect(notice!.metadata?.integrationOwnerNotice).toBe(true)
-    expect(notice!.metadata?.integrationEventId).toBe(eventId)
-    const [receipt] = await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, h.managerId))
-    expect(receipt!.clientId).toBe(`integration-output:${delivery!.id}:${notice!.id}`)
-    expect(receipt!.acceptedAt).toBeTruthy()
-    expect(receipt!.messageId).toBeTruthy()
-    expect(receipt!.executionId).toBeTruthy()
-    expect(await hasAcceptedGitHubFeedbackReceipts(eventId!)).toBe(false)
+    expect(delivery!.status).toBe('pending')
     expect(delivery!.targets).toHaveLength(0)
-    await reconcileOutputDeliveries(id)
-    expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, h.managerId))).toHaveLength(1)
-    await db.update(workStreams).set({ ownerAgentId: null }).where(eq(workStreams.id, id))
-    expect(await isCurrentIntegrationDelivery(db, delivery!.id, h.managerId, notice!.id)).toBe(false)
-    await reconcileOutputDeliveries(id)
-    expect((await db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))).length).toBe(1)
+    expect(await db.select().from(inbox).where(eq(inbox.recipientId, h.managerId))).toHaveLength(0)
+    expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, h.managerId))).toHaveLength(0)
+    expect(await hasAcceptedGitHubFeedbackReceipts(eventId!)).toBe(false)
+    const { listPendingArrivals } = await import('../../work-streams/arrivals')
+    expect((await listPendingArrivals(id)).map((row) => row.integrationDeliveryId)).toContain(delivery!.id)
   } finally {
     await h.close()
   }

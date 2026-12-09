@@ -258,6 +258,11 @@ export class InboxMessage
       wakeEligible: boolean
       /** Explicitly documents that the caller will leave the row undelivered. */
       recordOnly?: true
+      /**
+       * The caller delivers the row itself after commit (the admission batch), so it is not announced
+       * to the ordinary delivery path, which would hand it over alone.
+       */
+      deliveredByCaller?: true
     },
     idempotencyKey: string,
     afterCommit: Array<() => void>
@@ -307,14 +312,15 @@ export class InboxMessage
       const { recordInboxArrival, emitArrivalsChanged } = await import('../services/work-streams/arrivals')
       const arrival = await recordInboxArrival(tx, row)
       afterCommit.push(() => emitArrivalsChanged([arrival]))
-      afterCommit.push(() => {
-        eventEmitter.emit('inbox.messageReceived', {
-          messageId: message.id,
-          recipientType: message.recipientType,
-          recipientId: message.recipientId,
-          senderAgentId: null,
+      if (!input.deliveredByCaller)
+        afterCommit.push(() => {
+          eventEmitter.emit('inbox.messageReceived', {
+            messageId: message.id,
+            recipientType: message.recipientType,
+            recipientId: message.recipientId,
+            senderAgentId: null,
+          })
         })
-      })
     }
     return message
   }

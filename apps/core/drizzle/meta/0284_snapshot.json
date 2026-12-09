@@ -1,6 +1,6 @@
 {
-  "id": "e4a527d1-708f-411e-9584-6bc2c5d61eb4",
-  "prevId": "3d30ea14-7dbc-497a-bfbb-6501f3cc5ae9",
+  "id": "b4855914-94c7-4faa-8b71-7c403d5dd52a",
+  "prevId": "d3da68e4-0454-4f06-8321-98e82b9ade1a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -804,28 +804,6 @@
           "isUnique": false,
           "where": "\"agent_questions\".\"answer_delivery_status\" IN ('pending', 'delivering')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_agent_questions_squad_decided": {
-          "name": "idx_agent_questions_squad_decided",
-          "columns": [
-            {
-              "expression": "squad_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "COALESCE(\"answered_at\", \"dismissed_at\" AT TIME ZONE 'UTC')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"agent_questions\".\"answered_by_user_id\" IS NOT NULL OR \"agent_questions\".\"dismissed_by_user_id\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -25347,6 +25325,12 @@
         "pause": {
           "name": "pause",
           "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_admitted_at": {
+          "name": "last_admitted_at",
+          "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false
         },

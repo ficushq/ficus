@@ -1,15 +1,21 @@
-import { and, asc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import type {
-  AgentAwaitingCapacity,
-  AwaitingCapacityItem,
-  IntegrationOutputFact,
-  WorkStreamArrivalKind,
-  WorkStreamArrivalOrigin,
+import {
+  compareByEffectivePriorityThenCreatedAt,
+  type AgentAwaitingCapacity,
+  type AwaitingCapacityItem,
+  type IntegrationOutputFact,
+  type IntegrationSubscription,
+  type WorkStreamArrivalKind,
+  type WorkStreamArrivalOrigin,
+  type WorkStreamPriority,
 } from '@ficus/shared'
 import {
+  agents,
   db,
   inbox,
+  squads,
+  workStreamWaits,
   integrationOutputDeliveries,
   integrationOutputEvents,
   workflowBindings,
@@ -28,8 +34,10 @@ import type { DbHandle } from './waits'
  * that accepts it, for active and parked streams alike. A row points at the record that holds the
  * content (an inbox row, an integration delivery, a flow transition); nothing is copied.
  *
- * Phase 1 changes nothing about who runs: the ledger is read for the derived `capacity` field and
- * for the held-messages line in an agent's chat. Whether an arrival is still pending is decided by
+ * The ledger is read for the derived `capacity` field, for the held-messages line in an agent's
+ * chat, and by admission: a pending arrival that no open wait would hold on an admitted stream makes
+ * a parked stream admissible (rule (b), {@link streamsWantingCapacity}), and a person's pending work
+ * orders it first within its priority. Whether an arrival is still pending is decided by
  * its referent (the inbox row still undelivered, the delivery still pending), so a delivery path
  * that does not settle the ledger cannot leave a stale held item; {@link settleArrivals} persists
  * what the referents already say.
@@ -87,6 +95,9 @@ export function classifyInboxArrival(
   let kind = KIND_BY_SOURCE[source] ?? 'message'
   // Only the server writes answers as a person; an agent's mail is mail, whatever it claims.
   if (kind === 'answer' && row.senderType === 'agent') kind = 'message'
+  // The server's hand-off notice for a stream without a flow is its step assignment: admission
+  // sends it, so it must not count as new work that asks for capacity again.
+  if (kind === 'message' && row.senderType === 'system' && row.metadata?.event === 'assigned') kind = 'assignment'
   const origin: WorkStreamArrivalOrigin =
     kind === 'code-host-event' || row.senderType === 'remote'
       ? 'external'
@@ -210,7 +221,8 @@ export async function recordPersonDecisionArrival(
   store: DbHandle,
   input: { workStreamId: string; requestId: string; attemptId?: number | null }
 ): Promise<void> {
-  const now = new Date()
+  // The database clock, like last_admitted_at, so person-first compares one clock with itself.
+  const now = sql`clock_timestamp()`
   await store
     .insert(workStreamArrivals)
     .values({
@@ -432,6 +444,315 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
     if (heldBy) for (const item of items) item.heldBy = heldBy
   }
   return { workStreamId: stream.id, workStreamNumber: stream.number, capacity, items }
+}
+
+/** The reasons a person is shown for a pending arrival on a parked stream. */
+export const ARRIVAL_WAITING_FOR_CAPACITY = 'Waiting for capacity'
+export const ARRIVAL_HELD_BY_WAIT = 'Held by an open wait'
+export const ARRIVAL_NO_LONGER_CURRENT = 'No longer current when the work stream was admitted'
+export const ARRIVAL_AWAITING_PROOF = 'Waiting for GitHub to confirm the event'
+export const ARRIVAL_HELD_BY_PAUSE = 'Held by a paused work stream'
+export const ARRIVAL_RECIPIENT_DORMANT = 'Waiting for the agent to wake'
+
+/**
+ * How long after an admission an arrival that was already pending then may ask for capacity again.
+ * The batch offers every arrival once per admission; one it could not hand over for a passing reason
+ * (the agent's turn was stopping, a slot wait held the resume) asks again after this, so a parked
+ * stream neither strands it nor cycles through admission every reconciler tick.
+ */
+export const ARRIVAL_REOFFER_MINUTES = 10
+
+type ArrivalRow = typeof workStreamArrivals.$inferSelect
+type StreamRow = typeof workStreams.$inferSelect
+type RunRow = typeof workStreamFlowRuns.$inferSelect
+
+/**
+ * Whether an open wait would hold this pending arrival on an admitted stream, using the rules
+ * admitted streams already apply (design rule (b), docs/wiki/workflows.md "Arrivals and capacity"):
+ *
+ * - A code-host event is held when every agent it would reach is blocked by a wait; delivery
+ *   feedback passes the merge-review and delivery-approval wait. With nobody to reach it is held.
+ * - Answers, resolved waits and direct mail are not held by waits.
+ * - A merge-approval or delivery-readiness notice is held by any open wait, as its wake is.
+ * - A step assignment or readmission notice is covered by the stream's own admissibility.
+ *
+ * Returns null when the arrival is not held, otherwise why. Reads only; no provider I/O, so it is
+ * safe under the squad admission lock.
+ */
+export async function arrivalHold(
+  store: DbHandle,
+  arrival: ArrivalRow,
+  context: { stream: StreamRow; run: RunRow | undefined; managerId: string | null },
+  cache?: ArrivalHoldCache
+): Promise<string | null> {
+  const { stream, run, managerId } = context
+  if (arrival.integrationDeliveryId) {
+    if (!run?.activated) return 'Waiting for activation'
+    const subscription = cache?.subscriptions.has(arrival.integrationDeliveryId)
+      ? cache.subscriptions.get(arrival.integrationDeliveryId)
+      : (
+          await store
+            .select({ subscription: integrationOutputDeliveries.subscription })
+            .from(integrationOutputDeliveries)
+            .where(eq(integrationOutputDeliveries.id, arrival.integrationDeliveryId))
+        )[0]?.subscription
+    if (!subscription) return ARRIVAL_HELD_BY_WAIT
+    // The audience and wait hold depends only on the stream and the subscription, so many held
+    // events on one stream cost one audience check. It runs first: an event a wait holds never pays
+    // for a proof check.
+    const held = await memoizedHold(cache, `${stream.id}:event:${JSON.stringify(subscription)}`, async () => {
+      const { heldEventReachesSomeone } = await import('../integrations/outputs/runtime')
+      return (await heldEventReachesSomeone(store, stream, run, subscription, managerId)) ? null : ARRIVAL_HELD_BY_WAIT
+    })
+    if (held) return held
+    // Not deliverable now: the event waits for its GitHub proof to be renewed. It asks again the
+    // moment the proof is back, since this is read live on every admission pass.
+    return (await eventIsAdmitted(store, arrival.integrationDeliveryId)) ? null : ARRIVAL_AWAITING_PROOF
+  }
+  if (!arrival.inboxMessageId) return ARRIVAL_HELD_BY_WAIT
+  const wakeEligible = await inboxWakeEligible(store, arrival.inboxMessageId, cache)
+  return memoizedHold(
+    cache,
+    `${stream.id}:inbox:${arrival.recipientAgentId ?? ''}:${arrival.kind}:${wakeEligible}`,
+    () => inboxArrivalHold(store, arrival, stream, wakeEligible)
+  )
+}
+
+async function eventIsAdmitted(store: DbHandle, deliveryId: string): Promise<boolean> {
+  const [row] = await store
+    .select({ eventId: integrationOutputDeliveries.eventId })
+    .from(integrationOutputDeliveries)
+    .where(eq(integrationOutputDeliveries.id, deliveryId))
+  if (!row) return false
+  const { readOutputEvent } = await import('../integrations/github/feedback-pass-read')
+  const event = await readOutputEvent(store, row.eventId)
+  if (!event) return false
+  const { isGitHubOutputAdmitted } = await import('../integrations/github/feedback-routing')
+  return isGitHubOutputAdmitted(store, event)
+}
+
+async function inboxWakeEligible(
+  store: DbHandle,
+  inboxMessageId: string,
+  cache: ArrivalHoldCache | undefined
+): Promise<boolean> {
+  const known = cache?.wakeEligible.get(inboxMessageId)
+  if (known !== undefined) return known
+  const [row] = await store
+    .select({ senderType: inbox.senderType, metadata: inbox.metadata })
+    .from(inbox)
+    .where(eq(inbox.id, inboxMessageId))
+  const { isInboxMessageWakeEligible } = await import('../../entities/InboxMessage')
+  return !!row && isInboxMessageWakeEligible(row)
+}
+
+/** Per-call memo for {@link arrivalHold}: preloaded delivery subscriptions and settled answers. */
+export interface ArrivalHoldCache {
+  subscriptions: Map<string, IntegrationSubscription | undefined>
+  wakeEligible: Map<string, boolean>
+  holds: Map<string, Promise<string | null>>
+}
+
+function memoizedHold(
+  cache: ArrivalHoldCache | undefined,
+  key: string,
+  compute: () => Promise<string | null>
+): Promise<string | null> {
+  if (!cache) return compute()
+  let hold = cache.holds.get(key)
+  if (!hold) cache.holds.set(key, (hold = compute()))
+  return hold
+}
+
+async function inboxArrivalHold(
+  store: DbHandle,
+  arrival: ArrivalRow,
+  stream: StreamRow,
+  wakeEligible: boolean
+): Promise<string | null> {
+  if (arrival.recipientAgentId) {
+    const [recipient] = await store
+      .select({ status: agents.status })
+      .from(agents)
+      .where(eq(agents.id, arrival.recipientAgentId))
+    if (!recipient || ['terminated', 'terminating'].includes(recipient.status)) return ARRIVAL_NO_LONGER_CURRENT
+    // The same refusals delivery applies: an agent in a paused stream's crew accepts nothing, and a
+    // dormant one is woken only by wake-eligible mail. Read live, so it asks again once that clears.
+    const { pausedWorkStreamForAgent } = await import('./pause')
+    if (await pausedWorkStreamForAgent(arrival.recipientAgentId, store)) return ARRIVAL_HELD_BY_PAUSE
+    if (recipient.status === 'dormant' && !wakeEligible) return ARRIVAL_RECIPIENT_DORMANT
+  }
+  if (arrival.kind === 'assignment') return ARRIVAL_HELD_BY_WAIT
+  if (arrival.kind === 'merge-approval' || arrival.kind === 'delivery-readiness') {
+    const [open] = await store
+      .select({ id: workStreamWaits.id })
+      .from(workStreamWaits)
+      .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
+      .limit(1)
+    return open ? ARRIVAL_HELD_BY_WAIT : null
+  }
+  return null
+}
+
+/**
+ * Rule (b): the given queued streams that have a pending arrival asking for capacity which no open
+ * wait would hold on an admitted stream. Callers pass only streams rule (a) does not already admit.
+ */
+export async function streamsWantingCapacity(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
+  const wanted = new Set<string>()
+  if (!workStreamIds.length) return wanted
+  // Only what is deliverable now asks (see arrivalHold: proof, paused crew, dormant recipient, waits),
+  // and an arrival the last admission batch already offered asks again only after
+  // ARRIVAL_REOFFER_MINUTES, so a passing miss neither strands it nor cycles the stream every tick.
+  const arrivals = (
+    await store
+      .select({ arrival: workStreamArrivals })
+      .from(workStreamArrivals)
+      .innerJoin(workStreams, eq(workStreams.id, workStreamArrivals.workStreamId))
+      .where(
+        and(
+          inArray(workStreamArrivals.workStreamId, workStreamIds),
+          eq(workStreamArrivals.wantsCapacity, true),
+          sql`(${workStreamArrivals.arrivedAt} > coalesce(${workStreams.lastAdmittedAt}, '-infinity'::timestamptz)
+            OR ${workStreams.lastAdmittedAt} <= clock_timestamp() - make_interval(mins => ${ARRIVAL_REOFFER_MINUTES}))`,
+          livePending
+        )
+      )
+      .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
+  ).map((row) => row.arrival)
+  if (!arrivals.length) return wanted
+  const ids = [...new Set(arrivals.map((arrival) => arrival.workStreamId))]
+  const [streams, runs] = await Promise.all([
+    store.select().from(workStreams).where(inArray(workStreams.id, ids)),
+    store.select().from(workStreamFlowRuns).where(inArray(workStreamFlowRuns.workStreamId, ids)),
+  ])
+  const streamOf = new Map(streams.map((stream) => [stream.id, stream]))
+  const runOf = new Map(runs.map((run) => [run.workStreamId, run]))
+  const managers = new Map<string, string | null>()
+  const deliveryIds = arrivals.flatMap((arrival) => arrival.integrationDeliveryId ?? [])
+  const cache: ArrivalHoldCache = {
+    subscriptions: new Map<string, IntegrationSubscription | undefined>(deliveryIds.map((id) => [id, undefined])),
+    wakeEligible: new Map(),
+    holds: new Map(),
+  }
+  const inboxIds = arrivals.flatMap((arrival) => arrival.inboxMessageId ?? [])
+  if (inboxIds.length) {
+    const { isInboxMessageWakeEligible } = await import('../../entities/InboxMessage')
+    for (const row of await store
+      .select({ id: inbox.id, senderType: inbox.senderType, metadata: inbox.metadata })
+      .from(inbox)
+      .where(inArray(inbox.id, inboxIds)))
+      cache.wakeEligible.set(row.id, isInboxMessageWakeEligible(row))
+  }
+  if (deliveryIds.length)
+    for (const row of await store
+      .select({ id: integrationOutputDeliveries.id, subscription: integrationOutputDeliveries.subscription })
+      .from(integrationOutputDeliveries)
+      .where(inArray(integrationOutputDeliveries.id, deliveryIds)))
+      cache.subscriptions.set(row.id, row.subscription)
+  for (const arrival of arrivals) {
+    const stream = streamOf.get(arrival.workStreamId)
+    if (!stream || wanted.has(stream.id)) continue
+    if (!managers.has(stream.squadId)) {
+      const [squad] = await store
+        .select({ managerId: squads.managerAgentId })
+        .from(squads)
+        .where(eq(squads.id, stream.squadId))
+      managers.set(stream.squadId, squad?.managerId ?? null)
+    }
+    const hold = await arrivalHold(
+      store,
+      arrival,
+      { stream, run: runOf.get(stream.id), managerId: managers.get(stream.squadId) ?? null },
+      cache
+    )
+    if (!hold) wanted.add(stream.id)
+  }
+  return wanted
+}
+
+/**
+ * The approved ordering refinement: within the same effective priority, a stream whose pending work
+ * came from a person goes first. That is a pending arrival from a person that asks for capacity, or
+ * a person's flow decision recorded since the stream was last admitted.
+ */
+export async function personFirstStreamIds(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
+  if (!workStreamIds.length) return new Set()
+  // One array parameter and one pass over the (small) ledger, however long the queue is: a list
+  // read with thousands of queued streams must not bind thousands of parameters twice.
+  const rows = await store.execute<{ work_stream_id: string }>(sql`
+    SELECT DISTINCT work_stream_arrivals.work_stream_id
+    FROM work_stream_arrivals JOIN work_streams admitted ON admitted.id = work_stream_arrivals.work_stream_id
+    WHERE work_stream_arrivals.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
+      AND work_stream_arrivals.origin = 'person'
+      AND (
+        (work_stream_arrivals.kind = 'person-decision'
+          AND work_stream_arrivals.arrived_at > coalesce(admitted.last_admitted_at, '-infinity'::timestamptz))
+        OR (work_stream_arrivals.wants_capacity AND ${livePending})
+      )`)
+  return new Set([...rows].map((row) => row.work_stream_id))
+}
+
+/**
+ * The admission order of eligible queued streams, shared by admission and by the queue positions
+ * people see: rule (a) or rule (b) decides eligibility; effective priority, then a person's pending
+ * work, then creation time decides order.
+ */
+export async function admissionOrder<T extends { id: string; createdAt: Date; effective: WorkStreamPriority }>(
+  store: DbHandle,
+  candidates: T[],
+  blockedByWait: Set<string>
+): Promise<Array<T & { personFirst: boolean }>> {
+  const wanted = await streamsWantingCapacity(
+    store,
+    candidates.filter((candidate) => blockedByWait.has(candidate.id)).map((candidate) => candidate.id)
+  )
+  const eligible = candidates.filter((candidate) => !blockedByWait.has(candidate.id) || wanted.has(candidate.id))
+  const person = await personFirstStreamIds(
+    store,
+    eligible.map((candidate) => candidate.id)
+  )
+  return eligible
+    .map((candidate) => ({ ...candidate, personFirst: person.has(candidate.id) }))
+    .sort(compareByEffectivePriorityThenCreatedAt)
+}
+
+/**
+ * After an admission batch: a pending inbox arrival that nothing holds but that is no longer current
+ * (its attempt was returned, its recipient stopped) is settled superseded instead of being left to
+ * ask for capacity again. Code-host events are fenced by their own delivery pass. Best-effort.
+ */
+export async function supersedeStaleArrivals(workStreamId: string): Promise<void> {
+  try {
+    const pending = await listPendingArrivals(workStreamId)
+    if (!pending.some((arrival) => arrival.inboxMessageId)) return
+    const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+    if (!stream || stream.status !== 'active' || stream.pause) return
+    const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+    const [squad] = await db
+      .select({ managerId: squads.managerAgentId })
+      .from(squads)
+      .where(eq(squads.id, stream.squadId))
+    const { isCurrentFlowMessage } = await import('../workflows/execution')
+    const settled: string[] = []
+    for (const arrival of pending) {
+      if (!arrival.inboxMessageId) continue
+      const hold = await arrivalHold(db, arrival, { stream, run, managerId: squad?.managerId ?? null })
+      if (hold && hold !== ARRIVAL_NO_LONGER_CURRENT) continue
+      const [message] = await db.select().from(inbox).where(eq(inbox.id, arrival.inboxMessageId))
+      if (!hold && message && (await isCurrentFlowMessage(message))) continue
+      const [row] = await db
+        .update(workStreamArrivals)
+        .set({ state: 'superseded', reason: ARRIVAL_NO_LONGER_CURRENT, settledAt: new Date() })
+        .where(and(eq(workStreamArrivals.id, arrival.id), eq(workStreamArrivals.state, 'pending')))
+        .returning({ recipientAgentId: workStreamArrivals.recipientAgentId })
+      if (row?.recipientAgentId) settled.push(row.recipientAgentId)
+    }
+    if (settled.length)
+      emitArrivalsChanged([{ workStreamId, squadId: stream.squadId, agentIds: [...new Set(settled)], parked: false }])
+  } catch (error) {
+    log.warn(`Could not settle stale arrivals for work stream ${workStreamId}`, error)
+  }
 }
 
 /** Test seam: the live-pending arrivals of a stream, oldest first. */

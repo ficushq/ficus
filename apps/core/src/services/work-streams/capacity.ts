@@ -15,16 +15,22 @@ export interface CapacityStreamRow {
   agentIds: string[] | null
 }
 
-/** Executions that mean a crew agent is working now. */
-const LIVE_EXECUTION_STATUSES = ['queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping'] as const
+/** Executions that mean a crew agent is working now. Idle parking never parks a stream with one. */
+export const LIVE_EXECUTION_STATUSES = [
+  'queued',
+  'waiting-maintenance',
+  'waiting-sandbox',
+  'running',
+  'stopping',
+] as const
 
 /**
  * Which kind of waiting each unfinished, unpaused stream is in (docs/wiki/workflows.md, "Arrivals
- * and capacity"). Derived on read, never stored, and decided by the same rule admission uses today:
+ * and capacity"). Derived on read, never stored, and decided by the same rule admission uses:
  *
- * - A parked stream that admission would admit (dependencies satisfied, no wait holding every
- *   branch: it holds a queue position) is waiting for capacity; any other parked stream is waiting
- *   on someone. Pending arrivals are counted but do not yet make a stream admissible.
+ * - A parked stream that admission would admit (dependencies satisfied, and no wait holding every
+ *   branch or an arrival asking for capacity: it holds a queue position) is waiting for capacity;
+ *   any other parked stream is waiting on someone.
  * - An admitted stream is working when a crew execution is live, or when its flow is running and
  *   not every branch is held by a wait; otherwise it is resting.
  *

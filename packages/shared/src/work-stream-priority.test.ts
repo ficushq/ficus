@@ -96,4 +96,15 @@ describe('compareByEffectivePriorityThenCreatedAt', () => {
     const sorted = [...entries].sort(compareByEffectivePriorityThenCreatedAt)
     expect(sorted.map((e) => e.id)).toEqual(['a', 'c', 'd', 'b'])
   })
+
+  it('within the same effective priority, puts a stream with pending work from a person first', () => {
+    const entries = [
+      { id: 'old', effective: 'normal', createdAt: new Date('2026-01-01') },
+      { id: 'person', effective: 'normal', createdAt: new Date('2026-01-03'), personFirst: true },
+      { id: 'high', effective: 'high', createdAt: new Date('2026-01-04') },
+      { id: 'low-person', effective: 'low', createdAt: new Date('2026-01-01'), personFirst: true },
+    ] as const
+    const sorted = [...entries].sort(compareByEffectivePriorityThenCreatedAt)
+    expect(sorted.map((e) => e.id)).toEqual(['high', 'person', 'old', 'low-person'])
+  })
 })
