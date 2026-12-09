@@ -108,6 +108,20 @@ describe('device authorization grants', () => {
     })
   })
 
+  test('a paper grant mints a paper device token and defaults its name', async () => {
+    const user = await createTestUser({ prefix })
+    const grant = await createDeviceAuthorization({ name: '', platform: 'paper' })
+    grantHashes.push(hash(grant.deviceCode))
+    expect(await approveDeviceAuthorization(grant.verificationCode, user.id)).toBe(true)
+    const result = await exchangeDeviceAuthorization(grant.deviceCode)
+    expect(result.status).toBe('authorized')
+    const devices = await listDeviceTokens(user.id)
+    expect(devices.find((d) => d.id === (result as { deviceId: string }).deviceId)).toMatchObject({
+      name: 'Ficus Paper',
+      platform: 'paper',
+    })
+  })
+
   test('an unspecified platform stays a CLI grant', async () => {
     const grant = await createDeviceAuthorization({ name: '' })
     grantHashes.push(hash(grant.deviceCode))

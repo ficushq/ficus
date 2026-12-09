@@ -12,11 +12,12 @@ import { DeviceAuthorizationApproval } from './DeviceAuthorizationApproval'
 
 describe('Paired Devices platform labels', () => {
   it('renders known platforms and safely falls back for unknown values', () => {
-    expect(['ios', 'android', 'cli', 'desktop', 'future'].map(devicePlatformLabel)).toEqual([
+    expect(['ios', 'android', 'cli', 'desktop', 'paper', 'future'].map(devicePlatformLabel)).toEqual([
       'iOS',
       'Android',
       'Ficus CLI',
       'Ficus Desktop',
+      'Ficus Paper',
       'Device',
     ])
   })
@@ -28,6 +29,12 @@ describe('Paired Devices platform labels', () => {
     )
     expect(deviceApprovalErrorMessage(new Error(), 'cli')).toContain('ficus auth login')
   })
+
+  it('phrases a Ficus Paper approval failure for a device with no command line', () => {
+    expect(deviceApprovalErrorMessage(new Error(), 'paper')).toBe(
+      'Approval failed because this request is expired or already used. Scan the new code on the device.'
+    )
+  })
 })
 
 describe('DeviceAuthorizationApproval heading by platform', () => {
@@ -38,6 +45,16 @@ describe('DeviceAuthorizationApproval heading by platform', () => {
       <DeviceAuthorizationApproval preview={{ name: 'MacBook', platform: 'desktop', expiresAt }} onApprove={() => {}} />
     )
     expect(html).toContain('Approve Ficus Desktop sign-in')
+  })
+
+  it('renders the Ficus Paper heading for a paper pairing request', () => {
+    const html = renderToStaticMarkup(
+      <DeviceAuthorizationApproval
+        preview={{ name: 'M5Stack PaperMono Lite', platform: 'paper', expiresAt }}
+        onApprove={() => {}}
+      />
+    )
+    expect(html).toContain('Approve Ficus Paper pairing')
   })
 
   it('renders the Ficus CLI heading for a cli pairing request', () => {

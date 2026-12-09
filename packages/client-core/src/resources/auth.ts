@@ -72,7 +72,7 @@ export interface VerificationResult {
   code?: string
 }
 
-export type DevicePlatform = 'ios' | 'android' | 'cli' | 'desktop'
+export type DevicePlatform = 'ios' | 'android' | 'cli' | 'desktop' | 'paper'
 
 export interface DeviceAuthorizationPreview {
   name: string

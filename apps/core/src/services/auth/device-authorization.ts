@@ -17,8 +17,18 @@ export type DeviceTokenPollResult =
   | { status: 'invalid' }
   | { status: 'authorized'; token: string; deviceId: string; user: PairedUser }
 
-export type DeviceAuthorizationPlatform = 'cli' | 'desktop'
-const DEFAULT_NAMES: Record<DeviceAuthorizationPlatform, string> = { cli: 'Ficus CLI', desktop: 'Ficus Desktop' }
+// `paper` is the Ficus Paper e-paper device: it has no camera, so it pairs by showing a code
+// for a signed-in user to approve, the same way the CLI and Ficus Desktop do.
+export const DEVICE_AUTHORIZATION_PLATFORMS = ['cli', 'desktop', 'paper'] as const
+export type DeviceAuthorizationPlatform = (typeof DEVICE_AUTHORIZATION_PLATFORMS)[number]
+export function isDeviceAuthorizationPlatform(value: unknown): value is DeviceAuthorizationPlatform {
+  return DEVICE_AUTHORIZATION_PLATFORMS.includes(value as DeviceAuthorizationPlatform)
+}
+const DEFAULT_NAMES: Record<DeviceAuthorizationPlatform, string> = {
+  cli: 'Ficus CLI',
+  desktop: 'Ficus Desktop',
+  paper: 'Ficus Paper',
+}
 
 export async function createDeviceAuthorization(input: { name: string; platform?: DeviceAuthorizationPlatform }) {
   const platform = input.platform ?? 'cli'
