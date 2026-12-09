@@ -46,6 +46,8 @@ export async function settleCiNotification(
           source: event ? 'integration-notification' : 'workflow-run',
           workStreamId,
           workflowId: input.workflowId,
+          // Read by the arrivals ledger: a successful run asks for no capacity.
+          conclusion: input.conclusion,
           ...(event ? { integrationEventId: event.id } : {}),
         },
         wakeEligible: false,

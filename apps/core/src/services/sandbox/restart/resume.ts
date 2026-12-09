@@ -73,8 +73,10 @@ export async function drainSandboxHaltedAgentsOnce(opts: ResumeOptions = {}): Pr
           metadata: { isSystem: true },
         })
         .catch(() => {})
+      // Resuming an interrupted person's chat turn keeps its mark (it may run on a parked stream).
+      const interrupted = await agent.getLatestExecution()
       await agent.clearWaitingInput()
-      await agent.queueExecution({})
+      await agent.queueExecution({ personChat: interrupted?.startedByPersonChat === true })
       log.info(`Resumed agent ${agent.id} after sandbox restart`)
     } catch (err) {
       log.warn(`Resume for agent ${agent.id} failed:`, err)

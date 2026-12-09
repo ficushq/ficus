@@ -1,5 +1,5 @@
 {
-  "id": "b4855914-94c7-4faa-8b71-7c403d5dd52a",
+  "id": "97c028fe-247e-4f0c-8e71-8bd3a28aee4f",
   "prevId": "d3da68e4-0454-4f06-8321-98e82b9ade1a",
   "version": "7",
   "dialect": "postgresql",
@@ -4601,6 +4601,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
+        },
+        "started_by_person_chat": {
+          "name": "started_by_person_chat",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
         },
         "usage": {
           "name": "usage",
@@ -16567,24 +16574,7 @@
           "default": "now()"
         }
       },
-      "indexes": {
-        "idx_recovery_decisions_user_created": {
-          "name": "idx_recovery_decisions_user_created",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"recovery_decisions\".\"user_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {
         "recovery_decisions_recovery_id_recovery_episodes_id_fk": {
           "name": "recovery_decisions_recovery_id_recovery_episodes_id_fk",
@@ -20762,96 +20752,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.squad_person_summaries": {
-      "name": "squad_person_summaries",
-      "schema": "",
-      "columns": {
-        "squad_id": {
-          "name": "squad_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "window": {
-          "name": "window",
-          "type": "varchar(8)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "text": {
-          "name": "text",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "generated_at": {
-          "name": "generated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "through": {
-          "name": "through",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "squad_person_summaries_squad_id_squads_id_fk": {
-          "name": "squad_person_summaries_squad_id_squads_id_fk",
-          "tableFrom": "squad_person_summaries",
-          "tableTo": "squads",
-          "columnsFrom": [
-            "squad_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "squad_person_summaries_user_id_users_id_fk": {
-          "name": "squad_person_summaries_user_id_users_id_fk",
-          "tableFrom": "squad_person_summaries",
-          "tableTo": "users",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "squad_person_summaries_squad_id_user_id_window_pk": {
-          "name": "squad_person_summaries_squad_id_user_id_window_pk",
-          "columns": [
-            "squad_id",
-            "user_id",
-            "window"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "squad_person_summaries_window": {
-          "name": "squad_person_summaries_window",
-          "value": "\"squad_person_summaries\".\"window\" IN ('24h', '7d', '30d')"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.squad_presets": {
       "name": "squad_presets",
       "schema": "",
@@ -24774,22 +24674,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "idx_work_stream_review_changes_approved_by_user": {
-          "name": "idx_work_stream_review_changes_approved_by_user",
-          "columns": [
-            {
-              "expression": "approved_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"work_stream_review_changes\".\"approved_by_user_id\" IS NOT NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -25089,22 +24973,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_work_stream_waits_resolved_by_user": {
-          "name": "idx_work_stream_waits_resolved_by_user",
-          "columns": [
-            {
-              "expression": "closed_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"work_stream_waits\".\"resolved_by_user_id\" IS NOT NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}

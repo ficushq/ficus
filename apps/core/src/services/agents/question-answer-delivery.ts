@@ -1,4 +1,5 @@
 import { AnswerNoRecipientError, FlowWaitStreamEndedError, FlowWaitSupersededError } from '../work-streams/wait-scope'
+import { boundToParkedFlowSql, WorkStreamParkedDeliveryError } from '../work-streams/parked-crew'
 import { forwardedAnswerNote, resolveQuestionAnswerRoute, type ForwardRoute } from './question-answer-routing'
 import {
   formatQuestionAnswerChoices,
@@ -9,7 +10,7 @@ import {
   type QuestionAnswerCardData,
   type QuestionData,
 } from '@ficus/shared'
-import { and, asc, eq, gt, isNotNull, isNull, lte, or, sql } from 'drizzle-orm'
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { agentQuestions, agents, chatSendReceipts, executions, inbox, messages } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
@@ -31,6 +32,13 @@ export const QUESTION_ANSWER_DELIVERY_LEASE_MS = 2 * 60_000
 export const QUESTION_ANSWER_DELIVERY_MAX_ATTEMPTS = 5
 const QUESTION_ANSWER_DELIVERY_BATCH_SIZE = 20
 const QUESTION_ANSWER_DELIVERY_MAX_BACKOFF_MS = 5 * 60_000
+
+/**
+ * Recorded on an answer whose agent's work stream is parked: the answer is in the agent's inbox and
+ * the stream's arrivals ledger, and is delivered when the stream is admitted (in the admission batch,
+ * which this protocol then settles by its receipt). No retry is spent while it waits.
+ */
+export const ANSWER_HELD_FOR_ADMISSION = 'Held until the work stream is admitted'
 
 let runner: PeriodicRunner | null = null
 const inlineDrains = new Set<Promise<unknown>>()
@@ -116,6 +124,14 @@ async function claimDueDeliveries(now: Date, questionId?: string) {
       eq(agentQuestions.answerDeliveryStatus, 'pending'),
       isNotNull(agentQuestions.answerDeliveryNextAttemptAt),
       lte(agentQuestions.answerDeliveryNextAttemptAt, now)
+    ),
+    // A held answer is due again once its agent's stream is no longer parked (admitted, paused,
+    // finished or the agent unbound): admission drains it at once, and this is the backstop.
+    and(
+      eq(agentQuestions.answerDeliveryStatus, 'pending'),
+      isNull(agentQuestions.answerDeliveryNextAttemptAt),
+      eq(agentQuestions.answerDeliveryLastError, ANSWER_HELD_FOR_ADMISSION),
+      sql`NOT ${boundToParkedFlowSql(sql`${agentQuestions.agentId}`)}`
     ),
     and(
       eq(agentQuestions.answerDeliveryStatus, 'delivering'),
@@ -248,12 +264,16 @@ async function deliverClaim(
     await testHooks?.afterInboxPersisted?.()
     const delivery = prepareInboxDelivery([winner.message], 'steer', 'steer')
     const agent = await Agent.mustFind(row.agentId)
-    const sent = await agent.sendMessage(delivery.prompt, {
-      deliveryMode: 'steer',
-      metadata: { ...delivery.metadata, clientId },
-      ...(delivery.imageIds.length ? { imageIds: delivery.imageIds } : {}),
-    })
-    if (!sent.success) throw new Error(`Agent.sendMessage returned success=false (${sent.status})`)
+    // An admission batch may already have delivered this answer with the stream's other arrivals,
+    // accepting this receipt with it; then there is nothing to send, only the receipt to settle by.
+    if (!(await acceptedInAdmissionBatch(row.agentId, clientId, winner.message.id))) {
+      const sent = await agent.sendMessage(delivery.prompt, {
+        deliveryMode: 'steer',
+        metadata: { ...delivery.metadata, clientId },
+        ...(delivery.imageIds.length ? { imageIds: delivery.imageIds } : {}),
+      })
+      if (!sent.success) throw new Error(`Agent.sendMessage returned success=false (${sent.status})`)
+    }
     await testHooks?.afterAgentSend?.()
     const [receipt] = await db
       .select({ messageId: chatSendReceipts.messageId, executionId: chatSendReceipts.executionId })
@@ -296,6 +316,7 @@ async function deliverClaim(
       .where(eq(agentQuestions.id, claim.id))
     return authoritative?.status === 'delivered' ? 'delivered' : 'retry'
   } catch (error) {
+    if (error instanceof WorkStreamParkedDeliveryError) return holdForAdmission(claim)
     if (error instanceof FlowWaitSupersededError) {
       // The attempt stopped running between routing and acceptance: route again, so the answer is
       // passed on rather than dropped. Only an ended stream refuses it.
@@ -318,6 +339,76 @@ async function deliverClaim(
     }
     return failed ? 'failed' : 'retry'
   }
+}
+
+/**
+ * Whether this answer's receipt was accepted by an admission batch that carried this very answer row.
+ * A receipt under the same client id for any other payload is not trusted (the send then refuses it).
+ */
+async function acceptedInAdmissionBatch(agentId: string, clientId: string, inboxId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: messages.id })
+    .from(chatSendReceipts)
+    .innerJoin(messages, and(eq(messages.id, chatSendReceipts.messageId), eq(messages.agentId, agentId)))
+    .where(
+      and(
+        eq(chatSendReceipts.agentId, agentId),
+        eq(chatSendReceipts.clientId, clientId),
+        eq(chatSendReceipts.state, 'accepted'),
+        sql`${messages.metadata}->'inboxMessageIds' @> ${JSON.stringify([inboxId])}::jsonb`
+      )
+    )
+    .limit(1)
+  return Boolean(row)
+}
+
+/**
+ * The asking agent's work stream is parked: nothing automatic may start it. The answer stays in its
+ * inbox and in the stream's arrivals ledger (the chat shows it as received and waiting), and this
+ * protocol stops retrying until the stream is admitted. No attempt is counted. The question itself was
+ * closed when it was answered.
+ */
+async function holdForAdmission(claim: { id: string; generation: number; token: string }): Promise<'retry'> {
+  await db
+    .update(agentQuestions)
+    .set({
+      answerDeliveryStatus: 'pending',
+      answerDeliveryNextAttemptAt: null,
+      answerDeliveryClaimToken: null,
+      answerDeliveryClaimedAt: null,
+      answerDeliveryLastError: ANSWER_HELD_FOR_ADMISSION,
+    })
+    .where(
+      and(
+        eq(agentQuestions.id, claim.id),
+        eq(agentQuestions.answerDeliveryGeneration, claim.generation),
+        eq(agentQuestions.answerDeliveryStatus, 'delivering'),
+        eq(agentQuestions.answerDeliveryClaimToken, claim.token)
+      )
+    )
+  return 'retry'
+}
+
+/**
+ * Admission released the stream these agents are bound to: deliver their held answers now. The
+ * admission batch usually carried them already; this settles each by its receipt, or delivers one the
+ * batch could not carry.
+ */
+export async function releaseHeldAnswers(agentIds: string[]): Promise<void> {
+  if (!agentIds.length) return
+  const held = await db
+    .select({ id: agentQuestions.id })
+    .from(agentQuestions)
+    .where(
+      and(
+        inArray(agentQuestions.agentId, agentIds),
+        eq(agentQuestions.status, 'answered'),
+        eq(agentQuestions.answerDeliveryStatus, 'pending'),
+        isNull(agentQuestions.answerDeliveryNextAttemptAt),
+        eq(agentQuestions.answerDeliveryLastError, ANSWER_HELD_FOR_ADMISSION)
+      )
+    )
+  for (const { id } of held) await reconcileQuestionAnswerDeliveriesOnce({ questionId: id })
 }
 
 /**

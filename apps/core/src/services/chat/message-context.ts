@@ -6,6 +6,7 @@ import {
 } from '../routing/assistant-routing-note'
 import { uuidOrNull } from '../inference-usage/types'
 import { reviewConsultationNote } from './review-consultation-note'
+import { parkedChatNote } from './parked-chat-note'
 
 /** Attach client navigation data only for model delivery; never rewrite the saved user text. */
 export function messageTextForModel(message: { content: string; metadata?: MessageMetadata | null }): string {
@@ -29,6 +30,8 @@ export function messageTextForModel(message: { content: string; metadata?: Messa
   // Server-owned: only the review screen of an open gate stamps it, for the agent under review.
   if (message.metadata?.reviewConsultation)
     content += `\n\n[${reviewConsultationNote(message.metadata.reviewConsultation)}]`
+  // Server-owned: the agent message routes stamp it when a person chats with the agent of a parked stream.
+  if (message.metadata?.parkedWorkStream) content += `\n\n[${parkedChatNote(message.metadata.parkedWorkStream)}]`
   // Model-only: lets the agent view an image again after compaction, or attach it to a work stream,
   // without digging through message metadata. The stored message is unchanged.
   const imageIds = Array.isArray(message.metadata?.imageIds)

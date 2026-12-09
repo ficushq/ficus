@@ -34,8 +34,16 @@ export async function deliverAdmissionBatch(workStreamId: string): Promise<void>
     const prepared = await prepareHeldOutputDeliveries(workStreamId)
 
     const recipients = new Set(prepared.map((row) => row.agentId))
-    for (const arrival of await listPendingArrivals(workStreamId))
-      if (arrival.inboxMessageId && arrival.recipientAgentId) recipients.add(arrival.recipientAgentId)
+    const answers = new Map<string, Array<{ inboxId: string; questionId: string }>>()
+    for (const arrival of await listPendingArrivals(workStreamId)) {
+      if (!arrival.inboxMessageId || !arrival.recipientAgentId) continue
+      recipients.add(arrival.recipientAgentId)
+      if (arrival.kind === 'answer' && arrival.questionId)
+        answers.set(arrival.recipientAgentId, [
+          ...(answers.get(arrival.recipientAgentId) ?? []),
+          { inboxId: arrival.inboxMessageId, questionId: arrival.questionId },
+        ])
+    }
     // A readmission notice is recorded as an arrival too; this covers one recorded before the ledger.
     for (const attempt of activeWorkflowAttempts(run.state)) {
       const agentId = run.attemptAgents[String(attempt.id)]
@@ -61,11 +69,19 @@ export async function deliverAdmissionBatch(workStreamId: string): Promise<void>
         await deliverInboxMessagesToAgent(agentId, [], {
           workStreamId,
           prepared: prepared.filter((row) => row.agentId === agentId),
+          answers: answers.get(agentId) ?? [],
         })
       } catch (error) {
         log.warn(`Admission batch for agent ${agentId} of work stream ${workStreamId} was not delivered`, error)
       }
     }
+    // Held answers settle by the receipt the batch accepted, or are delivered now if it could not
+    // carry them (their attempt ended, say, and the answer protocol passes them on).
+    const { releaseHeldAnswers } = await import('../agents/question-answer-delivery')
+    await releaseHeldAnswers([
+      ...recipients,
+      ...activeWorkflowAttempts(run.state).flatMap((attempt) => run.attemptAgents[String(attempt.id)] ?? []),
+    ])
     await supersedeStaleArrivals(workStreamId)
   } catch (error) {
     log.warn(`Admission batch for work stream ${workStreamId} failed; ordinary delivery will retry`, error)

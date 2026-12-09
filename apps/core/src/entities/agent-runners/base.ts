@@ -1429,7 +1429,9 @@ export abstract class AgentRunner {
       // agent disposition ({status:'idle'}) is exactly what this branch needs.
       await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
       // Queue new execution with the hook's message
-      await this.agent.queueExecution({ message: hookResult.message })
+      // A restart of a person's chat turn continues that turn: it keeps the mark that lets it run on a
+      // parked stream. Any other turn's restart waits for admission there.
+      await this.agent.queueExecution({ message: hookResult.message, personChat: this.execution.startedByPersonChat })
     } else {
       // Normal completion — agent becomes idle
       await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)

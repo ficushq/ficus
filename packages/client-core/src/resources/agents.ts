@@ -71,6 +71,8 @@ export interface ContinueHaltedActionsResult {
   resumed: number
   resumedActionIds: string[]
   staleActionIds: string[]
+  /** Resumed agents whose work stream is parked: they continue when it is admitted. */
+  heldActionIds?: string[]
 }
 
 /**
@@ -311,7 +313,7 @@ export function agentsResource(t: Transport) {
     // Clear all queued (pending) steer/follow-up messages.
     clearQueue: (agentId: string): Promise<{ success: boolean }> =>
       t.request(`/agents/${agentId}/clear-queue`, { method: 'POST' }),
-    continueAgent: (agentId: string): Promise<{ resumed: boolean }> =>
+    continueAgent: (agentId: string): Promise<{ resumed: boolean; heldUntilAdmission?: boolean; message?: string }> =>
       t.request(`/agents/${agentId}/continue`, { method: 'POST' }),
     continueHaltedActions: (actionIds: string[]): Promise<ContinueHaltedActionsResult> =>
       t.request('/agents/continue-halted', { method: 'POST', body: { actionIds } }),

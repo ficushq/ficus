@@ -475,6 +475,35 @@ describe('workstream CLI commands', () => {
       expect(status()).toBe('idle (active)')
     })
 
+    it('says who holds a merged stream open beside its wait', async () => {
+      const stream = {
+        id: '11111111-1111-4111-8111-111111111111',
+        title: 'Held',
+        status: 'queued',
+        derivedState: 'blocked',
+        squadId: 'squad-1',
+        dependsOn: [],
+      }
+      const delivery = (heldBy: unknown[]) => ({
+        kind: 'external',
+        explanation: { codeHostReason: 'merged', heldBy },
+      })
+      const status = () =>
+        ((outputTable as ReturnType<typeof mock>).mock.lastCall![0] as Array<{ Status: string }>)[0]!.Status.split(
+          String.fromCharCode(27)
+        )
+          .map((part) => part.replace(/^\[[0-9;]*m/, ''))
+          .join('')
+      ;(apiGetList as ReturnType<typeof mock>).mockResolvedValue([
+        { ...stream, delivery: delivery([{ waitId: 'w', by: 'person', name: 'Noah' }]) },
+      ])
+      await run(['workstream', 'list'])
+      expect(status()).toBe('blocked (queued) — Merged; held by Noah')
+      ;(apiGetList as ReturnType<typeof mock>).mockResolvedValue([{ ...stream, delivery: delivery([]) }])
+      await run(['workstream', 'list'])
+      expect(status()).toBe('blocked (queued)')
+    })
+
     it('preserves full titles in the table when --no-truncate is passed', async () => {
       const title = 'This is an exact long title that scripts can safely search for'
       ;(apiGetList as ReturnType<typeof mock>).mockResolvedValue([
