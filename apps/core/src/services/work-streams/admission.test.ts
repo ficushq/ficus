@@ -931,11 +931,15 @@ describe('work-stream admission', () => {
     async function holdMail(
       ws: WorkStream,
       agentId: string,
-      input: { senderType?: 'user' | 'agent' | 'system'; source?: string } = {}
+      input: { senderType?: 'user' | 'agent' | 'system'; source?: string; wakeEligible?: boolean } = {}
     ) {
       const { recordInboxArrival } = await import('./arrivals')
       return db.transaction(async (tx) => {
-        const metadata = { workStreamId: ws.id, ...(input.source ? { source: input.source } : {}) }
+        const metadata = {
+          workStreamId: ws.id,
+          ...(input.source ? { source: input.source } : {}),
+          ...(input.wakeEligible !== undefined ? { wakeEligible: input.wakeEligible } : {}),
+        }
         const [row] = await tx
           .insert(inbox)
           .values({
@@ -1063,13 +1067,54 @@ describe('work-stream admission', () => {
         const { computeWorkStreamCapacity } = await import('./capacity')
         expect((await computeWorkStreamCapacity([ws])).get(ws.id)?.state).toBe('waiting_on_someone')
 
-        // Something new arriving asks again.
+        // It is not stranded: once the re-offer interval has passed since that admission, it asks again.
+        const { ARRIVAL_REOFFER_MINUTES } = await import('./arrivals')
+        await db
+          .update(workStreams)
+          .set({ lastAdmittedAt: new Date(Date.now() - (ARRIVAL_REOFFER_MINUTES + 1) * 60_000) })
+          .where(eq(workStreams.id, ws.id))
+        await promoteEligibleQueuedStreams(squad.id)
+        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+        await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+        expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+
+        // Something new arriving asks again at once.
         await holdMail(ws, agent.id)
         await promoteEligibleQueuedStreams(squad.id)
         expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
       } finally {
         send.mockRestore()
       }
+    })
+
+    it("mail to an agent that is also in a paused stream's crew asks for capacity only once that stream resumes", async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      const other = await createStream('paused-elsewhere', { assigneeAgentId: agent.id, agentIds: [agent.id] })
+      const { pauseWorkStream, resumeWorkStream } = await import('./pause')
+      await pauseWorkStream(other.id, { reason: 'Hold' })
+      const ws = await parkedOnWait('mail-for-paused-crew', agent.id)
+      await holdMail(ws, agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+      await resumeWorkStream(other.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+    })
+
+    it('a dormant recipient is asked for only by mail that may wake it', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      await db.update(agents).set({ status: 'dormant' }).where(eq(agents.id, agent.id))
+      const ws = await parkedOnWait('dormant-recipient', agent.id)
+      await holdMail(ws, agent.id, { senderType: 'system', wakeEligible: false })
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+      await holdMail(ws, agent.id, { senderType: 'system', wakeEligible: true })
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
     })
 
     it('a pending arrival on a parked stream asks for admission the moment it is recorded', async () => {
