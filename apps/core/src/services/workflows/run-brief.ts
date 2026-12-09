@@ -1,4 +1,4 @@
-import { inArray } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import {
   effectiveWorkflowStep,
   WORKFLOW_BRIEF_EFFECT_MAX,
@@ -20,9 +20,10 @@ import {
   type WorkflowRunBrief,
   type WorkflowStep,
   type WorkStreamSlotWait,
+  type WorkStreamWait,
   workflowReworkAttempt,
 } from '@ficus/shared'
-import { agentTypes, db, type workStreamFlowRuns, type workStreams } from '../../db'
+import { agentTypes, db, workStreamFlowRuns, type workStreams } from '../../db'
 import {
   ensureReviewChangesInBackground,
   readReviewChangesBrief,
@@ -156,20 +157,24 @@ function briefReview(input: WorkflowRunBriefInput): WorkflowBriefReview | null {
   }
 }
 
-/** Pure: the brief from a run, its stream's facts and (for a merge review) the stored changes. */
-export function buildWorkflowRunBrief(input: WorkflowRunBriefInput): WorkflowRunBrief {
-  const { stream, run } = input
-  const progress = workflowStepProgress(run.state, {
-    status: stream.status,
+export interface WorkflowBriefStepsInput {
+  stream: { status: string; paused: boolean }
+  state: WorkflowRun
+  /** Every open wait of the stream. */
+  openWaits: Array<Pick<WorkStreamWait, 'flowAttemptId'>>
+  slotWait?: WorkStreamSlotWait
+}
+
+/** Pure: the Progress list's steps, as the brief and the Activity presence cards (`?steps=1`) send them. */
+export function workflowBriefSteps(input: WorkflowBriefStepsInput): { listed: boolean; steps: WorkflowBriefStep[] } {
+  const progress = workflowStepProgress(input.state, {
+    status: input.stream.status,
     openWaits: input.openWaits,
     attemptAgents: {},
-    paused: stream.paused,
+    paused: input.stream.paused,
     slotWait: input.slotWait,
   })
   return {
-    workStreamId: stream.id,
-    version: run.version,
-    status: run.state.status,
     listed: progress.listed,
     steps: progress.steps.map((step): WorkflowBriefStep => ({
       id: step.id,
@@ -177,8 +182,65 @@ export function buildWorkflowRunBrief(input: WorkflowRunBriefInput): WorkflowRun
       state: BRIEF_STATE[step.state],
       label: REDUNDANT_LABELS.has(`${step.state}:${step.label}`) ? null : capped(step.label, WORKFLOW_BRIEF_LABEL_MAX),
     })),
+  }
+}
+
+/** Pure: the brief from a run, its stream's facts and (for a merge review) the stored changes. */
+export function buildWorkflowRunBrief(input: WorkflowRunBriefInput): WorkflowRunBrief {
+  const { stream, run } = input
+  const { listed, steps } = workflowBriefSteps({
+    stream,
+    state: run.state,
+    openWaits: input.openWaits,
+    slotWait: input.slotWait,
+  })
+  return {
+    workStreamId: stream.id,
+    version: run.version,
+    status: run.state.status,
+    listed,
+    steps,
     review: briefReview(input),
   }
+}
+
+/**
+ * The brief steps of many streams in one read, for the Activity presence cards. A stream whose
+ * flow has not started has no entry, as its brief is null.
+ */
+export async function loadWorkflowBriefSteps(
+  streams: Array<
+    WorkflowBriefStepsInput['stream'] & Pick<WorkflowBriefStepsInput, 'openWaits' | 'slotWait'> & { id: string }
+  >
+): Promise<Map<string, WorkflowBriefStep[]>> {
+  const result = new Map<string, WorkflowBriefStep[]>()
+  if (!streams.length) return result
+  const runs = await db
+    .select({ workStreamId: workStreamFlowRuns.workStreamId, state: workStreamFlowRuns.state })
+    .from(workStreamFlowRuns)
+    .where(
+      and(
+        inArray(
+          workStreamFlowRuns.workStreamId,
+          streams.map((stream) => stream.id)
+        ),
+        eq(workStreamFlowRuns.activated, true)
+      )
+    )
+  const byId = new Map(streams.map((stream) => [stream.id, stream]))
+  for (const run of runs) {
+    const stream = byId.get(run.workStreamId)!
+    result.set(
+      run.workStreamId,
+      workflowBriefSteps({
+        stream: { status: stream.status, paused: stream.paused },
+        state: run.state,
+        openWaits: stream.openWaits,
+        slotWait: stream.slotWait,
+      }).steps
+    )
+  }
+  return result
 }
 
 /** The squad's names for the agent types a flow's participants run as. */
