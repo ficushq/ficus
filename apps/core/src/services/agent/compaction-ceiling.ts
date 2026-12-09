@@ -31,6 +31,12 @@ const CEILING_INSTALLED = Symbol('ficus.compactionCeilingInstalled')
  * their next compaction check. Calls without a model, or with a model that
  * carries no context window, are returned unchanged. Idempotent per settings
  * manager.
+ *
+ * The reserve is sized for the window of the model passed in. Pi's threshold
+ * checks read settings with the session model (`this.model`) but compare
+ * against the window of the model that produced the message; the two only
+ * differ for pi virtual models, which Ficus does not use. Moving to virtual
+ * models would need the reserve sized for the physical model's window.
  */
 export function installCompactionCeiling(settingsManager: SettingsManager, readCeiling: () => number): void {
   const marked = settingsManager as SettingsManager & { [CEILING_INSTALLED]?: true }

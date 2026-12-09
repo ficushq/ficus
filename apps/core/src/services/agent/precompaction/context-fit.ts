@@ -38,16 +38,16 @@ export function estimateSummarizeTokens(preparation: CompactionPreparation): num
 }
 
 /**
- * Input-token budget for a summarize request against `model`. Mirrors pi's
- * response sizing (`min(0.8 * reserveTokens, model.maxTokens)`), then applies
- * a 0.85 factor to absorb chars/4 estimation error and a fixed margin for the
- * summarization system prompt and scaffolding.
+ * Input-token budget for a summarize request against `model`. Leaves room for
+ * a summary response of `min(0.8 * PI_DEFAULT_RESERVE_TOKENS, model.maxTokens)`
+ * tokens, then applies a 0.85 factor to absorb chars/4 estimation error and a
+ * fixed margin for the summarization system prompt and scaffolding.
  *
- * Sized from pi's DEFAULT reserve (16,384), not the session's effective one:
- * the compaction ceiling raises `reserveTokens` on large windows (200,000 on a
- * 1M window at the default ceiling) only to move the compaction trigger, and
- * pi does not use the reserve to size the summary, so letting it shrink this
- * budget would clamp summaries for nothing.
+ * The response allowance uses pi's DEFAULT reserve (16,384), not the session's
+ * effective one: pi does not size the summary from the reserve, and the
+ * compaction ceiling raises `reserveTokens` on large windows (200,000 on a 1M
+ * window at the default ceiling) only to move the compaction trigger, so
+ * letting it shrink this budget would clamp summaries for nothing.
  */
 export function summarizeInputBudget(model: { contextWindow: number; maxTokens: number }): number {
   const responseTokens = Math.min(
