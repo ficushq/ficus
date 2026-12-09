@@ -311,6 +311,8 @@ describe('Active work cards', () => {
         needsYou: false,
         pullRequest: null,
         ci: null,
+        deliveryLabel: null,
+        deliveryShortLabel: null,
         workingAgentIds: [fixture.engineerId],
         derivedState: 'in_progress',
       })

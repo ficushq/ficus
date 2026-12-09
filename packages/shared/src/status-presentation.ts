@@ -103,6 +103,49 @@ export function workStreamDeliveryLabel(delivery?: WorkStreamDeliveryPresentatio
   )
 }
 
+/** One- or two-word forms of the delivery labels, for rows too narrow for the full label. */
+const DELIVERY_SHORT_LABELS = {
+  delivery_approval: 'Approve',
+  delivery_review: 'Review',
+  delivery_merge: 'Merge',
+  delivery_external: 'Code host',
+  delivery_setup: 'Setup',
+  delivery_failure: 'Changes',
+} as const satisfies Record<`delivery_${DeliveryPresentationKind}`, string>
+
+function codeHostDeliveryShortLabel(delivery: WorkStreamDeliveryPresentation): string | null {
+  const reason = delivery.explanation?.codeHostReason
+  if (delivery.kind === 'failure') {
+    if (reason === 'ci-failed') return 'CI failed'
+    if (reason === 'merge-conflict') return 'Conflicts'
+    if (reason === 'changes-requested') return 'Changes'
+    if (reason === 'closed') return 'PR closed'
+  }
+  if (delivery.kind === 'setup' && reason === 'merged') return 'Merged'
+  if (delivery.kind === 'external') {
+    if (reason === 'ci-pending') return 'CI running'
+    if (reason === 'draft') return 'Draft'
+    if (reason === 'awaiting-merge') return 'Merging'
+    if (reason === 'merged') return 'Finishing'
+  }
+  return null
+}
+
+/**
+ * `workStreamDeliveryLabel` in a word or two ("Review Before Merge" → "Review", "Merge Pull Request" →
+ * "Merge"), for clients whose rows cannot fit the full label, such as the Ficus Paper device. It follows
+ * the same rule, so there is a short label exactly when there is a full one.
+ */
+export function workStreamDeliveryShortLabel(delivery?: WorkStreamDeliveryPresentation): string | null {
+  if (!delivery) return null
+  if (delivery.kind === 'approval' && delivery.mergeReview === true) return 'Review'
+  return (
+    codeHostDeliveryShortLabel(delivery) ??
+    DELIVERY_SHORT_LABELS[`delivery_${delivery.kind}` as keyof typeof DELIVERY_SHORT_LABELS] ??
+    null
+  )
+}
+
 /** Shared row-label refinement. Call only after selecting the canonical presentation state.
  * Old payloads, unknown reasons and incompatible kind/reason pairs keep the caller's generic label.
  * Raw gate facts are intentionally not interpreted: they can outlive readiness evidence.

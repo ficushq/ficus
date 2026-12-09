@@ -226,6 +226,11 @@ export interface ActivityWorkStreamCard {
   ci: 'passing' | 'failing' | 'pending' | null
   /** Delivery label such as "Awaiting CI" or "Review Pull Request", when there is one. */
   deliveryLabel: string | null
+  /**
+   * `deliveryLabel` in a word or two ("Review", "Merge", "CI running"), for rows too narrow for the full
+   * label. Null exactly when `deliveryLabel` is. Absent from older servers.
+   */
+  deliveryShortLabel?: string | null
   /** Bound participants running right now. Empty unless the viewer may read agents. */
   workingAgentIds: string[]
   /** Newest of the bound participants' latest Activity row and the stream's last update (ISO). */

@@ -24,6 +24,7 @@ import {
   selectWorkStreamPresentationState,
   workStreamNeedsHumanAttention,
   workStreamDeliveryLabel,
+  workStreamDeliveryShortLabel,
   workStreamSecondaryDeliveryLabel,
   workStreamSlotWaitLabel,
   type AgentPresentationState,
@@ -504,6 +505,41 @@ describe('deferred refresh with managed toolchain work', () => {
         toolchain: { status: toolchain },
       })
     ).toBe(expected)
+  })
+})
+
+describe('workStreamDeliveryShortLabel', () => {
+  test('every delivery label has a one- or two-word form for narrow rows', () => {
+    const short = workStreamDeliveryShortLabel
+    expect(short({ kind: 'approval', mergeReview: true })).toBe('Review')
+    expect(short({ kind: 'approval' })).toBe('Approve')
+    expect(short({ kind: 'review' })).toBe('Review')
+    expect(short({ kind: 'merge' })).toBe('Merge')
+    expect(short({ kind: 'external' })).toBe('Code host')
+    expect(short({ kind: 'external', explanation: { codeHostReason: 'ci-pending' } })).toBe('CI running')
+    expect(short({ kind: 'external', explanation: { codeHostReason: 'draft' } })).toBe('Draft')
+    expect(short({ kind: 'external', explanation: { codeHostReason: 'awaiting-merge' } })).toBe('Merging')
+    expect(short({ kind: 'external', explanation: { codeHostReason: 'merged' } })).toBe('Finishing')
+    expect(short({ kind: 'setup' })).toBe('Setup')
+    expect(short({ kind: 'setup', explanation: { codeHostReason: 'merged' } })).toBe('Merged')
+    expect(short({ kind: 'failure' })).toBe('Changes')
+    expect(short({ kind: 'failure', explanation: { codeHostReason: 'ci-failed' } })).toBe('CI failed')
+    expect(short({ kind: 'failure', explanation: { codeHostReason: 'merge-conflict' } })).toBe('Conflicts')
+    expect(short({ kind: 'failure', explanation: { codeHostReason: 'changes-requested' } })).toBe('Changes')
+    expect(short({ kind: 'failure', explanation: { codeHostReason: 'closed' } })).toBe('PR closed')
+  })
+
+  test("a reason that does not belong to the kind keeps the kind's short label; nothing and unknown kinds have none", () => {
+    const short = workStreamDeliveryShortLabel
+    expect(short({ kind: 'merge', explanation: { codeHostReason: 'ci-failed' } })).toBe('Merge')
+    expect(short(undefined)).toBeNull()
+    expect(short({ kind: 'future' as never })).toBeNull()
+  })
+
+  test('there is a short label exactly when there is a full one', () => {
+    for (const kind of ['approval', 'review', 'merge', 'external', 'setup', 'failure'] as const) {
+      expect(workStreamDeliveryShortLabel({ kind }) === null).toBe(workStreamDeliveryLabel({ kind }) === null)
+    }
   })
 })
 

@@ -13,6 +13,7 @@ import {
   type WorkStreamViewerFacts,
   workStreamDeliveryCiState,
   workStreamDeliveryLabel,
+  workStreamDeliveryShortLabel,
 } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -238,6 +239,7 @@ async function buildWorkStreamCards(
       pullRequest: primaryPullRequest(stream.metadata, delivery),
       ci: deliveryCiState(delivery),
       deliveryLabel: workStreamDeliveryLabel(delivery),
+      deliveryShortLabel: workStreamDeliveryShortLabel(delivery),
       workingAgentIds: workingByStream.get(stream.id) ?? [],
       lastEventAt: lastEventAt(stream),
       // Already computed for needsYou above: no extra read.

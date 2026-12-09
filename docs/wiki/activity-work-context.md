@@ -61,6 +61,7 @@ interface ActivityWorkStreamCard {
   pullRequest: { number: number; url?: string; repository: string; state: 'open' | 'merged' | 'closed' } | null
   ci: 'passing' | 'failing' | 'pending' | null
   deliveryLabel: string | null // "Awaiting CI", "Review Pull Request", …
+  deliveryShortLabel?: string | null // the same in a word or two ("CI running", "Review"); absent from older servers
   workingAgentIds: string[] // bound participants with status active
   lastEventAt: string // ISO
   summary?: string | null // the stream's one-line summary; see work-stream-summaries.md
