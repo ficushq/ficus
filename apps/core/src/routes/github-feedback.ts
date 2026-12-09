@@ -161,6 +161,7 @@ export function createGitHubFeedbackRouter(options: GitHubFeedbackRouterOptions 
       try {
         const decisions = await moderateGitHubFeedback(identityOf(c), squadId, c.req.valid('json'))
         invalidate(squadId)
+        eventEmitter.emit('squadPeople.personActed', { squadId })
         return c.json(
           {
             decisions: decisions.map((decision) => ({

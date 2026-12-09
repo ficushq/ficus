@@ -485,6 +485,12 @@ function QueryInvalidatorEffects({
         if (data.parked) invalidate(queryKeys.squads.all)
       }),
 
+      // ── Squad People ────────────────────────────────────────────
+      // One squad's People cards changed: only its People queries refetch, never other squad views.
+      subscribe('squadPeople', ({ data }) => {
+        invalidate(queryKeys.squads.peoplePrefix(data.squadId))
+      }),
+
       // ── Schedule events ─────────────────────────────────────────
       subscribe('schedules', () => {
         invalidate(queryKeys.schedules.all)

@@ -126,6 +126,7 @@ export async function resolveStructuredInput(
     await notifyWorkStreamResponded(stream, 'manual', closed.resolutionNote ?? undefined, 'sent_back', actor.agentId)
   }
   eventEmitter.emit('workStream.updated', { workStreamId, squadId: stream.squadId })
+  if (closed.resolvedByUserId) eventEmitter.emit('squadPeople.personActed', { squadId: stream.squadId })
   const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
   await promoteEligibleQueuedStreams(stream.squadId)
   return closed

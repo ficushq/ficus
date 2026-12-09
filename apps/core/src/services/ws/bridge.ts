@@ -25,6 +25,8 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
     return { topic: 'squadActivity', instanceTopic: `squadActivity:${data.squadId}` }
   }
   if (event === 'squadActivity.accessRevoked' || event === 'actions.invalidated') return null
+  // Core-internal: wakes the People sweep, which then sends squad.peopleUpdated.
+  if (event === 'squadPeople.personActed') return null
 
   // --- Message events ---
   if (event === 'message.created' || event === 'message.updated') {
@@ -109,6 +111,8 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
   }
 
   // Content-free; the payload's squadId scopes delivery through the normal squad ACL.
+  // Its own topic: clients that predate it never subscribe, so it never refetches other squad views.
+  if (event === 'squad.peopleUpdated') return { topic: 'squadPeople', instanceTopic: `squadPeople:${data.squadId}` }
   if (event === 'githubFeedback.updated') {
     return { topic: 'squads', instanceTopic: `squads:${data.squadId}` }
   }

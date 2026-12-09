@@ -2017,6 +2017,20 @@
       "when": 1796850326644,
       "tag": "0287_merge_finish_retries",
       "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1796854560394,
+      "tag": "0288_squad_person_summaries",
+      "breakpoints": true
+    },
+    {
+      "idx": 289,
+      "version": "7",
+      "when": 1796854569962,
+      "tag": "0289_agent_questions_squad_decided_index",
+      "breakpoints": true
     }
   ]
 }

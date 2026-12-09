@@ -67,6 +67,12 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     keywords: 'one-line summary now line peek card show summaries generated lite tier work streams feed home work',
   },
   {
+    section: 'work-features',
+    id: 'person-summaries',
+    label: 'People summaries',
+    keywords: 'people tab person summary focus what everyone is working on squad members lite tier',
+  },
+  {
     section: 'help',
     id: 'send-feedback',
     label: 'Send feedback to Ficus',

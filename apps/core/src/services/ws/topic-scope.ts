@@ -22,6 +22,7 @@ export async function topicScope(topic: string): Promise<TopicScope> {
   switch (collection) {
     case 'squads':
     case 'squadActivity':
+    case 'squadPeople':
       return { kind: 'squad', squadId: id }
     case 'inbox':
       return { kind: 'recipient', recipientId: id }

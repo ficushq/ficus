@@ -5,6 +5,8 @@ import type {
   NormalizedSquadActivityFilters,
   SquadActivityKind,
   SquadActivityPresence,
+  SquadPeopleResponse,
+  SquadPeopleWindow,
 } from '@ficus/shared'
 import { apiFetch } from './client'
 
@@ -69,4 +71,13 @@ export async function getSettledActivity(
   const params = new URLSearchParams({ since })
   for (const squadId of [...new Set(squadIds)].sort()) params.append('squadId', squadId)
   return fetch<ActivitySettledSummary>(`/activity/settled?${params.toString()}`)
+}
+
+/** One squad's People tab (GET /api/squads/:id/people): each person's summary, counts and timeline. */
+export async function getSquadPeople(
+  squadId: string,
+  window: SquadPeopleWindow,
+  fetch: typeof apiFetch = apiFetch
+): Promise<SquadPeopleResponse> {
+  return fetch<SquadPeopleResponse>(`/squads/${squadId}/people?window=${encodeURIComponent(window)}`)
 }

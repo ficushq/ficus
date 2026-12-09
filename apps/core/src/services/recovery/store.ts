@@ -867,6 +867,7 @@ export async function decideRecovery(
     const { WorkStream } = await import('../../entities/WorkStream')
     const stream = await WorkStream.mustFind(record.workStreamId)
     eventEmitter.emit('workStream.updated', { workStreamId: stream.id, squadId: stream.squadId })
+    if (actor.userId) eventEmitter.emit('squadPeople.personActed', { squadId: stream.squadId })
     if (parsed.action === 'continue') {
       const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
       await promoteEligibleQueuedStreams(stream.squadId)

@@ -167,6 +167,7 @@ import { startDiscordGateway, stopDiscordGateway } from './channels/discord'
 import { EmbeddingWorker, ExternalSourceReindexRunner, registerThreadIndexerEvents } from './services/memory'
 import { registerReplySuggestions } from './services/reply-suggestions/runtime'
 import { registerStreamSummaries } from './services/stream-summaries/runtime'
+import { registerSquadPeople } from './services/squad-people/runtime'
 import { ServerWebSocket } from 'bun'
 import { getVapidKeys } from './services/push'
 import { registerLiveActivityFanout, type LiveActivityFanout } from './services/push/live-activity'
@@ -1091,6 +1092,9 @@ if (import.meta.main) {
 
       // Keep active work streams' one-line summaries current (Lite tier, throttled per stream)
       registerStreamSummaries()
+
+      // Keep squad People tabs live and each person's summary current (Lite tier, only when due)
+      registerSquadPeople()
 
       // Start core boot subsystems in order (worker health monitor, external
       // source reindex runner, local update scheduler, auth cleanup scheduler,

@@ -2157,6 +2157,10 @@ export const workStreamWaits = pgTable(
       .where(sql`${table.closedAt} IS NULL`),
     // Wait closes by reference (dependency completion, question answered).
     index('idx_work_stream_waits_reference').on(table.referenceId),
+    // Squad People: waits a person resolved, by close time (few rows carry a user).
+    index('idx_work_stream_waits_resolved_by_user')
+      .on(table.closedAt)
+      .where(sql`${table.resolvedByUserId} IS NOT NULL`),
   ]
 )
 
@@ -2203,7 +2207,13 @@ export const workStreamReviewChanges = pgTable(
     approvalSupersededReason: text('approval_superseded_reason'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [index('idx_work_stream_review_changes_stream').on(table.workStreamId)]
+  (table) => [
+    index('idx_work_stream_review_changes_stream').on(table.workStreamId),
+    // Squad People: reviews a person approved, by approval time.
+    index('idx_work_stream_review_changes_approved_by_user')
+      .on(table.approvedAt)
+      .where(sql`${table.approvedByUserId} IS NOT NULL`),
+  ]
 )
 
 /** Runtime-owned recovery accounting; never accepts attempt counts from an agent request. */
@@ -2269,7 +2279,38 @@ export const recoveryDecisions = pgTable(
     userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (table) => [unique('recovery_decision_once').on(table.recoveryId, table.version)]
+  (table) => [
+    unique('recovery_decision_once').on(table.recoveryId, table.version),
+    // Squad People: recovery decisions a person made, by time.
+    index('idx_recovery_decisions_user_created')
+      .on(table.createdAt)
+      .where(sql`${table.userId} IS NOT NULL`),
+  ]
+)
+
+/**
+ * Squad People summaries (services/squad-people): one short model-written paragraph per (squad,
+ * person, window) about the features and ideas the person is focused on in that squad. Written only
+ * by Core's Lite-tier refresh; `through` is the newest action it covered.
+ */
+export const squadPersonSummaries = pgTable(
+  'squad_person_summaries',
+  {
+    squadId: uuid('squad_id')
+      .notNull()
+      .references(() => squads.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    window: varchar('window', { length: 8 }).$type<import('@ficus/shared').SquadPeopleWindow>().notNull(),
+    text: text('text').notNull(),
+    generatedAt: timestamp('generated_at', { withTimezone: true }).notNull(),
+    through: timestamp('through', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.squadId, table.userId, table.window] }),
+    check('squad_person_summaries_window', sql`${table.window} IN ('24h', '7d', '30d')`),
+  ]
 )
 
 export type WorkStreamContinuationStatus = 'idle' | 'pending' | 'delivered' | 'exhausted'
@@ -2874,6 +2915,13 @@ export const agentQuestions = pgTable(
     index('idx_agent_questions_answer_delivery_due')
       .on(table.answerDeliveryNextAttemptAt)
       .where(sql`${table.answerDeliveryStatus} IN ('pending', 'delivering')`),
+    // Squad People (services/squad-people/actions.ts): a person's answered or dismissed questions in
+    // one squad and window. answered_at is naive UTC and dismissed_at is timestamptz, so the key is
+    // their UTC wall time; the query repeats this expression exactly.
+    index('idx_agent_questions_squad_decided')
+      .on(table.squadId, sql`COALESCE(${table.answeredAt}, ${table.dismissedAt} AT TIME ZONE 'UTC')`)
+      .where(sql`${table.answeredByUserId} IS NOT NULL OR ${table.dismissedByUserId} IS NOT NULL`)
+      .concurrently(),
   ]
 )
 
