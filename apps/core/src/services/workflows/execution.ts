@@ -153,6 +153,10 @@ export function mayDecideFlowGate(
 }
 
 /** A paused stream takes no handoffs (only revisions), and a finished one takes nothing. */
+/** Agent guidance: an agent step of parked work cannot advance until admission gives the stream a slot. */
+export const PARKED_AGENT_STEP_REFUSAL =
+  'This work stream is waiting for a slot, so its active step cannot advance yet. There is nothing to resume: keep your result and end your turn. Ficus wakes you on this step when the stream is admitted.'
+
 export function assertStreamAcceptsHandoffs(
   stream: Pick<Stream, 'pause' | 'status'>,
   { paused = false }: { paused?: boolean } = {}
@@ -724,19 +728,21 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       }
     }
     if (command.expectedVersion !== run.version) throw new WorkflowError('Stale flow version', 409)
-    // Amend is accepted on queued work. An open approval gate is a blocking wait, so admission parks the
-    // stream as queued once the squad's blocked grace passes and never promotes it while the gate is
-    // open; refusing here would end amend after that grace. Amend dispatches nothing and uses no
-    // capacity, and the kernel accepts it only for a result waiting at an open human gate. Paused
-    // streams were refused above.
+    // Parked work (queued, not paused) accepts every command from a person: parking is a slot state and
+    // must not refuse one. Nothing here needs the slot: dispatchFlow starts the next attempt only once
+    // admission makes the stream active, and admission is asked for after this transaction commits.
+    // Paused streams were refused above. An agent still cannot complete or return its own agent step
+    // while parked; it is resumed on that step when the stream is admitted. Amend, revise and rework
+    // dispatch nothing themselves and stay accepted.
     if (
       stream.status === 'queued' &&
+      identity.type !== 'user' &&
       step?.kind === 'agent' &&
       command.action !== 'revise' &&
       command.action !== 'rework' &&
       command.action !== 'amend'
     )
-      throw new WorkflowError('Resume queued work before advancing its active step', 409)
+      throw new WorkflowError(PARKED_AGENT_STEP_REFUSAL, 409)
     if (
       command.action === 'revise' &&
       !canRevise &&
@@ -997,7 +1003,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   }
   // Streams waiting on this one through a `ready` dependency may now be admissible.
   if (result.stateStatus === 'completion-ready') await admitDependentsSafely(id)
-  if (command.action === 'rework') {
+  // A rework, or any command on parked work (a gate decision, a raised limit, a revision, a step result),
+  // may have closed the wait that parked the stream: ask for admission now instead of waiting for the
+  // reconciler. When the cap is full the stream stays queued and admission delivers the next attempt.
+  if (command.action === 'rework' || streamBefore.status === 'queued') {
     const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
     await promoteEligibleQueuedStreams(streamBefore.squadId)
   }

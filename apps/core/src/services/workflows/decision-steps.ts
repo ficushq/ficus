@@ -23,7 +23,7 @@ import { decide, type DecideOptions } from '../decisions/service'
 import { closeOpenWaits, listOpenWaits } from '../work-streams/waits'
 import { waitsForAttempt } from '../work-streams/wait-scope'
 import { workflowFingerprint } from './catalog'
-import { deliveryInstructionsForRun } from './completion-prompt'
+import { finishesDeliverableAutomatically } from './completion-prompt'
 
 /*
  * Decision steps: no agent works on them. When a run reaches one, the worker asks the
@@ -215,9 +215,8 @@ export async function applyDecision(id: string, attemptId: number, reply: Workfl
  * like the advance route does for the person or agent whose outcome made it completion-ready.
  */
 async function finishDecidedDeliverable(id: string, state: WorkflowRun, version: number) {
-  if (state.status !== 'completion-ready' || state.definition.completion.mode !== 'deliverable') return
   const stream = await WorkStream.mustFind(id)
-  if (!deliveryInstructionsForRun(stream, state, version)) return
+  if (!finishesDeliverableAutomatically(stream, state)) return
   try {
     await stream.update(
       { status: 'done' },

@@ -207,6 +207,24 @@ export function deliveryOwnerStatement(
   return `Delivery participant: agent ${owner.agentId} (${where}). Ficus routes this stream's delivery to that agent${events}; it follows these delivery instructions${humanFinish ? ' and a human approves and finishes delivery' : ' and finishes the stream'}.${elsewhere}`
 }
 
+/**
+ * Whether a deliverable flow finishes on its own the moment it becomes completion-ready: nobody is left
+ * to call finish when its last step was a human gate or a decision. Parked work (queued, not paused) is
+ * finished too; parking is a slot state and must not leave finished work sitting on a slot. Paused and
+ * ended streams are not.
+ */
+export function finishesDeliverableAutomatically(
+  stream: { status: string; pause?: unknown },
+  state: Pick<WorkflowRun, 'status' | 'definition'>
+): boolean {
+  return (
+    state.status === 'completion-ready' &&
+    state.definition.completion.mode === 'deliverable' &&
+    !stream.pause &&
+    (stream.status === 'active' || stream.status === 'queued')
+  )
+}
+
 /** Only current, active delivery work needs the provider/delivery procedure. */
 export function deliveryInstructionsForRun(
   stream: { id: string; status: string; pause?: unknown; metadata?: unknown },

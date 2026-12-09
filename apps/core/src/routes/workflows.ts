@@ -2,6 +2,7 @@ import { loadReviewContexts } from '../services/workflows/review-context'
 import {
   deliveryInstructionsForFlow,
   deliveryParticipantView,
+  finishesDeliverableAutomatically,
   mergeReviewGuidance,
 } from '../services/workflows/completion-prompt'
 import { approveMergeReview, mergeReviewApprovalSchema, mergeReviewState } from '../services/workflows/merge-review'
@@ -315,7 +316,9 @@ export const workflowsRouter = new Hono()
             mergeReviewGuidance(await mergeReviewState(db, currentStream, current))
           )
           const deliveryParticipant = deliveryParticipantView(current, viewer) ?? null
-          if (deliveryInstructions && current.state.definition.completion.mode === 'deliverable') {
+          // Decided on the stream itself, not on whether it reads delivery instructions: a parked stream
+          // gets none, and its deliverable would otherwise sit completion-ready on a slot.
+          if (finishesDeliverableAutomatically(currentStream, current.state)) {
             try {
               const finished = await finishFlow(stream.id, result.version, identity)
               return c.json({ ...result, workStreamStatus: finished.status })

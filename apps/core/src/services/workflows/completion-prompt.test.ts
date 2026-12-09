@@ -7,6 +7,7 @@ import {
   deliveryInstructionsForFlow,
   deliveryInstructionsForRun,
   deliveryParticipantView,
+  finishesDeliverableAutomatically,
   flowCompletionInstructions,
 } from './completion-prompt'
 import {
@@ -25,6 +26,20 @@ const run = (mode: 'reviewed-merge' | 'auto-merge' | 'deliverable') => {
   state.status = 'completion-ready'
   return state
 }
+
+describe('deliverable auto-finish', () => {
+  test('finishes completion-ready deliverable work that is active or parked, never paused or ended', () => {
+    const ready = run('deliverable')
+    expect(finishesDeliverableAutomatically({ status: 'active' }, ready)).toBe(true)
+    expect(finishesDeliverableAutomatically({ status: 'queued' }, ready)).toBe(true)
+    expect(finishesDeliverableAutomatically({ status: 'queued', pause: { reason: 'hold' } }, ready)).toBe(false)
+    expect(finishesDeliverableAutomatically({ status: 'active', pause: { reason: 'hold' } }, ready)).toBe(false)
+    expect(finishesDeliverableAutomatically({ status: 'done' }, ready)).toBe(false)
+    expect(finishesDeliverableAutomatically({ status: 'canceled' }, ready)).toBe(false)
+    expect(finishesDeliverableAutomatically({ status: 'queued' }, run('reviewed-merge'))).toBe(false)
+    expect(finishesDeliverableAutomatically({ status: 'queued' }, { ...ready, status: 'running' })).toBe(false)
+  })
+})
 
 describe('delivery binding self-check', () => {
   test('absent binding names the exact integration/repository repair', () => {
