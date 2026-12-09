@@ -77,6 +77,24 @@ describe('QueryInvalidator', () => {
     )
   })
 
+  test("refreshes only that squad's People queries on squad.peopleUpdated", async () => {
+    await dom.act(async () => {
+      root.render(<QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe }} />)
+    })
+    expect(captured.has('squadPeople')).toBe(true)
+    const squadId = '00000000-0000-4000-8000-000000000001'
+    await dom.act(async () => {
+      captured.get('squadPeople')!({ event: 'squad.peopleUpdated', data: { squadId } })
+    })
+    await dom.act(async () => new Promise((resolve) => setTimeout(resolve, 200)))
+    const invalidated = (
+      fakeQueryClient.invalidateQueries as unknown as { mock: { calls: Array<[{ queryKey: unknown }]> } }
+    ).mock.calls.map(([options]) => JSON.stringify(options.queryKey))
+    expect(invalidated).toEqual([JSON.stringify(queryKeys.squads.peoplePrefix(squadId))])
+    expect(invalidated).not.toContain(JSON.stringify(queryKeys.squads.all))
+    expect(invalidated).not.toContain(JSON.stringify(queryKeys.activity.presence()))
+  })
+
   test('refreshes Assistant activity, conversation lists, and reconnect state for activity events', async () => {
     await dom.act(async () => {
       root.render(<QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe, isConnected: false }} />)

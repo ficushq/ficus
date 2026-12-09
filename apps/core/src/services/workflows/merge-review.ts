@@ -322,6 +322,7 @@ export async function approveMergeReview(id: string, rawInput: unknown, identity
   })
 
   eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: streamBefore.squadId })
+  eventEmitter.emit('squadPeople.personActed', { squadId: streamBefore.squadId })
   await wakeDeliveryParticipant(result.stream, result.run, result.waitId, input, identity.userId)
   if (result.stream.status === 'queued') {
     // The review was the wait that parked this stream. Admit it now when a slot is free; otherwise the

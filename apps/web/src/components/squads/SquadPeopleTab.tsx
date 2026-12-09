@@ -1,18 +1,17 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Link } from 'react-router'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import clsx from 'clsx'
+import { useQuery } from '@tanstack/react-query'
 import {
   DEFAULT_SQUAD_PEOPLE_WINDOW,
   SQUAD_PEOPLE_WINDOWS,
+  SQUAD_PERSON_TIMELINE_LIMIT,
   squadPersonInitials,
   type SquadPeopleWindow,
   type SquadPerson,
   type SquadPersonTimelineItem,
 } from '@ficus/shared'
 import { queries } from '../../queryOptions'
-import { queryKeys } from '../../queryKeys'
-import { useWebSocket } from '../../hooks/useWebSocket'
+import { SegmentedControl } from '../SegmentedControl'
 import { formatRelativeTime } from '../WorkStreamDetailModal'
 import { timelineRowText } from './squadPeopleView'
 
@@ -51,7 +50,15 @@ function TimelineRow({ item, squadSlug }: { item: SquadPersonTimelineItem; squad
   )
 }
 
-function PersonCard({ person, squadSlug }: { person: SquadPerson; squadSlug: string }) {
+function PersonCard({
+  person,
+  squadSlug,
+  summariesEnabled,
+}: {
+  person: SquadPerson
+  squadSlug: string
+  summariesEnabled: boolean
+}) {
   const [open, setOpen] = useState(false)
   const chips: Array<[string, number]> = [
     ['chats', person.counts.chats],
@@ -73,9 +80,15 @@ function PersonCard({ person, squadSlug }: { person: SquadPerson; squadSlug: str
           <p className="text-xs text-muted">Active {formatRelativeTime(person.lastActiveAt)}</p>
         </div>
       </div>
-      {person.summary && (
+      {person.summary ? (
         <p className="mt-3 text-sm text-primary" data-testid="squad-person-summary">
           {person.summary.text}
+        </p>
+      ) : (
+        <p className="mt-3 text-xs text-muted" data-testid="squad-person-summary-missing">
+          {summariesEnabled
+            ? 'No summary yet: one is written after a few actions in this window.'
+            : 'Summaries are turned off for this instance.'}
         </p>
       )}
       <div className="mt-3 flex flex-wrap gap-1.5">
@@ -104,6 +117,9 @@ function PersonCard({ person, squadSlug }: { person: SquadPerson; squadSlug: str
               ))}
             </ol>
           )}
+          {open && person.timeline.length >= SQUAD_PERSON_TIMELINE_LIMIT && (
+            <p className="mt-2 text-xs text-muted">Showing the latest {SQUAD_PERSON_TIMELINE_LIMIT} entries.</p>
+          )}
         </div>
       )}
     </article>
@@ -113,55 +129,40 @@ function PersonCard({ person, squadSlug }: { person: SquadPerson; squadSlug: str
 /**
  * The squad's People tab: one card per person active in the window (24h, 7 days or 30 days), with
  * what they are focused on and what they did. Core writes the summaries in the background; this tab
- * only reads them and refetches when Core says a card changed.
+ * only reads them. QueryInvalidator refetches them on `squad.peopleUpdated` (the `squadPeople` topic).
  */
 export function SquadPeopleTab({ squadId, squadSlug }: { squadId: string; squadSlug: string }) {
   const [window, setWindow] = useState<SquadPeopleWindow>(DEFAULT_SQUAD_PEOPLE_WINDOW)
-  const queryClient = useQueryClient()
-  const { subscribe } = useWebSocket()
   const { data, isLoading, isError } = useQuery(queries.activity.squadPeople(squadId, window))
-
-  useEffect(
-    () =>
-      subscribe(`squads:${squadId}`, ({ event }) => {
-        if (event === 'squad.peopleUpdated')
-          void queryClient.invalidateQueries({ queryKey: queryKeys.squads.peoplePrefix(squadId) })
-      }),
-    [subscribe, squadId, queryClient]
-  )
 
   return (
     <div className="h-full overflow-y-auto p-4" data-testid="squad-people-tab">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-base font-semibold text-primary">People</h2>
-        <div role="radiogroup" aria-label="Time window" className="flex gap-1 rounded-lg bg-surface-secondary p-1">
-          {SQUAD_PEOPLE_WINDOWS.map((option) => (
-            <button
-              key={option}
-              type="button"
-              role="radio"
-              aria-checked={window === option}
-              className={clsx(
-                'rounded-md px-2.5 py-1 text-xs font-medium',
-                window === option ? 'bg-surface text-primary shadow-sm' : 'text-muted hover:text-primary'
-              )}
-              onClick={() => setWindow(option)}
-            >
-              {WINDOW_LABELS[option]}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          ariaLabel="Time window"
+          size="compact"
+          options={SQUAD_PEOPLE_WINDOWS.map((option) => ({ value: option, label: WINDOW_LABELS[option] }))}
+          value={window}
+          onChange={setWindow}
+        />
       </div>
-      {isLoading ? (
+      {/* A failed background refetch keeps the cards already shown. */}
+      {isLoading && !data ? (
         <p className="text-sm text-muted">Loading people…</p>
-      ) : isError ? (
+      ) : isError && !data ? (
         <p className="text-sm text-muted">Unable to load people.</p>
       ) : !data?.people.length ? (
         <p className="text-sm text-muted">No one has been active in this squad in the last {WINDOW_LABELS[window]}.</p>
       ) : (
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {data.people.map((person) => (
-            <PersonCard key={person.userId} person={person} squadSlug={squadSlug} />
+            <PersonCard
+              key={person.userId}
+              person={person}
+              squadSlug={squadSlug}
+              summariesEnabled={data.summariesEnabled}
+            />
           ))}
         </div>
       )}

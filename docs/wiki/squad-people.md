@@ -34,13 +34,14 @@ The code is in `apps/core/src/services/squad-people/`: `service.ts` (pure: the r
 
 **Output.** Untrusted. Only one paragraph of one to three sentences and at most 360 characters (`SQUAD_PERSON_SUMMARY_MAX_CHARS`) survives; line breaks, Markdown, links, control characters, action counts ("3 reviews") and action reports ("approved a review") are discarded whole and the previous summary stays.
 
-**When it refreshes.** The API process (`registerSquadPeople`) listens for events that may be a person's action in a squad: chat message rows (`squadActivity.projected`, lane 10), `agent-question.answered`/`dismissed`, `workStream.created`/`updated`/`done` and `githubFeedback.updated`. Each names only a squad. A debounced sweep (one minute after the first hint, at least two minutes apart per squad, one sweep at a time) reads the squad's action times for the last 30 days from the database, pushes `squad.peopleUpdated` when they changed, and, while the switch is on, regenerates each (person, window) summary that is due:
+**When it refreshes.** The API process (`registerSquadPeople`) wakes only on a person's own actions, never on agent activity: the Core-internal `squadPeople.personActed` event (emitted when a person sends a squad chat message, decides a task input, approves a merge review, decides a recovery or moderates GitHub feedback), `agent-question.answered`/`dismissed` and `workStream.created`. Each names only a squad. A debounced sweep follows (one minute after the first hint, at least two minutes apart per squad, one sweep at a time, `runSquadPeopleSweep`):
 
-- it has new actions since its `through`: three or more, or the oldest one is 30 minutes old;
-- at most once every 15 minutes per (squad, person, window), and every 3 hours for the 30-day window;
-- at most six model calls per sweep.
+- With the switch off it reads nothing and calls nothing; it only tells open People tabs to refetch.
+- With it on, it reads the squad's action times for the last 30 days once, regenerates each (person, window) summary that is due, deletes summaries older than 31 days, and sends `squad.peopleUpdated` at most once per sweep: when the activity changed or a summary was saved.
 
-Something pending but not yet due sets one timer for when it will be. Squads without hints, and people without new actions, cost nothing. A page load only reads the database and never asks a model.
+A summary is due when it has new actions since its `through`: three or more, or the oldest one is 30 minutes old. Each (squad, person, window) is looked at most once every 15 minutes (every 3 hours for the 30-day window), counting failed calls (no answer, a rejected answer, an error) and looks with nothing to read: the last look is kept in memory in the API process. A person whose windows have the same input (someone active only today) gets one call, and its answer is saved for every such window. A sweep makes at most six model calls; looks without a call do not count. Something pending but not yet due sets one timer for when it will be. Squads where nobody acts cost nothing. A page load only reads the database and never asks a model.
+
+**Expiry.** A summary whose newest covered action (`through`) has left the window is neither shown nor passed to the model as the previous summary. Disabled accounts are left out of the cards and the summaries.
 
 **Model and cost.** One Lite-tier call through `completeWithTier` with `purpose: 'person-summary'` and the squad and person as the source, recorded as `lite:person-summary` in Settings → Spend.
 
@@ -48,4 +49,4 @@ Something pending but not yet due sets one timer for when it will be. Squads wit
 
 ## API and access
 
-`GET /api/squads/:id/people?window=24h|7d|30d` returns `SquadPeopleResponse` (`packages/shared/src/squad-people.ts`), including each person's farm `look` for the farm to draw them. It needs only `squads:read` in that squad, through the same viewer check as Activity (disabled users, revoked tokens and archived squads are refused). Names are display names only, never emails. `squad.peopleUpdated` is delivered on the `squads:<id>` topic and is content-free: clients refetch.
+`GET /api/squads/:id/people?window=24h|7d|30d` returns `SquadPeopleResponse` (`packages/shared/src/squad-people.ts`), including each person's farm `look` for the farm to draw them. It needs only `squads:read` in that squad, through the same viewer check as Activity (disabled users, revoked tokens and archived squads are refused). Names are display names only, never emails. `squad.peopleUpdated` has its own `squadPeople` topic (collection `squadPeople`, instance `squadPeople:<id>`, scoped to readers of the squad) and is content-free. The web `QueryInvalidator` invalidates only that squad's People queries; clients that predate the topic never subscribe, so it never refetches other squad views.

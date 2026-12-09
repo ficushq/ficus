@@ -15,7 +15,7 @@ import { db } from '../../db'
 import { presenceProfile, personName } from '../ws/presence'
 import { loadPersonActions } from './actions'
 import { loadStoredPersonSummaries } from './runtime'
-import { summaryKey } from './service'
+import { currentSummary, summaryKey } from './service'
 import { groupPersonActivity } from './timeline'
 import { personSummariesEnabled } from './visibility'
 
@@ -32,9 +32,10 @@ export async function projectSquadPeople(input: {
 }): Promise<SquadPeopleResponse> {
   const now = input.now ?? new Date()
   const enabled = input.enabled ?? personSummariesEnabled()
+  const windowStart = new Date(now.getTime() - SQUAD_PEOPLE_WINDOW_MS[input.window])
   const actions = await loadPersonActions({
     squadId: input.squadId,
-    since: new Date(now.getTime() - SQUAD_PEOPLE_WINDOW_MS[input.window]),
+    since: windowStart,
     limit: PAGE_ACTION_LIMIT,
   })
   const people = groupPersonActivity(actions)
@@ -57,7 +58,8 @@ export async function projectSquadPeople(input: {
     window: input.window,
     summariesEnabled: enabled,
     people: people.map((person, index): SquadPerson => {
-      const summary = summaries.get(summaryKey(person.userId, input.window))
+      // A summary whose newest action has left the window no longer describes it.
+      const summary = currentSummary(summaries.get(summaryKey(person.userId, input.window)) ?? null, windowStart)
       return {
         userId: person.userId,
         // Names only, never an email: a squad reader may not hold users:read.

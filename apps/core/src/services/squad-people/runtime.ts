@@ -1,6 +1,5 @@
 import { sql } from 'drizzle-orm'
 import {
-  parseSquadActivityId,
   parseStoredWorkStreamSummary,
   SQUAD_PEOPLE_WINDOW_MS,
   SQUAD_PEOPLE_WINDOWS,
@@ -16,6 +15,7 @@ import type { PersonSummaryChat, PersonSummaryQuestion, PersonSummaryWork } from
 import {
   PERSON_SUMMARY_MIN_INTERVAL_MS,
   SquadPeopleScheduler,
+  type SquadPeopleSweepResult,
   summaryKey,
   sweepSquadPeople,
   type PersonActionTime,
@@ -28,9 +28,6 @@ import { personSummariesEnabled } from './visibility'
 const log = createLogger('squad-people')
 
 const rows = <T>(result: unknown) => result as T[]
-
-/** The Activity lane of an agent's chat messages (a chat run's replies). */
-const CHAT_MESSAGE_LANE = 10
 
 /** Actions one sweep reads at most (newest kept); far above one squad's people activity in a month. */
 const SWEEP_ACTION_LIMIT = 20_000
@@ -148,7 +145,7 @@ export async function loadPersonSummaryInput(
 
 /**
  * Store a summary only while no other save happened since it was read (the stored `generated_at`
- * is still `previousGeneratedAt`, or there is none yet), then tell the squad's clients to refetch.
+ * is still `previousGeneratedAt`, or there is none yet).
  */
 export async function savePersonSummary(
   squadId: string,
@@ -175,9 +172,8 @@ export async function savePersonSummary(
           RETURNING user_id`
     )
   )
-  if (!saved.length) return false
-  eventEmitter.emit('squad.peopleUpdated', { squadId })
-  return true
+  // The sweep tells clients once, after all of its saves (runSquadPeopleSweep).
+  return saved.length > 0
 }
 
 export const personSummaryRuntimeDeps: PersonSummaryDeps = {
@@ -212,48 +208,62 @@ function activityFingerprint(actions: readonly PersonActionTime[]): string {
   return `${actions.length}:${newest}`
 }
 
+/** Summaries this old describe no window any more. */
+const SUMMARY_RETENTION_MS = SWEEP_SPAN_MS + 24 * 60 * 60_000
+
+/**
+ * One sweep of one squad, after a person acted there. With the switch off it reads nothing and only
+ * tells open People tabs to refetch. With it on, it reads the squad's action times once, regenerates
+ * the summaries that are due, drops expired ones, and sends `squad.peopleUpdated` at most once: when
+ * the activity changed or a summary was saved.
+ */
+export async function runSquadPeopleSweep(
+  squadId: string,
+  deps: PersonSummaryDeps,
+  fingerprints: Map<string, string>
+): Promise<SquadPeopleSweepResult> {
+  if (!deps.isEnabled()) {
+    eventEmitter.emit('squad.peopleUpdated', { squadId })
+    return { attempts: new Map(), nextAt: null }
+  }
+  const now = deps.now?.() ?? new Date()
+  const actions = await deps.loadActionTimes(squadId, new Date(now.getTime() - SWEEP_SPAN_MS))
+  const fingerprint = activityFingerprint(actions)
+  const changed = fingerprints.get(squadId) !== fingerprint
+  fingerprints.set(squadId, fingerprint)
+  pruneAttempts(deps.attempts, now)
+  const result = await sweepSquadPeople(squadId, deps, actions)
+  const saved = [...result.attempts.values()].some((outcome) => outcome === 'saved' || outcome === 'reused')
+  if (changed || saved) eventEmitter.emit('squad.peopleUpdated', { squadId })
+  await db.execute(sql`
+    DELETE FROM squad_person_summaries
+    WHERE squad_id=${squadId}::uuid AND generated_at<${new Date(now.getTime() - SUMMARY_RETENTION_MS).toISOString()}::timestamptz`)
+  // Ids and outcomes only, never text, so a missing summary can be explained.
+  if (result.attempts.size)
+    log.debug(`People summaries for squad ${squadId}: ${JSON.stringify(Object.fromEntries(result.attempts))}`)
+  return result
+}
+
 /**
  * Keep People tabs live and summaries current. Register once, in the API process: it receives every
- * process's events. A hint names only a squad; the debounced sweep reads that squad's actions from
- * the database, tells open People tabs to refetch when they changed, and (while the switch is on)
- * regenerates the summaries that are due. Squads without hints cost nothing.
+ * process's events. Only a person's own actions wake it (`squadPeople.personActed`, answered or
+ * dismissed questions, new streams), never agent activity; each names only a squad, and one
+ * debounced sweep per squad follows (runSquadPeopleSweep). Squads where nobody acts cost nothing.
  */
 export function registerSquadPeople(deps: PersonSummaryDeps = personSummaryRuntimeDeps): () => void {
   if (scheduler) return () => {}
   const fingerprints = new Map<string, string>()
-  const active = new SquadPeopleScheduler({
-    sweep: async (squadId) => {
-      const now = deps.now?.() ?? new Date()
-      const actions = await deps.loadActionTimes(squadId, new Date(now.getTime() - SWEEP_SPAN_MS))
-      const fingerprint = activityFingerprint(actions)
-      if (fingerprints.get(squadId) !== fingerprint) {
-        fingerprints.set(squadId, fingerprint)
-        eventEmitter.emit('squad.peopleUpdated', { squadId })
-      }
-      pruneAttempts(deps.attempts, now)
-      const result = await sweepSquadPeople(squadId, deps, actions)
-      // Ids and outcomes only, never text, so a missing summary can be explained.
-      if (result.attempts.size)
-        log.debug(`People summaries for squad ${squadId}: ${JSON.stringify(Object.fromEntries(result.attempts))}`)
-      return result
-    },
-  })
+  const active = new SquadPeopleScheduler({ sweep: (squadId) => runSquadPeopleSweep(squadId, deps, fingerprints) })
   scheduler = active
   const hint = (squadId: string | null | undefined) => {
     if (squadId) active.noteSquad(squadId)
   }
   const unsubscribers = [
-    // A person's chat message starts a chat run, whose messages project Activity rows for the squad.
-    eventEmitter.on('squadActivity.projected', ({ squadId, operation, item }) => {
-      if (operation === 'upsert' && parseSquadActivityId(item.id)?.lane === CHAT_MESSAGE_LANE) hint(squadId)
-    }),
+    eventEmitter.on('squadPeople.personActed', ({ squadId }) => hint(squadId)),
     ...(['agent-question.answered', 'agent-question.dismissed'] as const).map((event) =>
       eventEmitter.on(event, ({ squadId }) => hint(squadId))
     ),
-    ...(['workStream.created', 'workStream.updated', 'workStream.done'] as const).map((event) =>
-      eventEmitter.on(event, ({ squadId }) => hint(squadId))
-    ),
-    eventEmitter.on('githubFeedback.updated', ({ squadId }) => hint(squadId)),
+    eventEmitter.on('workStream.created', ({ squadId }) => hint(squadId)),
     eventEmitter.on('squad.archived', ({ squadId }) => {
       active.forget(squadId)
       fingerprints.delete(squadId)

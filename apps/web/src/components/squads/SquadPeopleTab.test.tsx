@@ -3,7 +3,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { SquadPeopleResponse, SquadPersonTimelineItem } from '@ficus/shared'
 import { queryKeys } from '../../queryKeys'
-import { WebSocketContext, type WebSocketContextValue } from '../../hooks/useWebSocket'
 import { acquireDomHarness } from '../../test/domHarness'
 import type { ApiRequest } from '../../test/apiMock'
 import { SQUAD_TABS } from '../../lib/squadNavigation'
@@ -60,7 +59,7 @@ afterEach(async () => {
   dom = undefined
 })
 
-async function render() {
+async function render(options: { summariesEnabled?: boolean; failRefetch?: boolean } = {}) {
   const requested: string[] = []
   dom = await acquireDomHarness({
     url: 'http://localhost/',
@@ -68,33 +67,30 @@ async function render() {
       [`/api/squads/${squadId}/people`]: (request: ApiRequest) => {
         const window = request.url.searchParams.get('window') as SquadPeopleResponse['window']
         requested.push(window)
+        if (options.failRefetch) return new Response('{}', { status: 500 })
         return response(window, `Fetched ${window}`)
       },
     },
   })
   const { root, container } = dom.createRoot()
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
-  client.setQueryData(queryKeys.squads.people(squadId, '7d'), response('7d', 'Alice Moss'))
-  const callbacks = new Map<string, (entry: any) => void>()
-  const ws: WebSocketContextValue = {
-    isConnected: true,
-    subscribe: ((topic: string, callback: (entry: any) => void) => {
-      callbacks.set(topic, callback)
-      return () => undefined
-    }) as WebSocketContextValue['subscribe'],
-  }
+  const seeded = response('7d', 'Alice Moss')
+  if (options.summariesEnabled === false)
+    Object.assign(seeded, {
+      summariesEnabled: false,
+      people: seeded.people.map((person) => ({ ...person, summary: null })),
+    })
+  client.setQueryData(queryKeys.squads.people(squadId, '7d'), seeded)
   await dom.act(async () =>
     root.render(
       <MemoryRouter>
         <QueryClientProvider client={client}>
-          <WebSocketContext.Provider value={ws}>
-            <SquadPeopleTab squadId={squadId} squadSlug="ficus" />
-          </WebSocketContext.Provider>
+          <SquadPeopleTab squadId={squadId} squadSlug="ficus" />
         </QueryClientProvider>
       </MemoryRouter>
     )
   )
-  return { container, client, callbacks, requested }
+  return { container, client, requested }
 }
 
 describe('SquadPeopleTab', () => {
@@ -128,8 +124,8 @@ describe('SquadPeopleTab', () => {
     expect(rows[1].querySelector('a')?.getAttribute('href')).toBe('/squads/ficus/work?ws=42')
   })
 
-  test('switches windows and refetches live on squad.peopleUpdated', async () => {
-    const { container, client, callbacks, requested } = await render()
+  test('switches windows', async () => {
+    const { container, requested } = await render()
     const thirty = [...container.querySelectorAll('[role="radio"]')].find((button) => button.textContent === '30 days')!
     await dom!.act(async () => {
       ;(thirty as HTMLButtonElement).click()
@@ -137,12 +133,24 @@ describe('SquadPeopleTab', () => {
     })
     expect(requested).toEqual(['30d'])
     expect(container.textContent).toContain('Fetched 30d')
+  })
+
+  test('says why a card has no summary', async () => {
+    const { container } = await render({ summariesEnabled: false })
+    expect(container.querySelector('[data-testid="squad-person-summary-missing"]')?.textContent).toBe(
+      'Summaries are turned off for this instance.'
+    )
+  })
+
+  test('keeps the cards when a background refetch fails', async () => {
+    const { container, client } = await render({ failRefetch: true })
     await dom!.act(async () => {
-      callbacks.get(`squads:${squadId}`)?.({ event: 'squad.peopleUpdated', data: { squadId } })
+      await client.refetchQueries({ queryKey: queryKeys.squads.people(squadId, '7d') }).catch(() => undefined)
       await Bun.sleep(20)
     })
-    expect(client.getQueryState(queryKeys.squads.people(squadId, '7d'))?.isInvalidated).toBe(true)
-    expect(requested).toEqual(['30d', '30d'])
+    expect(client.getQueryState(queryKeys.squads.people(squadId, '7d'))?.status).toBe('error')
+    expect(container.textContent).toContain('Alice Moss')
+    expect(container.textContent).not.toContain('Unable to load people.')
   })
 })
 

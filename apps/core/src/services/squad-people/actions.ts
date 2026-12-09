@@ -49,7 +49,7 @@ const byUser = (column: SQL, userId: string | undefined) => (userId ? sql`AND ${
 
 /**
  * Human chat messages the person typed in a shared squad chat (`source: 'user_chat'` with the
- * server-stamped sender). One probe of idx_messages_agent_chat_sender per shared agent, bounded by
+ * server-stamped sender), delivered and not replaced by an edit (see notReplacedMessageSql). One probe of idx_messages_agent_chat_sender per shared agent, bounded by
  * the window.
  */
 export function personChatMessagesSql(input: { squadId: string; since: Date; userId?: string }): SQL {
@@ -62,6 +62,9 @@ export function personChatMessagesSql(input: { squadId: string; since: Date; use
     WHERE m.role='human' AND (m.metadata->'sender'->>'userId') IS NOT NULL
       AND m.created_at>=${since}::timestamptz AT TIME ZONE 'UTC'
       AND m.metadata->>'source'='user_chat'
+      -- Only delivered messages an edit has not replaced: a replaced original is hidden from every
+      -- reader, and its edit is a new row, so counting both would count one message twice.
+      AND m.pending=false AND (m.metadata->>'replacedAt') IS NULL
       AND (m.metadata->'sender'->>'userId') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
       ${input.userId ? sql`AND (m.metadata->'sender'->>'userId')=${input.userId}` : sql``}`
 }
@@ -120,7 +123,8 @@ export function personActionsSql(query: PersonActionQuery): SQL {
         ${byUser(sql`g.user_id`, userId)}
     )
     SELECT actions.* FROM actions
-    JOIN users u ON u.id=actions.user_id
+    -- A disabled account is gone from the team: its cards and summaries go with it.
+    JOIN users u ON u.id=actions.user_id AND u.disabled_at IS NULL
     ORDER BY actions.at DESC, actions.ref_id DESC
     LIMIT ${query.limit}`
 }

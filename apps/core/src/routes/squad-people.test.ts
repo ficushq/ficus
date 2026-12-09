@@ -12,6 +12,7 @@ import {
   messages,
   squadPersonSummaries,
   squads,
+  users,
   workStreamReviewChanges,
   workStreams,
   workStreamWaits,
@@ -25,6 +26,7 @@ import {
   loadPersonSummaryInput,
   personSummaryRuntimeDeps,
   registerSquadPeople,
+  runSquadPeopleSweep,
   savePersonSummary,
 } from '../services/squad-people/runtime'
 import { sweepSquadPeople } from '../services/squad-people/service'
@@ -45,6 +47,7 @@ const prefix = `squad-people-${crypto.randomUUID()}`
 let admin: TestUser
 let alice: TestUser
 let bob: TestUser
+let carol: TestUser
 const fixture = {} as {
   squadA: string
   squadB: string
@@ -68,6 +71,8 @@ beforeAll(async () => {
   admin = await createTestAdmin({ prefix })
   alice = await createTestUser({ prefix, displayName: 'Alice Moss' })
   bob = await createTestUser({ prefix, displayName: 'Bob Reed' })
+  carol = await createTestUser({ prefix, displayName: 'Carol Gone' })
+  await db.update(users).set({ disabledAt: new Date() }).where(eq(users.id, carol.id))
   const [squadA, squadB] = await db
     .insert(squads)
     .values([
@@ -107,6 +112,17 @@ beforeAll(async () => {
     chat(consultantB.id, alice, 'Secret squad B pricing plan', minutesAgo(20)),
     chat(assistantConsultantA.id, alice, 'Private assistant errand', minutesAgo(15)),
     chat(privateHelper.id, alice, 'Private helper note', minutesAgo(14)),
+    // A disabled account's chat, an original an edit replaced, and a message still queued.
+    chat(managerA.id, carol, 'Carol from a disabled account', minutesAgo(13)),
+    {
+      ...chat(managerA.id, alice, 'Pasted secret by mistake', minutesAgo(12)),
+      metadata: {
+        source: 'user_chat',
+        sender: { userId: alice.id, name: 'Alice' },
+        replacedAt: new Date().toISOString(),
+      },
+    },
+    { ...chat(managerA.id, alice, 'Still queued', minutesAgo(11)), pending: true },
     // Not a chat the person typed: an inbox delivery and an Assistant routing note.
     { agentId: managerA.id, role: 'human' as const, content: 'Inbox delivery', createdAt: minutesAgo(10) },
     {
@@ -223,6 +239,7 @@ describe('GET /api/squads/:id/people', () => {
     const text = JSON.stringify(body)
     for (const hidden of [fixture.streamB, 'Secret squad B', 'github_feedback_decision', 'Private', 'Inbox delivery'])
       expect(text).not.toContain(hidden)
+    expect(body.people.map((person) => person.userId)).not.toContain(carol.id)
   })
 
   test('the other squad shows only its own activity', async () => {
@@ -283,7 +300,7 @@ describe('person summaries', () => {
     ])
     expect(input.work.map((item) => item.title)).toEqual(['People tab for squads'])
     const text = JSON.stringify(input)
-    for (const hidden of ['Secret', 'Private', 'Bob asks', 'Inbox delivery', 'Routing correction'])
+    for (const hidden of ['Secret', 'Private', 'Bob asks', 'Inbox delivery', 'Routing correction', 'Pasted', 'queued'])
       expect(text).not.toContain(hidden)
   })
 
@@ -293,27 +310,35 @@ describe('person summaries', () => {
     const pushed: string[] = []
     const unsubscribe = eventEmitter.on('squad.peopleUpdated', ({ squadId }) => pushed.push(squadId))
     try {
-      const result = await sweepSquadPeople(fixture.squadA, {
-        ...personSummaryRuntimeDeps,
-        complete: async (request) => {
-          requests.push(request)
-          return {
-            text: 'They are shaping a per-yard bulletin board for the farm and the People tab behind it.',
-            model: 'lite',
-          }
+      const result = await runSquadPeopleSweep(
+        fixture.squadA,
+        {
+          ...personSummaryRuntimeDeps,
+          complete: async (request) => {
+            requests.push(request)
+            return {
+              text: 'They are shaping a per-yard bulletin board for the farm and the People tab behind it.',
+              model: 'lite',
+            }
+          },
         },
-      })
-      // Alice and Bob each have at least three actions in every window.
-      expect([...result.attempts.values()]).toEqual(Array(6).fill('saved'))
+        new Map()
+      )
+      // Alice's day differs from her week and month (an older message); Bob's windows are all the same.
+      // Each distinct input is one call; the same input in another window reuses its answer.
+      expect([...result.attempts.values()].sort()).toEqual(['reused', 'reused', 'reused', 'saved', 'saved', 'saved'])
     } finally {
       unsubscribe()
     }
+    expect(requests).toHaveLength(3)
     expect(requests.every((request) => request.tier === 'lite' && request.purpose === 'person-summary')).toBe(true)
     expect(requests.every((request) => request.source?.squadId === fixture.squadA)).toBe(true)
-    expect(pushed.length).toBe(6)
+    // One push per sweep, however many summaries it saved.
+    expect(pushed).toEqual([fixture.squadA])
     for (const request of requests) {
       expect(request.prompt).not.toContain('Secret')
       expect(request.prompt).not.toContain('Private')
+      expect(request.prompt).not.toContain('Pasted')
     }
 
     const shown = await peopleBody(fixture.squadA)
@@ -344,13 +369,28 @@ describe('person summaries', () => {
     const hidden = await peopleBody(fixture.squadA)
     expect(hidden.summariesEnabled).toBe(false)
     expect(hidden.people.every((person) => person.summary === null)).toBe(true)
-    const off = await sweepSquadPeople(fixture.squadA, {
-      ...personSummaryRuntimeDeps,
-      complete: async () => {
-        throw new Error('no call while off')
-      },
-    })
-    expect(off.attempts.size).toBe(0)
+    // Off: the sweep reads nothing and calls nothing; it only tells open tabs to refetch.
+    const offPushes: string[] = []
+    const stopOff = eventEmitter.on('squad.peopleUpdated', ({ squadId }) => offPushes.push(squadId))
+    try {
+      const off = await runSquadPeopleSweep(
+        fixture.squadA,
+        {
+          ...personSummaryRuntimeDeps,
+          loadActionTimes: async () => {
+            throw new Error('no read while off')
+          },
+          complete: async () => {
+            throw new Error('no call while off')
+          },
+        },
+        new Map()
+      )
+      expect(off.attempts.size).toBe(0)
+    } finally {
+      stopOff()
+    }
+    expect(offPushes).toEqual([fixture.squadA])
     await getSettingsStore().set('PERSON_SUMMARIES_ENABLED', 'true')
     const rows = await db.select().from(squadPersonSummaries).where(eq(squadPersonSummaries.squadId, fixture.squadA))
     expect(rows).toHaveLength(6)

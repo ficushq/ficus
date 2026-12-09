@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { LightCompletionRequest } from '../model-tiers/light-completion'
 import {
+  currentSummary,
   decidePersonSummary,
   PERSON_SUMMARY_MAX_CALLS_PER_SWEEP,
   SquadPeopleScheduler,
@@ -8,6 +9,7 @@ import {
   sweepSquadPeople,
   type PersonActionTime,
   type PersonSummaryDeps,
+  type PersonSummaryInput,
   type SquadPeopleSweepResult,
   type StoredPersonSummary,
 } from './service'
@@ -78,6 +80,8 @@ function fakeDeps(input: {
   stored?: Map<string, StoredPersonSummary>
   enabled?: () => boolean
   answer?: string | null
+  /** The input each person and window reads; by default the same in every window. */
+  input?: (userId: string, since: Date) => PersonSummaryInput
 }) {
   const requests: LightCompletionRequest[] = []
   const saved: Array<{ userId: string; window: string; text: string }> = []
@@ -89,11 +93,12 @@ function fakeDeps(input: {
       return input.actions
     },
     loadStored: async () => input.stored ?? new Map(),
-    loadInput: async () => ({
-      chats: [{ agentTypeId: 'consultant', topic: null, messages: ['Sketch the bulletin board'] }],
-      questions: [],
-      work: [],
-    }),
+    loadInput: async (_squadId, userId, since) =>
+      input.input?.(userId, since) ?? {
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: ['Sketch the bulletin board'] }],
+        questions: [],
+        work: [],
+      },
     complete: async (request) => {
       requests.push(request)
       return input.answer === null ? null : { text: input.answer ?? SUMMARY, model: 'lite' }
@@ -127,6 +132,11 @@ describe('sweepSquadPeople', () => {
 
   test('refreshes each due window once, on the Lite tier under its own cost label', async () => {
     const { deps, requests, saved } = fakeDeps({
+      input: (_userId, since) => ({
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`Board work since ${since.toISOString()}`] }],
+        questions: [],
+        work: [],
+      }),
       actions: [...[1, 2, 3].map((minutes) => ({ userId: 'alice', at: ago(minutes) })), { userId: 'bob', at: ago(5) }],
     })
     const result = await sweepSquadPeople('squad', deps)
@@ -172,11 +182,75 @@ describe('sweepSquadPeople', () => {
     expect(saved).toEqual([])
   })
 
+  test('one answer serves every window whose input is the same', async () => {
+    const { deps, requests, saved } = fakeDeps({
+      actions: [1, 2, 3].map((minutes) => ({ userId: 'alice', at: ago(minutes) })),
+    })
+    const result = await sweepSquadPeople('squad', deps)
+    expect(requests).toHaveLength(1)
+    expect([...result.attempts.values()].sort()).toEqual(['reused', 'reused', 'saved'])
+    expect(saved.map((row) => row.window).sort()).toEqual(['24h', '30d', '7d'])
+  })
+
+  test('people with nothing to read use no call budget and are not looked at again each sweep', async () => {
+    const actions = [
+      ...Array.from({ length: 8 }, (_, person) =>
+        [1, 2, 3].map((minutes) => ({ userId: `quiet-${person}`, at: ago(minutes) }))
+      ).flat(),
+      ...[1, 2, 3].map((minutes) => ({ userId: 'talker', at: ago(minutes) })),
+    ]
+    const { deps, requests } = fakeDeps({
+      actions,
+      input: (userId) =>
+        userId === 'talker'
+          ? { chats: [{ agentTypeId: 'manager', topic: null, messages: ['Start the board'] }], questions: [], work: [] }
+          : { chats: [], questions: [], work: [] },
+    })
+    deps.attempts = new Map()
+    const first = await sweepSquadPeople('squad', deps)
+    expect(requests).toHaveLength(1)
+    expect(first.attempts.get(summaryKey('talker', '7d'))).toBe('reused')
+    expect(first.attempts.get(summaryKey('quiet-0', '7d'))).toBe('no-input')
+    const second = await sweepSquadPeople('squad', deps)
+    expect(second.attempts.size).toBe(0)
+  })
+
+  test('a summary whose actions have left the window is not carried forward', async () => {
+    const { deps, requests } = fakeDeps({
+      actions: [1, 2, 3].map((minutes) => ({ userId: 'alice', at: ago(minutes) })),
+      stored: new Map([
+        [
+          summaryKey('alice', '24h'),
+          { text: 'Old billing work.', generatedAt: ago(3 * 24 * 60), through: ago(3 * 24 * 60) },
+        ],
+        [summaryKey('alice', '7d'), { text: 'Recent board work.', generatedAt: ago(60), through: ago(60) }],
+      ]),
+      input: (_userId, since) => ({
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`since ${since.toISOString()}`] }],
+        questions: [],
+        work: [],
+      }),
+    })
+    await sweepSquadPeople('squad', deps)
+    const day = requests.find((request) => request.prompt.includes('Period: the last day.'))!
+    const week = requests.find((request) => request.prompt.includes('Period: the last week.'))!
+    expect(day.prompt).toContain('<previous_summary>\n(none)\n</previous_summary>')
+    expect(week.prompt).toContain('Recent board work.')
+    expect(currentSummary({ text: 'x', generatedAt: ago(5), through: null }, ago(60))).toBeNull()
+  })
+
   test('caps the model calls of one sweep and looks again shortly', async () => {
     const actions = Array.from({ length: 5 }, (_, person) =>
       [1, 2, 3].map((minutes) => ({ userId: `person-${person}`, at: ago(minutes) }))
     ).flat()
-    const { deps, requests } = fakeDeps({ actions })
+    const { deps, requests } = fakeDeps({
+      actions,
+      input: (userId, since) => ({
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`${userId} since ${since.toISOString()}`] }],
+        questions: [],
+        work: [],
+      }),
+    })
     const result = await sweepSquadPeople('squad', deps)
     expect(requests).toHaveLength(PERSON_SUMMARY_MAX_CALLS_PER_SWEEP)
     expect(result.nextAt).toEqual(ago(-1))

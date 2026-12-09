@@ -2357,6 +2357,10 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       return { success: true as const, status: active.status, queued: true }
     })
     for (const emit of afterCommit) await emit()
+    // Squad People: a message a person typed in this squad's chat is one of their actions there.
+    const sent = metadata as { source?: unknown; sender?: { userId?: unknown } } | undefined
+    if (this.squadId && sent?.source === 'user_chat' && typeof sent.sender?.userId === 'string')
+      eventEmitter.emit('squadPeople.personActed', { squadId: this.squadId })
     if (this.status === 'dormant' && metadata?.wakeEligible !== false) {
       this.status = 'idle'
       this.dormantAt = null

@@ -94,6 +94,15 @@ export function decidePersonSummary(input: {
   return { decision: 'refresh', newest }
 }
 
+/**
+ * The stored summary while it still describes this window: one whose newest covered action has left
+ * the window is neither shown nor carried forward into the next one.
+ */
+export function currentSummary(stored: StoredPersonSummary | null, windowStart: Date): StoredPersonSummary | null {
+  if (!stored?.through || stored.through.getTime() < windowStart.getTime()) return null
+  return stored
+}
+
 export type PersonSummaryInput = Omit<PersonSummaryPromptInput, 'window' | 'previous'>
 
 export interface PersonSummaryDeps {
@@ -130,10 +139,15 @@ export interface PersonSummaryDeps {
 export const attemptKey = (squadId: string, userId: string, window: SquadPeopleWindow) =>
   `${squadId}:${userId}:${window}`
 
-/** Outcomes after which the model was asked (or could have been): these use up the interval. */
+/** Outcomes after which the model was asked (or could have been): only these use the sweep's call budget. */
 const MODEL_OUTCOMES: ReadonlySet<PersonSummaryOutcome> = new Set(['no-answer', 'invalid', 'stale', 'saved', 'error'])
 
-export type PersonSummaryOutcome = 'disabled' | 'no-input' | 'no-answer' | 'invalid' | 'stale' | 'saved' | 'error'
+/**
+ * - `no-input`: nothing the model could read (only decisions with no text); no call.
+ * - `reused`: another window of the same person had the same input in this sweep; its answer was saved, no call.
+ */
+export type PersonSummaryOutcome =
+  'disabled' | 'no-input' | 'no-answer' | 'invalid' | 'stale' | 'saved' | 'reused' | 'error'
 
 export interface SquadPeopleSweepResult {
   /** Outcome of each generation attempted, by {@link summaryKey}. */
@@ -186,22 +200,34 @@ export async function sweepSquadPeople(
         else if (decision.decision === 'throttled' || decision.decision === 'not-due') later(decision.retryAt)
       }
     }
-    for (const [index, item] of due.entries()) {
-      if (index >= PERSON_SUMMARY_MAX_CALLS_PER_SWEEP) {
+    // A person active only recently has the same input in every window: one answer serves them all.
+    const answers = new Map<string, string>()
+    let calls = 0
+    for (const item of due) {
+      if (calls >= PERSON_SUMMARY_MAX_CALLS_PER_SWEEP) {
         // Over this sweep's budget: look again shortly.
         later(new Date(now().getTime() + 60_000))
         break
       }
       const previous = stored.get(summaryKey(item.userId, item.window)) ?? null
       const attemptedAt = now()
-      const outcome = await refreshPersonSummary(squadId, item.userId, item.window, previous, item.newest, deps)
+      const outcome = await refreshPersonSummary(
+        squadId,
+        item.userId,
+        item.window,
+        previous,
+        item.newest,
+        deps,
+        answers
+      )
       attempts.set(summaryKey(item.userId, item.window), outcome)
-      if (MODEL_OUTCOMES.has(outcome)) {
-        deps.attempts?.set(attemptKey(squadId, item.userId, item.window), attemptedAt)
-        // Come back when the interval allows another try, in case this one did not save.
-        if (outcome !== 'saved') later(new Date(attemptedAt.getTime() + PERSON_SUMMARY_MIN_INTERVAL_MS[item.window]))
-      }
       if (outcome === 'disabled') return { attempts, nextAt: null }
+      if (MODEL_OUTCOMES.has(outcome)) calls += 1
+      // Every look counts against the interval, with or without a call, so nothing is retried each sweep.
+      deps.attempts?.set(attemptKey(squadId, item.userId, item.window), attemptedAt)
+      // Come back when the interval allows another try, in case this one did not save.
+      if (outcome !== 'saved' && outcome !== 'reused')
+        later(new Date(attemptedAt.getTime() + PERSON_SUMMARY_MIN_INTERVAL_MS[item.window]))
     }
     return { attempts, nextAt: nextAt === null ? null : new Date(nextAt) }
   } catch (error) {
@@ -217,17 +243,29 @@ export async function refreshPersonSummary(
   window: SquadPeopleWindow,
   previous: StoredPersonSummary | null,
   newest: Date,
-  deps: PersonSummaryDeps
+  deps: PersonSummaryDeps,
+  /** Answers already parsed in this sweep, by person and input; reused instead of a new call. */
+  answers?: Map<string, string>
 ): Promise<PersonSummaryOutcome> {
   try {
     if (!deps.isEnabled()) return 'disabled'
     const now = deps.now ?? (() => new Date())
-    const input = await deps.loadInput(squadId, userId, new Date(now().getTime() - SQUAD_PEOPLE_WINDOW_MS[window]))
+    const windowStart = new Date(now().getTime() - SQUAD_PEOPLE_WINDOW_MS[window])
+    const input = await deps.loadInput(squadId, userId, windowStart)
     if (isEmptyInput(input)) return 'no-input'
+    const save = async (text: string) =>
+      deps.save(squadId, userId, window, { text, generatedAt: now(), through: newest }, previous?.generatedAt ?? null)
+    const inputKey = `${userId}:${JSON.stringify(input)}`
+    const reused = answers?.get(inputKey)
+    if (reused) return (await save(reused)) ? 'reused' : 'stale'
     const answer = await deps.complete({
       tier: PERSON_SUMMARY_TIER,
       system: PERSON_SUMMARY_SYSTEM,
-      prompt: buildPersonSummaryPrompt({ ...input, window, previous: previous?.text ?? null }),
+      prompt: buildPersonSummaryPrompt({
+        ...input,
+        window,
+        previous: currentSummary(previous, windowStart)?.text ?? null,
+      }),
       maxTokens: PERSON_SUMMARY_MAX_TOKENS,
       timeoutMs: PERSON_SUMMARY_TIMEOUT_MS,
       totalTimeoutMs: PERSON_SUMMARY_TOTAL_TIMEOUT_MS,
@@ -239,14 +277,8 @@ export async function refreshPersonSummary(
     if (!text) return 'invalid'
     // Switched off while the model was answering: drop the answer.
     if (!deps.isEnabled()) return 'disabled'
-    const saved = await deps.save(
-      squadId,
-      userId,
-      window,
-      { text, generatedAt: now(), through: newest },
-      previous?.generatedAt ?? null
-    )
-    return saved ? 'saved' : 'stale'
+    answers?.set(inputKey, text)
+    return (await save(text)) ? 'saved' : 'stale'
   } catch (error) {
     deps.onError?.(error)
     return 'error'

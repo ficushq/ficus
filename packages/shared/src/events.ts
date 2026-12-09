@@ -131,6 +131,11 @@ export type EventMap = {
   'githubFeedback.updated': { squadId: string }
   /** Someone's People card in the squad changed (new activity or a new summary). Content-free: clients refetch. */
   'squad.peopleUpdated': { squadId: string }
+  /**
+   * Core-internal, never sent to clients: a person just acted in the squad (sent a chat message,
+   * decided an input, approved a merge, decided a recovery or GitHub feedback). Wakes the People sweep.
+   */
+  'squadPeople.personActed': { squadId: string }
   // Delivered only to this user's own sockets: their verified GitHub link changed.
   'githubIdentity.updated': { userId: string }
   'sandbox.provision-transition': {
