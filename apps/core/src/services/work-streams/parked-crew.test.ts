@@ -5,7 +5,12 @@ import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { and, eq, inArray, like, sql } from 'drizzle-orm'
-import { SYSTEM_RECIPIENT_ID, workflowDefinitionSchema, type WorkflowDefinition } from '@ficus/shared'
+import {
+  SYSTEM_RECIPIENT_ID,
+  workflowDefinitionSchema,
+  type MessageMetadata,
+  type WorkflowDefinition,
+} from '@ficus/shared'
 import {
   db,
   agentQuestions,
@@ -176,10 +181,7 @@ test("a person's chat starts a turn on a parked stream; nothing else can set tha
   expect(await executionHeldByParkedStream(execution.id, agentId)).toBe(true)
 
   // Another agent that may run agents is still not a person, whatever its request body says.
-  const [runner] = await db
-    .insert(agents)
-    .values({ agentTypeId: runnerProfile, squadId, name: `${prefix}-runner`, status: 'idle' })
-    .returning()
+  const [runner] = await db.insert(agents).values({ agentTypeId: runnerProfile, squadId, status: 'idle' }).returning()
   const runnerToken = await createTestAgentToken({ agentId: runner!.id, squadId })
   const fromAgent = await app.request(`/api/agents/${agentId}/message`, {
     method: 'POST',
@@ -205,7 +207,7 @@ test("a person's chat starts a turn on a parked stream; nothing else can set tha
     .from(messages)
     .where(and(eq(messages.agentId, agentId), eq(messages.content, 'Where are you with this?')))
   expect(chat!.metadata).toMatchObject({ parkedWorkStream: { waitingFor: 'capacity' } })
-  const model = messageTextForModel({ content: chat!.content, metadata: chat!.metadata })
+  const model = messageTextForModel({ content: chat!.content, metadata: chat!.metadata as MessageMetadata })
   expect(model).toContain('is parked')
   expect(model).toContain('Do not continue the step')
 })
