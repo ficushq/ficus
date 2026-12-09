@@ -122,6 +122,7 @@ describe('status role mappings', () => {
       ['stopped', 'neutral'],
       ['completed', 'success'],
       ['failed', 'danger'],
+      ['set-aside', 'queue'],
     ]
     expectExactMap(EXECUTION_STATUS_ROLE, cases)
   })

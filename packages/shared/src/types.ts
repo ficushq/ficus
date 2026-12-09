@@ -145,7 +145,16 @@ export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhi
 
 // Execution statuses (unified)
 export type ExecutionStatus =
-  'queued' | 'waiting-maintenance' | 'waiting-sandbox' | 'running' | 'stopping' | 'stopped' | 'completed' | 'failed'
+  | 'queued'
+  | 'waiting-maintenance'
+  | 'waiting-sandbox'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'completed'
+  | 'failed'
+  /** Held for a parked work stream while a person's chat runs its own turn; queued again after it. */
+  | 'set-aside'
 
 // Message metadata (tool calls captured from Pi SDK)
 export interface MessageToolCall {

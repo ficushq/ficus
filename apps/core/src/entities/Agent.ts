@@ -90,6 +90,18 @@ export class AgentTargetUnavailableError extends Error {
   }
 }
 
+/** Queueing a new turn refused: the agent already has an active one (one active execution per agent). */
+export class AgentAlreadyActiveError extends Error {
+  constructor(
+    readonly agentId: string,
+    readonly executionId: string,
+    status: string
+  ) {
+    super(`Agent already has an active execution (${executionId}, status: ${status})`)
+    this.name = 'AgentAlreadyActiveError'
+  }
+}
+
 export class AgentTerminatedError extends AgentTargetUnavailableError {
   override readonly code = 'AGENT_TERMINATED'
 
@@ -267,7 +279,8 @@ export interface CreateExecutionInput {
   receiptAliases?: string[]
   /**
    * A person is chatting with the agent directly. Only the chat routes set this, for a request
-   * authenticated as a person; it lets the turn start while the agent's work stream is parked.
+   * authenticated as a person; it lets the turn start while the agent's work stream is parked. A turn
+   * pickup holds for that stream is set aside rather than joined, so the chat never carries held work.
    */
   personChat?: boolean
 }
@@ -2025,8 +2038,11 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       .orderBy(desc(executions.startedAt))
       .limit(1)
 
-    if (active) {
-      throw new Error(`Agent already has an active execution (${active.id}, status: ${active.status})`)
+    // A person's chat never joins a turn pickup holds for a parked stream: set it aside, unchanged,
+    // and open the chat's own turn (services/work-streams/parked-crew.ts).
+    const { setAsideHeldExecution } = await import('../services/work-streams/parked-crew')
+    if (active && !(personChat && (await setAsideHeldExecution(tx, this.id, active)))) {
+      throw new AgentAlreadyActiveError(this.id, active.id, active.status)
     }
 
     // Generate the execution identity before its human row so trusted routes can
@@ -2226,7 +2242,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         .where(and(eq(executions.agentId, this.id), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
         .orderBy(asc(executions.startedAt), asc(executions.id))
       if (activeRows.length > 1) throw new Error('Agent execution admission invariant is violated')
-      const active = activeRows[0] ?? null
+      let active = activeRows[0] ?? null
       if (!active && admission) {
         await tx
           .update(executionAdmissionReservations)
@@ -2266,6 +2282,16 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       }
       if (active && admission?.executionId !== active.id) {
         throw new Error('Agent execution admission could not be repaired')
+      }
+      // A turn set aside for a person's chat is settled first if nothing is active (its chat turn ended
+      // without putting it back), after the repair above so a stale reservation cannot block it.
+      const { emitSetAsideSettlement, restoreSetAsideExecution, setAsideHeldExecution } =
+        await import('../services/work-streams/parked-crew')
+      if (!active) {
+        const settlement = await restoreSetAsideExecution(tx, this.id)
+        afterCommit.push(() => emitSetAsideSettlement(this.id, settlement))
+        if (settlement.restored)
+          active = (await tx.select().from(executions).where(eq(executions.id, settlement.restored)))[0] ?? null
       }
 
       if (clientId && requestHash) {
@@ -2321,7 +2347,22 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         }
       }
 
-      if (!active) {
+      // A person's chat never joins a turn pickup holds for a parked stream: that turn is set aside,
+      // unchanged, and the chat opens a turn of its own below. Answered replays returned above.
+      const heldSetAside = personChat && active ? await setAsideHeldExecution(tx, this.id, active) : false
+      // Anything that is not a person's chat goes with a turn set aside for one, whether the chat turn
+      // is still running or the set-aside turn waits for a person's pending message to be answered: it
+      // runs when that turn does, never in a person's turn.
+      const [setAside] = personChat
+        ? []
+        : await tx
+            .select({ id: executions.id, status: executions.status, imageIds: executions.imageIds })
+            .from(executions)
+            .where(and(eq(executions.agentId, this.id), eq(executions.status, 'set-aside')))
+            .orderBy(asc(executions.startedAt), asc(executions.id))
+            .limit(1)
+
+      if ((!active || heldSetAside) && !setAside) {
         const execution = await this.queueExecutionInTransaction(
           tx,
           {
@@ -2340,7 +2381,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         return { success: true as const, status: execution.status, queued: false }
       }
 
-      if (authoritativeAgent.status === 'waiting-input') {
+      if (active && !setAside && authoritativeAgent.status === 'waiting-input') {
         const [superseded] = await tx
           .update(executions)
           .set({ status: 'completed', endedAt: databaseClockNow() })
@@ -2388,12 +2429,15 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         await Image.claimForTargetInTransaction(tx, imageIds, this, attachmentActorUserId ?? '', attachmentScope!)
       }
 
+      const target = setAside ?? active
+      if (!target) throw new Error(`Agent ${this.id} has no turn to deliver to`)
+
       const persisted = await this.recordMessageInTransaction(tx, {
         role: 'human',
         content,
         metadata: {
           ...metadata,
-          executionId: active.id,
+          executionId: target.id,
           ...(imageIds?.length ? { imageIds } : {}),
           deliveryMode,
         },
@@ -2407,7 +2451,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           .set({
             state: 'accepted',
             messageId: persisted.id,
-            executionId: active.id,
+            executionId: target.id,
             disposition: 'intervention',
             acceptedAt: databaseClockNow(),
           })
@@ -2416,19 +2460,14 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           await acceptReceiptAliases(tx, this.id, receiptAliases, {
             requestHash,
             messageId: persisted.id,
-            executionId: active.id,
+            executionId: target.id,
             disposition: 'intervention',
           })
       }
       if (imageIds?.length) {
-        const mergedImageIds = this.mergeImageIds(active.imageIds, imageIds)
-        await tx.update(executions).set({ imageIds: mergedImageIds }).where(eq(executions.id, active.id))
+        const mergedImageIds = this.mergeImageIds(target.imageIds, imageIds)
+        await tx.update(executions).set({ imageIds: mergedImageIds }).where(eq(executions.id, target.id))
       }
-      // A person's chat that joins a turn not yet started starts it, as its own turn would: on a
-      // parked stream that turn runs with whatever it already held (the delivery rule keeps that to
-      // nothing in practice).
-      if (personChat && !active.startedByPersonChat && ['queued', 'waiting-maintenance'].includes(active.status))
-        await tx.update(executions).set({ startedByPersonChat: true }).where(eq(executions.id, active.id))
       afterCommit.push(() => {
         // Same as the send path above: a persisted intervention message leaves
         // the agents row untouched, so this is a roster refresh, not an agent
@@ -2440,11 +2479,11 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         // would make AfterCommitCallback async — which changes the emit's
         // timing relative to commit, the exact thing this hook exists to pin.
         void refreshAgentActivity(this.id)
-        if (active.status === 'queued') {
-          eventEmitter.emit('execution.queued', { executionId: active.id, agentId: this.id, status: 'queued' })
+        if (target.status === 'queued') {
+          eventEmitter.emit('execution.queued', { executionId: target.id, agentId: this.id, status: 'queued' })
         }
       })
-      return { success: true as const, status: active.status, queued: true }
+      return { success: true as const, status: target.status, queued: true }
     })
     for (const emit of afterCommit) await emit()
     if (this.status === 'dormant' && metadata?.wakeEligible !== false) {

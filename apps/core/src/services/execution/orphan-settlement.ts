@@ -173,6 +173,13 @@ export async function settleExecutionForRemovedAgent(executionId: string): Promi
         )
       )
 
+    // A turn set aside for a person's chat on a parked stream never runs for a removed agent: it ends
+    // with the turn it was set aside for, as it would have if it had stayed queued.
+    await tx
+      .update(executions)
+      .set({ status: 'stopped', endedAt: databaseClockNow() })
+      .where(and(eq(executions.agentId, locked.agentId), eq(executions.status, 'set-aside')))
+
     return { kind: 'settled' as const, row: updated }
   })
 
