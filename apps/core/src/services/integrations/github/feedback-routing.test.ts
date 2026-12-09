@@ -4839,137 +4839,141 @@ describe('delivery readiness with the author filter ON', () => {
     submitted_at: new Date(Date.now() - 120_000).toISOString(),
   }
 
-  test('an author-filtered approval on the exact head makes the delivery actionable and wakes its participant', async () => {
-    const h = await fixture()
-    try {
-      await h.trust()
-      h.read.mockImplementation(
-        async <T>(path: string): Promise<T | null> =>
-          (path === '/repositories/10'
-            ? { id: 10, full_name: 'acme/project' }
-            : path === '/repos/acme/project/pulls/3'
-              ? pr
-              : path === '/repos/acme/project/pulls/3/reviews/50'
-                ? { ...review, state: 'APPROVED' }
-                : null) as T | null
-      )
-      const [squad] = await db.select().from(squads).where(eq(squads.id, h.squadId))
-      expect(squad!.githubAuthorFilter).toBe(true)
-      await db
-        .update(squads)
-        .set({ metadata: { ...(squad!.metadata as object), policies: { allowAutoMerge: true } } })
-        .where(eq(squads.id, h.squadId))
-      const [stream] = await db
-        .insert(workStreams)
-        .values({
-          squadId: h.squadId,
-          title: 'Delivery',
-          status: 'active',
-          metadata: {
-            codeHost: { integration: 'github', repository: 'acme/project', changeRequest: { number: 3 } },
-            git: { branch: 'work', baseBranch: 'main' },
-          },
-        })
-        .returning()
-      const definition = createBlankWorkflow()
-      definition.completion = { mode: 'auto-merge', followChanges: true }
-      const initial = createWorkflowRun(definition)
-      const { advanceWorkflowRun } = await import('@ficus/shared')
-      const state = advanceWorkflowRun(initial, {
-        action: 'complete',
-        expectedVersion: initial.version,
-        attemptId: initial.activeAttemptId,
-        outcome: 'completed',
-        evidence: 'PR open',
-      })
-      expect(state.status).toBe('completion-ready')
-      await db.insert(workStreamFlowRuns).values({
-        workStreamId: stream!.id,
-        version: state.version,
-        activated: true,
-        state,
-        attemptAgents: { '1': h.managerId },
-        createRequestId: crypto.randomUUID(),
-        createRequestHash: 'a'.repeat(64),
-        createdBy: 'test',
-        source: { schemaVersion: 1, definition, source: { kind: 'inline' } },
-      })
-      const approval = githubOutputAdapter.normalize({
-        type: 'pull_request_review',
-        githubObservation: { kind: 'webhook', deliveryId: crypto.randomUUID() },
-        payload: {
-          action: 'submitted',
-          repository: { id: 10, full_name: 'acme/project' },
-          pull_request: pr,
-          review,
-          sender: author,
-        },
-      })[0]!
-      await publishIntegrationOutput('github', approval, h.authority)
-
-      const { loadDeliveryEvidence } = await import('../../workflows/delivery-state')
-      const { deliveryMergeReadiness, wakeDeliveryParticipantIfReady } =
-        await import('../../workflows/delivery-readiness')
-      const [evidence] = await loadDeliveryEvidence(db, [stream!.id])
-      const routed = evidence!.events.find((event) => event.output === 'pull_request.reviewed')!
-      // The routed fact is the reviewed content projection, never the raw webhook data...
-      expect(routed.data.projection).toBe('content')
-      // ...but delivery evidence carries the commit and association its raw source proved.
-      expect(routed.data).toMatchObject({ reviewedHeadSha: HEAD, authorAssociation: 'MEMBER', actor: 'author' })
-
-      // GitHub's mergeability turning clean arrives only through the delivery poller's snapshot.
-      const resourceKey = `${h.squadId}:${h.authority.connectionId}:acme/project#3`
-      await db.insert(integrationEventPollingCursors).values({
-        providerKey: 'github',
-        resourceKey,
-        cursor: {
-          deliveryPresentation: {
-            version: 1,
-            squadId: h.squadId,
-            connectionId: h.authority.connectionId,
-            repository: 'acme/project',
-            number: 3,
-            observedAt: new Date().toISOString(),
-            source: 'graphql',
-            headSha: HEAD,
-            headBranch: 'work',
-            baseBranch: 'main',
-            state: 'open',
-            draft: false,
-            mergeState: 'clean',
-            reviewDecision: 'approved',
-            checksState: 'success',
-            pendingHumanReview: false,
-          },
-        },
-      })
+  // A stream parked while it waits only for its pull request hears too: the wake is recorded and asks for capacity.
+  test.each(['active', 'queued'] as const)(
+    'an author-filtered approval on the exact head makes the delivery actionable and wakes its participant (%s)',
+    async (status) => {
+      const h = await fixture()
       try {
-        const [ready] = await loadDeliveryEvidence(db, [stream!.id])
-        expect(deliveryMergeReadiness(ready!.state, ready!.metadata, ready!.events, ready!.policies)).toMatchObject({
-          ready: true,
-          pullRequests: [{ number: 3, headSha: HEAD, approvalCommit: HEAD, approverAssociation: 'MEMBER' }],
-        })
-        expect(await wakeDeliveryParticipantIfReady(stream!.id)).toBe('woken')
-        const [wake] = await db
-          .select()
-          .from(inbox)
-          .where(
-            sql`${inbox.metadata}->>'source' = 'delivery-readiness' AND ${inbox.metadata}->>'workStreamId' = ${stream!.id}`
-          )
-        expect(wake!.recipientId).toBe(h.managerId)
-        expect(wake!.content).toContain(`Approval commit: ${HEAD} (approved by @author`)
-      } finally {
+        await h.trust()
+        h.read.mockImplementation(
+          async <T>(path: string): Promise<T | null> =>
+            (path === '/repositories/10'
+              ? { id: 10, full_name: 'acme/project' }
+              : path === '/repos/acme/project/pulls/3'
+                ? pr
+                : path === '/repos/acme/project/pulls/3/reviews/50'
+                  ? { ...review, state: 'APPROVED' }
+                  : null) as T | null
+        )
+        const [squad] = await db.select().from(squads).where(eq(squads.id, h.squadId))
+        expect(squad!.githubAuthorFilter).toBe(true)
         await db
-          .delete(integrationEventPollingCursors)
-          .where(
-            and(
-              eq(integrationEventPollingCursors.providerKey, 'github'),
-              eq(integrationEventPollingCursors.resourceKey, resourceKey)
+          .update(squads)
+          .set({ metadata: { ...(squad!.metadata as object), policies: { allowAutoMerge: true } } })
+          .where(eq(squads.id, h.squadId))
+        const [stream] = await db
+          .insert(workStreams)
+          .values({
+            squadId: h.squadId,
+            title: 'Delivery',
+            status,
+            metadata: {
+              codeHost: { integration: 'github', repository: 'acme/project', changeRequest: { number: 3 } },
+              git: { branch: 'work', baseBranch: 'main' },
+            },
+          })
+          .returning()
+        const definition = createBlankWorkflow()
+        definition.completion = { mode: 'auto-merge', followChanges: true }
+        const initial = createWorkflowRun(definition)
+        const { advanceWorkflowRun } = await import('@ficus/shared')
+        const state = advanceWorkflowRun(initial, {
+          action: 'complete',
+          expectedVersion: initial.version,
+          attemptId: initial.activeAttemptId,
+          outcome: 'completed',
+          evidence: 'PR open',
+        })
+        expect(state.status).toBe('completion-ready')
+        await db.insert(workStreamFlowRuns).values({
+          workStreamId: stream!.id,
+          version: state.version,
+          activated: true,
+          state,
+          attemptAgents: { '1': h.managerId },
+          createRequestId: crypto.randomUUID(),
+          createRequestHash: 'a'.repeat(64),
+          createdBy: 'test',
+          source: { schemaVersion: 1, definition, source: { kind: 'inline' } },
+        })
+        const approval = githubOutputAdapter.normalize({
+          type: 'pull_request_review',
+          githubObservation: { kind: 'webhook', deliveryId: crypto.randomUUID() },
+          payload: {
+            action: 'submitted',
+            repository: { id: 10, full_name: 'acme/project' },
+            pull_request: pr,
+            review,
+            sender: author,
+          },
+        })[0]!
+        await publishIntegrationOutput('github', approval, h.authority)
+
+        const { loadDeliveryEvidence } = await import('../../workflows/delivery-state')
+        const { deliveryMergeReadiness, wakeDeliveryParticipantIfReady } =
+          await import('../../workflows/delivery-readiness')
+        const [evidence] = await loadDeliveryEvidence(db, [stream!.id])
+        const routed = evidence!.events.find((event) => event.output === 'pull_request.reviewed')!
+        // The routed fact is the reviewed content projection, never the raw webhook data...
+        expect(routed.data.projection).toBe('content')
+        // ...but delivery evidence carries the commit and association its raw source proved.
+        expect(routed.data).toMatchObject({ reviewedHeadSha: HEAD, authorAssociation: 'MEMBER', actor: 'author' })
+
+        // GitHub's mergeability turning clean arrives only through the delivery poller's snapshot.
+        const resourceKey = `${h.squadId}:${h.authority.connectionId}:acme/project#3`
+        await db.insert(integrationEventPollingCursors).values({
+          providerKey: 'github',
+          resourceKey,
+          cursor: {
+            deliveryPresentation: {
+              version: 1,
+              squadId: h.squadId,
+              connectionId: h.authority.connectionId,
+              repository: 'acme/project',
+              number: 3,
+              observedAt: new Date().toISOString(),
+              source: 'graphql',
+              headSha: HEAD,
+              headBranch: 'work',
+              baseBranch: 'main',
+              state: 'open',
+              draft: false,
+              mergeState: 'clean',
+              reviewDecision: 'approved',
+              checksState: 'success',
+              pendingHumanReview: false,
+            },
+          },
+        })
+        try {
+          const [ready] = await loadDeliveryEvidence(db, [stream!.id])
+          expect(deliveryMergeReadiness(ready!.state, ready!.metadata, ready!.events, ready!.policies)).toMatchObject({
+            ready: true,
+            pullRequests: [{ number: 3, headSha: HEAD, approvalCommit: HEAD, approverAssociation: 'MEMBER' }],
+          })
+          expect(await wakeDeliveryParticipantIfReady(stream!.id)).toBe('woken')
+          const [wake] = await db
+            .select()
+            .from(inbox)
+            .where(
+              sql`${inbox.metadata}->>'source' = 'delivery-readiness' AND ${inbox.metadata}->>'workStreamId' = ${stream!.id}`
             )
-          )
+          expect(wake!.recipientId).toBe(h.managerId)
+          expect(wake!.content).toContain(`Approval commit: ${HEAD} (approved by @author`)
+        } finally {
+          await db
+            .delete(integrationEventPollingCursors)
+            .where(
+              and(
+                eq(integrationEventPollingCursors.providerKey, 'github'),
+                eq(integrationEventPollingCursors.resourceKey, resourceKey)
+              )
+            )
+        }
+      } finally {
+        await h.close()
       }
-    } finally {
-      await h.close()
     }
-  })
+  )
 })

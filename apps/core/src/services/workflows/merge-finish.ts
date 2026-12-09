@@ -17,6 +17,7 @@ import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
+import { PULL_REQUEST_DELIVERY_MODES } from '../work-streams/pull-request-rest'
 import { closeOpenWaits, listOpenWaits, type DbHandle, type WorkStreamWaitRow } from '../work-streams/waits'
 import { WorkflowError } from './catalog'
 import { currentMergeApproval } from './merge-review'
@@ -66,7 +67,7 @@ export type MergeFinishResult =
 
 type Evidence = Pick<DeliveryEvidence, 'state' | 'metadata' | 'events' | 'policies'>
 
-const SERVER_FINISHED_MODES = ['reviewed-merge', 'auto-merge', 'pr-review'] as const
+const SERVER_FINISHED_MODES = PULL_REQUEST_DELIVERY_MODES
 
 /** The completion mode the server would finish under, or undefined when it finishes nothing. */
 export function serverFinishMode(state: WorkflowRun, metadata: unknown) {

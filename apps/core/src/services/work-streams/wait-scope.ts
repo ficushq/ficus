@@ -18,6 +18,7 @@ import {
 } from '../../db'
 import type { DbHandle, OpenWaitInput, WorkStreamWaitRow } from './waits'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
+import { pullRequestRestingStreamIds } from './pull-request-rest'
 
 export async function resolveWaitAttempt(store: DbHandle, input: OpenWaitInput): Promise<number | null> {
   if (input.scope === 'stream') {
@@ -549,10 +550,19 @@ export async function waitingAssigneeStreamIds(
   )
 }
 
+/**
+ * The given streams with nothing an agent could do now, so that admission's rule (a) does not apply:
+ * a wait holds every branch, or the flow rests on its pull request ({@link pullRequestRestingStreamIds}).
+ * Rule (b), an arrival asking for capacity, can still admit them.
+ */
 export async function admissionBlockedStreamIds(store: DbHandle, ids: string[]) {
-  const { byStream, runs } = await loadWaitScopes(store, ids)
+  const [{ byStream, runs }, resting] = await Promise.all([
+    loadWaitScopes(store, ids),
+    pullRequestRestingStreamIds(store, ids),
+  ])
   return new Set(
     ids.filter((id) => {
+      if (resting.has(id)) return true
       const waits = byStream.get(id) ?? []
       if (!waits.length) return false
       if (waits.some((wait) => wait.flowAttemptId == null)) return true

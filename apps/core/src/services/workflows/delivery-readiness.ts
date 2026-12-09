@@ -326,9 +326,11 @@ async function loadFlowState(workStreamId: string) {
 }
 
 /**
- * A stream that could act now: admitted, unpaused, completion-ready, no open wait of any kind.
- * A missed merge must reach someone, so without a delivery participant it falls back to the
- * squad manager; a readiness hint does not.
+ * A stream whose delivery participant should hear: live (admitted, or parked while it waits for
+ * its pull request), unpaused, completion-ready, no open wait of any kind. On a parked stream the
+ * wake is recorded as an arrival that asks for capacity and reaches the participant on admission;
+ * nothing starts it early. A missed merge must reach someone, so without a delivery participant it
+ * falls back to the squad manager; a readiness hint does not.
  */
 async function mayWake(
   flow: NonNullable<Awaited<ReturnType<typeof loadFlowState>>>,
@@ -336,7 +338,7 @@ async function mayWake(
   fallbackToManager = false
 ): Promise<string | undefined> {
   const { stream, run, managerId } = flow
-  if (stream.status !== 'active' || stream.pause || !run.activated) return undefined
+  if ((stream.status !== 'active' && stream.status !== 'queued') || stream.pause || !run.activated) return undefined
   if (run.state.status !== 'completion-ready' || run.version !== version) return undefined
   if ((await listOpenWaitsForStreams([stream.id])).get(stream.id)?.length) return undefined
   return deliveryParticipant(run, stream, managerId) ?? (fallbackToManager ? (managerId ?? undefined) : undefined)
