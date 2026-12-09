@@ -4,6 +4,7 @@ import {
   createBlankWorkflow,
   createWorkflowRun,
   workflowDefinitionSchema,
+  workflowReworkAttempt,
   type WorkflowBriefReview,
   type WorkflowDefinition,
   type WorkflowRun,
@@ -16,6 +17,8 @@ const STREAM = '11111111-1111-4111-8111-111111111111'
 const GATE_WAIT = '22222222-2222-4222-8222-222222222222'
 const DELIVERY_WAIT = '33333333-3333-4333-8333-333333333333'
 const HEAD = 'a'.repeat(40)
+/** The release step's attempt: the last completed agent attempt of a completion-ready run. */
+const REWORK = 3
 
 const brief = {
   decision: 'Approve the design for the retry change.',
@@ -290,19 +293,19 @@ describe('delivery review', () => {
         { id: 'approve', name: 'Approve design', state: 'done', label: null },
         { id: 'release', name: 'Release', state: 'done', label: null },
       ],
-      review: { waitId: DELIVERY_WAIT, kind: 'delivery', ready: true },
+      review: { waitId: DELIVERY_WAIT, kind: 'delivery', ready: true, reworkAttemptId: REWORK },
     })
   })
 
   test('is not ready before the flow is completion-ready, or when the flow does not finish by approval', () => {
     const early = build(atGate(), { openWaits: [deliveryWait()], waitId: DELIVERY_WAIT })
-    expect(early.review).toEqual({ waitId: DELIVERY_WAIT, kind: 'delivery', ready: false })
+    expect(early.review).toMatchObject({ waitId: DELIVERY_WAIT, kind: 'delivery', ready: false })
     const otherMode = build(completionReady(flow('reviewed-merge')), {
       openWaits: [deliveryWait()],
       waitId: DELIVERY_WAIT,
       mergeReview: { required: false },
     })
-    expect(otherMode.review).toEqual({ waitId: DELIVERY_WAIT, kind: 'delivery', ready: false })
+    expect(otherMode.review).toMatchObject({ waitId: DELIVERY_WAIT, kind: 'delivery', ready: false })
   })
 })
 
@@ -324,7 +327,25 @@ describe('merge review', () => {
       headCommit: HEAD,
       baseBranch: 'main',
       changes: { files: 3, additions: 40, deletions: 2 },
+      reworkAttemptId: REWORK,
     })
+  })
+
+  test('names the attempt a request for changes reworks, or null when there is none', () => {
+    const changes = { headCommit: HEAD, baseBranch: 'main', totals: null }
+    const state = completionReady(flow('reviewed-merge'))
+    const expected = workflowReworkAttempt(state)
+    expect(expected).toBeDefined()
+    expect(merge(changes, state).review).toMatchObject({ reworkAttemptId: expected!.id })
+    expect(build(completionReady(), { openWaits: [deliveryWait()], waitId: DELIVERY_WAIT }).review).toMatchObject({
+      kind: 'delivery',
+      reworkAttemptId: workflowReworkAttempt(completionReady())!.id,
+    })
+    // No completed agent attempt to send back to: the client cannot ask for rework.
+    const none = completionReady(flow('reviewed-merge'))
+    none.attempts = none.attempts.filter((attempt) => attempt.stepId === 'approve')
+    expect(workflowReworkAttempt(none)).toBeUndefined()
+    expect(merge(changes, none).review).toMatchObject({ reworkAttemptId: null })
   })
 
   test('is not ready without a head commit', () => {
@@ -335,6 +356,7 @@ describe('merge review', () => {
       headCommit: null,
       baseBranch: null,
       changes: null,
+      reworkAttemptId: REWORK,
     }
     expect(merge(null).review).toEqual(none)
     expect(merge({ headCommit: null, baseBranch: 'main', totals: null }).review).toEqual({

@@ -1079,7 +1079,7 @@ describe('work-stream admission', () => {
       const ws = await parkedOnWait('asks-at-once', agent.id)
       // The handler registerAdmissionHandlers installs, scoped to this test so other files are untouched.
       const { requestAdmissionForArrival } = await import('./admission')
-      const offArrivals = eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
+      const offArrivals = eventEmitter.on('workStreamArrivals.changed', requestAdmissionForArrival)
       const { InboxMessage } = await import('../../entities/InboxMessage')
       const admitted = new Promise<void>((resolve) => {
         const off = eventEmitter.on('workStream.updated', async ({ workStreamId }) => {

@@ -545,6 +545,17 @@ export function WorkStreamDetailModal({
           </section>
         )}
 
+        {/* Where is it up to: the step list and what it waits on, above the description so progress reads first. */}
+        <WorkStreamProgress stream={workStream} onOpenAgent={onClose} />
+        {/* What this stream waits on. */}
+        <WorkStreamDependencies
+          dependsOn={workStream.dependsOn}
+          dependencies={workStream.dependencies}
+          waits={openWaits}
+          streams={resolvedWorkStreamMap}
+          onSelectWorkStream={onSelectWorkStream}
+        />
+
         {/* What is this */}
         {workStream.description && (
           <div className="min-w-0 wrap-anywhere">
@@ -564,17 +575,6 @@ export function WorkStreamDetailModal({
             </div>
           </div>
         )}
-
-        {/* Where is it up to: the step list, what it waits on, then the full graph behind its disclosure. */}
-        <WorkStreamProgress stream={workStream} onOpenAgent={onClose} />
-        {/* What this stream waits on. */}
-        <WorkStreamDependencies
-          dependsOn={workStream.dependsOn}
-          dependencies={workStream.dependencies}
-          waits={openWaits}
-          streams={resolvedWorkStreamMap}
-          onSelectWorkStream={onSelectWorkStream}
-        />
 
         {/* Open waits not already shown in the respond panel or question section above */}
         {remainingWaits.length > 0 && (

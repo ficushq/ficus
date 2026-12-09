@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'bun:test'
+import { DEFAULT_COMPACTION_SETTINGS } from '@earendil-works/pi-coding-agent'
 import {
   clampPreparationForBudget,
   estimateSummarizeTokens,
+  PI_DEFAULT_RESERVE_TOKENS,
   summarizeInputBudget,
   type CompactionPreparation,
 } from './context-fit'
@@ -70,14 +72,25 @@ describe('estimateSummarizeTokens', () => {
 
 describe('summarizeInputBudget', () => {
   it('leaves room for the response and estimation error', () => {
-    const budget = summarizeInputBudget({ contextWindow: 272_000, maxTokens: 128_000 }, { reserveTokens: 16_384 })
+    const budget = summarizeInputBudget({ contextWindow: 272_000, maxTokens: 128_000 })
     // response = min(0.8*16384, 128000) = 13107; (272000-13107)*0.85 - 4000 ≈ 216_059
     expect(budget).toBeGreaterThan(200_000)
     expect(budget).toBeLessThan(272_000 - 13_107)
   })
 
   it('never goes negative for tiny windows', () => {
-    expect(summarizeInputBudget({ contextWindow: 4_000, maxTokens: 1_000 }, { reserveTokens: 16_384 })).toBe(0)
+    expect(summarizeInputBudget({ contextWindow: 4_000, maxTokens: 1_000 })).toBe(0)
+  })
+
+  it("uses pi's default reserve", () => {
+    expect(PI_DEFAULT_RESERVE_TOKENS).toBe(DEFAULT_COMPACTION_SETTINGS.reserveTokens)
+  })
+
+  it("sizes the response from pi's default reserve, not the raised compaction-ceiling reserve", () => {
+    // A 1M window at the 800k ceiling has an effective reserve of 200,000; sizing the
+    // response from that would give min(160_000, 128_000) and cut ~98k from the budget.
+    const budget = summarizeInputBudget({ contextWindow: 1_000_000, maxTokens: 128_000 })
+    expect(budget).toBe(Math.floor((1_000_000 - Math.floor(0.8 * 16_384)) * 0.85) - 4_000)
   })
 })
 

@@ -871,7 +871,7 @@ export function registerAdmissionHandlers(): void {
       log.warn(`Admission on workStream.done failed for squad ${squadId}:`, err)
     )
   })
-  eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
+  eventEmitter.on('workStreamArrivals.changed', requestAdmissionForArrival)
   eventEmitter.on('workStream.canceled', async ({ workStreamId, squadId }) => {
     if (workStreamId) await tellStackedDependents(workStreamId)
     if (!squadId) return

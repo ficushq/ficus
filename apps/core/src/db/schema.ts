@@ -1895,9 +1895,11 @@ export const workStreamArrivals = pgTable(
   'work_stream_arrivals',
   {
     id: uuid('id').primaryKey().defaultRandom(),
-    workStreamId: uuid('work_stream_id')
-      .notNull()
-      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    // Deliberately no foreign key: checking one would take FOR KEY SHARE on the stream row from inside
+    // inbox sends that already hold the recipient's queue lock, inverting the stream-before-agent lock
+    // order (pause, CI notices, inbox acceptance) and risking a deadlock. Reads join live streams, and
+    // the admission reconciler deletes rows whose stream is gone.
+    workStreamId: uuid('work_stream_id').notNull(),
     kind: varchar('kind', { length: 40 }).$type<import('@ficus/shared').WorkStreamArrivalKind>().notNull(),
     origin: varchar('origin', { length: 20 }).$type<import('@ficus/shared').WorkStreamArrivalOrigin>().notNull(),
     inboxMessageId: uuid('inbox_message_id').references(() => inbox.id, { onDelete: 'cascade' }),
