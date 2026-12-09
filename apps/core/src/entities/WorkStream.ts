@@ -486,6 +486,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   declare title: string
   declare description: string
   declare pause: WorkStreamRow['pause']
+  declare lastAdmittedAt: WorkStreamRow['lastAdmittedAt']
   declare status: WorkStreamStatus
   declare priority: WorkStreamPriority
   declare assigneeAgentId: string | null
