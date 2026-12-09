@@ -1013,6 +1013,16 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     const payload = { executionId: this.id, agentId: this.agentId, status: this.status }
     const { emitSetAsideSettlement } = await import('../services/work-streams/parked-crew')
     emitSetAsideSettlement(this.agentId, setAsideSettlement)
+    // A person's turn on a parked stream that ended (any way) leaves the rows it could not take in to a
+    // turn of their own, held until admission. The runner queues it on a normal completion already.
+    if (
+      this.startedByPersonChat &&
+      ['stopped', 'failed', 'force-stopped', 'superseded'].includes(outcome.kind) &&
+      !setAsideSettlement.restored
+    ) {
+      const { queueTurnForRowsWaitingOnAdmission } = await import('../services/work-streams/parked-crew')
+      await queueTurnForRowsWaitingOnAdmission(this.agentId)
+    }
     // The sandbox-recovery endings take no agent queue lock, so they cannot settle a turn set aside for
     // this one in their own transaction; settle it right after instead.
     if (outcome.kind === 'sandbox-recovery-exhausted' || outcome.kind === 'sandbox-recovery-cancelled') {

@@ -1,6 +1,6 @@
 import { SYSTEM_RECIPIENT_ID, workStreamRef, type ParkedWorkStreamChat } from '@ficus/shared'
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm'
-import { db, executions, workStreams, type DbTx } from '../../db'
+import { db, executionAdmissionReservations, executions, workStreams, type DbTx } from '../../db'
 import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { acquireAgentQueueLock, releaseExactAdmission, restoreQueueOwnedAdmission } from '../execution/agent-admission'
@@ -62,30 +62,64 @@ export async function parkedFlowStreamForAgent(agentId: string, store: DbHandle 
   return row?.id ?? null
 }
 
+/** The execution columns the person-turn rule reads. */
+export interface ExecutionTurnRef {
+  id: SQL
+  startedByPersonChat: SQL
+  agentId: SQL
+}
+
 /**
- * SQL condition: the turn named by the execution columns is a person's chat turn. Either a chat route
- * marked it, or the agent has a pending, unclaimed message a person sent in a direct chat, which the
- * turn opens with (Send now, the requeue of a message that landed as a chat turn settled, a retry).
- * Both marks are server-owned columns; nothing is read from message metadata.
+ * SQL condition: the turn is a person's chat turn. Either a chat route marked it, or it opens with a
+ * message a person sent in a direct chat (Send now, the requeue of a message that landed as a chat
+ * turn settled). "Opens with" mirrors the opening claim (`claimInitialPendingMessagesForSessionDelivery`):
+ * every pending steer row, or, only when there is none, the oldest pending follow-up. So the turn is a
+ * person's only when that claim takes a person's message, and only when the turn has no opening message
+ * of its own from anyone else (a monitor notice, a schedule prompt, another agent's message). A person's
+ * follow-up waiting behind automatic steer rows marks nothing. Rows bound to a set-aside turn are left out,
+ * as the opening claim leaves them out. Both marks are server-owned columns.
  */
-export function personChatTurnSql(execution: { startedByPersonChat: SQL; agentId: SQL }): SQL {
-  return sql`(${execution.startedByPersonChat} OR EXISTS (
-    SELECT 1 FROM messages AS person_message
-    WHERE person_message.agent_id = ${execution.agentId}
-      AND person_message.role = 'human'
-      AND person_message.pending
-      AND person_message.injected_at IS NULL
-      AND person_message.from_person_chat
+export function personChatTurnSql(execution: ExecutionTurnRef): SQL {
+  const pendingRow = (alias: string) => {
+    const row = sql.raw(alias)
+    // A row bound to a set-aside turn waits for that turn: no other turn's opening claim takes it
+    // (services/agent/pending-delivery.ts), so it neither makes a turn a person's nor keeps a person's
+    // follow-up from opening one.
+    return sql`${row}.agent_id = ${execution.agentId} AND ${row}.role = 'human' AND ${row}.pending AND ${row}.injected_at IS NULL
       AND NOT EXISTS (
         SELECT 1 FROM executions AS aside
-        WHERE aside.agent_id = person_message.agent_id AND aside.status = 'set-aside'
-          AND aside.id::text = person_message.metadata->>'executionId'
+        WHERE aside.agent_id = ${row}.agent_id AND aside.status = 'set-aside'
+          AND aside.id::text = ${row}.metadata->>'executionId'
+      )`
+  }
+  const steer = (alias: string) => sql`COALESCE(${sql.raw(alias)}.metadata->>'deliveryMode', 'steer') <> 'follow-up'`
+  return sql`(${execution.startedByPersonChat} OR (
+    NOT EXISTS (
+      SELECT 1 FROM messages AS own_message
+      WHERE ${pendingRow('own_message')}
+        AND own_message.metadata->>'executionId' = ${execution.id}::text
+        AND NOT own_message.from_person_chat
+    )
+    AND (
+      EXISTS (
+        SELECT 1 FROM messages AS person_message
+        WHERE ${pendingRow('person_message')} AND ${steer('person_message')} AND person_message.from_person_chat
       )
+      OR (
+        NOT EXISTS (SELECT 1 FROM messages AS steer_message WHERE ${pendingRow('steer_message')} AND ${steer('steer_message')})
+        AND (
+          SELECT follow_up.from_person_chat FROM messages AS follow_up
+          WHERE ${pendingRow('follow_up')} AND follow_up.metadata->>'deliveryMode' = 'follow-up'
+          ORDER BY follow_up.created_at ASC, follow_up.enqueue_order ASC
+          LIMIT 1
+        ) IS TRUE
+      )
+    )
   ))`
 }
 
 /** SQL condition: pickup holds this execution until its stream is admitted. */
-export function heldByParkedStreamSql(execution: { startedByPersonChat: SQL; agentId: SQL }): SQL {
+export function heldByParkedStreamSql(execution: ExecutionTurnRef): SQL {
   return sql`(NOT ${personChatTurnSql(execution)} AND ${boundToParkedFlowSql(execution.agentId)})`
 }
 
@@ -101,6 +135,7 @@ export async function executionHeldByParkedStream(
 ): Promise<boolean> {
   const [row] = await store.execute<{ held: boolean }>(sql`
     SELECT ${heldByParkedStreamSql({
+      id: sql`execution.id`,
       startedByPersonChat: sql`execution.started_by_person_chat`,
       agentId: sql`${agentId}::uuid`,
     })} AS held
@@ -110,9 +145,9 @@ export async function executionHeldByParkedStream(
 }
 
 /**
- * In the claim transaction, after the hold check passed: a turn of a parked crew agent that starts
- * because it opens with a person's pending chat message is a person's chat turn, so it is marked as
- * one. The invariant check then sees it as allowed.
+ * In the claim transaction, once the turn has started: a turn of a parked crew agent that passed the
+ * hold check because it opens with a person's pending chat message is a person's chat turn, so it is
+ * marked as one (and only a turn that really starts is). The invariant check then sees it as allowed.
  */
 export async function markPersonChatTurnIfParked(tx: DbTx, executionId: string, agentId: string): Promise<void> {
   await tx.execute(sql`
@@ -134,27 +169,6 @@ export function setAsideCandidateSql(): SQL {
 }
 
 /**
- * SQL condition on `messages`: a pending, unclaimed message a person sent in a direct chat that a turn
- * of its own should answer (not one bound to a set-aside turn, which never happens for a person's row
- * but is excluded so a held turn can never be released by one).
- */
-function claimablePersonMessageSql(agentId: SQL): SQL {
-  return sql`EXISTS (
-    SELECT 1 FROM messages AS person_message
-    WHERE person_message.agent_id = ${agentId}
-      AND person_message.role = 'human'
-      AND person_message.pending
-      AND person_message.injected_at IS NULL
-      AND person_message.from_person_chat
-      AND NOT EXISTS (
-        SELECT 1 FROM executions AS aside
-        WHERE aside.agent_id = person_message.agent_id AND aside.status = 'set-aside'
-          AND aside.id::text = person_message.metadata->>'executionId'
-      )
-  )`
-}
-
-/**
  * A person's chat found the agent's only active execution to be a turn it must not join (see
  * {@link setAsideCandidateSql}): set that turn aside so the chat runs a turn of its own. The held turn
  * keeps its message, its pending rows and its receipts; only its status changes and its admission
@@ -168,9 +182,25 @@ export async function setAsideHeldExecution(tx: DbTx, agentId: string, active: {
     .where(and(eq(executions.id, active.id), eq(executions.agentId, agentId), setAsideCandidateSql()))
     .returning({ id: executions.id })
   if (!aside) return false
-  if (!(await releaseExactAdmission(tx, agentId, active.id)))
-    throw new Error(`Held execution ${active.id} did not own the admission of agent ${agentId}`)
+  // The held turn should own the agent's one current reservation. If stale state says otherwise, the
+  // held turn was the agent's only active execution, so any other current reservation is stale too:
+  // revoke it, as the send path's repair does, so the chat's own turn can take the reservation.
+  if (!(await releaseExactAdmission(tx, agentId, active.id))) await revokeStaleAdmissions(tx, agentId)
   return true
+}
+
+/** Revoke the agent's current admission reservations not owned by `keep`; the caller has checked they are stale. */
+async function revokeStaleAdmissions(tx: DbTx, agentId: string, keep?: string): Promise<void> {
+  await tx
+    .update(executionAdmissionReservations)
+    .set({ state: 'revoked', updatedAt: new Date() })
+    .where(
+      and(
+        eq(executionAdmissionReservations.agentId, agentId),
+        sql`${executionAdmissionReservations.state} NOT IN ('released', 'revoked')`,
+        ...(keep ? [sql`${executionAdmissionReservations.executionId} <> ${keep}::uuid`] : [])
+      )
+    )
 }
 
 export interface SetAsideSettlement {
@@ -186,11 +216,15 @@ export interface SetAsideSettlement {
  *
  * - If the agent's stream was paused, canceled or finished meanwhile, the turn is stopped, as those
  *   paths stop a held turn that is queued.
- * - While the stream is parked and a person's message is still pending (a follow-up the chat turn did
- *   not take in, interrupts Send now released), the turn stays aside: a pending person message lets
- *   pickup start a turn as the person's, so a held turn put back now would run with everything it
- *   carries. The person's own turn (the stranded requeue, Send now, the next chat) answers the
- *   message and puts the held turn back when it ends; admission puts it back too.
+ * - While the stream is parked and a person's message is waiting for a turn of its own (by pickup's
+ *   own rule, {@link personChatTurnSql}: a new turn's opening claim would take it, such as a follow-up
+ *   the chat turn did not take in or interrupts Send now released), the turn stays aside. Put back, it
+ *   would either take that message in and keep it until admission, or be started by pickup as the
+ *   person's with everything it carries. The person's own turn (the stranded requeue, Send now, the
+ *   next chat) answers the message and puts the held turn back when it ends; admission puts it back
+ *   too. Rows bound to the set-aside turn do not count, so a person's follow-up behind the held turn's
+ *   own steer rows is answered first; a follow-up behind other automatic steer rows is not a person's
+ *   turn, so it does not keep the held turn aside.
  * - Otherwise it goes back to the queue with its admission reservation. Pickup holds it again while
  *   the stream is parked, or starts it if the stream was admitted meanwhile.
  */
@@ -210,13 +244,12 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
     .limit(1)
     .for('update')
   if (!aside) return none
-  const [state] = await tx.execute<{ open: boolean; wait_for_person: boolean }>(sql`
+  const [state] = await tx.execute<{ open: boolean }>(sql`
     SELECT EXISTS (
-        SELECT 1 FROM workflow_bindings AS binding
-        JOIN work_streams AS stream ON stream.id = binding.work_stream_id
-        WHERE binding.agent_id = ${agentId} AND stream.status IN ('queued', 'active') AND stream.pause IS NULL
-      ) AS open,
-      (${boundToParkedFlowSql(sql`${agentId}::uuid`)} AND ${claimablePersonMessageSql(sql`${agentId}::uuid`)}) AS wait_for_person`)
+      SELECT 1 FROM workflow_bindings AS binding
+      JOIN work_streams AS stream ON stream.id = binding.work_stream_id
+      WHERE binding.agent_id = ${agentId} AND stream.status IN ('queued', 'active') AND stream.pause IS NULL
+    ) AS open`)
   if (!state?.open) {
     const [stopped] = await tx
       .update(executions)
@@ -225,11 +258,22 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
       .returning({ id: executions.id })
     return { restored: null, stopped: stopped?.id ?? null }
   }
-  if (state.wait_for_person) return none
+  // While still aside, would a new turn of the agent be a person's by pickup's own rule (its opening
+  // claim would take a person's pending message)? Then the person's own turn answers it first: put
+  // back now, the held turn would take that message in and keep it until admission.
+  const [waiting] = await tx.execute<{ for_person: boolean }>(sql`
+    SELECT (${boundToParkedFlowSql(sql`${agentId}::uuid`)} AND ${personChatTurnSql({
+      id: sql`NULL::uuid`,
+      startedByPersonChat: sql`false`,
+      agentId: sql`${agentId}::uuid`,
+    })}) AS for_person`)
+  if (waiting?.for_person) return none
   await tx
     .update(executions)
     .set({ status: 'queued' })
     .where(and(eq(executions.id, aside.id), eq(executions.status, 'set-aside')))
+  // Nothing of the agent is active (checked above), so a reservation still current is stale.
+  await revokeStaleAdmissions(tx, agentId, aside.id)
   if (!(await restoreQueueOwnedAdmission(tx, { agentId, executionId: aside.id })))
     throw new Error(`Set-aside execution ${aside.id} could not take back the admission of agent ${agentId}`)
   return { restored: aside.id, stopped: null }
@@ -301,6 +345,45 @@ export async function restoreStrandedSetAsideExecutions(
     }
   }
   return restored
+}
+
+/** Whether this execution is marked as a person's turn and its agent is bound to a parked started flow. */
+export async function executionIsPersonTurnOnParkedStream(executionId: string, agentId: string): Promise<boolean> {
+  const [row] = await db.execute<{ yes: boolean }>(sql`
+    SELECT (execution.started_by_person_chat AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)}) AS yes
+    FROM executions AS execution WHERE execution.id = ${executionId}`)
+  return row?.yes === true
+}
+
+/**
+ * After a person's turn on a parked stream ends, however it ends (completed, stopped, failed): pending
+ * rows it was not allowed to take in (not a person's, not bound to a set-aside turn) need a turn of
+ * their own, which pickup holds until admission and which the stream lists as held and asks capacity
+ * for. Queues an empty turn for them when nothing of the agent is active or set aside and no person's
+ * message is waiting for a turn of its own. Never throws.
+ */
+export async function queueTurnForRowsWaitingOnAdmission(agentId: string): Promise<void> {
+  try {
+    const [row] = await db.execute<{ needed: boolean }>(sql`
+      SELECT (${boundToParkedFlowSql(sql`${agentId}::uuid`)}
+        AND NOT EXISTS (SELECT 1 FROM executions AS other WHERE other.agent_id = ${agentId}::uuid
+          AND other.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping', 'set-aside'))
+        AND EXISTS (SELECT 1 FROM messages AS waiting WHERE waiting.agent_id = ${agentId}::uuid
+          AND waiting.role = 'human' AND waiting.pending AND waiting.injected_at IS NULL
+          AND NOT waiting.from_person_chat)
+        -- A person's message still waiting gets its own turn first (Send now, the stranded requeue,
+        -- Continue); that turn's end queues this one.
+        AND NOT ${personChatTurnSql({ id: sql`NULL::uuid`, startedByPersonChat: sql`false`, agentId: sql`${agentId}::uuid` })}) AS needed`)
+    if (!row?.needed) return
+    const { Agent, AgentAlreadyActiveError } = await import('../../entities/Agent')
+    const agent = await Agent.find(agentId)
+    if (!agent || agent.status === 'terminated') return
+    await agent.queueExecution({}).catch((error) => {
+      if (!(error instanceof AgentAlreadyActiveError)) throw error
+    })
+  } catch (error) {
+    log.warn(`Could not queue a turn for the waiting messages of agent ${agentId}`, error)
+  }
 }
 
 /**

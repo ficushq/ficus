@@ -1428,10 +1428,12 @@ export abstract class AgentRunner {
       // complete() is transitionTo({kind:'completed', usage}), whose default
       // agent disposition ({status:'idle'}) is exactly what this branch needs.
       await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
-      // Queue new execution with the hook's message. A turn set aside for this one (a person's chat on
-      // a parked stream) may be active again now; the message then goes to it as any send would.
+      // Queue new execution with the hook's message. A restart of a person's chat turn continues that
+      // turn: it keeps the mark that lets it run on a parked stream (and sets a held turn aside); any
+      // other turn's restart waits for admission there. A turn set aside for this one may be active
+      // again now; the message then goes to it as any send would.
       try {
-        await this.agent.queueExecution({ message: hookResult.message })
+        await this.agent.queueExecution({ message: hookResult.message, personChat: this.execution.startedByPersonChat })
       } catch (error) {
         if (!(error instanceof AgentAlreadyActiveError)) throw error
         await this.agent.sendMessage(hookResult.message)
@@ -1465,6 +1467,10 @@ export abstract class AgentRunner {
       } catch (error) {
         if (!(error instanceof AgentAlreadyActiveError)) throw error
       }
+      // The turn itself succeeded: the same follow-through as a normal completion.
+      await this.retryInboxDelivery('completeNormally')
+      await this.clearAutoRestartBackoff()
+      await this.clearSandboxRestartBackoff()
       return true
     }
 
@@ -1585,6 +1591,11 @@ export abstract class AgentRunner {
   private async unclaimedPromptText(): Promise<string> {
     const original = this.execution.message?.trim()
     if (!original) return 'Continue.'
+    // A person's turn on a parked stream runs only what a person sent (services/agent/pending-delivery.ts):
+    // when it claimed nothing (the person cleared their message meanwhile), its own automatic text waits
+    // for admission in its fenced row instead of running here outside the cap.
+    const { executionIsPersonTurnOnParkedStream } = await import('../../services/work-streams/parked-crew')
+    if (await executionIsPersonTurnOnParkedStream(this.execution.id, this.agent.id)) return 'Continue.'
     const entryIds = await this.agent.sessionDeliveredExecutionPromptEntryIds(this.execution.id)
     const sessionManager = this.session.pi.sessionManager
     return entryIds.some((entryId) => sessionManager.getEntry(entryId) !== undefined) ? 'Continue.' : original

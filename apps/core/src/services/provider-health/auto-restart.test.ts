@@ -92,6 +92,21 @@ describe('restartExhaustedAgentsOnce', () => {
     expect(agent.metadata?.lastAutoRestartAt).toBeGreaterThan(0)
   })
 
+  it("a restart of a person's chat turn keeps the person-chat mark; any other turn's restart does not", async () => {
+    providerHealth.markExhausted('zai', { reason: 'rate-limit', retryAt: Date.now() - 1000 })
+    for (const personChat of [true, false]) {
+      const agent = await Agent.create({ agentTypeId, squadId: null })
+      const exec = await agent.queueExecution({ message: 'go', personChat })
+      await exec.transitionTo({ kind: 'failed', error: 'provider exhausted' })
+      await agent.update({ status: 'waiting-input', questionData: exhaustionQuestionData('all_providers_exhausted') })
+      await restartExhaustedAgentsOnce()
+      const active = await agent.getActiveExecution()
+      expect(active?.status).toBe('queued')
+      expect(active?.startedByPersonChat).toBe(personChat)
+      await active?.stop()
+    }
+  })
+
   it('does not restart when every concrete stored-account route is cooling', async () => {
     accountStoreSpy.mockReturnValue({
       version: 1,

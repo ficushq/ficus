@@ -1,7 +1,7 @@
 // Phase 4 of the parked-streams design: nothing automatic runs the agent of a parked work stream.
 // Pickup holds every turn a person's chat did not start, mail is not accepted until admission, an
 // answer is held and shown as waiting, the reconciler checks the invariant, and admission releases it.
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { and, asc, eq, inArray, like, sql } from 'drizzle-orm'
@@ -38,7 +38,11 @@ import {
   createTestAgentToken,
   type TestUser,
 } from '../../test-utils/rbac'
-import { attemptPickup, setBoxMigratingLockedCheckForTests } from '../execution/pickup'
+import {
+  attemptPickup,
+  setBoxMigratingLockedCheckForTests,
+  setPickupExecutionLockedHookForTests,
+} from '../execution/pickup'
 import { attachFlow, dispatchFlow, ensureFlowDispatch, getFlow, isCurrentFlowMessage } from '../workflows/execution'
 import { promoteEligibleQueuedStreams } from './admission'
 import { listPendingArrivals } from './arrivals'
@@ -778,46 +782,145 @@ async function pickupVerdict(executionId: string) {
   }
 }
 
-test('Send now during a chat on a parked stream starts the turn that carries the person message', async () => {
-  const { id, agentId, execution } = await parkedStream()
-  const chat = await personChatTurn(agentId, execution, 'Stop and look at the rollback first.')
-  // The running chat turn is stopped and its queued interrupt released, as Send now does.
-  await new Execution(chat).stop()
-  const agent = await Agent.mustFind(agentId)
-  expect(await agent.sendQueuedNow({ settleTimeoutMs: 1_000, pollMs: 50 })).toEqual({ ok: true, code: 'started' })
-  const [replacement] = await db
+/** Make a queued turn look like a running one (no model runs in these tests). */
+async function asRunning(executionId: string) {
+  await db.update(executions).set({ status: 'running' }).where(eq(executions.id, executionId))
+  return Execution.mustFind(executionId)
+}
+
+/** A person's message sent while the chat turn runs: queued on that turn as an interrupt. */
+async function personInterrupt(agentId: string, content: string, deliveryMode: 'steer' | 'follow-up' = 'steer') {
+  const response = await app.request(`/api/agents/${agentId}/message`, {
+    method: 'POST',
+    headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, deliveryMode }),
+  })
+  expect(response.status).toBe(200)
+}
+
+/**
+ * Run real pickup on a turn and report the mark its claim transaction wrote. The claim is aborted
+ * right after the mark (before a model would start), so nothing runs and nothing is committed.
+ */
+async function claimMark(executionId: string): Promise<{ result: string; marked: boolean | null }> {
+  let marked: boolean | null = null
+  setPickupExecutionLockedHookForTests(async (tx, execution) => {
+    const [row] = await tx
+      .select({ mark: executions.startedByPersonChat })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+    marked = row?.mark ?? null
+    throw new Error('stop the claim before a model starts')
+  })
+  try {
+    const result = await attemptPickup(await Execution.mustFind(executionId))
+    return { result, marked }
+  } finally {
+    setPickupExecutionLockedHookForTests()
+  }
+}
+
+async function queuedTurn(agentId: string) {
+  const [turn] = await db
     .select()
     .from(executions)
     .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
-  expect(replacement!.id).not.toBe(chat.id)
-  // Created without the route's mark, but it opens with the person's pending message.
-  expect(await executionHeldByParkedStream(replacement!.id, agentId)).toBe(false)
-  expect(await pickupVerdict(replacement!.id)).not.toBe('work-stream-parked')
+  return turn!
+}
+
+test('Send now stops a running chat turn on a parked stream and starts, marked, the turn with the person message', async () => {
+  const { id, agentId, execution } = await parkedStream()
+  const chat = await personChatTurn(agentId, execution, 'Look at the rollback.')
+  const running = await asRunning(chat.id)
+  await personInterrupt(agentId, 'Stop and look at the migration first.')
+  // Send now asks the running turn to stop; with no live runner here, the stop is applied directly.
+  const stop = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (this: Execution) {
+    await this.stop()
+    return true
+  })
+  try {
+    const agent = await Agent.mustFind(agentId)
+    expect(await agent.sendQueuedNow({ settleTimeoutMs: 2_000, pollMs: 50 })).toEqual({ ok: true, code: 'started' })
+    expect(stop).toHaveBeenCalled()
+  } finally {
+    stop.mockRestore()
+  }
+  expect((await Execution.mustFind(running.id)).status).toBe('stopped')
+  const replacement = await queuedTurn(agentId)
+  expect(replacement.id).not.toBe(chat.id)
+  expect(replacement.startedByPersonChat).toBe(false)
+  expect(await claimMark(replacement.id)).toEqual({ result: 'lost-race', marked: true })
   expect((await WorkStream.mustFind(id)).status).toBe('queued')
-  await (await Execution.mustFind(replacement!.id)).stop()
+  await (await Execution.mustFind(replacement.id)).stop()
 })
 
-test('a person message stranded as a chat turn settles is requeued as a person turn; other requeues are held', async () => {
+test("the runner's stranded-message requeue after a person's chat turn starts as the person's turn", async () => {
+  const { AgentRunner } = await import('../../entities/agent-runners/base')
   const { agentId, execution } = await parkedStream()
   const chat = await personChatTurn(agentId, execution, 'One more thing about the API.')
-  // The chat turn settles with the person's message still pending; the runner requeues it with an
-  // empty turn (requeueIfPendingMessagesRemain calls queueExecution({})).
-  await new Execution(chat).stop()
+  const running = await asRunning(chat.id)
+  await personInterrupt(agentId, 'And check the error codes.')
+  // The chat turn settles with that message still pending: the runner's own requeue path runs.
   const agent = await Agent.mustFind(agentId)
-  const requeued = await agent.queueExecution({})
-  expect(requeued.startedByPersonChat).toBe(false)
+  const requeue = (AgentRunner.prototype as unknown as Record<string, (usage: unknown) => Promise<boolean>>)[
+    'requeueIfPendingMessagesRemain'
+  ]!
+  expect(await requeue.call({ agent, execution: running, admissionLease: null }, {})).toBe(true)
+  const requeued = await queuedTurn(agentId)
+  expect(requeued.id).not.toBe(chat.id)
   expect(await executionHeldByParkedStream(requeued.id, agentId)).toBe(false)
-  expect(await pickupVerdict(requeued.id)).not.toBe('work-stream-parked')
+  expect(await claimMark(requeued.id)).toEqual({ result: 'lost-race', marked: true })
   await (await Execution.mustFind(requeued.id)).stop()
+})
 
-  // Once the person's message is taken in, an empty requeue is nobody's chat and waits for admission.
+test("a person's pending follow-up does not let an automatic turn run; it starts only the turn that opens with it", async () => {
+  const { agentId, execution } = await parkedStream()
+  await execution.stop()
+  const agent = await Agent.mustFind(agentId)
+  // A person's follow-up, left pending after its turn was stopped.
+  await personInterrupt(agentId, 'When you are done, summarize.', 'follow-up')
+  await (await Execution.mustFind((await queuedTurn(agentId)).id)).stop()
+  // An automatic turn with its own message: held, whatever the person left pending.
+  await agent.sendMessage('Monitor: the build finished.', { metadata: { source: 'monitor' } as never })
+  const monitorTurn = await queuedTurn(agentId)
+  expect(await pickupVerdict(monitorTurn.id)).toBe('work-stream-parked')
+  await (await Execution.mustFind(monitorTurn.id)).stop()
+  // An empty turn whose opening claim takes the automatic steer row, not the follow-up: held.
+  const behindSteer = await agent.queueExecution({})
+  expect(await pickupVerdict(behindSteer.id)).toBe('work-stream-parked')
+  await behindSteer.stop()
+  // Once the automatic row is taken in, the opening claim is the person's follow-up: a person's turn.
   await db
     .update(messages)
     .set({ pending: false, injectedAt: new Date() })
-    .where(and(eq(messages.agentId, agentId), eq(messages.fromPersonChat, true)))
-  const later = await agent.queueExecution({})
-  expect(await pickupVerdict(later.id)).toBe('work-stream-parked')
-  await later.stop()
+    .where(and(eq(messages.agentId, agentId), eq(messages.fromPersonChat, false), eq(messages.pending, true)))
+  const opensWithFollowUp = await agent.queueExecution({})
+  expect(await claimMark(opensWithFollowUp.id)).toEqual({ result: 'lost-race', marked: true })
+  await opensWithFollowUp.stop()
+})
+
+test("Continue after a person's chat turn halted runs at once on a parked stream", async () => {
+  const { id, agentId, execution } = await parkedStream()
+  const chat = await personChatTurn(agentId, execution, 'Try that again.')
+  await (await asRunning(chat.id)).transitionTo({ kind: 'failed', error: 'rate limited' })
+  await db
+    .update(agents)
+    .set({
+      status: 'waiting-input',
+      questionData: { questions: [{ id: 'rate_limit', question: 'Rate limited.', type: 'text' }] } as never,
+    })
+    .where(eq(agents.id, agentId))
+  const response = await app.request(`/api/agents/${agentId}/continue`, {
+    method: 'POST',
+    headers: authHeaders(admin.token),
+  })
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ resumed: true })
+  const resumed = await queuedTurn(agentId)
+  expect(resumed.startedByPersonChat).toBe(true)
+  expect(await pickupVerdict(resumed.id)).not.toBe('work-stream-parked')
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  await (await Execution.mustFind(resumed.id)).stop()
 })
 
 test('a monitor turn on a parked agent is held, shown in its chat and asks for capacity past an open wait', async () => {
@@ -1011,9 +1114,15 @@ for (const path of ['Send now', 'the stranded requeue'] as const)
   })
 
 test('a held turn that a pending person message would release is still set aside, never joined', async () => {
-  const { agentId, execution: held } = await parkedStream()
-  // A person's message left pending by a stopped chat turn: under the release rule pickup would now
-  // start the held turn as the person's.
+  const { agentId, execution: assignment } = await parkedStream()
+  // An empty held turn (Continue, a bare nudge) with nothing automatic pending: under pickup's rule a
+  // person's pending message would make it the person's turn.
+  await assignment.stop()
+  await db
+    .update(messages)
+    .set({ pending: false, injectedAt: new Date() })
+    .where(and(eq(messages.agentId, agentId), eq(messages.pending, true)))
+  const held = await (await Agent.mustFind(agentId)).queueExecution({})
   const [stoppedChat] = await db
     .insert(executions)
     .values({ agentId, status: 'stopped', startedByPersonChat: true, endedAt: new Date() })
@@ -1137,4 +1246,160 @@ test('Continue on a halted agent whose held turn is queued clears the halt and r
     .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
   expect(active.map((row) => row.id)).toEqual([held.id])
   await (await Execution.mustFind(held.id)).stop()
+})
+
+// Stream 1883 against phase 4 round 3: a turn is a person's only when its opening claim takes a
+// person's message. Rows bound to a set-aside turn are left out of that rule, as the claim leaves them out.
+
+/** The person's chat turn runs, takes in its opening message, and a person's follow-up is queued on it. */
+async function chatTurnWithFollowUp(agentId: string, followUp: string) {
+  await chatAsPerson(agentId, 'Quick question.')
+  const chat = await asRunning((await openChatTurn(agentId)).id)
+  await deliverTurn(chat)
+  await personInterrupt(agentId, followUp, 'follow-up')
+  return chat
+}
+
+test("a person's follow-up behind the held turn's own steer rows opens a person's turn while the held turn is aside", async () => {
+  const { id, agentId, execution: held } = await parkedStream()
+  expect((await pendingRowsOf(held.id)).length).toBeGreaterThan(0)
+  const chat = await chatTurnWithFollowUp(agentId, 'And the rollback?')
+  await (await Execution.mustFind(chat.id)).complete()
+  // The held turn's steer rows are not a new turn's opening claim, so the follow-up is: the held turn
+  // stays aside, and the turn queued for the follow-up is the person's and takes in only it.
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  const answer = await (await Agent.mustFind(agentId)).queueExecution({})
+  expect(await pickupVerdict(answer.id)).not.toBe('work-stream-parked')
+  expect(await claimedAsRunning(answer.id, agentId)).toEqual(['And the rollback?'])
+  await (await Execution.mustFind(answer.id)).complete()
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  expect(await pickupVerdict(held.id)).toBe('work-stream-parked')
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  await (await Execution.mustFind(held.id)).stop()
+})
+
+test("a person's follow-up behind other automatic steer rows does not keep the held turn aside", async () => {
+  const { agentId, execution: held } = await parkedStream()
+  // An automatic steer row bound to no set-aside turn (left by an earlier turn): a new turn opens with
+  // it, so the follow-up behind it makes no person's turn and must not hold the held turn back.
+  const [earlier] = await db.insert(executions).values({ agentId, status: 'stopped', endedAt: new Date() }).returning()
+  const chat = await chatTurnWithFollowUp(agentId, 'Later, the docs.')
+  await db.insert(messages).values({
+    agentId,
+    role: 'human',
+    content: 'Monitor: lint finished.',
+    pending: true,
+    metadata: { executionId: earlier!.id, deliveryMode: 'steer' },
+  })
+  await (await Execution.mustFind(chat.id)).complete()
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  expect(await executionHeldByParkedStream(held.id, agentId)).toBe(true)
+  await (await Execution.mustFind(held.id)).stop()
+})
+
+test('admission while the held turn waits aside for a person message puts it back and lets it run', async () => {
+  const { id, agentId, execution: held } = await parkedStream()
+  const chat = await chatTurnWithFollowUp(agentId, 'One more.')
+  await (await Execution.mustFind(chat.id)).complete()
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  await freeSlot()
+  await promoteEligibleQueuedStreams(squadId)
+  expect((await WorkStream.mustFind(id)).status).toBe('active')
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  expect(await executionHeldByParkedStream(held.id, agentId)).toBe(false)
+  await (await Execution.mustFind(held.id)).stop()
+})
+
+test("a person's turn stopped with automatic rows waiting leaves them a held turn that asks for capacity", async () => {
+  const { awaitingCapacityForAgent, streamsWantingCapacity } = await import('./arrivals')
+  const { id, agentId, execution } = await parkedStream()
+  // The assignment turn is gone but its automatic row is still pending; a person chats.
+  await execution.stop()
+  await chatAsPerson(agentId, 'Hello?')
+  const chat = await asRunning((await openChatTurn(agentId)).id)
+  await deliverTurn(chat)
+  await chat.stop()
+  const [waiting] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  expect(waiting).toBeDefined()
+  expect(waiting!.startedByPersonChat).toBe(false)
+  expect(await pickupVerdict(waiting!.id)).toBe('work-stream-parked')
+  expect((await awaitingCapacityForAgent(agentId))?.items).toContainEqual(
+    expect.objectContaining({ id: `execution:${waiting!.id}` })
+  )
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(true)
+  await (await Execution.mustFind(waiting!.id)).stop()
+})
+
+test('a person chat sets a held turn aside even when stale state says another turn owns the reservation', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  const [stale] = await db.insert(executions).values({ agentId, status: 'stopped', endedAt: new Date() }).returning()
+  await db
+    .update(executionAdmissionReservations)
+    .set({ state: 'released' })
+    .where(eq(executionAdmissionReservations.executionId, held.id))
+  await db.insert(executionAdmissionReservations).values({ agentId, executionId: stale!.id, state: 'queued' })
+  const agent = await Agent.mustFind(agentId)
+  const chat = await agent.queueExecution({ message: 'Through the edit path.', personChat: true })
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  expect((await currentReservationOf(agentId))?.executionId).toBe(chat.id)
+  await deliverTurn(chat)
+  await (await Execution.mustFind(chat.id)).stop()
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  expect((await currentReservationOf(agentId))?.executionId).toBe(held.id)
+  await (await Execution.mustFind(held.id)).stop()
+})
+
+test("Continue on a person's halted chat turn with a held turn queued sets it aside and runs the retry", async () => {
+  const { agentId, execution: held } = await parkedStream()
+  await chatAsPerson(agentId, 'Try that again.')
+  const chat = await asRunning((await openChatTurn(agentId)).id)
+  await deliverTurn(chat)
+  await chat.transitionTo({ kind: 'failed', error: 'rate limited' })
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  await db
+    .update(agents)
+    .set({
+      status: 'waiting-input',
+      questionData: { questions: [{ id: 'rate_limit', question: 'Rate limited.', type: 'text' }] } as never,
+    })
+    .where(eq(agents.id, agentId))
+  const response = await app.request(`/api/agents/${agentId}/continue`, {
+    method: 'POST',
+    headers: authHeaders(admin.token),
+  })
+  expect(await response.json()).toEqual({ resumed: true })
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  const retry = await queuedTurn(agentId)
+  expect(retry.startedByPersonChat).toBe(true)
+  await (await Execution.mustFind(retry.id)).stop()
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  await (await Execution.mustFind(held.id)).stop()
+})
+
+test('Send now with a held turn set aside and the chat turn running starts the person turn, not the held one', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  await chatAsPerson(agentId, 'Look at the logs.')
+  const chat = await asRunning((await openChatTurn(agentId)).id)
+  await deliverTurn(chat)
+  await personInterrupt(agentId, 'Stop, look at the migration first.')
+  const stop = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (this: Execution) {
+    await this.stop()
+    return true
+  })
+  try {
+    expect(await (await Agent.mustFind(agentId)).sendQueuedNow({ settleTimeoutMs: 2_000, pollMs: 50 })).toEqual({
+      ok: true,
+      code: 'started',
+    })
+  } finally {
+    stop.mockRestore()
+  }
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  const answer = await queuedTurn(agentId)
+  expect(answer.id).not.toBe(held.id)
+  expect(await claimMark(answer.id)).toEqual({ result: 'lost-race', marked: true })
+  await (await Execution.mustFind(answer.id)).stop()
 })
