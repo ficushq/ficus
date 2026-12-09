@@ -506,6 +506,38 @@ export const CODE_HOST_DELIVERY_PRESENTATION_CASES: PresentationCase[] = [
     bucket: 'externalWait',
     label: 'PRs merged — finalizing delivery',
   },
+  {
+    name: 'merged, held open by a wait from outside the crew',
+    facts: {
+      status: 'queued',
+      openWaits: [{ id: 'hold', type: 'manual', actor: 'owner' }],
+      delivery: {
+        kind: 'external',
+        explanation: { codeHostReason: 'merged', heldBy: [{ waitId: 'hold', by: 'person', name: 'Noah' }] },
+      },
+    },
+    state: 'waiting_on_owner',
+    role: 'externalWait',
+    attention: false,
+    bucket: 'externalWait',
+    label: 'Waiting on Owner',
+    secondaryLabel: 'Merged; held by Noah',
+  },
+  {
+    name: 'merged and held, from a payload that omits waits',
+    facts: {
+      status: 'active',
+      delivery: {
+        kind: 'external',
+        explanation: { codeHostReason: 'merged', heldBy: [{ waitId: 'hold', by: 'dependency', name: '#1870' }] },
+      },
+    },
+    state: 'delivery_external',
+    role: 'externalWait',
+    attention: false,
+    bucket: 'externalWait',
+    label: 'Merged; held by #1870',
+  },
 ]
 
 // Pair every nonblocking delivery refinement with real active work, including
