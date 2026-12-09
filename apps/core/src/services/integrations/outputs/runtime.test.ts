@@ -1690,13 +1690,19 @@ test.each(['manual', 'review'] as const)(
       expect(new Set(alone)).toEqual(new Set([expected]))
 
       const runtime = await import('./runtime')
+      const routing = await import('../github/feedback-routing')
       const reaches = spyOn(runtime, 'heldEventReachesSomeone')
+      const proof = spyOn(routing, 'isGitHubOutputAdmitted')
       try {
         const wanted = await arrivals.streamsWantingCapacity(db, [id])
         expect(wanted.has(id)).toBe(expected === null)
         expect(reaches).toHaveBeenCalledTimes(1)
+        // A wait that holds every event costs no proof check; a deliverable stream stops at its
+        // first event, which costs one.
+        expect(proof).toHaveBeenCalledTimes(wait === 'manual' ? 0 : 1)
       } finally {
         reaches.mockRestore()
+        proof.mockRestore()
       }
     } finally {
       await unfillSquad()
