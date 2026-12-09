@@ -1333,6 +1333,9 @@ export const workStreams = pgTable(
     // Existing rows retain their worktree. New creation opts in explicitly.
     autoCleanupWorktree: boolean('auto_cleanup_worktree').notNull().default(false),
     pause: jsonb('pause').$type<import('@ficus/shared').WorkStreamPause>(),
+    // When admission last moved the stream from queued to admitted. Idle parking measures its grace
+    // from here too, so a stream admitted past an old wait is not parked again mid-turn.
+    lastAdmittedAt: timestamp('last_admitted_at', { withTimezone: true }),
     priority: workStreamPriorityEnum('priority').notNull().default('normal'),
     assigneeAgentId: uuid('assignee_agent_id').references(() => agents.id, { onDelete: 'set null' }),
     ownerAgentId: uuid('owner_agent_id').references(() => agents.id, { onDelete: 'set null' }),

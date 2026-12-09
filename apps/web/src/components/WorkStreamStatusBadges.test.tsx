@@ -4,7 +4,8 @@ import {
   CODE_HOST_DELIVERY_PRESENTATION_CASES,
   WORK_STREAM_PRESENTATION_CASES,
 } from '../../../../packages/shared/src/test-fixtures/work-stream-presentation'
-import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
+import { MemoryRouter } from 'react-router'
+import { HeldUpdatesLink, WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { getWsDisplayState, WS_STATUS_BADGE_COLORS } from '../lib/workStreamStatusPresentation'
 import { webStatus } from '../lib/statusPresentation'
 import { compileUtilities } from '../test/tailwind'
@@ -186,4 +187,24 @@ test('a parked stream waiting on someone keeps its wait and is marked as holding
   expect(html).toContain('Holds no capacity')
   expect(html).not.toContain('>Parked<')
   expect(html).not.toContain('Waiting for capacity')
+})
+
+test('the held count links to the held-messages list in the chat of the agent it is held for', () => {
+  const capacity = { state: 'waiting_on_someone' as const, since: null, pendingCount: 3, started: true }
+  const render = (workStream: { status: string; capacity: typeof capacity | null }, agentHref: string | null) =>
+    renderToStaticMarkup(
+      <MemoryRouter>
+        <HeldUpdatesLink workStream={workStream} agentHref={agentHref} />
+      </MemoryRouter>
+    )
+  const html = render({ status: 'queued', capacity }, '/squads/ficus?agent=a1')
+  expect(html).toContain('href="/squads/ficus?agent=a1"')
+  expect(html).toContain('View 3 held updates')
+  expect(render({ status: 'queued', capacity: { ...capacity, pendingCount: 1 } }, '/x')).toContain(
+    'View the held update'
+  )
+  // Nothing held, nowhere to link, or an admitted stream: no link.
+  expect(render({ status: 'queued', capacity: { ...capacity, pendingCount: 0 } }, '/x')).toBe('')
+  expect(render({ status: 'queued', capacity }, null)).toBe('')
+  expect(render({ status: 'active', capacity }, '/x')).toBe('')
 })

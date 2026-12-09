@@ -580,8 +580,11 @@ flag can still be `false` if nothing matches it yet. `GET /api/workflows/runs/:s
 → `integrationDeliveries` reports the actual delivery outcome per subscription,
 including a reason when one was skipped or superseded: `Work stream ended`,
 `Subscription changed`, `Resource binding changed`, `Connection no longer
-available`, `Work stream parked; owner notified`, `Recipient blocked by an
-unrelated wait`, or `Waiting for consumer activation`.
+available`, `Work stream paused`, `Waiting for activation`, `Recipient
+blocked by an unrelated wait`, or `Waiting for consumer activation`. An event
+held for a parked started flow has no delivery reason; its arrival in the
+stream's arrivals ledger says why it is held (`Waiting for capacity` or
+`Held by an open wait`).
 
 ### Known limits
 

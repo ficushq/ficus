@@ -127,8 +127,9 @@ Final delivery approval is sent back when rework starts and must be requested ag
 An explicit human-approval step, a decision step waiting for a person, manual pause, question, or unrelated wait is not
 bypassed. Code-host notifications are retained behind unrelated waits and pauses,
 then retried after resolution/resume; final delivery review itself does not block
-CI/review feedback. For parked work, the owner receives the event and can request rework;
-execution waits for normal capacity admission. There is no need to add a manual wait for native CI or PR-merge
+CI/review feedback. For parked work, the event is held for the worker: one that would reach it on an
+admitted stream (CI or review feedback on the delivery pull request while the merge review is open, for example)
+asks for capacity, and the worker receives it with everything else held when the stream is admitted. There is no need to add a manual wait for native CI or PR-merge
 delivery. Reuse the request ID when retrying a command; do not recreate the stream.
 
 ## Repository setup

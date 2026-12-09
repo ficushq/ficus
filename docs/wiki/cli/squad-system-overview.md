@@ -120,13 +120,13 @@ Stored status is `queued | active | done | canceled`; richer states are typed
 OPEN WAITS on an `active`/`queued` stream plus a derived display.
 
 ```
-        create                    admission (cap slot free,
-   ┌────────────┐                 deps done, no open wait)
-   │   queued   │◄───────────────────────────┐
-   └─────┬──────┘                            │
-         │ admit                             │ auto-park (open wait
-   ┌─────▼──────┐                            │ older than squad grace)
-   │   active   ├────────────────────────────┘
+        create                    admission (cap slot free, deps done,
+   ┌────────────┐                 and no open wait or an arrival asks
+   │   queued   │◄─────────────┐   for capacity)
+   └─────┬──────┘              │
+         │ admit               │ auto-park (idle for the squad grace:
+   ┌─────▼──────┐              │ a wait holds it and no crew turn is
+   │   active   ├──────────────┘ live)
    └─────┬──────┘
          │  waits open/close while active or queued:
          │    block    -> open manual wait   (display: blocked)
@@ -143,7 +143,10 @@ OPEN WAITS on an `active`/`queued` stream plus a derived display.
 
 A parked (`queued`, unpaused) stream is either **waiting for capacity**
 (admission would admit it when a slot frees; it has a place in line) or
-**waiting on someone** (a wait or an unfinished dependency holds it). An active
+**waiting on someone** (a wait or an unfinished dependency holds it). Something
+that arrives for a parked stream which no open wait would hold on an admitted
+one, such as a failed CI run while its merge review is open, makes it wait for
+capacity, and its agent receives it on admission in one turn. An active
 stream is either **working** or **resting** (holding a slot with nothing to do
 until someone acts). The server derives this as the `capacity` field from the
 same rule admission uses, and records everything that arrives for a stream (answers, decisions,

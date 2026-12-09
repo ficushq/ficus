@@ -5,6 +5,7 @@ import {
   type WorkStreamPresentationFacts,
 } from '@ficus/shared'
 import clsx from 'clsx'
+import { Link } from 'react-router'
 import { Badge } from './Badge'
 import { liveEmphasisProps } from '../lib/liveListMotion'
 import {
@@ -108,5 +109,34 @@ export function WorkStreamStatusBadges({
         </Badge>
       )}
     </span>
+  )
+}
+
+/**
+ * The detail's link from a parked stream's held count to the list itself: the held-messages line in
+ * the chat of the agent the work is held for (design 7.1). Nothing renders while nothing is held.
+ */
+export function HeldUpdatesLink({
+  workStream,
+  agentHref,
+  onNavigate,
+}: {
+  workStream: { status: string; capacity?: WorkStreamCapacity | null }
+  /** The chat of the agent the updates are held for; without one there is nowhere to link. */
+  agentHref: string | null
+  onNavigate?: () => void
+}) {
+  const count = workStream.status === 'queued' ? (workStream.capacity?.pendingCount ?? 0) : 0
+  if (!count || !agentHref) return null
+  return (
+    <Link
+      to={agentHref}
+      onClick={onNavigate}
+      data-testid="held-updates-link"
+      className="text-xs text-accent-light hover:text-link-hover hover:underline"
+      title="Open the agent's chat, where held messages are listed"
+    >
+      {count === 1 ? 'View the held update' : `View ${count} held updates`}
+    </Link>
   )
 }

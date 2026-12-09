@@ -145,7 +145,7 @@ With any account selected, one attached account matching is enough. **Notify man
 
 The first matching enabled rule wins. Move rules up or down to set priority. Deleting every rule disables squad actions for that provider. Events already bound to a work stream still follow its own subscriptions, including pause and wait behavior; squad rules do not override them. Changing rules does not replay already handled events.
 
-A merge or close of the delivery pull request is the exception: the server verifies it with the code host and finishes the stream itself, active or parked, closing the crew's own waits and leaving holds from outside the crew in place (see [finishing on a verified merge](workflows.md#finishing-on-a-verified-merge)). If a previously started work stream is parked, other subscribed events are retained for its workers and also sent once to its current owner. The owner can review the event and explicitly resolve any wait whose condition is satisfied. This notice does not approve, finish, resume, or clear waits automatically, and does not start parked workers. Ownership determines the recipient, even when the owner is not the squad manager. Explicit pauses and never-started streams continue holding events. If no owner is available, or the owner is itself part of the parked crew, the delivery history explains the hold rather than substituting the manager. Every retained event is also recorded in the stream's arrivals ledger the moment it is routed, active or parked (a successful CI run is marked as needing no agent work), and it shows live in the chat of the agent it will reach as a held GitHub event until it is delivered or superseded; see [arrivals and capacity](workflows.md#arrivals-and-capacity).
+A merge or close of the delivery pull request is the exception: the server verifies it with the code host and finishes the stream itself, active or parked, closing the crew's own waits and leaving holds from outside the crew in place (see [finishing on a verified merge](workflows.md#finishing-on-a-verified-merge)). If a previously started work stream is parked, other subscribed events are retained for its workers and nobody else is sent a copy (the per-event notice to the owner of a parked stream has been removed). An event that would reach a worker on an admitted stream asks for capacity: for example a failed CI run or a review on a stream parked on its merge review admits it, and its worker receives the event in its admission turn. An event that an open wait would hold on an admitted stream (an unrelated manual wait, say) stays held until that wait closes. A successful CI run does not ask for capacity; it travels with the next batch. Explicit pauses and never-started streams continue holding events. Every retained event is also recorded in the stream's arrivals ledger the moment it is routed, active or parked (a successful CI run is marked as needing no agent work), and it shows live in the chat of the agent it will reach as a held GitHub event until it is delivered or superseded; see [arrivals and capacity](workflows.md#arrivals-and-capacity).
 
 Ficus's own comments and reviews never start another turn. Ficus writes as the connected GitHub account, so the person who owns that account may also comment as themselves. On issue and pull request comments, GitHub names the app that wrote the comment (`performed_via_github_app`). A comment with no app (the account owner typing on GitHub) is delivered like anyone else's. A comment written through Ficus's app (the default Ficus Integration app, or the instance's own configured app) is suppressed. A comment the connected account wrote through any other GitHub App is also suppressed, because it may be Ficus writing through an app the instance no longer has configured. GitHub gives no app attribution for pull request reviews and review comments, so those are suppressed whenever the connected account wrote them: if your own account is the squad's connection and a work stream must hear your review, leave a conversation comment on the pull request as well. A suppressed event that matches a work stream's subscription is recorded in the stream's delivery history as skipped (`superseded`) with its reason, for example `Skipped: written by Ficus through its GitHub App`; it is never sent. While the author filter has not admitted the content, the history shows only the event kind and resource, not its text.
 
@@ -189,7 +189,7 @@ reviewers needs the GitHub App's `Pull requests: write` permission and a user
 with write or triage access to the repository. Other review states are shown
 unchanged.
 
-Presentation is stateless and shared by worker delivery, parked-owner notices,
+Presentation is stateless and shared by worker delivery,
 manager/consultant and legacy fallback notices, and event-created work. It does
 not depend on a recipient having seen an earlier event. The original normalized
 fact and provider evidence remain unchanged, as do rule matching (including
@@ -327,7 +327,7 @@ following a single issue — is converted automatically at startup into a
 `tracked` issue entry and the `github.issue` key is removed; it is never read
 afterward, so new work should always use `track`.
 
-Issue events use the same recipient setting and retained-delivery rules as PR events. Active workflows deliver to their configured recipient; parked started workflows can notify their owner while retaining worker delivery; explicit pauses and never-started workflows stay held. Tracked resources may coexist with the delivery PR binding in the same or a different repository; tracking or untracking one never changes another.
+Issue events use the same recipient setting and retained-delivery rules as PR events. Active workflows deliver to their configured recipient; parked started workflows retain worker delivery and ask for capacity when the event would reach a worker; explicit pauses and never-started workflows stay held. Tracked resources may coexist with the delivery PR binding in the same or a different repository; tracking or untracking one never changes another.
 
 An issue closing, or any non-delivery tracked resource's activity, is
 information only — it never completes the work stream, clears an open wait, or
@@ -359,7 +359,7 @@ rather than metadata so generic squad updates cannot change it). Migrations
   inline review comments, issue and PR text) before any agent effect: inbox
   delivery, wake, consultant creation, work creation and trigger runs. This
   covers squad rules, tracked issue/PR subscriptions, workflow subscriptions,
-  parked-owner notices, webhook, relay and polling paths, and retries.
+  webhook, relay and polling paths, and retries.
 
 **Trust** (`feedback-trust.ts`) is evaluated fresh for each event and never cached as
 a derived allowlist. An author is trusted when either:
