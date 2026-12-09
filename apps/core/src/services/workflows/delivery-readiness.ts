@@ -23,6 +23,7 @@ import {
   loadDeliveryEvidence,
   type DeliveryEvent,
 } from './delivery-state'
+import { settledPrimaryKey } from './delivery-passes'
 
 /**
  * Delivery readiness wake.
@@ -232,6 +233,9 @@ export function deliveryMissedMerge(
   if (!isMergeCompletionMode(state.definition.completion.mode)) return undefined
   const presentation = classifyDeliveryPresentation(state, metadata, events, policies)
   if (presentation?.kind !== 'external' || presentation.explanation?.codeHostReason !== 'merged') return undefined
+  // A primary pull request an earlier pass settled delivered that pass, not this one: reporting it
+  // merged would ask the participant to finish a reopened stream on the old merge.
+  if (settledPrimaryKey(state, metadata)) return undefined
   const references = designatedReferences(metadata)
   const delivered = (reference: CodeHostReference) =>
     deliveryEventsForReference(reference, events).some((event) => event.output === 'pull_request.merged')

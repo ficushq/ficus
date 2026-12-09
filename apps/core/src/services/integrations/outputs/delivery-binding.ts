@@ -5,9 +5,11 @@ import {
   resolveCodeHostReference,
   type CodeHostReference,
   type IntegrationOutputFact,
+  type WorkflowRun,
 } from '@ficus/shared'
 import { db, workStreams, workStreamFlowRuns, type DbTx } from '../../../db'
 import { recordChangeRequestBinding } from '../../work-streams/change-request-binding'
+import { changeRequestKey, settledDeliveryKeys } from '../../workflows/delivery-passes'
 import { createLogger } from '../../../lib/infra/logger'
 import { integrationOutputRegistry } from './registry'
 
@@ -62,7 +64,9 @@ export function changeRequestHeadFromFact(integration: string, fact: Integration
 }
 
 export type StreamBranchMatch =
-  { kind: 'none' } | { kind: 'bound'; number: number } | { kind: 'unbound'; reference: CodeHostReference }
+  | { kind: 'none' }
+  | { kind: 'bound'; number: number; reference: CodeHostReference }
+  | { kind: 'unbound'; reference: CodeHostReference }
 
 /**
  * Whether a stream's own branch identifies this pull request: same integration and repository
@@ -79,7 +83,7 @@ export function matchStreamBranch(metadata: unknown, head: ChangeRequestHead): S
   const baseBranch = typeof git?.baseBranch === 'string' ? git.baseBranch.trim() : ''
   if (baseBranch && head.baseBranch && baseBranch !== head.baseBranch) return { kind: 'none' }
   return reference.changeRequest
-    ? { kind: 'bound', number: reference.changeRequest.number }
+    ? { kind: 'bound', number: reference.changeRequest.number, reference }
     : { kind: 'unbound', reference }
 }
 
@@ -104,7 +108,12 @@ export async function planChangeRequestBinding(
   const head = changeRequestHeadFromFact(integration, fact)
   if (!head) return null
   const rows = await db
-    .select({ id: workStreams.id, squadId: workStreams.squadId, metadata: workStreams.metadata })
+    .select({
+      id: workStreams.id,
+      squadId: workStreams.squadId,
+      metadata: workStreams.metadata,
+      settled: sql<WorkflowRun['settledDeliveries'] | null>`${workStreamFlowRuns.state}->'settledDeliveries'`,
+    })
     .from(workStreamFlowRuns)
     .innerJoin(workStreams, eq(workStreams.id, workStreamFlowRuns.workStreamId))
     .where(
@@ -117,16 +126,25 @@ export async function planChangeRequestBinding(
         )})`
       )
     )
-  const matches: Array<{ id: string; match: Exclude<StreamBranchMatch, { kind: 'none' }> }> = []
+  const matches: Array<{ id: string; match: Exclude<StreamBranchMatch, { kind: 'none' }>; rebind: boolean }> = []
   for (const row of rows) {
     const match = matchStreamBranch(row.metadata, head)
-    if (match.kind !== 'none' && (await authorize(row.squadId))) matches.push({ id: row.id, match })
+    if (match.kind === 'none' || !(await authorize(row.squadId))) continue
+    // A reopened stream still bound to the pull request an earlier pass settled moves to a new pull
+    // request from its branch; a settled pull request itself never binds again.
+    const settled = settledDeliveryKeys({ settledDeliveries: row.settled ?? undefined })
+    const rebind =
+      match.kind === 'bound' &&
+      match.number !== head.number &&
+      settled.has(changeRequestKey(match.reference, match.number)) &&
+      !settled.has(changeRequestKey(match.reference, head.number))
+    matches.push({ id: row.id, match, rebind })
   }
   const alreadyBound = matches.filter(({ match }) => match.kind === 'bound' && match.number === head.number)
   if (alreadyBound.length) return null
   if (matches.length !== 1) return null
-  const [{ id, match }] = matches as [(typeof matches)[number]]
-  if (match.kind !== 'unbound') return null
+  const [{ id, match, rebind }] = matches as [(typeof matches)[number]]
+  if (match.kind !== 'unbound' && !rebind) return null
   const resolution = resolveBranchChangeRequest({
     branch: head.headBranch,
     baseBranch: head.baseBranch,
@@ -134,7 +152,13 @@ export async function planChangeRequestBinding(
     candidates: [{ ...head, baseBranch: head.baseBranch ?? '' }],
   })
   if (resolution.status !== 'chosen') return null
-  return { workStreamId: id, reference: match.reference, candidate: resolution.candidate, head }
+  return {
+    workStreamId: id,
+    reference: match.reference,
+    candidate: resolution.candidate,
+    head,
+    replaces: match.kind === 'bound' ? match.number : undefined,
+  }
 }
 
 /** Query-only discovery above is also used by relevance planning before any admission effects. */
@@ -150,12 +174,20 @@ export async function bindChangeRequestFromEvent(
     plan.workStreamId,
     plan.reference,
     plan.candidate,
-    (metadata) => matchStreamBranch(metadata, plan.head).kind === 'unbound',
-    admit
+    (metadata) => {
+      const match = matchStreamBranch(metadata, plan.head)
+      return plan.replaces === undefined
+        ? match.kind === 'unbound'
+        : match.kind === 'bound' && match.number === plan.replaces
+    },
+    admit,
+    { replaceSettled: plan.replaces !== undefined }
   )
   if (bound)
     log.info(
-      `Bound ${plan.head.repository}#${plan.head.number} to work stream ${plan.workStreamId} from branch '${plan.head.headBranch}'`
+      `Bound ${plan.head.repository}#${plan.head.number} to work stream ${plan.workStreamId} from branch '${plan.head.headBranch}'${
+        plan.replaces === undefined ? '' : `, replacing #${plan.replaces} that an earlier pass settled`
+      }`
     )
   return bound ? [plan.workStreamId] : []
 }

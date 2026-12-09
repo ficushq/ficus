@@ -57,3 +57,43 @@ test('the head-branch list lookup maps the simple GitHub shape, including merged
     api.mockRestore()
   }
 })
+
+test('a single pull request reports when it merged and closed', async () => {
+  const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue({
+    merged: true,
+    state: 'closed',
+    merged_at: '2026-09-24T10:00:00Z',
+    closed_at: '2026-09-24T10:00:01Z',
+    base: { ref: 'main' },
+    head: { ref: 'feature', sha: 'a'.repeat(40) },
+  } as any)
+  try {
+    const reference = { integration: 'github', repository: 'example/repo', changeRequest: { number: 42 } }
+    expect(await githubCodeHostingAdapter.changeRequest(reference, 'squad')).toEqual({
+      merged: true,
+      closed: true,
+      headBranch: 'feature',
+      baseBranch: 'main',
+      headSha: 'a'.repeat(40),
+      mergedAt: '2026-09-24T10:00:00Z',
+      closedAt: '2026-09-24T10:00:01Z',
+    })
+    // An open pull request has neither.
+    api.mockResolvedValue({
+      merged: false,
+      state: 'open',
+      merged_at: null,
+      closed_at: null,
+      base: { ref: 'main' },
+      head: { ref: 'feature' },
+    } as any)
+    expect(await githubCodeHostingAdapter.changeRequest(reference, 'squad')).toEqual({
+      merged: false,
+      closed: false,
+      headBranch: 'feature',
+      baseBranch: 'main',
+    })
+  } finally {
+    api.mockRestore()
+  }
+})
