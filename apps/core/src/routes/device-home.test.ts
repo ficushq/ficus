@@ -1,0 +1,108 @@
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { eq } from 'drizzle-orm'
+import { Hono } from 'hono'
+import { actionsRouter } from './actions'
+import { activityRouter } from './activity'
+import { createDeviceHomeRouter } from './device-home'
+import { publicUrlRouter } from './public-url'
+import { voiceRouter } from './voice'
+import { workStreamsRouter } from './work-streams'
+import { identityMiddleware } from '../middleware/identity'
+import { db } from '../db'
+import { squads, workStreams } from '../db/schema'
+import { authHeaders, cleanupTestRbac, createTestAdmin, createTestUser, type TestUser } from '../test-utils'
+
+const app = new Hono()
+app.use('*', identityMiddleware)
+app.route('/api/activity', activityRouter)
+app.route('/api/actions', actionsRouter)
+app.route('/api/workstreams', workStreamsRouter)
+app.route('/api/voice', voiceRouter)
+app.route('/api/public-url', publicUrlRouter)
+app.route(
+  '/api/device',
+  createDeviceHomeRouter((path, headers) => app.request(path, { headers }))
+)
+
+const prefix = `device-home-${crypto.randomUUID()}`
+let admin: TestUser
+let squadId: string
+
+beforeAll(async () => {
+  admin = await createTestAdmin({ prefix })
+  const [squad] = await db
+    .insert(squads)
+    .values({ name: `${prefix}-squad`, purpose: 'device home test' })
+    .returning()
+  squadId = squad!.id
+  await db.insert(workStreams).values([
+    { squadId, title: 'Working', status: 'active' },
+    { squadId, title: 'Finished', status: 'done' },
+  ])
+})
+
+afterAll(async () => {
+  await db.delete(squads).where(eq(squads.id, squadId))
+  await cleanupTestRbac(prefix)
+})
+
+const get = async (path: string, token = admin.token) => app.request(path, { headers: authHeaders(token) })
+const since = () => new Date(Date.now() - 24 * 3600 * 1000).toISOString()
+
+describe('GET /api/device/home', () => {
+  test('requires an authenticated identity', async () => {
+    expect((await app.request('/api/device/home')).status).toBe(401)
+  })
+
+  test('answers with exactly what the separate routes answer, in one response', async () => {
+    const after = since()
+    const response = await get(`/api/device/home?finishedAfter=${encodeURIComponent(after)}&finishedLimit=7`)
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as Record<string, unknown>
+    const finishedPath = `/api/workstreams?statuses=done&limit=7&omitDescription=true&completedAfter=${encodeURIComponent(after)}`
+    for (const [part, path] of [
+      ['pending', '/api/actions/pending'],
+      ['voice', '/api/voice/status'],
+      ['publicUrl', '/api/public-url'],
+    ] as const)
+      expect(body[part]).toEqual(await (await get(path)).json())
+    // Finished rows carry the time they were computed: compare which streams they are.
+    const ids = (value: unknown) => (value as { items: Array<{ id: string }> }).items.map((item) => item.id)
+    expect(ids(body.finished)).toEqual(ids(await (await get(finishedPath)).json()))
+    expect(body.presence).toEqual(await (await get('/api/activity/presence?steps=1')).json())
+    const titles = (body.finished as { items: Array<{ title: string }> }).items.map((item) => item.title)
+    expect(titles).toContain('Finished')
+    expect((body.presence as { streams: Array<{ title: string }> }).streams.map((s) => s.title)).toContain('Working')
+  })
+
+  test('leaves out what was not asked for and what the caller may not read', async () => {
+    const plain = (await (await get('/api/device/home')).json()) as Record<string, unknown>
+    expect(plain.finished).toBeNull() // no finishedAfter: the device's clock is not set yet
+    expect(plain.presence).not.toBeNull()
+    // Someone with no voice permission still gets Home; voice is just not offered.
+    const nobody = await createTestUser({ prefix })
+    const theirs = await get('/api/device/home', nobody.token)
+    expect(theirs.status).toBe(200)
+    const body = (await theirs.json()) as Record<string, unknown>
+    expect(body.voice).toBeNull()
+    expect(body.pending).toEqual([])
+  })
+
+  test('answers only the parts asked for', async () => {
+    const body = (await (await get('/api/device/home?parts=pending')).json()) as Record<string, unknown>
+    expect(Object.keys(body)).toEqual(['pending'])
+    expect(body.pending).toEqual(await (await get('/api/actions/pending')).json())
+    const two = (await (await get('/api/device/home?parts=presence,voice')).json()) as Record<string, unknown>
+    expect(Object.keys(two).sort()).toEqual(['presence', 'voice'])
+    // A caller without voice permission who asks only for voice is answered, with null.
+    const nobody = await createTestUser({ prefix })
+    const theirs = await get('/api/device/home?parts=voice', nobody.token)
+    expect(theirs.status).toBe(200)
+    expect(await theirs.json()).toEqual({ voice: null })
+  })
+
+  test('refuses a malformed query', async () => {
+    for (const query of ['finishedAfter=yesterday', 'finishedLimit=0', 'finishedLimit=99', 'parts=streams', 'parts='])
+      expect((await get(`/api/device/home?${query}`)).status).toBe(400)
+  })
+})
