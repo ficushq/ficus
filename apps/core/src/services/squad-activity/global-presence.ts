@@ -1,3 +1,4 @@
+import { loadWorkflowBriefSteps } from '../workflows/run-brief'
 import {
   ACTIVITY_WORK_STREAM_CARD_LIMIT,
   resolveCodeHostReference,
@@ -34,8 +35,16 @@ import { activityRetentionFloor } from '../squad/activity-cursor'
  * types the authenticated identity may read. Callers supply no squad ids: the
  * same per-squad resolver as the global activity feed is authoritative here.
  */
-export async function projectGlobalActivityPresence(identity: Identity): Promise<GlobalActivityPresence> {
-  return projectActivityPresence(identity, await resolveGlobalActivityAccess(identity))
+/** `steps`: each card also carries its flow's Progress list (one more read for the returned cards). */
+export interface ActivityPresenceOptions {
+  steps?: boolean
+}
+
+export async function projectGlobalActivityPresence(
+  identity: Identity,
+  options: ActivityPresenceOptions = {}
+): Promise<GlobalActivityPresence> {
+  return projectActivityPresence(identity, await resolveGlobalActivityAccess(identity), options)
 }
 
 /** One squad's presence (the squad Activity tab); null when the identity cannot read its activity. */
@@ -66,7 +75,8 @@ function primaryPullRequest(
 
 export async function projectActivityPresence(
   identity: Identity,
-  access: GlobalActivitySquadAccess[]
+  access: GlobalActivitySquadAccess[],
+  options: ActivityPresenceOptions = {}
 ): Promise<GlobalActivityPresence> {
   const agentSquadIds = access.filter((entry) => entry.access.agentsRead).map((entry) => entry.squadId)
   const workStreamSquadIds = access.filter((entry) => entry.access.workstreamsRead).map((entry) => entry.squadId)
@@ -150,7 +160,15 @@ export async function projectActivityPresence(
     workingCount: workingAgentIds.length,
     needsYouCount: needsYou.size,
     streamCount: shownStreams.length,
-    streams: await buildWorkStreamCards(shownStreams, derived, facts, needsYou, new Set(agentSquadIds), viewers),
+    streams: await buildWorkStreamCards(
+      shownStreams,
+      derived,
+      facts,
+      needsYou,
+      new Set(agentSquadIds),
+      viewers,
+      options
+    ),
   }
 }
 
@@ -161,6 +179,7 @@ async function buildWorkStreamCards(
     title: string
     squadId: string
     status: 'queued' | 'active' | 'done' | 'canceled'
+    pause?: unknown
     metadata: unknown
     updatedAt: Date
   }>,
@@ -168,7 +187,8 @@ async function buildWorkStreamCards(
   factsByStream: ReadonlyMap<string, WorkStreamViewerFacts>,
   needsYou: Set<string>,
   agentReadableSquads: Set<string>,
-  viewers: Map<string, WorkStreamViewer>
+  viewers: Map<string, WorkStreamViewer>,
+  options: ActivityPresenceOptions = {}
 ): Promise<ActivityWorkStreamCard[]> {
   if (!streams.length) return []
   const agentStreamIds = streams.filter((stream) => agentReadableSquads.has(stream.squadId)).map((stream) => stream.id)
@@ -206,7 +226,20 @@ async function buildWorkStreamCards(
         b.number - a.number
     )
     .slice(0, ACTIVITY_WORK_STREAM_CARD_LIMIT)
-  const steps = await loadWorkStreamSteps(shown)
+  const [steps, progress] = await Promise.all([
+    loadWorkStreamSteps(shown),
+    options.steps
+      ? loadWorkflowBriefSteps(
+          shown.map((stream) => ({
+            id: stream.id,
+            status: stream.status,
+            paused: !!stream.pause,
+            openWaits: factsByStream.get(stream.id)!.openWaits ?? [],
+            slotWait: derived.get(stream.id)?.slotWait,
+          }))
+        )
+      : undefined,
+  ])
   const summariesEnabled = streamSummariesEnabled()
 
   return shown.map((stream): ActivityWorkStreamCard => {
@@ -246,6 +279,7 @@ async function buildWorkStreamCards(
       ...(presentation?.derivedState ? { derivedState: presentation.derivedState } : {}),
       ...(presentation?.slotWait ? { slotWait: presentation.slotWait } : {}),
       ...(summary ? { summary: summary.text, summaryGeneratedAt: summary.generatedAt } : {}),
+      ...(progress?.has(stream.id) ? { steps: progress.get(stream.id) } : {}),
     }
   })
 }

@@ -252,6 +252,12 @@ export interface ActivityWorkStreamCard {
    * "Waiting for heavy-work slot (position 2 of 5, host busy)" instead of Idle. Absent from older servers.
    */
   slotWait?: import('./types').WorkStreamSlotWait
+  /**
+   * The flow's Progress list, exactly as `GET /api/workflows/runs/:streamId/brief` sends it. Only
+   * when the request asks with `?steps=1` (a client that shows a stream's steps without a second
+   * request), and absent for a stream whose flow has not started.
+   */
+  steps?: import('./workflow-run-brief').WorkflowBriefStep[]
 }
 
 /**

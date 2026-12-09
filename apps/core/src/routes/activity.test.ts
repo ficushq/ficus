@@ -485,6 +485,20 @@ describe('GET /api/activity/presence', () => {
       }
     }
 
+    // `?steps=1` adds each started flow's Progress list to its card, as the run brief sends it;
+    // without it (and for a stream with no flow) a card has none.
+    const withSteps = (await (
+      await activityRequest('/api/activity/presence?steps=1', { headers: authHeaders(assignedReviewer.token) })
+    ).json()) as GlobalActivityPresence
+    const { loadWorkflowRunBrief } = await import('../services/workflows/run-brief')
+    const { getFlow } = await import('../services/workflows/execution')
+    const brief = await loadWorkflowRunBrief(gated!, (await getFlow(gated!.id))!)
+    expect(brief.steps.length).toBeGreaterThan(0)
+    expect(brief.steps[0]!.state).toBe('current')
+    expect(withSteps.streams?.find((card) => card.id === gated!.id)?.steps).toEqual(brief.steps)
+    expect(withSteps.streams?.find((card) => card.id === asking!.id)).not.toHaveProperty('steps')
+    expect((await readPresence(assignedReviewer.token)).gate).not.toHaveProperty('steps')
+
     // The assigned reviewer can decide the gate but not answer the question.
     const mine = await readPresence(assignedReviewer.token)
     expect(mine.needsYouCount).toBe(1)

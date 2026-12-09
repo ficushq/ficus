@@ -1,24 +1,41 @@
 import { createHash } from 'node:crypto'
 import { and, eq, inArray, isNull, notInArray, sql } from 'drizzle-orm'
-import { effectiveCompletionMode, workStreamRef, type WorkflowRun } from '@ficus/shared'
+import {
+  effectiveCompletionMode,
+  workStreamLabel,
+  workStreamRef,
+  type WorkflowRun,
+  type WorkStreamDeliveryExplanation,
+  type WorkStreamDeliveryPresentation,
+  type WorkStreamMergeHold,
+} from '@ficus/shared'
 import {
   agentQuestions,
+  agents,
   db,
   inbox,
   mergeFinishRetries,
   squads,
+  users,
   workflowBindings,
   workStreamFlowRuns,
   workStreams,
+  workStreamWaits,
   type DbTx,
 } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
-import { eventEmitter } from '../../lib/infra/event-emitter'
+import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
-import { closeOpenWaits, listOpenWaits, type DbHandle, type WorkStreamWaitRow } from '../work-streams/waits'
+import {
+  closeOpenWaits,
+  listOpenWaits,
+  listOpenWaitsForStreams,
+  type DbHandle,
+  type WorkStreamWaitRow,
+} from '../work-streams/waits'
 import { WorkflowError } from './catalog'
 import { currentMergeApproval } from './merge-review'
 import { settledPrimaryKey } from './delivery-passes'
@@ -41,8 +58,9 @@ import {
  * direct merges finish in the agent's own turn; `review-approval` needs a person.
  *
  * Waits the crew opened for itself close with the finish; a hold from outside the crew keeps the
- * stream open until it closes. A refusal that needs judgement goes to the delivery participant once;
- * a code host that cannot confirm the merge yet is retried.
+ * stream open until it closes. Only an approved review gate lets the server finish after that; any
+ * other close hands the decision to the delivery participant once. A refusal that needs judgement
+ * goes to the delivery participant once; a code host that cannot confirm the merge yet is retried.
  */
 
 const log = createLogger('merge-finish')
@@ -57,6 +75,11 @@ export type MergeFinishResult =
   | 'finished'
   /** Merged, but a hold from outside the crew keeps the stream open. */
   | 'held'
+  /**
+   * Merged, and a hold from outside the crew closed without an approval since: the delivery
+   * participant was told once and decides whether to finish or start follow-up work.
+   */
+  | 'handed-over'
   /** Verification refused for a reason that needs judgement; the delivery participant was told. */
   | 'refused'
   /** Not confirmed yet (code host unreachable, stacked dependency, a passing race): tried again later. */
@@ -169,11 +192,211 @@ export async function classifyMergeWaits(store: DbHandle, workStreamId: string, 
   return { crewWaits, outsideHolds }
 }
 
+/**
+ * Name the holds that keep merged streams open, for their delivery presentation ("Merged; held by
+ * ..."). Only streams the server would finish now but for those holds: unpaused, live, in a mode it
+ * finishes, with the merge observed locally. Local reads only, and only for such streams.
+ */
+export async function mergeHoldsFor(
+  store: DbHandle,
+  evidence: (Evidence & { id: string; version: number })[]
+): Promise<Map<string, Pick<WorkStreamDeliveryExplanation, 'heldBy' | 'mergeDecided'>>> {
+  const result = new Map<string, Pick<WorkStreamDeliveryExplanation, 'heldBy' | 'mergeDecided'>>()
+  const merged = evidence.filter((entry) => observedDeliveryEnd(entry) === 'merged').map((entry) => entry.id)
+  if (!merged.length) return result
+  const rows = await store
+    .select({ id: workStreams.id, squadId: workStreams.squadId, version: workStreamFlowRuns.version })
+    .from(workStreams)
+    .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workStreams.id))
+    .where(
+      and(inArray(workStreams.id, merged), inArray(workStreams.status, ['active', 'queued']), isNull(workStreams.pause))
+    )
+  // The label promises a finish once the holds close, so it skips a stream whose flow moved since the
+  // evidence was read and one whose finish was already refused: closing its holds would not finish it.
+  const versions = new Map(evidence.map((entry) => [entry.id, entry.version]))
+  const live: typeof rows = []
+  for (const row of rows)
+    if (row.version === versions.get(row.id) && !(await refusalAlreadySent(await mergeRefusalKey(row.id, row.version))))
+      live.push(row)
+  if (!live.length) return result
+  const waits = await listOpenWaitsForStreams(
+    live.map((row) => row.id),
+    store
+  )
+  const holdsByStream = new Map<string, WorkStreamWaitRow[]>()
+  const entries = new Map(evidence.map((entry) => [entry.id, entry]))
+  for (const { id } of live) {
+    const open = waits.get(id) ?? []
+    const { outsideHolds } = open.length ? await classifyMergeWaits(store, id, open) : { outsideHolds: [] }
+    if (outsideHolds.length) holdsByStream.set(id, outsideHolds)
+    // Nothing holds it any more, but a hold closed without an approval: the participant decides.
+    else if ((await decidedHolds(store, id, await decisionCutoff(store, id, entries.get(id)!))).length)
+      result.set(id, { mergeDecided: true })
+  }
+  if (!holdsByStream.size) return result
+  const all = [...holdsByStream.values()].flat()
+  const questionIds = all.flatMap((wait) => (wait.type === 'question' && wait.referenceId ? [wait.referenceId] : []))
+  const askers = new Map(
+    questionIds.length
+      ? (
+          await store
+            .select({ id: agentQuestions.id, agentId: agentQuestions.agentId })
+            .from(agentQuestions)
+            .where(inArray(agentQuestions.id, questionIds))
+        ).map((row) => [row.id, row.agentId])
+      : []
+  )
+  const userIds = [...new Set(all.flatMap((wait) => (wait.createdByUserId ? [wait.createdByUserId] : [])))]
+  const agentIds = [
+    ...new Set([...all.flatMap((wait) => (wait.createdByAgentId ? [wait.createdByAgentId] : [])), ...askers.values()]),
+  ]
+  const dependencyIds = [
+    ...new Set(all.flatMap((wait) => (wait.type === 'dependency' && wait.referenceId ? [wait.referenceId] : []))),
+  ]
+  const squadIds = [...new Set(live.map((row) => row.squadId))]
+  const [people, agentRows, dependencies, squadRows] = await Promise.all([
+    userIds.length
+      ? store.select({ id: users.id, name: users.displayName }).from(users).where(inArray(users.id, userIds))
+      : [],
+    agentIds.length
+      ? store.select({ id: agents.id, metadata: agents.metadata }).from(agents).where(inArray(agents.id, agentIds))
+      : [],
+    dependencyIds.length
+      ? store
+          .select({ id: workStreams.id, number: workStreams.number })
+          .from(workStreams)
+          .where(inArray(workStreams.id, dependencyIds))
+      : [],
+    store.select({ id: squads.id, managerId: squads.managerAgentId }).from(squads).where(inArray(squads.id, squadIds)),
+  ])
+  const personName = new Map(people.map((row) => [row.id, row.name?.trim() || undefined]))
+  const agentName = new Map(
+    agentRows.map((row) => {
+      const name = (row.metadata as { name?: unknown } | null)?.name
+      return [row.id, typeof name === 'string' && name.trim() ? name.trim() : undefined]
+    })
+  )
+  const dependencyRef = new Map(dependencies.map((row) => [row.id, workStreamLabel(row)]))
+  const managers = new Set(squadRows.flatMap((row) => (row.managerId ? [row.managerId] : [])))
+  const named = (hold: WorkStreamMergeHold, name: string | undefined): WorkStreamMergeHold =>
+    name ? { ...hold, name } : hold
+  for (const [id, holds] of holdsByStream)
+    result.set(id, {
+      heldBy: holds.map((wait): WorkStreamMergeHold => {
+        const waitId = wait.id
+        if (wait.type === 'dependency')
+          return named({ waitId, by: 'dependency' }, wait.referenceId ? dependencyRef.get(wait.referenceId) : undefined)
+        // A question is held by whoever asked it. The re-scope path records its wait as opened by the
+        // manager, so the asker is read before `createdBy`.
+        const asker = wait.type === 'question' && wait.referenceId ? askers.get(wait.referenceId) : undefined
+        if (asker)
+          return managers.has(asker) ? { waitId, by: 'manager' } : named({ waitId, by: 'agent' }, agentName.get(asker))
+        const agentId = wait.createdByAgentId
+        if (wait.createdByUserId) return named({ waitId, by: 'person' }, personName.get(wait.createdByUserId))
+        if (wait.createdBy === 'manager' || (agentId && managers.has(agentId))) return { waitId, by: 'manager' }
+        if (agentId) return named({ waitId, by: 'agent' }, agentName.get(agentId))
+        if (wait.createdBy === 'operator') return { waitId, by: 'operator' }
+        return { waitId, by: 'system' }
+      }),
+    })
+  return result
+}
+
+/**
+ * Add the holds to the presentations of merged streams they keep open, or `mergeDecided` once a hold
+ * closed without an approval and the delivery participant decides (see {@link mergeHoldsFor}).
+ */
+export async function withMergeHolds(
+  store: DbHandle,
+  evidence: Parameters<typeof mergeHoldsFor>[1],
+  presentations: Map<string, WorkStreamDeliveryPresentation>
+) {
+  for (const [id, facts] of await mergeHoldsFor(store, evidence)) {
+    const presentation = presentations.get(id)
+    if (presentation) presentations.set(id, { ...presentation, explanation: { ...presentation.explanation, ...facts } })
+  }
+  return presentations
+}
+
 /** A crew request a person must settle: a review handoff, or a typed decide or provide request for a human. */
 function addressedToPerson(wait: WorkStreamWaitRow) {
   if (wait.type === 'review') return true
   const kind = wait.structured?.request.kind
   return (kind === 'decide' || kind === 'provide') && wait.actor === 'human'
+}
+
+/**
+ * When local evidence first shows the delivery over: per designated pull request the earliest merge
+ * (or, for `pr-review`, close) observation, and the latest of those across them. Undefined when no
+ * observation carries a time.
+ */
+export function deliveryEndedAt(evidence: Evidence): number | undefined {
+  const reference = codeHostingRegistry.resolve(evidence.metadata)?.reference
+  if (!reference?.changeRequest) return undefined
+  const review = serverFinishMode(evidence.state, evidence.metadata) === 'pr-review'
+  const ends = review ? ['merged', 'closed'] : ['merged']
+  const view = deliveryView(evidence.metadata)
+  const pullRequests = review ? view.pullRequests.filter((pullRequest) => pullRequest.primary) : view.pullRequests
+  let latest: number | undefined
+  for (const pullRequest of pullRequests) {
+    const times: number[] = []
+    if (ends.includes(pullRequest.state) && pullRequest.at) times.push(Date.parse(pullRequest.at))
+    const events = deliveryEventsForReference(
+      { ...reference, repository: pullRequest.repository, changeRequest: { number: pullRequest.number } },
+      evidence.events
+    )
+    for (const event of events)
+      if (ends.some((end) => event.output === `pull_request.${end}` || event.data.pullRequestState === end))
+        times.push(Date.parse(event.occurredAt))
+    const first = Math.min(...times.filter(Number.isFinite))
+    if (!Number.isFinite(first)) return undefined
+    latest = Math.max(latest ?? first, first)
+  }
+  return latest
+}
+
+/**
+ * Holds from outside the crew that closed after the delivery ended without an approval: a review
+ * sent back, an input request decided with any option, a question answered or dismissed, a manual hold
+ * cleared. Each is a person's (or an outside agent's) decision made after the merge, and the server
+ * does not act on it; the delivery participant does. Only an approved review gate lets the server
+ * finish. A dependency closing is not a decision about this delivery (its work finished or was
+ * unlocked, or someone dropped the edge), so it never hands over. With no time for the end, the
+ * moment the flow reached its current version stands in, so earlier passes never count.
+ */
+async function decidedHolds(store: DbHandle, workStreamId: string, since: Date) {
+  const closed = await store
+    .select()
+    .from(workStreamWaits)
+    .where(
+      and(
+        eq(workStreamWaits.workStreamId, workStreamId),
+        sql`${workStreamWaits.closedAt} IS NOT NULL`,
+        sql`${workStreamWaits.closedAt} >= ${since.toISOString()}::timestamptz`
+      )
+    )
+  const candidates = closed.filter((wait) => wait.type !== 'dependency' && wait.resolution !== 'approved')
+  if (!candidates.length) return []
+  const { outsideHolds } = await classifyMergeWaits(store, workStreamId, candidates)
+  return outsideHolds.sort((a, b) => (a.closedAt?.getTime() ?? 0) - (b.closedAt?.getTime() ?? 0))
+}
+
+/** The time from which a closed hold counts as a decision on this delivery (see {@link decidedHolds}). */
+async function decisionCutoff(store: DbHandle, workStreamId: string, evidence: Evidence) {
+  const ended = deliveryEndedAt(evidence)
+  if (ended !== undefined) return new Date(ended)
+  const [run] = await store
+    .select({ updatedAt: workStreamFlowRuns.updatedAt })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+  return run?.updatedAt ?? new Date()
+}
+
+/** Thrown inside the completing transaction when a hold closed without an approval since the merge. */
+class MergeDecidedError extends Error {
+  constructor(readonly decided: WorkStreamWaitRow[]) {
+    super('A hold from outside the crew closed without an approval; the delivery participant decides')
+  }
 }
 
 /** Thrown inside the completing transaction when a hold from outside the crew is open. */
@@ -341,7 +564,7 @@ async function sendRefusal(
 export async function isCurrentMergeFinishMessage(message: { metadata: unknown; recipientId: string | null }) {
   const metadata = message.metadata as { workStreamId?: unknown; flowVersion?: unknown; reason?: unknown } | null
   // Owner notices are not crew mail; nothing about them goes stale.
-  if (metadata?.reason !== 'refused') return true
+  if (metadata?.reason !== 'refused' && metadata?.reason !== 'decided') return true
   if (typeof metadata.workStreamId !== 'string' || typeof metadata.flowVersion !== 'number' || !message.recipientId)
     return false
   const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, metadata.workStreamId))
@@ -399,6 +622,13 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
   // A hold from outside is checked before any code-host request: it is the common reason to wait.
   const { outsideHolds } = await classifyMergeWaits(db, workStreamId, await listOpenWaits(db, workStreamId))
   if (outsideHolds.length) return reportHeld(stream, run, outsideHolds)
+  // Only an approved review gate lets the server finish; any other close is the participant's to act on.
+  const cutoff = await decisionCutoff(db, workStreamId, evidence)
+  const decided = await decidedHolds(db, workStreamId, cutoff)
+  if (decided.length) {
+    await clearRetry(workStreamId)
+    return handOver(stream, run, decided)
+  }
   if (await refusalAlreadySent(await mergeRefusalKey(workStreamId, run.version))) return 'refused'
 
   let settled: Awaited<ReturnType<typeof settleCrewWaits>> | undefined
@@ -406,11 +636,18 @@ export async function finishOnVerifiedMerge(workStreamId: string): Promise<Merge
     const { finishFlowOnVerifiedMerge } = await import('./execution')
     await finishFlowOnVerifiedMerge(workStreamId, run.version, async (tx, _locked, waits) => {
       settled = await settleCrewWaits(tx, workStreamId, waits)
+      // A decision may have landed while the code host was asked: it wins over the finish.
+      const late = await decidedHolds(tx, workStreamId, cutoff)
+      if (late.length) throw new MergeDecidedError(late)
     })
   } catch (error) {
     if (error instanceof MergeHeldError) {
       await clearRetry(workStreamId)
       return reportHeld(stream, run, error.holds)
+    }
+    if (error instanceof MergeDecidedError) {
+      await clearRetry(workStreamId)
+      return handOver(stream, run, error.decided)
     }
     const { FINISH_REFUSED, FINISH_UNVERIFIED, FINISH_STACK_HELD } = await import('./execution')
     if (error instanceof WorkflowError && error.code === FINISH_REFUSED) {
@@ -476,13 +713,58 @@ async function reportHeld(
     stream,
     `Merged; held open: work stream ${workStreamRef(stream)}`,
     [
-      `The delivery pull request for work stream ${workStreamRef(stream)} merged, but the stream stays open: it is held by a wait from outside its crew, or by a request a person must settle. Ficus finishes it when the last of these closes:`,
+      `The delivery pull request for work stream ${workStreamRef(stream)} merged, but the stream stays open: it is held by a wait from outside its crew, or by a request a person must settle. When the last of these closes, Ficus finishes it only if every one closed as an approved review; any other close goes to the delivery participant to decide:`,
       ...holds.map(describeWait),
     ].join('\n'),
     `merge-finish-held:${stream.id}:${run.version}:${digest(holds.map((hold) => hold.id).sort())}`,
     'held'
   )
   return 'held'
+}
+
+function describeDecision(wait: WorkStreamWaitRow) {
+  const how =
+    wait.resolution === 'sent_back'
+      ? 'sent back'
+      : wait.resolution === 'answered'
+        ? 'answered'
+        : wait.type === 'question' && wait.resolution === 'cleared'
+          ? 'dismissed or closed'
+          : (wait.resolution ?? 'closed')
+  const note = (wait.resolutionNote ?? '').replace(/\s+/g, ' ').trim()
+  return `${describeWait(wait)}, ${how}${note ? `: ${note.length > 300 ? `${note.slice(0, 299)}…` : note}` : ''}`
+}
+
+/**
+ * Tell the delivery participant (or the squad manager when the flow has none), once per flow version
+ * and set of decided holds, that the delivery merged and a hold closed without an approval, so it
+ * decides whether to finish or start follow-up work. Idempotent across bursts and reconciler passes.
+ */
+async function handOver(
+  stream: typeof workStreams.$inferSelect,
+  run: typeof workStreamFlowRuns.$inferSelect,
+  decided: WorkStreamWaitRow[]
+): Promise<'handed-over'> {
+  const recipientId = await refusalRecipient(run, stream.squadId)
+  if (!recipientId) return 'handed-over'
+  const ref = workStreamRef(stream)
+  await InboxMessage.sendOnce(
+    {
+      recipientId,
+      senderType: 'system',
+      subject: `Delivery merged; your decision: work stream ${ref}`,
+      content: [
+        `The delivery pull request for work stream ${ref} merged. A hold from outside the crew kept the stream open, and it closed without an approval:`,
+        ...decided.map(describeDecision),
+        '',
+        `Ficus does not finish the stream on this. Read the decision and choose: if nothing more is needed, finish with \`ficus workstream finish ${ref} --version ${run.version}\`; if it asks for more work, tell the owner and propose follow-up work rather than finishing silently. Do not rewrite the base branch.`,
+      ].join('\n'),
+      metadata: { source: MERGE_FINISH_SOURCE, reason: 'decided', workStreamId: stream.id, flowVersion: run.version },
+      wakeEligible: true,
+    },
+    `merge-finish-decided:${stream.id}:${run.version}:${digest(decided.map((wait) => wait.id).sort())}`
+  )
+  return 'handed-over'
 }
 
 /** Streams the server might finish now: activated, completion-ready, live and unpaused. */
@@ -530,14 +812,43 @@ export async function reconcileMergeFinishes(ids?: string[], options: { ignoreBa
   }
 }
 
-/** After a hold closed or a dependency finished: try the affected streams at once. */
-export async function finishMergedAfterHoldClosed(workStreamIds: string[]) {
+/** Streams with a finish attempt running in this process, and whether another was asked for meanwhile. */
+const inFlight = new Map<string, { again: boolean; done: Promise<void> }>()
+
+async function finishOnce(workStreamId: string) {
   try {
     // A hold closing is new information, so it does not wait for a backoff.
-    await reconcileMergeFinishes(workStreamIds, { ignoreBackoff: true })
+    await reconcileMergeFinishes([workStreamId], { ignoreBackoff: true })
   } catch (error) {
     log.warn('Server merge finish after a hold closed failed', error)
   }
+}
+
+/**
+ * After a hold closed or a dependency finished: try the affected streams at once. Triggers arrive in
+ * bursts (a closed wait emits several events), so one attempt runs per stream at a time, and a trigger
+ * that lands during it earns exactly one more attempt afterwards.
+ */
+export async function finishMergedAfterHoldClosed(workStreamIds: string[]) {
+  await Promise.all(
+    [...new Set(workStreamIds)].map(async (id) => {
+      const running = inFlight.get(id)
+      if (running) {
+        running.again = true
+        return running.done
+      }
+      const entry = { again: false, done: Promise.resolve() }
+      entry.done = (async () => {
+        do {
+          entry.again = false
+          await finishOnce(id)
+        } while (entry.again)
+        inFlight.delete(id)
+      })()
+      inFlight.set(id, entry)
+      return entry.done
+    })
+  )
 }
 
 /** Streams that wait on a finished stream through a dependency edge. */
@@ -551,22 +862,54 @@ export async function dependentStreamIds(workStreamId: string) {
   return rows.map((row) => row.id)
 }
 
-/** Wire the event triggers: a person responding to a hold, and a dependency finishing. */
+/** Streams whose question wait refers to this question: answering or dismissing it may close a hold. */
+async function questionStreamIds(questionId: string) {
+  const rows = await db
+    .select({ id: workStreamWaits.workStreamId })
+    .from(workStreamWaits)
+    .where(and(eq(workStreamWaits.type, 'question'), eq(workStreamWaits.referenceId, questionId)))
+  return [...new Set(rows.map((row) => row.id))]
+}
+
+/**
+ * Wire the event triggers. Every path that closes a wait on a stream announces it with
+ * `workStream.updated` after its transaction commits (a manual wait, review or typed input resolved,
+ * a question answered, dismissed or re-scoped, a dependency edge removed or satisfied by an edit, a
+ * reopen), so that is the main trigger; it costs one indexed read for a stream that is not
+ * completion-ready. Questions closed without a stream update (an asker that terminated) arrive as
+ * question events. A dependency finishing or being canceled tries the streams that depend on it, and
+ * admission tries a stream whose `ready` dependency it just unlocked.
+ */
 let initialized = false
+const unsubscribes: Array<() => void> = []
 export function initMergeFinishHandlers() {
   if (initialized) return
   initialized = true
-  eventEmitter.on('workStream.responded', ({ workStreamId }) => finishMergedAfterHoldClosed([workStreamId]))
-  eventEmitter.on('workStream.done', async ({ workStreamId }) => {
-    try {
-      await finishMergedAfterHoldClosed(await dependentStreamIds(workStreamId))
-    } catch (error) {
-      log.warn('Server merge finish after a dependency finished failed', error)
-    }
-  })
+  const on = <K extends keyof EventMap>(event: K, handler: (data: EventMap[K]) => void) => {
+    unsubscribes.push(eventEmitter.on(event, handler))
+  }
+  on('workStream.updated', ({ workStreamId }) => finishMergedAfterHoldClosed([workStreamId]))
+  for (const event of ['agent-question.answered', 'agent-question.dismissed'] as const)
+    on(event, async ({ questionId }) => {
+      try {
+        await finishMergedAfterHoldClosed(await questionStreamIds(questionId))
+      } catch (error) {
+        log.warn('Server merge finish after a question closed failed', error)
+      }
+    })
+  for (const event of ['workStream.done', 'workStream.canceled'] as const)
+    on(event, async ({ workStreamId }) => {
+      try {
+        await finishMergedAfterHoldClosed(await dependentStreamIds(workStreamId))
+      } catch (error) {
+        log.warn('Server merge finish after a dependency settled failed', error)
+      }
+    })
 }
 
+/** Removes only the listeners {@link initMergeFinishHandlers} registered. */
 export function resetMergeFinishHandlersForTest() {
+  for (const off of unsubscribes.splice(0)) off()
   initialized = false
 }
 

@@ -443,11 +443,20 @@ async function promoteEligibleWithinTx(
       for (const dep of pending) {
         if (!ready.has(dep)) continue
         const at = new Date()
-        if (await unlockReadyEdge(tx, stream.id, dep, at))
+        if (await unlockReadyEdge(tx, stream.id, dep, at)) {
           stream.dependencyEdges = {
             ...stream.dependencyEdges,
             [dep]: { ...stream.dependencyEdges![dep], readyUnlockedAt: at.toISOString() },
           }
+          // The unlock closed a dependency wait: a merged stream it held open finishes now.
+          afterCommit.push(() => {
+            void import('../workflows/merge-finish')
+              .then(({ finishMergedAfterHoldClosed }) => finishMergedAfterHoldClosed([stream.id]))
+              .catch(() => {
+                // The flow reconciler finishes it on its next pass.
+              })
+          })
+        }
       }
     }
   }
@@ -936,8 +945,11 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
   const { settleArrivalsAndAnnounce } = await import('./arrivals')
   await settleArrivalsAndAnnounce()
   // Nothing automatic runs a parked agent: check it, and raise an alert naming any turn that broke it.
-  const { checkParkedExecutionInvariant } = await import('./parked-crew')
+  const { checkParkedExecutionInvariant, restoreStrandedSetAsideExecutions } = await import('./parked-crew')
   await checkParkedExecutionInvariant()
+  // A turn set aside for a person's chat goes back to the queue when the chat turn ends; this puts back
+  // any whose chat turn ended some other way (orphan settlement, startup recovery).
+  await restoreStrandedSetAsideExecutions()
   try {
     const { reconcileStackedStreams } = await import('./dependency-stacking')
     await reconcileStackedStreams()
