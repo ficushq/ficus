@@ -1,6 +1,6 @@
 {
   "version": "7",
-  "dialect": "postgr0284_execution_started_by_person_chat",
+  "dialect": "postgresql",
   "entries": [
     {
       "idx": 0,

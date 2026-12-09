@@ -321,7 +321,6 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
       workStreamParked = true
       return false
     }
-    await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
     const [agentLifecycle] = await tx
       .select({ status: agents.status, pendingDormancyAt: agents.pendingDormancyAt })
       .from(agents)
@@ -391,6 +390,8 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
             .where(eq(instanceMaintenanceState.id, 'global'))
           if (!maintenance) throw new Error('Instance maintenance singleton is not initialized')
           if (!claimedExecution.runnerClaimToken) throw new Error('Started execution is missing its runner claim token')
+          // The hold check passed under the same locks: a parked crew agent's turn that starts is a person's.
+          await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
           await pickupExecutionLockedHook?.(tx, execution)
           await replaceAdmissionReservationForPickup(tx, {
             executionId: execution.id,

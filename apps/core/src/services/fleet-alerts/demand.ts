@@ -247,7 +247,7 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
         AND (agent.status <> 'dormant' OR execution.wake_eligible)
         AND NOT EXISTS (SELECT 1 FROM paused_agents WHERE id = agent.id)
         -- Pickup holds these for a parked work stream until admission; only a person's chat runs.
-        AND NOT ${heldByParkedStreamSql({ startedByPersonChat: sql`execution.started_by_person_chat`, agentId: sql`agent.id` })}
+        AND NOT ${heldByParkedStreamSql({ id: sql`execution.id`, startedByPersonChat: sql`execution.started_by_person_chat`, agentId: sql`agent.id` })}
 
       UNION ALL
 

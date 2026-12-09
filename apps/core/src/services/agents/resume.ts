@@ -84,7 +84,7 @@ export async function resumeHaltedAgentAuthoritatively(
     if (active) return { outcome: 'stale' as const }
 
     const [previous] = await tx
-      .select({ id: executions.id, status: executions.status })
+      .select({ id: executions.id, status: executions.status, startedByPersonChat: executions.startedByPersonChat })
       .from(executions)
       .where(eq(executions.agentId, agentId))
       .orderBy(desc(executions.startedAt), desc(executions.id))
@@ -121,14 +121,17 @@ export async function resumeHaltedAgentAuthoritatively(
       id: executionId,
       agentId,
       status,
+      // Continuing a person's chat turn that halted is a retry of that turn, as auto-restart is: it keeps
+      // the mark that lets it run on a parked stream.
+      startedByPersonChat: previous?.startedByPersonChat === true,
       maintenanceGeneration: maintenance.effective ? maintenance.generation : null,
       maintenanceQueuedAt: maintenance.effective ? databaseNow : null,
     })
     await createQueuedAdmission(tx, { agentId, executionId, state: status })
-    // Continue resumes step work, so on a parked stream it waits for admission like everything that is not
-    // a person's chat; the caller is told so, and the agent's chat lists the turn as held.
+    // Continuing step work on a parked stream waits for admission like everything that is not a person's
+    // chat; the caller is told so, and the agent's chat lists the turn as held.
     const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
-    const heldWorkStreamId = await parkedFlowStreamForAgent(agentId, tx)
+    const heldWorkStreamId = previous?.startedByPersonChat ? null : await parkedFlowStreamForAgent(agentId, tx)
     return {
       outcome: 'resumed' as const,
       heldWorkStreamId,

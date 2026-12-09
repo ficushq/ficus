@@ -391,18 +391,27 @@ async function heldExecutions(store: DbHandle, workStreamIds: string[], agentId?
     started_at: Date
     message: string | null
     preview: string | null
+    since_admission: boolean
   }>(sql`
     SELECT execution.id, execution.agent_id, binding.work_stream_id, execution.started_at, execution.message,
+      -- What the turn carries arrived after the stream was last admitted (phase 3's once-per-admission
+      -- fence): its creation or the newest message bound to it.
+      GREATEST(execution.started_at, (SELECT max(bound.created_at) FROM messages AS bound
+          WHERE bound.agent_id = execution.agent_id AND bound.pending AND bound.injected_at IS NULL
+            AND bound.metadata->>'executionId' = execution.id::text))
+        > coalesce(stream.last_admitted_at, '-infinity'::timestamptz) AS since_admission,
       (SELECT pending.content FROM messages AS pending
         WHERE pending.agent_id = execution.agent_id AND pending.pending AND pending.injected_at IS NULL
           AND pending.role = 'human' AND pending.metadata->>'executionId' = execution.id::text
         ORDER BY pending.created_at LIMIT 1) AS preview
     FROM executions AS execution
     JOIN workflow_bindings AS binding ON binding.agent_id = execution.agent_id
+    JOIN work_streams AS stream ON stream.id = binding.work_stream_id
     WHERE binding.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
       AND execution.status = 'queued'
       ${agentId ? sql`AND execution.agent_id = ${agentId}::uuid` : sql``}
       AND ${heldByParkedStreamSql({
+        id: sql`execution.id`,
         startedByPersonChat: sql`execution.started_by_person_chat`,
         agentId: sql`execution.agent_id`,
       })}
@@ -614,7 +623,8 @@ export async function streamsWantingCapacity(store: DbHandle, workStreamIds: str
   const wanted = new Set<string>()
   if (!workStreamIds.length) return wanted
   // Held turns that are not inbox mail are released by admission itself, so they never cycle.
-  for (const held of await heldExecutions(store, workStreamIds)) wanted.add(held.work_stream_id)
+  for (const held of await heldExecutions(store, workStreamIds))
+    if (held.since_admission) wanted.add(held.work_stream_id)
   // An arrival asks for capacity once: when the stream is admitted after it arrived, the admission
   // batch offered it. If it could not be delivered (its GitHub proof awaits renewal, its recipient
   // is also held by a paused stream), it waits for the ordinary paths or the next admission instead
