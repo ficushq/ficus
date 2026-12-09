@@ -644,28 +644,41 @@ export async function runSquadAdmissionMaintenance(
     }
 
     const graceMinutes = squad.grace ?? DEFAULT_BLOCKED_GRACE_MINUTES
-    const overdue = await tx
-      .select({ id: workStreams.id })
-      .from(workStreams)
-      .where(
-        and(
-          eq(workStreams.squadId, squadId),
-          eq(workStreams.status, 'active'),
-          // Candidates only; isIdleForGrace decides. A completion-ready flow may rest on its pull
-          // request with no wait at all.
-          sql`(( ${workStreams.pause} IS NOT NULL AND (${workStreams.pause}->>'parkAt')::timestamptz <= clock_timestamp()) OR (${workStreams.pause} IS NULL AND (EXISTS (
+    const graceAgo = sql`clock_timestamp() - make_interval(mins => ${graceMinutes})`
+    const candidates = await tx
+      .select({
+        id: workStreams.id,
+        held: sql<boolean>`(( ${workStreams.pause} IS NOT NULL AND (${workStreams.pause}->>'parkAt')::timestamptz <= clock_timestamp()) OR (${workStreams.pause} IS NULL AND EXISTS (
             SELECT 1 FROM ${workStreamWaits} w
             WHERE w.work_stream_id = ${workStreams.id}
               AND w.closed_at IS NULL
-              AND w.opened_at <= clock_timestamp() - make_interval(mins => ${graceMinutes})
-          ) OR EXISTS (
-            SELECT 1 FROM ${workStreamFlowRuns} r
-            WHERE r.work_stream_id = ${workStreams.id}
-              AND r.activated
-              AND r.state->>'status' = 'completion-ready'
-          ))))`
+              AND w.opened_at <= ${graceAgo}
+          )))`,
+        runUpdatedAt: workStreamFlowRuns.updatedAt,
+        now: sql<Date>`clock_timestamp()`.mapWith((value: string | Date) => new Date(value)),
+      })
+      .from(workStreams)
+      // A completion-ready flow may rest on its pull request with no wait at all. Only one that has
+      // not changed, and was not admitted, within the grace is a candidate: nothing is locked for
+      // a stream that cannot park yet.
+      .leftJoin(
+        workStreamFlowRuns,
+        and(
+          eq(workStreamFlowRuns.workStreamId, workStreams.id),
+          eq(workStreamFlowRuns.activated, true),
+          sql`${workStreamFlowRuns.state}->>'status' = 'completion-ready'`,
+          isNull(workStreams.pause),
+          sql`(${workStreams.lastAdmittedAt} IS NULL OR ${workStreams.lastAdmittedAt} <= ${graceAgo})`
         )
       )
+      .where(and(eq(workStreams.squadId, squadId), eq(workStreams.status, 'active')))
+    // Candidates only; isIdleForGrace decides. The flow run's time has no zone, so it is compared
+    // here as the Date the server wrote, like isIdleForGrace reads it.
+    const overdue = candidates.filter(
+      (row) =>
+        row.held ||
+        (row.runUpdatedAt !== null && row.runUpdatedAt.getTime() <= row.now.getTime() - graceMinutes * 60_000)
+    )
 
     const parkedRows: WorkStreamRow[] = []
     const now = new Date()
@@ -718,15 +731,30 @@ export async function runSquadAdmissionMaintenance(
  * parks here.
  */
 async function isIdleForGrace(tx: DbTransaction, stream: WorkStreamRow, graceMinutes: number): Promise<boolean> {
-  const since =
-    admissionBlockedSince(await admissionBlockingWaits(tx, stream.id)) ?? (await pullRequestRestSince(tx, stream))
+  const waitSince = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
+  const since = waitSince ?? (await pullRequestRestSince(tx, stream))
   if (since == null) return false
+  // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits.
+  const graceStart = async () => {
+    const [clock] = await tx.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`)
+    return clock ? new Date(clock.now).getTime() - graceMinutes * 60_000 : null
+  }
+  // Inside the grace by the stream's own times: no crew lock is taken.
+  const before = await graceStart()
+  if (before == null || Math.max(since, stream.lastAdmittedAt?.getTime() ?? 0) > before) return false
   const crew = new Set(collectWorkStreamAgentIds(stream))
   const bindings = await tx
     .select({ agentId: workflowBindings.agentId })
     .from(workflowBindings)
     .where(eq(workflowBindings.workStreamId, stream.id))
   for (const binding of bindings) crew.add(binding.agentId)
+  // A delivery turn that failed needs attention, which only an admitted stream shows
+  // (`execution_failed`): a stream resting on its pull request keeps its capacity until a newer
+  // turn settles it.
+  if (waitSince == null && crew.size) {
+    const { loadSurfacedFailures } = await import('./derived-state')
+    if ((await loadSurfacedFailures([...crew], tx)).size) return false
+  }
   // The same queue locks manual parking takes: no execution can be created for the crew between
   // this check and the status write.
   await lockDemotionAgents(tx, [...crew])
@@ -744,11 +772,10 @@ async function isIdleForGrace(tx: DbTransaction, stream: WorkStreamRow, graceMin
       .where(inArray(executions.agentId, [...crew]))
     lastTurnEnded = ended?.at ? new Date(ended.at).getTime() : null
   }
-  // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits above.
-  const [clock] = await tx.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`)
-  if (!clock) return false
+  const after = await graceStart()
+  if (after == null) return false
   const idleSince = Math.max(since, stream.lastAdmittedAt?.getTime() ?? 0, lastTurnEnded ?? 0)
-  return idleSince <= new Date(clock.now).getTime() - graceMinutes * 60_000
+  return idleSince <= after
 }
 
 /**
@@ -902,7 +929,22 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
     .from(workStreams)
     .innerJoin(workStreamWaits, eq(workStreamWaits.workStreamId, workStreams.id))
     .where(and(eq(workStreams.status, 'active'), isNull(workStreamWaits.closedAt)))
-  const squadIds = [...new Set([...queuedSquads, ...waitingActiveSquads].map((r) => r.squadId))]
+  // An admitted stream may rest on its pull request with no wait; idle parking must visit it too.
+  const completionReadySquads = await db
+    .selectDistinct({ squadId: workStreams.squadId })
+    .from(workStreams)
+    .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workStreams.id))
+    .where(
+      and(
+        eq(workStreams.status, 'active'),
+        isNull(workStreams.pause),
+        eq(workStreamFlowRuns.activated, true),
+        sql`${workStreamFlowRuns.state}->>'status' = 'completion-ready'`
+      )
+    )
+  const squadIds = [
+    ...new Set([...queuedSquads, ...waitingActiveSquads, ...completionReadySquads].map((r) => r.squadId)),
+  ]
   for (const squadId of squadIds) {
     try {
       await runSquadAdmissionMaintenance(squadId)

@@ -198,6 +198,24 @@ export async function notifyFlowWaitResolution(
         `flow-wait:${wait.id}:${attempt.id}`
       )
     }
+    // At completion-ready no attempt runs; the delivery participant still owns the stream. Without
+    // this, a wait cleared on a stream parked while it rests on its pull request would leave it
+    // waiting on someone after that someone acted: the notice is an arrival that asks for capacity.
+    const delivery = completionDeliveryOwner(run)
+    if (!delivery || delivery.agentId === actorAgentId) continue
+    if (wait.flowAttemptId != null && wait.flowAttemptId !== delivery.attemptId) continue
+    await InboxMessage.sendOnce(
+      {
+        recipientType: 'agent',
+        recipientId: delivery.agentId,
+        senderType: 'system',
+        subject: 'Input resolved for delivery',
+        content: `Work stream ${workStreamId}, delivery (step ${delivery.stepId}, attempt ${delivery.attemptId})\nWait resolved: ${wait.message ?? 'Requested input'}\n\n${wait.resolutionNote ?? 'The blocker was cleared.'}`,
+        deliveryMode: 'steer',
+        metadata: { source: 'workflow-wait-resolution', workStreamId, attemptId: delivery.attemptId, delivery: true },
+      },
+      `flow-wait:${wait.id}:${delivery.attemptId}`
+    )
   }
   return true
 }
@@ -287,6 +305,8 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
     readmission?: boolean
     /** An answer to a question asked from this attempt (see isCurrentQuestionAttempt). */
     answer?: boolean
+    /** Addressed to the delivery participant at completion-ready (see isCurrentQuestionAttempt). */
+    delivery?: boolean
   }> = []
   for (const row of rows) {
     const metadata = row.metadata as {
@@ -296,6 +316,7 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
       questionId?: string
       recoveryId?: string
       workStreamReadmission?: boolean
+      delivery?: boolean
     } | null
     if (
       (metadata?.source === 'workflow' || metadata?.source === 'workflow-wait-resolution') &&
@@ -307,6 +328,8 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
         attemptId: metadata.attemptId,
         assignment: metadata.source === 'workflow' || Boolean(metadata.recoveryId),
         ...(metadata.workStreamReadmission ? { readmission: true } : {}),
+        // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
+        ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
       })
     if (metadata?.source === 'agent-question-answer' && metadata.questionId) {
       // The attempt recorded on the question when it was asked; older rows fall back to the asking
@@ -461,7 +484,7 @@ export async function lockFlowInboxDelivery(store: DbTx, agentId: string, messag
     }
   }
   for (const target of targets) {
-    const current = target.answer ? isCurrentQuestionAttempt : isCurrentWaitAttempt
+    const current = target.answer || target.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt
     if (!(await current(store, target.workStreamId, target.attemptId, agentId)))
       throw target.answer ? await supersededAnswerError(store, target.workStreamId) : new FlowWaitSupersededError()
     if (target.assignment && (await waitsForAttempt(store, target.workStreamId, target.attemptId)).length)

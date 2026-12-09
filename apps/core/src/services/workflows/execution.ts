@@ -1834,6 +1834,7 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
     attemptId?: number
     integrationDeliveryId?: string
     workStreamReadmission?: boolean
+    delivery?: boolean
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
@@ -1884,7 +1885,13 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
       !!metadata.workStreamId &&
       !!metadata.attemptId &&
       !!message.recipientId &&
-      isCurrentWaitAttempt(db, metadata.workStreamId, metadata.attemptId, message.recipientId)
+      // A resolution for the delivery participant stays current while it still owns delivery.
+      (metadata.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt)(
+        db,
+        metadata.workStreamId,
+        metadata.attemptId,
+        message.recipientId
+      )
     )
   if (metadata?.source !== 'workflow') return true
   if (metadata.workStreamReadmission && message.recipientId) {

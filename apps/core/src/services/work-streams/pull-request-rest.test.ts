@@ -12,14 +12,15 @@ import {
   workflowBindings,
   workStreamFlowRuns,
   workStreams,
+  workStreamWaits,
 } from '../../db'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
 import * as githubApi from '../github/api-client'
 import * as githubConnection from '../integrations/github/resolve-connection'
-import { advanceFlow, attachFlow, dispatchFlow, getFlow } from '../workflows/execution'
+import { advanceFlow, attachFlow, dispatchFlow, getFlow, isCurrentFlowMessage } from '../workflows/execution'
 import { finishOnVerifiedMerge } from '../workflows/merge-finish'
-import { promoteEligibleQueuedStreams, runSquadAdmissionMaintenance } from './admission'
+import { promoteEligibleQueuedStreams, runAdmissionReconcilerOnce, runSquadAdmissionMaintenance } from './admission'
 import { recordInboxArrival } from './arrivals'
 import { computeWorkStreamCapacity } from './capacity'
 import { deliverStackNoticesForDependency, reconcileStackedStreams, recordDependencyHead } from './dependency-stacking'
@@ -411,6 +412,58 @@ describe('a stream stacked on another that parks while it waits for its pull req
     await recordDependencyHead(dependencyId, 'b'.repeat(40))
     await reconcileStackedStreams()
     expect(await notices(id, 'dependency_head_changed')).toHaveLength(0)
+    expect(await statusOf(id)).toBe('queued')
+  })
+})
+
+describe('review fixes', () => {
+  test('the admission reconciler parks a resting stream in a squad with nothing queued and no wait', async () => {
+    const id = await waitingForPullRequest()
+    await runAdmissionReconcilerOnce()
+    expect(await statusOf(id)).toBe('queued')
+  })
+
+  test('a wait cleared on a parked resting stream tells its delivery agent and admits it', async () => {
+    const id = await waitingForPullRequest()
+    await (await WorkStream.mustFind(id)).block({ message: 'Hold the merge' })
+    await db
+      .update(workStreamWaits)
+      .set({ openedAt: minutesAgo(GRACE + 1) })
+      .where(eq(workStreamWaits.workStreamId, id))
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('queued')
+
+    await (await WorkStream.mustFind(id)).unblock({ note: 'Go ahead' })
+    const resolved = await db
+      .select()
+      .from(inbox)
+      .where(
+        and(
+          eq(inbox.recipientId, await deliveryAgent(id)),
+          sql`${inbox.metadata}->>'source' = 'workflow-wait-resolution'`
+        )
+      )
+    expect(resolved).toHaveLength(1)
+    // Closing the wait asks for admission at once; with capacity free the notice admits it.
+    await promoteEligibleQueuedStreams(squadId)
+    expect(await statusOf(id)).toBe('active')
+    // Delivered on the admitted stream, the resolution is still current for the delivery agent.
+    expect(await isCurrentFlowMessage(resolved[0]!)).toBe(true)
+  })
+
+  test("a delivery agent's failed turn keeps the stream admitted, where the failure shows, until a newer turn", async () => {
+    const id = await waitingForPullRequest()
+    const agentId = await deliveryAgent(id)
+    await db
+      .insert(executions)
+      .values({ agentId, status: 'failed', failureReason: 'Turn died', endedAt: minutesAgo(GRACE + 1) })
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('active')
+    const { computeDerivedStates } = await import('./derived-state')
+    expect((await computeDerivedStates([await WorkStream.mustFind(id)])).get(id)?.derivedState).toBe('execution_failed')
+
+    await db.insert(executions).values({ agentId, status: 'completed', endedAt: minutesAgo(GRACE) })
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
     expect(await statusOf(id)).toBe('queued')
   })
 })
