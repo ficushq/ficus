@@ -33,7 +33,7 @@ import {
   type TestAgentToken,
   type TestUser,
 } from '../test-utils/rbac'
-import { attachFlow, getFlow } from '../services/workflows/execution'
+import { attachFlow, getFlow, PARKED_AGENT_STEP_REFUSAL } from '../services/workflows/execution'
 import { getSettingsStore } from '../services/settings'
 import { listOpenWaits } from '../services/work-streams/waits'
 import { parkWorkStream, runSquadAdmissionMaintenance } from '../services/work-streams/admission'
@@ -349,7 +349,7 @@ test('amend stays refused on a paused stream, including one parked by a pause', 
   expect((await getFlow(streamId))!.state.attempts[0]!.resultRevision ?? 1).toBe(1)
 })
 
-test('advancing a running agent step on queued work is still refused', async () => {
+test('the agent of a running step on parked (queued) work is told it is waiting for a slot', async () => {
   await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, streamId))
   const response = await advance(bound.token, {
     action: 'complete',
@@ -360,7 +360,9 @@ test('advancing a running agent step on queued work is still refused', async () 
     decisionBrief: brief,
   })
   expect(response.status).toBe(409)
-  expect((await response.json()).error).toBe('Resume queued work before advancing its active step')
+  const { error } = await response.json()
+  expect(error).toBe(PARKED_AGENT_STEP_REFUSAL)
+  expect(error).not.toMatch(/resume (queued|parked|before)/i)
   expect((await getFlow(streamId))!.state.attempts).toHaveLength(1)
 })
 

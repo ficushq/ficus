@@ -552,7 +552,7 @@ describe('flow lifecycle and authority', () => {
       expect(await bindings(stream.id)).toHaveLength(0)
       expect(await messages(stream.id)).toHaveLength(0)
       expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, squadId))).toEqual(before)
-      await expect(advance(stream.id, 'completed')).rejects.toThrow('Resume queued work')
+      await expect(advance(stream.id, 'completed')).rejects.toThrow('waiting for a slot')
     } finally {
       await db.update(squads).set({ metadata: {}, maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
     }
@@ -3331,8 +3331,9 @@ test('queued live revision receipts retain unbound identities after admission an
       outcomes: { ...step.outcomes, waived: { next: 'review' } },
     },
   ])
-  expect(await bindings(id)).toHaveLength(0)
-  await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+  // A revision on parked work asks for admission at once, and this squad has a free slot. The receipt
+  // still records the identity as unbound: it was decided before admission dispatched the attempt.
+  expect((await WorkStream.mustFind(id)).status).toBe('active')
   await ensureFlowDispatch(id)
   const admitted = (await getFlow(id))!
   expect(admitted.attemptAgents['1']).toBeString()
