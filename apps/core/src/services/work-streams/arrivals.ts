@@ -379,12 +379,12 @@ export async function pendingArrivalCounts(store: DbHandle, workStreamIds: strin
 /**
  * Turns pickup holds for a parked stream that are not inbox mail (a schedule prompt, a monitor notice,
  * another agent's direct message, a continuation nudge) have no ledger row: the held queued execution
- * is the referent. They count as pending updates, ask for capacity on their own (no wait holds a direct
+ * is the referent (queued, or set aside while a person's chat runs). They count as pending updates, ask for capacity on their own (no wait holds a direct
  * turn on an admitted stream either) and are listed in the agent's held-messages line.
  */
 async function heldExecutions(store: DbHandle, workStreamIds: string[], agentId?: string) {
   if (!workStreamIds.length) return []
-  const { heldByParkedStreamSql } = await import('./parked-crew')
+  const { boundToParkedFlowSql, heldByParkedStreamSql } = await import('./parked-crew')
   const rows = await store.execute<{
     id: string
     agent_id: string
@@ -409,13 +409,16 @@ async function heldExecutions(store: DbHandle, workStreamIds: string[], agentId?
     JOIN workflow_bindings AS binding ON binding.agent_id = execution.agent_id
     JOIN work_streams AS stream ON stream.id = binding.work_stream_id
     WHERE binding.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
-      AND execution.status = 'queued'
       ${agentId ? sql`AND execution.agent_id = ${agentId}::uuid` : sql``}
-      AND ${heldByParkedStreamSql({
-        id: sql`execution.id`,
-        startedByPersonChat: sql`execution.started_by_person_chat`,
-        agentId: sql`execution.agent_id`,
-      })}
+      AND (
+        (execution.status = 'queued' AND ${heldByParkedStreamSql({
+          id: sql`execution.id`,
+          startedByPersonChat: sql`execution.started_by_person_chat`,
+          agentId: sql`execution.agent_id`,
+        })})
+        -- A held turn set aside while a person's chat runs is still held work that asks for capacity.
+        OR (execution.status = 'set-aside' AND ${boundToParkedFlowSql(sql`execution.agent_id`)})
+      )
     ORDER BY execution.started_at, execution.id`)
   return [...rows]
 }

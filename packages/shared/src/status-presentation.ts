@@ -316,6 +316,7 @@ export const EXECUTION_STATUS_ROLE = {
   stopped: 'neutral',
   completed: 'success',
   failed: 'danger',
+  'set-aside': 'queue',
 } as const satisfies Record<ExecutionStatus, StatusRole>
 
 export const SUBAGENT_STATUS_ROLE = {

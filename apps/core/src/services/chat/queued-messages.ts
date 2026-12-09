@@ -41,7 +41,8 @@ async function activeOpening(tx: typeof db | DbTx, agentId: string, executionId:
     .from(executions)
     .where(and(eq(executions.id, executionId), eq(executions.agentId, agentId)))
   if (!execution) return { active: false }
-  const active = isActiveExecutionStatus(execution.status)
+  // A turn set aside for a person's chat is still to run: its opening message is not queued input.
+  const active = isActiveExecutionStatus(execution.status) || execution.status === 'set-aside'
   const hasMessage = execution.message != null
   if (!active && !hasMessage) return { active, hasMessage }
   const [first] = await tx

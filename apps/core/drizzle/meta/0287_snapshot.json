@@ -1,6 +1,6 @@
 {
-  "id": "0e831c2e-a4ae-439d-9a41-e87b1d522faf",
-  "prevId": "7291d224-8662-4c6a-8cff-66d92743c5fd",
+  "id": "3a8819f0-31c1-4487-a108-b2de31e97bad",
+  "prevId": "f46fcb12-7be4-4929-bd1d-cdeddd718944",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -804,28 +804,6 @@
           "isUnique": false,
           "where": "\"agent_questions\".\"answer_delivery_status\" IN ('pending', 'delivering')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_agent_questions_squad_decided": {
-          "name": "idx_agent_questions_squad_decided",
-          "columns": [
-            {
-              "expression": "squad_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "COALESCE(\"answered_at\", \"dismissed_at\" AT TIME ZONE 'UTC')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"agent_questions\".\"answered_by_user_id\" IS NOT NULL OR \"agent_questions\".\"dismissed_by_user_id\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -26216,7 +26194,8 @@
         "stopping",
         "stopped",
         "completed",
-        "failed"
+        "failed",
+        "set-aside"
       ]
     },
     "public.image_status": {

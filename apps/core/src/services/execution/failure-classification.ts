@@ -178,7 +178,8 @@ export type ExecutionOutcome =
 
 export function executionOutcomeOf(row: ExecutionOutcomeRow): ExecutionOutcome {
   const { status, failureClass, failureReason } = row
-  if (isActiveExecutionStatus(status)) return { kind: 'running' }
+  // A turn set aside for a person's chat has not run yet; it is queued again when the chat ends.
+  if (isActiveExecutionStatus(status) || status === 'set-aside') return { kind: 'running' }
   if (status === 'completed') return { kind: 'completed' }
   if (status === 'stopped') return { kind: 'voluntary_stop' }
   // status === 'failed'

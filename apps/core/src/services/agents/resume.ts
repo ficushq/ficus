@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, executions } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
@@ -76,19 +76,38 @@ export async function resumeHaltedAgentAuthoritatively(
       return { outcome: 'forbidden' as const }
     }
 
-    const [active] = await tx
-      .select({ id: executions.id })
-      .from(executions)
-      .where(and(eq(executions.agentId, agentId), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
-      .limit(1)
-    if (active) return { outcome: 'stale' as const }
-
     const [previous] = await tx
       .select({ id: executions.id, status: executions.status, startedByPersonChat: executions.startedByPersonChat })
       .from(executions)
       .where(eq(executions.agentId, agentId))
       .orderBy(desc(executions.startedAt), desc(executions.id))
       .limit(1)
+    // On a parked stream the agent may already have a turn held for admission: one pickup holds, or one
+    // set aside while a person's chat ran. That turn resumes the step when the stream is admitted, so
+    // Continue clears the halt and reports it as held rather than starting a second turn. Continuing a
+    // person's chat turn that halted is a retry of that turn instead: it runs now, as its own turn, and
+    // a queued held turn is set aside for it as for any person's chat.
+    const { parkedFlowStreamForAgent, setAsideCandidateSql, setAsideHeldExecution } =
+      await import('../work-streams/parked-crew')
+    const [heldTurn] = await tx
+      .select({ id: executions.id, status: executions.status })
+      .from(executions)
+      .where(
+        and(eq(executions.agentId, agentId), sql`(${executions.status} = 'set-aside' OR ${setAsideCandidateSql()})`)
+      )
+      .limit(1)
+    const [active] = await tx
+      .select({ id: executions.id })
+      .from(executions)
+      .where(and(eq(executions.agentId, agentId), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
+      .limit(1)
+    if (active && !heldTurn) return { outcome: 'stale' as const }
+    const personRetry = previous?.startedByPersonChat === true && previous.id !== heldTurn?.id
+    if (personRetry && active) {
+      // Only a queued held turn may be in the way; it is set aside, unchanged, for the person's retry.
+      if (active.id !== heldTurn?.id || !(await setAsideHeldExecution(tx, agentId, active)))
+        return { outcome: 'stale' as const }
+    }
     if (previous?.status === 'failed') {
       await tx
         .update(executions)
@@ -110,6 +129,18 @@ export async function resumeHaltedAgentAuthoritatively(
       })
       .where(eq(agents.id, agentId))
 
+    if (heldTurn && !personRetry) {
+      const heldWorkStreamId = await parkedFlowStreamForAgent(agentId, tx)
+      return {
+        outcome: 'resumed' as const,
+        heldWorkStreamId,
+        executionId: null,
+        executionStatus: null,
+        previousExecutionId: previous?.status === 'failed' ? previous.id : null,
+        squadId: target.squadId,
+      }
+    }
+
     const executionId = randomUUID()
     const status = maintenance.effective ? ('waiting-maintenance' as const) : ('queued' as const)
     const { executionFlowContext } = await import('../workflows/usage')
@@ -130,7 +161,6 @@ export async function resumeHaltedAgentAuthoritatively(
     await createQueuedAdmission(tx, { agentId, executionId, state: status })
     // Continuing step work on a parked stream waits for admission like everything that is not a person's
     // chat; the caller is told so, and the agent's chat lists the turn as held.
-    const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
     const heldWorkStreamId = previous?.startedByPersonChat ? null : await parkedFlowStreamForAgent(agentId, tx)
     return {
       outcome: 'resumed' as const,
@@ -162,9 +192,11 @@ export async function resumeHaltedAgentAuthoritatively(
         status: 'completed',
       })
     }
-    const payload = { executionId: result.executionId, agentId, status: result.executionStatus }
-    eventEmitter.emit('execution.created', payload)
-    if (result.executionStatus === 'queued') eventEmitter.emit('execution.queued', payload)
+    if (result.executionId && result.executionStatus) {
+      const payload = { executionId: result.executionId, agentId, status: result.executionStatus }
+      eventEmitter.emit('execution.created', payload)
+      if (result.executionStatus === 'queued') eventEmitter.emit('execution.queued', payload)
+    }
   }
   return result.outcome === 'resumed' && result.heldWorkStreamId ? 'resumed-held' : result.outcome
 }

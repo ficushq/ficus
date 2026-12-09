@@ -22,4 +22,5 @@ export const executionStatusIcons: Record<ExecutionStatus, string> = {
   stopping: '⊘',
   stopped: '⊘',
   failed: '✗',
+  'set-aside': '○',
 }

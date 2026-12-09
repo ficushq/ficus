@@ -2007,15 +2007,22 @@
     {
       "idx": 286,
       "version": "7",
-      "when": 1796850094513,
-      "tag": "0286_squad_person_summaries",
+      "when": 1796842822967,
+      "tag": "0286_execution_status_set_aside",
       "breakpoints": true
     },
     {
       "idx": 287,
       "version": "7",
-      "when": 1796850103428,
-      "tag": "0287_agent_questions_squad_decided_index",
+      "when": 1796850244010,
+      "tag": "0287_squad_person_summaries",
+      "breakpoints": true
+    },
+    {
+      "idx": 288,
+      "version": "7",
+      "when": 1796850254434,
+      "tag": "0288_agent_questions_squad_decided_index",
       "breakpoints": true
     }
   ]
