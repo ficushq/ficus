@@ -1,6 +1,6 @@
 {
-  "id": "cb1c3440-72eb-41d2-894c-0190ac3b855f",
-  "prevId": "4c45097e-2f4b-44c3-a2ea-599997d26a50",
+  "id": "97c028fe-247e-4f0c-8e71-8bd3a28aee4f",
+  "prevId": "d3da68e4-0454-4f06-8321-98e82b9ade1a",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -23456,19 +23456,6 @@
         }
       },
       "foreignKeys": {
-        "work_stream_arrivals_work_stream_id_work_streams_id_fk": {
-          "name": "work_stream_arrivals_work_stream_id_work_streams_id_fk",
-          "tableFrom": "work_stream_arrivals",
-          "tableTo": "work_streams",
-          "columnsFrom": [
-            "work_stream_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
         "work_stream_arrivals_inbox_message_id_inbox_id_fk": {
           "name": "work_stream_arrivals_inbox_message_id_inbox_id_fk",
           "tableFrom": "work_stream_arrivals",
