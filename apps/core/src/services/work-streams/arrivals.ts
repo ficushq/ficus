@@ -55,6 +55,13 @@ export interface ArrivalsChanged {
 const LIVE_STATUSES = ['active', 'queued'] as const
 const isUuid = (value: unknown): value is string => typeof value === 'string' && z.uuid().safeParse(value).success
 
+/** Inbox metadata can come from a caller; only a value the int4 column holds is recorded. */
+export function attemptIdOf(value: unknown): number | null {
+  return Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= 2_147_483_647
+    ? (value as number)
+    : null
+}
+
 /** Sources whose inbox rows are not arrivals in their own right. */
 const NOT_ARRIVALS = new Set([
   // The acceptance copy of an integration delivery: the delivery is the arrival.
@@ -160,7 +167,7 @@ export async function recordInboxArrival(store: DbHandle, row: InboxArrivalInput
       ...classified,
       inboxMessageId: row.id,
       recipientAgentId: row.recipientId,
-      attemptId: typeof metadata.attemptId === 'number' ? metadata.attemptId : null,
+      attemptId: attemptIdOf(metadata.attemptId),
       questionId: isUuid(metadata.questionId) ? metadata.questionId : null,
     })
     .onConflictDoNothing()
@@ -247,12 +254,15 @@ export async function recordPersonDecisionArrival(
     .onConflictDoNothing()
 }
 
-/** Tell watchers the ledger changed. Content-free; never throws. */
+/**
+ * Tell watchers the ledger changed, on its own `workStreamArrivals` topic: clients that predate it never
+ * subscribe, so an agent message never makes them refetch. Content-free; never throws.
+ */
 export function emitArrivalsChanged(changes: Array<ArrivalsChanged | null | undefined>): void {
   for (const change of changes) {
     if (!change) continue
     try {
-      eventEmitter.emit('workStream.arrivalsChanged', change)
+      eventEmitter.emit('workStreamArrivals.changed', change)
     } catch (error) {
       log.warn(`Could not announce arrivals for work stream ${change.workStreamId}`, error)
     }
@@ -286,6 +296,11 @@ export async function settleArrivals(
   workStreamIds?: string[]
 ): Promise<Array<{ workStreamId: string; recipientAgentId: string | null }>> {
   if (workStreamIds && workStreamIds.length === 0) return []
+  // The ledger has no foreign key to work_streams (see schema.ts): rows of a deleted stream go here.
+  if (!workStreamIds)
+    await store.execute(
+      sql`DELETE FROM work_stream_arrivals a WHERE NOT EXISTS (SELECT 1 FROM work_streams s WHERE s.id = a.work_stream_id)`
+    )
   const scope = workStreamIds
     ? sql`AND a.work_stream_id IN (${sql.join(
         workStreamIds.map((id) => sql`${id}::uuid`),

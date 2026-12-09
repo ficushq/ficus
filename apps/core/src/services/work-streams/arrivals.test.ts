@@ -3,7 +3,7 @@
 // lists what is recorded for it while its stream is parked. Nothing here changes who runs.
 import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { eq, inArray, like } from 'drizzle-orm'
+import { eq, inArray, like, sql } from 'drizzle-orm'
 import { workflowDefinitionSchema, type WorkflowDefinition } from '@ficus/shared'
 import {
   db,
@@ -22,6 +22,7 @@ import { InboxMessage } from '../../entities/InboxMessage'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { attachFlow, dispatchFlow, ensureFlowDispatch, getFlow } from '../workflows/execution'
 import {
+  attemptIdOf,
   awaitingCapacityForAgent,
   classifyInboxArrival,
   codeHostEventWantsCapacity,
@@ -113,7 +114,7 @@ async function parkedStream() {
 
 function captureArrivalEvents() {
   const seen: Array<{ workStreamId: string; agentIds: string[] }> = []
-  const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+  const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
     seen.push({ workStreamId: data.workStreamId, agentIds: data.agentIds })
   })
   return { seen, off }
@@ -389,4 +390,110 @@ test('an inbox CI notice for a successful run asks for no capacity; a failed one
   expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(false)
   await db.update(workStreamWaits).set({ closedAt: new Date() }).where(eq(workStreamWaits.id, wait.id))
   expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(true)
+})
+
+test('an inbox attemptId the int4 column cannot hold is ignored, never failing the send', () => {
+  expect(attemptIdOf(3)).toBe(3)
+  for (const value of [1.5, 0, -2, 2_147_483_648, Number.MAX_SAFE_INTEGER + 2, '3', null, undefined])
+    expect(attemptIdOf(value)).toBeNull()
+})
+
+test('an idempotent resend records no second arrival and announces nothing', async () => {
+  const { id, agentId } = await parkedStream()
+  const events = captureArrivalEvents()
+  try {
+    const send = () =>
+      InboxMessage.sendOnce(
+        {
+          recipientId: agentId,
+          senderType: 'system',
+          subject: 'Note',
+          content: 'Once.',
+          metadata: { source: 'work-stream-observer', workStreamId: id, attemptId: 1.5 },
+        },
+        `test-resend:${id}`
+      )
+    const first = await send()
+    const second = await send()
+    expect([first.created, second.created]).toEqual([true, false])
+    const rows = await db
+      .select()
+      .from(workStreamArrivals)
+      .where(eq(workStreamArrivals.inboxMessageId, first.message.id))
+    expect(rows.map((row) => row.attemptId)).toEqual([null])
+    expect(events.seen.filter((event) => event.workStreamId === id)).toHaveLength(1)
+  } finally {
+    events.off()
+  }
+})
+
+test('recording an arrival never waits on its stream row, so sends keep the stream-before-agent lock order', async () => {
+  // pauseWorkStream, CI notices and inbox acceptance lock the stream row, then the agent's queue lock.
+  // A send takes the agent's queue lock first: if recording its arrival then touched the stream row
+  // (as a foreign key check would), a send and a pause could deadlock. Hold the stream row as pause
+  // does and require both send paths to finish without waiting on it.
+  const { id, agentId } = await parkedStream()
+  let locked!: () => void
+  let release!: () => void
+  const holding = new Promise<void>((resolve) => (locked = resolve))
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const holder = db.transaction(async (tx) => {
+    await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
+    locked()
+    await gate
+  })
+  await holding
+  /** Run one send while the stream row is held; true when it finished without any lock waiting. */
+  const finishesWithoutWaiting = async (send: () => Promise<unknown>) => {
+    let settled = false
+    const running = send().finally(() => (settled = true))
+    // A readiness boundary, not a sleep: stop as soon as the send finishes or any lock waits.
+    const deadline = Date.now() + 15_000
+    while (!settled && Date.now() < deadline) {
+      const [waiting] = await db.execute<{ n: number }>(
+        sql`SELECT count(*)::int AS n FROM pg_locks WHERE NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`
+      )
+      if (Number(waiting?.n) > 0) return { ok: false, running }
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    return { ok: settled, running }
+  }
+  const outcomes: boolean[] = []
+  const pending: Promise<unknown>[] = []
+  try {
+    for (const send of [
+      () =>
+        InboxMessage.sendOnce(
+          { recipientId: agentId, senderType: 'system', subject: 'Note', content: 'During a pause.', metadata: {} },
+          `test-lock-order:${id}`
+        ),
+      () =>
+        db.transaction(async (tx) => {
+          const { acquireAgentQueueLock } = await import('../execution/agent-admission')
+          await acquireAgentQueueLock(tx, agentId)
+          await InboxMessage.persistSystemAgentOnceInTransaction(
+            tx,
+            { recipientId: agentId, content: 'System notice.', metadata: { workStreamId: id }, wakeEligible: false },
+            `test-lock-order-system:${id}`,
+            []
+          )
+        }),
+    ]) {
+      const { ok, running } = await finishesWithoutWaiting(send)
+      outcomes.push(ok)
+      pending.push(running)
+      if (!ok) break
+    }
+  } finally {
+    release()
+    await holder
+    await Promise.allSettled(pending)
+  }
+  expect(outcomes).toEqual([true, true])
+  // Both were recorded (the inbox handler may already have delivered the first, settling it).
+  const recorded = await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.workStreamId, id))
+  expect(recorded.filter((row) => row.kind === 'message').map((row) => row.recipientAgentId)).toEqual([
+    agentId,
+    agentId,
+  ])
 })

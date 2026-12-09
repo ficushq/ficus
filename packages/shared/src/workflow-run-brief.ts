@@ -42,6 +42,15 @@ interface WorkflowBriefReviewBase {
   ready: boolean
 }
 
+/** What asking for changes on a finished flow needs, beside the feedback. */
+interface WorkflowBriefReworkTarget {
+  /**
+   * The attempt to name in the `rework` command (`workflowReworkAttempt`): the delivery agent's
+   * latest completed one. Null when there is none, so changes cannot be requested this way.
+   */
+  reworkAttemptId: number | null
+}
+
 /** A human approval step, or a decision step waiting for a person. */
 export interface WorkflowBriefGateReview extends WorkflowBriefReviewBase {
   kind: 'gate'
@@ -55,12 +64,12 @@ export interface WorkflowBriefGateReview extends WorkflowBriefReviewBase {
 }
 
 /** The final approval of a review-approval flow. */
-export interface WorkflowBriefDeliveryReview extends WorkflowBriefReviewBase {
+export interface WorkflowBriefDeliveryReview extends WorkflowBriefReviewBase, WorkflowBriefReworkTarget {
   kind: 'delivery'
 }
 
 /** The review before a local merge; approving names `headCommit`. */
-export interface WorkflowBriefMergeReview extends WorkflowBriefReviewBase {
+export interface WorkflowBriefMergeReview extends WorkflowBriefReviewBase, WorkflowBriefReworkTarget {
   kind: 'merge'
   headCommit: string | null
   baseBranch: string | null

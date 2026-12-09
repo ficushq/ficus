@@ -1541,7 +1541,7 @@ test('a code-host event on a parked stream is recorded in the arrivals ledger, h
     const { awaitingCapacityForAgent } = await import('../../work-streams/arrivals')
     const seen: string[][] = []
     const { eventEmitter } = await import('../../../lib/infra/event-emitter')
-    const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+    const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
       if (data.workStreamId === id) seen.push(data.agentIds)
     })
     try {

@@ -1698,7 +1698,7 @@ describe('held messages on a parked stream', () => {
     // closes the question. Both arrive as realtime frames; nothing reloads the chat.
     held = { workStreamId: 'ws-parked', capacity, items: [answerItem] }
     _openQuestions = []
-    await frame('workstreams', 'workStream.arrivalsChanged', {
+    await frame('workStreamArrivals', 'workStreamArrivals.changed', {
       workStreamId: 'ws-parked',
       squadId: 's1',
       agentIds: ['parked-1'],
@@ -1716,7 +1716,7 @@ describe('held messages on a parked stream', () => {
 
     // A failed CI run on the parked stream joins it as its own entry, live.
     held = { workStreamId: 'ws-parked', capacity: { ...capacity, pendingCount: 2 }, items: [answerItem, eventItem] }
-    await frame('workstreams', 'workStream.arrivalsChanged', {
+    await frame('workStreamArrivals', 'workStreamArrivals.changed', {
       workStreamId: 'ws-parked',
       squadId: 's1',
       agentIds: ['parked-1'],
