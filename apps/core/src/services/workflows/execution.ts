@@ -454,8 +454,9 @@ async function dispatchFlowAttempt(
         // there, so the agent's own overrides stay free for a person to set.
         modelOverride: null,
         metadata: {
-          // The same generated name every other agent gets (Agent.create): unused in the squad until the
-          // name pool runs out, then reused. Display shows the agent's purpose once it sets one.
+          // The same generated name every other agent gets (Agent.create): not held by any of the squad's
+          // non-terminated agents until the name pool runs out, then the least-held name is shared.
+          // Display shows the agent's purpose once it sets one.
           name: generateAgentName(await takenNamesInSquad(stream.squadId, tx)),
           resourceGeneration: crypto.randomUUID(),
         },
