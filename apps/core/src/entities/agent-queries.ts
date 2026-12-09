@@ -301,9 +301,12 @@ export const agentSelectColumns = Object.freeze({
   lastMessagePreview: agents.lastMessagePreview,
 })
 
-/** Names held by a squad's non-terminated agents. See Agent.takenNamesInSquad. */
-export async function takenNamesInSquad(squadId: string): Promise<string[]> {
-  const rows = await db
+/**
+ * Names held by a squad's non-terminated agents. See Agent.takenNamesInSquad.
+ * Pass `executor` to read inside a transaction.
+ */
+export async function takenNamesInSquad(squadId: string, executor: DbTx | typeof db = db): Promise<string[]> {
+  const rows = await executor
     .select({ name: sql<string | null>`${agents.metadata}->>'name'` })
     .from(agents)
     .where(and(eq(agents.squadId, squadId), inArray(agents.status, [...ADDRESSABLE_AGENT_STATUSES])))

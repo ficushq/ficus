@@ -6,6 +6,7 @@ import type {
   WorkflowDefinition,
   WorkflowPreset,
   WorkflowRun,
+  WorkflowRunBrief,
   WorkflowProducerReviewContext,
   WorkflowOutcomeBinding,
   WorkflowAttemptAttachment,
@@ -136,6 +137,14 @@ export function workflowsResource(t: Transport) {
     run: (id: string, options: { integrationDeliveries?: boolean } = {}) =>
       t.request<WorkflowRunDetail | null>(
         options.integrationDeliveries === false ? `${runPath(id)}?integrationDeliveries=0` : runPath(id)
+      ),
+    /**
+     * The run's steps as the Progress list shows them and, for `waitId`, what a person needs to decide
+     * that review: a small answer for clients that cannot hold `run`. Null without an activated flow.
+     */
+    runBrief: (id: string, waitId?: string) =>
+      t.request<WorkflowRunBrief | null>(
+        waitId ? `${runPath(id)}/brief?wait=${encodeURIComponent(waitId)}` : `${runPath(id)}/brief`
       ),
     /** The bytes of a file an attempt handed off (see `WorkflowRunDetail.attachments`). */
     downloadAttachment: async (id: string, attachmentId: string, signal?: AbortSignal) =>

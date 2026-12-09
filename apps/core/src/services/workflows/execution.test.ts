@@ -176,6 +176,50 @@ describe('lazy flow execution', () => {
     expect((await messages(id))[0]!.content).toContain('Delegation: disabled')
     expect((await messages(id))[0]!.content).toContain('Outcomes:')
   })
+  test('workers get generated squad-unique names, not their participant or the stream title', async () => {
+    // A squad of its own, so the name pool is not drained by the other fixtures in this file.
+    const [own] = await db
+      .insert(squads)
+      .values({ name: `${prefix}-names`, purpose: 'Worker names' })
+      .returning()
+    try {
+      await db.insert(agents).values({ squadId: own!.id, agentTypeId, status: 'idle', metadata: { name: 'Cedar' } })
+      const title = 'Forward the client IP'
+      const id = await db.transaction(async (tx) => {
+        const [stream] = await tx.insert(workStreams).values({ squadId: own!.id, title, status: 'active' }).returning()
+        await dispatchFlow(tx, stream!, await attachFlow(tx, stream!, { kind: 'inline', definition: flow }), [])
+        return stream!.id
+      })
+      await advance(id, 'completed')
+      const rows = await bindings(id)
+      expect(rows.map((row) => row.participantId).sort()).toEqual(['builder', 'reviewer'])
+      const names = await Promise.all(
+        rows.map(
+          async (row) =>
+            ((await db.select().from(agents).where(eq(agents.id, row.agentId)))[0]!.metadata as { name: string }).name
+        )
+      )
+      for (const name of names) {
+        expect(name).toMatch(/^[A-Z][a-z]+$/)
+        expect(name).not.toContain(title)
+        expect(name.toLowerCase()).not.toContain('builder')
+        expect(name.toLowerCase()).not.toContain('reviewer')
+      }
+      // Unique within the squad, like Agent.create: neither repeats the other or the existing agent.
+      expect(new Set([...names, 'Cedar']).size).toBe(3)
+    } finally {
+      const owned = await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, own!.id))
+      await db.delete(inbox).where(
+        inArray(
+          inbox.recipientId,
+          owned.map((a) => a.id)
+        )
+      )
+      await db.delete(workStreams).where(eq(workStreams.squadId, own!.id))
+      await db.delete(agents).where(eq(agents.squadId, own!.id))
+      await db.delete(squads).where(eq(squads.id, own!.id))
+    }
+  })
   test('reviewer is created only on handoff; return reuses both sessions', async () => {
     const id = await create()
     const initial = await bindings(id)

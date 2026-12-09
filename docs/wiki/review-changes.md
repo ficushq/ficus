@@ -38,6 +38,13 @@ A stream has a repository when its ownership receipt names one, or, for a stream
 
 `GET /api/workflows/runs/:streamId` includes `mergeReview: { required, waitId?, approval? }` while a person's approval is needed.
 
+`GET /api/workflows/runs/:streamId/brief?wait=<waitId>` (`workstreams:read`, as for the run) is the small answer for clients that cannot hold the run or the patches, such as an e-paper device. It returns `{ workStreamId, version, status, listed, steps, review }`, or `null` without an activated flow:
+
+- `steps` are the Progress list's steps (`workflowStepProgress` in `packages/shared/src/workflow-progress.ts`, the rule the web app shows), each `{ id, name, state, label }` with `state` one of `done`, `current`, `upcoming` or `skipped`. `listed` is `false` for a flow with true alternatives; the steps are then in definition order.
+- `review` is set only when `wait` names an open flow-owned review of the stream. `kind: "gate"` carries `attemptId`, `outcomes` (`key`, `label`, `effect`, `forward`), `reviewedRevisions` and `revised`; `kind: "delivery"` is a review-approval flow's final approval; `kind: "merge"` carries `headCommit`, `baseBranch` and `changes` (the snapshot's totals), read without its file list or patches. `ready` says whether the review can be decided now: parked work can be, paused or ended work cannot.
+
+It carries no instructions, evidence, prompts or files (`buildWorkflowRunBrief` in `apps/core/src/services/workflows/run-brief.ts`).
+
 ## The reviewed local merge
 
 `localMergeNeedsReview` in `packages/shared/src/local-merge.ts` is the one rule:

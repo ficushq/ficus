@@ -24,6 +24,7 @@ import { listOpenWaits } from '../work-streams/waits'
 import { advanceFlow, attachFlow, dispatchFlow, ensureFlowDispatch, finishFlow, getFlow, reopenFlow } from './execution'
 import * as localMerge from './local-merge'
 import { approveMergeReview, currentMergeApproval } from './merge-review'
+import { loadWorkflowRunBrief } from './run-brief'
 import { flowWaitReference } from './wait-policy'
 import { listPendingActions } from '../agents/actions'
 import { evaluatePendingAction } from '../agents/pending-action-policy'
@@ -236,6 +237,34 @@ describe('the merge review opens at completion-ready', () => {
       open: true,
     })
     expect(changes!.files!.map((file) => file.path)).toEqual(['b'])
+  })
+
+  test('the run brief names the merge review with the head to approve and the totals, without patches', async () => {
+    const { id, version } = await readyStream()
+    const wait = await deliveryWait(id)
+    const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+    const brief = await loadWorkflowRunBrief(stream!, (await getFlow(id))!, wait!.id)
+    expect(brief).toEqual({
+      workStreamId: id,
+      version,
+      status: 'completion-ready',
+      listed: true,
+      steps: [
+        { id: 'build', name: 'Build', state: 'done', label: null },
+        { id: 'review', name: 'Review', state: 'done', label: null },
+      ],
+      review: {
+        waitId: wait!.id,
+        kind: 'merge',
+        ready: true,
+        headCommit: head,
+        baseBranch: 'main',
+        changes: { files: 1, additions: 1, deletions: 0 },
+      },
+    })
+    // The same head the approval accepts.
+    await approve(id, brief.version, (brief.review as { headCommit: string }).headCommit)
+    expect((await loadWorkflowRunBrief(stream!, (await getFlow(id))!, wait!.id)).review).toBeNull()
   })
 
   test('the Action Center shows a merge review that reviewers may decide, and the stream awaits approval', async () => {
