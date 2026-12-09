@@ -54,6 +54,8 @@ export async function persistFlowReadmission(
         },
         recordOnly: true,
         wakeEligible: true,
+        // Delivered by the admission batch with everything held for this agent, in one turn.
+        deliveredByCaller: true,
       },
       `flow-readmission:${stream.id}:${attempt.id}:${crypto.randomUUID()}`,
       afterCommit

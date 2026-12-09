@@ -2,7 +2,7 @@ import { StructuredInputActions } from './StructuredInputActions'
 import { ReviewChanges, useReviewChanges } from './ReviewChanges'
 import { WorktreeCleanupSettings } from './WorktreeCleanupSettings'
 import { canonicalCompletionMode, workflowStepDisplayName, workStreamTitle, workStreamWaitActor } from '@ficus/shared'
-import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
+import { HeldUpdatesLink, WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { WorkStreamNowLine } from './WorkStreamSummary'
 import { workStreamWaitBadge } from '../lib/workStreamStatusPresentation'
 export { getWsDisplayState, WS_STATUS_LABELS, WS_STATUS_BADGE_COLORS } from '../lib/workStreamStatusPresentation'
@@ -326,7 +326,21 @@ export function WorkStreamDetailModal({
     }
   }
 
-  const headerExtra = <WorkStreamStatusBadges workStream={workStream} showQueuePosition />
+  // The held count links to the held-messages list in the chat of the agent the work is held for.
+  const headerExtra = (
+    <span className="inline-flex flex-wrap items-center gap-1.5 min-w-0">
+      <WorkStreamStatusBadges workStream={workStream} showQueuePosition />
+      <HeldUpdatesLink
+        workStream={workStream}
+        agentHref={
+          workStream.assigneeAgentId
+            ? `/squads/${slugFor(workStream.squadId)}?agent=${workStream.assigneeAgentId}`
+            : null
+        }
+        onNavigate={onClose}
+      />
+    </span>
+  )
 
   const timeTickMs = workStreamTimeTickMs(workStream)
   const now = useTick(timeTickMs ?? 60_000, timeTickMs !== null)

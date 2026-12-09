@@ -1,0 +1,1 @@
+ALTER TABLE "work_streams" ADD COLUMN "last_admitted_at" timestamp with time zone;

@@ -1,6 +1,7 @@
-import { and, eq } from 'drizzle-orm'
+import { createHash } from 'node:crypto'
+import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import { z } from 'zod'
-import { db, chatSendReceipts } from '../../db'
+import { db, chatSendReceipts, inbox, workStreamArrivals } from '../../db'
 import {
   parseQuestionAnswerCardData,
   QUESTION_ANSWER_INBOX_SOURCE,
@@ -10,7 +11,8 @@ import {
 import { githubOutputPass, withGitHubOutputPass, withGitHubCandidate } from '../integrations/github/feedback-pass'
 import { readOutputCandidate, readOutputInbox } from '../integrations/github/feedback-pass-read'
 import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
-import { Agent } from '../../entities/Agent'
+import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
+import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
 import {
   formatInboxMessageSenderForPeople,
   formatInboxMessages,
@@ -23,11 +25,28 @@ import {
  * pass's selected cohort (each still charged as one WORK unit) instead of waiting a tick when the
  * ordinary cohort was selected earlier in the same pass. It never widens to a mailbox sweep.
  */
-export async function deliverInboxMessagesToAgent(agentId: string, githubMessageIds: string[] = []): Promise<void> {
-  return withGitHubOutputPass(() => deliverInboxInPass(agentId, githubMessageIds))
+export async function deliverInboxMessagesToAgent(
+  agentId: string,
+  githubMessageIds: string[] = [],
+  admission?: AdmissionBatch
+): Promise<void> {
+  return withGitHubOutputPass(() => deliverInboxInPass(agentId, githubMessageIds, admission))
 }
 
-async function deliverInboxInPass(agentId: string, githubMessageIds: string[]): Promise<void> {
+/**
+ * An admission batch for one recipient (services/work-streams/admission-batch.ts): its pending mail
+ * and the code-host events prepared for it travel as one turn, readmission notice first.
+ */
+export interface AdmissionBatch {
+  workStreamId: string
+  prepared: PreparedOutputDelivery[]
+}
+
+async function deliverInboxInPass(
+  agentId: string,
+  githubMessageIds: string[],
+  admission?: AdmissionBatch
+): Promise<void> {
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
   const paused = await pausedWorkStreamForAgent(agentId)
   const agent = await Agent.mustFind(agentId)
@@ -114,6 +133,7 @@ async function deliverInboxInPass(agentId: string, githubMessageIds: string[]): 
     }
     if (await isCurrentFlowMessage(message)) messages.push(message)
   }
+  if (admission) return deliverAdmissionBatchTo(agent, messages, admission)
   if (messages.length === 0) return
   if (agent.status === 'terminated') return
   if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
@@ -154,28 +174,143 @@ async function deliverInboxBatch(
   agent: Agent,
   batchMode: DeliveryMode,
   messages: InboxMessage[],
-  effectiveMode: DeliveryMode
-): Promise<void> {
-  if (messages.length === 0) return
+  effectiveMode: DeliveryMode,
+  /** Each item's own receipt, accepted with the batch (see Agent `receiptAliases`). */
+  receiptAliases?: Map<string, string>
+): Promise<'delivered' | 'alias-taken' | 'failed'> {
+  if (messages.length === 0) return 'failed'
 
   const deliveredAt = new Date()
-  const claimedMessages = await InboxMessage.claimForDelivery(messages, deliveredAt)
-  if (claimedMessages.length === 0) return
+  // Rows with their own receipt (code-host events) are never claimed: they settle by that receipt,
+  // accepted with this batch. Everything else is claimed as usual.
+  const receipted = messages.filter((message) => receiptAliases?.has(message.id))
+  const claimed = await InboxMessage.claimForDelivery(
+    messages.filter((message) => !receiptAliases?.has(message.id)),
+    deliveredAt
+  )
+  const included = new Set([...claimed, ...receipted].map((message) => message.id))
+  const claimedMessages = [
+    ...claimed,
+    ...receipted.filter((message) => !claimed.some((row) => row.id === message.id)),
+  ].toSorted(
+    (a, b) =>
+      messages.findIndex((message) => message.id === a.id) - messages.findIndex((message) => message.id === b.id)
+  )
+  if (!claimedMessages.length || !included.size) return 'failed'
 
   const delivery = prepareInboxDelivery(claimedMessages, batchMode, effectiveMode, agent.agentTypeId)
+  const aliases = receipted.map((message) => receiptAliases!.get(message.id)!)
+  const clientId = aliases.length
+    ? `work-stream-admission:${createHash('sha256')
+        .update(claimedMessages.map((message) => message.id).join(','))
+        .digest('hex')
+        .slice(0, 40)}`
+    : undefined
 
   try {
     const result = await agent.sendMessage(delivery.prompt, {
       deliveryMode: effectiveMode,
-      metadata: delivery.metadata,
+      metadata: clientId ? { ...delivery.metadata, clientId } : delivery.metadata,
       ...(delivery.imageIds.length ? { imageIds: delivery.imageIds } : {}),
+      ...(aliases.length ? { receiptAliases: aliases } : {}),
     })
     if (!result.success) {
       throw new Error(`Agent.sendMessage returned success=false (status: ${result.status})`)
     }
-  } catch {
-    await InboxMessage.resetDeliveryClaim(claimedMessages, deliveredAt)
+  } catch (error) {
+    await InboxMessage.resetDeliveryClaim(claimed, deliveredAt)
+    return error instanceof ReceiptAliasTakenError ? 'alias-taken' : 'failed'
   }
+  // Settled like an event accepted on its own; the delivery itself settles on the next pass.
+  if (receipted.length)
+    await db
+      .update(inbox)
+      .set({ deliveredAt })
+      .where(
+        and(
+          inArray(
+            inbox.id,
+            receipted.map((message) => message.id)
+          ),
+          isNull(inbox.deliveredAt)
+        )
+      )
+  return 'delivered'
+}
+
+/**
+ * One recipient's admission turn: the readmission notice (and any other step assignment for the
+ * stream) first, then everything else in the order it arrived. Code-host events prepared for the
+ * agent join the batch; their own receipts are accepted with it. If one of them was accepted on its
+ * own meanwhile, the batch is rebuilt once without it.
+ */
+async function deliverAdmissionBatchTo(agent: Agent, current: InboxMessage[], admission: AdmissionBatch) {
+  if (agent.status === 'terminated') return
+  // As below: never steer a resume into a turn that is stopping; the ordinary path retries it.
+  const activeExecution = await agent.getActiveExecution()
+  if (
+    activeExecution?.status === 'stopping' &&
+    current.some((message) => (message.metadata as { workStreamResume?: boolean } | null)?.workStreamResume)
+  )
+    return
+  const { isCurrentFlowMessage } = await import('../workflows/execution')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const messages = [...current]
+    const aliases = new Map<string, string>()
+    for (const row of admission.prepared) {
+      const clientId = `integration-output:${row.deliveryId}:${row.inboxId}`
+      if (await agent.hasAcceptedClientSend(clientId)) continue
+      const stored = await readOutputInbox(db, row.inboxId)
+      if (!stored || stored.recipientId !== agent.id || stored.readAt || stored.deliveredAt) continue
+      const message = new InboxMessage(stored)
+      if (!(await isCurrentFlowMessage(message))) continue
+      messages.push(message)
+      aliases.set(message.id, clientId)
+    }
+    if (!messages.length) return
+    const ordered = await admissionOrdered(admission.workStreamId, messages)
+    if ((await deliverInboxBatch(agent, 'steer', ordered, 'steer', aliases)) !== 'alias-taken') return
+  }
+}
+
+async function admissionOrdered(workStreamId: string, messages: InboxMessage[]): Promise<InboxMessage[]> {
+  const deliveryOf = (message: InboxMessage) =>
+    message.metadata?.source === 'integration-output' && typeof message.metadata.integrationDeliveryId === 'string'
+      ? message.metadata.integrationDeliveryId
+      : undefined
+  const deliveryIds = messages.flatMap((message) => deliveryOf(message) ?? [])
+  const arrivals = await db
+    .select({
+      inboxMessageId: workStreamArrivals.inboxMessageId,
+      integrationDeliveryId: workStreamArrivals.integrationDeliveryId,
+      arrivedAt: workStreamArrivals.arrivedAt,
+    })
+    .from(workStreamArrivals)
+    .where(
+      or(
+        inArray(
+          workStreamArrivals.inboxMessageId,
+          messages.map((message) => message.id)
+        ),
+        deliveryIds.length ? inArray(workStreamArrivals.integrationDeliveryId, deliveryIds) : undefined
+      )
+    )
+  const arrivedAt = new Map<string, number>()
+  for (const row of arrivals) {
+    const key = row.inboxMessageId ?? row.integrationDeliveryId
+    if (key) arrivedAt.set(key, row.arrivedAt.getTime())
+  }
+  const rank = (message: InboxMessage) => {
+    const assignment = message.metadata?.source === 'workflow' && message.metadata.workStreamId === workStreamId
+    const at = arrivedAt.get(deliveryOf(message) ?? message.id) ?? message.createdAt.getTime()
+    return { assignment, at }
+  }
+  return messages.toSorted((a, b) => {
+    const left = rank(a)
+    const right = rank(b)
+    if (left.assignment !== right.assignment) return left.assignment ? -1 : 1
+    return left.at - right.at || a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id)
+  })
 }
 
 /** `recipientAgentTypeId` tailors the prompt to the recipient (see formatInboxMessages). */

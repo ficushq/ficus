@@ -3,7 +3,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'bun:test'
 import { and, eq, isNull, like } from 'drizzle-orm'
 import { updateSquadSchema } from '@ficus/shared'
 import { db } from '../../db'
-import { agentTypes, squads, workStreams, workStreamWaits } from '../../db/schema'
+import { agents, agentTypes, executions, squads, workStreams, workStreamWaits } from '../../db/schema'
+import { Agent } from '../../entities/Agent'
 import { Squad } from '../../entities/Squad'
 import { WorkStream } from '../../entities/WorkStream'
 import { AgentType } from '../../entities/AgentType'
@@ -203,6 +204,84 @@ describe('work-stream admission maintenance (grace auto-park)', () => {
       await (await WorkStream.mustFind(older.id)).update({ status: 'done' })
       await promoteEligibleQueuedStreams(squad.id)
       expect(await statusOf(parked.id)).toBe('active')
+    })
+  })
+
+  describe('idle parking: grace runs from the latest of the wait, the last admission and the last crew turn', () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000)
+
+    it('a stream admitted past an old wait is not parked again within the grace', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 5, blockedGraceMinutes: 30 })
+      const ws = await createStream('admitted-past-old-wait')
+      await openAgedWait(ws.id, 'review', 24 * 60)
+      await db
+        .update(workStreams)
+        .set({ lastAdmittedAt: minutesAgo(1) })
+        .where(eq(workStreams.id, ws.id))
+
+      let result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+      expect(result.parked).toHaveLength(0)
+      expect(await statusOf(ws.id)).toBe('active')
+
+      await db
+        .update(workStreams)
+        .set({ lastAdmittedAt: minutesAgo(31) })
+        .where(eq(workStreams.id, ws.id))
+      result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+      expect(result.parked.map((w) => w.id)).toEqual([ws.id])
+    })
+
+    it('promotion records when it admitted a stream', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 1 })
+      const holder = await createStream('holder')
+      const waiting = await createStream('waiting')
+      expect(waiting.status).toBe('queued')
+      const before = Date.now()
+      await holder.update({ status: 'done' })
+      await promoteEligibleQueuedStreams(squad.id)
+      const [row] = await db.select().from(workStreams).where(eq(workStreams.id, waiting.id))
+      expect(row!.status).toBe('active')
+      expect(row!.lastAdmittedAt!.getTime()).toBeGreaterThanOrEqual(before - 1000)
+    })
+
+    it('a stream with a live crew execution is never parked automatically, and rests a full grace after it ends', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 5, blockedGraceMinutes: 30 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      try {
+        const ws = await createStream('busy-crew', { assigneeAgentId: agent.id, agentIds: [agent.id] })
+        await openAgedWait(ws.id, 'manual', 120)
+        const [execution] = await db
+          .insert(executions)
+          .values({ agentId: agent.id, status: 'running' })
+          .returning({ id: executions.id })
+        const removed: string[] = []
+        const removeSandbox = async (id: string) => {
+          removed.push(id)
+        }
+
+        let result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox })
+        expect(result.parked).toHaveLength(0)
+        expect(await statusOf(ws.id)).toBe('active')
+        expect(removed).toEqual([])
+
+        await db
+          .update(executions)
+          .set({ status: 'completed', endedAt: minutesAgo(5) })
+          .where(eq(executions.id, execution!.id))
+        result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox })
+        expect(result.parked).toHaveLength(0)
+
+        await db
+          .update(executions)
+          .set({ endedAt: minutesAgo(31) })
+          .where(eq(executions.id, execution!.id))
+        result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox })
+        expect(result.parked.map((w) => w.id)).toEqual([ws.id])
+      } finally {
+        await db.delete(executions).where(eq(executions.agentId, agent.id))
+        await db.delete(workStreams).where(eq(workStreams.squadId, squad.id))
+        await db.delete(agents).where(eq(agents.id, agent.id))
+      }
     })
   })
 

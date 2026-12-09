@@ -14,6 +14,7 @@ import { rawGitHubFactsSourceIdSQL } from './feedback-freshness-binding'
 import {
   GITHUB_FEEDBACK_OBSOLETE,
   GITHUB_FACTUAL_RECOVERY_PENDING,
+  announceSupersededDeliveries,
   preserveRawGitHubActionFacts,
 } from './feedback-raw-facts'
 
@@ -191,7 +192,7 @@ export async function obsoleteOlderGitHubFeedback(
         then coalesce(${integrationOutputEvents.matchedAt}, now()) else ${integrationOutputEvents.matchedAt} end`,
     })
     .where(inArray(integrationOutputEvents.id, raw))
-  await tx
+  const superseded = await tx
     .update(integrationOutputDeliveries)
     .set({
       status: 'superseded',
@@ -205,5 +206,10 @@ export async function obsoleteOlderGitHubFeedback(
         notInArray(integrationOutputDeliveries.status, ['delivered', 'superseded'])
       )
     )
+    .returning({ workStreamId: integrationOutputDeliveries.workStreamId })
+  announceSupersededDeliveries(
+    superseded.map((row) => row.workStreamId),
+    afterCommit
+  )
   return obsolete.length
 }

@@ -4,7 +4,6 @@ import { admissionBlockingWaits, admissionBlockedSince, admissionBlockedStreamId
 import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import {
   WORK_STREAM_ADMITTED_STATUSES,
-  compareByEffectivePriorityThenCreatedAt,
   computeEffectivePriorities,
   isDependencyEdgeSatisfied,
   isLiveAgentStatus,
@@ -12,12 +11,14 @@ import {
   type ExecutionStatus,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { executions, squads, workStreams, workStreamWaits } from '../../db/schema'
+import { executions, squads, workflowBindings, workStreams, workStreamWaits } from '../../db/schema'
 import { WorkStream, type WorkStreamRow } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { collectWorkStreamAgentIds } from './agent-ids'
+import { admissionOrder } from './arrivals'
+import { LIVE_EXECUTION_STATUSES } from './capacity'
 import { invalidateContinuationCycle } from './continuation-state'
 import {
   loadReadyDependencyIds,
@@ -101,6 +102,8 @@ export async function assertManualAdmissionAllowed(
   }
   const host = await reserveWorkStreamHostCapacity(tx, input)
   if (!host.allowed) throw new HostCapacityUnavailableError(host)
+  // The caller's status write follows in this transaction; idle parking measures its grace from here.
+  await tx.update(workStreams).set({ lastAdmittedAt: new Date() }).where(eq(workStreams.id, input.streamId))
 }
 
 async function countAdmitted(tx: DbTransaction, squadId: string, excludeId?: string): Promise<number> {
@@ -489,11 +492,15 @@ async function promoteEligibleWithinTx(
     }))
   )
 
-  const eligible = queued
-    .filter((s) => !hasOpenWait.has(s.id))
-    .filter((s) => (s.dependsOn ?? []).every((d) => isDependencyEdgeSatisfied(s.dependencyEdges, d, statusOf.get(d))))
-    .map((s) => ({ id: s.id, createdAt: s.createdAt, effective: effective.get(s.id)?.effective ?? s.priority }))
-    .sort(compareByEffectivePriorityThenCreatedAt)
+  // Rule (a): no wait holds every branch. Rule (b): something arrived that no open wait would hold
+  // on an admitted stream. Order: effective priority, a person's pending work, then creation time.
+  const eligible = await admissionOrder(
+    tx,
+    queued
+      .filter((s) => (s.dependsOn ?? []).every((d) => isDependencyEdgeSatisfied(s.dependencyEdges, d, statusOf.get(d))))
+      .map((s) => ({ id: s.id, createdAt: s.createdAt, effective: effective.get(s.id)?.effective ?? s.priority })),
+    hasOpenWait
+  )
 
   const promotedRows: WorkStreamRow[] = []
   for (const winner of eligible) {
@@ -502,7 +509,7 @@ async function promoteEligibleWithinTx(
     if (!host.allowed) continue
     const [updated] = await tx
       .update(workStreams)
-      .set({ status: 'active', updatedAt: new Date() })
+      .set({ status: 'active', lastAdmittedAt: new Date(), updatedAt: new Date() })
       .where(and(eq(workStreams.id, winner.id), eq(workStreams.status, 'queued')))
       .returning()
     if (updated) {
@@ -523,6 +530,10 @@ async function emitPromotionEffects(promoted: WorkStream[]): Promise<void> {
       const { settleStackDecisionsSafely } = await import('./dependency-stacking')
       await settleStackDecisionsSafely(ws.id)
     }
+    // Everything held for the crew while parked reaches each recipient in one turn, before the
+    // ordinary dispatch path can hand any of it over piecemeal.
+    const { deliverAdmissionBatch } = await import('./admission-batch')
+    await deliverAdmissionBatch(ws.id)
     const { ensureFlowDispatch } = await import('../workflows/execution')
     if (await ensureFlowDispatch(ws.id)) continue
     if (ws.assigneeAgentId) {
@@ -578,16 +589,19 @@ export interface AdmissionMaintenanceResult {
  * The admission maintenance pass: uniform grace auto-park, then promotion,
  * under ONE squad-row lock (the #959 admission mutex).
  *
- * Auto-park: an `active` stream with an open wait older than the squad grace
- * (`blocked_grace_minutes`, NULL → 30, 0 = immediate) is parked (→ `queued`).
- * NO exemptions: dependency, question, review and manual waits all park. The
- * overdue comparison uses clock_timestamp(), not now() — now() is frozen at
- * BEGIN, so a deadline judged after the lock wait would use a stale reading
- * (frozen-clock rule).
+ * Auto-park: an `active` stream that has been idle for the squad grace
+ * (`blocked_grace_minutes`, NULL → 30, 0 = immediate) is parked (→ `queued`):
+ * a wait holds every branch, no crew execution is live, and the grace has run
+ * from the latest of the wait opening, the last admission and the last crew
+ * turn ending ({@link isIdleForGrace}). NO wait-type exemptions: dependency,
+ * question, review and manual waits all park. The overdue comparison uses
+ * clock_timestamp(), not now() — now() is frozen at BEGIN, so a deadline
+ * judged after the lock wait would use a stale reading (frozen-clock rule).
  *
  * Wait resolution never changes status by itself; a parked stream becomes
- * admissible in place and competes by effective priority then createdAt —
- * which is exactly the promotion half of this pass.
+ * admissible in place (or by an arrival that asks for capacity) and competes
+ * by effective priority, a person's pending work, then createdAt — which is
+ * exactly the promotion half of this pass.
  */
 export async function runSquadAdmissionMaintenance(
   squadId: string,
@@ -629,14 +643,8 @@ export async function runSquadAdmissionMaintenance(
     const now = new Date()
     for (const { id } of overdue) {
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
-      if (!stream?.pause) {
-        const since = admissionBlockedSince(await admissionBlockingWaits(tx, id))
-        const [clock] = await tx
-          .select({ now: sql<Date>`clock_timestamp()` })
-          .from(workStreams)
-          .where(eq(workStreams.id, id))
-        if (since == null || !clock || since > new Date(clock.now).getTime() - graceMinutes * 60_000) continue
-      }
+      if (!stream) continue
+      if (!stream.pause && !(await isIdleForGrace(tx, stream, graceMinutes))) continue
       const [updated] = await tx
         .update(workStreams)
         .set({ status: 'queued', updatedAt: now })
@@ -666,6 +674,49 @@ export async function runSquadAdmissionMaintenance(
   await surfaceCanceledDependencies(canceledDepRows)
 
   return { parked, promoted }
+}
+
+/**
+ * Idle parking (docs/wiki/workflows.md, "Pause, park, and resume"): an admitted stream gives its
+ * capacity back once it has had nothing deliverable and no live crew execution for the grace. Nothing
+ * is deliverable while a wait holds every branch; the grace runs from the latest of when that wait
+ * opened, when the stream was last admitted, and when its last crew execution ended. A stream
+ * admitted to handle an event past an old wait is therefore not parked again mid-turn, and an agent
+ * that is working is never parked from under itself. Caller holds the stream row lock.
+ *
+ * A stream with no wait never parks here, including one that only waits for its pull request.
+ */
+async function isIdleForGrace(tx: DbTransaction, stream: WorkStreamRow, graceMinutes: number): Promise<boolean> {
+  const since = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
+  if (since == null) return false
+  const crew = new Set(collectWorkStreamAgentIds(stream))
+  const bindings = await tx
+    .select({ agentId: workflowBindings.agentId })
+    .from(workflowBindings)
+    .where(eq(workflowBindings.workStreamId, stream.id))
+  for (const binding of bindings) crew.add(binding.agentId)
+  // The same queue locks manual parking takes: no execution can be created for the crew between
+  // this check and the status write.
+  await lockDemotionAgents(tx, [...crew])
+  let lastTurnEnded: number | null = null
+  if (crew.size) {
+    const [live] = await tx
+      .select({ id: executions.id })
+      .from(executions)
+      .where(and(inArray(executions.agentId, [...crew]), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
+      .limit(1)
+    if (live) return false
+    const [ended] = await tx
+      .select({ at: sql<Date | null>`max(${executions.endedAt})` })
+      .from(executions)
+      .where(inArray(executions.agentId, [...crew]))
+    lastTurnEnded = ended?.at ? new Date(ended.at).getTime() : null
+  }
+  // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits above.
+  const [clock] = await tx.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`)
+  if (!clock) return false
+  const idleSince = Math.max(since, stream.lastAdmittedAt?.getTime() ?? 0, lastTurnEnded ?? 0)
+  return idleSince <= new Date(clock.now).getTime() - graceMinutes * 60_000
 }
 
 /**
@@ -704,6 +755,23 @@ async function surfaceCanceledDependencies(rows: PromotionScanRow[]): Promise<vo
 }
 
 let handlersRegistered = false
+
+/**
+ * Rule (b): something recorded for a parked stream may make it want capacity. Ask for admission at
+ * once instead of at the next reconciler pass, which stays the backstop.
+ */
+export async function requestAdmissionForArrival({
+  squadId,
+  parked,
+}: {
+  squadId: string
+  parked?: boolean
+}): Promise<void> {
+  if (!parked || !squadId) return
+  await promoteEligibleQueuedStreams(squadId).catch((err) =>
+    log.warn(`Admission after an arrival failed for squad ${squadId}:`, err)
+  )
+}
 
 /**
  * Promotion triggers: a slot frees (stream → done/canceled) — which is also
@@ -764,6 +832,7 @@ export function registerAdmissionHandlers(): void {
       log.warn(`Admission on workStream.done failed for squad ${squadId}:`, err)
     )
   })
+  eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
   eventEmitter.on('workStream.canceled', async ({ workStreamId, squadId }) => {
     if (workStreamId) await tellStackedDependents(workStreamId)
     if (!squadId) return

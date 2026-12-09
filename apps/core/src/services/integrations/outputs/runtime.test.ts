@@ -1442,7 +1442,7 @@ test('a failed preparation notice is recovered from the trigger receipt without 
   })
 })
 
-async function parkedCodeWork(number: number, ownerAgentId: string | null) {
+async function parkedCodeWork(number: number, ownerAgentId: string | null, wait: 'manual' | 'review' = 'manual') {
   const id = await create(number, { codeHost: true })
   const run = (await getFlow(id))!
   await advanceFlow(
@@ -1459,18 +1459,45 @@ async function parkedCodeWork(number: number, ownerAgentId: string | null) {
   )
   const { openWait } = await import('../../work-streams/waits')
   await db.transaction(async (tx) => {
-    await openWait(tx, { workStreamId: id, type: 'manual', message: 'Await external CI or merge action' })
+    if (wait === 'review')
+      await openWait(tx, { workStreamId: id, type: 'review', message: 'Merge review', completesOnApproval: true })
+    else await openWait(tx, { workStreamId: id, type: 'manual', message: 'Await external CI or merge action' })
     await tx.update(workStreams).set({ status: 'queued', ownerAgentId }).where(eq(workStreams.id, id))
   })
   return id
 }
+/** The notice the owner of a parked stream used to get for every event. It no longer exists. */
 async function ownerNotices(id: string) {
   return (await db.select().from(inbox)).filter(
     (row) => row.metadata?.workStreamId === id && row.metadata?.integrationOwnerNotice === true
   )
 }
+async function arrivalFor(deliveryId: string) {
+  const { workStreamArrivals } = await import('../../../db')
+  const [row] = await db
+    .select()
+    .from(workStreamArrivals)
+    .where(eq(workStreamArrivals.integrationDeliveryId, deliveryId))
+  return row!
+}
+/** Fill the squad: a cap of one, held by another admitted stream. Returns a release for the slot. */
+async function fillSquad() {
+  await db.update(squads).set({ maxConcurrentWorkStreams: 1 }).where(eq(squads.id, squadId))
+  const [holder] = await db
+    .insert(workStreams)
+    .values({ squadId, title: `${prefix} holder` })
+    .returning()
+  return async () => {
+    await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, holder!.id))
+    const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+    await promoteEligibleQueuedStreams(squadId)
+  }
+}
+async function unfillSquad() {
+  await db.update(squads).set({ maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
+}
 
-test('parked merge events notify the actual owner once, retain waits, and reach the worker after readmission', async () => {
+test('an event behind an unrelated wait on a parked stream is recorded and held; nobody else is told', async () => {
   await withNativeRouting(async (connectionId, managerId) => {
     const owner = await Agent.create({ squadId, agentTypeId: prefix })
     const id = await parkedCodeWork(80, owner.id)
@@ -1486,24 +1513,23 @@ test('parked merge events notify the actual owner once, retain waits, and reach 
       ]))
     )
     await reconcileOutputDeliveries(id)
-    const notices = await ownerNotices(id)
-    expect(notices).toHaveLength(1)
-    expect(notices[0]!.recipientId).toBe(owner.id)
-    expect(notices[0]!.recipientId).not.toBe(managerId)
-    expect(notices[0]!.content).toContain('is parked; worker delivery is retained')
-    expect(notices[0]!.content).toContain(`ficus workstream get ${id}`)
-    expect(await isCurrentFlowMessage(notices[0]!)).toBe(true)
+    // No second copy to an owner outside the crew, and no manager fallback.
+    expect(await ownerNotices(id)).toHaveLength(0)
+    expect(await db.select().from(inbox).where(eq(inbox.recipientId, owner.id))).toHaveLength(0)
+    expect(await db.select().from(inbox).where(eq(inbox.recipientId, managerId))).toHaveLength(0)
     const { listOpenWaits } = await import('../../work-streams/waits')
     expect(await listOpenWaits(db, id)).toHaveLength(1)
+    // A manual wait holds a merged event on an admitted stream too, so it does not ask for capacity.
     expect((await WorkStream.mustFind(id)).status).toBe('queued')
     expect((await getFlow(id))!.state.status).toBe('completion-ready')
     expect(await db.select().from(executions).where(eq(executions.agentId, workerId))).toEqual(before)
-    expect((await deliveries(id))[0]!.targets).toEqual([])
-    expect((await deliveries(id))[0]!.reason).toBe('Work stream parked; owner notification pending')
+    const [delivery] = await deliveries(id)
+    expect(delivery!.targets).toEqual([])
+    expect(delivery!.reason).toBeNull()
+    expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
     await (await WorkStream.mustFind(id)).unblock({ note: 'PR merged externally; delivery blocker resolved' })
     await reconcileOutputDeliveries(id)
     expect((await deliveries(id))[0]!.targets[0]!.agentId).toBe(workerId)
-    expect(await isCurrentFlowMessage(notices[0]!)).toBe(false)
   })
 })
 
@@ -1550,53 +1576,193 @@ test('a code-host event on a parked stream is recorded in the arrivals ledger, h
   })
 })
 
-test('owner changes at queue acceptance fence the old notice and retry the current owner with durable receipts', async () => {
-  const oldOwner = await Agent.create({ squadId, agentTypeId: prefix })
-  const newOwner = await Agent.create({ squadId, agentTypeId: prefix })
-  const id = await parkedCodeWork(81, oldOwner.id)
-  send.mockImplementation(async function (this: Agent, ...args: Parameters<Agent['sendMessage']>) {
-    if (this.id === oldOwner.id)
-      await db.update(workStreams).set({ ownerAgentId: newOwner.id }).where(eq(workStreams.id, id))
-    return realSend.apply(this, args)
-  })
+test('review feedback on a stream parked on its merge review asks for capacity and is delivered on admission', async () => {
+  const release = await fillSquad()
+  send.mockImplementation(realSend)
+  let workerId: string | undefined
   try {
-    await publish(fact(81, { output: 'pull_request.merged' }))
-    const first = (await ownerNotices(id))[0]!
-    expect(first.recipientId).toBe(oldOwner.id)
-    expect(first.deliveredAt).toBeNull()
-    expect(await isCurrentFlowMessage(first)).toBe(false)
+    const id = await parkedCodeWork(1302, null, 'review')
+    workerId = (await getFlow(id))!.attemptAgents['1']!
+    await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+    await publish(fact(1302, { subject: 'Changes requested on PR 1302', body: 'Handle the empty list.' }))
     await reconcileOutputDeliveries(id)
-    const current = (await ownerNotices(id)).find((row) => row.recipientId === newOwner.id)!
-    expect(current.deliveredAt).not.toBeNull()
-    const { chatSendReceipts } = await import('../../../db')
-    expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, oldOwner.id))).toHaveLength(0)
-    expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, newOwner.id))).toHaveLength(1)
-    // A crash after acceptance but before settlement must not send again.
-    await db.update(inbox).set({ deliveredAt: null }).where(eq(inbox.id, current.id))
-    const calls = send.mock.calls.length
+
+    // The squad is full: recorded, waiting for capacity, and nobody was woken.
+    const [held] = await deliveries(id)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+    expect(held!.targets).toEqual([])
+    expect(await arrivalFor(held!.id)).toMatchObject({ state: 'pending', reason: 'Waiting for capacity' })
+    expect(await ownerNotices(id)).toHaveLength(0)
+    const { messages: messageRows } = await import('../../../db')
+    expect(await db.select().from(messageRows).where(eq(messageRows.agentId, workerId))).toHaveLength(0)
+    const { computeWorkStreamCapacity } = await import('../../work-streams/capacity')
+    expect((await computeWorkStreamCapacity([{ id, squadId }])).get(id)).toMatchObject({
+      state: 'waiting_for_capacity',
+      position: 1,
+      pendingCount: 1,
+    })
+
+    // A slot frees: the stream is admitted past its open merge review and the worker gets the event.
+    await release()
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const { listOpenWaits } = await import('../../work-streams/waits')
+    expect((await listOpenWaits(db, id)).map((wait) => wait.type)).toEqual(['review'])
+    const turns = await db.select().from(messageRows).where(eq(messageRows.agentId, workerId))
+    expect(turns).toHaveLength(1)
+    expect(turns[0]!.content).toContain('Handle the empty list.')
+    // Accepted once: the per-event receipt exists, so the regular pass settles it and never sends it again.
     await reconcileOutputDeliveries(id)
-    expect(send.mock.calls.length).toBe(calls)
-    await reconcileOutputDeliveries(id)
-    expect((await deliveries(id))[0]!.reason).toBe('Work stream parked; owner notified')
-    expect(await ownerNotices(id)).toHaveLength(2)
+    expect((await deliveries(id))[0]!.status).toBe('delivered')
+    expect(await db.select().from(messageRows).where(eq(messageRows.agentId, workerId))).toHaveLength(1)
   } finally {
     send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
-    await (await newOwner.getActiveExecution())?.stop()
-    await (await oldOwner.getActiveExecution())?.stop()
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
   }
 })
 
-test('paused or never-started streams hold events without waking an owner', async () => {
+test('a failed CI run admits a stream parked on its merge review; a successful one waits for the next batch', async () => {
+  const ciRun = (number: number, workflowId: number, conclusion: 'success' | 'failure') =>
+    githubOutputAdapter.normalize({
+      type: 'workflow_run',
+      payload: {
+        action: 'completed',
+        repository: { id: 10, full_name: `${prefix}/repo` },
+        workflow_run: {
+          id: workflowId,
+          workflow_id: workflowId,
+          name: conclusion === 'success' ? 'Lint' : 'Tests',
+          conclusion,
+          run_number: 1,
+          run_attempt: 1,
+          head_sha: 'b'.repeat(40),
+          updated_at: new Date().toISOString(),
+          pull_requests: [{ number }],
+        },
+      },
+    })[0]!
+  const id = await parkedCodeWork(1304, null, 'review')
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+  // With the squad full the admission pass runs but cannot admit, so the outcome is the arrival alone.
+  await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
+  try {
+    await publish(ciRun(1304, 41, 'success'))
+    await reconcileOutputDeliveries(id)
+    const [green] = await deliveries(id)
+    expect(await arrivalFor(green!.id)).toMatchObject({ state: 'pending', wantsCapacity: false })
+    await db.update(squads).set({ maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
+    const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+    await promoteEligibleQueuedStreams(squadId)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+
+    await publish(ciRun(1304, 42, 'failure'))
+    await reconcileOutputDeliveries(id)
+    const red = (await deliveries(id)).find((row) => row.id !== green!.id)!
+    expect(await arrivalFor(red.id)).toMatchObject({ state: 'pending', wantsCapacity: true })
+    await promoteEligibleQueuedStreams(squadId)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+  } finally {
+    await unfillSquad()
+  }
+})
+
+test('the same failed CI run behind an unrelated manual wait does not admit the stream', async () => {
+  const id = await parkedCodeWork(1305, null, 'manual')
+  const [failed] = githubOutputAdapter.normalize({
+    type: 'workflow_run',
+    payload: {
+      action: 'completed',
+      repository: { id: 10, full_name: `${prefix}/repo` },
+      workflow_run: {
+        id: 43,
+        workflow_id: 43,
+        name: 'Tests',
+        conclusion: 'failure',
+        run_number: 1,
+        run_attempt: 1,
+        head_sha: 'c'.repeat(40),
+        updated_at: new Date().toISOString(),
+        pull_requests: [{ number: 1305 }],
+      },
+    },
+  })
+  await publish(failed!)
+  await reconcileOutputDeliveries(id)
+  const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+  await promoteEligibleQueuedStreams(squadId)
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  const [delivery] = await deliveries(id)
+  expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
+})
+
+test('on admission the worker gets one turn: the readmission notice, then everything held, in arrival order', async () => {
+  const release = await fillSquad()
+  send.mockImplementation(realSend)
+  let workerId: string | undefined
+  try {
+    const id = await create(1303, { codeHost: true })
+    workerId = (await getFlow(id))!.attemptAgents['1']!
+    await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+    await publish(fact(1303, { subject: 'Review on PR 1303', body: 'First: rename the helper.' }))
+    await reconcileOutputDeliveries(id)
+    // Mail held for the worker (recorded, not yet handed over), the way a parked crew's mail waits.
+    const { recordInboxArrival } = await import('../../work-streams/arrivals')
+    const mail = await db.transaction(async (tx) => {
+      const metadata = { workStreamId: id }
+      const [row] = await tx
+        .insert(inbox)
+        .values({
+          recipientType: 'agent',
+          recipientId: workerId!,
+          senderType: 'user',
+          senderId: randomUUID(),
+          subject: 'From the owner',
+          content: 'Second: also update the docs.',
+          metadata,
+        })
+        .returning()
+      await recordInboxArrival(tx, { ...row!, metadata })
+      return row!
+    })
+    const { messages: messageRows } = await import('../../../db')
+    expect(await db.select().from(messageRows).where(eq(messageRows.agentId, workerId))).toHaveLength(0)
+
+    await release()
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const turns = await db.select().from(messageRows).where(eq(messageRows.agentId, workerId))
+    expect(turns).toHaveLength(1)
+    const content = turns[0]!.content
+    const order = ['re-admitted', 'First: rename the helper.', 'Second: also update the docs.'].map((text) =>
+      content.indexOf(text)
+    )
+    expect(order.every((index) => index >= 0)).toBe(true)
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    const ids = (turns[0]!.metadata as { inboxMessageIds?: string[] }).inboxMessageIds ?? []
+    expect(ids).toHaveLength(3)
+    expect(ids[2]).toBe(mail.id)
+    const { listPendingArrivals } = await import('../../work-streams/arrivals')
+    await reconcileOutputDeliveries(id)
+    expect(await listPendingArrivals(id)).toEqual([])
+  } finally {
+    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
+  }
+})
+
+test('paused or never-started streams hold events without telling anyone', async () => {
   const owner = await Agent.create({ squadId, agentTypeId: prefix })
   const id = await parkedCodeWork(82, owner.id)
   const { pauseWorkStream, resumeWorkStream } = await import('../../work-streams/pause')
   await pauseWorkStream(id, { reason: 'Deliberate hold' })
   await publish(fact(82, { output: 'pull_request.merged' }))
-  expect(await ownerNotices(id)).toHaveLength(0)
   expect((await deliveries(id))[0]!.reason).toBe('Work stream paused')
   await resumeWorkStream(id)
   await reconcileOutputDeliveries(id)
-  expect(await ownerNotices(id)).toHaveLength(1)
+  expect(await ownerNotices(id)).toHaveLength(0)
+  expect(await db.select().from(inbox).where(eq(inbox.recipientId, owner.id))).toHaveLength(0)
   const fresh = await create(83, { queued: true, codeHost: true })
   await db.update(workStreams).set({ ownerAgentId: owner.id }).where(eq(workStreams.id, fresh))
   await publish(fact(83, { output: 'pull_request.merged' }))
@@ -1604,30 +1770,12 @@ test('paused or never-started streams hold events without waking an owner', asyn
   expect((await getFlow(fresh))!.attemptAgents).toEqual({})
 })
 
-test('missing owners and crew owners are explicit holds without a manager fallback', async () => {
-  await withNativeRouting(async (_connection, managerId) => {
-    const id = await parkedCodeWork(84, null)
-    await publish(fact(84, { output: 'pull_request.merged' }))
-    expect((await deliveries(id))[0]!.reason).toBe('Work stream parked; no owner assigned')
-    expect(await ownerNotices(id)).toHaveLength(0)
-    const workerId = (await getFlow(id))!.attemptAgents['1']!
-    await db.update(workStreams).set({ ownerAgentId: workerId }).where(eq(workStreams.id, id))
-    await reconcileOutputDeliveries(id)
-    expect((await deliveries(id))[0]!.reason).toBe('Work stream parked; owner is part of the parked crew')
-    expect(await ownerNotices(id)).toHaveLength(0)
-    await db.update(workStreams).set({ ownerAgentId: managerId }).where(eq(workStreams.id, id))
-    await reconcileOutputDeliveries(id)
-    expect((await ownerNotices(id))[0]!.recipientId).toBe(managerId)
-  })
-})
-
 test.each(['connection', 'binding', 'subscription', 'pause'] as const)(
-  'a changed %s fences pending owner notices',
+  'a changed %s fences events held for a parked stream',
   async (change) => {
     await withNativeRouting(async (connectionId) => {
-      const owner = await Agent.create({ squadId, agentTypeId: prefix })
       const number = 85 + ['connection', 'binding', 'subscription', 'pause'].indexOf(change)
-      const id = await parkedCodeWork(number, owner.id)
+      const id = await parkedCodeWork(number, null)
       eventIds.push(
         await publishIntegrationOutput('github', fact(number, { output: 'pull_request.merged' }), {
           kind: 'connection',
@@ -1635,77 +1783,72 @@ test.each(['connection', 'binding', 'subscription', 'pause'] as const)(
           squadId,
         })
       )
-      const message = (await ownerNotices(id))[0]!
-      expect(await isCurrentFlowMessage(message)).toBe(true)
-      if (change === 'connection') {
-        await db
-          .delete(integrationConnectionAssignments)
-          .where(eq(integrationConnectionAssignments.connectionId, connectionId))
-      } else if (change === 'binding') {
-        await db
-          .update(workStreams)
-          .set({
-            metadata: { codeHost: { integration: 'github', repository: 'another/repo', changeRequest: { number } } },
-          })
-          .where(eq(workStreams.id, id))
-      } else if (change === 'subscription') {
-        const { workStreamFlowRuns } = await import('../../../db')
-        const run = (await getFlow(id))!
-        run.state.definition.completion.followChanges = false
-        await db.update(workStreamFlowRuns).set({ state: run.state }).where(eq(workStreamFlowRuns.workStreamId, id))
-      } else {
-        const { pauseWorkStream } = await import('../../work-streams/pause')
-        await pauseWorkStream(id, { reason: 'Explicit hold after notice was queued' })
+      const changed: string[] = []
+      const { eventEmitter } = await import('../../../lib/infra/event-emitter')
+      const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+        if (data.workStreamId === id) changed.push(data.workStreamId)
+      })
+      try {
+        if (change === 'connection') {
+          await db
+            .delete(integrationConnectionAssignments)
+            .where(eq(integrationConnectionAssignments.connectionId, connectionId))
+        } else if (change === 'binding') {
+          await db
+            .update(workStreams)
+            .set({
+              metadata: { codeHost: { integration: 'github', repository: 'another/repo', changeRequest: { number } } },
+            })
+            .where(eq(workStreams.id, id))
+        } else if (change === 'subscription') {
+          const { workStreamFlowRuns } = await import('../../../db')
+          const run = (await getFlow(id))!
+          run.state.definition.completion.followChanges = false
+          await db.update(workStreamFlowRuns).set({ state: run.state }).where(eq(workStreamFlowRuns.workStreamId, id))
+        } else {
+          const { pauseWorkStream } = await import('../../work-streams/pause')
+          await pauseWorkStream(id, { reason: 'Explicit hold after the event was recorded' })
+        }
+        const sends = send.mock.calls.length
+        await reconcileOutputDeliveries(id)
+        expect(send.mock.calls.length).toBe(sends)
+        const [delivery] = await deliveries(id)
+        expect(delivery!.status).toBe(change === 'pause' ? 'pending' : 'superseded')
+        expect(delivery!.reason).toBe(
+          {
+            connection: 'Connection no longer available',
+            binding: 'Subscription changed',
+            subscription: 'Subscription changed',
+            pause: 'Work stream paused',
+          }[change]
+        )
+        // A superseded event leaves an open chat's held list at once, not at the next settle pass.
+        if (change !== 'pause') {
+          expect(changed).toEqual([id])
+          expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'superseded', reason: delivery!.reason })
+        }
+      } finally {
+        off()
       }
-      expect(await isCurrentFlowMessage(message)).toBe(false)
-      await expect(db.transaction((tx) => lockFlowInboxDelivery(tx, owner.id, [message.id]))).rejects.toThrow(
-        'superseded'
-      )
-      const sends = send.mock.calls.length
-      await reconcileOutputDeliveries(id)
-      expect(send.mock.calls.length).toBe(sends)
-      expect((await deliveries(id))[0]!.status).toBe(change === 'pause' ? 'pending' : 'superseded')
-      expect((await deliveries(id))[0]!.reason).toBe(
-        {
-          connection: 'Connection no longer available',
-          binding: 'Subscription changed',
-          subscription: 'Subscription changed',
-          pause: 'Work stream paused',
-        }[change]
-      )
     })
   }
 )
 
-test('periodic flow reconciliation retries a parked owner notice after the webhook has been fully matched', async () => {
+test('periodic flow reconciliation keeps a parked event held and sends nothing to anyone', async () => {
   const owner = await Agent.create({ squadId, agentTypeId: prefix })
   const id = await parkedCodeWork(89, owner.id)
-  send.mockRejectedValueOnce(new Error('Temporary owner delivery failure'))
   const eventId = await publish(fact(89, { output: 'pull_request.merged' }))
   const [event] = await db.select().from(integrationOutputEvents).where(eq(integrationOutputEvents.id, eventId))
   expect(event!.matchedAt).not.toBeNull()
-  expect((await ownerNotices(id))[0]!.deliveredAt).toBeNull()
-  send.mockImplementation(function (this: Agent, ...args: Parameters<Agent['sendMessage']>) {
-    return this.id === owner.id
-      ? realSend.apply(this, args)
-      : Promise.resolve({ success: true, queued: true, status: 'queued' })
-  })
-  try {
-    const { reconcileFlows } = await import('../../workflows/execution')
-    // Bounded root passes rotate fairly across all pending deliveries (including other fixtures'),
-    // so the retry may land on a later tick; it still sends exactly once.
-    for (let tick = 0; tick < 6 && !(await ownerNotices(id))[0]!.deliveredAt; tick++) await reconcileFlows()
-    expect((await ownerNotices(id))[0]!.deliveredAt).not.toBeNull()
-    const { chatSendReceipts } = await import('../../../db')
-    await reconcileFlows()
-    expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.agentId, owner.id))).toHaveLength(1)
-    expect(await ownerNotices(id)).toHaveLength(1)
-    expect((await WorkStream.mustFind(id)).status).toBe('queued')
-    expect((await deliveries(id))[0]!.targets).toEqual([])
-  } finally {
-    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
-    await (await owner.getActiveExecution())?.stop()
-  }
+  const sends = send.mock.calls.length
+  const { reconcileFlows } = await import('../../workflows/execution')
+  for (let tick = 0; tick < 3; tick++) await reconcileFlows()
+  expect(send.mock.calls.length).toBe(sends)
+  expect(await ownerNotices(id)).toHaveLength(0)
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  const [delivery] = await deliveries(id)
+  expect(delivery!.targets).toEqual([])
+  expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
 }, 30_000)
 
 /** Attach an issue the way the product does: a `metadata.tracked` link, replacing any earlier one. */
@@ -1906,7 +2049,7 @@ test('an unrelated stream in the same repository never absorbs a rule-created is
   })
 })
 
-test('parked issue comments notify the owner while paused issue streams stay held', async () => {
+test('parked issue comments are held for the worker, and paused issue streams stay held', async () => {
   const owner = await Agent.create({ squadId, agentTypeId: prefix })
   const id = await parkedCodeWork(96, owner.id)
   await attachIssue(id, 97)
@@ -1917,8 +2060,10 @@ test('parked issue comments notify the owner while paused issue streams stay hel
   expect((await deliveries(id))[0]!.targets).toEqual([])
   await resumeWorkStream(id)
   await reconcileOutputDeliveries(id)
-  expect((await ownerNotices(id)).map((row) => row.recipientId)).toEqual([owner.id])
-  expect((await deliveries(id))[0]!.targets).toEqual([])
+  expect(await ownerNotices(id)).toHaveLength(0)
+  const [delivery] = await deliveries(id)
+  expect(delivery!.targets).toEqual([])
+  expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
 })
 
 test('issue rules reuse a stream that already tracks the issue instead of creating another work stream', async () => {
@@ -2113,7 +2258,7 @@ test('the connected account commenting as itself is delivered; Ficus echoes leav
   })
 })
 
-test('pre-existing self-comment deliveries are fenced at worker and parked-owner queue acceptance', async () => {
+test('pre-existing self-comment deliveries are fenced at worker queue acceptance and while held for a parked stream', async () => {
   await withNativeRouting(async (connectionId, managerId) => {
     const authority = { kind: 'connection' as const, connectionId, squadId }
     for (const parked of [false, true]) {
@@ -2125,19 +2270,23 @@ test('pre-existing self-comment deliveries are fenced at worker and parked-owner
       const eventId = (await publishIntegrationOutput('github', comment, authority))!
       eventIds.push(eventId)
       const [delivery] = await deliveries(id)
+      // A parked stream holds the event without writing anyone an inbox row.
       const message = parked
-        ? (await ownerNotices(id))[0]!
+        ? undefined
         : (await db.select().from(inbox).where(eq(inbox.id, delivery!.targets[0]!.inboxId)))[0]!
-      expect(await isCurrentFlowMessage(message)).toBe(true)
+      if (parked) expect(delivery!.targets).toEqual([])
+      if (message) expect(await isCurrentFlowMessage(message)).toBe(true)
       // Model a durable echo queued before this policy existed, without changing its authority.
       await db
         .update(integrationOutputEvents)
         .set({ fact: { ...comment, data: { ...comment.data, actor: 'ficus-bot' } } })
         .where(eq(integrationOutputEvents.id, eventId))
-      expect(await isCurrentFlowMessage(message)).toBe(false)
-      await expect(
-        db.transaction((tx) => lockFlowInboxDelivery(tx, message.recipientId, [message.id]))
-      ).rejects.toThrow('superseded')
+      if (message) {
+        expect(await isCurrentFlowMessage(message)).toBe(false)
+        await expect(
+          db.transaction((tx) => lockFlowInboxDelivery(tx, message.recipientId, [message.id]))
+        ).rejects.toThrow('superseded')
+      }
       await reconcileOutputDeliveries(id)
       expect((await deliveries(id))[0]!.status).toBe('superseded')
       expect((await deliveries(id))[0]!.reason).toBe('Event suppressed by integration notification policy')
@@ -2769,7 +2918,7 @@ test('squad-fallback notifications carry an actionable event reference; stream-s
   })
 })
 
-test('tracked issue events on a parked stream notify the independent owner and retain worker delivery', async () => {
+test('tracked issue events on a parked stream are held for the worker without an owner notice', async () => {
   const owner = await Agent.create({ squadId, agentTypeId: prefix })
   const id = await parkedCodeWork(2040, owner.id)
   const tracked = trackedIssue(2041)
@@ -2780,12 +2929,9 @@ test('tracked issue events on a parked stream notify the independent owner and r
   await publish(issueFact(`${prefix}/other`, 2041, 'issue.comment'))
   const row = (await deliveries(id)).find((item) => item.subscriptionId === trackedSubscriptionId(tracked, 'comment'))!
   expect(row.targets).toEqual([])
-  expect(row.reason).toBe('Work stream parked; owner notification pending')
-  expect(
-    (await ownerNotices(id))
-      .filter((notice) => notice.metadata?.integrationDeliveryId === row.id)
-      .map((notice) => notice.recipientId)
-  ).toEqual([owner.id])
+  expect(row.reason).toBeNull()
+  expect(await arrivalFor(row.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
+  expect(await ownerNotices(id)).toHaveLength(0)
   expect(await db.select().from(executions).where(eq(executions.agentId, workerId))).toEqual(before)
 })
 
@@ -3288,10 +3434,7 @@ test('normal and parked/readmitted code-host deliveries compact descriptions but
     expect(stored!.fact.body).toContain(repeatedDescription)
     expect(await deliveries(id)).toHaveLength(1)
     if (parked) {
-      const notices = await ownerNotices(id)
-      expect(notices).toHaveLength(1)
-      expect(notices[0]!.content).not.toContain(repeatedDescription)
-      expect(notices[0]!.content).toContain(event.url!)
+      expect(await ownerNotices(id)).toHaveLength(0)
       expect((await deliveries(id))[0]!.targets).toEqual([])
       const { listOpenWaits } = await import('../../work-streams/waits')
       expect(await listOpenWaits(db, id)).toHaveLength(1)

@@ -263,6 +263,39 @@ export interface CreateExecutionInput {
   validateNewAcceptance?: () => void
   /** Internal lifecycle snapshot captured before any async admission work. */
   lifecycleDormancyEpisodeAtAcceptance?: string | null
+  /** See {@link acceptReceiptAliases}; only honored together with a `metadata.clientId`. */
+  receiptAliases?: string[]
+}
+
+/**
+ * Accept further client ids for the same delivery, in the transaction that accepts it. A batch that
+ * carries items with their own per-item receipts (code-host events delivered in an admission batch)
+ * names those receipts here, so the per-item recovery paths see the item as accepted and never send
+ * it again. If any alias was already taken (the item was accepted on its own meanwhile), the whole
+ * acceptance rolls back and the caller rebuilds its batch without it.
+ */
+async function acceptReceiptAliases(
+  tx: DbTransaction,
+  agentId: string,
+  aliases: string[] | undefined,
+  accepted: { requestHash: string; messageId: string; executionId: string; disposition: 'turn' | 'intervention' }
+): Promise<void> {
+  if (!aliases?.length) return
+  const acceptedAt = databaseClockNow()
+  const inserted = await tx
+    .insert(chatSendReceipts)
+    .values(aliases.map((clientId) => ({ agentId, clientId, state: 'accepted' as const, acceptedAt, ...accepted })))
+    .onConflictDoNothing()
+    .returning({ clientId: chatSendReceipts.clientId })
+  if (inserted.length !== new Set(aliases).size) throw new ReceiptAliasTakenError(agentId)
+}
+
+/** An item of a batch was accepted on its own first; the batch is retried without it. */
+export class ReceiptAliasTakenError extends Error {
+  constructor(agentId: string) {
+    super(`An item of this delivery to agent ${agentId} was already accepted`)
+    this.name = 'ReceiptAliasTakenError'
+  }
 }
 
 /**
@@ -1826,6 +1859,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       attachmentScope,
       validateNewAcceptance,
       lifecycleDormancyEpisodeAtAcceptance,
+      receiptAliases,
     }: CreateExecutionInput,
     afterCommit: AfterCommitCallback[]
   ): Promise<Execution> {
@@ -2022,6 +2056,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           acceptedAt: databaseClockNow(),
         })
         .where(and(eq(chatSendReceipts.agentId, this.id), eq(chatSendReceipts.clientId, clientId)))
+      await acceptReceiptAliases(tx, this.id, receiptAliases, {
+        requestHash,
+        messageId: persistedMessage.id,
+        executionId: execution.id,
+        disposition: 'turn',
+      })
     }
 
     afterCommit.push(() => {
@@ -2073,6 +2113,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
        * agent's row lock, so an agent that goes dormant before acceptance is refused too.
        */
       refuseIfDormant?: boolean
+      /** Per-item receipts accepted with this send; requires `metadata.clientId`. */
+      receiptAliases?: string[]
     } = {}
   ): Promise<{ success: boolean; status: ExecutionStatus; queued?: boolean }> {
     if (this.status === 'dormant') {
@@ -2097,6 +2139,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       validateNewAcceptance?: () => void
       refuseIfDormant?: boolean
       lifecycleDormancyEpisodeAtAcceptance?: string | null
+      receiptAliases?: string[]
     } = {}
   ): Promise<{ success: boolean; status: ExecutionStatus; queued?: boolean }> {
     const {
@@ -2106,6 +2149,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       attachmentActorUserId,
       validateNewAcceptance,
       refuseIfDormant,
+      receiptAliases,
       lifecycleDormancyEpisodeAtAcceptance,
     } = options
     const clientId = metadata?.clientId
@@ -2259,6 +2303,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             attachmentScope,
             validateNewAcceptance,
             lifecycleDormancyEpisodeAtAcceptance,
+            receiptAliases,
           },
           afterCommit
         )
@@ -2294,6 +2339,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             attachmentScope,
             validateNewAcceptance,
             lifecycleDormancyEpisodeAtAcceptance,
+            receiptAliases,
           },
           afterCommit
         )
@@ -2334,6 +2380,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             acceptedAt: databaseClockNow(),
           })
           .where(and(eq(chatSendReceipts.agentId, this.id), eq(chatSendReceipts.clientId, clientId)))
+        if (requestHash)
+          await acceptReceiptAliases(tx, this.id, receiptAliases, {
+            requestHash,
+            messageId: persisted.id,
+            executionId: active.id,
+            disposition: 'intervention',
+          })
       }
       if (imageIds?.length) {
         const mergedImageIds = this.mergeImageIds(active.imageIds, imageIds)

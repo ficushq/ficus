@@ -328,7 +328,7 @@ export async function preserveRawGitHubActionFacts(
       afterCommit
     )
   }
-  await tx
+  const superseded = await tx
     .update(integrationOutputDeliveries)
     .set({ status: 'superseded', reason: GITHUB_FEEDBACK_OBSOLETE, updatedAt: new Date() })
     .where(
@@ -337,6 +337,11 @@ export async function preserveRawGitHubActionFacts(
         sql`${integrationOutputDeliveries.status} NOT IN ('delivered', 'superseded')`
       )
     )
+    .returning({ workStreamId: integrationOutputDeliveries.workStreamId })
+  announceSupersededDeliveries(
+    superseded.map((row) => row.workStreamId),
+    afterCommit
+  )
   await tx
     .update(integrationOutputEvents)
     .set({ matchedAt: new Date(), lastErrorCode: GITHUB_FEEDBACK_OBSOLETE })
@@ -425,4 +430,16 @@ async function persistFactualNotification(
         senderAgentId: null,
       })
     )
+}
+
+/**
+ * After commit, settle the arrivals of superseded deliveries and tell open chats, so a held event
+ * leaves the held-messages line at once instead of at the reconciler's next settle pass.
+ */
+export function announceSupersededDeliveries(workStreamIds: string[], afterCommit: Array<() => void>): void {
+  const ids = [...new Set(workStreamIds)]
+  if (!ids.length) return
+  afterCommit.push(() => {
+    void import('../../work-streams/arrivals').then(({ settleArrivalsAndAnnounce }) => settleArrivalsAndAnnounce(ids))
+  })
 }

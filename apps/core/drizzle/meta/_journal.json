@@ -1982,6 +1982,13 @@
       "when": 1796796761098,
       "tag": "0282_work_stream_arrivals",
       "breakpoints": true
+    },
+    {
+      "idx": 283,
+      "version": "7",
+      "when": 1796801625981,
+      "tag": "0283_work_stream_last_admitted_at",
+      "breakpoints": true
     }
   ]
 }

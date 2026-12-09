@@ -1,11 +1,11 @@
 import { inArray } from 'drizzle-orm'
 import {
-  compareByEffectivePriorityThenCreatedAt,
   computeEffectivePriorities,
   isDependencyEdgeSatisfied,
   type WorkStreamCapacity,
   type WorkStreamPriority,
 } from '@ficus/shared'
+import { admissionOrder } from './arrivals'
 import { deriveWorkStreamCapacities } from './capacity'
 import { db } from '../../db'
 import { workStreams } from '../../db/schema'
@@ -28,7 +28,8 @@ export interface PriorityAnnotations {
  * priority (blocker boosting over each stream's squad graph), the boosting
  * dependent's title when it differs from the stored priority, and the
  * admission-queue position for queued streams (ordered exactly like the
- * admission controller: effective priority desc, created_at asc, id asc).
+ * admission controller: effective priority desc, a person's pending work
+ * first, created_at asc, id asc).
  */
 export async function computePriorityAnnotations(
   streams: { id: string; squadId: string }[]
@@ -78,7 +79,6 @@ export async function computePriorityAnnotations(
   // or a wait on every active branch of its flow, holds the stream out of the queue.
   const queuedIds = rows.filter((r) => r.status === 'queued').map((r) => r.id)
   const hasOpenWait = await admissionBlockedStreamIds(db, queuedIds)
-  const isEligible = (row: (typeof rows)[number]): boolean => !hasOpenWait.has(row.id) && isDepsSatisfied(row)
 
   const wanted = new Set(streams.map((s) => s.id))
   const queueLengths = new Map<string, number>()
@@ -95,15 +95,19 @@ export async function computePriorityAnnotations(
     const titleOf = new Map(squadRows.map((r) => [r.id, r.title]))
 
     // Position counts ELIGIBLE queued streams only — a dep-blocked stream is
-    // not "next in line" no matter how old or high-priority it is.
-    const queueOrder = squadRows
-      .filter((r) => r.status === 'queued' && !r.pause && isEligible(r))
-      .map((r) => ({
-        id: r.id,
-        createdAt: r.createdAt,
-        effective: effective.get(r.id)?.effective ?? r.priority,
-      }))
-      .sort(compareByEffectivePriorityThenCreatedAt)
+    // not "next in line" no matter how old or high-priority it is. Eligibility
+    // and order are admission's own (rule (a) or (b), person-first ties).
+    const queueOrder = await admissionOrder(
+      db,
+      squadRows
+        .filter((r) => r.status === 'queued' && !r.pause && isDepsSatisfied(r))
+        .map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          effective: effective.get(r.id)?.effective ?? r.priority,
+        })),
+      hasOpenWait
+    )
     const positions = new Map(queueOrder.map((entry, index) => [entry.id, index + 1]))
 
     for (const row of squadRows) {

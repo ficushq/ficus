@@ -925,6 +925,154 @@ describe('work-stream admission', () => {
     })
   })
 
+  describe('arrivals ask for capacity (rule (b)) and person-first ordering', () => {
+    /** An undelivered inbox row for the agent, recorded as an arrival for the stream it names. */
+    async function holdMail(
+      ws: WorkStream,
+      agentId: string,
+      input: { senderType?: 'user' | 'agent' | 'system'; source?: string } = {}
+    ) {
+      const { recordInboxArrival } = await import('./arrivals')
+      return db.transaction(async (tx) => {
+        const metadata = { workStreamId: ws.id, ...(input.source ? { source: input.source } : {}) }
+        const [row] = await tx
+          .insert(inbox)
+          .values({
+            recipientType: 'agent',
+            recipientId: agentId,
+            senderType: input.senderType ?? 'user',
+            subject: 'Held',
+            content: 'Recorded while parked',
+            metadata,
+          })
+          .returning()
+        const arrival = await recordInboxArrival(tx, {
+          id: row!.id,
+          recipientType: 'agent',
+          recipientId: agentId,
+          senderType: row!.senderType,
+          metadata,
+        })
+        expect(arrival).not.toBeNull()
+        return row!
+      })
+    }
+
+    async function parkedOnWait(title: string, agentId: string, overrides = {}) {
+      const ws = await createStream(title, { assigneeAgentId: agentId, agentIds: [agentId], ...overrides })
+      await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, ws.id))
+      await (await WorkStream.mustFind(ws.id)).block({ message: 'waiting on someone' })
+      return WorkStream.mustFind(ws.id)
+    }
+
+    it('direct mail to a stream parked on a wait admits it; once delivered it no longer does', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      const quiet = await parkedOnWait('quiet', agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(quiet.id)).status).toBe('queued')
+
+      const delivered = await holdMail(quiet, agent.id)
+      await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.id, delivered.id))
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(quiet.id)).status).toBe('queued')
+
+      await holdMail(quiet, agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(quiet.id)).status).toBe('active')
+      // The wait is untouched: admission delivers work, it never resolves what someone owes.
+      expect(await (await WorkStream.mustFind(quiet.id)).getOpenWaits()).toHaveLength(1)
+    })
+
+    it('a merge-approval notice is held by an open wait, as it is on an admitted stream', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      const ws = await parkedOnWait('approval-behind-wait', agent.id)
+      await holdMail(ws, agent.id, { senderType: 'system', source: 'merge-review-approval' })
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+    })
+
+    it('with the cap full, an arrival records and waits; the stream shows it is waiting for capacity', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 1 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      await createStream('holder')
+      const ws = await parkedOnWait('full-squad', agent.id)
+      await holdMail(ws, agent.id)
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+      const { computeWorkStreamCapacity } = await import('./capacity')
+      const capacity = (await computeWorkStreamCapacity([ws])).get(ws.id)
+      expect(capacity).toMatchObject({ state: 'waiting_for_capacity', position: 1, queueLength: 1, pendingCount: 1 })
+    })
+
+    it('within the same effective priority, a stream whose pending work came from a person goes first', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 1 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      const other = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id, other.id)
+      const holder = await createStream('holder')
+      const older = await createStream('older-agent-mail', { assigneeAgentId: other.id, agentIds: [other.id] })
+      const newer = await createStream('newer-person-mail', { assigneeAgentId: agent.id, agentIds: [agent.id] })
+      const higher = await createStream('higher-no-person', { priority: 'high' })
+      await db
+        .update(workStreams)
+        .set({ createdAt: new Date(Date.now() - 60_000) })
+        .where(eq(workStreams.id, older.id))
+      await holdMail(older, other.id, { senderType: 'agent' })
+      await holdMail(newer, agent.id)
+
+      const { computeWorkStreamCapacity } = await import('./capacity')
+      const positions = await computeWorkStreamCapacity([older, newer, higher])
+      expect([higher, newer, older].map((ws) => positions.get(ws.id)?.position)).toEqual([1, 2, 3])
+
+      // Priority still wins: the high stream goes first, then the person's.
+      await holder.update({ status: 'done' })
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(higher.id)).status).toBe('active')
+      await (await WorkStream.mustFind(higher.id)).update({ status: 'done' })
+      await promoteEligibleQueuedStreams(squad.id)
+      expect((await WorkStream.mustFind(newer.id)).status).toBe('active')
+      expect((await WorkStream.mustFind(older.id)).status).toBe('queued')
+    })
+
+    it('a pending arrival on a parked stream asks for admission the moment it is recorded', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      const ws = await parkedOnWait('asks-at-once', agent.id)
+      // The handler registerAdmissionHandlers installs, scoped to this test so other files are untouched.
+      const { requestAdmissionForArrival } = await import('./admission')
+      const offArrivals = eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
+      const { InboxMessage } = await import('../../entities/InboxMessage')
+      const admitted = new Promise<void>((resolve) => {
+        const off = eventEmitter.on('workStream.updated', async ({ workStreamId }) => {
+          if (workStreamId !== ws.id || (await WorkStream.mustFind(ws.id)).status !== 'active') return
+          off()
+          resolve()
+        })
+      })
+      try {
+        await InboxMessage.send({
+          recipientType: 'agent',
+          recipientId: agent.id,
+          senderType: 'user',
+          senderId: crypto.randomUUID(),
+          subject: 'Answer',
+          content: 'Here is what you asked for',
+          metadata: { workStreamId: ws.id },
+        })
+        await admitted
+      } finally {
+        offArrivals()
+      }
+      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+    })
+  })
+
   describe('cap raising', () => {
     it('admits queued streams immediately when the cap is raised or cleared', async () => {
       await squad.update({ maxConcurrentWorkStreams: 1 })
