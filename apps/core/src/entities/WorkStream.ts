@@ -697,6 +697,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       description: workStreams.description,
       status: workStreams.status,
       pause: workStreams.pause,
+      lastAdmittedAt: workStreams.lastAdmittedAt,
       priority: workStreams.priority,
       assigneeAgentId: workStreams.assigneeAgentId,
       ownerAgentId: workStreams.ownerAgentId,
