@@ -2,6 +2,7 @@ import { loadReviewContexts } from './review-context'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
 import {
   currentMergeApproval,
+  deliverMergeApprovalWake,
   isCurrentMergeApprovalMessage,
   mergeReviewState,
   MERGE_REVIEW_APPROVAL_SOURCE,
@@ -1689,7 +1690,10 @@ export async function forbidUntrackedDelegation(agentId: string) {
 /** Retry committed inbox intents without creating agents for queued or future work. */
 export async function deliverFlow(id: string) {
   const run = await getFlow(id)
-  if (!run?.activated || run.state.status !== 'running') return
+  if (!run?.activated) return
+  // A merge approved while the stream was parked: its wake waited for admission.
+  if (run.state.status === 'completion-ready') return deliverMergeApprovalWake(await WorkStream.mustFind(id), run)
+  if (run.state.status !== 'running') return
   for (const canceled of run.state.attempts.filter((entry) => entry.status === 'canceled')) {
     const oldId = run.attemptAgents[String(canceled.id)]
     if (!oldId) continue

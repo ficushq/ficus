@@ -42,7 +42,7 @@ let squadId: string
 let flow: WorkflowDefinition
 let reviewer: { id: string; token: string }
 let outsider: { id: string; token: string }
-let send: { mockRestore(): void }
+let send: { mockRestore(): void; mock: { calls: unknown[][] } }
 let stop: { mockRestore(): void }
 const legacy = { type: 'legacy' } as const
 
@@ -602,6 +602,98 @@ describe('approving the merge review', () => {
   })
 })
 
+describe('approving the merge review of a parked stream', () => {
+  // Admission parks a stream as queued once its review has been open past the squad's blocked grace.
+  const park = (id: string) => db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+  const setCap = (cap: number | null) =>
+    db.update(squads).set({ maxConcurrentWorkStreams: cap }).where(eq(squads.id, squadId))
+  const deliveredWakes = () =>
+    send.mock.calls.filter(([prompt]) => String(prompt).includes('Merge exactly this commit')).length
+  afterEach(() => setCap(null))
+
+  test('is accepted and recorded as for active work, and the stream is admitted and told to merge', async () => {
+    const { id, version } = await readyStream()
+    const wait = (await deliveryWait(id))!
+    await park(id)
+    const before = deliveredWakes()
+    expect(await approve(id, version)).toMatchObject({ approved: true, headCommit: head, waitId: wait.id })
+    const [closed] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, wait.id))
+    expect(closed).toMatchObject({ resolution: 'approved', resolvedByUserId: reviewer.id })
+    expect(await currentMergeApproval(db, id)).toMatchObject({ headCommit: head, approvedByUserId: reviewer.id })
+    expect((await getFlow(id))!.version).toBe(version)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const sent = await wakes(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.deliveredAt).not.toBeNull()
+    expect(deliveredWakes()).toBe(before + 1)
+    expect(await deliveryWait(id)).toBeUndefined()
+    await merge()
+    await finishFlow(id, version, legacy)
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+  })
+
+  test('with no free slot the approval is kept, and the delivery participant is told to merge on admission', async () => {
+    const { id, version } = await readyStream()
+    await park(id)
+    await setCap(0)
+    const before = deliveredWakes()
+    await approve(id, version)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+    expect(await currentMergeApproval(db, id)).toMatchObject({ headCommit: head })
+    expect(await deliveryWait(id)).toBeUndefined()
+    let sent = await wakes(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.deliveredAt).toBeNull()
+    expect(deliveredWakes()).toBe(before)
+
+    await setCap(null)
+    const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
+    const promoted = await promoteEligibleQueuedStreams(squadId)
+    expect(promoted.map((stream) => stream.id)).toContain(id)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    sent = await wakes(id)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.deliveredAt).not.toBeNull()
+    expect(deliveredWakes()).toBe(before + 1)
+    // Admission does not reopen a review that a person already decided.
+    expect(await deliveryWait(id)).toBeUndefined()
+  })
+
+  test('stale versions and other heads are still refused', async () => {
+    const { id, version } = await readyStream()
+    await park(id)
+    await expect(approve(id, version + 1)).rejects.toThrow('Stale flow version')
+    await expect(approve(id, version, setupCommit)).rejects.toMatchObject({ code: REVIEW_CHANGES_UPDATED_CODE })
+    await expect(approve(id, version, head, outsider.id)).rejects.toMatchObject({ status: 403 })
+    expect(await currentMergeApproval(db, id)).toBeUndefined()
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  })
+
+  test('paused work is refused, parked or not, and so is work that ended', async () => {
+    const pause = { id: randomUUID(), reason: 'Hold', pausedAt: new Date().toISOString() } as never
+    for (const status of ['active', 'queued'] as const) {
+      const { id, version } = await readyStream()
+      await db.update(workStreams).set({ status, pause }).where(eq(workStreams.id, id))
+      await expect(approve(id, version)).rejects.toMatchObject({
+        status: 409,
+        message: 'Work stream is paused; resume before deciding',
+      })
+      expect(await currentMergeApproval(db, id)).toBeUndefined()
+      expect(await deliveryWait(id)).toBeDefined()
+    }
+    for (const status of ['done', 'canceled'] as const) {
+      const { id, version } = await readyStream()
+      await db.update(workStreams).set({ status }).where(eq(workStreams.id, id))
+      await expect(approve(id, version)).rejects.toMatchObject({
+        status: 409,
+        message: 'This work has ended, so its merge cannot be approved',
+      })
+      expect(await currentMergeApproval(db, id)).toBeUndefined()
+      expect(await wakes(id)).toHaveLength(0)
+    }
+  })
+})
+
 describe('the approve route', () => {
   test('takes a person session, validates the body and answers refusals with their status and code', async () => {
     const { Hono } = await import('hono')
@@ -621,6 +713,8 @@ describe('the approve route', () => {
     const moved = await post(reviewer.token, { version, headCommit: setupCommit })
     expect(moved.status).toBe(409)
     expect(await moved.json()).toMatchObject({ code: REVIEW_CHANGES_UPDATED_CODE })
+    // Parked by admission while the review waited: the route still takes the decision.
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
     const approved = await post(reviewer.token, { version, headCommit: head })
     expect(approved.status).toBe(200)
     expect(await approved.json()).toMatchObject({ approved: true, headCommit: head })

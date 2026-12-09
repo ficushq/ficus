@@ -19,6 +19,7 @@ import {
 } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { eventEmitter } from '../../lib/infra/event-emitter'
+import { createLogger } from '../../lib/infra/logger'
 import type { Identity } from '../rbac'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { ensureReviewChanges, readStreamGitTarget } from '../work-streams/review-changes-store'
@@ -37,6 +38,8 @@ import { flowWaitReference } from './wait-policy'
  */
 
 export const MERGE_REVIEW_APPROVAL_SOURCE = 'merge-review-approval'
+
+const log = createLogger('merge-review')
 
 type Stream = typeof workStreams.$inferSelect
 type Run = typeof workStreamFlowRuns.$inferSelect
@@ -203,7 +206,11 @@ async function checkOpenReview(
   input: MergeReviewApprovalInput
 ) {
   if (stream.pause) throw new WorkflowError('Work stream is paused; resume before deciding', 409)
-  if (stream.status !== 'active') throw new WorkflowError('Only active work can be approved for merge', 409)
+  // Parked work (queued) is accepted: an open review is a blocking wait, so admission parks the stream
+  // once the squad's blocked grace passes and never promotes it while the review stays open. Refusing
+  // here would leave nobody able to close the wait that holds it. Only work that ended is refused.
+  if (stream.status !== 'active' && stream.status !== 'queued')
+    throw new WorkflowError('This work has ended, so its merge cannot be approved', 409)
   if (!run?.activated || run.state.status !== 'completion-ready' || run.version !== input.version)
     throw new WorkflowError('Stale flow version', 409)
   const waits = await listOpenWaits(dbx, id)
@@ -225,6 +232,10 @@ async function checkOpenReview(
  * runtime first (failing closed when it cannot be read), then records the approval on the review's
  * snapshot, closes the review and wakes the delivery participant once. The run's version does not
  * change: approval is not a flow transition, so the agent's `finish --version` stays valid.
+ *
+ * A parked stream is decided the same way. Its wake is stored but held (see
+ * `isCurrentMergeApprovalMessage`), closing the review makes the stream admissible, and admission is
+ * asked for at once; `deliverMergeApprovalWake` hands the wake over when the stream is admitted.
  */
 export async function approveMergeReview(id: string, rawInput: unknown, identity: Identity) {
   const input = mergeReviewApprovalSchema.parse(rawInput)
@@ -312,6 +323,16 @@ export async function approveMergeReview(id: string, rawInput: unknown, identity
 
   eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: streamBefore.squadId })
   await wakeDeliveryParticipant(result.stream, result.run, result.waitId, input, identity.userId)
+  if (result.stream.status === 'queued') {
+    // The review was the wait that parked this stream. Admit it now when a slot is free; otherwise the
+    // admission reconciler does, and either way admission delivers the wake stored above.
+    try {
+      const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
+      await promoteEligibleQueuedStreams(streamBefore.squadId)
+    } catch (error) {
+      log.warn(`Admission after the merge approval of ${id} failed (the reconciler will converge)`, error)
+    }
+  }
   return { approved: true as const, headCommit: input.headCommit, waitId: result.waitId }
 }
 
@@ -353,6 +374,19 @@ async function wakeDeliveryParticipant(
     },
     `flow:${stream.id}:merge-approved:${waitId}`
   )
+}
+
+/**
+ * Hand a stored approval wake to the delivery participant of a stream that can act on it now. An
+ * approval given while the stream was parked is held until admission, and nothing else delivers mail
+ * for a completion-ready flow, so admission calls this (through `deliverFlow`).
+ */
+export async function deliverMergeApprovalWake(stream: Pick<Stream, 'id' | 'status' | 'pause'>, run: Run) {
+  if (stream.status !== 'active' || stream.pause || !run.activated || run.state.status !== 'completion-ready') return
+  const owner = completionDeliveryOwner(run)
+  if (!owner || !(await currentMergeApproval(db, stream.id))) return
+  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+  await deliverInboxMessagesToAgent(owner.agentId)
 }
 
 /**
