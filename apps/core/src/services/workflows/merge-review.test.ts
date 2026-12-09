@@ -260,6 +260,7 @@ describe('the merge review opens at completion-ready', () => {
         headCommit: head,
         baseBranch: 'main',
         changes: { files: 1, additions: 1, deletions: 0 },
+        reworkAttemptId: expect.any(Number),
       },
     })
     // The same head the approval accepts.
