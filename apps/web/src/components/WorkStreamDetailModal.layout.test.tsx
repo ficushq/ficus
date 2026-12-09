@@ -25,6 +25,7 @@ function stream(): WorkStream {
     squadId: squad.id,
     title: 'Make every payment retry safe',
     description: 'Retries must never charge twice.',
+    summary: { text: 'Waiting for your review of the retry change.', generatedAt: now.toISOString(), step: null },
     status: 'active',
     derivedState: 'in_review',
     openWaits: [
@@ -188,14 +189,16 @@ const position = (body: HTMLElement, selector: string) => {
 }
 
 describe('WorkStreamDetailModal layout', () => {
-  test('orders the modal by what a reader asks: the callout, description, progress, recent activity, then the rest', async () => {
+  test('orders the modal by what a reader asks: the live summary, the callout, progress, description, recent activity, then the rest', async () => {
     const { dom, body } = await render()
     try {
       const description = [...body.querySelectorAll('label')].find((label) => label.textContent === 'Description')!
+      expect(description).toBeDefined()
       const order = [
+        position(body, '[data-testid="work-stream-now"]'),
         position(body, 'button[title="Approve review"]'),
-        [...body.querySelectorAll('*')].indexOf(description),
         position(body, 'section[aria-label="Progress"]'),
+        [...body.querySelectorAll('*')].indexOf(description),
         position(body, 'section[aria-label="Recent activity"]'),
         position(body, 'details[aria-label="Work stream details"]'),
       ]

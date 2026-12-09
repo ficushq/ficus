@@ -507,6 +507,44 @@ describe('createPiCompactionBaker context fit', () => {
     const lastCall = compact.mock.calls[compact.mock.calls.length - 1] as unknown[]
     expect(lastCall[0]).toBe(smallPrep)
   })
+  it('reads compaction settings for the session model, so the compaction ceiling applies', async () => {
+    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const ceilingSettings = { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 }
+    const getCompactionSettings = mock((_model?: unknown) => ceilingSettings)
+    prepareCompaction.mockReturnValueOnce(undefined)
+    const bake = createPiCompactionBaker(fakeSession({ model, settingsManager: { getCompactionSettings } }))
+
+    expect(await bake([], signal)).toBeNull()
+    expect(getCompactionSettings).toHaveBeenCalledWith(model)
+    const lastPrepare = prepareCompaction.mock.calls[prepareCompaction.mock.calls.length - 1] as unknown[]
+    expect(lastPrepare[1]).toBe(ceilingSettings)
+  })
+
+  it('does not shrink the summarize budget when the ceiling raises reserveTokens', async () => {
+    // ~800k estimated tokens: over the budget a 200k reserve would give a 1M window
+    // (~737k), under the default-reserve budget (~835k), so it must pass unclamped.
+    const prep = {
+      firstKeptEntryId: 'keep',
+      messagesToSummarize: [{ role: 'user', content: 'x'.repeat(3_200_000), timestamp: 1 }],
+      turnPrefixMessages: [],
+      isSplitTurn: false,
+      tokensBefore: 810_000,
+      fileOps: { created: [], modified: [], deleted: [], read: [] },
+      settings: { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 },
+    }
+    prepareCompaction.mockReturnValueOnce(prep)
+    compact.mockResolvedValueOnce(result)
+    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const bake = createPiCompactionBaker(
+      fakeSession({
+        model,
+        settingsManager: { getCompactionSettings: () => prep.settings },
+      })
+    )
+    expect(await bake([], signal)).toEqual(result)
+    const lastCall = compact.mock.calls[compact.mock.calls.length - 1] as unknown[]
+    expect(lastCall[0]).toBe(prep)
+  })
 })
 
 function fitEvent(prepOver: Record<string, unknown> = {}) {
@@ -541,6 +579,18 @@ describe('createFitCompactionFallback', () => {
     const callsBefore = compact.mock.calls.length
     const fallback = createFitCompactionFallback(fakeSession())
     const event = fitEvent({ messagesToSummarize: [{ role: 'user', content: 'short', timestamp: 1 }] })
+    expect(await fallback(event)).toBeUndefined()
+    expect(compact.mock.calls.length).toBe(callsBefore)
+  })
+
+  it('treats a request as fitting under the default-reserve budget even when the ceiling raised reserveTokens', async () => {
+    const callsBefore = compact.mock.calls.length
+    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const fallback = createFitCompactionFallback(fakeSession({ model }))
+    const event = fitEvent({
+      messagesToSummarize: [{ role: 'user', content: 'x'.repeat(3_200_000), timestamp: 1 }],
+      settings: { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 },
+    })
     expect(await fallback(event)).toBeUndefined()
     expect(compact.mock.calls.length).toBe(callsBefore)
   })

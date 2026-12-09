@@ -24,6 +24,11 @@ import {
   envMaxConcurrentAgents,
   maxConcurrentAgentsError,
 } from '../execution/max-concurrent'
+import {
+  COMPACTION_CEILING_SETTING_KEY,
+  DEFAULT_COMPACTION_CEILING_TOKENS,
+  compactionCeilingError,
+} from '../agent/compaction-ceiling-setting'
 
 const log = createLogger('settings-store')
 
@@ -207,6 +212,16 @@ const KNOWN_SETTINGS: Record<string, SettingDef> = {
     description:
       "Write a one-line summary of what each active work stream is doing, from its participants' messages. Uses the Lite model tier at most once every few minutes per busy stream.",
     validate: (value) => (['true', 'false'].includes(value) ? null : 'Use true or false.'),
+  },
+  // Written by ficus-api, read by agent sessions in ficus-worker at every compaction check.
+  [COMPACTION_CEILING_SETTING_KEY]: {
+    type: 'number',
+    default: String(DEFAULT_COMPACTION_CEILING_TOKENS),
+    description:
+      'Agents on models with larger context windows compact their conversation once it passes this many tokens. ' +
+      'Models whose window is at most this plus about 16,000 tokens are unaffected. Takes effect without a restart.',
+    validate: (value) => compactionCeilingError(value),
+    crossProcess: true,
   },
   LOCAL_AUTO_UPDATE_ENABLED: {
     type: 'boolean',

@@ -18,6 +18,7 @@ import {
   MAX_MAX_CONCURRENT_AGENTS,
   envMaxConcurrentAgents,
 } from '../execution/max-concurrent'
+import { COMPACTION_CEILING_SETTING_KEY } from '../agent/compaction-ceiling-setting'
 
 async function waitFor(check: () => boolean, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -130,6 +131,44 @@ describe('OPENROUTER_TIER_EXPANSION_ENABLED setting registration', () => {
       unlisten()
       await store.delete('OPENROUTER_TIER_EXPANSION_ENABLED')
     }
+  })
+})
+
+describe('COMPACTION_CEILING_TOKENS setting', () => {
+  afterEach(async () => {
+    await getSettingsStore().delete(COMPACTION_CEILING_SETTING_KEY)
+  })
+
+  test('is listed as an 800k cross-process number setting', async () => {
+    const seen: string[] = []
+    const unlisten = await listen(SETTING_CHANGED_CHANNEL, (key) => seen.push(key))
+    const store = getSettingsStore()
+    try {
+      await store.initialize()
+      await store.delete(COMPACTION_CEILING_SETTING_KEY)
+      const entry = (await store.list()).find((setting) => setting.key === COMPACTION_CEILING_SETTING_KEY)
+      expect(entry).toMatchObject({ type: 'number', default: '800000', value: '800000', isDefault: true })
+      expect(store.getTyped(COMPACTION_CEILING_SETTING_KEY)).toBe(800_000)
+      // Agent sessions run in the worker, so an api write must reach it promptly.
+      seen.length = 0
+      await store.set(COMPACTION_CEILING_SETTING_KEY, '600000')
+      await waitFor(() => seen.includes(COMPACTION_CEILING_SETTING_KEY))
+      expect(store.getTyped(COMPACTION_CEILING_SETTING_KEY)).toBe(600_000)
+    } finally {
+      unlisten()
+    }
+  })
+
+  test('rejects values outside 100,000 to 10,000,000 whole tokens and keeps the previous value', async () => {
+    const store = getSettingsStore()
+    await store.initialize()
+    await store.set(COMPACTION_CEILING_SETTING_KEY, '700000')
+    for (const value of ['', '0', '99999', '10000001', '700000.5', 'abc', '-700000']) {
+      await expect(store.set(COMPACTION_CEILING_SETTING_KEY, value)).rejects.toThrow(
+        'Use a whole number of tokens from 100,000 to 10,000,000.'
+      )
+    }
+    expect(store.getStoredValue(COMPACTION_CEILING_SETTING_KEY)).toBe('700000')
   })
 })
 

@@ -10,14 +10,18 @@ beforeEach(() => __resetPrecompactionRegistryForTests())
 
 describe('buildPrecompactionDeps', () => {
   it('maps pi session accessors into controller deps and resolves the margin default', () => {
+    const model = { provider: 'anthropic', id: 'claude-sonnet-4-6', contextWindow: 200_000 }
+    const getCompactionSettings = mock((_model?: unknown) => ({
+      enabled: true,
+      reserveTokens: 16_384,
+      keepRecentTokens: 20_000,
+    }))
     const piSession = {
       getContextUsage: () => ({ tokens: 5, contextWindow: 200_000, percent: 0 }),
-      settingsManager: {
-        getCompactionSettings: () => ({ enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 }),
-      },
+      settingsManager: { getCompactionSettings },
       isCompacting: false,
       sessionManager: { getBranch: () => [] },
-      model: { provider: 'anthropic', id: 'claude-sonnet-4-6', contextWindow: 200_000 },
+      model,
     } as never
 
     const deps = buildPrecompactionDeps(piSession, null, null)
@@ -26,6 +30,8 @@ describe('buildPrecompactionDeps', () => {
     expect(deps.inFlightMarginTokens).toBe(8192)
     expect(deps.getContextUsage()).toEqual({ tokens: 5, contextWindow: 200_000 })
     expect(deps.getCompactionSettings().reserveTokens).toBe(16_384)
+    // Model-aware, like pi's own threshold check, so the compaction ceiling applies.
+    expect(getCompactionSettings).toHaveBeenCalledWith(model)
     expect(deps.isCompacting()).toBe(false)
     expect(deps.getModelKey()).toBe('anthropic/claude-sonnet-4-6/200000')
   })

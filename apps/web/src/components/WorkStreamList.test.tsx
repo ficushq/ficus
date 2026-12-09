@@ -1671,7 +1671,7 @@ describe('WorkStreamDetailModal', async () => {
     }
   }
 
-  test('a dependency wait shows the blocker once, with progress below the description, and no Open Waits row', async () => {
+  test('a dependency wait shows the blocker once, with progress above the description, and no Open Waits row', async () => {
     await inspectDetail(workStream({ dependsOn: [blocker.id], openWaits: [dependencyWait] }), [blocker], (document) => {
       const html = document.body.innerHTML
       const dependencies = document.querySelector('section[aria-label="Dependencies"]')!
@@ -1685,9 +1685,9 @@ describe('WorkStreamDetailModal', async () => {
       expect(row.querySelector('time')!.getAttribute('title')).toBe(now.toLocaleString())
       expect(html.split('#489 · Make decision notes optional')).toHaveLength(2)
       expect(html).not.toContain('Open Waits')
-      // What the stream waits on sits with where it is up to, after what it is.
-      expect(html.indexOf('aria-label="Dependencies"')).toBeGreaterThan(html.indexOf('>Description</label>'))
-      expect(html.indexOf('>Description</label>')).toBeGreaterThan(-1)
+      // What the stream waits on sits with where it is up to, before what it is.
+      expect(html.indexOf('aria-label="Dependencies"')).toBeGreaterThan(-1)
+      expect(html.indexOf('>Description</label>')).toBeGreaterThan(html.indexOf('aria-label="Dependencies"'))
     })
   })
 
