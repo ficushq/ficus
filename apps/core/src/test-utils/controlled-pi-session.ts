@@ -1,5 +1,10 @@
 import { Agent as PiAgent } from '@earendil-works/pi-agent-core'
-import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai'
+import {
+  createAssistantMessageEventStream,
+  type AssistantMessage,
+  type Context,
+  type Usage,
+} from '@earendil-works/pi-ai'
 import {
   AgentSession,
   DefaultResourceLoader,
@@ -8,8 +13,21 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent'
 
+export interface ControlledPiSessionOptions {
+  /** Override the fixture model's context window (e.g. to simulate a 1M-token model). */
+  contextWindow?: number
+  /** Enable pi's automatic compaction (disabled by default). */
+  compaction?: boolean
+  /** Adjust the settings manager before the session is built. */
+  configureSettings?: (settingsManager: SettingsManager) => void
+}
+
 /** Real patched SDK with a manually advanced, network-free model boundary. */
-export async function controlledPiSession(root: string, manager = SessionManager.create(root, root)) {
+export async function controlledPiSession(
+  root: string,
+  manager = SessionManager.create(root, root),
+  options: ControlledPiSessionOptions = {}
+) {
   const runtime = await ModelRuntime.create({
     credentials: {
       read: async () => ({ type: 'api_key' as const, key: 'fixture-only' }),
@@ -20,14 +38,19 @@ export async function controlledPiSession(root: string, manager = SessionManager
     modelsPath: null,
     refreshOnCreate: false,
   })
-  const model = runtime.getModel('anthropic', 'claude-sonnet-4-6')
-  if (!model) throw new Error('The Pi catalog is missing the controlled session fixture model')
+  const catalogModel = runtime.getModel('anthropic', 'claude-sonnet-4-6')
+  if (!catalogModel) throw new Error('The Pi catalog is missing the controlled session fixture model')
+  const model =
+    options.contextWindow === undefined ? catalogModel : { ...catalogModel, contextWindow: options.contextWindow }
   const requests: Context[] = []
   const requestDeliveryIds: Array<Array<string | undefined>> = []
   const queueWaiters: Array<{ count: number; resolve: () => void }> = []
   const waiters: Array<{ count: number; resolve: () => void }> = []
   const streams: Array<ReturnType<typeof createAssistantMessageEventStream>> = []
-  const assistant = (stopReason: AssistantMessage['stopReason'] = 'stop'): AssistantMessage => ({
+  const assistant = (
+    stopReason: AssistantMessage['stopReason'] = 'stop',
+    usage?: Partial<Usage>
+  ): AssistantMessage => ({
     role: 'assistant',
     content: [{ type: 'text', text: 'fixture reply' }],
     api: model.api,
@@ -42,6 +65,7 @@ export async function controlledPiSession(root: string, manager = SessionManager
       cacheWrite: 0,
       totalTokens: 0,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      ...usage,
     },
   })
   const agent = new PiAgent({
@@ -74,11 +98,12 @@ export async function controlledPiSession(root: string, manager = SessionManager
     },
   })
   const settingsManager = SettingsManager.inMemory({
-    compaction: { enabled: false },
+    compaction: { enabled: options.compaction ?? false },
     retry: { enabled: false },
     steeringMode: 'all',
     followUpMode: 'one-at-a-time',
   })
+  options.configureSettings?.(settingsManager)
   const loader = new DefaultResourceLoader({
     cwd: root,
     agentDir: root,
@@ -117,8 +142,9 @@ export async function controlledPiSession(root: string, manager = SessionManager
     async waitForRequest(count: number) {
       if (requests.length < count) await new Promise<void>((resolve) => waiters.push({ count, resolve }))
     },
-    reply(index: number) {
-      streams[index]!.push({ type: 'done', reason: 'stop', message: assistant() })
+    /** Finish request `index`; `usage` sets the reply's reported token usage. */
+    reply(index: number, usage?: Partial<Usage>) {
+      streams[index]!.push({ type: 'done', reason: 'stop', message: assistant('stop', usage) })
     },
   }
 }

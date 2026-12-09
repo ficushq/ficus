@@ -11,6 +11,13 @@
  */
 import { compact, convertToLlm, serializeConversation } from '@earendil-works/pi-coding-agent'
 
+/**
+ * Pi's default compaction `reserveTokens` (`DEFAULT_COMPACTION_SETTINGS`).
+ * A literal rather than an import because some tests replace the pi module
+ * wholesale; context-fit.test.ts pins it to pi's value.
+ */
+export const PI_DEFAULT_RESERVE_TOKENS = 16_384
+
 export type CompactionPreparation = Parameters<typeof compact>[0]
 
 /**
@@ -35,13 +42,16 @@ export function estimateSummarizeTokens(preparation: CompactionPreparation): num
  * response sizing (`min(0.8 * reserveTokens, model.maxTokens)`), then applies
  * a 0.85 factor to absorb chars/4 estimation error and a fixed margin for the
  * summarization system prompt and scaffolding.
+ *
+ * Sized from pi's DEFAULT reserve (16,384), not the session's effective one:
+ * the compaction ceiling raises `reserveTokens` on large windows (200,000 on a
+ * 1M window at the default ceiling) only to move the compaction trigger, and
+ * pi does not use the reserve to size the summary, so letting it shrink this
+ * budget would clamp summaries for nothing.
  */
-export function summarizeInputBudget(
-  model: { contextWindow: number; maxTokens: number },
-  settings: { reserveTokens: number }
-): number {
+export function summarizeInputBudget(model: { contextWindow: number; maxTokens: number }): number {
   const responseTokens = Math.min(
-    Math.floor(0.8 * settings.reserveTokens),
+    Math.floor(0.8 * PI_DEFAULT_RESERVE_TOKENS),
     model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY
   )
   return Math.max(0, Math.floor((model.contextWindow - responseTokens) * 0.85) - 4_000)

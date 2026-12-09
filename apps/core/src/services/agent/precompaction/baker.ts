@@ -130,7 +130,8 @@ export function createPiCompactionBaker(
     const model = session.model
     if (!model) return null
 
-    const settings = session.settingsManager.getCompactionSettings()
+    // Same model-aware settings pi uses, so the compaction ceiling applies here too.
+    const settings = session.settingsManager.getCompactionSettings(model)
     const preparation = prepareCompaction(entries, settings)
     if (!preparation) return null
 
@@ -138,7 +139,7 @@ export function createPiCompactionBaker(
     // large→small model switch the raw preparation can exceed the summarizer's
     // own context window, which used to fail the bake (and pi's sync fallback)
     // with the very overflow compaction was meant to fix.
-    const budget = summarizeInputBudget(model, settings)
+    const budget = summarizeInputBudget(model)
     const fitPreparation = clampPreparationForBudget(preparation, budget)
     const residual = estimateSummarizeTokens(fitPreparation)
     if (residual > budget) {
@@ -292,10 +293,7 @@ async function attemptCompactionFailoverCandidate(
     }
 
     try {
-      const fitPreparation = clampPreparationForBudget(
-        preparation,
-        summarizeInputBudget(nextModel, preparation.settings)
-      )
+      const fitPreparation = clampPreparationForBudget(preparation, summarizeInputBudget(nextModel))
       const compaction = await compact(
         fitPreparation,
         nextModel,
@@ -404,9 +402,8 @@ export function createFitCompactionFallback(
       const model = session.model
       if (!model) return undefined
       const preparation = event.preparation as Parameters<typeof compact>[0]
-      const settings = preparation.settings
       const estimate = estimateSummarizeTokens(preparation)
-      const budget = summarizeInputBudget(model, settings)
+      const budget = summarizeInputBudget(model)
       if (estimate <= budget) return undefined
 
       log.warn(
@@ -463,7 +460,7 @@ async function attemptFitSummarizerCandidate(
   try {
     const { provider } = parseModelSpec(spec)
     const { model: candidate } = resolveAgentModelSpec(spec)
-    if (summarizeInputBudget(candidate, preparation.settings) < estimate) return undefined
+    if (summarizeInputBudget(candidate) < estimate) return undefined
 
     const preparationResult = await options.modelFailover?.prepareProviderSwitch?.(provider, spec)
     if (preparationResult === false) return undefined
