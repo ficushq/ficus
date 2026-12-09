@@ -47,7 +47,13 @@ import {
   type WorkspaceTargetResolution,
 } from '../services/squad/workspace-settings'
 import { WORKSPACE_DOT_DIR } from '../services/workspace/dot-dir'
-import { DEFAULT_CONSULTANT_IDLE_DORMANCY_DAYS, type IdleConsultantsPreview, type SquadStatus } from '@ficus/shared'
+import {
+  DEFAULT_CONSULTANT_IDLE_DORMANCY_DAYS,
+  DEFAULT_SQUAD_PEOPLE_WINDOW,
+  parseSquadPeopleWindow,
+  type IdleConsultantsPreview,
+  type SquadStatus,
+} from '@ficus/shared'
 import { findIdleConsultants, makeIdleConsultantsDormant } from '../services/agents/idle-consultants'
 import { agentStorageBytes, storageAgentInfo } from '../services/storage/agents'
 import { storageMonitorService } from '../services/storage/monitor'
@@ -93,6 +99,7 @@ import { db } from '../db'
 import { squads } from '../db/schema'
 import { eq } from 'drizzle-orm'
 import { projectSquadActivity } from '../services/squad/activity'
+import { projectSquadPeople } from '../services/squad-people/project'
 import { ActivityCursorExpiredError, InvalidActivityCursorError } from '../services/squad/activity-cursor'
 import { getHomeDir } from '../lib/utils/home'
 import { normalizeToolchain } from '../services/sandbox/toolchain/config'
@@ -386,6 +393,19 @@ export const squadsRouter = new Hono()
         return c.json({ error: 'Invalid activity cursor', code: 'invalid_cursor' }, 400)
       throw error
     }
+  })
+  // People tab: what each person has been doing in this squad. squads:read is enough by design: the
+  // timeline and summary hold only the person's own actions in this squad, never private chats.
+  .get('/:id/people', requireSquadPermission('squads:read'), async (c) => {
+    const squad = await Squad.find(c.req.param('id'))
+    if (!squad || squad.isArchived) return c.json({ error: 'Squad not found' }, 404)
+    const rawWindow = c.req.query('window')
+    const window = rawWindow === undefined ? DEFAULT_SQUAD_PEOPLE_WINDOW : parseSquadPeopleWindow(rawWindow)
+    if (!window) return c.json({ error: 'Invalid window' }, 400)
+    // The same viewer check as Activity: disabled users, revoked tokens and foreign agents are refused.
+    if (!(await resolveSquadActivityAccess(c.get('identity') as Identity, squad.id)))
+      return c.json({ error: 'Forbidden' }, 403)
+    return c.json(await projectSquadPeople({ squadId: squad.id, window }))
   })
   .get('/:id/source-configs', requireSquadPermission('squads:read'), async (c) => {
     const squad = await Squad.find(c.req.param('id'))

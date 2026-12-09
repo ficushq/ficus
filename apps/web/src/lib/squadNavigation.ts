@@ -3,6 +3,7 @@ export const SQUAD_TABS = [
   { path: 'agents', label: 'Chats' },
   { path: 'work', label: 'Work' },
   { path: 'activity', label: 'Activity' },
+  { path: 'people', label: 'People' },
   { path: 'workspace', label: 'Workspace' },
   { path: 'memory', label: 'Memory' },
   { path: 'apps', label: 'Apps' },

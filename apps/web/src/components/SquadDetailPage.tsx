@@ -16,6 +16,7 @@ import { SquadAgentThreads } from './squads/SquadAgentThreads'
 import { SquadNavigation } from './squads/SquadNavigation'
 import { SquadHomeTab } from './squads/SquadHomeTab'
 import { SquadActivityTab } from './squads/SquadActivityTab'
+import { SquadPeopleTab } from './squads/SquadPeopleTab'
 import { SquadAvatar } from './squads/SquadAvatar'
 import { WorkStreamList } from './squads/WorkStreamList'
 import { RelationshipsList } from './squads/RelationshipsList'
@@ -424,6 +425,7 @@ export function SquadDetailPage({ dependencies = {} }: SquadDetailPageProps) {
               agentsLoading={agentsLoading}
             />
           )}
+          {activeTab === 'people' && <SquadPeopleTab squadId={resolvedId} squadSlug={squadId ?? resolvedId} />}
           {activeTab === 'agents' && (
             <AgentThreads
               agents={agents}

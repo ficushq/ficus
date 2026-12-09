@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_agent_questions_squad_decided" ON "agent_questions" USING btree ("squad_id",COALESCE("answered_at", "dismissed_at" AT TIME ZONE 'UTC')) WHERE "agent_questions"."answered_by_user_id" IS NOT NULL OR "agent_questions"."dismissed_by_user_id" IS NOT NULL;

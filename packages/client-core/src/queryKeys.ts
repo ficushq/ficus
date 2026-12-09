@@ -155,6 +155,9 @@ export const queryKeys = {
     activityInfinite: (squadId: string, filters: NormalizedSquadActivityFilters, accessSignature = '') =>
       [...queryKeys.squads.all, 'activity', 'infinite', squadId, accessSignature, filters] as const,
     agentsWithRecent: (squadId: string) => [...queryKeys.squads.all, 'agentsWithRecent', squadId] as const,
+    /** The People tab of one squad: every window's query, for invalidation. */
+    peoplePrefix: (squadId: string) => [...queryKeys.squads.all, 'people', squadId] as const,
+    people: (squadId: string, window: string) => [...queryKeys.squads.all, 'people', squadId, window] as const,
     workStreams: (squadId: string) => [...queryKeys.squads.all, 'workStreams', squadId] as const,
     allWorkStreams: () => [...queryKeys.squads.all, 'allWorkStreams'] as const,
     activeWorkStreamsPrefix: () => [...queryKeys.squads.all, 'activeWorkStreams'] as const,

@@ -4,7 +4,7 @@ import { getTableConfig, type PgTable } from 'drizzle-orm/pg-core'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { db } from '../../db'
 import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
-import { agents, executions, messages, squadActivity, squads, inbox } from '../../db/schema'
+import { agents, executions, messages, squadActivity, squads, inbox, users } from '../../db/schema'
 import * as schema from '../../db/schema'
 import { ensureQueryIndex, generatedIndexStatement } from '../../test-utils/message-query-indexes'
 import { relatedInboxPageSql } from './event-handlers'
@@ -13,6 +13,7 @@ import { workStreamRuntimesSql } from '../../entities/WorkStream'
 import { workStreamLastEventsSql } from './global-presence'
 import { settledCountSql } from './settled'
 import { globalActivityPageSql } from './global-activity'
+import { personActionsSql } from '../squad-people/actions'
 
 const squadIds: string[] = []
 const recipientIds: string[] = []
@@ -416,4 +417,54 @@ test('Activity filtered to a settled count (GET /api/activity?settled=) seeks th
   if (process.env.CORE_DB_PRINT_EXPLAIN === '1') console.log('settled list plans', JSON.stringify(plans))
   expect(plans).toHaveLength(8)
   for (const plan of plans) expectKindSeek(plan)
+})
+
+test("a squad's People actions probe the by-user indexes, not the squad's message or question history", async () => {
+  for (const index of [
+    'idx_messages_agent_chat_sender',
+    'idx_agent_questions_squad_decided',
+    'idx_work_stream_waits_resolved_by_user',
+    'idx_work_stream_review_changes_approved_by_user',
+    'idx_recovery_decisions_user_created',
+  ])
+    await ensureQueryIndex(index)
+  const agent = await fixtureAgent()
+  const [person] = await db
+    .insert(users)
+    .values({ email: `scan-cost-${crypto.randomUUID()}@test.local` })
+    .returning()
+  try {
+    // Long agent transcripts and many open questions; the person's few actions are recent.
+    await db.execute(sql`INSERT INTO messages(agent_id,role,content,metadata,created_at)
+      SELECT ${agent.id}::uuid,'assistant',repeat(md5(n::text),20),'{}'::jsonb,now()-interval '1 day'+n*interval '1 second'
+      FROM generate_series(1,12000) n`)
+    await db.execute(sql`INSERT INTO messages(agent_id,role,content,metadata,created_at)
+      SELECT ${agent.id}::uuid,'human','idea '||n,
+        jsonb_build_object('source','user_chat','sender',jsonb_build_object('userId',${person.id}::text,'name','P')),
+        now()-n*interval '1 minute'
+      FROM generate_series(1,3) n`)
+    await db.execute(sql`INSERT INTO agent_questions(agent_id,squad_id,question_data,status)
+      SELECT ${agent.id}::uuid,${agent.squadId}::uuid,jsonb_build_object('questions',jsonb_build_array(jsonb_build_object('question',repeat(md5(n::text),10)))),'open'
+      FROM generate_series(1,8000) n`)
+    await db.execute(sql`INSERT INTO agent_questions(agent_id,squad_id,question_data,status,answer,answered_by_user_id,answered_at)
+      VALUES (${agent.id}::uuid,${agent.squadId}::uuid,'{"questions":[]}'::jsonb,'answered','yes',${person.id}::uuid,now())`)
+    await db.execute(sql`ANALYZE messages`)
+    await db.execute(sql`ANALYZE agent_questions`)
+    const query = personActionsSql({
+      squadId: agent.squadId!,
+      since: new Date(Date.now() - 7 * 86_400_000),
+      limit: 500,
+    })
+    const rows = await db.execute(query)
+    expect(rows.map((row) => row.kind).sort()).toEqual(['chat', 'chat', 'chat', 'question_answered'])
+    const plan = await explain(query)
+    const text = JSON.stringify(plan)
+    expect(text).toContain('idx_messages_agent_chat_sender')
+    expect(text).toContain('idx_agent_questions_squad_decided')
+    for (const node of planNodes(plan))
+      if (node['Node Type'] === 'Seq Scan') expect(['messages', 'agent_questions']).not.toContain(node['Relation Name'])
+    expect(buffers(plan)).toBeLessThan(buffers(await withoutIndex('idx_agent_questions_squad_decided', query)))
+  } finally {
+    await db.delete(users).where(eq(users.id, person.id))
+  }
 })

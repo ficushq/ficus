@@ -223,6 +223,14 @@ const KNOWN_SETTINGS: Record<string, SettingDef> = {
     validate: (value) => compactionCeilingError(value),
     crossProcess: true,
   },
+  // Read in ficus-api (the summaries run there and the API hides saved ones while it is off).
+  PERSON_SUMMARIES_ENABLED: {
+    type: 'boolean',
+    default: 'true',
+    description:
+      "Write a short summary of what each person is working on in a squad (the squad's People tab), from their own activity there. Uses the Lite model tier at most once every 15 minutes per active person.",
+    validate: (value) => (['true', 'false'].includes(value) ? null : 'Use true or false.'),
+  },
   LOCAL_AUTO_UPDATE_ENABLED: {
     type: 'boolean',
     default: String(DEFAULT_LOCAL_AUTO_UPDATE_SETTINGS.enabled),

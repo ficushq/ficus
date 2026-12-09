@@ -1,0 +1,169 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router'
+import type { SquadPeopleResponse, SquadPersonTimelineItem } from '@ficus/shared'
+import { queryKeys } from '../../queryKeys'
+import { WebSocketContext, type WebSocketContextValue } from '../../hooks/useWebSocket'
+import { acquireDomHarness } from '../../test/domHarness'
+import type { ApiRequest } from '../../test/apiMock'
+import { SQUAD_TABS } from '../../lib/squadNavigation'
+import { SquadPeopleTab } from './SquadPeopleTab'
+import { timelineRowText } from './squadPeopleView'
+
+const squadId = '00000000-0000-4000-8000-000000000001'
+const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
+
+const response = (window: SquadPeopleResponse['window'], name: string): SquadPeopleResponse => ({
+  squadId,
+  window,
+  summariesEnabled: true,
+  people: [
+    {
+      userId: '00000000-0000-4000-8000-0000000000a1',
+      name,
+      look: null,
+      lastActiveAt: minutesAgo(5),
+      counts: { chats: 12, answers: 1, reviews: 0, started: 1 },
+      summary: { text: 'They are shaping a bulletin board for each farm yard.', generatedAt: minutesAgo(3) },
+      timeline: [
+        {
+          id: 'chat:1',
+          kind: 'chat',
+          at: minutesAgo(5),
+          count: 12,
+          workStream: null,
+          agent: {
+            id: '00000000-0000-4000-8000-0000000000c1',
+            agentTypeId: 'consultant',
+            name: 'Fern',
+            purpose: 'Board ideas',
+          },
+          detail: null,
+        },
+        {
+          id: 'started:1',
+          kind: 'work_started',
+          at: minutesAgo(30),
+          count: 1,
+          workStream: { id: '00000000-0000-4000-8000-0000000000d1', number: 42, title: 'People tab' },
+          agent: null,
+          detail: null,
+        },
+      ],
+    },
+  ],
+})
+
+let dom: Awaited<ReturnType<typeof acquireDomHarness>> | undefined
+afterEach(async () => {
+  await dom?.cleanup()
+  dom = undefined
+})
+
+async function render() {
+  const requested: string[] = []
+  dom = await acquireDomHarness({
+    url: 'http://localhost/',
+    api: {
+      [`/api/squads/${squadId}/people`]: (request: ApiRequest) => {
+        const window = request.url.searchParams.get('window') as SquadPeopleResponse['window']
+        requested.push(window)
+        return response(window, `Fetched ${window}`)
+      },
+    },
+  })
+  const { root, container } = dom.createRoot()
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(queryKeys.squads.people(squadId, '7d'), response('7d', 'Alice Moss'))
+  const callbacks = new Map<string, (entry: any) => void>()
+  const ws: WebSocketContextValue = {
+    isConnected: true,
+    subscribe: ((topic: string, callback: (entry: any) => void) => {
+      callbacks.set(topic, callback)
+      return () => undefined
+    }) as WebSocketContextValue['subscribe'],
+  }
+  await dom.act(async () =>
+    root.render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <WebSocketContext.Provider value={ws}>
+            <SquadPeopleTab squadId={squadId} squadSlug="ficus" />
+          </WebSocketContext.Provider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    )
+  )
+  return { container, client, callbacks, requested }
+}
+
+describe('SquadPeopleTab', () => {
+  test('is a squad tab at /squads/<slug>/people', () => {
+    expect(SQUAD_TABS.map((tab) => tab.path)).toContain('people')
+  })
+
+  test('shows each card with its summary and chips, defaulting to 7 days, timeline on demand', async () => {
+    const { container } = await render()
+    const checked = container.querySelector('[role="radio"][aria-checked="true"]')
+    expect(checked?.textContent).toBe('7 days')
+    expect(container.textContent).toContain('Alice Moss')
+    expect(container.textContent).toContain('AM')
+    expect(container.querySelector('[data-testid="squad-person-summary"]')?.textContent).toBe(
+      'They are shaping a bulletin board for each farm yard.'
+    )
+    expect(container.textContent).toContain('12 chats')
+    expect(container.textContent).toContain('1 started')
+    expect(container.textContent).not.toContain('0 reviews')
+    expect(container.querySelectorAll('[data-testid="squad-person-timeline-row"]')).toHaveLength(0)
+    const toggle = [...container.querySelectorAll('button')].find((button) =>
+      button.textContent?.startsWith('Show timeline')
+    )!
+    await dom!.act(async () => toggle.click())
+    const rows = container.querySelectorAll('[data-testid="squad-person-timeline-row"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].textContent).toContain('12 messages with a consultant')
+    expect(rows[0].querySelector('a')?.getAttribute('href')).toBe(
+      '/squads/ficus/agents?agent=00000000-0000-4000-8000-0000000000c1'
+    )
+    expect(rows[1].querySelector('a')?.getAttribute('href')).toBe('/squads/ficus/work?ws=42')
+  })
+
+  test('switches windows and refetches live on squad.peopleUpdated', async () => {
+    const { container, client, callbacks, requested } = await render()
+    const thirty = [...container.querySelectorAll('[role="radio"]')].find((button) => button.textContent === '30 days')!
+    await dom!.act(async () => {
+      ;(thirty as HTMLButtonElement).click()
+      await Bun.sleep(20)
+    })
+    expect(requested).toEqual(['30d'])
+    expect(container.textContent).toContain('Fetched 30d')
+    await dom!.act(async () => {
+      callbacks.get(`squads:${squadId}`)?.({ event: 'squad.peopleUpdated', data: { squadId } })
+      await Bun.sleep(20)
+    })
+    expect(client.getQueryState(queryKeys.squads.people(squadId, '7d'))?.isInvalidated).toBe(true)
+    expect(requested).toEqual(['30d', '30d'])
+  })
+})
+
+describe('timelineRowText', () => {
+  const item = (overrides: Partial<SquadPersonTimelineItem>): SquadPersonTimelineItem => ({
+    id: 'x',
+    kind: 'chat',
+    at: minutesAgo(1),
+    count: 1,
+    workStream: null,
+    agent: null,
+    detail: null,
+    ...overrides,
+  })
+  test('reads each action plainly', () => {
+    expect(
+      timelineRowText(item({ count: 1, agent: { id: 'a', agentTypeId: 'manager', name: null, purpose: null } }))
+    ).toBe('1 message with a manager')
+    expect(timelineRowText(item({ kind: 'review_approved' }))).toBe('Approved a review')
+    expect(timelineRowText(item({ kind: 'github_feedback_decision', detail: 'allow_trust' }))).toBe(
+      'Decided on GitHub feedback (allow trust)'
+    )
+  })
+})

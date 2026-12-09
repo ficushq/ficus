@@ -39,6 +39,7 @@ import {
   getGlobalActivityPresence,
   getSettledActivity,
   getSquadActivityPresence,
+  getSquadPeople,
   listGlobalActivity,
 } from './api/activity'
 
@@ -164,7 +165,13 @@ import { getSystemTokens } from './api/systemTokens'
 import { getInstanceIdentity, listPeers, getAgentFederationStatus, listAgentAllowRules } from './api/amtp'
 import { getOnboardingStatus } from './api/onboarding'
 import { listSlotPools } from './api/slots'
-import type { NormalizedSquadActivityFilters, SquadStorageView, StorageSnapshot, ThemePresetScope } from '@ficus/shared'
+import type {
+  NormalizedSquadActivityFilters,
+  SquadPeopleWindow,
+  SquadStorageView,
+  StorageSnapshot,
+  ThemePresetScope,
+} from '@ficus/shared'
 
 /**
  * Centralized query option factories.
@@ -801,6 +808,13 @@ export const queries = {
         queryFn: () => getSquadActivityPresence(squadId),
         enabled: enabled && !!squadId,
         refetchInterval: 30_000,
+      }),
+    /** One squad's People tab for a window; refreshed live by `squad.peopleUpdated` on the squad topic. */
+    squadPeople: (squadId: string, window: SquadPeopleWindow) =>
+      queryOptions({
+        queryKey: queryKeys.squads.people(squadId, window),
+        queryFn: () => getSquadPeople(squadId, window),
+        enabled: !!squadId,
       }),
     global: (filters: NormalizedSquadActivityFilters, enabled = true) =>
       infiniteQueryOptions({

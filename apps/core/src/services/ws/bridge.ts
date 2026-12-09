@@ -109,7 +109,7 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
   }
 
   // Content-free; the payload's squadId scopes delivery through the normal squad ACL.
-  if (event === 'githubFeedback.updated') {
+  if (event === 'githubFeedback.updated' || event === 'squad.peopleUpdated') {
     return { topic: 'squads', instanceTopic: `squads:${data.squadId}` }
   }
   // Private to one user; delivered by broadcastToUser below, never through squad/collection ACL.

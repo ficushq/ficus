@@ -90,6 +90,7 @@ export type TopicEventMap = {
     | 'sandboxLocalDeployment.updated'
     | 'sandbox.status'
     | 'githubFeedback.updated'
+    | 'squad.peopleUpdated'
     | 'githubIdentity.updated'
   >
   workstreams: Extract<
