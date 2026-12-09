@@ -31,6 +31,7 @@ import { listPendingActions } from '../../agents/actions'
 import { agents, agentTypes, inbox } from '../../../db'
 import { Agent } from '../../../entities/Agent'
 import { advanceFlow, attachFlow, dispatchFlow, getFlow } from '../../workflows/execution'
+import * as githubApi from '../../github/api-client'
 
 const squadId = crypto.randomUUID()
 const connectionId = crypto.randomUUID()
@@ -491,7 +492,7 @@ test('a polled snapshot turning clean wakes the completion-ready delivery partic
 })
 
 for (const state of ['MERGED', 'CLOSED'] as const)
-  test(`an inline reviewed-merge flow whose pull request is already ${state.toLowerCase()} ${state === 'MERGED' ? 'wakes its delivery participant once to finish' : 'is never reported merged'}`, async () => {
+  test(`an inline reviewed-merge flow whose pull request is already ${state.toLowerCase()} ${state === 'MERGED' ? 'is finished by the server once the live check confirms it' : 'is never reported merged'}`, async () => {
     // Synthetic fixture reproducing the reported gap: an inline flow stored as completion { mode: reviewed-merge }
     // (no followChanges), and a pull request that merged before any merge event reached the stream.
     const agentTypeId = `missed-merge-${crypto.randomUUID()}`
@@ -621,7 +622,7 @@ for (const state of ['MERGED', 'CLOSED'] as const)
         return polled.nextCursor
       }
 
-      const cursor = await poll()
+      await poll()
       if (state === 'CLOSED') {
         expect(await wakes()).toHaveLength(0)
         // Closed without merging is a delivery failure, never a merge to finish.
@@ -630,25 +631,33 @@ for (const state of ['MERGED', 'CLOSED'] as const)
         expect(json.delivery).toEqual({ kind: 'failure', explanation: { codeHostReason: 'closed' } })
         return
       }
-      const [wake, ...rest] = await wakes()
-      expect(rest).toHaveLength(0)
-      expect(wake!.recipientId).toBe(participant)
+      // The snapshot is only a trigger. The fixture has no live connection, so the code host cannot
+      // confirm the merge: the stream stays open, nobody is woken, and the next trigger tries again.
+      expect(await wakes()).toHaveLength(0)
       const merged = await WorkStream.mustFind(id)
+      expect(merged.status).toBe('active')
       const json = { ...merged.toJson(), ...(await computeDerivedStates([merged])).get(merged.id) }
       expect(codeHostDeliveryLabel(json.delivery)).toBe('PR merged — finalizing delivery')
-      expect(wake!.metadata).toMatchObject({ reason: 'merged', flowVersion: ready.version })
-      expect(wake!.content).toContain('acme/widgets PR 7 (https://github.com/acme/widgets/pull/7): merged')
-      expect(wake!.content).toContain(
-        `ficus workstream finish ${(await WorkStream.mustFind(id)).number ?? id} --version ${ready.version}`
-      )
-      // The wake is current while the flow still waits, and repeated observations add nothing.
-      const { isCurrentDeliveryReadinessMessage } = await import('../../workflows/delivery-readiness')
-      expect(await isCurrentDeliveryReadinessMessage(wake!)).toBe(true)
-      await notifyDeliverySnapshotChanged(target, cursor, cursor)
-      await poll()
-      expect(await wakes()).toHaveLength(1)
-      // Ficus finished nothing on its own authority.
-      expect((await getFlow(id))!.state.status).toBe('completion-ready')
+      // Once the live check confirms the merge, the next observation finishes the stream on the
+      // server: no agent turn and no wake telling the participant to finish.
+      const live = spyOn(githubApi, 'githubApiGet').mockResolvedValue({
+        merged: true,
+        state: 'closed',
+        base: { ref: 'main' },
+        head: { ref: 'work', sha: head },
+      } as never)
+      const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+      try {
+        // The same evaluation the poller's snapshot change ran above.
+        const { wakeDeliveryParticipantIfReady } = await import('../../workflows/delivery-readiness')
+        expect(await wakeDeliveryParticipantIfReady(id)).toBe('finished')
+      } finally {
+        live.mockRestore()
+        stop.mockRestore()
+      }
+      expect((await WorkStream.mustFind(id)).status).toBe('done')
+      expect(await wakes()).toHaveLength(0)
+      expect(participant).toBeTruthy()
     } finally {
       send.mockRestore()
       const owned = await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, squadId))

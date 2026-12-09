@@ -39,6 +39,7 @@ import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
   deliveryPullRequests,
+  readDeliveryState,
   workflowIncomingAttempts,
   type WorkflowAttempt,
   type WorkflowOutcomeBinding,
@@ -1300,7 +1301,8 @@ async function requirePullRequestMergeApproval(id: string) {
   await ensureReviewChanges(id)
   throw new WorkflowError(
     "A review of this stream's changes opened before a pull request was bound to it, so a person must approve the changes before it can finish. The review is open on the stream; finish again after it is approved.",
-    409
+    409,
+    FINISH_REFUSED
   )
 }
 
@@ -1311,27 +1313,69 @@ async function refuseStaleMergeApproval(id: string, approval: MergeApproval, hea
   await ensureReviewChanges(id)
   throw new WorkflowError(
     `The approved review covers commit ${approval.headCommit}, but the stream's head is ${head}. A new review has been opened for the current head; wait for its decision. If ${head} is already in ${baseBranch}, tell the owner; do not rewrite the base branch.`,
-    409
+    409,
+    FINISH_REFUSED
   )
 }
 
+/**
+ * Codes on finish refusals that are not a judgement about the delivery: the flow moved, a stacked
+ * dependency still holds delivery, or the code host could not confirm the merge yet. The server's
+ * merge finish (merge-finish.ts) retries these instead of telling the delivery participant.
+ */
+export const FINISH_NOT_READY = 'FINISH_NOT_READY'
+export const FINISH_STACK_HELD = 'FINISH_STACK_HELD'
+export const FINISH_UNVERIFIED = 'FINISH_UNVERIFIED'
+/**
+ * A refusal that needs judgement: the delivery does not match the stream or is not approved. The
+ * server's merge finish tells the delivery participant; every other refusal is retried.
+ */
+export const FINISH_REFUSED = 'FINISH_REFUSED'
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
-  let stream = await WorkStream.mustFind(id)
+  const stream = await WorkStream.mustFind(id)
   if (
     !(await hasPermission(identity, 'workstreams:update', stream.squadId)) &&
     !(await hasPermission(identity, 'workstreams:respond', stream.squadId))
   )
     throw new WorkflowError('Forbidden', 403)
+  return verifyAndFinishFlow(id, version, { identity })
+}
+
+/**
+ * The server's finish on a verified pull request merge (merge-finish.ts): the same verification an
+ * agent's finish runs, with no identity. `settleOpenWaits` runs in the transaction that marks the
+ * stream done, before the open-waits check, so the crew's own waits close with the finish or not at all.
+ */
+export async function finishFlowOnVerifiedMerge(
+  id: string,
+  version: number,
+  settleOpenWaits: NonNullable<Parameters<WorkStream['update']>[1]>['settleOpenWaits']
+) {
+  return verifyAndFinishFlow(id, version, { settleOpenWaits })
+}
+
+async function verifyAndFinishFlow(
+  id: string,
+  version: number,
+  options: {
+    identity?: Identity
+    settleOpenWaits?: NonNullable<Parameters<WorkStream['update']>[1]>['settleOpenWaits']
+  }
+) {
+  const { identity } = options
+  let stream = await WorkStream.mustFind(id)
   const run = await getFlow(id)
   if (!run?.activated || run.version !== version || run.state.status !== 'completion-ready')
-    throw new WorkflowError('Flow is not ready for completion or its version changed', 409)
-  if (identity.type === 'agent' && !(stream.agentIds ?? []).includes(identity.agentId))
+    throw new WorkflowError('Flow is not ready for completion or its version changed', 409, FINISH_NOT_READY)
+  if (identity?.type === 'agent' && !(stream.agentIds ?? []).includes(identity.agentId))
     throw new WorkflowError('Only a participant can finish this flow', 403)
   // Checked first so the reason names the dependency, not this stream's own unmerged pull request.
   try {
     await assertNoStackedDeliveryHold(db, stream)
   } catch (error) {
-    if (error instanceof WorkStreamStackedDeliveryHoldError) throw new WorkflowError(error.message, 409)
+    if (error instanceof WorkStreamStackedDeliveryHoldError)
+      throw new WorkflowError(error.message, 409, FINISH_STACK_HELD)
     throw error
   }
   let deliveredHead: string | undefined
@@ -1347,7 +1391,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
         )}::jsonb)`,
       })
       .where(eq(workStreams.id, id))
-  if (isMergeCompletionMode(mode)) {
+  // The server finishes only a mode it has already resolved; switching delivery is the agent's turn.
+  if (isMergeCompletionMode(mode) && identity) {
     // Last chance for a merge-mode stream that was never resolved (created before local merge
     // existed, or by an event and never set up) in a squad with no GitHub account at all. It
     // records the switch and does not finish on this call: the delivery participant was following
@@ -1397,16 +1442,29 @@ export async function finishFlow(id: string, version: number, identity: Identity
         )
     }
   }
-  if (mode === 'review-approval' && identity.type !== 'user')
+  if (mode === 'review-approval' && identity?.type !== 'user')
     throw new WorkflowError('A human must approve delivery', 403)
   if (mode === 'pr-review') {
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding?.reference.changeRequest)
-      throw new WorkflowError('PR review requires the original pull request in codeHost.changeRequest', 409)
+      throw new WorkflowError(
+        'PR review requires the original pull request in codeHost.changeRequest',
+        409,
+        FINISH_REFUSED
+      )
     const change = await binding.adapter.changeRequest(binding.reference, stream.squadId)
-    if (!change) throw new WorkflowError('Could not verify the reviewed pull request through its integration', 409)
+    if (!change)
+      throw new WorkflowError(
+        'Could not verify the reviewed pull request through its integration',
+        409,
+        FINISH_UNVERIFIED
+      )
     if (!change.merged && !change.closed)
-      throw new WorkflowError('Keep this reviewer available until the pull request merges or closes', 409)
+      throw new WorkflowError(
+        'Keep this reviewer available until the pull request merges or closes',
+        409,
+        FINISH_UNVERIFIED
+      )
   }
   if (mode === 'local-merge') {
     // A reviewed local merge: a person must have approved exactly the commit
@@ -1463,7 +1521,7 @@ export async function finishFlow(id: string, version: number, identity: Identity
       : undefined
   if (['reviewed-merge', 'auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)
-    if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
+    if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id), 400, FINISH_REFUSED)
     let { reference, adapter } = binding
     if (mode === 'direct-merge') {
       const head = metadata.git?.commit,
@@ -1495,7 +1553,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
         stream = await WorkStream.mustFind(id)
         metadata = stream.metadata as Record<string, any>
         const resolved = codeHostingRegistry.resolve(metadata)
-        if (!resolved) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
+        if (!resolved)
+          throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id), 400, FINISH_REFUSED)
         ;({ reference, adapter } = resolved)
       }
       if (!reference.changeRequest) throw new WorkflowError('Delivery change request resolution produced no binding')
@@ -1505,7 +1564,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
       if (!change)
         throw new WorkflowError(
           `Could not verify delivery pull request ${reference.repository}#${reference.changeRequest.number} through the ${reference.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
-          409
+          409,
+          FINISH_UNVERIFIED
         )
       const liveState = (pr: { merged: boolean; closed?: boolean }) =>
         pr.merged ? ('merged' as const) : pr.closed ? ('closed' as const) : ('open' as const)
@@ -1516,10 +1576,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
         await recordDeliveryVerification(id, [
           { key: primaryKey, state: liveState(change), ...(change.headSha ? { headSha: change.headSha } : {}) },
         ])
-      if (!change.merged) throw new WorkflowError('The change request must be merged before completion', 409)
+      if (!change.merged)
+        throw new WorkflowError('The change request must be merged before completion', 409, FINISH_UNVERIFIED)
       if (change.headSha && /^[a-f0-9]{40}$/.test(change.headSha)) deliveredHead = change.headSha
       if (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)
-        throw new WorkflowError('Change request does not match this work stream branch', 409)
+        throw new WorkflowError('Change request does not match this work stream branch', 409, FINISH_REFUSED)
       // A head branch pushed under another name still delivers this stream when its head commit is
       // provably the stream's work; the record says it matched by commit, not by name.
       let matchedBy: 'commit' | undefined
@@ -1528,7 +1589,11 @@ export async function finishFlow(id: string, version: number, identity: Identity
           await proveChangeRequestCommit(id, stream.squadId, metadata, change)
         } catch (error) {
           if (error instanceof ChangeRequestCommitUnprovenError)
-            throw new WorkflowError(`Change request does not match this work stream branch: ${error.message}`, 409)
+            throw new WorkflowError(
+              `Change request does not match this work stream branch: ${error.message}`,
+              409,
+              FINISH_REFUSED
+            )
           throw error
         }
         matchedBy = 'commit'
@@ -1568,7 +1633,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
         if (!additional)
           throw new WorkflowError(
             `Delivery pull request ${resource.repository}#${resource.number} could not be verified through the ${resource.integration} integration: it is missing, inaccessible to the squad's connection, or the connection is unavailable`,
-            409
+            409,
+            FINISH_UNVERIFIED
           )
         if (!additional.merged) {
           await recordDeliveryVerification(id, [
@@ -1580,7 +1646,8 @@ export async function finishFlow(id: string, version: number, identity: Identity
           ])
           throw new WorkflowError(
             `Delivery pull request ${resource.repository}#${resource.number} must be merged before completion`,
-            409
+            409,
+            FINISH_REFUSED
           )
         }
         verified.push({
@@ -1598,13 +1665,15 @@ export async function finishFlow(id: string, version: number, identity: Identity
     await stream.update(
       { status: 'done' },
       {
-        actorAgentId: identity.type === 'agent' ? identity.agentId : null,
+        actorAgentId: identity?.type === 'agent' ? identity.agentId : null,
         flowCompletion: { version, metadataHash: workflowFingerprint(stream.metadata), deliveredHead },
+        ...(options.settleOpenWaits ? { settleOpenWaits: options.settleOpenWaits } : {}),
       }
     )
   } catch (error) {
-    if (error instanceof WorkStreamOpenWaitsError || error instanceof WorkStreamStackedDeliveryHoldError)
-      throw new WorkflowError(error.message, 409)
+    if (error instanceof WorkStreamOpenWaitsError) throw new WorkflowError(error.message, 409)
+    if (error instanceof WorkStreamStackedDeliveryHoldError)
+      throw new WorkflowError(error.message, 409, FINISH_STACK_HELD)
     throw error
   }
   return stream.toJson()
@@ -1634,6 +1703,13 @@ async function reconcileFlowsInPass() {
   const start = githubReconcilePhase++ % phases.length
   for (let offset = 0; offset < phases.length; offset++) await phases[(start + offset) % phases.length]!()
   await reconcileParkedOutputDeliveries()
+  // Merged streams the event path missed, or whose code host could not confirm the merge last time.
+  const { reconcileMergeFinishes } = await import('./merge-finish')
+  try {
+    await reconcileMergeFinishes()
+  } catch (error) {
+    log.warn('Server merge finish reconciliation deferred', error)
+  }
   const rows = await db
     .select({ id: workStreamFlowRuns.workStreamId })
     .from(workStreamFlowRuns)
@@ -1718,7 +1794,13 @@ export async function deliverFlow(id: string) {
   const run = await getFlow(id)
   if (!run?.activated) return
   // A merge approved while the stream was parked: its wake waited for admission.
-  if (run.state.status === 'completion-ready') return deliverMergeApprovalWake(await WorkStream.mustFind(id), run)
+  if (run.state.status === 'completion-ready') {
+    const stream = await WorkStream.mustFind(id)
+    await deliverMergeApprovalWake(stream, run)
+    // A merge the server could not finish while the stream was parked: its refusal waited too.
+    const { deliverMergeRefusal } = await import('./merge-finish')
+    return deliverMergeRefusal(stream, run)
+  }
   if (run.state.status !== 'running') return
   for (const canceled of run.state.attempts.filter((entry) => entry.status === 'canceled')) {
     const oldId = run.attemptAgents[String(canceled.id)]
@@ -1768,6 +1850,10 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
     return isCurrentIntegrationDelivery(db, metadata.integrationDeliveryId, message.recipientId, message.id)
   }
   if (metadata?.source === MERGE_REVIEW_APPROVAL_SOURCE) return isCurrentMergeApprovalMessage(message)
+  if (metadata?.source === 'merge-finish') {
+    const { isCurrentMergeFinishMessage } = await import('./merge-finish')
+    return isCurrentMergeFinishMessage(message)
+  }
   if (metadata?.source === 'delivery-readiness') {
     const { isCurrentDeliveryReadinessMessage } = await import('./delivery-readiness')
     return isCurrentDeliveryReadinessMessage(message)
@@ -1830,6 +1916,14 @@ export async function reopenFlow(tx: DbTx, id: string) {
   const state = reopenWorkflowRun(run.state)
   // A reopened stream delivers again, so an earlier merge approval no longer covers it.
   await supersedeMergeApproval(tx, id, 'reopened')
+  // ...and a delivery pull request that already merged or closed delivered the earlier pass: the
+  // server's merge finish must not finish this pass on it (merge-finish.ts).
+  const [stream] = await tx.select({ metadata: workStreams.metadata }).from(workStreams).where(eq(workStreams.id, id))
+  const settled = new Map((state.settledDeliveries ?? []).map((entry) => [entry.key, entry]))
+  for (const [key, observed] of Object.entries(readDeliveryState(stream?.metadata).pullRequests))
+    if (observed.state !== 'open')
+      settled.set(key, { key, state: observed.state, ...(observed.headSha ? { headSha: observed.headSha } : {}) })
+  if (settled.size) state.settledDeliveries = [...settled.values()]
   await tx
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })
