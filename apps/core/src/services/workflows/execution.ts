@@ -114,7 +114,8 @@ import {
   resolveBranchChangeRequest,
   type WorkflowGateFallback,
 } from '@ficus/shared'
-import { flowWorkerName } from './worker-name'
+import { takenNamesInSquad } from '../../entities/agent-queries'
+import { generateAgentName } from '../../lib/utils/agent-names'
 import { endedAgentAttempts, stopLeftoversForEndedAttempts } from '../sandbox/leftover-processes'
 
 const log = createLogger('workflows')
@@ -452,7 +453,9 @@ async function dispatchFlowAttempt(
         // there, so the agent's own overrides stay free for a person to set.
         modelOverride: null,
         metadata: {
-          name: flowWorkerName(step.participant, stream.title),
+          // The same generated, squad-unique name every other agent gets; display shows the agent's
+          // purpose once it sets one.
+          name: generateAgentName(await takenNamesInSquad(stream.squadId, tx)),
           resourceGeneration: crypto.randomUUID(),
         },
       })
