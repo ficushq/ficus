@@ -246,8 +246,9 @@ async function deliverInboxBatch(
  */
 async function deliverAdmissionBatchTo(agent: Agent, mailbox: InboxMessage[], admission: AdmissionBatch) {
   if (agent.status === 'terminated') return
-  // Only this stream's mail travels in its admission turn; the rest of the mailbox keeps its own
-  // delivery mode and goes through the ordinary path, which runs right after.
+  // Only this stream's mail travels in its admission turn. The rest of the mailbox stays pending,
+  // with its own delivery mode, for the ordinary path: the flow dispatch that follows admission
+  // delivers it when the agent's attempt has no open wait, otherwise the agent's next inbox wake does.
   const recorded = mailbox.length
     ? new Set(
         (

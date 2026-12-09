@@ -590,8 +590,9 @@ export interface AdmissionMaintenanceResult {
 }
 
 /**
- * The admission maintenance pass: uniform grace auto-park, then promotion,
- * under ONE squad-row lock (the #959 admission mutex).
+ * The admission maintenance pass: idle auto-park, then promotion, each in its
+ * own transaction under the squad-row lock (the admission mutex); promotion
+ * runs only after the park half has committed and released crew queue locks.
  *
  * Auto-park: an `active` stream that has been idle for the squad grace
  * (`blocked_grace_minutes`, NULL → 30, 0 = immediate) is parked (→ `queued`):
@@ -612,19 +613,13 @@ export async function runSquadAdmissionMaintenance(
   deps: DemotionStopDeps = {}
 ): Promise<AdmissionMaintenanceResult> {
   const afterCommit: Array<() => void> = []
-  const { parkedRows, promotedRows, canceledDepRows } = await db.transaction(async (tx) => {
+  const parkedRows = await db.transaction(async (tx) => {
     const [squad] = await tx
       .select({ cap: squads.maxConcurrentWorkStreams, grace: squads.blockedGraceMinutes })
       .from(squads)
       .where(eq(squads.id, squadId))
       .for('update')
-    if (!squad) {
-      return {
-        parkedRows: [] as WorkStreamRow[],
-        promotedRows: [] as WorkStreamRow[],
-        canceledDepRows: [] as PromotionScanRow[],
-      }
-    }
+    if (!squad) return [] as WorkStreamRow[]
 
     const graceMinutes = squad.grace ?? DEFAULT_BLOCKED_GRACE_MINUTES
     const overdue = await tx
@@ -677,14 +672,26 @@ export async function runSquadAdmissionMaintenance(
       }
     }
 
-    const promotion = await promoteEligibleWithinTx(tx, squadId, squad.cap, afterCommit)
-    return { parkedRows, ...promotion }
+    return parkedRows
+  })
+
+  // Promotion runs in its own transaction, after the park half has released the crew queue locks:
+  // it writes other streams' rows, and a send that holds one of those rows while it waits for a
+  // crew's queue would otherwise deadlock against this pass. The squad row lock is taken again.
+  const { promotedRows, canceledDepRows } = await db.transaction(async (tx) => {
+    const [squad] = await tx
+      .select({ cap: squads.maxConcurrentWorkStreams })
+      .from(squads)
+      .where(eq(squads.id, squadId))
+      .for('update')
+    if (!squad) return { promotedRows: [] as WorkStreamRow[], canceledDepRows: [] as PromotionScanRow[] }
+    return promoteEligibleWithinTx(tx, squadId, squad.cap, afterCommit)
   })
 
   const parked = parkedRows.map((row) => new WorkStream(row))
   for (const ws of parked) {
     eventEmitter.emit('workStream.updated', { workStreamId: ws.id, squadId: ws.squadId })
-    // Promotion already ran in the same transaction — release resources only
+    // Promotion already ran in this pass — release resources only
     // (no handleStreamDemotedToQueued, which would re-run promotion).
     await stopSandboxesForDemotedStream(ws, deps)
   }

@@ -1942,6 +1942,73 @@ test('an event accepted on its own while the batch was built is left out of the 
   }
 })
 
+test('an event whose GitHub proof awaits renewal waits parked, then asks for capacity once the proof is back', async () => {
+  await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
+  let workerId: string | undefined
+  const routing = await import('../github/feedback-routing')
+  const admitted = spyOn(routing, 'isGitHubOutputAdmitted')
+  send.mockImplementation(realSend)
+  try {
+    const id = await parkedCodeWork(1312, null, 'review')
+    workerId = (await getFlow(id))!.attemptAgents['1']!
+    await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+    await publish(fact(1312, { subject: 'Changes requested on PR 1312', body: 'Fix the stranded event.' }))
+    await reconcileOutputDeliveries(id)
+    // The proof lapses before the squad has room: the event is not deliverable, so it does not ask.
+    admitted.mockResolvedValue(false)
+    await unfillSquad()
+    const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+    await promoteEligibleQueuedStreams(squadId)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+    const [delivery] = await deliveries(id)
+    const { arrivalHold, ARRIVAL_AWAITING_PROOF } = await import('../../work-streams/arrivals')
+    const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+    expect(
+      await arrivalHold(db, (await arrivalFor(delivery!.id))!, {
+        stream: stream!,
+        run: (await getFlow(id))!,
+        managerId: null,
+      })
+    ).toBe(ARRIVAL_AWAITING_PROOF)
+
+    // Renewed: the next admission pass admits the stream and the worker gets the event.
+    admitted.mockRestore()
+    await promoteEligibleQueuedStreams(squadId)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const delivered = (await turnsOf(workerId)).flatMap((turn) => turn.inboxMessageIds ?? [])
+    expect(delivered).toContain(await eventInboxId(delivery!.id))
+  } finally {
+    admitted.mockRestore()
+    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
+  }
+})
+
+test('the admission batch does not wake a dormant worker for mail that may not wake it', async () => {
+  const id = await parkedCodeWork(1313, null, 'review')
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+  await db.update(agents).set({ status: 'dormant' }).where(eq(agents.id, workerId))
+  const { recordInboxArrival } = await import('../../work-streams/arrivals')
+  const mail = await db.transaction(async (tx) => {
+    const metadata = { workStreamId: id, wakeEligible: false }
+    const [row] = await tx
+      .insert(inbox)
+      .values({ recipientType: 'agent', recipientId: workerId, senderType: 'system', content: 'FYI', metadata })
+      .returning()
+    await recordInboxArrival(tx, { ...row!, metadata })
+    return row!
+  })
+  const calls = send.mock.calls.length
+  const { deliverInboxMessagesToAgent } = await import('../../inbox/inboxDelivery')
+  await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+  await deliverInboxMessagesToAgent(workerId, [], { workStreamId: id, prepared: [] })
+  expect(send.mock.calls.length).toBe(calls)
+  const [row] = await db.select().from(inbox).where(eq(inbox.id, mail.id))
+  expect(row!.deliveredAt).toBeNull()
+})
+
 test('feedback whose only recipient is terminated does not ask for capacity', async () => {
   const id = await parkedCodeWork(1311, null, 'review')
   const workerId = (await getFlow(id))!.attemptAgents['1']!

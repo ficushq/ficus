@@ -5,6 +5,7 @@ import { updateSquadSchema } from '@ficus/shared'
 import { db } from '../../db'
 import { agents, agentTypes, executions, squads, workStreams, workStreamWaits } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
+import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { Squad } from '../../entities/Squad'
 import { WorkStream } from '../../entities/WorkStream'
 import { AgentType } from '../../entities/AgentType'
@@ -357,6 +358,40 @@ describe('work-stream admission maintenance (grace auto-park)', () => {
       setDemotionLockStepObserverForTest()
       await db.delete(workStreams).where(eq(workStreams.squadId, squad.id))
       await db.delete(agents).where(inArray(agents.id, [busy.id, idle.id]))
+    }
+  })
+
+  it('promotes only after releasing crew queue locks, so a send holding another stream row cannot deadlock the pass', async () => {
+    await squad.update({ maxConcurrentWorkStreams: 1, blockedGraceMinutes: 30 })
+    const shared = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+    let racing: Promise<void> | undefined
+    try {
+      const idle = await createStream('idle-holder', { assigneeAgentId: shared.id, agentIds: [shared.id] })
+      await openAgedWait(idle.id, 'manual', 120)
+      const next = await createStream('next-in-line', { agentIds: [shared.id] })
+      expect(next.status).toBe('queued')
+      // While the pass holds the shared agent's queue lock, a CI notice for the next stream takes its
+      // row and then waits for that same queue, the order every send uses.
+      setDemotionLockStepObserverForTest(async (phase, agentId) => {
+        if (phase !== 'after' || agentId !== shared.id || racing) return
+        let locked!: () => void
+        const holding = new Promise<void>((resolve) => (locked = resolve))
+        racing = db.transaction(async (tx) => {
+          await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, next.id)).for('update')
+          locked()
+          await acquireAgentQueueLock(tx, shared.id)
+        })
+        await holding
+      })
+      const result = await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+      await racing
+      expect(result.parked.map((w) => w.id)).toEqual([idle.id])
+      expect(result.promoted.map((w) => w.id)).toEqual([next.id])
+    } finally {
+      setDemotionLockStepObserverForTest()
+      await racing?.catch(() => {})
+      await db.delete(workStreams).where(eq(workStreams.squadId, squad.id))
+      await db.delete(agents).where(eq(agents.id, shared.id))
     }
   })
 
