@@ -249,8 +249,32 @@ async function deliverInboxBatch(
  * agent join the batch; their own receipts are accepted with it. If one of them was accepted on its
  * own meanwhile, the batch is rebuilt once without it.
  */
-async function deliverAdmissionBatchTo(agent: Agent, current: InboxMessage[], admission: AdmissionBatch) {
+async function deliverAdmissionBatchTo(agent: Agent, mailbox: InboxMessage[], admission: AdmissionBatch) {
   if (agent.status === 'terminated') return
+  // Only this stream's mail travels in its admission turn. The rest of the mailbox stays pending,
+  // with its own delivery mode, for the ordinary path: the flow dispatch that follows admission
+  // delivers it when the agent's attempt has no open wait, otherwise the agent's next inbox wake does.
+  const recorded = mailbox.length
+    ? new Set(
+        (
+          await db
+            .select({ id: workStreamArrivals.inboxMessageId })
+            .from(workStreamArrivals)
+            .where(
+              and(
+                eq(workStreamArrivals.workStreamId, admission.workStreamId),
+                inArray(
+                  workStreamArrivals.inboxMessageId,
+                  mailbox.map((message) => message.id)
+                )
+              )
+            )
+        ).map((row) => row.id)
+      )
+    : new Set<string | null>()
+  const current = mailbox.filter(
+    (message) => recorded.has(message.id) || message.metadata?.workStreamId === admission.workStreamId
+  )
   // As below: never steer a resume into a turn that is stopping; the ordinary path retries it.
   const activeExecution = await agent.getActiveExecution()
   if (
@@ -285,6 +309,8 @@ async function deliverAdmissionBatchTo(agent: Agent, current: InboxMessage[], ad
       aliases.set(message.id, clientId)
     }
     if (!messages.length) return
+    // The same wake rule as the ordinary path: a dormant agent is woken only by wake-eligible mail.
+    if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
     const ordered = await admissionOrdered(admission.workStreamId, messages)
     if ((await deliverInboxBatch(agent, 'steer', ordered, 'steer', aliases)) !== 'alias-taken') return
   }

@@ -141,6 +141,12 @@ export interface WorkflowRun {
   }>
   delegationCount?: number
   attemptEpoch?: number
+  /**
+   * Delivery pull requests an earlier pass had already merged or closed, recorded by Core when the
+   * stream is reopened. The server's merge finish never finishes a later pass on one of them: their
+   * merge delivered the earlier pass, not this one.
+   */
+  settledDeliveries?: Array<{ key: string; state: 'merged' | 'closed'; headSha?: string }>
   pauseReason?: { type: 'attempt-limit'; stepId: string }
 }
 

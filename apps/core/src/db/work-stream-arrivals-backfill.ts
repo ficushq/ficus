@@ -12,11 +12,30 @@ import type postgres from 'postgres'
  * import runtime code, so later edits there cannot change what this migration did.
  */
 
+/*
+ * Driven from parked streams, never from inbox: each crew agent of a parked, unpaused stream is one
+ * lookup on idx_inbox_delivery_pending (recipient_type, recipient_id, read_at, delivered_at), so the
+ * cost is the number of parked crew agents times their undelivered mail, not the size of inbox. The
+ * migration transaction holds the locks its foreign keys take on inbox and integration_output_deliveries
+ * while this runs; on an instance with tens of parked streams it is a few milliseconds.
+ */
 const INBOX_ARRIVALS = `
+WITH parked AS (
+  SELECT id, assignee_agent_id, agent_ids FROM work_streams WHERE status = 'queued' AND pause IS NULL
+),
+crew AS (
+  -- An agent bound by a flow belongs to its stream; otherwise to a stream whose crew lists it.
+  SELECT b.agent_id, p.id AS work_stream_id, true AS bound
+  FROM parked p JOIN workflow_bindings b ON b.work_stream_id = p.id
+  UNION
+  SELECT member, p.id, false
+  FROM parked p, unnest(array_append(coalesce(p.agent_ids, '{}'), p.assignee_agent_id)) AS member
+  WHERE member IS NOT NULL AND NOT EXISTS (SELECT 1 FROM workflow_bindings b WHERE b.agent_id = member)
+)
 INSERT INTO work_stream_arrivals
   (work_stream_id, kind, origin, inbox_message_id, recipient_agent_id, attempt_id, question_id, wants_capacity, arrived_at)
 SELECT DISTINCT ON (i.id)
-  ws.id,
+  c.work_stream_id,
   CASE
     WHEN i.metadata->>'source' = 'agent-question-answer' AND i.sender_type <> 'agent' THEN 'answer'
     WHEN i.metadata->>'source' = 'workflow-wait-resolution' THEN 'wait-resolved'
@@ -33,26 +52,18 @@ SELECT DISTINCT ON (i.id)
     ELSE 'system'
   END,
   i.id,
-  i.recipient_id::uuid,
-  CASE WHEN jsonb_typeof(i.metadata->'attemptId') = 'number' THEN (i.metadata->>'attemptId')::int END,
+  c.agent_id,
+  CASE WHEN jsonb_typeof(i.metadata->'attemptId') = 'number'
+    AND (i.metadata->>'attemptId') ~ '^[1-9][0-9]{0,8}$' THEN (i.metadata->>'attemptId')::int END,
   CASE WHEN i.metadata->>'questionId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     THEN (i.metadata->>'questionId')::uuid END,
   true,
   i.created_at AT TIME ZONE 'UTC'
-FROM inbox i
-JOIN work_streams ws ON ws.status = 'queued' AND ws.pause IS NULL
-LEFT JOIN workflow_bindings b ON b.agent_id::text = i.recipient_id
-WHERE i.recipient_type = 'agent'
-  AND i.delivered_at IS NULL
-  AND i.read_at IS NULL
-  AND i.metadata->>'source' IS DISTINCT FROM 'integration-output'
-  AND i.recipient_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-  AND (
-    b.work_stream_id = ws.id
-    OR (b.agent_id IS NULL
-      AND i.metadata->>'workStreamId' = ws.id::text
-      AND (ws.assignee_agent_id::text = i.recipient_id OR i.recipient_id::uuid = ANY(coalesce(ws.agent_ids, '{}'))))
-  )
+FROM crew c
+JOIN inbox i ON i.recipient_type = 'agent' AND i.recipient_id = c.agent_id::text
+  AND i.read_at IS NULL AND i.delivered_at IS NULL
+WHERE i.metadata->>'source' IS DISTINCT FROM 'integration-output'
+  AND (c.bound OR i.metadata->>'workStreamId' = c.work_stream_id::text)
 ORDER BY i.id
 ON CONFLICT DO NOTHING`
 

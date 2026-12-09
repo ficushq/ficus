@@ -187,7 +187,7 @@ export type EventMap = {
    * The stream's arrivals ledger changed: something was recorded for its agents, or held items
    * settled. Content-free: the named agents' held-messages lines refetch, and a parked stream's rows.
    */
-  'workStream.arrivalsChanged': {
+  'workStreamArrivals.changed': {
     workStreamId: string
     squadId: string
     agentIds: string[]

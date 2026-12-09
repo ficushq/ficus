@@ -1,7 +1,7 @@
 // Phase 4 of the parked-streams design: nothing automatic runs the agent of a parked work stream.
 // Pickup holds every turn a person's chat did not start, mail is not accepted until admission, an
 // answer is held and shown as waiting, the reconciler checks the invariant, and admission releases it.
-import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test'
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { and, eq, inArray, like, sql } from 'drizzle-orm'
@@ -37,7 +37,11 @@ import {
   createTestAgentToken,
   type TestUser,
 } from '../../test-utils/rbac'
-import { attemptPickup, setBoxMigratingLockedCheckForTests } from '../execution/pickup'
+import {
+  attemptPickup,
+  setBoxMigratingLockedCheckForTests,
+  setPickupExecutionLockedHookForTests,
+} from '../execution/pickup'
 import { attachFlow, dispatchFlow, ensureFlowDispatch, getFlow, isCurrentFlowMessage } from '../workflows/execution'
 import { promoteEligibleQueuedStreams } from './admission'
 import { listPendingArrivals } from './arrivals'
@@ -346,7 +350,7 @@ test('an answer to a parked agent is held without a turn, shown as waiting live,
     { blocking: false }
   )
   const changes: Array<{ workStreamId: string; agentIds: string[]; parked?: boolean }> = []
-  const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+  const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
     changes.push(data)
   })
   try {
@@ -374,7 +378,9 @@ test('an answer to a parked agent is held without a turn, shown as waiting live,
   // The open chat is told over the realtime channel the moment the answer is recorded.
   expect(changes).toContainEqual(expect.objectContaining({ workStreamId: id, agentIds: [agentId], parked: true }))
   const awaiting = await awaitingCapacityForAgent(agentId)
-  expect(awaiting?.items).toEqual([expect.objectContaining({ kind: 'answer', origin: 'person' })])
+  // The answer, plus the held assignment turn the agent got before it was parked.
+  expect(awaiting?.items).toContainEqual(expect.objectContaining({ kind: 'answer', origin: 'person' }))
+  expect(awaiting?.items).toContainEqual(expect.objectContaining({ id: `execution:${execution.id}` }))
   expect((await Execution.mustFind(execution.id)).status).toBe('queued')
   expect(await executionHeldByParkedStream(execution.id, agentId)).toBe(true)
   // Repeated sweeps while parked spend no retries.
@@ -450,4 +456,310 @@ test('a manual admission of parked work delivers what was held as one batch', as
   const arrivals = await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.workStreamId, id))
   expect(arrivals.find((arrival) => arrival.inboxMessageId === sent.message.id)).toBeDefined()
   expect((await listPendingArrivals(id)).find((arrival) => arrival.inboxMessageId === sent.message.id)).toBeUndefined()
+})
+
+// Round 2 of the review: a person's follow-on actions in a chat keep the turn theirs, and held turns
+// that are not inbox mail are visible and ask for capacity.
+
+/** A person's chat on the parked stream, after its held assignment turn was cleared out of the way. */
+async function personChatTurn(agentId: string, held: Execution, content: string) {
+  await held.stop()
+  const response = await app.request(`/api/agents/${agentId}/message`, {
+    method: 'POST',
+    headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+  expect(response.status).toBe(200)
+  const [turn] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  expect(turn!.startedByPersonChat).toBe(true)
+  const [message] = await db
+    .select()
+    .from(messages)
+    .where(and(eq(messages.agentId, agentId), eq(messages.content, content)))
+  expect(message).toMatchObject({ pending: true, fromPersonChat: true })
+  return turn!
+}
+
+/** Pickup's verdict, stopping a claim that passes the parked checks before a model would start. */
+async function pickupVerdict(executionId: string) {
+  setBoxMigratingLockedCheckForTests(async () => true)
+  try {
+    return await attemptPickup(await Execution.mustFind(executionId))
+  } finally {
+    setBoxMigratingLockedCheckForTests()
+  }
+}
+
+/** Make a queued turn look like a running one (no model runs in these tests). */
+async function asRunning(executionId: string) {
+  await db.update(executions).set({ status: 'running' }).where(eq(executions.id, executionId))
+  return Execution.mustFind(executionId)
+}
+
+/** A person's message sent while the chat turn runs: queued on that turn as an interrupt. */
+async function personInterrupt(agentId: string, content: string, deliveryMode: 'steer' | 'follow-up' = 'steer') {
+  const response = await app.request(`/api/agents/${agentId}/message`, {
+    method: 'POST',
+    headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, deliveryMode }),
+  })
+  expect(response.status).toBe(200)
+}
+
+/**
+ * Run real pickup on a turn and report the mark its claim transaction wrote. The claim is aborted
+ * right after the mark (before a model would start), so nothing runs and nothing is committed.
+ */
+async function claimMark(executionId: string): Promise<{ result: string; marked: boolean | null }> {
+  let marked: boolean | null = null
+  setPickupExecutionLockedHookForTests(async (tx, execution) => {
+    const [row] = await tx
+      .select({ mark: executions.startedByPersonChat })
+      .from(executions)
+      .where(eq(executions.id, execution.id))
+    marked = row?.mark ?? null
+    throw new Error('stop the claim before a model starts')
+  })
+  try {
+    const result = await attemptPickup(await Execution.mustFind(executionId))
+    return { result, marked }
+  } finally {
+    setPickupExecutionLockedHookForTests()
+  }
+}
+
+async function queuedTurn(agentId: string) {
+  const [turn] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  return turn!
+}
+
+test('Send now stops a running chat turn on a parked stream and starts, marked, the turn with the person message', async () => {
+  const { id, agentId, execution } = await parkedStream()
+  const chat = await personChatTurn(agentId, execution, 'Look at the rollback.')
+  const running = await asRunning(chat.id)
+  await personInterrupt(agentId, 'Stop and look at the migration first.')
+  // Send now asks the running turn to stop; with no live runner here, the stop is applied directly.
+  const stop = spyOn(Execution.prototype, 'requestStopWithSignal').mockImplementation(async function (this: Execution) {
+    await this.stop()
+    return true
+  })
+  try {
+    const agent = await Agent.mustFind(agentId)
+    expect(await agent.sendQueuedNow({ settleTimeoutMs: 2_000, pollMs: 50 })).toEqual({ ok: true, code: 'started' })
+    expect(stop).toHaveBeenCalled()
+  } finally {
+    stop.mockRestore()
+  }
+  expect((await Execution.mustFind(running.id)).status).toBe('stopped')
+  const replacement = await queuedTurn(agentId)
+  expect(replacement.id).not.toBe(chat.id)
+  expect(replacement.startedByPersonChat).toBe(false)
+  expect(await claimMark(replacement.id)).toEqual({ result: 'lost-race', marked: true })
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  await (await Execution.mustFind(replacement.id)).stop()
+})
+
+test("the runner's stranded-message requeue after a person's chat turn starts as the person's turn", async () => {
+  const { AgentRunner } = await import('../../entities/agent-runners/base')
+  const { agentId, execution } = await parkedStream()
+  const chat = await personChatTurn(agentId, execution, 'One more thing about the API.')
+  const running = await asRunning(chat.id)
+  await personInterrupt(agentId, 'And check the error codes.')
+  // The chat turn settles with that message still pending: the runner's own requeue path runs.
+  const agent = await Agent.mustFind(agentId)
+  const requeue = (AgentRunner.prototype as unknown as Record<string, (usage: unknown) => Promise<boolean>>)[
+    'requeueIfPendingMessagesRemain'
+  ]!
+  expect(await requeue.call({ agent, execution: running, admissionLease: null }, {})).toBe(true)
+  const requeued = await queuedTurn(agentId)
+  expect(requeued.id).not.toBe(chat.id)
+  expect(await executionHeldByParkedStream(requeued.id, agentId)).toBe(false)
+  expect(await claimMark(requeued.id)).toEqual({ result: 'lost-race', marked: true })
+  await (await Execution.mustFind(requeued.id)).stop()
+})
+
+test("a person's pending follow-up does not let an automatic turn run; it starts only the turn that opens with it", async () => {
+  const { agentId, execution } = await parkedStream()
+  await execution.stop()
+  const agent = await Agent.mustFind(agentId)
+  // A person's follow-up, left pending after its turn was stopped.
+  await personInterrupt(agentId, 'When you are done, summarize.', 'follow-up')
+  await (await Execution.mustFind((await queuedTurn(agentId)).id)).stop()
+  // An automatic turn with its own message: held, whatever the person left pending.
+  await agent.sendMessage('Monitor: the build finished.', { metadata: { source: 'monitor' } as never })
+  const monitorTurn = await queuedTurn(agentId)
+  expect(await pickupVerdict(monitorTurn.id)).toBe('work-stream-parked')
+  await (await Execution.mustFind(monitorTurn.id)).stop()
+  // An empty turn whose opening claim takes the automatic steer row, not the follow-up: held.
+  const behindSteer = await agent.queueExecution({})
+  expect(await pickupVerdict(behindSteer.id)).toBe('work-stream-parked')
+  await behindSteer.stop()
+  // Once the automatic row is taken in, the opening claim is the person's follow-up: a person's turn.
+  await db
+    .update(messages)
+    .set({ pending: false, injectedAt: new Date() })
+    .where(and(eq(messages.agentId, agentId), eq(messages.fromPersonChat, false), eq(messages.pending, true)))
+  const opensWithFollowUp = await agent.queueExecution({})
+  expect(await claimMark(opensWithFollowUp.id)).toEqual({ result: 'lost-race', marked: true })
+  await opensWithFollowUp.stop()
+})
+
+test("Continue after a person's chat turn halted runs at once on a parked stream", async () => {
+  const { id, agentId, execution } = await parkedStream()
+  const chat = await personChatTurn(agentId, execution, 'Try that again.')
+  await (await asRunning(chat.id)).transitionTo({ kind: 'failed', error: 'rate limited' })
+  await db
+    .update(agents)
+    .set({
+      status: 'waiting-input',
+      questionData: { questions: [{ id: 'rate_limit', question: 'Rate limited.', type: 'text' }] } as never,
+    })
+    .where(eq(agents.id, agentId))
+  const response = await app.request(`/api/agents/${agentId}/continue`, {
+    method: 'POST',
+    headers: authHeaders(admin.token),
+  })
+  expect(response.status).toBe(200)
+  expect(await response.json()).toEqual({ resumed: true })
+  const resumed = await queuedTurn(agentId)
+  expect(resumed.startedByPersonChat).toBe(true)
+  expect(await pickupVerdict(resumed.id)).not.toBe('work-stream-parked')
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  await (await Execution.mustFind(resumed.id)).stop()
+})
+
+test('a monitor turn on a parked agent is held, shown in its chat and asks for capacity past an open wait', async () => {
+  const { streamsWantingCapacity, awaitingCapacityForAgent, pendingArrivalCounts } = await import('./arrivals')
+  const { openWait } = await import('./waits')
+  const { id, agentId, execution } = await parkedStream()
+  await execution.stop()
+  await openWait(db, { workStreamId: id, type: 'manual', message: 'Hold on.' })
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(false)
+
+  const changes: Array<{ workStreamId: string; parked?: boolean }> = []
+  const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
+    changes.push(data)
+  })
+  let turnId: string
+  try {
+    const agent = await Agent.mustFind(agentId)
+    await agent.sendMessage('Monitor: the build finished with 2 failures.', {
+      metadata: { source: 'monitor' } as never,
+    })
+    const [turn] = await db
+      .select()
+      .from(executions)
+      .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+    turnId = turn!.id
+  } finally {
+    off()
+  }
+  expect(await pickupVerdict(turnId)).toBe('work-stream-parked')
+  // Announced live, listed as a held turn, counted, and the stream asks for capacity despite the wait.
+  expect(changes).toContainEqual(expect.objectContaining({ workStreamId: id, parked: true }))
+  const held = await awaitingCapacityForAgent(agentId)
+  expect(held?.items).toContainEqual(
+    expect.objectContaining({ id: `execution:${turnId}`, preview: expect.stringContaining('build finished') })
+  )
+  expect((await pendingArrivalCounts(db, [id])).get(id)).toBeGreaterThanOrEqual(1)
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(true)
+
+  // A slot frees: admission takes the stream past its manual wait, and pickup no longer holds the turn.
+  await freeSlot()
+  await promoteEligibleQueuedStreams(squadId)
+  expect((await WorkStream.mustFind(id)).status).toBe('active')
+  expect(await executionHeldByParkedStream(turnId, agentId)).toBe(false)
+  await (await Execution.mustFind(turnId)).stop()
+})
+
+test('CI mail accepted while the stream is active and parked before pickup is held until admission', async () => {
+  await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, competitorId))
+  const id = await db.transaction(async (tx) => {
+    const [stream] = await tx.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
+    const run = await attachFlow(tx, stream!, { kind: 'inline', definition: flow })
+    await dispatchFlow(tx, stream!, run, [])
+    return stream!.id
+  })
+  await ensureFlowDispatch(id)
+  const agentId = (await getFlow(id))!.attemptAgents['1']!
+  const [assignment] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  await new Execution(assignment!).stop()
+  // The event is accepted while the stream is active: a turn is queued for it.
+  const sent = await InboxMessage.sendOnce(
+    {
+      recipientType: 'agent',
+      recipientId: agentId,
+      senderType: 'system',
+      subject: 'CI failed',
+      content: 'Tests failed on the delivery pull request.',
+      metadata: { source: 'workflow-run', workStreamId: id, conclusion: 'failure' },
+      deferDelivery: true,
+    },
+    `${prefix}:race:${randomUUID()}`
+  )
+  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+  await deliverInboxMessagesToAgent(agentId)
+  expect((await db.select().from(inbox).where(eq(inbox.id, sent.message.id)))[0]!.deliveredAt).not.toBeNull()
+  const [turn] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  // Before pickup the stream is parked and its slot given away.
+  await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+  await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, competitorId))
+  expect(await pickupVerdict(turn!.id)).toBe('work-stream-parked')
+  const { streamsWantingCapacity } = await import('./arrivals')
+  expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(true)
+  await freeSlot()
+  await promoteEligibleQueuedStreams(squadId)
+  expect((await WorkStream.mustFind(id)).status).toBe('active')
+  expect(await pickupVerdict(turn!.id)).not.toBe('work-stream-parked')
+  await (await Execution.mustFind(turn!.id)).stop()
+})
+
+test('a person is a signed-in user or the bootstrap-password session; agents and system tokens are not', async () => {
+  const { isPersonIdentity } = await import('../rbac')
+  expect(isPersonIdentity({ type: 'user', userId: admin.id } as never)).toBe(true)
+  expect(isPersonIdentity({ type: 'legacy' })).toBe(true)
+  expect(isPersonIdentity({ type: 'agent', agentId: randomUUID(), squadId } as never)).toBe(false)
+  expect(isPersonIdentity({ type: 'system', systemTokenId: randomUUID(), name: 'x', scopes: [] })).toBe(false)
+  expect(isPersonIdentity(undefined)).toBe(false)
+})
+
+test('Continue on a halted agent of a parked stream resumes it held: said in the response and shown in its chat', async () => {
+  const { awaitingCapacityForAgent } = await import('./arrivals')
+  const { id, agentId, execution } = await parkedStream()
+  await execution.stop()
+  await db
+    .update(agents)
+    .set({
+      status: 'waiting-input',
+      questionData: { questions: [{ id: 'rate_limit', question: 'Rate limited.', type: 'text' }] } as never,
+    })
+    .where(eq(agents.id, agentId))
+  const response = await app.request(`/api/agents/${agentId}/continue`, {
+    method: 'POST',
+    headers: authHeaders(admin.token),
+  })
+  expect(response.status).toBe(200)
+  expect(await response.json()).toMatchObject({ resumed: true, heldUntilAdmission: true })
+  const [turn] = await db
+    .select()
+    .from(executions)
+    .where(and(eq(executions.agentId, agentId), eq(executions.status, 'queued')))
+  expect(await pickupVerdict(turn!.id)).toBe('work-stream-parked')
+  expect((await awaitingCapacityForAgent(agentId))?.items).toContainEqual(
+    expect.objectContaining({ id: `execution:${turn!.id}`, preview: expect.stringContaining('admitted') })
+  )
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  await (await Execution.mustFind(turn!.id)).stop()
 })

@@ -468,6 +468,30 @@ describe('review fixes', () => {
   })
 })
 
+test('the grace from completion-ready reads the stored time as UTC, whatever the host zone', async () => {
+  const zone = process.env.TZ
+  try {
+    // The test runner forces UTC, which would hide a local-time read; run west of UTC.
+    process.env.TZ = 'America/Los_Angeles'
+    const id = await waitingForPullRequest()
+    await db
+      .update(workStreamFlowRuns)
+      .set({ updatedAt: minutesAgo(1) })
+      .where(eq(workStreamFlowRuns.workStreamId, id))
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('active')
+
+    await db
+      .update(workStreamFlowRuns)
+      .set({ updatedAt: minutesAgo(GRACE + 1) })
+      .where(eq(workStreamFlowRuns.workStreamId, id))
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('queued')
+  } finally {
+    process.env.TZ = zone
+  }
+})
+
 test('the fixture binds its delivery agent to the stream', async () => {
   const id = await waitingForPullRequest()
   const agentId = await deliveryAgent(id)

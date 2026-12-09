@@ -20,6 +20,7 @@ import {
   type WorkflowRunBrief,
   type WorkflowStep,
   type WorkStreamSlotWait,
+  workflowReworkAttempt,
 } from '@ficus/shared'
 import { agentTypes, db, type workStreamFlowRuns, type workStreams } from '../../db'
 import {
@@ -131,6 +132,7 @@ function briefReview(input: WorkflowRunBriefInput): WorkflowBriefReview | null {
   if (isHumanFlowWait(wait)) return gateReview(input, wait, decidable)
   if (!isDeliveryApprovalWait(stream.id, wait)) return null
   const completionReady = decidable && run.state.status === 'completion-ready'
+  const reworkAttemptId = workflowReworkAttempt(run.state)?.id ?? null
   if (input.mergeReview?.required && input.mergeReview.waitId === wait.id) {
     const head = input.changes?.headCommit
     const headCommit = head && SHA.test(head) ? head : null
@@ -143,12 +145,14 @@ function briefReview(input: WorkflowRunBriefInput): WorkflowBriefReview | null {
       headCommit,
       baseBranch: input.changes?.baseBranch ?? null,
       changes: input.changes?.totals ?? null,
+      reworkAttemptId,
     }
   }
   return {
     waitId: wait.id,
     kind: 'delivery',
     ready: completionReady && run.state.definition.completion.mode === 'review-approval',
+    reworkAttemptId,
   }
 }
 

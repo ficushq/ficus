@@ -273,6 +273,22 @@ export interface CreateExecutionInput {
 }
 
 /**
+ * A turn queued for an agent of a parked work stream that is not a person's chat is held by pickup
+ * until admission. Tell the open chat and admission at once: the turn shows as held, and the stream
+ * asks for capacity (services/work-streams/arrivals.ts lists held turns).
+ */
+async function announceHeldTurn(tx: DbTransaction, agent: Agent, afterCommit: AfterCommitCallback[]): Promise<void> {
+  const { parkedFlowStreamForAgent } = await import('../services/work-streams/parked-crew')
+  const workStreamId = await parkedFlowStreamForAgent(agent.id, tx)
+  if (!workStreamId || !agent.squadId) return
+  const squadId = agent.squadId
+  afterCommit.push(async () => {
+    const { emitArrivalsChanged } = await import('../services/work-streams/arrivals')
+    emitArrivalsChanged([{ workStreamId, squadId, agentIds: [agent.id], parked: true }])
+  })
+}
+
+/**
  * Accept further client ids for the same delivery, in the transaction that accepts it. A batch that
  * carries items with their own per-item receipts (code-host events delivered in an admission batch)
  * names those receipts here, so the per-item recovery paths see the item as accepted and never send
@@ -1224,7 +1240,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
   }
 
   /** Persist a message as part of a caller-owned transaction. The caller emits only after commit. */
-  async recordMessageInTransaction(tx: DbTransaction, input: CreateMessageInput): Promise<Message> {
+  async recordMessageInTransaction(tx: DbTransaction, input: AgentMessageInput): Promise<Message> {
     const references = input.role === 'human' ? extractAgentAttachmentReferences(input.content) : []
     const attachmentIds = [...new Set(references.map(({ id }) => id))]
     let attachmentRows: (typeof agentFileAttachments.$inferSelect)[] = []
@@ -2037,6 +2053,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       .returning()
     const execution = new Execution(executionRow).setAgent(this)
     await createQueuedAdmission(tx, { agentId: this.id, executionId: execution.id, state: status })
+    if (!personChat) await announceHeldTurn(tx, this, afterCommit)
 
     let persistedMessage: Message | undefined
     if (message || imageIds?.length) {
@@ -2048,6 +2065,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             ? { ...metadata, executionId, ...(imageIds?.length ? { imageIds } : {}) }
             : { executionId },
         pending: true,
+        fromPersonChat: personChat === true,
       })
       persistedMessage = persisted
     }
@@ -2380,6 +2398,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           deliveryMode,
         },
         pending: true,
+        fromPersonChat: personChat === true,
       })
       await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
       if (clientId) {
@@ -2518,7 +2537,10 @@ export async function setAgentSelectedModel(agentId: string, spec: string): Prom
 }
 
 /** Column values for a message row, shared by the pooled and in-transaction inserts. */
-function messageInsertValues(agentId: string, input: CreateMessageInput) {
+/** A message row as the server writes it; `fromPersonChat` is never taken from a request. */
+type AgentMessageInput = CreateMessageInput & { fromPersonChat?: boolean }
+
+function messageInsertValues(agentId: string, input: AgentMessageInput) {
   const safe = {
     content: input.content,
     metadata: input.metadata ?? null,
@@ -2529,6 +2551,7 @@ function messageInsertValues(agentId: string, input: CreateMessageInput) {
     content: safe.content,
     metadata: safe.metadata,
     pending: input.pending ?? false,
+    fromPersonChat: input.fromPersonChat === true,
   }
 }
 
