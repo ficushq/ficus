@@ -898,3 +898,60 @@ test.each(['result', 'error', 'legacy', 'id', 'name', 'args'] as const)(
     ).toEqual([])
   }
 )
+
+describe('held-messages line', () => {
+  const held = (count: number): CombineSession['awaitingCapacity'] => ({
+    workStreamId: 'ws',
+    capacity: {
+      state: 'waiting_for_capacity',
+      since: null,
+      position: 2,
+      queueLength: 5,
+      pendingCount: count,
+      started: true,
+    },
+    items: Array.from({ length: count }, (_, index) => ({
+      id: `arrival-${index}`,
+      kind: index === 0 ? ('answer' as const) : ('code-host-event' as const),
+      origin: index === 0 ? ('person' as const) : ('external' as const),
+      arrivedAt: `2026-12-09T00:0${index}:00.000Z`,
+      senderDisplay: index === 0 ? 'Noah' : 'GitHub',
+      subject: index === 0 ? 'Answer' : 'CI failed',
+      preview: '',
+    })),
+  })
+
+  test('places one header and one entry per held item, once, at the foot of the timeline', () => {
+    const items = combine(groupPersisted([msg({ id: 'h1', role: 'human', content: 'hi' })]), [], [], {
+      ...SESSION_ENDED,
+      awaitingCapacity: held(2),
+    })
+    expect(items.map((item) => item.kind)).toEqual(['persisted', 'held', 'held-item', 'held-item'])
+    expect(items[1]).toMatchObject({
+      id: '__held_capacity__',
+      label: '2 messages held until this work stream has capacity (2 of 5)',
+    })
+    expect(items.slice(2).map((item) => item.id)).toEqual(['held:arrival-0', 'held:arrival-1'])
+  })
+
+  test('sits below queued sends, which the agent has accepted and held items have not', () => {
+    const queued = [
+      {
+        clientId: 'c1',
+        content: 'follow up',
+        deliveryMode: 'follow-up' as const,
+        status: 'queued' as const,
+        queued: true,
+        createdAt: 5,
+      },
+    ]
+    const items = combine([], [], queued as never, { ...SESSION_ENDED, awaitingCapacity: held(1) })
+    expect(items.map((item) => item.kind)).toEqual(['pending', 'held', 'held-item'])
+  })
+
+  test('nothing held, or no held field from an older server, shows no line', () => {
+    expect(combine([], [], [], { ...SESSION_ENDED, awaitingCapacity: held(0) })).toEqual([])
+    expect(combine([], [], [], { ...SESSION_ENDED, awaitingCapacity: null })).toEqual([])
+    expect(combine([], [], [], SESSION_ENDED)).toEqual([])
+  })
+})

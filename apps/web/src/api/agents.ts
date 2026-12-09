@@ -1,6 +1,7 @@
 import { sandboxControlRequest } from './sandboxControl'
 import type {
   Agent,
+  AgentAwaitingCapacity,
   AgentModelApplyResult,
   AgentSummary,
   ManualWaitDecision,
@@ -338,6 +339,14 @@ export interface AgentContext {
 
 export async function getAgentContext(agentId: string): Promise<AgentContext> {
   return apiFetch<AgentContext>(`/agents/${agentId}/context`)
+}
+
+/** What is held for the agent while its work stream is parked; null when nothing is. */
+export async function getAgentAwaitingCapacity(agentId: string): Promise<AgentAwaitingCapacity | null> {
+  const body = await apiFetch<{ awaitingCapacity?: AgentAwaitingCapacity | null }>(
+    `/agents/${encodeURIComponent(agentId)}/awaiting-capacity`
+  )
+  return body.awaitingCapacity ?? null
 }
 
 export interface AgentSlotWait {

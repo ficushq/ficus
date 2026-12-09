@@ -17,6 +17,7 @@ import {
   describeDependencyEdge,
   parseDependsOnOptions,
   formatInvalidPriorityMessage,
+  formatCapacityDetail,
   formatWorkStreamAgents,
   formatWorkStreamPriorityCell,
   formatWorkStreamPriorityDetail,
@@ -2092,6 +2093,30 @@ describe('workstream CLI commands', () => {
       )
     })
 
+    it('says which kind of waiting a parked stream is in when the server sends capacity', async () => {
+      ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({
+        id: '33333333-3333-4333-8333-333333333333',
+        title: 'Parked stream',
+        status: 'queued',
+        queuePosition: 2,
+        capacity: {
+          state: 'waiting_for_capacity',
+          since: null,
+          position: 2,
+          queueLength: 4,
+          pendingCount: 1,
+          started: true,
+        },
+      })
+
+      await run(['workstream', 'park', 'ws-1'])
+
+      expect(output).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'queued' }),
+        expect.stringContaining('(waiting for capacity (2 of 4), 1 update waiting)')
+      )
+    })
+
     it('forwards --preempt-running explicitly', async () => {
       ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({
         id: '33333333-3333-4333-8333-333333333333',
@@ -2422,5 +2447,27 @@ describe('workstream CLI commands', () => {
         new Error('Invalid metadata path "bad..path": path segments cannot be empty')
       )
     })
+  })
+})
+
+describe('formatCapacityDetail', () => {
+  const base = { since: null, pendingCount: 0, started: true }
+  it('names the place in line of a stream waiting for capacity, and whether it ever started', () => {
+    expect(formatCapacityDetail({ ...base, state: 'waiting_for_capacity', position: 1, queueLength: 2 })).toBe(
+      'Waiting for capacity (1 of 2)'
+    )
+    expect(
+      formatCapacityDetail({ ...base, state: 'waiting_for_capacity', position: 1, queueLength: 2, started: false })
+    ).toBe('Waiting for capacity (1 of 2) (not started yet)')
+  })
+  it('marks a stream waiting on someone as holding no capacity, with what waits for its agents', () => {
+    expect(formatCapacityDetail({ ...base, state: 'waiting_on_someone', pendingCount: 3 })).toBe(
+      'Holds no capacity; waiting on someone, not on the queue; 3 updates waiting for its agents'
+    )
+  })
+  it('describes admitted streams and stays silent for older servers', () => {
+    expect(formatCapacityDetail({ ...base, state: 'working' })).toBe('Holds capacity; working')
+    expect(formatCapacityDetail({ ...base, state: 'resting' })).toBe('Holds capacity; nothing to do until someone acts')
+    expect(formatCapacityDetail(undefined)).toBeNull()
   })
 })

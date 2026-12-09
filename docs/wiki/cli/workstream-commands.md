@@ -704,6 +704,12 @@ ficus workstream park [options] <id>
 | ------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | `--preempt-running` | Discard a running turn only when genuinely abandonable; normally ask the agent to stop safely and wait for confirmation first |
 
+The response says which kind of waiting the parked stream is now in, for example
+`Parked work stream #42 (waiting for capacity (2 of 5), 1 update waiting)`, or
+`(holds no capacity; waiting on someone, not on the queue)` when a wait holds it.
+`ficus workstream get` prints the same fact as its `Capacity:` line for every
+unfinished, unpaused stream (see [arrivals and capacity](../workflows.md#arrivals-and-capacity)).
+
 ---
 
 ### reopen
@@ -937,6 +943,11 @@ Stored statuses are deliberately small:
 | `active`   | Admitted; holds a concurrency slot                                |
 | `done`     | Work stream is complete                                           |
 | `canceled` | Work stream was canceled                                          |
+
+A `queued` stream that is not paused is either waiting for capacity (admission
+would admit it as soon as the squad has room) or waiting on someone (a wait or
+an unfinished dependency holds it). The server derives this as the `capacity`
+field; it is never stored.
 
 Everything richer is a typed OPEN WAIT record plus a derived display state
 (`ws list`/`ws get` show it): `in_progress` (live execution), `in_review`,

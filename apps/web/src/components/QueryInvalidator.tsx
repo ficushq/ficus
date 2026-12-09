@@ -331,6 +331,7 @@ function QueryInvalidatorEffects({
           // Execution frames carry no squadId, so they refresh agent-scoped
           // queries and the collections only — same narrowing as above.
           invalidateForAgent(invalidate, data.agentId)
+          invalidate(queryKeys.agents.awaitingCapacity(data.agentId))
           // An execution starting or ending moves an agent's status like a tick does.
           tickThrottle.queue(queryKeys.agents.summariesPrefix())
           tickThrottle.queue(queryKeys.actions.all)
@@ -368,6 +369,8 @@ function QueryInvalidatorEffects({
         }
 
         if (event === 'message.created' || event === 'message.updated') {
+          // A delivered batch settles the held items it carried.
+          if (event === 'message.created') invalidate(queryKeys.agents.awaitingCapacity(data.agentId))
           if (!hasLiveConversation(data.agentId)) {
             invalidate(queryKeys.agents.messagesInfinite(data.agentId))
           }
@@ -457,13 +460,24 @@ function QueryInvalidatorEffects({
       }),
 
       // ── Work stream events ────────────────────────────────────────
-      subscribe('workstreams', ({ event }) => {
+      subscribe('workstreams', ({ event, data }) => {
+        if (event === 'workStream.arrivalsChanged') {
+          // Something was recorded for (or settled from) these agents' stream: their open chats show
+          // it at once.
+          for (const agentId of data.agentIds ?? []) invalidate(queryKeys.agents.awaitingCapacity(agentId))
+          if (!data.agentIds?.length) invalidate(queryKeys.agents.awaitingCapacityPrefix())
+          // Only a parked stream shows "updates waiting"; mail to an active crew changes no row.
+          if (data.parked) invalidate(queryKeys.squads.all)
+          return
+        }
         if (event === 'workStream.summaryUpdated') {
           // Only the one-line summary changed: refresh the stream rows and Active work cards.
           invalidate(queryKeys.squads.all)
           invalidate(queryKeys.activity.presence())
           return
         }
+        // Any other stream change may be an admission or a park: held lines appear or clear with it.
+        invalidate(queryKeys.agents.awaitingCapacityPrefix())
         queryClient.invalidateQueries({ queryKey: queryKeys.workflows.all })
         invalidate(queryKeys.squads.all)
         invalidate(queryKeys.actions.all)

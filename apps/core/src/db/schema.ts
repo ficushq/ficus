@@ -1883,6 +1883,52 @@ export const workStreamFlowTransitions = pgTable(
 )
 
 /**
+ * The arrivals ledger: one row for every answer, decision, message and code-host event accepted for a
+ * live work stream, written in the transaction that accepts it, whatever the stream's state. Content
+ * is never copied: a row points at the inbox row, the integration delivery or the flow transition
+ * that holds it. See services/work-streams/arrivals.ts and docs/wiki/workflows.md.
+ */
+export const workStreamArrivals = pgTable(
+  'work_stream_arrivals',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    kind: varchar('kind', { length: 40 }).$type<import('@ficus/shared').WorkStreamArrivalKind>().notNull(),
+    origin: varchar('origin', { length: 20 }).$type<import('@ficus/shared').WorkStreamArrivalOrigin>().notNull(),
+    inboxMessageId: uuid('inbox_message_id').references(() => inbox.id, { onDelete: 'cascade' }),
+    integrationDeliveryId: uuid('integration_delivery_id').references(() => integrationOutputDeliveries.id, {
+      onDelete: 'cascade',
+    }),
+    flowRequestId: uuid('flow_request_id'),
+    questionId: uuid('question_id'),
+    recipientAgentId: uuid('recipient_agent_id'),
+    attemptId: integer('attempt_id'),
+    wantsCapacity: boolean('wants_capacity').notNull(),
+    state: varchar('state', { length: 20 })
+      .$type<import('@ficus/shared').WorkStreamArrivalState>()
+      .notNull()
+      .default('pending'),
+    reason: text('reason'),
+    arrivedAt: timestamp('arrived_at', { withTimezone: true }).notNull().defaultNow(),
+    settledAt: timestamp('settled_at', { withTimezone: true }),
+  },
+  (table) => [
+    // One arrival per referent: the conflict targets that make every recording path idempotent.
+    unique('uq_work_stream_arrivals_inbox').on(table.inboxMessageId),
+    unique('uq_work_stream_arrivals_delivery').on(table.integrationDeliveryId),
+    unique('uq_work_stream_arrivals_flow_request').on(table.workStreamId, table.flowRequestId),
+    index('idx_work_stream_arrivals_pending')
+      .on(table.workStreamId, table.arrivedAt)
+      .where(sql`${table.state} = 'pending'`),
+    index('idx_work_stream_arrivals_recipient_pending')
+      .on(table.recipientAgentId, table.arrivedAt)
+      .where(sql`${table.state} = 'pending'`),
+  ]
+)
+
+/**
  * Files an agent handed off with a flow attempt (a design doc, a report, a screenshot), snapshotted at
  * handoff so a reviewer can read them after the workspace moves on. Attempt ids live in the run JSONB.
  */

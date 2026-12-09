@@ -1,12 +1,15 @@
-import { and, inArray, isNull } from 'drizzle-orm'
+import { inArray } from 'drizzle-orm'
 import {
   compareByEffectivePriorityThenCreatedAt,
   computeEffectivePriorities,
   isDependencyEdgeSatisfied,
+  type WorkStreamCapacity,
   type WorkStreamPriority,
 } from '@ficus/shared'
+import { deriveWorkStreamCapacities } from './capacity'
 import { db } from '../../db'
-import { workStreams, workStreamWaits } from '../../db/schema'
+import { workStreams } from '../../db/schema'
+import { admissionBlockedStreamIds } from './wait-scope'
 
 export interface PriorityAnnotations {
   effectivePriority: WorkStreamPriority
@@ -16,6 +19,8 @@ export interface PriorityAnnotations {
   queuePosition?: number
   /** Queued but dep-blocked: not in the admission order until every dependency is done. */
   waitingOnDependencies?: boolean
+  /** Which kind of waiting the stream is in (see services/work-streams/capacity.ts). */
+  capacity?: WorkStreamCapacity
 }
 
 /**
@@ -42,6 +47,9 @@ export async function computePriorityAnnotations(
       dependsOn: workStreams.dependsOn,
       dependencyEdges: workStreams.dependencyEdges,
       createdAt: workStreams.createdAt,
+      pause: workStreams.pause,
+      assigneeAgentId: workStreams.assigneeAgentId,
+      agentIds: workStreams.agentIds,
     })
     .from(workStreams)
     .where(inArray(workStreams.squadId, squadIds))
@@ -66,20 +74,14 @@ export async function computePriorityAnnotations(
   const isDepsSatisfied = (row: Pick<(typeof rows)[number], 'dependsOn' | 'dependencyEdges'>): boolean =>
     (row.dependsOn ?? []).every((d) => isDependencyEdgeSatisfied(row.dependencyEdges, d, statusOf.get(d)))
 
-  // Open waits gate admissibility exactly like the admission controller: a
-  // queued stream with ANY open wait holds no queue position.
+  // Open waits gate admissibility exactly like the admission controller: a wait on the whole stream,
+  // or a wait on every active branch of its flow, holds the stream out of the queue.
   const queuedIds = rows.filter((r) => r.status === 'queued').map((r) => r.id)
-  const openWaitRows =
-    queuedIds.length > 0
-      ? await db
-          .select({ workStreamId: workStreamWaits.workStreamId })
-          .from(workStreamWaits)
-          .where(and(inArray(workStreamWaits.workStreamId, queuedIds), isNull(workStreamWaits.closedAt)))
-      : []
-  const hasOpenWait = new Set(openWaitRows.map((r) => r.workStreamId))
+  const hasOpenWait = await admissionBlockedStreamIds(db, queuedIds)
   const isEligible = (row: (typeof rows)[number]): boolean => !hasOpenWait.has(row.id) && isDepsSatisfied(row)
 
   const wanted = new Set(streams.map((s) => s.id))
+  const queueLengths = new Map<string, number>()
   for (const squadId of squadIds) {
     const squadRows = rows.filter((r) => r.squadId === squadId)
     const graph = squadRows.map((r) => ({
@@ -95,7 +97,7 @@ export async function computePriorityAnnotations(
     // Position counts ELIGIBLE queued streams only — a dep-blocked stream is
     // not "next in line" no matter how old or high-priority it is.
     const queueOrder = squadRows
-      .filter((r) => r.status === 'queued' && isEligible(r))
+      .filter((r) => r.status === 'queued' && !r.pause && isEligible(r))
       .map((r) => ({
         id: r.id,
         createdAt: r.createdAt,
@@ -113,10 +115,25 @@ export async function computePriorityAnnotations(
         annotations.effectivePriorityVia = titleOf.get(entry.viaId) ?? entry.viaId
       }
       const position = positions.get(row.id)
-      if (position !== undefined) annotations.queuePosition = position
+      if (position !== undefined) {
+        annotations.queuePosition = position
+        queueLengths.set(row.id, queueOrder.length)
+      }
       if (row.status === 'queued' && !isDepsSatisfied(row)) annotations.waitingOnDependencies = true
       result.set(row.id, annotations)
     }
   }
+  const capacities = await deriveWorkStreamCapacities(
+    db,
+    rows.filter((row) => wanted.has(row.id)),
+    new Map(
+      [...result].flatMap(([id, annotations]) =>
+        annotations.queuePosition === undefined
+          ? []
+          : [[id, { position: annotations.queuePosition, queueLength: queueLengths.get(id)! }] as const]
+      )
+    )
+  )
+  for (const [id, capacity] of capacities) result.get(id)!.capacity = capacity
   return result
 }

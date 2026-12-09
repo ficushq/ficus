@@ -155,3 +155,35 @@ test('pill rows show "Review queued" only on a device that cannot hover', async 
     '<span class="text-xs text-secondary" data-testid="queued-review-label">Review queued</span>'
   )
 })
+
+test('a parked stream with work to do shows its place in line and the updates waiting for it', () => {
+  const capacity = {
+    state: 'waiting_for_capacity' as const,
+    since: null,
+    position: 2,
+    queueLength: 5,
+    pendingCount: 3,
+    started: true,
+  }
+  const html = renderToStaticMarkup(
+    <WorkStreamStatusBadges
+      workStream={{ status: 'queued', openWaits: [], queuePosition: 2, capacity }}
+      showQueuePosition
+    />
+  )
+  expect(html).toContain('Waiting for capacity (2 of 5), 3 updates waiting')
+  expect(html).not.toContain('position 2')
+  expect(html).not.toContain('Parked')
+})
+
+test('a parked stream waiting on someone keeps its wait and is marked as holding no capacity', () => {
+  const capacity = { state: 'waiting_on_someone' as const, since: null, pendingCount: 0, started: true }
+  const html = renderToStaticMarkup(
+    <WorkStreamStatusBadges
+      workStream={{ status: 'queued', openWaits: [{ id: 'w', type: 'question' as const }], capacity }}
+    />
+  )
+  expect(html).toContain('Holds no capacity')
+  expect(html).not.toContain('>Parked<')
+  expect(html).not.toContain('Waiting for capacity')
+})

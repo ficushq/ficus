@@ -97,6 +97,7 @@ export type TopicEventMap = {
     | 'workStream.created'
     | 'workStream.updated'
     | 'workStream.summaryUpdated'
+    | 'workStream.arrivalsChanged'
     | 'workStream.assigned'
     | 'workStream.agentAdded'
     | 'workStream.agentRemoved'

@@ -15,6 +15,7 @@ import {
   type StreamStatus,
 } from '@ficus/client-core'
 import type {
+  AgentAwaitingCapacity,
   AgentStatus,
   AssistantRoutingSend,
   ChatScope,
@@ -58,6 +59,11 @@ const LIVE_MESSAGE_RECONCILE_LIMIT = 100
 export interface UseAgentConversationOptions {
   pagePath?: string
   agentId?: string
+  /**
+   * What is held for the agent while its work stream is parked. The caller owns the query (and its
+   * live invalidation); the hook places it at the foot of the timeline through combine().
+   */
+  awaitingCapacity?: AgentAwaitingCapacity | null
   scope?: ChatScope
   initialPending?: { content: string; imageIds?: string[] }
   onDone?: (response: string, metadata: MessageMetadata | null, messageId?: string) => void
@@ -1662,8 +1668,16 @@ export function useAgentConversation(options: UseAgentConversationOptions): UseA
       executionStatus,
       waitingForSandbox,
       authoritativeCompletedGroupIds,
+      awaitingCapacity: options.awaitingCapacity ?? null,
     }),
-    [resolvedAgentId, streamStatus, executionStatus, waitingForSandbox, authoritativeCompletedGroupIds]
+    [
+      resolvedAgentId,
+      streamStatus,
+      executionStatus,
+      waitingForSandbox,
+      authoritativeCompletedGroupIds,
+      options.awaitingCapacity,
+    ]
   )
   const visibleGroups = useMemo(
     () =>

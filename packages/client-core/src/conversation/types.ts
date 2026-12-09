@@ -1,5 +1,7 @@
 import type {
+  AgentAwaitingCapacity,
   AssistantRoutingSend,
+  AwaitingCapacityItem,
   ContentBlock,
   DeliveryMode,
   ExecutionStatus,
@@ -78,6 +80,20 @@ export type RenderItem =
       id: '__maintenance_queue__'
       reason: 'maintenance'
       label: 'Queued until maintenance completes'
+    }
+  // The held-messages line: what was recorded for the agent while its work stream is parked. It is
+  // not part of the conversation yet (the agent has not received it), so it is never a message row:
+  // one header, then one entry per held item, at the foot of the timeline. Read-only.
+  | {
+      kind: 'held'
+      id: '__held_capacity__'
+      label: string
+      awaiting: AgentAwaitingCapacity
+    }
+  | {
+      kind: 'held-item'
+      id: string // `held:<arrival id>`
+      item: AwaitingCapacityItem
     }
   // The agent-activity indicator (3-dot pulse). Emitted by combine() at one deterministic
   // position so every platform renders it identically — no per-app placement logic.
@@ -163,4 +179,9 @@ export interface CombineSession {
    * this only tags which sub-state it's in.
    */
   waitingForSandbox?: boolean
+  /**
+   * What is held for the agent while its work stream is parked (`GET /agents/:id/awaiting-capacity`).
+   * Rendered as the held-messages line at the foot of the timeline; absent or null shows nothing.
+   */
+  awaitingCapacity?: AgentAwaitingCapacity | null
 }

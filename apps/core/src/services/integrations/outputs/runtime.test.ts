@@ -1507,6 +1507,49 @@ test('parked merge events notify the actual owner once, retain waits, and reach 
   })
 })
 
+test('a code-host event on a parked stream is recorded in the arrivals ledger, held for the worker, and settles on delivery', async () => {
+  await withNativeRouting(async (connectionId) => {
+    const id = await parkedCodeWork(1301, null)
+    const workerId = (await getFlow(id))!.attemptAgents['1']!
+    const { workStreamArrivals } = await import('../../../db')
+    const { awaitingCapacityForAgent } = await import('../../work-streams/arrivals')
+    const seen: string[][] = []
+    const { eventEmitter } = await import('../../../lib/infra/event-emitter')
+    const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+      if (data.workStreamId === id) seen.push(data.agentIds)
+    })
+    try {
+      const event = fact(1301, { subject: 'Changes requested on PR 1301', body: 'Rename the helper.' })
+      eventIds.push(await publishIntegrationOutput('github', event, { kind: 'connection', connectionId, squadId }))
+      await reconcileOutputDeliveries(id)
+      const [delivery] = await deliveries(id)
+      const ledger = await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.workStreamId, id))
+      expect(ledger.filter((row) => row.kind === 'code-host-event')).toEqual([
+        expect.objectContaining({
+          integrationDeliveryId: delivery!.id,
+          origin: 'external',
+          wantsCapacity: true,
+          state: 'pending',
+        }),
+      ])
+      // Announced live to the agent the event will reach, the moment it is recorded.
+      expect(seen).toContainEqual([workerId])
+      const held = await awaitingCapacityForAgent(workerId)
+      const events = held?.items.filter((item) => item.kind === 'code-host-event') ?? []
+      expect(events.map((item) => [item.origin, item.subject, item.heldBy])).toEqual([
+        ['external', 'Changes requested on PR 1301', 'Held by a manual hold'],
+      ])
+
+      await (await WorkStream.mustFind(id)).unblock({ note: 'Resume' })
+      await reconcileOutputDeliveries(id)
+      expect((await deliveries(id))[0]!.targets[0]!.agentId).toBe(workerId)
+      expect(await awaitingCapacityForAgent(workerId)).toBeNull()
+    } finally {
+      off()
+    }
+  })
+})
+
 test('owner changes at queue acceptance fence the old notice and retry the current owner with durable receipts', async () => {
   const oldOwner = await Agent.create({ squadId, agentTypeId: prefix })
   const newOwner = await Agent.create({ squadId, agentTypeId: prefix })

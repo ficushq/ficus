@@ -235,6 +235,8 @@ function makeProviders(
               _agentQuestionFetchCount += 1
               return (await getQuestions(id)) as never
             },
+            // Squad agents read their held-messages line; nothing is held unless a test says so.
+            getAgentAwaitingCapacity: async () => null,
             ...apiOverrides,
           }}
         >
@@ -1609,5 +1611,158 @@ describe('reply suggestions', () => {
     const { floating, settled } = await renderSuggestionChat({ metadata: {} })
     await settled()
     expect(floating().querySelector('[aria-label="Suggested replies"]')).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Held messages: what is recorded for a parked agent appears live, over the realtime channel.
+// ---------------------------------------------------------------------------
+
+describe('held messages on a parked stream', () => {
+  type Held = import('@ficus/shared').AgentAwaitingCapacity
+  const capacity = {
+    state: 'waiting_for_capacity' as const,
+    since: null,
+    position: 2,
+    queueLength: 3,
+    pendingCount: 1,
+    started: true,
+  }
+  const answerItem = {
+    id: 'arrival-answer',
+    kind: 'answer' as const,
+    origin: 'person' as const,
+    arrivedAt: '2026-12-09T06:00:00.000Z',
+    senderDisplay: 'Noah',
+    subject: 'Answer: Pick a color?',
+    preview: 'Blue',
+  }
+  const eventItem = {
+    id: 'arrival-ci',
+    kind: 'code-host-event' as const,
+    origin: 'external' as const,
+    arrivedAt: '2026-12-09T06:01:00.000Z',
+    senderDisplay: 'GitHub',
+    subject: 'CI failed on PR 12',
+    preview: 'typecheck failed',
+  }
+
+  test('an answer and a GitHub event appear the moment they are recorded, and clear on admission, without a reload', async () => {
+    type Callback = (entry: { event: string; data: unknown }) => void
+    const topics = new Map<string, Callback>()
+    const subscribe = (topic: string, callback: Callback) => {
+      topics.set(topic, callback)
+      return () => topics.delete(topic)
+    }
+    let held: Held | null = null
+    let heldFetches = 0
+    _agentStore['parked-1'] = { id: 'parked-1', terminatedAt: null, status: 'idle', squadId: 's1', questionData: null }
+    _openQuestions = [
+      {
+        id: 'q-parked',
+        agentId: 'parked-1',
+        status: 'open',
+        createdAt: new Date(),
+        questionData: { questions: [{ id: 'color', question: 'Pick a color?', type: 'text' }] },
+      },
+    ]
+    const dom = await installDom()
+    const { window } = dom
+    const { QueryInvalidator } = await import('./QueryInvalidator')
+    const mc = makeMockClient()
+    const { Providers, qc } = makeProviders(mc.client, undefined, {
+      getAgentAwaitingCapacity: async () => {
+        heldFetches += 1
+        return held
+      },
+    })
+    const { root } = dom.createRoot()
+    const kinds = () =>
+      [...window.document.querySelectorAll('[data-kind]')].map((node) => node.getAttribute('data-kind'))
+    const frame = async (topic: string, event: string, data: unknown) => {
+      await dom.act(async () => topics.get(topic)!({ event, data }))
+    }
+
+    await dom.act(async () => {
+      root.render(
+        <Providers>
+          <QueryInvalidator dependencies={{ queryClient: qc, subscribe }} />
+          <AgentChat dependencies={{ ChatViewComponent: TestChatView }} agentId="parked-1" />
+        </Providers>
+      )
+    })
+    await waitFor(() => expect(heldFetches).toBe(1))
+    expect(kinds()).not.toContain('held')
+
+    // The person answers while the squad is full: the server records the answer for the agent and
+    // closes the question. Both arrive as realtime frames; nothing reloads the chat.
+    held = { workStreamId: 'ws-parked', capacity, items: [answerItem] }
+    _openQuestions = []
+    await frame('workstreams', 'workStream.arrivalsChanged', {
+      workStreamId: 'ws-parked',
+      squadId: 's1',
+      agentIds: ['parked-1'],
+      parked: true,
+    })
+    await frame('agents', 'agent-question.answered', { agentId: 'parked-1' })
+    await waitFor(() => expect(kinds()).toEqual(['held', 'held-item']))
+    const header = _capturedItems.find((item) => item.kind === 'held')
+    expect(header).toMatchObject({ label: '1 message held until this work stream has capacity (2 of 3)' })
+    expect(_capturedItems.find((item) => item.kind === 'held-item')).toMatchObject({ item: { kind: 'answer' } })
+    // The question card is gone because the answer was received, not lost: the held entry stands in.
+    await waitFor(() =>
+      expect(window.document.querySelector('[data-testid="sticky-after-messages"]')?.textContent).toBe('')
+    )
+
+    // A failed CI run on the parked stream joins it as its own entry, live.
+    held = { workStreamId: 'ws-parked', capacity: { ...capacity, pendingCount: 2 }, items: [answerItem, eventItem] }
+    await frame('workstreams', 'workStream.arrivalsChanged', {
+      workStreamId: 'ws-parked',
+      squadId: 's1',
+      agentIds: ['parked-1'],
+      parked: true,
+    })
+    await waitFor(() => expect(kinds()).toEqual(['held', 'held-item', 'held-item']))
+    expect(_capturedItems.map((item) => item.id)).toEqual([
+      '__held_capacity__',
+      'held:arrival-answer',
+      'held:arrival-ci',
+    ])
+
+    // Admission: the stream update clears the line live; the batch arrives as ordinary messages.
+    held = null
+    await frame('workstreams', 'workStream.updated', { workStreamId: 'ws-parked', squadId: 's1' })
+    await waitFor(() => expect(kinds()).not.toContain('held'))
+    delete _agentStore['parked-1']
+  })
+
+  test('an agent outside any squad is never asked for held messages', async () => {
+    let heldFetches = 0
+    _agentStore['personal-1'] = {
+      id: 'personal-1',
+      terminatedAt: null,
+      status: 'idle',
+      squadId: null,
+      questionData: null,
+    }
+    const dom = await installDom()
+    const mc = makeMockClient()
+    const { Providers } = makeProviders(mc.client, undefined, {
+      getAgentAwaitingCapacity: async () => {
+        heldFetches += 1
+        return null
+      },
+    })
+    const { root } = dom.createRoot()
+    await dom.act(async () => {
+      root.render(
+        <Providers>
+          <AgentChat dependencies={{ ChatViewComponent: TestChatView }} agentId="personal-1" />
+        </Providers>
+      )
+    })
+    await flush(60)
+    expect(heldFetches).toBe(0)
+    delete _agentStore['personal-1']
   })
 })

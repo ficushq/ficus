@@ -34,7 +34,9 @@ import {
   WORK_STREAM_COMPLETION_MODES,
   canonicalCompletionMode,
   WORK_STREAM_PRIORITIES,
+  workStreamCapacityLabel,
   workStreamSlotWaitLabel,
+  type WorkStreamCapacity,
   type WorkStreamSlotWait,
 } from '@ficus/shared'
 import { buildMetadataDelta, getMetadataValue, parseMetadataPath, parseMetadataValue } from '../metadata'
@@ -58,6 +60,28 @@ import type {
 
 const EDITABLE_WAIT_ACTORS = ['human', 'owner'] as const
 
+/**
+ * The capacity line of `workstream get`: which kind of waiting the stream is in. A parked stream says
+ * whether it waits for capacity (with its place in line and the updates waiting for it) or on someone.
+ */
+export function formatCapacityDetail(capacity: WorkStreamCapacity | undefined): string | null {
+  if (!capacity) return null
+  const updates =
+    capacity.pendingCount > 0
+      ? `; ${capacity.pendingCount} ${capacity.pendingCount === 1 ? 'update' : 'updates'} waiting for its agents`
+      : ''
+  switch (capacity.state) {
+    case 'waiting_for_capacity':
+      return `${workStreamCapacityLabel(capacity)}${capacity.started ? '' : ' (not started yet)'}`
+    case 'waiting_on_someone':
+      return `Holds no capacity; waiting on someone, not on the queue${updates}`
+    case 'working':
+      return `Holds capacity; working${updates}`
+    case 'resting':
+      return `Holds capacity; nothing to do until someone acts${updates}`
+  }
+}
+
 export interface WorkStream {
   number?: number
   id: string
@@ -70,6 +94,8 @@ export interface WorkStream {
   effectivePriority?: WorkStreamPriority
   effectivePriorityVia?: string
   queuePosition?: number
+  /** Which kind of waiting the stream is in; older servers omit it. */
+  capacity?: WorkStreamCapacity
   /** Park response only: the freed slot went straight back to this stream. */
   reAdmitted?: boolean
   waitingOnDependencies?: boolean
@@ -726,6 +752,8 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
               `Cleanup:     ${ws.worktreeCleanup.status}${ws.worktreeCleanup.reason ? ` — ${ws.worktreeCleanup.reason}` : ''}`
             )
           console.log(`Priority:    ${formatWorkStreamPriorityDetail(ws)}`)
+          const capacityLine = formatCapacityDetail(ws.capacity)
+          if (capacityLine) console.log(`Capacity:    ${capacityLine}`)
           if (ws.queuePosition !== undefined) {
             console.log(`Queue Pos:   ${ws.queuePosition}`)
           } else if (ws.waitingOnDependencies) {
@@ -1327,7 +1355,12 @@ only when a human actually answered elsewhere, never an inferred answer.
               `or lower this stream's priority first.`
           )
         } else {
-          const pos = ws.queuePosition !== undefined ? ` (queue position ${ws.queuePosition})` : ''
+          const capacityLine = formatCapacityDetail(ws.capacity)
+          const pos = capacityLine
+            ? ` (${capacityLine.charAt(0).toLowerCase()}${capacityLine.slice(1)})`
+            : ws.queuePosition !== undefined
+              ? ` (queue position ${ws.queuePosition})`
+              : ''
           output(ws, `Parked work stream ${workStreamLabel(ws)}${pos}`)
         }
       } catch (error) {

@@ -432,6 +432,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
     )
   for (const { id } of runs) {
     const committedIntents: string[] = []
+    const arrivals: Array<import('../../work-streams/arrivals').ArrivalsChanged | null> = []
     const result = await db.transaction(async (tx) => {
       if (event.integration === 'github') await lockGitHubOutputAuthority(tx, event)
       if (!(await isGitHubOutputAdmitted(tx, event))) return false
@@ -458,6 +459,22 @@ async function routeOutputEvent(event: Event, only?: string[]) {
           .onConflictDoNothing()
           .returning({ id: integrationOutputDeliveries.id })
         committedIntents.push(...inserted.map((row) => row.id))
+        // The arrivals ledger records the event for the stream in this same transaction, whether
+        // the stream is active or parked; its audience is resolved again at delivery.
+        for (const row of inserted) {
+          const { recordDeliveryArrival } = await import('../../work-streams/arrivals')
+          const { outputRecipients } = await import('./routing-audience')
+          arrivals.push(
+            await recordDeliveryArrival(tx, {
+              deliveryId: row.id,
+              workStreamId: stream.id,
+              squadId: stream.squadId,
+              fact: event.fact,
+              audience: run ? outputRecipients(run, stream, subscription).map((target) => target.agentId) : [],
+              parked: stream.status === 'queued',
+            })
+          )
+        }
         if (
           inserted.length &&
           run?.activated &&
@@ -470,6 +487,10 @@ async function routeOutputEvent(event: Event, only?: string[]) {
       const observationChanged = await recordDeliveryObservation(tx, stream, event)
       return observationChanged || presentationChanged ? { workStreamId: stream.id, squadId: stream.squadId } : false
     })
+    if (arrivals.some(Boolean)) {
+      const { emitArrivalsChanged } = await import('../../work-streams/arrivals')
+      emitArrivalsChanged(arrivals)
+    }
     // A new original intent may join this pass only AFTER commit and within its global row cap.
     // Otherwise it remains pending for the next fair selection, never accepted with stale evidence.
     const cohort = githubOutputPass()?.deliveries

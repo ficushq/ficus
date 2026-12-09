@@ -304,6 +304,9 @@ export class InboxMessage
 
     const message = new InboxMessage(row)
     if (inserted) {
+      const { recordInboxArrival, emitArrivalsChanged } = await import('../services/work-streams/arrivals')
+      const arrival = await recordInboxArrival(tx, row)
+      afterCommit.push(() => emitArrivalsChanged([arrival]))
       afterCommit.push(() => {
         eventEmitter.emit('inbox.messageReceived', {
           messageId: message.id,
@@ -489,7 +492,7 @@ export class InboxMessage
       idempotencyKey: idempotencyKey ?? null,
     }
     await beforeRecipientLifecycleLockHook?.()
-    const { inserted, row, assistantActivity } = await db.transaction(async (tx) => {
+    const { inserted, arrival, row, assistantActivity } = await db.transaction(async (tx) => {
       if (toAgent) {
         await acquireAgentQueueLock(tx, toAgent.id)
         const [recipient] = await tx
@@ -517,6 +520,10 @@ export class InboxMessage
         : await tx.select({ id: inbox.id }).from(inbox).where(eq(inbox.idempotencyKey, idempotencyKey!)).limit(1)
       const winner = identity ? await readOutputInbox(tx, identity.id) : undefined
       if (!winner) throw new Error('feedback_capacity_deferred')
+      // Recorded with the row it points at, for active and parked streams alike.
+      const arrival = created
+        ? await (await import('../services/work-streams/arrivals')).recordInboxArrival(tx, winner)
+        : null
       // Task/update state is projected in the same transaction as the row it describes, and only
       // for the durable winner: an idempotent retry must not allocate a second task or sequence.
       const projected = created ? await projectAssistantInboxMessage(tx, winner) : null
@@ -534,6 +541,7 @@ export class InboxMessage
       }
       return {
         inserted: created,
+        arrival,
         row: projected?.row ?? winner,
         assistantActivity: (projected?.invalidation ?? null) as AssistantActivityInvalidation | null,
       }
@@ -542,6 +550,8 @@ export class InboxMessage
 
     const message = new InboxMessage(row, fromAgent, toAgent)
     if (!inserted) return { message, created: false }
+    const { emitArrivalsChanged } = await import('../services/work-streams/arrivals')
+    emitArrivalsChanged([arrival])
 
     const fleetSquadId =
       typeof metadata.squadId === 'string' && UUID_PATTERN.test(metadata.squadId) ? metadata.squadId : undefined

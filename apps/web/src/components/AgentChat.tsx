@@ -154,7 +154,20 @@ export function AgentChat({
 }: AgentChatProps) {
   const ChatViewComponent = dependencies?.ChatViewComponent ?? ChatView
   const api = useChatApi()
-  const conv = useAgentConversation({ agentId, scope, initialPending, onDone, pagePath })
+  // The held-messages line: what was recorded for this agent while its work stream is parked. Only a
+  // squad agent can be a flow worker. Refreshed live by `workStream.arrivalsChanged` and the agent's
+  // own events (QueryInvalidator), never by polling.
+  const { data: heldAgent } = useQuery({
+    ...queries.agents.detail(agentId ?? ''),
+    queryFn: () => api.getAgent(agentId ?? ''),
+    enabled: !!agentId,
+  })
+  const { data: awaitingCapacity } = useQuery({
+    ...queries.agents.awaitingCapacity(agentId ?? ''),
+    queryFn: () => api.getAgentAwaitingCapacity(agentId ?? ''),
+    enabled: !!agentId && !!heldAgent?.squadId,
+  })
+  const conv = useAgentConversation({ agentId, scope, initialPending, onDone, pagePath, awaitingCapacity })
   const onConversationRef = useStableRef(onConversation)
   useEffect(() => {
     onConversationRef.current?.(conv)

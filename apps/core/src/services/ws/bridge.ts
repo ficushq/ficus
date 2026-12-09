@@ -137,6 +137,7 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
     event === 'workStream.created' ||
     event === 'workStream.updated' ||
     event === 'workStream.summaryUpdated' ||
+    event === 'workStream.arrivalsChanged' ||
     event === 'workStream.assigned' ||
     event === 'workStream.agentAdded' ||
     event === 'workStream.agentRemoved' ||
