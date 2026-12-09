@@ -238,4 +238,16 @@ describe('device authorization routes', () => {
       expect(bad.status).toBe(400)
     })
   })
+
+  it('starts paper grants for the Ficus Paper device and echoes the platform', async () => {
+    await withWebOrigin('https://ficus.example.test', async () => {
+      const start = await app.request('/api/auth/device/start', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'M5Stack PaperMono Lite', platform: 'paper' }),
+      })
+      expect(start.status).toBe(200)
+      expect(((await start.json()) as { platform: string }).platform).toBe('paper')
+    })
+  })
 })

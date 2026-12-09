@@ -3,7 +3,14 @@ export function devicePlatformLabel(platform: string): string {
   if (platform === 'android') return 'Android'
   if (platform === 'cli') return 'Ficus CLI'
   if (platform === 'desktop') return 'Ficus Desktop'
+  if (platform === 'paper') return 'Ficus Paper'
   return 'Device'
+}
+
+export function deviceApprovalHeading(platform?: string): string {
+  if (platform === 'desktop') return 'Approve Ficus Desktop sign-in'
+  if (platform === 'paper') return 'Approve Ficus Paper pairing'
+  return 'Approve Ficus CLI login'
 }
 
 export function parseDeviceRequest(hash: string): string {
@@ -27,6 +34,10 @@ export async function approveDeviceRequest(input: {
 
 export function deviceApprovalErrorMessage(_error: unknown, platform?: string): string {
   const retry =
-    platform === 'desktop' ? 'Start again from Ficus Desktop.' : 'Run ficus auth login again to create a new request.'
+    platform === 'desktop'
+      ? 'Start again from Ficus Desktop.'
+      : platform === 'paper'
+        ? 'Scan the new code on the device.'
+        : 'Run ficus auth login again to create a new request.'
   return `Approval failed because this request is expired or already used. ${retry}`
 }

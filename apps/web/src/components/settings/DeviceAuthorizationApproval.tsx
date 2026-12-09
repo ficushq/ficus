@@ -1,4 +1,5 @@
 import type { DeviceAuthorizationPreview } from '../../api/devices'
+import { deviceApprovalHeading } from './deviceAuthorizationApprovalLogic'
 import { LoadingSurface, SkeletonBlock, SkeletonLine } from '../loading/Skeleton'
 
 export function DeviceAuthorizationApproval(props: {
@@ -12,9 +13,7 @@ export function DeviceAuthorizationApproval(props: {
 }) {
   return (
     <div className="rounded-lg border border-accent bg-surface p-4 space-y-2">
-      <h3 className="text-sm font-medium text-primary">
-        {props.preview?.platform === 'desktop' ? 'Approve Ficus Desktop sign-in' : 'Approve Ficus CLI login'}
-      </h3>
+      <h3 className="text-sm font-medium text-primary">{deviceApprovalHeading(props.preview?.platform)}</h3>
       {props.isLoading ? (
         <LoadingSurface label="Loading authorization request" className="space-y-3 py-1">
           <SkeletonLine className="w-4/5" />

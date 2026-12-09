@@ -52,6 +52,7 @@ import {
   exchangeDeviceAuthorization,
   inspectDeviceAuthorization,
   type DeviceAuthorizationPlatform,
+  isDeviceAuthorizationPlatform,
 } from '../services/auth/device-authorization'
 import {
   deviceAuthorizationStartLimiter,
@@ -815,10 +816,10 @@ authRouter.post('/device/start', async (c) => {
   }
   const body = await parseOptionalJsonObjectBody(c, {} as { name?: unknown; platform?: unknown })
   const name = typeof body.name === 'string' ? body.name.trim().slice(0, 200) : ''
-  if (body.platform !== undefined && body.platform !== 'cli' && body.platform !== 'desktop') {
+  if (body.platform !== undefined && !isDeviceAuthorizationPlatform(body.platform)) {
     return c.json({ error: 'invalid_platform' }, 400, deviceAuthHeaders)
   }
-  const platform = (body.platform as DeviceAuthorizationPlatform | undefined) ?? 'cli'
+  const platform: DeviceAuthorizationPlatform = body.platform ?? 'cli'
   // The verification URI points at /settings, a WEB route, so the configured browser origin
   // is the right base — and it must NOT be derived from the request. A CLI sends no Origin,
   // and core never terminates TLS (it sits behind caddy/nginx on plain 127.0.0.1), so
