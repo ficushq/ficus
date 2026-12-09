@@ -69,6 +69,7 @@ import {
   permissionMatches,
   resolvePermissions,
   identityUserId,
+  isPersonIdentity,
   type Identity,
 } from '../services/rbac'
 import { resumeHaltedAgentAuthoritatively, listErrorHaltedAgents } from '../services/agents/resume'
@@ -308,6 +309,8 @@ export const agentsRouter = new Hono()
           : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
       const resumedActionIds: string[] = []
       const staleActionIds: string[] = []
+      // Resumed on a parked work stream: the turn waits for admission.
+      const heldActionIds: string[] = []
       for (const actionId of requestedIds) {
         const action = byId.get(actionId)!
         const outcome = await resumeHaltedAgentAuthoritatively(
@@ -315,23 +318,26 @@ export const agentsRouter = new Hono()
           authorizeCurrentTarget
         )
         if (outcome === 'forbidden') return c.json({ error: 'Forbidden', code: 'action_forbidden' }, 403)
-        if (outcome === 'resumed') resumedActionIds.push(actionId)
+        if (outcome === 'resumed' || outcome === 'resumed-held') resumedActionIds.push(actionId)
         else staleActionIds.push(actionId)
+        if (outcome === 'resumed-held') heldActionIds.push(actionId)
       }
-      return c.json({ resumed: resumedActionIds.length, resumedActionIds, staleActionIds })
+      return c.json({ resumed: resumedActionIds.length, resumedActionIds, staleActionIds, heldActionIds })
     }
 
     const halted = await listErrorHaltedAgents()
     let resumed = 0
+    let held = 0
     for (const agent of halted) {
       const outcome = await resumeHaltedAgentAuthoritatively(agent.id, (target) =>
         identity.type === 'user' && target.ownerUserId === identity.userId
           ? Promise.resolve(true)
           : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
       )
-      if (outcome === 'resumed') resumed++
+      if (outcome === 'resumed' || outcome === 'resumed-held') resumed++
+      if (outcome === 'resumed-held') held++
     }
-    return c.json({ resumed })
+    return c.json({ resumed, held })
   })
   // GET /api/agents/:id/scopes — list additive permission scopes granted to this agent
   .get('/:id/scopes', requirePermission('agents:scopes:read'), async (c) => {
@@ -808,7 +814,7 @@ export const agentsRouter = new Hono()
             ? await resolveReviewConsultation(identity, agent, body.reviewConsultation)
             : undefined
         // Server-owned: a person chatting with the agent of a parked stream; the model copy says so.
-        const parkedWorkStream = sender ? await parkedChatContext(agent.id) : null
+        const parkedWorkStream = isPersonIdentity(identity) ? await parkedChatContext(agent.id) : null
         const sentAt = new Date()
         const result = await agent.sendMessage(body.content, {
           imageIds: body.imageIds,
@@ -816,7 +822,7 @@ export const agentsRouter = new Hono()
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
           // Server-owned: only a request authenticated as a person may start a turn on a parked stream.
-          personChat: identity?.type === 'user',
+          personChat: isPersonIdentity(identity),
           validateNewAcceptance: () => {
             const validationError = validateAgentImageInput(agent, body.imageIds)
             if (validationError) throw new ImageInputUnsupportedError(validationError)
@@ -831,10 +837,11 @@ export const agentsRouter = new Hono()
                 ...(reviewConsultation ? { reviewConsultation } : {}),
                 ...(parkedWorkStream ? { parkedWorkStream } : {}),
               }
-            : body.clientId || body.pagePath
+            : body.clientId || body.pagePath || parkedWorkStream
               ? {
                   ...(body.clientId ? { clientId: body.clientId } : {}),
                   ...(body.pagePath ? { pagePath: body.pagePath } : {}),
+                  ...(parkedWorkStream ? { parkedWorkStream } : {}),
                 }
               : undefined,
         })
@@ -877,6 +884,13 @@ export const agentsRouter = new Hono()
           : hasPermission(identity, 'agents:run', target.squadId ?? undefined)
       )
       if (outcome === 'forbidden') return c.json({ error: 'Forbidden', code: 'action_forbidden' }, 403)
+      if (outcome === 'resumed-held')
+        return c.json({
+          resumed: true,
+          heldUntilAdmission: true,
+          message:
+            "Resumed, but this agent's work stream is parked, so it continues when the stream is admitted. Its chat shows the turn as held.",
+        })
       return c.json({ resumed: outcome === 'resumed' })
     }
   )
@@ -1278,8 +1292,12 @@ export const agentsRouter = new Hono()
           deliveryMode: 'steer',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          personChat: identity?.type === 'user',
-          ...(sender ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } } : {}),
+          personChat: isPersonIdentity(identity),
+          ...(sender
+            ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } }
+            : isPersonIdentity(identity)
+              ? { metadata: await parkedChatStamp(agent.id) }
+              : {}),
         })
         return c.json(result)
       } catch (error) {
@@ -1317,8 +1335,12 @@ export const agentsRouter = new Hono()
           deliveryMode: 'follow-up',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          personChat: identity?.type === 'user',
-          ...(sender ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } } : {}),
+          personChat: isPersonIdentity(identity),
+          ...(sender
+            ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } }
+            : isPersonIdentity(identity)
+              ? { metadata: await parkedChatStamp(agent.id) }
+              : {}),
         })
         return c.json(result)
       } catch (error) {

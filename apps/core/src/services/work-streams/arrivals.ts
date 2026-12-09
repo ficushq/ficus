@@ -352,7 +352,44 @@ export async function pendingArrivalCounts(store: DbHandle, workStreamIds: strin
     .where(and(inArray(workStreamArrivals.workStreamId, workStreamIds), livePending))
     .groupBy(workStreamArrivals.workStreamId)
   for (const row of rows) counts.set(row.workStreamId, Number(row.pending))
+  for (const held of await heldExecutions(store, workStreamIds))
+    counts.set(held.work_stream_id, (counts.get(held.work_stream_id) ?? 0) + 1)
   return counts
+}
+
+/**
+ * Turns pickup holds for a parked stream that are not inbox mail (a schedule prompt, a monitor notice,
+ * another agent's direct message, a continuation nudge) have no ledger row: the held queued execution
+ * is the referent. They count as pending updates, ask for capacity on their own (no wait holds a direct
+ * turn on an admitted stream either) and are listed in the agent's held-messages line.
+ */
+async function heldExecutions(store: DbHandle, workStreamIds: string[], agentId?: string) {
+  if (!workStreamIds.length) return []
+  const { heldByParkedStreamSql } = await import('./parked-crew')
+  const rows = await store.execute<{
+    id: string
+    agent_id: string
+    work_stream_id: string
+    started_at: Date
+    message: string | null
+    preview: string | null
+  }>(sql`
+    SELECT execution.id, execution.agent_id, binding.work_stream_id, execution.started_at, execution.message,
+      (SELECT pending.content FROM messages AS pending
+        WHERE pending.agent_id = execution.agent_id AND pending.pending AND pending.injected_at IS NULL
+          AND pending.role = 'human' AND pending.metadata->>'executionId' = execution.id::text
+        ORDER BY pending.created_at LIMIT 1) AS preview
+    FROM executions AS execution
+    JOIN workflow_bindings AS binding ON binding.agent_id = execution.agent_id
+    WHERE binding.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
+      AND execution.status = 'queued'
+      ${agentId ? sql`AND execution.agent_id = ${agentId}::uuid` : sql``}
+      AND ${heldByParkedStreamSql({
+        startedByPersonChat: sql`execution.started_by_person_chat`,
+        agentId: sql`execution.agent_id`,
+      })}
+    ORDER BY execution.started_at, execution.id`)
+  return [...rows]
 }
 
 const WAIT_HOLD_LABELS: Record<string, string> = {
@@ -428,6 +465,18 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
       items.push({ ...base, senderDisplay: 'GitHub', subject: fact.subject, preview: fact.body.slice(0, 160) })
     }
   }
+  for (const held of await heldExecutions(db, [stream.id], agentId))
+    items.push({
+      id: `execution:${held.id}`,
+      kind: 'message',
+      origin: 'system',
+      arrivedAt: new Date(held.started_at).toISOString(),
+      senderDisplay: null,
+      subject: 'Queued turn',
+      // An empty turn (Continue after a halt, a bare nudge) resumes the step.
+      preview: (held.preview || held.message || 'Resumes the step when this work stream is admitted.').slice(0, 160),
+    })
+  items.sort((a, b) => a.arrivedAt.localeCompare(b.arrivedAt))
   if (!items.length) return null
 
   const { computeWorkStreamCapacity } = await import('./capacity')
@@ -546,6 +595,7 @@ async function inboxArrivalHold(store: DbHandle, arrival: ArrivalRow, stream: St
 export async function streamsWantingCapacity(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
   const wanted = new Set<string>()
   if (!workStreamIds.length) return wanted
+  for (const held of await heldExecutions(store, workStreamIds)) wanted.add(held.work_stream_id)
   const arrivals = await store
     .select()
     .from(workStreamArrivals)
@@ -667,11 +717,21 @@ export async function supersedeStaleArrivals(workStreamId: string): Promise<void
       const hold = await arrivalHold(db, arrival, { stream, run, managerId: squad?.managerId ?? null })
       if (hold && hold !== ARRIVAL_NO_LONGER_CURRENT) continue
       const [message] = await db.select().from(inbox).where(eq(inbox.id, arrival.inboxMessageId))
-      if (!hold && message && (await isCurrentFlowMessage(message))) continue
+      if (!hold && message && (await isCurrentFlowMessage(message, { ignoreParked: true }))) continue
+      // Being parked is never staleness: currency above leaves out the delivery rule, and the stream must
+      // still be active and unpaused when this is written. If it was parked again since the read above,
+      // the arrival stays pending and the next admission decides it.
       const [row] = await db
         .update(workStreamArrivals)
         .set({ state: 'superseded', reason: ARRIVAL_NO_LONGER_CURRENT, settledAt: new Date() })
-        .where(and(eq(workStreamArrivals.id, arrival.id), eq(workStreamArrivals.state, 'pending')))
+        .where(
+          and(
+            eq(workStreamArrivals.id, arrival.id),
+            eq(workStreamArrivals.state, 'pending'),
+            sql`EXISTS (SELECT 1 FROM work_streams s WHERE s.id = ${workStreamId}::uuid AND s.status = 'active'
+              AND s.pause IS NULL)`
+          )
+        )
         .returning({ recipientAgentId: workStreamArrivals.recipientAgentId })
       if (row?.recipientAgentId) settled.push(row.recipientAgentId)
     }

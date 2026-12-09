@@ -57,9 +57,31 @@ export async function parkedFlowStreamForAgent(agentId: string, store: DbHandle 
 }
 
 /**
+ * SQL condition: the turn named by the execution columns is a person's chat turn. Either a chat route
+ * marked it, or the agent has a pending, unclaimed message a person sent in a direct chat, which the
+ * turn opens with (Send now, the requeue of a message that landed as a chat turn settled, a retry).
+ * Both marks are server-owned columns; nothing is read from message metadata.
+ */
+export function personChatTurnSql(execution: { startedByPersonChat: SQL; agentId: SQL }): SQL {
+  return sql`(${execution.startedByPersonChat} OR EXISTS (
+    SELECT 1 FROM messages AS person_message
+    WHERE person_message.agent_id = ${execution.agentId}
+      AND person_message.role = 'human'
+      AND person_message.pending
+      AND person_message.injected_at IS NULL
+      AND person_message.from_person_chat
+  ))`
+}
+
+/** SQL condition: pickup holds this execution until its stream is admitted. */
+export function heldByParkedStreamSql(execution: { startedByPersonChat: SQL; agentId: SQL }): SQL {
+  return sql`(NOT ${personChatTurnSql(execution)} AND ${boundToParkedFlowSql(execution.agentId)})`
+}
+
+/**
  * Whether pickup must hold this execution until its stream is admitted: its agent is bound to a
- * parked started flow and the execution was not started by a person's chat. Reads the mark from the
- * row, so a chat that joined a held execution after it was loaded is seen.
+ * parked started flow and the turn is not a person's chat turn (see {@link personChatTurnSql}). Reads
+ * the row and the pending messages, so a chat that joined after the execution was loaded is seen.
  */
 export async function executionHeldByParkedStream(
   executionId: string,
@@ -67,10 +89,25 @@ export async function executionHeldByParkedStream(
   store: DbHandle = db
 ): Promise<boolean> {
   const [row] = await store.execute<{ held: boolean }>(sql`
-    SELECT NOT execution.started_by_person_chat AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)} AS held
+    SELECT ${heldByParkedStreamSql({
+      startedByPersonChat: sql`execution.started_by_person_chat`,
+      agentId: sql`${agentId}::uuid`,
+    })} AS held
     FROM executions AS execution
     WHERE execution.id = ${executionId}`)
   return row?.held === true
+}
+
+/**
+ * In the claim transaction, after the hold check passed: a turn of a parked crew agent that starts
+ * because it opens with a person's pending chat message is a person's chat turn, so it is marked as
+ * one. The invariant check then sees it as allowed.
+ */
+export async function markPersonChatTurnIfParked(tx: DbTx, executionId: string, agentId: string): Promise<void> {
+  await tx.execute(sql`
+    UPDATE executions SET started_by_person_chat = true
+    WHERE id = ${executionId} AND NOT started_by_person_chat
+      AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)}`)
 }
 
 /**

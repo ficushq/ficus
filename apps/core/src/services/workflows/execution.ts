@@ -1826,7 +1826,15 @@ export async function deliverFlow(id: string) {
   }
 }
 
-export async function isCurrentFlowMessage(message: { id?: string; metadata: unknown; recipientId: string | null }) {
+/**
+ * Whether this mail may be accepted by its recipient now. `ignoreParked` asks only whether it is still
+ * current, leaving out the delivery rule for parked crews: for settling stale arrivals, where being
+ * parked is a reason to wait, never a reason to drop.
+ */
+export async function isCurrentFlowMessage(
+  message: { id?: string; metadata: unknown; recipientId: string | null },
+  { ignoreParked = false }: { ignoreParked?: boolean } = {}
+) {
   const metadata = message.metadata as {
     source?: string
     recoveryId?: string
@@ -1837,7 +1845,7 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
-  if (message.recipientId && z.uuid().safeParse(message.recipientId).success) {
+  if (!ignoreParked && message.recipientId && z.uuid().safeParse(message.recipientId).success) {
     const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
     if (await parkedFlowStreamForAgent(message.recipientId)) return false
   }
