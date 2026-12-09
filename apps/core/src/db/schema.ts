@@ -444,6 +444,11 @@ export const executions = pgTable(
     message: text('message'),
     imageIds: uuid('image_ids').array(),
     wakeEligible: boolean('wake_eligible').notNull().default(true),
+    /**
+     * Set only by the chat routes for a request authenticated as a person: the one kind of turn that may
+     * start for an agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
+     */
+    startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
     flowContext: jsonb('flow_context').$type<{ workStreamId: string; attemptId: number; stepId: string }>(),
     error: text('error'),

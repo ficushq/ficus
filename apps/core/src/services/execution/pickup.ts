@@ -52,6 +52,7 @@ export type PickupResult =
   | 'box-migrating'
   | 'instance-paused'
   | 'work-stream-paused'
+  | 'work-stream-parked'
   | 'worker-stopping'
 
 let pickupStopped = false
@@ -155,6 +156,10 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (pickupStopped) return 'worker-stopping'
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
   if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
+  // Nothing automatic runs the agent of a parked work stream: only a turn a person started by chatting
+  // with it. Everything else stays queued until admission releases it (services/work-streams/parked-crew.ts).
+  const { executionHeldByParkedStream } = await import('../work-streams/parked-crew')
+  if (await executionHeldByParkedStream(execution.id, execution.agentId)) return 'work-stream-parked'
   // The claim CAS also enforces this against the database clock. This fast
   // path avoids sandbox/admission work on every poll during the backoff.
   if (execution.startupRetryAt && execution.startupRetryAt.getTime() > Date.now()) return 'not-queued'
@@ -292,6 +297,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   // could start a turn under a live migration.
   let fenced = false
   let workStreamPaused = false
+  let workStreamParked = false
   let instancePaused = false
   let hostFull = false
   let pausedGeneration: number | undefined
@@ -308,6 +314,11 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
     if (await cleanupWorktreeForAgent(execution.agentId, tx)) return false
     if (await pausedWorkStreamForAgent(execution.agentId, tx)) {
       workStreamPaused = true
+      return false
+    }
+    // Under the agent queue lock, which parking takes too: a stream parked after the fast check holds it here.
+    if (await executionHeldByParkedStream(execution.id, execution.agentId, tx)) {
+      workStreamParked = true
       return false
     }
     const [agentLifecycle] = await tx
@@ -413,7 +424,15 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
     }
     // The box-migration refusal leaves the row queued for a later tick; a
     // genuine lost CAS means another worker owns the row now.
-    return workStreamPaused ? 'work-stream-paused' : fenced ? 'box-migrating' : hostFull ? 'no-capacity' : 'lost-race'
+    return workStreamPaused
+      ? 'work-stream-paused'
+      : workStreamParked
+        ? 'work-stream-parked'
+        : fenced
+          ? 'box-migrating'
+          : hostFull
+            ? 'no-capacity'
+            : 'lost-race'
   }
 
   if (wokeDuringStart) {

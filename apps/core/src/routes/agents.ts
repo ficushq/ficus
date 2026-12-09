@@ -2,6 +2,7 @@ import { readSandboxHostCapacity } from '../services/machines/host-admission'
 import { ReviewConsultationError, resolveReviewConsultation } from '../services/workflows/review-consultation'
 import { updatePendingMessage } from '../services/agent/pending-message-control'
 import { editLatestMessage, MessageEditError } from '../services/agent/message-edit'
+import { parkedChatContext } from '../services/work-streams/parked-crew'
 import { WorkStreamPausedError } from '../services/work-streams/pause'
 import { getExposureCleanupStatusForDisplay } from '../services/sandbox/exposure-cleanup'
 import { getPostgresError, publicErrorMessage } from '../db/errors'
@@ -106,6 +107,12 @@ function validateAgentImageInput(agent: Agent, imageIds?: string[]): string | nu
 }
 
 /** Resolve an agent's squadId for entity-permission checks. Returns null for squad-less agents (fail closed). */
+/** The parked-stream stamp for a person's message, spread into its metadata; empty otherwise. */
+async function parkedChatStamp(agentId: string) {
+  const parkedWorkStream = await parkedChatContext(agentId)
+  return parkedWorkStream ? { parkedWorkStream } : {}
+}
+
 async function agentSquadId(agentId: string): Promise<string | null> {
   return (await Agent.find(agentId))?.squadId ?? null
 }
@@ -800,12 +807,16 @@ export const agentsRouter = new Hono()
           !(body.clientId && (await agent.hasAcceptedClientSend(body.clientId)))
             ? await resolveReviewConsultation(identity, agent, body.reviewConsultation)
             : undefined
+        // Server-owned: a person chatting with the agent of a parked stream; the model copy says so.
+        const parkedWorkStream = sender ? await parkedChatContext(agent.id) : null
         const sentAt = new Date()
         const result = await agent.sendMessage(body.content, {
           imageIds: body.imageIds,
           deliveryMode: body.deliveryMode,
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
+          // Server-owned: only a request authenticated as a person may start a turn on a parked stream.
+          personChat: identity?.type === 'user',
           validateNewAcceptance: () => {
             const validationError = validateAgentImageInput(agent, body.imageIds)
             if (validationError) throw new ImageInputUnsupportedError(validationError)
@@ -818,6 +829,7 @@ export const agentsRouter = new Hono()
                 ...(body.pagePath ? { pagePath: body.pagePath } : {}),
                 ...(assistantRouting ? { assistantRouting } : {}),
                 ...(reviewConsultation ? { reviewConsultation } : {}),
+                ...(parkedWorkStream ? { parkedWorkStream } : {}),
               }
             : body.clientId || body.pagePath
               ? {
@@ -1266,7 +1278,8 @@ export const agentsRouter = new Hono()
           deliveryMode: 'steer',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          ...(sender ? { metadata: { source: 'user_chat', sender } } : {}),
+          personChat: identity?.type === 'user',
+          ...(sender ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } } : {}),
         })
         return c.json(result)
       } catch (error) {
@@ -1304,7 +1317,8 @@ export const agentsRouter = new Hono()
           deliveryMode: 'follow-up',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          ...(sender ? { metadata: { source: 'user_chat', sender } } : {}),
+          personChat: identity?.type === 'user',
+          ...(sender ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } } : {}),
         })
         return c.json(result)
       } catch (error) {

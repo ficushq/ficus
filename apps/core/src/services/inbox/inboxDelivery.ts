@@ -40,6 +40,11 @@ export async function deliverInboxMessagesToAgent(
 export interface AdmissionBatch {
   workStreamId: string
   prepared: PreparedOutputDelivery[]
+  /**
+   * Answers held for the agent while parked. Only the answer protocol delivers an answer row, so each
+   * joins the batch under that protocol's own receipt, which then settles the question by it.
+   */
+  answers?: Array<{ inboxId: string; questionId: string }>
 }
 
 async function deliverInboxInPass(
@@ -262,6 +267,18 @@ async function deliverAdmissionBatchTo(agent: Agent, current: InboxMessage[], ad
       if (await agent.hasAcceptedClientSend(clientId)) continue
       const stored = await readOutputInbox(db, row.inboxId)
       if (!stored || stored.recipientId !== agent.id || stored.readAt || stored.deliveredAt) continue
+      const message = new InboxMessage(stored)
+      if (!(await isCurrentFlowMessage(message))) continue
+      messages.push(message)
+      aliases.set(message.id, clientId)
+    }
+    for (const answer of admission.answers ?? []) {
+      const clientId = `agent-question-answer:v1:${answer.questionId}:inbox`
+      if (await agent.hasAcceptedClientSend(clientId)) continue
+      const [stored] = await db.select().from(inbox).where(eq(inbox.id, answer.inboxId))
+      if (!stored || stored.recipientId !== agent.id || stored.readAt || stored.deliveredAt) continue
+      if (stored.metadata?.source !== QUESTION_ANSWER_INBOX_SOURCE || stored.metadata.questionId !== answer.questionId)
+        continue
       const message = new InboxMessage(stored)
       if (!(await isCurrentFlowMessage(message))) continue
       messages.push(message)

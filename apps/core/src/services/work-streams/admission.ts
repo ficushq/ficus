@@ -106,6 +106,22 @@ export async function assertManualAdmissionAllowed(
   await tx.update(workStreams).set({ lastAdmittedAt: new Date() }).where(eq(workStreams.id, input.streamId))
 }
 
+/**
+ * After a manual queued-to-admitted write commits (see {@link assertManualAdmissionAllowed}): the same
+ * admission batch scheduler admission runs, so what was held while parked arrives as one turn rather
+ * than item by item, then the turns pickup held are released.
+ */
+export async function emitManualAdmissionEffects(workStreamId: string): Promise<void> {
+  try {
+    const { deliverAdmissionBatch } = await import('./admission-batch')
+    await deliverAdmissionBatch(workStreamId)
+    const { releaseHeldExecutions } = await import('./parked-crew')
+    await releaseHeldExecutions(workStreamId)
+  } catch (err) {
+    log.warn(`Admission batch after manual admission of work stream ${workStreamId} failed:`, err)
+  }
+}
+
 async function countAdmitted(tx: DbTransaction, squadId: string, excludeId?: string): Promise<number> {
   const rows = await tx
     .select({ id: workStreams.id })
@@ -534,6 +550,9 @@ async function emitPromotionEffects(promoted: WorkStream[]): Promise<void> {
     // ordinary dispatch path can hand any of it over piecemeal.
     const { deliverAdmissionBatch } = await import('./admission-batch')
     await deliverAdmissionBatch(ws.id)
+    // Turns pickup held while the stream was parked may start now.
+    const { releaseHeldExecutions } = await import('./parked-crew')
+    await releaseHeldExecutions(ws.id)
     const { ensureFlowDispatch } = await import('../workflows/execution')
     if (await ensureFlowDispatch(ws.id)) continue
     if (ws.assigneeAgentId) {
@@ -870,6 +889,9 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
   // open chats. Reads filter live, so this is bookkeeping, never what decides a held item.
   const { settleArrivalsAndAnnounce } = await import('./arrivals')
   await settleArrivalsAndAnnounce()
+  // Nothing automatic runs a parked agent: check it, and raise an alert naming any turn that broke it.
+  const { checkParkedExecutionInvariant } = await import('./parked-crew')
+  await checkParkedExecutionInvariant()
   try {
     const { reconcileStackedStreams } = await import('./dependency-stacking')
     await reconcileStackedStreams()

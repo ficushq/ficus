@@ -68,6 +68,8 @@ const KIND_BY_SOURCE: Record<string, WorkStreamArrivalKind> = {
   'merge-review-approval': 'merge-approval',
   'delivery-readiness': 'delivery-readiness',
   'integration-notification': 'code-host-event',
+  // CI run mail written by default routing for a stream without a flow.
+  'workflow-run': 'code-host-event',
 }
 
 export interface InboxArrivalInput {
@@ -145,6 +147,9 @@ export async function recordInboxArrival(store: DbHandle, row: InboxArrivalInput
   const stream = await arrivalStream(store, row.recipientId, row.metadata)
   if (!stream) return null
   const metadata = row.metadata ?? {}
+  // An inbox-backed code-host notice asks for capacity on the same terms as a delivered event: a
+  // successful CI run does not.
+  if (classified.kind === 'code-host-event') classified.wantsCapacity = await inboxNoticeWantsCapacity(store, metadata)
   const inserted = await store
     .insert(workStreamArrivals)
     .values({
@@ -165,6 +170,17 @@ export async function recordInboxArrival(store: DbHandle, row: InboxArrivalInput
         parked: stream.status === 'queued',
       }
     : null
+}
+
+/** {@link codeHostEventWantsCapacity} for an inbox notice: its referenced event, or the CI conclusion it carries. */
+async function inboxNoticeWantsCapacity(store: DbHandle, metadata: Record<string, unknown>): Promise<boolean> {
+  if (metadata.conclusion === 'success') return false
+  if (!isUuid(metadata.integrationEventId)) return true
+  const [event] = await store
+    .select({ fact: integrationOutputEvents.fact })
+    .from(integrationOutputEvents)
+    .where(eq(integrationOutputEvents.id, metadata.integrationEventId))
+  return event ? codeHostEventWantsCapacity(event.fact) : true
 }
 
 /**
@@ -506,6 +522,12 @@ async function inboxArrivalHold(store: DbHandle, arrival: ArrivalRow, stream: St
     if (!recipient || recipient.status === 'terminated') return ARRIVAL_NO_LONGER_CURRENT
   }
   if (arrival.kind === 'assignment') return ARRIVAL_HELD_BY_WAIT
+  // An inbox-backed code-host notice is held like a delivered event: by a wait its recipient has.
+  if (arrival.kind === 'code-host-event') {
+    if (!arrival.recipientAgentId) return ARRIVAL_HELD_BY_WAIT
+    const { waitsForAgent } = await import('./wait-scope')
+    return (await waitsForAgent(store, stream.id, arrival.recipientAgentId)).length ? ARRIVAL_HELD_BY_WAIT : null
+  }
   if (arrival.kind === 'merge-approval' || arrival.kind === 'delivery-readiness') {
     const [open] = await store
       .select({ id: workStreamWaits.id })

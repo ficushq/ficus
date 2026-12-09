@@ -265,6 +265,11 @@ export interface CreateExecutionInput {
   lifecycleDormancyEpisodeAtAcceptance?: string | null
   /** See {@link acceptReceiptAliases}; only honored together with a `metadata.clientId`. */
   receiptAliases?: string[]
+  /**
+   * A person is chatting with the agent directly. Only the chat routes set this, for a request
+   * authenticated as a person; it lets the turn start while the agent's work stream is parked.
+   */
+  personChat?: boolean
 }
 
 /**
@@ -1860,6 +1865,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       validateNewAcceptance,
       lifecycleDormancyEpisodeAtAcceptance,
       receiptAliases,
+      personChat,
     }: CreateExecutionInput,
     afterCommit: AfterCommitCallback[]
   ): Promise<Execution> {
@@ -2023,6 +2029,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         flowContext,
         imageIds: imageIds ?? null,
         wakeEligible,
+        startedByPersonChat: personChat === true,
         status,
         maintenanceGeneration: maintenance.effective ? maintenance.generation : null,
         maintenanceQueuedAt: maintenance.effective ? databaseNow : null,
@@ -2115,6 +2122,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       refuseIfDormant?: boolean
       /** Per-item receipts accepted with this send; requires `metadata.clientId`. */
       receiptAliases?: string[]
+      /** See {@link CreateExecutionInput.personChat}; set only by the chat routes. */
+      personChat?: boolean
     } = {}
   ): Promise<{ success: boolean; status: ExecutionStatus; queued?: boolean }> {
     if (this.status === 'dormant') {
@@ -2140,6 +2149,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       refuseIfDormant?: boolean
       lifecycleDormancyEpisodeAtAcceptance?: string | null
       receiptAliases?: string[]
+      personChat?: boolean
     } = {}
   ): Promise<{ success: boolean; status: ExecutionStatus; queued?: boolean }> {
     const {
@@ -2151,6 +2161,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       refuseIfDormant,
       receiptAliases,
       lifecycleDormancyEpisodeAtAcceptance,
+      personChat,
     } = options
     const clientId = metadata?.clientId
     const hashes = clientId
@@ -2304,6 +2315,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             validateNewAcceptance,
             lifecycleDormancyEpisodeAtAcceptance,
             receiptAliases,
+            personChat,
           },
           afterCommit
         )
@@ -2340,6 +2352,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             validateNewAcceptance,
             lifecycleDormancyEpisodeAtAcceptance,
             receiptAliases,
+            personChat,
           },
           afterCommit
         )
@@ -2392,6 +2405,11 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         const mergedImageIds = this.mergeImageIds(active.imageIds, imageIds)
         await tx.update(executions).set({ imageIds: mergedImageIds }).where(eq(executions.id, active.id))
       }
+      // A person's chat that joins a turn not yet started starts it, as its own turn would: on a
+      // parked stream that turn runs with whatever it already held (the delivery rule keeps that to
+      // nothing in practice).
+      if (personChat && !active.startedByPersonChat && ['queued', 'waiting-maintenance'].includes(active.status))
+        await tx.update(executions).set({ startedByPersonChat: true }).where(eq(executions.id, active.id))
       afterCommit.push(() => {
         // Same as the send path above: a persisted intervention message leaves
         // the agents row untouched, so this is a roster refresh, not an agent

@@ -1754,6 +1754,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
     eventEmitter.emit('workStream.updated', payload)
 
+    // A manual admission of parked work delivers what was held as one batch, as scheduler admission does.
+    if (previousStatus === 'queued' && (WORK_STREAM_ADMITTED_STATUSES as string[]).includes(this.status)) {
+      const { emitManualAdmissionEffects } = await import('../services/work-streams/admission')
+      await emitManualAdmissionEffects(this.id)
+    }
+
     // Demotion to 'queued' (parking via PATCH) releases the slot: stop the
     // crew's sandboxes (files stay; nothing terminated/archived) and admit the
     // next eligible queued stream.

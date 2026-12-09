@@ -150,6 +150,7 @@ export const chatRouter = new Hono().post('/', zValidator('json', chatRequestSch
         message: input.message,
         imageIds: input.imageIds,
         attachmentActorUserId: senderIdentity ? (identityUserId(senderIdentity) ?? undefined) : undefined,
+        personChat: senderIdentity?.type === 'user',
         validateNewAcceptance: () => {
           if (input.imageIds?.length && agent.supportsSelectedModelImages() === false) {
             throw new ImageInputUnsupportedError(IMAGE_UNSUPPORTED_ERROR)
