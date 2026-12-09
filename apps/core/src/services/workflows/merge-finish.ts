@@ -1,14 +1,24 @@
 import { createHash } from 'node:crypto'
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
-import { effectiveCompletionMode, workStreamRef, type WorkflowRun } from '@ficus/shared'
+import {
+  effectiveCompletionMode,
+  workStreamLabel,
+  workStreamRef,
+  type WorkflowRun,
+  type WorkStreamDeliveryPresentation,
+  type WorkStreamMergeHold,
+} from '@ficus/shared'
 import {
   agentQuestions,
+  agents,
   db,
   inbox,
   squads,
+  users,
   workflowBindings,
   workStreamFlowRuns,
   workStreams,
+  workStreamWaits,
   type DbTx,
 } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
@@ -17,7 +27,13 @@ import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
-import { closeOpenWaits, listOpenWaits, type DbHandle, type WorkStreamWaitRow } from '../work-streams/waits'
+import {
+  closeOpenWaits,
+  listOpenWaits,
+  listOpenWaitsForStreams,
+  type DbHandle,
+  type WorkStreamWaitRow,
+} from '../work-streams/waits'
 import { WorkflowError } from './catalog'
 import { currentMergeApproval } from './merge-review'
 import {
@@ -157,6 +173,115 @@ export async function classifyMergeWaits(store: DbHandle, workStreamId: string, 
     ;(fromCrew ? crewWaits : outsideHolds).push(wait)
   }
   return { crewWaits, outsideHolds }
+}
+
+/**
+ * Name the holds that keep merged streams open, for their delivery presentation ("Merged; held by
+ * ..."). Only streams the server would finish now but for those holds: unpaused, live, in a mode it
+ * finishes, with the merge observed locally. Local reads only, and only for such streams.
+ */
+export async function mergeHoldsFor(
+  store: DbHandle,
+  evidence: (Evidence & { id: string })[]
+): Promise<Map<string, WorkStreamMergeHold[]>> {
+  const result = new Map<string, WorkStreamMergeHold[]>()
+  const merged = evidence.filter((entry) => observedDeliveryEnd(entry) === 'merged').map((entry) => entry.id)
+  if (!merged.length) return result
+  const live = await store
+    .select({ id: workStreams.id, squadId: workStreams.squadId })
+    .from(workStreams)
+    .where(
+      and(inArray(workStreams.id, merged), inArray(workStreams.status, ['active', 'queued']), isNull(workStreams.pause))
+    )
+  if (!live.length) return result
+  const waits = await listOpenWaitsForStreams(
+    live.map((row) => row.id),
+    store
+  )
+  const holdsByStream = new Map<string, WorkStreamWaitRow[]>()
+  for (const { id } of live) {
+    const open = waits.get(id) ?? []
+    if (!open.length) continue
+    const { outsideHolds } = await classifyMergeWaits(store, id, open)
+    if (outsideHolds.length) holdsByStream.set(id, outsideHolds)
+  }
+  if (!holdsByStream.size) return result
+  const all = [...holdsByStream.values()].flat()
+  const questionIds = all.flatMap((wait) => (wait.type === 'question' && wait.referenceId ? [wait.referenceId] : []))
+  const askers = new Map(
+    questionIds.length
+      ? (
+          await store
+            .select({ id: agentQuestions.id, agentId: agentQuestions.agentId })
+            .from(agentQuestions)
+            .where(inArray(agentQuestions.id, questionIds))
+        ).map((row) => [row.id, row.agentId])
+      : []
+  )
+  const userIds = [...new Set(all.flatMap((wait) => (wait.createdByUserId ? [wait.createdByUserId] : [])))]
+  const agentIds = [
+    ...new Set([...all.flatMap((wait) => (wait.createdByAgentId ? [wait.createdByAgentId] : [])), ...askers.values()]),
+  ]
+  const dependencyIds = [
+    ...new Set(all.flatMap((wait) => (wait.type === 'dependency' && wait.referenceId ? [wait.referenceId] : []))),
+  ]
+  const squadIds = [...new Set(live.map((row) => row.squadId))]
+  const [people, agentRows, dependencies, squadRows] = await Promise.all([
+    userIds.length
+      ? store.select({ id: users.id, name: users.displayName }).from(users).where(inArray(users.id, userIds))
+      : [],
+    agentIds.length
+      ? store.select({ id: agents.id, metadata: agents.metadata }).from(agents).where(inArray(agents.id, agentIds))
+      : [],
+    dependencyIds.length
+      ? store
+          .select({ id: workStreams.id, number: workStreams.number })
+          .from(workStreams)
+          .where(inArray(workStreams.id, dependencyIds))
+      : [],
+    store.select({ id: squads.id, managerId: squads.managerAgentId }).from(squads).where(inArray(squads.id, squadIds)),
+  ])
+  const personName = new Map(people.map((row) => [row.id, row.name?.trim() || undefined]))
+  const agentName = new Map(
+    agentRows.map((row) => {
+      const name = (row.metadata as { name?: unknown } | null)?.name
+      return [row.id, typeof name === 'string' && name.trim() ? name.trim() : undefined]
+    })
+  )
+  const dependencyRef = new Map(dependencies.map((row) => [row.id, workStreamLabel(row)]))
+  const managers = new Set(squadRows.flatMap((row) => (row.managerId ? [row.managerId] : [])))
+  const named = (hold: WorkStreamMergeHold, name: string | undefined): WorkStreamMergeHold =>
+    name ? { ...hold, name } : hold
+  for (const [id, holds] of holdsByStream)
+    result.set(
+      id,
+      holds.map((wait): WorkStreamMergeHold => {
+        const waitId = wait.id
+        if (wait.type === 'dependency')
+          return named({ waitId, by: 'dependency' }, wait.referenceId ? dependencyRef.get(wait.referenceId) : undefined)
+        const agentId =
+          wait.type === 'question' && wait.referenceId ? askers.get(wait.referenceId) : wait.createdByAgentId
+        if (wait.createdByUserId) return named({ waitId, by: 'person' }, personName.get(wait.createdByUserId))
+        if (wait.createdBy === 'manager' || (agentId && managers.has(agentId))) return { waitId, by: 'manager' }
+        if (agentId) return named({ waitId, by: 'agent' }, agentName.get(agentId))
+        if (wait.createdBy === 'operator') return { waitId, by: 'operator' }
+        return { waitId, by: 'system' }
+      })
+    )
+  return result
+}
+
+/** Add the holds to the presentations of merged streams they keep open (see {@link mergeHoldsFor}). */
+export async function withMergeHolds(
+  store: DbHandle,
+  evidence: Parameters<typeof mergeHoldsFor>[1],
+  presentations: Map<string, WorkStreamDeliveryPresentation>
+) {
+  for (const [id, heldBy] of await mergeHoldsFor(store, evidence)) {
+    const presentation = presentations.get(id)
+    if (presentation) presentations.set(id, { ...presentation, explanation: { ...presentation.explanation, heldBy } })
+  }
+  return presentations
 }
 
 /** Thrown inside the completing transaction when a hold from outside the crew is open. */
@@ -499,12 +624,33 @@ export async function dependentStreamIds(workStreamId: string) {
   return rows.map((row) => row.id)
 }
 
-/** Wire the event triggers: a person responding to a hold, and a dependency finishing. */
+/** Streams whose question wait refers to this question: answering or dismissing it may close a hold. */
+async function questionStreamIds(questionId: string) {
+  const rows = await db
+    .select({ id: workStreamWaits.workStreamId })
+    .from(workStreamWaits)
+    .where(and(eq(workStreamWaits.type, 'question'), eq(workStreamWaits.referenceId, questionId)))
+  return [...new Set(rows.map((row) => row.id))]
+}
+
+/**
+ * Wire the event triggers: a manual wait or review resolved (`workStream.responded`), a question
+ * answered or dismissed, and a dependency finishing. A decided input request calls
+ * {@link finishMergedAfterHoldClosed} itself (`resolveStructuredInput`).
+ */
 let initialized = false
 export function initMergeFinishHandlers() {
   if (initialized) return
   initialized = true
   eventEmitter.on('workStream.responded', ({ workStreamId }) => finishMergedAfterHoldClosed([workStreamId]))
+  for (const event of ['agent-question.answered', 'agent-question.dismissed'] as const)
+    eventEmitter.on(event, async ({ questionId }) => {
+      try {
+        await finishMergedAfterHoldClosed(await questionStreamIds(questionId))
+      } catch (error) {
+        log.warn('Server merge finish after a question closed failed', error)
+      }
+    })
   eventEmitter.on('workStream.done', async ({ workStreamId }) =>
     finishMergedAfterHoldClosed(await dependentStreamIds(workStreamId))
   )
