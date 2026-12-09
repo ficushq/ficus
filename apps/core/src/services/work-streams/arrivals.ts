@@ -472,8 +472,7 @@ export async function arrivalHold(
       .select({ status: agents.status })
       .from(agents)
       .where(eq(agents.id, arrival.recipientAgentId))
-    if (!recipient || recipient.status === 'terminated')
-      return ARRIVAL_NO_LONGER_CURRENT
+    if (!recipient || recipient.status === 'terminated') return ARRIVAL_NO_LONGER_CURRENT
   }
   if (arrival.kind === 'assignment') return ARRIVAL_HELD_BY_WAIT
   if (arrival.kind === 'merge-approval' || arrival.kind === 'delivery-readiness') {
