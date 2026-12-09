@@ -2025,7 +2025,7 @@ test.each(['connection', 'binding', 'subscription', 'pause'] as const)(
       )
       const changed: string[] = []
       const { eventEmitter } = await import('../../../lib/infra/event-emitter')
-      const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+      const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
         if (data.workStreamId === id) changed.push(data.workStreamId)
       })
       try {

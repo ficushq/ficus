@@ -346,7 +346,7 @@ test('an answer to a parked agent is held without a turn, shown as waiting live,
     { blocking: false }
   )
   const changes: Array<{ workStreamId: string; agentIds: string[]; parked?: boolean }> = []
-  const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+  const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
     changes.push(data)
   })
   try {
@@ -540,7 +540,7 @@ test('a monitor turn on a parked agent is held, shown in its chat and asks for c
   expect((await streamsWantingCapacity(db, [id])).has(id)).toBe(false)
 
   const changes: Array<{ workStreamId: string; parked?: boolean }> = []
-  const off = eventEmitter.on('workStream.arrivalsChanged', (data) => {
+  const off = eventEmitter.on('workStreamArrivals.changed', (data) => {
     changes.push(data)
   })
   let turnId: string
