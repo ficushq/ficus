@@ -280,3 +280,52 @@ describe('groupPersonActivity', () => {
     ])
   })
 })
+
+describe('failed attempts', () => {
+  test('an invalid or missing answer is not retried within the interval, then is', async () => {
+    for (const answer of ['Approved 2 reviews.', null]) {
+      const { deps, requests } = fakeDeps({
+        actions: [1, 2, 3].map((minutes) => ({ userId: 'alice', at: ago(minutes) })),
+        answer,
+      })
+      deps.attempts = new Map()
+      let now = NOW
+      deps.now = () => now
+      const first = await sweepSquadPeople('squad', deps)
+      expect(requests).toHaveLength(3)
+      // The scheduler is told to come back once the 15-minute interval has passed.
+      expect(first.nextAt).toEqual(new Date(NOW.getTime() + 15 * 60_000))
+
+      now = new Date(NOW.getTime() + 2 * 60_000)
+      const second = await sweepSquadPeople('squad', deps)
+      expect(second.attempts.size).toBe(0)
+      expect(requests).toHaveLength(3)
+
+      // After 15 minutes the day and week windows try again; the month waits 3 hours.
+      now = new Date(NOW.getTime() + 16 * 60_000)
+      const third = await sweepSquadPeople('squad', deps)
+      expect([...third.attempts.keys()].sort()).toEqual([summaryKey('alice', '24h'), summaryKey('alice', '7d')])
+      expect(requests).toHaveLength(5)
+
+      now = new Date(NOW.getTime() + 2 * 60 * 60_000)
+      await sweepSquadPeople('squad', deps)
+      expect(requests.filter((request) => request.prompt.includes('Period: the last month.'))).toHaveLength(1)
+
+      now = new Date(NOW.getTime() + 3 * 60 * 60_000 + 60_000)
+      await sweepSquadPeople('squad', deps)
+      expect(requests.filter((request) => request.prompt.includes('Period: the last month.'))).toHaveLength(2)
+    }
+  })
+
+  test('the decision throttles on the last attempt as well as the last save', () => {
+    expect(
+      decidePersonSummary({
+        window: '7d',
+        stored: null,
+        actions: [ago(1), ago(2), ago(3)],
+        now: NOW,
+        lastAttemptAt: ago(5),
+      })
+    ).toEqual({ decision: 'throttled', retryAt: ago(-10) })
+  })
+})

@@ -18,12 +18,13 @@ const WRAPPING_QUOTES = /^["'“”‘’]+|["'“”‘’]+$/g
 const LABEL_PREFIX = /^(?:summary|focus|status)\s*:\s*/i
 
 const NUMBER = String.raw`(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|several|many|multiple|a few|a couple of)`
-const ACTION_NOUN = String.raw`(?:reviews?|questions?|answers?|approvals?|messages?|chats?|inputs?|work streams?|streams?|decisions?|requests?|actions?)`
-/** "2 reviews", "three questions", "several messages": a count of actions, which belongs to the timeline. */
-const ACTION_COUNT = new RegExp(String.raw`\b${NUMBER}\s+(?:\w+\s+)?${ACTION_NOUN}\b`, 'i')
+/** Only the Ficus actions the timeline lists: a count of these belongs there, not in the summary. */
+const ACTION_NOUN = String.raw`(?:reviews?|questions?|answers?|approvals?|messages?|inputs?)`
+/** "2 reviews", "three new questions", "several messages". At most a status word between. */
+const ACTION_COUNT = new RegExp(String.raw`\b${NUMBER}\s+(?:(?:new|pending|open|more|other)\s+)?${ACTION_NOUN}\b`, 'i')
 /** "approved a review", "answered questions", "dismissed the question": an action report, not a focus. */
 const ACTION_REPORT =
-  /\b(?:approv(?:ed|ing|es)|answer(?:ed|ing|s)|dismiss(?:ed|ing|es)|review(?:ed|ing|s)|resolv(?:ed|ing|es)|unblock(?:ed|ing|s))\s+(?:a |an |the |\d+ |several |two |three )?(?:reviews?|questions?|approvals?|waits?|inputs?|requests?)\b/i
+  /\b(?:approv(?:ed|ing|es)|answer(?:ed|ing|s)|dismiss(?:ed|ing|es)|review(?:ed|ing|s)|resolv(?:ed|ing|es)|unblock(?:ed|ing|s))\s+(?:a |an |the |\d+ |several |two |three )?(?:reviews?|questions?|approvals?|waits?|inputs?)\b/i
 
 /** Sentences in a paragraph: terminal punctuation followed by a space or the end. */
 function sentenceCount(text: string): number {

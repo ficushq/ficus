@@ -73,6 +73,14 @@ describe('parsePersonSummary', () => {
     expect(parsePersonSummary('Exploring how squads could share memory.')).toBe(
       'Exploring how squads could share memory.'
     )
+    // Ordinary feature talk that happens to use a number or a review-like word.
+    for (const keep of [
+      'They are splitting the farm work into two pull requests.',
+      'They are weighing a few design decisions for the farm bulletin board.',
+      'They are reviewing requests for the new billing export.',
+      'They are planning three work streams for the release.',
+    ])
+      expect(parsePersonSummary(keep)).toBe(keep)
   })
 
   test('discards action counts and action lists', () => {
@@ -81,6 +89,7 @@ describe('parsePersonSummary', () => {
       'They sent 12 messages about the bulletin board.',
       'Answered three questions about billing.',
       'Several reviews on the farm board this week.',
+      'They answered two new questions about the export.',
       'They reviewed a review and resolved the input for the board.',
       'Dismissed the question about pricing.',
     ])

@@ -14,6 +14,7 @@ import { completeWithTier } from '../model-tiers/light-completion-runtime'
 import { personActionsSql, personChatMessagesSql, squadSharedAgentsSql } from './actions'
 import type { PersonSummaryChat, PersonSummaryQuestion, PersonSummaryWork } from './prompt'
 import {
+  PERSON_SUMMARY_MIN_INTERVAL_MS,
   SquadPeopleScheduler,
   summaryKey,
   sweepSquadPeople,
@@ -190,6 +191,14 @@ export const personSummaryRuntimeDeps: PersonSummaryDeps = {
   complete: (request) => completeWithTier(request),
   save: savePersonSummary,
   onError: (error) => log.warn('Could not summarize a person', error),
+  attempts: new Map(),
+}
+
+/** Attempts older than the longest interval no longer throttle anything; drop them now and then. */
+function pruneAttempts(attempts: Map<string, Date> | undefined, now: Date): void {
+  if (!attempts || attempts.size < 2_000) return
+  const longest = Math.max(...SQUAD_PEOPLE_WINDOWS.map((window) => PERSON_SUMMARY_MIN_INTERVAL_MS[window]))
+  for (const [key, at] of attempts) if (now.getTime() - at.getTime() > longest) attempts.delete(key)
 }
 
 let scheduler: SquadPeopleScheduler | null = null
@@ -221,6 +230,7 @@ export function registerSquadPeople(deps: PersonSummaryDeps = personSummaryRunti
         fingerprints.set(squadId, fingerprint)
         eventEmitter.emit('squad.peopleUpdated', { squadId })
       }
+      pruneAttempts(deps.attempts, now)
       const result = await sweepSquadPeople(squadId, deps, actions)
       // Ids and outcomes only, never text, so a missing summary can be explained.
       if (result.attempts.size)

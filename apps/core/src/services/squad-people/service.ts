@@ -73,6 +73,8 @@ export function decidePersonSummary(input: {
   /** The person's actions, any order. */
   actions: readonly Date[]
   now: Date
+  /** The last model call for this (squad, person, window), saved or not. */
+  lastAttemptAt?: Date | null
 }): PersonSummaryDecision {
   const { window, stored, now } = input
   const windowStart = now.getTime() - SQUAD_PEOPLE_WINDOW_MS[window]
@@ -84,7 +86,9 @@ export function decidePersonSummary(input: {
   const oldest = Math.min(...fresh.map((at) => at.getTime()))
   const newest = new Date(Math.max(...fresh.map((at) => at.getTime())))
   const dueAt = fresh.length >= PERSON_SUMMARY_ACTION_TRIGGER ? now.getTime() : oldest + PERSON_SUMMARY_MAX_PENDING_MS
-  const allowedAt = stored ? stored.generatedAt.getTime() + PERSON_SUMMARY_MIN_INTERVAL_MS[window] : -Infinity
+  // A failed call (no answer, an invalid one, an error) uses up the interval as a saved one does.
+  const lastCall = Math.max(stored?.generatedAt.getTime() ?? -Infinity, input.lastAttemptAt?.getTime() ?? -Infinity)
+  const allowedAt = lastCall + PERSON_SUMMARY_MIN_INTERVAL_MS[window]
   if (allowedAt > now.getTime()) return { decision: 'throttled', retryAt: new Date(Math.max(allowedAt, dueAt)) }
   if (dueAt > now.getTime()) return { decision: 'not-due', retryAt: new Date(dueAt) }
   return { decision: 'refresh', newest }
@@ -115,7 +119,19 @@ export interface PersonSummaryDeps {
   ) => Promise<boolean>
   now?: () => Date
   onError?: (error: unknown) => void
+  /**
+   * When each (squad, person, window) last asked the model, saved or not, by
+   * {@link attemptKey}. Kept by the caller (in memory in the API process) so a failing answer
+   * cannot be retried more often than the interval allows.
+   */
+  attempts?: Map<string, Date>
 }
+
+export const attemptKey = (squadId: string, userId: string, window: SquadPeopleWindow) =>
+  `${squadId}:${userId}:${window}`
+
+/** Outcomes after which the model was asked (or could have been): these use up the interval. */
+const MODEL_OUTCOMES: ReadonlySet<PersonSummaryOutcome> = new Set(['no-answer', 'invalid', 'stale', 'saved', 'error'])
 
 export type PersonSummaryOutcome = 'disabled' | 'no-input' | 'no-answer' | 'invalid' | 'stale' | 'saved' | 'error'
 
@@ -164,6 +180,7 @@ export async function sweepSquadPeople(
           stored: stored.get(summaryKey(userId, window)) ?? null,
           actions: times,
           now: started,
+          lastAttemptAt: deps.attempts?.get(attemptKey(squadId, userId, window)) ?? null,
         })
         if (decision.decision === 'refresh') due.push({ userId, window, newest: decision.newest })
         else if (decision.decision === 'throttled' || decision.decision === 'not-due') later(decision.retryAt)
@@ -176,8 +193,14 @@ export async function sweepSquadPeople(
         break
       }
       const previous = stored.get(summaryKey(item.userId, item.window)) ?? null
+      const attemptedAt = now()
       const outcome = await refreshPersonSummary(squadId, item.userId, item.window, previous, item.newest, deps)
       attempts.set(summaryKey(item.userId, item.window), outcome)
+      if (MODEL_OUTCOMES.has(outcome)) {
+        deps.attempts?.set(attemptKey(squadId, item.userId, item.window), attemptedAt)
+        // Come back when the interval allows another try, in case this one did not save.
+        if (outcome !== 'saved') later(new Date(attemptedAt.getTime() + PERSON_SUMMARY_MIN_INTERVAL_MS[item.window]))
+      }
       if (outcome === 'disabled') return { attempts, nextAt: null }
     }
     return { attempts, nextAt: nextAt === null ? null : new Date(nextAt) }
