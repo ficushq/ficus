@@ -1,4 +1,5 @@
 import { loadReviewContexts } from './review-context'
+import { z } from 'zod'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
 import {
   currentMergeApproval,
@@ -1825,8 +1826,6 @@ export async function deliverFlow(id: string) {
   }
 }
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
 export async function isCurrentFlowMessage(message: { id?: string; metadata: unknown; recipientId: string | null }) {
   const metadata = message.metadata as {
     source?: string
@@ -1838,7 +1837,7 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
-  if (message.recipientId && UUID_PATTERN.test(message.recipientId)) {
+  if (message.recipientId && z.uuid().safeParse(message.recipientId).success) {
     const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
     if (await parkedFlowStreamForAgent(message.recipientId)) return false
   }

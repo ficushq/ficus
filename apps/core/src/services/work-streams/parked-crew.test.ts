@@ -37,7 +37,7 @@ import {
   createTestAgentToken,
   type TestUser,
 } from '../../test-utils/rbac'
-import { attemptPickup } from '../execution/pickup'
+import { attemptPickup, setBoxMigratingLockedCheckForTests } from '../execution/pickup'
 import { attachFlow, dispatchFlow, ensureFlowDispatch, getFlow, isCurrentFlowMessage } from '../workflows/execution'
 import { promoteEligibleQueuedStreams } from './admission'
 import { listPendingArrivals } from './arrivals'
@@ -210,6 +210,61 @@ test("a person's chat starts a turn on a parked stream; nothing else can set tha
   const model = messageTextForModel({ content: chat!.content, metadata: chat!.metadata as MessageMetadata })
   expect(model).toContain('is parked')
   expect(model).toContain('Do not continue the step')
+})
+
+test("a person's chat runs at once with the squad full and takes in none of what is held", async () => {
+  const { id, agentId, execution } = await parkedStream()
+  const held = await InboxMessage.sendOnce(
+    {
+      recipientType: 'agent',
+      recipientId: agentId,
+      senderType: 'user',
+      senderId: admin.id,
+      subject: 'Also check the rollback',
+      content: 'Please also cover the rollback path.',
+    },
+    `${prefix}:held-before-chat:${randomUUID()}`
+  )
+  expect(await attemptPickup(execution)).toBe('work-stream-parked')
+
+  const response = await app.request(`/api/agents/${agentId}/message`, {
+    method: 'POST',
+    headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: 'Quick question while you wait.' }),
+  })
+  expect(response.status).toBe(200)
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+
+  // The chat turn carries only the person's message: no held mail rides along.
+  const [chat] = await db
+    .select()
+    .from(messages)
+    .where(and(eq(messages.agentId, agentId), eq(messages.content, 'Quick question while you wait.')))
+  expect((chat!.metadata as MessageMetadata | null)?.inboxMessageIds).toBeUndefined()
+  const turnsWithHeld = await db
+    .select()
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        sql`${messages.metadata}->'inboxMessageIds' @> ${JSON.stringify([held.message.id])}::jsonb`
+      )
+    )
+  expect(turnsWithHeld).toHaveLength(0)
+  expect((await db.select().from(inbox).where(eq(inbox.id, held.message.id)))[0]!.deliveredAt).toBeNull()
+  expect((await listPendingArrivals(id)).find((arrival) => arrival.inboxMessageId === held.message.id)).toMatchObject({
+    state: 'pending',
+  })
+
+  // Pickup no longer holds the marked turn. The migration fence stops the claim short of starting a
+  // model in the test; it is checked after both parked checks, so reaching it proves they passed.
+  setBoxMigratingLockedCheckForTests(async () => true)
+  try {
+    expect(await attemptPickup(await Execution.mustFind(execution.id))).not.toBe('work-stream-parked')
+  } finally {
+    setBoxMigratingLockedCheckForTests()
+  }
+  await (await Execution.mustFind(execution.id)).stop()
 })
 
 test('a new chat turn of a person on a parked stream is marked; a turn the server queues is not', async () => {

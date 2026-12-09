@@ -106,13 +106,13 @@ function validateAgentImageInput(agent: Agent, imageIds?: string[]): string | nu
   return agent.supportsSelectedModelImages() === false ? IMAGE_UNSUPPORTED_ERROR : null
 }
 
-/** Resolve an agent's squadId for entity-permission checks. Returns null for squad-less agents (fail closed). */
 /** The parked-stream stamp for a person's message, spread into its metadata; empty otherwise. */
 async function parkedChatStamp(agentId: string) {
   const parkedWorkStream = await parkedChatContext(agentId)
   return parkedWorkStream ? { parkedWorkStream } : {}
 }
 
+/** Resolve an agent's squadId for entity-permission checks. Returns null for squad-less agents (fail closed). */
 async function agentSquadId(agentId: string): Promise<string | null> {
   return (await Agent.find(agentId))?.squadId ?? null
 }
