@@ -37,6 +37,7 @@ import {
   roleAssignments,
 } from '../../db'
 import { Agent } from '../../entities/Agent'
+import { AGENT_NAME_POOL_SIZE, generateAgentName } from '../../lib/utils/agent-names'
 import { WorkStream } from '../../entities/WorkStream'
 import { Schedule } from '../../entities/Schedule'
 import * as githubApi from '../github/api-client'
@@ -207,6 +208,55 @@ describe('lazy flow execution', () => {
       }
       // Unique within the squad, like Agent.create: neither repeats the other or the existing agent.
       expect(new Set([...names, 'Cedar']).size).toBe(3)
+    } finally {
+      const owned = await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, own!.id))
+      await db.delete(inbox).where(
+        inArray(
+          inbox.recipientId,
+          owned.map((a) => a.id)
+        )
+      )
+      await db.delete(workStreams).where(eq(workStreams.squadId, own!.id))
+      await db.delete(agents).where(eq(agents.squadId, own!.id))
+      await db.delete(squads).where(eq(squads.id, own!.id))
+    }
+  })
+  test('a dispatched worker reuses a terminated agent name, never a live or dormant one', async () => {
+    // Every pool name in the order the generator hands them out against a growing taken list.
+    const pool: string[] = []
+    for (let i = 0; i < AGENT_NAME_POOL_SIZE; i++) pool.push(generateAgentName(pool))
+    const dormantName = pool[pool.length - 2]!
+    const terminatedName = pool[pool.length - 1]!
+    const [own] = await db
+      .insert(squads)
+      .values({ name: `${prefix}-reuse`, purpose: 'Worker name reuse' })
+      .returning()
+    try {
+      const now = new Date()
+      await db.insert(agents).values([
+        ...pool
+          .slice(0, -2)
+          .map((name) => ({ squadId: own!.id, agentTypeId, status: 'idle' as const, metadata: { name } })),
+        { squadId: own!.id, agentTypeId, status: 'dormant' as const, dormantAt: now, metadata: { name: dormantName } },
+        {
+          squadId: own!.id,
+          agentTypeId,
+          status: 'terminated' as const,
+          terminatedAt: now,
+          metadata: { name: terminatedName },
+        },
+      ])
+      const id = await db.transaction(async (tx) => {
+        const [stream] = await tx
+          .insert(workStreams)
+          .values({ squadId: own!.id, title: `${prefix}-reuse`, status: 'active' })
+          .returning()
+        await dispatchFlow(tx, stream!, await attachFlow(tx, stream!, { kind: 'inline', definition: flow }), [])
+        return stream!.id
+      })
+      const [builder] = await bindings(id)
+      const [worker] = await db.select().from(agents).where(eq(agents.id, builder!.agentId))
+      expect((worker!.metadata as { name: string }).name).toBe(terminatedName)
     } finally {
       const owned = await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, own!.id))
       await db.delete(inbox).where(
