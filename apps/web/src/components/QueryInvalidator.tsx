@@ -460,16 +460,7 @@ function QueryInvalidatorEffects({
       }),
 
       // ── Work stream events ────────────────────────────────────────
-      subscribe('workstreams', ({ event, data }) => {
-        if (event === 'workStream.arrivalsChanged') {
-          // Something was recorded for (or settled from) these agents' stream: their open chats show
-          // it at once.
-          for (const agentId of data.agentIds ?? []) invalidate(queryKeys.agents.awaitingCapacity(agentId))
-          if (!data.agentIds?.length) invalidate(queryKeys.agents.awaitingCapacityPrefix())
-          // Only a parked stream shows "updates waiting"; mail to an active crew changes no row.
-          if (data.parked) invalidate(queryKeys.squads.all)
-          return
-        }
+      subscribe('workstreams', ({ event }) => {
         if (event === 'workStream.summaryUpdated') {
           // Only the one-line summary changed: refresh the stream rows and Active work cards.
           invalidate(queryKeys.squads.all)
@@ -482,6 +473,16 @@ function QueryInvalidatorEffects({
         invalidate(queryKeys.squads.all)
         invalidate(queryKeys.actions.all)
         invalidate(queryKeys.activity.presence())
+      }),
+
+      // ── Held messages (arrivals ledger) ───────────────────────────
+      // Something was recorded for (or settled from) these agents' stream: their open chats show it at
+      // once. Its own topic, so a client that predates it is never asked to refetch per agent message.
+      subscribe('workStreamArrivals', ({ data }) => {
+        for (const agentId of data.agentIds ?? []) invalidate(queryKeys.agents.awaitingCapacity(agentId))
+        if (!data.agentIds?.length) invalidate(queryKeys.agents.awaitingCapacityPrefix())
+        // Only a parked stream shows "updates waiting"; mail to an active crew changes no row.
+        if (data.parked) invalidate(queryKeys.squads.all)
       }),
 
       // ── Schedule events ─────────────────────────────────────────

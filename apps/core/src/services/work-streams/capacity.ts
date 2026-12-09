@@ -1,4 +1,4 @@
-import { and, inArray } from 'drizzle-orm'
+import { and, inArray, isNull, max } from 'drizzle-orm'
 import type { WorkStreamCapacity, WorkStreamCapacityState, WorkStreamPause } from '@ficus/shared'
 import { executions, workflowBindings, workStreamFlowRuns, workStreamWaits } from '../../db/schema'
 import { collectWorkStreamAgentIds } from './agent-ids'
@@ -43,7 +43,11 @@ export async function deriveWorkStreamCapacities(
 
   const [blocked, waits, runs, pending] = await Promise.all([
     admissionBlockedStreamIds(store, ids),
-    store.select().from(workStreamWaits).where(inArray(workStreamWaits.workStreamId, ids)),
+    // Open waits only; a closed wait matters only as one time per stream waiting for capacity (below).
+    store
+      .select()
+      .from(workStreamWaits)
+      .where(and(inArray(workStreamWaits.workStreamId, ids), isNull(workStreamWaits.closedAt))),
     store
       .select({
         workStreamId: workStreamFlowRuns.workStreamId,
@@ -55,6 +59,19 @@ export async function deriveWorkStreamCapacities(
       .where(inArray(workStreamFlowRuns.workStreamId, ids)),
     pendingArrivalCounts(store, ids),
   ])
+  // When a stream waiting for capacity last had a wait close: one aggregate row per positioned stream.
+  const positioned = live.filter((row) => row.status === 'queued' && positions.has(row.id)).map((row) => row.id)
+  const lastClosed = new Map(
+    positioned.length
+      ? (
+          await store
+            .select({ workStreamId: workStreamWaits.workStreamId, closedAt: max(workStreamWaits.closedAt) })
+            .from(workStreamWaits)
+            .where(inArray(workStreamWaits.workStreamId, positioned))
+            .groupBy(workStreamWaits.workStreamId)
+        ).flatMap((row) => (row.closedAt ? [[row.workStreamId, new Date(row.closedAt).getTime()] as const] : []))
+      : []
+  )
   const runOf = new Map(runs.map((run) => [run.workStreamId, run]))
   const waitsOf = new Map<string, (typeof waits)[number][]>()
   for (const wait of waits) waitsOf.set(wait.workStreamId, [...(waitsOf.get(wait.workStreamId) ?? []), wait])
@@ -92,8 +109,7 @@ export async function deriveWorkStreamCapacities(
 
   for (const row of live) {
     const run = runOf.get(row.id)
-    const streamWaits = waitsOf.get(row.id) ?? []
-    const open = streamWaits.filter((wait) => wait.closedAt === null)
+    const open = waitsOf.get(row.id) ?? []
     const blockedSince = admissionBlockedSince(open)
     // Started means admission dispatched it: a flow is activated, and its first attempt recorded, at
     // creation; an agent is bound to an attempt only once it is dispatched.
@@ -105,8 +121,8 @@ export async function deriveWorkStreamCapacities(
       state = place ? 'waiting_for_capacity' : 'waiting_on_someone'
       if (state === 'waiting_on_someone') since = blockedSince == null ? null : new Date(blockedSince)
       else {
-        const closed = streamWaits.flatMap((wait) => (wait.closedAt ? [wait.closedAt.getTime()] : []))
-        since = closed.length ? new Date(Math.max(...closed)) : started ? null : row.createdAt
+        const closed = lastClosed.get(row.id)
+        since = closed !== undefined ? new Date(closed) : started ? null : row.createdAt
       }
     } else {
       const crewBusy = (crewOf.get(row.id) ?? []).some((agentId) => busyAgents.has(agentId))
