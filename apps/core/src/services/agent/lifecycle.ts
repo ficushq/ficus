@@ -1493,20 +1493,30 @@ export interface SendQueuedNowResult {
  * follow-ups stay queued for after it. The stop withdraws the interrupts the running session
  * already queued, so they are delivered after its interrupt notice rather than ahead of it. With no running turn it just starts one, so a retry
  * after a restart mid-wait still delivers.
+ *
+ * `personChat`: a person pressed Send now (only the route sets it, for a request authenticated as a
+ * person). When one of the queued interrupts is the person's own chat message, the new turn is a
+ * person's chat turn, as direct chat opens one: on a parked work stream it runs at once, and a turn
+ * pickup holds for that stream is set aside rather than left to start with the person's message
+ * (services/work-streams/parked-crew.ts). Anything else keeps the behaviour above.
  */
 export async function sendQueuedNow(
   agent: Agent,
-  options: { settleTimeoutMs?: number; pollMs?: number } = {}
+  options: { settleTimeoutMs?: number; pollMs?: number; personChat?: boolean } = {}
 ): Promise<SendQueuedNowResult> {
   const queuedInterrupt = (await agent.listPendingHumanMessages()).some(
     (message) => message.metadata?.deliveryMode !== 'follow-up'
   )
   if (!queuedInterrupt) return { ok: false, code: 'nothing_queued' }
+  const { hasPendingPersonChatInterrupt } = await import('./pending-delivery')
+  const personChat = options.personChat === true && (await hasPendingPersonChatInterrupt(agent.id))
 
   const active = await agent.getActiveExecution()
-  if (active && active.status !== 'running' && active.status !== 'stopping')
+  // A turn that is starting claims the interrupts itself, unless it is one a person's chat sets aside;
+  // queueing below tells the two apart under the agent's queue lock.
+  if (active && active.status !== 'running' && active.status !== 'stopping' && !personChat)
     return { ok: true, code: 'already_starting' }
-  if (active) {
+  if (active && (active.status === 'running' || active.status === 'stopping')) {
     if (active.status === 'running') await active.requestStopWithSignal({ releaseQueuedInterrupts: true })
     const deadline = Date.now() + (options.settleTimeoutMs ?? 15_000)
     await active.reload()
@@ -1518,9 +1528,10 @@ export async function sendQueuedNow(
   }
 
   try {
-    await agent.queueExecution({})
+    await agent.queueExecution(personChat ? { personChat: true } : {})
   } catch (error) {
-    // Someone else started a turn meanwhile; it claims the queued interrupts as its opening prompt.
+    // Someone else started a turn meanwhile, or a turn is starting that a person's chat does not set
+    // aside; it claims the queued interrupts as its opening prompt.
     if (await agent.getActiveExecution()) return { ok: true, code: 'already_starting' }
     throw error
   }
