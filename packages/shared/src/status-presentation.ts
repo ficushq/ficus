@@ -75,6 +75,12 @@ export interface WorkStreamDeliveryExplanation {
    * finishes it when the last one closes. Present only while at least one such hold is open.
    */
   heldBy?: WorkStreamMergeHold[]
+  /**
+   * The delivery merged, and a hold from outside the crew closed without an approval since: the server
+   * does not finish, and the delivery participant decides whether to finish or start follow-up work.
+   * Present only while no such hold is open (then `heldBy` is).
+   */
+  mergeDecided?: true
 }
 
 /** One open wait from outside a merged stream's crew that keeps the stream open, as the server classified it. */
@@ -85,6 +91,9 @@ export interface WorkStreamMergeHold {
   /** The person's or agent's name, or the dependency's reference (`#1870`), when known. */
   name?: string
 }
+
+/** A merged stream whose outside hold closed without an approval: its delivery participant decides. */
+export const MERGE_DECIDED_LABEL = 'Merged; delivery participant decides'
 
 const MERGE_HOLDER_FALLBACK = {
   person: 'a person',
@@ -97,11 +106,11 @@ const MERGE_HOLDER_FALLBACK = {
 
 /**
  * "Merged; held by Noah and #1870" for a merged stream that holds from outside its crew keep open,
- * else null. Each holder is named once, in the server's order.
+ * "Merged; delivery participant decides" once such a hold closed without an approval, else null. Each holder is named once, in the server's order.
  */
 export function workStreamMergeHoldLabel(delivery?: WorkStreamDeliveryPresentation): string | null {
   const holds = delivery?.explanation?.heldBy
-  if (!holds?.length) return null
+  if (!holds?.length) return delivery?.explanation?.mergeDecided ? MERGE_DECIDED_LABEL : null
   const names = [
     ...new Set(
       holds.map((hold) =>
@@ -158,6 +167,7 @@ const DELIVERY_SHORT_LABELS = {
 
 function codeHostDeliveryShortLabel(delivery: WorkStreamDeliveryPresentation): string | null {
   if (delivery.explanation?.heldBy?.length) return 'Held'
+  if (delivery.explanation?.mergeDecided) return 'Decide'
   const reason = delivery.explanation?.codeHostReason
   if (delivery.kind === 'failure') {
     if (reason === 'ci-failed') return 'CI failed'

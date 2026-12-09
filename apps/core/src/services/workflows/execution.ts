@@ -39,6 +39,7 @@ import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
   deliveryPullRequests,
+  readDeliveryState,
   workflowIncomingAttempts,
   type WorkflowAttempt,
   type WorkflowOutcomeBinding,
@@ -1300,7 +1301,8 @@ async function requirePullRequestMergeApproval(id: string) {
   await ensureReviewChanges(id)
   throw new WorkflowError(
     "A review of this stream's changes opened before a pull request was bound to it, so a person must approve the changes before it can finish. The review is open on the stream; finish again after it is approved.",
-    409
+    409,
+    FINISH_REFUSED
   )
 }
 
@@ -1311,7 +1313,8 @@ async function refuseStaleMergeApproval(id: string, approval: MergeApproval, hea
   await ensureReviewChanges(id)
   throw new WorkflowError(
     `The approved review covers commit ${approval.headCommit}, but the stream's head is ${head}. A new review has been opened for the current head; wait for its decision. If ${head} is already in ${baseBranch}, tell the owner; do not rewrite the base branch.`,
-    409
+    409,
+    FINISH_REFUSED
   )
 }
 
@@ -1323,6 +1326,11 @@ async function refuseStaleMergeApproval(id: string, approval: MergeApproval, hea
 export const FINISH_NOT_READY = 'FINISH_NOT_READY'
 export const FINISH_STACK_HELD = 'FINISH_STACK_HELD'
 export const FINISH_UNVERIFIED = 'FINISH_UNVERIFIED'
+/**
+ * A refusal that needs judgement: the delivery does not match the stream or is not approved. The
+ * server's merge finish tells the delivery participant; every other refusal is retried.
+ */
+export const FINISH_REFUSED = 'FINISH_REFUSED'
 
 export async function finishFlow(id: string, version: number, identity: Identity) {
   const stream = await WorkStream.mustFind(id)
@@ -1439,7 +1447,11 @@ async function verifyAndFinishFlow(
   if (mode === 'pr-review') {
     const binding = codeHostingRegistry.resolve(metadata)
     if (!binding?.reference.changeRequest)
-      throw new WorkflowError('PR review requires the original pull request in codeHost.changeRequest', 409)
+      throw new WorkflowError(
+        'PR review requires the original pull request in codeHost.changeRequest',
+        409,
+        FINISH_REFUSED
+      )
     const change = await binding.adapter.changeRequest(binding.reference, stream.squadId)
     if (!change)
       throw new WorkflowError(
@@ -1509,7 +1521,7 @@ async function verifyAndFinishFlow(
       : undefined
   if (['reviewed-merge', 'auto-merge', 'direct-merge'].includes(mode)) {
     const binding = codeHostingRegistry.resolve(metadata)
-    if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
+    if (!binding) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id), 400, FINISH_REFUSED)
     let { reference, adapter } = binding
     if (mode === 'direct-merge') {
       const head = metadata.git?.commit,
@@ -1541,7 +1553,8 @@ async function verifyAndFinishFlow(
         stream = await WorkStream.mustFind(id)
         metadata = stream.metadata as Record<string, any>
         const resolved = codeHostingRegistry.resolve(metadata)
-        if (!resolved) throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id))
+        if (!resolved)
+          throw new WorkflowError(codeHostingRegistry.explainMissingBinding(metadata, id), 400, FINISH_REFUSED)
         ;({ reference, adapter } = resolved)
       }
       if (!reference.changeRequest) throw new WorkflowError('Delivery change request resolution produced no binding')
@@ -1567,7 +1580,7 @@ async function verifyAndFinishFlow(
         throw new WorkflowError('The change request must be merged before completion', 409, FINISH_UNVERIFIED)
       if (change.headSha && /^[a-f0-9]{40}$/.test(change.headSha)) deliveredHead = change.headSha
       if (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)
-        throw new WorkflowError('Change request does not match this work stream branch', 409)
+        throw new WorkflowError('Change request does not match this work stream branch', 409, FINISH_REFUSED)
       // A head branch pushed under another name still delivers this stream when its head commit is
       // provably the stream's work; the record says it matched by commit, not by name.
       let matchedBy: 'commit' | undefined
@@ -1576,7 +1589,11 @@ async function verifyAndFinishFlow(
           await proveChangeRequestCommit(id, stream.squadId, metadata, change)
         } catch (error) {
           if (error instanceof ChangeRequestCommitUnprovenError)
-            throw new WorkflowError(`Change request does not match this work stream branch: ${error.message}`, 409)
+            throw new WorkflowError(
+              `Change request does not match this work stream branch: ${error.message}`,
+              409,
+              FINISH_REFUSED
+            )
           throw error
         }
         matchedBy = 'commit'
@@ -1629,7 +1646,8 @@ async function verifyAndFinishFlow(
           ])
           throw new WorkflowError(
             `Delivery pull request ${resource.repository}#${resource.number} must be merged before completion`,
-            409
+            409,
+            FINISH_REFUSED
           )
         }
         verified.push({
@@ -1898,6 +1916,14 @@ export async function reopenFlow(tx: DbTx, id: string) {
   const state = reopenWorkflowRun(run.state)
   // A reopened stream delivers again, so an earlier merge approval no longer covers it.
   await supersedeMergeApproval(tx, id, 'reopened')
+  // ...and a delivery pull request that already merged or closed delivered the earlier pass: the
+  // server's merge finish must not finish this pass on it (merge-finish.ts).
+  const [stream] = await tx.select({ metadata: workStreams.metadata }).from(workStreams).where(eq(workStreams.id, id))
+  const settled = new Map((state.settledDeliveries ?? []).map((entry) => [entry.key, entry]))
+  for (const [key, observed] of Object.entries(readDeliveryState(stream?.metadata).pullRequests))
+    if (observed.state !== 'open')
+      settled.set(key, { key, state: observed.state, ...(observed.headSha ? { headSha: observed.headSha } : {}) })
+  if (settled.size) state.settledDeliveries = [...settled.values()]
   await tx
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })

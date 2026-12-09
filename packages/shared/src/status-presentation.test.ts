@@ -612,6 +612,19 @@ describe('a merged stream held open from outside its crew', () => {
     expect(workStreamMergeHoldLabel(undefined)).toBeNull()
   })
 
+  test('once a hold closed without an approval, it says the delivery participant decides', () => {
+    const decided = { kind: 'external', explanation: { codeHostReason: 'merged', mergeDecided: true } } as const
+    expect(workStreamDeliveryLabel(decided)).toBe('Merged; delivery participant decides')
+    expect(workStreamDeliveryShortLabel(decided)).toBe('Decide')
+    // An open hold still names who holds it.
+    expect(
+      workStreamMergeHoldLabel({
+        ...decided,
+        explanation: { ...decided.explanation, heldBy: [{ waitId: 'a', by: 'manager' }] },
+      })
+    ).toBe('Merged; held by the manager')
+  })
+
   test('the wait keeps the primary status, and the holds show beside it', () => {
     const facts = {
       status: 'queued' as const,

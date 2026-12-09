@@ -405,7 +405,8 @@ export async function wakeDeliveryParticipantIfReady(
     const { finishOnVerifiedMerge } = await import('./merge-finish')
     const finish = await finishOnVerifiedMerge(workStreamId)
     if (finish === 'finished' || finish === 'held') return finish
-    if (finish === 'refused' || finish === 'retry') return 'not-eligible'
+    // A hold decided without an approval was already handed to the participant with its own notice.
+    if (finish === 'refused' || finish === 'retry' || finish === 'handed-over') return 'not-eligible'
     const evidence = await loadEvidence(workStreamId)
     const readiness = currentReadiness(evidence)
     if (!readiness) return await wakeForMissedMerge(workStreamId, evidence)

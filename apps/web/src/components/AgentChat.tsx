@@ -155,7 +155,7 @@ export function AgentChat({
   const ChatViewComponent = dependencies?.ChatViewComponent ?? ChatView
   const api = useChatApi()
   // The held-messages line: what was recorded for this agent while its work stream is parked. Only a
-  // squad agent can be a flow worker. Refreshed live by `workStream.arrivalsChanged` and the agent's
+  // squad agent can be a flow worker. Refreshed live by `workStreamArrivals.changed` and the agent's
   // own events (QueryInvalidator), never by polling.
   const { data: heldAgent } = useQuery({
     ...queries.agents.detail(agentId ?? ''),

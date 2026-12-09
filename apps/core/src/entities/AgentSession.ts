@@ -57,6 +57,9 @@ import {
 } from '../services/agent/precompaction/baker'
 import { resolveEarlyMarginTokens, resolveInFlightMarginTokens } from '../services/agent/precompaction/config'
 import { bindPrecompactionController } from '../services/agent/precompaction/registry'
+import { installCompactionCeiling } from '../services/agent/compaction-ceiling'
+import { COMPACTION_CEILING_SETTING_KEY, resolveCompactionCeiling } from '../services/agent/compaction-ceiling-setting'
+import { getSettingsStore } from '../services/settings'
 import { ShortTermMemoryContext, offersHistorySearch } from '../services/agent/short-term-memory-context'
 import { getShortTermMemory } from '../tools/short-term-memory'
 import { createLogger } from '../lib/infra/logger'
@@ -236,6 +239,12 @@ export class AgentSession {
       // only warms while a run is active and stops when it settles.
       cacheWarming: 'streaming',
     })
+    // Cap pi's hard compaction at the instance ceiling (800k by default) on large
+    // context windows. Read on every compaction check, so a setting change applies
+    // to running sessions without a restart.
+    installCompactionCeiling(settingsManager, () =>
+      resolveCompactionCeiling(getSettingsStore().getTyped(COMPACTION_CEILING_SETTING_KEY))
+    )
 
     const provider = parseModelSpec(selected).provider
     const { credentials, backend: authBackend } = createAccountScopedCredentialStore([provider])
@@ -452,7 +461,9 @@ export function buildPrecompactionDeps(
       const usage = pi.getContextUsage()
       return usage ? { tokens: usage.tokens ?? 0, contextWindow: usage.contextWindow } : undefined
     },
-    getCompactionSettings: () => pi.settingsManager.getCompactionSettings(),
+    // Pass the model so precompaction sees the same reserve (and so the same
+    // compaction ceiling) as pi's own threshold check.
+    getCompactionSettings: () => pi.settingsManager.getCompactionSettings(pi.model),
     isCompacting: () => pi.isCompacting,
     snapshot: () => {
       const entries = pi.sessionManager.getBranch()

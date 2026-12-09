@@ -508,6 +508,22 @@ are the canonical conversation state (what the LLM sees), while database
 messages serve as a read cache for the web UI. The Pi SDK handles context
 window management and auto-compaction automatically.
 
+Pi compacts once `contextTokens > contextWindow - reserveTokens`, with a default
+reserve of 16,384 tokens. On large windows Ficus caps this at an instance-wide
+hard compaction ceiling, the `COMPACTION_CEILING_TOKENS` setting (800,000 by
+default, 100,000 to 10,000,000), edited under Settings → Work → Agents → Config.
+`installCompactionCeiling` (`services/agent/compaction-ceiling.ts`) wraps each
+session's `getCompactionSettings(model)` so the reserve becomes
+`max(16,384, contextWindow - ceiling)`: a 1M-token window compacts past 800,000
+tokens instead of about 983,616, and windows at or below ceiling + 16,384 are
+unchanged. The setting is read on every call and broadcast to the worker, so a
+change applies to running sessions at their next compaction check. Ficus's
+background precompaction reads the same model-aware settings, so its early bake
+(about 775,424 on a 1M window at the default) and in-flight trigger (about
+791,808) follow the ceiling with their margins unchanged. The summarize request
+budget in `precompaction/context-fit.ts` is sized from pi's default reserve, not
+the raised one.
+
 `HOME_DIR` is set in
 [configuration.md](configuration.md#environment-variables-env).
 
