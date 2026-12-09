@@ -11,13 +11,14 @@ import {
   type ExecutionStatus,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { executions, squads, workflowBindings, workStreams, workStreamWaits } from '../../db/schema'
+import { executions, squads, workflowBindings, workStreamFlowRuns, workStreams, workStreamWaits } from '../../db/schema'
 import { WorkStream, type WorkStreamRow } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { collectWorkStreamAgentIds } from './agent-ids'
-import { admissionOrder } from './arrivals'
+import { admissionOrder, streamsWantingCapacity } from './arrivals'
+import { restsOnPullRequest } from './pull-request-rest'
 import { LIVE_EXECUTION_STATUSES } from './capacity'
 import { invalidateContinuationCycle } from './continuation-state'
 import type { DbHandle } from './waits'
@@ -624,8 +625,9 @@ export interface AdmissionMaintenanceResult {
  *
  * Auto-park: an `active` stream that has been idle for the squad grace
  * (`blocked_grace_minutes`, NULL → 30, 0 = immediate) is parked (→ `queued`):
- * a wait holds every branch, no crew execution is live, and the grace has run
- * from the latest of the wait opening, the last admission and the last crew
+ * a wait holds every branch or the flow rests on its pull request, no crew
+ * execution is live, and the grace has run from the latest of the wait opening
+ * (or the flow reaching completion-ready), the last admission and the last crew
  * turn ending ({@link idleForGrace}). NO wait-type exemptions: dependency,
  * question, review and manual waits all park. The overdue comparison uses
  * clock_timestamp(), not now() — now() is frozen at BEGIN, so a deadline
@@ -657,11 +659,23 @@ export async function runSquadAdmissionMaintenance(
         and(
           eq(workStreams.squadId, squadId),
           eq(workStreams.status, 'active'),
+          // Candidates only; idleForGrace decides. A completion-ready flow may rest on its pull request
+          // with no wait at all: it is a candidate only when unpaused and neither admitted nor changed
+          // within the grace. The flow run's time is stored without a zone, as UTC (how the server
+          // writes it and how the column is read), so it is compared against the UTC clock in SQL.
           sql`(( ${workStreams.pause} IS NOT NULL AND (${workStreams.pause}->>'parkAt')::timestamptz <= clock_timestamp()) OR (${workStreams.pause} IS NULL AND EXISTS (
             SELECT 1 FROM ${workStreamWaits} w
             WHERE w.work_stream_id = ${workStreams.id}
               AND w.closed_at IS NULL
               AND w.opened_at <= clock_timestamp() - make_interval(mins => ${graceMinutes})
+          )) OR (${workStreams.pause} IS NULL
+            AND (${workStreams.lastAdmittedAt} IS NULL OR ${workStreams.lastAdmittedAt} <= clock_timestamp() - make_interval(mins => ${graceMinutes}))
+            AND EXISTS (
+              SELECT 1 FROM ${workStreamFlowRuns} r
+              WHERE r.work_stream_id = ${workStreams.id}
+                AND r.activated
+                AND r.state->>'status' = 'completion-ready'
+                AND r.updated_at <= (clock_timestamp() AT TIME ZONE 'UTC') - make_interval(mins => ${graceMinutes})
           )))`
         )
       )
@@ -741,7 +755,10 @@ export async function runSquadAdmissionMaintenance(
  * that is working is never parked from under itself. Read without locks to find candidates, then
  * again under the stream row and crew queue locks to decide.
  *
- * A stream with no wait never parks here, including one that only waits for its pull request.
+ * A completion-ready stream that waits only for its pull request has nothing deliverable either
+ * ({@link restsOnPullRequest}) unless an arrival asks for its agent; its grace runs from the latest
+ * flow transition (reaching completion-ready) instead of a wait. Any other stream with no wait never
+ * parks here.
  */
 async function crewOf(tx: DbTransaction, stream: WorkStreamRow): Promise<string[]> {
   const crew = new Set(collectWorkStreamAgentIds(stream))
@@ -759,7 +776,8 @@ async function idleForGrace(
   graceMinutes: number,
   knownCrew?: string[]
 ): Promise<{ idle: boolean }> {
-  const since = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
+  const waitSince = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
+  const since = waitSince ?? (await pullRequestRestSince(tx, stream))
   if (since == null) return { idle: false }
   const crew = knownCrew ?? (await crewOf(tx, stream))
   let lastTurnEnded: number | null = null
@@ -770,6 +788,13 @@ async function idleForGrace(
       .where(and(inArray(executions.agentId, crew), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
       .limit(1)
     if (live) return { idle: false }
+    // A delivery turn that failed needs attention, which only an admitted stream shows
+    // (`execution_failed`): a stream resting on its pull request keeps its capacity until a newer
+    // turn settles it.
+    if (waitSince == null) {
+      const { loadSurfacedFailures } = await import('./derived-state')
+      if ((await loadSurfacedFailures(crew, tx)).size) return { idle: false }
+    }
     lastTurnEnded = (await lastCrewTurnEnded(tx, crew))?.getTime() ?? null
   }
   // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits above.
@@ -791,6 +816,19 @@ export async function lastCrewTurnEnded(store: DbHandle, crew: string[]): Promis
     .from(executions)
     .where(inArray(executions.agentId, crew))
   return ended?.at ?? null
+}
+
+/**
+ * When an admitted stream started resting on its pull request: the flow's latest transition, which
+ * is reaching completion-ready or anything since. Null when it does not rest there, or when something
+ * recorded for it still asks for its agent. `updated_at` has no zone; selected as the column, it is
+ * read as UTC like `lastCrewTurnEnded`, whatever the host's zone.
+ */
+async function pullRequestRestSince(tx: DbTransaction, stream: WorkStreamRow): Promise<number | null> {
+  const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+  if (!restsOnPullRequest(run, stream.metadata)) return null
+  if ((await streamsWantingCapacity(tx, [stream.id])).size) return null
+  return run!.updatedAt.getTime()
 }
 
 /**
@@ -932,7 +970,22 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
     .from(workStreams)
     .innerJoin(workStreamWaits, eq(workStreamWaits.workStreamId, workStreams.id))
     .where(and(eq(workStreams.status, 'active'), isNull(workStreamWaits.closedAt)))
-  const squadIds = [...new Set([...queuedSquads, ...waitingActiveSquads].map((r) => r.squadId))]
+  // An admitted stream may rest on its pull request with no wait; idle parking must visit it too.
+  const completionReadySquads = await db
+    .selectDistinct({ squadId: workStreams.squadId })
+    .from(workStreams)
+    .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workStreams.id))
+    .where(
+      and(
+        eq(workStreams.status, 'active'),
+        isNull(workStreams.pause),
+        eq(workStreamFlowRuns.activated, true),
+        sql`${workStreamFlowRuns.state}->>'status' = 'completion-ready'`
+      )
+    )
+  const squadIds = [
+    ...new Set([...queuedSquads, ...waitingActiveSquads, ...completionReadySquads].map((r) => r.squadId)),
+  ]
   for (const squadId of squadIds) {
     try {
       await runSquadAdmissionMaintenance(squadId)

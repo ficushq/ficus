@@ -122,10 +122,13 @@ async function defaultLoadBusyAgentIds(agentIds: string[]): Promise<Set<string>>
  * rows count as unclassified and ARE surfaced — those failed rows are exactly
  * the ambiguous `idle` cases this state exists to expose.
  */
-async function defaultLoadSurfacedFailures(agentIds: string[]): Promise<Map<string, WorkStreamTerminalFailure>> {
+export async function loadSurfacedFailures(
+  agentIds: string[],
+  store: Pick<typeof db, 'selectDistinctOn'> = db
+): Promise<Map<string, WorkStreamTerminalFailure>> {
   const surfaced = new Map<string, WorkStreamTerminalFailure>()
   if (agentIds.length === 0) return surfaced
-  const rows = await db
+  const rows = await store
     .selectDistinctOn([executions.agentId], {
       executionId: executions.id,
       agentId: executions.agentId,
@@ -209,7 +212,7 @@ export async function computeDerivedStates(
   const candidateIds = new Set(executionCandidates.map((s) => s.id))
 
   const idleProbeAgentIds = probeAgentIds.filter((id) => !busyAgents.has(id))
-  const loadSurfaced = deps.loadSurfacedFailures ?? defaultLoadSurfacedFailures
+  const loadSurfaced = deps.loadSurfacedFailures ?? ((ids: string[]) => loadSurfacedFailures(ids))
   const surfacedFailures = await loadSurfaced(idleProbeAgentIds)
 
   for (const stream of streams) {

@@ -87,7 +87,7 @@ export function localMergeApprovedGuidance(state: MergeReviewGuidanceState): str
 
 /** The server finishes a pull request delivery on a verified merge (merge-finish.ts). */
 const SERVER_MERGE_FINISH_GUIDANCE =
-  'When the PR merges, Ficus verifies the merge with the code host and finishes the stream itself, also while it is parked, and closes any questions or input requests the crew left open; you are told only if that verification refuses, and then you decide what the refusal needs. Finishing yourself after a confirmed merge is still allowed.'
+  'When the PR merges, Ficus verifies the merge with the code host and finishes the stream itself, also while it is parked, and closes any questions or input requests the crew left open; you are told only if that verification refuses, and then you decide what the refusal needs. Finishing yourself after a confirmed merge is still allowed. While the stream waits only for its PR, it may be parked to release capacity, keeping you and your conversation; events that need you (a failed CI run, a review or comment, a merge-ready notice) reach you together when it is admitted again.'
 
 /**
  * Delivery guidance is shared by every flow participant, independent of squad or agent type. `mode`

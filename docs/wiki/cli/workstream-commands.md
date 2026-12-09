@@ -693,7 +693,8 @@ Message-only handoff (no `--to`) is an error — use
 Park an admitted work stream (release its concurrency slot). Park's only
 purpose is priority preemption under a full cap: free the slot of a
 LOWER-priority healthy stream so a critical arrival can run. Never park a
-stream because it is waiting — the scheduler's auto-park owns that.
+stream because it is waiting — the scheduler's auto-park owns that, including
+for a completion-ready stream that only waits for its pull request to merge.
 
 ```bash
 ficus workstream park [options] <id>
@@ -707,7 +708,8 @@ ficus workstream park [options] <id>
 
 The response says which kind of waiting the parked stream is now in, for example
 `Parked work stream #42 (waiting for capacity (2 of 5), 1 update waiting)`, or
-`(holds no capacity; waiting on someone, not on the queue)` when a wait holds it.
+`(holds no capacity; waiting on someone, not on the queue)` when a wait holds it
+or it only waits for its pull request.
 `ficus workstream get` prints the same fact as its `Capacity:` line for every
 unfinished, unpaused stream (see [arrivals and capacity](../workflows.md#arrivals-and-capacity)).
 
