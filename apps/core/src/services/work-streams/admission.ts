@@ -443,11 +443,20 @@ async function promoteEligibleWithinTx(
       for (const dep of pending) {
         if (!ready.has(dep)) continue
         const at = new Date()
-        if (await unlockReadyEdge(tx, stream.id, dep, at))
+        if (await unlockReadyEdge(tx, stream.id, dep, at)) {
           stream.dependencyEdges = {
             ...stream.dependencyEdges,
             [dep]: { ...stream.dependencyEdges![dep], readyUnlockedAt: at.toISOString() },
           }
+          // The unlock closed a dependency wait: a merged stream it held open finishes now.
+          afterCommit.push(() => {
+            void import('../workflows/merge-finish')
+              .then(({ finishMergedAfterHoldClosed }) => finishMergedAfterHoldClosed([stream.id]))
+              .catch(() => {
+                // The flow reconciler finishes it on its next pass.
+              })
+          })
+        }
       }
     }
   }

@@ -713,11 +713,14 @@ async function loadSourceReviewFacts(store: DbHandle, rows: EvidenceRow[]) {
 /** Batched local reads only: serialization never performs provider requests. */
 export async function loadDeliveryPresentations(store: DbHandle, ids: string[]) {
   const result = new Map<string, WorkStreamDeliveryPresentation>()
-  for (const run of await loadDeliveryEvidence(store, ids)) {
+  const evidence = await loadDeliveryEvidence(store, ids)
+  for (const run of evidence) {
     const presentation = classifyDeliveryPresentation(run.state, run.metadata, run.events, run.policies)
     if (presentation) result.set(run.id, presentation)
   }
-  return result
+  // A merged stream that a hold from outside its crew keeps open says who holds it.
+  const { withMergeHolds } = await import('./merge-finish')
+  return withMergeHolds(store, evidence, result)
 }
 
 /**

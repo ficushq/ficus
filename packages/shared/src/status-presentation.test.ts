@@ -25,7 +25,9 @@ import {
   workStreamNeedsHumanAttention,
   workStreamDeliveryLabel,
   workStreamDeliveryShortLabel,
+  workStreamMergeHoldLabel,
   workStreamSecondaryDeliveryLabel,
+  type WorkStreamMergeHold,
   workStreamSlotWaitLabel,
   type AgentPresentationState,
   type SandboxPresentationState,
@@ -567,6 +569,73 @@ describe('workStreamDeliveryLabel', () => {
       'Review Before Merge'
     )
     expect(workStreamSecondaryDeliveryLabel({ ...running, delivery: { kind: 'approval' } })).toBe('Approve Delivery')
+  })
+})
+
+describe('a merged stream held open from outside its crew', () => {
+  const merged = (heldBy: WorkStreamMergeHold[]) =>
+    ({ kind: 'external', explanation: { codeHostReason: 'merged', heldBy } }) as const
+
+  test('names who holds it, each once, instead of saying it is finalizing', () => {
+    expect(workStreamDeliveryLabel(merged([{ waitId: 'a', by: 'person', name: 'Noah' }]))).toBe('Merged; held by Noah')
+    expect(
+      codeHostDeliveryLabel(
+        merged([
+          { waitId: 'a', by: 'person', name: 'Noah' },
+          { waitId: 'b', by: 'person', name: 'Noah' },
+          { waitId: 'c', by: 'manager' },
+          { waitId: 'd', by: 'dependency', name: '#1870' },
+        ])
+      )
+    ).toBe('Merged; held by Noah, the manager and #1870')
+    expect(
+      workStreamMergeHoldLabel(
+        merged([
+          { waitId: 'a', by: 'person' },
+          { waitId: 'b', by: 'operator' },
+          { waitId: 'c', by: 'agent', name: 'Cascade' },
+          { waitId: 'd', by: 'agent' },
+          { waitId: 'e', by: 'dependency' },
+          { waitId: 'f', by: 'system' },
+        ])
+      )
+    ).toBe('Merged; held by a person, an operator, Cascade, an agent, a dependency and a system hold')
+    expect(workStreamDeliveryShortLabel(merged([{ waitId: 'a', by: 'manager' }]))).toBe('Held')
+  })
+
+  test('names the holds whatever kind the delivery shows, and nothing changes without them', () => {
+    expect(
+      workStreamMergeHoldLabel({ kind: 'external', explanation: { heldBy: [{ waitId: 'a', by: 'manager' }] } })
+    ).toBe('Merged; held by the manager')
+    expect(workStreamDeliveryLabel(merged([]))).toBe('PR merged — finalizing delivery')
+    expect(workStreamMergeHoldLabel(merged([]))).toBeNull()
+    expect(workStreamMergeHoldLabel(undefined)).toBeNull()
+  })
+
+  test('once a hold closed without an approval, it says the delivery participant decides', () => {
+    const decided = { kind: 'external', explanation: { codeHostReason: 'merged', mergeDecided: true } } as const
+    expect(workStreamDeliveryLabel(decided)).toBe('Merged; delivery participant decides')
+    expect(workStreamDeliveryShortLabel(decided)).toBe('Decide')
+    // An open hold still names who holds it.
+    expect(
+      workStreamMergeHoldLabel({
+        ...decided,
+        explanation: { ...decided.explanation, heldBy: [{ waitId: 'a', by: 'manager' }] },
+      })
+    ).toBe('Merged; held by the manager')
+  })
+
+  test('the wait keeps the primary status, and the holds show beside it', () => {
+    const facts = {
+      status: 'queued' as const,
+      derivedState: 'blocked' as const,
+      openWaits: [{ id: 'a', type: 'manual' as const, actor: 'owner' as const }],
+      delivery: merged([{ waitId: 'a', by: 'manager' }]),
+    }
+    expect(selectWorkStreamPresentationState(facts)).toBe('waiting_on_owner')
+    expect(workStreamSecondaryDeliveryLabel(facts)).toBe('Merged; held by the manager')
+    // Without the holds, a waiting stream shows no delivery label beside its wait, as before.
+    expect(workStreamSecondaryDeliveryLabel({ ...facts, delivery: merged([]) })).toBeNull()
   })
 })
 
