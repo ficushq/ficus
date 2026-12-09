@@ -306,6 +306,14 @@ describe('missed merge reconciliation', () => {
     expect(deliveryMissedMerge(inline(), metadata, [routed, polled('merged')])).toBeUndefined()
   })
 
+  test('a reopened pass is never told to finish on the pull request an earlier pass settled', () => {
+    const reopened = {
+      ...inline(),
+      settledDeliveries: [{ key: 'github:acme/repo:pull_request:42', state: 'merged' }],
+    } as WorkflowRun
+    expect(deliveryMissedMerge(reopened, metadata, [polled('merged')])).toBeUndefined()
+  })
+
   test('only completion-ready merge-completed flows qualify', () => {
     expect(deliveryMissedMerge(inline('reviewed-merge', 'running'), metadata, [polled('merged')])).toBeUndefined()
     expect(deliveryMissedMerge(inline('pr-review'), metadata, [polled('merged')])).toBeUndefined()

@@ -1899,6 +1899,22 @@ export const workStreamFlowTransitions = pgTable(
 )
 
 /**
+ * The server's merge-finish backoff (services/workflows/merge-finish.ts): one row per stream whose
+ * finish on a verified merge was deferred, so the schedule and the count that escalates to the owner
+ * survive a worker restart. Scoped to the flow version it counted; cleared when the stream finishes,
+ * leaves candidacy or is no longer observed merged, and deleted with the stream.
+ */
+export const mergeFinishRetries = pgTable('merge_finish_retries', {
+  workStreamId: uuid('work_stream_id')
+    .primaryKey()
+    .references(() => workStreams.id, { onDelete: 'cascade' }),
+  flowVersion: integer('flow_version').notNull(),
+  failures: integer('failures').notNull(),
+  nextAt: timestamp('next_at', { withTimezone: true }).notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+})
+
+/**
  * The arrivals ledger: one row for every answer, decision, message and code-host event accepted for a
  * live work stream, written in the transaction that accepts it, whatever the stream's state. Content
  * is never copied: a row points at the inbox row, the integration delivery or the flow transition

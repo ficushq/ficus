@@ -1,6 +1,6 @@
 {
-  "id": "7c65dae4-45f5-4ba6-af82-0a9a74eb9698",
-  "prevId": "3a8819f0-31c1-4487-a108-b2de31e97bad",
+  "id": "96cac0ce-3aa0-412c-b200-ead5f37a5b86",
+  "prevId": "dff2977e-de02-444b-8d7c-45a0095997be",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -804,28 +804,6 @@
           "isUnique": false,
           "where": "\"agent_questions\".\"answer_delivery_status\" IN ('pending', 'delivering')",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_agent_questions_squad_decided": {
-          "name": "idx_agent_questions_squad_decided",
-          "columns": [
-            {
-              "expression": "squad_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "COALESCE(\"answered_at\", \"dismissed_at\" AT TIME ZONE 'UTC')",
-              "asc": true,
-              "isExpression": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"agent_questions\".\"answered_by_user_id\" IS NOT NULL OR \"agent_questions\".\"dismissed_by_user_id\" IS NOT NULL",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -14386,6 +14364,64 @@
             "id"
           ],
           "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.merge_finish_retries": {
+      "name": "merge_finish_retries",
+      "schema": "",
+      "columns": {
+        "work_stream_id": {
+          "name": "work_stream_id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "flow_version": {
+          "name": "flow_version",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "failures": {
+          "name": "failures",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "next_at": {
+          "name": "next_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "merge_finish_retries_work_stream_id_work_streams_id_fk": {
+          "name": "merge_finish_retries_work_stream_id_work_streams_id_fk",
+          "tableFrom": "merge_finish_retries",
+          "tableTo": "work_streams",
+          "columnsFrom": [
+            "work_stream_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
           "onUpdate": "no action"
         }
       },

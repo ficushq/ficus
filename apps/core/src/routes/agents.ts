@@ -1165,7 +1165,9 @@ export const agentsRouter = new Hono()
     async (c) => {
       const agent = await Agent.find(c.req.param('id'))
       if (!agent) return c.json({ error: 'Agent not found' }, 404)
-      const result = await agent.sendQueuedNow()
+      // A person's Send now runs as their chat turn, as direct chat does on a parked stream.
+      const identity = c.get('identity') as Identity | undefined
+      const result = await agent.sendQueuedNow({ personChat: isPersonIdentity(identity) })
       if (result.ok) return c.json({ success: true, code: result.code })
       if (result.code === 'nothing_queued')
         return c.json({ error: 'There are no queued interrupts to send.', code: result.code }, 409)

@@ -32,7 +32,16 @@ export interface CodeHostingAdapter {
     reference: CodeHostReference,
     squadId: string,
     options?: CodeHostReadOptions
-  ): Promise<{ merged: boolean; closed?: boolean; headBranch: string; baseBranch: string; headSha?: string } | null>
+  ): Promise<{
+    merged: boolean
+    closed?: boolean
+    headBranch: string
+    baseBranch: string
+    headSha?: string
+    /** When it merged or closed (ISO time), when the code host reports it. */
+    mergedAt?: string
+    closedAt?: string
+  } | null>
   /**
    * The pull requests a provider reports for one head branch (`state=all`). The GitHub filter is
    * owner-namespace scoped, so forks reusing the branch name never appear. Null means the lookup

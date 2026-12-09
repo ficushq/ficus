@@ -94,6 +94,7 @@ import { notificationConfigRouter } from './routes/notification-config'
 import secretsRouter from './routes/secrets'
 import settingsRouter from './routes/settings'
 import { addressProbeHandler, publicUrlRouter } from './routes/public-url'
+import { createDeviceHomeRouter } from './routes/device-home'
 import systemRouter from './routes/system'
 import updatesRouter from './routes/updates'
 import providerAuthRouter from './routes/provider-auth'
@@ -389,6 +390,11 @@ app.route('/api/theme-presets', themePresetsRouter)
 app.route('/api/secrets', secretsRouter)
 app.route('/api/settings', settingsRouter)
 app.route('/api/public-url', publicUrlRouter)
+// One response for a small client's home screen, composed from the routes it would otherwise call.
+app.route(
+  '/api/device',
+  createDeviceHomeRouter((path, headers) => app.request(path, { headers }))
+)
 app.route('/api/system', systemRouter)
 app.route('/api/updates', updatesRouter)
 app.route('/api/machines', machinesRouter)

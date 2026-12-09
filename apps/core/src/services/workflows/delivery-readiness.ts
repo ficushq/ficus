@@ -14,6 +14,7 @@ import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { outputRecipients } from '../integrations/outputs/routing-audience'
 import { listOpenWaitsForStreams } from '../work-streams/waits'
+import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import {
   classifyDeliveryPresentation,
   deliveryCurrentHead,
@@ -23,6 +24,7 @@ import {
   loadDeliveryEvidence,
   type DeliveryEvent,
 } from './delivery-state'
+import { settledPrimaryKey } from './delivery-passes'
 
 /**
  * Delivery readiness wake.
@@ -232,6 +234,9 @@ export function deliveryMissedMerge(
   if (!isMergeCompletionMode(state.definition.completion.mode)) return undefined
   const presentation = classifyDeliveryPresentation(state, metadata, events, policies)
   if (presentation?.kind !== 'external' || presentation.explanation?.codeHostReason !== 'merged') return undefined
+  // A primary pull request an earlier pass settled delivered that pass, not this one: reporting it
+  // merged would ask the participant to finish a reopened stream on the old merge.
+  if (settledPrimaryKey(state, metadata)) return undefined
   const references = designatedReferences(metadata)
   const delivered = (reference: CodeHostReference) =>
     deliveryEventsForReference(reference, events).some((event) => event.output === 'pull_request.merged')
@@ -326,9 +331,11 @@ async function loadFlowState(workStreamId: string) {
 }
 
 /**
- * A stream that could act now: admitted, unpaused, completion-ready, no open wait of any kind.
- * A missed merge must reach someone, so without a delivery participant it falls back to the
- * squad manager; a readiness hint does not.
+ * A stream whose delivery participant should hear: live (admitted, or parked while it waits for
+ * its pull request), unpaused, completion-ready, no open wait of any kind. On a parked stream the
+ * wake is recorded as an arrival that asks for capacity and reaches the participant on admission;
+ * nothing starts it early. A missed merge must reach someone, so without a delivery participant it
+ * falls back to the squad manager; a readiness hint does not.
  */
 async function mayWake(
   flow: NonNullable<Awaited<ReturnType<typeof loadFlowState>>>,
@@ -336,7 +343,9 @@ async function mayWake(
   fallbackToManager = false
 ): Promise<string | undefined> {
   const { stream, run, managerId } = flow
-  if (stream.status !== 'active' || stream.pause || !run.activated) return undefined
+  if (stream.pause || !run.activated) return undefined
+  if (stream.status !== 'active' && !(stream.status === 'queued' && restsOnPullRequest(run, stream.metadata)))
+    return undefined
   if (run.state.status !== 'completion-ready' || run.version !== version) return undefined
   if ((await listOpenWaitsForStreams([stream.id])).get(stream.id)?.length) return undefined
   return deliveryParticipant(run, stream, managerId) ?? (fallbackToManager ? (managerId ?? undefined) : undefined)

@@ -147,6 +147,12 @@ export interface WorkflowRun {
    * merge delivered the earlier pass, not this one.
    */
   settledDeliveries?: Array<{ key: string; state: 'merged' | 'closed'; headSha?: string }>
+  /**
+   * When Core last reopened the stream (ISO time). A delivery pull request that merged or closed
+   * before it delivered an earlier pass, even when nothing recorded that at the reopen (a stream
+   * canceled with its pull request open, merged anyway, then reopened).
+   */
+  reopenedAt?: string
   pauseReason?: { type: 'attempt-limit'; stepId: string }
 }
 

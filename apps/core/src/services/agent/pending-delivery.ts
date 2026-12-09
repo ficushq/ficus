@@ -74,6 +74,30 @@ export async function hasPendingMessagesHeldFromChatTurn(agentId: string): Promi
   return Boolean(row)
 }
 
+/**
+ * Whether a person's own chat message waits as a queued interrupt (not a follow-up) that a turn of
+ * the agent may take in. A person's Send now runs as their chat turn only for such a message, so it
+ * never opens a chat turn with nothing of the person's to answer.
+ */
+export async function hasPendingPersonChatInterrupt(agentId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        eq(messages.pending, true),
+        isNull(messages.injectedAt),
+        eq(messages.fromPersonChat, true),
+        sql`${messages.metadata}->>'deliveryMode' IS DISTINCT FROM 'follow-up'`,
+        notBoundToSetAsideTurn
+      )
+    )
+    .limit(1)
+  return Boolean(row)
+}
+
 function messageFifoOrder() {
   return [asc(messages.createdAt), asc(messages.enqueueOrder)] as const
 }

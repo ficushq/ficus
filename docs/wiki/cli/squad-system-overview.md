@@ -125,8 +125,8 @@ OPEN WAITS on an `active`/`queued` stream plus a derived display.
    │   queued   │◄─────────────┐   for capacity)
    └─────┬──────┘              │
          │ admit               │ auto-park (idle for the squad grace:
-   ┌─────▼──────┐              │ a wait holds it and no crew turn is
-   │   active   ├──────────────┘ live)
+   ┌─────▼──────┐              │ a wait holds it, or it only waits for
+   │   active   ├──────────────┘ its pull request; no crew turn live)
    └─────┬──────┘
          │  waits open/close while active or queued:
          │    block    -> open manual wait   (display: blocked)
@@ -143,7 +143,8 @@ OPEN WAITS on an `active`/`queued` stream plus a derived display.
 
 A parked (`queued`, unpaused) stream is either **waiting for capacity**
 (admission would admit it when a slot frees; it has a place in line) or
-**waiting on someone** (a wait or an unfinished dependency holds it). Something
+**waiting on someone** (a wait or an unfinished dependency holds it, or it is
+completion-ready and only waits for its pull request to merge). Something
 that arrives for a parked stream which no open wait would hold on an admitted
 one, such as a failed CI run while its merge review is open, makes it wait for
 capacity, and its agent receives it on admission in one turn. Nothing
@@ -151,7 +152,10 @@ automatic runs a parked stream's agent: answers, unblocks, mail and events
 wait for admission; only a person chatting with the agent directly gets a
 turn at once, and the agent may record its step result in that turn. An active
 stream is either **working** or **resting** (holding a slot with nothing to do
-until someone acts). The server derives this as the `capacity` field from the
+until someone acts). A completion-ready stream that only waits for its pull
+request rests too, so after the grace it is parked and frees its slot; a failed
+CI run, a review or a person's message admits it again, and the merge finishes
+it on the server without one. The server derives this as the `capacity` field from the
 same rule admission uses, and records everything that arrives for a stream (answers, decisions,
 mail, code-host events) in its arrivals ledger; see
 [arrivals and capacity](../workflows.md#arrivals-and-capacity).

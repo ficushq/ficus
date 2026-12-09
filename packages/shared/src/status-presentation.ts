@@ -71,8 +71,9 @@ export interface WorkStreamDeliveryExplanation {
   /** Gate facts for the pull request that decided the kind, when evidence exists. */
   gates?: WorkStreamDeliveryGateFacts
   /**
-   * The delivery merged, and these holds from outside the stream's crew keep it open; the server
-   * finishes it when the last one closes. Present only while at least one such hold is open.
+   * The delivery merged, and these holds from outside the stream's crew keep it open. The server
+   * finishes it only when every such hold closed as an approved review gate; otherwise the delivery
+   * participant decides (`mergeDecided`). Present only while at least one such hold is open.
    */
   heldBy?: WorkStreamMergeHold[]
   /**
