@@ -583,32 +583,19 @@ export async function streamsWantingCapacity(store: DbHandle, workStreamIds: str
  */
 export async function personFirstStreamIds(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
   if (!workStreamIds.length) return new Set()
-  const [pending, decisions] = await Promise.all([
-    store
-      .selectDistinct({ workStreamId: workStreamArrivals.workStreamId })
-      .from(workStreamArrivals)
-      .where(
-        and(
-          inArray(workStreamArrivals.workStreamId, workStreamIds),
-          eq(workStreamArrivals.origin, 'person'),
-          eq(workStreamArrivals.wantsCapacity, true),
-          livePending
-        )
-      ),
-    store
-      .selectDistinct({ workStreamId: workStreamArrivals.workStreamId })
-      .from(workStreamArrivals)
-      .innerJoin(workStreams, eq(workStreams.id, workStreamArrivals.workStreamId))
-      .where(
-        and(
-          inArray(workStreamArrivals.workStreamId, workStreamIds),
-          eq(workStreamArrivals.kind, 'person-decision'),
-          eq(workStreamArrivals.origin, 'person'),
-          sql`${workStreamArrivals.arrivedAt} > coalesce(${workStreams.lastAdmittedAt}, '-infinity'::timestamptz)`
-        )
-      ),
-  ])
-  return new Set([...pending, ...decisions].map((row) => row.workStreamId))
+  // One array parameter and one pass over the (small) ledger, however long the queue is: a list
+  // read with thousands of queued streams must not bind thousands of parameters twice.
+  const rows = await store.execute<{ work_stream_id: string }>(sql`
+    SELECT DISTINCT work_stream_arrivals.work_stream_id
+    FROM work_stream_arrivals JOIN work_streams admitted ON admitted.id = work_stream_arrivals.work_stream_id
+    WHERE work_stream_arrivals.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
+      AND work_stream_arrivals.origin = 'person'
+      AND (
+        (work_stream_arrivals.kind = 'person-decision'
+          AND work_stream_arrivals.arrived_at > coalesce(admitted.last_admitted_at, '-infinity'::timestamptz))
+        OR (work_stream_arrivals.wants_capacity AND ${livePending})
+      )`)
+  return new Set([...rows].map((row) => row.work_stream_id))
 }
 
 /**
