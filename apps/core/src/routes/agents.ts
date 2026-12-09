@@ -322,7 +322,12 @@ export const agentsRouter = new Hono()
         else staleActionIds.push(actionId)
         if (outcome === 'resumed-held') heldActionIds.push(actionId)
       }
-      return c.json({ resumed: resumedActionIds.length, resumedActionIds, staleActionIds, heldActionIds })
+      return c.json({
+        resumed: resumedActionIds.length,
+        resumedActionIds,
+        staleActionIds,
+        ...(heldActionIds.length ? { heldActionIds } : {}),
+      })
     }
 
     const halted = await listErrorHaltedAgents()
@@ -337,7 +342,7 @@ export const agentsRouter = new Hono()
       if (outcome === 'resumed' || outcome === 'resumed-held') resumed++
       if (outcome === 'resumed-held') held++
     }
-    return c.json({ resumed, held })
+    return c.json({ resumed, ...(held ? { held } : {}) })
   })
   // GET /api/agents/:id/scopes — list additive permission scopes granted to this agent
   .get('/:id/scopes', requirePermission('agents:scopes:read'), async (c) => {

@@ -374,7 +374,9 @@ test('an answer to a parked agent is held without a turn, shown as waiting live,
   // The open chat is told over the realtime channel the moment the answer is recorded.
   expect(changes).toContainEqual(expect.objectContaining({ workStreamId: id, agentIds: [agentId], parked: true }))
   const awaiting = await awaitingCapacityForAgent(agentId)
-  expect(awaiting?.items).toEqual([expect.objectContaining({ kind: 'answer', origin: 'person' })])
+  // The answer, plus the held assignment turn the agent got before it was parked.
+  expect(awaiting?.items).toContainEqual(expect.objectContaining({ kind: 'answer', origin: 'person' }))
+  expect(awaiting?.items).toContainEqual(expect.objectContaining({ id: `execution:${execution.id}` }))
   expect((await Execution.mustFind(execution.id)).status).toBe('queued')
   expect(await executionHeldByParkedStream(execution.id, agentId)).toBe(true)
   // Repeated sweeps while parked spend no retries.
@@ -491,7 +493,7 @@ test('Send now during a chat on a parked stream starts the turn that carries the
   const { id, agentId, execution } = await parkedStream()
   const chat = await personChatTurn(agentId, execution, 'Stop and look at the rollback first.')
   // The running chat turn is stopped and its queued interrupt released, as Send now does.
-  await db.update(executions).set({ status: 'stopped', endedAt: new Date() }).where(eq(executions.id, chat.id))
+  await new Execution(chat).stop()
   const agent = await Agent.mustFind(agentId)
   expect(await agent.sendQueuedNow({ settleTimeoutMs: 1_000, pollMs: 50 })).toEqual({ ok: true, code: 'started' })
   const [replacement] = await db
@@ -511,7 +513,7 @@ test('a person message stranded as a chat turn settles is requeued as a person t
   const chat = await personChatTurn(agentId, execution, 'One more thing about the API.')
   // The chat turn settles with the person's message still pending; the runner requeues it with an
   // empty turn (requeueIfPendingMessagesRemain calls queueExecution({})).
-  await db.update(executions).set({ status: 'completed', endedAt: new Date() }).where(eq(executions.id, chat.id))
+  await new Execution(chat).stop()
   const agent = await Agent.mustFind(agentId)
   const requeued = await agent.queueExecution({})
   expect(requeued.startedByPersonChat).toBe(false)
