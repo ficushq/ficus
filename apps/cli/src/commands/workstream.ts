@@ -36,8 +36,10 @@ import {
   WORK_STREAM_PRIORITIES,
   workStreamCapacityLabel,
   workStreamSlotWaitLabel,
+  workStreamMergeHoldLabel,
   type WorkStreamCapacity,
   type WorkStreamSlotWait,
+  type WorkStreamDeliveryPresentation,
 } from '@ficus/shared'
 import { buildMetadataDelta, getMetadataValue, parseMetadataPath, parseMetadataValue } from '../metadata'
 import { selectOpenWait } from './workstream-wait-selection'
@@ -109,6 +111,8 @@ export interface WorkStream {
   derivedState?: string
   /** The participant is queued for a slot; absent from older servers. */
   slotWait?: WorkStreamSlotWait
+  /** Server-owned delivery presentation; absent from older servers and streams without a delivery. */
+  delivery?: WorkStreamDeliveryPresentation
   openWaits?: WorkStreamWaitSummary[]
   reviewRounds?: number
   reviewHistory?: WorkStreamWaitSummary[]
@@ -173,13 +177,20 @@ function colorStatus(status: string): string {
   return `${statusColors[status] || ''}${status}${reset}`
 }
 
-/** Derived display + stored status when they differ (e.g. `in_review (active)`). */
-function formatState(ws: Pick<WorkStream, 'status' | 'derivedState' | 'slotWait'>): string {
+/**
+ * Derived display + stored status when they differ (e.g. `in_review (active)`), and who holds a merged
+ * stream open (`blocked (queued) — Merged; held by Noah`).
+ */
+function formatState(ws: Pick<WorkStream, 'status' | 'derivedState' | 'slotWait' | 'delivery'>): string {
   // An idle stream whose participant is queued for capacity says what it waits for.
   if (ws.derivedState === 'idle' && ws.slotWait)
     return `\x1b[36m${workStreamSlotWaitLabel(ws.slotWait)}${reset} (${ws.status})`
-  if (!ws.derivedState || ws.derivedState === ws.status) return colorStatus(ws.status)
-  return `${colorStatus(ws.derivedState)} (${ws.status})`
+  const state =
+    !ws.derivedState || ws.derivedState === ws.status
+      ? colorStatus(ws.status)
+      : `${colorStatus(ws.derivedState)} (${ws.status})`
+  const held = workStreamMergeHoldLabel(ws.delivery)
+  return held ? `${state} — ${held}` : state
 }
 
 /**

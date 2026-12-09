@@ -574,15 +574,17 @@ export async function arrivalHold(
             .where(eq(integrationOutputDeliveries.id, arrival.integrationDeliveryId))
         )[0]?.subscription
     if (!subscription) return ARRIVAL_HELD_BY_WAIT
-    // Not deliverable now: the event waits for its GitHub proof to be renewed. It asks again the
-    // moment the proof is back, since this is read live on every admission pass.
-    if (!(await eventIsAdmitted(store, arrival.integrationDeliveryId))) return ARRIVAL_AWAITING_PROOF
-    // The answer depends only on the stream and the subscription, so many held events on one
-    // stream cost one audience check.
-    return memoizedHold(cache, `${stream.id}:event:${JSON.stringify(subscription)}`, async () => {
+    // The audience and wait hold depends only on the stream and the subscription, so many held
+    // events on one stream cost one audience check. It runs first: an event a wait holds never pays
+    // for a proof check.
+    const held = await memoizedHold(cache, `${stream.id}:event:${JSON.stringify(subscription)}`, async () => {
       const { heldEventReachesSomeone } = await import('../integrations/outputs/runtime')
       return (await heldEventReachesSomeone(store, stream, run, subscription, managerId)) ? null : ARRIVAL_HELD_BY_WAIT
     })
+    if (held) return held
+    // Not deliverable now: the event waits for its GitHub proof to be renewed. It asks again the
+    // moment the proof is back, since this is read live on every admission pass.
+    return (await eventIsAdmitted(store, arrival.integrationDeliveryId)) ? null : ARRIVAL_AWAITING_PROOF
   }
   if (!arrival.inboxMessageId) return ARRIVAL_HELD_BY_WAIT
   const wakeEligible = await inboxWakeEligible(store, arrival.inboxMessageId, cache)
