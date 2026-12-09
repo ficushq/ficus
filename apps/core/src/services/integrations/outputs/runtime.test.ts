@@ -1667,6 +1667,44 @@ test('a failed CI run admits a stream parked on its merge review; a successful o
   }
 })
 
+test.each(['manual', 'review'] as const)(
+  'many held events on a stream parked on a %s wait cost one audience check and decide as each one alone would',
+  async (wait) => {
+    const number = wait === 'manual' ? 1306 : 1307
+    const id = await parkedCodeWork(number, null, wait)
+    await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
+    try {
+      for (let index = 0; index < 8; index++)
+        await publish(fact(number, { subject: `Review ${index} on PR ${number}`, body: `Point ${index}.` }))
+      await reconcileOutputDeliveries(id)
+      const arrivals = await import('../../work-streams/arrivals')
+      const pending = (await arrivals.listPendingArrivals(id)).filter((row) => row.integrationDeliveryId)
+      expect(pending).toHaveLength(8)
+      // Uncached, one arrival at a time: the reference answer.
+      const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+      const run = (await getFlow(id))!
+      const alone = await Promise.all(
+        pending.map((row) => arrivals.arrivalHold(db, row, { stream: stream!, run, managerId: null }))
+      )
+      const expected = wait === 'manual' ? arrivals.ARRIVAL_HELD_BY_WAIT : null
+      expect(new Set(alone)).toEqual(new Set([expected]))
+
+      const runtime = await import('./runtime')
+      const reaches = spyOn(runtime, 'heldEventReachesSomeone')
+      try {
+        const wanted = await arrivals.streamsWantingCapacity(db, [id])
+        expect(wanted.has(id)).toBe(expected === null)
+        expect(reaches).toHaveBeenCalledTimes(1)
+      } finally {
+        reaches.mockRestore()
+      }
+    } finally {
+      await unfillSquad()
+    }
+  },
+  30_000
+)
+
 test('the same failed CI run behind an unrelated manual wait does not admit the stream', async () => {
   const id = await parkedCodeWork(1305, null, 'manual')
   const [failed] = githubOutputAdapter.normalize({

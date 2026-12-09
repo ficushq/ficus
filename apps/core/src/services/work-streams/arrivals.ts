@@ -5,6 +5,7 @@ import {
   type AgentAwaitingCapacity,
   type AwaitingCapacityItem,
   type IntegrationOutputFact,
+  type IntegrationSubscription,
   type WorkStreamArrivalKind,
   type WorkStreamArrivalOrigin,
   type WorkStreamPriority,
@@ -451,22 +452,52 @@ type RunRow = typeof workStreamFlowRuns.$inferSelect
 export async function arrivalHold(
   store: DbHandle,
   arrival: ArrivalRow,
-  context: { stream: StreamRow; run: RunRow | undefined; managerId: string | null }
+  context: { stream: StreamRow; run: RunRow | undefined; managerId: string | null },
+  cache?: ArrivalHoldCache
 ): Promise<string | null> {
   const { stream, run, managerId } = context
   if (arrival.integrationDeliveryId) {
     if (!run?.activated) return 'Waiting for activation'
-    const [delivery] = await store
-      .select({ subscription: integrationOutputDeliveries.subscription })
-      .from(integrationOutputDeliveries)
-      .where(eq(integrationOutputDeliveries.id, arrival.integrationDeliveryId))
-    if (!delivery) return ARRIVAL_HELD_BY_WAIT
-    const { heldEventReachesSomeone } = await import('../integrations/outputs/runtime')
-    return (await heldEventReachesSomeone(store, stream, run, delivery.subscription, managerId))
-      ? null
-      : ARRIVAL_HELD_BY_WAIT
+    const subscription = cache?.subscriptions.has(arrival.integrationDeliveryId)
+      ? cache.subscriptions.get(arrival.integrationDeliveryId)
+      : (
+          await store
+            .select({ subscription: integrationOutputDeliveries.subscription })
+            .from(integrationOutputDeliveries)
+            .where(eq(integrationOutputDeliveries.id, arrival.integrationDeliveryId))
+        )[0]?.subscription
+    if (!subscription) return ARRIVAL_HELD_BY_WAIT
+    // The answer depends only on the stream and the subscription, so many held events on one
+    // stream cost one audience check.
+    return memoizedHold(cache, `${stream.id}:event:${JSON.stringify(subscription)}`, async () => {
+      const { heldEventReachesSomeone } = await import('../integrations/outputs/runtime')
+      return (await heldEventReachesSomeone(store, stream, run, subscription, managerId)) ? null : ARRIVAL_HELD_BY_WAIT
+    })
   }
   if (!arrival.inboxMessageId) return ARRIVAL_HELD_BY_WAIT
+  return memoizedHold(cache, `${stream.id}:inbox:${arrival.recipientAgentId ?? ''}:${arrival.kind}`, () =>
+    inboxArrivalHold(store, arrival, stream)
+  )
+}
+
+/** Per-call memo for {@link arrivalHold}: preloaded delivery subscriptions and settled answers. */
+export interface ArrivalHoldCache {
+  subscriptions: Map<string, IntegrationSubscription | undefined>
+  holds: Map<string, Promise<string | null>>
+}
+
+function memoizedHold(
+  cache: ArrivalHoldCache | undefined,
+  key: string,
+  compute: () => Promise<string | null>
+): Promise<string | null> {
+  if (!cache) return compute()
+  let hold = cache.holds.get(key)
+  if (!hold) cache.holds.set(key, (hold = compute()))
+  return hold
+}
+
+async function inboxArrivalHold(store: DbHandle, arrival: ArrivalRow, stream: StreamRow): Promise<string | null> {
   if (arrival.recipientAgentId) {
     const [recipient] = await store
       .select({ status: agents.status })
@@ -513,6 +544,17 @@ export async function streamsWantingCapacity(store: DbHandle, workStreamIds: str
   const streamOf = new Map(streams.map((stream) => [stream.id, stream]))
   const runOf = new Map(runs.map((run) => [run.workStreamId, run]))
   const managers = new Map<string, string | null>()
+  const deliveryIds = arrivals.flatMap((arrival) => arrival.integrationDeliveryId ?? [])
+  const cache: ArrivalHoldCache = {
+    subscriptions: new Map<string, IntegrationSubscription | undefined>(deliveryIds.map((id) => [id, undefined])),
+    holds: new Map(),
+  }
+  if (deliveryIds.length)
+    for (const row of await store
+      .select({ id: integrationOutputDeliveries.id, subscription: integrationOutputDeliveries.subscription })
+      .from(integrationOutputDeliveries)
+      .where(inArray(integrationOutputDeliveries.id, deliveryIds)))
+      cache.subscriptions.set(row.id, row.subscription)
   for (const arrival of arrivals) {
     const stream = streamOf.get(arrival.workStreamId)
     if (!stream || wanted.has(stream.id)) continue
@@ -523,11 +565,12 @@ export async function streamsWantingCapacity(store: DbHandle, workStreamIds: str
         .where(eq(squads.id, stream.squadId))
       managers.set(stream.squadId, squad?.managerId ?? null)
     }
-    const hold = await arrivalHold(store, arrival, {
-      stream,
-      run: runOf.get(stream.id),
-      managerId: managers.get(stream.squadId) ?? null,
-    })
+    const hold = await arrivalHold(
+      store,
+      arrival,
+      { stream, run: runOf.get(stream.id), managerId: managers.get(stream.squadId) ?? null },
+      cache
+    )
     if (!hold) wanted.add(stream.id)
   }
   return wanted
