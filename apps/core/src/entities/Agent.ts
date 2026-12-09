@@ -1757,7 +1757,12 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
   }
 
   /** Stop the running turn and deliver every queued interrupt in a new one. */
-  async sendQueuedNow(options?: { settleTimeoutMs?: number; pollMs?: number }): Promise<lifecycle.SendQueuedNowResult> {
+  async sendQueuedNow(options?: {
+    settleTimeoutMs?: number
+    pollMs?: number
+    /** See {@link lifecycle.sendQueuedNow}; set only by the route, for a person. */
+    personChat?: boolean
+  }): Promise<lifecycle.SendQueuedNowResult> {
     return lifecycle.sendQueuedNow(this, options)
   }
 
