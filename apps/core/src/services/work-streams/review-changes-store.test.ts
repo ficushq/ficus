@@ -10,7 +10,12 @@ import { identityMiddleware } from '../../middleware/identity'
 import { authHeaders, cleanupTestRbac, createTestAdmin, createTestUser, type TestUser } from '../../test-utils/rbac'
 import { flowWaitReference } from '../workflows/wait-policy'
 import type { RepositoryExec } from './repository-setup'
-import { ensureReviewChanges, readReviewChanges, setReviewChangesRuntimeForTests } from './review-changes-store'
+import {
+  ensureReviewChanges,
+  readReviewChanges,
+  readReviewChangesBrief,
+  setReviewChangesRuntimeForTests,
+} from './review-changes-store'
 import { closeOpenWaits } from './waits'
 
 /**
@@ -124,7 +129,15 @@ test('each kind of review gets a snapshot: a review wait, a gate and the deliver
       totals: { files: 1, additions: 1, deletions: 0 },
       open: true,
     })
+    // The summary-only read reports the same head, base branch and totals.
+    expect(await readReviewChangesBrief(waitId)).toEqual({
+      headCommit: head,
+      baseBranch: 'main',
+      totals: { files: 1, additions: 1, deletions: 0 },
+    })
   }
+  expect(await readReviewChangesBrief(randomUUID())).toBeNull()
+  expect(await readReviewChangesBrief('not-a-wait')).toBeNull()
 })
 
 test('an ordinary manual hold, a stream without a repository and a foreign wait get no snapshot', async () => {

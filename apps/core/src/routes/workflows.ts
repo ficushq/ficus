@@ -10,6 +10,7 @@ import { listWorkflowReviewers } from '../services/workflows/reviewers'
 import { outputDeliveryHistory, outputDeliveryHistoryPage } from '../services/integrations/outputs/runtime'
 import { listOpenWaits, toWaitJson } from '../services/work-streams/waits'
 import { getFlowUsage } from '../services/workflows/usage'
+import { loadWorkflowRunBrief } from '../services/workflows/run-brief'
 import { Hono } from 'hono'
 import { zValidator } from '../lib/zod-validator'
 import { z } from 'zod'
@@ -173,6 +174,19 @@ export const workflowsRouter = new Hono()
       })
     }
   )
+  // The run for clients with little memory: the Progress list's steps and, for `?wait=`, what a
+  // person needs to decide that review. No definition, attempts, evidence or patches.
+  .get('/runs/:streamId/brief', zValidator('query', z.object({ wait: z.string().max(100).optional() })), async (c) => {
+    c.set('authzChecked', true)
+    const identity = c.get('identity')
+    if (!identity) return c.json({ error: 'Unauthorized' }, 401)
+    const stream = await WorkStream.find(c.req.param('streamId'))
+    if (!stream) return c.json({ error: 'Work stream not found' }, 404)
+    if (!(await hasPermission(identity, 'workstreams:read', stream.squadId))) return c.json({ error: 'Forbidden' }, 403)
+    const run = await getFlow(stream.id)
+    if (!run?.activated) return c.json(null)
+    return c.json(await loadWorkflowRunBrief(stream, run, c.req.valid('query').wait))
+  })
   // Anyone who can open the run (and so its review) can read the files its attempts handed off.
   .get('/runs/:streamId/attachments/:attachmentId', async (c) => {
     const stream = await WorkStream.find(c.req.param('streamId'))

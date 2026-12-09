@@ -315,6 +315,43 @@ export function toReviewChanges(row: ReviewChangesRow, open: boolean): ReviewCha
   }
 }
 
+/** A snapshot's head, base branch and totals as {@link toReviewChanges} reports them. */
+export interface ReviewChangesBrief {
+  headCommit: string | null
+  baseBranch: string | null
+  totals: ReviewChangesSummary['totals'] | null
+}
+
+/** Reads {@link ReviewChangesBrief} for a wait without loading the snapshot's file list or patches. */
+export async function readReviewChangesBrief(waitId: string): Promise<ReviewChangesBrief | null> {
+  if (!UUID.test(waitId)) return null
+  const [row] = await db
+    .select({
+      status: workStreamReviewChanges.status,
+      headCommit: workStreamReviewChanges.headCommit,
+      baseCommit: workStreamReviewChanges.baseCommit,
+      baseSource: workStreamReviewChanges.baseSource,
+      baseBranch: workStreamReviewChanges.baseBranch,
+      totals: sql<Record<string, unknown> | null>`${workStreamReviewChanges.summary} -> 'totals'`,
+    })
+    .from(workStreamReviewChanges)
+    .where(eq(workStreamReviewChanges.waitId, waitId))
+  if (!row) return null
+  const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
+  return {
+    headCommit: row.headCommit,
+    baseBranch: row.baseCommit && row.baseSource ? row.baseBranch : null,
+    totals:
+      row.status === 'ready' && row.totals
+        ? {
+            files: count(row.totals.files),
+            additions: count(row.totals.additions),
+            deletions: count(row.totals.deletions),
+          }
+        : null,
+  }
+}
+
 /** When an open review's head was last read, for throttling "Try again". */
 export async function reviewChangesCheckedAt(waitId: string): Promise<Date | null> {
   const [row] = await db

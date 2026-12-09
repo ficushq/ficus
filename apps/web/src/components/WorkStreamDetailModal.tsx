@@ -1,7 +1,7 @@
 import { StructuredInputActions } from './StructuredInputActions'
 import { ReviewChanges, useReviewChanges } from './ReviewChanges'
 import { WorktreeCleanupSettings } from './WorktreeCleanupSettings'
-import { canonicalCompletionMode, workStreamTitle, workStreamWaitActor } from '@ficus/shared'
+import { canonicalCompletionMode, workflowStepDisplayName, workStreamTitle, workStreamWaitActor } from '@ficus/shared'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { WorkStreamNowLine } from './WorkStreamSummary'
 import { workStreamWaitBadge } from '../lib/workStreamStatusPresentation'
@@ -45,7 +45,6 @@ import {
   type Agent,
 } from '@ficus/shared'
 import { getAgentPrimaryLabel, typeFirstAgentLabels } from '../lib/agentDisplay'
-import { workflowStepDisplayName } from '../lib/workflowProgress'
 import { useTick } from '../hooks/useTick'
 import { usePermissions } from '../hooks/usePermissions'
 import { WorkStreamApprovalConfirmation } from './WorkStreamApprovalConfirmation'
