@@ -19,6 +19,7 @@ import {
   BlueprintRobot,
   BlueprintSeedShed,
   BlueprintSign,
+  BlueprintBoard,
   BlueprintStand,
   BlueprintYard,
 } from './sprites'
@@ -33,6 +34,7 @@ export const blueprintSkin: FarmSkin = {
   YardBack: BlueprintYard,
   yardFront: () => [],
   Sign: BlueprintSign,
+  Board: BlueprintBoard,
   PlotGround: BlueprintPlot,
   Plant: BlueprintPlant,
   // A ringed glyph on a stalk is already a drawing's detail callout.
@@ -58,6 +60,7 @@ export const blueprintSkin: FarmSkin = {
     person: [-16, -58, 32, 62],
     plant: [-26, -44, 52, 56],
     sign: [-150, -36, 160, 42],
+    board: [-30, -78, 66, 84],
     hut: [-44, -50, 96, 70],
     rack: [-28, -72, 56, 96],
     stand: [-44, -72, 88, 88],

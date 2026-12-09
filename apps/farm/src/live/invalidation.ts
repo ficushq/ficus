@@ -2,7 +2,7 @@ import { queryKeys } from '@ficus/client-core'
 import type { QueryKey } from '@tanstack/react-query'
 
 /** The collection topics the farm subscribes to (see @ficus/shared ws-topics). */
-export const FARM_TOPICS = ['actions', 'agents', 'squads', 'workstreams', 'inbox'] as const
+export const FARM_TOPICS = ['actions', 'agents', 'squads', 'workstreams', 'inbox', 'squadPeople'] as const
 
 /** A squad's field log (cards/FieldLogCard): its topic, watched only while the card is open, and its query key. */
 export const fieldLogTopic = (squadId: string) => `squadActivity:${squadId}`
@@ -57,6 +57,11 @@ export function keysForEvent(event: LiveEvent): QueryKey[] {
     }
     case 'inbox':
       return event.event === 'assistant.activityChanged' ? [['farm', 'assistant']] : []
+    case 'squadPeople': {
+      // Someone's summary or activity changed in a squad: only that squad's bulletins refetch.
+      const squadId = (event.data as { squadId?: unknown } | undefined)?.squadId
+      return typeof squadId === 'string' && squadId ? [queryKeys.squads.peoplePrefix(squadId)] : []
+    }
     case 'squadActivity': {
       // A new or changed entry (or access withdrawn): that squad's field log refetches.
       const squadId = event.topic.slice('squadActivity:'.length)

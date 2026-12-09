@@ -66,7 +66,8 @@ Per-account farm settings live in `farm_preferences` (one JSON document per
 user, validated by `@ficus/shared/farm-preferences`) and are read and patched at
 `GET` / `PATCH /api/farm-preferences/me`. Keys: `style`, `sound`,
 `multiplayer`, `look` (the character builder's outfit, see
-`@ficus/shared/farm-look`) and `welcomed`. Each is optional; the farm also
+`@ficus/shared/farm-look`), `welcomed` and `bulletinSeen` (when each
+[bulletin board](#bulletin-boards) was last opened). Each is optional; the farm also
 keeps a copy in the browser under the `ficus-farm:` storage prefix for an
 instant start, and the account's value wins when it loads. A first visit
 (no `welcomed`) shows the welcome: pick a style, then make your farmer.
@@ -181,6 +182,29 @@ corner (`farm/apps.ts`): its remote deployments that have a URL
 which open through Core with the access token in the URL Core issues. The lists
 have no live events, so the farm polls them every 30s. Someone who may not list
 them sees no rack.
+
+## Bulletin boards
+
+Each yard whose squad the viewer may read (`squads:read`, the People tab's rule)
+gets a bulletin board across the gate path from its sign. Its card
+(`cards/BulletinCard.tsx`) pins a note for each person active in the squad in the
+window (24h, 7 days or 30 days, 7 days by default): initials, name, when they
+were last active, their summary and, on expand, their timeline, linking plants
+still on the farm and the chats they were in. It reads the same
+`GET /api/squads/:id/people` as the web People tab ([squad-people](squad-people.md))
+and adds no data of its own; the farm subscribes to the `squadPeople` topic, so
+`squad.peopleUpdated` refetches only that squad's bulletins. A 403 or 404 means
+no board in that yard.
+
+A board wears a small marker while a summary in its default window is newer than
+the last time you opened it (`farm/bulletin.ts`). Opening the card clears it. When
+each board was last opened is kept in the account's `bulletinSeen` farm setting
+(squad id to ISO time, the 40 most recently opened) with a copy in this browser,
+and the later of the two counts, so the demo and signed-out visits work too.
+
+Someone's person card adds their summary from the board of the yard they are in
+(their focus: the squad, one of its plants or one of its robots), when that yard
+has a board and they have a summary there.
 
 ## Motion
 

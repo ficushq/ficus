@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import { queryKeys } from '@ficus/client-core'
-import { dedupeKeys, isLiveEvent, keysForEvent } from './invalidation'
+import { dedupeKeys, FARM_TOPICS, isLiveEvent, keysForEvent } from './invalidation'
 
 const event = (topic: string, name: string, data?: unknown) => ({ type: 'event' as const, topic, event: name, data })
 
@@ -42,5 +42,19 @@ describe('field log events', () => {
     expect(
       keysForEvent({ type: 'event', topic: 'squadActivity:sq-1', event: 'squadActivity.accessRevoked', data: {} })
     ).toEqual([['farm', 'fieldLog', 'sq-1']])
+  })
+})
+
+describe('bulletin board events', () => {
+  it("refresh only that squad's bulletins, in every window", () => {
+    expect(keysForEvent(event('squadPeople', 'squad.peopleUpdated', { squadId: 'sq-1' }))).toEqual([
+      queryKeys.squads.peoplePrefix('sq-1'),
+    ])
+    expect(queryKeys.squads.people('sq-1', '24h').slice(0, 3)).toEqual([...queryKeys.squads.peoplePrefix('sq-1')])
+    expect(keysForEvent(event('squadPeople', 'squad.peopleUpdated', {}))).toEqual([])
+  })
+
+  it('subscribes to the squadPeople topic with the farm', () => {
+    expect(FARM_TOPICS).toContain('squadPeople')
   })
 })

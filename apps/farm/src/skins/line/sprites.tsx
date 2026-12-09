@@ -123,6 +123,34 @@ export function LineSign({ name, flag }: { name: string; flag: boolean }) {
   )
 }
 
+/** The squad's bulletin board: a small framed panel of note marks on a stalk, with an accent dot when it has news. */
+export function LineBoard({ fresh }: { fresh: boolean }) {
+  return (
+    <g>
+      <ellipse rx={12} ry={4} fill="none" stroke={FG} strokeOpacity={0.3} />
+      <path d="M0 0 V-12" stroke={FG} strokeOpacity={0.5} />
+      <rect x={-17} y={-36} width={34} height={24} fill={BG} stroke={FG} strokeOpacity={0.8} strokeWidth={1.2} />
+      <path
+        d="M-12 -31 H-3 M-12 -27 H-5 M2 -31 H12 M2 -27 H9 M-12 -21 H-2 M2 -21 H11 M-12 -17 H-6"
+        stroke={FG}
+        strokeOpacity={0.6}
+      />
+      {fresh && <circle cx={17} cy={-36} r={3.5} fill={ACCENT} className="ln-pulse" />}
+      <text
+        y={16}
+        textAnchor="middle"
+        fontFamily={MONO}
+        fontSize={9}
+        letterSpacing="0.14em"
+        fill={FG}
+        fillOpacity={0.75}
+      >
+        PEOPLE
+      </text>
+    </g>
+  )
+}
+
 /** A plant's patch: a thin inset tile, lit when selected. */
 export function LinePlot({ i, j, selected }: { i: number; j: number; selected: boolean }) {
   return (

@@ -1,6 +1,13 @@
-import { queryKeys } from '@ficus/client-core'
+import { isHttpResponseError, queryKeys } from '@ficus/client-core'
 import { infiniteQueryOptions, queryOptions } from '@tanstack/react-query'
-import type { Agent, LocalDeployment, SquadActivityKind, WorkStreamStatus } from '@ficus/shared'
+import type {
+  Agent,
+  LocalDeployment,
+  SquadActivityKind,
+  SquadPeopleResponse,
+  SquadPeopleWindow,
+  WorkStreamStatus,
+} from '@ficus/shared'
 import { squadApps as squadAppsOf, type RemoteDeployment } from '../farm/apps'
 import { client } from './client'
 import { assistantApi } from './assistant'
@@ -73,6 +80,27 @@ export const farmQueries = {
         return squadAppsOf(remote, local)
       },
       refetchInterval: 30_000,
+    }),
+  /**
+   * A squad's People bulletin for a window (GET /squads/:id/people, the web People tab's data): each person
+   * active in it, their summary and timeline. Null when the viewer may not read it (403) or the squad is gone
+   * (404): that yard has no bulletin board. Refreshed live by `squad.peopleUpdated` (the squadPeople topic).
+   */
+  squadPeople: (squadId: string, window: SquadPeopleWindow) =>
+    queryOptions({
+      queryKey: queryKeys.squads.people(squadId, window),
+      queryFn: async (): Promise<SquadPeopleResponse | null> => {
+        try {
+          return await client.transport.request<SquadPeopleResponse>(
+            `/squads/${encodeURIComponent(squadId)}/people?window=${encodeURIComponent(window)}`
+          )
+        } catch (error) {
+          if (isHttpResponseError(error, 403) || isHttpResponseError(error, 404)) return null
+          throw error
+        }
+      },
+      // The demo has no server: its bulletins are put in the cache up front.
+      staleTime: isDemo ? Infinity : 30_000,
     }),
   /** Totals only: finished streams become harvest crates, canceled ones compost. */
   finishedCount: (status: 'done' | 'canceled') =>

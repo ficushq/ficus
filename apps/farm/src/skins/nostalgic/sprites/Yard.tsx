@@ -149,3 +149,52 @@ export function YardSign({ name, flag }: { name: string; flag: boolean }) {
     </g>
   )
 }
+
+/** One paper note pinned to a bulletin board: [x, y, width, height, tilt, paper]. */
+const BOARD_NOTES: ReadonlyArray<readonly [number, number, number, number, number, string]> = [
+  [-21, -17, 15, 13, -6, '#fffaf1'],
+  [-3, -18, 13, 15, 4, '#ffe58a'],
+  [12, -15, 10, 12, -3, '#fffaf1'],
+  [-13, -1, 17, 10, 3, '#cfe8ff'],
+  [7, 0, 13, 9, -4, '#f6c9c0'],
+]
+
+/**
+ * The squad's bulletin board across the gate from its sign: a little roofed corkboard on two posts with
+ * notes pinned to it, and a round orange tag when someone's note changed since you last looked. Anchored
+ * at the middle of its posts' feet.
+ */
+export function BulletinBoard({ fresh }: { fresh: boolean }) {
+  return (
+    <g>
+      <Shadow rx={26} ry={6} />
+      <rect x={-21} y={-28} width={5} height={28} fill="url(#g-wood)" className="g-ol" />
+      <rect x={16} y={-28} width={5} height={28} fill="url(#g-wood)" className="g-ol" />
+      <g transform="translate(0 -48)">
+        <rect x={-29} y={-24} width={58} height={40} rx={3} fill="url(#g-wood)" className="g-ol" />
+        <rect x={-25} y={-20} width={50} height={32} rx={2} fill="#d6a86f" stroke="#8a5a33" strokeWidth={1.2} />
+        <path d="M-34 -23 L0 -33 L34 -23 L31 -19 L0 -28 L-31 -19 Z" fill="#a4532f" className="g-ol" />
+        {BOARD_NOTES.map(([x, y, w, h, tilt, paper], k) => (
+          <g key={k} transform={`rotate(${tilt} ${x + w / 2} ${y + h / 2})`}>
+            <rect x={x} y={y} width={w} height={h} fill={paper} stroke={INK} strokeOpacity={0.45} strokeWidth={0.8} />
+            <path
+              d={`M${x + 2.5} ${y + 4.5} H${x + w - 2.5} M${x + 2.5} ${y + 7.5} H${x + w - 4}`}
+              stroke={INK}
+              strokeOpacity={0.4}
+              strokeWidth={0.9}
+            />
+            <circle cx={x + w / 2} cy={y + 1.5} r={1.6} fill="#c0392b" />
+          </g>
+        ))}
+      </g>
+      {fresh && (
+        <g transform="translate(26 -76)">
+          <circle r={8} fill="#d9743f" className="g-ol" />
+          <text y={4} textAnchor="middle" fontFamily={FONT_DISPLAY} fontWeight={900} fontSize={12} fill="#fffaf1">
+            !
+          </text>
+        </g>
+      )}
+    </g>
+  )
+}

@@ -10,6 +10,7 @@ import { FlyingLetters } from './FlyingLetters'
 import { useCamera } from './useCamera'
 import { shownMoods } from './moods'
 import { useMoodSnapshot, useRobotMoodWatching } from './useRobotMoods'
+import { useBulletinSeen, useFreshBoards } from './bulletin'
 import { useViewportSize } from './useViewportSize'
 import { FarmCard, selectionAnchor } from './FarmCard'
 import { FarmCardContext, type FarmCardEnv } from './cards/context'
@@ -106,6 +107,10 @@ export function FarmScreen({ input, live }: { input: FarmInput; live: LiveStatus
   useRobotMoodWatching(layout, camera, size)
   const moodSnapshot = useMoodSnapshot()
   const moods = useMemo(() => shownMoods(layout, moodSnapshot), [layout, moodSnapshot])
+  // Bulletin boards with a summary newer than your last look wear a marker; opening one clears it.
+  const bulletinSeen = useBulletinSeen()
+  const freshBoards = useFreshBoards(layout, bulletinSeen.seen)
+  const markBoardSeen = useStableRef(bulletinSeen.markSeen)
   const sizeRef = useStableRef(size)
   /** Pan just enough to bring a world point into the comfortable middle of the screen. */
   const reveal = useCallback(
@@ -263,12 +268,13 @@ export function FarmScreen({ input, live }: { input: FarmInput; live: LiveStatus
         setLookOpen(true)
       },
       flyTo: (s) => flyToRef.current(s),
+      markBoardSeen: (squadId, at) => markBoardSeen.current(squadId, at),
       shareInChat: (text) => {
         setLookOpen(false)
         setFarmChat((c) => ({ ...c, open: true, insert: { text, at: Date.now() } }))
       },
     }),
-    [layout, input, agentsById, openDmRef, flyToRef]
+    [layout, input, agentsById, openDmRef, flyToRef, markBoardSeen]
   )
 
   // On phones the card is a bottom sheet: lift the selected thing into the top of the screen.
@@ -358,6 +364,7 @@ export function FarmScreen({ input, live }: { input: FarmInput; live: LiveStatus
               mailboxCount={needsYou}
               onSelect={onSelect}
               onReveal={reveal}
+              freshBoards={freshBoards}
               hidden={hidden}
               moods={moods}
             />

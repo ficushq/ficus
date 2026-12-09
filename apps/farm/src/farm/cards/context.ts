@@ -25,6 +25,8 @@ export interface FarmCardEnv {
   changeLook: () => void
   /** Selects something and glides the camera to it (a chip in chat). */
   flyTo: (selection: Selection) => void
+  /** You've read a squad's bulletin board up to `at` (ms): its new-since-you-looked marker clears. */
+  markBoardSeen: (squadId: string, at: number) => void
   /** Opens farm chat with this added to what you're writing (e.g. a reference to a plant). */
   shareInChat: (text: string) => void
 }

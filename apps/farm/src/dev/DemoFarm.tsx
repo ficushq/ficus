@@ -7,6 +7,7 @@ import { sendLetter } from '../farm/letters'
 import { makeStream } from '../farm/testFixtures'
 import { SAMPLE_FARMER_QUESTION, SAMPLE_QUESTION, sampleFarm } from './sampleFarm'
 import { sampleFieldLogs } from './sampleActivity'
+import { sampleBulletins } from './sampleBulletins'
 
 /** Actions in the demo succeed without a server and log what they would have sent. */
 function demoActionsApi(): ActionsApi {
@@ -56,6 +57,9 @@ export default function DemoFarm() {
   useState(() => {
     for (const { squadId, kinds, page } of sampleFieldLogs())
       queryClient.setQueryData(farmQueries.fieldLog(squadId, kinds).queryKey, { pages: [page], pageParams: [null] })
+    // And each squad's bulletin board, in every window.
+    for (const { squadId, window: span, bulletin } of sampleBulletins(sampleFarm().squads.map((squad) => squad.id)))
+      queryClient.setQueryData(farmQueries.squadPeople(squadId, span).queryKey, bulletin)
     return true
   })
   const base = useMemo(() => {

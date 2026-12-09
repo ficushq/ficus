@@ -74,6 +74,8 @@ export interface YardLayout {
   plots: PlotLayout[]
   /** Sign by the front gate. */
   sign: { i: number; j: number }
+  /** The bulletin board across the gate from the sign: each person's summary. Null when the viewer can't read it. */
+  board: { i: number; j: number } | null
   /** The squad manager, standing outside the gate. */
   farmer: RobotPlacement | null
   /**

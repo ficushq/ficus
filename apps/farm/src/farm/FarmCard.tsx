@@ -16,6 +16,7 @@ import { AssistantCard } from './cards/AssistantCard'
 import { SeedShedCard } from './cards/SeedShedCard'
 import { MailboxCard } from './cards/MailboxCard'
 import { PersonCard } from './cards/PersonCard'
+import { BulletinCard } from './cards/BulletinCard'
 import { webAppUrl } from '../api/base'
 import { useStacking } from './stacking'
 import { CloseIcon } from '../icons'
@@ -51,6 +52,10 @@ export function selectionAnchor(layout: FarmLayout, s: Selection): readonly [num
     case 'rack': {
       const y = layout.yards.find((yard) => yard.squad.id === s.squadId)
       return y?.rack ? iso(y.rack.i, y.rack.j) : null
+    }
+    case 'board': {
+      const y = layout.yards.find((yard) => yard.squad.id === s.squadId)
+      return y?.board ? iso(y.board.i, y.board.j) : null
     }
     case 'assistant':
     case 'overview':
@@ -150,6 +155,8 @@ function CardBody({ selection }: { selection: Selection }) {
       return <StandCard squadId={selection.squadId} />
     case 'rack':
       return <RackCard squadId={selection.squadId} />
+    case 'board':
+      return <BulletinCard squadId={selection.squadId} />
     case 'assistant':
       return <AssistantCard />
     case 'seedShed':

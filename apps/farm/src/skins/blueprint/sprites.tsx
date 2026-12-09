@@ -211,6 +211,40 @@ export function BlueprintSign({ name, flag }: { name: string; flag: boolean }) {
   )
 }
 
+/**
+ * The squad's bulletin board as a detail drawing: a panel on two posts with the
+ * notes outlined on it, titled, and a revision mark when it has news.
+ */
+export function BlueprintBoard({ fresh }: { fresh: boolean }) {
+  const notes: ReadonlyArray<readonly [number, number, number, number]> = [
+    [-20, -52, 13, 11],
+    [-4, -53, 12, 13],
+    [11, -51, 9, 11],
+    [-13, -37, 15, 8],
+    [6, -37, 12, 8],
+  ]
+  return (
+    <g>
+      <Path d="M-16 0 V-26 M16 0 V-26" fill="none" stroke={FG} strokeOpacity={0.8} />
+      <Rect x={-25} y={-58} width={50} height={32} fill={BG} fillOpacity={FACE} stroke={FG} strokeOpacity={0.9} />
+      {notes.map(([x, y, w, h], k) => (
+        <Rect key={k} x={x} y={y} width={w} height={h} fill="none" stroke={FG} strokeOpacity={0.55} />
+      ))}
+      <Lettering y={-64}>Board</Lettering>
+      {fresh && (
+        <g transform="translate(28 -62)">
+          <g className="ln-pulse">
+            <Path d="M0 -8 L8 6 H-8 Z" fill={BG} stroke={ACCENT} strokeWidth={1.4} strokeLinejoin="round" />
+            <text y={4} textAnchor="middle" fontFamily={LETTER} fontSize={9} fontWeight={700} fill={ACCENT}>
+              !
+            </text>
+          </g>
+        </g>
+      )}
+    </g>
+  )
+}
+
 /** A plant's bed: a thin inset tile, hatched in highlighter when selected. */
 export function BlueprintPlot({ i, j, selected }: { i: number; j: number; selected: boolean }) {
   return (

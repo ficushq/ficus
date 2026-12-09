@@ -38,7 +38,11 @@ interface SceneProps {
   hidden?: SceneHidden
   /** Robots showing a mood (moods.ts `shownMoods`); null when moods are off. */
   moods?: ReadonlyMap<string, RobotMood> | null
+  /** Squads whose bulletin board has a summary newer than your last look (bulletin.ts `useFreshBoards`). */
+  freshBoards?: ReadonlySet<string>
 }
+
+const NO_FRESH_BOARDS: ReadonlySet<string> = new Set()
 
 /** Wraps a sprite at a world position as a keyboard- and screen-reader-reachable button. */
 function Hit({
@@ -115,7 +119,8 @@ function buildDrawables(
   onSelect: (s: Selection) => void,
   onReveal: (x: number, y: number) => void,
   hidden: SceneHidden,
-  moods: ReadonlyMap<string, RobotMood> | null = null
+  moods: ReadonlyMap<string, RobotMood> | null = null,
+  freshBoards: ReadonlySet<string> = NO_FRESH_BOARDS
 ): { ground: ReactNode[]; items: Drawable[]; badges: ReactNode[] } {
   const yardGround: ReactNode[] = []
   const ground: ReactNode[] = []
@@ -246,6 +251,30 @@ function buildDrawables(
         </Hit>
       ),
     })
+    // The bulletin board, across the gate from the sign, for squads the viewer may read; its card has the notes.
+    if (yard.board) {
+      const fresh = freshBoards.has(squad.id)
+      const [bx, by] = iso(yard.board.i, yard.board.j)
+      items.push({
+        key: `board:${squad.id}`,
+        depth: depth(yard.board.i, yard.board.j),
+        node: (
+          <Hit
+            onReveal={onReveal}
+            key={`board:${squad.id}`}
+            x={bx}
+            y={by}
+            label={`${squad.name} bulletin board${fresh ? ', something new since you last looked' : ''}`}
+            title={fresh ? 'New since you last looked' : undefined}
+            selected={selected === `board:${squad.id}`}
+            box={skin.boxes.board}
+            onActivate={() => onSelect({ kind: 'board', squadId: squad.id })}
+          >
+            <skin.Board fresh={fresh} />
+          </Hit>
+        ),
+      })
+    }
     for (const p of yard.plots) plot(p, squad.name)
     if (yard.farmer) robot(yard.farmer)
     // The charging hut: one sprite whatever the count; its card lists who's resting.
@@ -423,12 +452,13 @@ export const SceneWorld = memo(function SceneWorld({
   onReveal,
   hidden = NOTHING_HIDDEN,
   moods = null,
+  freshBoards = NO_FRESH_BOARDS,
 }: SceneProps) {
   const { skin } = useSkin()
   const selected = selectionKey(selection)
   const { ground, items, badges } = useMemo(
-    () => buildDrawables(skin, layout, selected, mailboxCount, onSelect, onReveal, hidden, moods),
-    [skin, layout, selected, mailboxCount, onSelect, onReveal, hidden, moods]
+    () => buildDrawables(skin, layout, selected, mailboxCount, onSelect, onReveal, hidden, moods, freshBoards),
+    [skin, layout, selected, mailboxCount, onSelect, onReveal, hidden, moods, freshBoards]
   )
   const { bounds } = layout
   return (
