@@ -1,4 +1,12 @@
-import { codeHostReferenceSchema, deliveryPullRequests, type ResolvedTrackedResource } from '@ficus/shared'
+import {
+  codeHostReferenceSchema,
+  deliveryPullRequests,
+  workStreamDeliveryCiState,
+  type ResolvedTrackedResource,
+  type WorkStream,
+  type WorkStreamCiState,
+  type WorkStreamDeliveryPullRequestFact,
+} from '@ficus/shared'
 
 export interface GithubRepositoryInfo {
   repository: string
@@ -23,6 +31,32 @@ export function workStreamPullRequests(metadata: unknown): ResolvedTrackedResour
   // key those entries are legacy-only, so they are dropped here.
   const codeHostBound = metadataRecord(metadata)?.codeHost !== undefined
   return deliveryPullRequests(metadata).filter((pullRequest) => codeHostBound || pullRequest.source !== 'delivery')
+}
+
+/** One delivery pull request with what the server last observed about it. */
+export interface WorkStreamPullRequestFact {
+  pullRequest: ResolvedTrackedResource
+  /** Open unless the server observed a merge or close. */
+  state: WorkStreamDeliveryPullRequestFact['state']
+  /** The delivery's CI state, on the primary pull request only; null when unknown. */
+  ci: WorkStreamCiState
+}
+
+/**
+ * The stream's delivery pull requests (primary first, as {@link workStreamPullRequests}) with each
+ * one's state from the server's delivery explanation and the delivery CI state on the primary. CI
+ * facts describe the pull request that decided the delivery, so they are never spread over the rest.
+ */
+export function workStreamPullRequestFacts(
+  workStream: Pick<WorkStream, 'metadata' | 'delivery'>
+): WorkStreamPullRequestFact[] {
+  const states = workStream.delivery?.explanation?.pullRequests ?? []
+  const ci = workStreamDeliveryCiState(workStream.delivery)
+  return workStreamPullRequests(workStream.metadata ?? {}).map((pullRequest, index) => ({
+    pullRequest,
+    state: states.find((fact) => fact.number === pullRequest.number)?.state ?? 'open',
+    ci: index === 0 ? ci : null,
+  }))
 }
 
 /**

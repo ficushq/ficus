@@ -194,7 +194,8 @@ export function activityCardWaitLabel(card: { waits: readonly ActivityCardLabelW
   return queuedReview ? 'Waiting: review' : null
 }
 
-const CI_LABELS: Record<NonNullable<ActivityWorkStreamCard['ci']>, string> = {
+/** How a delivery CI state reads on cards, peeks and the detail modal. */
+export const DELIVERY_CI_LABELS: Record<NonNullable<ActivityWorkStreamCard['ci']>, string> = {
   passing: 'CI passing',
   failing: 'CI failing',
   pending: 'CI running',
@@ -207,7 +208,7 @@ export function activityCardDeliveryLabel(
   const parts: string[] = []
   if (card.pullRequest)
     parts.push(`PR #${card.pullRequest.number}${card.pullRequest.state === 'open' ? '' : ` ${card.pullRequest.state}`}`)
-  if (card.ci) parts.push(CI_LABELS[card.ci])
+  if (card.ci) parts.push(DELIVERY_CI_LABELS[card.ci])
   // The CI part already says what a CI delivery label would.
   if (card.deliveryLabel && !(card.ci && /\bCI\b/.test(card.deliveryLabel))) parts.push(card.deliveryLabel)
   return parts.length ? parts.join(' · ') : null

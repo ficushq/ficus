@@ -29,7 +29,7 @@ import {
   type WorkStreamViewer,
 } from '@ficus/shared'
 import { WORK_STREAM_SUMMARIES_CHANGED_EVENT, WORK_STREAM_SUMMARIES_STORAGE_PREFIX } from '@ficus/shared/browser-keys'
-import { workStreamPullRequests } from '../lib/workStreamGithub'
+import { workStreamPullRequestFacts } from '../lib/workStreamGithub'
 import { AgentActivityDot } from './AgentActivityDot'
 import { agentThreadLinkTitle, agentTypeDisplayName } from '../lib/agentDisplay'
 import { useAgentTypeNames } from '../hooks/useAgentTypeNames'
@@ -251,12 +251,13 @@ export function workStreamPeekFacts(workStream: WorkStream, viewer?: WorkStreamV
       you: needsYou && viewerCanActOnWait(wait, workStream, viewer),
     }
   })
-  const primary = workStreamPullRequests(workStream.metadata ?? {}).find((pullRequest) => pullRequest.number)
-  const pullRequest = primary?.number
+  const primary = workStreamPullRequestFacts(workStream)[0]
+  const pullRequest = primary
     ? {
-        number: primary.number,
-        state:
-          workStream.delivery?.explanation?.pullRequests?.find((pr) => pr.number === primary.number)?.state ?? 'open',
+        number: primary.pullRequest.number,
+        url: primary.pullRequest.url,
+        repository: primary.pullRequest.repository,
+        state: primary.state,
       }
     : null
   return {
@@ -264,7 +265,7 @@ export function workStreamPeekFacts(workStream: WorkStream, viewer?: WorkStreamV
     waitLabel: activityCardWaitLabel({ waits }),
     needsYou: waits.some((wait) => wait.you),
     deliveryLabel: activityCardDeliveryLabel({
-      pullRequest: pullRequest as Parameters<typeof activityCardDeliveryLabel>[0]['pullRequest'],
+      pullRequest,
       ci: workStreamDeliveryCiState(workStream.delivery),
       deliveryLabel: null,
     }),

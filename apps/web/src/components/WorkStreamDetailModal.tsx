@@ -6,7 +6,8 @@ import { HeldUpdatesLink, WorkStreamStatusBadges } from './WorkStreamStatusBadge
 import { WorkStreamNowLine } from './WorkStreamSummary'
 import { workStreamWaitBadge } from '../lib/workStreamStatusPresentation'
 export { getWsDisplayState, WS_STATUS_LABELS, WS_STATUS_BADGE_COLORS } from '../lib/workStreamStatusPresentation'
-import { workStreamGithubRepository, workStreamPullRequests } from '../lib/workStreamGithub'
+import { workStreamGithubRepository } from '../lib/workStreamGithub'
+import { WorkStreamKeyFacts } from './WorkStreamKeyFacts'
 import { WorkStreamPauseControls, useWorkStreamPauseControls } from './WorkStreamPauseControls'
 import { WorkflowRunPanel } from './WorkflowRunPanel'
 import { WorkflowReviewCallout } from './WorkflowReviewCallout'
@@ -27,16 +28,10 @@ import { Modal } from './Modal'
 import { Badge, type BadgeColor } from './Badge'
 import { WorkStreamAttachments } from './WorkStreamFileCard'
 import { WaitAge, WorkStreamDependencies } from './WorkStreamDependencies'
-import { GitHubIcon, PullRequestIcon } from './icons'
+import { GitHubIcon } from './icons'
 import { WorkStreamActionsMenu } from './WorkStreamActionsMenu'
 import {
-  TIME_WORKED_DEFINITION,
-  computeWorkStreamElapsedMs,
-  formatWaitedDuration,
-  formatWorkStreamDuration,
   mayRespondToWorkStreamWaits,
-  workStreamPersonWait,
-  workStreamTimeTickMs,
   workflowGateApprover,
   type WorkStream,
   type WorkStreamPriority,
@@ -45,7 +40,6 @@ import {
   type Agent,
 } from '@ficus/shared'
 import { getAgentPrimaryLabel, typeFirstAgentLabels } from '../lib/agentDisplay'
-import { useTick } from '../hooks/useTick'
 import { usePermissions } from '../hooks/usePermissions'
 import { WorkStreamApprovalConfirmation } from './WorkStreamApprovalConfirmation'
 import { WorkStreamQuestionWait } from './WorkStreamQuestionWait'
@@ -342,15 +336,7 @@ export function WorkStreamDetailModal({
     </span>
   )
 
-  const timeTickMs = workStreamTimeTickMs(workStream)
-  const now = useTick(timeTickMs ?? 60_000, timeTickMs !== null)
-  const elapsed = computeWorkStreamElapsedMs(workStream, now)
-  const personWait = workStreamPersonWait(
-    workStream,
-    permissionsLoading ? undefined : { can, identity: permissionIdentity }
-  )
   const githubRepository = workStreamGithubRepository(metadata)
-  const pullRequests = workStreamPullRequests(metadata)
   const nextSteps = getWorkStreamNextSteps(metadata)
 
   return (
@@ -363,8 +349,17 @@ export function WorkStreamDetailModal({
       maxWidth="readable"
     >
       <div className="space-y-6 text-sm [&>details:not([open])+div:last-child]:mt-3!">
-        {/* What is happening now: under the title, above the waits. */}
-        <WorkStreamNowLine workStream={workStream} />
+        {/* The key facts read as the title's subtitle; what is happening now follows, above the waits. */}
+        <div className="space-y-3">
+          <WorkStreamKeyFacts
+            workStream={workStream}
+            squad={squad}
+            squadHref={`/squads/${slugFor(workStream.squadId)}`}
+            viewer={permissionsLoading ? undefined : { can, identity: permissionIdentity }}
+            onNavigate={onClose}
+          />
+          <WorkStreamNowLine workStream={workStream} />
+        </div>
         {workStream.status !== 'done' && workStream.status !== 'canceled' && (
           <WorkStreamPauseControls stream={workStream} controls={pauseControls} />
         )}
@@ -612,22 +607,8 @@ export function WorkStreamDetailModal({
         {/* What happened last */}
         <WorkStreamRecentActivity stream={workStream} onNavigate={onClose} />
 
-        {/* Everything else: who, how long, and what it tracks. */}
+        {/* Everything else: who works on it, who owns it and who asked for it. */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-4">
-          <div>
-            <label className="text-xs font-medium text-secondary">Squad</label>
-            {squad ? (
-              <Link
-                to={`/squads/${slugFor(squad.id)}`}
-                className="block mt-0.5 text-accent-light hover:text-link-hover hover:underline"
-                onClick={onClose}
-              >
-                {squad.name}
-              </Link>
-            ) : (
-              <p className="text-muted mt-0.5 italic">Unknown squad</p>
-            )}
-          </div>
           <div>
             <label className="text-xs font-medium text-secondary">Assignee</label>
             {assignee ? (
@@ -680,66 +661,8 @@ export function WorkStreamDetailModal({
               <p className="text-primary mt-0.5">{workStream.requestingUserName || 'Unknown user'}</p>
             </div>
           )}
-          <div>
-            <label className="text-xs font-medium text-secondary">Time worked</label>
-            <p className="text-primary mt-0.5 tabular-nums" title={TIME_WORKED_DEFINITION}>
-              {formatWorkStreamDuration(elapsed)}
-            </p>
-          </div>
-          {personWait && (
-            <div>
-              <label className="text-xs font-medium text-secondary">{personWait.label}</label>
-              <p className="text-primary mt-0.5 tabular-nums">
-                <time dateTime={personWait.since.toISOString()} title={`Since ${personWait.since.toLocaleString()}`}>
-                  {formatWaitedDuration(now - personWait.since.getTime())}
-                </time>
-              </p>
-            </div>
-          )}
-          <div>
-            <label className="text-xs font-medium text-secondary">Priority</label>
-            <p className="text-primary mt-0.5">
-              {workStream.priority ?? 'normal'}
-              {workStream.effectivePriority && workStream.effectivePriority !== (workStream.priority ?? 'normal') && (
-                <>
-                  {' '}
-                  — effective {workStream.effectivePriority}
-                  {workStream.effectivePriorityVia ? ` via ${workStream.effectivePriorityVia}` : ''}
-                </>
-              )}
-            </p>
-          </div>
         </div>
 
-        {pullRequests.length > 0 && (
-          <div className="min-w-0">
-            <label className="text-xs font-medium text-secondary">Pull request</label>
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
-              {pullRequests.map((pullRequest) => {
-                const number = (
-                  <span className="inline-flex items-center gap-1">
-                    <PullRequestIcon className="w-3.5 h-3.5 shrink-0" />#{pullRequest.number}
-                  </span>
-                )
-                return pullRequest.url ? (
-                  <a
-                    key={pullRequest.key}
-                    href={pullRequest.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 text-accent hover:underline"
-                  >
-                    {number}
-                  </a>
-                ) : (
-                  <span key={pullRequest.key} className="inline-flex items-center gap-1.5 text-secondary">
-                    {number}
-                  </span>
-                )
-              })}
-            </div>
-          </div>
-        )}
         <WorkStreamTrackedResources
           workStreamId={workStream.id}
           canUpdate={!permissionsLoading && can('workstreams:update')}

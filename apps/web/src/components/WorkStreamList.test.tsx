@@ -1622,9 +1622,9 @@ describe('WorkStreamDetailModal', async () => {
       })
     )
 
-    expect(html).toContain('>Priority</label>')
-    expect(html).toContain('low')
-    expect(html).toContain('effective critical via Urgent dependent')
+    // Priority sits in the key facts line under the title, not in a labelled grid.
+    expect(html).not.toContain('>Priority</label>')
+    expect(html).toContain('low priority, effective critical via Urgent dependent')
   })
 
   test('keeps the ID prefix and unknown status when a dependency cannot be resolved', async () => {
@@ -1761,6 +1761,9 @@ describe('WorkStreamDetailModal', async () => {
     expect(html).toContain('>Blocked</span>')
   })
 
+  /** The key facts line's time worked, carrying the shared definition as its tooltip. */
+  const TIME_WORKED_45S = /title="Time worked: [^"]*">.*?45s(<!-- -->)? worked</
+
   test('headline elapsed shows agent runtime, not wall-clock', async () => {
     const oldCreated = new Date(now.getTime() - 60 * 60 * 1000)
     const ws = workStream({
@@ -1771,10 +1774,9 @@ describe('WorkStreamDetailModal', async () => {
       runtime: { totalMs: 45_000, activeCount: 0, computedAt: oldCreated.toISOString() },
     })
     const html = await renderWorkStreamDetailModal(ws)
-    expect(html).toContain('>Time worked</label>')
-    expect(html).toContain('>45s</p>')
+    expect(html).toMatch(TIME_WORKED_45S)
     expect(html).not.toContain('>1h<')
-    expect(html).not.toContain('>Waiting on you</label>')
+    expect(html).not.toContain('Waiting on you')
   })
 
   test('shows time worked and how long a person has been waited on', async () => {
@@ -1799,16 +1801,15 @@ describe('WorkStreamDetailModal', async () => {
         </MemoryRouter>
       </PermissionsProvider>
     )
-    expect(html).toContain('>Time worked</label>')
-    expect(html).toContain('>45s</p>')
-    expect(html).toContain('>Waiting on you</label>')
+    expect(html).toMatch(TIME_WORKED_45S)
+    expect(html).toMatch(/Waiting on you(<!-- -->)? <time/)
     expect(html).toContain(`datetime="${opened.toISOString()}"`)
     expect(html).toMatch(/>7d<\/time>/)
 
     // Without permission to respond (this harness answers the permissions read as unavailable),
     // the field names the wait instead of claiming the viewer.
     const readOnly = await renderWorkStreamDetailModal(ws)
-    expect(readOnly).toContain('>Waiting on review</label>')
+    expect(readOnly).toMatch(/Waiting on review(<!-- -->)? <time/)
     expect(readOnly).not.toContain('Waiting on you')
   })
 
@@ -1818,8 +1819,7 @@ describe('WorkStreamDetailModal', async () => {
       runtime: { totalMs: 3_000, activeCount: 0, computedAt: now.toISOString() },
     })
     const html = await renderWorkStreamDetailModal(ws)
-    expect(html).toContain('>Time worked</label>')
-    expect(html).toContain('>3s</p>')
+    expect(html).toMatch(/title="Time worked: [^"]*">.*?3s(<!-- -->)? worked</)
   })
 
   test('links assigned terminated agents resolved from agent detail cache', async () => {
