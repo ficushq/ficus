@@ -1829,6 +1829,169 @@ test('on admission the worker gets one turn: the readmission notice, then everyt
   }
 })
 
+/** A parked started flow holding one GitHub event and one person's mail for its worker. */
+async function parkedWithHeldWork(number: number) {
+  const id = await create(number, { codeHost: true })
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  await db.update(inbox).set({ deliveredAt: new Date() }).where(eq(inbox.recipientId, workerId))
+  await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+  await publish(fact(number, { subject: `Review on PR ${number}`, body: 'First: rename the helper.' }))
+  await reconcileOutputDeliveries(id)
+  const { recordInboxArrival } = await import('../../work-streams/arrivals')
+  const mail = await db.transaction(async (tx) => {
+    const metadata = { workStreamId: id }
+    const [row] = await tx
+      .insert(inbox)
+      .values({
+        recipientType: 'agent',
+        recipientId: workerId,
+        senderType: 'user',
+        senderId: randomUUID(),
+        subject: 'From the owner',
+        content: 'Second: also update the docs.',
+        metadata,
+      })
+      .returning()
+    await recordInboxArrival(tx, { ...row!, metadata })
+    return row!
+  })
+  const [delivery] = await deliveries(id)
+  return { id, workerId, mail, deliveryId: delivery!.id }
+}
+async function turnsOf(agentId: string) {
+  const { messages: messageRows } = await import('../../../db')
+  return (await db.select().from(messageRows).where(eq(messageRows.agentId, agentId))).map(
+    (row) => (row.metadata as { inboxMessageIds?: string[]; clientId?: string }) ?? {}
+  )
+}
+async function eventInboxId(deliveryId: string) {
+  const [row] = (await db.select().from(inbox)).filter(
+    (message) => message.metadata?.integrationDeliveryId === deliveryId
+  )
+  return row?.id
+}
+
+test("the admission batch carries only this stream's mail; other mail keeps the ordinary path", async () => {
+  const release = await fillSquad()
+  send.mockImplementation(realSend)
+  let workerId: string | undefined
+  try {
+    const held = await parkedWithHeldWork(1308)
+    workerId = held.workerId
+    // Pending mail about something else, written without a delivery attempt (as if it waited for a turn).
+    const [other] = await db
+      .insert(inbox)
+      .values({
+        recipientType: 'agent',
+        recipientId: workerId,
+        senderType: 'user',
+        senderId: randomUUID(),
+        subject: 'Unrelated',
+        content: 'Not about this stream.',
+        metadata: { workStreamId: randomUUID() },
+        deliveryMode: 'follow-up',
+      })
+      .returning()
+    await release()
+    const turns = await turnsOf(workerId)
+    const batch = turns.find((turn) => turn.clientId?.startsWith('work-stream-admission:'))!
+    expect(batch.inboxMessageIds).toHaveLength(3)
+    expect(batch.inboxMessageIds).toContain(held.mail.id)
+    expect(batch.inboxMessageIds).not.toContain(other!.id)
+  } finally {
+    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
+  }
+})
+
+test('a failed admission batch falls back to the ordinary paths, and each item is delivered once', async () => {
+  const release = await fillSquad()
+  let workerId: string | undefined
+  send.mockImplementation(async function (this: Agent, ...args: Parameters<Agent['sendMessage']>) {
+    if (String(args[1]?.metadata?.clientId ?? '').startsWith('work-stream-admission:'))
+      throw new Error('Injected batch failure')
+    return realSend.apply(this, args)
+  })
+  try {
+    const held = await parkedWithHeldWork(1309)
+    workerId = held.workerId
+    await release()
+    expect((await WorkStream.mustFind(held.id)).status).toBe('active')
+    await reconcileOutputDeliveries(held.id)
+    const event = await eventInboxId(held.deliveryId)
+    const delivered = (await turnsOf(workerId)).flatMap((turn) => turn.inboxMessageIds ?? [])
+    for (const item of [held.mail.id, event!]) expect(delivered.filter((id) => id === item)).toHaveLength(1)
+    expect((await deliveries(held.id))[0]!.status).toBe('delivered')
+    const { listPendingArrivals } = await import('../../work-streams/arrivals')
+    expect(await listPendingArrivals(held.id)).toEqual([])
+  } finally {
+    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
+  }
+})
+
+test('an event accepted on its own while the batch was built is left out of the rebuilt batch', async () => {
+  const release = await fillSquad()
+  let workerId: string | undefined
+  let raced = false
+  send.mockImplementation(async function (this: Agent, ...args: Parameters<Agent['sendMessage']>) {
+    const metadata = args[1]?.metadata
+    if (!raced && String(metadata?.clientId ?? '').startsWith('work-stream-admission:')) {
+      raced = true
+      // The ordinary per-event acceptance wins the race for the event's own receipt.
+      const rows = await db
+        .select()
+        .from(inbox)
+        .where(inArray(inbox.id, metadata?.inboxMessageIds ?? []))
+      const event = rows.find((row) => row.metadata?.source === 'integration-output')!
+      const { InboxMessage } = await import('../../../entities/InboxMessage')
+      const { prepareInboxDelivery } = await import('../../inbox/inboxDelivery')
+      const alone = prepareInboxDelivery([new InboxMessage(event)], 'steer', 'steer')
+      await realSend.call(this, alone.prompt, {
+        deliveryMode: 'steer',
+        metadata: {
+          ...alone.metadata,
+          clientId: `integration-output:${event.metadata.integrationDeliveryId}:${event.id}`,
+        },
+      })
+    }
+    return realSend.apply(this, args)
+  })
+  try {
+    const held = await parkedWithHeldWork(1310)
+    workerId = held.workerId
+    await release()
+    const event = await eventInboxId(held.deliveryId)
+    const turns = await turnsOf(workerId)
+    // The rebuilt batch carries no receipt of its own (none of its items has one), so find it by content.
+    const batches = turns.filter((turn) => turn.inboxMessageIds?.includes(held.mail.id))
+    expect(raced).toBe(true)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]!.inboxMessageIds).toHaveLength(2)
+    expect(batches[0]!.inboxMessageIds).not.toContain(event)
+    const delivered = turns.flatMap((turn) => turn.inboxMessageIds ?? [])
+    expect(delivered.filter((id) => id === event)).toHaveLength(1)
+    expect(delivered.filter((id) => id === held.mail.id)).toHaveLength(1)
+  } finally {
+    send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+    if (workerId) await (await (await Agent.mustFind(workerId)).getActiveExecution())?.stop()
+    await unfillSquad()
+  }
+})
+
+test('feedback whose only recipient is terminated does not ask for capacity', async () => {
+  const id = await parkedCodeWork(1311, null, 'review')
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  await db.update(agents).set({ status: 'terminated' }).where(eq(agents.id, workerId))
+  await publish(fact(1311, { subject: 'Changes requested on PR 1311' }))
+  await reconcileOutputDeliveries(id)
+  const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+  await promoteEligibleQueuedStreams(squadId)
+  expect((await WorkStream.mustFind(id)).status).toBe('queued')
+})
+
 test('paused or never-started streams hold events without telling anyone', async () => {
   const owner = await Agent.create({ squadId, agentTypeId: prefix })
   const id = await parkedCodeWork(82, owner.id)
