@@ -6,6 +6,7 @@
 import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import { db, messages, chatSendReceipts } from '../../db'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
+import { boundToParkedFlowSql } from '../work-streams/parked-crew'
 import { jsonbObjectRecovered } from '../../db/jsonb'
 import { Message, MessageMetadata } from '@ficus/shared'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -25,9 +26,15 @@ type DbExecutor = typeof db | DbTransaction
 export const PENDING_CLAIM_LOCK_NAMESPACE = 421_101
 
 /**
- * A pending row bound to a set-aside execution waits for that turn: a person's chat with a parked
- * agent runs its own turn while the held one is set aside (services/work-streams/parked-crew.ts), and
- * no other turn may claim what the held one carries. The binding (`metadata.executionId`) is server-owned.
+ * Which pending rows the agent's turn may take in. Two fences for a parked work stream
+ * (services/work-streams/parked-crew.ts), both on server-owned data:
+ *
+ * - A row bound to a set-aside execution waits for that turn: a person's chat with a parked agent runs
+ *   its own turn while the held one is set aside, and no other turn takes what the held one carries.
+ * - A person's chat turn on a parked stream takes in only what a person sent in a direct chat
+ *   (`messages.from_person_chat`). Anything else pending, wherever it is bound (a held turn that was
+ *   superseded or stopped, an agent's steer into the chat turn), waits for a turn that is not a
+ *   person's, which pickup holds until admission.
  */
 export const notBoundToSetAsideTurn = sql`NOT EXISTS (
   SELECT 1 FROM executions AS aside
@@ -35,6 +42,37 @@ export const notBoundToSetAsideTurn = sql`NOT EXISTS (
     AND aside.status = 'set-aside'
     AND aside.id::text = ${messages.metadata}->>'executionId'
 )`
+
+const notHeldFromPersonChatTurn = sql`(${messages.fromPersonChat} OR NOT EXISTS (
+  SELECT 1 FROM executions AS chat_turn
+  WHERE chat_turn.agent_id = ${messages.agentId}
+    AND chat_turn.started_by_person_chat
+    AND chat_turn.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
+) OR NOT ${boundToParkedFlowSql(sql`${messages.agentId}`)})`
+
+/** The rows the agent's current turn may take in; see {@link notBoundToSetAsideTurn}. */
+export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn})`
+
+/**
+ * Whether pending rows wait because the agent's current turn is a person's chat turn on a parked
+ * stream and they are not the person's. The turn's end queues a turn for them, which pickup holds.
+ */
+export async function hasPendingMessagesHeldFromChatTurn(agentId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'human'),
+        eq(messages.pending, true),
+        notBoundToSetAsideTurn,
+        sql`NOT ${notHeldFromPersonChatTurn}`
+      )
+    )
+    .limit(1)
+  return Boolean(row)
+}
 
 function messageFifoOrder() {
   return [asc(messages.createdAt), asc(messages.enqueueOrder)] as const
@@ -383,7 +421,7 @@ export async function listPendingHumanMessages(agentId: string): Promise<Message
     .select({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })
     .from(messages)
     .where(
-      and(eq(messages.agentId, agentId), eq(messages.role, 'human'), eq(messages.pending, true), notBoundToSetAsideTurn)
+      and(eq(messages.agentId, agentId), eq(messages.role, 'human'), eq(messages.pending, true), claimableByCurrentTurn)
     )
     .orderBy(...messageFifoOrder())
 
@@ -419,7 +457,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.pending} = true
         AND ${messages.injectedAt} IS NULL
         AND COALESCE(${messages.metadata}->>'deliveryMode', 'steer') <> 'follow-up'
-        AND ${notBoundToSetAsideTurn}
+        AND ${claimableByCurrentTurn}
       ORDER BY edit_priority ASC, created_at ASC, enqueue_order ASC
       FOR UPDATE SKIP LOCKED
     ),
@@ -431,7 +469,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.pending} = true
         AND ${messages.injectedAt} IS NULL
         AND ${messages.metadata}->>'deliveryMode' = 'follow-up'
-        AND ${notBoundToSetAsideTurn}
+        AND ${claimableByCurrentTurn}
         AND NOT EXISTS (SELECT 1 FROM steer_rows)
       ORDER BY created_at ASC, enqueue_order ASC
       LIMIT 1
@@ -500,7 +538,7 @@ export async function listPendingInterventionsForSessionDelivery(agentId: string
         eq(messages.role, 'human'),
         eq(messages.pending, true),
         isNull(messages.injectedAt),
-        notBoundToSetAsideTurn
+        claimableByCurrentTurn
       )
     )
     .orderBy(...pendingSessionDeliveryOrder())
@@ -534,7 +572,7 @@ export async function claimPendingInterventionForSessionDelivery(
         eq(messages.role, 'human'),
         eq(messages.pending, true),
         isNull(messages.injectedAt),
-        notBoundToSetAsideTurn
+        claimableByCurrentTurn
       )
     )
     .returning({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })

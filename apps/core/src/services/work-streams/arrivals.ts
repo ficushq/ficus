@@ -55,6 +55,13 @@ export interface ArrivalsChanged {
 const LIVE_STATUSES = ['active', 'queued'] as const
 const isUuid = (value: unknown): value is string => typeof value === 'string' && z.uuid().safeParse(value).success
 
+/** Inbox metadata can come from a caller; only a value the int4 column holds is recorded. */
+export function attemptIdOf(value: unknown): number | null {
+  return Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= 2_147_483_647
+    ? (value as number)
+    : null
+}
+
 /** Sources whose inbox rows are not arrivals in their own right. */
 const NOT_ARRIVALS = new Set([
   // The acceptance copy of an integration delivery: the delivery is the arrival.
@@ -90,6 +97,9 @@ export function classifyInboxArrival(
   let kind = KIND_BY_SOURCE[source] ?? 'message'
   // Only the server writes answers as a person; an agent's mail is mail, whatever it claims.
   if (kind === 'answer' && row.senderType === 'agent') kind = 'message'
+  // The server's hand-off notice for a stream without a flow is its step assignment: admission
+  // sends it, so it must not count as new work that asks for capacity again.
+  if (kind === 'message' && row.senderType === 'system' && row.metadata?.event === 'assigned') kind = 'assignment'
   const origin: WorkStreamArrivalOrigin =
     kind === 'code-host-event' || row.senderType === 'remote'
       ? 'external'
@@ -157,7 +167,7 @@ export async function recordInboxArrival(store: DbHandle, row: InboxArrivalInput
       ...classified,
       inboxMessageId: row.id,
       recipientAgentId: row.recipientId,
-      attemptId: typeof metadata.attemptId === 'number' ? metadata.attemptId : null,
+      attemptId: attemptIdOf(metadata.attemptId),
       questionId: isUuid(metadata.questionId) ? metadata.questionId : null,
     })
     .onConflictDoNothing()
@@ -244,12 +254,15 @@ export async function recordPersonDecisionArrival(
     .onConflictDoNothing()
 }
 
-/** Tell watchers the ledger changed. Content-free; never throws. */
+/**
+ * Tell watchers the ledger changed, on its own `workStreamArrivals` topic: clients that predate it never
+ * subscribe, so an agent message never makes them refetch. Content-free; never throws.
+ */
 export function emitArrivalsChanged(changes: Array<ArrivalsChanged | null | undefined>): void {
   for (const change of changes) {
     if (!change) continue
     try {
-      eventEmitter.emit('workStream.arrivalsChanged', change)
+      eventEmitter.emit('workStreamArrivals.changed', change)
     } catch (error) {
       log.warn(`Could not announce arrivals for work stream ${change.workStreamId}`, error)
     }
@@ -283,6 +296,11 @@ export async function settleArrivals(
   workStreamIds?: string[]
 ): Promise<Array<{ workStreamId: string; recipientAgentId: string | null }>> {
   if (workStreamIds && workStreamIds.length === 0) return []
+  // The ledger has no foreign key to work_streams (see schema.ts): rows of a deleted stream go here.
+  if (!workStreamIds)
+    await store.execute(
+      sql`DELETE FROM work_stream_arrivals a WHERE NOT EXISTS (SELECT 1 FROM work_streams s WHERE s.id = a.work_stream_id)`
+    )
   const scope = workStreamIds
     ? sql`AND a.work_stream_id IN (${sql.join(
         workStreamIds.map((id) => sql`${id}::uuid`),
@@ -352,7 +370,47 @@ export async function pendingArrivalCounts(store: DbHandle, workStreamIds: strin
     .where(and(inArray(workStreamArrivals.workStreamId, workStreamIds), livePending))
     .groupBy(workStreamArrivals.workStreamId)
   for (const row of rows) counts.set(row.workStreamId, Number(row.pending))
+  for (const held of await heldExecutions(store, workStreamIds))
+    counts.set(held.work_stream_id, (counts.get(held.work_stream_id) ?? 0) + 1)
   return counts
+}
+
+/**
+ * Turns pickup holds for a parked stream that are not inbox mail (a schedule prompt, a monitor notice,
+ * another agent's direct message, a continuation nudge) have no ledger row: the held queued execution
+ * is the referent (queued, or set aside while a person's chat runs). They count as pending updates, ask for capacity on their own (no wait holds a direct
+ * turn on an admitted stream either) and are listed in the agent's held-messages line.
+ */
+async function heldExecutions(store: DbHandle, workStreamIds: string[], agentId?: string) {
+  if (!workStreamIds.length) return []
+  const { boundToParkedFlowSql, heldByParkedStreamSql } = await import('./parked-crew')
+  const rows = await store.execute<{
+    id: string
+    agent_id: string
+    work_stream_id: string
+    started_at: Date
+    message: string | null
+    preview: string | null
+  }>(sql`
+    SELECT execution.id, execution.agent_id, binding.work_stream_id, execution.started_at, execution.message,
+      (SELECT pending.content FROM messages AS pending
+        WHERE pending.agent_id = execution.agent_id AND pending.pending AND pending.injected_at IS NULL
+          AND pending.role = 'human' AND pending.metadata->>'executionId' = execution.id::text
+        ORDER BY pending.created_at LIMIT 1) AS preview
+    FROM executions AS execution
+    JOIN workflow_bindings AS binding ON binding.agent_id = execution.agent_id
+    WHERE binding.work_stream_id = ANY(${`{${workStreamIds.join(',')}}`}::uuid[])
+      ${agentId ? sql`AND execution.agent_id = ${agentId}::uuid` : sql``}
+      AND (
+        (execution.status = 'queued' AND ${heldByParkedStreamSql({
+          startedByPersonChat: sql`execution.started_by_person_chat`,
+          agentId: sql`execution.agent_id`,
+        })})
+        -- A held turn set aside while a person's chat runs is still held work that asks for capacity.
+        OR (execution.status = 'set-aside' AND ${boundToParkedFlowSql(sql`execution.agent_id`)})
+      )
+    ORDER BY execution.started_at, execution.id`)
+  return [...rows]
 }
 
 const WAIT_HOLD_LABELS: Record<string, string> = {
@@ -428,6 +486,18 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
       items.push({ ...base, senderDisplay: 'GitHub', subject: fact.subject, preview: fact.body.slice(0, 160) })
     }
   }
+  for (const held of await heldExecutions(db, [stream.id], agentId))
+    items.push({
+      id: `execution:${held.id}`,
+      kind: 'message',
+      origin: 'system',
+      arrivedAt: new Date(held.started_at).toISOString(),
+      senderDisplay: null,
+      subject: 'Queued turn',
+      // An empty turn (Continue after a halt, a bare nudge) resumes the step.
+      preview: (held.preview || held.message || 'Resumes the step when this work stream is admitted.').slice(0, 160),
+    })
+  items.sort((a, b) => a.arrivedAt.localeCompare(b.arrivedAt))
   if (!items.length) return null
 
   const { computeWorkStreamCapacity } = await import('./capacity')
@@ -546,17 +616,27 @@ async function inboxArrivalHold(store: DbHandle, arrival: ArrivalRow, stream: St
 export async function streamsWantingCapacity(store: DbHandle, workStreamIds: string[]): Promise<Set<string>> {
   const wanted = new Set<string>()
   if (!workStreamIds.length) return wanted
-  const arrivals = await store
-    .select()
-    .from(workStreamArrivals)
-    .where(
-      and(
-        inArray(workStreamArrivals.workStreamId, workStreamIds),
-        eq(workStreamArrivals.wantsCapacity, true),
-        livePending
+  // Held turns that are not inbox mail are released by admission itself, so they never cycle.
+  for (const held of await heldExecutions(store, workStreamIds)) wanted.add(held.work_stream_id)
+  // An arrival asks for capacity once: when the stream is admitted after it arrived, the admission
+  // batch offered it. If it could not be delivered (its GitHub proof awaits renewal, its recipient
+  // is also held by a paused stream), it waits for the ordinary paths or the next admission instead
+  // of re-admitting the stream every time idle parking gives the slot back.
+  const arrivals = (
+    await store
+      .select({ arrival: workStreamArrivals })
+      .from(workStreamArrivals)
+      .innerJoin(workStreams, eq(workStreams.id, workStreamArrivals.workStreamId))
+      .where(
+        and(
+          inArray(workStreamArrivals.workStreamId, workStreamIds),
+          eq(workStreamArrivals.wantsCapacity, true),
+          sql`${workStreamArrivals.arrivedAt} > coalesce(${workStreams.lastAdmittedAt}, '-infinity'::timestamptz)`,
+          livePending
+        )
       )
-    )
-    .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
+      .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
+  ).map((row) => row.arrival)
   if (!arrivals.length) return wanted
   const ids = [...new Set(arrivals.map((arrival) => arrival.workStreamId))]
   const [streams, runs] = await Promise.all([
@@ -667,11 +747,21 @@ export async function supersedeStaleArrivals(workStreamId: string): Promise<void
       const hold = await arrivalHold(db, arrival, { stream, run, managerId: squad?.managerId ?? null })
       if (hold && hold !== ARRIVAL_NO_LONGER_CURRENT) continue
       const [message] = await db.select().from(inbox).where(eq(inbox.id, arrival.inboxMessageId))
-      if (!hold && message && (await isCurrentFlowMessage(message))) continue
+      if (!hold && message && (await isCurrentFlowMessage(message, { ignoreParked: true }))) continue
+      // Being parked is never staleness: currency above leaves out the delivery rule, and the stream must
+      // still be active and unpaused when this is written. If it was parked again since the read above,
+      // the arrival stays pending and the next admission decides it.
       const [row] = await db
         .update(workStreamArrivals)
         .set({ state: 'superseded', reason: ARRIVAL_NO_LONGER_CURRENT, settledAt: new Date() })
-        .where(and(eq(workStreamArrivals.id, arrival.id), eq(workStreamArrivals.state, 'pending')))
+        .where(
+          and(
+            eq(workStreamArrivals.id, arrival.id),
+            eq(workStreamArrivals.state, 'pending'),
+            sql`EXISTS (SELECT 1 FROM work_streams s WHERE s.id = ${workStreamId}::uuid AND s.status = 'active'
+              AND s.pause IS NULL)`
+          )
+        )
         .returning({ recipientAgentId: workStreamArrivals.recipientAgentId })
       if (row?.recipientAgentId) settled.push(row.recipientAgentId)
     }

@@ -18,6 +18,7 @@ import {
   parkWorkStream,
   promoteEligibleQueuedStreams,
   runAdmissionReconcilerOnce,
+  runSquadAdmissionMaintenance,
   setDemotionLockObserverForTest,
   setDemotionLockStepObserverForTest,
   stopSandboxesForDemotedStream,
@@ -1039,6 +1040,38 @@ describe('work-stream admission', () => {
       expect((await WorkStream.mustFind(older.id)).status).toBe('queued')
     })
 
+    it('an arrival the admission batch could not deliver asks once: at grace 0 the stream parks and stays parked', async () => {
+      await squad.update({ maxConcurrentWorkStreams: 3, blockedGraceMinutes: 0 })
+      const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
+      createdAgentIds.push(agent.id)
+      const ws = await parkedOnWait('undeliverable', agent.id)
+      // Every delivery of the batch and of the ordinary path fails, as when the recipient cannot accept.
+      const send = spyOn(Agent.prototype, 'sendMessage').mockRejectedValue(new Error('cannot accept'))
+      try {
+        await holdMail(ws, agent.id)
+        await promoteEligibleQueuedStreams(squad.id)
+        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+        expect(send).toHaveBeenCalled()
+
+        // Rule (b) followed by idle parking at grace 0: it parks and is not promoted again in the
+        // same pass, or the next, for the arrival it was already offered. The hand-off notice that
+        // admission itself sends is an assignment, not new work, so it does not re-admit either.
+        for (let pass = 0; pass < 3; pass++) {
+          await runSquadAdmissionMaintenance(squad.id, { removeSandbox: async () => {} })
+          expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
+        }
+        const { computeWorkStreamCapacity } = await import('./capacity')
+        expect((await computeWorkStreamCapacity([ws])).get(ws.id)?.state).toBe('waiting_on_someone')
+
+        // Something new arriving asks again.
+        await holdMail(ws, agent.id)
+        await promoteEligibleQueuedStreams(squad.id)
+        expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
+      } finally {
+        send.mockRestore()
+      }
+    })
+
     it('a pending arrival on a parked stream asks for admission the moment it is recorded', async () => {
       await squad.update({ maxConcurrentWorkStreams: 3 })
       const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
@@ -1046,7 +1079,7 @@ describe('work-stream admission', () => {
       const ws = await parkedOnWait('asks-at-once', agent.id)
       // The handler registerAdmissionHandlers installs, scoped to this test so other files are untouched.
       const { requestAdmissionForArrival } = await import('./admission')
-      const offArrivals = eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
+      const offArrivals = eventEmitter.on('workStreamArrivals.changed', requestAdmissionForArrival)
       const { InboxMessage } = await import('../../entities/InboxMessage')
       const admitted = new Promise<void>((resolve) => {
         const off = eventEmitter.on('workStream.updated', async ({ workStreamId }) => {

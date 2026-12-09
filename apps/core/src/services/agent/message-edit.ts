@@ -22,7 +22,7 @@ import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
-import { heldForParkedStreamSql } from '../work-streams/parked-crew'
+import { setAsideCandidateSql } from '../work-streams/parked-crew'
 import { maintenanceStore } from '../maintenance/store'
 import { InvalidAttachmentError, resolveAttachmentScope, type AttachmentScope } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
@@ -38,7 +38,7 @@ const log = createLogger('message-edit')
  * turn and sets the held one aside (services/work-streams/parked-crew.ts).
  */
 function notHeldForParkedStream() {
-  return sql`NOT ${heldForParkedStreamSql()}`
+  return sql`NOT ${setAsideCandidateSql()}`
 }
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]

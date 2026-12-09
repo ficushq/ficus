@@ -1451,9 +1451,22 @@ export abstract class AgentRunner {
 
   private async requeueIfPendingMessagesRemain(sessionUsage: SessionUsage): Promise<boolean> {
     // Rows bound to a turn set aside for this one (a person's chat on a parked stream) wait for that
-    // turn and are not listed here.
+    // turn, and rows a person's chat turn on a parked stream may not take in wait for a turn that is
+    // not a person's: neither is listed here.
     const stranded = await this.agent.listPendingHumanMessages()
-    if (stranded.length === 0) return false
+    if (stranded.length === 0) {
+      const { hasPendingMessagesHeldFromChatTurn } = await import('../../services/agent/pending-delivery')
+      if (!(await hasPendingMessagesHeldFromChatTurn(this.agent.id))) return false
+      // Not stranded, so no retry is spent: queue the turn that takes them in, which pickup holds until
+      // admission (or the turn set aside for this one is back in the queue and takes them in).
+      await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
+      try {
+        await this.agent.queueExecution({})
+      } catch (error) {
+        if (!(error instanceof AgentAlreadyActiveError)) throw error
+      }
+      return true
+    }
 
     const retryBudgetExhausted = stranded.every(
       (message) => (message.metadata?.strandedPendingRetryCount ?? 0) >= STRANDED_PENDING_RETRY_BUDGET

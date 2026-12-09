@@ -30,7 +30,7 @@ export const SETTINGS_PAGE_KEYWORDS: Record<string, string> = {
   voices:
     'public text writing profiles tone style commits pull requests review replies issue comments channel messages',
   'agent-types':
-    'model tiers lite provider chain reasoning effort system prompt skills tools allow deny extensions agent templates reply suggestions quick replies chips',
+    'model tiers lite provider chain reasoning effort system prompt skills tools allow deny extensions agent templates reply suggestions quick replies chips config compaction ceiling context window tokens',
   'work-features':
     'work stream summaries one-line summary status now peek card show summaries lite tier generated feature switch toggle',
   'squad-presets': 'templates manager instructions default agents schedules purpose context',

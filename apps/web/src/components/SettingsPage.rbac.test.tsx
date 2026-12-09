@@ -261,7 +261,7 @@ describe('SettingsPage RBAC tabs', () => {
       const tabs = () =>
         [...container.querySelectorAll('[aria-label="Agents view"] [role="radio"]')].map((b) => b.textContent)
       expect(activeLabel()).toBe('Agents')
-      expect(tabs()).toEqual(['Types', 'Model tiers', 'Shared prompts'])
+      expect(tabs()).toEqual(['Types', 'Model tiers', 'Shared prompts', 'Config'])
       await dom.act(async () => navButton('Voices').click())
       expect(activeLabel()).toBe('Voices')
       expect(tabs()).toEqual([])
@@ -273,7 +273,7 @@ describe('SettingsPage RBAC tabs', () => {
       expect(container.querySelector('textarea')?.value).toBe('Team voice.')
       await dom.act(async () => navButton('Agents').click())
       expect(activeLabel()).toBe('Agents')
-      expect(tabs()).toEqual(['Types', 'Model tiers', 'Shared prompts'])
+      expect(tabs()).toEqual(['Types', 'Model tiers', 'Shared prompts', 'Config'])
       expect(container.querySelector('[data-voice-profile]')).toBeNull()
     } finally {
       await dom.cleanup()

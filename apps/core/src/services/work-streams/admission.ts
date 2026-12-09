@@ -20,6 +20,7 @@ import { collectWorkStreamAgentIds } from './agent-ids'
 import { admissionOrder } from './arrivals'
 import { LIVE_EXECUTION_STATUSES } from './capacity'
 import { invalidateContinuationCycle } from './continuation-state'
+import type { DbHandle } from './waits'
 import {
   loadReadyDependencyIds,
   pendingReadyDependencyIds,
@@ -103,7 +104,10 @@ export async function assertManualAdmissionAllowed(
   const host = await reserveWorkStreamHostCapacity(tx, input)
   if (!host.allowed) throw new HostCapacityUnavailableError(host)
   // The caller's status write follows in this transaction; idle parking measures its grace from here.
-  await tx.update(workStreams).set({ lastAdmittedAt: new Date() }).where(eq(workStreams.id, input.streamId))
+  await tx
+    .update(workStreams)
+    .set({ lastAdmittedAt: sql`clock_timestamp()` })
+    .where(eq(workStreams.id, input.streamId))
 }
 
 /**
@@ -525,7 +529,7 @@ async function promoteEligibleWithinTx(
     if (!host.allowed) continue
     const [updated] = await tx
       .update(workStreams)
-      .set({ status: 'active', lastAdmittedAt: new Date(), updatedAt: new Date() })
+      .set({ status: 'active', lastAdmittedAt: sql`clock_timestamp()`, updatedAt: new Date() })
       .where(and(eq(workStreams.id, winner.id), eq(workStreams.status, 'queued')))
       .returning()
     if (updated) {
@@ -612,7 +616,7 @@ export interface AdmissionMaintenanceResult {
  * (`blocked_grace_minutes`, NULL → 30, 0 = immediate) is parked (→ `queued`):
  * a wait holds every branch, no crew execution is live, and the grace has run
  * from the latest of the wait opening, the last admission and the last crew
- * turn ending ({@link isIdleForGrace}). NO wait-type exemptions: dependency,
+ * turn ending ({@link idleForGrace}). NO wait-type exemptions: dependency,
  * question, review and manual waits all park. The overdue comparison uses
  * clock_timestamp(), not now() — now() is frozen at BEGIN, so a deadline
  * judged after the lock wait would use a stale reading (frozen-clock rule).
@@ -658,12 +662,29 @@ export async function runSquadAdmissionMaintenance(
         )
       )
 
+    // Lock order (see pause.ts): every stream row before any agent queue lock. So: find the streams
+    // that could park from lock-free reads, lock their rows (sorted), then lock their crews' queues
+    // (sorted), and only then decide under the locks. A stream that cannot park takes no lock.
+    const candidates: WorkStreamRow[] = []
+    for (const { id } of overdue) {
+      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id))
+      if (stream && (stream.pause || (await idleForGrace(tx, stream, graceMinutes)).idle)) candidates.push(stream)
+    }
+    const locked: WorkStreamRow[] = []
+    for (const { id } of [...candidates].sort((a, b) => a.id.localeCompare(b.id))) {
+      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
+      if (stream?.status === 'active') locked.push(stream)
+    }
+    const crews = new Map<string, string[]>()
+    for (const stream of locked) if (!stream.pause) crews.set(stream.id, await crewOf(tx, stream))
+    // No execution can be created for these crews between the check below and the status write.
+    await lockDemotionAgents(tx, [...new Set([...crews.values()].flat())])
+
     const parkedRows: WorkStreamRow[] = []
     const now = new Date()
-    for (const { id } of overdue) {
-      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
-      if (!stream) continue
-      if (!stream.pause && !(await isIdleForGrace(tx, stream, graceMinutes))) continue
+    for (const stream of locked) {
+      const id = stream.id
+      if (!stream.pause && !(await idleForGrace(tx, stream, graceMinutes, crews.get(id))).idle) continue
       const [updated] = await tx
         .update(workStreams)
         .set({ status: 'queued', updatedAt: now })
@@ -701,41 +722,59 @@ export async function runSquadAdmissionMaintenance(
  * is deliverable while a wait holds every branch; the grace runs from the latest of when that wait
  * opened, when the stream was last admitted, and when its last crew execution ended. A stream
  * admitted to handle an event past an old wait is therefore not parked again mid-turn, and an agent
- * that is working is never parked from under itself. Caller holds the stream row lock.
+ * that is working is never parked from under itself. Read without locks to find candidates, then
+ * again under the stream row and crew queue locks to decide.
  *
  * A stream with no wait never parks here, including one that only waits for its pull request.
  */
-async function isIdleForGrace(tx: DbTransaction, stream: WorkStreamRow, graceMinutes: number): Promise<boolean> {
-  const since = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
-  if (since == null) return false
+async function crewOf(tx: DbTransaction, stream: WorkStreamRow): Promise<string[]> {
   const crew = new Set(collectWorkStreamAgentIds(stream))
   const bindings = await tx
     .select({ agentId: workflowBindings.agentId })
     .from(workflowBindings)
     .where(eq(workflowBindings.workStreamId, stream.id))
   for (const binding of bindings) crew.add(binding.agentId)
-  // The same queue locks manual parking takes: no execution can be created for the crew between
-  // this check and the status write.
-  await lockDemotionAgents(tx, [...crew])
+  return [...crew]
+}
+
+async function idleForGrace(
+  tx: DbTransaction,
+  stream: WorkStreamRow,
+  graceMinutes: number,
+  knownCrew?: string[]
+): Promise<{ idle: boolean }> {
+  const since = admissionBlockedSince(await admissionBlockingWaits(tx, stream.id))
+  if (since == null) return { idle: false }
+  const crew = knownCrew ?? (await crewOf(tx, stream))
   let lastTurnEnded: number | null = null
-  if (crew.size) {
+  if (crew.length) {
     const [live] = await tx
       .select({ id: executions.id })
       .from(executions)
-      .where(and(inArray(executions.agentId, [...crew]), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
+      .where(and(inArray(executions.agentId, crew), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
       .limit(1)
-    if (live) return false
-    const [ended] = await tx
-      .select({ at: sql<Date | null>`max(${executions.endedAt})` })
-      .from(executions)
-      .where(inArray(executions.agentId, [...crew]))
-    lastTurnEnded = ended?.at ? new Date(ended.at).getTime() : null
+    if (live) return { idle: false }
+    lastTurnEnded = (await lastCrewTurnEnded(tx, crew))?.getTime() ?? null
   }
   // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits above.
   const [clock] = await tx.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`)
-  if (!clock) return false
+  if (!clock) return { idle: false }
   const idleSince = Math.max(since, stream.lastAdmittedAt?.getTime() ?? 0, lastTurnEnded ?? 0)
-  return idleSince <= new Date(clock.now).getTime() - graceMinutes * 60_000
+  return { idle: idleSince <= new Date(clock.now).getTime() - graceMinutes * 60_000 }
+}
+
+/**
+ * When the crew's last execution ended. `ended_at` is stored without a time zone and the driver
+ * hands it over as text, so it is mapped through the column (read as UTC), never `new Date(text)`,
+ * which would read it in the host's zone.
+ */
+export async function lastCrewTurnEnded(store: DbHandle, crew: string[]): Promise<Date | null> {
+  if (!crew.length) return null
+  const [ended] = await store
+    .select({ at: sql<Date | null>`max(${executions.endedAt})`.mapWith(executions.endedAt) })
+    .from(executions)
+    .where(inArray(executions.agentId, crew))
+  return ended?.at ?? null
 }
 
 /**
@@ -851,7 +890,7 @@ export function registerAdmissionHandlers(): void {
       log.warn(`Admission on workStream.done failed for squad ${squadId}:`, err)
     )
   })
-  eventEmitter.on('workStream.arrivalsChanged', requestAdmissionForArrival)
+  eventEmitter.on('workStreamArrivals.changed', requestAdmissionForArrival)
   eventEmitter.on('workStream.canceled', async ({ workStreamId, squadId }) => {
     if (workStreamId) await tellStackedDependents(workStreamId)
     if (!squadId) return

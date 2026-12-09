@@ -286,6 +286,22 @@ export interface CreateExecutionInput {
 }
 
 /**
+ * A turn queued for an agent of a parked work stream that is not a person's chat is held by pickup
+ * until admission. Tell the open chat and admission at once: the turn shows as held, and the stream
+ * asks for capacity (services/work-streams/arrivals.ts lists held turns).
+ */
+async function announceHeldTurn(tx: DbTransaction, agent: Agent, afterCommit: AfterCommitCallback[]): Promise<void> {
+  const { parkedFlowStreamForAgent } = await import('../services/work-streams/parked-crew')
+  const workStreamId = await parkedFlowStreamForAgent(agent.id, tx)
+  if (!workStreamId || !agent.squadId) return
+  const squadId = agent.squadId
+  afterCommit.push(async () => {
+    const { emitArrivalsChanged } = await import('../services/work-streams/arrivals')
+    emitArrivalsChanged([{ workStreamId, squadId, agentIds: [agent.id], parked: true }])
+  })
+}
+
+/**
  * Accept further client ids for the same delivery, in the transaction that accepts it. A batch that
  * carries items with their own per-item receipts (code-host events delivered in an admission batch)
  * names those receipts here, so the per-item recovery paths see the item as accepted and never send
@@ -1237,7 +1253,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
   }
 
   /** Persist a message as part of a caller-owned transaction. The caller emits only after commit. */
-  async recordMessageInTransaction(tx: DbTransaction, input: CreateMessageInput): Promise<Message> {
+  async recordMessageInTransaction(tx: DbTransaction, input: AgentMessageInput): Promise<Message> {
     const references = input.role === 'human' ? extractAgentAttachmentReferences(input.content) : []
     const attachmentIds = [...new Set(references.map(({ id }) => id))]
     let attachmentRows: (typeof agentFileAttachments.$inferSelect)[] = []
@@ -2053,6 +2069,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       .returning()
     const execution = new Execution(executionRow).setAgent(this)
     await createQueuedAdmission(tx, { agentId: this.id, executionId: execution.id, state: status })
+    if (!personChat) await announceHeldTurn(tx, this, afterCommit)
 
     let persistedMessage: Message | undefined
     if (message || imageIds?.length) {
@@ -2064,6 +2081,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             ? { ...metadata, executionId, ...(imageIds?.length ? { imageIds } : {}) }
             : { executionId },
         pending: true,
+        fromPersonChat: personChat === true,
       })
       persistedMessage = persisted
     }
@@ -2217,18 +2235,6 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         const { assertObserverInboxAcceptance } = await import('../services/work-streams/observers')
         await assertObserverInboxAcceptance(tx, this.id, metadata.inboxMessageIds)
       }
-      // A turn set aside for a person's chat whose own turn ended without putting it back is put back
-      // first, so this send sees the agent as the rest of the system does.
-      const { restoreSetAsideExecution, setAsideHeldExecution } = await import('../services/work-streams/parked-crew')
-      const restoredExecutionId = await restoreSetAsideExecution(tx, this.id)
-      if (restoredExecutionId)
-        afterCommit.push(() => {
-          eventEmitter.emit('execution.queued', {
-            executionId: restoredExecutionId,
-            agentId: this.id,
-            status: 'queued',
-          })
-        })
       let admission: Awaited<ReturnType<typeof loadCurrentAdmission>> = await loadCurrentAdmission(tx, this.id)
       const activeRows = await tx
         .select()
@@ -2236,7 +2242,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         .where(and(eq(executions.agentId, this.id), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
         .orderBy(asc(executions.startedAt), asc(executions.id))
       if (activeRows.length > 1) throw new Error('Agent execution admission invariant is violated')
-      const active = activeRows[0] ?? null
+      let active = activeRows[0] ?? null
       if (!active && admission) {
         await tx
           .update(executionAdmissionReservations)
@@ -2276,6 +2282,16 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       }
       if (active && admission?.executionId !== active.id) {
         throw new Error('Agent execution admission could not be repaired')
+      }
+      // A turn set aside for a person's chat is settled first if nothing is active (its chat turn ended
+      // without putting it back), after the repair above so a stale reservation cannot block it.
+      const { emitSetAsideSettlement, restoreSetAsideExecution, setAsideHeldExecution } =
+        await import('../services/work-streams/parked-crew')
+      if (!active) {
+        const settlement = await restoreSetAsideExecution(tx, this.id)
+        afterCommit.push(() => emitSetAsideSettlement(this.id, settlement))
+        if (settlement.restored)
+          active = (await tx.select().from(executions).where(eq(executions.id, settlement.restored)))[0] ?? null
       }
 
       if (clientId && requestHash) {
@@ -2334,8 +2350,19 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       // A person's chat never joins a turn pickup holds for a parked stream: that turn is set aside,
       // unchanged, and the chat opens a turn of its own below. Answered replays returned above.
       const heldSetAside = personChat && active ? await setAsideHeldExecution(tx, this.id, active) : false
+      // Anything that is not a person's chat goes with a turn set aside for one, whether the chat turn
+      // is still running or the set-aside turn waits for a person's pending message to be answered: it
+      // runs when that turn does, never in a person's turn.
+      const [setAside] = personChat
+        ? []
+        : await tx
+            .select({ id: executions.id, status: executions.status, imageIds: executions.imageIds })
+            .from(executions)
+            .where(and(eq(executions.agentId, this.id), eq(executions.status, 'set-aside')))
+            .orderBy(asc(executions.startedAt), asc(executions.id))
+            .limit(1)
 
-      if (!active || heldSetAside) {
+      if ((!active || heldSetAside) && !setAside) {
         const execution = await this.queueExecutionInTransaction(
           tx,
           {
@@ -2354,7 +2381,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         return { success: true as const, status: execution.status, queued: false }
       }
 
-      if (authoritativeAgent.status === 'waiting-input') {
+      if (active && !setAside && authoritativeAgent.status === 'waiting-input') {
         const [superseded] = await tx
           .update(executions)
           .set({ status: 'completed', endedAt: databaseClockNow() })
@@ -2402,17 +2429,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         await Image.claimForTargetInTransaction(tx, imageIds, this, attachmentActorUserId ?? '', attachmentScope!)
       }
 
-      // While a person's chat runs its own turn, anything else sent to the agent goes with the turn set
-      // aside for it (services/work-streams/parked-crew.ts): it runs when that turn does, not in the chat.
-      const [setAside] = personChat
-        ? []
-        : await tx
-            .select({ id: executions.id, imageIds: executions.imageIds })
-            .from(executions)
-            .where(and(eq(executions.agentId, this.id), eq(executions.status, 'set-aside')))
-            .orderBy(asc(executions.startedAt), asc(executions.id))
-            .limit(1)
       const target = setAside ?? active
+      if (!target) throw new Error(`Agent ${this.id} has no turn to deliver to`)
 
       const persisted = await this.recordMessageInTransaction(tx, {
         role: 'human',
@@ -2424,6 +2442,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           deliveryMode,
         },
         pending: true,
+        fromPersonChat: personChat === true,
       })
       await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
       if (clientId) {
@@ -2460,11 +2479,11 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         // would make AfterCommitCallback async — which changes the emit's
         // timing relative to commit, the exact thing this hook exists to pin.
         void refreshAgentActivity(this.id)
-        if (active.status === 'queued') {
-          eventEmitter.emit('execution.queued', { executionId: active.id, agentId: this.id, status: 'queued' })
+        if (target.status === 'queued') {
+          eventEmitter.emit('execution.queued', { executionId: target.id, agentId: this.id, status: 'queued' })
         }
       })
-      return { success: true as const, status: active.status, queued: true }
+      return { success: true as const, status: target.status, queued: true }
     })
     for (const emit of afterCommit) await emit()
     if (this.status === 'dormant' && metadata?.wakeEligible !== false) {
@@ -2557,7 +2576,10 @@ export async function setAgentSelectedModel(agentId: string, spec: string): Prom
 }
 
 /** Column values for a message row, shared by the pooled and in-transaction inserts. */
-function messageInsertValues(agentId: string, input: CreateMessageInput) {
+/** A message row as the server writes it; `fromPersonChat` is never taken from a request. */
+type AgentMessageInput = CreateMessageInput & { fromPersonChat?: boolean }
+
+function messageInsertValues(agentId: string, input: AgentMessageInput) {
   const safe = {
     content: input.content,
     metadata: input.metadata ?? null,
@@ -2568,6 +2590,7 @@ function messageInsertValues(agentId: string, input: CreateMessageInput) {
     content: safe.content,
     metadata: safe.metadata,
     pending: input.pending ?? false,
+    fromPersonChat: input.fromPersonChat === true,
   }
 }
 

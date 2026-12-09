@@ -158,7 +158,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
   // Nothing automatic runs the agent of a parked work stream: only a turn a person started by chatting
   // with it. Everything else stays queued until admission releases it (services/work-streams/parked-crew.ts).
-  const { executionHeldByParkedStream } = await import('../work-streams/parked-crew')
+  const { executionHeldByParkedStream, markPersonChatTurnIfParked } = await import('../work-streams/parked-crew')
   if (await executionHeldByParkedStream(execution.id, execution.agentId)) return 'work-stream-parked'
   // The claim CAS also enforces this against the database clock. This fast
   // path avoids sandbox/admission work on every poll during the backoff.
@@ -321,6 +321,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
       workStreamParked = true
       return false
     }
+    await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
     const [agentLifecycle] = await tx
       .select({ status: agents.status, pendingDormancyAt: agents.pendingDormancyAt })
       .from(agents)
