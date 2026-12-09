@@ -13,6 +13,7 @@ import {
 import type { FarmLayout, RobotPlacement } from './types'
 import { iso } from './iso'
 import { at, makeAgent, makeAgentError, makeSquad, makeStream, makeWait, shuffled } from './testFixtures'
+import { SKINS } from '../skins'
 
 const NOW = at(60 * 24 * 10).getTime()
 
@@ -437,6 +438,95 @@ describe('farmer, sign, dock and bench', () => {
         const behind = [place(plot.i + 0.5, plot.j + 0.5, PLANT)]
         if (plot.tender) behind.push(place(plot.tender.i, plot.tender.j, ROBOT))
         for (const cover of covers) for (const thing of behind) expect(overlaps(cover, thing)).toBe(false)
+      }
+    }
+  })
+
+  it('stands a bulletin board across the gate from the sign, only in yards whose bulletin the viewer may read', () => {
+    const squads = ['a', 'b', 'c'].map((id) => makeSquad({ id, name: id.toUpperCase(), managerAgentId: null }))
+    const without = layoutFarm(farm({ squads }))
+    expect(without.yards.map((y) => y.board)).toEqual([null, null, null])
+    const { yards } = layoutFarm(farm({ squads, boards: new Set(['a', 'c', 'gone']) }))
+    expect(yards.map((y) => (y.board ? y.squad.id : null))).toEqual(['a', null, 'c'])
+    for (const yard of [yards[0]!, yards[2]!]) {
+      const gate = yard.i0 + yard.w / 2
+      expect(yard.board!.j).toBe(yard.sign.j)
+      expect(yard.sign.i).toBeLessThan(gate)
+      expect(yard.board!.i).toBeGreaterThan(gate + 1)
+    }
+    // Decor keeps off it like it does the sign.
+    const occupied = occupiedTiles(layoutFarm(farm({ squads, boards: new Set(['a']) })))
+    expect(occupied.has(tileKey(Math.floor(yards[0]!.board!.i), Math.floor(yards[0]!.board!.j)))).toBe(true)
+  })
+
+  it('keeps every bulletin board clear of signs, farmers, huts, stands, racks and the heaps, in every style', () => {
+    const counts = [2, 14, 5, 30, 1, 9, 20, 3, 7]
+    const squads = counts.map((_, s) =>
+      makeSquad({ id: `sq-${s}`, name: `A long squad name ${s}`, managerAgentId: `boss-${s}` })
+    )
+    const streams = counts.flatMap((n, s) =>
+      Array.from({ length: n }, (_, k) => makeStream({ id: `ws-${s}-${k}`, squadId: `sq-${s}` }))
+    )
+    const agents = counts.map((_, s) => makeAgent({ id: `boss-${s}`, squadId: `sq-${s}`, agentTypeId: 'manager' }))
+    const apps = squads.map((squad) => ({
+      id: `local:${squad.id}`,
+      squadId: squad.id,
+      name: 'Dev',
+      kind: 'local' as const,
+      where: 'Sandbox',
+      status: 'running',
+      url: '/api/app/x/',
+    }))
+    const layout = layoutFarm(farm({ squads, streams, agents, apps, boards: new Set(squads.map((s) => s.id)) }))
+    type Box = readonly [number, number, number, number]
+    const place = (i: number, j: number, [l, t, w, h]: Box) => {
+      const [x, y] = iso(i, j)
+      return { x0: x + l, y0: y + t, x1: x + l + w, y1: y + t + h }
+    }
+    const overlaps = (a: ReturnType<typeof place>, b: ReturnType<typeof place>) =>
+      a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+    for (const skin of SKINS) {
+      const { boxes } = skin
+      for (const yard of layout.yards) {
+        const board = place(yard.board!.i, yard.board!.j, boxes.board)
+        for (const heap of [layout.crates, layout.compost])
+          expect(overlaps(board, place(heap.i, heap.j, boxes.crates))).toBe(false)
+        for (const other of layout.yards) {
+          expect(overlaps(board, place(other.sign.i, other.sign.j, boxes.sign))).toBe(false)
+          expect(overlaps(board, place(other.dock.i, other.dock.j, boxes.hut))).toBe(false)
+          expect(overlaps(board, place(other.stand.i, other.stand.j, boxes.stand))).toBe(false)
+          expect(overlaps(board, place(other.rack!.i, other.rack!.j, boxes.rack))).toBe(false)
+          if (other.farmer) expect(overlaps(board, place(other.farmer.i, other.farmer.j, boxes.robot))).toBe(false)
+          if (other !== yard) expect(overlaps(board, place(other.board!.i, other.board!.j, boxes.board))).toBe(false)
+        }
+      }
+    }
+  })
+
+  it("keeps a yard's bulletin board from covering its own plants and the robots tending them", () => {
+    for (const n of [1, 2, 3, 4, 6, 9, 14, 30]) {
+      const sq = makeSquad({ id: `sq-${n}`, managerAgentId: `boss-${n}` })
+      const workers = Array.from({ length: n }, (_, k) =>
+        makeAgent({ id: `w-${n}-${k}`, squadId: sq.id, agentTypeId: 'worker', status: 'active' })
+      )
+      const streams = workers.map((w, k) =>
+        makeStream({ id: `ws-${n}-${k}`, squadId: sq.id, assigneeAgentId: w.id, agentIds: [w.id] })
+      )
+      const agents = [makeAgent({ id: `boss-${n}`, squadId: sq.id, agentTypeId: 'manager' }), ...workers]
+      const [yard] = layoutFarm(farm({ squads: [sq], streams, agents, boards: new Set([sq.id]) })).yards
+      type Box = readonly [number, number, number, number]
+      const place = (i: number, j: number, [l, t, w, h]: Box) => {
+        const [x, y] = iso(i, j)
+        return { x0: x + l, y0: y + t, x1: x + l + w, y1: y + t + h }
+      }
+      const overlaps = (a: ReturnType<typeof place>, b: ReturnType<typeof place>) =>
+        a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+      for (const { boxes } of SKINS) {
+        const board = place(yard!.board!.i, yard!.board!.j, boxes.board)
+        for (const plot of yard!.plots) {
+          expect(overlaps(board, place(plot.i + 0.5, plot.j + 0.5, boxes.plant))).toBe(false)
+          if (plot.tender) expect(overlaps(board, place(plot.tender.i, plot.tender.j, boxes.robot))).toBe(false)
+        }
       }
     }
   })

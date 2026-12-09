@@ -110,6 +110,12 @@ describe('saved view', () => {
     expect(readView(KEY, storage).chats).toEqual([log])
   })
 
+  it("reopens a squad's bulletin board card", () => {
+    const storage = memory()
+    writeView(KEY, { camera: null, selection: { kind: 'board', squadId: 'sq-1' }, chats: [] }, storage)
+    expect(readView(KEY, storage).selection).toEqual({ kind: 'board', squadId: 'sq-1' })
+  })
+
   it('keeps the demo farm apart from the real one', () => {
     expect(viewKey(true)).not.toBe(viewKey(false))
     expect(viewKey(false)).toStartWith('ficus-farm:')

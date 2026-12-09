@@ -23,11 +23,36 @@ export interface FarmSettings {
   look?: FarmLook
   /** They've been through the farm's welcome (pick a style, make your farmer). */
   welcomed?: boolean
+  /**
+   * When they last opened each squad's bulletin board (squad id to ISO time), so a board can show
+   * that someone's summary changed since. At most {@link FARM_BULLETIN_SEEN_MAX} squads.
+   */
+  bulletinSeen?: Record<string, string>
+}
+
+/** Squads a `bulletinSeen` map may hold; the farm keeps the most recently opened. */
+export const FARM_BULLETIN_SEEN_MAX = 40
+
+const BULLETIN_SQUAD_ID = /^[A-Za-z0-9_-]{1,64}$/
+
+/** A `bulletinSeen` map: squad ids to ISO times, no more than {@link FARM_BULLETIN_SEEN_MAX}. */
+export function isFarmBulletinSeen(value: unknown): value is Record<string, string> {
+  if (!isPlainObject(value)) return false
+  const entries = Object.entries(value)
+  if (entries.length > FARM_BULLETIN_SEEN_MAX) return false
+  return entries.every(
+    ([squadId, at]) =>
+      BULLETIN_SQUAD_ID.test(squadId) && typeof at === 'string' && at.length <= 32 && Number.isFinite(Date.parse(at))
+  )
 }
 
 export interface MyFarmPreferences {
   userId: string
   settings: FarmSettings
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
 export function isFarmStyle(value: unknown): value is FarmStyle {
@@ -41,10 +66,8 @@ const CHECKS: { [K in keyof Required<FarmSettings>]: (value: unknown) => value i
   multiplayer: (value): value is boolean => typeof value === 'boolean',
   look: isFarmLook,
   welcomed: (value): value is boolean => typeof value === 'boolean',
+  bulletinSeen: isFarmBulletinSeen,
 }
-
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value)
 
 /** A change to some settings: only known keys, each valid. Keys it doesn't name are left as they are. */
 export function validateFarmSettingsPatch(

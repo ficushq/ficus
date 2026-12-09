@@ -6,6 +6,7 @@ import type {
   WorkStreamActionData,
 } from '@ficus/shared'
 import type { FarmInput } from '../farm/layout'
+import { SAMPLE_BOARDS } from './sampleBulletins'
 import { at, makeAgent, makeAgentError, makeSquad, makeStream, makeWait } from '../farm/testFixtures'
 
 /**
@@ -188,6 +189,7 @@ export function sampleFarm(): FarmInput {
   return {
     squads,
     streams,
+    boards: SAMPLE_BOARDS,
     doneCount: 23,
     canceledCount: 2,
     agents,

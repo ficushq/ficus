@@ -8,6 +8,8 @@ export type Selection =
   | { kind: 'stand'; squadId: string }
   /** A squad's server rack: its apps to open. */
   | { kind: 'rack'; squadId: string }
+  /** A squad's bulletin board: what each person active in it is working on. */
+  | { kind: 'board'; squadId: string }
   | { kind: 'assistant' }
   /** The whole farm at a glance: every plot, what's growing, who's out there. */
   | { kind: 'overview' }
@@ -34,6 +36,8 @@ export function selectionKey(s: Selection | null): string | null {
       return `stand:${s.squadId}`
     case 'rack':
       return `rack:${s.squadId}`
+    case 'board':
+      return `board:${s.squadId}`
     case 'person':
       return `person:${s.userId}`
     default:

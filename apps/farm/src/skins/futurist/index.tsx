@@ -19,6 +19,7 @@ import {
   LineRobot,
   LineSeedShed,
   LineSign,
+  LineBoard,
   LineStand,
   LineYard,
 } from '../line/sprites'
@@ -33,6 +34,7 @@ export const futuristSkin: FarmSkin = {
   YardBack: LineYard,
   yardFront: () => [],
   Sign: LineSign,
+  Board: LineBoard,
   PlotGround: LinePlot,
   Plant: LinePlant,
   Badge: LineBadge,
@@ -57,6 +59,7 @@ export const futuristSkin: FarmSkin = {
     person: [-14, -44, 28, 48],
     plant: [-26, -44, 52, 56],
     sign: [-10, -36, 140, 42],
+    board: [-24, -46, 48, 66],
     hut: [-44, -48, 88, 64],
     rack: [-26, -60, 52, 80],
     stand: [-40, -50, 80, 66],

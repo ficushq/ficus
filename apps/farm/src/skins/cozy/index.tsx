@@ -16,7 +16,7 @@ import {
   CozyStand,
 } from './sprites/Buildings'
 import { CozyDecor } from './sprites/Decor'
-import { CozyGround, CozyPlot, CozySign, CozyYardBack, cozyYardFront } from './sprites/Ground'
+import { CozyBoard, CozyGround, CozyPlot, CozySign, CozyYardBack, cozyYardFront } from './sprites/Ground'
 import { CozyDefs } from './sprites/kit'
 import { CozyPerson } from './sprites/Person'
 import { cozyBadgeLift, CozyPlant } from './sprites/Plant'
@@ -37,6 +37,7 @@ export const cozySkin: FarmSkin = {
   YardBack: CozyYardBack,
   yardFront: cozyYardFront,
   Sign: CozySign,
+  Board: CozyBoard,
   PlotGround: CozyPlot,
   Plant: ({ plot }) => <CozyPlant kind={cropFor(plot.stream.id)} state={plot.state} />,
   Badge: CozyBadge,
@@ -72,6 +73,7 @@ export const cozySkin: FarmSkin = {
     person: [-20, -64, 40, 68],
     plant: [-30, -72, 60, 84],
     sign: [-96, -64, 192, 70],
+    board: [-35, -86, 70, 92],
     hut: [-58, -84, 116, 104],
     rack: [-30, -94, 60, 100],
     stand: [-56, -104, 112, 122],

@@ -165,6 +165,51 @@ export function CozySign({ name, flag }: { name: string; flag: boolean }) {
   )
 }
 
+/** Pinned notes on the cozy board: [x, y, width, height, tilt, paper]. */
+const COZY_NOTES: ReadonlyArray<readonly [number, number, number, number, number, string]> = [
+  [-21, -16, 15, 13, -6, '#fffdf6'],
+  [-3, -17, 13, 14, 5, '#ffe9a8'],
+  [12, -14, 10, 12, -4, '#fffdf6'],
+  [-13, -1, 16, 10, 3, '#cfe6ff'],
+  [7, 0, 13, 9, -4, '#ffd3c9'],
+]
+
+/** The squad's bulletin board across the gate from its sign: a soft corkboard on two legs, notes pinned on. */
+export function CozyBoard({ fresh }: { fresh: boolean }) {
+  return (
+    <g>
+      <Drop rx={28} ry={6} />
+      <rect x={-20} y={-28} width={6} height={28} rx={3} fill="#c9905a" />
+      <rect x={14} y={-28} width={6} height={28} rx={3} fill="#b57e4b" />
+      <g transform="translate(0 -46)">
+        <rect x={-30} y={-24} width={60} height={42} rx={10} fill="#d49a60" />
+        <rect x={-26} y={-20} width={52} height={34} rx={7} fill="#e8c08a" />
+        {COZY_NOTES.map(([x, y, w, h, tilt, paper], k) => (
+          <g key={k} transform={`rotate(${tilt} ${x + w / 2} ${y + h / 2})`}>
+            <rect x={x} y={y} width={w} height={h} rx={2} fill={paper} />
+            <path
+              d={`M${x + 2.5} ${y + 4.5} H${x + w - 2.5} M${x + 2.5} ${y + 7.5} H${x + w - 4}`}
+              stroke={TEXT}
+              strokeOpacity={0.45}
+              strokeWidth={1}
+              strokeLinecap="round"
+            />
+            <circle cx={x + w / 2} cy={y + 1.5} r={1.8} fill="#ff8f7a" />
+          </g>
+        ))}
+      </g>
+      {fresh && (
+        <g transform="translate(26 -74)">
+          <circle r={8} fill="#ff8f7a" stroke={rim('#ff8f7a')} strokeWidth={1.2} />
+          <text y={4} textAnchor="middle" fontFamily={FONT} fontWeight={700} fontSize={12} fill="#fff">
+            !
+          </text>
+        </g>
+      )}
+    </g>
+  )
+}
+
 /* ---- Farm beds ---- */
 
 const A = 0.12

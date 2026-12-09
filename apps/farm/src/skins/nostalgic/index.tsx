@@ -28,6 +28,7 @@ import {
   YardBack,
   yardFrontPieces,
   YardSign,
+  BulletinBoard,
 } from './sprites'
 
 /** The nostalgic farm: soil squares, crops, fences, cottage and robots in overalls. */
@@ -40,6 +41,7 @@ export const nostalgicSkin: FarmSkin = {
   YardBack,
   yardFront: yardFrontPieces,
   Sign: YardSign,
+  Board: BulletinBoard,
   PlotGround: ({ i, j, selected }) => (
     <>
       {selected && <PlotSelectionGround i={i} j={j} />}
@@ -89,6 +91,7 @@ export const nostalgicSkin: FarmSkin = {
     person: [-18, -64, 36, 68],
     plant: [-34, -78, 68, 92],
     sign: [-60, -72, 120, 78],
+    board: [-35, -88, 70, 94],
     hut: [-64, -96, 128, 118],
     rack: [-30, -84, 60, 90],
     stand: [-58, -100, 116, 118],

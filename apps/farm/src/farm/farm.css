@@ -1250,6 +1250,99 @@ a.g-pr-link:focus-visible {
   padding: 4px 12px;
 }
 
+/* A squad's bulletin board (cards/BulletinCard.tsx): a note pinned for each person active in the window. */
+.g-bulletin-windows {
+  margin: 4px 0 10px;
+}
+
+.g-bulletin-notes {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.g-bulletin-note {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: var(--g-border-thin) solid var(--g-outline);
+  border-radius: var(--g-radius-sm);
+  background: var(--g-card-alt);
+}
+
+.g-bulletin-who {
+  min-width: 0;
+}
+
+.g-bulletin-name {
+  margin: 0;
+  overflow: hidden;
+  font: 700 14px var(--g-font-body);
+  color: var(--g-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.g-bulletin-meta {
+  margin: 0;
+  color: var(--g-text-soft);
+  font: 400 12px var(--g-font-body);
+}
+
+.g-card-text.g-bulletin-summary {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.g-link.g-bulletin-toggle {
+  min-height: 0;
+  padding: 0;
+  font-size: 13px;
+  justify-self: start;
+}
+
+.g-bulletin-timeline {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.g-bulletin-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font: 400 13px var(--g-font-body);
+  color: var(--g-text);
+}
+
+.g-bulletin-row-at {
+  flex: none;
+  width: 56px;
+  color: var(--g-text-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.g-bulletin-row-what {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A stream title that wraps reads on from the row's text, not centred under it. */
+.g-bulletin-row-what .g-inline-link,
+.g-person-summary .g-inline-link {
+  text-align: left;
+}
+
+/* Someone's person card: their note from the board of the yard they're in. */
+.g-person-summary {
+  display: grid;
+  gap: 4px;
+  margin: 0 0 10px;
+}
+
 /*
  * Robot moods (moods.ts, MoodMark.tsx): a small mark beside the head in the
  * style's own ink, and for a few moods a gentle move of the whole robot.

@@ -18,6 +18,7 @@ import {
   BlueprintRobot,
   BlueprintSeedShed,
   BlueprintSign,
+  BlueprintBoard,
   BlueprintStand,
   BlueprintYard,
 } from '../blueprint/sprites'
@@ -33,6 +34,7 @@ export const sketchbookSkin: FarmSkin = {
   YardBack: inPencil(BlueprintYard),
   yardFront: () => [],
   Sign: inPencil(BlueprintSign),
+  Board: inPencil(BlueprintBoard),
   PlotGround: inPencil(BlueprintPlot),
   Plant: inPencil(BlueprintPlant),
   Badge: SketchbookBadge,

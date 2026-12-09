@@ -42,6 +42,8 @@ export interface FarmInput {
   now?: number
   /** Squads' openable apps (remote and local), for their server racks. */
   apps?: FarmApp[]
+  /** Squads whose People bulletin the viewer can read (squads:read): only their yards get a bulletin board. */
+  boards?: ReadonlySet<string>
 }
 
 /** Tile indices (inclusive) reserved for the farmhouse, seed shed and porch. */
@@ -58,6 +60,8 @@ export const GRID_ORIGIN = { i: 1, j: -4 } as const
 /** How far out in front of the yard a sign stands, and how far along from the gate's middle (tiles; left is -). */
 const SIGN_OUT = 1.9
 const SIGN_ASIDE = -1
+/** The bulletin board stands across the gate path from the sign, as far out, a little further along (tiles). */
+const BOARD_ASIDE = 1.8
 /** How far off a yard's near (bottom) corner its farmer stands, along both i and j (tiles). */
 const FARMER_OUT = 0.45
 /** Tiles of lane between neighbouring yards. */
@@ -113,6 +117,7 @@ export function occupiedTiles(layout: Omit<FarmLayout, 'decor' | 'bounds'>): Set
     const gate = Math.floor(yard.i0 + yard.w / 2)
     fill(gate - 2, gate + 1, yard.j0 + yard.h, yard.j0 + yard.h + 2)
     around(yard.sign.i, yard.sign.j, 0)
+    if (yard.board) around(yard.board.i, yard.board.j, 0)
     around(yard.dock.i, yard.dock.j, 1)
     around(yard.stand.i, yard.stand.j, 0)
     for (const robot of robotsOfYard(yard)) around(robot.i, robot.j, 0)
@@ -276,6 +281,9 @@ export function layoutFarm(input: FarmInput): FarmLayout {
     // near corner: where neither covers the plants and robots in the front row, nor the next row's huts and racks
     // (see layout.test.ts).
     const sign = { i: i0 + w / 2 + SIGN_ASIDE, j: j0 + h + SIGN_OUT }
+    // The squad's bulletin board (what each person is working on), across the gate path from the sign, for
+    // viewers who may read it; clear of the farmer, the sign and the next row (see layout.test.ts).
+    const board = input.boards?.has(squad.id) ? { i: i0 + w / 2 + BOARD_ASIDE, j: j0 + h + SIGN_OUT } : null
     let farmer: RobotPlacement | null = null
     if (manager && !isAsleep(manager)) {
       farmer = place(manager, 'manager', i0 + w + FARMER_OUT, j0 + h + FARMER_OUT)
@@ -361,7 +369,7 @@ export function layoutFarm(input: FarmInput): FarmLayout {
     const apps = appsBySquad.get(squad.id) ?? []
     const rack = apps.length ? { i: i0 - 0.8, j: j0 - 1, apps } : null
 
-    return { squad, i0, j0, w, h, plots, sign, farmer, dock, stand, rack, needsYou }
+    return { squad, i0, j0, w, h, plots, sign, board, farmer, dock, stand, rack, needsYou }
   })
 
   // The Assistant lives in the toolbar now, not on the farm; the porch stays empty.
@@ -402,6 +410,7 @@ export function layoutFarm(input: FarmInput): FarmLayout {
     include(yard.i0, yard.j0)
     include(yard.i0 + yard.w, yard.j0 + yard.h)
     include(yard.sign.i, yard.sign.j)
+    if (yard.board) include(yard.board.i, yard.board.j)
     include(yard.dock.i, yard.dock.j)
     include(yard.stand.i, yard.stand.j)
     if (yard.rack) include(yard.rack.i, yard.rack.j)

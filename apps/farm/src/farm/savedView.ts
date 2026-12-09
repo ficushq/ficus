@@ -40,6 +40,7 @@ const BY_ID: Record<string, 'streamId' | 'agentId' | 'squadId'> = {
   hut: 'squadId',
   stand: 'squadId',
   rack: 'squadId',
+  board: 'squadId',
 }
 const PLAIN = new Set(['assistant', 'overview', 'mailbox', 'farmhouse', 'seedShed', 'crates', 'compost'])
 

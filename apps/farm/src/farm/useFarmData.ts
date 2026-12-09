@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import type { Agent } from '@ficus/shared'
+import { DEFAULT_SQUAD_PEOPLE_WINDOW, type Agent } from '@ficus/shared'
 import { farmQueries } from '../api/queries'
 import type { FarmInput } from './layout'
 
@@ -23,6 +23,13 @@ export function useFarmData(): { input: FarmInput | null; error: unknown } {
     queries: (squads.data ?? []).map((squad) => farmQueries.squadApps(squad.id)),
   })
   const appsKey = squadApps.map((q) => q.dataUpdatedAt).join(',')
+  // Each squad's bulletin (the People tab's default window): a yard gets its bulletin board once it reads,
+  // never when the viewer may not (null). It never holds the farm up either.
+  const squadPeople = useQueries({
+    queries: (squads.data ?? []).map((squad) => farmQueries.squadPeople(squad.id, DEFAULT_SQUAD_PEOPLE_WINDOW)),
+  })
+  const boardsKey = squadPeople.map((q, k) => (q.data ? squads.data?.[k]?.id : '')).join(',')
+  const boards = useMemo(() => new Set(boardsKey.split(',').filter(Boolean)), [boardsKey])
 
   const input = useMemo<FarmInput | null>(() => {
     if (!squads.data || !streams.data || !agentsReady) return null
@@ -37,6 +44,7 @@ export function useFarmData(): { input: FarmInput | null; error: unknown } {
       assistantActivity: assistant.data,
       pendingActions: pending.data ?? [],
       apps: squadApps.flatMap((q) => q.data ?? []),
+      boards,
     }
     // squadAgents is a new array every render; its update stamps are the real dep.
   }, [
@@ -49,6 +57,7 @@ export function useFarmData(): { input: FarmInput | null; error: unknown } {
     agentsReady,
     agentsKey,
     appsKey,
+    boards,
   ])
 
   return { input, error: squads.error ?? streams.error ?? null }

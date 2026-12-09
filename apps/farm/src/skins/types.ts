@@ -64,6 +64,8 @@ export interface FarmSkin {
   /** The fences in front, as sortable pieces. */
   yardFront: (rect: YardRect) => FencePiece[]
   Sign: ComponentType<{ name: string; flag: boolean }>
+  /** A squad's bulletin board across the gate from its sign; `fresh` adds the small new-since-you-looked marker. */
+  Board: ComponentType<{ fresh: boolean }>
   /** A plant's own patch of ground, highlighted when selected. */
   PlotGround: ComponentType<{ i: number; j: number; selected: boolean }>
   Plant: ComponentType<{ plot: PlotLayout }>
@@ -93,6 +95,7 @@ export interface FarmSkin {
     person: HitBox
     plant: HitBox
     sign: HitBox
+    board: HitBox
     hut: HitBox
     stand: HitBox
     rack: HitBox

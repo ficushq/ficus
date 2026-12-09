@@ -1,5 +1,7 @@
+import { useQuery } from '@tanstack/react-query'
 import type { PresenceFocus } from '@ficus/shared'
-import { farmPersonInitials } from '@ficus/shared'
+import { DEFAULT_SQUAD_PEOPLE_WINDOW, farmPersonInitials } from '@ficus/shared'
+import { farmQueries } from '../../api/queries'
 import { ChatBubblesIcon } from '../../icons'
 import { useMultiplayer } from '../../multiplayer/MultiplayerProvider'
 import { agentLabel } from '../agentLabels'
@@ -40,6 +42,43 @@ function describe(
   }
 }
 
+/** The squad whose yard someone's focus puts them in (its sign, a plant, a robot of it), if any. */
+export function yardSquadOf(focus: PresenceFocus | null, env: ReturnType<typeof useFarmCard>): string | null {
+  if (!focus) return null
+  switch (focus.kind) {
+    case 'squad':
+      return focus.squadId
+    case 'workstream':
+      return findPlot(env.layout, focus.workstreamId)?.stream.squadId ?? null
+    case 'agent':
+      return env.agentsById.get(focus.agentId)?.squadId ?? null
+  }
+}
+
+/**
+ * Their note from the bulletin board of the yard they're in (the board's default window), when that yard has a
+ * board you can read and they have a summary there.
+ */
+function YardSummary({ userId, squadId }: { userId: string; squadId: string }) {
+  const env = useFarmCard()
+  const yard = env.layout.yards.find((y) => y.squad.id === squadId)
+  const bulletin = useQuery({
+    ...farmQueries.squadPeople(squadId, DEFAULT_SQUAD_PEOPLE_WINDOW),
+    enabled: !!yard?.board,
+  })
+  const summary = bulletin.data?.people.find((p) => p.userId === userId)?.summary
+  if (!yard?.board || !summary) return null
+  return (
+    <div className="g-person-summary">
+      <p className="g-bulletin-meta">On the {yard.squad.name} bulletin board</p>
+      <p className="g-card-text g-bulletin-summary">{summary.text}</p>
+      <button type="button" className="g-link g-bulletin-toggle" onClick={() => env.flyTo({ kind: 'board', squadId })}>
+        Open the board
+      </button>
+    </div>
+  )
+}
+
 /** Someone on the farm: what they're at (a link there), and ways to message or wave at them. */
 export function PersonCard({ userId }: { userId: string }) {
   const env = useFarmCard()
@@ -47,7 +86,9 @@ export function PersonCard({ userId }: { userId: string }) {
   const isMe = me?.userId === userId
   const person = people.find((p) => p.userId === userId)
   const name = isMe ? (me?.name ?? 'You') : (person?.name ?? 'Someone')
-  const doing = describe(isMe ? focus : (person?.focus ?? null), env)
+  const theirFocus = isMe ? focus : (person?.focus ?? null)
+  const doing = describe(theirFocus, env)
+  const yardSquadId = person || isMe ? yardSquadOf(theirFocus, env) : null
   return (
     <>
       <p className="g-eyebrow">{isMe ? 'You' : 'On the farm'}</p>
@@ -86,6 +127,7 @@ export function PersonCard({ userId }: { userId: string }) {
           'Just left the farm'
         )}
       </p>
+      {yardSquadId && <YardSummary userId={userId} squadId={yardSquadId} />}
       <div className="g-card-actions">
         {!isMe && canChat && (
           <button

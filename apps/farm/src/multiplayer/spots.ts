@@ -29,6 +29,7 @@ export function focusFor(selection: Selection | null, frontChat: ChatTarget | un
     case 'yard':
     case 'hut':
     case 'rack':
+    case 'board':
       return { kind: 'squad', squadId: selection.squadId }
     default:
       return null
