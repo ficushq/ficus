@@ -10,21 +10,35 @@ import {
   inbox,
   squads,
   workflowBindings,
+  workStreamReviewChanges,
   workStreams,
   workStreamWaits,
 } from '../../db'
+import * as dependencyEdges from '../work-streams/dependency-edges'
+import { flowWaitReference } from './wait-policy'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
 import * as githubApi from '../github/api-client'
 import * as githubConnection from '../integrations/github/resolve-connection'
 import { closeOpenWaits, listOpenWaits, listWaitHistory, openWait } from '../work-streams/waits'
-import { advanceFlow, attachFlow, dispatchFlow, deliverFlow, getFlow, isCurrentFlowMessage } from './execution'
+import {
+  advanceFlow,
+  attachFlow,
+  dispatchFlow,
+  deliverFlow,
+  finishFlow,
+  getFlow,
+  isCurrentFlowMessage,
+} from './execution'
 import { wakeDeliveryParticipantIfReady } from './delivery-readiness'
 import {
   finishMergedAfterHoldClosed,
   finishOnVerifiedMerge,
   observedDeliveryEnd,
   reconcileMergeFinishes,
+  resetMergeFinishHandlersForTest,
+  setMergeFinishClockForTest,
+  ESCALATE_AFTER,
   MERGE_SETTLED_NOTE,
 } from './merge-finish'
 
@@ -100,6 +114,8 @@ beforeEach(() => {
 afterEach(() => {
   account.mockRestore()
   api.mockRestore()
+  setMergeFinishClockForTest(undefined)
+  resetMergeFinishHandlersForTest()
 })
 
 async function advance(id: string, outcome: string) {
@@ -296,6 +312,35 @@ describe('open waits when the pull request merges', () => {
     )
   })
 
+  test('a crew review handoff or a typed decision for a person keeps it open', async () => {
+    for (const kind of ['review', 'decide'] as const) {
+      const id = await completionReady()
+      const agentId = await crewAgent(id)
+      await db.insert(workStreamWaits).values({
+        workStreamId: id,
+        type: kind === 'review' ? 'review' : 'manual',
+        createdBy: 'agent',
+        createdByAgentId: agentId,
+        actor: 'human',
+        completesOnApproval: false,
+        message: 'Pick the rollout date',
+        ...(kind === 'decide'
+          ? {
+              structured: {
+                request: { schemaVersion: 1, kind: 'decide', purpose: 'task-decision', actor: 'human' },
+                summary: { text: 'Pick the rollout date' },
+                version: 0,
+              } as never,
+            }
+          : {}),
+      })
+      expect(await finishOnVerifiedMerge(id)).toBe('held')
+      expect(api).not.toHaveBeenCalled()
+      expect((await WorkStream.mustFind(id)).status).toBe('active')
+      expect(await listOpenWaits(db, id)).toHaveLength(1)
+    }
+  })
+
   test("the manager's hold and an outside agent's question keep it open too", async () => {
     const id = await completionReady()
     await openWait(db, {
@@ -374,7 +419,194 @@ describe('when verification refuses', () => {
     expect(await mail(id)).toHaveLength(0)
     expect((await WorkStream.mustFind(id)).status).toBe('active')
     api.mockResolvedValue(pull('merged'))
+    await reconcileMergeFinishes([id], { ignoreBackoff: true })
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+  })
+
+  test('a code host that stays unreachable is asked with a growing backoff, and the owner is told once', async () => {
+    let now = 1_000_000
+    setMergeFinishClockForTest(() => now)
+    api.mockResolvedValue(null as never)
+    const id = await completionReady()
     await reconcileMergeFinishes([id])
+    expect(api).toHaveBeenCalledTimes(1)
+    // Within the backoff the reconciler asks nothing.
+    now += 10_000
+    await reconcileMergeFinishes([id])
+    expect(api).toHaveBeenCalledTimes(1)
+    // Past it, once more; the next wait is longer.
+    now += 6_000
+    await reconcileMergeFinishes([id])
+    expect(api).toHaveBeenCalledTimes(2)
+    now += 16_000
+    await reconcileMergeFinishes([id])
+    expect(api).toHaveBeenCalledTimes(2)
+    const unverified = async () =>
+      (await mail(id)).filter((row) => (row.metadata as { reason?: string }).reason === 'unverified')
+    expect(await unverified()).toHaveLength(0)
+    for (let attempt = 3; attempt <= ESCALATE_AFTER + 1; attempt++) {
+      now += 60 * 60_000
+      await reconcileMergeFinishes([id])
+    }
+    expect(api).toHaveBeenCalledTimes(ESCALATE_AFTER + 1)
+    const [notice, ...more] = await unverified()
+    expect(more).toHaveLength(0)
+    expect(notice!.recipientId).toBe(managerId)
+    expect(notice!.content).toContain('Could not verify delivery pull request')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    // A new event does not wait for the backoff, and a confirmed merge finishes.
+    api.mockResolvedValue(pull('merged'))
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+  })
+
+  test('a stale merge review on a pull request stream reaches the delivery participant', async () => {
+    const id = await completionReady()
+    const { wait } = await openWait(db, {
+      workStreamId: id,
+      type: 'manual',
+      resolutionHandler: 'workflow',
+      referenceId: flowWaitReference(id, 'delivery', 0),
+      message: 'Review the changes',
+    })
+    await closeOpenWaits(db, { waitId: wait.id }, 'approved', { allowStructured: true })
+    await db.insert(workStreamReviewChanges).values({
+      waitId: wait.id,
+      workStreamId: id,
+      status: 'ready',
+      approvedHeadCommit: 'b'.repeat(40),
+      approvedAt: new Date(),
+    })
+    expect(await finishOnVerifiedMerge(id)).toBe('refused')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const [refusal] = await mail(id)
+    expect(refusal!.content).toContain(`The approved review covers commit ${'b'.repeat(40)}`)
+  })
+
+  test('a merge review that was never approved reaches the delivery participant', async () => {
+    const id = await completionReady()
+    const { wait } = await openWait(db, {
+      workStreamId: id,
+      type: 'manual',
+      resolutionHandler: 'workflow',
+      referenceId: flowWaitReference(id, 'delivery', 0),
+      message: 'Review the changes',
+    })
+    // Closed without an approval, as when the review was cleared rather than decided.
+    await closeOpenWaits(db, { waitId: wait.id }, 'cleared', { allowStructured: true })
+    expect(await finishOnVerifiedMerge(id)).toBe('refused')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    expect((await mail(id))[0]!.content).toContain('a person must approve the changes')
+  })
+
+  test('another designated delivery pull request still open reaches the delivery participant', async () => {
+    const docsKey = 'github:example/docs:pull_request:7'
+    const id = await completionReady()
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 42 } },
+          tracked: [
+            { integration: 'github', repository: 'example/docs', kind: 'pull_request', number: 7, delivery: true },
+          ],
+          git: { branch: 'work/s', baseBranch: 'main' },
+          delivery: {
+            pullRequests: {
+              [primaryKey]: { state: 'merged', at: new Date().toISOString() },
+              [docsKey]: { state: 'merged', at: new Date().toISOString() },
+            },
+          },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    api.mockImplementation(((path: string) =>
+      Promise.resolve(path.includes('example/docs') ? pull('open') : pull('merged'))) as never)
+    expect(await finishOnVerifiedMerge(id)).toBe('refused')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    expect((await mail(id))[0]!.content).toContain('example/docs#7 must be merged before completion')
+  })
+
+  test('a stacked dependency still holding delivery is retried, and nobody is told', async () => {
+    const hold = spyOn(dependencyEdges, 'assertNoStackedDeliveryHold').mockRejectedValue(
+      new dependencyEdges.WorkStreamStackedDeliveryHoldError([])
+    )
+    try {
+      const id = await completionReady()
+      expect(await finishOnVerifiedMerge(id)).toBe('retry')
+      expect(await mail(id)).toHaveLength(0)
+      expect((await WorkStream.mustFind(id)).status).toBe('active')
+    } finally {
+      hold.mockRestore()
+    }
+  })
+})
+
+describe('streams the server leaves alone', () => {
+  test('done and canceled streams are not touched', async () => {
+    for (const status of ['done', 'canceled'] as const) {
+      const id = await completionReady()
+      await db.update(workStreams).set({ status }).where(eq(workStreams.id, id))
+      expect(await finishOnVerifiedMerge(id)).toBe('not-applicable')
+      await reconcileMergeFinishes([id])
+      expect((await WorkStream.mustFind(id)).status).toBe(status)
+    }
+    expect(api).not.toHaveBeenCalled()
+  })
+
+  test('two passes at once finish the stream once and refuse nothing', async () => {
+    const id = await completionReady()
+    const results = await Promise.all([finishOnVerifiedMerge(id), finishOnVerifiedMerge(id)])
+    expect(results).toContain('finished')
+    expect(results.filter((result) => result === 'refused')).toHaveLength(0)
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+    expect(await mail(id)).toHaveLength(0)
+  })
+
+  test('racing an agent finish completes the stream once and refuses nothing', async () => {
+    const id = await completionReady()
+    const run = (await getFlow(id))!
+    const [agent, server] = await Promise.allSettled([finishFlow(id, run.version, actor), finishOnVerifiedMerge(id)])
+    expect(agent.status === 'fulfilled' || server.status === 'fulfilled').toBe(true)
+    if (server.status === 'fulfilled') expect(server.value).not.toBe('refused')
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+    expect(await mail(id)).toHaveLength(0)
+    // A later pass finds nothing to do.
+    expect(await finishOnVerifiedMerge(id)).toBe('not-applicable')
+  })
+
+  test('a reopened stream is not finished on the pull request that delivered its earlier pass', async () => {
+    const id = await completionReady()
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    await (await WorkStream.mustFind(id)).reopen()
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+    expect((await getFlow(id))!.state.settledDeliveries).toEqual([expect.objectContaining({ key: primaryKey })])
+    // The follow-up pass runs to completion-ready again with the old pull request still bound and merged.
+    await advance(id, 'completed')
+    await advance(id, 'approved')
+    expect((await getFlow(id))!.state.status).toBe('completion-ready')
+    api.mockClear()
+    expect(await finishOnVerifiedMerge(id)).toBe('not-merged')
+    await reconcileMergeFinishes([id])
+    expect(await wakeDeliveryParticipantIfReady(id)).not.toBe('finished')
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    expect(api).not.toHaveBeenCalled()
+    // Delivered through a new pull request, the pass finishes on the server.
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          codeHost: { integration: 'github', repository: 'example/repo', changeRequest: { number: 43 } },
+          git: { branch: 'work/s', baseBranch: 'main' },
+          delivery: {
+            pullRequests: {
+              [primaryKey]: { state: 'merged', at: new Date().toISOString() },
+              'github:example/repo:pull_request:43': { state: 'merged', at: new Date().toISOString() },
+            },
+          },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
     expect((await WorkStream.mustFind(id)).status).toBe('done')
   })
 })
