@@ -8,7 +8,7 @@ import {
   type WorkStreamDependencyStackState,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { workStreams, type integrationOutputEvents } from '../../db/schema'
+import { workStreamFlowRuns, workStreams, type integrationOutputEvents } from '../../db/schema'
 import { deliveryPullRequestHead } from './delivery-pull-requests'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
@@ -468,13 +468,28 @@ async function sendStackNotice(
 }
 
 /**
+ * Admitted streams, and parked unpaused streams whose flow has started: a parked stream may be
+ * resting on its pull request, and only a notice brings it back (docs/wiki/workflows.md, "Dependencies
+ * and stacked work").
+ */
+const liveStackedStream = sql`(${workStreams.status} = 'active' OR (${workStreams.status} = 'queued' AND EXISTS (
+  SELECT 1 FROM work_stream_flow_runs AS stacked_run
+  WHERE stacked_run.work_stream_id = ${workStreams.id}
+    AND stacked_run.activated
+    AND stacked_run.attempt_agents <> '{}'::jsonb
+)))`
+
+/**
  * Send what is owed to live, unpaused stacked streams, once per event:
  * - the dependency's branch head changed since the stream was built on it
  * - the dependency merged
  * - the dependency was canceled (also when that was before the stream's stack
  *   decision, which is then `none`: the stream may already be working)
- * A paused or parked stream is skipped and hears it once it runs again;
- * done and canceled streams are never told. Nothing here pauses, parks or
+ * A parked stream whose flow has started hears a merge or a cancel at once: each changes its
+ * delivery hold and needs its agent, so the notice is an arrival that asks for capacity and admits
+ * it (a stream parked while it waits only for its pull request has no other way back). A new head
+ * is only a notice, so a parked stream hears it once it runs again. Paused streams and streams that
+ * never started are skipped and hear it once they run; done and canceled streams are never told. Nothing here pauses, parks or
  * blocks a stream. With no IDs, every live stacked stream is considered (the
  * reconciler's backstop): one read for the streams, one for their dependencies.
  */
@@ -485,7 +500,7 @@ export async function deliverStackNotices(streamIds?: string[]): Promise<void> {
     .from(workStreams)
     .where(
       and(
-        eq(workStreams.status, 'active'),
+        liveStackedStream,
         isNull(workStreams.pause),
         sql`${workStreams.dependencyEdges} <> '{}'::jsonb`,
         streamIds ? inArray(workStreams.id, streamIds) : undefined
@@ -547,6 +562,7 @@ export async function deliverStackNotices(streamIds?: string[]): Promise<void> {
             owner: false,
           })
         } else if (
+          stream.status === 'active' &&
           dependency.status !== 'done' &&
           dependency.status !== 'canceled' &&
           stack.observedHeadSha &&
@@ -574,7 +590,8 @@ async function notifyStack(
   notice: { subject: string; content: string; patch: Record<string, unknown>; owner: boolean }
 ): Promise<void> {
   const recipients = new Map<string, boolean>()
-  if (stream.assigneeAgentId) recipients.set(stream.assigneeAgentId, true)
+  const agentId = stream.assigneeAgentId ?? (await deliveryParticipant(stream.id))
+  if (agentId) recipients.set(agentId, true)
   if (notice.owner) {
     const { resolveWorkStreamRecipient } = await import('../squad/work-stream-notifications')
     const { WorkStream } = await import('../../entities/WorkStream')
@@ -587,6 +604,14 @@ async function notifyStack(
     await sendStackNotice(stream, recipientId, event, `${dependencyId}:${detail}`, { ...notice, steer })
   // Recorded only after every send: a crash in between re-sends into the same idempotency keys.
   await patchEdgeStack(db, stream.id, dependencyId, notice.patch)
+}
+
+/** At completion-ready no attempt runs, so the stream may have no assignee: its delivery participant is told. */
+async function deliveryParticipant(workStreamId: string): Promise<string | undefined> {
+  const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+  if (!run?.activated) return undefined
+  const { completionDeliveryOwner } = await import('../integrations/outputs/routing-audience')
+  return completionDeliveryOwner(run)?.agentId
 }
 
 /**
@@ -655,7 +680,7 @@ export async function deliverStackNoticesForDependency(dependencyId: string): Pr
     .where(
       and(
         sql`${workStreams.dependsOn} @> ARRAY[${dependencyId}]::uuid[]`,
-        eq(workStreams.status, 'active'),
+        liveStackedStream,
         sql`${workStreams.dependencyEdges} <> '{}'::jsonb`
       )
     )

@@ -14,6 +14,7 @@ import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { outputRecipients } from '../integrations/outputs/routing-audience'
 import { listOpenWaitsForStreams } from '../work-streams/waits'
+import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import {
   classifyDeliveryPresentation,
   deliveryCurrentHead,
@@ -338,7 +339,9 @@ async function mayWake(
   fallbackToManager = false
 ): Promise<string | undefined> {
   const { stream, run, managerId } = flow
-  if ((stream.status !== 'active' && stream.status !== 'queued') || stream.pause || !run.activated) return undefined
+  if (stream.pause || !run.activated) return undefined
+  if (stream.status !== 'active' && !(stream.status === 'queued' && restsOnPullRequest(run, stream.metadata)))
+    return undefined
   if (run.state.status !== 'completion-ready' || run.version !== version) return undefined
   if ((await listOpenWaitsForStreams([stream.id])).get(stream.id)?.length) return undefined
   return deliveryParticipant(run, stream, managerId) ?? (fallbackToManager ? (managerId ?? undefined) : undefined)

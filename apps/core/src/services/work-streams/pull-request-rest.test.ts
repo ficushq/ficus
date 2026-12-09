@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { and, eq, inArray, isNull } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { workflowPresetSchema, type WorkflowDefinition } from '@ficus/shared'
 import {
   agents,
@@ -22,6 +22,7 @@ import { finishOnVerifiedMerge } from '../workflows/merge-finish'
 import { promoteEligibleQueuedStreams, runSquadAdmissionMaintenance } from './admission'
 import { recordInboxArrival } from './arrivals'
 import { computeWorkStreamCapacity } from './capacity'
+import { deliverStackNoticesForDependency, reconcileStackedStreams, recordDependencyHead } from './dependency-stacking'
 
 /**
  * Parked streams phase 5 (docs/wiki/workflows.md, "Pause, park, and resume"): a completion-ready
@@ -351,6 +352,66 @@ describe('a stream parked while it waits for its pull request', () => {
       .where(eq(workStreams.id, id))
     expect(await finishOnVerifiedMerge(id)).toBe('finished')
     expect(await statusOf(id)).toBe('done')
+  })
+})
+
+describe('a stream stacked on another that parks while it waits for its pull request', () => {
+  /** Parked after the grace, built on `dependency`'s branch, which still holds its delivery. */
+  async function parkedOnStack() {
+    const [dependency] = await db
+      .insert(workStreams)
+      .values({ squadId, title: `${prefix} dependency`, status: 'active' })
+      .returning()
+    const id = await waitingForPullRequest()
+    await db
+      .update(workStreams)
+      .set({
+        dependsOn: [dependency!.id],
+        dependencyEdges: {
+          [dependency!.id]: {
+            condition: 'ready',
+            readyUnlockedAt: minutesAgo(60).toISOString(),
+            stack: { mode: 'stacked', decidedAt: minutesAgo(60).toISOString(), branch: 'work/dependency' },
+          },
+        },
+      })
+      .where(eq(workStreams.id, id))
+    await runSquadAdmissionMaintenance(squadId, { removeSandbox })
+    expect(await statusOf(id)).toBe('queued')
+    return { id, dependencyId: dependency!.id }
+  }
+
+  const notices = (id: string, event: string) =>
+    db
+      .select()
+      .from(inbox)
+      .where(and(sql`${inbox.metadata}->>'workStreamId' = ${id}`, sql`${inbox.metadata}->>'event' = ${event}`))
+
+  test('the dependency merging tells its delivery agent, which asks for capacity and admits it', async () => {
+    const { id, dependencyId } = await parkedOnStack()
+    await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, dependencyId))
+    await deliverStackNoticesForDependency(dependencyId)
+    const [notice] = await notices(id, 'dependency_merged')
+    expect(notice?.recipientId).toBe(await deliveryAgent(id))
+    expect(await capacityOf(id)).toMatchObject({ state: 'waiting_for_capacity', pendingCount: 1 })
+    await promoteEligibleQueuedStreams(squadId)
+    expect(await statusOf(id)).toBe('active')
+  })
+
+  test('the reconciler backstop sends the same notice once', async () => {
+    const { id, dependencyId } = await parkedOnStack()
+    await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, dependencyId))
+    await reconcileStackedStreams()
+    await reconcileStackedStreams()
+    expect(await notices(id, 'dependency_merged')).toHaveLength(1)
+  })
+
+  test('a new head on the dependency is only a notice: it waits for the stream to run again', async () => {
+    const { id, dependencyId } = await parkedOnStack()
+    await recordDependencyHead(dependencyId, 'b'.repeat(40))
+    await reconcileStackedStreams()
+    expect(await notices(id, 'dependency_head_changed')).toHaveLength(0)
+    expect(await statusOf(id)).toBe('queued')
   })
 })
 
