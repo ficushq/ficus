@@ -64,8 +64,7 @@ function PersonCard({ person, squadSlug }: { person: SquadPerson; squadSlug: str
       <div className="flex items-center gap-3">
         <span
           aria-hidden="true"
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-white"
-          style={{ backgroundColor: person.look?.shirtColor ?? 'var(--color-accent, #4a7c59)' }}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-selection text-sm font-semibold text-accent-light"
         >
           {squadPersonInitials(person.name)}
         </span>

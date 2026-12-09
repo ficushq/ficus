@@ -1,6 +1,6 @@
 # Squad People
 
-Each squad has a **People** tab (`/squads/<slug>/people`) with one card per person who was active in the squad in the selected window: their initials (tinted with their farm shirt colour when they chose a look), name, last active time, a short summary of what they are working on, count chips (chats, answers, reviews, started) and an expandable timeline of what they did. The window toggle offers **24h**, **7 days** and **30 days**, defaulting to 7 days; the timeline, chips and summary all follow it.
+Each squad has a **People** tab (`/squads/<slug>/people`) with one card per person who was active in the squad in the selected window: their initials, name, last active time, a short summary of what they are working on, count chips (chats, answers, reviews, started) and an expandable timeline of what they did. The window toggle offers **24h**, **7 days** and **30 days**, defaulting to 7 days; the timeline, chips and summary all follow it.
 
 Everything is per (squad, person). A person active in three squads has three separate views, and a squad's view never contains anything from another squad.
 
@@ -48,4 +48,4 @@ Something pending but not yet due sets one timer for when it will be. Squads wit
 
 ## API and access
 
-`GET /api/squads/:id/people?window=24h|7d|30d` returns `SquadPeopleResponse` (`packages/shared/src/squad-people.ts`). It needs only `squads:read` in that squad, through the same viewer check as Activity (disabled users, revoked tokens and archived squads are refused). Names are display names only, never emails. `squad.peopleUpdated` is delivered on the `squads:<id>` topic and is content-free: clients refetch.
+`GET /api/squads/:id/people?window=24h|7d|30d` returns `SquadPeopleResponse` (`packages/shared/src/squad-people.ts`), including each person's farm `look` for the farm to draw them. It needs only `squads:read` in that squad, through the same viewer check as Activity (disabled users, revoked tokens and archived squads are refused). Names are display names only, never emails. `squad.peopleUpdated` is delivered on the `squads:<id>` topic and is content-free: clients refetch.
