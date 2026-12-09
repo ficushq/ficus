@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm'
+import { resolveCodeHostReference } from '@ficus/shared'
 import { db, squads, workStreamFlowRuns, workStreams, type DbTx } from '../../db'
 import { changeRequestKey, settledDeliveryKeys } from '../workflows/delivery-passes'
 
@@ -39,16 +40,24 @@ export function changeRequestBindingMetadata(
  *
  * `replaceSettled` is the one exception: a bound pull request that the flow run records as settled
  * by an earlier pass (a reopened stream, delivery-passes.ts) is replaced, because it can never
- * deliver this pass. Checked under the lock, so a binding someone changed meanwhile is kept.
+ * deliver this pass. Checked under the lock, so a binding someone changed meanwhile is kept. The
+ * existing binding is read in either shape, so a legacy `github.pr` binding is protected (and
+ * replaced) exactly like a canonical one. Which pull request may replace it is the caller's
+ * policy (`mayReplaceSettled`).
+ *
+ * `admit` runs first in the transaction and can veto the write (event admission).
  */
 export async function recordChangeRequestBinding(
   streamId: string,
   reference: { integration: string; repository: string; connectionId?: string },
   chosen: { number: number; url?: string },
-  stillMatches?: (metadata: unknown) => boolean,
-  admit?: (tx: DbTx) => Promise<boolean>,
-  options: { replaceSettled?: boolean } = {}
+  options: {
+    stillMatches?: (metadata: unknown) => boolean
+    admit?: (tx: DbTx) => Promise<boolean>
+    replaceSettled?: boolean
+  } = {}
 ): Promise<boolean> {
+  const { stillMatches, admit } = options
   const changed = await db.transaction(async (tx) => {
     if (admit && !(await admit(tx))) return false
     // Global lock order: squad before work stream.
@@ -61,11 +70,16 @@ export async function recordChangeRequestBinding(
     const [locked] = await tx.select().from(workStreams).where(eq(workStreams.id, streamId)).for('update')
     if (!locked || ['done', 'canceled'].includes(locked.status)) return false
     const record = (locked.metadata as Record<string, unknown> | null) ?? {}
-    const codeHost = (record.codeHost ?? {}) as Record<string, unknown>
-    const existing = codeHost.changeRequest as { number?: number } | undefined
+    const bound = resolveCodeHostReference(locked.metadata)
+    const existing =
+      bound?.changeRequest ??
+      ((record.codeHost as Record<string, unknown> | undefined)?.changeRequest as { number?: number } | undefined)
     // Re-resolving what is already bound, or losing a race to a manual binding, changes nothing.
     if (existing?.number != null && existing.number === chosen.number) return true
-    if (existing?.number != null && !(options.replaceSettled && (await boundSettled(tx, streamId, codeHost, existing))))
+    if (
+      existing?.number != null &&
+      !(options.replaceSettled && bound && (await boundSettled(tx, streamId, locked.metadata, bound, existing.number)))
+    )
       return false
     if (stillMatches && !stillMatches(locked.metadata)) return false
     await tx
@@ -101,7 +115,6 @@ export async function changeRequestBranchWarning(
   squadId: string,
   registry?: import('../integrations/code-hosting/registry').CodeHostingRegistry
 ): Promise<string | undefined> {
-  const { resolveCodeHostReference } = await import('@ficus/shared')
   const previous = resolveCodeHostReference(before)
   const current = resolveCodeHostReference(after)
   if (!current?.changeRequest) return undefined
@@ -128,16 +141,14 @@ export async function changeRequestBranchWarning(
 async function boundSettled(
   tx: DbTx,
   streamId: string,
-  codeHost: Record<string, unknown>,
-  existing: { number?: number }
+  metadata: unknown,
+  reference: { integration: string; repository: string },
+  number: number
 ) {
-  if (typeof codeHost.integration !== 'string' || typeof codeHost.repository !== 'string' || existing.number == null)
-    return false
   const [run] = await tx
     .select({ state: workStreamFlowRuns.state })
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, streamId))
   if (!run) return false
-  const key = changeRequestKey({ integration: codeHost.integration, repository: codeHost.repository }, existing.number)
-  return settledDeliveryKeys(run.state).has(key)
+  return settledDeliveryKeys(run.state, metadata).has(changeRequestKey(reference, number))
 }

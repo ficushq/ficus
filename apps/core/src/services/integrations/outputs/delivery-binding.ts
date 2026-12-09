@@ -9,7 +9,7 @@ import {
 } from '@ficus/shared'
 import { db, workStreams, workStreamFlowRuns, type DbTx } from '../../../db'
 import { recordChangeRequestBinding } from '../../work-streams/change-request-binding'
-import { changeRequestKey, settledDeliveryKeys } from '../../workflows/delivery-passes'
+import { changeRequestKey, mayReplaceSettled, settledDeliveryKeys } from '../../workflows/delivery-passes'
 import { createLogger } from '../../../lib/infra/logger'
 import { integrationOutputRegistry } from './registry'
 
@@ -113,6 +113,7 @@ export async function planChangeRequestBinding(
       squadId: workStreams.squadId,
       metadata: workStreams.metadata,
       settled: sql<WorkflowRun['settledDeliveries'] | null>`${workStreamFlowRuns.state}->'settledDeliveries'`,
+      reopenedAt: sql<string | null>`${workStreamFlowRuns.state}->>'reopenedAt'`,
     })
     .from(workStreamFlowRuns)
     .innerJoin(workStreams, eq(workStreams.id, workStreamFlowRuns.workStreamId))
@@ -130,14 +131,16 @@ export async function planChangeRequestBinding(
   for (const row of rows) {
     const match = matchStreamBranch(row.metadata, head)
     if (match.kind === 'none' || !(await authorize(row.squadId))) continue
-    // A reopened stream still bound to the pull request an earlier pass settled moves to a new pull
-    // request from its branch; a settled pull request itself never binds again.
-    const settled = settledDeliveryKeys({ settledDeliveries: row.settled ?? undefined })
+    // A reopened stream still bound to the pull request an earlier pass settled moves to a pull
+    // request of its new pass from its branch (open, or merged and newer than the settled one); a
+    // settled pull request itself never binds again.
+    const settled = settledDeliveryKeys({ settledDeliveries: row.settled ?? undefined }, row.metadata)
     const rebind =
       match.kind === 'bound' &&
       match.number !== head.number &&
       settled.has(changeRequestKey(match.reference, match.number)) &&
-      !settled.has(changeRequestKey(match.reference, head.number))
+      !settled.has(changeRequestKey(match.reference, head.number)) &&
+      mayReplaceSettled({ reopenedAt: row.reopenedAt ?? undefined }, match.number, head)
     matches.push({ id: row.id, match, rebind })
   }
   const alreadyBound = matches.filter(({ match }) => match.kind === 'bound' && match.number === head.number)
@@ -170,19 +173,16 @@ export async function bindChangeRequestFromEvent(
 ): Promise<string[]> {
   const plan = await planChangeRequestBinding(integration, fact, authorize)
   if (!plan) return []
-  const bound = await recordChangeRequestBinding(
-    plan.workStreamId,
-    plan.reference,
-    plan.candidate,
-    (metadata) => {
+  const bound = await recordChangeRequestBinding(plan.workStreamId, plan.reference, plan.candidate, {
+    stillMatches: (metadata) => {
       const match = matchStreamBranch(metadata, plan.head)
       return plan.replaces === undefined
         ? match.kind === 'unbound'
         : match.kind === 'bound' && match.number === plan.replaces
     },
     admit,
-    { replaceSettled: plan.replaces !== undefined }
-  )
+    replaceSettled: plan.replaces !== undefined,
+  })
   if (bound)
     log.info(
       `Bound ${plan.head.repository}#${plan.head.number} to work stream ${plan.workStreamId} from branch '${plan.head.headBranch}'${

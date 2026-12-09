@@ -20,8 +20,10 @@ import { resolveReviewHead } from '../work-streams/review-changes'
 import {
   changeRequestKey,
   deliveredEarlierPass,
+  mayReplaceSettled,
   readStreamHead,
   recordSettledDelivery,
+  settledCandidate,
   settledDeliveryKeys,
 } from './delivery-passes'
 import { deliveryInstructionsForFlow, mergeReviewGuidance } from './completion-prompt'
@@ -97,6 +99,7 @@ import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
 import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
+import type { CodeHostingAdapter } from '../integrations/code-hosting/registry'
 import { recordDeliveryVerification } from '../work-streams/delivery-pull-requests'
 import { ChangeRequestCommitUnprovenError, verifyChangeRequestCommit } from './change-request-commit'
 import { recordChangeRequestBinding } from '../work-streams/change-request-binding'
@@ -1367,17 +1370,25 @@ export const FINISH_REFUSED = 'FINISH_REFUSED'
 /**
  * A reopened stream must not finish on the pull request that delivered an earlier pass
  * (delivery-passes.ts). The server never does: it leaves the decision to the delivery participant.
- * An agent may, when the pass changed nothing: the merged head is still the stream's branch head,
- * so the earlier merge already delivered all of the stream's work.
+ * An agent may, when the pass changed nothing: the stream's branch head is the merged head or is
+ * already contained in the base branch (a branch fast-forwarded to the base after the merge), so
+ * the base already holds all of the stream's work.
  */
 async function refuseEarlierPassDelivery(
   id: string,
   stream: { metadata: unknown; squadId: string },
   run: NonNullable<Awaited<ReturnType<typeof getFlow>>>,
   identity: Identity | undefined,
-  reference: CodeHostReference,
+  binding: { reference: CodeHostReference; adapter: CodeHostingAdapter },
   key: string,
-  change: { merged: boolean; headSha?: string; mergedAt?: string; closedAt?: string }
+  change: {
+    merged: boolean
+    closed?: boolean
+    headSha?: string
+    baseBranch: string
+    mergedAt?: string
+    closedAt?: string
+  }
 ) {
   if (!deliveredEarlierPass(run.state, key, change)) return
   // Found only by the live answer (nothing was settled at the reopen): recorded, so the binding can
@@ -1387,25 +1398,57 @@ async function refuseEarlierPassDelivery(
     state: 'merged',
     ...(change.headSha ? { headSha: change.headSha } : {}),
   })
+  const { reference } = binding
   const label = `${reference.repository}#${reference.changeRequest!.number}`
-  const head = identity ? await readStreamHead(id, stream) : undefined
-  if (head && change.headSha && head === change.headSha) return
+  const head = identity ? await passHead(id, stream, binding) : undefined
+  if (head && (head === change.headSha || (await headInBase(stream, binding, change.baseBranch, head)))) return
   throw new WorkflowError(
     [
       `Delivery pull request ${label} merged before this stream was reopened, so it delivered an earlier pass, not this one.`,
-      head && change.headSha
-        ? `It merged ${change.headSha}, but the stream's head is now ${head}.`
+      head
+        ? `It merged ${change.headSha ?? 'an unknown head'} into ${change.baseBranch}, but the stream's head is now ${head}, which ${change.baseBranch} does not contain.`
         : identity
-          ? "The stream's branch head could not be read in the squad runtime to compare it with the merged head."
+          ? "The stream's branch head could not be read, in the squad runtime or on the code host, to compare it with the base branch."
           : '',
       `Deliver this pass through a new pull request from the stream's branch: Ficus binds it when it is observed, or bind it with ficus workstream set-meta ${id} codeHost.changeRequest '{"number":N,"url":"<pr url>"}'.`,
-      `If this pass changed nothing, finish again yourself: finish accepts the earlier merge while its head is still the stream's branch head.`,
+      `If this pass changed nothing, finish again yourself: finish accepts the earlier merge while the stream's branch head is the merged head or is contained in the base branch.`,
     ]
       .filter(Boolean)
       .join(' '),
     409,
     FINISH_REFUSED
   )
+}
+
+/** The stream's branch head: read in the squad runtime, else the branch as the code host has it. */
+async function passHead(
+  id: string,
+  stream: { metadata: unknown; squadId: string },
+  { reference, adapter }: { reference: CodeHostReference; adapter: CodeHostingAdapter }
+) {
+  const local = await readStreamHead(id, stream)
+  if (local) return local
+  const git = (stream.metadata as { git?: { branch?: unknown } } | null)?.git
+  const branch = typeof git?.branch === 'string' ? git.branch.trim() : ''
+  if (!branch) return undefined
+  try {
+    return (await adapter.recoveryHead(reference, stream.squadId, { branch })) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function headInBase(
+  stream: { squadId: string },
+  { reference, adapter }: { reference: CodeHostReference; adapter: CodeHostingAdapter },
+  base: string,
+  head: string
+) {
+  try {
+    return await adapter.containsCommit(reference, stream.squadId, base, head)
+  } catch {
+    return false
+  }
 }
 
 export async function finishFlow(id: string, version: number, identity: Identity) {
@@ -1612,11 +1655,15 @@ async function verifyAndFinishFlow(
       // pull request the stream's branch carries (owner-namespace scoped, so forks never match)
       // and persist the answer. The manual bind remains an override, not a required step.
       // A bound pull request an earlier pass settled is resolved again the same way, among the pull
-      // requests that pass did not settle: a reopened stream delivers through a new one. Nothing new
-      // found keeps the old binding, which the earlier-pass check below then judges.
-      const settled = settledDeliveryKeys(run.state)
-      const rebind =
-        !!reference.changeRequest && settled.has(changeRequestKey(reference, reference.changeRequest.number))
+      // requests of this pass: not settled, and open or merged after the settled one
+      // (delivery-passes.ts). Nothing new found keeps the old binding, which the earlier-pass check
+      // below then judges.
+      const settled = settledDeliveryKeys(run.state, metadata)
+      const replaced =
+        reference.changeRequest && settled.has(changeRequestKey(reference, reference.changeRequest.number))
+          ? reference.changeRequest.number
+          : undefined
+      const rebind = replaced !== undefined
       if (!reference.changeRequest || rebind) {
         const branch = typeof metadata.git?.branch === 'string' ? metadata.git.branch.trim() : ''
         const candidates = branch ? await adapter.changeRequestsByHead(reference, stream.squadId, branch) : []
@@ -1628,14 +1675,18 @@ async function verifyAndFinishFlow(
               : undefined,
           repository: reference.repository,
           candidates:
-            candidates?.filter((candidate) => !settled.has(changeRequestKey(reference, candidate.number))) ?? null,
+            candidates?.filter(
+              (candidate) =>
+                !settledCandidate(run.state, changeRequestKey(reference, candidate.number), candidate) &&
+                (replaced === undefined ||
+                  candidate.number === replaced ||
+                  mayReplaceSettled(run.state, replaced, candidate))
+            ) ?? null,
         })
         if (resolution.status !== 'chosen' && !rebind)
           throw new WorkflowError(codeHostingRegistry.explainMissingChangeRequest(id, metadata, resolution))
         if (resolution.status === 'chosen') {
-          await recordChangeRequestBinding(id, reference, resolution.candidate, undefined, undefined, {
-            replaceSettled: rebind,
-          })
+          await recordChangeRequestBinding(id, reference, resolution.candidate, { replaceSettled: rebind })
           // Re-read so the finish permit hashes the stored metadata, exactly like merge evidence.
           stream = await WorkStream.mustFind(id)
           metadata = stream.metadata as Record<string, any>
@@ -1666,7 +1717,8 @@ async function verifyAndFinishFlow(
         ])
       if (!change.merged)
         throw new WorkflowError('The change request must be merged before completion', 409, FINISH_UNVERIFIED)
-      if (primaryKey) await refuseEarlierPassDelivery(id, stream, run, identity, reference, primaryKey, change)
+      if (primaryKey)
+        await refuseEarlierPassDelivery(id, stream, run, identity, { reference, adapter }, primaryKey, change)
       if (change.headSha && /^[a-f0-9]{40}$/.test(change.headSha)) deliveredHead = change.headSha
       if (metadata.git?.baseBranch && change.baseBranch !== metadata.git.baseBranch)
         throw new WorkflowError('Change request does not match this work stream branch', 409, FINISH_REFUSED)
@@ -2021,7 +2073,17 @@ export async function cancelFlow(tx: DbTx, id: string) {
 }
 
 export async function reopenFlow(tx: DbTx, id: string) {
-  const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id)).for('update')
+  const [locked] = await tx
+    .select({
+      run: workStreamFlowRuns,
+      // The database clock, like everything the reopen is compared with on Core's side; the host
+      // clock may drift from it (delivery-passes.ts).
+      now: sql<string>`to_char(clock_timestamp() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+    })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+    .for('update')
+  const run = locked?.run
   if (!run?.activated) return
   const state = reopenWorkflowRun(run.state)
   // A reopened stream delivers again, so an earlier merge approval no longer covers it.
@@ -2033,10 +2095,13 @@ export async function reopenFlow(tx: DbTx, id: string) {
   for (const [key, observed] of Object.entries(readDeliveryState(stream?.metadata).pullRequests))
     if (observed.state !== 'open')
       settled.set(key, { key, state: observed.state, ...(observed.headSha ? { headSha: observed.headSha } : {}) })
+    // A pull request an earlier pass closed and the code host has reopened since is not settled.
+    else if (settled.get(key)?.state === 'closed') settled.delete(key)
   if (settled.size) state.settledDeliveries = [...settled.values()]
+  else delete state.settledDeliveries
   // What the reopen could not see (a pull request merged after a cancel, never observed) is found
   // at finish: a merge before this time delivered an earlier pass (delivery-passes.ts).
-  state.reopenedAt = new Date().toISOString()
+  state.reopenedAt = locked!.now
   await tx
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })

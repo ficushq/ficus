@@ -335,8 +335,6 @@ describe('a completion-ready stream waiting only for its pull request', () => {
         id,
         { integration: 'github', repository: 'example/repo' },
         { number: 43 },
-        undefined,
-        undefined,
         { replaceSettled: true }
       )
     ).toBe(true)

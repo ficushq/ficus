@@ -1,5 +1,5 @@
 import { and, eq, sql } from 'drizzle-orm'
-import { primaryDeliveryPullRequest, trackedResourceKey, type WorkflowRun } from '@ficus/shared'
+import { primaryDeliveryPullRequest, readDeliveryState, trackedResourceKey, type WorkflowRun } from '@ficus/shared'
 import { workStreamFlowRuns, type DbTx, type db } from '../../db'
 import { readStreamGitTarget } from '../work-streams/review-changes-store'
 import { resolveReviewHead } from '../work-streams/review-changes'
@@ -13,12 +13,45 @@ import { squadRepositoryExec } from './local-merge'
  * earlier pass when the reopen recorded it as settled (`settledDeliveries`), or when the code host
  * says it merged or closed before the latest reopen (`reopenedAt`): a stream canceled with its pull
  * request open, merged anyway and then reopened has nothing settled at the reopen.
+ *
+ * A merged settlement is permanent. A closed one lasts only while the pull request stays closed:
+ * reopened on the code host (and perhaps merged since), it is the current pass's again.
  */
 
 type SettledDelivery = NonNullable<WorkflowRun['settledDeliveries']>[number]
+type DeliveryEnd = 'open' | 'merged' | 'closed'
 
-export function settledDeliveryKeys(state: Pick<WorkflowRun, 'settledDeliveries'>) {
-  return new Set((state.settledDeliveries ?? []).map((entry) => entry.key))
+/** Whether a settlement still holds, given what is now known about its pull request. */
+function stillSettled(entry: SettledDelivery, now: DeliveryEnd | undefined) {
+  return entry.state === 'merged' || now === undefined || now === 'closed'
+}
+
+/**
+ * The keys of the pull requests an earlier pass settled. With the stream metadata, a closed
+ * settlement whose pull request has since been observed open or merged no longer counts.
+ */
+export function settledDeliveryKeys(state: Pick<WorkflowRun, 'settledDeliveries'>, metadata?: unknown) {
+  const observed = metadata === undefined ? {} : readDeliveryState(metadata).pullRequests
+  return new Set(
+    (state.settledDeliveries ?? [])
+      .filter((entry) => stillSettled(entry, observed[entry.key]?.state))
+      .map((entry) => entry.key)
+  )
+}
+
+/** Whether a pull request the code host lists now is one an earlier pass settled. */
+export function settledCandidate(
+  state: Pick<WorkflowRun, 'settledDeliveries'>,
+  key: string,
+  candidate: { merged: boolean; state: string }
+) {
+  const entry = state.settledDeliveries?.find((settled) => settled.key === key)
+  return !!entry && stillSettled(entry, liveEnd(candidate))
+}
+
+function liveEnd(live: { merged: boolean; state?: string; closed?: boolean }): DeliveryEnd {
+  if (live.merged) return 'merged'
+  return live.state === 'open' || live.closed === false ? 'open' : 'closed'
 }
 
 /** The key of a pull request bound as `codeHost.changeRequest`, in the form delivery state uses. */
@@ -29,20 +62,39 @@ export function changeRequestKey(reference: { integration: string; repository: s
 /** The primary delivery pull request's key when an earlier pass settled it. */
 export function settledPrimaryKey(state: Pick<WorkflowRun, 'settledDeliveries'>, metadata: unknown) {
   const primary = primaryDeliveryPullRequest(metadata)
-  return primary && settledDeliveryKeys(state).has(primary.key) ? primary.key : undefined
+  return primary && settledDeliveryKeys(state, metadata).has(primary.key) ? primary.key : undefined
+}
+
+/**
+ * Whether a pull request from the stream's branch may replace the settled one it is bound to: one
+ * that is open, or one that merged and is newer than the settled one. An older merged pull request
+ * the stream never bound (a late review on it, say) is not this pass's delivery. A stream reopened
+ * before Core recorded `reopenedAt` cannot date a merge against its reopen, so it takes only an
+ * open one; a merged one stays for a person to bind.
+ */
+export function mayReplaceSettled(
+  state: Pick<WorkflowRun, 'reopenedAt'>,
+  replaced: number,
+  candidate: { number: number; merged: boolean; state: string }
+) {
+  if (!candidate.merged) return candidate.state === 'open'
+  return candidate.number > replaced && !!state.reopenedAt
 }
 
 /**
  * Whether the pull request under `key` delivered an earlier pass: settled at a reopen, or merged
  * (closed, when it did not merge) before the latest reopen according to the code host's live answer.
+ * The code host reports whole seconds, so the reopen is compared at that resolution too: a merge in
+ * the same second as the reopen counts as this pass's.
  */
 export function deliveredEarlierPass(
   state: Pick<WorkflowRun, 'settledDeliveries' | 'reopenedAt'>,
   key: string,
-  live?: { merged: boolean; mergedAt?: string; closedAt?: string }
+  live?: { merged: boolean; closed?: boolean; mergedAt?: string; closedAt?: string }
 ) {
-  if (settledDeliveryKeys(state).has(key)) return true
-  const reopenedAt = state.reopenedAt ? Date.parse(state.reopenedAt) : NaN
+  const entry = state.settledDeliveries?.find((settled) => settled.key === key)
+  if (entry && stillSettled(entry, live ? liveEnd(live) : undefined)) return true
+  const reopenedAt = state.reopenedAt ? Math.floor(Date.parse(state.reopenedAt) / 1000) * 1000 : NaN
   const endedAt = Date.parse((live?.merged ? live.mergedAt : live?.closedAt) ?? '')
   return Number.isFinite(reopenedAt) && Number.isFinite(endedAt) && endedAt < reopenedAt
 }
