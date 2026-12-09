@@ -46,7 +46,11 @@ function selectSquads<T extends { squadId: string }>(entries: T[], squadIds: str
 
 export const activityRouter = new Hono()
   .get('/presence', requireAuthenticatedIdentity, async (c) => {
-    const body: GlobalActivityPresence = await projectGlobalActivityPresence(c.get('identity') as Identity)
+    // `?steps=1`: each card also carries its flow's Progress list, for a client that would
+    // otherwise ask for every stream's brief.
+    const body: GlobalActivityPresence = await projectGlobalActivityPresence(c.get('identity') as Identity, {
+      steps: c.req.query('steps') === '1',
+    })
     return c.json(body)
   })
   // Counts for the Feed's "since your last visit" line: work settled without a person.
