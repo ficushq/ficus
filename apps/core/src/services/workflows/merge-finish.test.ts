@@ -32,7 +32,7 @@ import {
   MERGE_SETTLED_NOTE,
 } from './merge-finish'
 import { requestStructuredInput, resolveStructuredInput } from '../recovery/structured-input'
-import { answerAgentQuestion } from '../agents/questions'
+import { answerAgentQuestion, dismissAgentQuestion } from '../agents/questions'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 
 const prefix = `merge-finish-${randomUUID()}`
@@ -348,7 +348,7 @@ describe('a hold that closes finishes the merged stream at once', () => {
 
   /** The event handlers run after the call returns; no reconciler runs in these tests. */
   async function settlesDone(id: string) {
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 60; i++) {
       if ((await WorkStream.mustFind(id)).status === 'done') return true
       await Bun.sleep(50)
     }
@@ -417,6 +417,89 @@ describe('a hold that closes finishes the merged stream at once', () => {
     await answerAgentQuestion(question!.id, 'Go ahead', userId)
     expect(await settlesDone(id)).toBe(true)
   })
+
+  test("a person dismissing an outside agent's question", async () => {
+    const id = await completionReady()
+    const [question] = await db
+      .insert(agentQuestions)
+      .values({ agentId: managerId, squadId, questionData: { questions: [] } })
+      .returning()
+    await openWait(db, { workStreamId: id, type: 'question', referenceId: question!.id })
+    expect(await finishOnVerifiedMerge(id)).toBe('held')
+    await dismissAgentQuestion(question!.id, { dismissedBy: { type: 'user', userId } })
+    expect(await settlesDone(id)).toBe(true)
+  })
+
+  test('a person sending back their own review', async () => {
+    const id = await completionReady()
+    const { wait } = await openWait(db, {
+      workStreamId: id,
+      type: 'review',
+      createdBy: 'operator',
+      createdByUserId: userId,
+      message: 'One more look before this counts',
+    })
+    expect(await finishOnVerifiedMerge(id)).toBe('held')
+    await (await WorkStream.mustFind(id)).resolveWait(wait.id, { resolution: 'sent_back', note: 'Looked again' })
+    expect(await settlesDone(id)).toBe(true)
+  })
+
+  test('a dependency edge removed from the stream', async () => {
+    const dependency = await completionReady({ observed: 'open' })
+    const id = await completionReady()
+    await (await WorkStream.mustFind(id)).update({ dependsOn: [dependency] })
+    expect((await listOpenWaits(db, id)).map((wait) => wait.type)).toEqual(['dependency'])
+    expect(await finishOnVerifiedMerge(id)).toBe('held')
+    await (await WorkStream.mustFind(id)).update({ dependsOn: [] })
+    expect(await settlesDone(id)).toBe(true)
+  })
+
+  test('with two holds, the stream stays open until the second one closes', async () => {
+    const { id, wait } = await heldBy('person')
+    const { wait: second } = await openWait(db, {
+      workStreamId: id,
+      type: 'manual',
+      createdBy: 'manager',
+      createdByAgentId: managerId,
+      message: 'Wait for the window',
+    })
+    await (await WorkStream.mustFind(id)).resolveWait(wait.id, { resolution: 'cleared' })
+    await Bun.sleep(750)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+    await (await WorkStream.mustFind(id)).resolveWait(second.id, { resolution: 'cleared' })
+    expect(await settlesDone(id)).toBe(true)
+  })
+
+  test('a hold closing on a stream whose pull request has not merged finishes nothing', async () => {
+    const id = await completionReady({ observed: 'open' })
+    const { wait } = await openWait(db, {
+      workStreamId: id,
+      type: 'manual',
+      createdBy: 'operator',
+      createdByUserId: userId,
+    })
+    await (await WorkStream.mustFind(id)).resolveWait(wait.id, { resolution: 'cleared' })
+    await Bun.sleep(750)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    expect(api).not.toHaveBeenCalled()
+  })
+
+  test('a hold closing on a paused merged stream leaves it for a person', async () => {
+    const { id, wait } = await heldBy('person')
+    await db
+      .update(workStreams)
+      .set({
+        pause: { id: randomUUID(), pausedAt: new Date().toISOString(), reason: 'hold', parkAt: null, agentIds: [] },
+      })
+      .where(eq(workStreams.id, id))
+    api.mockClear()
+    await closeOpenWaits(db, { waitId: wait.id }, 'cleared')
+    eventEmitter.emit('workStream.updated', { workStreamId: id, squadId })
+    await Bun.sleep(750)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+    expect(api).not.toHaveBeenCalled()
+    await db.update(workStreams).set({ pause: null }).where(eq(workStreams.id, id))
+  })
 })
 
 describe('what a held merged stream presents', () => {
@@ -452,6 +535,37 @@ describe('what a held merged stream presents', () => {
       ])
     )
     expect(delivery?.explanation?.heldBy).toHaveLength(3)
+  })
+
+  test('a question re-scoped onto the stream names the agent that asked it, not the manager', async () => {
+    const id = await completionReady()
+    const [scout] = await db
+      .insert(agents)
+      .values({ squadId, agentTypeId, status: 'idle', metadata: { name: 'Scout' } })
+      .returning()
+    const [question] = await db
+      .insert(agentQuestions)
+      .values({ agentId: scout!.id, squadId, questionData: { questions: [] } })
+      .returning()
+    // The re-scope path records the wait as opened by the manager, with the asker's id.
+    const { wait } = await openWait(db, {
+      workStreamId: id,
+      type: 'question',
+      referenceId: question!.id,
+      createdBy: 'manager',
+      createdByAgentId: scout!.id,
+    })
+    expect((await loadDeliveryPresentations(db, [id])).get(id)?.explanation?.heldBy).toEqual([
+      { waitId: wait.id, by: 'agent', name: 'Scout' },
+    ])
+  })
+
+  test('a merged stream whose finish was already refused is not shown as held', async () => {
+    api.mockResolvedValue(pull('merged', { base: { ref: 'release' } }))
+    const id = await completionReady()
+    expect(await finishOnVerifiedMerge(id)).toBe('refused')
+    await openWait(db, { workStreamId: id, type: 'manual', createdBy: 'operator', createdByUserId: userId })
+    expect((await loadDeliveryPresentations(db, [id])).get(id)?.explanation?.heldBy).toBeUndefined()
   })
 
   test('a merged stream with no outside hold carries no holds', async () => {

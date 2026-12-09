@@ -126,11 +126,6 @@ export async function resolveStructuredInput(
     await notifyWorkStreamResponded(stream, 'manual', closed.resolutionNote ?? undefined, 'sent_back', actor.agentId)
   }
   eventEmitter.emit('workStream.updated', { workStreamId, squadId: stream.squadId })
-  // A merged stream this input held open finishes now, not on the next reconciler pass. Called
-  // directly rather than through `workStream.responded`, which would also send the crew an
-  // "unblocked" notice on top of the flow's own resolution message.
-  const { finishMergedAfterHoldClosed } = await import('../workflows/merge-finish')
-  await finishMergedAfterHoldClosed([workStreamId])
   const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
   await promoteEligibleQueuedStreams(stream.squadId)
   return closed

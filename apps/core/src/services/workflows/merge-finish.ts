@@ -182,17 +182,25 @@ export async function classifyMergeWaits(store: DbHandle, workStreamId: string, 
  */
 export async function mergeHoldsFor(
   store: DbHandle,
-  evidence: (Evidence & { id: string })[]
+  evidence: (Evidence & { id: string; version: number })[]
 ): Promise<Map<string, WorkStreamMergeHold[]>> {
   const result = new Map<string, WorkStreamMergeHold[]>()
   const merged = evidence.filter((entry) => observedDeliveryEnd(entry) === 'merged').map((entry) => entry.id)
   if (!merged.length) return result
-  const live = await store
-    .select({ id: workStreams.id, squadId: workStreams.squadId })
+  const rows = await store
+    .select({ id: workStreams.id, squadId: workStreams.squadId, version: workStreamFlowRuns.version })
     .from(workStreams)
+    .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workStreams.id))
     .where(
       and(inArray(workStreams.id, merged), inArray(workStreams.status, ['active', 'queued']), isNull(workStreams.pause))
     )
+  // The label promises a finish once the holds close, so it skips a stream whose flow moved since the
+  // evidence was read and one whose finish was already refused: closing its holds would not finish it.
+  const versions = new Map(evidence.map((entry) => [entry.id, entry.version]))
+  const live: typeof rows = []
+  for (const row of rows)
+    if (row.version === versions.get(row.id) && !(await refusalAlreadySent(await mergeRefusalKey(row.id, row.version))))
+      live.push(row)
   if (!live.length) return result
   const waits = await listOpenWaitsForStreams(
     live.map((row) => row.id),
@@ -259,8 +267,12 @@ export async function mergeHoldsFor(
         const waitId = wait.id
         if (wait.type === 'dependency')
           return named({ waitId, by: 'dependency' }, wait.referenceId ? dependencyRef.get(wait.referenceId) : undefined)
-        const agentId =
-          wait.type === 'question' && wait.referenceId ? askers.get(wait.referenceId) : wait.createdByAgentId
+        // A question is held by whoever asked it. The re-scope path records its wait as opened by the
+        // manager, so the asker is read before `createdBy`.
+        const asker = wait.type === 'question' && wait.referenceId ? askers.get(wait.referenceId) : undefined
+        if (asker)
+          return managers.has(asker) ? { waitId, by: 'manager' } : named({ waitId, by: 'agent' }, agentName.get(asker))
+        const agentId = wait.createdByAgentId
         if (wait.createdByUserId) return named({ waitId, by: 'person' }, personName.get(wait.createdByUserId))
         if (wait.createdBy === 'manager' || (agentId && managers.has(agentId))) return { waitId, by: 'manager' }
         if (agentId) return named({ waitId, by: 'agent' }, agentName.get(agentId))
@@ -604,13 +616,42 @@ export async function reconcileMergeFinishes(ids?: string[]) {
   }
 }
 
-/** After a hold closed or a dependency finished: try the affected streams at once. */
-export async function finishMergedAfterHoldClosed(workStreamIds: string[]) {
+/** Streams with a finish attempt running in this process, and whether another was asked for meanwhile. */
+const inFlight = new Map<string, { again: boolean; done: Promise<void> }>()
+
+async function finishOnce(workStreamId: string) {
   try {
-    await reconcileMergeFinishes(workStreamIds)
+    await reconcileMergeFinishes([workStreamId])
   } catch (error) {
     log.warn('Server merge finish after a hold closed failed', error)
   }
+}
+
+/**
+ * After a hold closed or a dependency finished: try the affected streams at once. Triggers arrive in
+ * bursts (a closed wait emits several events), so one attempt runs per stream at a time, and a trigger
+ * that lands during it earns exactly one more attempt afterwards.
+ */
+export async function finishMergedAfterHoldClosed(workStreamIds: string[]) {
+  await Promise.all(
+    [...new Set(workStreamIds)].map(async (id) => {
+      const running = inFlight.get(id)
+      if (running) {
+        running.again = true
+        return running.done
+      }
+      const entry = { again: false, done: Promise.resolve() }
+      entry.done = (async () => {
+        do {
+          entry.again = false
+          await finishOnce(id)
+        } while (entry.again)
+        inFlight.delete(id)
+      })()
+      inFlight.set(id, entry)
+      return entry.done
+    })
+  )
 }
 
 /** Streams that wait on a finished stream through a dependency edge. */
@@ -634,15 +675,19 @@ async function questionStreamIds(questionId: string) {
 }
 
 /**
- * Wire the event triggers: a manual wait or review resolved (`workStream.responded`), a question
- * answered or dismissed, and a dependency finishing. A decided input request calls
- * {@link finishMergedAfterHoldClosed} itself (`resolveStructuredInput`).
+ * Wire the event triggers. Every path that closes a wait on a stream announces it with
+ * `workStream.updated` after its transaction commits (a manual wait, review or typed input resolved,
+ * a question answered, dismissed or re-scoped, a dependency edge removed or satisfied by an edit, a
+ * reopen), so that is the main trigger; it costs one indexed read for a stream that is not
+ * completion-ready. Questions closed without a stream update (an asker that terminated) arrive as
+ * question events. A dependency finishing or being canceled tries the streams that depend on it, and
+ * admission tries a stream whose `ready` dependency it just unlocked.
  */
 let initialized = false
 export function initMergeFinishHandlers() {
   if (initialized) return
   initialized = true
-  eventEmitter.on('workStream.responded', ({ workStreamId }) => finishMergedAfterHoldClosed([workStreamId]))
+  eventEmitter.on('workStream.updated', ({ workStreamId }) => finishMergedAfterHoldClosed([workStreamId]))
   for (const event of ['agent-question.answered', 'agent-question.dismissed'] as const)
     eventEmitter.on(event, async ({ questionId }) => {
       try {
@@ -651,9 +696,14 @@ export function initMergeFinishHandlers() {
         log.warn('Server merge finish after a question closed failed', error)
       }
     })
-  eventEmitter.on('workStream.done', async ({ workStreamId }) =>
-    finishMergedAfterHoldClosed(await dependentStreamIds(workStreamId))
-  )
+  for (const event of ['workStream.done', 'workStream.canceled'] as const)
+    eventEmitter.on(event, async ({ workStreamId }) => {
+      try {
+        await finishMergedAfterHoldClosed(await dependentStreamIds(workStreamId))
+      } catch (error) {
+        log.warn('Server merge finish after a dependency settled failed', error)
+      }
+    })
 }
 
 export function resetMergeFinishHandlersForTest() {
