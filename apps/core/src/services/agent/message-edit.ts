@@ -22,6 +22,7 @@ import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
+import { heldForParkedStreamSql } from '../work-streams/parked-crew'
 import { maintenanceStore } from '../maintenance/store'
 import { InvalidAttachmentError, resolveAttachmentScope, type AttachmentScope } from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
@@ -31,6 +32,14 @@ import { hasQueuedInputBefore, isHeldBackOpening, receiptDisposition } from '../
 import { sessionDeliveryStreamGroup } from './pending-delivery'
 
 const log = createLogger('message-edit')
+
+/**
+ * A turn pickup holds for a parked stream does not count as other work: a person's edit opens its own
+ * turn and sets the held one aside (services/work-streams/parked-crew.ts).
+ */
+function notHeldForParkedStream() {
+  return sql`NOT ${heldForParkedStreamSql()}`
+}
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 type DbExecutor = typeof db | DbTransaction
@@ -256,7 +265,8 @@ async function checkEditable(executor: DbExecutor, agentId: string, row: Message
       and(
         eq(executions.agentId, agentId),
         inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
-        ne(executions.id, executionId)
+        ne(executions.id, executionId),
+        notHeldForParkedStream()
       )
     )
     .limit(1)
@@ -342,7 +352,13 @@ async function checkStoppedBeforeDelivery(executor: DbExecutor, agentId: string,
   const [otherTurn] = await executor
     .select({ id: executions.id })
     .from(executions)
-    .where(and(eq(executions.agentId, agentId), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
+    .where(
+      and(
+        eq(executions.agentId, agentId),
+        inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
+        notHeldForParkedStream()
+      )
+    )
     .limit(1)
   if (otherTurn)
     throw new MessageEditError(
@@ -621,10 +637,17 @@ export async function editLatestMessage(
       if ((row.metadata as MessageMetadata | null)?.editInProgress?.token !== token)
         throw new MessageEditError('edit_in_progress', 'This message is already being edited. Try again in a moment.')
       const target = await checkEditable(tx, agent.id, row, input.userId)
+      // A turn pickup holds for a parked stream is not the person's: the edit's turn sets it aside.
       const [active] = await tx
         .select({ id: executions.id })
         .from(executions)
-        .where(and(eq(executions.agentId, agent.id), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
+        .where(
+          and(
+            eq(executions.agentId, agent.id),
+            inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
+            notHeldForParkedStream()
+          )
+        )
         .limit(1)
       if (active) throw new MessageEditError('agent_busy', 'The agent started another turn, so the edit was not saved.')
 

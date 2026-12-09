@@ -26,6 +26,7 @@ export const executionStatusSchema = z.enum([
   'stopped',
   'completed',
   'failed',
+  'set-aside',
 ])
 
 export const spawnSquadAgentSchema = z.object({

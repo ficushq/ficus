@@ -65,7 +65,7 @@ import {
 } from '../../services/execution/session-state'
 import { EXTENSIONS_DIR } from '../../lib/paths'
 import { materializeSandboxSkills, materializeSkills } from '../../services/agent/skill-materializer'
-import { Agent } from '../Agent'
+import { Agent, AgentAlreadyActiveError } from '../Agent'
 import { AgentSession } from '../AgentSession'
 import { Skill } from '../Skill'
 import { createCodingTools, isHostRuntime } from '../../services/sandbox'
@@ -1428,8 +1428,14 @@ export abstract class AgentRunner {
       // complete() is transitionTo({kind:'completed', usage}), whose default
       // agent disposition ({status:'idle'}) is exactly what this branch needs.
       await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
-      // Queue new execution with the hook's message
-      await this.agent.queueExecution({ message: hookResult.message })
+      // Queue new execution with the hook's message. A turn set aside for this one (a person's chat on
+      // a parked stream) may be active again now; the message then goes to it as any send would.
+      try {
+        await this.agent.queueExecution({ message: hookResult.message })
+      } catch (error) {
+        if (!(error instanceof AgentAlreadyActiveError)) throw error
+        await this.agent.sendMessage(hookResult.message)
+      }
     } else {
       // Normal completion — agent becomes idle
       await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
@@ -1444,6 +1450,8 @@ export abstract class AgentRunner {
   }
 
   private async requeueIfPendingMessagesRemain(sessionUsage: SessionUsage): Promise<boolean> {
+    // Rows bound to a turn set aside for this one (a person's chat on a parked stream) wait for that
+    // turn and are not listed here.
     const stranded = await this.agent.listPendingHumanMessages()
     if (stranded.length === 0) return false
 
@@ -1468,7 +1476,13 @@ export abstract class AgentRunner {
     // complete() is transitionTo({kind:'completed', usage}); its default agent
     // disposition ({status:'idle'}) is exactly what this path needs.
     await this.execution.complete(sessionUsage, this.admissionLease ?? undefined)
-    await this.agent.queueExecution({})
+    try {
+      await this.agent.queueExecution({})
+    } catch (error) {
+      // A turn set aside for this one (a person's chat on a parked stream) is active again now and
+      // takes the rows in when it runs.
+      if (!(error instanceof AgentAlreadyActiveError)) throw error
+    }
     return true
   }
 

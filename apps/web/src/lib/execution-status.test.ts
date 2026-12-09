@@ -11,6 +11,7 @@ const cases: Array<[ExecutionStatus, string, string]> = [
   ['stopped', 'neutral', 'text-status-neutral-fg'],
   ['completed', 'success', 'text-status-success-fg'],
   ['failed', 'danger', 'text-status-danger-fg'],
+  ['set-aside', 'queue', 'text-status-queue-fg'],
 ]
 
 describe('execution status presentation', () => {

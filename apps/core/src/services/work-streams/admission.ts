@@ -890,8 +890,11 @@ export async function runAdmissionReconcilerOnce(): Promise<void> {
   const { settleArrivalsAndAnnounce } = await import('./arrivals')
   await settleArrivalsAndAnnounce()
   // Nothing automatic runs a parked agent: check it, and raise an alert naming any turn that broke it.
-  const { checkParkedExecutionInvariant } = await import('./parked-crew')
+  const { checkParkedExecutionInvariant, restoreStrandedSetAsideExecutions } = await import('./parked-crew')
   await checkParkedExecutionInvariant()
+  // A turn set aside for a person's chat goes back to the queue when the chat turn ends; this puts back
+  // any whose chat turn ended some other way (orphan settlement, startup recovery).
+  await restoreStrandedSetAsideExecutions()
   try {
     const { reconcileStackedStreams } = await import('./dependency-stacking')
     await reconcileStackedStreams()

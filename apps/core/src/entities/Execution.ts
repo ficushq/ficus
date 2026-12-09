@@ -544,10 +544,13 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     const IDEMPOTENT_SUCCESS = Symbol('idempotent-success')
 
     let result: ExecutionRow | typeof GUARD_REFUSED | typeof IDEMPOTENT_SUCCESS | null
+    // A turn set aside for a person's chat that goes back to the queue as this turn ends.
+    const restoredSetAside: { id: string | null } = { id: null }
     try {
       result = await this.retryTransitionOnDeadlock(outcome.kind, () =>
         db.transaction(async (tx): Promise<ExecutionRow | typeof GUARD_REFUSED | typeof IDEMPOTENT_SUCCESS | null> => {
           let row: ExecutionRow | undefined
+          restoredSetAside.id = null
           const settlesAdmission =
             outcome.kind === 'requeued' ||
             ['completed', 'failed', 'stopped', 'force-stopped', 'superseded'].includes(outcome.kind)
@@ -964,6 +967,10 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
                   inArray(sandboxProvisionRecoveries.status, ['waiting', 'leased'])
                 )
               )
+            // In the same transaction as this turn ends (under the agent queue lock taken above), so the
+            // agent is never left with neither turn active (services/work-streams/parked-crew.ts).
+            const { restoreSetAsideExecution } = await import('../services/work-streams/parked-crew')
+            restoredSetAside.id = await restoreSetAsideExecution(tx, row?.agentId ?? this.agentId)
           }
 
           if (disposition) {
@@ -1003,6 +1010,12 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     Object.assign(this, result)
 
     const payload = { executionId: this.id, agentId: this.agentId, status: this.status }
+    if (restoredSetAside.id)
+      eventEmitter.emit('execution.queued', {
+        executionId: restoredSetAside.id,
+        agentId: this.agentId,
+        status: 'queued',
+      })
 
     if (outcome.kind === 'started') {
       eventEmitter.emit('execution.started', payload)

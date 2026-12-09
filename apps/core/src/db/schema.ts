@@ -99,6 +99,9 @@ export const executionStatusEnum = pgEnum('execution_status', [
   'stopped',
   'completed',
   'failed',
+  // Neither active nor ended: a turn held for a parked work stream while a person's chat runs its own
+  // turn. It goes back to 'queued' when that chat turn ends (services/work-streams/parked-crew.ts).
+  'set-aside',
 ])
 
 /**
