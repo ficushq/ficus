@@ -150,7 +150,8 @@ export async function heldEventReachesSomeone(
   managerId: string | null
 ): Promise<boolean> {
   for (const target of outputRecipients(run, stream, subscription, managerId ?? undefined)) {
-    // A terminated agent will never receive it; it must not ask for capacity on its behalf.
+    // The delivery pass skips these, so they cannot be who the event reaches: counting one would admit
+    // the stream for an event that is then never delivered, and do it again after every idle park.
     const [agent] = await store.select({ status: agents.status }).from(agents).where(eq(agents.id, target.agentId))
     if (!agent || ['terminated', 'terminating'].includes(agent.status)) continue
     if (!(await recipientBlocked(store, stream, run, subscription, target.agentId))) return true

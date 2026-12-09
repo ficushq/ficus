@@ -404,16 +404,32 @@ export async function lockFlowInboxDelivery(store: DbTx, agentId: string, messag
     }
   }
   const targets = await flowInboxTargets(store, messageIds)
+  // The stream the recipient is bound to by its flow, for the delivery rule below.
+  const [binding] = validIds.length
+    ? await store
+        .select({ workStreamId: workflowBindings.workStreamId })
+        .from(workflowBindings)
+        .where(eq(workflowBindings.agentId, agentId))
+    : []
   const ids = [
     ...new Set([
       ...targets.map((target) => target.workStreamId),
       ...integrationMessages
         .map((row) => String(row.metadata?.workStreamId))
         .filter((id) => z.uuid().safeParse(id).success),
+      ...(binding ? [binding.workStreamId] : []),
     ]),
   ].sort()
   for (const id of ids)
     await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
+  // The single delivery rule, before any per-source check: mail for an agent bound to a parked started
+  // flow is not accepted yet. It stays pending, is never superseded, and reaches the agent in the
+  // admission batch. A person chatting directly carries no inbox rows, so chat is not affected.
+  if (binding) {
+    const { parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } = await import('./parked-crew')
+    const parked = await parkedFlowStreamForAgent(agentId, store)
+    if (parked) throw new WorkStreamParkedDeliveryError(parked)
+  }
   if (integrationMessages.length) {
     const { isCurrentIntegrationDelivery, isCurrentIntegrationNotification } =
       await import('../integrations/outputs/runtime')

@@ -1,0 +1,1 @@
+ALTER TABLE "executions" ADD COLUMN "started_by_person_chat" boolean DEFAULT false NOT NULL;

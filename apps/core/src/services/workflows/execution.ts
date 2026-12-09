@@ -1,4 +1,5 @@
 import { loadReviewContexts } from './review-context'
+import { z } from 'zod'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
 import {
   currentMergeApproval,
@@ -154,11 +155,22 @@ export function mayDecideFlowGate(
   return mayDecideWorkflowGate(identity, canReview, stream.assignedReviewerIds, step, fallback)
 }
 
-/** A paused stream takes no handoffs (only revisions), and a finished one takes nothing. */
-/** Agent guidance: an agent step of parked work cannot advance until admission gives the stream a slot. */
-export const PARKED_AGENT_STEP_REFUSAL =
-  'This work stream is waiting for a slot, so its active step cannot advance yet. There is nothing to resume: keep your result and end your turn. Ficus wakes you on this step when the stream is admitted.'
+/**
+ * Agent guidance: an agent recorded its step result while its stream is parked (design section 6).
+ * Returned with the accepted result; nothing further is dispatched until admission.
+ */
+export const PARKED_AGENT_RESULT_RECORDED =
+  'Your result is recorded. This work stream is waiting for capacity, so the next step starts when it is admitted; nothing more is assigned to you now. Do not continue the work stream: answer the person you are talking with if there is one, then end your turn.'
 
+/** Parked work: only the agent running an agent step, or a person, may record that step's result. */
+export const PARKED_STEP_REFUSAL =
+  'This work stream is waiting for capacity, so only the agent running this step, or a person, can record its result now. Ficus resumes the step when the stream is admitted.'
+
+/** Agent guidance: delegation on parked work waits for admission, since it would start another agent. */
+export const PARKED_AGENT_DELEGATION_REFUSAL =
+  'This work stream is waiting for capacity, so it cannot delegate yet: a delegate would start another agent. Complete or return your step instead, or end your turn; Ficus resumes you on this step when the stream is admitted.'
+
+/** A paused stream takes no handoffs (only revisions), and a finished one takes nothing. */
 export function assertStreamAcceptsHandoffs(
   stream: Pick<Stream, 'pause' | 'status'>,
   { paused = false }: { paused?: boolean } = {}
@@ -733,21 +745,25 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       }
     }
     if (command.expectedVersion !== run.version) throw new WorkflowError('Stale flow version', 409)
-    // Parked work (queued, not paused) accepts every command from a person: parking is a slot state and
-    // must not refuse one. Nothing here needs the slot: dispatchFlow starts the next attempt only once
-    // admission makes the stream active, and admission is asked for after this transaction commits.
-    // Paused streams were refused above. An agent still cannot complete or return its own agent step
-    // while parked; it is resumed on that step when the stream is admitted. Amend, revise and rework
-    // dispatch nothing themselves and stay accepted.
-    if (
-      stream.status === 'queued' &&
-      identity.type !== 'user' &&
-      step?.kind === 'agent' &&
-      command.action !== 'revise' &&
-      command.action !== 'rework' &&
-      command.action !== 'amend'
-    )
-      throw new WorkflowError(PARKED_AGENT_STEP_REFUSAL, 409)
+    // Parked work (queued, not paused) accepts a person's commands, and the attempt's own agent may record
+    // its step result: parking is a capacity state, and recording a result needs no capacity. dispatchFlow
+    // starts the next attempt only once admission makes the stream active, and admission is asked for
+    // after this transaction commits. Paused streams were refused above. Delegation waits, as it would
+    // start an agent; amend, revise and rework dispatch nothing themselves and stay accepted.
+    if (stream.status === 'queued' && identity.type !== 'user') {
+      if (command.action === 'delegate') throw new WorkflowError(PARKED_AGENT_DELEGATION_REFUSAL, 409)
+      if (
+        step?.kind === 'agent' &&
+        command.action !== 'revise' &&
+        command.action !== 'rework' &&
+        command.action !== 'amend' &&
+        !(
+          (command.action === 'complete' || command.action === 'return') &&
+          isAttemptAgent(run, command.attemptId, identity)
+        )
+      )
+        throw new WorkflowError(PARKED_STEP_REFUSAL, 409)
+    }
     if (
       command.action === 'revise' &&
       !canRevise &&
@@ -1032,6 +1048,14 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   const { reconcileOutputDeliveries } = await import('../integrations/outputs/runtime')
   await reconcileOutputDeliveries(id)
   eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: streamBefore.squadId })
+  // An agent that recorded its result on parked work is told plainly that nothing follows yet.
+  if (
+    identity.type === 'agent' &&
+    (command.action === 'complete' || command.action === 'return') &&
+    streamBefore.status === 'queued' &&
+    (await WorkStream.find(id))?.status === 'queued'
+  )
+    return { ...result, parkedNotice: PARKED_AGENT_RESULT_RECORDED }
   return result
 }
 
@@ -1820,7 +1844,15 @@ export async function deliverFlow(id: string) {
   }
 }
 
-export async function isCurrentFlowMessage(message: { id?: string; metadata: unknown; recipientId: string | null }) {
+/**
+ * Whether this mail may be accepted by its recipient now. `ignoreParked` asks only whether it is still
+ * current, leaving out the delivery rule for parked crews: for settling stale arrivals, where being
+ * parked is a reason to wait, never a reason to drop.
+ */
+export async function isCurrentFlowMessage(
+  message: { id?: string; metadata: unknown; recipientId: string | null },
+  { ignoreParked = false }: { ignoreParked?: boolean } = {}
+) {
   const metadata = message.metadata as {
     source?: string
     recoveryId?: string
@@ -1829,6 +1861,12 @@ export async function isCurrentFlowMessage(message: { id?: string; metadata: unk
     integrationDeliveryId?: string
     workStreamReadmission?: boolean
   } | null
+  // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
+  // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
+  if (!ignoreParked && message.recipientId && z.uuid().safeParse(message.recipientId).success) {
+    const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
+    if (await parkedFlowStreamForAgent(message.recipientId)) return false
+  }
   if (
     metadata?.source === 'recovery-retry' ||
     metadata?.source === 'recovery-decision' ||

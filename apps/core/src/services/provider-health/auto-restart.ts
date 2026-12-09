@@ -115,9 +115,11 @@ async function maybeRestartAgent(agent: Agent): Promise<void> {
   //    re-evaluates health at resume and re-selects a recovered provider. If
   //    still all-exhausted, ModelSelectionError → Execution.fail → back to
   //    waiting-input (the backoff guard prevents a storm).
+  // A retry of a person's chat turn is still that turn: it keeps the mark that lets it run on a parked stream.
+  const retried = active ?? (await agent.getLatestExecution())
   await agent.clearWaitingInput()
   if (active) await active.supersede()
-  await agent.queueExecution({})
+  await agent.queueExecution({ personChat: retried?.startedByPersonChat === true })
 
   // Persist backoff metadata.
   await agent.update({

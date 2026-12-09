@@ -37,7 +37,11 @@ export async function listErrorHaltedAgents(): Promise<Agent[]> {
   return agents.filter(isErrorHalted)
 }
 
-export type ResumeHaltedResult = 'resumed' | 'stale' | 'forbidden'
+/**
+ * `resumed-held`: resumed, but the agent's work stream is parked, so its turn waits for admission (it
+ * shows as held in the agent's chat).
+ */
+export type ResumeHaltedResult = 'resumed' | 'resumed-held' | 'stale' | 'forbidden'
 
 let beforeAuthoritativeLockHook: ((agentId: string) => Promise<void>) | undefined
 export function setResumeHaltedBeforeAuthoritativeLockHookForTests(
@@ -80,7 +84,7 @@ export async function resumeHaltedAgentAuthoritatively(
     if (active) return { outcome: 'stale' as const }
 
     const [previous] = await tx
-      .select({ id: executions.id, status: executions.status })
+      .select({ id: executions.id, status: executions.status, startedByPersonChat: executions.startedByPersonChat })
       .from(executions)
       .where(eq(executions.agentId, agentId))
       .orderBy(desc(executions.startedAt), desc(executions.id))
@@ -117,12 +121,20 @@ export async function resumeHaltedAgentAuthoritatively(
       id: executionId,
       agentId,
       status,
+      // Continuing a person's chat turn that halted is a retry of that turn, as auto-restart is: it keeps
+      // the mark that lets it run on a parked stream.
+      startedByPersonChat: previous?.startedByPersonChat === true,
       maintenanceGeneration: maintenance.effective ? maintenance.generation : null,
       maintenanceQueuedAt: maintenance.effective ? databaseNow : null,
     })
     await createQueuedAdmission(tx, { agentId, executionId, state: status })
+    // Continuing step work on a parked stream waits for admission like everything that is not a person's
+    // chat; the caller is told so, and the agent's chat lists the turn as held.
+    const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
+    const heldWorkStreamId = previous?.startedByPersonChat ? null : await parkedFlowStreamForAgent(agentId, tx)
     return {
       outcome: 'resumed' as const,
+      heldWorkStreamId,
       executionId,
       executionStatus: status,
       previousExecutionId: previous?.status === 'failed' ? previous.id : null,
@@ -132,6 +144,12 @@ export async function resumeHaltedAgentAuthoritatively(
 
   if (result.outcome === 'resumed') {
     eventEmitter.emit('agent.updated', { agentId, squadId: result.squadId })
+    if (result.heldWorkStreamId && result.squadId) {
+      const { emitArrivalsChanged } = await import('../work-streams/arrivals')
+      emitArrivalsChanged([
+        { workStreamId: result.heldWorkStreamId, squadId: result.squadId, agentIds: [agentId], parked: true },
+      ])
+    }
     if (result.previousExecutionId) {
       eventEmitter.emit('execution.updated', {
         executionId: result.previousExecutionId,
@@ -148,10 +166,11 @@ export async function resumeHaltedAgentAuthoritatively(
     eventEmitter.emit('execution.created', payload)
     if (result.executionStatus === 'queued') eventEmitter.emit('execution.queued', payload)
   }
-  return result.outcome
+  return result.outcome === 'resumed' && result.heldWorkStreamId ? 'resumed-held' : result.outcome
 }
 
 /** Backward-compatible boolean wrapper for internal callers. */
 export async function resumeHaltedAgent(agent: Agent): Promise<boolean> {
-  return (await resumeHaltedAgentAuthoritatively(agent.id)) === 'resumed'
+  const outcome = await resumeHaltedAgentAuthoritatively(agent.id)
+  return outcome === 'resumed' || outcome === 'resumed-held'
 }

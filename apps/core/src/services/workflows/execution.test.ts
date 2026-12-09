@@ -552,7 +552,7 @@ describe('flow lifecycle and authority', () => {
       expect(await bindings(stream.id)).toHaveLength(0)
       expect(await messages(stream.id)).toHaveLength(0)
       expect(await db.select({ id: agents.id }).from(agents).where(eq(agents.squadId, squadId))).toEqual(before)
-      await expect(advance(stream.id, 'completed')).rejects.toThrow('waiting for a slot')
+      await expect(advance(stream.id, 'completed')).rejects.toThrow('waiting for capacity')
     } finally {
       await db.update(squads).set({ metadata: {}, maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
     }

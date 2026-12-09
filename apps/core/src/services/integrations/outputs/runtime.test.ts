@@ -1740,6 +1740,45 @@ test('the same failed CI run behind an unrelated manual wait does not admit the 
   expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', reason: 'Held by an open wait' })
 })
 
+test('a failed CI run whose only audience agent is terminated does not admit the parked stream', async () => {
+  const id = await parkedCodeWork(1308, null, 'review')
+  const workerId = (await getFlow(id))!.attemptAgents['1']!
+  const [failed] = githubOutputAdapter.normalize({
+    type: 'workflow_run',
+    payload: {
+      action: 'completed',
+      repository: { id: 10, full_name: `${prefix}/repo` },
+      workflow_run: {
+        id: 44,
+        workflow_id: 44,
+        name: 'Tests',
+        conclusion: 'failure',
+        run_number: 1,
+        run_attempt: 1,
+        head_sha: 'd'.repeat(40),
+        updated_at: new Date().toISOString(),
+        pull_requests: [{ number: 1308 }],
+      },
+    },
+  })
+  await db.update(squads).set({ maxConcurrentWorkStreams: 0 }).where(eq(squads.id, squadId))
+  try {
+    await publish(failed!)
+    await reconcileOutputDeliveries(id)
+    const [delivery] = await deliveries(id)
+    expect(await arrivalFor(delivery!.id)).toMatchObject({ state: 'pending', wantsCapacity: true })
+    // The delivery pass skips a terminated agent, so admission must not count it as who the event reaches:
+    // the stream would be admitted, the event never delivered, and the stream admitted again after every park.
+    await db.update(agents).set({ status: 'terminated' }).where(eq(agents.id, workerId))
+    await db.update(squads).set({ maxConcurrentWorkStreams: null }).where(eq(squads.id, squadId))
+    const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
+    await promoteEligibleQueuedStreams(squadId)
+    expect((await WorkStream.mustFind(id)).status).toBe('queued')
+  } finally {
+    await unfillSquad()
+  }
+})
+
 test('on admission the worker gets one turn: the readmission notice, then everything held, in arrival order', async () => {
   const release = await fillSquad()
   send.mockImplementation(realSend)

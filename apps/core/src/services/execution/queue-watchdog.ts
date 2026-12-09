@@ -12,6 +12,7 @@ import {
 } from './session-state'
 import { attemptPickup } from './pickup'
 import { maintenanceStore } from '../maintenance/store'
+import { heldByParkedStreamSql } from '../work-streams/parked-crew'
 
 const log = createLogger('queue-watchdog')
 
@@ -95,7 +96,14 @@ async function nudgeStalledQueuedExecutions(now: number, stallMs: number): Promi
   const stalled = await db
     .select({ id: executions.id, agentId: executions.agentId, startedAt: executions.startedAt })
     .from(executions)
-    .where(and(eq(executions.status, 'queued'), lt(executions.startedAt, new Date(now - stallMs))))
+    .where(
+      and(
+        eq(executions.status, 'queued'),
+        lt(executions.startedAt, new Date(now - stallMs)),
+        // Held for a parked work stream by design: admission releases it, so it is not stalled.
+        sql`NOT ${heldByParkedStreamSql({ id: sql`${executions.id}`, startedByPersonChat: sql`${executions.startedByPersonChat}`, agentId: sql`${executions.agentId}` })}`
+      )
+    )
 
   for (const row of stalled) {
     log.warn(

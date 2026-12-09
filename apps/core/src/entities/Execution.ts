@@ -297,6 +297,8 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
   declare message: string | null
   declare imageIds: string[] | null
   declare wakeEligible: boolean
+  /** Started by a person chatting with the agent: the one turn pickup runs on a parked stream. */
+  declare startedByPersonChat: boolean
   declare flowContext: ExecutionRow['flowContext']
   declare usage: SessionUsage | null
   declare error: string | null

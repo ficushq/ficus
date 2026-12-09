@@ -648,6 +648,8 @@ export async function editLatestMessage(
           },
           attachmentActorUserId: input.userId,
           attachmentScope,
+          // Editing a person's own chat message is a person chatting: it may start on a parked stream.
+          personChat: true,
         },
         afterCommit
       )

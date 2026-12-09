@@ -38,6 +38,14 @@ export interface SystemIdentity {
 
 export type Identity = UserIdentity | AgentIdentity | LegacyIdentity | SystemIdentity
 
+/**
+ * Whether the request comes from a person: a signed-in user, or the bootstrap-password session
+ * (`legacy`), which is the instance admin before any passkey exists. Agents and system tokens are not.
+ */
+export function isPersonIdentity(identity: Identity | undefined | null): boolean {
+  return identity?.type === 'user' || identity?.type === 'legacy'
+}
+
 export interface ResolvedRoleSummary {
   slug: string
   name: string

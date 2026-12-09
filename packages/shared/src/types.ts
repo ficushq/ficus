@@ -215,6 +215,12 @@ export interface MessageMetadata {
    */
   reviewConsultation?: WorkflowReviewConsultation
   /**
+   * Server-owned; request bodies must not set it. Stamped by the agent message routes when a person
+   * chats with an agent whose work stream is parked: the turn runs outside the squad's capacity, so
+   * the model copy of the message says where the stream stands and what the turn is for.
+   */
+  parkedWorkStream?: ParkedWorkStreamChat
+  /**
    * Server-owned, on an agent message that ends with a plain-text question: short one-tap replies
    * (model-written, untrusted plain text) the chat offers above the composer. Suggestions only.
    */
@@ -397,6 +403,13 @@ export interface SessionUsage {
     tokens: UsageTokens
     cost: number
   }
+}
+
+/** See {@link MessageMetadata.parkedWorkStream}. */
+export interface ParkedWorkStreamChat {
+  workStreamRef: string
+  /** Waiting for capacity (it has work and the squad is full) or waiting on someone (nothing to do yet). */
+  waitingFor: 'capacity' | 'someone'
 }
 
 export interface Message {

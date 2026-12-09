@@ -16,8 +16,10 @@ import {
   dispatchFlow,
   ensureFlowDispatch,
   getFlow,
-  PARKED_AGENT_STEP_REFUSAL,
+  PARKED_AGENT_DELEGATION_REFUSAL,
+  PARKED_AGENT_RESULT_RECORDED,
 } from '../services/workflows/execution'
+import { openWait } from '../services/work-streams/waits'
 import { promoteEligibleQueuedStreams } from '../services/work-streams/admission'
 import { pauseWorkStream } from '../services/work-streams/pause'
 import { workflowsRouter } from './workflows'
@@ -301,14 +303,55 @@ test('a person completes an agent step of a parked stream; the next attempt wait
   expect(await status(id)).toBe('queued')
 })
 
-test('the agent of a parked stream cannot advance its step and is told it is waiting for a slot', async () => {
+// Phase 4: an agent may record its result while parked. Nothing is dispatched until admission.
+test('the agent of a parked stream records its step result; the next step waits for admission', async () => {
   const { id, worker } = await started(definition())
   await park(id)
   const response = await completeDesign(id, worker.token)
+  expect(response.status).toBe(200)
+  const body = await response.json()
+  expect(body.parkedNotice).toBe(PARKED_AGENT_RESULT_RECORDED)
+  expect(body.parkedNotice).toContain('end your turn')
+  // No inline assignment: the agent does not continue into the next step.
+  expect(body.assignments).toBeUndefined()
+  expect((await getFlow(id))!.state.attempts[0]).toMatchObject({ stepId: 'design', status: 'completed' })
+  expect((await getFlow(id))!.state.attempts[1]).toMatchObject({ stepId: 'approval', status: 'running' })
+  expect(await status(id)).toBe('queued')
+})
+
+test('an agent that records its result on parked work with a free slot is admitted and gets no parked notice', async () => {
+  const { id, worker } = await started(definition())
+  await park(id)
+  await freeSlot()
+  const response = await completeDesign(id, worker.token)
+  expect(response.status).toBe(200)
+  expect((await response.json()).parkedNotice).toBeUndefined()
+  expect(await status(id)).toBe('active')
+  expect((await getFlow(id))!.state.attempts[1]).toMatchObject({ stepId: 'approval', status: 'running' })
+})
+
+test('the agent of a parked stream is still refused behind its own blocking wait', async () => {
+  const { id, worker } = await started(definition())
+  await openWait(db, { workStreamId: id, type: 'question', referenceId: randomUUID(), flowAttemptId: 1 })
+  await park(id)
+  const response = await completeDesign(id, worker.token)
   expect(response.status).toBe(409)
-  const { error } = await response.json()
-  expect(error).toBe(PARKED_AGENT_STEP_REFUSAL)
-  expect(error).toContain('waiting for a slot')
+  expect((await response.json()).error).toBe('Resolve the waits blocking this attempt before advancing')
+  expect((await getFlow(id))!.state.attempts).toHaveLength(1)
+})
+
+test('the agent of a parked stream cannot delegate: a delegate would start another agent', async () => {
+  const { id, worker } = await started(definition())
+  await park(id)
+  const response = await advance(id, worker.token, {
+    action: 'delegate',
+    expectedVersion: await version(id),
+    attemptId: 1,
+    participant: { agentTypeId: profile, session: 'reuse-within-stream' },
+    task: 'Diagnose the failure.',
+  })
+  expect(response.status).toBe(409)
+  expect((await response.json()).error).toBe(PARKED_AGENT_DELEGATION_REFUSAL)
   expect((await getFlow(id))!.state.attempts).toHaveLength(1)
 })
 
@@ -329,13 +372,24 @@ const returnBuild = async (id: string) => ({
 })
 
 test('a person returns an agent step of a parked stream; a slot then delivers the return', async () => {
-  const { id, worker } = await atBuild()
+  const { id } = await atBuild()
   await park(id)
-  const refused = await advance(id, worker.token, await returnBuild(id))
-  expect(refused.status).toBe(409)
-  expect((await refused.json()).error).toBe(PARKED_AGENT_STEP_REFUSAL)
   const response = await advance(id, admin.token, await returnBuild(id))
   expect(response.status).toBe(200)
+  expect((await getFlow(id))!.state.attempts[3]).toMatchObject({ stepId: 'design', status: 'running' })
+  expect(await status(id)).toBe('queued')
+  expect(await delivered(id, 4)).toBe(false)
+  await freeSlot()
+  await promoteEligibleQueuedStreams(squadId)
+  expect(await delivered(id, 4)).toBe(true)
+})
+
+test('the agent of a parked stream returns its own step; a slot then delivers the return', async () => {
+  const { id, worker } = await atBuild()
+  await park(id)
+  const response = await advance(id, worker.token, await returnBuild(id))
+  expect(response.status).toBe(200)
+  expect((await response.json()).parkedNotice).toBe(PARKED_AGENT_RESULT_RECORDED)
   expect((await getFlow(id))!.state.attempts[3]).toMatchObject({ stepId: 'design', status: 'running' })
   expect(await status(id)).toBe('queued')
   expect(await delivered(id, 4)).toBe(false)
