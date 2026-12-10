@@ -13,6 +13,9 @@ import { InboxMessage } from '../../entities/InboxMessage'
 import { createLogger } from '../../lib/infra/logger'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import { outputRecipients } from '../integrations/outputs/routing-audience'
+// Associations whose approval GitHub can count toward a protected merge; GitHub keeps stale
+// approvals, so an approval from anyone else must never make a head look actionable.
+import { WRITE_ASSOCIATIONS } from '../integrations/outputs/approval-routing'
 import { listOpenWaitsForStreams } from '../work-streams/waits'
 import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import {
@@ -101,12 +104,6 @@ function designatedReferences(metadata: unknown): CodeHostReference[] {
 }
 
 const REVIEW_VERDICTS = ['approved', 'changes_requested', 'dismissed']
-/**
- * Associations whose approval GitHub can count toward a protected merge. Anyone can submit an
- * APPROVED review on a public repository, and GitHub keeps stale approvals, so an approval from
- * anyone else must never make a head look actionable. Missing or unknown associations fail closed.
- */
-const WRITE_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR']
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/
 
 /**

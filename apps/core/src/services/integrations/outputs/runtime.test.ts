@@ -4461,3 +4461,135 @@ describe('inline merge-completed flows without followChanges', () => {
     expect((await getFlow(id))!.state.status).toBe('completion-ready')
   })
 })
+
+describe('an approval of the delivery pull request at completion-ready', () => {
+  const HEAD = 'c'.repeat(40)
+  const OLDER = 'd'.repeat(40)
+
+  /** A Reviewed Coding stream whose reviewer approved: completion-ready, change events to implement. */
+  async function approvedForDelivery(number: number) {
+    const { id, run } = await beginCIReview(number)
+    await advanceFlow(
+      id,
+      { action: 'complete', expectedVersion: run.version, attemptId: 2, outcome: 'approved', evidence: 'Reviewed' },
+      randomUUID(),
+      { type: 'legacy' }
+    )
+    const ready = (await getFlow(id))!
+    expect(ready.state.status).toBe('completion-ready')
+    expect(ready.state.definition.completion.changeEventsTo).toEqual({ step: 'implement' })
+    return { id, engineer: ready.attemptAgents['1']!, reviewer: ready.attemptAgents['2']! }
+  }
+
+  function review(
+    number: number,
+    state: 'approved' | 'changes_requested',
+    options: { reviewed?: string; head?: string; occurredAt?: string; association?: string } = {}
+  ) {
+    return fact(number, {
+      occurredAt: options.occurredAt ?? new Date().toISOString(),
+      data: {
+        repository: `${prefix}/repo`,
+        pullRequest: { number, headSha: options.head ?? HEAD },
+        state,
+        reviewedHeadSha: options.reviewed ?? HEAD,
+        authorAssociation: options.association ?? 'OWNER',
+        actor: 'maintainer',
+      },
+      subject: state === 'approved' ? `PR ${number} approved` : `Changes requested on PR ${number}`,
+      body: state === 'approved' ? 'Looks good.' : 'Handle the empty list.',
+    })
+  }
+
+  const recipients = async (id: string) =>
+    (await deliveries(id)).flatMap((row) => row.targets.map((target) => target.agentId))
+
+  test('reaches the delivery participant, not the change-event step', async () => {
+    const { id, engineer, reviewer } = await approvedForDelivery(3240)
+    await publish(review(3240, 'approved'))
+    const [row] = await deliveries(id)
+    // The stored subscription still follows changeEventsTo; only the audience moved.
+    expect(row!.subscription.deliver.to).toEqual({ step: 'implement' })
+    expect(await recipients(id)).toEqual([reviewer])
+    expect(await recipients(id)).not.toContain(engineer)
+    const [message] = await db.select().from(inbox).where(eq(inbox.id, row!.targets[0]!.inboxId))
+    expect(await isCurrentFlowMessage(message!)).toBe(true)
+  })
+
+  test('requested changes still go to the change-event step', async () => {
+    const { id, engineer } = await approvedForDelivery(3241)
+    await publish(review(3241, 'changes_requested'))
+    expect(await recipients(id)).toEqual([engineer])
+  })
+
+  test('an approval of an older head does not reach delivery', async () => {
+    const { id, engineer } = await approvedForDelivery(3242)
+    // Submitted on a commit that was no longer the pull request's head.
+    await publish(review(3242, 'approved', { reviewed: OLDER, head: HEAD }))
+    expect(await recipients(id)).toEqual([engineer])
+  })
+
+  test('an approval made stale by a later push does not reach delivery', async () => {
+    const { id, engineer } = await approvedForDelivery(3243)
+    const approvedAt = new Date(Date.now() - 60_000).toISOString()
+    await publish(
+      fact(3243, {
+        output: 'pull_request.updated',
+        data: { repository: `${prefix}/repo`, pullRequest: { number: 3243, headSha: HEAD }, action: 'synchronize' },
+        subject: 'PR 3243 updated',
+        body: 'New commits pushed.',
+      })
+    )
+    await publish(review(3243, 'approved', { reviewed: OLDER, head: OLDER, occurredAt: approvedAt }))
+    const approval = (await deliveries(id)).find((row) => row.subscription.source.output === 'pull_request.reviewed')!
+    expect(approval.targets.map((target) => target.agentId)).toEqual([engineer])
+  })
+
+  test('an approval from someone without write access does not reach delivery', async () => {
+    const { id, engineer } = await approvedForDelivery(3244)
+    await publish(review(3244, 'approved', { association: 'CONTRIBUTOR' }))
+    expect(await recipients(id)).toEqual([engineer])
+  })
+
+  test('admits a parked stream for the delivery participant', async () => {
+    const { id, engineer, reviewer } = await approvedForDelivery(3245)
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
+    await db
+      .update(inbox)
+      .set({ deliveredAt: new Date() })
+      .where(inArray(inbox.recipientId, [engineer, reviewer]))
+    const release = await fillSquad()
+    send.mockImplementation(realSend)
+    try {
+      await publish(review(3245, 'approved'))
+      await reconcileOutputDeliveries(id)
+      const [held] = await deliveries(id)
+      expect((await WorkStream.mustFind(id)).status).toBe('queued')
+      expect(held!.targets).toEqual([])
+      expect(await arrivalFor(held!.id)).toMatchObject({
+        state: 'pending',
+        wantsCapacity: true,
+        reason: 'Waiting for capacity',
+      })
+      // The held-messages line names the delivery participant, not the engineer.
+      const { awaitingCapacityForAgent } = await import('../../work-streams/arrivals')
+      expect((await awaitingCapacityForAgent(reviewer))?.items.map((item) => item.subject)).toEqual([
+        'PR 3245 approved',
+      ])
+      expect(await awaitingCapacityForAgent(engineer)).toBeNull()
+
+      await release()
+      expect((await WorkStream.mustFind(id)).status).toBe('active')
+      const { messages: messageRows } = await import('../../../db')
+      const turns = await db.select().from(messageRows).where(eq(messageRows.agentId, reviewer))
+      expect(turns).toHaveLength(1)
+      expect(turns[0]!.content).toContain('Looks good.')
+      expect(await db.select().from(messageRows).where(eq(messageRows.agentId, engineer))).toHaveLength(0)
+    } finally {
+      send.mockResolvedValue({ success: true, queued: true, status: 'queued' })
+      for (const agentId of [engineer, reviewer])
+        await (await (await Agent.mustFind(agentId)).getActiveExecution())?.stop()
+      await unfillSquad()
+    }
+  })
+})

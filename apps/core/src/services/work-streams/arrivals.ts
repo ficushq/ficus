@@ -455,6 +455,7 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
       message: inbox,
       delivery: {
         id: integrationOutputDeliveries.id,
+        eventId: integrationOutputDeliveries.eventId,
         subscription: integrationOutputDeliveries.subscription,
       },
       fact: integrationOutputEvents.fact,
@@ -467,6 +468,7 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
     .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
 
   const { outputRecipients } = await import('../integrations/outputs/routing-audience')
+  const { routeRecordedDeliveryApproval } = await import('../integrations/outputs/approval-routing')
   const { InboxMessage, formatInboxMessageSenderForPeople } = await import('../../entities/InboxMessage')
   const { questionAnswerSummary } = await import('../inbox/inboxDelivery')
   const items: AwaitingCapacityItem[] = []
@@ -490,7 +492,8 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
       continue
     }
     if (delivery && fact) {
-      const audience = outputRecipients(run, stream, delivery.subscription).map((target) => target.agentId)
+      const routed = await routeRecordedDeliveryApproval(db, run, stream, delivery.subscription, delivery.eventId)
+      const audience = outputRecipients(run, stream, routed).map((target) => target.agentId)
       const owners = audience.length ? audience : stream.assigneeAgentId ? [stream.assigneeAgentId] : []
       if (!owners.includes(agentId)) continue
       items.push({ ...base, senderDisplay: 'GitHub', subject: fact.subject, preview: fact.body.slice(0, 160) })
@@ -574,12 +577,15 @@ export async function arrivalHold(
             .where(eq(integrationOutputDeliveries.id, arrival.integrationDeliveryId))
         )[0]?.subscription
     if (!subscription) return ARRIVAL_HELD_BY_WAIT
+    // A current-head approval at completion-ready reaches the delivery participant, not the
+    // change-event target, so it is held or admitted by that participant's waits.
+    const routed = await routedArrivalSubscription(store, arrival.integrationDeliveryId, stream, run, subscription)
     // The audience and wait hold depends only on the stream and the subscription, so many held
     // events on one stream cost one audience check. It runs first: an event a wait holds never pays
     // for a proof check.
-    const held = await memoizedHold(cache, `${stream.id}:event:${JSON.stringify(subscription)}`, async () => {
+    const held = await memoizedHold(cache, `${stream.id}:event:${JSON.stringify(routed)}`, async () => {
       const { heldEventReachesSomeone } = await import('../integrations/outputs/runtime')
-      return (await heldEventReachesSomeone(store, stream, run, subscription, managerId)) ? null : ARRIVAL_HELD_BY_WAIT
+      return (await heldEventReachesSomeone(store, stream, run, routed, managerId)) ? null : ARRIVAL_HELD_BY_WAIT
     })
     if (held) return held
     // Not deliverable now: the event waits for its GitHub proof to be renewed. It asks again the
@@ -593,6 +599,24 @@ export async function arrivalHold(
     `${stream.id}:inbox:${arrival.recipientAgentId ?? ''}:${arrival.kind}:${wakeEligible}`,
     () => inboxArrivalHold(store, arrival, stream, wakeEligible)
   )
+}
+
+async function routedArrivalSubscription(
+  store: DbHandle,
+  deliveryId: string,
+  stream: StreamRow,
+  run: RunRow,
+  subscription: IntegrationSubscription
+): Promise<IntegrationSubscription> {
+  if (run.state.status !== 'completion-ready' || subscription.source.output !== 'pull_request.reviewed')
+    return subscription
+  const [row] = await store
+    .select({ eventId: integrationOutputDeliveries.eventId })
+    .from(integrationOutputDeliveries)
+    .where(eq(integrationOutputDeliveries.id, deliveryId))
+  if (!row) return subscription
+  const { routeRecordedDeliveryApproval } = await import('../integrations/outputs/approval-routing')
+  return routeRecordedDeliveryApproval(store, run, stream, subscription, row.eventId)
 }
 
 async function eventIsAdmitted(store: DbHandle, deliveryId: string): Promise<boolean> {

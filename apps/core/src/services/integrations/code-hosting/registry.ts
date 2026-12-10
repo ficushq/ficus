@@ -71,7 +71,9 @@ export interface CodeHostingAdapter {
   /**
    * Output names that are delivery events: the change request reached a terminal state (merged or
    * closed). They always go to the delivery owner, the agent that finishes the stream. Every other
-   * output from this provider is a change event and follows `completion.changeEventsTo`.
+   * output from this provider is a change event and follows `completion.changeEventsTo`, except that
+   * at completion-ready an approval of the current head is routed per event to the delivery owner
+   * (outputs/approval-routing.ts).
    */
   deliveryOutputs: readonly string[]
 }
@@ -172,6 +174,7 @@ export class CodeHostingRegistry {
     // IDs are reserved by schema so explicit subscriptions cannot shadow delivery bindings.
     // Change events (CI, pushes, reviews, comments, issue updates) go where the flow sends fixes;
     // delivery events (merged, closed) always reach the delivery owner, which finishes the stream.
+    // A current-head approval at completion-ready is also routed to it, per event, at delivery.
     return [
       ...explicit,
       ...inferred.map((subscription) => ({
