@@ -7,10 +7,12 @@
  * the pi turn ends with that tool call, Core runs it exactly as it runs any provider's tool calls
  * (sandbox routing, secret redaction, Ficus tools), and the next pi turn hands the result back to
  * the MCP call Claude Code is waiting on. One long-lived Claude Code query per pi session carries
- * the conversation, so Claude Code's own prompt caching applies. A worker restart resumes it by
- * Claude Code session id; a history Claude Code never saw (compaction, an edit, a restart mid-tool)
- * starts a fresh session seeded with the transcript. A compaction keeps the latest response, so it
- * is recognised by the changed first message of pi's conversation.
+ * the conversation, so Claude Code's own prompt caching applies. A worker restart or an idle close
+ * resumes it by Claude Code session id; a history Claude Code never saw (compaction, an edit, a
+ * restart mid-tool) starts a fresh session seeded with the transcript. A call without a pi session
+ * (a compaction summary) runs in a one-off session that is closed and forgotten once it settles.
+ * A compaction keeps the latest response, so it is recognised by the changed first message of pi's
+ * conversation.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -52,8 +54,13 @@ const log = createLogger('claude-code')
 
 /** Claude Code stamps each MCP tools/call with the tool_use id it answers. */
 const TOOL_USE_ID_META = 'claudecode/toolUseId'
-/** Close an idle Claude Code process; the session resumes on the next turn. */
+/**
+ * Close an idle Claude Code process. The next turn resumes its session when pi's conversation still
+ * continues it, and seeds a fresh one from the transcript when it does not.
+ */
 const IDLE_CLOSE_MS = 10 * 60_000
+/** The key of a call without a pi session; such a session is never continued or resumed. */
+const ONE_OFF_PREFIX = 'unsessioned-'
 /** Agent tools (a long build, a human answer) can run far past Claude Code's MCP default. */
 const MCP_TOOL_TIMEOUT_MS = String(24 * 60 * 60_000)
 
@@ -154,6 +161,8 @@ class Bridge {
    */
   private pendingResults = 0
   closed = false
+  /** Closed for sitting idle between turns, with nothing in flight: its session can be resumed. */
+  closedIdle = false
   /** The `claude` this session runs, named in failures the user must fix. */
   readonly executable: string | undefined
   private readonly waiting = new Map<string, (result: CallToolResult) => void>()
@@ -275,7 +284,9 @@ class Bridge {
     if (this.busy()) return
     this.cancelIdle = this.schedule(() => {
       this.cancelIdle = undefined
-      if (!this.busy()) this.close()
+      if (this.busy() || this.closed) return
+      this.closedIdle = true
+      this.close()
     }, IDLE_CLOSE_MS)
   }
 
@@ -417,7 +428,11 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         turn.fail('error', 'Claude Code is not installed')
         return stream
       }
-      const key = options?.sessionId ?? `unsessioned-${randomUUID()}`
+      const oneOff = !options?.sessionId
+      const key = options?.sessionId ?? `${ONE_OFF_PREFIX}${randomUUID()}`
+      // Nothing can continue a one-off session (a compaction summary): its key is never reused, so
+      // close its process and forget it once its single turn settles, however it ends.
+      if (oneOff) void stream.result().then(() => forget(key))
       const conversation = context.messages.filter((message) => message.role !== 'system') as Message[]
       const tools = getCurrentTools(context.messages)
       // Hashed with the tool-name note: the prompt Claude Code actually runs with.
@@ -452,6 +467,16 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         turn.fail('error', CLAUDE_CODE_SIDE_REQUEST)
         return stream
       }
+      if (bridge?.closed && bridge.closedIdle && !bridge.desynced) {
+        // Closed for sitting idle: Claude Code's session still ends at this bridge's last response.
+        // The fresh process below resumes it when pi's conversation continues it (the same check as
+        // a worker restart) and seeds a new session when it does not (a compaction, an edit).
+        if (bridge.claudeSessionId && bridge.anchor)
+          resumable.set(key, { claudeSessionId: bridge.claudeSessionId, anchor: bridge.anchor })
+        bridges.delete(key)
+        bridge = undefined
+      }
+      // A process that exited or was closed under a turn may hold half of that turn: seeded again.
       const tail = bridge && !bridge.closed && !bridge.desynced ? continuation(bridge.anchor, conversation) : undefined
       // A changed prompt, model, or tool set needs a new Claude Code process, resumed from this one.
       // Mid tool call the running process keeps going; the change applies from the next user turn.
@@ -493,7 +518,7 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         persistSession: true,
       }
       const onSession = (live: Bridge) => {
-        if (live.claudeSessionId && live.anchor)
+        if (live.claudeSessionId && live.anchor && !oneOff)
           resumable.set(live.key, { claudeSessionId: live.claudeSessionId, anchor: live.anchor })
       }
 
@@ -535,6 +560,12 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
       turn.fail('error', error instanceof Error ? error.message : String(error))
     }
     return stream
+  }
+
+  function forget(key: string) {
+    bridges.get(key)?.close()
+    bridges.delete(key)
+    resumable.delete(key)
   }
 }
 
@@ -609,7 +640,14 @@ class ResumeStore {
     } catch {
       this.entries = {}
     }
-    return this.entries
+    // Earlier versions saved one-off sessions (compaction summaries) too, one per summary, and
+    // nothing could ever resume them. Agent sessions are keyed by their pi session id.
+    const stale = Object.keys(this.entries!).filter((key) => key.startsWith(ONE_OFF_PREFIX))
+    if (stale.length) {
+      for (const key of stale) delete this.entries![key]
+      this.save()
+    }
+    return this.entries!
   }
 
   get(key: string) {

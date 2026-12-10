@@ -531,6 +531,17 @@ conversation (recorded in the bridge's resume anchor) and seeds a fresh Claude
 Code session from the compacted conversation. Without that, usage stayed above
 the ceiling after every compaction.
 
+The bridge closes a Claude Code process after 10 minutes idle. The next turn
+resumes that Claude Code session by id when pi's conversation still continues
+it (the same check as after a worker restart, so a compaction in between still
+seeds a fresh session), instead of re-seeding from the transcript. A process
+that exited or was closed under a live turn is seeded again. The compaction
+summary itself, on a Claude Code account, runs as a one-off call without a pi
+session: its Claude Code process is closed once the call settles (answered,
+failed or aborted), and it is never saved to the bridge's `sessions.json`.
+Entries earlier versions saved there for summaries are dropped on the first
+load after a worker starts.
+
 Every `Precompaction failed` and `Precompaction rejected` log line names a
 reason: `no-model`, `nothing-to-compact` and `no-auth` are rejections (nothing
 was summarized); `aborted`, `internal-error`, `provider-error`,

@@ -731,6 +731,167 @@ describe('an edited latest message', () => {
   })
 })
 
+describe('a session closed while idle', () => {
+  async function idleClosedTurn(sessionId: string) {
+    const h = harness()
+    const first = h.stream(model, context([user('hi')]), { sessionId })
+    await h.processes[0]!.nextPrompt(1)
+    h.processes[0]!.emit(...textResponse('msg_1', 'hello'))
+    const reply = (await first.result()) as AssistantMessage
+    // Let the turn's `result` arm the idle close, then let it fire.
+    await Bun.sleep(0)
+    h.fireIdleTimers()
+    expect(h.processes[0]!.closed).toBe(true)
+    return { ...h, reply }
+  }
+
+  test('resumes its Claude Code session on the next turn and sends only what is new', async () => {
+    const { stream, processes, reply } = await idleClosedTurn('s-idle')
+
+    const next = stream(model, context([user('hi'), reply, user('again')]), { sessionId: 's-idle' })
+    expect(processes).toHaveLength(2)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBe('cc-1')
+    expect((await claude.nextPrompt(1)).message.content).toEqual([{ type: 'text', text: 'again' }])
+    claude.emit(...textResponse('msg_2', 'hello again'))
+    const second = (await next.result()) as AssistantMessage
+
+    // The resumed process carries on as the live session.
+    const third = stream(model, context([user('hi'), reply, user('again'), second, user('more')]), {
+      sessionId: 's-idle',
+    })
+    expect((await claude.nextPrompt(2)).message.content).toEqual([{ type: 'text', text: 'more' }])
+    claude.emit(...textResponse('msg_3', 'done'))
+    expect((await third.result()).stopReason).toBe('stop')
+    expect(processes).toHaveLength(2)
+  })
+
+  test('is seeded again when pi compacted the conversation in the meantime', async () => {
+    const { stream, processes, reply } = await idleClosedTurn('s-idle-compact')
+
+    const summary = user('Summary: the user said hi and was greeted.')
+    const next = stream(model, context([summary, reply, user('next')]), { sessionId: 's-idle-compact' })
+    expect(processes).toHaveLength(2)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).toContain('<user>\nSummary: the user said hi and was greeted.\n</user>')
+    expect(transcript.text).not.toContain('<user>\nhi\n</user>')
+    expect(latest).toEqual({ type: 'text', text: 'next' })
+    claude.emit(...textResponse('msg_2', 'ok'))
+    expect((await next.result()).stopReason).toBe('stop')
+  })
+
+  test('is seeded again when the latest message was edited in the meantime', async () => {
+    const { stream, processes, reply, fireIdleTimers } = await idleClosedTurn('s-idle-edit')
+
+    const second = stream(model, context([user('hi'), reply, user('original question')]), { sessionId: 's-idle-edit' })
+    const resumed = processes[1]!
+    expect(resumed.options.resume).toBe('cc-1')
+    await resumed.nextPrompt(1)
+    resumed.emit(...textResponse('msg_2', 'original answer'))
+    await second.result()
+    // Idle again, then pi rewinds to before the original question.
+    await Bun.sleep(0)
+    fireIdleTimers()
+    expect(resumed.closed).toBe(true)
+    const edited = stream(model, context([user('hi'), reply, user('edited question')]), { sessionId: 's-idle-edit' })
+    expect(processes).toHaveLength(3)
+    const claude = processes[2]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).not.toContain('original')
+    expect(latest).toEqual({ type: 'text', text: 'edited question' })
+    claude.emit(...textResponse('msg_3', 'edited answer'))
+    expect((await edited.result()).stopReason).toBe('stop')
+  })
+})
+
+describe('a one-off session (a call without a pi session, such as a compaction summary)', () => {
+  const savedKeys = (stateDir: string) => {
+    try {
+      return Object.keys(JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8')))
+    } catch {
+      return []
+    }
+  }
+
+  test('is closed and never saved once it answers', async () => {
+    const { stream, processes, stateDir } = harness()
+    const out = stream(model, context([user('summarize this')]))
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...textResponse('msg_1', 'a summary'))
+    expect((await out.result()).stopReason).toBe('stop')
+    await Bun.sleep(0)
+    expect(processes[0]!.closed).toBe(true)
+    expect(savedKeys(stateDir)).toEqual([])
+  })
+
+  test('is closed and never saved when it fails', async () => {
+    const { stream, processes, stateDir } = harness()
+    const out = stream(model, context([user('summarize this')]))
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit({
+      type: 'assistant',
+      error: 'rate_limit',
+      message: { content: [{ type: 'text', text: 'API Error: usage limit reached' }] },
+      parent_tool_use_id: null,
+      session_id: 'cc-1',
+    })
+    expect((await out.result()).stopReason).toBe('error')
+    await Bun.sleep(0)
+    expect(processes[0]!.closed).toBe(true)
+    expect(savedKeys(stateDir)).toEqual([])
+  })
+
+  test('is closed and never saved when it is aborted', async () => {
+    const { stream, processes, stateDir } = harness()
+    const controller = new AbortController()
+    const out = stream(model, context([user('summarize this')]), { signal: controller.signal })
+    await processes[0]!.nextPrompt(1)
+    // Claude Code has reported its session id before the abort.
+    processes[0]!.emit(event({ type: 'message_start', message: { id: 'msg_1', model: 'claude-opus-5-5', usage: {} } }))
+    await Bun.sleep(0)
+    controller.abort()
+    expect((await out.result()).stopReason).toBe('aborted')
+    await Bun.sleep(0)
+    expect(processes[0]!.closed).toBe(true)
+    expect(savedKeys(stateDir)).toEqual([])
+  })
+
+  test('leaves agent sessions alone, and stale one-off entries are dropped when the worker starts', async () => {
+    const before = harness()
+    const first = before.stream(model, context([user('hi')]), { sessionId: 's-agent' })
+    await before.processes[0]!.nextPrompt(1)
+    before.processes[0]!.emit(...textResponse('msg_1', 'hello'))
+    const reply = (await first.result()) as AssistantMessage
+
+    // Earlier versions saved every summary's one-off session.
+    const file = join(before.stateDir, 'sessions.json')
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    saved['unsessioned-1'] = { claudeSessionId: 'cc-old-1', anchor: { responseId: 'x', consumedAfter: 0 } }
+    saved['unsessioned-2'] = { claudeSessionId: 'cc-old-2', anchor: { responseId: 'y', consumedAfter: 0 } }
+    writeFileSync(file, JSON.stringify(saved))
+
+    const after = harness(before.stateDir)
+    const next = after.stream(model, context([user('hi'), reply, user('again')]), { sessionId: 's-agent' })
+    expect(after.processes[0]!.options.resume).toBe('cc-1')
+    expect(savedKeys(before.stateDir)).toEqual(['s-agent'])
+    after.processes[0]!.emit(...textResponse('msg_2', 'hello again'))
+    expect((await next.result()).stopReason).toBe('stop')
+
+    // A summary next to the live agent session neither closes nor saves anything of the agent's.
+    const summary = after.stream(model, context([user('summarize this')]))
+    await after.processes[1]!.nextPrompt(1)
+    after.processes[1]!.emit(...textResponse('msg_3', 'a summary'))
+    await summary.result()
+    await Bun.sleep(0)
+    expect(after.processes[1]!.closed).toBe(true)
+    expect(after.processes[0]!.closed).toBe(false)
+    expect(savedKeys(before.stateDir)).toEqual(['s-agent'])
+  })
+})
+
 test('abort interrupts Claude Code and ends the turn as aborted', async () => {
   const { stream, processes } = harness()
   const controller = new AbortController()
