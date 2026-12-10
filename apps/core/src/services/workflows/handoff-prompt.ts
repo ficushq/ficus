@@ -20,6 +20,21 @@ import { sanitizeAttachmentDisplayText } from '../inbox/display-text'
 import { flowCompletionInstructions } from './completion-prompt'
 import { flowCapabilityInstructions } from './capability-instructions'
 
+/**
+ * GitHub keeps native auto-merge queued across pushes, and on a base that keeps stale approvals it
+ * then merges the new head on an approval of an earlier one. So every repeat attempt of a step in an
+ * auto-merge pull request flow, which is where rework pushes come from, is told to disable it first.
+ */
+export const AUTO_MERGE_REWORK_NOTICE =
+  'Before you push to the delivery pull request, check whether native auto-merge is queued on it (gh pr view <pr-number> --json autoMergeRequest) and, if it is, disable it (gh pr merge <pr-number> --disable-auto): a queued auto-merge survives pushes and can merge your new head on an approval of an earlier one. The delivery participant queues it again with ficus pr merge after review.'
+
+export function autoMergeReworkNotice(state: WorkflowRun, attempt: WorkflowAttempt, metadata: unknown): string {
+  if (canonicalCompletionMode(state.definition.completion.mode) !== 'auto-merge') return ''
+  if (effectiveCompletionMode(state.definition.completion.mode, metadata) !== 'auto-merge') return ''
+  const repeat = state.attempts.some((entry) => entry.stepId === attempt.stepId && entry.id < attempt.id)
+  return repeat ? AUTO_MERGE_REWORK_NOTICE : ''
+}
+
 type HandoffStream = {
   id: string
   number?: number
@@ -180,6 +195,7 @@ export function flowMessage(
     workspace.length ? workspace.map(([label, value]) => `${label}: ${value}`).join('\n') : '',
     stackNotice ?? '',
     attempt.feedback ? `Rework request:\n${attempt.feedback}` : '',
+    autoMergeReworkNotice(run.state, attempt, stream.metadata),
     lateAnswers ?? '',
     results.length ? `Incoming results:\n\n${results.join('\n\n')}` : '',
     assetSection(stream.id, assets),

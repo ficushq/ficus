@@ -22,6 +22,7 @@ import { output, outputError } from '../output'
 import {
   callerLogin,
   decideMerge,
+  readFreshApprovalRequired,
   enableAutoMerge,
   hasWriteAccess,
   mergePullRequest,
@@ -360,7 +361,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
 
   pr.command('merge <number>')
     .description(
-      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged and a blocked one gets native auto-merge (merge commit, pinned to --head); a flow without a review step may also queue while GitHub still requires an approval of the head. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
+      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged and a blocked one gets native auto-merge (merge commit, checked against --head when queued); a flow without a review step may also queue while GitHub still requires an approval of the latest push. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
     )
     .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
     .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
@@ -398,12 +399,29 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           connection: options.connection,
         })
         const live = await readPullRequest(github, repo, number)
-        const caller = await callerLogin(github)
+        // From here on, any failure must say to disable a queued auto-merge, as a refusal does.
+        const withDisableHint = async <T>(read: () => Promise<T>): Promise<T> => {
+          try {
+            return await read()
+          } catch (error) {
+            if (!live.autoMerge) throw error
+            throw new Error(
+              `${(error as Error).message} Native auto-merge is queued on this pull request; disable it now (gh pr merge ${number} --disable-auto) so GitHub cannot merge it meanwhile.`,
+              { cause: error }
+            )
+          }
+        }
+        const git = stream.metadata?.git ?? {}
+        const caller = await withDisableHint(() => callerLogin(github))
         const writeAccess: Record<string, boolean> = {}
         for (const review of live.reviews)
           if (!review.isBot && review.state === 'APPROVED' && !(review.author in writeAccess))
-            writeAccess[review.author] = await hasWriteAccess(github, repo, review.author)
-        const git = stream.metadata?.git ?? {}
+            writeAccess[review.author] = await withDisableHint(() => hasWriteAccess(github, repo, review.author))
+        // Unreadable rules leave this undefined, which refuses only the queue that would rely on them.
+        const freshApprovalRequired =
+          typeof git.baseBranch === 'string'
+            ? await readFreshApprovalRequired(github, repo, git.baseBranch).catch(() => undefined)
+            : undefined
         const decision = decideMerge({
           pr: live,
           expectedHead,
@@ -416,6 +434,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           allowAutoMerge: squad.metadata?.policies?.allowAutoMerge === true,
           writeAccess,
           ...(caller ? { callerLogin: caller } : {}),
+          ...(freshApprovalRequired !== undefined ? { freshApprovalRequired } : {}),
         })
         const summary = {
           repo,

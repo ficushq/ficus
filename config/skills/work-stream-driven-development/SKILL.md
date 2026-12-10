@@ -181,8 +181,9 @@ reviews never counts), or a reviewer with write access approving that exact head
 on GitHub; a flow without a review step always needs the latter. With it, a
 CLEAN pull request is merged when CI is green on that head (skipped checks are
 not passes), and a blocked one gets native auto-merge with a merge commit,
-pinned to that head. A flow without a review step may also queue while GitHub
-still requires an approval it does not have. Otherwise it refuses, names what is
+checked against that head when queued. A flow without a review step may also
+queue while GitHub still requires an approval, but only where the base dismisses
+stale approvals or requires approval of the latest push. Otherwise it refuses, names what is
 missing, and changes nothing. A queued auto-merge survives pushes, so disable it
 (`gh pr merge <pr-number> --disable-auto`) before any rework push and run the
 command again for the new head.

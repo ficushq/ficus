@@ -13,12 +13,14 @@
  * - queues native auto-merge (GraphQL `enablePullRequestAutoMerge`, which GitHub refuses on a CLEAN
  *   pull request instead of merging it) while the pull request is not yet mergeable, but only when
  *   that same approval already holds, or, for a flow without a review step, when GitHub still
- *   requires an approval it does not have (so only a fresh approval can release the merge);
+ *   requires an approval it does not have and the base's rules dismiss stale approvals or require
+ *   approval of the latest push (GitHub checks the head only when queueing, so a later push would
+ *   otherwise ride an approval of this one);
  * - checks an auto-merge that is already queued the same way, and says to disable it when it no
  *   longer holds;
  * - otherwise refuses with the reason and leaves the pull request untouched.
  *
- * Always the merge-commit method, pinned to the head the caller validated, never administrator
+ * Always the merge-commit method, checked against the head the caller validated, never administrator
  * powers. Dependabot's exception path is not handled here.
  */
 import { canonicalCompletionMode, workflowDelegationRequester, type WorkflowRun } from '@ficus/shared'
@@ -92,6 +94,12 @@ export interface MergeFacts {
   writeAccess: Record<string, boolean>
   /** The login of the credential running the command, which never counts as an approver. */
   callerLogin?: string
+  /**
+   * Whether the base branch's rules make GitHub require an approval of the latest push (stale
+   * approvals dismissed on push, or last-push approval required); undefined when they could not be
+   * read. Queueing with no approval of this head relies on it.
+   */
+  freshApprovalRequired?: boolean
 }
 
 export type MergeDecision =
@@ -168,12 +176,39 @@ function reviewedWork(flow: FlowFacts, review: Attempt): Attempt | undefined {
     .at(-1)
 }
 
+/**
+ * Whether a finished review attempt approved: it completed through an outcome named as an approval
+ * (`approved` in the bundled presets) that does not send work back. Any other forward outcome, such
+ * as an escalation, is not an approval.
+ */
+function approved(flow: FlowFacts, attempt: Attempt): boolean {
+  if (attempt.status !== 'completed' || !attempt.outcome || !/^approv/i.test(attempt.outcome)) return false
+  const step = attempt.step ?? flow.definition.steps.find((entry) => entry.id === attempt.stepId)
+  const transition = step?.outcomes[attempt.outcome]
+  return !!transition && !('returnTo' in transition)
+}
+
+/**
+ * Whether the reviewing agent itself submitted `head` before its review: then the head is its own
+ * work (for example a redesign bounce, where the reviewed step recorded a head the reviewer had
+ * already pushed), not someone else's. This also refuses the rare pushback round in which a reviewer
+ * that requested changes at a head approves that same head unchanged; GitHub approval still works.
+ */
+function reviewerSubmittedHead(flow: FlowFacts, review: Attempt, head: string): boolean {
+  const reviewer = flow.attemptAgents[String(review.id)]
+  return flow.attempts.some(
+    (attempt) =>
+      attempt.id < review.id && attempt.headCommit === head && flow.attemptAgents[String(attempt.id)] === reviewer
+  )
+}
+
 function coversHead(flow: FlowFacts, attempt: Attempt, head: string) {
   const work = reviewedWork(flow, attempt)
   return (
-    attempt.status === 'completed' &&
+    approved(flow, attempt) &&
     attempt.headCommit === head &&
     !reviewedOwnWork(flow, attempt) &&
+    !reviewerSubmittedHead(flow, attempt, head) &&
     !!work &&
     work.headCommit === head
   )
@@ -197,9 +232,13 @@ function internalReviewGap(flow: FlowFacts, head: string): string | undefined {
   if (!attempt) return latest.length ? undefined : 'no internal review has finished'
   const label = `the internal review (step ${attempt.stepId}, attempt ${attempt.id})`
   if (attempt.status !== 'completed') return `the latest decision of ${label} requested changes`
+  if (!approved(flow, attempt))
+    return `the latest decision of ${label} was ${attempt.outcome ?? 'unrecorded'}, not an approval`
   if (reviewedOwnWork(flow, attempt))
     return `${label} was run by the agent whose work it reviews, or Ficus cannot tell who ran it`
   if (!attempt.headCommit) return `Ficus recorded no head for ${label}, so it cannot show it covered this head`
+  if (attempt.headCommit === head && reviewerSubmittedHead(flow, attempt, head))
+    return `the agent that ran ${label} had itself submitted this head earlier, so it reviewed its own work`
   const work = reviewedWork(flow, attempt)
   if (attempt.headCommit === head && !work)
     return `${label} has no earlier completed work to review, so it approved nothing but itself`
@@ -306,7 +345,11 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     return refuse(
       'This stream records no base branch or branch (metadata.git.baseBranch and metadata.git.branch), so the pull request cannot be matched to it.'
     )
-  if (stream.changeRequestNumber !== undefined && stream.changeRequestNumber !== pr.number)
+  if (stream.changeRequestNumber === undefined)
+    return refuse(
+      `This stream has no bound delivery pull request (codeHost.changeRequest), so pull request ${pr.number} cannot be matched to it; bind it first.`
+    )
+  if (stream.changeRequestNumber !== pr.number)
     return refuse(`This stream's delivery pull request is ${stream.changeRequestNumber}, not ${pr.number}.`)
   if (pr.isCrossRepository) return refuse("The pull request comes from a fork, so it is not this stream's delivery.")
   if (pr.baseRefName !== stream.baseBranch)
@@ -359,7 +402,12 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
    */
   const mayQueue = (): string | undefined => {
     if (basis) return undefined
-    if (!hasReviewSteps && pr.reviewDecision === REVIEW_REQUIRED) return undefined
+    if (!hasReviewSteps && pr.reviewDecision === REVIEW_REQUIRED) {
+      if (facts.freshApprovalRequired) return undefined
+      return facts.freshApprovalRequired === undefined
+        ? `Nobody approved the exact head ${expectedHead} yet, and the base branch's rules could not be read to show GitHub would require an approval of its latest push, so queued auto-merge could merge a later push on an approval of this head.`
+        : `Nobody approved the exact head ${expectedHead} yet, and the base branch neither dismisses stale approvals on push nor requires approval of the latest push, so a queued auto-merge would merge any later push on an approval of an earlier head.`
+    }
     const why =
       pr.reviewDecision === null
         ? 'the base branch does not require an approving review, so GitHub would merge it once CI passes'
@@ -390,7 +438,7 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     return {
       action: 'queue',
       reasons: [
-        `The pull request is ${pr.mergeStateStatus}, so native auto-merge is queued pinned to ${expectedHead}; ${basis ? `${basis}, and ` : ''}GitHub merges it only once its required checks${basis ? '' : ' and a required approval of this head'} pass.`,
+        `The pull request is ${pr.mergeStateStatus}, so native auto-merge is queued; GitHub checked the head was ${expectedHead} when queueing, ${basis ? `${basis}, ` : ''}and merges once its required checks${basis ? '' : ' and a required approval'} pass. It stays queued across later pushes, so disable it (gh pr merge ${pr.number} --disable-auto) before any push.`,
       ],
     }
   }
@@ -547,6 +595,29 @@ export async function hasWriteAccess(github: GitHubRequest, repo: string, login:
  * The login of the account the credential acts as, which must never count as an approver. A GitHub
  * App installation token has no user (401 or 403); its own reviews are bot reviews, which never count.
  */
+/**
+ * Whether the base branch's rules require an approval of the latest push: a pull_request rule that
+ * requires an approval and dismisses stale approvals on push or requires last-push approval.
+ */
+export async function readFreshApprovalRequired(github: GitHubRequest, repo: string, base: string): Promise<boolean> {
+  const rules = await github<
+    Array<{
+      type: string
+      parameters?: {
+        required_approving_review_count?: number
+        dismiss_stale_reviews_on_push?: boolean
+        require_last_push_approval?: boolean
+      } | null
+    }>
+  >('GET', `/repos/${repo}/rules/branches/${encodeURIComponent(base)}`)
+  return rules.some(
+    (rule) =>
+      rule.type === 'pull_request' &&
+      (rule.parameters?.required_approving_review_count ?? 0) > 0 &&
+      (rule.parameters?.dismiss_stale_reviews_on_push === true || rule.parameters?.require_last_push_approval === true)
+  )
+}
+
 export async function callerLogin(github: GitHubRequest): Promise<string | undefined> {
   try {
     return (await github<{ login?: string }>('GET', '/user')).login
