@@ -6,17 +6,22 @@
  * CLEAN), which repeatedly merged heads nobody had approved. This command never does that by
  * accident. It reads the pull request live and the stream's flow, then:
  *
+ * - merges a CLEAN pull request only when the approval policy allows it: every internal review step
+ *   (run by an agent other than the one whose work it approves) approved this exact head (Core
+ *   records the head a result was submitted at), or a reviewer with write access approved this exact
+ *   head on GitHub (the only basis for flows without a review step);
  * - queues native auto-merge (GraphQL `enablePullRequestAutoMerge`, which GitHub refuses on a CLEAN
- *   pull request instead of merging it) while the pull request is not yet mergeable;
- * - merges a CLEAN pull request only when the approval policy allows it: the flow's internal review
- *   approved this exact head (Core records the head a review was submitted at), or a reviewer with
- *   write access approved this exact head on GitHub (the only basis for flows without a review step);
+ *   pull request instead of merging it) while the pull request is not yet mergeable, but only when
+ *   that same approval already holds, or, for a flow without a review step, when GitHub still
+ *   requires an approval it does not have (so only a fresh approval can release the merge);
+ * - checks an auto-merge that is already queued the same way, and says to disable it when it no
+ *   longer holds;
  * - otherwise refuses with the reason and leaves the pull request untouched.
  *
  * Always the merge-commit method, pinned to the head the caller validated, never administrator
  * powers. Dependabot's exception path is not handled here.
  */
-import { canonicalCompletionMode, type WorkflowRun } from '@ficus/shared'
+import { canonicalCompletionMode, workflowDelegationRequester, type WorkflowRun } from '@ficus/shared'
 import type { GitHubRequest } from './pr'
 import { GitHubError } from './pr'
 
@@ -27,6 +32,8 @@ const MERGEABLE_NOW = new Set(['CLEAN', 'HAS_HOOKS'])
 /** Merge states in which native auto-merge waits for GitHub to require what is still missing. */
 const QUEUEABLE = new Set(['BLOCKED', 'BEHIND'])
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
+/** GitHub's review decision when the base requires an approving review the head does not have. */
+const REVIEW_REQUIRED = 'REVIEW_REQUIRED'
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write'])
 
 export interface LiveReview {
@@ -55,7 +62,14 @@ export interface LivePullRequest {
   baseRefName: string
   headRefName: string
   headRefOid: string
+  /** A pull request from a fork; never this stream's delivery. */
+  isCrossRepository: boolean
   mergeStateStatus: string
+  /**
+   * GitHub's review decision: null when the base requires no approving review, REVIEW_REQUIRED while
+   * a required approval is missing, APPROVED once enough approvals count (retained ones included).
+   */
+  reviewDecision: string | null
   autoMerge?: { mergeMethod: string }
   reviews: LiveReview[]
   /** Combined state of every check on the head, or undefined when none has reported. */
@@ -67,11 +81,17 @@ export interface MergeFacts {
   pr: LivePullRequest
   /** The head the caller validated and wants merged. */
   expectedHead: string
-  flow: Pick<WorkflowRun, 'status' | 'definition' | 'attempts'>
-  stream: { baseBranch?: string; branch?: string }
+  flow: Pick<WorkflowRun, 'status' | 'definition' | 'attempts'> & {
+    /** Which agent ran each attempt, by attempt id, as the run API reports it. */
+    attemptAgents: Record<string, string>
+  }
+  /** What the stream binds: its base and branch, and the delivery pull request number when bound. */
+  stream: { baseBranch?: string; branch?: string; changeRequestNumber?: number }
   allowAutoMerge: boolean
   /** Write-level permission per human approver login. */
   writeAccess: Record<string, boolean>
+  /** The login of the credential running the command, which never counts as an approver. */
+  callerLogin?: string
 }
 
 export type MergeDecision =
@@ -80,38 +100,43 @@ export type MergeDecision =
   | { action: 'none'; reasons: string[] }
   | { action: 'refuse'; reasons: string[] }
 
-/** Agent steps that can send work back: the flow's internal review steps. */
-export function reviewStepIds(definition: WorkflowRun['definition']): string[] {
-  return definition.steps
-    .filter((step) => step.kind === 'agent' && Object.values(step.outcomes).some((outcome) => 'returnTo' in outcome))
-    .map((step) => step.id)
+type FlowFacts = MergeFacts['flow']
+type Attempt = WorkflowRun['attempts'][number]
+
+/** Steps a declared (not delegation-added) `returnTo` outcome of `stepId` sends work back to. */
+function declaredReturnTargets(definition: WorkflowRun['definition'], stepId: string): string[] {
+  const step = definition.steps.find((entry) => entry.id === stepId)
+  if (step?.kind !== 'agent') return []
+  return Object.values(step.outcomes)
+    .filter((outcome): outcome is { returnTo: string } => 'returnTo' in outcome)
+    .map((outcome) => outcome.returnTo)
+    .filter((target) => !workflowDelegationRequester(definition, target))
 }
 
 /**
- * The flow's latest internal review decision: the last finished attempt of a review step. A review
- * that requested changes is `returned`; an approving one is `completed` and names the head it was
- * submitted at when Core could read it.
+ * The flow's internal review steps. A review step checks someone else's work: it is an agent step
+ * that can send work back (a declared `returnTo`, not one a delegation added) to a step run by a
+ * different participant, and no step sends work back to it. So the engineer's `implement` is never
+ * a review step, not after a delegation and not with its own `redesign-needed` return: the review
+ * step returns work to it.
  */
-export function latestInternalReview(
-  flow: Pick<WorkflowRun, 'definition' | 'attempts'>
-): { stepId: string; attemptId: number; approved: boolean; headCommit?: string } | undefined {
-  const steps = new Set(reviewStepIds(flow.definition))
-  const last = flow.attempts
-    .filter((attempt) => steps.has(attempt.stepId) && (attempt.status === 'completed' || attempt.status === 'returned'))
-    .sort((a, b) => a.id - b.id)
-    .at(-1)
-  if (!last) return undefined
-  return {
-    stepId: last.stepId,
-    attemptId: last.id,
-    approved: last.status === 'completed',
-    ...(last.headCommit ? { headCommit: last.headCommit } : {}),
-  }
+export function reviewStepIds(definition: WorkflowRun['definition']): string[] {
+  const agentSteps = definition.steps.filter((step) => step.kind === 'agent')
+  const returnedTo = new Set(agentSteps.flatMap((step) => declaredReturnTargets(definition, step.id)))
+  return agentSteps
+    .filter((step) => {
+      if (returnedTo.has(step.id) || workflowDelegationRequester(definition, step.id)) return false
+      return declaredReturnTargets(definition, step.id).some((target) => {
+        const other = definition.steps.find((entry) => entry.id === target)
+        return other?.kind === 'agent' && other.participant !== step.participant
+      })
+    })
+    .map((step) => step.id)
 }
 
 /** The latest finished attempt of each review step that has decided, in attempt order. */
-function latestPerReviewStep(flow: Pick<WorkflowRun, 'definition' | 'attempts'>) {
-  const latest = new Map<string, WorkflowRun['attempts'][number]>()
+function latestPerReviewStep(flow: Pick<FlowFacts, 'definition' | 'attempts'>) {
+  const latest = new Map<string, Attempt>()
   const steps = new Set(reviewStepIds(flow.definition))
   for (const attempt of [...flow.attempts].sort((a, b) => a.id - b.id))
     if (steps.has(attempt.stepId) && (attempt.status === 'completed' || attempt.status === 'returned'))
@@ -119,29 +144,42 @@ function latestPerReviewStep(flow: Pick<WorkflowRun, 'definition' | 'attempts'>)
   return [...latest.values()].sort((a, b) => a.id - b.id)
 }
 
-/**
- * Whether the flow's internal review covers `head`: every review step that has decided has its
- * latest decision approving at exactly that head. With parallel review steps, one step's newer
- * approval cannot hide another step's approval of an older head.
- */
-export function internalReviewCovers(flow: Pick<WorkflowRun, 'definition' | 'attempts'>, head: string): boolean {
-  const latest = latestPerReviewStep(flow)
-  return latest.length > 0 && latest.every((attempt) => attempt.status === 'completed' && attempt.headCommit === head)
+/** Whether the agent that ran `review` also ran a step it reviews: that is self-approval, not review. */
+function reviewedOwnWork(flow: FlowFacts, review: Attempt): boolean {
+  const reviewer = flow.attemptAgents[String(review.id)]
+  if (!reviewer) return true
+  const reviewed = new Set(declaredReturnTargets(flow.definition, review.stepId))
+  return flow.attempts.some(
+    (attempt) => reviewed.has(attempt.stepId) && flow.attemptAgents[String(attempt.id)] === reviewer
+  )
 }
 
-/** The newest review decision that does not cover `head`, to explain a refusal. */
-function uncoveredInternalReview(flow: Pick<WorkflowRun, 'definition' | 'attempts'>, head: string) {
-  const attempt = latestPerReviewStep(flow)
-    .filter((entry) => !(entry.status === 'completed' && entry.headCommit === head))
-    .at(-1)
-  return attempt
-    ? {
-        stepId: attempt.stepId,
-        attemptId: attempt.id,
-        approved: attempt.status === 'completed',
-        ...(attempt.headCommit ? { headCommit: attempt.headCommit } : {}),
-      }
-    : undefined
+function coversHead(flow: FlowFacts, attempt: Attempt, head: string) {
+  return attempt.status === 'completed' && attempt.headCommit === head && !reviewedOwnWork(flow, attempt)
+}
+
+/**
+ * Whether the flow's internal review covers `head`: every review step that has decided has its
+ * latest decision approving at exactly that head, by an agent that did not author the work. With
+ * parallel review steps, one step's newer approval cannot hide another step's approval of an older
+ * head.
+ */
+export function internalReviewCovers(flow: FlowFacts, head: string): boolean {
+  const latest = latestPerReviewStep(flow)
+  return latest.length > 0 && latest.every((attempt) => coversHead(flow, attempt, head))
+}
+
+/** Why the internal review does not cover `head`, for a refusal; undefined when it does. */
+function internalReviewGap(flow: FlowFacts, head: string): string | undefined {
+  const latest = latestPerReviewStep(flow)
+  const attempt = latest.filter((entry) => !coversHead(flow, entry, head)).at(-1)
+  if (!attempt) return latest.length ? undefined : 'no internal review has finished'
+  const label = `the internal review (step ${attempt.stepId}, attempt ${attempt.id})`
+  if (attempt.status !== 'completed') return `the latest decision of ${label} requested changes`
+  if (reviewedOwnWork(flow, attempt))
+    return `${label} was run by the agent whose work it reviews, or Ficus cannot tell who ran it`
+  if (!attempt.headCommit) return `Ficus recorded no head for ${label}, so it cannot show it covered this head`
+  return `${label} approved ${short(attempt.headCommit)}, not this head`
 }
 
 /** Each human reviewer's standing review: their latest approval, change request or dismissal. */
@@ -155,10 +193,23 @@ export function standingReviews(reviews: LiveReview[]): LiveReview[] {
   return [...standing.values()]
 }
 
-/** Human approvers whose standing review approves exactly `head`. */
-export function exactHeadApprovers(pr: Pick<LivePullRequest, 'reviews' | 'author'>, head: string): string[] {
+/**
+ * Human approvers whose standing review approves exactly `head`, other than the pull request's
+ * author and the account running the command.
+ */
+export function exactHeadApprovers(
+  pr: Pick<LivePullRequest, 'reviews' | 'author'>,
+  head: string,
+  callerLogin?: string
+): string[] {
   return standingReviews(pr.reviews)
-    .filter((review) => review.state === 'APPROVED' && review.commit === head && review.author !== pr.author)
+    .filter(
+      (review) =>
+        review.state === 'APPROVED' &&
+        review.commit === head &&
+        review.author !== pr.author &&
+        review.author !== callerLogin
+    )
     .map((review) => review.author)
 }
 
@@ -173,6 +224,7 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState'>)
   const pending = pr.checks.filter((check) => !check.conclusion)
   const failing = pr.checks.filter((check) => check.conclusion && !PASSING_CONCLUSIONS.has(check.conclusion))
   const skipped = pr.checks.filter((check) => check.conclusion === 'SKIPPED')
+  const succeeded = pr.checks.filter((check) => check.conclusion === 'SUCCESS')
   if (failing.length)
     return {
       green: false,
@@ -182,6 +234,11 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState'>)
     return {
       green: false,
       detail: `checks still running: ${pending.map((check) => check.name).join(', ') || `combined state ${pr.checksState}`}`,
+    }
+  if (!succeeded.length)
+    return {
+      green: false,
+      detail: 'no check on this head succeeded (skipped and neutral checks are not passes)',
     }
   return {
     green: true,
@@ -210,51 +267,98 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
   if (pr.state !== 'OPEN') return refuse(`Pull request ${pr.number} is ${pr.state.toLowerCase()}.`)
   if (pr.isDraft)
     return refuse('The pull request is a draft: mark it ready for review once CI is green, then run this again.')
-  if (stream.baseBranch && pr.baseRefName !== stream.baseBranch)
+  if (!stream.baseBranch || !stream.branch)
+    return refuse(
+      'This stream records no base branch or branch (metadata.git.baseBranch and metadata.git.branch), so the pull request cannot be matched to it.'
+    )
+  if (stream.changeRequestNumber !== undefined && stream.changeRequestNumber !== pr.number)
+    return refuse(`This stream's delivery pull request is ${stream.changeRequestNumber}, not ${pr.number}.`)
+  if (pr.isCrossRepository) return refuse("The pull request comes from a fork, so it is not this stream's delivery.")
+  if (pr.baseRefName !== stream.baseBranch)
     return refuse(`The pull request targets ${pr.baseRefName}, but this stream's base branch is ${stream.baseBranch}.`)
-  if (stream.branch && pr.headRefName !== stream.branch)
+  if (pr.headRefName !== stream.branch)
     return refuse(`The pull request's head branch is ${pr.headRefName}, but this stream's branch is ${stream.branch}.`)
   if (pr.headRefOid !== expectedHead)
     return refuse(
-      `The pull request's head is ${pr.headRefOid}, not the validated head ${expectedHead}. New commits need tracked rework and review again.`
+      `The pull request's head is ${pr.headRefOid}, not the validated head ${expectedHead}. New commits need tracked rework and review again.${pr.autoMerge ? ` Native auto-merge is still queued, so disable it now (gh pr merge ${pr.number} --disable-auto).` : ''}`
     )
+  const disable = pr.autoMerge
+    ? ` Native auto-merge is queued on this pull request; disable it now (gh pr merge ${pr.number} --disable-auto) so GitHub cannot merge it meanwhile.`
+    : ''
   const changesRequested = standingReviews(pr.reviews).filter((review) => review.state === 'CHANGES_REQUESTED')
   if (changesRequested.length)
     return refuse(
-      `${changesRequested.map((review) => review.author).join(', ')} requested changes; route them to tracked rework first.`
+      `${changesRequested.map((review) => review.author).join(', ')} requested changes; route them to tracked rework first.${disable}`
     )
-  if (pr.autoMerge) {
-    if (pr.autoMerge.mergeMethod === 'MERGE')
-      return { action: 'none', reasons: ['Native auto-merge is already enabled with the merge-commit method.'] }
+  if (pr.autoMerge && pr.autoMerge.mergeMethod !== 'MERGE')
     return refuse(
       `Native auto-merge is enabled with the ${pr.autoMerge.mergeMethod} method; disable it (gh pr merge ${pr.number} --disable-auto) and run this again to use merge commits.`
     )
+
+  const hasReviewSteps = reviewStepIds(flow.definition).length > 0
+  const approvers = exactHeadApprovers(pr, expectedHead, facts.callerLogin).filter((login) => facts.writeAccess[login])
+  const reviewedHere = hasReviewSteps && internalReviewCovers(flow, expectedHead)
+  const basis = approvers.length
+    ? `approved on GitHub by ${approvers.join(', ')} on the exact head`
+    : reviewedHere
+      ? `every internal review step (${latestPerReviewStep(flow)
+          .map((attempt) => `${attempt.stepId} attempt ${attempt.id}`)
+          .join(', ')}) approved the exact head`
+      : undefined
+  const earlier = standingReviews(pr.reviews)
+    .filter((entry) => entry.state === 'APPROVED')
+    .map((entry) => `${entry.author} on ${short(entry.commit)}`)
+  const github = earlier.length
+    ? `no GitHub approval of this exact head counts (approvals seen: ${earlier.join(', ')}; an approval counts only on this head, by a reviewer with write access other than the author and this credential)`
+    : 'no reviewer with write access approved it on GitHub'
+  const missing = hasReviewSteps
+    ? `${internalReviewGap(flow, expectedHead) ?? 'the internal review does not cover it'}, and ${github}`
+    : `this flow has no internal review step and ${github}`
+  const next = hasReviewSteps
+    ? 'Request tracked rework so the review step reviews this head, or ask the required reviewer to approve it, then run this again.'
+    : 'Ask the required reviewer to approve this exact head, then run this again.'
+
+  /**
+   * Whether GitHub may be left to merge this head later. The approval the CLEAN path needs already
+   * holds, or, without an internal review, GitHub itself still requires an approval it does not
+   * have: then only an approval of this head can release the merge. Otherwise a retained approval
+   * of an earlier commit, or a base that requires checks but no review, would merge an unapproved
+   * head as soon as CI passes.
+   */
+  const mayQueue = (): string | undefined => {
+    if (basis) return undefined
+    if (!hasReviewSteps && pr.reviewDecision === REVIEW_REQUIRED) return undefined
+    const why =
+      pr.reviewDecision === null
+        ? 'the base branch does not require an approving review, so GitHub would merge it once CI passes'
+        : pr.reviewDecision === 'APPROVED'
+          ? 'GitHub already counts an approval of another commit, so it would merge this head once CI passes'
+          : 'GitHub would merge it on any later approval although the internal review has not covered it'
+    return `Nobody approved the exact head ${expectedHead} (${missing}), and ${why}.`
   }
 
-  const review = latestInternalReview(flow)
-  const reviewedHere = internalReviewCovers(flow, expectedHead)
-  const approvers = exactHeadApprovers(pr, expectedHead).filter((login) => facts.writeAccess[login])
-  if (QUEUEABLE.has(pr.mergeStateStatus)) {
-    // Queueing relies on GitHub requiring an approving review (ficushq/ficus does): auto-merge then
-    // waits for one. GitHub keeps approvals of earlier commits, though, so a queued auto-merge would
-    // merge this head on one of them as soon as CI passes: the same unapproved merge, only later.
-    // In a repository that requires checks but no review, a queued head merges once CI passes.
-    const stale = standingReviews(pr.reviews).filter(
-      (entry) =>
-        entry.state === 'APPROVED' &&
-        entry.commit !== expectedHead &&
-        entry.author !== pr.author &&
-        facts.writeAccess[entry.author]
-    )
-    if (!reviewedHere && !approvers.length && stale.length)
+  if (pr.autoMerge) {
+    const gap = mayQueue()
+    if (gap)
       return refuse(
-        `GitHub still counts the approval by ${stale.map((entry) => `${entry.author} of ${short(entry.commit)}`).join(', ')}, so a queued auto-merge would merge ${expectedHead} once CI passes although nobody approved this head${reviewStepIds(flow.definition).length ? ' and the internal review did not approve it either' : ' and this flow has no internal review step'}.`,
-        'Ask the required reviewer to approve this exact head, then run this again.'
+        `Native auto-merge is queued, but it no longer holds: ${gap}`,
+        `Disable it now (gh pr merge ${pr.number} --disable-auto), then ${next.charAt(0).toLowerCase()}${next.slice(1)}`
       )
+    return {
+      action: 'none',
+      reasons: [
+        `Native auto-merge is already enabled with the merge-commit method${basis ? ` and ${basis}` : ', and GitHub still requires an approval of this head'}.`,
+      ],
+    }
+  }
+
+  if (QUEUEABLE.has(pr.mergeStateStatus)) {
+    const gap = mayQueue()
+    if (gap) return refuse(gap, next)
     return {
       action: 'queue',
       reasons: [
-        `The pull request is ${pr.mergeStateStatus}, so native auto-merge is queued pinned to ${expectedHead}; GitHub merges it only once its required checks and approvals pass.`,
+        `The pull request is ${pr.mergeStateStatus}, so native auto-merge is queued pinned to ${expectedHead}; ${basis ? `${basis}, and ` : ''}GitHub merges it only once its required checks${basis ? '' : ' and a required approval of this head'} pass.`,
       ],
     }
   }
@@ -274,49 +378,22 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
   const checks = checksGreen(pr)
   if (!checks.green)
     return refuse(`The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}.`)
-  if (approvers.length)
+  if (basis)
     return {
       action: 'merge',
-      basis: `approved on GitHub by ${approvers.join(', ')} on the exact head`,
-      reasons: [`The pull request is CLEAN, ${checks.detail}, and ${approvers.join(', ')} approved ${expectedHead}.`],
+      basis,
+      reasons: [`The pull request is CLEAN, ${checks.detail}, and ${basis}.`],
     }
-  if (review && reviewedHere)
-    return {
-      action: 'merge',
-      basis: `internal review step ${review.stepId} (attempt ${review.attemptId}) approved the exact head`,
-      reasons: [
-        `The pull request is CLEAN, ${checks.detail}, and the internal review (step ${review.stepId}, attempt ${review.attemptId}) approved ${expectedHead}.`,
-      ],
-    }
-  const earlier = standingReviews(pr.reviews)
-    .filter((entry) => entry.state === 'APPROVED')
-    .map((entry) => `${entry.author} on ${short(entry.commit)}`)
-  const github = earlier.length
-    ? `GitHub approvals are on other commits (${earlier.join(', ')})`
-    : 'no reviewer with write access approved it on GitHub'
-  if (reviewStepIds(flow.definition).length === 0)
-    return refuse(
-      `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: this flow has no internal review step and ${github}.`,
-      'Ask the required reviewer to approve this exact head, then run this again.'
-    )
-  const blocking = uncoveredInternalReview(flow, expectedHead)
-  const internal = !blocking
-    ? 'no internal review has finished'
-    : !blocking.approved
-      ? `the latest internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}) requested changes`
-      : blocking.headCommit
-        ? `the internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}) approved ${short(blocking.headCommit)}, not this head`
-        : `Ficus recorded no head for the internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}), so it cannot show it covered this head`
   return refuse(
-    `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: ${internal}, and ${github}.`,
-    'Request tracked rework so the review step reviews this head, or ask the required reviewer to approve it, then run this again.'
+    `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: ${missing}.`,
+    next
   )
 }
 
 const PULL_REQUEST_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
-id number url state isDraft author{login} baseRefName headRefName headRefOid mergeStateStatus
-autoMergeRequest{mergeMethod}
-reviews(last:100){nodes{state author{__typename login} commit{oid}}}
+id number url state isDraft author{login} baseRefName headRefName headRefOid isCrossRepository mergeStateStatus
+reviewDecision autoMergeRequest{mergeMethod}
+latestOpinionatedReviews(first:100){nodes{state author{__typename login} commit{oid}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
 ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}}}}`
 
@@ -330,9 +407,11 @@ interface GraphQLPullRequest {
   baseRefName: string
   headRefName: string
   headRefOid: string
+  isCrossRepository: boolean
   mergeStateStatus: string
+  reviewDecision: string | null
   autoMergeRequest: { mergeMethod: string } | null
-  reviews: {
+  latestOpinionatedReviews: {
     nodes: Array<{
       state: string
       author: { __typename: string; login: string } | null
@@ -389,9 +468,11 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
     baseRefName: pr.baseRefName,
     headRefName: pr.headRefName,
     headRefOid: pr.headRefOid,
+    isCrossRepository: pr.isCrossRepository,
     mergeStateStatus: pr.mergeStateStatus,
+    reviewDecision: pr.reviewDecision ?? null,
     ...(pr.autoMergeRequest ? { autoMerge: { mergeMethod: pr.autoMergeRequest.mergeMethod } } : {}),
-    reviews: pr.reviews.nodes.map((review) => ({
+    reviews: pr.latestOpinionatedReviews.nodes.map((review) => ({
       author: review.author?.login ?? 'ghost',
       isBot: review.author?.__typename !== 'User',
       state: review.state,
@@ -410,7 +491,10 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
   }
 }
 
-/** Whether `login` has write, maintain or admin permission on `repo`; false when it cannot be read. */
+/**
+ * Whether `login` has write, maintain or admin permission on `repo`. Only a 404 (not a collaborator)
+ * means no; any other failure throws, so the command refuses instead of guessing.
+ */
 export async function hasWriteAccess(github: GitHubRequest, repo: string, login: string): Promise<boolean> {
   try {
     const result = await github<{ permission?: string; role_name?: string }>(
@@ -419,8 +503,26 @@ export async function hasWriteAccess(github: GitHubRequest, repo: string, login:
     )
     return WRITE_PERMISSIONS.has(result.permission ?? '') || WRITE_PERMISSIONS.has(result.role_name ?? '')
   } catch (error) {
-    if (error instanceof GitHubError) return false
-    throw error
+    if (error instanceof GitHubError && error.status === 404) return false
+    throw new Error(
+      `Could not read ${login}'s permission on ${repo}, so nothing was queued or merged: ${(error as Error).message}`,
+      { cause: error }
+    )
+  }
+}
+
+/**
+ * The login of the account the credential acts as, which must never count as an approver. A GitHub
+ * App installation token has no user (401 or 403); its own reviews are bot reviews, which never count.
+ */
+export async function callerLogin(github: GitHubRequest): Promise<string | undefined> {
+  try {
+    return (await github<{ login?: string }>('GET', '/user')).login
+  } catch (error) {
+    if (error instanceof GitHubError && (error.status === 401 || error.status === 403)) return undefined
+    throw new Error(`Could not read which GitHub account this credential acts as: ${(error as Error).message}`, {
+      cause: error,
+    })
   }
 }
 

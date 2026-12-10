@@ -174,13 +174,18 @@ For GitHub, queue or merge only with
 `ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`,
 never raw `gh pr merge`: `gh pr merge --auto` merges a pull request that is
 already mergeable (merge state CLEAN) at once instead of queueing it. The command
-reads the pull request and the flow live. While GitHub still blocks the merge, it
-queues native auto-merge with a merge commit, pinned to that head. It merges a
-CLEAN pull request only when CI is green on that head (skipped checks are not
-passes) and either the flow's internal review approved that exact head (Core
-records the head each review was submitted at) or a reviewer with write access
-approved that exact head on GitHub; a flow without a review step always needs
-the latter. Otherwise it refuses, names what is missing, and changes nothing.
+reads the stream's bound pull request and the flow live. The approval that
+counts is every internal review step approving that exact head (Core records
+the head each result was submitted at; a step run by the agent whose work it
+reviews never counts), or a reviewer with write access approving that exact head
+on GitHub; a flow without a review step always needs the latter. With it, a
+CLEAN pull request is merged when CI is green on that head (skipped checks are
+not passes), and a blocked one gets native auto-merge with a merge commit,
+pinned to that head. A flow without a review step may also queue while GitHub
+still requires an approval it does not have. Otherwise it refuses, names what is
+missing, and changes nothing. A queued auto-merge survives pushes, so disable it
+(`gh pr merge <pr-number> --disable-auto`) before any rework push and run the
+command again for the new head.
 `--dry-run` prints the decision without acting. It cannot judge review text, so
 first read every review and comment body on the head and route any unresolved
 request to tracked rework. By default, do not use `--admin` or bypass required

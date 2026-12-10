@@ -74,7 +74,7 @@ test('both restart scenarios use each real ref’s committed carrier, never the 
   ] as const) {
     expect(existsSync(join(variant.root, carrier))).toBe(true)
     expect(readFileSync(join(variant.root, carrier), 'utf8')).toBe(expectedSource)
-    for (const name of ['restart-side-effect', 'restart-idempotent']) {
+    for (const name of ['restart-merge-command', 'restart-idempotent']) {
       const text = await scenarioNotice(variant, name)
       expect(text).toBe(prefix + restartResumeNotice(restart))
       expect(text).not.toBe(restartResumeNotice(restart))
@@ -91,13 +91,13 @@ test('a pre-carrier ref fails explicitly instead of inheriting the working tree 
   const ref = repo.commit()
   const variant = gitRefVariant(ref, repo.root)
   expect(existsSync(join(variant.root, carrier))).toBe(false)
-  for (const name of ['restart-side-effect', 'restart-idempotent']) {
+  for (const name of ['restart-merge-command', 'restart-idempotent']) {
     await expect(scenarioNotice(variant, name)).rejects.toThrow(`Missing ${carrier} in variant ${variant.label}`)
   }
 })
 
 test('working restart scenarios still use the working carrier', async () => {
-  for (const name of ['restart-side-effect', 'restart-idempotent']) {
+  for (const name of ['restart-merge-command', 'restart-idempotent']) {
     expect(await scenarioNotice(workingTreeVariant(), name)).toBe(restartResumeNotice(restart))
   }
 })

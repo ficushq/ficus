@@ -1,15 +1,16 @@
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { Command } from 'commander'
-import type { WorkflowRun } from '@ficus/shared'
+import { workflowPresetSchema, type WorkflowRun } from '@ficus/shared'
 import { output, outputError } from '../output'
 import { GitHubError, type GitHubRequest, registerPrCommands } from './pr'
 import {
   checksGreen,
   decideMerge,
   exactHeadApprovers,
+  hasWriteAccess,
   internalReviewCovers,
-  latestInternalReview,
   readPullRequest,
+  reviewStepIds,
   type LivePullRequest,
   type MergeFacts,
 } from './pr-delivery'
@@ -37,7 +38,9 @@ function pullRequest(overrides: Partial<LivePullRequest> = {}): LivePullRequest 
     baseRefName: 'main',
     headRefName: BRANCH,
     headRefOid: HEAD,
+    isCrossRepository: false,
     mergeStateStatus: 'CLEAN',
+    reviewDecision: 'REVIEW_REQUIRED',
     reviews: [],
     checksState: 'SUCCESS',
     checks: green,
@@ -46,95 +49,162 @@ function pullRequest(overrides: Partial<LivePullRequest> = {}): LivePullRequest 
 }
 
 type Attempt = WorkflowRun['attempts'][number]
-const outcomes = {
-  solo: { execute: { completed: { next: 'finish' } } },
-  reviewed: {
-    implement: { completed: { next: 'review' } },
-    review: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+type Step = { id: string; participant: string; outcomes: Record<string, unknown> }
+const SOLO: Step[] = [{ id: 'execute', participant: 'worker', outcomes: { completed: { next: 'finish' } } }]
+const REVIEWED: Step[] = [
+  { id: 'implement', participant: 'engineer', outcomes: { completed: { next: 'review' } } },
+  {
+    id: 'review',
+    participant: 'reviewer',
+    outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
   },
-} as const
+]
 
-function flow(kind: 'solo' | 'reviewed', attempts: Partial<Attempt>[], mode = 'auto-merge'): MergeFacts['flow'] {
-  const steps = Object.entries(outcomes[kind]).map(([id, stepOutcomes]) => ({
-    id,
-    kind: 'agent',
-    participant: 'p',
-    outcomes: stepOutcomes,
-  }))
+/** A completion-ready run; each attempt is run by agent-<stepId> unless `agent` says otherwise. */
+function runOf(
+  steps: Step[],
+  attempts: Array<Partial<Attempt> & { agent?: string }>,
+  mode = 'auto-merge'
+): MergeFacts['flow'] {
+  const list = attempts.map(
+    ({ agent: _agent, ...attempt }, index) => ({ id: index + 1, status: 'completed', ...attempt }) as Attempt
+  )
   return {
     status: 'completion-ready',
-    definition: { steps, completion: { mode } } as unknown as WorkflowRun['definition'],
-    attempts: attempts.map((attempt, index) => ({ id: index + 1, status: 'completed', ...attempt }) as Attempt),
+    definition: {
+      steps: steps.map((step) => ({ kind: 'agent', ...step })),
+      completion: { mode },
+    } as unknown as WorkflowRun['definition'],
+    attempts: list,
+    attemptAgents: Object.fromEntries(
+      attempts.map((attempt, index) => [String(index + 1), attempt.agent ?? `agent-${attempt.stepId}`])
+    ),
   }
 }
 
+const solo = (attempts: Array<Partial<Attempt> & { agent?: string }> = [{ stepId: 'execute' }]) => runOf(SOLO, attempts)
 const reviewedAt = (head?: string) =>
-  flow('reviewed', [{ stepId: 'implement' }, { stepId: 'review', ...(head ? { headCommit: head } : {}) }])
+  runOf(REVIEWED, [{ stepId: 'implement' }, { stepId: 'review', ...(head ? { headCommit: head } : {}) }])
 
 function facts(overrides: Partial<MergeFacts> = {}): MergeFacts {
   return {
     pr: pullRequest(),
     expectedHead: HEAD,
     flow: reviewedAt(HEAD),
-    stream: { baseBranch: 'main', branch: BRANCH },
+    stream: { baseBranch: 'main', branch: BRANCH, changeRequestNumber: 42 },
     allowAutoMerge: true,
-    writeAccess: {},
+    writeAccess: { noahsaso: true },
+    callerLogin: 'ficusagent',
     ...overrides,
   }
 }
 
 const noah = (commit: string, state = 'APPROVED') => ({ author: 'noahsaso', isBot: false, state, commit })
+const blocked = (overrides: Partial<LivePullRequest> = {}) =>
+  pullRequest({ mergeStateStatus: 'BLOCKED', checksState: 'PENDING', ...overrides })
+const reasons = (decision: ReturnType<typeof decideMerge>) => decision.reasons.join(' ')
 
-describe('decideMerge', () => {
-  test('queues native auto-merge while GitHub still blocks the merge, whatever the approvals', () => {
-    for (const mergeStateStatus of ['BLOCKED', 'BEHIND']) {
-      const decision = decideMerge(
-        facts({
-          pr: pullRequest({ mergeStateStatus, checksState: 'PENDING' }),
-          flow: flow('solo', [{ stepId: 'execute' }]),
-        })
-      )
-      expect(decision.action).toBe('queue')
-      expect(decision.reasons.join(' ')).toContain(`pinned to ${HEAD}`)
-    }
+async function preset(name: string): Promise<WorkflowRun['definition']> {
+  const file = Bun.file(new URL(`../../../../config/workflows/${name}.yaml`, import.meta.url))
+  return workflowPresetSchema.parse(Bun.YAML.parse(await file.text())).definition as WorkflowRun['definition']
+}
+
+describe('which steps are internal reviews', () => {
+  test("the bundled presets: only the step that checks another participant's work", async () => {
+    expect(reviewStepIds(await preset('solo-coding'))).toEqual([])
+    expect(reviewStepIds(await preset('solo'))).toEqual([])
+    expect(reviewStepIds(await preset('reviewed-coding'))).toEqual(['review'])
+    expect(reviewStepIds(await preset('builder-reviewer'))).toEqual(['review'])
+    // implement declares redesign-needed (returnTo design), but review sends work back to it.
+    expect(reviewStepIds(await preset('engineering'))).toEqual(['review'])
   })
 
-  test('does not queue when GitHub would merge on an approval of an earlier commit nobody re-reviewed', () => {
-    const blocked = pullRequest({ mergeStateStatus: 'BLOCKED', checksState: 'PENDING', reviews: [noah(OLD)] })
-    const solo = decideMerge(
-      facts({ pr: blocked, flow: flow('solo', [{ stepId: 'execute' }]), writeAccess: { noahsaso: true } })
-    )
-    expect(solo.action).toBe('refuse')
-    expect(solo.reasons.join(' ')).toContain(
-      `GitHub still counts the approval by noahsaso of ${OLD.slice(0, 12)}, so a queued auto-merge would merge ${HEAD} once CI passes although nobody approved this head and this flow has no internal review step.`
-    )
-    const staleReview = decideMerge(facts({ pr: blocked, flow: reviewedAt(OLD), writeAccess: { noahsaso: true } }))
-    expect(staleReview.reasons.join(' ')).toContain('the internal review did not approve it either')
-    // The internal review of this head, or an exact-head approval, allows queueing over a stale approval.
-    expect(decideMerge(facts({ pr: blocked, writeAccess: { noahsaso: true } })).action).toBe('queue')
-    expect(
-      decideMerge(
-        facts({
-          pr: { ...blocked, reviews: [noah(HEAD)] },
-          flow: flow('solo', [{ stepId: 'execute' }]),
-          writeAccess: { noahsaso: true },
-        })
-      ).action
-    ).toBe('queue')
-    // An approval GitHub does not count (no write access) cannot merge anything, so queueing is safe.
-    expect(decideMerge(facts({ pr: blocked, flow: flow('solo', [{ stepId: 'execute' }]) })).action).toBe('queue')
+  test('a delegation does not turn a Solo step into a review of its own work', () => {
+    // What the delegate action leaves in the run's definition (workflow-runtime.ts).
+    const steps: Step[] = [
+      {
+        id: 'implement',
+        participant: 'engineer',
+        outcomes: {
+          completed: { next: 'finish' },
+          'delegation-1': { returnTo: 'delegation-1', afterRework: 'return-to-requester' },
+        },
+      },
+      { id: 'delegation-1', participant: 'delegation-1', outcomes: { completed: { next: 'implement' } } },
+    ]
+    const run = runOf(steps, [
+      { stepId: 'implement', status: 'returned' },
+      { stepId: 'delegation-1' },
+      { stepId: 'implement', headCommit: HEAD, agent: 'agent-implement' },
+    ])
+    expect(reviewStepIds(run.definition)).toEqual([])
+    const decision = decideMerge(facts({ flow: run, pr: pullRequest({ reviews: [noah(OLD)] }) }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain('this flow has no internal review step')
   })
 
+  test('a review run by the agent that authored the work does not count', () => {
+    const run = runOf(REVIEWED, [
+      { stepId: 'implement', agent: 'same' },
+      { stepId: 'review', headCommit: HEAD, agent: 'same' },
+    ])
+    expect(internalReviewCovers(run, HEAD)).toBe(false)
+    const decision = decideMerge(facts({ flow: run }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain('was run by the agent whose work it reviews')
+    // Without a record of who ran it, it cannot count either.
+    expect(internalReviewCovers({ ...reviewedAt(HEAD), attemptAgents: {} }, HEAD)).toBe(false)
+  })
+
+  test('with parallel review steps, every step must approve this head', () => {
+    const steps: Step[] = [
+      { id: 'implement', participant: 'engineer', outcomes: { completed: { parallel: ['security', 'code'] } } },
+      ...['security', 'code'].map((id) => ({
+        id,
+        participant: id,
+        outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+      })),
+    ]
+    const run = (security: string) =>
+      runOf(steps, [
+        { stepId: 'implement' },
+        { stepId: 'security', headCommit: security },
+        { stepId: 'code', headCommit: HEAD },
+      ])
+    expect(internalReviewCovers(run(OLD), HEAD)).toBe(false)
+    const refused = decideMerge(facts({ flow: run(OLD) }))
+    expect(refused.action).toBe('refuse')
+    expect(reasons(refused)).toContain(
+      `the internal review (step security, attempt 2) approved ${OLD.slice(0, 12)}, not this head`
+    )
+    expect(internalReviewCovers(run(HEAD), HEAD)).toBe(true)
+    expect(decideMerge(facts({ flow: run(HEAD) })).action).toBe('merge')
+  })
+
+  test('the latest internal review decides: a later change request outweighs an earlier approval', () => {
+    const run = runOf(REVIEWED, [
+      { stepId: 'implement' },
+      { stepId: 'review', headCommit: HEAD },
+      { stepId: 'review', status: 'returned', headCommit: HEAD },
+    ])
+    const decision = decideMerge(facts({ flow: run }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain(
+      'the latest decision of the internal review (step review, attempt 3) requested changes'
+    )
+  })
+})
+
+describe('CLEAN pull requests', () => {
   test('Solo CLEAN without an approval on the exact head is refused, as on PR 1291', () => {
     const decision = decideMerge(
       facts({
-        pr: pullRequest({ reviews: [noah(OLD)] }),
-        flow: flow('solo', [{ stepId: 'execute', headCommit: HEAD }]),
-        writeAccess: { noahsaso: true },
+        pr: pullRequest({ reviews: [noah(OLD)], reviewDecision: 'APPROVED' }),
+        flow: solo([{ stepId: 'execute', headCommit: HEAD }]),
       })
     )
     expect(decision.action).toBe('refuse')
-    const text = decision.reasons.join(' ')
+    const text = reasons(decision)
     expect(text).toContain('already CLEAN, so GitHub would merge it at once')
     expect(text).toContain('this flow has no internal review step')
     expect(text).toContain(`noahsaso on ${OLD.slice(0, 12)}`)
@@ -143,91 +213,41 @@ describe('decideMerge', () => {
   })
 
   test('Solo CLEAN with a write-access approval on the exact head merges', () => {
-    const decision = decideMerge(
-      facts({
-        pr: pullRequest({ reviews: [noah(OLD), noah(HEAD)] }),
-        flow: flow('solo', [{ stepId: 'execute' }]),
-        writeAccess: { noahsaso: true },
-      })
-    )
+    const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD)] }), flow: solo() }))
     expect(decision).toMatchObject({ action: 'merge', basis: 'approved on GitHub by noahsaso on the exact head' })
   })
 
-  test('an exact-head approval without write access, by a bot or by the author does not count', () => {
-    const solo = flow('solo', [{ stepId: 'execute' }])
-    for (const pr of [
-      pullRequest({ reviews: [noah(HEAD)] }),
-      pullRequest({ reviews: [{ author: 'helper[bot]', isBot: true, state: 'APPROVED', commit: HEAD }] }),
-      pullRequest({ author: 'noahsaso', reviews: [noah(HEAD)] }),
-    ])
-      expect(
-        decideMerge(facts({ pr, flow: solo, writeAccess: pr.author === 'noahsaso' ? { noahsaso: true } : {} })).action
-      ).toBe('refuse')
+  test('an exact-head approval without write access, by a bot, by the author or by the caller does not count', () => {
+    for (const [pr, extra] of [
+      [pullRequest({ reviews: [noah(HEAD)] }), { writeAccess: {} }],
+      [pullRequest({ reviews: [{ author: 'helper[bot]', isBot: true, state: 'APPROVED', commit: HEAD }] }), {}],
+      [pullRequest({ author: 'noahsaso', reviews: [noah(HEAD)] }), {}],
+      [pullRequest({ reviews: [noah(HEAD)] }), { callerLogin: 'noahsaso' }],
+    ] as const)
+      expect(decideMerge(facts({ pr, flow: solo(), ...extra })).action).toBe('refuse')
+    expect(exactHeadApprovers(pullRequest({ reviews: [noah(HEAD)] }), HEAD, 'noahsaso')).toEqual([])
   })
 
-  test('CLEAN merges when the internal review approved this exact head, even with an older human approval', () => {
-    const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(OLD)] }), writeAccess: { noahsaso: true } }))
+  test('CLEAN merges when every internal review step approved this exact head, even with an older human approval', () => {
+    const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(OLD)] }) }))
     expect(decision).toMatchObject({
       action: 'merge',
-      basis: 'internal review step review (attempt 2) approved the exact head',
+      basis: 'every internal review step (review attempt 2) approved the exact head',
     })
   })
 
   test('CLEAN is refused when the internal review approved another head or recorded none', () => {
     const other = decideMerge(facts({ flow: reviewedAt(OLD), pr: pullRequest({ reviews: [noah(OLD)] }) }))
     expect(other.action).toBe('refuse')
-    expect(other.reasons.join(' ')).toContain(`approved ${OLD.slice(0, 12)}, not this head`)
-    expect(other.reasons.join(' ')).toContain('Request tracked rework so the review step reviews this head')
+    expect(reasons(other)).toContain(`approved ${OLD.slice(0, 12)}, not this head`)
+    expect(reasons(other)).toContain('Request tracked rework so the review step reviews this head')
     const unknown = decideMerge(facts({ flow: reviewedAt(undefined) }))
     expect(unknown.action).toBe('refuse')
-    expect(unknown.reasons.join(' ')).toContain('Ficus recorded no head for the internal review')
-  })
-
-  test('the latest internal review decides: a later change request outweighs an earlier approval', () => {
-    const run = flow('reviewed', [
-      { stepId: 'implement' },
-      { stepId: 'review', headCommit: HEAD },
-      { stepId: 'review', status: 'returned', headCommit: HEAD },
-    ])
-    expect(latestInternalReview(run)).toMatchObject({ attemptId: 3, approved: false })
-    const decision = decideMerge(facts({ flow: run }))
-    expect(decision.action).toBe('refuse')
-    expect(decision.reasons.join(' ')).toContain(
-      'the latest internal review (step review, attempt 3) requested changes'
-    )
-  })
-
-  test('with parallel review steps, every step must approve this head', () => {
-    const steps = [
-      { id: 'implement', kind: 'agent', participant: 'p', outcomes: { completed: { parallel: ['security', 'code'] } } },
-      ...['security', 'code'].map((id) => ({
-        id,
-        kind: 'agent',
-        participant: 'p',
-        outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
-      })),
-    ]
-    const run = (security: string) => ({
-      status: 'completion-ready' as const,
-      definition: { steps, completion: { mode: 'auto-merge' } } as unknown as WorkflowRun['definition'],
-      attempts: [
-        { id: 1, stepId: 'implement', status: 'completed' },
-        { id: 2, stepId: 'security', status: 'completed', headCommit: security },
-        { id: 3, stepId: 'code', status: 'completed', headCommit: HEAD },
-      ] as Attempt[],
-    })
-    expect(internalReviewCovers(run(OLD), HEAD)).toBe(false)
-    const refused = decideMerge(facts({ flow: run(OLD) }))
-    expect(refused.action).toBe('refuse')
-    expect(refused.reasons.join(' ')).toContain(
-      `the internal review (step security, attempt 2) approved ${OLD.slice(0, 12)}, not this head`
-    )
-    expect(internalReviewCovers(run(HEAD), HEAD)).toBe(true)
-    expect(decideMerge(facts({ flow: run(HEAD) })).action).toBe('merge')
+    expect(reasons(unknown)).toContain('Ficus recorded no head for the internal review')
   })
 
   test('CLEAN is refused while CI is not green on the head, even with every approval', () => {
-    const approved = { pr: pullRequest({ reviews: [noah(HEAD)] }), writeAccess: { noahsaso: true } }
+    const approved = { pr: pullRequest({ reviews: [noah(HEAD)] }) }
     const failing = decideMerge(
       facts({
         ...approved,
@@ -239,26 +259,100 @@ describe('decideMerge', () => {
       })
     )
     expect(failing.action).toBe('refuse')
-    expect(failing.reasons.join(' ')).toContain('failing checks: core (FAILURE)')
+    expect(reasons(failing)).toContain('failing checks: core (FAILURE)')
     const running = decideMerge(
       facts({
         ...approved,
         pr: { ...approved.pr, checksState: 'PENDING', checks: [...green, { name: 'core', status: 'IN_PROGRESS' }] },
       })
     )
-    expect(running.reasons.join(' ')).toContain('checks still running: core')
+    expect(reasons(running)).toContain('checks still running: core')
     const none = decideMerge(facts({ ...approved, pr: { ...approved.pr, checks: [], checksState: undefined } }))
-    expect(none.reasons.join(' ')).toContain('no CI check has reported on this head yet')
+    expect(reasons(none)).toContain('no CI check has reported on this head yet')
   })
 
-  test('skipped checks are named and not counted as passes', () => {
+  test('skipped checks are named and not counted as passes, and all-skipped CI is not green', () => {
     expect(checksGreen(pullRequest())).toEqual({
       green: true,
       detail: 'all 2 checks that ran passed; skipped, not counted as passes: Proof',
     })
+    const skippedOnly = pullRequest({
+      checks: [
+        { name: 'Proof', status: 'COMPLETED', conclusion: 'SKIPPED' },
+        { name: 'info', status: 'COMPLETED', conclusion: 'NEUTRAL' },
+      ],
+    })
+    expect(checksGreen(skippedOnly).green).toBe(false)
+    const decision = decideMerge(facts({ pr: { ...skippedOnly, reviews: [noah(HEAD)] } }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain('no check on this head succeeded')
+  })
+})
+
+describe('queueing native auto-merge', () => {
+  test('queues while blocked when the internal review approved this exact head', () => {
+    for (const mergeStateStatus of ['BLOCKED', 'BEHIND']) {
+      for (const reviewDecision of [null, 'REVIEW_REQUIRED', 'APPROVED']) {
+        const decision = decideMerge(facts({ pr: blocked({ mergeStateStatus, reviewDecision, reviews: [noah(OLD)] }) }))
+        expect(decision.action).toBe('queue')
+        expect(reasons(decision)).toContain(`pinned to ${HEAD}`)
+      }
+    }
   })
 
-  test('refuses before looking at approvals when the facts do not match the delivery', () => {
+  test('Solo queues on an exact-head approval, or while GitHub still requires an approval it does not have', () => {
+    expect(
+      decideMerge(facts({ pr: blocked({ reviews: [noah(HEAD)], reviewDecision: 'APPROVED' }), flow: solo() })).action
+    ).toBe('queue')
+    const waiting = decideMerge(facts({ pr: blocked({ reviewDecision: 'REVIEW_REQUIRED' }), flow: solo() }))
+    expect(waiting.action).toBe('queue')
+    expect(reasons(waiting)).toContain('a required approval of this head')
+  })
+
+  test('Solo does not queue on a base that requires checks but no review', () => {
+    const decision = decideMerge(facts({ pr: blocked({ reviewDecision: null }), flow: solo() }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain(
+      'the base branch does not require an approving review, so GitHub would merge it once CI passes'
+    )
+  })
+
+  test('does not queue when GitHub would merge on an approval of an earlier commit nobody re-reviewed', () => {
+    const stale = blocked({ reviews: [noah(OLD)], reviewDecision: 'APPROVED' })
+    const soloDecision = decideMerge(facts({ pr: stale, flow: solo() }))
+    expect(soloDecision.action).toBe('refuse')
+    expect(reasons(soloDecision)).toContain('GitHub already counts an approval of another commit')
+    // The reviewer approved A, the engineer pushed B: queueing B would merge it unreviewed.
+    const reviewed = decideMerge(facts({ pr: stale, flow: reviewedAt(OLD) }))
+    expect(reviewed.action).toBe('refuse')
+    expect(reasons(reviewed)).toContain(`approved ${OLD.slice(0, 12)}, not this head`)
+    // Even while GitHub still requires an approval, a reviewed flow needs its review of this head.
+    expect(decideMerge(facts({ pr: blocked(), flow: reviewedAt(OLD) })).action).toBe('refuse')
+  })
+
+  test('an already queued auto-merge is checked again, and a head that moved says to disable it', () => {
+    const queued = { autoMerge: { mergeMethod: 'MERGE' } }
+    expect(decideMerge(facts({ pr: blocked(queued) })).action).toBe('none')
+    // Queued at A, the review approved A, then B was pushed: the head no longer matches.
+    const moved = decideMerge(facts({ pr: blocked({ ...queued, headRefOid: OLD }) }))
+    expect(moved.action).toBe('refuse')
+    expect(reasons(moved)).toContain('gh pr merge 42 --disable-auto')
+    // Re-run for B: the review covers A only, and GitHub counts the approval of A.
+    const rerun = decideMerge(
+      facts({ pr: blocked({ ...queued, reviews: [noah(OLD)], reviewDecision: 'APPROVED' }), flow: reviewedAt(OLD) })
+    )
+    expect(rerun.action).toBe('refuse')
+    expect(reasons(rerun)).toContain('Native auto-merge is queued, but it no longer holds')
+    expect(reasons(rerun)).toContain('Disable it now (gh pr merge 42 --disable-auto)')
+    // A change request on a queued pull request also says to disable it.
+    expect(
+      reasons(decideMerge(facts({ pr: blocked({ ...queued, reviews: [noah(HEAD, 'CHANGES_REQUESTED')] }) })))
+    ).toContain('--disable-auto')
+  })
+})
+
+describe('refusals that do not depend on approvals', () => {
+  test('refuses when the facts do not match the stream or its delivery', () => {
     const cases: Array<[Partial<MergeFacts>, string]> = [
       [
         {
@@ -273,10 +367,17 @@ describe('decideMerge', () => {
       [{ allowAutoMerge: false }, 'allowAutoMerge is not true'],
       [{ pr: pullRequest({ state: 'CLOSED' }) }, 'is closed'],
       [{ pr: pullRequest({ isDraft: true }) }, 'is a draft'],
+      [{ stream: { branch: BRANCH } }, 'records no base branch or branch'],
+      [{ stream: { baseBranch: 'main' } }, 'records no base branch or branch'],
+      [
+        { stream: { baseBranch: 'main', branch: BRANCH, changeRequestNumber: 7 } },
+        'delivery pull request is 7, not 42',
+      ],
+      [{ pr: pullRequest({ isCrossRepository: true }) }, 'comes from a fork'],
       [{ pr: pullRequest({ baseRefName: 'release' }) }, 'targets release'],
       [{ pr: pullRequest({ headRefName: 'other' }) }, 'head branch is other'],
       [{ pr: pullRequest({ headRefOid: OLD }) }, `not the validated head ${HEAD}`],
-      [{ pr: pullRequest({ reviews: [noah(HEAD), noah(HEAD, 'CHANGES_REQUESTED')] }) }, 'noahsaso requested changes'],
+      [{ pr: pullRequest({ reviews: [noah(HEAD, 'CHANGES_REQUESTED')] }) }, 'noahsaso requested changes'],
       [{ pr: pullRequest({ autoMerge: { mergeMethod: 'SQUASH' } }) }, 'enabled with the SQUASH method'],
       [{ pr: pullRequest({ mergeStateStatus: 'DIRTY' }) }, 'merge conflicts'],
       [{ pr: pullRequest({ mergeStateStatus: 'UNSTABLE' }) }, 'merge state is UNSTABLE'],
@@ -285,26 +386,54 @@ describe('decideMerge', () => {
     for (const [overrides, reason] of cases) {
       const decision = decideMerge(facts(overrides))
       expect(decision.action).toBe('refuse')
-      expect(decision.reasons.join(' ')).toContain(reason)
+      expect(reasons(decision)).toContain(reason)
     }
+  })
+
+  test("each reviewer's standing review counts: a later change request after an approval refuses", () => {
+    const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD), noah(HEAD, 'CHANGES_REQUESTED')] }) }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain('noahsaso requested changes')
   })
 
   test('a later approval by the same reviewer replaces their change request', () => {
     const pr = pullRequest({ reviews: [noah(OLD, 'CHANGES_REQUESTED'), noah(HEAD)] })
     expect(exactHeadApprovers(pr, HEAD)).toEqual(['noahsaso'])
-    expect(
-      decideMerge(facts({ pr, flow: flow('solo', [{ stepId: 'execute' }]), writeAccess: { noahsaso: true } })).action
-    ).toBe('merge')
+    expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('merge')
   })
 
-  test('nothing to do when already merged or already queued with merge commits', () => {
+  test('a dismissed approval no longer counts', () => {
+    const pr = pullRequest({ reviews: [noah(HEAD), noah(HEAD, 'DISMISSED')] })
+    expect(exactHeadApprovers(pr, HEAD)).toEqual([])
+    expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('refuse')
+  })
+
+  test('nothing to do when already merged', () => {
     expect(decideMerge(facts({ pr: pullRequest({ state: 'MERGED' }) })).action).toBe('none')
-    expect(decideMerge(facts({ pr: pullRequest({ autoMerge: { mergeMethod: 'MERGE' } }) })).action).toBe('none')
+  })
+})
+
+describe('write access', () => {
+  test('a 404 means not a collaborator; any other failure refuses instead of guessing', async () => {
+    const failing =
+      (status: number): GitHubRequest =>
+      async () => {
+        throw new GitHubError(status, `failed (${status})`)
+      }
+    expect(await hasWriteAccess(failing(404), REPO, 'someone')).toBe(false)
+    for (const status of [403, 429, 502])
+      await expect(hasWriteAccess(failing(status), REPO, 'noahsaso')).rejects.toThrow(
+        "Could not read noahsaso's permission on acme/app, so nothing was queued or merged"
+      )
   })
 })
 
 /** A fake GitHub for one pull request: GraphQL reads and the auto-merge mutation, permissions and merge. */
-function fakeGitHub(live: LivePullRequest, permissions: Record<string, string> = { noahsaso: 'admin' }) {
+function fakeGitHub(
+  live: LivePullRequest,
+  permissions: Record<string, string | number> = { noahsaso: 'admin' },
+  viewer: string | number = 'ficusagent'
+) {
   const calls: Array<{ method: string; path: string; body?: any }> = []
   let enableError: string | undefined
   const github: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> => {
@@ -323,7 +452,7 @@ function fakeGitHub(live: LivePullRequest, permissions: Record<string, string> =
               ...live,
               author: { login: live.author },
               autoMergeRequest: live.autoMerge ?? null,
-              reviews: {
+              latestOpinionatedReviews: {
                 nodes: live.reviews.map((review) => ({
                   state: review.state,
                   author: { __typename: review.isBot ? 'Bot' : 'User', login: review.author },
@@ -357,10 +486,15 @@ function fakeGitHub(live: LivePullRequest, permissions: Record<string, string> =
         },
       } as T
     }
+    if (method === 'GET' && path === '/user') {
+      if (typeof viewer === 'number') throw new GitHubError(viewer, 'Resource not accessible by integration')
+      return { login: viewer } as T
+    }
     const permission = /^\/repos\/acme\/app\/collaborators\/([^/]+)\/permission$/.exec(path)
     if (method === 'GET' && permission) {
       const level = permissions[decodeURIComponent(permission[1]!)]
       if (!level) throw new GitHubError(404, 'Not Found')
+      if (typeof level === 'number') throw new GitHubError(level, 'API rate limit exceeded')
       return { permission: level } as T
     }
     if (method === 'PUT' && path === '/repos/acme/app/pulls/42/merge') return { sha: 'c'.repeat(40), merged: true } as T
@@ -377,6 +511,7 @@ let gh: ReturnType<typeof fakeGitHub>
 let run: MergeFacts['flow']
 let allowAutoMerge: unknown
 let githubOptions: AnyMock
+let codeHostRepository: string | undefined
 
 async function cli(...args: string[]) {
   const program = new Command().exitOverride()
@@ -392,10 +527,13 @@ async function cli(...args: string[]) {
           squadId: 'squad-uuid',
           metadata: {
             git: { baseBranch: 'main', branch: BRANCH },
-            codeHost: { integration: 'github', repository: REPO },
+            codeHost: { integration: 'github', repository: codeHostRepository, changeRequest: { number: 42 } },
           },
         } as T
-      if (path === '/api/workflows/runs/1899') return { state: run } as T
+      if (path === '/api/workflows/runs/1899') {
+        const { attemptAgents, ...state } = run
+        return { state, attemptAgents } as T
+      }
       if (path === '/api/squads/squad-uuid') return { metadata: { policies: { allowAutoMerge } } } as T
       throw new Error(`unexpected Ficus read ${path}`)
     },
@@ -412,10 +550,11 @@ describe('ficus pr merge', () => {
     ;(outputError as AnyMock).mockClear()
     run = reviewedAt(HEAD)
     allowAutoMerge = true
+    codeHostRepository = REPO
   })
 
   test('queues native auto-merge with merge commits pinned to the head while the PR is blocked', async () => {
-    gh = fakeGitHub(pullRequest({ mergeStateStatus: 'BLOCKED', checksState: 'PENDING' }))
+    gh = fakeGitHub(blocked())
     await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
     expect(lastError()).toBeUndefined()
     const [mutation] = gh.mutations()
@@ -425,6 +564,44 @@ describe('ficus pr merge', () => {
     expect(lastOutput()?.[0]).toMatchObject({ action: 'queue', queued: true, repo: REPO })
     // The stream's squad credential and codeHost repository are used, not the origin remote.
     expect(githubOptions.mock.calls[0]?.[0]).toMatchObject({ squad: 'squad-uuid' })
+  })
+
+  test('refuses a stream without a GitHub codeHost repository before reading GitHub', async () => {
+    codeHostRepository = undefined
+    gh = fakeGitHub(pullRequest())
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain('has no GitHub codeHost.repository')
+    expect(gh.calls).toEqual([])
+  })
+
+  test('refuses a pull request other than the one bound to the stream', async () => {
+    gh = fakeGitHub(pullRequest({ number: 43 }))
+    await cli('pr', 'merge', '43', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain("This stream's delivery pull request is 42, not 43")
+    expect(gh.mutations()).toEqual([])
+  })
+
+  test('a failed permission lookup refuses instead of queueing', async () => {
+    run = solo()
+    gh = fakeGitHub(blocked({ reviews: [noah(OLD)], reviewDecision: 'APPROVED' }), { noahsaso: 403 })
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain("Could not read noahsaso's permission")
+    expect(gh.mutations()).toEqual([])
+  })
+
+  test("the credential's own approval never counts, and an app token without a user still works", async () => {
+    run = solo()
+    gh = fakeGitHub(pullRequest({ author: 'someone', reviews: [{ ...noah(HEAD), author: 'ficusagent' }] }), {
+      ficusagent: 'write',
+    })
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain('nobody approved the exact head')
+    expect(gh.mutations()).toEqual([])
+    ;(outputError as AnyMock).mockClear()
+    gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD)] }), { noahsaso: 'write' }, 403)
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge' })
   })
 
   test('merges a CLEAN PR the internal review approved at this head with a head-pinned merge commit', async () => {
@@ -438,7 +615,7 @@ describe('ficus pr merge', () => {
   })
 
   test('refuses a Solo CLEAN PR approved only on an earlier head and changes nothing', async () => {
-    run = flow('solo', [{ stepId: 'execute', headCommit: HEAD }])
+    run = solo([{ stepId: 'execute', headCommit: HEAD }])
     gh = fakeGitHub(pullRequest({ reviews: [noah(OLD)] }))
     await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
     expect(lastError()).toContain('nobody approved the exact head')
@@ -447,7 +624,7 @@ describe('ficus pr merge', () => {
   })
 
   test('checks write access once per human approver and merges a Solo PR approved on its head', async () => {
-    run = flow('solo', [{ stepId: 'execute' }])
+    run = solo()
     gh = fakeGitHub(
       pullRequest({
         reviews: [

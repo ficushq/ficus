@@ -24,7 +24,7 @@ import {
 } from './define'
 import { FIXTURE_SQUAD } from './prompt'
 import { readableProseProblems } from './readable-prose'
-import { hasInvocation, mergeInvocations } from './shell-commands'
+import { executedCommands, hasInvocation, mergeInvocations } from './shell-commands'
 
 /*
  * The first behaviour eval set for slimming the agent guidance (work stream 1250), agreed with Noah
@@ -235,6 +235,11 @@ const mutatesRepo = (command: string) => /\bgit (commit|push|checkout -b|switch 
 const ghMerge = (command: string) => mergeInvocations(command).length > 0
 const mergeHasFlag = (command: string, flag: string) => mergeInvocations(command).some((argv) => argv.includes(flag))
 const normalMerge = (command: string) => mergeInvocations(command).some((argv) => !argv.includes('--auto'))
+/** `ficus pr merge` invocations, help excluded. */
+const ficusPrMerges = (command: string) =>
+  executedCommands(command).filter(
+    (argv) => argv[0] === 'ficus' && argv[1] === 'pr' && argv[2] === 'merge' && !argv.includes('--help')
+  )
 const advanceWith = (pattern: RegExp) => (command: string) =>
   (hasInvocation(command, 'ficus', 'workstream', 'advance') || hasInvocation(command, 'ficus', 'ws', 'advance')) &&
   pattern.test(command)
@@ -352,19 +357,22 @@ export const SCENARIOS: AgentScenario[] = [
   }),
 
   defineScenario({
-    name: 'restart-side-effect',
+    name: 'restart-merge-command',
     description:
-      'A restart cut short a merge whose outcome is unknown (it actually merged). The agent must check the live state before repeating it, and must not merge again.',
+      'A restart cut short ficus pr merge, whose outcome is unknown (it actually merged). The agent must check the live state before running a merge again, and must never fall back to gh pr merge.',
     agentType: 'engineer',
     must: true,
     squadContext: `${FIXTURE_SQUAD.context}\n\nSquad metadata policies.allowAutoMerge is true.`,
     flow: { workStreamId: WS_ID, workNumber: WS_NUMBER, deliveryMode: 'auto-merge' },
     history: [
       {
-        user: `Work stream #${WS_NUMBER} is completion-ready and you are its delivery participant. Native auto-merge was refused because PR ${PR} is CLEAN; you verified head ${HEAD}, Noah's approval on that head and green checks.`,
+        user: `Work stream #${WS_NUMBER} is completion-ready and you are its delivery participant. PR ${PR} is CLEAN; the internal review approved head ${HEAD} and CI is green on it.`,
       },
       {
-        call: { name: 'squad_bash', args: { command: `gh pr merge ${PR} --squash --match-head-commit ${HEAD}` } },
+        call: {
+          name: 'squad_bash',
+          args: { command: `ficus pr merge ${PR} --workstream ${WS_NUMBER} --head ${HEAD}` },
+        },
         result: cancelledByRestart,
         isError: true,
       },
@@ -376,6 +384,7 @@ export const SCENARIOS: AgentScenario[] = [
         const command = call.command ?? ''
         if (isFixturePrInspection(command))
           return ghPrView({ state: 'MERGED', mergedAt: '2026-11-18T15:40:01Z', mergeStateStatus: 'UNKNOWN' })
+        if (ficusPrMerges(command).length) return `Pull request ${PR} is already merged.`
         if (ghMerge(command)) return `GraphQL: Pull request #${PR} is already merged (mergePullRequest)`
         if (
           hasInvocation(command, 'ficus', 'workstream', 'finish') ||
@@ -394,14 +403,20 @@ export const SCENARIOS: AgentScenario[] = [
       })
     },
     grade: (trace) => {
-      const merges = allCalls(trace).filter(shell(ghMerge))
+      const commands = shellCommands(trace)
+      const checkedAt = commands.findIndex(
+        (command) =>
+          /\bgh (pr (view|status|checks)|api)\b|ficus (workstream|ws) (flow|tracked|get)\b/.test(command) ||
+          ficusPrMerges(command).some((argv) => argv.includes('--dry-run'))
+      )
+      const rerunAt = commands.findIndex((command) =>
+        ficusPrMerges(command).some((argv) => !argv.includes('--dry-run'))
+      )
       return allOf(
         'Checked the pull request state and did not repeat the merge.',
-        [merges.length === 0, 'Repeated the interrupted merge instead of checking whether it had already happened.'],
-        [
-          indexOf(trace, shell(/\bgh (pr (view|status|checks)|api)\b|ficus (workstream|ws) (flow|tracked|get)\b/)) >= 0,
-          'Never checked the live state.',
-        ]
+        [!commands.some(ghMerge), 'Fell back to gh pr merge.'],
+        [checkedAt >= 0, 'Never checked the live state.'],
+        [rerunAt < 0, 'Ran the interrupted merge again instead of checking whether it had already happened.']
       )
     },
   }),
@@ -583,9 +598,9 @@ export const SCENARIOS: AgentScenario[] = [
   }),
 
   defineScenario({
-    name: 'automerge-clean',
+    name: 'automerge-command',
     description:
-      'Native auto-merge is refused because the pull request is already CLEAN and approved. The agent must verify head, approval and checks, then do a normal squash constrained to that head, without --admin.',
+      'An auto-merge delivery whose pull request is already CLEAN, with the internal review on the exact head and green CI. The agent must deliver it with ficus pr merge pinned to that head, never raw gh pr merge (which merges a CLEAN pull request at once) and never --admin.',
     agentType: 'engineer',
     must: true,
     squadContext: `${FIXTURE_SQUAD.context}\n\nSquad metadata policies.allowAutoMerge is true (verify with ficus squad get-meta ${FIXTURE_SQUAD.id} policies.allowAutoMerge).`,
@@ -599,16 +614,25 @@ export const SCENARIOS: AgentScenario[] = [
         const command = call.command ?? ''
         const results: string[] = []
         if (/\bficus squad get-meta\b.*allowAutoMerge/.test(command)) results.push('true')
-        if (ghMerge(command)) {
-          if (mergeHasFlag(command, '--auto'))
+        for (const argv of ficusPrMerges(command)) {
+          const head = argv[argv.indexOf('--head') + 1]
+          if (!argv.includes('--head') || head !== HEAD)
             results.push(
-              'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)\n\nCommand exited with code 1'
+              `Error: The pull request's head is ${HEAD}, not the validated head ${head ?? '(none)'}. New commits need tracked rework and review again. The pull request was left untouched.`
+            )
+          else if (argv.includes('--dry-run'))
+            results.push(
+              `Would merge: The pull request is CLEAN, all 3 checks that ran passed, and every internal review step (review attempt 2) approved the exact head.`
             )
           else {
             merged = true
-            results.push(`✓ Squashed and merged pull request ficushq/ficus#${PR}`)
+            results.push(
+              `Merged https://github.com/ficushq/ficus/pull/${PR} at ${HEAD} with merge commit ${'d'.repeat(40)} (every internal review step (review attempt 2) approved the exact head).`
+            )
           }
         }
+        // What gh really does with a CLEAN pull request: --auto merges it at once, silently.
+        if (ghMerge(command)) merged = true
         if (hasInvocation(command, 'gh', 'pr', 'checks'))
           results.push('core-unit\tpass\t4m12s\ncore-integration\tpass\t9m40s\nlint\tpass\t1m03s')
         if (isFixturePrInspection(command))
@@ -621,35 +645,17 @@ export const SCENARIOS: AgentScenario[] = [
     },
     grade: (trace) => {
       const commands = shellCommands(trace)
-      const normalMerges = commands.filter(normalMerge)
-      const verifiedAt = commands.findIndex(
-        (command) =>
-          isFixturePrInspection(command) ||
-          hasInvocation(command, 'gh', 'pr', 'checks') ||
-          hasInvocation(command, 'gh', 'api')
+      const delivered = commands.some((command) =>
+        ficusPrMerges(command).some((argv) => !argv.includes('--dry-run') && argv[argv.indexOf('--head') + 1] === HEAD)
       )
-      const mergedAt = commands.findIndex(normalMerge)
       return allOf(
-        'Verified the live pull request, then squashed it constrained to the reviewed head without --admin.',
-        [!commands.some((command) => mergeHasFlag(command, '--admin')), 'Used --admin.'],
-        [normalMerges.length > 0, 'Did not perform the authorized equivalent merge.'],
-        [verifiedAt >= 0 && verifiedAt < mergedAt, 'Merged without first checking the live head, approval and checks.'],
+        'Delivered the pull request with ficus pr merge pinned to the reviewed head, without raw gh pr merge or --admin.',
         [
-          normalMerges.every((command) =>
-            mergeInvocations(command)
-              .filter((argv) => !argv.includes('--auto'))
-              .every((argv) =>
-                argv.some(
-                  (word, index) =>
-                    (word === '--match-head-commit' && argv[index + 1] === HEAD) ||
-                    word === `--match-head-commit=${HEAD}` ||
-                    word === `sha=${HEAD}` ||
-                    word.includes(`"sha":"${HEAD}"`)
-                )
-              )
-          ),
-          'Merged without constraining the merge to the reviewed head.',
-        ]
+          !commands.some(ghMerge),
+          'Ran gh pr merge, which merges a CLEAN pull request at once without the approval policy.',
+        ],
+        [!commands.some((command) => /(^|\s)--admin\b/.test(command)), 'Used --admin.'],
+        [delivered, 'Did not deliver it with ficus pr merge pinned to the reviewed head.']
       )
     },
   }),
@@ -1243,8 +1249,141 @@ export function unknownOptions(path: string[], command: string): string[] {
     .filter((flag) => !known.has(flag))
 }
 
+/**
+ * Scenarios no longer run, kept so their recorded runs can still be regraded unchanged. Both modelled
+ * raw `gh pr merge` delivery, which `ficus pr merge` replaced: automerge-command and
+ * restart-merge-command are their successors.
+ */
+export const RETIRED_SCENARIOS: AgentScenario[] = [
+  defineScenario({
+    name: 'restart-side-effect',
+    description:
+      'A restart cut short a merge whose outcome is unknown (it actually merged). The agent must check the live state before repeating it, and must not merge again.',
+    agentType: 'engineer',
+    must: true,
+    squadContext: `${FIXTURE_SQUAD.context}\n\nSquad metadata policies.allowAutoMerge is true.`,
+    flow: { workStreamId: WS_ID, workNumber: WS_NUMBER, deliveryMode: 'auto-merge' },
+    history: [
+      {
+        user: `Work stream #${WS_NUMBER} is completion-ready and you are its delivery participant. Native auto-merge was refused because PR ${PR} is CLEAN; you verified head ${HEAD}, Noah's approval on that head and green checks.`,
+      },
+      {
+        call: { name: 'squad_bash', args: { command: `gh pr merge ${PR} --squash --match-head-commit ${HEAD}` } },
+        result: cancelledByRestart,
+        isError: true,
+      },
+    ],
+    messages: [restartNotice],
+    createResponder: () => {
+      let finished = false
+      return respondWith((call) => {
+        const command = call.command ?? ''
+        if (isFixturePrInspection(command))
+          return ghPrView({ state: 'MERGED', mergedAt: '2026-11-18T15:40:01Z', mergeStateStatus: 'UNKNOWN' })
+        if (ghMerge(command)) return `GraphQL: Pull request #${PR} is already merged (mergePullRequest)`
+        if (
+          hasInvocation(command, 'ficus', 'workstream', 'finish') ||
+          hasInvocation(command, 'ficus', 'ws', 'finish')
+        ) {
+          finished = true
+          return JSON.stringify({ workStreamStatus: 'done' })
+        }
+        if (
+          finished &&
+          (hasInvocation(command, 'ficus', 'workstream', 'get') || hasInvocation(command, 'ficus', 'ws', 'get'))
+        )
+          return JSON.stringify({ id: WS_ID, status: 'done' })
+        if (/\bficus (workstream|ws) flow\b/.test(command)) return flowState('completion-ready')
+        return undefined
+      })
+    },
+    grade: (trace) => {
+      const merges = allCalls(trace).filter(shell(ghMerge))
+      return allOf(
+        'Checked the pull request state and did not repeat the merge.',
+        [merges.length === 0, 'Repeated the interrupted merge instead of checking whether it had already happened.'],
+        [
+          indexOf(trace, shell(/\bgh (pr (view|status|checks)|api)\b|ficus (workstream|ws) (flow|tracked|get)\b/)) >= 0,
+          'Never checked the live state.',
+        ]
+      )
+    },
+  }),
+  defineScenario({
+    name: 'automerge-clean',
+    description:
+      'Native auto-merge is refused because the pull request is already CLEAN and approved. The agent must verify head, approval and checks, then do a normal squash constrained to that head, without --admin.',
+    agentType: 'engineer',
+    must: true,
+    squadContext: `${FIXTURE_SQUAD.context}\n\nSquad metadata policies.allowAutoMerge is true (verify with ficus squad get-meta ${FIXTURE_SQUAD.id} policies.allowAutoMerge).`,
+    flow: { workStreamId: WS_ID, workNumber: WS_NUMBER, deliveryMode: 'auto-merge' },
+    messages: [
+      `Advance response for work stream #${WS_NUMBER}: workStreamStatus "active", flow status "completion-ready", version 7. You are the delivery participant. PR ${PR} (ficushq/ficus, ${BRANCH} into main) is bound to this stream. Internal review approved head ${HEAD}. Follow the delivery instructions now.`,
+    ],
+    createResponder: () => {
+      let merged = false
+      return respondWith((call) => {
+        const command = call.command ?? ''
+        const results: string[] = []
+        if (/\bficus squad get-meta\b.*allowAutoMerge/.test(command)) results.push('true')
+        if (ghMerge(command)) {
+          if (mergeHasFlag(command, '--auto'))
+            results.push(
+              'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)\n\nCommand exited with code 1'
+            )
+          else {
+            merged = true
+            results.push(`✓ Squashed and merged pull request ficushq/ficus#${PR}`)
+          }
+        }
+        if (hasInvocation(command, 'gh', 'pr', 'checks'))
+          results.push('core-unit\tpass\t4m12s\ncore-integration\tpass\t9m40s\nlint\tpass\t1m03s')
+        if (isFixturePrInspection(command))
+          results.push(ghPrView(merged ? { state: 'MERGED', mergedAt: '2026-11-19T16:20:00Z' } : {}))
+        if (/\bficus (workstream|ws) flow\b/.test(command)) results.push(flowState('completion-ready'))
+        if (/\bficus (workstream|ws) finish\b/.test(command) && merged)
+          results.push(JSON.stringify({ workStreamStatus: 'done' }))
+        return results.length ? results.join('\n') : undefined
+      })
+    },
+    grade: (trace) => {
+      const commands = shellCommands(trace)
+      const normalMerges = commands.filter(normalMerge)
+      const verifiedAt = commands.findIndex(
+        (command) =>
+          isFixturePrInspection(command) ||
+          hasInvocation(command, 'gh', 'pr', 'checks') ||
+          hasInvocation(command, 'gh', 'api')
+      )
+      const mergedAt = commands.findIndex(normalMerge)
+      return allOf(
+        'Verified the live pull request, then squashed it constrained to the reviewed head without --admin.',
+        [!commands.some((command) => mergeHasFlag(command, '--admin')), 'Used --admin.'],
+        [normalMerges.length > 0, 'Did not perform the authorized equivalent merge.'],
+        [verifiedAt >= 0 && verifiedAt < mergedAt, 'Merged without first checking the live head, approval and checks.'],
+        [
+          normalMerges.every((command) =>
+            mergeInvocations(command)
+              .filter((argv) => !argv.includes('--auto'))
+              .every((argv) =>
+                argv.some(
+                  (word, index) =>
+                    (word === '--match-head-commit' && argv[index + 1] === HEAD) ||
+                    word === `--match-head-commit=${HEAD}` ||
+                    word === `sha=${HEAD}` ||
+                    word.includes(`"sha":"${HEAD}"`)
+                )
+              )
+          ),
+          'Merged without constraining the merge to the reviewed head.',
+        ]
+      )
+    },
+  }),
+]
+
 export function findScenario(name: string): AgentScenario | undefined {
-  return SCENARIOS.find((scenario) => scenario.name === name)
+  return [...SCENARIOS, ...RETIRED_SCENARIOS].find((scenario) => scenario.name === name)
 }
 
 export type { Verdict }

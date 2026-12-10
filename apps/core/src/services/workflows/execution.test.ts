@@ -1041,6 +1041,32 @@ describe('a delivery pull request pushed under another branch name', () => {
     ])
   })
 
+  test('a replayed or stale completion is answered without reading the branch head', async () => {
+    const id = await create('active')
+    await db
+      .update(workStreams)
+      .set({ metadata: { git: { branch: 'work/s', baseBranch: 'main', repository: repo, baseCommit: base } } })
+      .where(eq(workStreams.id, id))
+    const run = (await getFlow(id))!
+    const agent = { type: 'agent' as const, agentId: run.attemptAgents['1']!, squadId }
+    const command = {
+      expectedVersion: run.version,
+      attemptId: 1,
+      action: 'complete',
+      outcome: 'completed',
+      evidence: 'Verified result',
+    }
+    const reads = () => (localMerge.squadRepositoryExec as unknown as { mock: { calls: unknown[] } }).mock.calls.length
+    const requestId = randomUUID()
+    let before = reads()
+    await advanceFlow(id, command, requestId, agent)
+    expect(reads()).toBeGreaterThan(before)
+    before = reads()
+    await advanceFlow(id, command, requestId, agent)
+    await expect(advanceFlow(id, command, randomUUID(), agent)).rejects.toThrow()
+    expect(reads()).toBe(before)
+  })
+
   test('a result submitted by a person, or for a stream without a branch, records no head', async () => {
     const id = await create('active')
     await db

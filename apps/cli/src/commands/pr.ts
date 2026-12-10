@@ -20,6 +20,7 @@ import { Command } from 'commander'
 import { apiGet, apiPost } from '../client'
 import { output, outputError } from '../output'
 import {
+  callerLogin,
   decideMerge,
   enableAutoMerge,
   hasWriteAccess,
@@ -359,11 +360,10 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
 
   pr.command('merge <number>')
     .description(
-      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the pull request and the stream's flow live, then: queues native auto-merge (merge commit, pinned to --head) while GitHub still blocks the merge; merges a pull request that is already mergeable (CLEAN) only when the flow's internal review approved that exact head, or a reviewer with write access approved it on GitHub (the only option for flows without a review step); otherwise refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
+      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged and a blocked one gets native auto-merge (merge commit, pinned to --head); a flow without a review step may also queue while GitHub still requires an approval of the head. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
     )
     .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
     .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
-    .option('-R, --repo <owner/repo>', "Repository (default: the stream's codeHost.repository, then the origin remote)")
     .option('--dry-run', 'Report the decision without changing the pull request')
     .option('--squad <uuid>', "Squad whose GitHub integration to use (default: the stream's squad)")
     .option('--connection <uuid>', 'Use a specific attached GitHub account')
@@ -376,22 +376,29 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
         const stream = await get<{ id: string; squadId: string; metadata?: Record<string, any> | null }>(
           `/api/workstreams/${ref}`
         )
-        const run = await get<{ state?: MergeFacts['flow'] } | null>(`/api/workflows/runs/${ref}`)
+        const run = await get<{
+          state?: Omit<MergeFacts['flow'], 'attemptAgents'>
+          attemptAgents?: Record<string, string>
+        } | null>(`/api/workflows/runs/${ref}`)
         if (!run?.state) throw new Error(`Work stream ${options.workstream} has no flow to deliver`)
         const squad = await get<{ metadata?: { policies?: { allowAutoMerge?: unknown } } | null }>(
           `/api/squads/${encodeURIComponent(stream.squadId)}`
         )
-        const codeHostRepo = stream.metadata?.codeHost?.repository
-        const repo = options.repo
-          ? parseRepo(options.repo)
-          : typeof codeHostRepo === 'string'
-            ? parseRepo(codeHostRepo)
-            : await dependencies.originRepo()
+        // The repository and pull request come from the stream's own code-host binding only.
+        const codeHost = stream.metadata?.codeHost
+        if (codeHost?.integration !== 'github' || typeof codeHost.repository !== 'string')
+          throw new Error(
+            `Work stream ${options.workstream} has no GitHub codeHost.repository, so its delivery pull request cannot be identified`
+          )
+        const repo = parseRepo(codeHost.repository)
+        const bound = codeHost.changeRequest?.number
+        const changeRequestNumber = typeof bound === 'number' ? bound : undefined
         const github = await dependencies.github({
           squad: options.squad ?? stream.squadId,
           connection: options.connection,
         })
         const live = await readPullRequest(github, repo, number)
+        const caller = await callerLogin(github)
         const writeAccess: Record<string, boolean> = {}
         for (const review of live.reviews)
           if (!review.isBot && review.state === 'APPROVED' && !(review.author in writeAccess))
@@ -400,13 +407,15 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
         const decision = decideMerge({
           pr: live,
           expectedHead,
-          flow: run.state,
+          flow: { ...run.state, attemptAgents: run.attemptAgents ?? {} },
           stream: {
             ...(typeof git.baseBranch === 'string' ? { baseBranch: git.baseBranch } : {}),
             ...(typeof git.branch === 'string' ? { branch: git.branch } : {}),
+            ...(changeRequestNumber !== undefined ? { changeRequestNumber } : {}),
           },
           allowAutoMerge: squad.metadata?.policies?.allowAutoMerge === true,
           writeAccess,
+          ...(caller ? { callerLogin: caller } : {}),
         })
         const summary = {
           repo,

@@ -23,9 +23,10 @@ import { completionDeliveryOwner, type DeliveryOwner } from '../integrations/out
  */
 export const PR_MERGE_COMMAND_GUIDANCE = [
   'Queue or merge only with `ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`, never raw gh pr merge: `gh pr merge --auto` merges an already-mergeable (CLEAN) pull request at once instead of queueing it.',
-  'The command reads the pull request and this flow live. While GitHub still blocks the merge it queues native auto-merge (merge commit, pinned to that head). It merges a CLEAN pull request only when CI is green on that head and either this flow’s internal review approved that exact head or a reviewer with write access approved it on GitHub, which a flow without a review step always needs. Otherwise it refuses, names what is missing, and changes nothing; --dry-run shows the decision.',
-  'It cannot judge review text: first read every review and comment body on the head and route any unresolved request to tracked rework.',
-  'On a refusal, get what it names (for example an approval of the new head, or green CI) and run it again, or leave the PR open for a human merge and tell the owner. Never work around a refusal with gh, --admin, or a bypass of reviews, checks, or branch protections unless the explicit human authorization below applies. Record its result (head, basis, check state) in delivery evidence.',
+  'It reads the bound pull request and this flow live. The approval that counts: every internal review step approved that exact head, or a reviewer with write access approved it on GitHub, which a flow without a review step always needs. With it, a CLEAN pull request with green CI is merged and a blocked one gets native auto-merge (merge commit, pinned to that head); a flow without a review step may also queue while GitHub still requires an approval. Otherwise it refuses, names what is missing, and changes nothing; --dry-run shows the decision.',
+  'Queued auto-merge survives pushes: before any rework push, disable it (gh pr merge <pr-number> --disable-auto), and run ficus pr merge again for the new head.',
+  'It cannot judge review text: first read every review and comment body and route any unresolved request to tracked rework.',
+  'On a refusal, get what it names and run it again, or leave the PR open for a human merge and tell the owner. Never work around a refusal with gh, --admin, or a bypass of reviews, checks, or branch protections unless the explicit human authorization below applies. Record its result (head, basis, check state) in delivery evidence.',
 ].join(' ')
 
 /**
