@@ -178,13 +178,19 @@ export function createPiCompactionBaker(
       // model captured before the hook. Mirrors the main-run failover path
       // (model-failover.ts). Best-effort: never re-throw out of here.
       const message = errorMiss(err)
-      if (signal.aborted) return { miss: 'aborted', ...message }
       try {
         const errorText = providerErrorText(err)
-        if (errorText && isInternalExecutionError(errorText)) return { miss: 'internal-error', ...message }
+        if (errorText && isInternalExecutionError(errorText)) {
+          return signal.aborted ? { miss: 'aborted', ...message } : { miss: 'internal-error', ...message }
+        }
         const classification = (options.modelFailover?.classifyError ?? classifyCaughtProviderError)(err)
+        // Record an exhausted provider even when the bake was aborted meanwhile, so provider
+        // health stays accurate; only the failover attempt is skipped.
         if (classification) {
           markProviderExhausted(model.provider, options.modelFailover?.getActiveAccountId?.(), classification)
+        }
+        if (signal.aborted) return { miss: 'aborted', ...message }
+        if (classification) {
           const failover = await attemptCompactionModelFailover(
             session,
             options.modelFailover,
@@ -202,6 +208,7 @@ export function createPiCompactionBaker(
         }
       } catch (failoverError) {
         // Exhaustion marking/failover must never escape the baker.
+        if (signal.aborted) return { miss: 'aborted', ...message }
         return { miss: 'failover-stopped', ...errorMiss(failoverError) }
       }
       return { miss: 'compact-error', ...message }

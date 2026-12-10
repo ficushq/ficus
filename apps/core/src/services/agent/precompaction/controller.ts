@@ -88,7 +88,7 @@ interface InFlight {
 
 type State = 'idle' | 'precomputing' | 'ready'
 
-/** A rejected bake: no new bake until a new compaction boundary or meaningful growth. */
+/** A bake with nothing to cut: no new bake until a new compaction boundary or meaningful growth. */
 interface Blocked {
   latestCompactionEntryId: string | null
   contextTokens: number
@@ -127,9 +127,11 @@ export class PrecompactionController {
   /** Swap session-bound deps when a new session for this agent is created.
    * Pure assignment — must not touch abort/inFlight/state/cache. The in-flight
    * bake keeps the deps it captured at start; validation then runs against the
-   * consuming session. */
+   * consuming session. The nothing-to-compact block is cleared; the retry cooldown is kept. */
   rebind(deps: PrecompactionDeps): void {
     this.deps = deps
+    // A new session has its own entries and compaction boundaries, so an old block does not apply.
+    this.blocked = undefined
     this.lastActivityAt = this.now()
   }
 
@@ -184,8 +186,8 @@ export class PrecompactionController {
     }
 
     const snap = this.deps.snapshot()
-    // After a rejected bake nothing changes until pi compacts again or the context grows by at
-    // least what pi keeps uncompacted, so retrying on every turn would only repeat the rejection.
+    // When there was nothing to cut, nothing changes until pi compacts again or the context grows
+    // by at least what pi keeps uncompacted, so retrying on every turn would only repeat it.
     const blocked = this.blocked
     if (
       blocked &&
@@ -205,10 +207,19 @@ export class PrecompactionController {
       reserveTokens,
       earlyMarginTokens: marginTokens,
     }
-    const block = () => {
-      this.blocked = { latestCompactionEntryId: snap.latestCompactionEntryId, contextTokens: usage.tokens }
+    // nothing-to-compact only changes with the branch, so it waits for a new boundary or growth.
+    // no-auth and no-model can clear by themselves (auth restored, a model set), so they retry on
+    // the cooldown: a growth block would start the retry too late to finish before pi's trigger.
+    const holdOff = (reason: PrecompactionBakeRejectReason, startedAt: number) => {
+      if (reason === 'nothing-to-compact') {
+        this.blocked = { latestCompactionEntryId: snap.latestCompactionEntryId, contextTokens: usage.tokens }
+      } else {
+        this.retryAfter = startedAt + BAKE_RETRY_COOLDOWN_MS
+      }
     }
-    const aboveTrigger = usage.tokens > usage.contextWindow - reserveTokens
+    // Only nothing-to-compact can leave the context stuck above the trigger.
+    const stuckAboveTrigger = (reason: PrecompactionBakeRejectReason) =>
+      reason === 'nothing-to-compact' && usage.tokens > usage.contextWindow - reserveTokens
 
     let preflight: PrecompactionBakeMiss | undefined
     try {
@@ -217,13 +228,13 @@ export class PrecompactionController {
       // The check is only a shortcut: the bake itself reports whatever goes wrong.
     }
     if (preflight && isBakeRejectReason(preflight.miss)) {
-      block()
+      holdOff(preflight.miss, this.now())
       this.emitLifecycle({
         kind: 'rejected',
         ...stats,
         reason: preflight.miss,
         ...(preflight.message ? { message: preflight.message } : {}),
-        ...(aboveTrigger ? { aboveTrigger } : {}),
+        ...(stuckAboveTrigger(preflight.miss) ? { aboveTrigger: true } : {}),
       })
       return
     }
@@ -259,15 +270,15 @@ export class PrecompactionController {
           const reason = miss?.miss ?? 'empty-result'
           const elapsedMs = this.elapsedMs(abort)
           if (isBakeRejectReason(reason)) {
-            // Nothing was attempted: wait for a new boundary or growth rather than a cooldown.
-            block()
+            // Nothing was attempted: reported as rejected, not failed.
+            holdOff(reason, startedAt)
             this.emitLifecycle({
               kind: 'rejected',
               ...stats,
               reason,
               elapsedMs,
               ...(miss?.message ? { message: miss.message } : {}),
-              ...(aboveTrigger ? { aboveTrigger } : {}),
+              ...(stuckAboveTrigger(reason) ? { aboveTrigger: true } : {}),
             })
           } else {
             this.retryAfter = startedAt + BAKE_RETRY_COOLDOWN_MS
