@@ -22,3 +22,12 @@ describe('CLI tests run in a scratch home', () => {
     }
   })
 })
+
+// An agent's bash tool call exports FICUS_TOOL_CALL_KEY, and the CLI then adds an idempotency key
+// to `ficus inbox send`: a request-body assertion passed in CI and failed in every agent shell
+// (Dec 2026). CI sets the key for the CLI suite, so this fails there if the preload stops clearing it.
+describe('CLI tests run outside an agent tool call', () => {
+  it('drops an inherited tool call key', () => {
+    expect(process.env.FICUS_TOOL_CALL_KEY).toBeUndefined()
+  })
+})

@@ -13,6 +13,10 @@ import { join } from 'node:path'
 const scratchHome = mkdtempSync(join(os.tmpdir(), 'ficus-cli-test-home-'))
 process.env.HOME = scratchHome
 delete process.env.FICUS_LOCAL_SERVER_STATE
+// Inside an agent's bash tool call FICUS_TOOL_CALL_KEY is set, and the CLI then derives an
+// idempotency key or default request ID for every create it sends. Tests must see the same request
+// bodies there as in CI, so the key is dropped; tests of that behaviour set it themselves.
+delete process.env.FICUS_TOOL_CALL_KEY
 process.on('exit', () => rmSync(scratchHome, { recursive: true, force: true }))
 // Bun reads HOME once at startup, so os.homedir() is replaced as well.
 const scratchOs = { ...os, homedir: () => scratchHome }
