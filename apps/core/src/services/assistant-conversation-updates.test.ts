@@ -18,7 +18,12 @@ import {
 } from '../db'
 import { assignRole, createTestRole, createTestUser, cleanupTestRbac } from '../test-utils'
 import { ensureAssistantConversationAgent } from './assistant-conversation-agent'
-import { forwardAssistantUpdates, linkAssistantSummaries } from './assistant-conversation-updates'
+import {
+  forwardAssistantUpdates,
+  linkAssistantStartedTasks,
+  linkAssistantSummaries,
+} from './assistant-conversation-updates'
+import { readAssistantActivity } from './assistant-activity/read'
 import { toolCallIdempotencyKey } from '@ficus/shared/node'
 import { createAssistantTools } from '../tools/assistant'
 
@@ -435,4 +440,109 @@ test('durable Assistant sessions persist on the agent without allocating a sandb
     model.mockRestore()
     configured.mockRestore()
   }
+})
+
+test('the reply of a turn that delegated is stamped with the tasks it started, and activity carries both replies', async () => {
+  const f = await fixture()
+  const taskId = randomUUID(),
+    foreignTaskId = randomUUID(),
+    executionId = randomUUID(),
+    group = `${executionId}:one`
+  await db.insert(assistantTasks).values({
+    id: taskId,
+    conversationId: f.conversation.id,
+    currentRequestId: randomUUID(),
+    kind: 'background',
+    label: 'Check PR 488 activity',
+    status: 'working',
+  })
+  const call = (toolName: string, result: string, isError = false) => ({
+    type: 'tool_use',
+    id: randomUUID(),
+    toolCall: { toolCallId: randomUUID(), toolName, args: '{}', result, isError },
+  })
+  const base = Date.now()
+  await db.insert(messages).values({
+    agentId: f.agentId,
+    role: 'assistant',
+    content: '',
+    createdAt: new Date(base),
+    metadata: {
+      executionId,
+      streamGroupId: group,
+      content: [
+        call('delegate_task', JSON.stringify({ id: randomUUID(), taskId })),
+        // Not this conversation's task, a failed call, and another tool: none of these is a started task.
+        call('delegate_task', JSON.stringify({ id: randomUUID(), taskId: foreignTaskId })),
+        call('delegate_task', 'Assistant request failed', true),
+        call('get_work', JSON.stringify({ taskId: randomUUID() })),
+      ],
+    },
+  })
+  const [reply] = await db
+    .insert(messages)
+    .values({
+      agentId: f.agentId,
+      role: 'assistant',
+      content: 'I have asked the general worker to check.',
+      createdAt: new Date(base + 1000),
+      metadata: { executionId, streamGroupId: group, content: [{ type: 'text', text: 'I have asked' }] },
+    })
+    .returning()
+  await linkAssistantStartedTasks(f.agentId, executionId)
+  await linkAssistantStartedTasks(f.agentId, executionId)
+  expect((await db.select().from(messages).where(eq(messages.id, reply!.id)))[0]!.metadata).toMatchObject({
+    content: [{ type: 'text', text: 'I have asked' }],
+    assistantStartedTaskIds: [taskId],
+  })
+  // A turn that delegated nothing stamps nothing.
+  const quiet = randomUUID()
+  const [plain] = await db
+    .insert(messages)
+    .values({ agentId: f.agentId, role: 'assistant', content: 'Four.', metadata: { executionId: quiet } })
+    .returning()
+  await linkAssistantStartedTasks(f.agentId, quiet)
+  expect((await db.select().from(messages).where(eq(messages.id, plain!.id)))[0]!.metadata).not.toHaveProperty(
+    'assistantStartedTaskIds'
+  )
+
+  // Later the Assistant summarizes the task's result; activity names both replies for the task.
+  const [early] = await db
+    .insert(messages)
+    .values({
+      agentId: f.agentId,
+      role: 'assistant',
+      content: 'An early word.',
+      createdAt: new Date(base + 2000),
+      metadata: { assistantUpdateIds: [randomUUID()], assistantTaskIds: [taskId] },
+    })
+    .returning()
+  const [summary] = await db
+    .insert(messages)
+    .values({
+      agentId: f.agentId,
+      role: 'assistant',
+      content: 'PR 488 has two review comments.',
+      createdAt: new Date(base + 3000),
+      metadata: { assistantUpdateIds: [randomUUID()], assistantTaskIds: [taskId] },
+    })
+    .returning()
+  const detail = await readAssistantActivity(f.user.id, f.conversation.id)
+  expect(detail!.taskMessages).toEqual([
+    {
+      taskId,
+      kind: 'started',
+      messageId: reply!.id,
+      content: 'I have asked the general worker to check.',
+      createdAt: reply!.createdAt.toISOString(),
+    },
+    {
+      taskId,
+      kind: 'summary',
+      messageId: summary!.id,
+      content: 'PR 488 has two review comments.',
+      createdAt: summary!.createdAt.toISOString(),
+    },
+  ])
+  expect(early!.id).not.toBe(summary!.id)
 })

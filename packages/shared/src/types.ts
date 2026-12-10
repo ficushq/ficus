@@ -204,6 +204,8 @@ export interface MessageMetadata {
   /** Original task updates consumed in this exact response group. */
   assistantUpdateIds?: string[]
   assistantTaskIds?: string[]
+  /** Tasks this response's turn started with delegate_task: "I have asked a worker" names its task. */
+  assistantStartedTaskIds?: string[]
   /** Append-only delegated conversation context; never direct human authorization. */
   assistantContext?: string
   /** Client-provided navigation context, separate from visible message content. */

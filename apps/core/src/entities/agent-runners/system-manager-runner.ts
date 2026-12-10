@@ -1,7 +1,7 @@
 import { db, messages } from '../../db'
 import { eq } from 'drizzle-orm'
 import { createAssistantTools } from '../../tools/assistant'
-import { linkAssistantSummaries } from '../../services/assistant-conversation-updates'
+import { linkAssistantStartedTasks, linkAssistantSummaries } from '../../services/assistant-conversation-updates'
 import { assistantEditorInstructionsByKind } from '@ficus/shared'
 import { createPageEditorTools } from '../../tools/page-editor'
 import { getAccessibleSquadIds, hasPermission, type Identity } from '../../services/rbac/permissions'
@@ -335,6 +335,7 @@ export class SystemManagerRunner extends AgentRunner {
     if (this.agent.agentTypeId === 'assistant') {
       await this.persistence.waitForAll()
       await linkAssistantSummaries(this.agent.id, this.execution.id)
+      await linkAssistantStartedTasks(this.agent.id, this.execution.id)
       const messageId = this.persistence.lastAssistant()?.messageId
       const [saved] = messageId
         ? await db.select({ metadata: messages.metadata }).from(messages).where(eq(messages.id, messageId))

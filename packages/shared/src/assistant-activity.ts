@@ -138,12 +138,27 @@ export interface AssistantActivityPage {
   hasMore: boolean
 }
 
+/**
+ * What the Assistant told the person about one task, in its own words: the reply of the turn that
+ * started it, and its latest summary of the task's updates. Clients that cannot read the conversation's
+ * messages cheaply (a small device) show these beside the delegate's own reports.
+ */
+export interface AssistantTaskMessage {
+  taskId: string
+  kind: 'started' | 'summary'
+  messageId: string
+  content: string
+  createdAt: string
+}
+
 export interface AssistantConversationActivityDetail {
   conversation: AssistantConversationActivity
   tasks: AssistantTaskSummary[]
   updates: AssistantActivityUpdate[]
   /** Latest current-request question per waiting task, independent of read state and update pagination. */
   pendingInputs?: AssistantActivityUpdate[]
+  /** Per listed task, at most one `started` and one `summary`, in task order. */
+  taskMessages?: AssistantTaskMessage[]
   hasMore: boolean
   beforeSequence: number | null
 }
