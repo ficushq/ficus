@@ -14,7 +14,7 @@ import { parsePersonSummary } from './parse'
 import {
   buildPersonSummaryPrompt,
   PERSON_SUMMARY_MAX_TOKENS,
-  PERSON_SUMMARY_SYSTEM,
+  personSummarySystem,
   type PersonSummaryPromptInput,
 } from './prompt'
 
@@ -95,15 +95,18 @@ export function decidePersonSummary(input: {
 }
 
 /**
- * The stored summary while it still describes this window: one whose newest covered action has left
- * the window is neither shown nor carried forward into the next one.
+ * The stored summary while it still describes this window and still passes the validator. One whose
+ * newest covered action has left the window, or one saved before a rule it breaks (commentary about
+ * the prompt, say), is neither shown nor carried forward into the next one; the next refresh
+ * replaces it without a migration.
  */
 export function currentSummary(stored: StoredPersonSummary | null, windowStart: Date): StoredPersonSummary | null {
   if (!stored?.through || stored.through.getTime() < windowStart.getTime()) return null
-  return stored
+  const text = parsePersonSummary(stored.text)
+  return text ? { ...stored, text } : null
 }
 
-export type PersonSummaryInput = Omit<PersonSummaryPromptInput, 'window' | 'previous'>
+export type PersonSummaryInput = Omit<PersonSummaryPromptInput, 'window' | 'now' | 'previous'>
 
 export interface PersonSummaryDeps {
   /** The Settings switch, read before anything else and again before saving. */
@@ -258,14 +261,11 @@ export async function refreshPersonSummary(
     const inputKey = `${userId}:${JSON.stringify(input)}`
     const reused = answers?.get(inputKey)
     if (reused) return (await save(reused)) ? 'reused' : 'stale'
+    const previousText = currentSummary(previous, windowStart)?.text ?? null
     const answer = await deps.complete({
       tier: PERSON_SUMMARY_TIER,
-      system: PERSON_SUMMARY_SYSTEM,
-      prompt: buildPersonSummaryPrompt({
-        ...input,
-        window,
-        previous: currentSummary(previous, windowStart)?.text ?? null,
-      }),
+      system: personSummarySystem({ hasPrevious: previousText !== null }),
+      prompt: buildPersonSummaryPrompt({ ...input, window, now: now(), previous: previousText }),
       maxTokens: PERSON_SUMMARY_MAX_TOKENS,
       timeoutMs: PERSON_SUMMARY_TIMEOUT_MS,
       totalTimeoutMs: PERSON_SUMMARY_TOTAL_TIMEOUT_MS,

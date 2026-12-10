@@ -1,8 +1,9 @@
 /**
  * Validation for the person summary model's answer. The answer is untrusted text: only one plain
  * paragraph of one to three sentences and at most SQUAD_PERSON_SUMMARY_MAX_CHARS characters
- * survives, and only when it talks about the work rather than counting the person's actions.
- * Anything else is discarded whole (never cut down), and the previous summary stays.
+ * survives, and only when it talks about the work rather than counting the person's actions or
+ * commenting on the prompt. Anything else is discarded whole (never cut down), and the previous
+ * summary stays.
  */
 import { SQUAD_PERSON_SUMMARY_MAX_CHARS } from '@ficus/shared'
 
@@ -26,6 +27,30 @@ const ACTION_COUNT = new RegExp(String.raw`\b${NUMBER}\s+(?:(?:new|pending|open|
 const ACTION_REPORT =
   /\b(?:approv(?:ed|ing|es)|answer(?:ed|ing|s)|dismiss(?:ed|ing|es)|review(?:ed|ing|s)|resolv(?:ed|ing|es)|unblock(?:ed|ing|s))\s+(?:a |an |the |\d+ |several |two |three )?(?:reviews?|questions?|approvals?|waits?|inputs?)\b/i
 
+/**
+ * Commentary about the prompt or the task instead of the person ("Previous summary was empty, so this
+ * is the first pass."). Each pattern needs the self-referential context, so ordinary work text such
+ * as "a first pass at the export" or "the summary card" still passes.
+ */
+const META_COMMENTARY: readonly RegExp[] = [
+  // The previous summary, however it is named.
+  /\b(?:previous|prior|earlier|existing|old|last) summary\b/i,
+  /\bno (?:previous|prior|earlier|existing)\b/i,
+  // The summary talking about itself.
+  /\b(?:the|this|my|that) summary (?:is|was|has|had|covers|reflects|stays|remains|now|still|above|below)\b/i,
+  /\b(?:updat(?:e|ed|ing)|revis(?:e|ed|ing)|refresh(?:ed|ing)?) (?:the|this|my) summary\b/i,
+  /\b(?:this|it)(?: is|'s|’s) (?:the|a|my|an) (?:first|initial|new|updated|fresh) (?:pass|summary|look|update|version)\b/i,
+  /^(?:first pass|initial summary|updated summary)\b/i,
+  /^here(?: is|'s|’s)\b/i,
+  /\bhere(?: is|'s|’s) (?:the|a|an|my) (?:\w+ )?summary\b/i,
+  // The input or the period.
+  /\bbased on (?:the|their|this|these|those) (?:\w+ )?(?:activity|input|chats?|messages|data|evidence|information|decisions)\b/i,
+  /\bthe (?:provided|given|above|supplied|available) (?:activity|input|chats?|messages|data|evidence|information)\b/i,
+  /\b(?:the|their|this) (?:activity|input|evidence|chats?|messages) (?:shows?|suggests?|indicates?|points? to)\b/i,
+  /\b(?:not enough|insufficient|too little) (?:new )?(?:activity|input|information|evidence|data)\b/i,
+  /\b(?:this|that|the given|the selected) (?:time )?(?:period|window)\b/i,
+]
+
 /** Sentences in a paragraph: terminal punctuation followed by a space or the end. */
 function sentenceCount(text: string): number {
   return text.split(/(?<=[.!?])\s+/).filter((part) => /\w/.test(part)).length
@@ -47,6 +72,7 @@ export function parsePersonSummary(raw: string | null | undefined): string | nul
   if ([...text].length > SQUAD_PERSON_SUMMARY_MAX_CHARS) return null
   if (sentenceCount(text) > 3) return null
   if (ACTION_COUNT.test(text) || ACTION_REPORT.test(text)) return null
+  if (META_COMMENTARY.some((pattern) => pattern.test(text))) return null
   // A bare "none" or an apology is not a summary.
   if (/^(?:none|n\/a|no (?:new |recent )?(?:activity|update|focus)s?\.?)$/i.test(text)) return null
   return text
