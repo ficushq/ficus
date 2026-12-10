@@ -7,7 +7,7 @@ import { WorkStream } from '../../entities/WorkStream'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
-import { claimWorktreeCleanup } from './worktree-cleanup-store'
+import { claimWorktreeCleanup, dependentCleanupHolders } from './worktree-cleanup-store'
 import {
   removeOwnedWorktree,
   reconcileWorktreeRemoval,
@@ -20,9 +20,8 @@ import {
   WorktreeDeliveryUnprovenError,
 } from './worktree-cleanup-delivery'
 import type { RepositoryExec } from './repository-setup'
-import { cleanupRetryDelay, RECOVERY_STOPPED, shouldNotifyCleanupHold } from './worktree-cleanup-notice'
-
-export { cleanupRetryDelay }
+import { classifyCleanupHold, nextCleanupHoldClocks, shouldNotifyCleanupHold } from './worktree-cleanup-notice'
+import { CLEANUP_REASON, deliveryNotProven, RECOVERY_STOPPED } from './worktree-cleanup-reasons'
 
 const log = createLogger('worktree-cleanup')
 type Job = typeof worktreeCleanupJobs.$inferSelect
@@ -30,6 +29,11 @@ export interface CleanupDependencies {
   execForSquad(squadId: string): Promise<RepositoryExec>
   verify(input: Parameters<typeof verifyWorktreeCleanupDelivery>[0], exec: RepositoryExec): Promise<string>
   notify(id: string): Promise<void>
+}
+
+/** Capped retry delay; no timer or noisy per-job polling process is created. */
+export function cleanupRetryDelay(attempts: number): number {
+  return Math.min(3_600_000, 15_000 * 2 ** Math.min(8, Math.max(0, attempts)))
 }
 
 const defaults: CleanupDependencies = {
@@ -251,10 +255,10 @@ export async function processWorktreeCleanup(
           ? blocked
             ? RECOVERY_STOPPED +
               'Runtime reconciliation is unverified; keep the reuse fence. Use cleanup reconcile for another non-destructive observation.'
-            : 'Removal has no proven terminal receipt. The same worktree remains fenced; cleanup will retry non-destructive reconciliation only.'
+            : CLEANUP_REASON.noTerminalReceipt
           : error instanceof WorktreeDeliveryUnprovenError
-            ? `Delivery is not proven: ${error.message}. No removal was dispatched; cleanup will retry.`
-            : 'Delivery or runtime verification is unavailable. No removal was dispatched; cleanup will retry.'
+            ? deliveryNotProven(error.message)
+            : CLEANUP_REASON.verificationUnavailable
       )
     }
     log.debug('Cleanup deferred', { workStreamId: id, errorName: error instanceof Error ? error.name : 'unknown' })
@@ -294,12 +298,51 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
     .innerJoin(worktreeCleanupJobs, eq(worktreeCleanupJobs.workStreamId, workStreams.id))
     .innerJoin(squads, eq(squads.id, workStreams.squadId))
     .where(eq(workStreams.id, id))
-  // Expected waits stay quiet and self-resolving holds speak only once they persist;
-  // see classifyCleanupHold for which reasons fall where.
-  if (!row || !row.job.reason || !shouldNotifyCleanupHold(row.job)) return
+  if (!row) return
+  const { job } = row
+  // Expected waits stay quiet; transient and dependent holds speak only once they have lasted
+  // their limit. See classifyCleanupHold for which reasons fall where.
+  const next = nextCleanupHoldClocks(job)
+  const clocks = Object.keys(next).length ? next : null
+  if (!isDeepStrictEqual(clocks, job.holdClocks ?? null))
+    await db
+      .update(worktreeCleanupJobs)
+      .set({ holdClocks: clocks })
+      .where(
+        and(
+          eq(worktreeCleanupJobs.workStreamId, id),
+          eq(worktreeCleanupJobs.generation, job.generation),
+          eq(worktreeCleanupJobs.status, job.status),
+          job.reason === null ? isNull(worktreeCleanupJobs.reason) : eq(worktreeCleanupJobs.reason, job.reason)
+        )
+      )
+  if (!job.reason || !shouldNotifyCleanupHold(job, next)) return
   const recipientId = row.stream.ownerAgentId ?? row.managerId
   if (!recipientId) return
-  const digest = createHash('sha256').update(row.job.reason).digest('hex')
+  // A dependent wait names what holds the worktree, so the recipient knows what to cancel,
+  // finish or retain. A different set of dependents is a new notice.
+  let heldBy = ''
+  let holderIds = ''
+  if (classifyCleanupHold(job) === 'dependent') {
+    const holders = await dependentCleanupHolders(id, row.stream.squadId)
+    const list = job.reason === CLEANUP_REASON.liveDependent ? holders.live : holders.unsettled
+    holderIds = list
+      .map((holder) => holder.id)
+      .sort()
+      .join(',')
+    heldBy = list.length
+      ? '\nHeld by: ' +
+        list
+          .map(
+            (holder) =>
+              `work stream ${holder.id} (${holder.status}${job.reason === CLEANUP_REASON.dependentFlows ? ', flow attempts not settled' : ''}): ${holder.title.slice(0, 80)}`
+          )
+          .join('; ')
+      : ''
+  }
+  const digest = createHash('sha256')
+    .update(holderIds ? `${job.reason}\n${holderIds}` : job.reason)
+    .digest('hex')
   await InboxMessage.sendOnce(
     {
       recipientType: 'agent',
@@ -307,7 +350,7 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
       senderType: 'system',
       wakeEligible: true,
       subject: `Worktree cleanup retained: ${row.stream.title.slice(0, 80)}`,
-      content: `Delivered work stream ${id} remains done.\nCleanup: ${row.job.status}. ${row.job.reason}\nInspect: ficus workstream cleanup inspect ${id}\nReconcile (never starts a new removal): ficus workstream cleanup reconcile ${id}\nRetain (no deletion; rejected while removal is in flight): ficus workstream cleanup retain ${id}`,
+      content: `Delivered work stream ${id} remains done.\nCleanup: ${job.status}. ${job.reason}${heldBy}\nInspect: ficus workstream cleanup inspect ${id}\nReconcile (never starts a new removal): ficus workstream cleanup reconcile ${id}\nRetain (no deletion; rejected while removal is in flight): ficus workstream cleanup retain ${id}`,
       metadata: { source: 'worktree-cleanup', workStreamId: id, squadId: row.stream.squadId },
     },
     `worktree-cleanup:${id}:${digest}`

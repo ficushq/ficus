@@ -1679,6 +1679,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
             generation: crypto.randomUUID(),
             status: input.autoCleanupWorktree ? 'pending' : 'skipped',
             reason: input.autoCleanupWorktree ? null : 'Automatic cleanup is disabled; worktree retained.',
+            holdClocks: null,
             nextAttemptAt: now,
             updatedAt: now,
           })
@@ -1899,6 +1900,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           generation: crypto.randomUUID(),
           status: 'skipped',
           reason: 'Work stream reopened; awaiting a new delivery.',
+          holdClocks: null,
           updatedAt: now,
         })
         .where(
