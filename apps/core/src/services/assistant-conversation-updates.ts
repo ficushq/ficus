@@ -1,7 +1,7 @@
 import { hasPermission } from './rbac'
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql } from 'drizzle-orm'
 import { isRoutineAssistantUpdate, ROUTINE_ASSISTANT_TASK_STATUSES } from '@ficus/shared'
-import { agents, assistantConversations, assistantUpdates, db, inbox, messages, users } from '../db'
+import { agents, assistantConversations, assistantTasks, assistantUpdates, db, inbox, messages, users } from '../db'
 import { InboxMessage } from '../entities/InboxMessage'
 import { deliverInboxMessagesToAgent } from './inbox/inboxDelivery'
 import { activityPreview } from './assistant-activity/read'
@@ -184,6 +184,53 @@ export async function linkAssistantSummaries(agentId: string, executionId: strin
         .where(eq(inbox.id, row.forwardedId))
     }
   })
+}
+
+/**
+ * Stamp the reply of a turn that called delegate_task with the tasks it started, so a reader can go from
+ * "I have asked a worker" to the task without reading the turn's tool calls. Only tasks of this agent's
+ * own conversation count. Safe to repeat.
+ */
+export async function linkAssistantStartedTasks(agentId: string, executionId: string) {
+  const turn = await db
+    .select({ id: messages.id, content: messages.content, metadata: messages.metadata })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, agentId),
+        eq(messages.role, 'assistant'),
+        sql`${messages.metadata}->>'executionId' = ${executionId}`
+      )
+    )
+    .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder))
+  const claimed = new Set<string>()
+  for (const message of turn) {
+    const blocks = (message.metadata as { content?: unknown } | null)?.content
+    if (!Array.isArray(blocks)) continue
+    for (const block of blocks) {
+      const call = (block as { toolCall?: { toolName?: unknown; result?: unknown; isError?: unknown } }).toolCall
+      if (call?.toolName !== 'delegate_task' || call.isError || typeof call.result !== 'string') continue
+      try {
+        const taskId = (JSON.parse(call.result) as { taskId?: unknown } | null)?.taskId
+        if (typeof taskId === 'string' && /^[0-9a-f-]{36}$/i.test(taskId)) claimed.add(taskId)
+      } catch {
+        // A result that is not a receipt started nothing.
+      }
+    }
+  }
+  const reply = turn.findLast((message) => message.content.trim()) ?? turn.at(-1)
+  if (!reply || !claimed.size) return
+  const started = await db
+    .select({ id: assistantTasks.id })
+    .from(assistantTasks)
+    .innerJoin(assistantConversations, eq(assistantConversations.id, assistantTasks.conversationId))
+    .where(and(eq(assistantConversations.agentId, agentId), inArray(assistantTasks.id, [...claimed])))
+    .orderBy(asc(assistantTasks.createdAt), asc(assistantTasks.id))
+  if (!started.length) return
+  // Merge into existing metadata, including tool blocks and any earlier stamp.
+  await db.execute(sql`UPDATE ${messages} SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
+    'assistantStartedTaskIds', ${JSON.stringify(started.map((task) => task.id))}::jsonb
+  ) WHERE id = ${reply.id}::uuid`)
 }
 
 /** Recover a completed response whose process died between persistence and summary attribution. */

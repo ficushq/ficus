@@ -6,9 +6,10 @@ import {
   type AssistantActivityUpdate,
   type AssistantConversationActivity,
   type AssistantConversationActivityDetail,
+  type AssistantTaskMessage,
   type AssistantTaskSummary,
 } from '@ficus/shared'
-import { agents, assistantConversations, assistantTasks, assistantUpdates, db, inbox } from '../../db'
+import { agents, assistantConversations, assistantTasks, assistantUpdates, db, inbox, messages } from '../../db'
 
 export const ACTIVITY_PREVIEW_LENGTH = 160
 export const ACTIVITY_UPDATE_PAGE_SIZE = 50
@@ -184,6 +185,51 @@ export function toAssistantActivityUpdate({
   }
 }
 
+/**
+ * Per task, the reply of the turn that started it and the Assistant's latest summary of it. Both are
+ * found by the stamps the server puts on the Assistant's own messages, never by reading tool calls.
+ */
+async function taskMessagesFor(conversationId: string, taskIds: string[]): Promise<AssistantTaskMessage[]> {
+  if (!taskIds.length) return []
+  const [conversation] = await db
+    .select({ agentId: assistantConversations.agentId })
+    .from(assistantConversations)
+    .where(eq(assistantConversations.id, conversationId))
+  if (!conversation?.agentId) return []
+  const rows = await db
+    .select({
+      id: messages.id,
+      content: messages.content,
+      createdAt: messages.createdAt,
+      started: sql<unknown>`${messages.metadata}->'assistantStartedTaskIds'`,
+      about: sql<unknown>`${messages.metadata}->'assistantTaskIds'`,
+    })
+    .from(messages)
+    .where(
+      and(
+        eq(messages.agentId, conversation.agentId),
+        eq(messages.role, 'assistant'),
+        eq(messages.pending, false),
+        sql`(jsonb_typeof(${messages.metadata}->'assistantStartedTaskIds') = 'array' OR jsonb_typeof(${messages.metadata}->'assistantTaskIds') = 'array')`
+      )
+    )
+    .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder))
+  const names = (value: unknown, taskId: string) => Array.isArray(value) && value.includes(taskId)
+  const out: AssistantTaskMessage[] = []
+  for (const taskId of taskIds) {
+    const said = rows.filter((row) => row.content.trim())
+    const started = said.find((row) => names(row.started, taskId))
+    const summary = said.findLast((row) => names(row.about, taskId) && row.id !== started?.id)
+    for (const [kind, row] of [
+      ['started', started],
+      ['summary', summary],
+    ] as const)
+      if (row)
+        out.push({ taskId, kind, messageId: row.id, content: row.content, createdAt: row.createdAt.toISOString() })
+  }
+  return out
+}
+
 /** Tracked tasks plus one page of updates in ascending display order; `null` when not owned. */
 export async function readAssistantActivity(
   ownerUserId: string,
@@ -245,6 +291,10 @@ export async function readAssistantActivity(
     tasks,
     updates: page.map(toAssistantActivityUpdate),
     pendingInputs: pendingInputRows.map(toAssistantActivityUpdate),
+    taskMessages: await taskMessagesFor(
+      conversationId,
+      tasks.map((task) => task.id)
+    ),
     hasMore: updateRows.length > ACTIVITY_UPDATE_PAGE_SIZE,
     beforeSequence: page[0]?.update.sequence ?? null,
   }

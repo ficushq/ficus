@@ -268,7 +268,7 @@ questions from active task agents use the same pending-question form as normal a
 `GET /api/assistant/activity` returns owner-scoped totals plus the conversations with unread
 updates or unfinished tasks, ordered by needs-input, then unread, then recency; `GET
 /api/assistant/:id/activity` returns a conversation's tasks and its newest 50 updates with
-pagination by sequence, plus `pendingInputs` for current unanswered task questions independent of that page. Reads never lease a mailbox, create agents, or run models. The
+pagination by sequence, plus `pendingInputs` for current unanswered task questions independent of that page. It also returns `taskMessages`: per task, the Assistant's reply from the turn that started it (`started`) and its latest summary of the task's updates (`summary`), so a small client can show the Assistant's own words beside the delegate's reports without reading the conversation's messages. The reply of a turn that called `delegate_task` is stamped `assistantStartedTaskIds` when the turn completes; summaries carry `assistantTaskIds`. Reads never lease a mailbox, create agents, or run models. The
 `assistant.activityChanged` WebSocket event (identifiers only) is delivered to the conversation
 owner alone, including on the collection topic. Push notifications go only to the owner and only
 for status-changing `needs-input`, `completed`, and `failed` reports on the current request; routine
