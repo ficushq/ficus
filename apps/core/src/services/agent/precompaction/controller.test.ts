@@ -907,18 +907,42 @@ describe('PrecompactionController reasons', () => {
     c.dispose()
   })
 
-  it('rebind lifts the nothing-to-compact block', async () => {
+  it('rebind keeps the nothing-to-compact block, so the stuck notice is not repeated', async () => {
+    // Above pi's trigger (183,616) with nothing to cut: the stuck case.
+    const usage = () => ({ tokens: 190_000, contextWindow: 200_000 })
+    const preflight = mock(() => ({ miss: 'nothing-to-compact' as const }))
+    const deps = makeDeps({ getContextUsage: usage, preflight })
+    const c = new PrecompactionController(deps)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+
+    // The next execution on the same stored session and branch rebinds the controller.
+    const nextDeps = makeDeps({ getContextUsage: usage, preflight })
+    c.rebind(nextDeps)
+    c.onSettled()
+    c.onContextGrowth()
+    await flush()
+    expect(preflight).toHaveBeenCalledTimes(1)
+    expect(nextDeps.bake).not.toHaveBeenCalled()
+    expect(events.filter((e) => e.aboveTrigger)).toHaveLength(1)
+    c.dispose()
+  })
+
+  it('after rebind, a session with a different compaction boundary lifts the block', async () => {
     const preflight = mock(
       () => ({ miss: 'nothing-to-compact' as const }) as { miss: 'nothing-to-compact' } | undefined
     )
-    const deps = makeDeps({ preflight })
-    const c = new PrecompactionController(deps)
-    c.onSettled()
+    const c = new PrecompactionController(makeDeps({ preflight }))
     c.onSettled()
     expect(preflight).toHaveBeenCalledTimes(1)
 
     const nextPreflight = mock(() => undefined)
-    const nextDeps = makeDeps({ preflight: nextPreflight })
+    const nextDeps = makeDeps({
+      preflight: nextPreflight,
+      snapshot: () => ({ entries: [entry('c'), entry('keep')], latestCompactionEntryId: 'compaction-2' }),
+    })
     c.rebind(nextDeps)
     c.onSettled()
     await flush()

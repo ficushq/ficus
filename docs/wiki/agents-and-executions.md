@@ -538,8 +538,10 @@ was summarized); `aborted`, `internal-error`, `provider-error`,
 failures, followed by the error message when there is one. A cheap check runs
 before a bake starts, so a bake that would find nothing to cut is logged as
 rejected without a "Precompaction started" message. After `nothing-to-compact`
-the controller does not try again until pi compacts again, the context grows by
-`keepRecentTokens`, or the controller is rebound to a new session. `no-auth` and
+the controller does not try again until pi compacts again or the context grows
+by `keepRecentTokens`. The block survives the rebind at the start of each
+execution, so the stuck message below is not repeated per execution; a session
+with a different latest compaction entry lifts it. `no-auth` and
 `no-model` can clear by themselves, so they retry after the 30 second cooldown
 that failures use. If the context is above pi's trigger with nothing to cut,
 the chat shows one message saying so, whether or not a bake had started.

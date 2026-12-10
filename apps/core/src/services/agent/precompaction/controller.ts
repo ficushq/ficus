@@ -127,11 +127,11 @@ export class PrecompactionController {
   /** Swap session-bound deps when a new session for this agent is created.
    * Pure assignment — must not touch abort/inFlight/state/cache. The in-flight
    * bake keeps the deps it captured at start; validation then runs against the
-   * consuming session. The nothing-to-compact block is cleared; the retry cooldown is kept. */
+   * consuming session. The nothing-to-compact block and the retry cooldown are both kept: rebind
+   * runs on every execution, and a block from another session still lifts when its latest
+   * compaction entry differs or the context grows. */
   rebind(deps: PrecompactionDeps): void {
     this.deps = deps
-    // A new session has its own entries and compaction boundaries, so an old block does not apply.
-    this.blocked = undefined
     this.lastActivityAt = this.now()
   }
 
