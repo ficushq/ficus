@@ -111,7 +111,16 @@ export function WorkflowGraph({
     if (!element || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => {
       if (!element.clientWidth || !element.clientHeight) return
-      setBounds({ width: element.clientWidth, height: element.clientHeight })
+      // Measure the viewport as if it had no scrollbars. Classic scrollbars take their room from the
+      // client area, and the layout, fit and surface size follow these bounds: sizing them from the
+      // client area made the scrollbars hide themselves, grow the bounds back and reappear, every frame.
+      // The border is the same on every side; clientLeft and clientTop are its width.
+      const scrollbar = (offset: number, client: number, border: number) =>
+        offset ? Math.max(0, offset - client - 2 * border) : 0
+      setBounds({
+        width: element.clientWidth + scrollbar(element.offsetWidth, element.clientWidth, element.clientLeft),
+        height: element.clientHeight + scrollbar(element.offsetHeight, element.clientHeight, element.clientTop),
+      })
       setMeasured(true)
     })
     observer.observe(element)
@@ -241,8 +250,10 @@ export function WorkflowGraph({
     // Compact auto layout uses the viewport, while user-dragged positions stay put.
     graph = fitWorkflowGraph(graph, bounds.width, W, H)
     graph.nodes = graph.nodes.map((node) => ({ ...node, ...(positions[node.id] ?? { x: node.x, y: node.y }) }))
-    graph.width = Math.max(graph.width, ...graph.nodes.map((node) => node.x + W + 32))
-    graph.height = Math.max(graph.height, ...graph.nodes.map((node) => node.y + H + 32))
+    // The extent is where the cards are, not the width the compact layout had available: that width
+    // follows the viewport, so at a zoom above 100% it scrolled to empty space.
+    graph.width = Math.max(W + 64, ...graph.nodes.map((node) => node.x + W + 32))
+    graph.height = Math.max(H + 64, ...graph.nodes.map((node) => node.y + H + 32))
   }
   if (editable) {
     graph.nodes = placeNewWorkflowNodes(graph.nodes, positions, W, H, bounds.width)
@@ -272,8 +283,11 @@ export function WorkflowGraph({
   }, [savesPositions, frozenKey, savePositions])
   // An editor is a full-size workspace, not a centered thumbnail. Keep its
   // drawing surface at least as large as the viewport at every zoom level.
-  const canvasWidth = fill && editable ? Math.max(graph.width, bounds.width / zoom) : graph.width
-  const canvasHeight = fill && editable ? Math.max(graph.height, bounds.height / zoom) : graph.height
+  // The scrollable extent is the graph's own (the wrapper below) and CSS stretches it to the
+  // viewport, so a scrollbar never depends on a size that changes when a scrollbar appears.
+  const workspace = fill && editable
+  const canvasWidth = workspace ? Math.max(graph.width, bounds.width / zoom) : graph.width
+  const canvasHeight = workspace ? Math.max(graph.height, bounds.height / zoom) : graph.height
   const setZoom = (value: number | ((current: number) => number)) => {
     setAnimateZoom(true)
     setManualZoom(typeof value === 'function' ? value(targetZoom) : value)
@@ -513,7 +527,11 @@ export function WorkflowGraph({
         >
           <div
             className={clsx('overflow-hidden', fill && !editable && 'mx-auto')}
-            style={{ width: canvasWidth * zoom, height: canvasHeight * zoom }}
+            style={
+              workspace
+                ? { width: graph.width * zoom, height: graph.height * zoom, minWidth: '100%', minHeight: '100%' }
+                : { width: canvasWidth * zoom, height: canvasHeight * zoom }
+            }
           >
             <div
               ref={surface}
