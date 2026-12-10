@@ -187,6 +187,29 @@ export async function linkAssistantSummaries(agentId: string, executionId: strin
 }
 
 /**
+ * The task named by a recorded delegate_task result. The runner records the tool's whole return value,
+ * so the receipt is the JSON text of its first content block (and its `details`), not the result itself.
+ */
+function delegatedTaskId(result: string): string | null {
+  const parse = (text: unknown): Record<string, unknown> | null => {
+    try {
+      const value: unknown = typeof text === 'string' ? JSON.parse(text) : null
+      return value && typeof value === 'object' ? (value as Record<string, unknown>) : null
+    } catch {
+      return null // A result that is not a receipt started nothing.
+    }
+  }
+  const recorded = parse(result)
+  const first = Array.isArray(recorded?.content) ? (recorded.content[0] as { text?: unknown } | undefined) : undefined
+  const details = recorded?.details as Record<string, unknown> | undefined
+  for (const receipt of [parse(first?.text), details, recorded]) {
+    const taskId = receipt?.taskId
+    if (typeof taskId === 'string' && /^[0-9a-f-]{36}$/i.test(taskId)) return taskId
+  }
+  return null
+}
+
+/**
  * Stamp the reply of a turn that called delegate_task with the tasks it started, so a reader can go from
  * "I have asked a worker" to the task without reading the turn's tool calls. Only tasks of this agent's
  * own conversation count. Safe to repeat.
@@ -210,12 +233,8 @@ export async function linkAssistantStartedTasks(agentId: string, executionId: st
     for (const block of blocks) {
       const call = (block as { toolCall?: { toolName?: unknown; result?: unknown; isError?: unknown } }).toolCall
       if (call?.toolName !== 'delegate_task' || call.isError || typeof call.result !== 'string') continue
-      try {
-        const taskId = (JSON.parse(call.result) as { taskId?: unknown } | null)?.taskId
-        if (typeof taskId === 'string' && /^[0-9a-f-]{36}$/i.test(taskId)) claimed.add(taskId)
-      } catch {
-        // A result that is not a receipt started nothing.
-      }
+      const taskId = delegatedTaskId(call.result)
+      if (taskId) claimed.add(taskId)
     }
   }
   const reply = turn.findLast((message) => message.content.trim()) ?? turn.at(-1)
