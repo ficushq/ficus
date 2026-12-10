@@ -93,7 +93,7 @@ export type PrecompactionLifecycleEvent =
       message?: string
       /** Set when the bake had started (and a started message was shown); absent for a pre-start check. */
       elapsedMs?: number
-      /** The context is above pi's compaction trigger, yet there is nothing to cut. */
+      /** Set only for `nothing-to-compact`: the context is above pi's compaction trigger, yet there is nothing to cut. */
       aboveTrigger?: boolean
     } & PrecompactionLifecycleStats)
 
@@ -122,9 +122,10 @@ export function formatPrecompactionSystemMessage(event: PrecompactionLifecycleEv
       return 'Precompaction stopped — compacting now'
     case 'rejected':
       if (!('contextTokens' in event)) return undefined // a ready result was not served; log-only
-      // A started bake needs a closing message; a pre-start check shows nothing unless it is stuck.
-      if (event.elapsedMs !== undefined) return 'Precompaction skipped'
+      // Stuck above the trigger is shown whether or not a bake started; otherwise a started bake
+      // needs a closing message and a pre-start check shows nothing.
       if (event.aboveTrigger) return PRECOMPACTION_STUCK_MESSAGE
+      if (event.elapsedMs !== undefined) return 'Precompaction skipped'
       return undefined
     case 'consumed':
       return undefined // log-only; never shown as a chat system message

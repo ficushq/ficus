@@ -142,5 +142,9 @@ describe('pre-compaction debug formatting', () => {
     expect(formatPrecompactionLogLine(stuck)).toContain('reason=nothing-to-compact')
     expect(formatPrecompactionLogLine(stuck)).toContain('aboveTrigger=true')
     expect(formatPrecompactionSystemMessage(stuck)).toBe(PRECOMPACTION_STUCK_MESSAGE)
+
+    // A started bake that finds nothing to cut above the trigger still shows the stuck notice.
+    const startedStuck: PrecompactionLifecycleEvent = { ...stuck, elapsedMs: 4 }
+    expect(formatPrecompactionSystemMessage(startedStuck)).toBe(PRECOMPACTION_STUCK_MESSAGE)
   })
 })
