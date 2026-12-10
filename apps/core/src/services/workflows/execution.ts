@@ -22,6 +22,7 @@ import {
   deliveredEarlierPass,
   mayReplaceSettled,
   readStreamHead,
+  readSubmittedHead,
   recordSettledDelivery,
   settledCandidate,
   settledDeliveryKeys,
@@ -674,6 +675,20 @@ function reworkRefusal(
   return `Only ${who.join(', ')} can request rework.${reference}`
 }
 
+/** Whether a completion is new and current enough to be worth reading its branch head for. */
+async function mayRecordSubmittedHead(id: string, requestId: string, command: { expectedVersion: number }) {
+  const [run] = await db
+    .select({ version: workStreamFlowRuns.version })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+  if (!run || run.version !== command.expectedVersion) return false
+  const [prior] = await db
+    .select({ requestId: workStreamFlowTransitions.requestId })
+    .from(workStreamFlowTransitions)
+    .where(and(eq(workStreamFlowTransitions.workStreamId, id), eq(workStreamFlowTransitions.requestId, requestId)))
+  return !prior
+}
+
 export async function advanceFlow(id: string, input: unknown, requestId: string, identity: Identity) {
   const command = workflowCommandSchema.parse(input)
   const streamBefore = await WorkStream.mustFind(id)
@@ -698,6 +713,14 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
           : !canReview && !canRespond && !canUpdate
   )
     throw new WorkflowError('Forbidden', 403)
+  // The branch head an agent submits its result at, read before the transaction so no lock waits
+  // on the squad runtime. Recorded on the finished attempt below. A replay or a stale version is
+  // answered without it, so neither waits on the runtime: an unlocked look first, which the
+  // transaction then rechecks under its locks.
+  const submittedHead =
+    command.action === 'complete' && identity.type === 'agent' && (await mayRecordSubmittedHead(id, requestId, command))
+      ? await readSubmittedHead(id, streamBefore)
+      : undefined
   const actor = actorKey(identity)
   const fingerprint = workflowFingerprint({ command, actor })
   const callbacks: Array<() => void> = []
@@ -849,6 +872,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       state = advanceWorkflowRun(run.state, command)
     } catch (error) {
       throw new WorkflowError((error as Error).message, 409)
+    }
+    if (submittedHead && command.action === 'complete' && step?.kind === 'agent') {
+      const finished = state.attempts.find((entry) => entry.id === command.attemptId)
+      if (finished && finished.status !== 'running') finished.headCommit = submittedHead
     }
     if (command.action === 'amend') {
       const receipt = await recordAmend(tx, id, run, state, command)

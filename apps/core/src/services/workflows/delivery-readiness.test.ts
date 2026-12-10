@@ -270,10 +270,9 @@ describe('delivery readiness wake', () => {
     expect(content).toContain('Checks: success; mergeability: clean')
     expect(content).toContain('Ficus has not merged or enabled anything')
     expect(content).toContain('skipped checks are not passes')
-    expect(content).toContain(
-      'If GitHub refuses to enable native auto-merge because the pull request is already mergeable'
-    )
-    expect(content).toContain('a normal merge constrained to that head')
+    expect(content).toContain('so `gh pr merge --auto` would merge it at once')
+    expect(content).toContain('queue or merge only with `ficus pr merge <pr-number> --workstream 77 --head <head-sha>`')
+    expect(content).not.toContain('a normal merge constrained to that head')
     expect(content).toContain('never use administrator powers or bypass reviews, checks or branch protections')
     expect(content).toContain('ficus workstream flow 77')
     // No bare work-stream style references for pull requests.

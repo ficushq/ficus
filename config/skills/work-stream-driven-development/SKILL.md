@@ -115,9 +115,9 @@ work; a multi-step flow can assign that responsibility elsewhere.
 - `reviewed-merge`: create or reuse the PR; a human merges it.
 - `auto-merge`: after required internal workflow validation/review and explicit
   current `allowAutoMerge=true`, enable provider-native auto-merge while external
-  CI/PR approval may remain pending. If GitHub refuses only because the PR is
-  already mergeable, perform the equivalent head-constrained normal merge under
-  the conditions below. Never bypass protections; wait for actual merge.
+  CI/PR approval may remain pending, using `ficus pr merge` (below), which also
+  merges an already-mergeable PR under the approval policy. Never bypass
+  protections; wait for actual merge.
 - `direct-merge`: requires explicit squad policy and verified inclusion of the
   delivered commit in the remote base branch.
 - Local merge: a `reviewed-merge` or `auto-merge` stream with no usable code host
@@ -170,26 +170,31 @@ independent/human gates apply only when declared. Do not wait for external GitHu
 CI or PR approval before enabling authorized auto-merge: GitHub enforces those
 requirements at merge time.
 
-For GitHub, use the squad-authorized integration and configured merge method:
-`gh pr merge <pr-url> --auto --<configured-merge-method> --match-head-commit <validated-head-sha>`.
-Replace the method placeholder with an allowed method (e.g. `squash`). By default,
-do not use `--admin` or bypass required GitHub reviews, checks, or branch protections.
-If permission is missing, leave the PR for a human merge and tell the owner unless
-the following human exception applies.
-
-If GitHub refuses only because the PR is already mergeable (merge state CLEAN,
-common when approval arrives after CI finished), a normal merge is the equivalent
-of native auto-merge and you may perform it. Immediately before merging, verify
-live that `allowAutoMerge` is explicitly true; the base and exact head match the
-validated and reviewed deliverable; when approval is required, a reviewer with
-write access approved that exact head (retained approvals of earlier heads do not
-count); every applicable check on that head passed (skipped checks are not
-passes); and every declared internal workflow gate is complete. Then run
-`gh pr merge <pr-url> --<configured-merge-method> --match-head-commit <validated-head-sha>`
-without `--auto` or `--admin`, and record the refusal, head, approval, and check
-state in delivery evidence. Never use administrator powers or bypass reviews,
-checks, or branch protections. Any other refusal: leave the PR for a human merge
-and tell the owner unless the following human exception applies.
+For GitHub, queue or merge only with
+`ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`,
+never raw `gh pr merge`: `gh pr merge --auto` merges a pull request that is
+already mergeable (merge state CLEAN) at once instead of queueing it. The command
+reads the stream's bound pull request and the flow live. The approval that
+counts is every internal review step approving that exact head (Core records
+the head each result was submitted at; a step run by the agent whose work it
+reviews never counts), or a reviewer with write access approving that exact head
+on GitHub; a flow without a review step always needs the latter. With it, a
+CLEAN pull request is merged when CI is green on that head (skipped checks are
+not passes). A blocked one gets native auto-merge with a merge commit only where
+the base dismisses stale approvals or requires approval of the latest push
+(GitHub checks the head only when queueing); a flow without a review step may
+then also queue before its approval. Elsewhere, run the command again once the
+pull request is CLEAN, where the merge is pinned to the head. Otherwise it refuses, names what is
+missing, and changes nothing. A queued auto-merge survives pushes, so disable it
+(`gh pr merge <pr-number> --disable-auto`) before any rework push and run the
+command again for the new head.
+`--dry-run` prints the decision without acting. It cannot judge review text, so
+first read every review and comment body on the head and route any unresolved
+request to tracked rework. By default, do not use `--admin` or bypass required
+GitHub reviews, checks, or branch protections. If permission is missing or the
+command refuses for a reason you cannot resolve, leave the PR for a human merge
+and tell the owner unless the following human exception applies. Record its
+result (head, basis, check state) in delivery evidence.
 
 An explicit, direct human instruction in trusted chat may authorize an exception
 for a specified PR or release workflow, including when default merge policy leaves

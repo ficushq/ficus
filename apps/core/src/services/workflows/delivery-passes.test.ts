@@ -1,5 +1,12 @@
-import { describe, expect, test } from 'bun:test'
-import { deliveredEarlierPass, mayReplaceSettled, settledDeliveryKeys, settledPrimaryKey } from './delivery-passes'
+import { describe, expect, spyOn, test } from 'bun:test'
+import {
+  deliveredEarlierPass,
+  mayReplaceSettled,
+  readSubmittedHead,
+  settledDeliveryKeys,
+  settledPrimaryKey,
+} from './delivery-passes'
+import * as localMerge from './local-merge'
 
 const key = 'github:example/repo:pull_request:42'
 const metadata = (state?: 'open' | 'merged' | 'closed') => ({
@@ -59,5 +66,60 @@ describe('what may replace a settled binding', () => {
   test('a stream reopened before reopenedAt was recorded takes only an open one', () => {
     expect(mayReplaceSettled({}, 42, open(43))).toBe(true)
     expect(mayReplaceSettled({}, 42, merged(43))).toBe(false)
+  })
+})
+
+describe('the head a result is submitted at', () => {
+  const stream = {
+    squadId: '00000000-0000-4000-8000-000000000000',
+    metadata: { git: { repository: '/w/repo', branch: 'work/s' } },
+  }
+  const id = '00000000-0000-4000-8000-000000000001'
+
+  test('reads the branch head in the squad runtime', async () => {
+    const head = 'c'.repeat(40)
+    const calls: string[][] = []
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: '/w',
+      exec: async (args) => {
+        calls.push(args)
+        return `${head}\n`
+      },
+    })
+    try {
+      expect(await readSubmittedHead(id, stream)).toBe(head)
+      expect(calls.at(-1)).toContain('refs/heads/work/s^{commit}')
+    } finally {
+      runtime.mockRestore()
+    }
+  })
+
+  test('a slow or failing runtime records no head instead of delaying the result', async () => {
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: '/w',
+      exec: (_args, options) =>
+        new Promise((_resolve, reject) =>
+          options?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+        ),
+    })
+    try {
+      const started = Date.now()
+      expect(await readSubmittedHead(id, stream, 50)).toBeUndefined()
+      expect(Date.now() - started).toBeLessThan(2_000)
+      runtime.mockRejectedValue(new Error('sandbox unavailable'))
+      expect(await readSubmittedHead(id, stream)).toBeUndefined()
+    } finally {
+      runtime.mockRestore()
+    }
+  })
+
+  test('a stream without a git target never reaches the runtime', async () => {
+    const runtime = spyOn(localMerge, 'squadRepositoryExec')
+    try {
+      expect(await readSubmittedHead(id, { ...stream, metadata: {} })).toBeUndefined()
+      expect(runtime).not.toHaveBeenCalled()
+    } finally {
+      runtime.mockRestore()
+    }
   })
 })

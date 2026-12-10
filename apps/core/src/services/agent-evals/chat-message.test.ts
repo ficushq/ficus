@@ -157,7 +157,7 @@ test('the working tree renders chats with the working renderer and leaves other 
     (await chatTexts(workingTreeVariant())).every((text, index) => text.endsWith(note(CHATS[index]!.sender)))
   ).toBe(true)
   // Inbox notices and step assignments are not human chat and stay exactly as written.
-  for (const name of ['ask-human-decision', 'automerge-clean', 'completion-ready'])
+  for (const name of ['ask-human-decision', 'automerge-command', 'completion-ready'])
     for (const message of findScenario(name)!.messages) expect(typeof message).toBe('string')
   // Every chat call site is covered above: no other scenario renders through the chat renderer.
   const chatScenarios = new Set(CHATS.map((chat) => chat.scenario))

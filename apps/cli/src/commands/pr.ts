@@ -17,8 +17,19 @@
 import { readFile, stat } from 'node:fs/promises'
 import { basename } from 'node:path'
 import { Command } from 'commander'
-import { apiPost } from '../client'
+import { apiGet, apiPost } from '../client'
 import { output, outputError } from '../output'
+import {
+  callerLogin,
+  decideMerge,
+  readFreshApprovalRequired,
+  enableAutoMerge,
+  hasWriteAccess,
+  mergePullRequest,
+  parseHead,
+  readPullRequest,
+  type MergeFacts,
+} from './pr-delivery'
 
 /** One shared, never-merged branch per repository; each PR or issue gets a `<number>/` folder. */
 export const ASSET_BRANCH = 'ficus/pr-assets'
@@ -266,6 +277,8 @@ export interface PrCommandDependencies {
   /** `owner/repo` of the current directory's origin remote. */
   originRepo: () => Promise<string>
   readBodyFile: (path: string) => Promise<string>
+  /** Ficus API reads (work stream, flow, squad); defaults to the CLI client. */
+  ficusGet?: <T>(path: string) => Promise<T>
 }
 
 async function integrationGitHub(options: { squad?: string; connection?: string }): Promise<GitHubRequest> {
@@ -342,6 +355,126 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
         output(
           { repo, number, ...upload, markdown, ...(posted ? { posted } : {}) },
           posted ? `Posted ${posted}` : markdown
+        )
+      })
+    )
+
+  pr.command('merge <number>')
+    .description(
+      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head). A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
+    )
+    .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
+    .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
+    .option('--dry-run', 'Report the decision without changing the pull request')
+    .option('--squad <uuid>', "Squad whose GitHub integration to use (default: the stream's squad)")
+    .option('--connection <uuid>', 'Use a specific attached GitHub account')
+    .action(
+      run(async (numberArg: string, options) => {
+        const number = parseNumber(numberArg)
+        const expectedHead = parseHead(options.head)
+        const get = dependencies.ficusGet ?? apiGet
+        const ref = encodeURIComponent(options.workstream)
+        const stream = await get<{ id: string; squadId: string; metadata?: Record<string, any> | null }>(
+          `/api/workstreams/${ref}`
+        )
+        const run = await get<{
+          state?: Omit<MergeFacts['flow'], 'attemptAgents'>
+          attemptAgents?: Record<string, string>
+        } | null>(`/api/workflows/runs/${ref}`)
+        if (!run?.state) throw new Error(`Work stream ${options.workstream} has no flow to deliver`)
+        const squad = await get<{ metadata?: { policies?: { allowAutoMerge?: unknown } } | null }>(
+          `/api/squads/${encodeURIComponent(stream.squadId)}`
+        )
+        // The repository and pull request come from the stream's own code-host binding only.
+        const codeHost = stream.metadata?.codeHost
+        if (codeHost?.integration !== 'github' || typeof codeHost.repository !== 'string')
+          throw new Error(
+            `Work stream ${options.workstream} has no GitHub codeHost.repository, so its delivery pull request cannot be identified`
+          )
+        const repo = parseRepo(codeHost.repository)
+        const bound = codeHost.changeRequest?.number
+        const changeRequestNumber = typeof bound === 'number' ? bound : undefined
+        const github = await dependencies.github({
+          squad: options.squad ?? stream.squadId,
+          connection: options.connection,
+        })
+        const live = await readPullRequest(github, repo, number)
+        // From here on, any failure must say to disable a queued auto-merge, as a refusal does.
+        const withDisableHint = async <T>(read: () => Promise<T>): Promise<T> => {
+          try {
+            return await read()
+          } catch (error) {
+            if (!live.autoMerge) throw error
+            throw new Error(
+              `${(error as Error).message} Native auto-merge is queued on this pull request; disable it now (gh pr merge ${number} --disable-auto) so GitHub cannot merge it meanwhile.`,
+              { cause: error }
+            )
+          }
+        }
+        const git = stream.metadata?.git ?? {}
+        const caller = await withDisableHint(() => callerLogin(github))
+        const writeAccess: Record<string, boolean> = {}
+        for (const review of live.reviews)
+          if (!review.isBot && review.state === 'APPROVED' && !(review.author in writeAccess))
+            writeAccess[review.author] = await withDisableHint(() => hasWriteAccess(github, repo, review.author))
+        // Unreadable rules leave this undefined, which refuses only the queue that would rely on them.
+        const freshApprovalRequired =
+          typeof git.baseBranch === 'string'
+            ? await readFreshApprovalRequired(github, repo, git.baseBranch).catch(() => undefined)
+            : undefined
+        const decision = decideMerge({
+          pr: live,
+          expectedHead,
+          flow: { ...run.state, attemptAgents: run.attemptAgents ?? {} },
+          stream: {
+            ...(typeof git.baseBranch === 'string' ? { baseBranch: git.baseBranch } : {}),
+            ...(typeof git.branch === 'string' ? { branch: git.branch } : {}),
+            ...(changeRequestNumber !== undefined ? { changeRequestNumber } : {}),
+          },
+          allowAutoMerge: squad.metadata?.policies?.allowAutoMerge === true,
+          writeAccess,
+          ...(caller ? { callerLogin: caller } : {}),
+          ...(freshApprovalRequired !== undefined ? { freshApprovalRequired } : {}),
+        })
+        const summary = {
+          repo,
+          number,
+          url: live.url,
+          head: expectedHead,
+          mergeStateStatus: live.mergeStateStatus,
+          ...decision,
+        }
+        if (decision.action === 'refuse') throw new Error(decision.reasons.join(' '))
+        if (options.dryRun || decision.action === 'none') {
+          output(
+            { ...summary, dryRun: !!options.dryRun },
+            `${options.dryRun ? `Would ${decision.action}: ` : ''}${decision.reasons.join(' ')}`
+          )
+          return
+        }
+        if (decision.action === 'queue') {
+          try {
+            await enableAutoMerge(github, live, expectedHead)
+          } catch (error) {
+            throw new Error(
+              `GitHub refused to queue auto-merge, so nothing changed: ${(error as Error).message}. If the pull request became mergeable meanwhile, run this command again so the CLEAN rules apply.`,
+              { cause: error }
+            )
+          }
+          output(
+            { ...summary, queued: true },
+            `Queued native auto-merge for ${live.url} at ${expectedHead}. ${decision.reasons.join(' ')}`
+          )
+          return
+        }
+        const merged = await mergePullRequest(github, repo, number, expectedHead).catch((error) => {
+          if (error instanceof GitHubError && (error.status === 409 || error.status === 405))
+            throw new Error(`GitHub refused the merge, so nothing changed: ${error.message}`)
+          throw error
+        })
+        output(
+          { ...summary, merged: true, mergeCommit: merged.sha },
+          `Merged ${live.url} at ${expectedHead} with merge commit ${merged.sha} (${decision.basis}).`
         )
       })
     )

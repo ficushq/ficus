@@ -7,7 +7,7 @@ import {
   workflowStepSchema,
 } from '@ficus/shared'
 import { brief } from '@ficus/shared/test-fixtures/workflow-review'
-import { flowMessage } from './handoff-prompt'
+import { AUTO_MERGE_REWORK_NOTICE, autoMergeReworkNotice, flowMessage } from './handoff-prompt'
 import { deliveryInstructionsForRun } from './completion-prompt'
 import { stackedDependencyNotice, type StackedDependency } from '../work-streams/dependency-edges'
 
@@ -318,4 +318,29 @@ test('step prompts of a merge-mode stream that merges locally never ask for a pu
   ).toBe('')
   // A flow stored with the former local-merge reads as auto-merge, and with no record it opens a pull request.
   expect(localMergeStepNotice('local-merge' as never, {})).toBe('')
+})
+
+test('a repeat attempt in an auto-merge pull request flow is told to disable queued auto-merge before pushing', () => {
+  const stream = {
+    id: 's',
+    title: 'T',
+    description: 'D',
+    metadata: { codeHost: { integration: 'github', repository: 'o/r' } },
+  }
+  const run = (mode: 'auto-merge' | 'reviewed-merge') => {
+    const definition = createBlankWorkflow()
+    definition.completion.mode = mode
+    const state = createWorkflowRun(definition)
+    const first = state.attempts[0]!
+    const repeat = { ...first, id: 2 }
+    return { state: { ...state, attempts: [first, repeat] }, first, repeat }
+  }
+  const auto = run('auto-merge')
+  expect(autoMergeReworkNotice(auto.state, auto.repeat, stream.metadata)).toBe(AUTO_MERGE_REWORK_NOTICE)
+  expect(flowMessage(stream, { state: auto.state, version: 1 }, auto.repeat)).toContain(
+    'disable it (gh pr merge <pr-number> --disable-auto)'
+  )
+  expect(autoMergeReworkNotice(auto.state, auto.first, stream.metadata)).toBe('')
+  const reviewed = run('reviewed-merge')
+  expect(autoMergeReworkNotice(reviewed.state, reviewed.repeat, stream.metadata)).toBe('')
 })
