@@ -14,7 +14,9 @@ guards require every expected lane and test file to finish successfully.
 one process per file. It sets `FICUS_TOOL_CALL_KEY` as an agent's bash call
 does, and the CLI test preload clears it, so a CLI test gives the same result
 in CI and in an agent shell. `.github/test-completion-gate.test.ts` pins the
-step and the package script.
+step and the package script. The Desktop verification fixtures in
+`apps/cli/src/desktop-verify.test.ts` need `/usr/bin/ditto`, so they skip on
+Linux and run in the macOS portability suite, which fails if they skip there.
 
 The [CLA workflow](../../.github/workflows/cla.yml) checks contributor agreements.
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signing process.

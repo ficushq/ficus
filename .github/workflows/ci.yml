@@ -60,7 +60,7 @@ jobs:
     needs: macos-paths
     if: ${{ needs.macos-paths.result == 'success' && needs.macos-paths.outputs.run_macos == 'true' }}
     runs-on: macos-15
-    # Native lifecycle, attachment and terminal prompt checks run on a real Darwin host.
+    # Native lifecycle, attachment, terminal prompt and desktop verification checks run on a real Darwin host.
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -109,6 +109,19 @@ jobs:
           grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip)' /tmp/cli-prompt-macos.log >> "$GITHUB_STEP_SUMMARY"
           if grep -qE '^[[:space:]]*[1-9][0-9]* skip' /tmp/cli-prompt-macos.log; then
             echo "Terminal prompt tests must not skip on macOS." >&2
+            exit 1
+          fi
+      - name: Run desktop verification tests
+        # The fixture cases unpack Bun's release with /usr/bin/ditto, which exists
+        # only on macOS, so they skip everywhere else and this is the one lane
+        # that runs them. A skip here means the verification fixtures did not run.
+        working-directory: apps/cli
+        run: |
+          set -o pipefail
+          bun test src/desktop-verify.test.ts 2>&1 | tee /tmp/cli-desktop-verify-macos.log
+          grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip)' /tmp/cli-desktop-verify-macos.log >> "$GITHUB_STEP_SUMMARY"
+          if grep -qE '^[[:space:]]*[1-9][0-9]* skip' /tmp/cli-desktop-verify-macos.log; then
+            echo "Desktop verification tests must not skip on macOS." >&2
             exit 1
           fi
   macos-portability-required:
