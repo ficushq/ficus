@@ -1,10 +1,15 @@
 /**
  * GET /api/squads/:id/people: the People tab of one squad, read straight from the database. A page
  * load never asks a model for anything; it shows the summary the background refresh last saved.
+ * The cross-squad reads (one person everywhere, and who was active) are built from the same
+ * per-squad projection, so each squad's part holds only that squad's data.
  */
 import { sql } from 'drizzle-orm'
 import {
   SQUAD_PEOPLE_WINDOW_MS,
+  type ActivePeopleResponse,
+  type ActivePerson,
+  type PersonActivityResponse,
   type SquadPeopleResponse,
   type SquadPeopleWindow,
   type SquadPerson,
@@ -12,6 +17,7 @@ import {
   type SquadPersonWorkStreamRef,
 } from '@ficus/shared'
 import { db } from '../../db'
+import { mapWithConcurrency } from '../../lib/infra/mapWithConcurrency'
 import { presenceProfile, personName } from '../ws/presence'
 import { loadPersonActions } from './actions'
 import { loadStoredPersonSummaries } from './runtime'
@@ -27,6 +33,8 @@ const rows = <T>(result: unknown) => result as T[]
 export async function projectSquadPeople(input: {
   squadId: string
   window: SquadPeopleWindow
+  /** Only this person. */
+  userId?: string
   now?: Date
   enabled?: boolean
 }): Promise<SquadPeopleResponse> {
@@ -36,6 +44,7 @@ export async function projectSquadPeople(input: {
   const actions = await loadPersonActions({
     squadId: input.squadId,
     since: windowStart,
+    userId: input.userId,
     limit: PAGE_ACTION_LIMIT,
   })
   const people = groupPersonActivity(actions)
@@ -80,6 +89,93 @@ export async function projectSquadPeople(input: {
       }
     }),
   }
+}
+
+/** Squads read at once by the cross-squad views. */
+const SQUAD_CONCURRENCY = 4
+
+/** A squad the caller may read: resolved by the caller through resolveSquadActivityAccess. */
+export interface ReadableSquad {
+  squadId: string
+  squadName: string
+}
+
+/**
+ * One person's activity in each squad of `squads`, most recently active squad first. Each entry is
+ * that squad's own projection filtered to the person, so it carries only that squad's data and
+ * summary. Squads where they did nothing are left out.
+ */
+export async function projectPersonActivity(input: {
+  userId: string
+  squads: readonly ReadableSquad[]
+  window: SquadPeopleWindow
+  now?: Date
+  enabled?: boolean
+}): Promise<PersonActivityResponse> {
+  const now = input.now ?? new Date()
+  const enabled = input.enabled ?? personSummariesEnabled()
+  const perSquad = await mapWithConcurrency(input.squads, SQUAD_CONCURRENCY, async (squad) => {
+    const page = await projectSquadPeople({
+      squadId: squad.squadId,
+      window: input.window,
+      userId: input.userId,
+      now,
+      enabled,
+    })
+    const person = page.people.find((candidate) => candidate.userId === input.userId)
+    return person ? { squadId: squad.squadId, squadName: squad.squadName, person } : null
+  })
+  const squads = perSquad
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    .sort((a, b) => b.person.lastActiveAt.localeCompare(a.person.lastActiveAt))
+  return {
+    userId: input.userId,
+    name: squads[0]?.person.name ?? null,
+    window: input.window,
+    summariesEnabled: enabled,
+    squads,
+  }
+}
+
+/**
+ * Who was active in `squads` in the window, with display names only: the list a client matches a
+ * name against when it may not read the user directory. Reads actions only, never a summary.
+ */
+export async function listActivePeople(input: {
+  squads: readonly ReadableSquad[]
+  window: SquadPeopleWindow
+  now?: Date
+}): Promise<ActivePeopleResponse> {
+  const now = input.now ?? new Date()
+  const since = new Date(now.getTime() - SQUAD_PEOPLE_WINDOW_MS[input.window])
+  const perSquad = await mapWithConcurrency(input.squads, SQUAD_CONCURRENCY, async (squad) => ({
+    squadId: squad.squadId,
+    people: groupPersonActivity(
+      await loadPersonActions({ squadId: squad.squadId, since, limit: PAGE_ACTION_LIMIT }),
+      0
+    ),
+  }))
+  const byUser = new Map<string, { lastActiveAt: Date; squads: Array<{ squadId: string; at: Date }> }>()
+  for (const { squadId, people } of perSquad)
+    for (const person of people) {
+      const entry = byUser.get(person.userId) ?? { lastActiveAt: person.lastActiveAt, squads: [] }
+      if (person.lastActiveAt > entry.lastActiveAt) entry.lastActiveAt = person.lastActiveAt
+      entry.squads.push({ squadId, at: person.lastActiveAt })
+      byUser.set(person.userId, entry)
+    }
+  const userIds = [...byUser.keys()]
+  const profiles = await Promise.all(userIds.map((userId) => presenceProfile(userId)))
+  const people = userIds.map((userId, index): ActivePerson => {
+    const entry = byUser.get(userId)!
+    return {
+      userId,
+      name: personName({ ...profiles[index], email: null }, false),
+      lastActiveAt: entry.lastActiveAt.toISOString(),
+      squadIds: entry.squads.sort((a, b) => b.at.getTime() - a.at.getTime()).map((squad) => squad.squadId),
+    }
+  })
+  people.sort((a, b) => b.lastActiveAt.localeCompare(a.lastActiveAt))
+  return { window: input.window, people }
 }
 
 /** Streams of this squad only: a reference to another squad's stream is dropped. */

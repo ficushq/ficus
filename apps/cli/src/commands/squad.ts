@@ -12,6 +12,7 @@ import { buildMetadataDelta, getMetadataValue, parseMetadataPath, parseMetadataV
 import { registerSandboxProcessCommands } from './sandbox-processes'
 import { describeDownload, downloadSquadFile, type SquadDownloadOptions } from './squad-download'
 import { registerSquadVoiceCommands } from './squad-voice'
+import { squadPeopleCommand, WINDOW_OPTION_DESCRIPTION } from './people'
 
 interface Squad {
   id: string
@@ -704,6 +705,35 @@ export function registerSquadCommands(program: Command) {
       } catch (error) {
         outputError(error as Error)
         process.exit(1)
+      }
+    })
+
+  // ficus squad people <squad> [--user <person>] [--window 24h|7d|30d]
+  squad
+    .command('people <squad>')
+    .description(
+      'What each person has been working on in one squad: their summary, then a timeline of their actions (squads:read; no users:read)'
+    )
+    .option('--user <person>', 'Only this person: a user id, or a name as shown on the squad People tab')
+    .option('--window <window>', WINDOW_OPTION_DESCRIPTION)
+    .addHelpText(
+      'after',
+      `
+Shows the same data as the squad's People tab: a stored summary of what each person is focused on,
+count chips and their newest actions (chats, answers, reviews, work started). It never runs a model.
+Names come from the people active in the squad, so --user needs no access to the user directory.
+For one person across every squad you can read, use "ficus user activity <person>".
+
+Examples:
+  ficus squad people 47a874b8
+  ficus squad people 47a874b8 --user "Alice Moss" --window 30d
+  ficus squad people 47a874b8 --user 0c5698c6-2751-44e9-b1a4-67a052baf2d1 --json`
+    )
+    .action(async (squadId: string, options: { user?: string; window?: string }) => {
+      try {
+        await squadPeopleCommand(squadId, options)
+      } catch (error) {
+        outputError(error as Error)
       }
     })
 

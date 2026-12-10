@@ -25,6 +25,11 @@ export function parseSquadPeopleWindow(value: unknown): SquadPeopleWindow | null
     : null
 }
 
+/** Whether `value` is a user id (a UUID), as the People endpoints take for a person. */
+export function isPersonUserId(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
+
 /** Longest summary kept, in characters. Longer model answers are discarded, never cut. */
 export const SQUAD_PERSON_SUMMARY_MAX_CHARS = 360
 
@@ -114,7 +119,10 @@ export interface SquadPerson {
 /** Timeline rows returned per person. */
 export const SQUAD_PERSON_TIMELINE_LIMIT = 50
 
-/** GET /api/squads/:id/people?window=7d */
+/**
+ * GET /api/squads/:id/people?window=7d&user=<userId>. With `user`, `people` holds just that person,
+ * or nothing when they did nothing in this squad in the window.
+ */
 export interface SquadPeopleResponse {
   squadId: string
   window: SquadPeopleWindow
@@ -122,6 +130,47 @@ export interface SquadPeopleResponse {
   summariesEnabled: boolean
   /** People active in the window, most recently active first. */
   people: SquadPerson[]
+}
+
+/** One squad's part of a person's cross-squad activity: only that squad's data and summary. */
+export interface PersonSquadActivity {
+  squadId: string
+  squadName: string
+  person: SquadPerson
+}
+
+/**
+ * GET /api/activity/people/:userId?window=7d: one person's activity in every squad the caller can
+ * read, most recently active squad first. Squads where they did nothing, and squads the caller
+ * cannot read, are left out.
+ */
+export interface PersonActivityResponse {
+  userId: string
+  /** Their display name from the first squad listed, or null when no readable squad lists them. */
+  name: string | null
+  window: SquadPeopleWindow
+  summariesEnabled: boolean
+  squads: PersonSquadActivity[]
+}
+
+/** One person in {@link ActivePeopleResponse}. */
+export interface ActivePerson {
+  userId: string
+  /** Display name; never an email. */
+  name: string
+  lastActiveAt: string
+  /** The readable squads they were active in, most recently active first. */
+  squadIds: string[]
+}
+
+/**
+ * GET /api/activity/people?window=7d: who was active in the squads the caller can read, for finding
+ * a person by name without the user directory (`users:read`).
+ */
+export interface ActivePeopleResponse {
+  window: SquadPeopleWindow
+  /** Most recently active first. */
+  people: ActivePerson[]
 }
 
 /** Initials for an avatar: the first letters of the first two words of a name. */

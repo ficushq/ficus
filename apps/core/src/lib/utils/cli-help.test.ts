@@ -113,17 +113,10 @@ describe('permission filtering', () => {
     const index = await getCliCommandIndex(await rolePermissions('default-worker'))
     const groups = listedGroups(index)
 
-    for (const removed of [
-      'agent-type',
-      'channel',
-      'shared-prompt',
-      'voice',
-      'squad-env',
-      'provider-auth',
-      'user',
-      'role',
-    ])
+    for (const removed of ['agent-type', 'channel', 'shared-prompt', 'voice', 'squad-env', 'provider-auth', 'role'])
       expect(groups).not.toContain(removed)
+    // `user activity` needs only squad reads, so the group stays with its directory commands withheld.
+    expect(groups).toContain('user')
     for (const kept of ['skill', 'schedule', 'slot', 'deploy', 'pr', 'agent-question', 'workstream', 'inbox', 'squad'])
       expect(groups).toContain(kept)
 
@@ -132,6 +125,7 @@ describe('permission filtering', () => {
     expect(withheld).toMatch(/workstream create, [^;]*\bpause\b[^;]*\bcancel\b[^;]*\badd-agent\b/)
     expect(withheld).toMatch(/squad create, [^;]*\bspawn\b/)
     expect(withheld).toContain('inbox send-system')
+    expect(withheld).toContain('user list, get, permissions')
     // Commands a worker uses on its own streams are not withheld.
     for (const usable of ['advance', 'finish', 'request-input', 'set-meta', 'resolve-input'])
       expect(withheld).not.toMatch(new RegExp(`workstream [^;]*\\b${usable}\\b`))

@@ -2,6 +2,7 @@ import { Command } from 'commander'
 import { permissionMatches } from '@ficus/shared'
 import { apiGet } from '../client'
 import { isJsonMode, output, outputError, outputTable } from '../output'
+import { userActivityCommand, WINDOW_OPTION_DESCRIPTION } from './people'
 
 type AssignmentScope = 'system' | 'squad_default' | 'squad'
 
@@ -88,7 +89,9 @@ async function squadNameMap(): Promise<Map<string, string>> {
 export function registerUserCommands(program: Command) {
   const user = program
     .command('user')
-    .description('Read user accounts, their role assignments, and effective permissions (requires users:read)')
+    .description(
+      'Read user accounts, role assignments and effective permissions (users:read), and what a person has been working on'
+    )
 
   user
     .command('list')
@@ -177,6 +180,33 @@ export function registerUserCommands(program: Command) {
         console.log(`Roles: ${result.roles.map((role) => `${role.slug} (${role.scope})`).join(', ') || 'none'}`)
         console.log('Permissions:')
         for (const permission of [...result.permissions].sort()) console.log(`  ${permission}`)
+      } catch (error) {
+        outputError(error as Error)
+      }
+    })
+
+  user
+    .command('activity <person>')
+    .description(
+      'What a person has been working on in every squad you can read: each squad’s summary, then a timeline (no users:read)'
+    )
+    .option('--window <window>', WINDOW_OPTION_DESCRIPTION)
+    .addHelpText(
+      'after',
+      `
+<person> is a user id, or a name (or part of one) of someone active in the squads you can read in the
+window; an ambiguous name lists the matching people with their ids. Each squad shows only that squad's
+stored summary and actions, and squads you cannot read are never included. It never runs a model.
+For everyone in one squad, use "ficus squad people <squad>".
+
+Examples:
+  ficus user activity "Alice Moss"
+  ficus user activity alice --window 30d
+  ficus user activity 0c5698c6-2751-44e9-b1a4-67a052baf2d1 --json`
+    )
+    .action(async (ref: string, options: { window?: string }) => {
+      try {
+        await userActivityCommand(ref, options)
       } catch (error) {
         outputError(error as Error)
       }
