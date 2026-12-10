@@ -83,8 +83,12 @@ function runOf(
 }
 
 const solo = (attempts: Array<Partial<Attempt> & { agent?: string }> = [{ stepId: 'execute' }]) => runOf(SOLO, attempts)
+/** Implementation submitted at `head`, then reviewed at `head`; both heads unset when undefined. */
 const reviewedAt = (head?: string) =>
-  runOf(REVIEWED, [{ stepId: 'implement' }, { stepId: 'review', ...(head ? { headCommit: head } : {}) }])
+  runOf(REVIEWED, [
+    { stepId: 'implement', ...(head ? { headCommit: head } : {}) },
+    { stepId: 'review', ...(head ? { headCommit: head } : {}) },
+  ])
 
 function facts(overrides: Partial<MergeFacts> = {}): MergeFacts {
   return {
@@ -156,6 +160,65 @@ describe('which steps are internal reviews', () => {
     expect(internalReviewCovers({ ...reviewedAt(HEAD), attemptAgents: {} }, HEAD)).toBe(false)
   })
 
+  test('a worker step that only declares a return never approves its own head', () => {
+    // design (architect), then implement (engineer) with redesign-needed back to design; no review.
+    const steps: Step[] = [
+      { id: 'design', participant: 'architect', outcomes: { completed: { next: 'implement' } } },
+      {
+        id: 'implement',
+        participant: 'engineer',
+        outcomes: { completed: { next: 'finish' }, 'redesign-needed': { returnTo: 'design' } },
+      },
+    ]
+    const run = runOf(steps, [
+      { stepId: 'design', headCommit: OLD },
+      { stepId: 'implement', headCommit: HEAD },
+    ])
+    expect(internalReviewCovers(run, HEAD)).toBe(false)
+    const clean = decideMerge(facts({ flow: run }))
+    expect(clean.action).toBe('refuse')
+    expect(reasons(clean)).toContain('was submitted at')
+    expect(decideMerge(facts({ flow: run, pr: blocked() })).action).toBe('refuse')
+    // Only an approval of the exact head on GitHub can release it.
+    expect(decideMerge(facts({ flow: run, pr: pullRequest({ reviews: [noah(HEAD)] }) })).action).toBe('merge')
+  })
+
+  test('a review covers a head only when the work it reviewed was submitted at that head', () => {
+    // The reviewer pushed its own fix after the implementation and approved that.
+    const ownFix = runOf(REVIEWED, [
+      { stepId: 'implement', headCommit: OLD },
+      { stepId: 'review', headCommit: HEAD },
+    ])
+    expect(internalReviewCovers(ownFix, HEAD)).toBe(false)
+    expect(reasons(decideMerge(facts({ flow: ownFix })))).toContain(
+      `the work it reviewed (step implement, attempt 1) was submitted at ${OLD.slice(0, 12)}`
+    )
+    const unrecorded = runOf(REVIEWED, [{ stepId: 'implement' }, { stepId: 'review', headCommit: HEAD }])
+    expect(internalReviewCovers(unrecorded, HEAD)).toBe(false)
+    expect(reasons(decideMerge(facts({ flow: unrecorded })))).toContain('no recorded head')
+    // A rework round: the latest implementation before the approving review is the one that counts.
+    const reworked = runOf(REVIEWED, [
+      { stepId: 'implement', headCommit: OLD },
+      { stepId: 'review', status: 'returned', headCommit: OLD },
+      { stepId: 'implement', headCommit: HEAD },
+      { stepId: 'review', headCommit: HEAD },
+    ])
+    expect(internalReviewCovers(reworked, HEAD)).toBe(true)
+  })
+
+  test('every refusal while auto-merge is queued says to disable it', () => {
+    const queued = { autoMerge: { mergeMethod: 'MERGE' } }
+    for (const overrides of [
+      { flow: { ...reviewedAt(HEAD), status: 'running' as const }, pr: blocked(queued) },
+      { allowAutoMerge: false, pr: blocked(queued) },
+      { pr: blocked({ ...queued, isDraft: true }) },
+    ]) {
+      const decision = decideMerge(facts(overrides))
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision).match(/--disable-auto/g)).toHaveLength(1)
+    }
+  })
+
   test('with parallel review steps, every step must approve this head', () => {
     const steps: Step[] = [
       { id: 'implement', participant: 'engineer', outcomes: { completed: { parallel: ['security', 'code'] } } },
@@ -167,7 +230,7 @@ describe('which steps are internal reviews', () => {
     ]
     const run = (security: string) =>
       runOf(steps, [
-        { stepId: 'implement' },
+        { stepId: 'implement', headCommit: HEAD },
         { stepId: 'security', headCommit: security },
         { stepId: 'code', headCommit: HEAD },
       ])

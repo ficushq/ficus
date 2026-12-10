@@ -154,8 +154,29 @@ function reviewedOwnWork(flow: FlowFacts, review: Attempt): boolean {
   )
 }
 
+/**
+ * The work a review attempt approved: the latest completed attempt, finished before it, of a step it
+ * can return work to. A review covers a head only when that work was submitted at the same head by
+ * another agent, so a step that merely declares a return (a worker sending work back to design)
+ * never approves its own head, and a reviewer that pushes its own fix does not approve that fix.
+ */
+function reviewedWork(flow: FlowFacts, review: Attempt): Attempt | undefined {
+  const targets = new Set(declaredReturnTargets(flow.definition, review.stepId))
+  return flow.attempts
+    .filter((attempt) => targets.has(attempt.stepId) && attempt.status === 'completed' && attempt.id < review.id)
+    .sort((a, b) => a.id - b.id)
+    .at(-1)
+}
+
 function coversHead(flow: FlowFacts, attempt: Attempt, head: string) {
-  return attempt.status === 'completed' && attempt.headCommit === head && !reviewedOwnWork(flow, attempt)
+  const work = reviewedWork(flow, attempt)
+  return (
+    attempt.status === 'completed' &&
+    attempt.headCommit === head &&
+    !reviewedOwnWork(flow, attempt) &&
+    !!work &&
+    work.headCommit === head
+  )
 }
 
 /**
@@ -179,6 +200,11 @@ function internalReviewGap(flow: FlowFacts, head: string): string | undefined {
   if (reviewedOwnWork(flow, attempt))
     return `${label} was run by the agent whose work it reviews, or Ficus cannot tell who ran it`
   if (!attempt.headCommit) return `Ficus recorded no head for ${label}, so it cannot show it covered this head`
+  const work = reviewedWork(flow, attempt)
+  if (attempt.headCommit === head && !work)
+    return `${label} has no earlier completed work to review, so it approved nothing but itself`
+  if (attempt.headCommit === head && work && work.headCommit !== head)
+    return `${label} approved ${short(head)}, but the work it reviewed (step ${work.stepId}, attempt ${work.id}) was submitted at ${work.headCommit ? short(work.headCommit) : 'no recorded head'}, so nobody else's work at this head was reviewed`
   return `${label} approved ${short(attempt.headCommit)}, not this head`
 }
 
@@ -250,7 +276,16 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState'>)
 export function decideMerge(facts: MergeFacts): MergeDecision {
   const { pr, expectedHead, flow, stream } = facts
   const untouched = 'The pull request was left untouched.'
-  const refuse = (...reasons: string[]): MergeDecision => ({ action: 'refuse', reasons: [...reasons, untouched] })
+  const refuse = (...reasons: string[]): MergeDecision => {
+    // While auto-merge is queued, GitHub can still merge whatever this refusal is about.
+    const queued =
+      pr.autoMerge && !reasons.some((reason) => reason.includes('--disable-auto'))
+        ? [
+            `Native auto-merge is queued on this pull request; disable it now (gh pr merge ${pr.number} --disable-auto) so GitHub cannot merge it meanwhile.`,
+          ]
+        : []
+    return { action: 'refuse', reasons: [...reasons, ...queued, untouched] }
+  }
 
   const mode = canonicalCompletionMode(flow.definition.completion.mode)
   if (mode !== 'auto-merge')
@@ -280,15 +315,12 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     return refuse(`The pull request's head branch is ${pr.headRefName}, but this stream's branch is ${stream.branch}.`)
   if (pr.headRefOid !== expectedHead)
     return refuse(
-      `The pull request's head is ${pr.headRefOid}, not the validated head ${expectedHead}. New commits need tracked rework and review again.${pr.autoMerge ? ` Native auto-merge is still queued, so disable it now (gh pr merge ${pr.number} --disable-auto).` : ''}`
+      `The pull request's head is ${pr.headRefOid}, not the validated head ${expectedHead}. New commits need tracked rework and review again.`
     )
-  const disable = pr.autoMerge
-    ? ` Native auto-merge is queued on this pull request; disable it now (gh pr merge ${pr.number} --disable-auto) so GitHub cannot merge it meanwhile.`
-    : ''
   const changesRequested = standingReviews(pr.reviews).filter((review) => review.state === 'CHANGES_REQUESTED')
   if (changesRequested.length)
     return refuse(
-      `${changesRequested.map((review) => review.author).join(', ')} requested changes; route them to tracked rework first.${disable}`
+      `${changesRequested.map((review) => review.author).join(', ')} requested changes; route them to tracked rework first.`
     )
   if (pr.autoMerge && pr.autoMerge.mergeMethod !== 'MERGE')
     return refuse(
