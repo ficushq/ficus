@@ -37,11 +37,14 @@ const relevantPaths = [
   '.github/native-local-supervisor-launchd.test.ts',
   'apps/cli/src/local-server/prompt.ts',
   'apps/cli/src/local-server/prompt.test.ts',
+  'apps/cli/src/desktop-verify.ts',
+  'apps/cli/src/desktop-verify.test.ts',
+  'apps/cli/src/desktop-installer.ts',
 ]
 
 describe('macOS path classification', () => {
   test.each(relevantPaths)('runs macOS for %s', (path) => expect(classifyPaths([path])).toBe(true))
-  test.each(['docs/readme.md', 'apps/web/src/App.tsx', 'apps/cli/src/index.ts'])(
+  test.each(['docs/readme.md', 'apps/web/src/App.tsx', 'apps/cli/src/index.ts', 'apps/cli/src/desktop.ts'])(
     'skips costly macOS for irrelevant %s',
     (path) => expect(classifyPaths([path])).toBe(false)
   )
@@ -175,6 +178,14 @@ if grep -qE '^[[:space:]]*[1-9][0-9]* skip' /tmp/cli-prompt-macos.log; then
   exit 1
 fi
 `
+const DESKTOP_VERIFY_SUITE_COMMAND = `set -o pipefail
+bun test src/desktop-verify.test.ts 2>&1 | tee /tmp/cli-desktop-verify-macos.log
+grep -E '^[[:space:]]*[0-9]+ (pass|fail|skip)' /tmp/cli-desktop-verify-macos.log >> "$GITHUB_STEP_SUMMARY"
+if grep -qE '^[[:space:]]*[1-9][0-9]* skip' /tmp/cli-desktop-verify-macos.log; then
+  echo "Desktop verification tests must not skip on macOS." >&2
+  exit 1
+fi
+`
 const suiteStep = (job: Job | undefined, name: string) => job?.steps?.find((step) => step.name === name)
 const stepCount = (job: Job | undefined, predicate: (step: Step) => boolean) =>
   job?.steps?.filter(predicate).length ?? 0
@@ -259,6 +270,12 @@ export function validateMacosWorkflow(workflow: Workflow): string[] {
   if (prompt?.run !== PROMPT_SUITE_COMMAND) errors.push('terminal prompt suite contract changed')
   if (prompt?.['working-directory'] !== 'apps/cli' || prompt.if || prompt['continue-on-error'])
     errors.push('terminal prompt suite must run unconditionally from apps/cli')
+  // The desktop verification fixtures unpack Bun's release with /usr/bin/ditto,
+  // so they skip off Darwin and this is the only lane where they run.
+  const desktopVerify = suiteStep(suite, 'Run desktop verification tests')
+  if (desktopVerify?.run !== DESKTOP_VERIFY_SUITE_COMMAND) errors.push('desktop verification suite contract changed')
+  if (desktopVerify?.['working-directory'] !== 'apps/cli' || desktopVerify.if || desktopVerify['continue-on-error'])
+    errors.push('desktop verification suite must run unconditionally from apps/cli')
 
   const aggregate = jobs['macos-portability-required']
   if (aggregate?.name !== 'macOS portability') errors.push('aggregate must have stable check name')
@@ -364,6 +381,30 @@ describe('workflow mutation contract', () => {
     [
       'gate the terminal prompt suite behind a condition',
       (w) => (suiteStep(w.jobs!['macos-portability-suite'], 'Run terminal prompt tests')!.if = '${{ false }}'),
+    ],
+    [
+      'remove desktop verification suite step',
+      (w) =>
+        (w.jobs!['macos-portability-suite'].steps = w.jobs!['macos-portability-suite'].steps!.filter(
+          (s) => s.name !== 'Run desktop verification tests'
+        )),
+    ],
+    [
+      'allow the desktop verification fixtures to skip',
+      (w) => {
+        const s = suiteStep(w.jobs!['macos-portability-suite'], 'Run desktop verification tests')!
+        s.run = s.run!.replace("grep -qE '^[[:space:]]*[1-9][0-9]* skip'", "grep -qE '^[[:space:]]*0 skip'")
+      },
+    ],
+    [
+      'gate the desktop verification suite behind a condition',
+      (w) => (suiteStep(w.jobs!['macos-portability-suite'], 'Run desktop verification tests')!.if = '${{ false }}'),
+    ],
+    [
+      'run the desktop verification suite outside apps/cli',
+      (w) =>
+        (suiteStep(w.jobs!['macos-portability-suite'], 'Run desktop verification tests')!['working-directory'] =
+          '.github'),
     ],
     [
       'add continue-on-error to a suite',

@@ -10,6 +10,8 @@ export const MACOS_RELEVANT_PATTERNS = [
   '.github/native-resize-supervisor-signal.test.ts',
   '.github/native-local-supervisor-launchd.test.ts',
   'apps/cli/src/local-server/**',
+  'apps/cli/src/desktop-verify*.ts',
+  'apps/cli/src/desktop-installer.ts',
   'packages/shared/src/local-instance*',
   'apps/core/src/services/updates/deployment-flavor*',
   'apps/core/src/services/updates/change-detector*',
