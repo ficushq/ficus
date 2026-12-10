@@ -401,13 +401,14 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
    * head as soon as CI passes.
    */
   const mayQueue = (): string | undefined => {
-    if (basis) return undefined
-    if (!hasReviewSteps && pr.reviewDecision === REVIEW_REQUIRED) {
-      if (facts.freshApprovalRequired) return undefined
+    // GitHub checks the head only when queueing. Unless the base makes it require an approval of the
+    // latest push, a later push would merge on an approval of this head, whatever approved it.
+    if (facts.freshApprovalRequired !== true)
       return facts.freshApprovalRequired === undefined
-        ? `Nobody approved the exact head ${expectedHead} yet, and the base branch's rules could not be read to show GitHub would require an approval of its latest push, so queued auto-merge could merge a later push on an approval of this head.`
-        : `Nobody approved the exact head ${expectedHead} yet, and the base branch neither dismisses stale approvals on push nor requires approval of the latest push, so a queued auto-merge would merge any later push on an approval of an earlier head.`
-    }
+        ? `The base branch's rules could not be read to show GitHub requires an approval of the latest push, so a queued auto-merge could merge a later push on an approval of ${expectedHead}.`
+        : `The base branch neither dismisses stale approvals on push nor requires approval of the latest push, so a queued auto-merge would merge any later push on an approval of ${expectedHead}${basis ? '' : ` (and nobody approved it yet: ${missing})`}.`
+    if (basis) return undefined
+    if (!hasReviewSteps && pr.reviewDecision === REVIEW_REQUIRED) return undefined
     const why =
       pr.reviewDecision === null
         ? 'the base branch does not require an approving review, so GitHub would merge it once CI passes'
@@ -417,12 +418,16 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     return `Nobody approved the exact head ${expectedHead} (${missing}), and ${why}.`
   }
 
+  // With the approval but no fresh-approval rule, the merge waits for CLEAN, where it is pinned by sha.
+  const waitForClean = `Do not queue it: run this again once the pull request is CLEAN, when the merge itself is pinned to ${expectedHead}.`
   if (pr.autoMerge) {
     const gap = mayQueue()
     if (gap)
       return refuse(
         `Native auto-merge is queued, but it no longer holds: ${gap}`,
-        `Disable it now (gh pr merge ${pr.number} --disable-auto), then ${next.charAt(0).toLowerCase()}${next.slice(1)}`
+        basis
+          ? `Disable it now (gh pr merge ${pr.number} --disable-auto), then run this again once the pull request is CLEAN, when the merge itself is pinned to ${expectedHead}.`
+          : `Disable it now (gh pr merge ${pr.number} --disable-auto), then ${next.charAt(0).toLowerCase()}${next.slice(1)}`
       )
     return {
       action: 'none',
@@ -434,7 +439,7 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
 
   if (QUEUEABLE.has(pr.mergeStateStatus)) {
     const gap = mayQueue()
-    if (gap) return refuse(gap, next)
+    if (gap) return refuse(gap, basis ? waitForClean : next)
     return {
       action: 'queue',
       reasons: [

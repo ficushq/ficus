@@ -409,10 +409,15 @@ describe('CLEAN pull requests', () => {
 })
 
 describe('queueing native auto-merge', () => {
-  test('queues while blocked when the internal review approved this exact head', () => {
+  /** A base whose rules make GitHub require an approval of the latest push. */
+  const fresh = { freshApprovalRequired: true }
+
+  test('queues while blocked when the internal review approved this exact head and the base requires fresh approval', () => {
     for (const mergeStateStatus of ['BLOCKED', 'BEHIND']) {
       for (const reviewDecision of [null, 'REVIEW_REQUIRED', 'APPROVED']) {
-        const decision = decideMerge(facts({ pr: blocked({ mergeStateStatus, reviewDecision, reviews: [noah(OLD)] }) }))
+        const decision = decideMerge(
+          facts({ ...fresh, pr: blocked({ mergeStateStatus, reviewDecision, reviews: [noah(OLD)] }) })
+        )
         expect(decision.action).toBe('queue')
         expect(reasons(decision)).toContain(`GitHub checked the head was ${HEAD} when queueing`)
         // GitHub checks the head only when queueing, so the message never claims more.
@@ -422,13 +427,33 @@ describe('queueing native auto-merge', () => {
     }
   })
 
+  test('approve, then queue, then push: without a fresh-approval rule nothing is queued, even with an exact-head approval', () => {
+    // A reviewer approved H while CI ran; a later push H2 would merge on that approval of H.
+    for (const freshApprovalRequired of [false, undefined]) {
+      for (const overrides of [
+        { pr: blocked({ reviews: [noah(HEAD)], reviewDecision: 'APPROVED' }), flow: solo() },
+        { pr: blocked({ reviews: [noah(OLD)], reviewDecision: 'APPROVED' }) },
+      ]) {
+        const decision = decideMerge(facts({ ...overrides, freshApprovalRequired }))
+        expect(decision.action).toBe('refuse')
+        expect(reasons(decision)).toContain('run this again once the pull request is CLEAN')
+      }
+    }
+    expect(
+      reasons(
+        decideMerge(facts({ pr: blocked({ reviews: [noah(HEAD)] }), flow: solo(), freshApprovalRequired: false }))
+      )
+    ).toContain('neither dismisses stale approvals on push nor requires approval of the latest push')
+    // The same approval merges once the pull request is CLEAN, pinned by sha.
+    expect(decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD)] }), flow: solo() })).action).toBe('merge')
+  })
+
   test('Solo queues on an exact-head approval, or while GitHub still requires an approval it does not have', () => {
     expect(
-      decideMerge(facts({ pr: blocked({ reviews: [noah(HEAD)], reviewDecision: 'APPROVED' }), flow: solo() })).action
+      decideMerge(facts({ ...fresh, pr: blocked({ reviews: [noah(HEAD)], reviewDecision: 'APPROVED' }), flow: solo() }))
+        .action
     ).toBe('queue')
-    const waiting = decideMerge(
-      facts({ pr: blocked({ reviewDecision: 'REVIEW_REQUIRED' }), flow: solo(), freshApprovalRequired: true })
-    )
+    const waiting = decideMerge(facts({ ...fresh, pr: blocked({ reviewDecision: 'REVIEW_REQUIRED' }), flow: solo() }))
     expect(waiting.action).toBe('queue')
     expect(reasons(waiting)).toContain('a required approval pass')
   })
@@ -442,15 +467,16 @@ describe('queueing native auto-merge', () => {
     expect(reasons(stale)).toContain(
       'neither dismisses stale approvals on push nor requires approval of the latest push'
     )
+    expect(reasons(stale)).toContain('nobody approved it yet')
     const unknown = decideMerge(
       facts({ pr: blocked({ reviewDecision: 'REVIEW_REQUIRED' }), flow: solo(), freshApprovalRequired: undefined })
     )
     expect(unknown.action).toBe('refuse')
-    expect(reasons(unknown)).toContain("the base branch's rules could not be read")
+    expect(reasons(unknown)).toContain("The base branch's rules could not be read")
   })
 
   test('Solo does not queue on a base that requires checks but no review', () => {
-    const decision = decideMerge(facts({ pr: blocked({ reviewDecision: null }), flow: solo() }))
+    const decision = decideMerge(facts({ ...fresh, pr: blocked({ reviewDecision: null }), flow: solo() }))
     expect(decision.action).toBe('refuse')
     expect(reasons(decision)).toContain(
       'the base branch does not require an approving review, so GitHub would merge it once CI passes'
@@ -459,35 +485,51 @@ describe('queueing native auto-merge', () => {
 
   test('does not queue when GitHub would merge on an approval of an earlier commit nobody re-reviewed', () => {
     const stale = blocked({ reviews: [noah(OLD)], reviewDecision: 'APPROVED' })
-    const soloDecision = decideMerge(facts({ pr: stale, flow: solo() }))
+    const soloDecision = decideMerge(facts({ ...fresh, pr: stale, flow: solo() }))
     expect(soloDecision.action).toBe('refuse')
     expect(reasons(soloDecision)).toContain('GitHub already counts an approval of another commit')
     // The reviewer approved A, the engineer pushed B: queueing B would merge it unreviewed.
-    const reviewed = decideMerge(facts({ pr: stale, flow: reviewedAt(OLD) }))
+    const reviewed = decideMerge(facts({ ...fresh, pr: stale, flow: reviewedAt(OLD) }))
     expect(reviewed.action).toBe('refuse')
     expect(reasons(reviewed)).toContain(`approved ${OLD.slice(0, 12)}, not this head`)
     // Even while GitHub still requires an approval, a reviewed flow needs its review of this head.
-    expect(decideMerge(facts({ pr: blocked(), flow: reviewedAt(OLD) })).action).toBe('refuse')
+    expect(decideMerge(facts({ ...fresh, pr: blocked(), flow: reviewedAt(OLD) })).action).toBe('refuse')
   })
 
   test('an already queued auto-merge is checked again, and a head that moved says to disable it', () => {
     const queued = { autoMerge: { mergeMethod: 'MERGE' } }
-    expect(decideMerge(facts({ pr: blocked(queued) })).action).toBe('none')
+    expect(decideMerge(facts({ ...fresh, pr: blocked(queued) })).action).toBe('none')
     // Queued at A, the review approved A, then B was pushed: the head no longer matches.
-    const moved = decideMerge(facts({ pr: blocked({ ...queued, headRefOid: OLD }) }))
+    const moved = decideMerge(facts({ ...fresh, pr: blocked({ ...queued, headRefOid: OLD }) }))
     expect(moved.action).toBe('refuse')
     expect(reasons(moved)).toContain('gh pr merge 42 --disable-auto')
     // Re-run for B: the review covers A only, and GitHub counts the approval of A.
     const rerun = decideMerge(
-      facts({ pr: blocked({ ...queued, reviews: [noah(OLD)], reviewDecision: 'APPROVED' }), flow: reviewedAt(OLD) })
+      facts({
+        ...fresh,
+        pr: blocked({ ...queued, reviews: [noah(OLD)], reviewDecision: 'APPROVED' }),
+        flow: reviewedAt(OLD),
+      })
     )
     expect(rerun.action).toBe('refuse')
     expect(reasons(rerun)).toContain('Native auto-merge is queued, but it no longer holds')
     expect(reasons(rerun)).toContain('Disable it now (gh pr merge 42 --disable-auto)')
     // A change request on a queued pull request also says to disable it.
     expect(
-      reasons(decideMerge(facts({ pr: blocked({ ...queued, reviews: [noah(HEAD, 'CHANGES_REQUESTED')] }) })))
+      reasons(decideMerge(facts({ ...fresh, pr: blocked({ ...queued, reviews: [noah(HEAD, 'CHANGES_REQUESTED')] }) })))
     ).toContain('--disable-auto')
+  })
+
+  test('an auto-merge queued with an exact-head approval is refused, and disabled, without a fresh-approval rule', () => {
+    const queued = blocked({ autoMerge: { mergeMethod: 'MERGE' }, reviews: [noah(HEAD)], reviewDecision: 'APPROVED' })
+    for (const freshApprovalRequired of [false, undefined]) {
+      const decision = decideMerge(facts({ pr: queued, flow: solo(), freshApprovalRequired }))
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain('Native auto-merge is queued, but it no longer holds')
+      expect(reasons(decision)).toContain(
+        'Disable it now (gh pr merge 42 --disable-auto), then run this again once the pull request is CLEAN'
+      )
+    }
   })
 })
 
@@ -705,7 +747,7 @@ describe('ficus pr merge', () => {
   })
 
   test('queues native auto-merge with merge commits pinned to the head while the PR is blocked', async () => {
-    gh = fakeGitHub(blocked())
+    gh = fakeGitHub(blocked(), undefined, 'ficusagent', 'fresh')
     await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
     expect(lastError()).toBeUndefined()
     const [mutation] = gh.mutations()
@@ -835,7 +877,7 @@ describe('ficus pr merge', () => {
   })
 
   test('a refused auto-merge enable changes nothing and says to run again', async () => {
-    gh = fakeGitHub(pullRequest({ mergeStateStatus: 'BLOCKED' }))
+    gh = fakeGitHub(pullRequest({ mergeStateStatus: 'BLOCKED' }), undefined, 'ficusagent', 'fresh')
     gh.refuseEnable('Pull request is in clean status')
     await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
     expect(lastError()).toContain('GitHub refused to queue auto-merge, so nothing changed')
