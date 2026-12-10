@@ -10,6 +10,12 @@ tests, subprocess and restart checks, and setup/updater verification. Native
 macOS portability coverage is selected by the changed paths. Test completion
 guards require every expected lane and test file to finish successfully.
 
+`test / gates` also runs the whole `apps/cli` unit suite with `bun run test`,
+one process per file. It sets `FICUS_TOOL_CALL_KEY` as an agent's bash call
+does, and the CLI test preload clears it, so a CLI test gives the same result
+in CI and in an agent shell. `.github/test-completion-gate.test.ts` pins the
+step and the package script.
+
 The [CLA workflow](../../.github/workflows/cla.yml) checks contributor agreements.
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signing process.
 

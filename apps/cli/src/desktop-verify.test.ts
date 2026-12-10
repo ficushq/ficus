@@ -43,6 +43,9 @@ test('native binaries match when only the signature-grown __LINKEDIT vmsize diff
   expect(hasCodeSignature(original)).toBe(false)
 })
 
+// Verification unpacks Bun's release with /usr/bin/ditto, which exists only on macOS.
+const darwinTest = test.skipIf(process.platform !== 'darwin')
+
 /** An app whose Core and Bun come from a public build, and the archive, release and tools around it. */
 async function fixture(change: (app: string) => Promise<void> = async () => {}) {
   const root = await mkdtemp(join(tmpdir(), 'ficus-verify-test-'))
@@ -136,36 +139,39 @@ async function fixture(change: (app: string) => Promise<void> = async () => {}) 
   }
 }
 
-test('an app whose Core and Bun match the attested public builds verifies, and says what it did not check', async () => {
-  const f = await fixture()
-  const result = await verifyDesktop(f.deps, { application: f.app, archive: f.archive })
-  expect(result).toMatchObject({
-    version: '0.5.13',
-    core: { commit, attestation: 'https://github.com/run/1' },
-    files: { identical: 3, resigned: [], notShipped: 1 },
-    bun: { version: '1.4.2', resigned: false },
-  })
-  const gh = f.calls.find((command) => command[0] === 'gh')!
-  expect(gh).toEqual(
-    expect.arrayContaining([
-      '--repo',
-      'ficushq/ficus',
-      '--signer-workflow',
-      coreWorkflow,
-      '--source-ref',
-      'refs/heads/main',
-      '--source-digest',
-      commit,
-      '--deny-self-hosted-runners',
-    ])
-  )
-  const report = formatVerification(result)
-  expect(report).toContain(`Core ${commit} matches the public build`)
-  expect(report).toContain('PostgreSQL')
-  expect(report).toContain('The Desktop shell (closed source)')
-})
+darwinTest(
+  'an app whose Core and Bun match the attested public builds verifies, and says what it did not check',
+  async () => {
+    const f = await fixture()
+    const result = await verifyDesktop(f.deps, { application: f.app, archive: f.archive })
+    expect(result).toMatchObject({
+      version: '0.5.13',
+      core: { commit, attestation: 'https://github.com/run/1' },
+      files: { identical: 3, resigned: [], notShipped: 1 },
+      bun: { version: '1.4.2', resigned: false },
+    })
+    const gh = f.calls.find((command) => command[0] === 'gh')!
+    expect(gh).toEqual(
+      expect.arrayContaining([
+        '--repo',
+        'ficushq/ficus',
+        '--signer-workflow',
+        coreWorkflow,
+        '--source-ref',
+        'refs/heads/main',
+        '--source-digest',
+        commit,
+        '--deny-self-hosted-runners',
+      ])
+    )
+    const report = formatVerification(result)
+    expect(report).toContain(`Core ${commit} matches the public build`)
+    expect(report).toContain('PostgreSQL')
+    expect(report).toContain('The Desktop shell (closed source)')
+  }
+)
 
-test('a Core file that differs, or one the public build does not have, fails verification', async () => {
+darwinTest('a Core file that differs, or one the public build does not have, fails verification', async () => {
   const changed = await fixture((app) =>
     writeFile(join(app, 'Contents/Resources/core/apps/core/dist/index.js'), 'console.log("something else")')
   )
@@ -178,7 +184,7 @@ test('a Core file that differs, or one the public build does not have, fails ver
   )
 })
 
-test('without a valid attestation, or without the GitHub CLI, nothing is verified', async () => {
+darwinTest('without a valid attestation, or without the GitHub CLI, nothing is verified', async () => {
   const f = await fixture()
   f.setAttestation({ code: 1, stdout: '', stderr: 'no matching attestations' })
   await expect(verifyDesktop(f.deps, { application: f.app, archive: f.archive })).rejects.toThrow(
@@ -190,7 +196,7 @@ test('without a valid attestation, or without the GitHub CLI, nothing is verifie
   )
 })
 
-test("a Bun download that does not match Bun's published checksum fails verification", async () => {
+darwinTest("a Bun download that does not match Bun's published checksum fails verification", async () => {
   const f = await fixture()
   f.setBunSums(`${'0'.repeat(64)}  bun-darwin-aarch64.zip\n`)
   await expect(verifyDesktop(f.deps, { application: f.app, archive: f.archive })).rejects.toThrow(
@@ -198,7 +204,7 @@ test("a Bun download that does not match Bun's published checksum fails verifica
   )
 })
 
-test('a release without the attested archive says it predates verifiable builds', async () => {
+darwinTest('a release without the attested archive says it predates verifiable builds', async () => {
   const f = await fixture()
   await expect(verifyDesktop(f.deps, { application: f.app })).rejects.toThrow('predates verifiable Core builds')
 })

@@ -179,6 +179,17 @@ jobs:
         working-directory: apps/cli
         run: bun ../../scripts/test-runner.ts src/stdout-completion.test.ts
 
+      - name: Run CLI tests
+        # The whole apps/cli unit suite. Until December 2026 no lane ran it, so a
+        # CLI test could fail on main while CI stayed green. Each file runs in its
+        # own process (the package's test script), and the tool call key is set as
+        # it is in an agent's bash call: the CLI preload must clear it, which
+        # src/test-home.test.ts checks.
+        working-directory: apps/cli
+        env:
+          FICUS_TOOL_CALL_KEY: 11111111-1111-4111-8111-111111111111
+        run: bun run test
+
       - name: Prove cross-user Node shim immunity
         run: sudo env "PATH=$PATH" bash scripts/setup/bun-node-cross-user.test.sh
 
