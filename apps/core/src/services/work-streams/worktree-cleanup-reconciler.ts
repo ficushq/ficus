@@ -20,6 +20,9 @@ import {
   WorktreeDeliveryUnprovenError,
 } from './worktree-cleanup-delivery'
 import type { RepositoryExec } from './repository-setup'
+import { cleanupRetryDelay, RECOVERY_STOPPED, shouldNotifyCleanupHold } from './worktree-cleanup-notice'
+
+export { cleanupRetryDelay }
 
 const log = createLogger('worktree-cleanup')
 type Job = typeof worktreeCleanupJobs.$inferSelect
@@ -27,11 +30,6 @@ export interface CleanupDependencies {
   execForSquad(squadId: string): Promise<RepositoryExec>
   verify(input: Parameters<typeof verifyWorktreeCleanupDelivery>[0], exec: RepositoryExec): Promise<string>
   notify(id: string): Promise<void>
-}
-
-/** Capped retry delay; no timer or noisy per-job polling process is created. */
-export function cleanupRetryDelay(attempts: number): number {
-  return Math.min(3_600_000, 15_000 * 2 ** Math.min(8, Math.max(0, attempts)))
 }
 
 const defaults: CleanupDependencies = {
@@ -74,9 +72,6 @@ async function reschedule(job: Job, status: Job['status'], reason: string): Prom
  * Historical attempts include preflight deferrals and receipt replays, not deletions.
  * Old high-count operations get one non-destructive reconciliation, then block. */
 export const MAX_CLEANUP_RECOVERY_ATTEMPTS = 5
-// Preserve the legacy error + operation fence for older API/worker processes.
-// This stable reason prefix is also the durable automatic-scheduling stop marker.
-const RECOVERY_STOPPED = 'Automatic reconciliation stopped: '
 function recoveryIsBlocked(job: Pick<Job, 'status' | 'reason'>): boolean {
   return ['error', 'removing'].includes(job.status) && Boolean(job.reason?.startsWith(RECOVERY_STOPPED))
 }
@@ -299,14 +294,9 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
     .innerJoin(worktreeCleanupJobs, eq(worktreeCleanupJobs.workStreamId, workStreams.id))
     .innerJoin(squads, eq(squads.id, workStreams.squadId))
     .where(eq(workStreams.id, id))
-  if (
-    !row ||
-    !['deferred', 'removing', 'error', 'retained'].includes(row.job.status) ||
-    !row.job.reason ||
-    row.job.reason.startsWith('Associated executions') ||
-    row.job.reason.startsWith('Removal claimed')
-  )
-    return
+  // Expected waits stay quiet and self-resolving holds speak only once they persist;
+  // see classifyCleanupHold for which reasons fall where.
+  if (!row || !row.job.reason || !shouldNotifyCleanupHold(row.job)) return
   const recipientId = row.stream.ownerAgentId ?? row.managerId
   if (!recipientId) return
   const digest = createHash('sha256').update(row.job.reason).digest('hex')

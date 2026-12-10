@@ -789,6 +789,27 @@ decisions; a fresh delivered transition captures fresh proof and re-arms the int
 Retention changes also invalidate stale reconciliation snapshots. No reclaimed-byte estimate is reported,
 because hardlinked dependencies can make summed sizes misleading.
 
+The owner (or the squad manager when the stream has none) gets a "Worktree cleanup
+retained" inbox notice only when someone needs to act or investigate, once per
+distinct reason. `classifyCleanupHold` in `worktree-cleanup-notice.ts` sorts each
+held job:
+
+- **Actionable, notified at once:** status `retained` or `error`, any reason
+  starting `Automatic reconciliation stopped:`, binding or attachment conflicts,
+  worktree state that must be retained, and any reason it does not recognize.
+- **Expected waits, never notified:** a live dependent (`Another live work stream
+depends on this worktree`), unsettled dependent flow attempts, unsettled
+  associated executions, and a fresh removal claim.
+- **Transient, notified only once persistent:** unresolved attachment or evidence
+  identities, delivery not proven or verification unavailable, and a `removing`
+  job without a terminal receipt. These notify after 31 counted attempts (the
+  first count whose capped backoff sums to a day) or once the job is 24 hours
+  old, which covers claim-time deferrals that retry each minute without counting
+  an attempt. A `removing` job usually becomes a stopped recovery first, after
+  `MAX_CLEANUP_RECOVERY_ATTEMPTS`, and is notified then.
+
+The job's status, reason and `cleanup inspect` output are the same either way.
+
 ### Inspecting and recovering mismatched worktrees
 
 `ficus workstream cleanup inspect <id> --json` (GET
