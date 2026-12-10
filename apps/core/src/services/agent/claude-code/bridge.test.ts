@@ -200,7 +200,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-function harness(stateDir = mkdtempSync(join(tmpdir(), 'claude-code-bridge-'))) {
+function harness(stateDir = mkdtempSync(join(tmpdir(), 'claude-code-bridge-')), now?: () => number) {
   dirs.push(stateDir)
   const processes: FakeClaude[] = []
   // The idle-close clock: tests fire pending closes themselves.
@@ -217,6 +217,7 @@ function harness(stateDir = mkdtempSync(join(tmpdir(), 'claude-code-bridge-'))) 
       timers.add(fn)
       return () => timers.delete(fn)
     },
+    now,
   })
   const fireIdleTimers = () => {
     const due = [...timers]
@@ -807,18 +808,25 @@ describe('a session closed while idle', () => {
   })
 })
 
-describe('a one-off session (a call without a pi session, such as a compaction summary)', () => {
-  const savedKeys = (stateDir: string) => {
+describe('a one-off session (a compaction or branch summary)', () => {
+  // What pi's completeSummarization sends: no prompt caching, and a fresh routing session id.
+  const summaryOptions = (extra: Record<string, unknown> = {}) => ({
+    sessionId: `0190c0de-${Math.random().toString(16).slice(2)}`,
+    cacheRetention: 'none' as const,
+    ...extra,
+  })
+  const saved = (stateDir: string): Record<string, any> => {
     try {
-      return Object.keys(JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8')))
+      return JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8'))
     } catch {
-      return []
+      return {}
     }
   }
+  const savedKeys = (stateDir: string) => Object.keys(saved(stateDir)).sort()
 
   test('is closed and never saved once it answers', async () => {
     const { stream, processes, stateDir } = harness()
-    const out = stream(model, context([user('summarize this')]))
+    const out = stream(model, context([user('summarize this')]), summaryOptions())
     await processes[0]!.nextPrompt(1)
     processes[0]!.emit(...textResponse('msg_1', 'a summary'))
     expect((await out.result()).stopReason).toBe('stop')
@@ -829,7 +837,7 @@ describe('a one-off session (a call without a pi session, such as a compaction s
 
   test('is closed and never saved when it fails', async () => {
     const { stream, processes, stateDir } = harness()
-    const out = stream(model, context([user('summarize this')]))
+    const out = stream(model, context([user('summarize this')]), summaryOptions())
     await processes[0]!.nextPrompt(1)
     processes[0]!.emit({
       type: 'assistant',
@@ -847,7 +855,7 @@ describe('a one-off session (a call without a pi session, such as a compaction s
   test('is closed and never saved when it is aborted', async () => {
     const { stream, processes, stateDir } = harness()
     const controller = new AbortController()
-    const out = stream(model, context([user('summarize this')]), { signal: controller.signal })
+    const out = stream(model, context([user('summarize this')]), summaryOptions({ signal: controller.signal }))
     await processes[0]!.nextPrompt(1)
     // Claude Code has reported its session id before the abort.
     processes[0]!.emit(event({ type: 'message_start', message: { id: 'msg_1', model: 'claude-opus-5-5', usage: {} } }))
@@ -859,36 +867,70 @@ describe('a one-off session (a call without a pi session, such as a compaction s
     expect(savedKeys(stateDir)).toEqual([])
   })
 
-  test('leaves agent sessions alone, and stale one-off entries are dropped when the worker starts', async () => {
-    const before = harness()
+  test('never touches the agent session, even when the summary is routed with its session id', async () => {
+    const { stream, processes, stateDir } = harness()
+    const first = stream(model, context([user('hi')]), { sessionId: 's-agent' })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...textResponse('msg_1', 'hello'))
+    const reply = (await first.result()) as AssistantMessage
+
+    const summary = stream(model, context([user('summarize this')]), summaryOptions({ sessionId: 's-agent' }))
+    expect(processes).toHaveLength(2)
+    await processes[1]!.nextPrompt(1)
+    processes[1]!.emit(...textResponse('msg_2', 'a summary'))
+    expect((await summary.result()).stopReason).toBe('stop')
+    await Bun.sleep(0)
+    expect(processes[1]!.closed).toBe(true)
+    expect(processes[0]!.closed).toBe(false)
+    expect(savedKeys(stateDir)).toEqual(['s-agent'])
+
+    // The agent's next turn continues its live process.
+    const next = stream(model, context([user('hi'), reply, user('again')]), { sessionId: 's-agent' })
+    expect((await processes[0]!.nextPrompt(2)).message.content).toEqual([{ type: 'text', text: 'again' }])
+    processes[0]!.emit(...textResponse('msg_3', 'hello again'))
+    expect((await next.result()).stopReason).toBe('stop')
+    expect(processes).toHaveLength(2)
+  })
+
+  test('resume points not saved for 30 days are dropped; undated ones from earlier versions get the full 30', async () => {
+    const day = 24 * 60 * 60_000
+    let clock = Date.UTC(2026, 11, 1)
+    const now = () => clock
+    const before = harness(undefined, now)
     const first = before.stream(model, context([user('hi')]), { sessionId: 's-agent' })
     await before.processes[0]!.nextPrompt(1)
     before.processes[0]!.emit(...textResponse('msg_1', 'hello'))
     const reply = (await first.result()) as AssistantMessage
+    expect(saved(before.stateDir)['s-agent'].savedAt).toBe(clock)
 
-    // Earlier versions saved every summary's one-off session.
+    // Earlier versions saved every summary's session, keyed like an agent session and undated.
     const file = join(before.stateDir, 'sessions.json')
-    const saved = JSON.parse(readFileSync(file, 'utf8'))
-    saved['unsessioned-1'] = { claudeSessionId: 'cc-old-1', anchor: { responseId: 'x', consumedAfter: 0 } }
-    saved['unsessioned-2'] = { claudeSessionId: 'cc-old-2', anchor: { responseId: 'y', consumedAfter: 0 } }
-    writeFileSync(file, JSON.stringify(saved))
+    const legacy = saved(before.stateDir)
+    legacy['0190aaaa-old-summary'] = { claudeSessionId: 'cc-old', anchor: { responseId: 'x', consumedAfter: 0 } }
+    delete legacy['s-agent'].savedAt
+    writeFileSync(file, JSON.stringify(legacy))
 
-    const after = harness(before.stateDir)
+    // A worker starts a day later: undated entries are dated now and kept, and the agent resumes.
+    clock += day
+    const after = harness(before.stateDir, now)
     const next = after.stream(model, context([user('hi'), reply, user('again')]), { sessionId: 's-agent' })
     expect(after.processes[0]!.options.resume).toBe('cc-1')
-    expect(savedKeys(before.stateDir)).toEqual(['s-agent'])
+    expect(savedKeys(before.stateDir)).toEqual(['0190aaaa-old-summary', 's-agent'])
+    expect(saved(before.stateDir)['0190aaaa-old-summary'].savedAt).toBe(clock)
+    clock += 19 * day
     after.processes[0]!.emit(...textResponse('msg_2', 'hello again'))
-    expect((await next.result()).stopReason).toBe('stop')
+    const second = (await next.result()) as AssistantMessage
 
-    // A summary next to the live agent session neither closes nor saves anything of the agent's.
-    const summary = after.stream(model, context([user('summarize this')]))
-    await after.processes[1]!.nextPrompt(1)
-    after.processes[1]!.emit(...textResponse('msg_3', 'a summary'))
-    await summary.result()
-    await Bun.sleep(0)
-    expect(after.processes[1]!.closed).toBe(true)
-    expect(after.processes[0]!.closed).toBe(false)
+    // 31 days after it was dated, the summary entry is gone; the agent, saved 12 days ago, resumes.
+    clock += 12 * day
+    const later = harness(before.stateDir, now)
+    const third = later.stream(model, context([user('hi'), reply, user('again'), second, user('more')]), {
+      sessionId: 's-agent',
+    })
+    expect(later.processes[0]!.options.resume).toBe('cc-1')
     expect(savedKeys(before.stateDir)).toEqual(['s-agent'])
+    later.processes[0]!.emit(...textResponse('msg_3', 'done'))
+    expect((await third.result()).stopReason).toBe('stop')
   })
 })
 
