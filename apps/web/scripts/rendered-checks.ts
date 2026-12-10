@@ -90,6 +90,11 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-work-stream-detail-layout.ts', fixture: 'scripts/fixtures/work-stream-detail.tsx', seconds: 15 },
   { script: 'check-work-stream-rows.ts', fixture: 'scripts/fixtures/work-stream-rows.tsx', seconds: 50 },
   { script: 'check-work-stream-summaries.ts', fixture: 'scripts/fixtures/work-stream-summaries.tsx', seconds: 15 },
+  {
+    script: 'check-workflow-graph-scrollbars.ts',
+    fixture: 'scripts/fixtures/workflow-graph-scrollbars.tsx',
+    seconds: 45,
+  },
   { script: 'check-workflow-review-brief.ts', fixture: 'scripts/fixtures/workflow-review-brief.tsx', seconds: 105 },
   { script: 'check-workflow-review-chat.ts', fixture: 'scripts/fixtures/workflow-review-chat.tsx', seconds: 10 },
 ]

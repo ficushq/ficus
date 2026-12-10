@@ -343,13 +343,97 @@ test('editor surface fills the viewport without centering padding after resizing
       await dom.act(async () => resize!())
       await dom.act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Zoom out flow"]')!.click())
       const wrapper = viewport.firstElementChild as HTMLElement
-      expect(parseFloat(wrapper.style.width)).toBeGreaterThanOrEqual(width)
-      expect(parseFloat(wrapper.style.height)).toBeGreaterThanOrEqual(600)
+      // CSS stretches the scrollable extent to the viewport; the drawing surface covers it.
+      expect([wrapper.style.minWidth, wrapper.style.minHeight]).toEqual(['100%', '100%'])
       expect(wrapper.classList.contains('mx-auto')).toBe(false)
       const surface = wrapper.firstElementChild as HTMLElement
+      const zoom = Number(/scale\((.+)\)/.exec(surface.style.transform)![1])
+      expect(parseFloat(surface.style.width) * zoom).toBeGreaterThanOrEqual(width - 0.001)
+      expect(parseFloat(surface.style.height) * zoom).toBeGreaterThanOrEqual(600 - 0.001)
       const svg = surface.querySelector('svg[width]')!
       expect(Number(svg.getAttribute('width'))).toBeCloseTo(parseFloat(surface.style.width))
       expect(Number(svg.getAttribute('height'))).toBeCloseTo(parseFloat(surface.style.height))
+    }
+  } finally {
+    globalThis.ResizeObserver = originalObserver
+    await dom.cleanup()
+  }
+})
+
+test('a scrollbar appearing in the editor viewport does not change the graph, its extent or its surface', async () => {
+  const dom = await acquireDomHarness({ url: 'http://localhost/flow-scrollbars' })
+  const root = dom.createRoot()
+  let resize!: () => void
+  const originalObserver = globalThis.ResizeObserver
+  globalThis.ResizeObserver = class {
+    constructor(callback: () => void) {
+      resize = callback
+    }
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+  // Arranged in a narrower viewport, Start, the step and Finish wrap onto two rows. At 110% zoom the
+  // compact layout of the wider viewport had a third column's width available, which overflowed until
+  // a vertical scrollbar took 15px and the layout lost that column: the scrollbars toggled every frame.
+  const definition = createBlankWorkflow()
+  let positions: Record<string, { x: number; y: number }> | undefined
+  const render = () =>
+    root.root.render(
+      <WorkflowGraph
+        definition={definition}
+        fill
+        arrangeOnMount
+        positions={positions}
+        onPositionsChange={(value) => {
+          positions = value
+        }}
+        onConnect={() => {}}
+      />
+    )
+  try {
+    await dom.act(async () => render())
+    const viewport = document.querySelector<HTMLElement>('[role="region"]')!
+    // A viewport with a 1px border; classic scrollbars are 15px.
+    let width = 700
+    let scrollbars = { vertical: false, horizontal: false }
+    Object.defineProperties(viewport, {
+      offsetWidth: { get: () => width + 2 },
+      offsetHeight: { get: () => 482 },
+      clientLeft: { get: () => 1 },
+      clientTop: { get: () => 1 },
+      clientWidth: { get: () => width - (scrollbars.vertical ? 15 : 0) },
+      clientHeight: { get: () => 480 - (scrollbars.horizontal ? 15 : 0) },
+    })
+    await dom.act(async () => resize())
+    await dom.act(async () => render())
+    expect(positions!.finish!.y).toBeGreaterThan(positions!.execute!.y)
+    width = 790
+    await dom.act(async () => resize())
+    await dom.act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Zoom in flow"]')!.click())
+    const wrapper = viewport.firstElementChild as HTMLElement
+    const surface = wrapper.firstElementChild as HTMLElement
+    const layout = () => ({
+      extent: [wrapper.style.width, wrapper.style.height],
+      surface: [surface.style.width, surface.style.height, surface.style.transform],
+      cards: [...document.querySelectorAll<HTMLElement>('[data-flow-node-id]')].map(
+        (card) => `${card.dataset.flowNodeId} ${card.style.left} ${card.style.top}`
+      ),
+      positions: JSON.stringify(positions),
+    })
+    const settled = layout()
+    expect(settled.surface[2]).toBe('scale(1.1)')
+    // The extent is the cards' own, so here the zoomed graph fits without scrolling.
+    expect(parseFloat(settled.extent[0]!)).toBeLessThanOrEqual(790 - 15)
+    expect(parseFloat(settled.extent[1]!)).toBeLessThanOrEqual(480 - 15)
+    for (const next of [
+      { vertical: true, horizontal: false },
+      { vertical: false, horizontal: true },
+      { vertical: true, horizontal: true },
+      { vertical: false, horizontal: false },
+    ]) {
+      scrollbars = next
+      await dom.act(async () => resize())
+      expect(layout()).toEqual(settled)
     }
   } finally {
     globalThis.ResizeObserver = originalObserver
