@@ -177,11 +177,14 @@ export function deliveryBindingSelfCheck(
   ].join(' ')
 }
 
-/** Where change events (CI, reviews, comments) go when they do not go to the delivery participant. */
+/**
+ * Where change events (CI, reviews, comments) go when they do not go to the delivery participant.
+ * A current-head approval at completion-ready is a delivery event (outputs/approval-routing.ts).
+ */
 export function changeEventsElsewhere(completion: EffectiveCompletion, stepId: string): string {
   const target = completion.changeEventsTo
   return typeof target === 'object' && target.step !== stepId
-    ? ` Change events (CI results, reviews, comments) go to step ${target.step} instead, which completion-ready rework reopens. The delivery participant can still request that rework itself: send action rework with the latest completed ${target.step} attempt as attemptId, even when another agent owns that attempt.`
+    ? ` Change events (CI results, reviews, comments) go to step ${target.step} instead, which completion-ready rework reopens. An approval of the delivery pull request's current head is not a change event: it is a delivery event and goes to the delivery participant, like merge and close events. The delivery participant can still request that rework itself: send action rework with the latest completed ${target.step} attempt as attemptId, even when another agent owns that attempt. An approval that reaches step ${target.step} instead (of an older head, or submitted before completion-ready) needs no rework; if it does approve the current head, tell the delivery participant with an inbox message rather than acting on it.`
     : ''
 }
 
@@ -198,7 +201,9 @@ export function deliveryOwnerStatement(
 ): string {
   const where = `step ${owner.stepId}, attempt ${owner.attemptId}, participant ${owner.participantId}`
   const pullRequest = completion.mode === 'reviewed-merge' || completion.mode === 'auto-merge'
-  const events = pullRequest ? ', including the delivery pull request’s merge and close events' : ''
+  const events = pullRequest
+    ? ', including the delivery pull request’s merge and close events and approvals of its current head'
+    : ''
   const elsewhere = changeEventsElsewhere(completion, owner.stepId)
   const humanFinish = completion.mode === 'review-approval'
   if (viewerAgentId === owner.agentId)

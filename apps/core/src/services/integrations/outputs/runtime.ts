@@ -82,6 +82,7 @@ import { resolveGitHubAppCredentials } from '../authorization/github-app'
 import { getSecretStore } from '../../secrets/store'
 
 import { isInferredCIObservation, outputRecipients } from './routing-audience'
+import { routeDeliveryApproval } from './approval-routing'
 export { outputRecipients } from './routing-audience'
 
 const log = createLogger('integration-outputs')
@@ -476,13 +477,14 @@ async function routeOutputEvent(event: Event, only?: string[]) {
         for (const row of inserted) {
           const { recordDeliveryArrival } = await import('../../work-streams/arrivals')
           const { outputRecipients } = await import('./routing-audience')
+          const routed = run ? await routeDeliveryApproval(tx, run, stream, subscription, matching.fact) : subscription
           arrivals.push(
             await recordDeliveryArrival(tx, {
               deliveryId: row.id,
               workStreamId: stream.id,
               squadId: stream.squadId,
               fact: event.fact,
-              audience: run ? outputRecipients(run, stream, subscription).map((target) => target.agentId) : [],
+              audience: run ? outputRecipients(run, stream, routed).map((target) => target.agentId) : [],
               parked: stream.status === 'queued',
             })
           )
@@ -805,6 +807,9 @@ async function reconcileOutputDeliveryCandidates(
         superseded = true
         continue
       }
+      // Who the event reaches: a current-head approval at completion-ready goes to the delivery
+      // participant; everything else follows the stored subscription.
+      const routed = await routeDeliveryApproval(tx, run, stream, delivery.subscription, matching.fact)
       if (stream.pause || stream.status !== 'active' || !run.activated || run.state.status === 'paused') {
         // A parked, started flow holds the event for its crew. It is an arrival on the stream: rule (b)
         // admits the stream for it when no open wait would hold it on an admitted stream, and the
@@ -816,13 +821,7 @@ async function reconcileOutputDeliveryCandidates(
           .where(eq(integrationOutputDeliveries.id, delivery.id))
         if (parked) {
           const { ARRIVAL_HELD_BY_WAIT, ARRIVAL_WAITING_FOR_CAPACITY } = await import('../../work-streams/arrivals')
-          const reaches = await heldEventReachesSomeone(
-            tx,
-            stream,
-            run,
-            delivery.subscription,
-            squad?.managerId ?? null
-          )
+          const reaches = await heldEventReachesSomeone(tx, stream, run, routed, squad?.managerId ?? null)
           await tx
             .update(workStreamArrivals)
             .set({ reason: reaches ? ARRIVAL_WAITING_FOR_CAPACITY : ARRIVAL_HELD_BY_WAIT })
@@ -832,7 +831,7 @@ async function reconcileOutputDeliveryCandidates(
         }
         continue
       }
-      const audience = outputRecipients(run, stream, delivery.subscription, squad?.managerId)
+      const audience = outputRecipients(run, stream, routed, squad?.managerId)
       const recipients = [] as typeof audience
       for (const target of audience)
         if (
@@ -855,9 +854,7 @@ async function reconcileOutputDeliveryCandidates(
       if (
         recipients.length &&
         (
-          await Promise.all(
-            recipients.map((target) => recipientBlocked(tx, stream, run, delivery.subscription, target.agentId))
-          )
+          await Promise.all(recipients.map((target) => recipientBlocked(tx, stream, run, routed, target.agentId)))
         ).every(Boolean)
       ) {
         await tx
@@ -1113,10 +1110,11 @@ export async function isCurrentIntegrationDelivery(store: Store, deliveryId: str
     .from(squads)
     .where(eq(squads.id, stream.squadId))
   const target = delivery.targets.find((target) => target.agentId === agentId && target.inboxId === inboxId)
+  const routed = await routeDeliveryApproval(store, run, stream, delivery.subscription, matching.fact)
   return (
     !!target &&
-    !(await recipientBlocked(store, stream, run, delivery.subscription, agentId)) &&
-    outputRecipients(run, stream, delivery.subscription, squad?.managerId).some(
+    !(await recipientBlocked(store, stream, run, routed, agentId)) &&
+    outputRecipients(run, stream, routed, squad?.managerId).some(
       (recipient) =>
         recipient.agentId === agentId &&
         recipient.attemptId === target.attemptId &&

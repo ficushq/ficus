@@ -38,7 +38,8 @@ definition:
         review, or approve and prepare the change request for delivery. When you approve, this step delivers: no
         later agent step runs, so once the stream reaches completion-ready you are its delivery participant. Follow
         the delivery instructions in the advance response and finish the stream yourself; do not wait for another
-        agent. CI results, pushes and review comments go to implement, while merge and close events reach you.
+        agent. CI results, pushes and review comments go to implement, while approvals of the current head and
+        merge and close events reach you.
       output: An evidence-backed verdict or actionable feedback.
       outcomes:
         approved:
@@ -48,6 +49,6 @@ definition:
   completion:
     mode: reviewed-merge
     followChanges: true
-    # CI results, pushes and review comments reopen implement; merges still reach the finishing reviewer.
+    # CI results, pushes and review comments reopen implement; current-head approvals and merges reach the reviewer.
     changeEventsTo:
       step: implement

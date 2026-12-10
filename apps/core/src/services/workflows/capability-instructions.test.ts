@@ -321,6 +321,10 @@ describe('delivery participant in the step handoff', () => {
     const text = flowCapabilityInstructions(review, running(review))
     expect(text).toContain("Delivery: if you complete with outcome 'approved'")
     expect(text).toContain('Change events (CI results, reviews, comments) go to step implement instead')
+    expect(text).toContain(
+      "An approval of the delivery pull request's current head is not a change event: it is a delivery event and goes to the delivery participant"
+    )
+    expect(text).toContain('if it does approve the current head, tell the delivery participant with an inbox message')
   })
 
   test('review-approval leaves the finish to a human', () => {
