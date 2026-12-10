@@ -204,7 +204,13 @@ export interface MessageMetadata {
   /** Original task updates consumed in this exact response group. */
   assistantUpdateIds?: string[]
   assistantTaskIds?: string[]
-  /** Tasks this response's turn started with delegate_task: "I have asked a worker" names its task. */
+  /**
+   * Tasks this response's turn acted on: started (delegate_task), continued, retried or cancelled.
+   * "I have asked a worker" names its task. Replies stamped before the rename carry
+   * `assistantStartedTaskIds` instead; readers accept both.
+   */
+  assistantActedTaskIds?: string[]
+  /** @deprecated The earlier name of `assistantActedTaskIds`, still on older rows. */
   assistantStartedTaskIds?: string[]
   /** Append-only delegated conversation context; never direct human authorization. */
   assistantContext?: string

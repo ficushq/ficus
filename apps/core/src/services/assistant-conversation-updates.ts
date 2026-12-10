@@ -209,12 +209,23 @@ function delegatedTaskId(result: string): string | null {
   return null
 }
 
+/** The task a recorded continue_task, retry_task or cancel_task call was given, from its arguments. */
+function commandedTaskId(args: unknown): string | null {
+  try {
+    const taskId = typeof args === 'string' ? (JSON.parse(args) as { taskId?: unknown } | null)?.taskId : null
+    return typeof taskId === 'string' && /^[0-9a-f-]{36}$/i.test(taskId) ? taskId : null
+  } catch {
+    return null
+  }
+}
+const TASK_COMMAND_TOOLS = new Set(['continue_task', 'retry_task', 'cancel_task'])
+
 /**
- * Stamp the reply of a turn that called delegate_task with the tasks it started, so a reader can go from
- * "I have asked a worker" to the task without reading the turn's tool calls. Only tasks of this agent's
- * own conversation count. Safe to repeat.
+ * Stamp the reply of a turn with the tasks it acted on: started with delegate_task, or continued,
+ * retried or cancelled. A reader can then go from "I have asked a worker" to the task without reading
+ * the turn's tool calls. Only tasks of this agent's own conversation count. Safe to repeat.
  */
-export async function linkAssistantStartedTasks(agentId: string, executionId: string) {
+export async function linkAssistantActedTasks(agentId: string, executionId: string) {
   const turn = await db
     .select({ id: messages.id, content: messages.content, metadata: messages.metadata })
     .from(messages)
@@ -231,24 +242,30 @@ export async function linkAssistantStartedTasks(agentId: string, executionId: st
     const blocks = (message.metadata as { content?: unknown } | null)?.content
     if (!Array.isArray(blocks)) continue
     for (const block of blocks) {
-      const call = (block as { toolCall?: { toolName?: unknown; result?: unknown; isError?: unknown } }).toolCall
-      if (call?.toolName !== 'delegate_task' || call.isError || typeof call.result !== 'string') continue
-      const taskId = delegatedTaskId(call.result)
+      const call = (block as { toolCall?: { toolName?: unknown; args?: unknown; result?: unknown; isError?: unknown } })
+        .toolCall
+      if (!call || call.isError) continue
+      const taskId =
+        call.toolName === 'delegate_task' && typeof call.result === 'string'
+          ? delegatedTaskId(call.result)
+          : typeof call.toolName === 'string' && TASK_COMMAND_TOOLS.has(call.toolName)
+            ? commandedTaskId(call.args)
+            : null
       if (taskId) claimed.add(taskId)
     }
   }
   const reply = turn.findLast((message) => message.content.trim()) ?? turn.at(-1)
   if (!reply || !claimed.size) return
-  const started = await db
+  const acted = await db
     .select({ id: assistantTasks.id })
     .from(assistantTasks)
     .innerJoin(assistantConversations, eq(assistantConversations.id, assistantTasks.conversationId))
     .where(and(eq(assistantConversations.agentId, agentId), inArray(assistantTasks.id, [...claimed])))
     .orderBy(asc(assistantTasks.createdAt), asc(assistantTasks.id))
-  if (!started.length) return
+  if (!acted.length) return
   // Merge into existing metadata, including tool blocks and any earlier stamp.
   await db.execute(sql`UPDATE ${messages} SET metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object(
-    'assistantStartedTaskIds', ${JSON.stringify(started.map((task) => task.id))}::jsonb
+    'assistantActedTaskIds', ${JSON.stringify(acted.map((task) => task.id))}::jsonb
   ) WHERE id = ${reply.id}::uuid`)
 }
 

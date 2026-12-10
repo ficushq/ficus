@@ -201,7 +201,8 @@ async function taskMessagesFor(conversationId: string, taskIds: string[]): Promi
       id: messages.id,
       content: messages.content,
       createdAt: messages.createdAt,
-      started: sql<unknown>`${messages.metadata}->'assistantStartedTaskIds'`,
+      // Replies stamped before the key was renamed carry `assistantStartedTaskIds`.
+      started: sql<unknown>`coalesce(${messages.metadata}->'assistantActedTaskIds', ${messages.metadata}->'assistantStartedTaskIds')`,
       about: sql<unknown>`${messages.metadata}->'assistantTaskIds'`,
     })
     .from(messages)
@@ -210,7 +211,7 @@ async function taskMessagesFor(conversationId: string, taskIds: string[]): Promi
         eq(messages.agentId, conversation.agentId),
         eq(messages.role, 'assistant'),
         eq(messages.pending, false),
-        sql`(jsonb_typeof(${messages.metadata}->'assistantStartedTaskIds') = 'array' OR jsonb_typeof(${messages.metadata}->'assistantTaskIds') = 'array')`
+        sql`(jsonb_typeof(${messages.metadata}->'assistantActedTaskIds') = 'array' OR jsonb_typeof(${messages.metadata}->'assistantStartedTaskIds') = 'array' OR jsonb_typeof(${messages.metadata}->'assistantTaskIds') = 'array')`
       )
     )
     .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder))
