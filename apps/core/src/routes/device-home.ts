@@ -11,6 +11,7 @@ import { z } from 'zod'
  *   finished   GET /api/workstreams?statuses=done&omitDescription=true&completedAfter=…&limit=…
  *   voice      GET /api/voice/status
  *   publicUrl  GET /api/public-url
+ *   briefs     GET /api/workflows/runs/:streamId/brief?wait=…  for each pending action that names a wait
  *
  * `parts` (comma-separated) names the parts wanted; without it, all of them. A part that was not
  * asked for is absent from the response.
@@ -20,9 +21,15 @@ import { z } from 'zod'
  * `pending` are required when asked for: if either refuses, the whole response is that refusal.
  * Any other part is null when its route refuses (a caller without voice permission), and
  * `finished` is null without `finishedAfter`.
+ *
+ * `briefs` is what a person needs to decide each pending review, so opening one needs no further
+ * request: an object keyed `<workStreamId>:<waitId>`, for at most the first eight pending actions
+ * that name both, in the list's order. One its route refuses is left out. The pending list is read
+ * for it even when `pending` itself was not asked for.
  */
 
-const PARTS = ['presence', 'pending', 'finished', 'voice', 'publicUrl'] as const
+const PARTS = ['presence', 'pending', 'finished', 'voice', 'publicUrl', 'briefs'] as const
+const MAX_BRIEFS = 8
 type Part = (typeof PARTS)[number]
 const REQUIRED: ReadonlySet<Part> = new Set(['presence', 'pending'])
 
@@ -52,7 +59,7 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       const value = c.req.header(name)
       if (value) headers.set(name, value)
     }
-    const paths: Record<Part, string | null> = {
+    const paths: Record<Exclude<Part, 'briefs'>, string | null> = {
       presence: '/api/activity/presence?steps=1',
       pending: '/api/actions/pending',
       finished: finishedAfter
@@ -61,17 +68,44 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       voice: '/api/voice/status',
       publicUrl: '/api/public-url',
     }
-    const wanted = [...new Set(parts ?? PARTS)]
+    const wanted = new Set<Part>(parts ?? PARTS)
+    // The briefs are read off the pending list, so it is read for them even when it is not returned.
+    const read = [...wanted].filter((part): part is Exclude<Part, 'briefs'> => part !== 'briefs')
+    if (wanted.has('briefs') && !wanted.has('pending')) read.push('pending')
     const answers = await Promise.all(
-      wanted.map(async (part) => {
+      read.map(async (part) => {
         const path = paths[part]
-        return { part, response: path ? await dispatch(path, headers) : null }
+        const response = path ? await dispatch(path, headers) : null
+        if (response && !response.ok && REQUIRED.has(part) && wanted.has(part)) return { part, refusal: response }
+        return { part, value: response?.ok ? ((await response.json()) as unknown) : null }
       })
     )
     const body: Partial<Record<Part, unknown>> = {}
-    for (const { part, response } of answers) {
-      if (response && !response.ok && REQUIRED.has(part)) return response
-      body[part] = response?.ok ? ((await response.json()) as unknown) : null
+    for (const answer of answers) {
+      if (answer.refusal) return answer.refusal
+      if (wanted.has(answer.part)) body[answer.part] = answer.value
+    }
+    if (wanted.has('briefs')) {
+      const pending = answers.find((answer) => answer.part === 'pending')?.value
+      const waits = (Array.isArray(pending) ? pending : [])
+        .map((action: { data?: { workStreamId?: unknown; waitId?: unknown } }) => action?.data)
+        .filter(
+          (data): data is { workStreamId: string; waitId: string } =>
+            typeof data?.workStreamId === 'string' && typeof data.waitId === 'string'
+        )
+        .slice(0, MAX_BRIEFS)
+      const briefs: Record<string, unknown> = {}
+      const read = await Promise.all(
+        waits.map(async ({ workStreamId, waitId }) => {
+          const response = await dispatch(
+            `/api/workflows/runs/${encodeURIComponent(workStreamId)}/brief?wait=${encodeURIComponent(waitId)}`,
+            headers
+          )
+          return { key: `${workStreamId}:${waitId}`, value: response.ok ? ((await response.json()) as unknown) : null }
+        })
+      )
+      for (const { key, value } of read) if (value !== null) briefs[key] = value
+      body.briefs = briefs
     }
     return c.json(body)
   })
