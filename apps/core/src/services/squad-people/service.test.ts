@@ -95,7 +95,7 @@ function fakeDeps(input: {
     loadStored: async () => input.stored ?? new Map(),
     loadInput: async (_squadId, userId, since) =>
       input.input?.(userId, since) ?? {
-        chats: [{ agentTypeId: 'consultant', topic: null, messages: ['Sketch the bulletin board'] }],
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: ['Sketch the bulletin board'], latestAt: null }],
         questions: [],
         work: [],
       },
@@ -133,7 +133,14 @@ describe('sweepSquadPeople', () => {
   test('refreshes each due window once, on the Lite tier under its own cost label', async () => {
     const { deps, requests, saved } = fakeDeps({
       input: (_userId, since) => ({
-        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`Board work since ${since.toISOString()}`] }],
+        chats: [
+          {
+            agentTypeId: 'consultant',
+            topic: null,
+            messages: [`Board work since ${since.toISOString()}`],
+            latestAt: null,
+          },
+        ],
         questions: [],
         work: [],
       }),
@@ -203,7 +210,11 @@ describe('sweepSquadPeople', () => {
       actions,
       input: (userId) =>
         userId === 'talker'
-          ? { chats: [{ agentTypeId: 'manager', topic: null, messages: ['Start the board'] }], questions: [], work: [] }
+          ? {
+              chats: [{ agentTypeId: 'manager', topic: null, messages: ['Start the board'], latestAt: null }],
+              questions: [],
+              work: [],
+            }
           : { chats: [], questions: [], work: [] },
     })
     deps.attempts = new Map()
@@ -226,7 +237,7 @@ describe('sweepSquadPeople', () => {
         [summaryKey('alice', '7d'), { text: 'Recent board work.', generatedAt: ago(60), through: ago(60) }],
       ]),
       input: (_userId, since) => ({
-        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`since ${since.toISOString()}`] }],
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`since ${since.toISOString()}`], latestAt: null }],
         questions: [],
         work: [],
       }),
@@ -234,9 +245,40 @@ describe('sweepSquadPeople', () => {
     await sweepSquadPeople('squad', deps)
     const day = requests.find((request) => request.prompt.includes('Period: the last day.'))!
     const week = requests.find((request) => request.prompt.includes('Period: the last week.'))!
-    expect(day.prompt).toContain('<previous_summary>\n(none)\n</previous_summary>')
-    expect(week.prompt).toContain('Recent board work.')
+    expect(day.prompt).not.toContain('previous_summary')
+    expect(day.system).not.toMatch(/previous summary/i)
+    expect(week.prompt).toContain('<previous_summary>\nRecent board work.\n</previous_summary>')
+    expect(week.system).toContain('Update the previous summary')
     expect(currentSummary({ text: 'x', generatedAt: ago(5), through: null }, ago(60))).toBeNull()
+  })
+
+  test('a stored summary that fails the validator is neither shown nor carried forward', async () => {
+    const bad =
+      "Previous summary was empty, so this is the first pass. The person is working through Edith's Chlea setup."
+    const stored = { text: bad, generatedAt: ago(60), through: ago(60) }
+    expect(currentSummary(stored, ago(24 * 60))).toBeNull()
+    // A valid one passes through, normalized the way a new answer would be.
+    expect(currentSummary({ ...stored, text: 'Fixed the board throttle.' }, ago(24 * 60))?.text).toBe(
+      'Fixed the board throttle.'
+    )
+    const { deps, requests, saved } = fakeDeps({
+      actions: [1, 2, 3].map((minutes) => ({ userId: 'alice', at: ago(minutes) })),
+      stored: new Map([[summaryKey('alice', '7d'), stored]]),
+      answer: "Dug into the Chlea setup in Edith's copy.",
+      // A different input per window, so each window asks the model itself.
+      input: (_userId, since) => ({
+        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`since ${since.toISOString()}`], latestAt: null }],
+        questions: [],
+        work: [],
+      }),
+    })
+    await sweepSquadPeople('squad', deps)
+    const week = requests.find((request) => request.prompt.includes('Period: the last week.'))!
+    expect(week.prompt).not.toContain('first pass')
+    expect(week.prompt).not.toContain('previous_summary')
+    expect(week.system).not.toMatch(/previous summary/i)
+    // The next refresh replaces the bad row, so it heals without a migration.
+    expect(saved.find((row) => row.window === '7d')?.text).toBe("Dug into the Chlea setup in Edith's copy.")
   })
 
   test('caps the model calls of one sweep and looks again shortly', async () => {
@@ -246,7 +288,14 @@ describe('sweepSquadPeople', () => {
     const { deps, requests } = fakeDeps({
       actions,
       input: (userId, since) => ({
-        chats: [{ agentTypeId: 'consultant', topic: null, messages: [`${userId} since ${since.toISOString()}`] }],
+        chats: [
+          {
+            agentTypeId: 'consultant',
+            topic: null,
+            messages: [`${userId} since ${since.toISOString()}`],
+            latestAt: null,
+          },
+        ],
         questions: [],
         work: [],
       }),

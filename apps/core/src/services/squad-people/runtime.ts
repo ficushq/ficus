@@ -5,6 +5,7 @@ import {
   SQUAD_PEOPLE_WINDOWS,
   WORK_STREAM_SUMMARY_METADATA_KEY,
   type SquadPeopleWindow,
+  type WorkStreamStatus,
 } from '@ficus/shared'
 import { db } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -103,18 +104,23 @@ export async function loadPersonSummaryInput(
         WHERE a.work_stream_id IS NOT NULL
         ORDER BY a.work_stream_id, a.at DESC
       )
-      SELECT ws.title, ws.metadata FROM touched t
+      SELECT ws.title, ws.metadata, ws.status FROM touched t
       JOIN work_streams ws ON ws.id=t.work_stream_id AND ws.squad_id=${squadId}::uuid
       ORDER BY t.at DESC LIMIT ${INPUT_WORK}`),
   ])
   const chats = new Map<string, PersonSummaryChat>()
   // Newest first from the query; each chat's messages read oldest first.
-  for (const row of rows<{ agent_id: string; content: string; agent_type_id: string | null; purpose: string | null }>(
-    messages
-  )) {
+  for (const row of rows<{
+    agent_id: string
+    content: string
+    at: Date
+    agent_type_id: string | null
+    purpose: string | null
+  }>(messages)) {
     let chat = chats.get(row.agent_id)
     if (!chat) {
-      chat = { agentTypeId: row.agent_type_id, topic: row.purpose || null, messages: [] }
+      // The first row of each chat is its newest message.
+      chat = { agentTypeId: row.agent_type_id, topic: row.purpose || null, messages: [], latestAt: new Date(row.at) }
       chats.set(row.agent_id, chat)
     }
     if (/\S/.test(row.content)) chat.messages.unshift(row.content)
@@ -131,15 +137,18 @@ export async function loadPersonSummaryInput(
         return text ? [{ question: text, answer: row.answer?.trim() || null }] : []
       }
     ),
-    work: rows<{ title: string; metadata: unknown }>(work).map((row): PersonSummaryWork => ({
-      title: row.title,
-      summary:
-        parseStoredWorkStreamSummary({
-          [WORK_STREAM_SUMMARY_METADATA_KEY]: (row.metadata as Record<string, unknown> | null)?.[
-            WORK_STREAM_SUMMARY_METADATA_KEY
-          ],
-        })?.text ?? null,
-    })),
+    work: rows<{ title: string; metadata: unknown; status: WorkStreamStatus | null }>(work).map(
+      (row): PersonSummaryWork => ({
+        title: row.title,
+        state: row.status ?? null,
+        summary:
+          parseStoredWorkStreamSummary({
+            [WORK_STREAM_SUMMARY_METADATA_KEY]: (row.metadata as Record<string, unknown> | null)?.[
+              WORK_STREAM_SUMMARY_METADATA_KEY
+            ],
+          })?.text ?? null,
+      })
+    ),
   }
 }
 

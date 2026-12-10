@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import type { SquadPeopleResponse } from '@ficus/shared'
 import { db } from '../db'
@@ -294,11 +294,14 @@ describe('person summaries', () => {
       agentTypeId: 'consultant',
       topic: 'Bulletin board ideas',
       messages: ['Could the farm show a bulletin board per yard?', 'Let us sketch the gate sign layout'],
+      // The newest of the chat's messages, for the prompt's relative age.
+      latestAt: expect.any(Date),
     })
+    expect(Math.abs(consultant!.latestAt!.getTime() - minutesAgo(45).getTime())).toBeLessThan(60_000)
     expect(input.questions).toEqual([
       { question: 'Should the board show summaries?', answer: 'Yes, one paragraph per person' },
     ])
-    expect(input.work.map((item) => item.title)).toEqual(['People tab for squads'])
+    expect(input.work.map((item) => [item.title, item.state])).toEqual([['People tab for squads', 'active']])
     const text = JSON.stringify(input)
     for (const hidden of ['Secret', 'Private', 'Bob asks', 'Inbox delivery', 'Routing correction', 'Pasted', 'queued'])
       expect(text).not.toContain(hidden)
@@ -344,6 +347,15 @@ describe('person summaries', () => {
     const shown = await peopleBody(fixture.squadA)
     expect(shown.summariesEnabled).toBe(true)
     expect(shown.people.find((person) => person.userId === alice.id)?.summary?.text).toContain('bulletin board')
+
+    // A row saved before the validator learned a rule it breaks is hidden, without a migration.
+    const commentary = 'Previous summary was empty, so this is the first pass. Shaping the farm bulletin board.'
+    await db
+      .update(squadPersonSummaries)
+      .set({ text: commentary })
+      .where(and(eq(squadPersonSummaries.squadId, fixture.squadA), eq(squadPersonSummaries.userId, alice.id)))
+    const healed = await peopleBody(fixture.squadA)
+    expect(healed.people.find((person) => person.userId === alice.id)?.summary).toBeNull()
 
     // Nothing new since: another sweep asks the model for nothing.
     const again = await sweepSquadPeople(fixture.squadA, {
