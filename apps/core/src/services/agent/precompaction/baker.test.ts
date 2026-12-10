@@ -231,6 +231,35 @@ describe('createPiCompactionBaker', () => {
     expect(h.retryAt).toBe(resetUnix * 1000)
   })
 
+  it('marks an exhausted provider even when the bake was aborted meanwhile, and skips failover', async () => {
+    prepareCompaction.mockReturnValueOnce({
+      firstKeptEntryId: 'keep',
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      settings: { reserveTokens: 16_384 },
+    })
+    const resetUnix = Math.floor((Date.now() + 30 * 24 * 60 * 60 * 1000) / 1000)
+    const ctrl = new AbortController()
+    compact.mockImplementationOnce(async () => {
+      ctrl.abort()
+      throw new Error(
+        JSON.stringify({
+          type: 'error',
+          error: { type: 'usage_limit_reached', resets_at: resetUnix, plan_type: 'free' },
+        })
+      )
+    })
+    const selectNextSpec = mock(() => 'zai:glm-5-turbo')
+    const compactCallsBefore = compact.mock.calls.length
+    const bake = createPiCompactionBaker(fakeSession(), {
+      modelFailover: { priorityList: 'anthropic:claude-haiku-4-5,zai:glm-5-turbo', selectNextSpec },
+    })
+    expect(await bake([], ctrl.signal)).toMatchObject({ miss: 'aborted' })
+    expect(providerHealth.getHealth('anthropic')).toMatchObject({ state: 'exhausted', reason: 'plan-credit' })
+    expect(selectNextSpec).not.toHaveBeenCalled()
+    expect(compact.mock.calls.length - compactCallsBefore).toBe(1)
+  })
+
   it('attributes compaction failure only to the active account', async () => {
     prepareCompaction.mockReturnValueOnce({
       firstKeptEntryId: 'keep',

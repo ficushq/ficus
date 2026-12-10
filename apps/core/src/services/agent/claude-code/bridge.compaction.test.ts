@@ -199,4 +199,4 @@ test('a 1M Claude Code session compacted at the 800k ceiling continues well belo
   expect(claudeCode.seeded).toHaveLength(1)
   expect(usage.at(-1)!).toBeLessThan(afterCompaction + 3 * 50_100)
   expect(savedKeys()).toEqual([session.sessionId])
-}, 60_000)
+})

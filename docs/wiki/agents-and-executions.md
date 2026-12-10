@@ -557,10 +557,12 @@ was summarized); `aborted`, `internal-error`, `provider-error`,
 `failover-stopped`, `compact-error`, `timeout`, `thrown` and `empty-result` are
 failures, followed by the error message when there is one. A cheap check runs
 before a bake starts, so a bake that would find nothing to cut is logged as
-rejected without a "Precompaction started" message. After a rejection the
-controller does not try again until pi compacts again or the context grows by
-`keepRecentTokens`. If the context is above pi's trigger with nothing to cut,
-the chat shows one message saying so.
+rejected without a "Precompaction started" message. After `nothing-to-compact`
+the controller does not try again until pi compacts again, the context grows by
+`keepRecentTokens`, or the controller is rebound to a new session. `no-auth` and
+`no-model` can clear by themselves, so they retry after the 30 second cooldown
+that failures use. If the context is above pi's trigger with nothing to cut,
+the chat shows one message saying so, whether or not a bake had started.
 
 `HOME_DIR` is set in
 [configuration.md](configuration.md#environment-variables-env).

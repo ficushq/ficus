@@ -811,11 +811,12 @@ describe('PrecompactionController reasons', () => {
     c.dispose()
   })
 
-  it('a bake without auth is rejected with its reason and waits for growth like nothing-to-compact', async () => {
-    let tokens = 180_000
+  it('a bake without auth is rejected with its reason and retries on the cooldown, without growth', async () => {
     const deps = makeDeps({
-      getContextUsage: () => ({ tokens, contextWindow: 200_000 }),
-      bake: mock(async () => ({ miss: 'no-auth' as const, message: 'anthropic has no usable auth' })),
+      getContextUsage: () => ({ tokens: 185_000, contextWindow: 200_000 }),
+      bake: mock()
+        .mockResolvedValueOnce({ miss: 'no-auth', message: 'anthropic has no usable auth' })
+        .mockResolvedValueOnce({ summary: 'S', firstKeptEntryId: 'keep', tokensBefore: 1 }),
     })
     let now = 1000
     const c = new PrecompactionController(deps, () => now)
@@ -824,12 +825,105 @@ describe('PrecompactionController reasons', () => {
     c.onSettled()
     await flush()
     expect(events[1]).toMatchObject({ kind: 'rejected', reason: 'no-auth', message: 'anthropic has no usable auth' })
-    now += BAKE_RETRY_COOLDOWN_MS
+    // Above the trigger, but missing auth is not the stuck case.
+    expect(events[1].aboveTrigger).toBeUndefined()
+    now += BAKE_RETRY_COOLDOWN_MS - 1
     c.onSettled()
     expect(deps.bake).toHaveBeenCalledTimes(1)
-    tokens += 20_000
+    now += 1
     c.onSettled()
+    await flush()
     expect(deps.bake).toHaveBeenCalledTimes(2)
+    expect(events.map((e) => e.kind)).toEqual(['started', 'rejected', 'started', 'succeeded'])
+    c.dispose()
+  })
+
+  it('a missing model is rejected before start and retries on the cooldown once a model is set', async () => {
+    const session: { model?: string } = {}
+    const preflight = mock(() => (session.model ? undefined : { miss: 'no-model' as const }))
+    const deps = makeDeps({ getModelKey: () => session.model, preflight })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+    expect(events).toEqual([expect.objectContaining({ kind: 'rejected', reason: 'no-model', contextTokens: 160_000 })])
+
+    session.model = 'anthropic/claude-sonnet-4-6/200000'
+    now += BAKE_RETRY_COOLDOWN_MS
+    c.onSettled()
+    await flush()
+    expect(preflight).toHaveBeenCalledTimes(2)
+    expect(deps.bake).toHaveBeenCalledTimes(1)
+    c.dispose()
+  })
+
+  it('on a 200k window, a bake retried after no-auth starts well before the trigger', async () => {
+    // Early threshold 159,040, pi's trigger 183,616. A growth block would hold the retry to 180,000.
+    let tokens = 160_000
+    let hasAuth = false
+    const bake = mock(async () =>
+      hasAuth
+        ? { summary: 'S', firstKeptEntryId: 'keep', tokensBefore: tokens }
+        : { miss: 'no-auth' as const, message: 'anthropic has no usable auth' }
+    )
+    const deps = makeDeps({ getContextUsage: () => ({ tokens, contextWindow: 200_000 }), bake })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    await flush()
+    expect(events[1]).toMatchObject({ kind: 'rejected', reason: 'no-auth', contextTokens: 160_000 })
+
+    hasAuth = true
+    tokens = 165_000
+    now += BAKE_RETRY_COOLDOWN_MS
+    c.onSettled()
+    await flush()
+    expect(bake).toHaveBeenCalledTimes(2)
+    expect(events[2]).toMatchObject({ kind: 'started', contextTokens: 165_000 })
+    expect(events[3]).toMatchObject({ kind: 'succeeded' })
+    expect(events[2].contextTokens).toBeLessThan(200_000 - 16_384)
+    c.dispose()
+  })
+
+  it('on a 200k window, nothing-to-compact still waits for growth after the cooldown', async () => {
+    let tokens = 160_000
+    const preflight = mock(() => ({ miss: 'nothing-to-compact' as const }))
+    const deps = makeDeps({ getContextUsage: () => ({ tokens, contextWindow: 200_000 }), preflight })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    c.onSettled()
+    tokens = 179_999
+    now += BAKE_RETRY_COOLDOWN_MS
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+    tokens = 180_000
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(2)
+    c.dispose()
+  })
+
+  it('rebind lifts the nothing-to-compact block', async () => {
+    const preflight = mock(
+      () => ({ miss: 'nothing-to-compact' as const }) as { miss: 'nothing-to-compact' } | undefined
+    )
+    const deps = makeDeps({ preflight })
+    const c = new PrecompactionController(deps)
+    c.onSettled()
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+
+    const nextPreflight = mock(() => undefined)
+    const nextDeps = makeDeps({ preflight: nextPreflight })
+    c.rebind(nextDeps)
+    c.onSettled()
+    await flush()
+    expect(nextPreflight).toHaveBeenCalledTimes(1)
+    expect(nextDeps.bake).toHaveBeenCalledTimes(1)
     c.dispose()
   })
 
