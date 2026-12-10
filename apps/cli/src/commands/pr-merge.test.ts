@@ -7,6 +7,7 @@ import {
   checksGreen,
   decideMerge,
   exactHeadApprovers,
+  internalReviewCovers,
   latestInternalReview,
   readPullRequest,
   type LivePullRequest,
@@ -191,7 +192,38 @@ describe('decideMerge', () => {
     expect(latestInternalReview(run)).toMatchObject({ attemptId: 3, approved: false })
     const decision = decideMerge(facts({ flow: run }))
     expect(decision.action).toBe('refuse')
-    expect(decision.reasons.join(' ')).toContain('the latest internal review (attempt 3) requested changes')
+    expect(decision.reasons.join(' ')).toContain(
+      'the latest internal review (step review, attempt 3) requested changes'
+    )
+  })
+
+  test('with parallel review steps, every step must approve this head', () => {
+    const steps = [
+      { id: 'implement', kind: 'agent', participant: 'p', outcomes: { completed: { parallel: ['security', 'code'] } } },
+      ...['security', 'code'].map((id) => ({
+        id,
+        kind: 'agent',
+        participant: 'p',
+        outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+      })),
+    ]
+    const run = (security: string) => ({
+      status: 'completion-ready' as const,
+      definition: { steps, completion: { mode: 'auto-merge' } } as unknown as WorkflowRun['definition'],
+      attempts: [
+        { id: 1, stepId: 'implement', status: 'completed' },
+        { id: 2, stepId: 'security', status: 'completed', headCommit: security },
+        { id: 3, stepId: 'code', status: 'completed', headCommit: HEAD },
+      ] as Attempt[],
+    })
+    expect(internalReviewCovers(run(OLD), HEAD)).toBe(false)
+    const refused = decideMerge(facts({ flow: run(OLD) }))
+    expect(refused.action).toBe('refuse')
+    expect(refused.reasons.join(' ')).toContain(
+      `the internal review (step security, attempt 2) approved ${OLD.slice(0, 12)}, not this head`
+    )
+    expect(internalReviewCovers(run(HEAD), HEAD)).toBe(true)
+    expect(decideMerge(facts({ flow: run(HEAD) })).action).toBe('merge')
   })
 
   test('CLEAN is refused while CI is not green on the head, even with every approval', () => {

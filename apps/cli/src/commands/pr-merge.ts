@@ -109,6 +109,41 @@ export function latestInternalReview(
   }
 }
 
+/** The latest finished attempt of each review step that has decided, in attempt order. */
+function latestPerReviewStep(flow: Pick<WorkflowRun, 'definition' | 'attempts'>) {
+  const latest = new Map<string, WorkflowRun['attempts'][number]>()
+  const steps = new Set(reviewStepIds(flow.definition))
+  for (const attempt of [...flow.attempts].sort((a, b) => a.id - b.id))
+    if (steps.has(attempt.stepId) && (attempt.status === 'completed' || attempt.status === 'returned'))
+      latest.set(attempt.stepId, attempt)
+  return [...latest.values()].sort((a, b) => a.id - b.id)
+}
+
+/**
+ * Whether the flow's internal review covers `head`: every review step that has decided has its
+ * latest decision approving at exactly that head. With parallel review steps, one step's newer
+ * approval cannot hide another step's approval of an older head.
+ */
+export function internalReviewCovers(flow: Pick<WorkflowRun, 'definition' | 'attempts'>, head: string): boolean {
+  const latest = latestPerReviewStep(flow)
+  return latest.length > 0 && latest.every((attempt) => attempt.status === 'completed' && attempt.headCommit === head)
+}
+
+/** The newest review decision that does not cover `head`, to explain a refusal. */
+function uncoveredInternalReview(flow: Pick<WorkflowRun, 'definition' | 'attempts'>, head: string) {
+  const attempt = latestPerReviewStep(flow)
+    .filter((entry) => !(entry.status === 'completed' && entry.headCommit === head))
+    .at(-1)
+  return attempt
+    ? {
+        stepId: attempt.stepId,
+        attemptId: attempt.id,
+        approved: attempt.status === 'completed',
+        ...(attempt.headCommit ? { headCommit: attempt.headCommit } : {}),
+      }
+    : undefined
+}
+
 /** Each human reviewer's standing review: their latest approval, change request or dismissal. */
 export function standingReviews(reviews: LiveReview[]): LiveReview[] {
   const standing = new Map<string, LiveReview>()
@@ -197,11 +232,13 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
   }
 
   const review = latestInternalReview(flow)
-  const reviewedHere = !!review?.approved && review.headCommit === expectedHead
+  const reviewedHere = internalReviewCovers(flow, expectedHead)
   const approvers = exactHeadApprovers(pr, expectedHead).filter((login) => facts.writeAccess[login])
   if (QUEUEABLE.has(pr.mergeStateStatus)) {
-    // GitHub keeps approvals of earlier commits, so a queued auto-merge would merge this head on one
-    // of them as soon as CI passes: the same unapproved merge, only later.
+    // Queueing relies on GitHub requiring an approving review (ficushq/ficus does): auto-merge then
+    // waits for one. GitHub keeps approvals of earlier commits, though, so a queued auto-merge would
+    // merge this head on one of them as soon as CI passes: the same unapproved merge, only later.
+    // In a repository that requires checks but no review, a queued head merges once CI passes.
     const stale = standingReviews(pr.reviews).filter(
       (entry) =>
         entry.state === 'APPROVED' &&
@@ -262,13 +299,14 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
       `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: this flow has no internal review step and ${github}.`,
       'Ask the required reviewer to approve this exact head, then run this again.'
     )
-  const internal = !review
+  const blocking = uncoveredInternalReview(flow, expectedHead)
+  const internal = !blocking
     ? 'no internal review has finished'
-    : !review.approved
-      ? `the latest internal review (attempt ${review.attemptId}) requested changes`
-      : review.headCommit
-        ? `the internal review (attempt ${review.attemptId}) approved ${short(review.headCommit)}, not this head`
-        : `Ficus recorded no head for the internal review (attempt ${review.attemptId}), so it cannot show it covered this head`
+    : !blocking.approved
+      ? `the latest internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}) requested changes`
+      : blocking.headCommit
+        ? `the internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}) approved ${short(blocking.headCommit)}, not this head`
+        : `Ficus recorded no head for the internal review (step ${blocking.stepId}, attempt ${blocking.attemptId}), so it cannot show it covered this head`
   return refuse(
     `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: ${internal}, and ${github}.`,
     'Request tracked rework so the review step reviews this head, or ask the required reviewer to approve it, then run this again.'
