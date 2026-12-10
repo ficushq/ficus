@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
-import type { SquadPeopleResponse } from '@ficus/shared'
+import type { ActivePeopleResponse, PersonActivityResponse, SquadPeopleResponse } from '@ficus/shared'
 import { db } from '../db'
 import {
+  agentExtraScopes,
   agentQuestions,
   agents,
   assistantConversationAgents,
@@ -35,13 +36,18 @@ import {
   authHeaders,
   cleanupTestRbac,
   createTestAdmin,
+  createTestAgentToken,
   createTestRole,
   createTestUser,
   type TestUser,
 } from '../test-utils'
+import { activityRouter } from './activity'
 import { squadsRouter } from './squads'
 
-const app = new Hono().use('*', identityMiddleware).route('/api/squads', squadsRouter)
+const app = new Hono()
+  .use('*', identityMiddleware)
+  .route('/api/squads', squadsRouter)
+  .route('/api/activity', activityRouter)
 
 const prefix = `squad-people-${crypto.randomUUID()}`
 let admin: TestUser
@@ -286,6 +292,162 @@ describe('GET /api/squads/:id/people', () => {
   })
 })
 
+describe('GET /api/squads/:id/people?user=', () => {
+  test('returns just that person, or no one when they did nothing here in the window', async () => {
+    const only = await peopleBody(fixture.squadA, admin, `?user=${alice.id}`)
+    expect(only.window).toBe('7d')
+    expect(only.people.map((person) => person.userId)).toEqual([alice.id])
+    // The same card as the unfiltered page.
+    const all = await peopleBody(fixture.squadA)
+    expect(only.people[0]).toEqual(all.people.find((person) => person.userId === alice.id)!)
+
+    // Bob is in squad A, not squad B; a disabled account is never shown.
+    expect((await peopleBody(fixture.squadB, admin, `?user=${bob.id}`)).people).toEqual([])
+    expect((await peopleBody(fixture.squadA, admin, `?user=${carol.id}`)).people).toEqual([])
+    expect((await peopleBody(fixture.squadA, admin, `?user=${crypto.randomUUID()}`)).people).toEqual([])
+  })
+
+  test('follows the window and checks its input', async () => {
+    const chatsIn = async (query: string) =>
+      (await peopleBody(fixture.squadA, admin, `?user=${alice.id}${query}`)).people[0].counts.chats
+    expect(await chatsIn('&window=30d')).toBe(4)
+    expect(await chatsIn('&window=24h')).toBe(3)
+    expect((await people(fixture.squadA, admin, '?user=alice')).status).toBe(400)
+    expect((await people(fixture.squadA, admin, `?user=${alice.id}&window=1y`)).status).toBe(400)
+  })
+
+  test('the access rule is unchanged', async () => {
+    const outsider = await createTestUser({ prefix })
+    expect((await people(fixture.squadA, outsider, `?user=${alice.id}`)).status).toBe(403)
+  })
+})
+
+describe('GET /api/activity/people/:userId', () => {
+  async function activity(user: TestUser | string, userId: string, query = ''): Promise<Response> {
+    const token = typeof user === 'string' ? user : user.token
+    return app.request(`/api/activity/people/${userId}${query}`, { headers: authHeaders(token) })
+  }
+
+  async function activityBody(user: TestUser | string, userId: string, query = ''): Promise<PersonActivityResponse> {
+    const response = await activity(user, userId, query)
+    expect(response.status).toBe(200)
+    return (await response.json()) as PersonActivityResponse
+  }
+
+  /** Only this test's squads: an admin also reads every other squad in the test database. */
+  const fixtureSquads = (body: PersonActivityResponse) =>
+    body.squads.filter((entry) => [fixture.squadA, fixture.squadB].includes(entry.squadId))
+
+  test("groups the person's activity by squad, each with only that squad's data", async () => {
+    const body = await activityBody(admin, alice.id)
+    expect(body).toMatchObject({ userId: alice.id, name: 'Alice Moss', window: '7d' })
+    const squads = fixtureSquads(body)
+    // Newest first: Alice's squad B chat is more recent than anything she did in squad A.
+    expect(squads.map((entry) => entry.squadId)).toEqual([fixture.squadB, fixture.squadA])
+    const [inB, inA] = squads
+    expect(inB.squadName).toBe(`${prefix}-b`)
+    // Each squad's entry is exactly that squad's own People card.
+    expect(inA.person).toEqual(
+      (await peopleBody(fixture.squadA, admin, `?user=${alice.id}`)).people[0] as typeof inA.person
+    )
+    expect(inB.person).toEqual(
+      (await peopleBody(fixture.squadB, admin, `?user=${alice.id}`)).people[0] as typeof inB.person
+    )
+    expect(JSON.stringify(inA)).not.toContain('Secret squad B')
+    expect(JSON.stringify(inB)).not.toContain(fixture.streamA)
+    // Names only: never an email.
+    expect(JSON.stringify(body)).not.toContain(alice.email)
+  })
+
+  test('follows the window, defaulting to 7d', async () => {
+    const chatsInA = async (query: string) =>
+      fixtureSquads(await activityBody(admin, alice.id, query)).find((entry) => entry.squadId === fixture.squadA)!
+        .person.counts.chats
+    expect(await chatsInA('')).toBe(4)
+    expect(await chatsInA('?window=7d')).toBe(4)
+    expect(await chatsInA('?window=30d')).toBe(4)
+    expect(await chatsInA('?window=24h')).toBe(3)
+    expect((await activity(admin, alice.id, '?window=1y')).status).toBe(400)
+    expect((await activity(admin, 'alice')).status).toBe(400)
+  })
+
+  test('covers only squads the caller can read, and never names the others', async () => {
+    const reader = await createTestUser({ prefix })
+    const role = await createTestRole({ prefix, permissions: ['squads:read'] })
+    await assignRole({ userId: reader.id, roleId: role.id, scope: 'squad', squadId: fixture.squadB })
+    invalidatePermissionCache()
+    const body = await activityBody(reader, alice.id)
+    expect(body.squads.map((entry) => entry.squadId)).toEqual([fixture.squadB])
+    expect(JSON.stringify(body)).not.toContain(fixture.squadA)
+    expect(JSON.stringify(body)).not.toContain(`${prefix}-a`)
+
+    // Bob did nothing in squad B: an empty answer, the same as for someone who does not exist.
+    expect(await activityBody(reader, bob.id)).toMatchObject({ name: null, squads: [] })
+    expect(await activityBody(reader, crypto.randomUUID())).toMatchObject({ name: null, squads: [] })
+
+    const outsider = await createTestUser({ prefix })
+    expect((await activityBody(outsider, alice.id)).squads).toEqual([])
+    expect((await app.request(`/api/activity/people/${alice.id}`)).status).toBe(401)
+  })
+
+  test("an owner-bound agent sees its owner's squads; a squad-bound agent only its own squad", async () => {
+    const owner = await createTestUser({ prefix })
+    const role = await createTestRole({ prefix, permissions: ['squads:read'] })
+    await assignRole({ userId: owner.id, roleId: role.id, scope: 'squad', squadId: fixture.squadB })
+    invalidatePermissionCache()
+    const [worker] = await db
+      .insert(agents)
+      .values({ squadId: null, agentTypeId: 'system-manager', ownerUserId: owner.id })
+      .returning()
+    const ownerBound = await createTestAgentToken({ agentId: worker.id, squadId: null, userId: owner.id })
+    const viaOwner = await activityBody(ownerBound.token, alice.id)
+    expect(viaOwner.squads.map((entry) => entry.squadId)).toEqual([fixture.squadB])
+
+    // A squad agent sees exactly what its own squad's People tab would show it: nothing without
+    // squads:read, and with it, its own squad and never another.
+    const squadBound = await createTestAgentToken({ agentId: fixture.managerA, squadId: fixture.squadA })
+    expect((await people(fixture.squadA, { token: squadBound.token } as TestUser)).status).toBe(403)
+    expect((await activityBody(squadBound.token, alice.id)).squads).toEqual([])
+    await db.insert(agentExtraScopes).values({ agentId: fixture.managerA, permission: 'squads:read' })
+    invalidatePermissionCache()
+    expect((await people(fixture.squadA, { token: squadBound.token } as TestUser)).status).toBe(200)
+    const viaSquad = await activityBody(squadBound.token, alice.id)
+    expect(viaSquad.squads.map((entry) => entry.squadId)).toEqual([fixture.squadA])
+    expect(JSON.stringify(viaSquad)).not.toContain(fixture.squadB)
+    await db.delete(agents).where(eq(agents.id, worker.id))
+  })
+})
+
+describe('GET /api/activity/people', () => {
+  test('lists who was active in readable squads, with names and squad ids only', async () => {
+    const reader = await createTestUser({ prefix })
+    const role = await createTestRole({ prefix, permissions: ['squads:read'] })
+    await assignRole({ userId: reader.id, roleId: role.id, scope: 'squad', squadId: fixture.squadA })
+    invalidatePermissionCache()
+    const response = await app.request('/api/activity/people', { headers: authHeaders(reader.token) })
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as ActivePeopleResponse
+    expect(body.window).toBe('7d')
+    expect(body.people.map((person) => person.name)).toEqual(['Bob Reed', 'Alice Moss'])
+    expect(body.people.every((person) => person.squadIds.join() === fixture.squadA)).toBe(true)
+    const text = JSON.stringify(body)
+    expect(text).not.toContain(fixture.squadB)
+    expect(text).not.toContain(alice.email)
+
+    const admins = (await (
+      await app.request('/api/activity/people?window=30d', { headers: authHeaders(admin.token) })
+    ).json()) as ActivePeopleResponse
+    const aliceEntry = admins.people.find((person) => person.userId === alice.id)!
+    expect(aliceEntry.squadIds.filter((id) => [fixture.squadA, fixture.squadB].includes(id))).toEqual([
+      fixture.squadB,
+      fixture.squadA,
+    ])
+    expect((await app.request('/api/activity/people?window=1y', { headers: authHeaders(admin.token) })).status).toBe(
+      400
+    )
+  })
+})
+
 describe('person summaries', () => {
   test("reads only the person's own words and decisions in this squad", async () => {
     const input = await loadPersonSummaryInput(fixture.squadA, alice.id, minutesAgo(7 * 24 * 60))
@@ -408,6 +570,11 @@ describe('person summaries', () => {
     try {
       await peopleBody(fixture.squadA)
       await peopleBody(fixture.squadA, admin, '?window=30d')
+      await peopleBody(fixture.squadA, admin, `?user=${alice.id}`)
+      expect(
+        (await app.request(`/api/activity/people/${alice.id}`, { headers: authHeaders(admin.token) })).status
+      ).toBe(200)
+      expect((await app.request('/api/activity/people', { headers: authHeaders(admin.token) })).status).toBe(200)
     } finally {
       stop()
     }

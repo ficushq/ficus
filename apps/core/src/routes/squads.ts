@@ -50,6 +50,7 @@ import { WORKSPACE_DOT_DIR } from '../services/workspace/dot-dir'
 import {
   DEFAULT_CONSULTANT_IDLE_DORMANCY_DAYS,
   DEFAULT_SQUAD_PEOPLE_WINDOW,
+  isPersonUserId,
   parseSquadPeopleWindow,
   type IdleConsultantsPreview,
   type SquadStatus,
@@ -402,10 +403,13 @@ export const squadsRouter = new Hono()
     const rawWindow = c.req.query('window')
     const window = rawWindow === undefined ? DEFAULT_SQUAD_PEOPLE_WINDOW : parseSquadPeopleWindow(rawWindow)
     if (!window) return c.json({ error: 'Invalid window' }, 400)
+    // `?user=`: just that person, or no one when they did nothing here in the window.
+    const userId = c.req.query('user')
+    if (userId !== undefined && !isPersonUserId(userId)) return c.json({ error: 'Invalid user' }, 400)
     // The same viewer check as Activity: disabled users, revoked tokens and foreign agents are refused.
     if (!(await resolveSquadActivityAccess(c.get('identity') as Identity, squad.id)))
       return c.json({ error: 'Forbidden' }, 403)
-    return c.json(await projectSquadPeople({ squadId: squad.id, window }))
+    return c.json(await projectSquadPeople({ squadId: squad.id, window, userId: userId?.toLowerCase() }))
   })
   .get('/:id/source-configs', requireSquadPermission('squads:read'), async (c) => {
     const squad = await Squad.find(c.req.param('id'))

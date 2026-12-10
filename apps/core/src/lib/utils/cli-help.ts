@@ -180,7 +180,6 @@ export const CLI_COMMAND_PERMISSIONS: Readonly<Record<string, readonly string[]>
   'shared-prompt': ['agent-types:read', 'agent-types:update'], // routes/shared-prompts.ts
   'squad-env': ['env:read', 'env:write'], // routes/squad-env.ts
   'squad-preset': ['squad-presets:read', 'squad-presets:create', 'squad-presets:update', 'squad-presets:delete'], // routes/squad-presets.ts
-  user: ['users:read', 'users:create', 'users:update', 'users:delete'], // routes/users.ts
   voice: ['agent-types:read', 'agent-types:update'], // routes/public-voices.ts
   webhook: ['webhooks:read'], // routes/webhooks.ts
 
@@ -206,6 +205,12 @@ export const CLI_COMMAND_PERMISSIONS: Readonly<Record<string, readonly string[]>
   'agent delete': ['agents:delete'],
   'agent prune': ['agents:delete'],
   'agent scope': ['agents:scopes:read', 'agents:scopes:manage'],
+
+  // ficus user — routes/users.ts. `user activity` reads /api/activity/people and needs no users:read,
+  // so the group stays listed for anyone who can read a squad.
+  'user list': ['users:read', 'users:create', 'users:update', 'users:delete'],
+  'user get': ['users:read', 'users:create', 'users:update', 'users:delete'],
+  'user permissions': ['users:read', 'users:create', 'users:update', 'users:delete'],
 
   // ficus inbox — routes/inbox.ts
   'inbox send-system': ['inbox:system'],

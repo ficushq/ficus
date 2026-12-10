@@ -50,3 +50,20 @@ A summary is due when it has new actions since its `through`: three or more, or 
 ## API and access
 
 `GET /api/squads/:id/people?window=24h|7d|30d` returns `SquadPeopleResponse` (`packages/shared/src/squad-people.ts`), including each person's farm `look` for the farm to draw them. It needs only `squads:read` in that squad, through the same viewer check as Activity (disabled users, revoked tokens and archived squads are refused). Names are display names only, never emails. The farm shows the same data on each yard's bulletin board ([farm](farm.md#bulletin-boards)). `squad.peopleUpdated` has its own `squadPeople` topic (collection `squadPeople`, instance `squadPeople:<id>`, scoped to readers of the squad) and is content-free. The web `QueryInvalidator` invalidates only that squad's People queries; clients that predate the topic never subscribe, so it never refetches other squad views.
+
+## Asking about one person
+
+The same data answers "what has this person been working on?" from the API and the CLI. Every read below takes `window=24h|7d|30d` (default `7d`), only reads stored summaries and actions, and never calls a model.
+
+- `GET /api/squads/:id/people?user=<userId>` returns the squad's response with just that person, or an empty `people` list when they did nothing there in the window. The access rule is unchanged.
+- `GET /api/activity/people/:userId` returns `PersonActivityResponse`: that person's card in each squad the caller can read where they were active, grouped by squad, most recently active first. Each entry is that squad's own projection, so it holds only that squad's timeline and summary.
+- `GET /api/activity/people` returns `ActivePeopleResponse`: who was active in the squads the caller can read, with display names and squad ids only. Clients match a name against it without the user directory.
+
+Both `/api/activity/people` routes cover exactly the squads `resolveGlobalActivityAccess` resolves, the same per-squad check (`resolveSquadActivityAccess`) as the People tab and the global Activity feed. A squad the caller cannot read is never read, counted or named; an unknown or inactive user returns an empty list rather than a 404. An owner-bound agent (an Assistant worker) sees its owner's squads; a squad-bound agent sees only its own squad. They live under `/api/activity`, not `/api/users`, so they need no `users:read`, and they return names only, never emails.
+
+The CLI wraps them:
+
+- `ficus squad people <squad> [--user <person>] [--window 24h|7d|30d] [--json]`
+- `ficus user activity <person> [--window 24h|7d|30d] [--json]`
+
+`<person>` is a user id or a name. A name is matched among the people the caller already sees (the squad's people, or `GET /api/activity/people`): an exact name first, then a unique id prefix, then a unique part of a name; an ambiguous match lists the candidates with their ids. The readable output leads with each squad's summary, then the counts and the newest ten timeline rows; `--json` prints the API response. The `user` group's directory commands (`list`, `get`, `permissions`) still need `users:read`, but `user activity` does not, so the CLI index keeps the group listed for squad readers. The Assistant has no tool for this: it hands the question to its background worker, which runs `ficus user activity`.

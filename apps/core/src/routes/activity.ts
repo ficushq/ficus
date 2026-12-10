@@ -2,12 +2,18 @@ import { Hono } from 'hono'
 import { createMiddleware } from 'hono/factory'
 import {
   ACTIVITY_SETTLED_KINDS,
+  DEFAULT_SQUAD_PEOPLE_WINDOW,
+  isPersonUserId,
+  parseSquadPeopleWindow,
   SQUAD_ACTIVITY_KINDS,
+  type ActivePeopleResponse,
   type ActivitySettledKind,
   type ActivitySettledSummary,
   type GlobalActivityPresence,
   type GlobalSquadActivityPage,
+  type PersonActivityResponse,
   type SquadActivityKind,
+  type SquadPeopleWindow,
 } from '@ficus/shared'
 import type { Identity } from '../services/rbac'
 import { resolveGlobalActivityAccess } from '../services/squad-activity/access'
@@ -15,6 +21,7 @@ import { projectGlobalActivity } from '../services/squad-activity/global-activit
 import { ActivityCursorExpiredError, InvalidActivityCursorError } from '../services/squad/activity-cursor'
 import { projectGlobalActivityPresence } from '../services/squad-activity/global-presence'
 import { countSettledActivity, settledPeriodStart } from '../services/squad-activity/settled'
+import { listActivePeople, projectPersonActivity } from '../services/squad-people/project'
 
 /**
  * Cross-squad activity requires no single squad-scoped permission (each row's
@@ -44,7 +51,45 @@ function selectSquads<T extends { squadId: string }>(entries: T[], squadIds: str
   return squadIds.length === 0 ? entries : entries.filter((entry) => squadIds.includes(entry.squadId))
 }
 
+/** `?window=`, defaulting to 7d; null when it is not a known window. */
+function peopleWindow(raw: string | undefined): SquadPeopleWindow | null {
+  return raw === undefined ? DEFAULT_SQUAD_PEOPLE_WINDOW : parseSquadPeopleWindow(raw)
+}
+
+/**
+ * The squads a person-activity read covers: every squad whose People tab the caller may open, through
+ * the same per-squad check (resolveSquadActivityAccess). The rest are never read or named.
+ */
+async function readableSquads(identity: Identity) {
+  return (await resolveGlobalActivityAccess(identity)).map(({ squadId, squadName }) => ({ squadId, squadName }))
+}
+
 export const activityRouter = new Hono()
+  // Who was active in the squads the caller can read, with display names only: for finding a person
+  // by name without users:read (`ficus user activity <name>`).
+  .get('/people', requireAuthenticatedIdentity, async (c) => {
+    const window = peopleWindow(c.req.query('window'))
+    if (!window) return c.json({ error: 'Invalid window' }, 400)
+    const body: ActivePeopleResponse = await listActivePeople({
+      squads: await readableSquads(c.get('identity') as Identity),
+      window,
+    })
+    return c.json(body)
+  })
+  // One person's People card in every squad the caller can read, grouped by squad. Each squad's part
+  // is that squad's own projection: only its data and its summary. Reads stored summaries only.
+  .get('/people/:userId', requireAuthenticatedIdentity, async (c) => {
+    const userId = c.req.param('userId')
+    if (!isPersonUserId(userId)) return c.json({ error: 'Invalid user' }, 400)
+    const window = peopleWindow(c.req.query('window'))
+    if (!window) return c.json({ error: 'Invalid window' }, 400)
+    const body: PersonActivityResponse = await projectPersonActivity({
+      userId: userId.toLowerCase(),
+      squads: await readableSquads(c.get('identity') as Identity),
+      window,
+    })
+    return c.json(body)
+  })
   .get('/presence', requireAuthenticatedIdentity, async (c) => {
     // `?steps=1`: each card also carries its flow's Progress list, for a client that would
     // otherwise ask for every stream's brief.
