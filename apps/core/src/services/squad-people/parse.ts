@@ -29,27 +29,46 @@ const ACTION_REPORT =
 
 /**
  * Commentary about the prompt or the task instead of the person ("Previous summary was empty, so this
- * is the first pass."). Each pattern needs the self-referential context, so ordinary work text such
- * as "a first pass at the export" or "the summary card" still passes.
+ * is the first pass."). The people summarized work on features called summaries and windows, so a
+ * pattern never fires on those words alone: it needs the context commentary has, such as an empty or
+ * missing previous summary, the start of a sentence, or the input next to the period. The prompt no
+ * longer invites commentary, so this is a narrow backstop.
  */
-const META_COMMENTARY: readonly RegExp[] = [
-  // The previous summary, however it is named.
-  /\b(?:previous|prior|earlier|existing|old|last) summary\b/i,
-  /\bno (?:previous|prior|earlier|existing)\b/i,
+const SENTENCE_COMMENTARY: readonly RegExp[] = [
+  // The previous summary, said to be missing or empty, or opening a sentence.
+  /\b(?:previous|prior|earlier) summary (?:(?:was|is|had been|being) )?(?:empty|blank|missing|none|absent|unavailable)\b/i,
+  /\bno (?:previous|prior|earlier) (?:summary|one|text)\b/i,
+  /^(?:the |a |my )?(?:previous|prior|earlier) summary\b/i,
   // The summary talking about itself.
-  /\b(?:the|this|my|that) summary (?:is|was|has|had|covers|reflects|stays|remains|now|still|above|below)\b/i,
-  /\b(?:updat(?:e|ed|ing)|revis(?:e|ed|ing)|refresh(?:ed|ing)?) (?:the|this|my) summary\b/i,
+  /^(?:the|this|my) summary (?:is|was|has|had|covers|reflects|stays|remains|still|now)\b/i,
   /\b(?:this|it)(?: is|'s|’s) (?:the|a|my|an) (?:first|initial|new|updated|fresh) (?:pass|summary|look|update|version)\b/i,
-  /^(?:first pass|initial summary|updated summary)\b/i,
-  /^here(?: is|'s|’s)\b/i,
+  /\bthis is (?:the|a|my) summary\b/i,
+  /^(?:first pass|initial summary|updated summary)\s*[:,–—-]/i,
   /\bhere(?: is|'s|’s) (?:the|a|an|my) (?:\w+ )?summary\b/i,
-  // The input or the period.
-  /\bbased on (?:the|their|this|these|those) (?:\w+ )?(?:activity|input|chats?|messages|data|evidence|information|decisions)\b/i,
-  /\bthe (?:provided|given|above|supplied|available) (?:activity|input|chats?|messages|data|evidence|information)\b/i,
-  /\b(?:the|their|this) (?:activity|input|evidence|chats?|messages) (?:shows?|suggests?|indicates?|points? to)\b/i,
-  /\b(?:not enough|insufficient|too little) (?:new )?(?:activity|input|information|evidence|data)\b/i,
-  /\b(?:this|that|the given|the selected) (?:time )?(?:period|window)\b/i,
+  // The input, as the reason for what follows.
+  /\bbased on (?:the|their|this|these|those) (?:\w+ )?(?:activity|input|chats?|messages|data|evidence|information|decisions)(?=\s*(?:[,;:.!?]|$)|\s+(?:provided|given|above|shown|so far|here|alone)\b)/i,
+  /\bthe (?:provided|supplied) (?:activity|input|chats?|messages|data|evidence|information)\b/i,
+  /\b(?:according to|from) the (?:given|above|available) (?:activity|input|chats?|messages|evidence|information)(?=\s*(?:[,;:.!?]|$))/i,
+  /^(?:the|their) (?:activity|input|evidence|chats?|messages) (?:shows?|suggests?|indicates?|points? to)\b/i,
+  /\b(?:not enough|insufficient|too little) (?:new )?(?:activity|input|information|evidence) (?:to|in|for|during|this)\b/i,
 ]
+/** The period or window of the prompt, only when the same sentence talks about the input or its absence. */
+const PERIOD =
+  /\b(?:in|during|over|for|within) (?:this|that|the given|the selected|the) (?:time )?(?:period|window)\b(?!\s+(?:size|sizes|width|height|state|position|title|layout|selector|setting|settings)\b)/i
+const ABOUT_INPUT = /\b(?:activity|input|nothing|no|little|happened)\b/i
+
+/** Whether the answer comments on the prompt or the task, sentence by sentence. */
+function isCommentary(text: string): boolean {
+  // An answer that opens with "Here is ..." or "Here's ..." introduces itself.
+  if (/^here(?: is|'s|’s)\b/i.test(text)) return true
+  return text
+    .split(/(?<=[.!?;:])\s+/)
+    .some(
+      (sentence) =>
+        SENTENCE_COMMENTARY.some((pattern) => pattern.test(sentence)) ||
+        (PERIOD.test(sentence) && ABOUT_INPUT.test(sentence))
+    )
+}
 
 /** Sentences in a paragraph: terminal punctuation followed by a space or the end. */
 function sentenceCount(text: string): number {
@@ -72,7 +91,7 @@ export function parsePersonSummary(raw: string | null | undefined): string | nul
   if ([...text].length > SQUAD_PERSON_SUMMARY_MAX_CHARS) return null
   if (sentenceCount(text) > 3) return null
   if (ACTION_COUNT.test(text) || ACTION_REPORT.test(text)) return null
-  if (META_COMMENTARY.some((pattern) => pattern.test(text))) return null
+  if (isCommentary(text)) return null
   // A bare "none" or an apology is not a summary.
   if (/^(?:none|n\/a|no (?:new |recent )?(?:activity|update|focus)s?\.?)$/i.test(text)) return null
   return text

@@ -198,19 +198,20 @@ describe('parsePersonSummary', () => {
     for (const answer of [
       'No previous summary, so starting fresh: designed the farm bulletin board.',
       'The previous summary still holds: shaping the farm bulletin board.',
-      'Kept the prior summary and added the billing export work.',
+      'Prior summary was missing, so this covers the billing export.',
       'This is the first pass. Designed the farm bulletin board.',
       "It's an updated summary: fixed the People tab throttle.",
       'First pass: designed the farm bulletin board.',
       'Here is the summary: designed the farm bulletin board.',
       "Here's what they did: designed the farm bulletin board.",
       'The summary is unchanged; still shaping the farm bulletin board.',
-      'Updated the summary with the billing export work.',
       'Based on the activity, they focused on the farm bulletin board.',
       'Based on the provided chats, worked on the billing export.',
       'Based on their messages, fixed the People tab throttle.',
       'The chats show work on the billing export.',
       'Little happened in this period beyond the billing export.',
+      'Nothing new during this window except the billing export.',
+      'Worked on the billing export; no other activity for the selected period.',
       'There is not enough activity to say more than the billing export.',
       'Worked on the farm bulletin board, according to the given input.',
     ])
@@ -227,6 +228,17 @@ describe('parsePersonSummary', () => {
       'Moved the input validation for the import form to the server.',
       'Wired the activity feed into the People tab.',
       'Fixed the stream summary text that spilled out of the card.',
+      // Work on features named summaries and windows (review of PR 1295).
+      'Reworked how the summary is generated for parked work streams.',
+      'Changed the stream summaries so the summary now shows its updated time.',
+      'Replaced the old summary card with a recap line.',
+      'Found no existing test for the wrap toggle and added one.',
+      'Fixed the floating chat so this window keeps its size after a reload.',
+      'Moved the compaction ceiling into settings; still working out the default for the selected window size.',
+      'Looked into why idle parking held slots too long and fixed the time zone parse.',
+      'Rebuilt the ranking based on the activity feed and the review queue.',
+      'Fixed why the activity shows stale counts in the People tab.',
+      'Updated the summary card with the stream state.',
     ])
       expect(parsePersonSummary(keep)).toBe(keep)
   })
