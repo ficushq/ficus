@@ -256,9 +256,8 @@ describe('role-independent delivery guidance', () => {
 
   test('canonical lazy procedure and editor contract distinguish enabling from provider merge', async () => {
     const procedure = (await readRepoFile('config/skills/work-stream-driven-development/SKILL.md')).replace(/\s+/g, ' ')
-    expect(procedure).toContain(
-      'gh pr merge <pr-url> --auto --<configured-merge-method> --match-head-commit <validated-head-sha>'
-    )
+    expect(procedure).toContain('`ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`')
+    expect(procedure).toContain('never raw `gh pr merge`')
     expect(procedure).toContain('Do not wait for external GitHub CI or PR approval before enabling')
     expect(procedure).toContain('autoMergeRequest can be null after an immediate merge')
     expect(procedure).toContain('generated delivery instructions remain authoritative')

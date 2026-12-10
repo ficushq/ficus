@@ -123,6 +123,42 @@ export async function recordSettledDelivery(
     )
 }
 
+/** How long a submitted result waits for its branch head before it is recorded without one. */
+export const SUBMITTED_HEAD_TIMEOUT_MS = 5_000
+
+/**
+ * The branch head an agent submits its result at, recorded on the attempt so a review's approval
+ * names the exact commit it covers (`ficus pr merge` checks it). Best effort and bounded: a stream
+ * with no git target reads nothing, and a slow or unavailable runtime records no head rather than
+ * delaying the result; a missing head never approves anything.
+ */
+export async function readSubmittedHead(
+  id: string,
+  stream: { metadata: unknown; squadId: string },
+  timeoutMs = SUBMITTED_HEAD_TIMEOUT_MS
+): Promise<string | undefined> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve(undefined)
+    }, timeoutMs)
+  })
+  const read = (async () => {
+    const target = await readStreamGitTarget(id, stream.metadata)
+    if (!(target.repository && target.branch) && !target.worktree) return undefined
+    const { exec } = await squadRepositoryExec(stream.squadId)
+    if (controller.signal.aborted) return undefined
+    return await resolveReviewHead(exec, target, controller.signal)
+  })().catch(() => undefined)
+  try {
+    return await Promise.race([read, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** The stream's branch head read in the squad runtime, or undefined when it cannot be read. */
 export async function readStreamHead(id: string, stream: { metadata: unknown; squadId: string }) {
   try {

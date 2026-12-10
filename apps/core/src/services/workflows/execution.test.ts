@@ -1013,6 +1013,53 @@ describe('a delivery pull request pushed under another branch name', () => {
     await rm(root, { recursive: true, force: true })
   })
 
+  test("each agent result records the branch head it was submitted at, so a review's approval names its commit", async () => {
+    const id = await create('active')
+    await db
+      .update(workStreams)
+      .set({ metadata: { git: { branch: 'work/s', baseBranch: 'main', repository: repo, baseCommit: base } } })
+      .where(eq(workStreams.id, id))
+    const agentAdvance = async (outcome: string) => {
+      const run = (await getFlow(id))!
+      const attemptId = run.state.activeAttemptId!
+      return advanceFlow(
+        id,
+        { expectedVersion: run.version, attemptId, action: 'complete', outcome, evidence: 'Verified result' },
+        randomUUID(),
+        { type: 'agent', agentId: run.attemptAgents[String(attemptId)]!, squadId }
+      )
+    }
+    const built = await commit('built')
+    await agentAdvance('completed')
+    // A new commit lands after the build result, before the review approves it.
+    const fixed = await commit('fixed')
+    await agentAdvance('approved')
+    const attempts = (await getFlow(id))!.state.attempts
+    expect(attempts.map((attempt) => [attempt.stepId, attempt.status, attempt.headCommit])).toEqual([
+      ['build', 'completed', built],
+      ['review', 'completed', fixed],
+    ])
+  })
+
+  test('a result submitted by a person, or for a stream without a branch, records no head', async () => {
+    const id = await create('active')
+    await db
+      .update(workStreams)
+      .set({ metadata: { git: { branch: 'work/s', repository: repo } } })
+      .where(eq(workStreams.id, id))
+    await advance(id, 'completed')
+    expect((await getFlow(id))!.state.attempts[0]!.headCommit).toBeUndefined()
+    const bare = await create('active')
+    const run = (await getFlow(bare))!
+    await advanceFlow(
+      bare,
+      { expectedVersion: run.version, attemptId: 1, action: 'complete', outcome: 'completed', evidence: 'Done' },
+      randomUUID(),
+      { type: 'agent', agentId: run.attemptAgents['1']!, squadId }
+    )
+    expect((await getFlow(bare))!.state.attempts[0]!.headCommit).toBeUndefined()
+  })
+
   test('finishes when the pull request head is the stream branch head, and records the commit match', async () => {
     const head = await commit('feature')
     const api = spyOn(githubApi, 'githubApiGet').mockResolvedValue(pull(head))

@@ -22,6 +22,7 @@ import {
   deliveredEarlierPass,
   mayReplaceSettled,
   readStreamHead,
+  readSubmittedHead,
   recordSettledDelivery,
   settledCandidate,
   settledDeliveryKeys,
@@ -698,6 +699,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
           : !canReview && !canRespond && !canUpdate
   )
     throw new WorkflowError('Forbidden', 403)
+  // The branch head an agent submits its result at, read before the transaction so no lock waits
+  // on the squad runtime. Recorded on the finished attempt below.
+  const submittedHead =
+    command.action === 'complete' && identity.type === 'agent' ? await readSubmittedHead(id, streamBefore) : undefined
   const actor = actorKey(identity)
   const fingerprint = workflowFingerprint({ command, actor })
   const callbacks: Array<() => void> = []
@@ -849,6 +854,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       state = advanceWorkflowRun(run.state, command)
     } catch (error) {
       throw new WorkflowError((error as Error).message, 409)
+    }
+    if (submittedHead && command.action === 'complete' && step?.kind === 'agent') {
+      const finished = state.attempts.find((entry) => entry.id === command.attemptId)
+      if (finished && finished.status !== 'running') finished.headCommit = submittedHead
     }
     if (command.action === 'amend') {
       const receipt = await recordAmend(tx, id, run, state, command)

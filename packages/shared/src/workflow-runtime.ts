@@ -86,6 +86,11 @@ export interface WorkflowAttempt {
   attachmentIds?: string[]
   /** Human decisions only: the source revisions this decision was made on, computed by the kernel. */
   reviewedRevisions?: WorkflowReviewedRevision[]
+  /**
+   * The stream's branch head when the attempt's agent submitted its result, read by Core in the squad
+   * runtime; absent when it could not be read. A review step's approval covers exactly this commit.
+   */
+  headCommit?: string
 }
 
 /** Effective routing exposed by flow inspection and live revision receipts. */

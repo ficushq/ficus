@@ -272,7 +272,7 @@ describe('assets stay on the remote', () => {
     const program = new Command().exitOverride()
     registerPrCommands(program)
     const pr = program.commands.find((command) => command.name() === 'pr')!
-    expect(pr.commands.map((command) => command.name())).toEqual(['attach'])
+    expect(pr.commands.map((command) => command.name())).toEqual(['attach', 'merge'])
   })
 })
 

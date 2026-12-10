@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  ALREADY_MERGEABLE_REFUSAL_GUIDANCE,
+  PR_MERGE_COMMAND_GUIDANCE,
   CI_NOTIFICATION_GUIDANCE,
   COMPLETION_READY_REWORK_GUIDANCE,
   deliveryBindingSelfCheck,
@@ -345,35 +345,34 @@ describe('auto-merge enabling versus delivery', () => {
       expect(flowCompletionInstructions(mode)).not.toContain('Merge authority:')
   })
 
-  test('an already-mergeable refusal permits an equivalent head-constrained merge under every condition', () => {
+  test('auto-merge delivery goes through ficus pr merge, which applies the approval policy', () => {
     const instructions = flowCompletionInstructions('auto-merge')
-    expect(instructions).toContain(ALREADY_MERGEABLE_REFUSAL_GUIDANCE)
+    expect(instructions).toContain(PR_MERGE_COMMAND_GUIDANCE)
     for (const text of [
-      'GitHub refuses to enable native auto-merge when the pull request is already mergeable (merge state CLEAN)',
-      'Only in that case, a normal merge is the equivalent of native auto-merge',
-      'verifying every one of these conditions live, immediately before merging',
-      'metadata.policies.allowAutoMerge is explicitly true',
-      'the live PR base and exact head match the configured base and the validated and reviewed deliverable',
-      'when the repository requires approval, a reviewer with write access submitted an approving review on that exact head',
-      'approvals retained from earlier heads do not count',
-      'every applicable check on that head passed, and skipped checks do not count as passes',
-      'every declared internal workflow gate is complete',
-      'Constrain the merge to that head and use the merge method native auto-merge would have used',
-      '--match-head-commit <validated-head-sha>` without --auto or --admin',
-      'Never use administrator powers or bypass reviews, checks, or branch protections for this merge',
-      'If any condition does not hold, do not merge',
+      'enable native auto-merge now with ficus pr merge',
+      '`ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`, never raw gh pr merge',
+      '`gh pr merge --auto` merges an already-mergeable (CLEAN) pull request at once instead of queueing it',
+      'While GitHub still blocks the merge it queues native auto-merge (merge commit, pinned to that head)',
+      'It merges a CLEAN pull request only when CI is green on that head',
+      'this flow’s internal review approved that exact head or a reviewer with write access approved it on GitHub, which a flow without a review step always needs',
+      'Otherwise it refuses, names what is missing, and changes nothing',
+      'read every review and comment body on the head and route any unresolved request to tracked rework',
+      'Never work around a refusal with gh, --admin',
+      'Record its result (head, basis, check state) in delivery evidence',
     ])
       expect(instructions).toContain(text)
-    // Every other refusal keeps the human fallback, stated after the exception.
+    // The old guidance let the agent run the CLEAN merge itself with gh.
+    expect(instructions).not.toContain('Already-mergeable refusal')
+    expect(instructions).not.toContain('--match-head-commit')
+    // Every other refusal keeps the human fallback, stated after the command.
     const other = 'If the provider refuses auto-merge for any other reason, leave the PR open for a human merge'
     expect(instructions).toContain(other)
-    expect(instructions.indexOf('Already-mergeable refusal')).toBeLessThan(instructions.indexOf(other))
-    expect(instructions).not.toContain('the provider rejects auto-merge, leave the PR open')
+    expect(instructions.indexOf('ficus pr merge <pr-number>')).toBeLessThan(instructions.indexOf(other))
   })
 
-  test('the already-mergeable exception belongs to auto-merge only', () => {
+  test('the ficus pr merge procedure belongs to auto-merge only', () => {
     for (const mode of ['reviewed-merge', 'direct-merge', 'review-approval', 'deliverable', 'pr-review'] as const)
-      expect(flowCompletionInstructions(mode)).not.toContain('Already-mergeable refusal')
+      expect(flowCompletionInstructions(mode)).not.toContain('ficus pr merge')
   })
 
   test('provider state, not a historical autoMergeRequest, proves delivery', () => {
