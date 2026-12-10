@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -176,7 +176,13 @@ function toolResponse(id: string, toolUseId: string, input: Record<string, unkno
   ]
 }
 
-const user = (text: string): Message => ({ role: 'user', content: text, timestamp: Date.now() })
+// A persisted pi message keeps its timestamp, so the same text rebuilt for a later turn is the same message.
+const userTimestamps = new Map<string, number>()
+const user = (text: string): Message => {
+  let timestamp = userTimestamps.get(text)
+  if (timestamp === undefined) userTimestamps.set(text, (timestamp = Date.UTC(2026, 0, 1) + userTimestamps.size))
+  return { role: 'user', content: text, timestamp }
+}
 const toolResult = (toolCallId: string, text: string): ToolResultMessage =>
   ({
     role: 'toolResult',
@@ -547,6 +553,127 @@ test('a history Claude Code never saw starts a fresh session seeded with the tra
   expect(latest).toEqual({ type: 'text', text: 'continue' })
   claude.emit(...textResponse('msg_1', 'continuing'))
   expect((await out.result()).stopReason).toBe('stop')
+})
+
+describe('a compacted history', () => {
+  // A compaction keeps the latest reply but replaces everything before it with a summary. Claude
+  // Code still holds the uncompacted transcript, so the bridge must seed a fresh session from pi's
+  // compacted conversation instead of sending only the new messages.
+  const summary = () => user('Summary: the user said hi and was greeted.')
+
+  async function firstTurn(stream: ReturnType<typeof harness>['stream'], processes: FakeClaude[], sessionId: string) {
+    const first = stream(model, context([user('hi')]), { sessionId })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...textResponse('msg_1', 'hello'))
+    return (await first.result()) as AssistantMessage
+  }
+
+  test('seeds a fresh Claude Code session from the compacted conversation, then continues it', async () => {
+    const { stream, processes } = harness()
+    const reply = await firstTurn(stream, processes, 's-compact')
+
+    const next = stream(model, context([summary(), reply, user('next')]), { sessionId: 's-compact' })
+    expect(processes).toHaveLength(2)
+    expect(processes[0]!.closed).toBe(true)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).toContain('<user>\nSummary: the user said hi and was greeted.\n</user>')
+    expect(transcript.text).toContain('<assistant>\nhello\n</assistant>')
+    expect(transcript.text).not.toContain('<user>\nhi\n</user>')
+    expect(latest).toEqual({ type: 'text', text: 'next' })
+    claude.emit(...textResponse('msg_2', 'ok'))
+    const second = (await next.result()) as AssistantMessage
+
+    // The seeded session is the new baseline: the following turn sends only what is new.
+    const third = stream(model, context([summary(), reply, user('next'), second, user('more')]), {
+      sessionId: 's-compact',
+    })
+    expect((await claude.nextPrompt(2)).message.content).toEqual([{ type: 'text', text: 'more' }])
+    claude.emit(...textResponse('msg_3', 'done'))
+    expect((await third.result()).stopReason).toBe('stop')
+    expect(processes).toHaveLength(2)
+  })
+
+  test('does not resume the saved, uncompacted session after a restart', async () => {
+    const before = harness()
+    const reply = await firstTurn(before.stream, before.processes, 's-compact-restart')
+
+    const after = harness(before.stateDir)
+    const next = after.stream(model, context([summary(), reply, user('next')]), { sessionId: 's-compact-restart' })
+    const claude = after.processes[0]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).toContain('Summary: the user said hi and was greeted.')
+    expect(latest).toEqual({ type: 'text', text: 'next' })
+    claude.emit(...textResponse('msg_2', 'ok'))
+    expect((await next.result()).stopReason).toBe('stop')
+  })
+
+  test('a compaction in the middle of a tool call seeds the call and its result', async () => {
+    const { stream, processes } = harness()
+    const first = stream(model, context([user('list files')]), { sessionId: 's-compact-tool' })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...toolResponse('msg_1', 'toolu_1', { command: 'ls' }))
+    const call = (await first.result()) as AssistantMessage
+
+    const next = stream(model, context([summary(), call, toolResult('toolu_1', 'a.txt')]), {
+      sessionId: 's-compact-tool',
+    })
+    expect(processes).toHaveLength(2)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBeUndefined()
+    const text = JSON.stringify((await claude.nextPrompt(1)).message.content)
+    expect(text).toContain('Summary: the user said hi and was greeted.')
+    expect(text).toContain('<tool_call name=\\"mcp__ficus__bash\\" id=\\"toolu_1\\">')
+    expect(text).toContain('<tool_result id=\\"toolu_1\\">\\na.txt\\n</tool_result>')
+    expect(text).toContain('Continue from where the transcript ends.')
+    claude.emit(...textResponse('msg_2', 'One file'))
+    expect((await next.result()).stopReason).toBe('stop')
+  })
+
+  test('an unchanged history with a changed system prompt still resumes the same session', async () => {
+    const { stream, processes } = harness()
+    const reply = await firstTurn(stream, processes, 's-compact-prompt')
+
+    const next = stream(model, context([user('hi'), reply, user('again')], 'You are a Ficus worker. (changed)'), {
+      sessionId: 's-compact-prompt',
+    })
+    expect(processes).toHaveLength(2)
+    const claude = processes[1]!
+    expect(claude.options.resume).toBe('cc-1')
+    expect((await claude.nextPrompt(1)).message.content).toEqual([{ type: 'text', text: 'again' }])
+    claude.emit(...textResponse('msg_2', 'hello again'))
+    expect((await next.result()).stopReason).toBe('stop')
+  })
+
+  test('a resume point saved before the history check existed is seeded once, then continued', async () => {
+    const before = harness()
+    const reply = await firstTurn(before.stream, before.processes, 's-legacy')
+    const file = join(before.stateDir, 'sessions.json')
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    expect(saved['s-legacy'].anchor.head).toBeDefined()
+    delete saved['s-legacy'].anchor.head
+    writeFileSync(file, JSON.stringify(saved))
+
+    const after = harness(before.stateDir)
+    const next = after.stream(model, context([user('hi'), reply, user('again')]), { sessionId: 's-legacy' })
+    const claude = after.processes[0]!
+    expect(claude.options.resume).toBeUndefined()
+    const [transcript, latest] = (await claude.nextPrompt(1)).message.content
+    expect(transcript.text).toContain('<user>\nhi\n</user>')
+    expect(latest).toEqual({ type: 'text', text: 'again' })
+    claude.emit(...textResponse('msg_2', 'hello again'))
+    const second = (await next.result()) as AssistantMessage
+
+    const third = after.stream(model, context([user('hi'), reply, user('again'), second, user('more')]), {
+      sessionId: 's-legacy',
+    })
+    expect((await claude.nextPrompt(2)).message.content).toEqual([{ type: 'text', text: 'more' }])
+    claude.emit(...textResponse('msg_3', 'done'))
+    expect((await third.result()).stopReason).toBe('stop')
+    expect(after.processes).toHaveLength(1)
+  })
 })
 
 describe('an edited latest message', () => {

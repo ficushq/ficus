@@ -166,7 +166,12 @@ describe('PrecompactionController.onSettled', () => {
 
     expect(deps.bake).toHaveBeenCalledTimes(2)
     expect(events.map((e) => e.kind)).toEqual(['started', 'failed', 'started', 'succeeded'])
-    expect(events[1]).toMatchObject({ kind: 'failed', contextTokens: 180_000, elapsedMs: expect.any(Number) })
+    expect(events[1]).toMatchObject({
+      kind: 'failed',
+      reason: 'empty-result',
+      contextTokens: 180_000,
+      elapsedMs: expect.any(Number),
+    })
   })
 
   it('retries a slow rejected bake on the next eligible event without an extra cooldown', async () => {
@@ -580,7 +585,7 @@ describe('PrecompactionController cross-session additions', () => {
     c.forceTimeoutForTest()
     expect(seenSignal.aborted).toBe(true)
     await flush()
-    expect(events.some((e) => e.kind === 'failed' && e.error === 'timeout')).toBe(true)
+    expect(events.some((e) => e.kind === 'failed' && e.reason === 'timeout' && e.error === undefined)).toBe(true)
   })
 
   it('rejects a partial result returned after timeout, without caching it or adding a retry delay', async () => {
@@ -652,5 +657,191 @@ describe('PrecompactionController cross-session additions', () => {
     expect(c.getLastActivityAt()).toBeGreaterThanOrEqual(before)
     c.dispose()
     expect(c.isDisposed()).toBe(true)
+  })
+})
+
+describe('PrecompactionController reasons', () => {
+  // A 1M window at the 800k ceiling: trigger 800,000, early threshold 791,808.
+  const ceiling = {
+    getCompactionSettings: () => ({ enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 }),
+  }
+
+  it('reports a failed bake with its reason and message, and keeps the retry cooldown', async () => {
+    const deps = makeDeps({
+      bake: mock()
+        .mockResolvedValueOnce({ miss: 'provider-error', message: 'rate-limit: 429 Too Many Requests' })
+        .mockResolvedValueOnce({ summary: 'S', firstKeptEntryId: 'keep', tokensBefore: 1 }),
+    })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    await flush()
+    expect(events[1]).toMatchObject({
+      kind: 'failed',
+      reason: 'provider-error',
+      error: 'rate-limit: 429 Too Many Requests',
+    })
+    c.onSettled()
+    expect(deps.bake).toHaveBeenCalledTimes(1)
+    now += BAKE_RETRY_COOLDOWN_MS
+    c.onSettled()
+    expect(deps.bake).toHaveBeenCalledTimes(2)
+    c.dispose()
+  })
+
+  it('reports a thrown bake as thrown, with the error message', async () => {
+    const deps = makeDeps({ bake: mock(async () => Promise.reject(new Error('kaboom'))) })
+    const c = new PrecompactionController(deps)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    await flush()
+    expect(events[1]).toMatchObject({ kind: 'failed', reason: 'thrown', error: 'kaboom' })
+  })
+
+  it('a bake that finds nothing to cut is rejected, not failed, and is not retried after the cooldown', async () => {
+    let tokens = 800_548
+    const deps = makeDeps({
+      ...ceiling,
+      getContextUsage: () => ({ tokens, contextWindow: 1_000_000 }),
+      bake: mock(async () => ({ miss: 'nothing-to-compact' as const })),
+    })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    await flush()
+    expect(events.map((e) => e.kind)).toEqual(['started', 'rejected'])
+    expect(events[1]).toMatchObject({
+      reason: 'nothing-to-compact',
+      contextTokens: 800_548,
+      elapsedMs: expect.any(Number),
+      aboveTrigger: true,
+    })
+
+    for (let turn = 0; turn < 5; turn++) {
+      now += BAKE_RETRY_COOLDOWN_MS
+      tokens += 3_000
+      c.onSettled()
+      c.onContextGrowth()
+    }
+    expect(deps.bake).toHaveBeenCalledTimes(1)
+    expect(events).toHaveLength(2)
+    c.dispose()
+  })
+
+  it('a post-compaction context above the threshold with nothing to cut does not loop', async () => {
+    // The squad manager's numbers: pi compacted, yet usage still reads above the early threshold.
+    let tokens = 800_548
+    const latestCompactionEntryId = 'compaction-1'
+    const bake = mock(async () => ({ summary: 'S', firstKeptEntryId: 'keep', tokensBefore: 1 }))
+    const preflight = mock(() => ({ miss: 'nothing-to-compact' as const }))
+    const deps = makeDeps({
+      ...ceiling,
+      getContextUsage: () => ({ tokens, contextWindow: 1_000_000 }),
+      snapshot: () => ({ entries: [entry('a'), entry('keep')], latestCompactionEntryId }),
+      preflight,
+      bake,
+    })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+
+    for (const growth of [0, 1_339, 7_565, 622, 9_000]) {
+      tokens += growth
+      now += BAKE_RETRY_COOLDOWN_MS
+      c.onSettled()
+      c.onContextGrowth()
+      await flush()
+    }
+    // Reported once, before any bake starts, and no started/failed pair on later turns.
+    expect(events).toEqual([
+      {
+        kind: 'rejected',
+        reason: 'nothing-to-compact',
+        contextTokens: 800_548,
+        contextWindow: 1_000_000,
+        reserveTokens: 200_000,
+        earlyMarginTokens: 24_576,
+        aboveTrigger: true,
+      },
+    ])
+    expect(preflight).toHaveBeenCalledTimes(1)
+    expect(bake).not.toHaveBeenCalled()
+
+    // Meaningful growth (what pi keeps uncompacted) checks again.
+    tokens = 800_548 + 20_000
+    preflight.mockReturnValueOnce(undefined as never)
+    c.onSettled()
+    await flush()
+    expect(bake).toHaveBeenCalledTimes(1)
+    c.dispose()
+  })
+
+  it('a new compaction boundary lifts the block', async () => {
+    let latestCompactionEntryId: string | null = 'compaction-1'
+    const preflight = mock(
+      () => ({ miss: 'nothing-to-compact' as const }) as { miss: 'nothing-to-compact' } | undefined
+    )
+    const deps = makeDeps({
+      getContextUsage: () => ({ tokens: 180_000, contextWindow: 200_000 }),
+      snapshot: () => ({ entries: [entry('a'), entry('keep')], latestCompactionEntryId }),
+      preflight,
+    })
+    const c = new PrecompactionController(deps)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    c.onSettled()
+    expect(preflight).toHaveBeenCalledTimes(1)
+    // Below pi's trigger (183,616): logged, but not surfaced as stuck.
+    expect(events).toEqual([expect.objectContaining({ kind: 'rejected', reason: 'nothing-to-compact' })])
+    expect(events[0].aboveTrigger).toBeUndefined()
+
+    latestCompactionEntryId = 'compaction-2'
+    preflight.mockReturnValueOnce(undefined)
+    c.onSettled()
+    await flush()
+    expect(preflight).toHaveBeenCalledTimes(2)
+    expect(deps.bake).toHaveBeenCalledTimes(1)
+    c.dispose()
+  })
+
+  it('a bake without auth is rejected with its reason and waits for growth like nothing-to-compact', async () => {
+    let tokens = 180_000
+    const deps = makeDeps({
+      getContextUsage: () => ({ tokens, contextWindow: 200_000 }),
+      bake: mock(async () => ({ miss: 'no-auth' as const, message: 'anthropic has no usable auth' })),
+    })
+    let now = 1000
+    const c = new PrecompactionController(deps, () => now)
+    const events: any[] = []
+    c.onLifecycle = (e) => events.push(e)
+    c.onSettled()
+    await flush()
+    expect(events[1]).toMatchObject({ kind: 'rejected', reason: 'no-auth', message: 'anthropic has no usable auth' })
+    now += BAKE_RETRY_COOLDOWN_MS
+    c.onSettled()
+    expect(deps.bake).toHaveBeenCalledTimes(1)
+    tokens += 20_000
+    c.onSettled()
+    expect(deps.bake).toHaveBeenCalledTimes(2)
+    c.dispose()
+  })
+
+  it('a throwing pre-start check does not block the bake', async () => {
+    const deps = makeDeps({
+      preflight: () => {
+        throw new Error('projection failed')
+      },
+    })
+    const c = new PrecompactionController(deps)
+    c.onSettled()
+    await flush()
+    expect(deps.bake).toHaveBeenCalledTimes(1)
   })
 })

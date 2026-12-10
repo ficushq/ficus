@@ -53,6 +53,7 @@ import { PrecompactionController, type PrecompactionDeps } from '../services/age
 import {
   createFitCompactionFallback,
   createPiCompactionBaker,
+  createPiCompactionPreflight,
   type PiCompactionBakerOptions,
 } from '../services/agent/precompaction/baker'
 import { resolveEarlyMarginTokens, resolveInFlightMarginTokens } from '../services/agent/precompaction/config'
@@ -478,6 +479,7 @@ export function buildPrecompactionDeps(
       return model ? `${model.provider}/${model.id}/${model.contextWindow}` : undefined
     },
     bake: baker,
+    preflight: createPiCompactionPreflight(pi),
     marginTokens: resolveEarlyMarginTokens(earlyMarginTokens),
     inFlightMarginTokens: resolveInFlightMarginTokens(inFlightMarginTokens),
   }

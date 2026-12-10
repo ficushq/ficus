@@ -20,7 +20,7 @@ mock.module('@earendil-works/pi-coding-agent', () => ({
   convertToLlm: realConvertToLlm,
 }))
 
-import { createPiCompactionBaker, createFitCompactionFallback } from './baker'
+import { createPiCompactionBaker, createFitCompactionFallback, createPiCompactionPreflight } from './baker'
 import type { CompactionResult } from '@earendil-works/pi-coding-agent'
 import { resolveAgentModelSpec } from '../../../lib/utils/model-spec'
 import { providerHealth } from '../../provider-health/registry'
@@ -53,20 +53,20 @@ describe('createPiCompactionBaker', () => {
     providerHealth.disablePersistence()
   })
 
-  it('returns null when there is no model', async () => {
+  it('reports no-model when there is no model', async () => {
     const bake = createPiCompactionBaker(fakeSession({ model: undefined }))
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'no-model' })
     expect(prepareCompaction).not.toHaveBeenCalled()
   })
 
-  it('returns null when prepareCompaction yields nothing', async () => {
+  it('reports nothing-to-compact when prepareCompaction yields nothing', async () => {
     prepareCompaction.mockReturnValueOnce(undefined)
     const bake = createPiCompactionBaker(fakeSession())
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'nothing-to-compact' })
     expect(compact).not.toHaveBeenCalled()
   })
 
-  it('returns null when auth is not ok', async () => {
+  it('reports no-auth when auth is not ok', async () => {
     prepareCompaction.mockReturnValueOnce({
       firstKeptEntryId: 'keep',
       messagesToSummarize: [],
@@ -77,11 +77,11 @@ describe('createPiCompactionBaker', () => {
       modelRuntime: { getAuth: mock(async () => undefined) },
     })
     const bake = createPiCompactionBaker(session)
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'no-auth', message: 'anthropic has no usable auth' })
     expect(compact).not.toHaveBeenCalled()
   })
 
-  it('returns null when the signal is already aborted before compact', async () => {
+  it('reports aborted when the signal is already aborted before compact', async () => {
     prepareCompaction.mockReturnValueOnce({
       firstKeptEntryId: 'keep',
       messagesToSummarize: [],
@@ -91,7 +91,7 @@ describe('createPiCompactionBaker', () => {
     const ctrl = new AbortController()
     ctrl.abort()
     const bake = createPiCompactionBaker(fakeSession())
-    expect(await bake([], ctrl.signal)).toBeNull()
+    expect(await bake([], ctrl.signal)).toEqual({ miss: 'aborted' })
     expect(compact).not.toHaveBeenCalled()
   })
 
@@ -152,7 +152,7 @@ describe('createPiCompactionBaker', () => {
     expect(onSummarized).not.toHaveBeenCalled()
   })
 
-  it('returns null when compact throws', async () => {
+  it('reports compact-error with the message when compact throws', async () => {
     prepareCompaction.mockReturnValueOnce({
       firstKeptEntryId: 'keep',
       messagesToSummarize: [],
@@ -161,7 +161,40 @@ describe('createPiCompactionBaker', () => {
     })
     compact.mockRejectedValueOnce(new Error('boom'))
     const bake = createPiCompactionBaker(fakeSession())
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'compact-error', message: 'boom' })
+  })
+
+  it('reports aborted, not a compact error, when compact throws after the signal was aborted', async () => {
+    prepareCompaction.mockReturnValueOnce({
+      firstKeptEntryId: 'keep',
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      settings: { reserveTokens: 16_384 },
+    })
+    const ctrl = new AbortController()
+    compact.mockImplementationOnce(async () => {
+      ctrl.abort()
+      throw new Error('Request was aborted')
+    })
+    expect(await createPiCompactionBaker(fakeSession())([], ctrl.signal)).toEqual({
+      miss: 'aborted',
+      message: 'Request was aborted',
+    })
+  })
+
+  it('keeps a miss message to one bounded line', async () => {
+    prepareCompaction.mockReturnValueOnce({
+      firstKeptEntryId: 'keep',
+      messagesToSummarize: [],
+      turnPrefixMessages: [],
+      settings: { reserveTokens: 16_384 },
+    })
+    compact.mockRejectedValueOnce(new Error(`first line\nsecond line ${'x'.repeat(1_000)}`))
+    const miss = (await createPiCompactionBaker(fakeSession())([], signal)) as { miss: string; message: string }
+    expect(miss.miss).toBe('compact-error')
+    expect(miss.message.startsWith('first line second line x')).toBe(true)
+    expect(miss.message).not.toContain('\n')
+    expect(miss.message.length).toBe(301)
   })
 
   // --- Provider-exhaustion failover (e.g. codex usage_limit_reached) ---
@@ -187,7 +220,10 @@ describe('createPiCompactionBaker', () => {
     )
     const bake = createPiCompactionBaker(fakeSession())
     // Without a priority list/failover configuration, compaction failure stays non-fatal.
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toMatchObject({
+      miss: 'provider-error',
+      message: expect.stringMatching(/^plan-credit: /),
+    })
     // ...but the provider is now marked exhausted with the long plan-credit cooldown.
     const h = providerHealth.getHealth('anthropic')
     expect(h.state).toBe('exhausted')
@@ -207,7 +243,10 @@ describe('createPiCompactionBaker', () => {
       modelFailover: { priorityList: 'anthropic:claude-haiku-4-5', getActiveAccountId: () => 'a1' },
     })
 
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toMatchObject({
+      miss: 'provider-error',
+      message: expect.stringMatching(/^rate-limit: 429/),
+    })
     expect(providerHealth.getRecord('anthropic', 'a1')).toMatchObject({ kind: 'rate-limit' })
     expect(providerHealth.getRecord('anthropic')).toBeUndefined()
   })
@@ -227,7 +266,10 @@ describe('createPiCompactionBaker', () => {
       },
     })
 
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({
+      miss: 'internal-error',
+      message: 'Execution session capacity reservation was refused',
+    })
     expect(providerHealth.snapshotRecords()).toEqual([])
   })
 
@@ -390,7 +432,10 @@ describe('createPiCompactionBaker', () => {
       },
     })
 
-    await expect(bake([], signal)).resolves.toBeNull()
+    await expect(bake([], signal)).resolves.toMatchObject({
+      miss: 'failover-stopped',
+      message: expect.stringMatching(/^zai:glm-5-turbo/),
+    })
     expect(session.model.provider).toBe('openai-codex')
     expect(session.thinkingLevel).toBe('high')
     expect(commit).not.toHaveBeenCalled()
@@ -438,7 +483,10 @@ describe('createPiCompactionBaker', () => {
       },
     })
 
-    await expect(bake([], ctrl.signal)).resolves.toBeNull()
+    await expect(bake([], ctrl.signal)).resolves.toEqual({
+      miss: 'failover-stopped',
+      message: 'aborted after switching to zai:glm-5-turbo',
+    })
     expect(session.model.provider).toBe('openai-codex')
     expect(session.thinkingLevel).toBe('high')
     expect(commit).not.toHaveBeenCalled()
@@ -455,7 +503,7 @@ describe('createPiCompactionBaker', () => {
     })
     compact.mockRejectedValueOnce(new Error('connection reset by peer'))
     const bake = createPiCompactionBaker(fakeSession())
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'compact-error', message: 'connection reset by peer' })
     expect(providerHealth.getHealth('anthropic').state).toBe('available')
   })
 })
@@ -514,7 +562,7 @@ describe('createPiCompactionBaker context fit', () => {
     prepareCompaction.mockReturnValueOnce(undefined)
     const bake = createPiCompactionBaker(fakeSession({ model, settingsManager: { getCompactionSettings } }))
 
-    expect(await bake([], signal)).toBeNull()
+    expect(await bake([], signal)).toEqual({ miss: 'nothing-to-compact' })
     expect(getCompactionSettings).toHaveBeenCalledWith(model)
     const lastPrepare = prepareCompaction.mock.calls[prepareCompaction.mock.calls.length - 1] as unknown[]
     expect(lastPrepare[1]).toBe(ceilingSettings)
@@ -673,5 +721,26 @@ describe('createFitCompactionFallback', () => {
     compact.mockRejectedValue(new Error('boom'))
     const fallback = createFitCompactionFallback(fakeSession())
     expect(await fallback(fitEvent())).toBeUndefined()
+  })
+})
+
+describe('createPiCompactionPreflight', () => {
+  it('names why no bake could produce anything, before one starts', () => {
+    expect(createPiCompactionPreflight(fakeSession({ model: undefined }))([])).toEqual({ miss: 'no-model' })
+    prepareCompaction.mockReturnValueOnce(undefined)
+    expect(createPiCompactionPreflight(fakeSession())([])).toEqual({ miss: 'nothing-to-compact' })
+  })
+
+  it('lets a bake start when there is something to cut, using the session model settings', () => {
+    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const ceilingSettings = { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 }
+    const getCompactionSettings = mock((_model?: unknown) => ceilingSettings)
+    prepareCompaction.mockReturnValueOnce({ firstKeptEntryId: 'keep', messagesToSummarize: [], turnPrefixMessages: [] })
+    expect(
+      createPiCompactionPreflight(fakeSession({ model, settingsManager: { getCompactionSettings } }))([])
+    ).toBeUndefined()
+    expect(getCompactionSettings).toHaveBeenCalledWith(model)
+    const lastPrepare = prepareCompaction.mock.calls[prepareCompaction.mock.calls.length - 1] as unknown[]
+    expect(lastPrepare[1]).toBe(ceilingSettings)
   })
 })

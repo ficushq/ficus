@@ -9,7 +9,8 @@
  * the MCP call Claude Code is waiting on. One long-lived Claude Code query per pi session carries
  * the conversation, so Claude Code's own prompt caching applies. A worker restart resumes it by
  * Claude Code session id; a history Claude Code never saw (compaction, an edit, a restart mid-tool)
- * starts a fresh session seeded with the transcript.
+ * starts a fresh session seeded with the transcript. A compaction keeps the latest response, so it
+ * is recognised by the changed first message of pi's conversation.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -116,8 +117,24 @@ class InputQueue implements AsyncIterable<any> {
   }
 }
 
-/** The last assistant message this bridge produced, and how many later pi messages Claude Code has. */
-type Anchor = { responseId: string; consumedAfter: number }
+/**
+ * The last assistant message this bridge produced, how many later pi messages Claude Code has, and
+ * the first message of the pi conversation it was produced in (see {@link headOf}). Anchors saved
+ * before `head` existed have none, so they never match and their session is seeded once.
+ */
+type Anchor = { responseId: string; consumedAfter: number; head?: string }
+
+/**
+ * Identity of the first message of pi's conversation. A compaction keeps the latest assistant
+ * message but replaces everything before the kept tail with a new summary message, so a changed
+ * head means pi rewrote the history Claude Code holds. Role and timestamp only: persisted messages
+ * keep their timestamps, and comparing content would re-seed sessions whose request-time view of
+ * that message changes.
+ */
+function headOf(conversation: Message[]): string {
+  const first = conversation[0]
+  return first ? `${first.role}:${first.timestamp}` : ''
+}
 
 type Resumable = { claudeSessionId: string; anchor: Anchor }
 
@@ -129,6 +146,8 @@ class Bridge {
   turn: TurnTranslator | undefined
   /** Set when Claude Code and pi disagree about the conversation; the next turn starts over. */
   desynced = false
+  /** {@link headOf} the pi conversation the turn in flight was started from. */
+  head = ''
   /**
    * Claude Code turns that ended for pi but whose `result` has not arrived yet. pi can start the
    * next turn before it does, and that late `result` must not end the new turn.
@@ -217,7 +236,7 @@ class Bridge {
     this.pendingResults++
     this.interrupt()
     // pi keeps the aborted message in its history, and Claude Code keeps the interrupted turn.
-    this.anchor = { responseId: (turn.message.responseId ??= `cc-${randomUUID()}`), consumedAfter: 0 }
+    this.anchor = { responseId: (turn.message.responseId ??= `cc-${randomUUID()}`), consumedAfter: 0, head: this.head }
     this.onSession(this)
   }
 
@@ -347,6 +366,7 @@ class Bridge {
     this.anchor = {
       responseId: turn.message.responseId ?? (turn.message.responseId = `cc-${randomUUID()}`),
       consumedAfter: 0,
+      head: this.head,
     }
     this.turn = undefined
     this.onSession(this)
@@ -495,12 +515,14 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
           deps.schedule
         )
         bridges.set(key, bridge)
+        bridge.head = headOf(conversation)
         bridge.begin(turn)
         if (canResume) {
           bridge.anchor = { ...saved!.anchor, consumedAfter: saved!.anchor.consumedAfter + savedTail!.length }
           for (const message of savedTail!) bridge.send((message as Extract<Message, { role: 'user' }>).content)
         } else seed(bridge, conversation)
       } else {
+        bridge.head = headOf(conversation)
         bridge.begin(turn)
         bridge.anchor!.consumedAfter += tail!.length
         for (const message of tail!) if (message.role === 'toolResult') bridge.deliver(message)
@@ -547,6 +569,9 @@ function continuation(anchor: Anchor | undefined, conversation: Message[]): Mess
   if (index < 0) return undefined
   const assistant = conversation[index] as Extract<Message, { role: 'assistant' }>
   if (assistant.responseId !== anchor.responseId) return undefined
+  // A compaction keeps the latest assistant message but replaces the history before it: Claude
+  // Code's transcript is still the uncompacted one, so it must be seeded from pi's again.
+  if (anchor.head !== headOf(conversation)) return undefined
   const tail = conversation.slice(index + 1 + anchor.consumedAfter)
   if (!tail.length || tail.some((message) => message.role !== 'user' && message.role !== 'toolResult')) return undefined
   return tail

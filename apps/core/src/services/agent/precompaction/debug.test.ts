@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'bun:test'
-import { formatPrecompactionLogLine, formatPrecompactionSystemMessage, type PrecompactionLifecycleEvent } from './debug'
+import {
+  formatPrecompactionLogLine,
+  formatPrecompactionSystemMessage,
+  PRECOMPACTION_STUCK_MESSAGE,
+  type PrecompactionLifecycleEvent,
+} from './debug'
 
 const baseEvent = {
   contextTokens: 160_000,
@@ -17,7 +22,7 @@ describe('pre-compaction debug formatting', () => {
   })
 
   it('closes failed, cancelled and superseded starts without exposing provider error text', () => {
-    expect(formatPrecompactionSystemMessage({ kind: 'failed', ...baseEvent, elapsedMs: 1, error: 'timeout' })).toBe(
+    expect(formatPrecompactionSystemMessage({ kind: 'failed', ...baseEvent, elapsedMs: 1, reason: 'timeout' })).toBe(
       'Precompaction timed out'
     )
     expect(
@@ -25,6 +30,7 @@ describe('pre-compaction debug formatting', () => {
         kind: 'failed',
         ...baseEvent,
         elapsedMs: 1,
+        reason: 'provider-error',
         error: 'private provider details',
       })
     ).toBe('Precompaction failed')
@@ -69,9 +75,15 @@ describe('pre-compaction debug formatting', () => {
   })
 
   it('includes failure errors without requiring result metadata', () => {
-    const line = formatPrecompactionLogLine({ kind: 'failed', ...baseEvent, elapsedMs: 12, error: 'boom' })
+    const line = formatPrecompactionLogLine({
+      kind: 'failed',
+      ...baseEvent,
+      elapsedMs: 12,
+      reason: 'compact-error',
+      error: 'boom',
+    })
 
-    expect(line).toContain('Precompaction failed')
+    expect(line).toContain('Precompaction failed reason=compact-error')
     expect(line).toContain('elapsedMs=12')
     expect(line).toContain('error=boom')
     expect(line).not.toContain('tokensBefore=')
@@ -84,5 +96,51 @@ describe('pre-compaction debug formatting', () => {
     expect(formatPrecompactionLogLine({ kind: 'rejected', reason: 'model' })).toBe(
       'Precompaction rejected reason=model'
     )
+  })
+
+  it('logs every failure reason, and the message last', () => {
+    for (const reason of [
+      'aborted',
+      'internal-error',
+      'provider-error',
+      'failover-stopped',
+      'compact-error',
+      'timeout',
+      'thrown',
+      'empty-result',
+    ] as const) {
+      const line = formatPrecompactionLogLine({ kind: 'failed', ...baseEvent, elapsedMs: 3, reason, error: 'a b c' })
+      expect(line.startsWith(`Precompaction failed reason=${reason} contextTokens=160000`)).toBe(true)
+      expect(line.endsWith('elapsedMs=3 error=a b c')).toBe(true)
+    }
+  })
+
+  it('logs a rejected bake with its reason and stats, and surfaces only a started or stuck one', () => {
+    for (const reason of ['no-model', 'nothing-to-compact', 'no-auth'] as const) {
+      const preStart: PrecompactionLifecycleEvent = { kind: 'rejected', ...baseEvent, reason }
+      expect(formatPrecompactionLogLine(preStart)).toBe(
+        `Precompaction rejected reason=${reason} contextTokens=160000 contextWindow=200000 reserveTokens=16384 earlyMarginTokens=24576 earlyThreshold=159040`
+      )
+      expect(formatPrecompactionSystemMessage(preStart)).toBeUndefined()
+    }
+    const started: PrecompactionLifecycleEvent = {
+      kind: 'rejected',
+      ...baseEvent,
+      reason: 'no-auth',
+      elapsedMs: 4,
+      message: 'anthropic has no usable auth',
+    }
+    expect(formatPrecompactionLogLine(started)).toContain('elapsedMs=4 error=anthropic has no usable auth')
+    expect(formatPrecompactionSystemMessage(started)).toBe('Precompaction skipped')
+
+    const stuck: PrecompactionLifecycleEvent = {
+      kind: 'rejected',
+      ...baseEvent,
+      reason: 'nothing-to-compact',
+      aboveTrigger: true,
+    }
+    expect(formatPrecompactionLogLine(stuck)).toContain('reason=nothing-to-compact')
+    expect(formatPrecompactionLogLine(stuck)).toContain('aboveTrigger=true')
+    expect(formatPrecompactionSystemMessage(stuck)).toBe(PRECOMPACTION_STUCK_MESSAGE)
   })
 })

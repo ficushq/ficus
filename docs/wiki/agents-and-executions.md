@@ -524,6 +524,24 @@ background precompaction reads the same model-aware settings, so its early bake
 budget in `precompaction/context-fit.ts` is sized from pi's default reserve, not
 the raised one.
 
+An agent on the Claude Code bridge reports Claude Code's own context size as its
+usage, and Claude Code keeps its own transcript. A compaction keeps the latest
+response, so the bridge recognises it by the changed first message of pi's
+conversation (recorded in the bridge's resume anchor) and seeds a fresh Claude
+Code session from the compacted conversation. Without that, usage stayed above
+the ceiling after every compaction.
+
+Every `Precompaction failed` and `Precompaction rejected` log line names a
+reason: `no-model`, `nothing-to-compact` and `no-auth` are rejections (nothing
+was summarized); `aborted`, `internal-error`, `provider-error`,
+`failover-stopped`, `compact-error`, `timeout`, `thrown` and `empty-result` are
+failures, followed by the error message when there is one. A cheap check runs
+before a bake starts, so a bake that would find nothing to cut is logged as
+rejected without a "Precompaction started" message. After a rejection the
+controller does not try again until pi compacts again or the context grows by
+`keepRecentTokens`. If the context is above pi's trigger with nothing to cut,
+the chat shows one message saying so.
+
 `HOME_DIR` is set in
 [configuration.md](configuration.md#environment-variables-env).
 
