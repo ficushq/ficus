@@ -20,7 +20,7 @@ import { assignRole, createTestRole, createTestUser, cleanupTestRbac } from '../
 import { ensureAssistantConversationAgent } from './assistant-conversation-agent'
 import {
   forwardAssistantUpdates,
-  linkAssistantStartedTasks,
+  linkAssistantActedTasks,
   linkAssistantSummaries,
 } from './assistant-conversation-updates'
 import { readAssistantActivity } from './assistant-activity/read'
@@ -494,11 +494,11 @@ test('the reply of a turn that delegated is stamped with the tasks it started, a
       metadata: { executionId, streamGroupId: group, content: [{ type: 'text', text: 'I have asked' }] },
     })
     .returning()
-  await linkAssistantStartedTasks(f.agentId, executionId)
-  await linkAssistantStartedTasks(f.agentId, executionId)
+  await linkAssistantActedTasks(f.agentId, executionId)
+  await linkAssistantActedTasks(f.agentId, executionId)
   expect((await db.select().from(messages).where(eq(messages.id, reply!.id)))[0]!.metadata).toMatchObject({
     content: [{ type: 'text', text: 'I have asked' }],
-    assistantStartedTaskIds: [taskId],
+    assistantActedTaskIds: [taskId],
   })
   // A turn that delegated nothing stamps nothing.
   const quiet = randomUUID()
@@ -506,9 +506,9 @@ test('the reply of a turn that delegated is stamped with the tasks it started, a
     .insert(messages)
     .values({ agentId: f.agentId, role: 'assistant', content: 'Four.', metadata: { executionId: quiet } })
     .returning()
-  await linkAssistantStartedTasks(f.agentId, quiet)
+  await linkAssistantActedTasks(f.agentId, quiet)
   expect((await db.select().from(messages).where(eq(messages.id, plain!.id)))[0]!.metadata).not.toHaveProperty(
-    'assistantStartedTaskIds'
+    'assistantActedTaskIds'
   )
 
   // Later the Assistant summarizes the task's result; activity names both replies for the task.
@@ -550,4 +550,81 @@ test('the reply of a turn that delegated is stamped with the tasks it started, a
     },
   ])
   expect(early!.id).not.toBe(summary!.id)
+})
+
+test('a reply that continued, retried or cancelled a task names it too, and replies stamped under the old key still read', async () => {
+  const f = await fixture()
+  const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()]
+  const base = Date.now()
+  await db.insert(assistantTasks).values(
+    ids.map((id, index) => ({
+      id,
+      conversationId: f.conversation.id,
+      currentRequestId: randomUUID(),
+      kind: 'background' as const,
+      label: `Task ${index}`,
+      status: 'working' as const,
+      createdAt: new Date(base + index),
+    }))
+  )
+  const call = (toolName: string, taskId: string, isError = false) => ({
+    type: 'tool_use',
+    id: randomUUID(),
+    // These tools are given the task: it is in the call's arguments, whatever the result says.
+    toolCall: {
+      toolCallId: randomUUID(),
+      toolName,
+      args: JSON.stringify({ taskId, expectedRequestId: randomUUID(), request: 'Also check the reviews' }),
+      result: JSON.stringify({ content: [{ type: 'text', text: '{"delivered":true}' }] }),
+      isError,
+    },
+  })
+  const executionId = randomUUID()
+  await db.insert(messages).values({
+    agentId: f.agentId,
+    role: 'assistant',
+    content: '',
+    createdAt: new Date(base + 10),
+    metadata: {
+      executionId,
+      content: [
+        call('continue_task', ids[0]!),
+        call('retry_task', ids[1]!),
+        call('cancel_task', ids[2]!),
+        call('continue_task', ids[3]!, true),
+        call('list_tasks', ids[3]!),
+      ],
+    },
+  })
+  const [reply] = await db
+    .insert(messages)
+    .values({
+      agentId: f.agentId,
+      role: 'assistant',
+      content: 'I have passed that on.',
+      createdAt: new Date(base + 20),
+      metadata: { executionId },
+    })
+    .returning()
+  await linkAssistantActedTasks(f.agentId, executionId)
+  expect((await db.select().from(messages).where(eq(messages.id, reply!.id)))[0]!.metadata).toMatchObject({
+    assistantActedTaskIds: ids.slice(0, 3),
+  })
+  // The first reply that acted on a task is where it began, also when it was stamped before the rename.
+  const [legacy] = await db
+    .insert(messages)
+    .values({
+      agentId: f.agentId,
+      role: 'assistant',
+      content: 'I have asked a worker.',
+      createdAt: new Date(base + 5),
+      metadata: { assistantStartedTaskIds: [ids[0]] },
+    })
+    .returning()
+  const detail = await readAssistantActivity(f.user.id, f.conversation.id)
+  expect(detail!.taskMessages!.filter((message) => message.kind === 'started')).toMatchObject([
+    { taskId: ids[0], messageId: legacy!.id },
+    { taskId: ids[1], messageId: reply!.id },
+    { taskId: ids[2], messageId: reply!.id },
+  ])
 })
