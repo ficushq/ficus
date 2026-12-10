@@ -650,7 +650,7 @@ class ResumeStore {
     return join(this.stateDir(), 'sessions.json')
   }
 
-  private load(): Record<string, Resumable> {
+  private load(): Record<string, SavedResumable> {
     if (this.entries) return this.entries
     try {
       this.entries = JSON.parse(readFileSync(this.file(), 'utf8')) as Record<string, SavedResumable>
