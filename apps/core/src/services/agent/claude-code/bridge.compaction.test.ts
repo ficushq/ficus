@@ -5,7 +5,7 @@
  * compaction only helps if the bridge hands Claude Code the compacted conversation afterwards.
  */
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux'
@@ -31,6 +31,8 @@ const tokens = (chars: number) => Math.ceil(chars / 4)
 class ClaudeCodeSessions {
   readonly sizes = new Map<string, number>()
   readonly seeded: string[] = []
+  /** Whether each process ran a compaction summary, and whether the bridge closed it. */
+  readonly processes: { summary: boolean; closed: boolean }[] = []
   private count = 0
   private responses = 0
 
@@ -41,9 +43,12 @@ class ClaudeCodeSessions {
     const queue: any[] = []
     let wake: (() => void) | undefined
     let closed = false
+    const record = { summary: false, closed: false }
+    this.processes.push(record)
     void (async () => {
       for await (const message of prompt) {
         const text = message.message.content.map((part: any) => (part.type === 'text' ? part.text : '')).join('\n')
+        if (text.startsWith('<conversation>')) record.summary = true
         const size = this.sizes.get(sessionId)! + tokens(text.length)
         if (text.startsWith('This conversation continues from an earlier session')) this.seeded.push(sessionId)
         // A compaction summary is a separate one-off session; keep the summary small.
@@ -82,6 +87,7 @@ class ClaudeCodeSessions {
       async interrupt() {},
       close() {
         closed = true
+        record.closed = true
         wake?.()
       },
       async *[Symbol.asyncIterator]() {
@@ -114,9 +120,10 @@ function tempDir(prefix: string) {
 
 test('a 1M Claude Code session compacted at the 800k ceiling continues well below the early threshold', async () => {
   const claudeCode = new ClaudeCodeSessions()
+  const stateDir = tempDir('claude-code-compaction-')
   const stream = createClaudeCodeStream({
     executable: () => '/usr/local/bin/claude',
-    stateDir: () => tempDir('claude-code-compaction-'),
+    stateDir: () => stateDir,
     query: ({ prompt, options }) => claudeCode.process(options, prompt) as any,
     schedule: () => () => {},
   })
@@ -169,6 +176,15 @@ test('a 1M Claude Code session compacted at the 800k ceiling continues well belo
   expect(compactions).toBe(1)
   expect(usage.at(-1)!).toBeGreaterThan(CEILING)
 
+  // pi's summary call ran in its own Claude Code process, which is closed and never saved: only the
+  // agent's session can be resumed.
+  await Bun.sleep(0)
+  const summaries = claudeCode.processes.filter((process) => process.summary)
+  expect(summaries).toHaveLength(1)
+  expect(summaries[0]!.closed).toBe(true)
+  const savedKeys = () => Object.keys(JSON.parse(readFileSync(join(stateDir, 'sessions.json'), 'utf8')))
+  expect(savedKeys()).toEqual([session.sessionId])
+
   // The next response comes from a Claude Code session seeded with pi's compacted conversation.
   await turn(++n)
   const afterCompaction = usage.at(-1)!
@@ -182,4 +198,5 @@ test('a 1M Claude Code session compacted at the 800k ceiling continues well belo
   expect(compactions).toBe(1)
   expect(claudeCode.seeded).toHaveLength(1)
   expect(usage.at(-1)!).toBeLessThan(afterCompaction + 3 * 50_100)
+  expect(savedKeys()).toEqual([session.sessionId])
 })

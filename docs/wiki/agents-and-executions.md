@@ -531,6 +531,26 @@ conversation (recorded in the bridge's resume anchor) and seeds a fresh Claude
 Code session from the compacted conversation. Without that, usage stayed above
 the ceiling after every compaction.
 
+The bridge closes a Claude Code process after 10 minutes idle. The next turn
+resumes that Claude Code session by id when pi's conversation still continues
+it (the same check as after a worker restart, so a compaction in between still
+seeds a fresh session), instead of re-seeding from the transcript. A process
+that exited or was closed under a live turn is seeded again.
+
+The compaction summary itself, on a Claude Code account, is a separate call.
+pi sends every summary (compaction and branch summaries) with
+`cacheRetention: 'none'` and its own routing session id, a fresh uuid unless
+the caller passes one; agent turns never ask for that. The bridge treats such a
+call as one-off: it runs under its own key, whatever session id it carries, so
+it cannot touch the agent's session; its Claude Code process is closed once the
+call settles (answered, failed or aborted), and it is never saved to the
+bridge's `sessions.json`. Each entry there records when it was last saved, and
+an entry not saved for 30 days (Claude Code's default retention for its own
+session transcripts) is dropped when the file is loaded. Entries earlier
+versions wrote have no date, and summaries were saved under uuids that look
+like agent session ids, so an undated entry is dated on the first load and gets
+the full 30 days; a live agent session saves its entry again on its next turn.
+
 Every `Precompaction failed` and `Precompaction rejected` log line names a
 reason: `no-model`, `nothing-to-compact` and `no-auth` are rejections (nothing
 was summarized); `aborted`, `internal-error`, `provider-error`,

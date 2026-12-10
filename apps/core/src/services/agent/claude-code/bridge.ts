@@ -7,10 +7,13 @@
  * the pi turn ends with that tool call, Core runs it exactly as it runs any provider's tool calls
  * (sandbox routing, secret redaction, Ficus tools), and the next pi turn hands the result back to
  * the MCP call Claude Code is waiting on. One long-lived Claude Code query per pi session carries
- * the conversation, so Claude Code's own prompt caching applies. A worker restart resumes it by
- * Claude Code session id; a history Claude Code never saw (compaction, an edit, a restart mid-tool)
- * starts a fresh session seeded with the transcript. A compaction keeps the latest response, so it
- * is recognised by the changed first message of pi's conversation.
+ * the conversation, so Claude Code's own prompt caching applies. A worker restart or an idle close
+ * resumes it by Claude Code session id; a history Claude Code never saw (compaction, an edit, a
+ * restart mid-tool) starts a fresh session seeded with the transcript. A one-off call (a compaction
+ * or branch summary, which pi sends with `cacheRetention: 'none'`) runs in its own session that is
+ * closed and forgotten once it settles.
+ * A compaction keeps the latest response, so it is recognised by the changed first message of pi's
+ * conversation.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -52,8 +55,19 @@ const log = createLogger('claude-code')
 
 /** Claude Code stamps each MCP tools/call with the tool_use id it answers. */
 const TOOL_USE_ID_META = 'claudecode/toolUseId'
-/** Close an idle Claude Code process; the session resumes on the next turn. */
+/**
+ * Close an idle Claude Code process. The next turn resumes its session when pi's conversation still
+ * continues it, and seeds a fresh one from the transcript when it does not.
+ */
 const IDLE_CLOSE_MS = 10 * 60_000
+/** The key of a one-off call's session; such a session is never continued or resumed. */
+const ONE_OFF_PREFIX = 'unsessioned-'
+/**
+ * A resume point not saved for this long is dropped. Claude Code deletes its own session transcripts
+ * after 30 days by default, so an older one could not be resumed anyway. This also clears the
+ * summary sessions earlier versions saved, which are keyed like agent sessions.
+ */
+const RESUME_TTL_MS = 30 * 24 * 60 * 60_000
 /** Agent tools (a long build, a human answer) can run far past Claude Code's MCP default. */
 const MCP_TOOL_TIMEOUT_MS = String(24 * 60 * 60_000)
 
@@ -137,6 +151,8 @@ function headOf(conversation: Message[]): string {
 }
 
 type Resumable = { claudeSessionId: string; anchor: Anchor }
+/** A saved resume point; `savedAt` is missing on entries written before it existed. */
+type SavedResumable = Resumable & { savedAt?: number }
 
 class Bridge {
   readonly input = new InputQueue()
@@ -154,6 +170,8 @@ class Bridge {
    */
   private pendingResults = 0
   closed = false
+  /** Closed for sitting idle between turns, with nothing in flight: its session can be resumed. */
+  closedIdle = false
   /** The `claude` this session runs, named in failures the user must fix. */
   readonly executable: string | undefined
   private readonly waiting = new Map<string, (result: CallToolResult) => void>()
@@ -275,7 +293,9 @@ class Bridge {
     if (this.busy()) return
     this.cancelIdle = this.schedule(() => {
       this.cancelIdle = undefined
-      if (!this.busy()) this.close()
+      if (this.busy() || this.closed) return
+      this.closedIdle = true
+      this.close()
     }, IDLE_CLOSE_MS)
   }
 
@@ -394,6 +414,8 @@ export interface ClaudeCodeBridgeDeps {
   stateDir?: () => string
   /** Schedules idle closes; tests pass their own clock. */
   schedule?: Schedule
+  /** The clock resume points are dated by. */
+  now?: () => number
 }
 
 /** The pi stream function for the `claude-code` provider. */
@@ -402,7 +424,7 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
   const executable = deps.executable ?? (() => claudeCodeExecutable())
   const stateDir = deps.stateDir ?? (() => join(getHomeDir(), 'claude-code'))
   const bridges = new Map<string, Bridge>()
-  const resumable = new ResumeStore(stateDir)
+  const resumable = new ResumeStore(stateDir, deps.now)
 
   return function streamClaudeCode(
     model: Model<Api>,
@@ -417,7 +439,14 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         turn.fail('error', 'Claude Code is not installed')
         return stream
       }
-      const key = options?.sessionId ?? `unsessioned-${randomUUID()}`
+      // pi asks for no prompt caching only on its summary calls (compaction and branch summaries),
+      // and gives each its own routing session id, a fresh uuid unless the caller passed one. A
+      // one-off call gets its own key whatever that id is, so it can never touch an agent's session.
+      const oneOff = !options?.sessionId || options.cacheRetention === 'none'
+      const key = oneOff ? `${ONE_OFF_PREFIX}${randomUUID()}` : options!.sessionId!
+      // Nothing can continue a one-off session (a compaction summary): its key is never reused, so
+      // close its process and forget it once its single turn settles, however it ends.
+      if (oneOff) void stream.result().then(() => forget(key))
       const conversation = context.messages.filter((message) => message.role !== 'system') as Message[]
       const tools = getCurrentTools(context.messages)
       // Hashed with the tool-name note: the prompt Claude Code actually runs with.
@@ -452,6 +481,16 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         turn.fail('error', CLAUDE_CODE_SIDE_REQUEST)
         return stream
       }
+      if (bridge?.closed && bridge.closedIdle && !bridge.desynced) {
+        // Closed for sitting idle: Claude Code's session still ends at this bridge's last response.
+        // The fresh process below resumes it when pi's conversation continues it (the same check as
+        // a worker restart) and seeds a new session when it does not (a compaction, an edit).
+        if (bridge.claudeSessionId && bridge.anchor)
+          resumable.set(key, { claudeSessionId: bridge.claudeSessionId, anchor: bridge.anchor })
+        bridges.delete(key)
+        bridge = undefined
+      }
+      // A process that exited or was closed under a turn may hold half of that turn: seeded again.
       const tail = bridge && !bridge.closed && !bridge.desynced ? continuation(bridge.anchor, conversation) : undefined
       // A changed prompt, model, or tool set needs a new Claude Code process, resumed from this one.
       // Mid tool call the running process keeps going; the change applies from the next user turn.
@@ -493,7 +532,7 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
         persistSession: true,
       }
       const onSession = (live: Bridge) => {
-        if (live.claudeSessionId && live.anchor)
+        if (live.claudeSessionId && live.anchor && !oneOff)
           resumable.set(live.key, { claudeSessionId: live.claudeSessionId, anchor: live.anchor })
       }
 
@@ -535,6 +574,12 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
       turn.fail('error', error instanceof Error ? error.message : String(error))
     }
     return stream
+  }
+
+  function forget(key: string) {
+    bridges.get(key)?.close()
+    bridges.delete(key)
+    resumable.delete(key)
   }
 }
 
@@ -595,21 +640,39 @@ function workDir(stateDir: string) {
 
 /** Where each pi session's Claude Code session can resume from, across worker restarts. */
 class ResumeStore {
-  private entries: Record<string, Resumable> | undefined
-  constructor(private readonly stateDir: () => string) {}
+  private entries: Record<string, SavedResumable> | undefined
+  constructor(
+    private readonly stateDir: () => string,
+    private readonly now: () => number = Date.now
+  ) {}
 
   private file() {
     return join(this.stateDir(), 'sessions.json')
   }
 
-  private load(): Record<string, Resumable> {
+  private load(): Record<string, SavedResumable> {
     if (this.entries) return this.entries
     try {
-      this.entries = JSON.parse(readFileSync(this.file(), 'utf8')) as Record<string, Resumable>
+      this.entries = JSON.parse(readFileSync(this.file(), 'utf8')) as Record<string, SavedResumable>
     } catch {
       this.entries = {}
     }
-    return this.entries
+    // Earlier versions saved every summary's one-off session too, under a fresh uuid that looks
+    // like a pi session id, and saved no time. An undated entry is dated now, so it gets the full
+    // grace period: a live agent session saves it again on its next turn, a summary's never does.
+    const now = this.now()
+    let changed = false
+    for (const [key, entry] of Object.entries(this.entries!)) {
+      if (entry.savedAt === undefined) {
+        entry.savedAt = now
+        changed = true
+      } else if (now - entry.savedAt > RESUME_TTL_MS) {
+        delete this.entries![key]
+        changed = true
+      }
+    }
+    if (changed) this.save()
+    return this.entries!
   }
 
   get(key: string) {
@@ -617,7 +680,7 @@ class ResumeStore {
   }
 
   set(key: string, value: Resumable) {
-    this.load()[key] = value
+    this.load()[key] = { ...value, savedAt: this.now() }
     this.save()
   }
 
