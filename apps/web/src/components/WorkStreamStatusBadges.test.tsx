@@ -6,7 +6,7 @@ import {
 } from '../../../../packages/shared/src/test-fixtures/work-stream-presentation'
 import { MemoryRouter } from 'react-router'
 import { HeldUpdatesLink, WorkStreamStatusBadges } from './WorkStreamStatusBadges'
-import { getWsDisplayState, WS_STATUS_BADGE_COLORS } from '../lib/workStreamStatusPresentation'
+import { getWsDisplayState, workStreamStatusLabel, WS_STATUS_BADGE_COLORS } from '../lib/workStreamStatusPresentation'
 import { webStatus } from '../lib/statusPresentation'
 import { compileUtilities } from '../test/tailwind'
 
@@ -177,16 +177,30 @@ test('a parked stream with work to do shows its place in line and the updates wa
   expect(html).not.toContain('Parked')
 })
 
-test('a parked stream waiting on someone keeps its wait and is marked as holding no capacity', () => {
+test('a parked stream waiting on someone shows only its wait, with no parked badge', () => {
   const capacity = { state: 'waiting_on_someone' as const, since: null, pendingCount: 0, started: true }
+  const question = [{ id: 'w', type: 'question' as const }]
   const html = renderToStaticMarkup(
-    <WorkStreamStatusBadges
-      workStream={{ status: 'queued', openWaits: [{ id: 'w', type: 'question' as const }], capacity }}
-    />
+    <WorkStreamStatusBadges workStream={{ status: 'queued', openWaits: question, capacity }} />
   )
-  expect(html).toContain('Holds no capacity')
-  expect(html).not.toContain('>Parked<')
+  expect(html).toContain(workStreamStatusLabel({ status: 'queued', openWaits: question }))
+  expect(html).not.toContain('Parked')
+  expect(html).not.toContain('Holds no capacity')
   expect(html).not.toContain('Waiting for capacity')
+  // Without the primary badge there is nothing left to show.
+  expect(
+    renderToStaticMarkup(
+      <WorkStreamStatusBadges
+        workStream={{ status: 'queued', openWaits: question, capacity }}
+        showPrimary={false}
+        showQueuedReview={false}
+      />
+    )
+  ).toBe('')
+  // The same stream without the capacity field, as an older server sends it, keeps Parked.
+  expect(
+    renderToStaticMarkup(<WorkStreamStatusBadges workStream={{ status: 'queued', openWaits: question }} />)
+  ).toContain('Parked')
 })
 
 test('the held count links to the held-messages list in the chat of the agent it is held for', () => {
