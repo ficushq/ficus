@@ -12,7 +12,7 @@ import {
   readPullRequest,
   type LivePullRequest,
   type MergeFacts,
-} from './pr-merge'
+} from './pr-delivery'
 
 type AnyMock = ReturnType<typeof mock>
 const REPO = 'acme/app'

@@ -27,7 +27,7 @@ import {
   parseHead,
   readPullRequest,
   type MergeFacts,
-} from './pr-merge'
+} from './pr-delivery'
 
 /** One shared, never-merged branch per repository; each PR or issue gets a `<number>/` folder. */
 export const ASSET_BRANCH = 'ficus/pr-assets'
