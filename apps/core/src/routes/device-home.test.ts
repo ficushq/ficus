@@ -6,6 +6,7 @@ import { activityRouter } from './activity'
 import { createDeviceHomeRouter } from './device-home'
 import { publicUrlRouter } from './public-url'
 import { voiceRouter } from './voice'
+import { workflowsRouter } from './workflows'
 import { workStreamsRouter } from './work-streams'
 import { identityMiddleware } from '../middleware/identity'
 import { db } from '../db'
@@ -19,6 +20,7 @@ app.route('/api/actions', actionsRouter)
 app.route('/api/workstreams', workStreamsRouter)
 app.route('/api/voice', voiceRouter)
 app.route('/api/public-url', publicUrlRouter)
+app.route('/api/workflows', workflowsRouter)
 app.route(
   '/api/device',
   createDeviceHomeRouter((path, headers) => app.request(path, { headers }))
@@ -104,5 +106,68 @@ describe('GET /api/device/home', () => {
   test('refuses a malformed query', async () => {
     for (const query of ['finishedAfter=yesterday', 'finishedLimit=0', 'finishedLimit=99', 'parts=streams', 'parts='])
       expect((await get(`/api/device/home?${query}`)).status).toBe(400)
+  })
+})
+
+describe('GET /api/device/home briefs', () => {
+  // The parts come from the routes that own them, so a stand-in for those routes shows the composition.
+  const WS = '11111111-1111-4111-8111-111111111111'
+  function standIn(pending: unknown[], briefStatus = 200) {
+    const asked: string[] = []
+    const stub = new Hono()
+    stub.use('*', identityMiddleware)
+    stub.route(
+      '/api/device',
+      createDeviceHomeRouter((path) => {
+        asked.push(path)
+        if (path === '/api/actions/pending') return Response.json(pending)
+        if (path.includes('/brief?wait='))
+          return briefStatus === 200
+            ? Response.json({ version: 3, path })
+            : Response.json({ error: 'no' }, { status: briefStatus })
+        return Response.json({})
+      })
+    )
+    return { asked, get: (path: string) => stub.request(path, { headers: authHeaders(admin.token) }) }
+  }
+  const review = (wait: string, workStreamId = WS) => ({
+    id: `workstream-review:${workStreamId}:${wait}`,
+    data: { workStreamId, waitId: wait },
+  })
+
+  test('carries the review brief of each pending action that names a wait, keyed by stream and wait', async () => {
+    const { asked, get } = standIn([
+      review('w1'),
+      { id: 'agent-question:q1', data: { questionId: 'q1' } },
+      review('w 2'),
+    ])
+    const body = (await (await get('/api/device/home?parts=pending,briefs')).json()) as {
+      briefs: Record<string, { path: string }>
+    }
+    expect(Object.keys(body.briefs)).toEqual([`${WS}:w1`, `${WS}:w 2`])
+    expect(body.briefs[`${WS}:w 2`]!.path).toBe(`/api/workflows/runs/${WS}/brief?wait=w%202`)
+    expect(asked.filter((path) => path.includes('/brief')).length).toBe(2)
+  })
+
+  test('reads the pending list for briefs even when that list was not asked for, and leaves it out', async () => {
+    const { asked, get } = standIn([review('w1')])
+    const body = (await (await get('/api/device/home?parts=briefs')).json()) as Record<string, unknown>
+    expect(Object.keys(body)).toEqual(['briefs'])
+    expect(asked).toContain('/api/actions/pending')
+  })
+
+  test('carries no more than eight, and leaves out one its route refuses', async () => {
+    const many = standIn(Array.from({ length: 12 }, (_, index) => review(`w${index}`)))
+    const body = (await (await many.get('/api/device/home?parts=briefs')).json()) as { briefs: Record<string, unknown> }
+    expect(Object.keys(body.briefs).length).toBe(8)
+    const refused = standIn([review('w1')], 403)
+    expect(((await (await refused.get('/api/device/home?parts=briefs')).json()) as { briefs: unknown }).briefs).toEqual(
+      {}
+    )
+  })
+
+  test('comes with everything by default', async () => {
+    const body = (await (await get('/api/device/home')).json()) as Record<string, unknown>
+    expect(body.briefs).toEqual({})
   })
 })
