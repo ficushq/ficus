@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Link } from 'react-router'
 import {
   TIME_WORKED_DEFINITION,
@@ -20,7 +20,16 @@ import { DELIVERY_CI_LABELS } from './squads/squadActivityView'
 /** Pull request chips shown before the rest collapse into "+N". */
 const KEY_FACTS_MAX_PULL_REQUESTS = 3
 
-const ICON = 'h-3.5 w-3.5 shrink-0'
+const ICON = 'block h-3.5 w-3.5'
+
+/** A small decorative icon set into the text line, so the line wraps as ordinary text. */
+function FactIcon({ children }: { children: ReactNode }) {
+  return (
+    <span aria-hidden="true" className="mr-1 inline-block align-[-0.2em]">
+      {children}
+    </span>
+  )
+}
 
 /**
  * A pull request chip's parts, read with dots between them: "PR #12 · open · CI passing",
@@ -51,39 +60,39 @@ function PullRequestChip({ fact }: { fact: WorkStreamPullRequestFact }) {
   const title = `${pullRequest.repository}#${pullRequest.number} (${fact.state})`
   const content = (
     <>
-      <span aria-hidden="true" className="inline-flex">
+      <FactIcon>
         <PullRequestIcon className={ICON} />
-      </span>
-      <span>
-        {pullRequestFactParts(fact).map((part, index) => (
-          <span
-            key={part}
-            className={clsx(
-              fact.ci === 'failing' &&
-                part === DELIVERY_CI_LABELS.failing &&
-                'text-status-danger-600 dark:text-status-danger-400'
-            )}
-          >
-            {index > 0 && ' · '}
-            {part}
-          </span>
-        ))}
-      </span>
+      </FactIcon>
+      {pullRequestFactParts(fact).map((part, index) => (
+        <span
+          key={part}
+          className={clsx(
+            fact.ci === 'failing' &&
+              part === DELIVERY_CI_LABELS.failing &&
+              'text-status-danger-600 dark:text-status-danger-400'
+          )}
+        >
+          {index > 0 && ' · '}
+          {part}
+        </span>
+      ))}
     </>
   )
+  // Each chip wraps as one unit; the line breaks between chips, never inside one.
+  const className = 'whitespace-nowrap [&:not(:last-child)]:mr-3'
   return pullRequest.url ? (
     <a
       href={pullRequest.url}
       target="_blank"
       rel="noopener noreferrer"
       title={`Open ${title} in a new tab`}
-      className="inline-flex items-center gap-1 text-accent-light hover:text-link-hover hover:underline"
+      className={clsx(className, 'text-accent-light hover:text-link-hover hover:underline')}
       data-key-fact-pull-request={pullRequest.number}
     >
       {content}
     </a>
   ) : (
-    <span title={title} className="inline-flex items-center gap-1" data-key-fact-pull-request={pullRequest.number}>
+    <span title={title} className={className} data-key-fact-pull-request={pullRequest.number}>
       {content}
     </span>
   )
@@ -119,45 +128,49 @@ export function WorkStreamKeyFacts({
   const priority = workStreamPriorityFact(workStream)
 
   return (
+    // Plain inline flow rather than flex, so a long line wraps between facts like a sentence and
+    // the dot separators never sit alone on a line of their own.
     <ul
       aria-label="Key facts"
       data-testid="work-stream-key-facts"
-      className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted [&>li+li]:before:mr-2 [&>li+li]:before:text-muted [&>li+li]:before:content-['·']"
+      className="min-w-0 text-xs leading-5 text-muted [&>li]:inline [&>li+li]:before:mx-1.5 [&>li+li]:before:content-['·']"
     >
-      <li className="inline-flex min-w-0 items-center" data-key-fact="squad">
-        <span className="inline-flex min-w-0 items-center gap-1">
-          <span aria-hidden="true" className="inline-flex">
-            <SquadIcon className={ICON} />
-          </span>
-          {squad ? (
-            <Link
-              to={squadHref}
-              onClick={onNavigate}
-              title={`Open squad ${squad.name}`}
-              className="truncate text-accent-light hover:text-link-hover hover:underline"
-            >
-              {squad.name}
-            </Link>
-          ) : (
-            <span className="italic">Unknown squad</span>
-          )}
-        </span>
+      <li data-key-fact="squad">
+        <FactIcon>
+          <SquadIcon className={ICON} />
+        </FactIcon>
+        {squad ? (
+          <Link
+            to={squadHref}
+            onClick={onNavigate}
+            title={`Open squad ${squad.name}`}
+            className="wrap-break-word text-accent-light hover:text-link-hover hover:underline"
+          >
+            {squad.name}
+          </Link>
+        ) : (
+          <span className="italic">Unknown squad</span>
+        )}
       </li>
-      <li className="inline-flex items-center" data-key-fact="time-worked">
-        <span className="inline-flex items-center gap-1 tabular-nums" title={TIME_WORKED_DEFINITION}>
-          <ClockIcon className={ICON} />
+      <li data-key-fact="time-worked">
+        <span className="whitespace-nowrap tabular-nums" title={TIME_WORKED_DEFINITION}>
+          <FactIcon>
+            <ClockIcon className={ICON} />
+          </FactIcon>
           {formatWorkStreamDuration(elapsed)} worked
         </span>
       </li>
       {personWait && (
-        <li className="inline-flex items-center" data-key-fact="person-wait">
+        <li data-key-fact="person-wait">
           <span
             className={clsx(
-              'inline-flex items-center gap-1 tabular-nums',
+              'whitespace-nowrap tabular-nums',
               personWait.you && 'font-medium text-status-attention-600 dark:text-status-attention-400'
             )}
           >
-            <HourglassIcon className={ICON} />
+            <FactIcon>
+              <HourglassIcon className={ICON} />
+            </FactIcon>
             {personWait.label}{' '}
             <time dateTime={personWait.since.toISOString()} title={`Since ${personWait.since.toLocaleString()}`}>
               {formatWaitedDuration(now - personWait.since.getTime())}
@@ -166,29 +179,29 @@ export function WorkStreamKeyFacts({
         </li>
       )}
       {pullRequests.length > 0 && (
-        <li className="inline-flex min-w-0 items-center" data-key-fact="pull-requests">
-          <span className="inline-flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-            {shownPullRequests.map((fact) => (
-              <PullRequestChip key={fact.pullRequest.key} fact={fact} />
-            ))}
-            {hiddenPullRequests > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowAllPullRequests(true)}
-                aria-label={`Show ${hiddenPullRequests} more pull ${hiddenPullRequests === 1 ? 'request' : 'requests'}`}
-                title={`Show ${hiddenPullRequests} more pull ${hiddenPullRequests === 1 ? 'request' : 'requests'}`}
-                className="rounded px-1 text-accent-light hover:text-link-hover hover:underline"
-              >
-                +{hiddenPullRequests}
-              </button>
-            )}
-          </span>
+        <li data-key-fact="pull-requests">
+          {shownPullRequests.map((fact) => (
+            <PullRequestChip key={fact.pullRequest.key} fact={fact} />
+          ))}
+          {hiddenPullRequests > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAllPullRequests(true)}
+              aria-label={`Show ${hiddenPullRequests} more pull ${hiddenPullRequests === 1 ? 'request' : 'requests'}`}
+              title={`Show ${hiddenPullRequests} more pull ${hiddenPullRequests === 1 ? 'request' : 'requests'}`}
+              className="text-accent-light hover:text-link-hover hover:underline"
+            >
+              +{hiddenPullRequests}
+            </button>
+          )}
         </li>
       )}
       {priority && (
-        <li className="inline-flex items-center" data-key-fact="priority">
-          <span className="inline-flex items-center gap-1" title="Priority">
-            <FlagIcon className={ICON} />
+        <li data-key-fact="priority">
+          <span title="Priority">
+            <FactIcon>
+              <FlagIcon className={ICON} />
+            </FactIcon>
             {priority}
           </span>
         </li>
