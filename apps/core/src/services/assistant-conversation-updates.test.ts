@@ -471,7 +471,12 @@ test('the reply of a turn that delegated is stamped with the tasks it started, a
       executionId,
       streamGroupId: group,
       content: [
-        call('delegate_task', JSON.stringify({ id: randomUUID(), taskId })),
+        // As the runner records it (seen on a live turn): the tool's whole return value, with the
+        // receipt as the JSON text of its first content block.
+        call(
+          'delegate_task',
+          JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ id: taskId, taskId, delivered: true }) }] })
+        ),
         // Not this conversation's task, a failed call, and another tool: none of these is a started task.
         call('delegate_task', JSON.stringify({ id: randomUUID(), taskId: foreignTaskId })),
         call('delegate_task', 'Assistant request failed', true),
