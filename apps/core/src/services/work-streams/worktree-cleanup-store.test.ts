@@ -205,7 +205,7 @@ test('repository provisioning cannot recreate a registered resource or replace i
   ).resolves.toBeUndefined()
 })
 
-test('exceptional blockers notify the owner once without exposing raw runtime errors', async () => {
+test('persistent blockers notify the owner once without exposing raw runtime errors', async () => {
   const { processWorktreeCleanup } = await import('./worktree-cleanup-reconciler')
   const { inbox } = await import('../../db')
   await db.update(workStreams).set({ ownerAgentId: agentId }).where(eq(workStreams.id, streamId))
@@ -215,12 +215,23 @@ test('exceptional blockers notify the owner once without exposing raw runtime er
       throw Error('private remote credential output')
     },
   }
+  const messages = () => db.select().from(inbox).where(eq(inbox.recipientId, agentId))
+  // Unavailable verification usually clears on retry, so a fresh hold stays quiet and starts its clock.
+  await processWorktreeCleanup(streamId, dependencies)
+  expect(await messages()).toHaveLength(0)
+  const [held] = await db.select().from(worktreeCleanupJobs).where(eq(worktreeCleanupJobs.workStreamId, streamId))
+  expect(held!.holdClocks?.transientSince).toBeString()
+  // A day later the same hold is persistent: one notice, however many retries follow.
+  await db
+    .update(worktreeCleanupJobs)
+    .set({ holdClocks: { transientSince: new Date(Date.now() - 25 * 3_600_000).toISOString() } })
+    .where(eq(worktreeCleanupJobs.workStreamId, streamId))
   await processWorktreeCleanup(streamId, dependencies)
   await processWorktreeCleanup(streamId, dependencies)
-  const messages = await db.select().from(inbox).where(eq(inbox.recipientId, agentId))
-  expect(messages).toHaveLength(1)
-  expect(messages[0].content).toContain('No removal was dispatched')
-  expect(messages[0].content).not.toContain('credential')
+  expect(await messages()).toHaveLength(1)
+  const [message] = await messages()
+  expect(message!.content).toContain('No removal was dispatched')
+  expect(message!.content).not.toContain('credential')
 })
 
 test('attached evidence and historical missing ownership both fail closed', async () => {

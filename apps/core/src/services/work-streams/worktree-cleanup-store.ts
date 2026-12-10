@@ -21,6 +21,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import type { WorktreeOwnership } from './repository-setup'
 import type { WorktreeEvidence, WorktreeRemovalInput } from './worktree-cleanup-runtime'
+import { CLEANUP_REASON } from './worktree-cleanup-reasons'
 
 export function cleanupDeliveryBinding(metadata: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -42,6 +43,54 @@ export function referencesOwnedWorktree(metadata: Record<string, unknown>, owner
       (key === 'worktree' && ownership.worktree.startsWith(`${resolved}/`))
     )
   })
+}
+
+function flowRunUnsettled(state: (typeof workStreamFlowRuns.$inferSelect)['state']): boolean {
+  return state.attempts.some((attempt) => attempt.status === 'running') || Boolean(state.pendingStarts?.length)
+}
+
+export interface CleanupHolder {
+  id: string
+  title: string
+  status: string
+}
+
+/** The dependents holding a delivered worktree, read the way claimWorktreeCleanup checks them:
+ * the live ones, and the done ones whose flow attempts or pending starts have not settled. */
+export async function dependentCleanupHolders(
+  id: string,
+  squadId: string
+): Promise<{ live: CleanupHolder[]; unsettled: CleanupHolder[] }> {
+  const dependents = (
+    await db
+      .select({
+        id: workStreams.id,
+        title: workStreams.title,
+        status: workStreams.status,
+        dependsOn: workStreams.dependsOn,
+      })
+      .from(workStreams)
+      .where(eq(workStreams.squadId, squadId))
+  )
+    .filter((other) => other.id !== id && (other.dependsOn ?? []).includes(id))
+    .map((other) => ({ id: other.id, title: other.title, status: other.status }))
+  const done = dependents.filter((other) => other.status === 'done')
+  const runs = done.length
+    ? await db
+        .select({ workStreamId: workStreamFlowRuns.workStreamId, state: workStreamFlowRuns.state })
+        .from(workStreamFlowRuns)
+        .where(
+          inArray(
+            workStreamFlowRuns.workStreamId,
+            done.map((other) => other.id)
+          )
+        )
+    : []
+  const unsettled = new Set(runs.filter((run) => flowRunUnsettled(run.state)).map((run) => run.workStreamId))
+  return {
+    live: dependents.filter((other) => !['done', 'canceled'].includes(other.status)),
+    unsettled: done.filter((other) => unsettled.has(other.id)),
+  }
 }
 
 /** Only this transaction grants destructive dispatch. Shared squad locking protects
@@ -88,7 +137,7 @@ export async function claimWorktreeCleanup(
       (stream.files.length && !isDeepStrictEqual(stream.files, verified.evidence?.files)) ||
       (!stream.files.length && verified.evidence)
     )
-      return defer('Attached evidence identity is unresolved or changed; cleanup will retry')
+      return defer(CLEANUP_REASON.evidenceIdentity)
     const [registered] = await tx.select().from(workStreamWorktrees).where(eq(workStreamWorktrees.workStreamId, id))
     if (!registered) return defer('No platform-created worktree ownership record', 'skipped')
     if (
@@ -118,7 +167,7 @@ export async function claimWorktreeCleanup(
     // The squad lifecycle lock keeps these statuses/attempts stable through claim.
     const dependents = otherStreams.filter((other) => other.id !== id && (other.dependsOn ?? []).includes(id))
     if (dependents.some((other) => !['done', 'canceled'].includes(other.status)))
-      return defer('Another live work stream depends on this worktree; cleanup will retry')
+      return defer(CLEANUP_REASON.liveDependent)
     // Cancel stops a stream's executions but leaves its flow attempts as they were, so a canceled
     // dependent's "running" attempt never settles. Its executions stay fenced below, and reopening it
     // makes it nonterminal, which the check above already defers on; only done dependents' flows count.
@@ -133,20 +182,14 @@ export async function claimWorktreeCleanup(
             delivered.map((other) => other.id)
           )
         )
-      if (
-        runs.some(
-          ({ state }) => state.attempts.some((attempt) => attempt.status === 'running') || state.pendingStarts?.length
-        )
-      )
-        return defer('Dependent flow attempts have not settled; cleanup will retry')
+      if (runs.some(({ state }) => flowRunUnsettled(state))) return defer(CLEANUP_REASON.dependentFlows)
     }
     for (const other of otherStreams) {
       if (other.id === id) continue
       const raw = worktreeAttachmentPaths(other.metadata as Record<string, unknown>)
       if (!Object.keys(raw).length) continue
       const observed = verified.attachments?.find((entry) => entry.id === other.id)
-      if (!observed || !isDeepStrictEqual(observed.raw, raw))
-        return defer('Registered attachment identities are unresolved or changed; cleanup will retry')
+      if (!observed || !isDeepStrictEqual(observed.raw, raw)) return defer(CLEANUP_REASON.attachmentIdentities)
       if (referencesOwnedWorktree({ git: observed.canonical }, registered.ownership))
         return defer('Another work stream is attached through a canonical worktree alias')
     }
@@ -186,7 +229,7 @@ export async function claimWorktreeCleanup(
         )
       )
       .limit(1)
-    if (active.length) return defer('Associated executions have not settled; cleanup will retry')
+    if (active.length) return defer(CLEANUP_REASON.associatedExecutions)
     const input: WorktreeRemovalInput = {
       ownership: registered.ownership,
       head: verified.head,
@@ -197,7 +240,7 @@ export async function claimWorktreeCleanup(
       .update(worktreeCleanupJobs)
       .set({
         status: 'removing',
-        reason: 'Removal claimed; this worktree cannot be reused until terminal proof',
+        reason: CLEANUP_REASON.removalClaimed,
         operationId: input.operationId,
         removalInput: input,
         attempts: job.attempts + 1,
@@ -448,6 +491,7 @@ export async function enqueueWorktreeCleanup(
         deliveredHead: deliveredHead ?? null,
         deliveryMetadata: cleanupDeliveryBinding(metadata),
         attempts: 0,
+        holdClocks: null,
         nextAttemptAt: new Date(),
         updatedAt: new Date(),
         removalInput: null,

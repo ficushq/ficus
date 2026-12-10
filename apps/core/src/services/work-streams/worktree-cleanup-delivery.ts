@@ -6,6 +6,7 @@ import {
 } from '@ficus/shared'
 import type { CodeHostingRegistry, RecoveryTarget } from '../integrations/code-hosting/registry'
 import { codeHostFromRemote, type RepositoryExec } from './repository-setup'
+import { codeHostDidNotAnswer } from './worktree-cleanup-reasons'
 
 export class WorktreeDeliveryUnprovenError extends Error {}
 
@@ -83,7 +84,7 @@ export async function verifyWorktreeCleanupDelivery(
     try {
       return await call()
     } catch (error) {
-      return refuse(`${what} could not be read: the code host did not answer (${unavailableReason(error)})`)
+      return refuse(codeHostDidNotAnswer(what, unavailableReason(error)))
     }
   }
   let target: RecoveryTarget

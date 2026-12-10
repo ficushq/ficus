@@ -1,0 +1,1 @@
+ALTER TABLE "worktree_cleanup_jobs" ADD COLUMN "hold_clocks" jsonb;

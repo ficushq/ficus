@@ -1443,6 +1443,9 @@ export const worktreeCleanupJobs = pgTable(
     reason: text('reason'),
     attempts: integer('attempts').notNull().default(0),
     nextAttemptAt: timestamp('next_attempt_at').notNull().defaultNow(),
+    // When the current holds began; only the owner notice reads it (nextCleanupHoldClocks).
+    holdClocks:
+      jsonb('hold_clocks').$type<import('../services/work-streams/worktree-cleanup-notice').CleanupHoldClocks>(),
     deliveredHead: text('delivered_head'),
     deliveryMetadata: jsonb('delivery_metadata').$type<Record<string, unknown>>(),
     operationId: uuid('operation_id'),

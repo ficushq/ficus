@@ -789,6 +789,39 @@ decisions; a fresh delivered transition captures fresh proof and re-arms the int
 Retention changes also invalidate stale reconciliation snapshots. No reclaimed-byte estimate is reported,
 because hardlinked dependencies can make summed sizes misleading.
 
+The owner (or the squad manager when the stream has none) gets a "Worktree cleanup
+retained" inbox notice only when someone needs to act or investigate, once per
+distinct reason. `classifyCleanupHold` in `worktree-cleanup-notice.ts` sorts each
+held job by the fixed reasons in `worktree-cleanup-reasons.ts`, which the store,
+reconciler and delivery check also write:
+
+- **Actionable, notified at once:** status `retained` or `error`, any reason
+  starting `Automatic reconciliation stopped:`, binding or attachment conflicts,
+  worktree state that must be retained, every delivery refusal except a code host
+  that did not answer, and any reason it does not recognize.
+- **Dependent waits, notified once they last:** a live dependent (`Another live
+work stream depends on this worktree`) after 72 hours, since stacked work often
+  runs for days, and a done dependent whose flow attempts or pending starts have
+  not settled after 24 hours, since those normally settle in minutes. The notice
+  names each dependent stream holding the worktree, so the recipient knows what to
+  finish, cancel or retain; a different set of dependents is a new notice.
+- **Transient, notified once they last 24 hours:** unresolved attachment or
+  evidence identities, unavailable verification, a code host that did not answer,
+  and a `removing` job without a terminal receipt. A `removing` job without the
+  stop marker always counts as an in-flight removal, whatever the runner reported;
+  after `MAX_CLEANUP_RECOVERY_ATTEMPTS` it stops and is notified as actionable.
+- **Expected, never notified:** unsettled associated executions and a fresh
+  removal claim.
+
+Waits are timed from when the current hold began, in the job's `holdClocks`, which
+only the notice reads. The transient clock restarts after any non-transient
+reason, so time behind a dependent never counts toward a later transient hold. The
+dependent clock is kept per reason and survives retries that stop before the
+dependency check (delivery verification and the evidence check), so a code host
+blip during a long dependent wait does not restart it. Redelivery, reopening and
+retention changes clear both clocks. The job's status, reason and `cleanup
+inspect` output are unchanged.
+
 ### Inspecting and recovering mismatched worktrees
 
 `ficus workstream cleanup inspect <id> --json` (GET

@@ -3,13 +3,15 @@ import { mkdtemp, mkdir, realpath, rm, writeFile, symlink, rename } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
-import { db, squads, workStreams, workStreamWorktrees, worktreeCleanupJobs } from '../../db'
+import { agents, agentTypes, db, squads, workStreams, workStreamWorktrees, worktreeCleanupJobs } from '../../db'
+import { InboxMessage } from '../../entities/InboxMessage'
 import { WorkStream } from '../../entities/WorkStream'
 import { prepareRepository, type WorktreeOwnership } from './repository-setup'
 import { claimWorktreeCleanup } from './worktree-cleanup-store'
 import * as reconciler from './worktree-cleanup-reconciler'
 import { verifyWorktreeCleanupDelivery, WorktreeDeliveryUnprovenError } from './worktree-cleanup-delivery'
 import { cleanupDeliveryBinding } from './worktree-cleanup-store'
+import { CLEANUP_REASON, codeHostDidNotAnswer, RECOVERY_STOPPED } from './worktree-cleanup-reasons'
 import { CodeHostingRegistry, type CodeHostingAdapter } from '../integrations/code-hosting/registry'
 let root: string, squadId: string, streamId: string, head: string
 let ownership: WorktreeOwnership
@@ -962,3 +964,87 @@ for (const status of ['error', 'removing'] as const) {
     }
   })
 }
+
+test('the owner hears about a stopped recovery at once but not a fresh dependency wait or code-host outage', async () => {
+  const typeId = `cleanup-notice-${crypto.randomUUID()}`
+  await db.insert(agentTypes).values({ id: typeId, name: 'Cleanup notice owner', model: 'x', systemPrompt: 'Test.' })
+  const [owner] = await db.insert(agents).values({ agentTypeId: typeId, squadId }).returning()
+  await db.update(workStreams).set({ ownerAgentId: owner!.id }).where(eq(workStreams.id, streamId))
+  const [dependent] = await db
+    .insert(workStreams)
+    .values({ squadId, title: 'stacked follow-up', dependsOn: [streamId] })
+    .returning()
+  const sent = spyOn(InboxMessage, 'sendOnce').mockResolvedValue({} as never)
+  // Leave notify out so the production notifier runs.
+  const run = (overrides = {}) =>
+    reconciler.processWorktreeCleanup(streamId, {
+      execForSquad: async () => exec,
+      verify: async () => head,
+      ...overrides,
+    })
+  const due = () =>
+    db
+      .update(worktreeCleanupJobs)
+      .set({ nextAttemptAt: new Date(0) })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+  try {
+    await run()
+    expect(await job()).toMatchObject({ reason: CLEANUP_REASON.liveDependent })
+    const started = (await job()).holdClocks!.dependent!
+    expect(started.reason).toBe(CLEANUP_REASON.liveDependent)
+    await due()
+    // The code host could not answer: a retry before the dependency check keeps the dependent clock.
+    await run({
+      verify: async () => {
+        throw new WorktreeDeliveryUnprovenError(codeHostDidNotAnswer('Change request 42', 'http_502'))
+      },
+    })
+    expect(await job()).toMatchObject({ status: 'deferred', attempts: 1 })
+    expect((await job()).reason).toStartWith('Delivery is not proven')
+    expect((await job()).holdClocks!.dependent).toEqual(started)
+    expect(sent).not.toHaveBeenCalled()
+
+    // Three days behind the same live dependent: the notice names it.
+    await db
+      .update(worktreeCleanupJobs)
+      .set({
+        holdClocks: {
+          dependent: {
+            reason: CLEANUP_REASON.liveDependent,
+            since: new Date(Date.now() - 73 * 3_600_000).toISOString(),
+          },
+        },
+      })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+    await run()
+    expect(await job()).toMatchObject({ reason: CLEANUP_REASON.liveDependent })
+    expect(sent).toHaveBeenCalledTimes(1)
+    expect(sent.mock.calls[0]![0].content).toContain(
+      `Held by: work stream ${dependent!.id} (active): stacked follow-up`
+    )
+    // The dedupe key follows the dependents, not their status: a parked dependent is the same notice.
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, dependent!.id))
+    await run()
+    expect(sent).toHaveBeenCalledTimes(2)
+    expect(sent.mock.calls[1]![1]).toBe(sent.mock.calls[0]![1])
+    await db.update(workStreams).set({ status: 'canceled' }).where(eq(workStreams.id, dependent!.id))
+    sent.mockClear()
+
+    // A removal whose persisted identity is gone stops automatic recovery: that needs a person.
+    await db
+      .update(worktreeCleanupJobs)
+      .set({ status: 'removing', operationId: crypto.randomUUID(), removalInput: null, nextAttemptAt: new Date(0) })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+    await run()
+    expect(await job()).toMatchObject({ status: 'error' })
+    expect((await job()).reason).toStartWith(RECOVERY_STOPPED)
+    expect(sent).toHaveBeenCalledTimes(1)
+    expect(sent.mock.calls[0]![0]).toMatchObject({ recipientId: owner!.id, wakeEligible: true })
+    expect(sent.mock.calls[0]![0].content).toContain('Cleanup: error. ' + RECOVERY_STOPPED)
+  } finally {
+    sent.mockRestore()
+    await db.delete(workStreams).where(eq(workStreams.squadId, squadId))
+    await db.delete(agents).where(eq(agents.id, owner!.id))
+    await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+  }
+})
