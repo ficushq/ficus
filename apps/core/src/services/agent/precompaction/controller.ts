@@ -7,6 +7,10 @@ import {
 import { earlyThresholdReached } from './config'
 import {
   compactionResultDebug,
+  isBakeRejectReason,
+  missMessage,
+  type PrecompactionBakeMiss,
+  type PrecompactionBakeRejectReason,
   type PrecompactionLifecycleEvent,
   type PrecompactionLifecycleStats,
   type PrecompactionRejectReason,
@@ -44,8 +48,19 @@ export interface PrecompactionDeps {
   snapshot: () => BranchSnapshot
   /** Stable key identifying the active model (provider/id/contextWindow). */
   getModelKey: () => string | undefined
-  /** Run the actual bake; resolves to a compaction result (optionally with metadata) or null on failure/abort. */
-  bake: (entries: SessionEntry[], signal: AbortSignal) => Promise<PrecompactionBakeOutput | null>
+  /**
+   * Run the actual bake; resolves to a compaction result (optionally with metadata), or a miss
+   * naming why there is none. `null` is accepted and reported as `empty-result`.
+   */
+  bake: (
+    entries: SessionEntry[],
+    signal: AbortSignal
+  ) => Promise<PrecompactionBakeOutput | PrecompactionBakeMiss | null>
+  /**
+   * Cheap synchronous check before a bake starts: a reason when a bake could not produce anything
+   * (no model, nothing to cut). Lets the controller skip the bake, and its started message, entirely.
+   */
+  preflight?: (entries: SessionEntry[]) => PrecompactionBakeMiss | undefined
   /** Effective early margin in tokens (already resolved; <=0 disables). */
   marginTokens: number
   /** Effective in-flight (mid-turn) margin in tokens (already resolved; <=0 disables). */
@@ -73,6 +88,12 @@ interface InFlight {
 
 type State = 'idle' | 'precomputing' | 'ready'
 
+/** A rejected bake: no new bake until a new compaction boundary or meaningful growth. */
+interface Blocked {
+  latestCompactionEntryId: string | null
+  contextTokens: number
+}
+
 /**
  * State machine that bakes a context-compaction summary in the background
  * (at an early token threshold) and serves it to pi's `session_before_compact`
@@ -91,6 +112,7 @@ export class PrecompactionController {
   private disposed = false
   private lastActivityAt: number
   private retryAfter = 0
+  private blocked?: Blocked
 
   /** Best-effort observability hook for debug UI/logging; callback errors are swallowed. */
   onLifecycle?: (event: PrecompactionLifecycleEvent) => void
@@ -162,17 +184,52 @@ export class PrecompactionController {
     }
 
     const snap = this.deps.snapshot()
+    // After a rejected bake nothing changes until pi compacts again or the context grows by at
+    // least what pi keeps uncompacted, so retrying on every turn would only repeat the rejection.
+    const blocked = this.blocked
+    if (
+      blocked &&
+      blocked.latestCompactionEntryId === snap.latestCompactionEntryId &&
+      usage.tokens < blocked.contextTokens + settings.keepRecentTokens
+    ) {
+      return
+    }
+    this.blocked = undefined
+
     const modelKey = this.deps.getModelKey()
     const reserveTokens = settings.reserveTokens
     const keepRecentTokens = settings.keepRecentTokens
-    const startedAt = this.now()
-    const abort = new AbortController()
     const stats: PrecompactionLifecycleStats = {
       contextTokens: usage.tokens,
       contextWindow: usage.contextWindow,
       reserveTokens,
       earlyMarginTokens: marginTokens,
     }
+    const block = () => {
+      this.blocked = { latestCompactionEntryId: snap.latestCompactionEntryId, contextTokens: usage.tokens }
+    }
+    const aboveTrigger = usage.tokens > usage.contextWindow - reserveTokens
+
+    let preflight: PrecompactionBakeMiss | undefined
+    try {
+      preflight = this.deps.preflight?.(snap.entries)
+    } catch {
+      // The check is only a shortcut: the bake itself reports whatever goes wrong.
+    }
+    if (preflight && isBakeRejectReason(preflight.miss)) {
+      block()
+      this.emitLifecycle({
+        kind: 'rejected',
+        ...stats,
+        reason: preflight.miss,
+        ...(preflight.message ? { message: preflight.message } : {}),
+        ...(aboveTrigger ? { aboveTrigger } : {}),
+      })
+      return
+    }
+
+    const startedAt = this.now()
+    const abort = new AbortController()
     // Wall-clock cap: aborts the bake; the controller returns to idle only when the bake promise settles (relies on compact() honoring the AbortSignal).
     const timer = setTimeout(() => {
       if (this.inFlight?.abort === abort) this.inFlight.timedOut = true
@@ -181,7 +238,7 @@ export class PrecompactionController {
     this.abort = abort
     // Reserve the slot before invoking injected code (which may re-enter or throw).
     this.state = 'precomputing'
-    let bakePromise: Promise<PrecompactionBakeOutput | null>
+    let bakePromise: Promise<PrecompactionBakeOutput | PrecompactionBakeMiss | null>
     try {
       bakePromise = this.deps.bake(snap.entries, abort.signal)
     } catch (error) {
@@ -194,14 +251,34 @@ export class PrecompactionController {
         const timedOut = this.inFlight?.timedOut ?? false
         // Some SDK/provider paths resolve partial text when their signal is aborted.
         // A timed-out result must never become the replacement session context.
-        if (!result || abort.signal.aborted) {
-          this.retryAfter = startedAt + BAKE_RETRY_COOLDOWN_MS
-          this.emitLifecycle({
-            kind: 'failed',
-            ...stats,
-            elapsedMs: this.elapsedMs(abort),
-            error: timedOut ? 'timeout' : undefined,
-          })
+        let miss: PrecompactionBakeMiss | undefined
+        if (timedOut || abort.signal.aborted) miss = { miss: timedOut ? 'timeout' : 'aborted' }
+        else if (!result) miss = { miss: 'empty-result' }
+        else if (isBakeMiss(result)) miss = result
+        if (miss || !result || isBakeMiss(result)) {
+          const reason = miss?.miss ?? 'empty-result'
+          const elapsedMs = this.elapsedMs(abort)
+          if (isBakeRejectReason(reason)) {
+            // Nothing was attempted: wait for a new boundary or growth rather than a cooldown.
+            block()
+            this.emitLifecycle({
+              kind: 'rejected',
+              ...stats,
+              reason,
+              elapsedMs,
+              ...(miss?.message ? { message: miss.message } : {}),
+              ...(aboveTrigger ? { aboveTrigger } : {}),
+            })
+          } else {
+            this.retryAfter = startedAt + BAKE_RETRY_COOLDOWN_MS
+            this.emitLifecycle({
+              kind: 'failed',
+              ...stats,
+              elapsedMs,
+              reason,
+              ...(miss?.message ? { error: miss.message } : {}),
+            })
+          }
           this.resetToIdle()
           return
         }
@@ -227,11 +304,13 @@ export class PrecompactionController {
         if (this.abort !== abort) return
         const timedOut = this.inFlight?.timedOut ?? false
         this.retryAfter = startedAt + BAKE_RETRY_COOLDOWN_MS
+        const message = missMessage(err)
         this.emitLifecycle({
           kind: 'failed',
           ...stats,
           elapsedMs: this.elapsedMs(abort),
-          error: timedOut ? 'timeout' : errorMessage(err),
+          reason: timedOut ? 'timeout' : 'thrown',
+          ...(!timedOut && message ? { error: message } : {}),
         })
         this.resetToIdle()
       }
@@ -387,6 +466,10 @@ export class PrecompactionController {
   }
 }
 
+function isBakeMiss(output: PrecompactionBakeOutput | PrecompactionBakeMiss): output is PrecompactionBakeMiss {
+  return 'miss' in output
+}
+
 function normalizeBakeOutput(output: PrecompactionBakeOutput): PrecompactionBakeSuccess {
   if ('compaction' in output) return output
   return { compaction: output }
@@ -402,6 +485,4 @@ function timeoutPromise<T>(promise: Promise<T>, ms: number): Promise<T> {
   })
 }
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
+export type { PrecompactionBakeMiss, PrecompactionBakeRejectReason }

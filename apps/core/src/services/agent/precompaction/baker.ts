@@ -15,6 +15,7 @@ import {
 import { createLogger } from '../../../lib/infra/logger'
 import { parseModelSpec, resolveAgentModelSpec, splitModelPriorityList } from '../../../lib/utils/model-spec'
 import type { PrecompactionBakeOutput } from './controller'
+import { missMessage, type PrecompactionBakeMiss } from './debug'
 import { getDisabledProviders } from '../../model-selection/disabled-providers'
 import { providerHealth } from '../../provider-health/registry'
 import { providerRouteDecision } from '../../provider-health/routing'
@@ -107,10 +108,11 @@ function notifySummarized(
  *
  * This mirrors pi's own compaction-auth path
  * (`AgentSession._getCompactionRequestAuth`) for the standard provider case:
- * auth is resolved via `modelRuntime.getAuth`. The function never throws — it
- * resolves to `null` on any failure (missing model, nothing to compact, auth
- * failure, abort, or compact error) so the controller silently degrades to
- * pi's synchronous fallback.
+ * auth is resolved via `modelRuntime.getAuth`. The function never throws — on
+ * any failure it resolves to a {@link PrecompactionBakeMiss} naming the reason
+ * (`no-model`, `nothing-to-compact`, `no-auth`, `aborted`, `internal-error`,
+ * `provider-error`, `failover-stopped` or `compact-error`) so the controller
+ * logs it and degrades to pi's synchronous fallback.
  *
  * Failover side effect: when `compact` throws an error that classifies as
  * provider exhaustion (e.g. a codex `usage_limit_reached` hard plan limit),
@@ -119,21 +121,22 @@ function notifySummarized(
  * configured with a priority list) compaction is retried once on the next
  * healthy provider. A successful retry returns that compaction result directly,
  * so pi does not perform its synchronous fallback with the old exhausted model.
- * If no retry is possible, the bake still resolves to `null`; compaction failure
- * stays non-fatal, but the exhaustion no longer disappears silently.
+ * If no retry is possible, the bake resolves to a `provider-error` or
+ * `failover-stopped` miss; compaction failure stays non-fatal, but the
+ * exhaustion no longer disappears silently.
  */
 export function createPiCompactionBaker(
   session: PiAgentSession,
   options: PiCompactionBakerOptions = {}
-): (entries: SessionEntry[], signal: AbortSignal) => Promise<PrecompactionBakeOutput | null> {
+): (entries: SessionEntry[], signal: AbortSignal) => Promise<PrecompactionBakeOutput | PrecompactionBakeMiss> {
   return async (entries, signal) => {
     const model = session.model
-    if (!model) return null
+    if (!model) return { miss: 'no-model' }
 
     // Same model-aware settings pi uses, so the compaction ceiling applies here too.
     const settings = session.settingsManager.getCompactionSettings(model)
     const preparation = prepareCompaction(entries, settings)
-    if (!preparation) return null
+    if (!preparation) return { miss: 'nothing-to-compact' }
 
     // Fit the summarize request to the session model's window (#625): after a
     // large→small model switch the raw preparation can exceed the summarizer's
@@ -149,8 +152,8 @@ export function createPiCompactionBaker(
     }
 
     const auth = await resolveCompactAuth(session, model)
-    if (!auth) return null
-    if (signal.aborted) return null
+    if (!auth) return { miss: 'no-auth', message: `${model.provider} has no usable auth` }
+    if (signal.aborted) return { miss: 'aborted' }
 
     try {
       const compaction = await compact(
@@ -174,13 +177,15 @@ export function createPiCompactionBaker(
       // pi does not fall back to synchronous compaction with the stale/exhausted
       // model captured before the hook. Mirrors the main-run failover path
       // (model-failover.ts). Best-effort: never re-throw out of here.
+      const message = errorMiss(err)
+      if (signal.aborted) return { miss: 'aborted', ...message }
       try {
         const errorText = providerErrorText(err)
-        if (errorText && isInternalExecutionError(errorText)) return null
+        if (errorText && isInternalExecutionError(errorText)) return { miss: 'internal-error', ...message }
         const classification = (options.modelFailover?.classifyError ?? classifyCaughtProviderError)(err)
         if (classification) {
           markProviderExhausted(model.provider, options.modelFailover?.getActiveAccountId?.(), classification)
-          const failoverResult = await attemptCompactionModelFailover(
+          const failover = await attemptCompactionModelFailover(
             session,
             options.modelFailover,
             model.provider,
@@ -188,14 +193,42 @@ export function createPiCompactionBaker(
             signal,
             options
           )
-          if (failoverResult) return failoverResult
+          if (failover.kind === 'success') return failover.result
+          if (failover.kind === 'stop') return { miss: 'failover-stopped', ...failover.message }
+          return {
+            miss: 'provider-error',
+            message: [classification.kind, message.message].filter(Boolean).join(': '),
+          }
         }
-      } catch {
+      } catch (failoverError) {
         // Exhaustion marking/failover must never escape the baker.
+        return { miss: 'failover-stopped', ...errorMiss(failoverError) }
       }
-      return null
+      return { miss: 'compact-error', ...message }
     }
   }
+}
+
+/**
+ * The synchronous part of a bake, for the controller to run before it starts one: a miss when
+ * there is no model or `prepareCompaction` finds nothing to cut, so no bake (and no started
+ * message) is needed.
+ */
+export function createPiCompactionPreflight(
+  session: PiAgentSession
+): (entries: SessionEntry[]) => PrecompactionBakeMiss | undefined {
+  return (entries) => {
+    const model = session.model
+    if (!model) return { miss: 'no-model' }
+    const settings = session.settingsManager.getCompactionSettings(model)
+    return prepareCompaction(entries, settings) ? undefined : { miss: 'nothing-to-compact' }
+  }
+}
+
+/** A short, one-line error message for a miss; provider text first, as classification reads it. */
+function errorMiss(error: unknown): { message?: string } {
+  const message = missMessage(providerErrorText(error) || error)
+  return message ? { message } : {}
 }
 
 function markProviderExhausted(
@@ -217,8 +250,8 @@ async function attemptCompactionModelFailover(
   preparation: Parameters<typeof compact>[0],
   signal: AbortSignal,
   bakerOptions: PiCompactionBakerOptions = {}
-): Promise<PrecompactionBakeOutput | null> {
-  if (!options) return null
+): Promise<CandidateAttempt> {
+  if (!options) return { kind: 'skip' }
 
   const candidateSpecs = options.selectNextSpec
     ? [options.selectNextSpec(exhaustedProvider)].filter((spec): spec is string => spec != null)
@@ -234,16 +267,19 @@ async function attemptCompactionModelFailover(
       signal,
       bakerOptions
     )
-    if (attempt.kind === 'success') return attempt.result
-    if (attempt.kind === 'stop') return null
+    if (attempt.kind !== 'skip') return attempt
     // `skip` means the candidate was unusable before the model switch (disabled,
     // no healthy account, auth failure, invalid spec); try the later candidate.
   }
 
-  return null
+  return { kind: 'skip' }
 }
 
-type CandidateAttempt = { kind: 'success'; result: PrecompactionBakeOutput } | { kind: 'skip' } | { kind: 'stop' }
+/** `skip` from the whole failover means no candidate could be tried. */
+type CandidateAttempt =
+  | { kind: 'success'; result: PrecompactionBakeOutput }
+  | { kind: 'skip' }
+  | { kind: 'stop'; message: { message?: string } }
 
 async function attemptCompactionFailoverCandidate(
   session: PiAgentSession,
@@ -271,7 +307,7 @@ async function attemptCompactionFailoverCandidate(
     }
     if (signal.aborted) {
       await prepared?.rollback?.()
-      return { kind: 'stop' }
+      return { kind: 'stop', message: { message: `aborted before switching to ${nextSpec}` } }
     }
 
     const originalModel = session.model
@@ -282,14 +318,14 @@ async function attemptCompactionFailoverCandidate(
       await session.setModel(nextModel)
       switched = true
       if (thinkingLevel) session.setThinkingLevel(thinkingLevel)
-    } catch {
+    } catch (error) {
       await prepared?.rollback?.()
-      return { kind: 'stop' }
+      return { kind: 'stop', message: errorMiss(error) }
     }
 
     if (signal.aborted) {
       await restoreCompactionFailoverState(session, originalModel, originalThinkingLevel, prepared, switched)
-      return { kind: 'stop' }
+      return { kind: 'stop', message: { message: `aborted after switching to ${nextSpec}` } }
     }
 
     try {
@@ -309,9 +345,9 @@ async function attemptCompactionFailoverCandidate(
       try {
         await prepared?.commit?.()
         await options.onModelSwitched?.(nextProvider, nextSpec)
-      } catch {
+      } catch (error) {
         await restoreCompactionFailoverState(session, originalModel, originalThinkingLevel, prepared, switched)
-        return { kind: 'stop' }
+        return { kind: 'stop', message: errorMiss(error) }
       }
       return { kind: 'success', result: { compaction, modelKey: modelKeyFor(nextModel) } }
     } catch (err) {
@@ -324,7 +360,11 @@ async function attemptCompactionFailoverCandidate(
       const classification = errorText && isInternalExecutionError(errorText) ? null : classifyCaughtProviderError(err)
       if (classification) markProviderExhausted(nextProvider, prepared?.accountId, classification)
       await restoreCompactionFailoverState(session, originalModel, originalThinkingLevel, prepared, switched)
-      return { kind: 'stop' }
+      const detail = errorMiss(err).message
+      return {
+        kind: 'stop',
+        message: { message: [nextSpec, classification?.kind, detail].filter(Boolean).join(': ') },
+      }
     }
   } catch {
     try {

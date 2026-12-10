@@ -16,6 +16,7 @@ import {
   __resetPrecompactionRegistryForTests,
 } from '../agent/precompaction/registry'
 import type { PrecompactionDeps } from '../agent/precompaction/controller'
+import { PRECOMPACTION_STUCK_MESSAGE } from '../agent/precompaction/debug'
 
 const registeredAgents: string[] = []
 
@@ -75,11 +76,25 @@ describe('precompactionLifecycleSink', () => {
 
     precompactionLifecycleSink('agent-1', { kind: 'started', ...stats })
     precompactionLifecycleSink('agent-1', { kind: 'succeeded', ...stats, elapsedMs: 2 })
-    precompactionLifecycleSink('agent-1', { kind: 'failed', ...stats, elapsedMs: 3, error: 'boom' })
+    precompactionLifecycleSink('agent-1', {
+      kind: 'failed',
+      ...stats,
+      elapsedMs: 3,
+      reason: 'compact-error',
+      error: 'boom',
+    })
     precompactionLifecycleSink('agent-1', { kind: 'aborted', ...stats, elapsedMs: 4 })
     precompactionLifecycleSink('agent-1', { kind: 'superseded', ...stats, elapsedMs: 5 })
     precompactionLifecycleSink('agent-1', { kind: 'consumed', firstKeptEntryId: 'keep' })
     precompactionLifecycleSink('agent-1', { kind: 'rejected', reason: 'prefix' })
+    precompactionLifecycleSink('agent-1', { kind: 'rejected', ...stats, reason: 'no-auth', elapsedMs: 6 })
+    precompactionLifecycleSink('agent-1', { kind: 'rejected', ...stats, reason: 'nothing-to-compact' })
+    precompactionLifecycleSink('agent-1', {
+      kind: 'rejected',
+      ...stats,
+      reason: 'nothing-to-compact',
+      aboveTrigger: true,
+    })
 
     expect(events).toEqual([
       { type: 'system_message', text: 'Precompaction started' },
@@ -87,6 +102,8 @@ describe('precompactionLifecycleSink', () => {
       { type: 'system_message', text: 'Precompaction failed' },
       { type: 'system_message', text: 'Precompaction cancelled' },
       { type: 'system_message', text: 'Precompaction stopped — compacting now' },
+      { type: 'system_message', text: 'Precompaction skipped' },
+      { type: 'system_message', text: PRECOMPACTION_STUCK_MESSAGE },
     ])
   })
 
