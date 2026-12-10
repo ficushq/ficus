@@ -78,8 +78,21 @@ try {
 
     await page.goto(`${base}&ws=ws-2`)
     const dialog = page.getByRole('dialog')
-    await dialog.getByText('Time worked', { exact: true }).waitFor()
-    assert.equal(await dialog.getByText('Waiting on you', { exact: true }).count(), 1, `${label}: modal waiting field`)
+    // Time worked and the wait on a person read in the key facts line under the title.
+    const facts = dialog.getByRole('list', { name: 'Key facts' })
+    const timeWorked = facts.locator('[data-key-fact="time-worked"]')
+    await timeWorked.waitFor()
+    assert.match((await timeWorked.innerText()).trim(), /^\S+( \S+)? worked$/, `${label}: modal time worked`)
+    assert.match(
+      (await timeWorked.locator('[title]').getAttribute('title')) ?? '',
+      /^Time worked:/,
+      `${label}: modal time worked tooltip`
+    )
+    assert.match(
+      (await facts.locator('[data-key-fact="person-wait"]').innerText()).trim(),
+      /^Waiting on you \S+$/,
+      `${label}: modal waiting fact`
+    )
     assert.equal(await dialog.getByText('Runtime', { exact: true }).count(), 0, `${label}: modal still says Runtime`)
     // Let the modal finish fading in, or the screenshot catches it half transparent. Animations that
     // repeat forever (the in-progress marker's pulse) never finish, so they are not waited for.

@@ -181,12 +181,24 @@ Target WCAG 2.2 AA, without treating this guide as a compliance certification. N
 ## Work stream details
 
 The detail modal (`WorkStreamDetailModal`) is ordered by what someone opening a stream wants to
-know: the title and status (with the "Now" summary line and pause state); then anything waiting on
-the reader (review, manual and delivery callouts, and pending questions); the description and next
-steps; **Progress**; **Recent activity**; and then everything else. Everything else is the people
-and timing facts (squad, assignee, owner, requester name, runtime, priority), tracked issues, PRs
-and alerts and pull request links (only when there are any), one **Attachments** list, and a
-collapsed **Details** section. Details holds the completion mode, repository, requester ID, branches,
+know: the title and status; one wrapping line of key facts under it (`WorkStreamKeyFacts`); the
+"Now" summary line and pause state; then anything waiting on the reader (review, manual and
+delivery callouts, and pending questions); the description and next steps; **Progress**; **Recent
+activity**; and then everything else.
+
+The key facts line reads like a subtitle, each fact a small muted icon and text separated by dots,
+in a list labelled "Key facts": the squad (a link to the squad page), the time worked (ticking live,
+with the shared time-worked tooltip), how long a person has been waited on (only while one is),
+one chip per delivery pull request (primary first, linking to the pull request in a new tab, with
+its state and, on the primary while it is open, its CI: "PR #1290 · open · CI passing", "PR #1290 ·
+merged"; more than three collapse into a "+N" button that shows the rest), and the priority only
+when it or the effective priority is not normal. The pull request state and CI come from
+`workStreamPullRequestFacts` (`apps/web/src/lib/workStreamGithub.ts`), which the peek card uses too.
+None of these facts repeats lower down.
+
+Everything else is the people (assignee, owner and requester name), tracked issues, PRs and alerts
+(only when there are any, still listing the delivery pull request with its tag), one
+**Attachments** list, and a collapsed **Details** section. Details holds the completion mode, repository, requester ID, branches,
 cost, tokens, executions and the usage breakdown, assigned agents, the form to track a link,
 worktree cleanup, raw metadata and the wait history. Nothing is dropped from the modal: anything
 moved is at most one click deeper than before.

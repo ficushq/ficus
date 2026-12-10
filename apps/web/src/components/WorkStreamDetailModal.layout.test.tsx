@@ -18,7 +18,7 @@ const agent = (id: string, agentTypeId: string, name: string): Agent =>
 const engineer = agent('agent-engineer', 'engineer', 'Fern')
 const manager = agent('agent-manager', 'manager', 'Cascade')
 
-function stream(): WorkStream {
+function stream(overrides: Partial<WorkStream> = {}): WorkStream {
   return {
     id: 'ws-1',
     number: 12,
@@ -58,6 +58,7 @@ function stream(): WorkStream {
     completionMode: 'reviewed-merge',
     createdAt: now,
     updatedAt: now,
+    ...overrides,
   } as unknown as WorkStream
 }
 
@@ -124,7 +125,7 @@ const row = (index: number): GlobalSquadActivityItem => ({
   squadId: squad.id,
 })
 
-async function render() {
+async function render(overrides: Partial<WorkStream> = {}) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   queryClient.setQueryData(queryKeys.auth.permissions(squad.id), { permissions: ['workstreams:update'] })
   const activityRequests: URL[] = []
@@ -136,7 +137,7 @@ async function render() {
       '/api/workstreams/:id': ({ url }) =>
         url.searchParams.get('metrics')
           ? {
-              ...stream(),
+              ...stream(overrides),
               metrics: {
                 cost: 0.42,
                 tokens: { total: 1200, input: 1000, output: 200, cacheRead: 0, cacheWrite: 0 },
@@ -161,7 +162,7 @@ async function render() {
       <MemoryRouter>
         <QueryClientProvider client={queryClient}>
           <WorkStreamDetailModal
-            workStream={stream()}
+            workStream={stream(overrides)}
             squadMap={new Map([[squad.id, squad]])}
             agentMap={new Map([engineer, manager].map((entry) => [entry.id, entry]))}
             onClose={() => undefined}
@@ -195,6 +196,7 @@ describe('WorkStreamDetailModal layout', () => {
       const description = [...body.querySelectorAll('label')].find((label) => label.textContent === 'Description')!
       expect(description).toBeDefined()
       const order = [
+        position(body, 'ul[aria-label="Key facts"]'),
         position(body, '[data-testid="work-stream-now"]'),
         position(body, 'button[title="Approve review"]'),
         position(body, 'section[aria-label="Progress"]'),
@@ -264,6 +266,61 @@ describe('WorkStreamDetailModal layout', () => {
       // Nothing is tracked, so the tracked section is not at the top level.
       expect(outside).not.toContain('Tracked issues, PRs and alerts')
       expect(outside).not.toContain('Nothing tracked')
+    } finally {
+      await dom.cleanup()
+    }
+  })
+
+  test('puts squad and time worked under the title and keeps only who is involved in the bottom grid', async () => {
+    const { dom, body } = await render()
+    try {
+      const facts = body.querySelector('ul[aria-label="Key facts"]')!
+      // The stream waits on the viewer's review, and has no pull request and a normal priority.
+      expect([...facts.children].map((item) => item.getAttribute('data-key-fact'))).toEqual([
+        'squad',
+        'time-worked',
+        'person-wait',
+      ])
+      expect([...facts.children].map((item) => item.textContent)).toEqual([
+        'Ficus',
+        '0s worked',
+        expect.stringMatching(/^Waiting on you \d+d$/),
+      ])
+      const labels = [...body.querySelectorAll('label')].map((label) => label.textContent)
+      for (const moved of ['Squad', 'Time worked', 'Priority', 'Pull request']) expect(labels).not.toContain(moved)
+      const assignee = [...body.querySelectorAll('label')].find((label) => label.textContent === 'Assignee')!
+      const grid = assignee.parentElement!.parentElement!
+      expect([...grid.querySelectorAll('label')].map((label) => label.textContent)).toEqual([
+        'Assignee',
+        'Owner',
+        'Requested by',
+      ])
+    } finally {
+      await dom.cleanup()
+    }
+  })
+
+  test('shows the delivery pull request once at the top, with its state and CI', async () => {
+    const { dom, body } = await render({
+      metadata: {
+        codeHost: { integration: 'github', repository: 'example/product', changeRequest: { number: 1290 } },
+      },
+      delivery: {
+        kind: 'review',
+        explanation: { pullRequests: [{ number: 1290, state: 'open' }], gates: { checksState: 'success' } },
+      },
+    })
+    try {
+      const facts = body.querySelector('ul[aria-label="Key facts"]')!
+      const chip = facts.querySelector<HTMLAnchorElement>('[data-key-fact="pull-requests"] a')!
+      expect(chip.textContent).toBe('PR #1290 · open · CI passing')
+      expect(chip.getAttribute('href')).toBe('https://github.com/example/product/pull/1290')
+      // The standalone Pull request row is gone, so the chip is the only link to it outside Details.
+      const details = body.querySelector('details[aria-label="Work stream details"]')!
+      const links = [...body.querySelectorAll('a[href="https://github.com/example/product/pull/1290"]')].filter(
+        (link) => !details.contains(link)
+      )
+      expect(links).toEqual([chip])
     } finally {
       await dom.cleanup()
     }

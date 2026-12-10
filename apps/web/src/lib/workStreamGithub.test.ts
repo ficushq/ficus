@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { workStreamGithubRepository, workStreamPullRequests } from './workStreamGithub'
+import { workStreamGithubRepository, workStreamPullRequestFacts, workStreamPullRequests } from './workStreamGithub'
 
 const trackedPullRequest = (overrides: Record<string, unknown> = {}) => ({
   integration: 'github',
@@ -144,5 +144,46 @@ describe('workStreamGithubRepository', () => {
 
   test('yields nothing for legacy metadata.github alone', () => {
     expect(workStreamGithubRepository({ github: { repo: 'example/product', pr: { number: 123 } } })).toBeNull()
+  })
+})
+
+describe('workStreamPullRequestFacts', () => {
+  const metadata = {
+    codeHost: { integration: 'github', repository: 'example/product', changeRequest: { number: 100 } },
+    tracked: [trackedPullRequest({ number: 101, delivery: true }), trackedPullRequest({ number: 102, delivery: true })],
+  }
+
+  test('pairs each delivery pull request with its observed state and puts CI on the primary only', () => {
+    const facts = workStreamPullRequestFacts({
+      metadata,
+      delivery: {
+        kind: 'review',
+        explanation: {
+          pullRequests: [
+            { number: 100, state: 'open' },
+            { number: 101, state: 'merged' },
+          ],
+          gates: { checksState: 'failure' },
+        },
+      },
+    })
+    expect(facts.map(({ pullRequest, state, ci }) => [pullRequest.number, state, ci])).toEqual([
+      [100, 'open', 'failing'],
+      [101, 'merged', null],
+      [102, 'open', null],
+    ])
+  })
+
+  test('reads every pull request as open with unknown CI when the server sent no delivery facts', () => {
+    const facts = workStreamPullRequestFacts({ metadata, delivery: undefined })
+    expect(facts.map(({ state, ci }) => [state, ci])).toEqual([
+      ['open', null],
+      ['open', null],
+      ['open', null],
+    ])
+  })
+
+  test('yields nothing for a stream without delivery pull requests', () => {
+    expect(workStreamPullRequestFacts({ metadata: {}, delivery: { kind: 'review' } })).toEqual([])
   })
 })
