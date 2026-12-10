@@ -36,7 +36,6 @@ class ClaudeCodeSessions {
 
   /** One Claude Code process (one `query()`), resumed or fresh. */
   process(options: any, prompt: AsyncIterable<any>) {
-    const sessions = this
     const sessionId: string = options.resume ?? `cc-${++this.count}`
     if (!options.resume) this.sizes.set(sessionId, tokens(String(options.systemPrompt ?? '').length))
     const queue: any[] = []
@@ -45,16 +44,21 @@ class ClaudeCodeSessions {
     void (async () => {
       for await (const message of prompt) {
         const text = message.message.content.map((part: any) => (part.type === 'text' ? part.text : '')).join('\n')
-        const size = sessions.sizes.get(sessionId)! + tokens(text.length)
-        if (text.startsWith('This conversation continues from an earlier session')) sessions.seeded.push(sessionId)
+        const size = this.sizes.get(sessionId)! + tokens(text.length)
+        if (text.startsWith('This conversation continues from an earlier session')) this.seeded.push(sessionId)
         // A compaction summary is a separate one-off session; keep the summary small.
-        const reply = text.startsWith('<conversation>') ? `## Goal\nsummary ${sessions.responses}` : 'ok'
-        const event = (payload: any) => ({ type: 'stream_event', event: payload, parent_tool_use_id: null, session_id: sessionId })
+        const reply = text.startsWith('<conversation>') ? `## Goal\nsummary ${this.responses}` : 'ok'
+        const event = (payload: any) => ({
+          type: 'stream_event',
+          event: payload,
+          parent_tool_use_id: null,
+          session_id: sessionId,
+        })
         queue.push(
           event({
             type: 'message_start',
             message: {
-              id: `msg_${++sessions.responses}`,
+              id: `msg_${++this.responses}`,
               model: 'claude-opus-5-5',
               usage: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: size - 10 },
             },
@@ -62,11 +66,15 @@ class ClaudeCodeSessions {
           event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
           event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: reply } }),
           event({ type: 'content_block_stop', index: 0 }),
-          event({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: tokens(reply.length) } }),
+          event({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn' },
+            usage: { output_tokens: tokens(reply.length) },
+          }),
           event({ type: 'message_stop' }),
           { type: 'result', subtype: 'success', result: reply, session_id: sessionId, is_error: false }
         )
-        sessions.sizes.set(sessionId, size + tokens(reply.length))
+        this.sizes.set(sessionId, size + tokens(reply.length))
         wake?.()
       }
     })()
@@ -170,7 +178,7 @@ test('a 1M Claude Code session compacted at the 800k ceiling continues well belo
 
   // And it is the new baseline: later turns continue it, with no more compactions or re-seeds.
   await turn(++n)
-  await turn(++n)
+  await turn(n + 1)
   expect(compactions).toBe(1)
   expect(claudeCode.seeded).toHaveLength(1)
   expect(usage.at(-1)!).toBeLessThan(afterCompaction + 3 * 50_100)
