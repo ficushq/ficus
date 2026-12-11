@@ -1,7 +1,17 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { type WorkStreamPriority } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkStreamPriority } from '@ficus/shared'
 import { eq, inArray, sql } from 'drizzle-orm'
-import { agents, db, slotClaims, slotNotifications, slotPools, slotWaiters, squads, workStreams } from '../../db'
+import {
+  agents,
+  db,
+  slotClaims,
+  slotNotifications,
+  slotPools,
+  slotWaiters,
+  squads,
+  workStreamFlowRuns,
+  workStreams,
+} from '../../db'
 import { Squad } from '../../entities/Squad'
 import { orderedSlotWaiters, SLOT_WAIT_AGING_INTERVAL_MS } from './queue-order'
 import {
@@ -203,4 +213,35 @@ test('uses the highest priority across crew membership and assignment, including
     .where(eq(workStreams.id, critical!.id))
   await releaseHolder()
   expect(await queue()).toEqual([high.waiterId])
+})
+
+test('ranks a current attempt above a stale primary that is not crew', async () => {
+  const stale = await enqueue()
+  const normal = await enqueue('normal')
+  const current = await enqueue()
+  const [stream] = await db
+    .insert(workStreams)
+    .values({
+      squadId,
+      title: 'Current attempt',
+      status: 'active',
+      priority: 'critical',
+      assigneeAgentId: stale.agentId,
+      agentIds: [],
+    })
+    .returning()
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: stream!.id,
+    state,
+    version: state.version,
+    activated: true,
+    attemptAgents: { '1': current.agentId },
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  expect(await queue()).toEqual([current.waiterId, stale.waiterId, normal.waiterId])
 })
