@@ -111,7 +111,10 @@ export function classifyInboxArrival(
           : 'system'
   // The Assistant's mail for its person is the person speaking: like their chat, it is answered
   // where the stream stands and asks for no slot (services/work-streams/parked-crew.ts).
-  const forPerson = origin === 'person' && kind === 'message' && row.metadata?.[ASSISTANT_FOR_PERSON_KEY] === true
+  const forPerson =
+    (origin === 'person' || origin === 'agent') &&
+    kind === 'message' &&
+    row.metadata?.[ASSISTANT_FOR_PERSON_KEY] === true
   return { kind, origin, wantsCapacity: !forPerson }
 }
 
