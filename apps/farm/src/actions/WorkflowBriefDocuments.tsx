@@ -3,12 +3,15 @@ import { useQuery } from '@tanstack/react-query'
 import type { WorkflowRunDetail } from '@ficus/client-core'
 import {
   workflowChangesSinceSeen,
+  workflowDecisionBriefSections,
+  WORKFLOW_DECISION_BRIEF_LABELS,
   workflowResultRevision,
   workflowReviewBriefForAttempt,
   workflowHistoricalStep,
   workflowIncomingAttempts,
   workStreamAssetDisplayName,
   type WorkflowAttempt,
+  type WorkflowDecisionBriefField,
   type WorkflowAttemptAttachment,
   type WorkflowUnseenRevision,
   type WorkStreamAssetAttachment,
@@ -70,10 +73,7 @@ export function WorkflowBriefDocuments({
   unseen?: WorkflowUnseenRevision[]
   /** Who prepared a source ("Engineer (Payments)"); without one the brief names the step that did. */
   preparedBy?: (source: WorkflowAttempt) => string | undefined
-  /**
-   * What approval allows, when the decision below shows it whole beside the outcomes. The card is one
-   * column, so the brief points there instead of repeating the same text right above it.
-   */
+  /** The brief's limits, when the decision below shows them whole beside the outcomes; the brief leaves them out. */
   approvalShownWithDecision?: string
 }) {
   const brief = workflowReviewBriefForAttempt(run.state, attempt)
@@ -176,19 +176,13 @@ export function WorkflowBriefDocuments({
                         seenRevision={entry.seenRevision}
                       />
                     ))}
-                  {BRIEF_FIELDS.map(([field, label]) =>
-                    source.decisionBrief?.value[field] ? (
+                  {workflowDecisionBriefSections(source.decisionBrief?.value, approvalShownWithDecision).map(
+                    ({ field, label, text }) => (
                       <section key={field}>
                         <h5 className="g-material-head">{label}</h5>
-                        {field === 'approvalEffect' &&
-                        approvalShownWithDecision &&
-                        source.decisionBrief.value[field].trim() === approvalShownWithDecision ? (
-                          <p className="g-action-note">Shown in full with the decision below.</p>
-                        ) : (
-                          <ActionText>{source.decisionBrief.value[field]}</ActionText>
-                        )}
+                        <ActionText>{text}</ActionText>
                       </section>
-                    ) : null
+                    )
                   )}
                 </section>
               ))}
@@ -223,14 +217,6 @@ function PreparedBy({ run, source, author }: { run: WorkflowRunDetail; source: W
   )
 }
 
-const BRIEF_FIELDS = [
-  ['decision', 'Decision'],
-  ['recommendation', 'Recommendation'],
-  ['approvalEffect', 'What approval allows'],
-  ['risks', 'Risks and tradeoffs'],
-  ['changesSinceLastReview', 'What changed since your last review'],
-] as const
-
 /**
  * What changed since the revision the reviewer last saw, in plain Farm text. Without `seenRevision`
  * the source appeared after the review opened: all of it is new, and its files are listed as added.
@@ -249,7 +235,7 @@ function RevisionChanges({
     ...(run.earlierAttachments?.[String(source.id)] ?? []),
   ]
   const { before, changes } = workflowChangesSinceSeen(source, files, seenRevision)
-  const label = (field: string) => BRIEF_FIELDS.find(([key]) => key === field)?.[1] ?? field
+  const label = (field: WorkflowDecisionBriefField) => WORKFLOW_DECISION_BRIEF_LABELS[field]
   const names = (list: WorkflowAttemptAttachment[]) => list.map((file) => file.filename).join(', ')
   const { added, removed, changed } = changes.attachments
   return (

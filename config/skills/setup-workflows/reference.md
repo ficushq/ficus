@@ -442,13 +442,13 @@ FICUS_COMMAND
 
 For an agent-produced completion or authorized explicit return whose effective route enters a `human-approval` step, add a structured `decisionBrief` alongside the independent `evidence` (complete) or `feedback` (return) string. Explicit return path authorization and `resumeAt` semantics are unchanged; attachment upload is available on complete and amend. Return/resume destinations, immediate parallel gates, human join arrivals and queued starts count. These string fields use normal readable prose and preserve exact literal identifiers:
 
-| Field                    | Maximum characters | Content                                                                                                                |
-| ------------------------ | -----------------: | ---------------------------------------------------------------------------------------------------------------------- |
-| `decision`               |                500 | The person's choice, in one or two history-independent sentences.                                                      |
-| `recommendation`         |              1,000 | What the agent recommends and why.                                                                                     |
-| `approvalEffect`         |              2,400 | What approval permits, exact resource IDs and what remains forbidden.                                                  |
-| `risks`                  |              1,600 | Main risks and tradeoffs.                                                                                              |
-| `changesSinceLastReview` |              2,000 | Earlier decision, why work returned or stopped, and what changed. Required after an earlier decision on the same gate. |
+| Field     | Maximum characters | Content                                                                                                                                                            |
+| --------- | -----------------: | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `what`    |                500 | What the person is approving: the change and what it does, in one or two history-independent sentences.                                                            |
+| `why`     |              1,000 | The reasoning and supporting evidence only, with no verdict such as "Approve."                                                                                     |
+| `risks`   |              1,600 | Main risks and tradeoffs.                                                                                                                                          |
+| `limits`  |              2,400 | Optional. What approval does not allow beyond the gate's normal effect, or exact resource IDs when the scope is not obvious. Omit it when there is nothing to add. |
+| `changes` |              2,000 | Earlier decision, why work returned or stopped, and what changed. Required after an earlier decision on the same gate; leave it out on a first review.             |
 
 Empty fields, unknown keys, invalid types, excessive length and compressed prose are rejected before the transition is written. CLI preflight runs before attachment uploads. Gate instructions describe the kind of gate, not that round's scope; the completing producer writes the brief and managers do not rewrite instructions each round. Human-to-human and automatic decision routing have no new authoring requirement: the next human gate displays an eligible same-stream producing-lineage brief read-only, clearly labeled as carried forward, or says **No decision brief for this gate** with its own message. Older agent-origin gates without a brief keep their legacy display. No existing gate is backfilled or rewritten. Restarting a human gate starts a fresh boundary, so inherited sources cannot donate a prior session brief; it shows the no-brief notice with the new gate message. A restarted agent can still supply its own new brief for a later gate.
 

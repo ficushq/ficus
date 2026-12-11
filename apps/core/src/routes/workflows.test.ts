@@ -657,9 +657,9 @@ test('the run brief is stream-read authorized and gives the steps and the named 
         evidence: 'y'.repeat(40_000),
         resume: false,
         decisionBrief: {
-          decision: 'Approve the design for the retry change.',
-          recommendation: 'Approve it, because every retry test passes.',
-          approvalEffect: 'Approval permits the release.',
+          what: 'The design for the retry change.',
+          why: 'Every retry test passes.',
+          limits: 'Approval permits the release.',
           risks: 'Each retried request does one extra lookup.',
         },
       },
@@ -942,16 +942,26 @@ test.each(['complete', 'return'] as const)(
           command: { ...command, ...extra },
         })
       expect((await advance()).status).toBe(409)
-      const malformed = await advance({ decisionBrief: { decision: 'pls approveTheExactRetryPacket' } })
+      const malformed = await advance({ decisionBrief: { what: 'pls approveTheExactRetryPacket' } })
       expect(malformed.status).toBe(400)
       expect(JSON.stringify(await malformed.json())).toContain('decisionBrief')
       const decisionBrief = {
-        decision: 'Approve the staging design.',
-        recommendation: 'Approve because the fallback is tested.',
-        approvalEffect: 'Approval permits implementation only, not deployment.',
+        what: 'The staging design for the cache migration.',
+        why: 'The fallback is tested.',
         risks: 'Maintenance work temporarily increases.',
+        limits: 'Approval permits implementation only, not deployment.',
       }
-      expect((await advance({ decisionBrief })).status).toBe(200)
+      // An older CLI may still send the earlier field names; the run records the current ones.
+      const submitted =
+        action === 'return'
+          ? {
+              decision: decisionBrief.what,
+              recommendation: decisionBrief.why,
+              approvalEffect: decisionBrief.limits,
+              risks: decisionBrief.risks,
+            }
+          : decisionBrief
+      expect((await advance({ decisionBrief: submitted })).status).toBe(200)
       const [before] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream!.id))
       const detail = await (await request(`/runs/${stream!.id}`, admin)).json()
       expect(detail.state.attempts[0].decisionBrief.value).toEqual(decisionBrief)

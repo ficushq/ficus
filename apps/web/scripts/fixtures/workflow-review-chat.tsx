@@ -40,12 +40,12 @@ const sentence = (topic: string, count: number) =>
     { length: count },
     (_, index) => `The ${topic} keeps the existing reader available during step ${index + 1} of the staged rollout.`
   ).join(' ')
-// Field lengths follow a real design approval gate: a short decision and longer effect and risks.
+// Field lengths follow a real design approval gate: a short what and longer reasons, risks and limits.
 const brief = {
-  decision: 'Approve the staging cache migration design, which keeps the existing reader during rollback.',
-  recommendation: `Approve because the fallback has been tested. ${sentence('fallback', 8)}`,
-  approvalEffect: `Approval permits implementation for \`cache-stage-example-01\` only. Production deployment and deletion remain forbidden. ${sentence('approval', 14)}`,
+  what: 'The staging cache migration design, which keeps the existing reader during rollback.',
+  why: `The fallback has been tested. ${sentence('fallback', 8)}`,
   risks: `Two temporary read paths increase maintenance work. ${sentence('risk review', 9)}`,
+  limits: `Approval permits implementation for \`cache-stage-example-01\` only. Production deployment and deletion remain forbidden. ${sentence('approval', 14)}`,
 }
 const definition = createBlankWorkflow()
 definition.steps[0]!.outcomes.completed = { next: 'gate' }

@@ -2,11 +2,13 @@ import { brief } from './test-fixtures/workflow-review'
 import { describe, expect, test } from 'bun:test'
 import { resolve } from 'node:path'
 import { workflowPresetSchema } from './workflows'
+import { workflowEarlierHumanDecisions } from './workflow-review-history'
 import {
   advanceWorkflowRun,
   createWorkflowRun,
   describeWorkflowAttemptLimitPause,
   workflowAttemptLimitPause,
+  workflowCompletionReviewTargets,
   workflowReworkAttempt,
   workflowReworkReference,
   type WorkflowRun,
@@ -32,6 +34,17 @@ function active(state: WorkflowRun): string | undefined {
 }
 
 function complete(state: WorkflowRun, outcome = 'completed', resume = false): WorkflowRun {
+  const attempt = state.attempts.find((entry) => entry.id === state.activeAttemptId)
+  let repeat = false
+  try {
+    repeat =
+      !!attempt &&
+      workflowCompletionReviewTargets(state, attempt, outcome, resume).some(
+        (gate) => workflowEarlierHumanDecisions(state, gate).length > 0
+      )
+  } catch {
+    // Not an agent completion that can feed a gate.
+  }
   return advanceWorkflowRun(state, {
     expectedVersion: state.version,
     attemptId: state.activeAttemptId,
@@ -41,7 +54,9 @@ function complete(state: WorkflowRun, outcome = 'completed', resume = false): Wo
     resume,
     decisionBrief: {
       ...brief,
-      changesSinceLastReview: 'The previous design was approved. This retry addresses the reported review findings.',
+      ...(repeat
+        ? { changes: 'The previous design was approved. This retry addresses the reported review findings.' }
+        : {}),
     },
   })
 }

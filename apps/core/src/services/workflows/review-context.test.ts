@@ -15,9 +15,9 @@ test('review context keeps prior empty-note decisions, multi-hop return reasons 
   })
   let run = createWorkflowRun(definition)
   const brief = {
-    decision: 'Approve the staging design.',
-    recommendation: 'Approve because the fallback is tested.',
-    approvalEffect: 'Approval permits staging implementation only, not deployment.',
+    what: 'The staging design for the cache migration.',
+    why: 'The fallback is tested.',
+    limits: 'Approval permits staging implementation only, not deployment.',
     risks: 'Temporary maintenance work increases.',
   }
   run = advanceWorkflowRun(run, {

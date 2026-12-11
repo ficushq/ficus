@@ -206,7 +206,7 @@ test('human-directed outcomes identify the producer-owned brief; agent-only outc
   const text = flowCapabilityInstructions(run, run.attempts[0]!)
   expect(text).toContain('a human decides next')
   expect(text).toContain('decisionBrief')
-  expect(text).toContain('changesSinceLastReview')
+  expect(text).toContain("Gate 'gate' has no earlier decision, so this is a first review: omit changes.")
   expect(text).toContain('producing agent')
   expect(text).toContain(
     'While that gate is open, the reviewer may chat with you from the review screen; refine your result only with action amend, and recommend Changes requested for anything bigger.'
@@ -235,7 +235,7 @@ test('flexible explicit human returns explain authoring and include a schema-val
   const attempt = run.attempts.at(-1)!
   const text = flowCapabilityInstructions(run, attempt)
   expect(text).toContain("For action=return to 'gate', a human decides next")
-  expect(text).toContain('changesSinceLastReview is required')
+  expect(text).toContain("Gate 'gate' has an earlier decision (attempt 1); changes is required.")
   const example = workflowCommandSchema.parse(
     JSON.parse(text.match(/<<'FICUS_COMMAND'\n([\s\S]*?)\nFICUS_COMMAND/)![1]!)
   )

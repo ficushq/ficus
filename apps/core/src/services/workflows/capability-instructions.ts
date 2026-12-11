@@ -118,10 +118,11 @@ export function flowCapabilityInstructions(
         )
         for (const gate of targets) {
           const previous = workflowEarlierHumanDecisions(state, gate)[0]
-          if (previous)
-            lines.push(
-              `Gate '${gate}' has an earlier decision (attempt ${previous.id}); changesSinceLastReview is required.`
-            )
+          lines.push(
+            previous
+              ? `Gate '${gate}' has an earlier decision (attempt ${previous.id}); changes is required.`
+              : `Gate '${gate}' has no earlier decision, so this is a first review: omit changes.`
+          )
         }
       }
     }
@@ -142,14 +143,15 @@ export function flowCapabilityInstructions(
         `For action=return to '${gate.id}', a human decides next. The completing producing agent writes decisionBrief; keep feedback as the separate return explanation.`
       )
       const previous = workflowEarlierHumanDecisions(state, gate.id)[0]
-      if (previous)
-        lines.push(
-          `Gate '${gate.id}' has an earlier decision (attempt ${previous.id}); changesSinceLastReview is required.`
-        )
+      lines.push(
+        previous
+          ? `Gate '${gate.id}' has an earlier decision (attempt ${previous.id}); changes is required.`
+          : `Gate '${gate.id}' has no earlier decision, so this is a first review: omit changes.`
+      )
     }
     if (returnGates.length)
       lines.push(
-        'For an explicit human-directed return, replace every example field with the actual decision, scope and risks:',
+        'For an explicit human-directed return, replace every example field with what is being approved, why, and its risks:',
         '```bash',
         "ficus workstream advance STREAM_ID --stdin <<'FICUS_COMMAND'",
         JSON.stringify(
@@ -161,13 +163,12 @@ export function flowCapabilityInstructions(
             resumeAt: step.id,
             feedback: 'Review the revised staging scope before work resumes.',
             decisionBrief: {
-              decision: 'Approve the revised staging design.',
-              recommendation: 'Approve because the documented fallback preserves existing reads.',
-              approvalEffect:
-                'Approval permits the specified staging work only, not production deployment. Replace this example with exact scope and resource IDs.',
+              what: 'The revised staging design, which keeps the existing reader during the cut-over.',
+              why: 'The documented fallback preserves existing reads, and the staging rehearsal passed.',
               risks: 'Temporary parallel read paths increase maintenance work.',
-              changesSinceLastReview:
-                'State the earlier decision, why work returned or stopped, and what changed; omit this field for a first review.',
+              ...(workflowEarlierHumanDecisions(state, returnGates[0]!.id).length
+                ? { changes: 'State the earlier decision, why work returned or stopped, and what changed.' }
+                : {}),
             },
           },
           null,
@@ -177,7 +178,7 @@ export function flowCapabilityInstructions(
         '```'
       )
     lines.push(
-      'A decisionBrief is mandatory on agent-produced human-directed completions and explicit returns, and optional otherwise. Keep evidence or return feedback as the separate agent and audit handoff. The fields are decision (one or two history-independent sentences), recommendation (what and why), approvalEffect (what approval permits, exact resource IDs and what remains forbidden), risks (tradeoffs), and changesSinceLastReview (last decision, why work returned or an execution failed, and what changed; required after an earlier gate decision).',
+      "A decisionBrief is mandatory on agent-produced human-directed completions and explicit returns, and optional otherwise. Keep evidence or return feedback as the separate agent and audit handoff. The fields are what (one or two history-independent sentences: the change and what it does), why (the reasoning and supporting evidence only, with no verdict such as Approve), risks (tradeoffs), limits (optional: what approval does not allow beyond the gate's normal effect, or exact resource IDs when the scope is not obvious; omit it when there is nothing to add), and changes (the last decision, why work returned or an execution failed, and what changed; required after an earlier decision on the gate, and refused on a first review).",
       `Field limits in characters: ${Object.entries(WORKFLOW_DECISION_BRIEF_LIMITS)
         .map(([name, limit]) => `${name}: ${limit}`)
         .join('; ')}.`,

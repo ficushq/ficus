@@ -1,6 +1,7 @@
 import { agentTypeNoun, typeFirstAgentLabel } from './agentLabel'
 import type { Agent } from './types'
 import { workflowHistoricalStep, workflowReviewBriefForAttempt } from './workflow-review-history'
+import { workflowDecisionBriefValue } from './workflow-decision-brief'
 import {
   effectiveWorkflowStep,
   workflowCompletionTargets,
@@ -122,7 +123,7 @@ export function workflowOutcomeEffect(
 }
 
 /**
- * What approval allows, word for word, from a brief authored for this gate, when the gate has exactly one
+ * The brief's limits on approval, word for word, from a brief authored for this gate, when the gate has exactly one
  * forward outcome for it to describe. It is never shortened: a first sentence, a list's first step or a
  * statement without its code block can read as the whole promise. A carried-forward brief is not fresh
  * authorization for this gate, and join briefs that disagree are not merged, so neither gives one.
@@ -135,7 +136,11 @@ export function workflowApprovalStatement(run: WorkflowRun, gateAttempt: Workflo
   const brief = workflowReviewBriefForAttempt(run, gateAttempt)
   if (brief.kind !== 'authored') return undefined
   const statements = [
-    ...new Set(brief.sources.map((source) => source.decisionBrief?.value.approvalEffect?.trim() ?? '').filter(Boolean)),
+    ...new Set(
+      brief.sources
+        .map((source) => workflowDecisionBriefValue(source.decisionBrief?.value).limits?.trim() ?? '')
+        .filter(Boolean)
+    ),
   ]
   return statements.length === 1 ? statements[0] : undefined
 }
