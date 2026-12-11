@@ -8,7 +8,10 @@ import { Squad } from '../entities/Squad'
 import { ensureAssistantConversationAgent } from '../services/assistant-conversation-agent'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestUser } from '../test-utils'
 import { storedLegacyWorkStream } from '../test-utils/stored-legacy-work-stream'
+import { insertReview, reviewGateRun } from '../test-utils/review-gate'
 import { createAssistantTools } from './assistant'
+import { agentIdentity } from './read-attachment'
+import { canReadStreamAssets } from '../services/work-streams/asset-attachments'
 
 const prefix = `assistant-tools-${randomUUID()}`
 const agentIds: string[] = []
@@ -20,8 +23,11 @@ let asker: Agent
 let blockedId: string
 let questionId: string
 
-async function toolsFor(user: TestUser) {
-  const [conversation] = await db.insert(assistantConversations).values({ ownerUserId: user.id }).returning()
+async function toolsFor(user: TestUser, review: { workStreamId: string; waitId: string } | null = null) {
+  const [conversation] = await db
+    .insert(assistantConversations)
+    .values({ ownerUserId: user.id, reviewWorkStreamId: review?.workStreamId, reviewWaitId: review?.waitId })
+    .returning()
   conversationIds.push(conversation!.id)
   const { agentId } = await ensureAssistantConversationAgent({ type: 'user', userId: user.id }, conversation!.id)
   agentIds.push(agentId)
@@ -190,4 +196,53 @@ test('read_squad_files gates memory on memory:read and the workspace on workspac
   const memoryOnly = await reader('memory:read')
   expect(text(await memoryOnly('read_squad_files', memoryPath))).toBe('File not found')
   expect(text(await memoryOnly('read_squad_files', workspacePath))).toBe('Squad not found')
+})
+
+test('read_review reads the conversation’s own review, or one named, and refuses what is not readable', async () => {
+  const brief = {
+    decision: 'Approve the design for the retry change.',
+    recommendation: 'Approve it, because every retry test passes.',
+    approvalEffect: 'Approval permits the release.',
+    risks: 'Each retried request does one extra lookup.',
+  }
+  const f = await insertReview({
+    squadId: squad.id,
+    agentId: asker.id,
+    title: `${prefix} gate`,
+    state: reviewGateRun(`${prefix}-type`, brief),
+  })
+  // Its own review: no ids needed.
+  const own = await (await toolsFor(member, f.ids))('read_review', {})
+  expect(own.value).toMatchObject({
+    workStream: { id: f.stream.id },
+    gate: { name: 'Approve design', open: true },
+    brief,
+    sources: [{ attemptId: 1, agentId: asker.id, evidence: 'Built.' }],
+  })
+  // An ordinary conversation names the review.
+  const call = await toolsFor(member)
+  expect((await call('read_review', f.ids)).value).toMatchObject({ gate: { attemptId: 2 }, brief })
+  expect((await call('read_review', {})).content[0]).toMatchObject({
+    text: expect.stringContaining('Name the work stream and wait: this conversation is not about a review.'),
+  })
+  expect((await call('read_review', { workStreamId: f.stream.id, waitId: randomUUID() })).content[0]).toMatchObject({
+    text: expect.stringContaining('Review not found'),
+  })
+  const stranger = await toolsFor(outsider)
+  expect((await stranger('read_review', f.ids)).content[0]).toMatchObject({
+    text: expect.stringContaining('Review not found'),
+  })
+})
+
+test('read_attachment, which runs as the Assistant’s own agent, reads a review’s files only where its owner can', async () => {
+  const stream = await storedLegacyWorkStream({ squadId: squad.id, title: `${prefix} files` })
+  const assistantOf = async (user: TestUser) => {
+    const [conversation] = await db.insert(assistantConversations).values({ ownerUserId: user.id }).returning()
+    conversationIds.push(conversation!.id)
+    const { agentId } = await ensureAssistantConversationAgent({ type: 'user', userId: user.id }, conversation!.id)
+    agentIds.push(agentId)
+    return agentIdentity((await Agent.find(agentId))!)
+  }
+  expect(await canReadStreamAssets(await assistantOf(member), stream)).toBe(true)
+  expect(await canReadStreamAssets(await assistantOf(outsider), stream)).toBe(false)
 })

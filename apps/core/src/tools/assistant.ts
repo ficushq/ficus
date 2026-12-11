@@ -22,6 +22,8 @@ import {
   workStreams,
 } from '../db'
 import { Agent } from '../entities/Agent'
+import { reviewOfConversation } from '../services/assistant-conversation-query'
+import { readReview } from '../services/workflows/review-reading'
 import { InboxMessage } from '../entities/InboxMessage'
 import { WorkStream } from '../entities/WorkStream'
 import { hasAgentResourcePermission, hasPermission } from '../services/rbac'
@@ -422,6 +424,21 @@ export function createAssistantTools(
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20000 })),
       }),
       async (input) => readSquadFile((await access()).user, input)
+    ),
+    tool(
+      'read_review',
+      'Read a flow’s human review: its decision brief, the results under review with their agents, and their files (open one with read_attachment as a workflow-attachment). Omit both IDs in a review’s own conversation.',
+      Type.Object({ workStreamId: Type.Optional(uuid), waitId: Type.Optional(uuid) }),
+      async (input) => {
+        const { user, conversation } = await access()
+        const own = reviewOfConversation(conversation)
+        const review =
+          input.workStreamId && input.waitId ? { workStreamId: input.workStreamId, waitId: input.waitId } : own
+        if (!review) throw new Error('Name the work stream and wait: this conversation is not about a review.')
+        const reading = z.uuid().safeParse(review.waitId).success ? await readReview(user, review) : null
+        if (!reading) throw new Error('Review not found')
+        return reading
+      }
     ),
     tool(
       'read_thread',

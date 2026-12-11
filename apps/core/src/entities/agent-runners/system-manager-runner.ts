@@ -1,6 +1,8 @@
 import { db, messages } from '../../db'
 import { eq } from 'drizzle-orm'
 import { createAssistantTools } from '../../tools/assistant'
+import { createReadAttachmentTool } from '../../tools/read-attachment'
+import { assistantReviewPromptSection } from '../../services/assistant-review-context'
 import { linkAssistantActedTasks, linkAssistantSummaries } from '../../services/assistant-conversation-updates'
 import { assistantEditorInstructionsByKind } from '@ficus/shared'
 import { createPageEditorTools } from '../../tools/page-editor'
@@ -277,12 +279,19 @@ export class SystemManagerRunner extends AgentRunner {
             { allowBlocking: false }
           ),
           ...createAssistantTools(this.agent.id, this.execution.id, conversation.id, this.assistantRoutingDeps),
+          // Reads a review's files (and other stored attachments) in this turn, as the Assistant's own identity.
+          createReadAttachmentTool({ agentId: this.agent.id }),
         ]
+    const reviewSection = pageEditor ? null : await assistantReviewPromptSection(conversation)
     this.routesAssistantMessages = !pageEditor
     return this.createPiSession(scope, async () =>
       AgentSession.create(
         await this.buildBaseSessionOptions({
-          systemPrompt: pageEditor ? assistantEditorInstructionsByKind[pageEditorKind] : configured.systemPrompt,
+          systemPrompt: pageEditor
+            ? assistantEditorInstructionsByKind[pageEditorKind]
+            : reviewSection
+              ? `${configured.systemPrompt}\n\n${reviewSection}`
+              : configured.systemPrompt,
           model: await this.agent.getEffectiveModelSpec(configured.model),
           skillPaths: [],
           extensionPaths: [],
