@@ -664,7 +664,16 @@ paused, parked, queued, or externally waiting work), while a `done` dependent's
 flow attempts or pending starts have not settled, or while any dependent's
 associated executions have not settled. Cancel leaves flow attempts as they
 were, so a `canceled` dependent's leftover running attempt does not block
-cleanup; its executions are still fenced. A settled `done` or `canceled`
+cleanup; its executions are still fenced. While a dependent holds the tree, each
+retry reads the dependents from the database first and defers for a minute without
+contacting the sandbox or the code host; delivery is verified only once none is
+found, and the removal claim checks the dependents again under its locks. The
+tradeoff is that a problem only verification or the claim finds, such as a
+delivery that can never be proven, unresolved evidence or another stream attached
+to the tree, is not reported until the dependents clear; binding mismatches are
+still checked first. Nothing can be removed meanwhile, so this only delays the
+notice; verifying once when a dependent wait begins would surface it sooner if
+that ever matters. A settled `done` or `canceled`
 dependent's old dependency link no longer blocks retries; the link remains in
 history. Explicit worktree/source-repository attachments still block
 cleanup even on terminal streams. During uncertain removal, dependent restarts
@@ -816,9 +825,11 @@ work stream depends on this worktree`) after 72 hours, since stacked work often
 Waits are timed from when the current hold began, in the job's `holdClocks`, which
 only the notice reads. The transient clock restarts after any non-transient
 reason, so time behind a dependent never counts toward a later transient hold. The
-dependent clock is kept per reason and survives retries that stop before the
-dependency check (delivery verification and the evidence check), so a code host
-blip during a long dependent wait does not restart it. Redelivery, reopening and
+dependent clock is kept per reason and restarts after any other reason. Cleanup
+reads the dependents before it verifies delivery, so a code host blip cannot
+interrupt a long dependent wait. Because the clock is per reason rather than per
+dependent, a dependent wait notice says how long the worktree has been held and
+notes that a named dependent may have joined later. Redelivery, reopening and
 retention changes clear both clocks. The job's status, reason and `cleanup
 inspect` output are unchanged.
 

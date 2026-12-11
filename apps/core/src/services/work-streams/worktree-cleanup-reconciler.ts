@@ -72,6 +72,22 @@ async function reschedule(job: Job, status: Job['status'], reason: string): Prom
     )
 }
 
+/** Matches claimWorktreeCleanup's own dependency deferral: same status, reason and one-minute
+ * retry, and no attempt counted, so a dependent wait looks the same wherever it was observed. */
+async function deferForDependents(job: Job, reason: string): Promise<void> {
+  await db
+    .update(worktreeCleanupJobs)
+    .set({ status: 'deferred', reason, nextAttemptAt: new Date(Date.now() + 60_000), updatedAt: new Date() })
+    .where(
+      and(
+        eq(worktreeCleanupJobs.workStreamId, job.workStreamId),
+        eq(worktreeCleanupJobs.status, job.status),
+        eq(worktreeCleanupJobs.generation, job.generation),
+        isNull(worktreeCleanupJobs.operationId)
+      )
+    )
+}
+
 /** Maximum total claim/recovery observations before automatic recovery stops.
  * Historical attempts include preflight deferrals and receipt replays, not deletions.
  * Old high-count operations get one non-destructive reconciliation, then block. */
@@ -141,6 +157,19 @@ export async function processWorktreeCleanup(
       }
       if (!job.deliveredHead) {
         await reschedule(job, 'skipped', 'No authoritative delivered head was captured; retain this worktree')
+        return
+      }
+      // A dependent wait can last days, so read the dependents before any sandbox or code-host
+      // call, in the claim's order. This only saves work: finding none proves nothing, and
+      // claimWorktreeCleanup still checks them under the squad and stream locks before removal.
+      const holders = await dependentCleanupHolders(id, stream.squadId)
+      const dependentReason = holders.live.length
+        ? CLEANUP_REASON.liveDependent
+        : holders.unsettled.length
+          ? CLEANUP_REASON.dependentFlows
+          : null
+      if (dependentReason) {
+        await deferForDependents(job, dependentReason)
         return
       }
       const exec = await deps.execForSquad(stream.squadId)
@@ -320,7 +349,9 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
   const recipientId = row.stream.ownerAgentId ?? row.managerId
   if (!recipientId) return
   // A dependent wait names what holds the worktree, so the recipient knows what to cancel,
-  // finish or retain. A different set of dependents is a new notice.
+  // finish or retain. A different set of dependents is a new notice. The clock is per reason,
+  // not per dependent, so the notice says how long the worktree has been held, not how long
+  // each named dependent has held it.
   let heldBy = ''
   let holderIds = ''
   if (classifyCleanupHold(job) === 'dependent') {
@@ -330,8 +361,12 @@ async function notifyCleanupBlocker(id: string): Promise<void> {
       .map((holder) => holder.id)
       .sort()
       .join(',')
+    const since = next.dependent?.since
     heldBy = list.length
-      ? '\nHeld by: ' +
+      ? (since
+          ? `\nDependents have held this worktree since ${since} (${Math.floor((Date.now() - Date.parse(since)) / 3_600_000)} hours); a stream named below may have joined later.`
+          : '') +
+        '\nHeld by: ' +
         list
           .map(
             (holder) =>

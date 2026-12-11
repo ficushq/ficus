@@ -3,7 +3,17 @@ import { mkdtemp, mkdir, realpath, rm, writeFile, symlink, rename } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { eq } from 'drizzle-orm'
-import { agents, agentTypes, db, squads, workStreams, workStreamWorktrees, worktreeCleanupJobs } from '../../db'
+import { createWorkflowRun, resolveWorkflow, workflowPresetSchema } from '@ficus/shared'
+import {
+  agents,
+  agentTypes,
+  db,
+  squads,
+  workStreamFlowRuns,
+  workStreams,
+  workStreamWorktrees,
+  worktreeCleanupJobs,
+} from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { WorkStream } from '../../entities/WorkStream'
 import { prepareRepository, type WorktreeOwnership } from './repository-setup'
@@ -726,6 +736,129 @@ test('periodic reconciliation retries a due dependency deferral after settlement
   }
 })
 
+describe('a dependent wait is read before any sandbox or code-host call', () => {
+  // Counts every runtime and code-host call the reconciler makes.
+  const counted = () => {
+    const calls = { exec: 0, verify: 0 }
+    return {
+      calls,
+      deps: {
+        execForSquad: async () => {
+          calls.exec++
+          return exec
+        },
+        verify: async () => {
+          calls.verify++
+          return head
+        },
+      },
+    }
+  }
+  const due = () =>
+    db
+      .update(worktreeCleanupJobs)
+      .set({ nextAttemptAt: new Date(0) })
+      .where(eq(worktreeCleanupJobs.workStreamId, streamId))
+  const expectDeferred = async (reason: string) => {
+    const deferred = await job()
+    expect(deferred).toMatchObject({ status: 'deferred', reason, attempts: 0, operationId: null })
+    // The claim's own retry: one minute, not the attempt backoff.
+    expect(deferred.nextAttemptAt.getTime() - Date.now()).toBeGreaterThan(50_000)
+    expect(deferred.nextAttemptAt.getTime() - Date.now()).toBeLessThanOrEqual(60_000)
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(true)
+  }
+  async function unsettledFlow(workStreamId: string, unsettled: 'attempt' | 'pending-start') {
+    const { definition } = workflowPresetSchema.parse(
+      Bun.YAML.parse(
+        await Bun.file(new URL('../../../../../config/workflows/solo-coding.yaml', import.meta.url)).text()
+      )
+    )
+    const state = createWorkflowRun(definition)
+    if (unsettled === 'pending-start') {
+      state.attempts[0]!.status = 'canceled'
+      state.activeAttemptId = null
+      state.pendingStarts = [{ stepId: 'implement' }]
+    }
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId,
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'a'.repeat(64),
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      state,
+      createdBy: 'fixture',
+    })
+    return state
+  }
+
+  test('a live dependent defers without contacting the runtime or code host, then cleanup claims as before', async () => {
+    const [other] = await db
+      .insert(workStreams)
+      .values({ squadId, title: 'dependent', status: 'active', dependsOn: [streamId] })
+      .returning()
+    const { calls, deps: observed } = counted()
+    for (let i = 0; i < 3; i++) {
+      await processJob(observed)
+      await expectDeferred(CLEANUP_REASON.liveDependent)
+      await due()
+    }
+    expect(calls).toEqual({ exec: 0, verify: 0 })
+    await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, other!.id))
+    await processJob(observed)
+    expect(calls.verify).toBe(1)
+    expect(await job()).toMatchObject({ status: 'succeeded', attempts: 1 })
+    expect(await Bun.file(join(ownership.worktree, 'README')).exists()).toBe(false)
+  })
+
+  for (const unsettled of ['attempt', 'pending-start'] as const) {
+    test(`a done dependent with an unsettled ${unsettled} defers without contacting the runtime or code host`, async () => {
+      const [other] = await db
+        .insert(workStreams)
+        .values({ squadId, title: 'dependent', status: 'done', dependsOn: [streamId] })
+        .returning()
+      const state = await unsettledFlow(other!.id, unsettled)
+      const { calls, deps: observed } = counted()
+      await processJob(observed)
+      await expectDeferred(CLEANUP_REASON.dependentFlows)
+      expect(calls).toEqual({ exec: 0, verify: 0 })
+      // A live dependent is reported first, as the claim does.
+      const [live] = await db
+        .insert(workStreams)
+        .values({ squadId, title: 'live dependent', status: 'queued', dependsOn: [streamId] })
+        .returning()
+      await due()
+      await processJob(observed)
+      await expectDeferred(CLEANUP_REASON.liveDependent)
+      await db.update(workStreams).set({ status: 'canceled' }).where(eq(workStreams.id, live!.id))
+      state.attempts[0]!.status = 'canceled'
+      state.activeAttemptId = null
+      state.pendingStarts = []
+      await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, other!.id))
+      await due()
+      await processJob(observed)
+      expect(calls).toEqual({ exec: 2, verify: 1 })
+      expect((await job()).status).toBe('succeeded')
+    })
+  }
+
+  test('a dependent that appears after the early read is still caught by the claim', async () => {
+    const { calls, deps: observed } = counted()
+    await processJob({
+      ...observed,
+      verify: async () => {
+        // Lands between the early read and the claim's locked check.
+        await db.insert(workStreams).values({ squadId, title: 'late dependent', dependsOn: [streamId] })
+        return head
+      },
+    })
+    expect(calls.exec).toBe(1)
+    await expectDeferred(CLEANUP_REASON.liveDependent)
+    await due()
+    await processJob(observed)
+    expect(calls).toEqual({ exec: 1, verify: 0 })
+    await expectDeferred(CLEANUP_REASON.liveDependent)
+  })
+})
+
 test.skipIf(process.platform !== 'linux')(
   'unverified operation recovery is bounded and explicit reconciliation never dispatches a new removal',
   async () => {
@@ -993,14 +1126,17 @@ test('the owner hears about a stopped recovery at once but not a fresh dependenc
     const started = (await job()).holdClocks!.dependent!
     expect(started.reason).toBe(CLEANUP_REASON.liveDependent)
     await due()
-    // The code host could not answer: a retry before the dependency check keeps the dependent clock.
+    // A code host that cannot answer is never asked while the dependent holds the worktree,
+    // so the dependent clock keeps running.
+    let verified = 0
     await run({
       verify: async () => {
+        verified++
         throw new WorktreeDeliveryUnprovenError(codeHostDidNotAnswer('Change request 42', 'http_502'))
       },
     })
-    expect(await job()).toMatchObject({ status: 'deferred', attempts: 1 })
-    expect((await job()).reason).toStartWith('Delivery is not proven')
+    expect(verified).toBe(0)
+    expect(await job()).toMatchObject({ status: 'deferred', attempts: 0, reason: CLEANUP_REASON.liveDependent })
     expect((await job()).holdClocks!.dependent).toEqual(started)
     expect(sent).not.toHaveBeenCalled()
 
@@ -1021,6 +1157,10 @@ test('the owner hears about a stopped recovery at once but not a fresh dependenc
     expect(sent).toHaveBeenCalledTimes(1)
     expect(sent.mock.calls[0]![0].content).toContain(
       `Held by: work stream ${dependent!.id} (active): stacked follow-up`
+    )
+    // The clock is per reason, not per dependent, so the notice dates the hold, not each holder.
+    expect(sent.mock.calls[0]![0].content).toMatch(
+      /\nDependents have held this worktree since \S+ \(73 hours\); a stream named below may have joined later\.\nHeld by: /
     )
     // The dedupe key follows the dependents, not their status: a parked dependent is the same notice.
     await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, dependent!.id))
