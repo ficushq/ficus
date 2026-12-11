@@ -20,6 +20,7 @@ import {
 } from '@ficus/shared'
 import { correctAssistantRouting } from '../services/routing/assistant-routing-correction'
 import { previewAssistantRouting } from '../services/routing/assistant-routing-preview'
+import { randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { HTTPException } from 'hono/http-exception'
@@ -32,18 +33,8 @@ import {
   type AssistantEntry,
   type AssistantMailbox,
 } from '@ficus/shared'
-import {
-  assistantConversations,
-  assistantEntries,
-  assistantTasks,
-  assistantUpdates,
-  db,
-  inbox,
-  agents,
-  workStreamWaits,
-} from '../db'
-import { WorkStream } from '../entities/WorkStream'
-import { isHumanFlowWait } from '../services/workflows/wait-policy'
+import { assistantConversations, assistantEntries, assistantTasks, assistantUpdates, db, inbox, agents } from '../db'
+import { findReviewGate } from '../services/workflows/review-reading'
 import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
 import { assistantActivityRouter } from './assistant-activity'
 import { markAssistantUpdatesProcessed } from '../services/assistant-activity/acknowledge'
@@ -101,7 +92,9 @@ async function reviewThreads(ownerUserId: string, waits: string[]): Promise<Reco
         SELECT count(*)::int FROM (
           SELECT 1 FROM messages m
           WHERE m.agent_id = c.agent_id AND m.role = 'assistant' AND NOT m.pending AND m.content <> ''
-            AND (c.review_seen_at IS NULL OR m.created_at > c.review_seen_at)
+            AND m.metadata->>'replacedAt' IS NULL
+            -- messages.created_at is UTC wall time with no zone (db/clock.ts).
+            AND (c.review_seen_at IS NULL OR m.created_at > c.review_seen_at at time zone 'utc')
           LIMIT ${UNREAD_CAP}
         ) recent
       ) AS unread
@@ -120,17 +113,13 @@ async function reviewThreads(ownerUserId: string, waits: string[]): Promise<Reco
 }
 
 /**
- * The wait a review conversation may be about: a flow's human approval of a stream the person can
- * read, open or closed. Anything else reads as not found, so a guess learns nothing.
+ * Whether a review conversation may be about this: a flow's human review, open or decided, of a work
+ * stream the person can read, by the same reading read_review uses. Anything else reads as not found,
+ * so a guess learns nothing.
  */
-async function reviewWait(userId: string, review: { workStreamId: string; waitId: string }) {
-  const stream = await WorkStream.find(review.workStreamId)
-  if (!stream || !(await hasPermission({ type: 'user', userId }, 'workstreams:read', stream.squadId))) return null
-  const [wait] = await db
-    .select()
-    .from(workStreamWaits)
-    .where(and(eq(workStreamWaits.id, review.waitId), eq(workStreamWaits.workStreamId, stream.id)))
-  return wait && isHumanFlowWait(wait) ? wait : null
+async function isReadableReview(userId: string, review: { workStreamId: string; waitId: string }): Promise<boolean> {
+  const found = await findReviewGate(review)
+  return !!found && (await hasPermission({ type: 'user', userId }, 'workstreams:read', found.stream.squadId))
 }
 const appendSchema = z.object({ entries: z.array(assistantEntrySchema).min(1).max(50) })
 // Every lookup includes the current human owner, including when called by their system manager.
@@ -190,21 +179,29 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
     if (review) {
       if (input.kind !== 'assistant')
         return c.json({ error: 'Only an Assistant conversation can be about a review' }, 400)
-      if (!(await reviewWait(ownerUserId, review))) return c.json({ error: 'Review not found' }, 404)
-      // The unique index on (owner, wait) settles two requests at once: one inserts, both read it.
-      await db
-        .insert(assistantConversations)
-        .values({ ...input, ownerUserId, reviewWorkStreamId: review.workStreamId, reviewWaitId: review.waitId })
-        .onConflictDoNothing()
-      const [existing] = await db
-        .select()
-        .from(assistantConversations)
-        .where(
-          and(
-            eq(assistantConversations.ownerUserId, ownerUserId),
-            eq(assistantConversations.reviewWaitId, review.waitId)
+      if (!(await isReadableReview(ownerUserId, review))) return c.json({ error: 'Review not found' }, 404)
+      const values = { ...input, ownerUserId, reviewWorkStreamId: review.workStreamId, reviewWaitId: review.waitId }
+      const mine = () =>
+        db
+          .select()
+          .from(assistantConversations)
+          .where(
+            and(
+              eq(assistantConversations.ownerUserId, ownerUserId),
+              eq(assistantConversations.reviewWaitId, review.waitId)
+            )
           )
-        )
+      // The unique index on (owner, wait) settles two requests at once: one inserts, both read it.
+      await db.insert(assistantConversations).values(values).onConflictDoNothing()
+      let [existing] = await mine()
+      if (!existing) {
+        // Nothing for this review, so the id itself was taken (the client sent one it already uses).
+        await db
+          .insert(assistantConversations)
+          .values({ ...values, id: randomUUID() })
+          .onConflictDoNothing()
+        ;[existing] = await mine()
+      }
       if (!existing) return c.json({ error: 'Conversation not found' }, 404)
       return c.json(existing)
     }
@@ -331,7 +328,7 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
     const [seen] = uuid.safeParse(c.req.param('id')).success
       ? await db
           .update(assistantConversations)
-          .set({ reviewSeenAt: new Date() })
+          .set({ reviewSeenAt: sql`clock_timestamp()` })
           .where(
             and(
               eq(assistantConversations.id, c.req.param('id')),

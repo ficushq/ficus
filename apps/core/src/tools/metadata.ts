@@ -98,6 +98,7 @@ const TOOL_METADATA_GROUPS: readonly ToolMetadataGroup[] = [
       'search_ficus',
       'read_squad_files',
       'read_thread',
+      'read_review',
       'read_inbox',
       'read_conversation_history',
     ],
