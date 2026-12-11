@@ -1,10 +1,12 @@
+import type { WorkflowDecisionBrief } from './workflow-decision-brief'
 import type { WorkflowRun } from './workflow-runtime'
 import type { WorkflowReviewedRevision } from './workflow-result-revisions'
 
 /**
  * The compact view of a stream's flow for clients with little memory, from
  * `GET /api/workflows/runs/:streamId/brief`: the Progress list's steps and, for one named wait, what
- * a person needs to decide its review. It never carries instructions, evidence, prompts or files.
+ * a person needs to decide its review. It never carries instructions, evidence, prompts or files; a gate
+ * review does carry the decision brief, which is written for the person.
  */
 
 export const WORKFLOW_BRIEF_NAME_MAX = 120
@@ -61,6 +63,11 @@ export interface WorkflowBriefGateReview extends WorkflowBriefReviewBase {
   outcomes: WorkflowBriefOutcome[]
   /** What to send as the decision's `reviewedRevisions`. */
   reviewedRevisions: WorkflowReviewedRevision[]
+  /**
+   * The decision brief the person decides from, absent when the gate has none. `carriedForward`
+   * marks one prepared for an earlier step, not written for this gate.
+   */
+  decisionBrief?: WorkflowDecisionBrief & { carriedForward?: true }
 }
 
 /** The final approval of a review-approval flow. */
