@@ -971,7 +971,14 @@ test.each(['complete', 'return'] as const)(
       expect((await advance({ decisionBrief: submitted })).status).toBe(200)
       const [before] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream!.id))
       const detail = await (await request(`/runs/${stream!.id}`, admin)).json()
-      expect(detail.state.attempts[0].decisionBrief.value).toEqual(decisionBrief)
+      expect(before!.state.attempts[0]!.decisionBrief!.value).toEqual(decisionBrief)
+      // Installed clients still read the earlier names from the run response.
+      expect(detail.state.attempts[0].decisionBrief.value).toEqual({
+        ...decisionBrief,
+        decision: decisionBrief.what,
+        recommendation: decisionBrief.why,
+        approvalEffect: decisionBrief.limits,
+      })
       expect(detail.state.attempts[1].reviewBrief).toEqual({ kind: 'authored', sourceAttemptIds: [1] })
       expect(detail).toHaveProperty('reviewContexts')
       const [after] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream!.id))

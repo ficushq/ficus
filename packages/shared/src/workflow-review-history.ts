@@ -1,5 +1,9 @@
 import type { WorkflowAttempt, WorkflowRun } from './workflow-runtime'
-import { workflowDecisionBriefValue, type WorkflowDecisionBrief } from './workflow-decision-brief'
+import {
+  workflowDecisionBriefValue,
+  workflowDecisionBriefWithCompatibilityAliases,
+  type WorkflowDecisionBrief,
+} from './workflow-decision-brief'
 
 export interface WorkflowBriefInterruption {
   executionId: string
@@ -169,12 +173,21 @@ export interface WorkflowProducerReviewContext {
  * their earlier names there. Anything that is not a run's state is returned unchanged.
  */
 export function workflowRunWithCurrentBriefNames<T>(state: T): T {
+  return mapWorkflowRunBriefValues(state, workflowDecisionBriefValue)
+}
+
+/** Serialize the run for both current and installed older clients without rewriting stored briefs. */
+export function workflowRunWithCompatibleBriefNames(state: WorkflowRun): WorkflowRun {
+  return mapWorkflowRunBriefValues(state, workflowDecisionBriefWithCompatibilityAliases)
+}
+
+function mapWorkflowRunBriefValues<T>(state: T, mapValue: (value: unknown) => unknown): T {
   const run = state as { attempts?: unknown }
   if (!run || typeof run !== 'object' || !Array.isArray(run.attempts)) return state
   const withValue = <B>(submission: B): B => {
     const brief = submission as { value?: unknown } | undefined
     return brief && typeof brief === 'object' && brief.value !== undefined
-      ? ({ ...brief, value: workflowDecisionBriefValue(brief.value) } as B)
+      ? ({ ...brief, value: mapValue(brief.value) } as B)
       : submission
   }
   return {

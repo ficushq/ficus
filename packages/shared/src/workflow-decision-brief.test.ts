@@ -3,6 +3,7 @@ import { workflowCommandSchema } from './workflow-runtime'
 import {
   workflowDecisionBriefSections,
   workflowDecisionBriefValue,
+  workflowDecisionBriefWithCompatibilityAliases,
   workflowSubmittedDecisionBrief,
   type WorkflowDecisionBriefField,
 } from './workflow-decision-brief'
@@ -260,4 +261,21 @@ test('limits already shown above the outcomes are not repeated in the brief', ()
   expect(workflowDecisionBriefSections(brief, 'Some other statement.').map((section) => section.field)).toContain(
     'limits'
   )
+})
+
+test('run response aliases use the current value if both names exist and leave absent fields out', () => {
+  const stored = {
+    what: brief.what,
+    decision: 'The old description of the staging design.',
+    recommendation: brief.why,
+    risks: brief.risks,
+    changesSinceLastReview: 'This version adds the rollback note.',
+  }
+  expect(workflowDecisionBriefWithCompatibilityAliases(stored)).toEqual({
+    ...stored,
+    decision: brief.what,
+    why: brief.why,
+    changes: stored.changesSinceLastReview,
+  })
+  expect(stored.decision).toBe('The old description of the staging design.')
 })

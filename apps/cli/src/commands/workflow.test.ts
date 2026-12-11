@@ -488,6 +488,27 @@ test('workstream flow shows a brief recorded with the earlier field names under 
   })
 })
 
+test('a malformed earlier change field reports the current field path', async () => {
+  const { brief } = await import('../../../../packages/shared/src/test-fixtures/workflow-review')
+  const f = fixture(undefined, undefined, 'workstream')
+  await f.run(
+    'advance',
+    'stream-id',
+    '--content',
+    JSON.stringify({
+      action: 'complete',
+      expectedVersion: 0,
+      attemptId: 1,
+      outcome: 'ready',
+      evidence: 'Audit result.',
+      decisionBrief: { ...brief, changesSinceLastReview: 42 },
+    })
+  )
+  expect(f.calls).toEqual([])
+  expect(f.errors[0]?.message).toContain('decisionBrief.changes:')
+  expect(f.errors[0]?.message).not.toContain('changesSinceLastReview')
+})
+
 test('malformed or compressed decision fields fail locally without GET, upload or POST', async () => {
   for (const decisionBrief of [
     null,

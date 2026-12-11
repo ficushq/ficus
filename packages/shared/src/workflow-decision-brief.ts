@@ -118,17 +118,29 @@ function isEarlierBriefKey(key: string): key is keyof typeof EARLIER_BRIEF_KEYS 
   return Object.hasOwn(EARLIER_BRIEF_KEYS, key)
 }
 
+const earlierChangesField = field('changes').optional()
+
 /**
  * Renames earlier keys to current ones; a current key wins over its earlier name. The earlier name for
  * `changes` is kept as is, because only the gate's history can say whether it belongs (see
  * workflowSubmittedDecisionBrief).
  */
-function withCurrentBriefKeys(value: unknown): unknown {
+function withCurrentBriefKeys(value: unknown, ctx: z.RefinementCtx): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value
   const entries = Object.entries(value).flatMap(([key, entry]): Array<[string, unknown]> => {
     if (!isEarlierBriefKey(key)) return [[key, entry]]
     if (Object.hasOwn(value, EARLIER_BRIEF_KEYS[key])) return []
-    return [[key === 'changesSinceLastReview' ? key : EARLIER_BRIEF_KEYS[key], entry]]
+    if (key !== 'changesSinceLastReview') return [[EARLIER_BRIEF_KEYS[key], entry]]
+    const parsed = earlierChangesField.safeParse(entry)
+    if (parsed.success) return [[key, parsed.data]]
+    for (const issue of parsed.error.issues) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['changes'],
+        message: issue.code === 'invalid_type' ? 'decisionBrief.changes must be a string.' : issue.message,
+      })
+    }
+    return []
   })
   return Object.fromEntries(entries)
 }
@@ -136,7 +148,7 @@ function withCurrentBriefKeys(value: unknown): unknown {
 /** A submitted brief, which may still use the earlier key names (see EARLIER_BRIEF_KEYS). */
 export const workflowDecisionBriefInputSchema = z.preprocess(
   withCurrentBriefKeys,
-  z.strictObject({ ...briefFields, changesSinceLastReview: field('changes').optional() })
+  z.strictObject({ ...briefFields, changesSinceLastReview: z.string().optional() })
 )
 export type WorkflowDecisionBriefInput = z.infer<typeof workflowDecisionBriefInputSchema>
 
@@ -177,6 +189,18 @@ export function workflowDecisionBriefValue(value: unknown): Partial<WorkflowDeci
       return text === undefined ? [] : [[key, text]]
     })
   ) as Partial<WorkflowDecisionBrief>
+}
+
+/** The run API serves both spellings for installed clients. Never persist these aliases. */
+export function workflowDecisionBriefWithCompatibilityAliases(value: unknown) {
+  const current = workflowDecisionBriefValue(value)
+  const aliases = Object.fromEntries(
+    Object.entries(EARLIER_BRIEF_KEYS).flatMap(([earlier, key]) => {
+      const text = current[key]
+      return text === undefined ? [] : [[earlier, text]]
+    })
+  )
+  return { ...current, ...aliases }
 }
 
 /**
