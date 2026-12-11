@@ -65,10 +65,9 @@ export interface CleanupHoldClocks {
  * The clocks after this observation. Each hold is timed from when it began:
  * - a transient hold starts its clock on the first transient observation and keeps it across
  *   transient reasons; any other kind clears it, so dependent time never counts toward it;
- * - a dependent wait keeps its clock only while the reason stays the same, and through transient
- *   holds observed before the dependency check (delivery verification and the evidence check),
- *   because those retries never reach the check and say nothing about whether the dependent is
- *   still there. Anything else clears it.
+ * - a dependent wait keeps its clock only while the reason stays the same; anything else clears
+ *   it. Cleanup reads the dependents before it verifies delivery, so a code-host or runtime blip
+ *   cannot interrupt a dependent wait: a transient hold is only reached when that read found none.
  */
 export function nextCleanupHoldClocks(
   job: { status: string; reason: string | null; holdClocks: CleanupHoldClocks | null },
@@ -77,17 +76,7 @@ export function nextCleanupHoldClocks(
   const kind = classifyCleanupHold(job)
   const previous = job.holdClocks ?? {}
   const at = now.toISOString()
-  if (kind === 'transient') {
-    const beforeDependencyCheck =
-      job.status !== 'removing' &&
-      (job.reason === CLEANUP_REASON.verificationUnavailable ||
-        job.reason === CLEANUP_REASON.evidenceIdentity ||
-        isCodeHostUnavailable(job.reason!))
-    return {
-      transientSince: previous.transientSince ?? at,
-      ...(beforeDependencyCheck && previous.dependent ? { dependent: previous.dependent } : {}),
-    }
-  }
+  if (kind === 'transient') return { transientSince: previous.transientSince ?? at }
   if (kind === 'dependent')
     return {
       dependent: previous.dependent?.reason === job.reason ? previous.dependent : { reason: job.reason!, since: at },

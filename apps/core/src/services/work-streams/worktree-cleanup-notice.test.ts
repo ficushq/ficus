@@ -139,18 +139,17 @@ describe('nextCleanupHoldClocks', () => {
     })
   })
 
-  test('a dependent clock survives retries that stop before the dependency check, and only those', () => {
+  // Dependents are read before delivery is verified, so a transient hold means none was found.
+  test('any transient hold ends a dependent wait', () => {
     const dependent = { reason: live.reason, since: ago(10 * HOUR) }
     for (const job of [
       unavailable,
+      attachments,
       { status: 'deferred', reason: CLEANUP_REASON.evidenceIdentity },
       { status: 'deferred', reason: deliveryNotProven(codeHostDidNotAnswer('Change request 42', 'http_502')) },
+      { status: 'removing', reason: CLEANUP_REASON.noTerminalReceipt },
     ])
-      expect(step(job, { dependent })).toEqual({ transientSince: now.toISOString(), dependent })
-    expect(step(attachments, { dependent })).toEqual({ transientSince: now.toISOString() })
-    expect(step({ status: 'removing', reason: CLEANUP_REASON.noTerminalReceipt }, { dependent })).toEqual({
-      transientSince: now.toISOString(),
-    })
+      expect(step(job, { dependent })).toEqual({ transientSince: now.toISOString() })
   })
 
   test('expected and actionable holds, and settled jobs, clear every clock', () => {
