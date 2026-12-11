@@ -149,9 +149,12 @@ export function flowCapabilityInstructions(
     }
     // Show a repeat-review example if any eligible gate has history, but an explicit return names only one gate.
     const exampleGate = returnGates.find((gate) => gate.previousDecision) ?? returnGates[0]
+    if (returnGates.length > 1)
+      lines.push(
+        'If you change targetStepId in the example below, include changes if the new target has an earlier decision, and omit it otherwise.'
+      )
     if (exampleGate)
       lines.push(
-        'If you change targetStepId in the example below, include changes only if the new target has an earlier decision.',
         'For an explicit human-directed return, replace every example field with what is being approved, why, and its risks:',
         '```bash',
         "ficus workstream advance STREAM_ID --stdin <<'FICUS_COMMAND'",

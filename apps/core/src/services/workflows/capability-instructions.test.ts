@@ -236,6 +236,7 @@ test('flexible explicit human returns explain authoring and include a schema-val
   const text = flowCapabilityInstructions(run, attempt)
   expect(text).toContain("For action=return to 'gate', a human decides next")
   expect(text).toContain("Gate 'gate' has an earlier decision (attempt 1); changes is required.")
+  expect(text).not.toContain('If you change targetStepId')
   const example = explicitReturnExample(text)
   expect(example.targetStepId).toBe('gate')
   expect(() => advanceWorkflowRun(run, example)).not.toThrow()
@@ -284,6 +285,9 @@ test.each([
   const text = flowCapabilityInstructions(run, run.attempts.at(-1)!)
   expect(text).toContain("Gate 'first-review' has no earlier decision, so this is a first review: omit changes.")
   expect(text).toContain("Gate 'repeat-review' has an earlier decision (attempt 1); changes is required.")
+  expect(text).toContain(
+    'If you change targetStepId in the example below, include changes if the new target has an earlier decision, and omit it otherwise.'
+  )
   const example = explicitReturnExample(text)
   expect(advanceWorkflowRun(run, example).attempts.at(-1)?.stepId).toBe('repeat-review')
   expect(example.decisionBrief?.changes).toBeDefined()
@@ -299,6 +303,7 @@ test('the explicit return example omits changes when the only eligible gate is a
   const run = declaredHumanReturnRun(['repeat-review', 'first-review'], false)
   const text = flowCapabilityInstructions(run, run.attempts.at(-1)!)
   expect(text).not.toContain("For action=return to 'repeat-review'")
+  expect(text).not.toContain('If you change targetStepId')
   const example = explicitReturnExample(text)
   expect(example.decisionBrief).not.toHaveProperty('changes')
   expect(advanceWorkflowRun(run, example).attempts.at(-1)?.stepId).toBe('first-review')
