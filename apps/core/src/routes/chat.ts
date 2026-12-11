@@ -17,7 +17,8 @@ import { InvalidAttachmentError } from '../services/attachments/agent-scope'
 import { ARTIFACT_BUILDER_RUNNER_TYPE } from '../entities/agent-runners/constants'
 import { hasAgentResourcePermission, hasPermission, identityUserId } from '../services/rbac'
 import { ChatIdempotencyConflictError, consultantAgentId } from '../services/chat/consultant-idempotency'
-import { isPersonIdentity, type Identity } from '../services/rbac'
+import { type Identity } from '../services/rbac'
+import { speaksAsPerson } from '../services/assistant-mail-mark'
 
 const IMAGE_UNSUPPORTED_ERROR = 'This model does not support image input. Use a vision-capable model.'
 
@@ -150,7 +151,7 @@ export const chatRouter = new Hono().post('/', zValidator('json', chatRequestSch
         message: input.message,
         imageIds: input.imageIds,
         attachmentActorUserId: senderIdentity ? (identityUserId(senderIdentity) ?? undefined) : undefined,
-        personChat: isPersonIdentity(senderIdentity),
+        personChat: await speaksAsPerson(senderIdentity),
         validateNewAcceptance: () => {
           if (input.imageIds?.length && agent.supportsSelectedModelImages() === false) {
             throw new ImageInputUnsupportedError(IMAGE_UNSUPPORTED_ERROR)
