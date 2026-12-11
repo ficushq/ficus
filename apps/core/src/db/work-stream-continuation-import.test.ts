@@ -12,7 +12,12 @@ const route: WorkStreamRouting = {
   ],
   delivery: null,
 }
-const execution = { id: 'trigger', agentId: 'worker', flowContext: { workStreamId, attemptId: 1, stepId: 'work' } }
+const execution = {
+  id: 'trigger',
+  agentId: 'worker',
+  status: 'completed' as const,
+  flowContext: { workStreamId, attemptId: 1, stepId: 'work' },
+}
 const old = {
   workStreamId,
   assigneeAgentId: 'worker',
@@ -67,7 +72,12 @@ test('never attributes mixed sibling, missing, or obsolete execution evidence to
   expect(
     planContinuationImport({ ...old, deliveryExecutionId: 'other' }, route, [
       execution,
-      { id: 'other', agentId: 'tester', flowContext: { workStreamId, attemptId: 2, stepId: 'test' } },
+      {
+        id: 'other',
+        agentId: 'tester',
+        status: 'completed',
+        flowContext: { workStreamId, attemptId: 2, stepId: 'test' },
+      },
     ])
   ).toMatchObject({ disposition: 'owner-hold', reason: 'mixed-executions' })
 })
@@ -89,7 +99,7 @@ test('imports only an exact delivery version even when the completed agent is st
   })
 })
 
-test('a spent but unattributed retry budget stays held; only an empty cycle can be omitted', () => {
+test('an apparently empty cycle retains its replay cutoff; an unattributed budget stays held', () => {
   const idle = {
     ...old,
     status: 'idle' as const,
@@ -111,9 +121,29 @@ test('a spent but unattributed retry budget stays held; only an empty cycle can 
       route,
       []
     )
-  ).toEqual({ disposition: 'empty' })
+  ).toMatchObject({
+    disposition: 'import',
+    row: { targetKey: 'attempt:1', cycleStartedAt: idle.cycleStartedAt, status: 'idle' },
+  })
   expect(planContinuationImport(old, null, [execution])).toMatchObject({
     disposition: 'owner-hold',
     reason: 'unbound-execution',
+  })
+})
+
+test('an exact delivered legacy normal receipt cannot open a second normal wake budget', () => {
+  const spent = {
+    ...old,
+    status: 'delivered' as const,
+    clientId: 'work-stream-continuation:stream:4:trigger',
+    normalAttemptCount: 0,
+  }
+  expect(planContinuationImport(spent, route, [execution])).toMatchObject({
+    disposition: 'import',
+    row: {
+      clientId: spent.clientId,
+      normalAttemptCount: 1,
+      transportAttemptCount: spent.transportAttemptCount,
+    },
   })
 })

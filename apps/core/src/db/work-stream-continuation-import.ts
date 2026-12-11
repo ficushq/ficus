@@ -7,10 +7,9 @@ import { workflowContinuationKey, workStreamTargetForExecution } from '../servic
 
 type OldCycle = typeof workStreamContinuations.$inferSelect
 type NewCycle = typeof workflowContinuations.$inferSelect
-type ExecutionEvidence = Pick<typeof executions.$inferSelect, 'id' | 'agentId' | 'flowContext'>
+type ExecutionEvidence = Pick<typeof executions.$inferSelect, 'id' | 'agentId' | 'flowContext' | 'status'>
 
 type ImportPlan =
-  | { disposition: 'empty' }
   | { disposition: 'import'; row: NewCycle }
   | { disposition: 'owner-hold'; reason: 'missing-execution' | 'unbound-execution' | 'mixed-executions'; old: OldCycle }
 
@@ -28,6 +27,7 @@ export function planContinuationImport(
   const executionIds = [old.triggerExecutionId, old.deliveryExecutionId, old.progressExecutionId].filter(
     (id): id is string => id !== null
   )
+  const { assigneeAgentId, ...ledger } = old
   if (
     !executionIds.length &&
     old.status === 'idle' &&
@@ -43,8 +43,17 @@ export function planContinuationImport(
     !old.lastDeliveredAt &&
     !old.deliveryPrompt &&
     !old.lastError
-  )
-    return { disposition: 'empty' }
+  ) {
+    // A zero-budget idle row still carries a progress cutoff. Only transfer
+    // that cutoff when a single current obligation belongs to its old actor;
+    // it contains no receipt or execution that needs origin attribution.
+    const candidates = [...(routing?.attempts ?? []), ...(routing?.delivery ? [routing.delivery] : [])].filter(
+      (target) => assigneeAgentId && target.agentId === assigneeAgentId
+    )
+    if (candidates.length === 1)
+      return { disposition: 'import', row: { ...ledger, targetKey: workflowContinuationKey(candidates[0]!) } }
+    return { disposition: 'owner-hold', reason: 'missing-execution', old }
+  }
 
   const byId = new Map(executions.map((execution) => [execution.id, execution]))
   const keys = new Set<string>()
@@ -58,8 +67,20 @@ export function planContinuationImport(
   }
   if (!keys.size) return { disposition: 'owner-hold', reason: 'missing-execution', old }
   if (keys.size !== 1) return { disposition: 'owner-hold', reason: 'mixed-executions', old }
-  const { assigneeAgentId: _legacyAssignee, ...ledger } = old
-  return { disposition: 'import', row: { ...ledger, targetKey: [...keys][0]! } }
+  const trigger = old.triggerExecutionId ? byId.get(old.triggerExecutionId) : undefined
+  // The oldest format encoded a consumed normal wake as a delivered legacy
+  // receipt with no normal counter. Normalize that encoding, not the budget.
+  const spentNormal =
+    old.status === 'delivered' &&
+    old.normalAttemptCount === 0 &&
+    old.clientId?.startsWith(`work-stream-continuation:${old.workStreamId}:${old.generation}:`) &&
+    !old.clientId.includes(':normal:') &&
+    !old.clientId.includes(':transport:') &&
+    (trigger?.status === 'completed' || trigger?.status === 'stopped')
+  return {
+    disposition: 'import',
+    row: { ...ledger, ...(spentNormal ? { normalAttemptCount: 1 } : {}), targetKey: [...keys][0]! },
+  }
 }
 
 /** Read a bounded batch under the cutover snapshot. No records are mutated while the old worker is active. */
@@ -83,7 +104,12 @@ export async function loadContinuationImportPlans(store: DbHandle, workStreamIds
     ),
     executionIds.length
       ? store
-          .select({ id: executions.id, agentId: executions.agentId, flowContext: executions.flowContext })
+          .select({
+            id: executions.id,
+            agentId: executions.agentId,
+            flowContext: executions.flowContext,
+            status: executions.status,
+          })
           .from(executions)
           .where(inArray(executions.id, executionIds))
       : [],
