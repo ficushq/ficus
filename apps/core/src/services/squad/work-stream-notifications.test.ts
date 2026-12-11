@@ -343,7 +343,13 @@ describe('work-stream notifications', () => {
     })
     const completionNotices = () =>
       db
-        .select({ id: inbox.id, recipientId: inbox.recipientId, content: inbox.content, readAt: inbox.readAt })
+        .select({
+          id: inbox.id,
+          recipientId: inbox.recipientId,
+          content: inbox.content,
+          readAt: inbox.readAt,
+          pushBody: sql<string | null>`${inbox.metadata}->'push'->>'body'`,
+        })
         .from(inbox)
         .where(
           and(sql`${inbox.metadata}->>'workStreamId' = ${workStream.id}`, sql`${inbox.metadata}->>'event' = 'done'`)
@@ -379,6 +385,10 @@ describe('work-stream notifications', () => {
       const recipients = [managerId, streamWatcher.id, squadWatcher.id].sort()
       expect(firstCompletion.map((notice) => notice.recipientId).sort()).toEqual(recipients)
       expect(firstCompletion).toEqual(expect.arrayContaining(firstNotices))
+      const retriedNotice = firstCompletion.find((notice) => notice.recipientId === squadWatcher.id)
+      const directNotice = firstNotices.find((notice) => notice.recipientId === streamWatcher.id)
+      expect(retriedNotice?.content).toBe(directNotice?.content)
+      expect(retriedNotice?.pushBody).toBe('Ship it')
 
       await workStream.reopen()
       await notifyWorkStreamDoneFromEvent(events[0]!)
@@ -401,6 +411,9 @@ describe('work-stream notifications', () => {
         [...recipients, ...recipients, dualWatcher.id].sort()
       )
       expect(withNewWatcher).toEqual(expect.arrayContaining(bothCompletions))
+      const laterNotice = withNewWatcher.find((notice) => notice.recipientId === dualWatcher.id)
+      expect(laterNotice?.content).not.toContain('Approval note:')
+      expect(laterNotice?.pushBody).toBe('Completed without notes.')
     } finally {
       unsubscribe()
     }

@@ -232,6 +232,8 @@ export type EventMap = {
     actorAgentId?: string | null
     /** Identifies the committed completion, independently of subsequent stream edits. */
     completionId?: string
+    /** Exact review wait approved in this transition, if approval completed the stream. */
+    approvalWaitId?: string
   }
   'workStream.canceled': { workStreamId: string; squadId: string; agentIds: string[]; actorAgentId?: string | null }
   /** A terminal stream re-entered admission (status back to `queued`). */

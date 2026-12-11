@@ -647,7 +647,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   private async publishCompletion(
     row: WorkStreamRow,
     crew: string[],
-    opts: { actorAgentId?: string | null; approvalNote?: string }
+    opts: { actorAgentId?: string | null; approvalNote?: string; approvalWaitId?: string }
   ): Promise<void> {
     // Use the committed snapshot, even if this instance or the row was edited after commit.
     const completed = new WorkStream(row)
@@ -659,6 +659,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       agentIds: completed.agentIds ?? [],
       actorAgentId: opts.actorAgentId ?? null,
       completionId: completed.completionNotificationId,
+      ...(opts.approvalWaitId ? { approvalWaitId: opts.approvalWaitId } : {}),
     })
   }
 
@@ -2158,7 +2159,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       await markCrewForDormancy(tx, updated.agentIds ?? [])
       // Deterministic crash-window boundary for the transactional-approve test.
       if (opts.testHooks?.beforeCommit) await opts.testHooks.beforeCommit()
-      return { row: updated, completed: true as const }
+      return { row: updated, completed: true as const, approvalWaitId: closed[0].id }
     })
     await this.assignMutationRow(result.row)
     await Promise.all(observerAfterCommit.map((callback) => callback()))
@@ -2175,6 +2176,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       // the wait row AND delivered, so approve is no longer context-free.
       await this.publishCompletion(result.row, result.row.agentIds ?? [], {
         approvalNote: note,
+        approvalWaitId: result.approvalWaitId,
         actorAgentId: opts.actorAgentId,
       })
       eventEmitter.emit('workStream.updated', payload)
