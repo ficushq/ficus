@@ -569,6 +569,26 @@ if [[ -n ${FICUS_TEST_BACKUP_SOURCE_DSN:-} && -n ${FICUS_TEST_BACKUP_RESTORE_DSN
       pg_restore --exit-on-error --clean --if-exists --no-owner --dbname="${FICUS_TEST_BACKUP_RESTORE_DSN}" "${out}/db.dump"
       expect_eq "${label} restored row" "$(psql -XAtq --dbname="${FICUS_TEST_BACKUP_RESTORE_DSN}" -c 'SELECT marker FROM backup_contract_fixture')" 'guarded backup data'
       expect_eq "${label} has no protected environment file in the envelope" "$(find "${out}" -maxdepth 1 -type f | wc -l | tr -d ' ')" 2
+      if [[ ${host}:${termination} == fresh:1 && -n ${FICUS_TEST_GUARDED_RESTORE_DSN:-} ]]; then
+        (
+          # shellcheck source=lib.sh
+          source "${SCRIPT_DIR}/lib.sh"
+          if (restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_RESTORE_DSN}" \
+            "${FICUS_TEST_GUARDED_RESTORE_DATABASE}" 1 "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0); then
+            die 'a mismatched database OID was accepted'
+          fi
+          restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_RESTORE_DSN}" \
+            "${FICUS_TEST_GUARDED_RESTORE_DATABASE}" "${FICUS_TEST_GUARDED_RESTORE_OID}" "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0
+          if (restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_RESTORE_DSN}" \
+            "${FICUS_TEST_GUARDED_RESTORE_DATABASE}" "${FICUS_TEST_GUARDED_RESTORE_OID}" "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0); then
+            die 'restoring over an occupied database was accepted'
+          fi
+        )
+        expect_eq 'guarded restore retains fixture row and the non-login owner' \
+          "$(psql -XAtq --dbname="${FICUS_TEST_GUARDED_RESTORE_DSN}" -c \
+            "SELECT marker || chr(58) || tableowner FROM backup_contract_fixture JOIN pg_tables ON tablename = 'backup_contract_fixture'")" \
+          "guarded backup data:${FICUS_TEST_GUARDED_RESTORE_OWNER}"
+      fi
     done
   done
   printf 'Verified guarded backup recovery in PostgreSQL.\n'

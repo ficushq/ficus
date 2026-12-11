@@ -2403,6 +2403,59 @@ restore_unpack_archive() { # ENC_FILE PASSFILE OUT_DIR
   [[ -f ${out}/.env ]] || die "restore: archive is missing .env — not a Ficus backup envelope"
 }
 
+# A guarded restore is an import into a new database, never a destructive
+# restore into the source or a prior attempt. Validate and restore in one DB
+# session and one transaction; a partial pg_restore render is never applied.
+restore_guarded_target() ( # DUMP DIRECT_MIGRATOR_DSN TARGET_NAME TARGET_OID OWNER_ROLE STRIP_PASSKEYS
+  local dump=$1 dsn=$2 name=$3 oid=$4 owner=$5 strip=$6
+  [[ -n ${name} && ${oid} =~ ^[1-9][0-9]*$ && -n ${owner} && ${strip} =~ ^[01]$ ]] || die 'restore: missing guarded database identity'
+  local pattern='^(postgres(ql)?://[a-zA-Z0-9_.%-]+):([^@]+)@([^[:space:]@?#]+/[^[:space:]@?#]+)(\?([^[:space:]#]+))?$'
+  [[ ${dsn} =~ ${pattern} ]] || die 'restore: guarded migrator URI is invalid'
+  local endpoint=${BASH_REMATCH[1]}@${BASH_REMATCH[4]}${BASH_REMATCH[5]} password=${BASH_REMATCH[3]}
+  local query=${BASH_REMATCH[6]} key
+  local -a options
+  IFS='&' read -r -a options <<<"${query}"
+  for key in "${options[@]}"; do
+    key=${key%%=*}
+    [[ ${key} =~ ^[a-z_]+$ && ${key} != *password* ]] || die 'restore: guarded migrator URI has an unsupported option'
+  done
+  local password_pattern='^([a-zA-Z0-9_.~!$&'"'"'()*+,;=:-]|%[0-9a-fA-F]{2})+$'
+  [[ ${password} =~ ${password_pattern} && ${password} != *%00* ]] || die 'restore: guarded migrator password encoding is invalid'
+  password=$(printf '%bx' "${password//%/\\x}")
+  umask 077
+  local staged
+  staged=$(mktemp "${dump}.restore.XXXXXX") || die 'restore: could not create guarded SQL staging file'
+  trap 'rm -f -- "${staged}"' EXIT
+  cat >"${staged}" <<'SQL'
+SELECT pg_advisory_xact_lock(42);
+SELECT EXISTS (
+  SELECT 1 FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
+  WHERE d.datname = current_database() AND d.datname = :'target_name' AND d.oid = :'target_oid'::oid
+    AND o.rolname = :'owner_role' AND NOT o.rolcanlogin AND o.rolname <> session_user
+    AND d.datallowconn AND NOT EXISTS (
+      SELECT 1 FROM pg_stat_activity a WHERE a.datid = d.oid AND a.pid <> pg_backend_pid()
+        AND (a.backend_type IS NULL OR a.backend_type IN ('client backend', 'walsender'))
+    ) AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = d.datname)
+) AND NOT EXISTS (
+  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname !~ '^(pg_|information_schema$)' AND NOT EXISTS (
+    SELECT 1 FROM pg_depend p WHERE p.classid = 'pg_class'::regclass AND p.objid = c.oid AND p.deptype = 'e'
+  )
+) AS ficus_empty_target \gset
+\if :ficus_empty_target
+  SET LOCAL ROLE :"owner_role";
+\else
+  \warn 'restore: refusing a non-empty or mismatched guarded database'
+  SELECT 1/0;
+\endif
+SQL
+  pg_restore --no-owner --no-privileges --file=- "${dump}" >>"${staged}" || die 'restore: could not prepare the guarded archive'
+  if [[ ${strip} == 1 ]]; then printf '\nDELETE FROM public.user_credentials;\n' >>"${staged}"; fi
+  PGPASSWORD=${password%x} psql -Xwq --single-transaction --set ON_ERROR_STOP=1 --dbname="${endpoint}" \
+    --set "target_name=${name}" --set "target_oid=${oid}" --set "owner_role=${owner}" --file="${staged}" >/dev/null ||
+    die 'restore: guarded import refused; no target changes were committed'
+)
+
 # The sole top-level DIRECTORY extracted from a backup envelope — the HOME_DIR
 # workspace tree (db.dump and .env are files, so they're excluded). Prints its
 # path, or nothing if the archive carried no workspace directory. Kept separate

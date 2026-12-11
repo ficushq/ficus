@@ -755,6 +755,17 @@ never falls back to the old shared environment on a guarded host. That
 protected runtime file is not included in the encrypted backup envelope.
 Unmarked hosts continue to use their existing database environment.
 
+To recover a guarded backup, the hosted controller supplies the encrypted
+archive and its passphrase to a fresh guarded enrollment, with a new empty
+registered database and newly issued credentials. The target must use the
+same or a newer compatible release. Setup checks the exact database identity
+and retired owner before importing the archive in one transaction. It does
+not drop existing objects or restore source database grants. It then runs
+the usual admission handshake before starting Core. An attempt to restore
+into the source database or a partially provisioned target is refused; use a
+new target, or complete an independently verified forward recovery. The
+normal restore behavior for unmarked backups is unchanged.
+
 The phase record and systemd start guard live outside release trees and are
 not reversed by the host backup rollback hook. Do not remove them to restart an
 older artifact. Status and acknowledgements are controller primitives, not a

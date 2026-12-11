@@ -16,6 +16,8 @@ import { createPostgresConnection, getDirectConnectionString } from './connectio
 
 const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 18)
 const database = `schema_contract_${suffix}`
+const guardedRecoveryDatabase = `schema_guarded_recovery_${suffix}`
+const recoveryLogin = `schema_recovery_login_${suffix}`
 const recoveryDatabase = `schema_recovery_${suffix}`
 const oldRole = `schema_old_${suffix}`
 const ddlRole = `schema_ddl_${suffix}`
@@ -222,11 +224,22 @@ test('the contract rejects an online target and existing old sessions, then surv
     await replacement.unsafe(`CREATE TABLE backup_contract_fixture (marker text);
       INSERT INTO backup_contract_fixture VALUES ('guarded backup data')`)
     await admin.unsafe(`CREATE DATABASE "${recoveryDatabase}" TEMPLATE template0`)
+    await admin.unsafe(
+      `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`
+    )
+    await admin.unsafe(`CREATE DATABASE "${guardedRecoveryDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
+    const [recoveryIdentity] = await admin<
+      { oid: string }[]
+    >`SELECT oid::text AS oid FROM pg_database WHERE datname = ${guardedRecoveryDatabase}`
     const backups = Bun.spawnSync(['bash', join(import.meta.dir, '../../../../scripts/setup/ficus-backup.test.sh')], {
       env: {
         ...process.env,
         FICUS_TEST_BACKUP_SOURCE_DSN: backupPasswordUrl,
         FICUS_TEST_BACKUP_RESTORE_DSN: url(recoveryDatabase),
+        FICUS_TEST_GUARDED_RESTORE_DSN: url(guardedRecoveryDatabase, recoveryLogin, password),
+        FICUS_TEST_GUARDED_RESTORE_DATABASE: guardedRecoveryDatabase,
+        FICUS_TEST_GUARDED_RESTORE_OID: recoveryIdentity!.oid,
+        FICUS_TEST_GUARDED_RESTORE_OWNER: oldRole,
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -239,6 +252,8 @@ test('the contract rejects an online target and existing old sessions, then surv
     await old.end({ timeout: 1 })
     await replacement.end({ timeout: 1 })
     await target.end({ timeout: 1 })
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${guardedRecoveryDatabase}" WITH (FORCE)`)
+    await admin.unsafe(`DROP ROLE IF EXISTS "${recoveryLogin}"`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${recoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${oldRole}"`)

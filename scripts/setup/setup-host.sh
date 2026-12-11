@@ -1347,7 +1347,17 @@ phase_restore() {
   # ignores the source's role ownership (the target cluster's login role
   # differs). Runs BEFORE migrate on purpose (see the phase header).
   log_info "restoring database (pg_restore)"
-  if [[ ${DB_MODE} == container ]]; then
+  if [[ ${SCHEMA_ENROLLMENT:-0} -eq 1 ]]; then
+    [[ ${HOST_MIGRATE_LOCK_HELD:-0} -eq 1 && ! -e ${SRC_DEST}/current && ! -L ${SRC_DEST}/current &&
+      ! -e ${HL_ETC}/core-schema-contract.json && ! -L ${HL_ETC}/core-schema-contract.json ]] ||
+      die 'restore: guarded enrollment restore requires a fresh host and the host migration lock'
+    local migrator_dsn
+    migrator_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'restore: missing protected migration credential'
+    require_canonical_database_ca "${migrator_dsn}"
+    restore_guarded_target "${workdir}/db.dump" "${migrator_dsn}" \
+      "${FICUS_SCHEMA_CONTRACT_DATABASE_NAME:-}" "${FICUS_SCHEMA_CONTRACT_DATABASE_OID:-}" \
+      "${FICUS_SCHEMA_CONTRACT_OWNER_ROLE:-}" "${RESTORE_STRIP_CREDENTIALS}"
+  elif [[ ${DB_MODE} == container ]]; then
     as_root docker exec -i "${DB_CONTAINER}" pg_restore --clean --if-exists --no-owner -U postgres -d "${DB_NAME}" \
       <"${workdir}/db.dump" || die "restore: pg_restore into the ${DB_CONTAINER} container failed"
   else
@@ -1392,7 +1402,7 @@ phase_restore() {
   # were registered against, so credentials from the old subdomain can never
   # authenticate here. Drop them (keeping users) so the instance isn't locked
   # to dead passkeys. NEVER touches core code — a plain DELETE via the DSN.
-  if [[ ${RESTORE_STRIP_CREDENTIALS} == 1 ]]; then
+  if [[ ${RESTORE_STRIP_CREDENTIALS} == 1 && ${SCHEMA_ENROLLMENT:-0} -eq 0 ]]; then
     log_info "cross-subdomain restore: stripping WebAuthn credentials (users kept)"
     if [[ ${DB_MODE} == container ]]; then
       as_root docker exec "${DB_CONTAINER}" psql -U postgres -d "${DB_NAME}" -c 'DELETE FROM user_credentials;' >/dev/null ||
@@ -1416,7 +1426,18 @@ restore_rebase_stored_home() { # RELEASE
   [[ -n ${RESTORE_HOME_FROM} ]] || return 0
   local current=${CORE_ENV_HOME_DIR:-${LAYOUT_HOME_DIR}}
   [[ -n ${current} ]] || die "restore: could not resolve this host's HOME_DIR to rebase the restored paths to (set core.env.HOME_DIR)"
-  restore_rebase_home "${ENV_FILE}" "$1" "${RESTORE_HOME_FROM}" "${current}"
+  if [[ ${SCHEMA_ENROLLMENT:-0} -eq 1 ]]; then
+    (
+      local runtime="${HL_ETC}/core-schema-contract-runtime.env"
+      schema_contract_secret "${runtime}" >/dev/null || die 'restore: protected runtime credentials unavailable for HOME rebase'
+      local direct
+      direct=$(envfile_get "${runtime}" DATABASE_DIRECT_URL) || die 'restore: protected direct database URL is missing'
+      export DATABASE_URL="${direct}" DATABASE_DIRECT_URL="${direct}" DATABASE_POOL_MODE=direct
+      restore_rebase_home "${ENV_FILE}" "$1" "${RESTORE_HOME_FROM}" "${current}"
+    )
+  else
+    restore_rebase_home "${ENV_FILE}" "$1" "${RESTORE_HOME_FROM}" "${current}"
+  fi
 }
 
 # Per-host PgBouncer (database.pool.enabled, external mode only). Runs after
@@ -1662,7 +1683,6 @@ SCHEMA_ENROLLMENT=0
 if [[ ${SRC_MODE} == artifact ]] &&
   jq -e '.schemaContract == "work-stream-assignees-v1"' <"${ARTIFACT_RELEASE_DIR}/artifact.json" >/dev/null; then
   [[ ${DB_MODE} == external && ${EUID} -eq 0 ]] || die 'A marked fresh artifact needs root-managed external database enrollment'
-  [[ -z ${RESTORE_URL} ]] || die 'Fresh schema enrollment cannot restore a backup before database admission is fenced'
   for database_key in DATABASE_URL DATABASE_DIRECT_URL DATABASE_POOL_MODE; do
     [[ $'\n'${CORE_ENV_PAIRS} != *$'\n'"${database_key}="* ]] || die 'Guarded database settings cannot be overridden by core.env'
   done
