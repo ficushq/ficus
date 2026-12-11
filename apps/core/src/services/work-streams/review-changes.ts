@@ -90,15 +90,57 @@ function printedCommit(out: string): string | undefined {
   return commits.length === 1 ? commits[0] : undefined
 }
 
-async function revParse(exec: RepositoryExec, dir: string, ref: string, signal?: AbortSignal) {
+/** The commit `ref` names in `dir`, or why none was read: the exec's error, when it failed. */
+async function readCommit(
+  exec: RepositoryExec,
+  dir: string,
+  ref: string,
+  signal?: AbortSignal
+): Promise<{ commit?: string; error?: unknown }> {
   try {
-    return printedCommit(
-      await exec(['git', '-C', dir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { signal })
-    )
+    return {
+      commit: printedCommit(
+        await exec(['git', '-C', dir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { signal })
+      ),
+    }
   } catch (error) {
     if (signal?.aborted) throw error
-    return undefined
+    return { error }
   }
+}
+
+async function revParse(exec: RepositoryExec, dir: string, ref: string, signal?: AbortSignal) {
+  return (await readCommit(exec, dir, ref, signal)).commit
+}
+
+/** One place {@link readReviewHead} looked that gave no commit, with the exec's error if it failed. */
+export interface ReviewHeadMiss {
+  place: 'branch' | 'worktree'
+  error?: unknown
+}
+
+/**
+ * {@link resolveReviewHead}, also saying why no head was read: for each place it looked, whether
+ * the command failed (a missing ref, or a runtime that dropped it) and with what error.
+ */
+export async function readReviewHead(
+  exec: RepositoryExec,
+  target: Pick<StreamGitTarget, 'repository' | 'branch' | 'worktree'>,
+  signal?: AbortSignal
+): Promise<{ head?: string; misses: ReviewHeadMiss[] }> {
+  exec = pinnedGitExec(exec)
+  const misses: ReviewHeadMiss[] = []
+  if (target.repository && target.branch) {
+    const read = await readCommit(exec, target.repository, `refs/heads/${target.branch}`, signal)
+    if (read.commit) return { head: read.commit, misses }
+    misses.push({ place: 'branch', ...(read.error !== undefined ? { error: read.error } : {}) })
+  }
+  if (target.worktree) {
+    const read = await readCommit(exec, target.worktree, 'HEAD', signal)
+    if (read.commit) return { head: read.commit, misses }
+    misses.push({ place: 'worktree', ...(read.error !== undefined ? { error: read.error } : {}) })
+  }
+  return { misses }
 }
 
 /**
@@ -110,12 +152,7 @@ export async function resolveReviewHead(
   target: Pick<StreamGitTarget, 'repository' | 'branch' | 'worktree'>,
   signal?: AbortSignal
 ): Promise<string | undefined> {
-  exec = pinnedGitExec(exec)
-  if (target.repository && target.branch) {
-    const head = await revParse(exec, target.repository, `refs/heads/${target.branch}`, signal)
-    if (head) return head
-  }
-  return target.worktree ? revParse(exec, target.worktree, 'HEAD', signal) : undefined
+  return (await readReviewHead(exec, target, signal)).head
 }
 
 /**
@@ -392,13 +429,17 @@ export async function computeReviewChanges(
     const base = await chooseReviewBase(run, repo, target, head, signal)
     if (!base.commit) throw new Unavailable('base-missing', head)
     const git = ['git', '-C', repo, ...GIT]
+    // git's stderr is dropped in every read that is parsed: the vm and k8s runtimes return it in the
+    // same output, and a warning such as "exhaustive rename detection was skipped" (a low
+    // diff.renameLimit in the repository's config, or a large diff) would otherwise break the parse.
     const capped = (args: string[], cap: number) =>
-      run(['sh', '-c', `${shellArgs(args)} | head -c ${cap}`, 'ficus-review-changes'])
+      run(['sh', '-c', `${shellArgs(args)} 2>/dev/null | head -c ${cap}`, 'ficus-review-changes'])
+    const quiet = (args: string[]) => run(['sh', '-c', `${shellArgs(args)} 2>/dev/null`, 'ficus-review-changes'])
     const range = [base.commit, head]
     const [raw, numstat, shortstat] = await Promise.all([
       capped([...git, 'diff', ...DIFF, '--raw', '-z', '--abbrev=40', ...range], LISTING_CAP_BYTES),
       capped([...git, 'diff', ...DIFF, '--numstat', '-z', ...range], LISTING_CAP_BYTES),
-      run([...git, 'diff', ...DIFF, '--shortstat', ...range]),
+      quiet([...git, 'diff', ...DIFF, '--shortstat', ...range]),
     ])
     const entries = parseRaw(raw)
     const counts = parseNumstat(numstat)
@@ -483,7 +524,7 @@ export async function computeReviewChanges(
     const script =
       'repo=$1; shift\n' +
       'for blob in "$@"; do\n' +
-      '  case "$blob" in *[!0]*) n=$(git -C "$repo" --no-replace-objects cat-file blob "$blob" | head -c 8000 | tr -dc \'\\000\' | wc -c);;\n' +
+      '  case "$blob" in *[!0]*) n=$(git -C "$repo" --no-replace-objects cat-file blob "$blob" 2>/dev/null | head -c 8000 | tr -dc \'\\000\' | wc -c);;\n' +
       '    *) n=0;; esac\n' +
       '  [ "$n" -gt 0 ] && printf 1 || printf 0\n' +
       'done'
@@ -520,8 +561,8 @@ export async function computeReviewChanges(
       const script =
         'repo=$1; base=$2; head=$3; cap=$4; shift 4\n' +
         'while [ "$#" -gt 2 ]; do text=$1; old=$2; new=$3; shift 3\n' +
-        `  if [ -n "$old" ]; then git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$old" "$new" | head -c "$cap" | base64 | tr -d '\\n'\n` +
-        `  else git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$new" | head -c "$cap" | base64 | tr -d '\\n'; fi\n` +
+        `  if [ -n "$old" ]; then git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$old" "$new" 2>/dev/null | head -c "$cap" | base64 | tr -d '\\n'\n` +
+        `  else git -C "$repo" ${GIT.join(' ')} diff ${DIFF.join(' ')} $text -U3 "$base" "$head" -- "$new" 2>/dev/null | head -c "$cap" | base64 | tr -d '\\n'; fi\n` +
         "  printf '\\n'\n" +
         'done'
       const output = await run([
