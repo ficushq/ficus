@@ -2052,6 +2052,13 @@
       "when": 1797022971333,
       "tag": "0292_workflow_continuation_targets",
       "breakpoints": true
+    },
+    {
+      "idx": 293,
+      "version": "7",
+      "when": 1797028444574,
+      "tag": "0293_workflow_continuation_import_holds",
+      "breakpoints": true
     }
   ]
 }

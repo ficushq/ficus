@@ -7,6 +7,7 @@ import {
   messages,
   squads,
   workflowContinuations,
+  workflowContinuationImportHolds,
   workStreams,
   type DbTx,
 } from '../../db'
@@ -59,6 +60,11 @@ async function lockCandidate(tx: DbTx, target: Candidate) {
   if ((await maintenanceStore.readLocked(tx)).effective) return
   const [locked] = await tx.select().from(workStreams).where(eq(workStreams.id, target.workStreamId)).for('update')
   if (!locked || locked.status !== 'active' || locked.pause) return
+  const [hold] = await tx
+    .select({ keys: workflowContinuationImportHolds.blockedTargetKeys })
+    .from(workflowContinuationImportHolds)
+    .where(eq(workflowContinuationImportHolds.workStreamId, locked.id))
+  if (hold && (hold.keys === null || hold.keys.includes(identityOf(target).targetKey))) return
   const current = runnableWorkStreamTargets(await currentRoutingFor(locked.id, tx))
   if (
     !current.some(

@@ -2385,6 +2385,17 @@ export const workflowContinuations = pgTable(
   ]
 )
 
+/** Immutable legacy evidence kept out of the per-target dispatcher. A null scope cannot be disambiguated. */
+export const workflowContinuationImportHolds = pgTable('workflow_continuation_import_holds', {
+  workStreamId: uuid('work_stream_id')
+    .primaryKey()
+    .references(() => workStreams.id, { onDelete: 'cascade' }),
+  reason: text('reason').$type<'missing-execution' | 'unbound-execution' | 'mixed-executions'>().notNull(),
+  blockedTargetKeys: text('blocked_target_keys').array(),
+  snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+})
+
 // Unified Schedules table - supports squad-scoped and agent-scoped schedules
 export const schedules = pgTable(
   'schedules',

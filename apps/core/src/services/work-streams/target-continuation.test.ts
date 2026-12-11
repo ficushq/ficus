@@ -272,3 +272,37 @@ test('an additive schema imports the old receipt by exact binding without spendi
   expect(columns.map((column) => column.column_name)).toContain('target_key')
   expect(columns.map((column) => column.column_name)).not.toContain('assignee_agent_id')
 })
+
+test('a quarantined legacy budget suppresses the disputed target without stopping its sibling', async () => {
+  const { persistContinuationImportPlans } = await import('../../db/work-stream-continuation-import')
+  const [old] = await db
+    .insert(workStreamContinuations)
+    .values({
+      workStreamId: streamId,
+      assigneeAgentId: firstAgent,
+      generation: 3,
+      status: 'pending',
+      normalAttemptCount: 1,
+      transportAttemptCount: 2,
+      deliveryAttemptCount: 1,
+      clientId: 'retained-disputed-receipt',
+      nextAttemptAt: endedAt,
+    })
+    .returning()
+  await db.transaction((tx) => persistContinuationImportPlans(tx, [streamId]))
+  await db.transaction((tx) => persistContinuationImportPlans(tx, [streamId]))
+  await sweep()
+  await sweep()
+  expect((await nudges()).map((receipt) => receipt.recipientId)).toEqual([secondAgent])
+  const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+  expect(cycles.map((cycle) => cycle.targetKey)).toEqual(['attempt:3'])
+  const [retained] = await db.execute<{ snapshot: Record<string, unknown>; blocked_target_keys: string[] }>(sql`
+    SELECT snapshot, blocked_target_keys FROM workflow_continuation_import_holds WHERE work_stream_id = ${streamId}`)
+  expect(retained?.blocked_target_keys).toEqual(['attempt:2'])
+  expect(retained?.snapshot).toMatchObject({
+    generation: old!.generation,
+    transportAttemptCount: old!.transportAttemptCount,
+    deliveryAttemptCount: old!.deliveryAttemptCount,
+    clientId: old!.clientId,
+  })
+})
