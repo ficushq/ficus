@@ -132,3 +132,11 @@ export function borrowedWorkflowAgentIds(
     })
   )
 }
+
+export async function borrowedActorsForWorkStream(store: DbHandle, workStreamId: string): Promise<Set<string>> {
+  const [run] = await store
+    .select({ state: workStreamFlowRuns.state, attemptAgents: workStreamFlowRuns.attemptAgents })
+    .from(workStreamFlowRuns)
+    .where(and(eq(workStreamFlowRuns.workStreamId, workStreamId), eq(workStreamFlowRuns.activated, true)))
+  return borrowedWorkflowAgentIds(run)
+}

@@ -1,4 +1,4 @@
-import { and, desc, inArray, isNotNull } from 'drizzle-orm'
+import { and, desc, inArray, isNotNull, type SQL } from 'drizzle-orm'
 import {
   WORK_STREAM_WAIT_DISPLAY_PRECEDENCE,
   WORK_STREAM_WAIT_STATE,
@@ -124,7 +124,8 @@ async function defaultLoadBusyAgentIds(agentIds: string[]): Promise<Set<string>>
  */
 export async function loadSurfacedFailures(
   agentIds: string[],
-  store: Pick<typeof db, 'selectDistinctOn'> = db
+  store: Pick<typeof db, 'selectDistinctOn'> = db,
+  scope?: SQL
 ): Promise<Map<string, WorkStreamTerminalFailure>> {
   const surfaced = new Map<string, WorkStreamTerminalFailure>()
   if (agentIds.length === 0) return surfaced
@@ -142,7 +143,8 @@ export async function loadSurfacedFailures(
       and(
         inArray(executions.agentId, agentIds),
         inArray(executions.status, ['completed', 'failed', 'stopped']),
-        isNotNull(executions.endedAt)
+        isNotNull(executions.endedAt),
+        scope
       )
     )
     .orderBy(executions.agentId, desc(executions.endedAt), desc(executions.id))

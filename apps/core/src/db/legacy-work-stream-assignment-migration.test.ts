@@ -27,6 +27,8 @@ import { pauseWorkStream, resumeWorkStream } from '../services/work-streams/paus
 import { executionHeldByParkedStream } from '../services/work-streams/parked-crew'
 import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
+import { guardManualWorkStreamDemotion, stopSandboxesForDemotedStream } from '../services/work-streams/admission'
+import { computeWorkStreamCapacity } from '../services/work-streams/capacity'
 
 const cutoff = new Date('2026-12-01T00:00:00Z')
 const receiptAt = new Date('2026-12-01T00:00:01Z')
@@ -127,6 +129,24 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     const agent = await Agent.mustFind(worker!.id)
     const directChat = await agent.queueExecution({ message: 'An unrelated conversation.' })
     expect(directChat.flowContext).toBeNull()
+    await directChat.start()
+    await db.transaction(async (tx) => {
+      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, first!.id)).for('update')
+      expect(await guardManualWorkStreamDemotion(tx, stream!)).toBeNull()
+    })
+    const removed: string[] = []
+    await stopSandboxesForDemotedStream(second!, {
+      listAdmittedStreams: async () => [],
+      loadAgent: async () => ({ id: worker!.id, status: 'idle', getSandboxId: async () => `agent_${worker!.id}` }),
+      removeSandbox: async (id) => {
+        removed.push(id)
+      },
+    })
+    expect(removed).toEqual([])
+    expect(
+      (await computeWorkStreamCapacity([{ id: ambiguous!.id, squadId: squad!.id }])).get(ambiguous!.id)?.state
+    ).toBe('resting')
+
     await db.transaction(async (tx) => {
       const [promoted] = await tx.select().from(workStreams).where(eq(workStreams.id, first!.id))
       await persistFlowReadmission(tx, promoted!, [])
