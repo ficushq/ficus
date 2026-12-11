@@ -225,7 +225,14 @@ export type EventMap = {
     waitId?: string
     actorAgentId?: string | null
   }
-  'workStream.done': { workStreamId: string; squadId: string; agentIds: string[]; actorAgentId?: string | null }
+  'workStream.done': {
+    workStreamId: string
+    squadId: string
+    agentIds: string[]
+    actorAgentId?: string | null
+    /** Identifies the committed completion, independently of subsequent stream edits. */
+    completionId?: string
+  }
   'workStream.canceled': { workStreamId: string; squadId: string; agentIds: string[]; actorAgentId?: string | null }
   /** A terminal stream re-entered admission (status back to `queued`). */
   'workStream.reopened': {

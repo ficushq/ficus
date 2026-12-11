@@ -1,4 +1,4 @@
-import { eventEmitter } from '../../lib/infra/event-emitter'
+import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { WorkStream } from '../../entities/WorkStream'
 import {
@@ -14,6 +14,19 @@ export { resolveWorkStreamRecipient } from './work-stream-notifications'
 const log = createLogger('squad')
 
 let initialized = false
+
+export async function notifyWorkStreamDoneFromEvent({
+  workStreamId,
+  actorAgentId,
+  completionId,
+}: EventMap['workStream.done']): Promise<void> {
+  // An old event must not pick up a different completion after the stream is reopened.
+  if (!completionId) return
+  const workStream = await WorkStream.find(workStreamId)
+  if (workStream?.completionNotificationId === completionId) {
+    await notifyWorkStreamDone(workStream, { actorAgentId })
+  }
+}
 
 /**
  * Initialize event handlers for squad-related events.
@@ -51,10 +64,7 @@ export function initSquadEventHandlers(): void {
       )
   })
 
-  eventEmitter.on('workStream.done', async ({ workStreamId, actorAgentId }) => {
-    const workStream = await WorkStream.find(workStreamId)
-    if (workStream) await notifyWorkStreamDone(workStream, { actorAgentId })
-  })
+  eventEmitter.on('workStream.done', notifyWorkStreamDoneFromEvent)
 
   eventEmitter.on('workStream.canceled', async ({ workStreamId, agentIds, actorAgentId }) => {
     const workStream = await WorkStream.find(workStreamId)
