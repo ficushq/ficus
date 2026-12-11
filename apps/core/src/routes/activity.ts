@@ -92,9 +92,11 @@ export const activityRouter = new Hono()
   })
   .get('/presence', requireAuthenticatedIdentity, async (c) => {
     // `?steps=1`: each card also carries its flow's Progress list, for a client that would
-    // otherwise ask for every stream's brief.
+    // otherwise ask for every stream's brief. `?order=canonical`: the cards come in the order the
+    // work stream lists use, for a client that shows them as such a list.
     const body: GlobalActivityPresence = await projectGlobalActivityPresence(c.get('identity') as Identity, {
       steps: c.req.query('steps') === '1',
+      ...(c.req.query('order') === 'canonical' ? { order: 'canonical' as const } : {}),
     })
     return c.json(body)
   })
