@@ -4510,6 +4510,39 @@ _artifact_curl_download() { # OUT_FILE URL
     curl -fsSL --retry 3 --retry-delay 2 -o "${out}" --config - 2>/dev/null
 }
 
+# Compare all signed identity fields. The file-map digest does not cover the
+# schema floor metadata, so check that separately before extracting or staging.
+artifact_matches_expected_pin() { # VERIFIED_MANIFEST
+  local file=$1 marker expected_sha expected_digest expected_contract
+  expected_sha=${FICUS_EXPECTED_ARTIFACT_SHA:-}
+  expected_digest=${FICUS_EXPECTED_ARTIFACT_DIGEST:-}
+  expected_contract=${FICUS_EXPECTED_ARTIFACT_CONTRACT:-}
+  marker=$(jq -er 'if has("schemaContract") then .schemaContract else "none" end' <"${file}") || return 1
+  [[ ${marker} == none || ${marker} == work-stream-assignees-v1 ]] || return 1
+  if [[ -z ${expected_sha}${expected_digest}${expected_contract} && ${marker} == none ]]; then return 0; fi
+  [[ ${expected_sha} =~ ^[0-9a-f]{40}$ && ${expected_digest} =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  [[ ${expected_contract} == "${marker}" ]] || return 1
+  jq -e --arg sha "${expected_sha}" --arg digest "${expected_digest}" \
+    '.commit == $sha and .digest == $digest' <"${file}" >/dev/null
+}
+
+# Persists outside both release trees and host rollback backup sets. Install
+# BEFORE starting the hosted reservation and exposing a new runtime login.
+install_core_schema_start_guard() { # SETUP_SCRIPT_DIR DEST
+  local script_dir=$1 dest=$2 unit unit_dir run_root guard
+  run_root=$(core_run_root "${dest}")
+  guard="${HL_ETC}/core-schema-contract-start.sh"
+  as_root install -m 0755 "${script_dir}/core-schema-contract-start.sh" "${guard}"
+  for unit in "${HL_UNIT_API}" "${HL_UNIT_WORKER}"; do
+    unit_dir="${FICUS_HOST_ROOT:-}/etc/systemd/system/${unit}.service.d"
+    as_root install -d -m 0755 "${unit_dir}"
+    printf '[Service]\nExecStartPre=+%s %s %s\n' "${guard#"${FICUS_HOST_ROOT:-}"}" \
+      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract.json" "${run_root#"${FICUS_HOST_ROOT:-}"}" |
+      as_root tee "${unit_dir}/00-ficus-schema-contract.conf" >/dev/null
+  done
+  as_root systemctl daemon-reload
+}
+
 # Download + verify a core release artifact. Nothing is trusted until the
 # signature over artifact.json checks out, and nothing is staged until every
 # file in the extracted tree matches the manifest.
@@ -4594,6 +4627,8 @@ artifact_acquire() { # DEST TARBALL_URL MANIFEST_URL SIG_URL PUBKEY_PEM_PATH
   digest=$(jq -r '.digest // empty' <"${incoming}/artifact.json")
   [[ ${digest} =~ ^sha256:[0-9a-f]{64}$ ]] ||
     _artifact_fail "${incoming}" manifest_invalid "artifact digest '${digest}' is not a sha256:<hex> digest"
+  artifact_matches_expected_pin "${incoming}/artifact.json" ||
+    _artifact_fail "${incoming}" manifest_invalid "the signed artifact does not match the requested commit, digest and schema floor"
   files_n=$(jq -r '(.files // {}) | length' <"${incoming}/artifact.json")
   [[ ${files_n} =~ ^[0-9]+$ && ${files_n} -gt 0 ]] ||
     _artifact_fail "${incoming}" manifest_invalid "artifact manifest lists no files"
@@ -4782,6 +4817,19 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   [[ -f ${dest}/.env ]] ||
     die "artifact_activate: ${dest}/.env is missing — a release tree carries no environment of its own"
 
+  local schema_contract contract_record="${HL_ETC}/core-schema-contract.json"
+  schema_contract=$(jq -er 'if has("schemaContract") then .schemaContract else "none" end' <"${release_dir}/artifact.json") ||
+    die "artifact_activate: invalid schema floor in the candidate manifest"
+  if [[ ${schema_contract} != none || -e ${contract_record} || -L ${contract_record} ]]; then
+    artifact_matches_expected_pin "${release_dir}/artifact.json" || die "artifact_activate: the candidate is not pinned to the contracted database"
+    [[ ${schema_contract} == work-stream-assignees-v1 && -f ${contract_record} && ! -L ${contract_record} ]] ||
+      die "artifact_activate: a contracted release requires a verified updater fence"
+    install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" ||
+      die "artifact_activate: could not install durable service restart guards"
+    "${HL_ETC}/core-schema-contract-start.sh" "${contract_record}" "${release_dir}" ||
+      die "artifact_activate: the schema contract is not ready for this release; no service was restarted"
+  fi
+
   # --- 1. migrate from the candidate (forward-only, same retry as git mode) --
   for attempt in 1 2 3; do
     if env FICUS_ROOT="${release_dir}" FICUS_MIGRATE_LIVE=1 \
@@ -4847,6 +4895,11 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
 
   # --- 4. auto-rollback -----------------------------------------------------
   log_error "core did not come up on $(basename "${release_dir}")"
+  if [[ ${schema_contract} != none ]]; then
+    log_error "schema contraction is forward-only; refusing to restart an earlier release"
+    printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+    return 1
+  fi
   # Nothing to roll back to when there was no `current`, and equally when
   # `current` was already THIS release: flipping it to itself would report a
   # rollback that never happened.

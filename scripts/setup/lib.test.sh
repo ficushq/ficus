@@ -70,6 +70,44 @@ else
 fi
 rm -rf "${ROOT_INSTALL_PROBE_DIR}"
 
+# A re-signed marker can differ without changing the file-map digest. Pin it
+# separately, and fail closed for stale unit starts after a schema boundary.
+if command -v jq >/dev/null 2>&1; then
+  CONTRACT_TMP=$(mktemp -d)
+  CONTRACT_SHA=$(printf '%040d' 1)
+  CONTRACT_DIGEST="sha256:$(printf '%064d' 2)"
+  jq -n --arg sha "${CONTRACT_SHA}" --arg digest "${CONTRACT_DIGEST}" \
+    '{commit:$sha,digest:$digest,schemaContract:"work-stream-assignees-v1"}' >"${CONTRACT_TMP}/artifact.json"
+  PIN_RC=0
+  FICUS_EXPECTED_ARTIFACT_SHA=${CONTRACT_SHA} FICUS_EXPECTED_ARTIFACT_DIGEST=${CONTRACT_DIGEST} \
+    FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 \
+    artifact_matches_expected_pin "${CONTRACT_TMP}/artifact.json" || PIN_RC=$?
+  expect_eq 'artifact pin accepts the exact signed schema marker' "${PIN_RC}" '0'
+  PIN_RC=0
+  FICUS_EXPECTED_ARTIFACT_SHA=${CONTRACT_SHA} FICUS_EXPECTED_ARTIFACT_DIGEST=${CONTRACT_DIGEST} \
+    FICUS_EXPECTED_ARTIFACT_CONTRACT=none artifact_matches_expected_pin "${CONTRACT_TMP}/artifact.json" || PIN_RC=$?
+  expect_eq 'an identical artifact digest cannot substitute a different schema marker' "${PIN_RC}" '1'
+  jq -n --arg sha "${CONTRACT_SHA}" --arg digest "${CONTRACT_DIGEST}" \
+    '{schemaVersion:1,contract:"work-stream-assignees-v1",phase:"committing",artifact:{sha:$sha,digest:$digest}}' >"${CONTRACT_TMP}/phase.json"
+  chmod 0600 "${CONTRACT_TMP}/phase.json"
+  START_RC=0
+  bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+  expect_eq 'persistent restart guard refuses an outcome still being committed' "${START_RC}" '1'
+  if [[ ${EUID} -eq 0 ]]; then
+    jq '.phase="reopened"' <"${CONTRACT_TMP}/phase.json" >"${CONTRACT_TMP}/ready.json"
+    chmod 0600 "${CONTRACT_TMP}/ready.json"
+    START_RC=0
+    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+    expect_eq 'restart guard admits only the pinned reopened release' "${START_RC}" '0'
+    jq 'del(.schemaContract)' <"${CONTRACT_TMP}/artifact.json" >"${CONTRACT_TMP}/previous.json"
+    mv "${CONTRACT_TMP}/previous.json" "${CONTRACT_TMP}/artifact.json"
+    START_RC=0
+    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+    expect_eq 'restart guard denies a binary without the schema floor after reopening' "${START_RC}" '1'
+  fi
+  rm -rf "${CONTRACT_TMP}"
+fi
+
 # --- gen_hex_secret ---------------------------------------------------------
 expect_match 'gen_hex_secret default is 64 hex chars' "$(gen_hex_secret)" '^[0-9a-f]{64}$'
 expect_match 'gen_hex_secret 16 is 32 hex chars' "$(gen_hex_secret 16)" '^[0-9a-f]{32}$'

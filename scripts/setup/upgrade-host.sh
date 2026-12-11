@@ -93,7 +93,7 @@ Options:
 EOF
 }
 
-CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET=''
+CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET='' CONTRACT_STATUS='' CONTRACT_ACK_OP='' CONTRACT_ACK_NONCE='' CONTRACT_ACK_PHASE=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
@@ -103,6 +103,16 @@ while [[ $# -gt 0 ]]; do
     --ref)
       REF_OVERRIDE=${2:?--ref needs a value}
       shift 2
+      ;;
+    --schema-contract-status)
+      CONTRACT_STATUS=1
+      shift
+      ;;
+    --schema-contract-ack)
+      CONTRACT_ACK_OP=${2:?--schema-contract-ack needs its operation ID}
+      CONTRACT_ACK_NONCE=${3:?--schema-contract-ack needs its reservation nonce}
+      CONTRACT_ACK_PHASE=${4:?--schema-contract-ack needs fenced or reopened}
+      shift 4
       ;;
     --restore-host-backup)
       RESTORE_HOST_SET=${2:?--restore-host-backup needs a backup set directory}
@@ -115,6 +125,39 @@ while [[ $# -gt 0 ]]; do
     *) die "unknown argument: $1 (see --help)" ;;
   esac
 done
+
+# Readback and acknowledgements are separate from activation. Neither command
+# starts services or accesses the database. The migrator verifies the real DB
+# fence after seeing the acknowledgement on disk.
+if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
+  [[ ${EUID} -eq 0 ]] || die 'schema contract control is root-only'
+  contract_record="${HL_ETC}/core-schema-contract.json"
+  if [[ -n ${CONTRACT_STATUS} ]]; then
+    [[ -z ${CONTRACT_ACK_OP} ]] || die 'choose either schema contract status or acknowledgement'
+    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then printf 'null\n'; exit 0; fi
+    [[ -f ${contract_record} && ! -L ${contract_record} ]] || die 'invalid schema contract record'
+    jq -ce . <"${contract_record}"
+    exit 0
+  fi
+  [[ ${CONTRACT_ACK_PHASE} == fenced || ${CONTRACT_ACK_PHASE} == reopened ]] || die 'expected fenced or reopened'
+  [[ -f ${contract_record} && ! -L ${contract_record} ]] || die 'no schema contract reservation exists'
+  [[ -n ${CONFIG} ]] || CONFIG=${HL_CFG}
+  [[ -f ${CONFIG} ]] || die 'the configured install root is required for schema contract acknowledgement'
+  ensure_yq
+  cfg_load "${CONFIG}"
+  contract_dest=$(cfg_source_dest)
+  contract_sha=$(jq -er '.artifact.sha' <"${contract_record}")
+  contract_digest=$(jq -er '.artifact.digest' <"${contract_record}")
+  [[ ${contract_sha} =~ ^[0-9a-f]{40}$ && ${contract_digest} =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid contract artifact identity'
+  contract_release=$(artifact_release_dir "${contract_dest}" "${contract_sha}" "$(artifact_digest12 "${contract_digest}")")
+  release_is_complete "${contract_release}" || die 'the contract candidate is not staged'
+  FICUS_EXPECTED_ARTIFACT_SHA=${contract_sha} FICUS_EXPECTED_ARTIFACT_DIGEST=${contract_digest} \
+    FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 artifact_matches_expected_pin "${contract_release}/artifact.json" ||
+    die 'the staged candidate does not match the contract reservation'
+  bun_path_prepend
+  exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-ack \
+    "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}" "${CONTRACT_ACK_PHASE}"
+fi
 
 # ====================================================== --restore-host-backup
 #

@@ -1,6 +1,16 @@
 import '../test-utils/require-test-db'
 import { expect, test } from 'bun:test'
 import type { MigrationMeta } from 'drizzle-orm/migrator'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  acknowledgeContractFence,
+  initializeWorkStreamContract,
+  readWorkStreamContract,
+  WORK_STREAM_SCHEMA_CONTRACT,
+} from './work-stream-contract-phase'
+import { runWorkStreamContractMigration } from './work-stream-contract-session'
 import { applyMigrations } from './migrator'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
 
@@ -58,6 +68,7 @@ test('the contract rejects an online target and existing old sessions, then surv
   const fence = {
     schemaContract: {
       runtimeRole: newRole,
+      ownerRole: oldRole,
       retiredRoles: [oldRole],
       administrativeRoles: [new URL(getDirectConnectionString()).username],
     },
@@ -69,6 +80,7 @@ test('the contract rejects an online target and existing old sessions, then surv
     await admin.unsafe(`GRANT "${oldRole}" TO "${ddlRole}", "${newRole}"`)
     await admin.unsafe(`CREATE DATABASE "${database}" OWNER "${oldRole}"`)
     const connection = await target.reserve()
+    await connection.unsafe(`SET ROLE "${oldRole}"`)
     try {
       await old.unsafe(
         'CREATE TABLE work_streams (id uuid, assignee_agent_id uuid); CREATE TABLE work_stream_continuations (id uuid, assignee_agent_id uuid)'
@@ -106,7 +118,68 @@ test('the contract rejects an online target and existing old sessions, then surv
         false
       )
 
-      await applyMigrations(connection, contract(), fence)
+      const artifactRoot = await mkdtemp(join(tmpdir(), 'ficus-contract-candidate-'))
+      try {
+        const recordPath = join(artifactRoot, 'phase.json')
+        const operationId = crypto.randomUUID()
+        const artifact = { sha: 'a'.repeat(40), digest: `sha256:${'b'.repeat(64)}` }
+        const [identity] = await admin<
+          { oid: number }[]
+        >`SELECT oid::int AS oid FROM pg_database WHERE datname = ${database}`
+        await writeFile(
+          join(artifactRoot, 'artifact.json'),
+          JSON.stringify({ commit: artifact.sha, digest: artifact.digest, schemaContract: WORK_STREAM_SCHEMA_CONTRACT })
+        )
+        await initializeWorkStreamContract(recordPath, {
+          schemaVersion: 1,
+          phase: 'reserving',
+          contract: WORK_STREAM_SCHEMA_CONTRACT,
+          artifact,
+          operationId,
+          database: { name: database, oid: identity!.oid },
+          fence: fence.schemaContract,
+        })
+        const completion = runWorkStreamContractMigration(
+          connection,
+          {
+            recordPath,
+            artifactRoot,
+            operationId,
+            expectedSha: artifact.sha,
+            expectedDigest: artifact.digest,
+            timeoutMs: 3_000,
+          },
+          (schemaContract) => applyMigrations(connection, contract(), { schemaContract })
+        )
+        // Attach a failure consumer before the first asynchronous checkpoint.
+        void completion.catch(() => undefined)
+        let reserved = await readWorkStreamContract(recordPath)
+        for (let n = 0; n < 20 && reserved?.phase === 'reserving'; n++) {
+          await Bun.sleep(25)
+          reserved = await readWorkStreamContract(recordPath)
+        }
+        expect(reserved?.phase).toBe('reserved')
+        const nonce = reserved!.reservedBackend!.nonce
+        const [backend] =
+          await admin`SELECT application_name FROM pg_stat_activity WHERE pid = ${reserved!.reservedBackend!.pid}`
+        expect(backend?.application_name).toBe(`ficus-schema-contract:${nonce}`)
+        expect((await columns())[0]?.count).toBe(2)
+        await acknowledgeContractFence(recordPath, { operationId, nonce, phase: 'fenced' })
+        let committed = await readWorkStreamContract(recordPath)
+        for (let n = 0; n < 60 && committed?.phase !== 'committed'; n++) {
+          await Bun.sleep(25)
+          committed = await readWorkStreamContract(recordPath)
+        }
+        expect(committed?.phase).toBe('committed')
+        const [retainedBackend] =
+          await admin`SELECT application_name FROM pg_stat_activity WHERE pid = ${reserved!.reservedBackend!.pid}`
+        expect(retainedBackend?.application_name).toBe(`ficus-schema-contract:${nonce}`)
+        await admin.unsafe(`ALTER ROLE "${ddlRole}" NOLOGIN; ALTER DATABASE "${database}" ALLOW_CONNECTIONS true`)
+        await acknowledgeContractFence(recordPath, { operationId, nonce, phase: 'reopened' })
+        expect((await completion).phase).toBe('reopened')
+      } finally {
+        await rm(artifactRoot, { recursive: true, force: true })
+      }
       expect((await columns())[0]?.count).toBe(0)
       await applyMigrations(connection, contract())
       expect(await connection`SELECT * FROM drizzle.__drizzle_migrations`).toHaveLength(1)

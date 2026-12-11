@@ -1,3 +1,7 @@
+import {
+  dropsWorkStreamAssignment,
+  WORK_STREAM_SCHEMA_CONTRACT,
+} from '../../../apps/core/src/db/work-stream-contract-fence'
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
@@ -42,6 +46,8 @@ export interface CoreArtifactManifest {
    * Optional so readers of older manifests stay valid.
    */
   hostLayout?: 2
+  /** Signed minimum schema floor, retained by releases after contraction. */
+  schemaContract?: typeof WORK_STREAM_SCHEMA_CONTRACT
   /** relpath (POSIX `/` separators, relative to the artifact root) -> `sha256:<hex>` of the file's bytes. */
   files: Record<string, string>
   digest: string
@@ -111,6 +117,13 @@ export async function buildManifest(opts: {
 }): Promise<CoreArtifactManifest> {
   const walked = await computeFilesMap(opts.rootDir)
   const files = Object.fromEntries(Object.entries(walked).sort(([a], [b]) => (a < b ? -1 : 1)))
+  let schemaContract: CoreArtifactManifest['schemaContract']
+  for (const path of Object.keys(files).filter((path) => /^apps\/core\/drizzle\/[^/]+\.sql$/.test(path))) {
+    if (dropsWorkStreamAssignment(await readFile(join(opts.rootDir, path), 'utf8'))) {
+      schemaContract = WORK_STREAM_SCHEMA_CONTRACT
+      break
+    }
+  }
   return {
     schema: 1,
     commit: opts.commit,
@@ -120,6 +133,7 @@ export async function buildManifest(opts: {
     builder: opts.builder,
     envPrefix: 'FICUS',
     hostLayout: 2,
+    ...(schemaContract ? { schemaContract } : {}),
     files,
     digest: computeDigest(files),
   }

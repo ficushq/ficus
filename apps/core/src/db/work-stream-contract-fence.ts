@@ -1,8 +1,12 @@
 import type postgres from 'postgres'
 
+export const WORK_STREAM_SCHEMA_CONTRACT = 'work-stream-assignees-v1'
+
 /** The updater reads these identities from the old and new release bindings, never from a confirmation flag. */
 export interface WorkStreamSchemaContract {
   runtimeRole: string
+  /** Retired NOLOGIN role that still owns the target and its existing schema. */
+  ownerRole: string
   retiredRoles: string[]
   /** Cluster administrators or authentication lookups kept outside the Core runtime. */
   administrativeRoles?: string[]
@@ -30,6 +34,7 @@ export async function assertWorkStreamSchemaContractFence(
   if (
     !contract ||
     !contract.runtimeRole ||
+    !contract.retiredRoles.includes(contract.ownerRole) ||
     !contract.retiredRoles.length ||
     contract.retiredRoles.includes(contract.runtimeRole)
   )
@@ -44,11 +49,12 @@ export async function assertWorkStreamSchemaContractFence(
   const [target] = await connection<
     {
       open: boolean
-      current_role: string
+      session_role: string
+      database_owner: string
       other_connections: boolean
       prepared_transactions: boolean
     }[]
-  >`SELECT d.datallowconn AS open, current_user AS current_role,
+  >`SELECT d.datallowconn AS open, session_user AS session_role, pg_get_userbyid(d.datdba) AS database_owner,
     EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid = d.oid AND pid <> pg_backend_pid()
       AND (backend_type IS NULL OR backend_type IN ('client backend', 'walsender'))) AS other_connections,
     EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = d.datname) AS prepared_transactions
@@ -57,8 +63,10 @@ export async function assertWorkStreamSchemaContractFence(
   if (target.open) throw new Error('The schema contract database admission is still open')
   if (target.other_connections) throw new Error('The schema contract database still has another connection')
   if (target.prepared_transactions) throw new Error('The schema contract database still has a prepared transaction')
-  if (contract.retiredRoles.includes(target.current_role) || contract.runtimeRole === target.current_role)
+  if (contract.retiredRoles.includes(target.session_role) || contract.runtimeRole === target.session_role)
     throw new Error('The schema migrator must use an identity separate from the old and new runtime logins')
+  if (contract.ownerRole !== target.database_owner)
+    throw new Error('The schema contract does not identify the retired database owner')
 
   const identities = [...new Set([contract.runtimeRole, ...contract.retiredRoles])]
   const roles = await connection.unsafe<{ role: string; login: boolean; connect: boolean }[]>(
@@ -78,7 +86,7 @@ export async function assertWorkStreamSchemaContractFence(
   // database and backend identity fields used here to a non-superuser.
   const unexpected = await connection.unsafe<{ present: boolean }[]>(
     `SELECT EXISTS (SELECT 1 FROM pg_roles
-       WHERE rolcanlogin AND rolname <> current_user AND NOT (rolname = ANY($1::text[]))
+       WHERE rolcanlogin AND rolname <> session_user AND NOT (rolname = ANY($1::text[]))
        AND has_database_privilege(oid, current_database(), 'CONNECT')) AS present`,
     [[contract.runtimeRole, ...administrators]]
   )
