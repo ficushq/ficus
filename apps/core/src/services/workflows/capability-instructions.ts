@@ -130,27 +130,28 @@ export function flowCapabilityInstructions(
       lines.push(
         'While that gate is open, the reviewer may chat with you from the review screen; refine your result only with action amend, and recommend Changes requested for anything bigger.'
       )
-    const returnGates = definition.steps.filter((gate) => {
-      if (gate.kind !== 'human-approval') return false
+    const returnGates = definition.steps.flatMap((gate) => {
+      if (gate.kind !== 'human-approval') return []
       try {
-        return workflowReturnReviewTargets(state, attempt, gate.id).length > 0
+        if (!workflowReturnReviewTargets(state, attempt, gate.id).length) return []
       } catch {
-        return false
+        return []
       }
+      return [{ id: gate.id, previousDecision: workflowEarlierHumanDecisions(state, gate.id)[0] }]
     })
-    for (const gate of returnGates) {
+    for (const { id, previousDecision } of returnGates) {
       lines.push(
-        `For action=return to '${gate.id}', a human decides next. The completing producing agent writes decisionBrief; keep feedback as the separate return explanation.`
-      )
-      const previous = workflowEarlierHumanDecisions(state, gate.id)[0]
-      lines.push(
-        previous
-          ? `Gate '${gate.id}' has an earlier decision (attempt ${previous.id}); changes is required.`
-          : `Gate '${gate.id}' has no earlier decision, so this is a first review: omit changes.`
+        `For action=return to '${id}', a human decides next. The completing producing agent writes decisionBrief; keep feedback as the separate return explanation.`,
+        previousDecision
+          ? `Gate '${id}' has an earlier decision (attempt ${previousDecision.id}); changes is required.`
+          : `Gate '${id}' has no earlier decision, so this is a first review: omit changes.`
       )
     }
-    if (returnGates.length)
+    // Show a repeat-review example if any eligible gate has history, but an explicit return names only one gate.
+    const exampleGate = returnGates.find((gate) => gate.previousDecision) ?? returnGates[0]
+    if (exampleGate)
       lines.push(
+        'If you change targetStepId in the example below, include changes only if the new target has an earlier decision.',
         'For an explicit human-directed return, replace every example field with what is being approved, why, and its risks:',
         '```bash',
         "ficus workstream advance STREAM_ID --stdin <<'FICUS_COMMAND'",
@@ -159,14 +160,14 @@ export function flowCapabilityInstructions(
             expectedVersion: version,
             attemptId: attempt.id,
             action: 'return',
-            targetStepId: returnGates[0]!.id,
+            targetStepId: exampleGate.id,
             resumeAt: step.id,
             feedback: 'Review the revised staging scope before work resumes.',
             decisionBrief: {
               what: 'The revised staging design, which keeps the existing reader during the cut-over.',
               why: 'The documented fallback preserves existing reads, and the staging rehearsal passed.',
               risks: 'Temporary parallel read paths increase maintenance work.',
-              ...(workflowEarlierHumanDecisions(state, returnGates[0]!.id).length
+              ...(exampleGate.previousDecision
                 ? { changes: 'State the earlier decision, why work returned or stopped, and what changed.' }
                 : {}),
             },
