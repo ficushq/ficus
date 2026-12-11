@@ -112,21 +112,22 @@ function toConversationActivity(row: ActivityRow): AssistantConversationActivity
 
 /**
  * Conversations with unread updates or unfinished tasks, ordered by attention. Totals cover every
- * owned conversation, not only the returned page. Reads never lease, seed, or acknowledge anything.
+ * owned conversation, not only the returned page. A review's own conversation is left out of both:
+ * it is read from its review. Reads never lease, seed, or acknowledge anything.
  */
 export async function listAssistantActivity(
   ownerUserId: string,
   pagination: { limit: number; offset: number }
 ): Promise<AssistantActivityPage> {
   const rows = await db.execute<ActivityRow>(sql`
-    WITH activity AS (${activityRows(ownerUserId)})
+    WITH activity AS (${activityRows(ownerUserId, sql`AND review_wait_id IS NULL`)})
     SELECT * FROM activity
     WHERE "unreadUpdates" > 0 OR "unfinishedTasks" > 0
     ORDER BY ("needsInputTasks" > 0) DESC, ("unreadUpdates" > 0) DESC, "updatedAt" DESC, id ASC
     LIMIT ${pagination.limit + 1} OFFSET ${pagination.offset}
   `)
   const [totalsRow] = await db.execute<{ [K in keyof AssistantActivityCounts]: number }>(sql`
-    WITH activity AS (${activityRows(ownerUserId)})
+    WITH activity AS (${activityRows(ownerUserId, sql`AND review_wait_id IS NULL`)})
     SELECT count(*) FILTER (WHERE "unreadUpdates" > 0)::int AS "unreadConversations",
       coalesce(sum("unreadUpdates"), 0)::int AS "unreadUpdates",
       coalesce(sum("workingTasks"), 0)::int AS "workingTasks",

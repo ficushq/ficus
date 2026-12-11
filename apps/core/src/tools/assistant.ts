@@ -1,4 +1,5 @@
 import { readSquadFile } from '../services/squad/read-file'
+import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../services/assistant-mail-mark'
 import { toolCallIdempotencyKey } from '@ficus/shared/node'
 import { Type, type TSchema, type Static } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -22,6 +23,8 @@ import {
   workStreams,
 } from '../db'
 import { Agent } from '../entities/Agent'
+import { reviewOfConversation } from '../services/assistant-conversation-query'
+import { readReview } from '../services/workflows/review-reading'
 import { InboxMessage } from '../entities/InboxMessage'
 import { WorkStream } from '../entities/WorkStream'
 import { hasAgentResourcePermission, hasPermission } from '../services/rbac'
@@ -424,6 +427,21 @@ export function createAssistantTools(
       async (input) => readSquadFile((await access()).user, input)
     ),
     tool(
+      'read_review',
+      'Read a flow’s human review: its decision brief, the results under review with their agents, and their files (open one with read_attachment as a workflow-attachment). Omit both IDs in a review’s own conversation.',
+      Type.Object({ workStreamId: Type.Optional(uuid), waitId: Type.Optional(uuid) }),
+      async (input) => {
+        const { user, conversation } = await access()
+        const own = reviewOfConversation(conversation)
+        const review =
+          input.workStreamId && input.waitId ? { workStreamId: input.workStreamId, waitId: input.waitId } : own
+        if (!review) throw new Error('Name the work stream and wait: this conversation is not about a review.')
+        const reading = z.uuid().safeParse(review.waitId).success ? await readReview(user, review) : null
+        if (!reading) throw new Error('Review not found')
+        return reading
+      }
+    ),
+    tool(
       'read_thread',
       'Read an agent’s status, current execution, and conversation using current resource access. Requires the full agent UUID; beforeId must belong to this thread.',
       Type.Object({ agentId: uuid, beforeId: Type.Optional(uuid), limit }),
@@ -472,9 +490,10 @@ export function createAssistantTools(
               senderType: 'user',
               senderId: user.userId,
               content: input.request,
-              ...(forwarded ? { metadata: { imageIds: forwarded.ids }, persistInTransaction: forwarded.insert } : {}),
+              metadata: { [ASSISTANT_FOR_PERSON_KEY]: true, ...(forwarded ? { imageIds: forwarded.ids } : {}) },
+              ...(forwarded ? { persistInTransaction: forwarded.insert } : {}),
             },
-            `assistant-message:${clientId}`
+            `${ASSISTANT_MESSAGE_KEY_PREFIX}${clientId}`
           )
         )
         return { messageId: result.message.id, agentId: target.id }

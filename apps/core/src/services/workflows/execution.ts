@@ -1994,7 +1994,14 @@ export async function deliverFlow(id: string) {
  * parked is a reason to wait, never a reason to drop.
  */
 export async function isCurrentFlowMessage(
-  message: { id?: string; metadata: unknown; recipientId: string | null },
+  message: {
+    id?: string
+    metadata: unknown
+    recipientId: string | null
+    senderType?: string | null
+    senderId?: string | null
+    idempotencyKey?: string | null
+  },
   { ignoreParked = false }: { ignoreParked?: boolean } = {}
 ) {
   const metadata = message.metadata as {
@@ -2008,9 +2015,10 @@ export async function isCurrentFlowMessage(
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
+  // The person's Assistant's own mail is the exception: it is accepted at once, as the person's turn.
   if (!ignoreParked && message.recipientId && z.uuid().safeParse(message.recipientId).success) {
-    const { parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
-    if (await parkedFlowStreamForAgent(message.recipientId)) return false
+    const { isOwnersAssistantMail, parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
+    if (!isOwnersAssistantMail(message) && (await parkedFlowStreamForAgent(message.recipientId))) return false
   }
   if (
     metadata?.source === 'recovery-retry' ||

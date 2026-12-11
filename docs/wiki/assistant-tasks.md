@@ -310,3 +310,12 @@ lists only the conversation's own delegated tasks.
 Quick tools recheck current ownership and permissions. Agent/thread tools accept full UUIDs from
 visible search results, so hidden candidates cannot affect prefix ambiguity. Page editors get
 only `read` and `edit`; they cannot delegate or mutate catalog entries outside their draft.
+
+## Reviews
+
+An Assistant conversation can belong to one review of a flow: `POST /api/assistant` with `review: { workStreamId, waitId }` returns the caller's conversation for that review, creating it on first use (one per person and review, found again whatever id is sent). The wait must be a flow's human approval on a work stream the caller can read, open or decided; anything else answers 404 `Review not found`. Such a conversation stays out of the conversation list, search and the app-wide Assistant activity; it is reached from its review. Its Assistant is told which review it serves, and that the person decides it themselves.
+
+`read_review` reads a review in the Assistant's own turn: the decision brief, the agent results under review (step, revision, agent, evidence cut at 4,000 characters) and their current files. Both ids default to the conversation's own review. `read_attachment` opens those files (`workflow-attachment`) as the Assistant's agent, which holds its owner's access. Neither starts a task. To change a brief the Assistant asks the producing agent with an ordinary tracked task (`delegate_task` with the agent's `agentId`); it never decides, approves or advances a review.
+
+`GET /api/assistant/review-threads?waits=<id>,…` (one to eight wait ids) answers, for the caller's own review conversations among those waits, `{ [waitId]: { conversationId, agentId, working, unread, updatedAt } }`. `working` is true while a turn of the conversation's Assistant is running or waiting to run, or a task it started is still working. `unread` counts the Assistant's replies since the person last read the conversation, to at most 99; `POST /api/assistant/:id/seen` records that they have (404 for any conversation that is not the caller's review conversation). `GET /api/device/home` carries the same answer as its `threads` part, keyed `<workStreamId>:<waitId>` like `briefs`.
+

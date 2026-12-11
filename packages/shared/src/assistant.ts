@@ -25,6 +25,9 @@ export interface AssistantConversation {
   id: string
   kind: AssistantConversationKind
   title: string
+  /** Set together when the conversation is about one review: its work stream and its approval wait. */
+  reviewWorkStreamId?: string | null
+  reviewWaitId?: string | null
   createdAt: string
   updatedAt: string
 }

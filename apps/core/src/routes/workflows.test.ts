@@ -709,6 +709,13 @@ test('the run brief is stream-read authorized and gives the steps and the named 
           },
         ],
         reviewedRevisions: [{ attemptId: 1, revision: 1 }],
+        // What the agent wrote for the person travels with the review; its evidence does not.
+        decisionBrief: {
+          decision: 'Approve the design for the retry change.',
+          recommendation: 'Approve it, because every retry test passes.',
+          approvalEffect: 'Approval permits the release.',
+          risks: 'Each retried request does one extra lookup.',
+        },
       },
     })
 

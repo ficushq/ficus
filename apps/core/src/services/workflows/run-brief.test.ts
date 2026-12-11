@@ -213,7 +213,28 @@ describe('gate review', () => {
         },
       ],
       reviewedRevisions: [{ attemptId: 1, revision: 1 }],
+      decisionBrief: brief,
     })
+  })
+
+  test('an amended decision brief replaces the first one', () => {
+    const amended = advanceWorkflowRun(atGate(), {
+      action: 'amend',
+      expectedVersion: 1,
+      attemptId: 1,
+      evidence: 'Built again.',
+      decisionBrief: { ...brief, risks: 'There is no extra lookup any more.' },
+    })
+    const result = build(amended, { openWaits: [gateWait()], waitId: GATE_WAIT })
+    expect(result.review).toMatchObject({
+      decisionBrief: { ...brief, risks: 'There is no extra lookup any more.' },
+    })
+  })
+
+  test('a gate that could not be resolved has no decision brief', () => {
+    const result = build(atGate(), { openWaits: [gateWait(99)], waitId: GATE_WAIT })
+    expect(result.review).toMatchObject({ kind: 'gate', ready: false })
+    expect(result.review).not.toHaveProperty('decisionBrief')
   })
 
   test('names agent types by their configured names when they are known', () => {

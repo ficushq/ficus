@@ -8,6 +8,7 @@ import {
   workflowOutcomeActionLabel,
   workflowOutcomeEffect,
   workflowOutcomeRequiresEvidence,
+  workflowReviewBriefForAttempt,
   workflowStepProgress,
   type WorkflowAgentTypeName,
   type WorkflowBriefGateReview,
@@ -107,6 +108,12 @@ function gateReview(
     attemptId,
     revision,
   }))
+  // The brief the person decides from: the one written for this gate, or the one carried to it.
+  const reviewBrief = workflowReviewBriefForAttempt(state, attempt)
+  const decisionBrief =
+    reviewBrief.kind === 'authored' || reviewBrief.kind === 'carried-forward'
+      ? reviewBrief.sources[0]?.decisionBrief?.value
+      : undefined
   return {
     ...unresolved,
     ready: decidable && state.status === 'running',
@@ -121,6 +128,14 @@ function gateReview(
       forward: !workflowOutcomeRequiresEvidence(step, transition),
     })),
     reviewedRevisions,
+    ...(decisionBrief
+      ? {
+          decisionBrief: {
+            ...decisionBrief,
+            ...(reviewBrief.kind === 'carried-forward' ? { carriedForward: true as const } : {}),
+          },
+        }
+      : {}),
   }
 }
 

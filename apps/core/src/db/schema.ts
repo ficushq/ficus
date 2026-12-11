@@ -448,8 +448,9 @@ export const executions = pgTable(
     imageIds: uuid('image_ids').array(),
     wakeEligible: boolean('wake_eligible').notNull().default(true),
     /**
-     * Set only by the chat routes for a request authenticated as a person: the one kind of turn that may
-     * start for an agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
+     * Set only by the chat routes for a request authenticated as a person, and by inbox delivery for
+     * mail that person's Assistant sent the agent for them: the one kind of turn that may start for an
+     * agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
      */
     startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
@@ -530,7 +531,8 @@ export const messages = pgTable(
     pending: boolean('pending').notNull().default(false),
     /**
      * Server-owned: a person sent this in a direct chat (the chat routes, for a request authenticated as
-     * a person). A turn that opens with it may start while the agent's work stream is parked.
+     * a person), or their Assistant sent it for them as inbox mail to an agent of a parked work stream.
+     * A turn that opens with it may start while the agent's work stream is parked.
      */
     fromPersonChat: boolean('from_person_chat').notNull().default(false),
     injectedAt: timestamp('injected_at'),
@@ -5423,6 +5425,15 @@ export const assistantConversations = pgTable(
       .default('assistant'),
     title: text('title').notNull().default('New conversation'),
     editor: jsonb('editor').$type<import('@ficus/shared').AssistantEditorState>(),
+    /**
+     * The review this conversation is about: a flow's human approval wait and its work stream. Both
+     * set or both NULL. One conversation per owner and wait; it outlives the wait closing. No FK on
+     * the wait: a closed wait may be pruned while the conversation is kept.
+     */
+    reviewWorkStreamId: uuid('review_work_stream_id').references(() => workStreams.id, { onDelete: 'cascade' }),
+    reviewWaitId: uuid('review_wait_id'),
+    /** When the owner last read a review conversation's thread; what came after is unread. */
+    reviewSeenAt: timestamp('review_seen_at', { withTimezone: true }),
     /** Durable conversation agent. NULL until the owner first opens the agent-backed conversation. */
     agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'set null' }),
     inboxConsumerId: uuid('inbox_consumer_id'),
@@ -5435,6 +5446,9 @@ export const assistantConversations = pgTable(
   (table) => [
     index('idx_assistant_conversations_owner_updated').on(table.ownerUserId, table.updatedAt),
     uniqueIndex('uq_assistant_conversations_agent').on(table.agentId),
+    uniqueIndex('uq_assistant_conversations_owner_review')
+      .on(table.ownerUserId, table.reviewWaitId)
+      .where(sql`${table.reviewWaitId} IS NOT NULL`),
   ]
 )
 
