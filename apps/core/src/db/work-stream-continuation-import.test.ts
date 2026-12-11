@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { WorkStreamRouting } from '@ficus/shared'
-import { planContinuationImport } from './work-stream-continuation-import'
+import { planContinuationImport } from './work-stream-continuation-import-plan'
 
 const workStreamId = 'stream'
 const route: WorkStreamRouting = {
@@ -145,5 +145,20 @@ test('an exact delivered legacy normal receipt cannot open a second normal wake 
       normalAttemptCount: 1,
       transportAttemptCount: spent.transportAttemptCount,
     },
+  })
+})
+
+test('missing trigger evidence does not hide a known conflicting execution later in the ledger', () => {
+  const mixed = { ...old, deliveryExecutionId: 'sibling' }
+  const sibling = {
+    id: 'sibling',
+    agentId: 'tester',
+    status: 'completed' as const,
+    flowContext: { ...execution.flowContext, attemptId: 2, stepId: 'test' },
+  }
+  expect(planContinuationImport(mixed, route, [sibling])).toMatchObject({
+    disposition: 'owner-hold',
+    reason: 'mixed-executions',
+    old: mixed,
   })
 })
