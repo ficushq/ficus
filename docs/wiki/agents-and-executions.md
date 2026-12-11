@@ -133,7 +133,10 @@ convergence sweep (`runIdleWorkerDormancySweep` in `services/agents/idle-workers
 worker dormant once it has had nothing open for an hour. A worker qualifies only if all of these hold:
 
 - its type is not exempt from automatic dormancy (`manager`, `system-manager`, `assistant`,
-  `assistant-worker` and `consultant` are exempt; consultants have their own opt-in sweep)
+  `assistant-worker` and `consultant` are exempt; consultants have their own opt-in sweep). One
+  Assistant is not exempt: the one behind a review's own conversation, once that review's wait is closed
+  or pruned and no task of the conversation is still open. One such conversation is made per person and
+  review and nothing leads back to it after the decision; a later message still wakes its Assistant
 - it is non-persistent, top-level and plainly `idle`, with no wake or lifecycle request in progress
 - it is not crew, assignee or owner of any `queued` or `active` work stream (a reopened stream counts)
 - it has no queued or running execution, pending human message or undelivered inbox item

@@ -1,7 +1,19 @@
-import { and, asc, eq, inArray, isNotNull, isNull, lt, notExists, or, sql, type SQL } from 'drizzle-orm'
+import { and, asc, eq, exists, inArray, isNotNull, isNull, lt, notExists, or, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import { LIVE_AGENT_STATUSES } from '@ficus/shared'
-import { agentQuestions, agents, db, monitors, schedules, slotClaims, slotWaiters, workStreams } from '../../db'
+import {
+  agentQuestions,
+  agents,
+  assistantConversations,
+  assistantTasks,
+  db,
+  monitors,
+  schedules,
+  slotClaims,
+  slotWaiters,
+  workStreamWaits,
+  workStreams,
+} from '../../db'
 import { scheduleNamesAgent } from '../scheduling/agent-targets'
 import type { DbTransaction } from '../machines/queries'
 import { Agent } from '../../entities/Agent'
@@ -121,11 +133,30 @@ const liveScheduleOf = (agentId: AgentRef, executor: Executor = db) =>
         )
       )
     )
+/**
+ * The Assistant of a review's own conversation, once that review is decided: its wait is closed or
+ * gone, and no task of the conversation is still open. Assistants are otherwise exempt from automatic
+ * dormancy, because a person may come back to a conversation at any time. Nobody is led back to a
+ * decided review's conversation, and one is made per person and review, so its Assistant is put to
+ * sleep like a finished worker. A later message wakes it.
+ */
+const decidedReviewAssistantOf = (agentId: AgentRef, executor: Executor = db) =>
+  executor
+    .select({ one: sql`1` })
+    .from(assistantConversations)
+    .where(
+      and(
+        eq(assistantConversations.agentId, agentId),
+        isNotNull(assistantConversations.reviewWaitId),
+        sql`NOT EXISTS (SELECT 1 FROM ${workStreamWaits} w WHERE w.id = ${assistantConversations.reviewWaitId} AND w.closed_at IS NULL)`,
+        sql`NOT EXISTS (SELECT 1 FROM ${assistantTasks} t WHERE t.conversation_id = ${assistantConversations.id} AND t.status IN ('working', 'waiting', 'needs-input'))`
+      )
+    )
 const inFlightChecks = [liveSubagentOf, activeMonitorOf, heldSlotOf, queuedSlotOf, openQuestionOf, liveScheduleOf]
 
 /**
  * Top-level, non-persistent workers (any type not exempt from automatic
- * dormancy) that are plainly idle with nothing open: no open work stream, no
+ * dormancy, and the Assistant of a decided review's conversation) that are plainly idle with nothing open: no open work stream, no
  * active or queued execution, no pending message or undelivered inbox item,
  * no live subagent, active monitor, held or queued slot claim, open
  * question or schedule aimed at it that can still fire, no wake or lifecycle request in progress, and no message for at
@@ -149,7 +180,10 @@ export async function findIdleWorkers(
         eq(agents.status, 'idle'),
         eq(agents.persist, false),
         isNull(agents.parentAgentId),
-        sql`${agents.agentTypeId} <> ALL(${sql.param([...AUTO_DORMANCY_EXEMPT_TYPES])}::text[])`,
+        or(
+          sql`${agents.agentTypeId} <> ALL(${sql.param([...AUTO_DORMANCY_EXEMPT_TYPES])}::text[])`,
+          and(eq(agents.agentTypeId, 'assistant'), exists(decidedReviewAssistantOf(agents.id)))
+        ),
         sql`${agents.metadata}->>'pendingLifecycleTarget' IS NULL`,
         sql`coalesce(${agents.metadata}->>'wakeCompletionPending', 'false') <> 'true'`,
         // canTerminate refuses agents on open work streams; never select one, or
@@ -190,13 +224,10 @@ function stillIdleWorkerGuard(cutoff: Date) {
       .from(agents)
       .where(eq(agents.id, agentId))
     const metadata = row?.metadata as Record<string, unknown> | null | undefined
-    if (
-      !row ||
-      row.persist ||
-      row.parentAgentId ||
-      isAutoDormancyExempt(row.agentTypeId) ||
-      metadata?.pendingLifecycleTarget != null
-    )
+    const exempt =
+      isAutoDormancyExempt(row?.agentTypeId) &&
+      !(row?.agentTypeId === 'assistant' && (await decidedReviewAssistantOf(id, tx).limit(1)).length)
+    if (!row || row.persist || row.parentAgentId || exempt || metadata?.pendingLifecycleTarget != null)
       return 'is no longer an automatic-dormancy candidate'
     if ((await waitingMessageOf(id, tx).limit(1)).length || (await undeliveredInboxOf(id, tx).limit(1)).length)
       return 'has a message waiting'

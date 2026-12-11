@@ -16,7 +16,9 @@ import {
   agentQuestions,
   agents,
   agentTypes,
+  assistantConversationAgents,
   assistantConversations,
+  assistantTasks,
   executionAdmissionReservations,
   executions,
   inbox,
@@ -690,7 +692,7 @@ async function assistantMail(
   return row!
 }
 
-test('a background delegate reaching the Assistant’s route with its token does not speak for the person: its request stays held', async () => {
+test('an agent of the person’s with no task from the Assistant does not speak for them on the Assistant’s route: its request stays held', async () => {
   const { agentId, execution: held } = await parkedStream()
   const row = await assistantMail(agentId, 'task', { by: 'delegate' })
   expect(row.senderType).toBe('voice_assistant')
@@ -698,6 +700,111 @@ test('a background delegate reaching the Assistant’s route with its token does
   expect(row.deliveredAt).toBeNull()
   expect(await isCurrentFlowMessage(row)).toBe(false)
   expect((await Execution.mustFind(held.id)).status).toBe('queued')
+})
+
+/** A general worker the admin's Assistant handed a task: registered with the conversation, its task open. */
+/** A delegate with a task in hand: the squad-less general worker, or a consultant inside the squad. */
+async function workingDelegate(status: 'working' | 'completed' = 'working', consultant = false) {
+  const { conversationId } = await assistantConversation()
+  const home = consultant ? squadId : null
+  const delegate = consultant
+    ? await Agent.create({ agentTypeId: runnerProfile, squadId })
+    : await Agent.create({ agentTypeId: 'assistant-worker', squadId: null, ownerUserId: admin.id })
+  await db.insert(assistantConversationAgents).values({ conversationId, squadId: home, agentId: delegate.id })
+  const [task] = await db
+    .insert(assistantTasks)
+    .values({
+      id: randomUUID(),
+      conversationId,
+      currentRequestId: randomUUID(),
+      agentId: delegate.id,
+      kind: consultant ? 'squad' : 'background',
+      label: 'Ask the reviewer',
+      status,
+    })
+    .returning()
+  const token = await createTestAgentToken({ agentId: delegate.id, squadId: home })
+  return {
+    delegate,
+    task: task!,
+    token: token.token,
+    identity: { type: 'agent' as const, agentId: delegate.id, squadId: home },
+  }
+}
+
+test('a delegate working a task for the Assistant speaks for the person; one whose task is over, or another agent, does not', async () => {
+  const { speaksAsPerson } = await import('../assistant-mail-mark')
+  const working = await workingDelegate()
+  expect(await speaksAsPerson(working.identity)).toBe(true)
+  await db.update(assistantTasks).set({ status: 'completed' }).where(eq(assistantTasks.id, working.task.id))
+  expect(await speaksAsPerson(working.identity)).toBe(false)
+  // An agent the Assistant handed a task directly is not its delegate: the task alone is not enough.
+  const direct = await Agent.create({ agentTypeId: runnerProfile, squadId })
+  const { conversationId } = await assistantConversation()
+  await db.insert(assistantTasks).values({
+    id: randomUUID(),
+    conversationId,
+    currentRequestId: randomUUID(),
+    agentId: direct.id,
+    kind: 'agent',
+    label: 'Direct',
+    status: 'working',
+  })
+  expect(await speaksAsPerson({ type: 'agent', agentId: direct.id, squadId })).toBe(false)
+  expect(await speaksAsPerson({ type: 'user', userId: admin.id } as never)).toBe(true)
+  expect(await speaksAsPerson(undefined)).toBe(false)
+})
+
+test('a working delegate’s chat with a parked crew agent opens a person’s turn; the held turn waits aside', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  const { token } = await workingDelegate()
+  const response = await app.request(`/api/agents/${agentId}/message`, {
+    method: 'POST',
+    headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content: 'The person asks: why this approach?' }),
+  })
+  expect(response.status).toBe(200)
+  const turn = await openChatTurn(agentId)
+  expect(turn.id).not.toBe(held.id)
+  expect(await executionHeldByParkedStream(turn.id, agentId)).toBe(false)
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+})
+
+test('a working delegate’s inbox mail reaches a parked crew agent as a person’s turn and asks for no slot', async () => {
+  const { classifyInboxArrival } = await import('./arrivals')
+  const { inboxRouter } = await import('../../routes/inbox')
+  const inboxApp = new Hono().use('*', identityMiddleware).route('/api/inbox', inboxRouter)
+  const { agentId, execution: held } = await parkedStream()
+  // The general worker has no squad and reaches a stream's agent by chat; a squad consultant can also write to it.
+  const { token, delegate } = await workingDelegate('working', true)
+  const send = (headers: Record<string, string>, body: object) =>
+    inboxApp.request('/api/inbox', {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipientType: 'agent', recipientId: agentId, content: 'Why this approach?', ...body }),
+    })
+  // Nobody can claim the mark.
+  expect((await send(authHeaders(token), { metadata: { assistantForPerson: true } })).status).toBe(400)
+  const response = await send(authHeaders(token), {})
+  expect(response.status).toBeLessThan(300)
+  const { id: messageId } = (await response.json()) as { id: string }
+  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+  await deliverInboxMessagesToAgent(agentId)
+  const [row] = await db.select().from(inbox).where(eq(inbox.id, messageId))
+  expect(row).toMatchObject({ senderType: 'agent', senderId: delegate.id })
+  expect(isOwnersAssistantMail(row!)).toBe(true)
+  expect(classifyInboxArrival(row!)).toMatchObject({ wantsCapacity: false })
+  expect(row!.deliveredAt).not.toBeNull()
+  expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+  // Another agent's mail by the same route is held as ever.
+  const [runner] = await db.insert(agents).values({ agentTypeId: runnerProfile, squadId, status: 'idle' }).returning()
+  const runnerToken = await createTestAgentToken({ agentId: runner!.id, squadId })
+  const other = await send(authHeaders(runnerToken.token), {})
+  if (other.status < 300) {
+    const { id } = (await other.json()) as { id: string }
+    const [plain] = await db.select().from(inbox).where(eq(inbox.id, id))
+    expect(isOwnersAssistantMail(plain!)).toBe(false)
+  }
 })
 
 test('the Assistant’s mail asks for no slot, as a person’s chat asks for none', async () => {
@@ -784,14 +891,13 @@ test('only the Assistant’s own mail gets through: an agent, a workspace voice 
   }
   expect((await Execution.mustFind(held.id)).status).toBe('queued')
   // Accepted together with held mail, the Assistant's is refused too: the batch is not all its own.
-  // The mark without the Assistant's sender is not enough either.
+  // The mark is the server's alone: on a system row it means nothing.
   const marked = await InboxMessage.sendOnce(
     {
       recipientType: 'agent',
       recipientId: agentId,
       content: 'Do this now.',
-      senderType: 'agent',
-      senderId: sender.id,
+      senderType: 'system',
       metadata: { assistantForPerson: true },
     },
     `${prefix}:marked:${randomUUID()}`

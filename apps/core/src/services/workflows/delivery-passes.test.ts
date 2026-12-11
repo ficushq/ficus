@@ -1,4 +1,8 @@
 import { describe, expect, spyOn, test } from 'bun:test'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { boxShapedGitExec, fixtureGit } from '../../test-utils/git-stacking-fixture'
 import {
   deliveredEarlierPass,
   mayReplaceSettled,
@@ -87,7 +91,7 @@ describe('the head a result is submitted at', () => {
       },
     })
     try {
-      expect(await readSubmittedHead(id, stream)).toBe(head)
+      expect(await readSubmittedHead(id, stream)).toEqual({ head })
       expect(calls.at(-1)).toContain('refs/heads/work/s^{commit}')
     } finally {
       runtime.mockRestore()
@@ -104,19 +108,52 @@ describe('the head a result is submitted at', () => {
     })
     try {
       const started = Date.now()
-      expect(await readSubmittedHead(id, stream, 50)).toBeUndefined()
+      expect(await readSubmittedHead(id, stream, 50)).toEqual({
+        skipped: 'the squad runtime did not answer within 50 ms',
+      })
       expect(Date.now() - started).toBeLessThan(2_000)
       runtime.mockRejectedValue(new Error('sandbox unavailable'))
-      expect(await readSubmittedHead(id, stream)).toBeUndefined()
+      expect(await readSubmittedHead(id, stream)).toEqual({
+        skipped: 'the head could not be read: sandbox unavailable',
+      })
     } finally {
       runtime.mockRestore()
+    }
+  })
+
+  test('reads the real head from a runtime that returns stderr with stdout (vm, k8s)', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'ficus-submitted-head-')))
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: root,
+      exec: boxShapedGitExec,
+    })
+    try {
+      const repo = join(root, 'repo')
+      await boxShapedGitExec(['git', 'init', '-q', '-b', 'main', repo])
+      await writeFile(join(repo, 'a.txt'), 'a\n')
+      await fixtureGit(repo, 'add', 'a.txt')
+      await fixtureGit(repo, 'commit', '-qm', 'a')
+      await fixtureGit(repo, 'checkout', '-q', '-b', 'work/s')
+      const head = await fixtureGit(repo, 'rev-parse', 'HEAD')
+      const real = { ...stream, metadata: { git: { repository: repo, branch: 'work/s' } } }
+      expect(await readSubmittedHead(id, real)).toEqual({ head })
+      // A branch that is gone and no worktree: nothing to read, and the reason names where it looked.
+      const gone = { ...stream, metadata: { git: { repository: repo, branch: 'work/gone' } } }
+      expect(await readSubmittedHead(id, gone)).toEqual({
+        skipped: `git printed no commit for branch work/gone in ${repo}`,
+      })
+    } finally {
+      runtime.mockRestore()
+      await rm(root, { recursive: true, force: true })
     }
   })
 
   test('a stream without a git target never reaches the runtime', async () => {
     const runtime = spyOn(localMerge, 'squadRepositoryExec')
     try {
-      expect(await readSubmittedHead(id, { ...stream, metadata: {} })).toBeUndefined()
+      expect(await readSubmittedHead(id, { ...stream, metadata: {} })).toEqual({
+        skipped: 'the stream has no git target (no repository and branch, and no worktree)',
+      })
       expect(runtime).not.toHaveBeenCalled()
     } finally {
       runtime.mockRestore()
