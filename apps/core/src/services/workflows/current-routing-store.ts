@@ -1,9 +1,16 @@
 import { eq, inArray, sql } from 'drizzle-orm'
-import { db, workStreamFlowRuns, workStreams } from '../../db'
+import { db, workStreamCompatibilityAttributions, workStreamFlowRuns, workStreams } from '../../db'
 import type { DbHandle } from '../work-streams/waits'
 import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import { currentWorkStreamRouting, type RoutingRun } from './current-routing'
 import type { WorkStreamRouting } from '@ficus/shared'
+
+/** Legacy wire selection only. Wake code consumes the routing targets instead. */
+export function compatibilityPrimaryForRouting(routing: WorkStreamRouting | null, runPaused: boolean): string | null {
+  return runPaused
+    ? null
+    : (routing?.attempts.find((attempt) => attempt.agentId && !attempt.waitIds.length)?.agentId ?? null)
+}
 
 export interface WorkStreamWireActors {
   routing: WorkStreamRouting | null
@@ -51,6 +58,14 @@ export async function loadWorkStreamWireActors(
                 (${flowState}->>'status' = 'completion-ready' and entry->>'status' = 'completed')
         ), '[]'::jsonb)
       )`,
+      attribution: sql<{ agentId: string | null } | null>`(
+        SELECT jsonb_build_object('agentId', a.agent_id) FROM ${workStreamCompatibilityAttributions} a
+        WHERE a.work_stream_id = ${workStreams.id} AND a.phase = CASE
+          WHEN ${workStreams.status} IN ('done', 'canceled') THEN ${workStreams.status}::text
+          WHEN ${workStreamFlowRuns.activated} AND ${flowState}->>'status' = 'completion-ready' THEN 'completion-ready'
+        END
+        ORDER BY CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int END DESC NULLS LAST,
+          a.recorded_at DESC, a.pass_key DESC LIMIT 1)`,
       waits: sql<Array<{ id: string; flowAttemptId: number | null }>>`coalesce((
         select jsonb_agg(jsonb_build_object('id', w.id, 'flowAttemptId', w.flow_attempt_id) order by w.opened_at, w.id)
         from work_stream_waits w where w.work_stream_id = ${workStreams.id} and w.closed_at is null
@@ -74,11 +89,15 @@ export async function loadWorkStreamWireActors(
       row.status !== 'done' &&
       row.status !== 'canceled' &&
       (run?.state.status === 'running' || run?.state.status === 'paused')
-    const primary =
-      run?.state.status === 'paused'
-        ? null
-        : (routing?.attempts.find((attempt) => attempt.agentId && !attempt.waitIds.length)?.agentId ?? null)
-    result.set(row.id, { routing, ...(currentFlow ? { assigneeAgentId: primary } : {}) })
+    const primary = compatibilityPrimaryForRouting(routing, run?.state.status === 'paused')
+    result.set(row.id, {
+      routing,
+      ...(currentFlow
+        ? { assigneeAgentId: primary }
+        : row.attribution
+          ? { assigneeAgentId: row.attribution.agentId }
+          : {}),
+    })
   }
   return result
 }

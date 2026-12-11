@@ -1,3 +1,6 @@
+import { recordCompletionReadyCompatibilityActor } from '../../db/work-stream-compatibility-attribution'
+import { compatibilityPrimaryForRouting } from './current-routing-store'
+import { currentWorkStreamRouting } from './current-routing'
 import { legacyAssignmentOwnerWaitRef } from '../../db/legacy-work-stream-assignment'
 import type { WorkStreamExecutionContext } from '../../db/schema'
 import { loadReviewContexts } from './review-context'
@@ -930,6 +933,15 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
       state = advanceWorkflowRun(run.state, command)
     } catch (error) {
       throw new WorkflowError((error as Error).message, 409)
+    }
+    if (state.status === 'completion-ready' && run.state.status !== 'completion-ready') {
+      const prior = currentWorkStreamRouting(stream, run, await listOpenWaits(tx, id))
+      await recordCompletionReadyCompatibilityActor(
+        tx,
+        id,
+        state.version,
+        compatibilityPrimaryForRouting(prior, run.state.status === 'paused')
+      )
     }
     if (submittedHead && command.action === 'complete' && step?.kind === 'agent') {
       const finished = state.attempts.find((entry) => entry.id === command.attemptId)

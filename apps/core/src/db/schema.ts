@@ -1495,6 +1495,21 @@ export const workStreamFlowRuns = pgTable('work_stream_flow_runs', {
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 })
 
+/** Read-only wire attribution after a live primary can no longer be derived. Never a routing source. */
+export const workStreamCompatibilityAttributions = pgTable(
+  'work_stream_compatibility_attributions',
+  {
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    phase: text('phase').$type<'completion-ready' | 'done' | 'canceled'>().notNull(),
+    passKey: text('pass_key').notNull(),
+    agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'set null' }),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workStreamId, table.phase, table.passKey] })]
+)
+
 export const workflowBindings = pgTable(
   'workflow_bindings',
   {

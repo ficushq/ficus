@@ -1,0 +1,57 @@
+import { and, desc, eq, sql } from 'drizzle-orm'
+import type postgres from 'postgres'
+import type { DbTx } from './index'
+import { workStreamCompatibilityAttributions, type workStreams } from './schema'
+
+export async function recordCompletionReadyCompatibilityActor(
+  tx: DbTx,
+  workStreamId: string,
+  version: number,
+  agentId: string | null
+) {
+  await tx
+    .insert(workStreamCompatibilityAttributions)
+    .values({ workStreamId, phase: 'completion-ready', passKey: String(version), agentId })
+    .onConflictDoNothing()
+}
+
+export async function recordTerminalCompatibilityActor(tx: DbTx, stream: typeof workStreams.$inferSelect) {
+  if (stream.status !== 'done' && stream.status !== 'canceled') return
+  const completion = stream.metadata?.completion as { completedAt?: unknown } | undefined
+  const passKey = typeof completion?.completedAt === 'string' ? completion.completedAt : stream.updatedAt.toISOString()
+  let agentId = stream.status === 'canceled' ? null : stream.assigneeAgentId
+  if (stream.status === 'done') {
+    const [ready] = await tx
+      .select({ agentId: workStreamCompatibilityAttributions.agentId })
+      .from(workStreamCompatibilityAttributions)
+      .where(
+        and(
+          eq(workStreamCompatibilityAttributions.workStreamId, stream.id),
+          eq(workStreamCompatibilityAttributions.phase, 'completion-ready')
+        )
+      )
+      .orderBy(desc(sql`${workStreamCompatibilityAttributions.passKey}::int`))
+      .limit(1)
+    if (ready) agentId = ready.agentId
+  }
+  await tx
+    .insert(workStreamCompatibilityAttributions)
+    .values({ workStreamId: stream.id, phase: stream.status, passKey, agentId })
+    .onConflictDoNothing()
+}
+
+/** Capture old wire facts under the schema fence, without inventing a delivery or a historical attempt. */
+export async function backfillWorkStreamCompatibilityAttribution(connection: postgres.ReservedSql) {
+  await connection`
+    INSERT INTO work_stream_compatibility_attributions (work_stream_id, phase, pass_key, agent_id)
+    SELECT s.id, s.status::text,
+      coalesce(s.metadata->'completion'->>'completedAt', to_char(s.updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),
+      s.assignee_agent_id
+    FROM work_streams s WHERE s.status IN ('done', 'canceled') ON CONFLICT DO NOTHING`
+  await connection`
+    INSERT INTO work_stream_compatibility_attributions (work_stream_id, phase, pass_key, agent_id)
+    SELECT s.id, 'completion-ready', r.version::text, s.assignee_agent_id
+    FROM work_streams s JOIN work_stream_flow_runs r ON r.work_stream_id = s.id
+    WHERE s.status NOT IN ('done', 'canceled') AND r.activated AND r.state->>'status' = 'completion-ready'
+    ON CONFLICT DO NOTHING`
+}

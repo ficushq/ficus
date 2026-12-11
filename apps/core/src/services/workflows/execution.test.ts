@@ -539,6 +539,25 @@ describe('lazy flow execution', () => {
 })
 
 describe('flow lifecycle and authority', () => {
+  test('preserves the completion-ready primary across terminal serialization and discards it on reopen', async () => {
+    const definition = createBlankWorkflow()
+    definition.participants.worker!.agentTypeId = agentTypeId
+    const id = await create('active', definition)
+    const [binding] = await bindings(id)
+    const { loadWorkStreamWireActors } = await import('./current-routing-store')
+    const wire = async () => (await loadWorkStreamWireActors(db, [id])).get(id)
+    await advance(id, 'completed')
+    await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, id))
+    expect(await wire()).toMatchObject({
+      assigneeAgentId: binding!.agentId,
+      routing: { delivery: { agentId: binding!.agentId } },
+    })
+    await finishFlow(id, 1, actor)
+    expect(await wire()).toMatchObject({ assigneeAgentId: binding!.agentId, routing: { attempts: [], delivery: null } })
+    await (await WorkStream.mustFind(id)).reopen()
+    expect((await wire())?.assigneeAgentId).not.toBe(binding!.agentId)
+  })
+
   test('squad setup and queued creation use the default without spawning a roster', async () => {
     const metadata = {
       workflow: { kind: 'inline' as const, definition: flow },

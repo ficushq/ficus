@@ -1,3 +1,4 @@
+import { recordTerminalCompatibilityActor } from '../db/work-stream-compatibility-attribution'
 import { borrowedWorkflowAgentIds } from '../services/workflows/legacy-assignment-receipt'
 import { observeWorkStreamInTransaction, persistTerminalObservers } from '../services/work-streams/observers'
 import { isValidMetadataPath } from '../services/work-streams/metadata-path'
@@ -1716,6 +1717,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         (updated.status === 'done' && previousStatus !== 'done') ||
         (updated.status === 'canceled' && previousStatus !== 'canceled')
       ) {
+        await recordTerminalCompatibilityActor(tx, updated)
         await persistTerminalObservers(tx, updated, observerAfterCommit)
         const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
         const borrowed = borrowedWorkflowAgentIds(run)
@@ -2137,6 +2139,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         throw new Error('Work stream status changed concurrently; approval aborted')
       }
       await persistTerminalObservers(tx, updated, observerAfterCommit)
+      await recordTerminalCompatibilityActor(tx, updated)
       await enqueueWorktreeCleanup(tx, this.id, updated.metadata as Record<string, unknown>)
       if (locked.status === 'active') {
         await invalidateContinuationCycle(tx, this.id)
