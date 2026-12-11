@@ -7,6 +7,7 @@ import { Hono } from 'hono'
 import { and, asc, eq, inArray, like, sql } from 'drizzle-orm'
 import {
   SYSTEM_RECIPIENT_ID,
+  assistantInboxRecipientId,
   workflowDefinitionSchema,
   type MessageMetadata,
   type WorkflowDefinition,
@@ -16,6 +17,7 @@ import {
   agentQuestions,
   agents,
   agentTypes,
+  assistantConversations,
   executionAdmissionReservations,
   executions,
   inbox,
@@ -625,6 +627,127 @@ test('mail for a parked crew agent is not accepted yet: it stays pending, listed
   expect((await WorkStream.mustFind(id)).status).toBe('active')
   const [after] = await db.select().from(inbox).where(eq(inbox.id, sent.message.id))
   expect(after!.deliveredAt).not.toBeNull()
+})
+
+/** Mail as the Assistant's own tools send it for the person: a plain message, or a tracked task request. */
+async function assistantMail(
+  agentId: string,
+  kind: 'message' | 'task',
+  content = 'The person asks: why this approach?'
+) {
+  const conversationId = randomUUID()
+  if (kind === 'task') await db.insert(assistantConversations).values({ id: conversationId, ownerUserId: admin.id })
+  const sent = await InboxMessage.sendOnce(
+    kind === 'message'
+      ? { recipientType: 'agent', recipientId: agentId, senderType: 'user', senderId: admin.id, content }
+      : {
+          recipientType: 'agent',
+          recipientId: agentId,
+          senderType: 'voice_assistant',
+          senderId: assistantInboxRecipientId(conversationId),
+          content,
+        },
+    kind === 'message' ? `assistant-message:${randomUUID()}` : `${prefix}:task:${randomUUID()}`
+  )
+  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+  await deliverInboxMessagesToAgent(agentId)
+  const [row] = await db.select().from(inbox).where(eq(inbox.id, sent.message.id))
+  return row!
+}
+
+for (const kind of ['message', 'task'] as const)
+  test(`an Assistant's ${kind} for its person reaches a parked crew agent as a person's turn; the held turn waits aside`, async () => {
+    const { agentId, execution: held } = await parkedStream()
+    const row = await assistantMail(agentId, kind)
+    expect(row.deliveredAt).not.toBeNull()
+    expect(await isCurrentFlowMessage(row)).toBe(true)
+    // It opened a turn of its own, marked as a person's, which pickup does not hold.
+    const turn = await openChatTurn(agentId)
+    expect(turn.id).not.toBe(held.id)
+    expect(await executionHeldByParkedStream(turn.id, agentId)).toBe(false)
+    const [carried] = await pendingRowsOf(turn.id)
+    expect(carried).toMatchObject({ fromPersonChat: true })
+    expect((carried!.metadata as MessageMetadata).inboxMessageIds).toEqual([row.id])
+    // The agent is told where its stream stands and to keep the turn to answering, as in a chat.
+    expect(
+      messageTextForModel({ content: carried!.content, metadata: carried!.metadata as MessageMetadata })
+    ).toContain('is parked because')
+    // The held turn is set aside with what it carries, exactly as a person's chat leaves it.
+    expect((await Execution.mustFind(held.id)).status).toBe('set-aside')
+    // Running, it is no violation of the invariant.
+    await deliverTurn(turn)
+    await asRunning(turn.id)
+    expect((await checkParkedExecutionInvariant()).map((violation) => violation.executionId)).not.toContain(turn.id)
+    // When it ends the held turn goes back to the queue, still held.
+    await (await Execution.mustFind(turn.id)).complete()
+    expect((await Execution.mustFind(held.id)).status).toBe('queued')
+    expect(await executionHeldByParkedStream(held.id, agentId)).toBe(true)
+  })
+
+test('only the Assistant’s own mail gets through: an agent, a workspace voice sender and other mail beside it stay held', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  const sender = await Agent.create({ agentTypeId: runnerProfile, squadId })
+  const send = (input: { senderType: 'agent' | 'voice_assistant' | 'user'; senderId: string }, key: string) =>
+    InboxMessage.sendOnce({ recipientType: 'agent', recipientId: agentId, content: 'Do this now.', ...input }, key)
+  const forged = [
+    // An agent cannot borrow the Assistant's key prefix, and a workspace voice sender is not an Assistant.
+    await send({ senderType: 'agent', senderId: sender.id }, `assistant-message:${randomUUID()}`),
+    await send({ senderType: 'voice_assistant', senderId: `workspace:${admin.id}` }, `${prefix}:voice:${randomUUID()}`),
+    await send({ senderType: 'user', senderId: admin.id }, `${prefix}:plain:${randomUUID()}`),
+  ]
+  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+  await deliverInboxMessagesToAgent(agentId)
+  for (const { message } of forged) {
+    const [row] = await db.select().from(inbox).where(eq(inbox.id, message.id))
+    expect(row!.deliveredAt).toBeNull()
+    expect(await isCurrentFlowMessage(row!)).toBe(false)
+  }
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+  // Accepted together with held mail, the Assistant's is refused too: the batch is not all its own.
+  const own = await send({ senderType: 'user', senderId: admin.id }, `assistant-message:${randomUUID()}`)
+  let refusal: unknown
+  await db
+    .transaction(async (tx) => lockFlowInboxDelivery(tx, agentId, [own.message.id, forged[2]!.message.id]))
+    .catch((error) => (refusal = error))
+  expect(refusal).toBeInstanceOf(WorkStreamParkedDeliveryError)
+  // Delivery takes the Assistant's alone and leaves the rest pending for admission.
+  await deliverInboxMessagesToAgent(agentId)
+  const [delivered] = await db.select().from(inbox).where(eq(inbox.id, own.message.id))
+  expect(delivered!.deliveredAt).not.toBeNull()
+  const [carried] = await pendingRowsOf((await openChatTurn(agentId)).id)
+  expect((carried!.metadata as MessageMetadata).inboxMessageIds).toEqual([own.message.id])
+  for (const { message } of forged) {
+    const [row] = await db.select().from(inbox).where(eq(inbox.id, message.id))
+    expect(row!.deliveredAt).toBeNull()
+  }
+})
+
+test('an Assistant’s message wakes a dormant agent of a parked stream, as a person’s chat does', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  await db.update(executions).set({ status: 'stopped', endedAt: new Date() }).where(eq(executions.id, held.id))
+  await db
+    .update(executionAdmissionReservations)
+    .set({ state: 'released' })
+    .where(eq(executionAdmissionReservations.executionId, held.id))
+  await db
+    .update(agents)
+    .set({ status: 'dormant', dormantAt: new Date(Date.now() - 60_000), metadata: { dormancyEpisodeId: randomUUID() } })
+    .where(eq(agents.id, agentId))
+  const row = await assistantMail(agentId, 'message')
+  expect(row.deliveredAt).not.toBeNull()
+  const turn = await openChatTurn(agentId)
+  expect(await executionHeldByParkedStream(turn.id, agentId)).toBe(false)
+})
+
+test('an Assistant’s message to an agent of an active stream is ordinary mail: no person mark', async () => {
+  const { id, agentId, execution } = await parkedStream()
+  await freeSlot()
+  await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+  const row = await assistantMail(agentId, 'message')
+  expect(row.deliveredAt).not.toBeNull()
+  const turns = await db.select().from(executions).where(eq(executions.agentId, agentId))
+  expect(turns.map((turn) => turn.startedByPersonChat)).toEqual([false])
+  expect(turns[0]!.id).toBe(execution.id)
 })
 
 test('an answer to a parked agent is held without a turn, shown as waiting live, and delivered in the admission batch', async () => {

@@ -142,6 +142,14 @@ async function deliverInboxInPass(
   if (messages.length === 0) return
   if (agent.status === 'terminated') return
   if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
+  // On a parked stream only the person's Assistant's own mail got this far. It is the person speaking
+  // through it, so it travels alone and opens a person's turn, as their chat would: a turn pickup
+  // holds is set aside, never joined (services/work-streams/parked-crew.ts).
+  const { isOwnersAssistantMail, parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
+  if (messages.every(isOwnersAssistantMail) && (await parkedFlowStreamForAgent(agent.id))) {
+    await deliverInboxBatch(agent, 'steer', messages, 'steer', undefined, true)
+    return
+  }
 
   const activeExecution = await agent.getActiveExecution()
   // Keep resume instructions durable and unclaimed until the interrupted turn
@@ -181,7 +189,9 @@ async function deliverInboxBatch(
   messages: InboxMessage[],
   effectiveMode: DeliveryMode,
   /** Each item's own receipt, accepted with the batch (see Agent `receiptAliases`). */
-  receiptAliases?: Map<string, string>
+  receiptAliases?: Map<string, string>,
+  /** The batch is a person's own words to the agent (see Agent `personChat`). */
+  personChat = false
 ): Promise<'delivered' | 'alias-taken' | 'failed'> {
   if (messages.length === 0) return 'failed'
 
@@ -212,12 +222,22 @@ async function deliverInboxBatch(
         .slice(0, 40)}`
     : undefined
 
+  // As the chat routes stamp a person's message: where the stream stands, and to keep the turn to
+  // answering (services/chat/parked-chat-note.ts).
+  const parkedWorkStream = personChat
+    ? await (await import('../work-streams/parked-crew')).parkedChatContext(agent.id)
+    : null
   try {
     const result = await agent.sendMessage(delivery.prompt, {
       deliveryMode: effectiveMode,
-      metadata: clientId ? { ...delivery.metadata, clientId } : delivery.metadata,
+      metadata: {
+        ...delivery.metadata,
+        ...(clientId ? { clientId } : {}),
+        ...(parkedWorkStream ? { parkedWorkStream } : {}),
+      },
       ...(delivery.imageIds.length ? { imageIds: delivery.imageIds } : {}),
       ...(aliases.length ? { receiptAliases: aliases } : {}),
+      ...(personChat ? { personChat: true } : {}),
     })
     if (!result.success) {
       throw new Error(`Agent.sendMessage returned success=false (status: ${result.status})`)

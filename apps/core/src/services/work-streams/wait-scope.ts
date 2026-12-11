@@ -448,11 +448,19 @@ export async function lockFlowInboxDelivery(store: DbTx, agentId: string, messag
     await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
   // The single delivery rule, before any per-source check: mail for an agent bound to a parked started
   // flow is not accepted yet. It stays pending, is never superseded, and reaches the agent in the
-  // admission batch. A person chatting directly carries no inbox rows, so chat is not affected.
+  // admission batch. A person chatting directly carries no inbox rows, so chat is not affected. Nor
+  // is a delivery made only of the person's Assistant's own mail: that is the person, through it.
   if (binding) {
-    const { parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } = await import('./parked-crew')
-    const parked = await parkedFlowStreamForAgent(agentId, store)
-    if (parked) throw new WorkStreamParkedDeliveryError(parked)
+    const { isOwnersAssistantMail, parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } =
+      await import('./parked-crew')
+    const senders = await store
+      .select({ senderType: inbox.senderType, senderId: inbox.senderId, idempotencyKey: inbox.idempotencyKey })
+      .from(inbox)
+      .where(inArray(inbox.id, validIds))
+    if (senders.length !== validIds.length || !senders.every(isOwnersAssistantMail)) {
+      const parked = await parkedFlowStreamForAgent(agentId, store)
+      if (parked) throw new WorkStreamParkedDeliveryError(parked)
+    }
   }
   if (integrationMessages.length) {
     const { isCurrentIntegrationDelivery, isCurrentIntegrationNotification } =

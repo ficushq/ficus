@@ -278,9 +278,11 @@ export interface CreateExecutionInput {
   /** See {@link acceptReceiptAliases}; only honored together with a `metadata.clientId`. */
   receiptAliases?: string[]
   /**
-   * A person is chatting with the agent directly. Only the chat routes set this, for a request
-   * authenticated as a person; it lets the turn start while the agent's work stream is parked. A turn
-   * pickup holds for that stream is set aside rather than joined, so the chat never carries held work.
+   * A person is chatting with the agent directly, or their Assistant is messaging it for them. Only
+   * the chat routes set this, for a request authenticated as a person, and inbox delivery, for a
+   * batch made only of the Assistant's own mail to an agent of a parked stream. It lets the turn start
+   * while the agent's work stream is parked. A turn pickup holds for that stream is set aside rather
+   * than joined, so the chat never carries held work.
    */
   personChat?: boolean
 }
@@ -2161,7 +2163,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       refuseIfDormant?: boolean
       /** Per-item receipts accepted with this send; requires `metadata.clientId`. */
       receiptAliases?: string[]
-      /** See {@link CreateExecutionInput.personChat}; set only by the chat routes. */
+      /** See {@link CreateExecutionInput.personChat}. */
       personChat?: boolean
     } = {}
   ): Promise<{ success: boolean; status: ExecutionStatus; queued?: boolean }> {
