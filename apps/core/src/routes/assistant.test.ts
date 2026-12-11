@@ -16,6 +16,7 @@ import {
   users,
   workStreams,
   workStreamWaits,
+  messages,
 } from '../db'
 import { Agent } from '../entities/Agent'
 import { Squad } from '../entities/Squad'
@@ -2243,4 +2244,60 @@ test('a review conversation stays out of the list and the activity totals, and i
   const detail = await f.request(`/${created.id}/activity`)
   expect(detail.status).toBe(200)
   expect((await detail.json()).conversation.id).toBe(created.id)
+})
+
+test('review threads: which of these reviews the caller has a conversation for, whether it is working and what is unread', async () => {
+  const f = await reviewFixture()
+  const second = await f.gate(f.elsewhere.id)
+  const threads = async (waits: string[], token = f.owner.token) =>
+    (await f.request(`/review-threads?waits=${waits.join(',')}`, undefined, token)).json()
+  expect(await threads([f.wait.id, second.id])).toEqual({})
+
+  const created = await (await f.create({ workStreamId: f.stream.id, waitId: f.wait.id })).json()
+  // A conversation nobody has spoken in yet: no agent, nothing unread.
+  expect(await threads([f.wait.id])).toEqual({
+    [f.wait.id]: {
+      conversationId: created.id,
+      agentId: null,
+      working: false,
+      unread: 0,
+      updatedAt: expect.any(String),
+    },
+  })
+  const { agentId } = await (await f.request(`/${created.id}/agent`, {})).json()
+  agentIds.push(agentId)
+  await db.insert(messages).values([
+    { agentId, role: 'human', content: 'Why this approach?' },
+    { agentId, role: 'assistant', content: 'Because the fallback keeps old reads working.' },
+    { agentId, role: 'assistant', content: 'The agent amended the brief.' },
+  ])
+  expect((await threads([second.id, f.wait.id]))[f.wait.id]).toMatchObject({ agentId, working: false, unread: 2 })
+  // Another person's request never shows this conversation, and they cannot mark it seen.
+  expect(await threads([f.wait.id], f.other.token)).toEqual({})
+  expect((await f.request(`/${created.id}/seen`, {}, f.other.token)).status).toBe(404)
+
+  expect((await f.request(`/${created.id}/seen`, {})).status).toBe(200)
+  expect((await threads([f.wait.id]))[f.wait.id]).toMatchObject({ unread: 0, working: false })
+  // A message waiting for its turn, or a task still working, reads as working.
+  const [queued] = await db
+    .insert(messages)
+    .values({ agentId, role: 'human', content: 'And now?', pending: true })
+    .returning()
+  expect((await threads([f.wait.id]))[f.wait.id]).toMatchObject({ working: true })
+  await db.delete(messages).where(eq(messages.id, queued!.id))
+  await db.insert(assistantTasks).values({
+    id: randomUUID(),
+    conversationId: created.id,
+    currentRequestId: randomUUID(),
+    kind: 'agent',
+    label: 'Ask the producing agent',
+    status: 'working',
+  })
+  expect((await threads([f.wait.id]))[f.wait.id]).toMatchObject({ working: true, unread: 0 })
+
+  // Only a review's conversation can be marked seen; the list of waits is bounded.
+  expect((await f.request(`/${f.id}/seen`, {})).status).toBe(404)
+  expect((await f.request('/review-threads')).status).toBe(400)
+  const nine = Array.from({ length: 9 }, () => randomUUID())
+  expect((await f.request(`/review-threads?waits=${nine.join(',')}`)).status).toBe(400)
 })

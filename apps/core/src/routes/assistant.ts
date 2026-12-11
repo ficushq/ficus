@@ -25,7 +25,7 @@ import { z } from 'zod'
 import { HTTPException } from 'hono/http-exception'
 import { isDeepStrictEqual } from 'node:util'
 import { zValidator } from '../lib/zod-validator'
-import { and, asc, desc, eq, ilike, isNull, notInArray, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, ilike, isNotNull, isNull, notInArray, sql } from 'drizzle-orm'
 import {
   ASSISTANT_CONVERSATION_KINDS,
   assistantEntrySchema,
@@ -44,6 +44,7 @@ import {
 } from '../db'
 import { WorkStream } from '../entities/WorkStream'
 import { isHumanFlowWait } from '../services/workflows/wait-policy'
+import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
 import { assistantActivityRouter } from './assistant-activity'
 import { markAssistantUpdatesProcessed } from '../services/assistant-activity/acknowledge'
 import { assistantUpdateSenderName } from '../services/assistant-activity/read'
@@ -58,6 +59,66 @@ const createSchema = z.object({
   /** The review this conversation is about: one conversation per person and review. */
   review: z.strictObject({ workStreamId: uuid, waitId: uuid }).optional(),
 })
+const MAX_REVIEW_THREADS = 8
+const UNREAD_CAP = 99
+const reviewThreadsQuery = z.object({
+  waits: z
+    .string()
+    .transform((value) => value.split(','))
+    .pipe(z.array(uuid).min(1).max(MAX_REVIEW_THREADS)),
+})
+
+export interface AssistantReviewThread {
+  conversationId: string
+  agentId: string | null
+  /** A turn is running or waiting to run, or a task the conversation started is still working. */
+  working: boolean
+  /** Assistant replies since the person last read the conversation, to at most 99. */
+  unread: number
+  updatedAt: string
+}
+
+/** The owner's review conversations among these waits, keyed by wait. Reads only. */
+async function reviewThreads(ownerUserId: string, waits: string[]): Promise<Record<string, AssistantReviewThread>> {
+  const rows = await db.execute<{
+    waitId: string
+    conversationId: string
+    agentId: string | null
+    working: boolean
+    unread: number
+    updatedAt: Date | string
+  }>(sql`
+    SELECT c.review_wait_id AS "waitId", c.id AS "conversationId", c.agent_id AS "agentId", c.updated_at AS "updatedAt",
+      (
+        EXISTS (SELECT 1 FROM executions e WHERE e.agent_id = c.agent_id AND e.status IN (${sql.join(
+          ACTIVE_EXECUTION_STATUSES.map((status) => sql`${status}`),
+          sql`, `
+        )}))
+        OR EXISTS (SELECT 1 FROM messages m WHERE m.agent_id = c.agent_id AND m.pending)
+        OR EXISTS (SELECT 1 FROM assistant_tasks t WHERE t.conversation_id = c.id AND t.status = 'working')
+      ) AS working,
+      (
+        SELECT count(*)::int FROM (
+          SELECT 1 FROM messages m
+          WHERE m.agent_id = c.agent_id AND m.role = 'assistant' AND NOT m.pending AND m.content <> ''
+            AND (c.review_seen_at IS NULL OR m.created_at > c.review_seen_at)
+          LIMIT ${UNREAD_CAP}
+        ) recent
+      ) AS unread
+    FROM assistant_conversations c
+    WHERE c.owner_user_id = ${ownerUserId} AND c.review_wait_id IN (${sql.join(
+      waits.map((wait) => sql`${wait}::uuid`),
+      sql`, `
+    )})
+  `)
+  return Object.fromEntries(
+    [...rows].map(({ waitId, updatedAt, ...thread }) => [
+      waitId,
+      { ...thread, updatedAt: new Date(updatedAt).toISOString() },
+    ])
+  )
+}
+
 /**
  * The wait a review conversation may be about: a flow's human approval of a stream the person can
  * read, open or closed. Anything else reads as not found, so a guess learns nothing.
@@ -118,6 +179,10 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
         .offset(offset)
       return c.json({ conversations: rows.slice(0, limit), hasMore: rows.length > limit })
     }
+  )
+  // Which of these reviews the caller has a conversation for, for a small client's home screen.
+  .get('/review-threads', zValidator('query', reviewThreadsQuery), async (c) =>
+    c.json(await reviewThreads(c.get('assistantOwner'), c.req.valid('query').waits))
   )
   .post('/', zValidator('json', createSchema), async (c) => {
     const { review, ...input } = c.req.valid('json')
@@ -260,6 +325,23 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
       }
     })
     return c.json({ success: true })
+  })
+  // The person has read a review's conversation up to now.
+  .post('/:id/seen', async (c) => {
+    const [seen] = uuid.safeParse(c.req.param('id')).success
+      ? await db
+          .update(assistantConversations)
+          .set({ reviewSeenAt: new Date() })
+          .where(
+            and(
+              eq(assistantConversations.id, c.req.param('id')),
+              eq(assistantConversations.ownerUserId, c.get('assistantOwner')),
+              isNotNull(assistantConversations.reviewWaitId)
+            )
+          )
+          .returning({ id: assistantConversations.id })
+      : []
+    return seen ? c.json({ ok: true }) : c.json({ error: 'Conversation not found' }, 404)
   })
   .post('/:id/agent', async (c) => c.json(await ensureAssistantConversationAgent(c.get('identity'), c.req.param('id'))))
   .post('/:id/routing', zValidator('json', assistantRoutingCorrectionRequestSchema), async (c) =>
