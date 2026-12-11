@@ -371,7 +371,13 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
 }
 
 /** Must run in the acceptance transaction, before stream/agent queue locks. */
-export async function lockFlowInboxDelivery(store: DbTx, agentId: string, messageIds: string[] = []) {
+export async function lockFlowInboxDelivery(
+  store: DbTx,
+  agentId: string,
+  messageIds: string[] = [],
+  /** The delivery opens or joins a person's turn (Agent `personChat`). */
+  personChat = false
+) {
   const validIds = messageIds.filter((id) => z.uuid().safeParse(id).success)
   const integrationMessages = validIds.length
     ? (
@@ -449,15 +455,22 @@ export async function lockFlowInboxDelivery(store: DbTx, agentId: string, messag
   // The single delivery rule, before any per-source check: mail for an agent bound to a parked started
   // flow is not accepted yet. It stays pending, is never superseded, and reaches the agent in the
   // admission batch. A person chatting directly carries no inbox rows, so chat is not affected. Nor
-  // is a delivery made only of the person's Assistant's own mail: that is the person, through it.
+  // is a delivery made only of the person's Assistant's own mail and sent as the person's turn: that
+  // is the person, through it. Sent any other way (the stream parked between the look and this
+  // lock) it is refused like the rest, stays pending, and the next pass sends it as a person's turn.
   if (binding) {
     const { isOwnersAssistantMail, parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } =
       await import('./parked-crew')
     const senders = await store
-      .select({ senderType: inbox.senderType, senderId: inbox.senderId, idempotencyKey: inbox.idempotencyKey })
+      .select({
+        senderType: inbox.senderType,
+        senderId: inbox.senderId,
+        idempotencyKey: inbox.idempotencyKey,
+        metadata: inbox.metadata,
+      })
       .from(inbox)
       .where(inArray(inbox.id, validIds))
-    if (senders.length !== validIds.length || !senders.every(isOwnersAssistantMail)) {
+    if (!personChat || senders.length !== validIds.length || !senders.every(isOwnersAssistantMail)) {
       const parked = await parkedFlowStreamForAgent(agentId, store)
       if (parked) throw new WorkStreamParkedDeliveryError(parked)
     }

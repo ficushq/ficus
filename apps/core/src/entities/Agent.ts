@@ -1911,7 +1911,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // Maintenance must be locked before any execution/agent queue lock so pause
     // acquisition and turn acceptance serialize to one durable outcome.
     const { state: maintenance, databaseNow } = await maintenanceStore.readLocked(tx)
-    await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds)
+    await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
 
     // Two-arg form on purpose: it occupies a lock space disjoint from the
     // single-arg constants, so an agent id whose hashtext collides with one of
@@ -2216,7 +2216,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     const result = await db.transaction(async (tx) => {
       await maintenanceStore.readLocked(tx)
-      await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds)
+      await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
       await acquireAgentQueueLock(tx, this.id)
       const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
       await assertAgentWorkStreamNotPaused(this.id, tx)

@@ -11,6 +11,7 @@ import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { acquireAgentQueueLock, releaseExactAdmission, restoreQueueOwnedAdmission } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
+import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assistant-mail-mark'
 
 /**
  * Nothing automatic runs the agent of a parked work stream (docs/wiki/workflows.md, "Pause, park,
@@ -38,22 +39,25 @@ const log = createLogger('parked-crew')
 type DbHandle = DbTx | typeof db
 
 /**
- * Whether an inbox row is mail a person's Assistant sent an agent for them, by marks only the server
- * writes: a tracked task request (sender `voice_assistant` at an Assistant conversation's mailbox,
- * `assistant:<id>`; the inbox route's own voice sender is `workspace:<user>`), or a plain message
- * from the Assistant's message tool (sender `user`, idempotency key `assistant-message:…`; a key a
- * client supplies is always stored under `inbox-send:`). An agent's mail never qualifies.
+ * Whether an inbox row is mail a person's Assistant sent an agent for them. Three things only the
+ * server writes must agree: the mark (`assistantForPerson`, set when the person or the conversation's
+ * own Assistant sent it, never for a background delegate), and the sender: a tracked task request
+ * (`voice_assistant` at an Assistant conversation's mailbox, `assistant:<id>`; the inbox route's own
+ * voice sender is `workspace:<user>`) or the Assistant's message tool (`user`, idempotency key
+ * `assistant-message:…`; a key a client supplies is always stored under `inbox-send:`).
  */
 export function isOwnersAssistantMail(row: {
   senderType?: string | null
   senderId?: string | null
   idempotencyKey?: string | null
+  metadata?: unknown
 }): boolean {
+  if ((row.metadata as Record<string, unknown> | null | undefined)?.[ASSISTANT_FOR_PERSON_KEY] !== true) return false
   if (row.senderType === 'voice_assistant') return parseAssistantInboxConversationId(row.senderId) !== null
   return (
     row.senderType === 'user' &&
     typeof row.idempotencyKey === 'string' &&
-    row.idempotencyKey.startsWith('assistant-message:')
+    row.idempotencyKey.startsWith(ASSISTANT_MESSAGE_KEY_PREFIX)
   )
 }
 

@@ -7,7 +7,6 @@ import { Hono } from 'hono'
 import { and, asc, eq, inArray, like, sql } from 'drizzle-orm'
 import {
   SYSTEM_RECIPIENT_ID,
-  assistantInboxRecipientId,
   workflowDefinitionSchema,
   type MessageMetadata,
   type WorkflowDefinition,
@@ -52,6 +51,7 @@ import {
   checkParkedExecutionInvariant,
   executionHeldByParkedStream,
   restoreStrandedSetAsideExecutions,
+  isOwnersAssistantMail,
   parkedFlowStreamForAgent,
   WorkStreamParkedDeliveryError,
 } from './parked-crew'
@@ -629,31 +629,111 @@ test('mail for a parked crew agent is not accepted yet: it stays pending, listed
   expect(after!.deliveredAt).not.toBeNull()
 })
 
-/** Mail as the Assistant's own tools send it for the person: a plain message, or a tracked task request. */
+/** A saved Assistant conversation of the admin's, with its agent and its tools. */
+async function assistantConversation() {
+  const { ensureAssistantConversationAgent } = await import('../assistant-conversation-agent')
+  const { createAssistantTools } = await import('../../tools/assistant')
+  const [conversation] = await db.insert(assistantConversations).values({ ownerUserId: admin.id }).returning()
+  const { agentId } = await ensureAssistantConversationAgent({ type: 'user', userId: admin.id }, conversation!.id)
+  const tools = createAssistantTools(agentId, randomUUID(), conversation!.id)
+  const call = async (name: string, args: object) => {
+    const result = await tools
+      .find((tool) => tool.name === name)!
+      .execute(randomUUID(), args as never, undefined, undefined, {} as never)
+    return result.details as { messageId?: string; id?: string; error?: boolean }
+  }
+  return { conversationId: conversation!.id, assistantAgentId: agentId, call }
+}
+
+/**
+ * Mail sent through the Assistant's real writers: its message tool, or a tracked task request made by
+ * the conversation's own Assistant (`by: 'assistant'`) or by another agent of the person's holding a
+ * token to the same route (`by: 'delegate'`).
+ */
 async function assistantMail(
   agentId: string,
   kind: 'message' | 'task',
-  content = 'The person asks: why this approach?'
+  {
+    by = 'assistant',
+    mode,
+    deliver = true,
+  }: { by?: 'assistant' | 'delegate'; mode?: 'follow-up'; deliver?: boolean } = {}
 ) {
-  const conversationId = randomUUID()
-  if (kind === 'task') await db.insert(assistantConversations).values({ id: conversationId, ownerUserId: admin.id })
-  const sent = await InboxMessage.sendOnce(
-    kind === 'message'
-      ? { recipientType: 'agent', recipientId: agentId, senderType: 'user', senderId: admin.id, content }
-      : {
-          recipientType: 'agent',
-          recipientId: agentId,
-          senderType: 'voice_assistant',
-          senderId: assistantInboxRecipientId(conversationId),
-          content,
-        },
-    kind === 'message' ? `assistant-message:${randomUUID()}` : `${prefix}:task:${randomUUID()}`
-  )
-  const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
-  await deliverInboxMessagesToAgent(agentId)
-  const [row] = await db.select().from(inbox).where(eq(inbox.id, sent.message.id))
+  const { sendAssistantTaskRequest } = await import('../assistant-task-requests')
+  const { conversationId, assistantAgentId, call } = await assistantConversation()
+  const request = 'The person asks: why this approach?'
+  let messageId: string
+  if (kind === 'message') {
+    messageId = (await call('message_agent', { agentId, request })).messageId!
+  } else {
+    const callerId =
+      by === 'assistant'
+        ? assistantAgentId
+        : (await Agent.create({ agentTypeId: 'assistant-worker', squadId: null, ownerUserId: admin.id })).id
+    const receipt = await sendAssistantTaskRequest(
+      { type: 'agent', agentId: callerId, squadId: null },
+      conversationId,
+      {
+        clientId: randomUUID(),
+        request,
+        agentId,
+        ...(mode ? { mode } : {}),
+      }
+    )
+    messageId = receipt.id
+  }
+  if (deliver) {
+    const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
+    await deliverInboxMessagesToAgent(agentId)
+  }
+  const [row] = await db.select().from(inbox).where(eq(inbox.id, messageId))
   return row!
 }
+
+test('a background delegate reaching the Assistant’s route with its token does not speak for the person: its request stays held', async () => {
+  const { agentId, execution: held } = await parkedStream()
+  const row = await assistantMail(agentId, 'task', { by: 'delegate' })
+  expect(row.senderType).toBe('voice_assistant')
+  expect(isOwnersAssistantMail(row)).toBe(false)
+  expect(row.deliveredAt).toBeNull()
+  expect(await isCurrentFlowMessage(row)).toBe(false)
+  expect((await Execution.mustFind(held.id)).status).toBe('queued')
+})
+
+test('the Assistant’s mail asks for no slot, as a person’s chat asks for none', async () => {
+  const { classifyInboxArrival } = await import('./arrivals')
+  const { id, agentId } = await parkedStream()
+  const row = await assistantMail(agentId, 'message', { deliver: false })
+  expect(classifyInboxArrival(row)).toMatchObject({ origin: 'person', wantsCapacity: false })
+  // Other mail from a person does ask.
+  expect(classifyInboxArrival({ ...row, metadata: {} })).toMatchObject({ origin: 'person', wantsCapacity: true })
+  const recorded = (await db.select().from(workStreamArrivals).where(eq(workStreamArrivals.workStreamId, id))).find(
+    (arrival) => arrival.inboxMessageId === row.id
+  )
+  expect(recorded).toMatchObject({ wantsCapacity: false })
+})
+
+test('the Assistant’s mail accepted any other way than as the person’s turn is refused on a parked stream', async () => {
+  const { agentId } = await parkedStream()
+  const row = await assistantMail(agentId, 'message', { deliver: false })
+  let refusal: unknown
+  await db.transaction(async (tx) => lockFlowInboxDelivery(tx, agentId, [row.id])).catch((error) => (refusal = error))
+  expect(refusal).toBeInstanceOf(WorkStreamParkedDeliveryError)
+  await db.transaction(async (tx) => lockFlowInboxDelivery(tx, agentId, [row.id], true))
+})
+
+test('a follow-up from the Assistant waits behind the person’s running turn on a parked stream', async () => {
+  const { agentId } = await parkedStream()
+  await assistantMail(agentId, 'message')
+  const turn = await openChatTurn(agentId)
+  await deliverTurn(turn)
+  await asRunning(turn.id)
+  const later = await assistantMail(agentId, 'task', { mode: 'follow-up' })
+  expect(later.deliveredAt).not.toBeNull()
+  const rows = await pendingRowsOf(turn.id)
+  const carried = rows.find((entry) => (entry.metadata as MessageMetadata).inboxMessageIds?.includes(later.id))
+  expect(carried).toMatchObject({ fromPersonChat: true, metadata: { deliveryMode: 'follow-up' } })
+})
 
 for (const kind of ['message', 'task'] as const)
   test(`an Assistant's ${kind} for its person reaches a parked crew agent as a person's turn; the held turn waits aside`, async () => {
@@ -704,10 +784,23 @@ test('only the Assistant’s own mail gets through: an agent, a workspace voice 
   }
   expect((await Execution.mustFind(held.id)).status).toBe('queued')
   // Accepted together with held mail, the Assistant's is refused too: the batch is not all its own.
-  const own = await send({ senderType: 'user', senderId: admin.id }, `assistant-message:${randomUUID()}`)
+  // The mark without the Assistant's sender is not enough either.
+  const marked = await InboxMessage.sendOnce(
+    {
+      recipientType: 'agent',
+      recipientId: agentId,
+      content: 'Do this now.',
+      senderType: 'agent',
+      senderId: sender.id,
+      metadata: { assistantForPerson: true },
+    },
+    `${prefix}:marked:${randomUUID()}`
+  )
+  expect(isOwnersAssistantMail(marked.message)).toBe(false)
+  const own = await assistantMail(agentId, 'message', { deliver: false }).then((row) => ({ message: row }))
   let refusal: unknown
   await db
-    .transaction(async (tx) => lockFlowInboxDelivery(tx, agentId, [own.message.id, forged[2]!.message.id]))
+    .transaction(async (tx) => lockFlowInboxDelivery(tx, agentId, [own.message.id, forged[2]!.message.id], true))
     .catch((error) => (refusal = error))
   expect(refusal).toBeInstanceOf(WorkStreamParkedDeliveryError)
   // Delivery takes the Assistant's alone and leaves the rest pending for admission.
