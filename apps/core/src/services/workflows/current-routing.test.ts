@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, workflowStepSchema } from '@ficus/shared'
-import { currentWorkStreamRouting, runnableWorkStreamTargets } from './current-routing'
+import { currentWorkStreamRouting, runnableWorkStreamTargets, workStreamTargetForExecution } from './current-routing'
 
 const stream = { id: 'stream', status: 'active', pause: null, metadata: {} }
 const makeRun = () => {
@@ -94,5 +94,32 @@ describe('current workflow routing', () => {
     const external = currentWorkStreamRouting(stream, run, [], { awaitsExternalDelivery: true })
     expect(external.delivery).toMatchObject({ agentId: 'agent-two', state: 'external' })
     expect(runnableWorkStreamTargets(external)).toEqual([])
+  })
+})
+
+test('a delivery execution needs the exact version and honors the bound participant’s wait', () => {
+  const run = makeRun()
+  for (const attempt of run.state.attempts) attempt.status = 'completed'
+  run.state.status = 'completion-ready'
+  run.state.definition.completion.mode = 'pr-review'
+  const stepId = run.state.attempts[1]!.stepId
+  const attemptContext = { workStreamId: stream.id, attemptId: 19, stepId }
+  const deliveryContext = { ...attemptContext, deliveryVersion: run.version }
+  const ready = currentWorkStreamRouting(stream, run, [])
+  expect(workStreamTargetForExecution(ready, stream.id, 'agent-two', attemptContext)).toBeUndefined()
+  expect(workStreamTargetForExecution(ready, stream.id, 'agent-one', deliveryContext)).toBeUndefined()
+  expect(workStreamTargetForExecution(ready, stream.id, 'agent-two', deliveryContext)).toMatchObject({
+    state: 'actionable',
+  })
+  const revised = currentWorkStreamRouting(stream, { ...run, version: run.version + 1 }, [])
+  expect(workStreamTargetForExecution(revised, stream.id, 'agent-two', deliveryContext)).toBeUndefined()
+  const held = currentWorkStreamRouting(stream, run, [{ id: 'delivery-hold', flowAttemptId: 19 }])
+  expect(workStreamTargetForExecution(held, stream.id, 'agent-two', deliveryContext)).toMatchObject({
+    state: 'waiting',
+    waitIds: ['delivery-hold'],
+  })
+  const external = currentWorkStreamRouting(stream, run, [], { awaitsExternalDelivery: true })
+  expect(workStreamTargetForExecution(external, stream.id, 'agent-two', deliveryContext)).toMatchObject({
+    state: 'external',
   })
 })

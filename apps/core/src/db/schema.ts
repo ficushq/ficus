@@ -427,6 +427,14 @@ export const agents = pgTable(
   ]
 )
 
+export interface WorkStreamExecutionContext {
+  workStreamId: string
+  attemptId: number
+  stepId: string
+  /** Delivery is a separate versioned obligation, never a running attempt. */
+  deliveryVersion?: number
+}
+
 export const executions = pgTable(
   'executions',
   {
@@ -454,7 +462,7 @@ export const executions = pgTable(
      */
     startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
-    flowContext: jsonb('flow_context').$type<{ workStreamId: string; attemptId: number; stepId: string }>(),
+    flowContext: jsonb('flow_context').$type<WorkStreamExecutionContext>(),
     error: text('error'),
     /** Structural failure classification; only ever written together with status='failed'. */
     failureClass: executionFailureClassEnum('failure_class'),
@@ -2320,6 +2328,31 @@ export const squadPersonSummaries = pgTable(
 
 export type WorkStreamContinuationStatus = 'idle' | 'pending' | 'delivered' | 'exhausted'
 
+// Both ledgers preserve the same receipt, retry budgets and progress high-water mark.
+const continuationLedgerColumns = () => ({
+  generation: integer('generation').notNull().default(1),
+  cycleStartedAt: timestamp('cycle_started_at').notNull().defaultNow(),
+  // Exclusive progress watermark paired with cycleStartedAt. Intentionally
+  // not a foreign key: deleting old executions must not reopen consumed work.
+  progressExecutionId: uuid('progress_execution_id'),
+  status: varchar('status', { length: 20 }).$type<WorkStreamContinuationStatus>().notNull().default('idle'),
+  triggerExecutionId: uuid('trigger_execution_id').references(() => executions.id, { onDelete: 'set null' }),
+  normalAttemptCount: integer('normal_attempt_count').notNull().default(0),
+  transportAttemptCount: integer('attempt_count').notNull().default(0),
+  deliveryAttemptCount: integer('delivery_attempt_count').notNull().default(0),
+  clientId: text('client_id'),
+  nextAttemptAt: timestamp('next_attempt_at'),
+  claimedAt: timestamp('claimed_at'),
+  claimToken: uuid('claim_token'),
+  deliveryPrompt: text('delivery_prompt'),
+  deliveryMessageId: uuid('delivery_message_id').references(() => messages.id, { onDelete: 'set null' }),
+  deliveryExecutionId: uuid('delivery_execution_id').references(() => executions.id, { onDelete: 'set null' }),
+  lastDeliveredAt: timestamp('last_delivered_at'),
+  lastError: text('last_error'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+})
+
 export const workStreamContinuations = pgTable(
   'work_stream_continuations',
   {
@@ -2327,29 +2360,29 @@ export const workStreamContinuations = pgTable(
       .primaryKey()
       .references(() => workStreams.id, { onDelete: 'cascade' }),
     assigneeAgentId: uuid('assignee_agent_id').references(() => agents.id, { onDelete: 'cascade' }),
-    generation: integer('generation').notNull().default(1),
-    cycleStartedAt: timestamp('cycle_started_at').notNull().defaultNow(),
-    // Exclusive progress watermark paired with cycleStartedAt. Intentionally
-    // not a foreign key: deleting old executions must not reopen consumed work.
-    progressExecutionId: uuid('progress_execution_id'),
-    status: varchar('status', { length: 20 }).$type<WorkStreamContinuationStatus>().notNull().default('idle'),
-    triggerExecutionId: uuid('trigger_execution_id').references(() => executions.id, { onDelete: 'set null' }),
-    normalAttemptCount: integer('normal_attempt_count').notNull().default(0),
-    transportAttemptCount: integer('attempt_count').notNull().default(0),
-    deliveryAttemptCount: integer('delivery_attempt_count').notNull().default(0),
-    clientId: text('client_id'),
-    nextAttemptAt: timestamp('next_attempt_at'),
-    claimedAt: timestamp('claimed_at'),
-    claimToken: uuid('claim_token'),
-    deliveryPrompt: text('delivery_prompt'),
-    deliveryMessageId: uuid('delivery_message_id').references(() => messages.id, { onDelete: 'set null' }),
-    deliveryExecutionId: uuid('delivery_execution_id').references(() => executions.id, { onDelete: 'set null' }),
-    lastDeliveredAt: timestamp('last_delivered_at'),
-    lastError: text('last_error'),
-    createdAt: timestamp('created_at').notNull().defaultNow(),
-    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+    ...continuationLedgerColumns(),
   },
   (table) => [index('idx_work_stream_continuations_due').on(table.status, table.nextAttemptAt)]
+)
+
+/** One durable cycle per workflow attempt or versioned delivery obligation, never per primary agent. */
+export const workflowContinuations = pgTable(
+  'workflow_continuations',
+  {
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    targetKey: text('target_key').notNull(),
+    ...continuationLedgerColumns(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workStreamId, table.targetKey] }),
+    index('idx_workflow_continuations_due').on(table.status, table.nextAttemptAt),
+    check(
+      'workflow_continuation_target_key',
+      sql`${table.targetKey} ~ '^(attempt:[1-9][0-9]*|delivery:[1-9][0-9]*:(0|[1-9][0-9]*))$'`
+    ),
+  ]
 )
 
 // Unified Schedules table - supports squad-scoped and agent-scoped schedules

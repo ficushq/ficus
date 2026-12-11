@@ -284,7 +284,12 @@ export async function attachFlow(
 }
 
 /** Immediate self-handoffs are recorded in the attempt; other handoffs use durable inbox intents. */
-type AssignmentCaller = { agentId: string; requestId: string; sourceAttemptId: number | null }
+type AssignmentCaller = {
+  agentId: string
+  requestId: string
+  sourceAttemptId: number | null
+  sourceDelivery?: { agentId: string; attemptId: number; version: number }
+}
 
 function responseAssignments(id: string, run: Run, requestId: string, identity: Identity) {
   const assignments = run.state.attempts.flatMap((attempt) => {
@@ -554,11 +559,17 @@ async function dispatchFlowAttempt(
       .limit(2)
       .for('update')
     const origin = running.length === 1 ? running[0] : undefined
+    const originContext = origin?.flowContext
     const canBind =
       !!origin &&
-      (origin.flowContext === null ||
-        (origin.flowContext.workStreamId === stream.id && origin.flowContext.attemptId === caller.sourceAttemptId)) &&
-      run.attemptAgents[String(caller.sourceAttemptId)] === caller.agentId
+      (originContext?.deliveryVersion !== undefined
+        ? caller.sourceDelivery?.agentId === caller.agentId &&
+          originContext.workStreamId === stream.id &&
+          caller.sourceDelivery.attemptId === originContext.attemptId &&
+          caller.sourceDelivery.version === originContext.deliveryVersion
+        : (originContext === null ||
+            (originContext?.workStreamId === stream.id && originContext.attemptId === caller.sourceAttemptId)) &&
+          run.attemptAgents[String(caller.sourceAttemptId)] === caller.agentId)
     if (canBind)
       await tx
         .update(executions)
@@ -1041,13 +1052,19 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         },
       })
       .where(eq(workStreams.id, id))
+    const priorDelivery = completionDeliveryOwner(run)
     await dispatchFlow(
       tx,
       stream,
       updated,
       callbacks,
       identity.type === 'agent'
-        ? { agentId: identity.agentId, requestId, sourceAttemptId: command.attemptId ?? null }
+        ? {
+            agentId: identity.agentId,
+            requestId,
+            sourceAttemptId: command.attemptId ?? null,
+            ...(priorDelivery ? { sourceDelivery: { ...priorDelivery, version: run.version } } : {}),
+          }
         : undefined
     )
     const receipt = { version: state.version, stateStatus: state.status, activeAttemptId: state.activeAttemptId }
@@ -2028,6 +2045,7 @@ export async function isCurrentFlowMessage(
     integrationDeliveryId?: string
     workStreamReadmission?: boolean
     delivery?: boolean
+    deliveryVersion?: number
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
@@ -2091,6 +2109,13 @@ export async function isCurrentFlowMessage(
     if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
     const { currentRoutingFor } = await import('./current-routing-store')
     const routing = await currentRoutingFor(metadata.workStreamId)
+    if (metadata.deliveryVersion !== undefined)
+      return (
+        routing?.delivery?.attemptId === metadata.attemptId &&
+        routing.delivery.agentId === message.recipientId &&
+        routing.delivery.version === metadata.deliveryVersion &&
+        routing.delivery.state === 'actionable'
+      )
     return (
       routing?.attempts.some(
         (attempt) =>

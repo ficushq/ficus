@@ -52,6 +52,15 @@ export async function resolveWaitAttempt(store: DbHandle, input: OpenWaitInput):
   const delivery = run?.activated ? completionDeliveryOwner(run) : undefined
   if (
     delivery &&
+    input.type === 'manual' &&
+    input.structured?.request.kind === 'continue' &&
+    input.createdBy === 'system' &&
+    input.flowAttemptId === delivery.attemptId &&
+    input.createdByAgentId === delivery.agentId
+  )
+    return delivery.attemptId
+  if (
+    delivery &&
     input.type === 'question' &&
     input.scope !== 'attempt' &&
     (input.flowAttemptId == null || input.flowAttemptId === delivery.attemptId) &&
@@ -307,6 +316,7 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
     answer?: boolean
     /** Addressed to the delivery participant at completion-ready (see isCurrentQuestionAttempt). */
     delivery?: boolean
+    continuation?: { deliveryVersion?: number }
   }> = []
   for (const row of rows) {
     const metadata = row.metadata as {
@@ -317,6 +327,7 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
       recoveryId?: string
       workStreamReadmission?: boolean
       delivery?: boolean
+      deliveryVersion?: number
     } | null
     if (
       (metadata?.source === 'workflow' ||
@@ -332,8 +343,9 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
           metadata.source === 'workflow' ||
           metadata.source === 'work-stream-continuation' ||
           Boolean(metadata.recoveryId),
-        ...(metadata.workStreamReadmission || metadata.source === 'work-stream-continuation'
-          ? { readmission: true }
+        ...(metadata.workStreamReadmission ? { readmission: true } : {}),
+        ...(metadata.source === 'work-stream-continuation'
+          ? { continuation: { deliveryVersion: metadata.deliveryVersion } }
           : {}),
         // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
         ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
@@ -512,6 +524,19 @@ export async function lockFlowInboxDelivery(
     }
   }
   for (const target of targets) {
+    if (target.continuation) {
+      const { currentRoutingFor } = await import('../workflows/current-routing-store')
+      const routing = await currentRoutingFor(target.workStreamId, store)
+      const current =
+        target.continuation.deliveryVersion === undefined
+          ? routing?.attempts.find((attempt) => attempt.attemptId === target.attemptId)
+          : routing?.delivery?.attemptId === target.attemptId &&
+              routing.delivery.version === target.continuation.deliveryVersion
+            ? routing.delivery
+            : undefined
+      if (current?.agentId !== agentId || current.state !== 'actionable') throw new FlowWaitSupersededError()
+      continue
+    }
     const current = target.answer || target.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt
     if (!(await current(store, target.workStreamId, target.attemptId, agentId)))
       throw target.answer ? await supersededAnswerError(store, target.workStreamId) : new FlowWaitSupersededError()
@@ -527,7 +552,7 @@ export async function lockFlowInboxDelivery(
         throw new FlowWaitSupersededError()
     }
   }
-  if (targets.some((target) => target.readmission)) {
+  if (targets.some((target) => target.readmission || target.continuation)) {
     // Same lock as slot claim/subscribe, after stream locks and before acceptance.
     // Selection alone cannot fence a slot queued while delivery was in flight.
     await acquireAgentQueueLock(store, agentId)

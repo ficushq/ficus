@@ -1,3 +1,4 @@
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 import { maintenanceStore } from '../maintenance/store'
 import { listActiveSlotWaits } from '../slots/active-waits'
 import { listAgentsWithLiveMonitors } from '../monitors/live-monitors'
@@ -126,10 +127,7 @@ function triggerBindingStatus(
   context: ExecutionFlowContext | undefined
 ): 'current' | 'held' | 'superseded' {
   if (!routing) return 'current' // Pre-flow routing, until legacy assignments are migrated.
-  if (context?.workStreamId !== streamId) return 'superseded'
-  const attempt = routing.attempts.find(
-    (entry) => entry.attemptId === context.attemptId && entry.stepId === context.stepId && entry.agentId === agentId
-  )
+  const attempt = workStreamTargetForExecution(routing, streamId, agentId, context)
   if (!attempt) return 'superseded'
   return attempt.state === 'actionable' ? 'current' : 'held'
 }
@@ -141,7 +139,7 @@ async function currentTriggerBinding(
   executionId: string | null | undefined
 ) {
   const routing = await currentRoutingFor(streamId, store)
-  if (!routing) return { status: 'current' as const, attemptId: null }
+  if (!routing) return { status: 'current' as const, attemptId: null, deliveryVersion: undefined }
   const [source] = executionId
     ? await store
         .select({ context: executions.flowContext })
@@ -151,6 +149,7 @@ async function currentTriggerBinding(
   return {
     status: triggerBindingStatus(routing, streamId, agentId, source?.context),
     attemptId: source?.context?.attemptId ?? null,
+    deliveryVersion: source?.context?.deliveryVersion,
   }
 }
 
@@ -1549,6 +1548,7 @@ export async function reconcileWorkStreamContinuationsOnce(
           workStreamId: currentStream.id,
           generation: currentCycle.generation,
           ...(binding.attemptId == null ? {} : { attemptId: binding.attemptId }),
+          ...(binding.deliveryVersion === undefined ? {} : { deliveryVersion: binding.deliveryVersion }),
           kind,
           attempt: logicalAttempt,
           clientId,

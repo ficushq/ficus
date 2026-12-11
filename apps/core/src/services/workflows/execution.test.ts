@@ -3603,56 +3603,59 @@ test('inline handoff does not rebind an unrelated, stale or ambiguous running ex
 // Regression: after a pull request opened, a delivery execution woken at completion-ready has no flow
 // context. When that agent reworked its own attempt inline, the execution kept naming no attempt, so a
 // slot it then queued on was unattributable and the stream read Idle instead of Waiting for slot.
-test('completion-ready rework from a delivery execution binds it, so its slot wait is the stream wait', async () => {
-  const { executionFlowContext } = await import('./usage')
-  const { computeDerivedStates } = await import('../work-streams/derived-state')
-  const { slotPools, slotWaiters } = await import('../../db/schema')
-  const id = await create('active')
-  await advance(id, 'completed')
-  await advance(id, 'approved')
-  const ready = (await getFlow(id))!
-  expect(ready.state.status).toBe('completion-ready')
-  const deliverer = ready.attemptAgents['2']!
-  // An execution created now, for example by a CI notification, records no flow context.
-  expect(await db.transaction((tx) => executionFlowContext(deliverer, tx))).toBeNull()
-  const startedAt = new Date(Date.now() - 60_000)
-  const [delivery] = await db
-    .insert(executions)
-    .values({ agentId: deliverer, status: 'running', startedAt, flowContext: null })
-    .returning()
-  const result = await advanceFlow(
-    id,
-    { action: 'rework', expectedVersion: ready.version, attemptId: 2, feedback: 'CI failed on the current head' },
-    randomUUID(),
-    { type: 'agent', agentId: deliverer, squadId }
-  )
-  expect(result.assignments?.[0]).toMatchObject({ attemptId: 3, stepId: 'review' })
-  expect((await getFlow(id))!.attemptAgents['3']).toBe(deliverer)
-  const [rebound] = await db.select().from(executions).where(eq(executions.id, delivery!.id))
-  expect(rebound!.flowContext).toEqual({ workStreamId: id, attemptId: 3, stepId: 'review' })
-  expect((await getFlow(id))!.state.attempts[2]!.responseAssignment?.executionId).toBe(delivery!.id)
+test.each([true, false])(
+  'completion-ready rework binds delivery execution before a slot wait (version captured: %s)',
+  async (captured) => {
+    const { executionFlowContext } = await import('./usage')
+    const { computeDerivedStates } = await import('../work-streams/derived-state')
+    const { slotPools, slotWaiters } = await import('../../db/schema')
+    const id = await create('active')
+    await advance(id, 'completed')
+    await advance(id, 'approved')
+    const ready = (await getFlow(id))!
+    expect(ready.state.status).toBe('completion-ready')
+    const deliverer = ready.attemptAgents['2']!
+    const binding = await db.transaction((tx) => executionFlowContext(deliverer, tx))
+    expect(binding).toEqual({ workStreamId: id, attemptId: 2, stepId: 'review', deliveryVersion: ready.version })
+    const startedAt = new Date(Date.now() - 60_000)
+    const [delivery] = await db
+      .insert(executions)
+      .values({ agentId: deliverer, status: 'running', startedAt, flowContext: captured ? binding : null })
+      .returning()
+    const result = await advanceFlow(
+      id,
+      { action: 'rework', expectedVersion: ready.version, attemptId: 2, feedback: 'CI failed on the current head' },
+      randomUUID(),
+      { type: 'agent', agentId: deliverer, squadId }
+    )
+    expect(result.assignments?.[0]).toMatchObject({ attemptId: 3, stepId: 'review' })
+    expect((await getFlow(id))!.attemptAgents['3']).toBe(deliverer)
+    const [rebound] = await db.select().from(executions).where(eq(executions.id, delivery!.id))
+    expect(rebound!.flowContext).toEqual({ workStreamId: id, attemptId: 3, stepId: 'review' })
+    expect((await getFlow(id))!.state.attempts[2]!.responseAssignment?.executionId).toBe(delivery!.id)
 
-  // The reworked attempt queues on a full pool, then ends its turn to wait for the grant.
-  const [pool] = await db
-    .insert(slotPools)
-    .values({ squadId, key: `${prefix}-heavy-tests`, capacity: 1, createdBy: 'system' })
-    .returning()
-  try {
-    const queuedAt = new Date(startedAt.getTime() + 30_000)
-    await db.insert(slotWaiters).values({ poolId: pool!.id, ownerAgentId: deliverer, queuedAt })
-    await db
-      .update(executions)
-      .set({ status: 'completed', endedAt: new Date(queuedAt.getTime() + 1000) })
-      .where(eq(executions.id, delivery!.id))
-    const stream = await WorkStream.mustFind(id)
-    const derived = (await computeDerivedStates([stream])).get(id)!
-    expect(derived.derivedState).toBe('idle')
-    expect(derived.hasActiveSlotWait).toBe(true)
-  } finally {
-    await db.delete(slotWaiters).where(eq(slotWaiters.poolId, pool!.id))
-    await db.delete(slotPools).where(eq(slotPools.id, pool!.id))
+    // The reworked attempt queues on a full pool, then ends its turn to wait for the grant.
+    const [pool] = await db
+      .insert(slotPools)
+      .values({ squadId, key: `${prefix}-heavy-tests`, capacity: 1, createdBy: 'system' })
+      .returning()
+    try {
+      const queuedAt = new Date(startedAt.getTime() + 30_000)
+      await db.insert(slotWaiters).values({ poolId: pool!.id, ownerAgentId: deliverer, queuedAt })
+      await db
+        .update(executions)
+        .set({ status: 'completed', endedAt: new Date(queuedAt.getTime() + 1000) })
+        .where(eq(executions.id, delivery!.id))
+      const stream = await WorkStream.mustFind(id)
+      const derived = (await computeDerivedStates([stream])).get(id)!
+      expect(derived.derivedState).toBe('idle')
+      expect(derived.hasActiveSlotWait).toBe(true)
+    } finally {
+      await db.delete(slotWaiters).where(eq(slotWaiters.poolId, pool!.id))
+      await db.delete(slotPools).where(eq(slotPools.id, pool!.id))
+    }
   }
-})
+)
 
 test('authorized replanning retires a wait binding without resetting its recovery budget', async () => {
   const id = await create('active')

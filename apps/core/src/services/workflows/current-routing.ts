@@ -1,3 +1,4 @@
+import type { WorkStreamExecutionContext } from '../../db/schema'
 import { canonicalCompletionMode, type WorkflowRun, type WorkStreamRouting } from '@ficus/shared'
 import { completionDeliveryOwner, type RoutingAttemptFact } from '../integrations/outputs/routing-audience'
 
@@ -42,7 +43,7 @@ export function currentWorkStreamRouting(
   routing.waitIds = waitIdsFor()
   const delivery = completionDeliveryOwner(run)
   if (delivery) {
-    const waitIds = routing.waitIds
+    const waitIds = waitIdsFor(delivery.attemptId)
     routing.delivery = {
       attemptId: delivery.attemptId,
       stepId: delivery.stepId,
@@ -107,4 +108,30 @@ export function runnableWorkStreamTargets(routing: WorkStreamRouting | null): Wo
     targets.push({ kind: 'delivery', attemptId, stepId, agentId, version })
   }
   return targets
+}
+
+/** Match only the server-captured binding for this execution, without inferring the agent's next task. */
+export function workStreamTargetForExecution(
+  routing: WorkStreamRouting | null | undefined,
+  workStreamId: string,
+  agentId: string,
+  context: WorkStreamExecutionContext | null | undefined
+) {
+  if (!routing || context?.workStreamId !== workStreamId) return undefined
+  if (context.deliveryVersion !== undefined) {
+    const target = routing.delivery
+    return target?.version === context.deliveryVersion &&
+      target.attemptId === context.attemptId &&
+      target.stepId === context.stepId &&
+      target.agentId === agentId
+      ? target
+      : undefined
+  }
+  return routing.attempts.find(
+    (target) => target.attemptId === context.attemptId && target.stepId === context.stepId && target.agentId === agentId
+  )
+}
+
+export function workflowContinuationKey(target: { attemptId: number; version?: number }): string {
+  return target.version === undefined ? `attempt:${target.attemptId}` : `delivery:${target.attemptId}:${target.version}`
 }

@@ -1,0 +1,274 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { advanceWorkflowRun, createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
+import { and, eq, sql } from 'drizzle-orm'
+import {
+  agents,
+  agentTypes,
+  db,
+  executions,
+  inbox,
+  messages,
+  squads,
+  workflowBindings,
+  workflowContinuations,
+  workStreamFlowRuns,
+  workStreamContinuations,
+  workStreams,
+} from '../../db'
+import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
+import { openWait } from './waits'
+
+let squadId: string
+let streamId: string
+let typeId: string
+let firstAgent: string
+let secondAgent: string
+const now = new Date()
+const endedAt = new Date(now.getTime() - 90_000)
+
+beforeEach(async () => {
+  typeId = `target-continuation-test-${crypto.randomUUID()}`
+  const [snapshot] = await db
+    .insert(agentTypes)
+    .values({ id: typeId, name: 'Test worker', model: 'test:model', systemPrompt: 'Test' })
+    .returning()
+  const [squad] = await db.insert(squads).values({ name: typeId, purpose: 'Test' }).returning()
+  squadId = squad!.id
+  const [first, second] = await db
+    .insert(agents)
+    .values([
+      { squadId, agentTypeId: typeId, status: 'idle' },
+      { squadId, agentTypeId: typeId, status: 'idle' },
+    ])
+    .returning()
+  firstAgent = first!.id
+  secondAgent = second!.id
+  const [stream] = await db
+    .insert(workStreams)
+    .values({ squadId, status: 'active', title: 'Test work', agentIds: [firstAgent, secondAgent] })
+    .returning()
+  streamId = stream!.id
+  const definition = createBlankWorkflow()
+  const entry = definition.steps[0]!
+  const firstStep = { ...entry, id: 'first' }
+  definition.steps.push(firstStep, { ...entry, id: 'peer' })
+  entry.outcomes = { completed: { parallel: ['first', 'peer'], join: 'finish' } }
+  const state = advanceWorkflowRun(createWorkflowRun(definition), {
+    action: 'complete',
+    expectedVersion: 0,
+    attemptId: 1,
+    outcome: 'completed',
+    evidence: 'Parallel work opened',
+  })
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: streamId,
+    state,
+    attemptAgents: { '2': firstAgent, '3': secondAgent },
+    version: state.version,
+    activated: true,
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  await db.insert(workflowBindings).values([
+    {
+      workStreamId: streamId,
+      agentId: firstAgent,
+      bindingKey: 'worker-one',
+      participantId: 'worker',
+      agentSnapshot: snapshot!,
+    },
+    {
+      workStreamId: streamId,
+      agentId: secondAgent,
+      bindingKey: 'worker-two',
+      participantId: 'worker',
+      agentSnapshot: snapshot!,
+    },
+  ])
+  await db.insert(executions).values([
+    {
+      agentId: firstAgent,
+      status: 'completed',
+      endedAt,
+      flowContext: { workStreamId: streamId, attemptId: 2, stepId: firstStep.id },
+    },
+    {
+      agentId: secondAgent,
+      status: 'completed',
+      endedAt,
+      flowContext: { workStreamId: streamId, attemptId: 3, stepId: 'peer' },
+    },
+  ])
+})
+
+afterEach(async () => {
+  await db.delete(inbox).where(sql`${inbox.metadata}->>'workStreamId' = ${streamId}`)
+  await db.delete(workStreams).where(eq(workStreams.id, streamId))
+  await db.delete(agents).where(eq(agents.squadId, squadId))
+  await db.delete(squads).where(eq(squads.id, squadId))
+  await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+})
+
+const sweep = () => reconcileWorkflowTargetContinuationsOnce({ squadId, now })
+const nudges = () =>
+  db
+    .select()
+    .from(inbox)
+    .where(
+      and(
+        sql`${inbox.metadata}->>'workStreamId' = ${streamId}`,
+        sql`${inbox.metadata}->>'source' = 'work-stream-continuation'`
+      )
+    )
+
+test('two idle parallel attempts wake independently and an overlapping sweep does not duplicate either', async () => {
+  await Promise.all([sweep(), sweep()])
+  expect((await nudges()).map((row) => row.recipientId).sort()).toEqual([firstAgent, secondAgent].sort())
+  const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+  expect(cycles.map((cycle) => cycle.targetKey).sort()).toEqual(['attempt:2', 'attempt:3'])
+  expect(cycles.every((cycle) => cycle.status === 'delivered' && cycle.normalAttemptCount === 1)).toBe(true)
+})
+
+test('a hold on one attempt leaves its runnable sibling eligible', async () => {
+  await openWait(db, {
+    workStreamId: streamId,
+    type: 'manual',
+    flowAttemptId: 2,
+    createdBy: 'system',
+    message: 'Hold first worker',
+  })
+  await sweep()
+  expect((await nudges()).map((row) => row.recipientId)).toEqual([secondAgent])
+})
+
+test.each(['ready', 'approval', 'external'] as const)('respects completion delivery gate %s', async (gate) => {
+  const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, streamId))
+  const state = run!.state
+  state.status = 'completion-ready'
+  state.activeAttemptId = null
+  state.definition.completion =
+    gate === 'approval' ? { mode: 'review-approval' } : { mode: 'pr-review', followChanges: true }
+  for (const attempt of state.attempts) attempt.status = 'completed'
+  if (gate === 'external')
+    await db
+      .update(workStreams)
+      .set({
+        metadata: {
+          codeHost: { integration: 'github', repository: 'owner/repo', changeRequest: { number: 7 } },
+        },
+      })
+      .where(eq(workStreams.id, streamId))
+  await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, streamId))
+  await db.insert(executions).values({
+    agentId: secondAgent,
+    status: 'completed',
+    endedAt: new Date(endedAt.getTime() + 1_000),
+    flowContext: { workStreamId: streamId, attemptId: 3, stepId: 'peer', deliveryVersion: run!.version },
+  })
+  await sweep()
+  const delivered = await nudges()
+  if (gate === 'ready') {
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toMatchObject({
+      recipientId: secondAgent,
+      metadata: { attemptId: 3, deliveryVersion: run!.version },
+    })
+  } else expect(delivered).toHaveLength(0)
+})
+
+test('a trusted failed branch uses only its own transport budget while its sibling nudges normally', async () => {
+  const [trigger] = await db
+    .update(executions)
+    .set({ status: 'failed', failureClass: 'provider_transport', error: 'Connection closed' })
+    .where(eq(executions.agentId, firstAgent))
+    .returning()
+  const [origin] = await db
+    .insert(inbox)
+    .values({
+      recipientType: 'agent',
+      recipientId: firstAgent,
+      senderType: 'system',
+      content: 'Run workflow work',
+      deliveredAt: endedAt,
+      metadata: { source: 'workflow', workStreamId: streamId, attemptId: 2 },
+    })
+    .returning()
+  const [retained] = await db
+    .insert(messages)
+    .values({
+      agentId: firstAgent,
+      role: 'human',
+      content: 'Run workflow work',
+      pending: true,
+      metadata: { source: 'inbox', executionId: trigger!.id, inboxMessageIds: [origin!.id] },
+    })
+    .returning()
+  await sweep()
+  await sweep()
+  const delivered = await nudges()
+  expect(delivered.find((row) => row.recipientId === firstAgent)?.metadata).toMatchObject({
+    kind: 'transport',
+    attempt: 1,
+  })
+  expect(delivered.find((row) => row.recipientId === secondAgent)?.metadata).toMatchObject({
+    kind: 'normal',
+    attempt: 1,
+  })
+  const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+  expect(cycles.find((row) => row.targetKey === 'attempt:2')).toMatchObject({
+    normalAttemptCount: 0,
+    transportAttemptCount: 1,
+  })
+  expect(cycles.find((row) => row.targetKey === 'attempt:3')).toMatchObject({
+    normalAttemptCount: 1,
+    transportAttemptCount: 0,
+  })
+  const [reconciled] = await db.select().from(messages).where(eq(messages.id, retained!.id))
+  expect(reconciled?.pending).toBe(false)
+})
+
+test('an additive schema imports the old receipt by exact binding without spending its retries again', async () => {
+  const { loadContinuationImportPlans } = await import('../../db/work-stream-continuation-import')
+  const [execution] = await db.select().from(executions).where(eq(executions.agentId, firstAgent))
+  const [old] = await db
+    .insert(workStreamContinuations)
+    .values({
+      workStreamId: streamId,
+      assigneeAgentId: firstAgent,
+      triggerExecutionId: execution!.id,
+      clientId: 'previous-receipt',
+      nextAttemptAt: endedAt,
+      cycleStartedAt: endedAt,
+      status: 'pending',
+      generation: 3,
+      transportAttemptCount: 2,
+      deliveryAttemptCount: 1,
+    })
+    .returning()
+  const [plan] = await db.transaction((tx) => loadContinuationImportPlans(tx, [streamId]))
+  expect(plan).toMatchObject({
+    disposition: 'import',
+    row: {
+      targetKey: 'attempt:2',
+      clientId: 'previous-receipt',
+      generation: 3,
+      transportAttemptCount: 2,
+      deliveryAttemptCount: 1,
+    },
+  })
+  if (plan?.disposition !== 'import') throw new Error('Expected exact legacy receipt')
+  await db.insert(workflowContinuations).values(plan.row)
+  await sweep()
+  const delivered = await nudges()
+  expect(delivered.find((row) => row.recipientId === firstAgent)?.idempotencyKey).toBe('previous-receipt')
+  expect(
+    (await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, streamId)))[0]
+  ).toEqual(old)
+  const columns = await db.execute<{ column_name: string }>(
+    sql`select column_name from information_schema.columns where table_name = 'workflow_continuations'`
+  )
+  expect(columns.map((column) => column.column_name)).toContain('target_key')
+  expect(columns.map((column) => column.column_name)).not.toContain('assignee_agent_id')
+})

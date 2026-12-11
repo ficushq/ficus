@@ -2337,3 +2337,68 @@ test.each([1, null])(
       expect(await recoveryContinuationIsCurrent(db, message.id, worker.id)).toBe(false)
   }
 )
+
+test('recovery for an actionable delivery retains its exact completed attempt and flow version', async () => {
+  const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
+  const { workStreamFlowRuns, workflowBindings } = await import('../../db')
+  const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
+  const [snapshot] = await db.select().from(agentTypes).where(eq(agentTypes.id, prefix))
+  const definition = createBlankWorkflow()
+  definition.completion.mode = 'pr-review'
+  const state = createWorkflowRun(definition)
+  state.status = 'completion-ready'
+  state.attempts[0]!.status = 'completed'
+  state.activeAttemptId = null
+  state.version = 2
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: stream.id,
+    state,
+    version: state.version,
+    activated: true,
+    attemptAgents: { '1': worker.id },
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  await db.insert(workflowBindings).values({
+    workStreamId: stream.id,
+    agentId: worker.id,
+    participantId: 'worker',
+    bindingKey: 'worker',
+    agentSnapshot: snapshot!,
+  })
+  await execution.stop()
+  execution = await worker.queueExecution({ message: 'Finish the retained delivery' })
+  expect(execution.flowContext).toMatchObject({ workStreamId: stream.id, attemptId: 1, deliveryVersion: 2 })
+  await execution.stop()
+  const record = await recordRecoveryFailure(
+    { agentId: worker.id, executionId: execution.id },
+    {
+      operationKey: 'delivery-execution',
+      invocationId: 'failure',
+      attempted: 'Complete delivery',
+      error: new Error('Unknown outcome'),
+      holdNow: true,
+    }
+  )
+  expect(record.state.state).toBe('waiting-manager')
+  expect(record.flowAttemptId).toBe(1)
+  expect(record.waitId).not.toBeNull()
+  const continued = await decideRecovery(
+    record.id,
+    { action: 'continue', expectedVersion: record.version },
+    { agentId: squad.managerAgentId }
+  )
+  const [wake] = await db
+    .select()
+    .from(inbox)
+    .where(eq(inbox.idempotencyKey, `recovery-continued:${record.id}:${continued.version}`))
+  expect(wake?.metadata).toMatchObject({ delivery: true, deliveryVersion: 2, attemptId: 1 })
+  expect(await recoveryContinuationIsCurrent(db, wake!.id, worker.id)).toBe(true)
+  await db
+    .update(workStreamFlowRuns)
+    .set({ version: 3, state: { ...state, version: 3 } })
+    .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+  expect(await recoveryContinuationIsCurrent(db, wake!.id, worker.id)).toBe(false)
+})
