@@ -200,9 +200,9 @@ test('read_squad_files gates memory on memory:read and the workspace on workspac
 
 test('read_review reads the conversation’s own review, or one named, and refuses what is not readable', async () => {
   const brief = {
-    decision: 'Approve the design for the retry change.',
-    recommendation: 'Approve it, because every retry test passes.',
-    approvalEffect: 'Approval permits the release.',
+    what: 'Approve the design for the retry change.',
+    why: 'Approve it, because every retry test passes.',
+    limits: 'Approval permits the release.',
     risks: 'Each retried request does one extra lookup.',
   }
   const f = await insertReview({

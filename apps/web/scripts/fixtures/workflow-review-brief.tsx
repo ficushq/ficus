@@ -58,11 +58,12 @@ if (mode === 'human-return')
     returnTo: 'gate',
     afterRework: 'return-to-requester',
   }
+const resource = `cache-stage-${'example-'.repeat(22)}01`
 const brief = {
-  decision: 'Approve the staging migration design.',
-  recommendation: 'Approve because the tested fallback keeps existing readers available.',
-  approvalEffect: `Approval permits implementation for \`cache-stage-${'example-'.repeat(22)}01\` only. Production deployment and deletion remain forbidden. Sequencing holds must clear before execution.`,
+  what: `The staging migration design for \`${resource}\`, which keeps the existing reader during rollback.`,
+  why: 'The tested fallback keeps existing readers available.',
   risks: 'Two temporary read paths increase maintenance work. A failed migration can delay staging tests.',
+  limits: `Approval permits implementation for \`${resource}\` only. Production deployment and deletion remain forbidden. Sequencing holds must clear before execution.`,
 }
 if (mode === 'return') {
   // Finish is diverted to the requesting producer; omit the now-unreachable rollout gate.
@@ -142,7 +143,7 @@ if (['repeat', 'blocked', 'return', 'legacy-queued'].includes(mode)) {
     attemptId: 3,
     decisionBrief: {
       ...brief,
-      changesSinceLastReview:
+      changes:
         'The previous review requested a retained staging reader. Two test executions stopped before changing data. The new design keeps that reader during rollback; production scope has not changed.',
     },
   })
@@ -170,7 +171,7 @@ if (mode.startsWith('mixed-')) {
       attemptId: id,
       outcome: id === 2 ? 'completed' : 'approved',
       evidence: 'Synthetic join branch handoff.',
-      ...(id === 2 ? { decisionBrief: { ...brief, decision: 'Approve the joined staging design.' } } : {}),
+      ...(id === 2 ? { decisionBrief: { ...brief, what: 'The joined staging design.' } } : {}),
     })
 }
 if (mode === 'decision-restarted')

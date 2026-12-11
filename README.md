@@ -126,7 +126,7 @@ self-hosted servers [need Ficus Pro](https://docs.ficus.sh/connect/mobile/).
 
    <picture>
      <source media="(prefers-color-scheme: dark)" srcset=".github/readme/review-dark.webp" />
-     <img src=".github/readme/review-light.webp" alt="A review: the agent's decision brief with its recommendation, risks and attached files, beside Approve and Request changes buttons." width="100%" />
+     <img src=".github/readme/review-light.webp" alt="A review: the agent's decision brief with what you're approving, why, its risks and attached files, beside Approve and Request changes buttons." width="100%" />
    </picture>
 
 ## What you can do

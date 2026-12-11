@@ -4,6 +4,8 @@ import {
   WORKFLOW_BRIEF_EFFECT_MAX,
   WORKFLOW_BRIEF_LABEL_MAX,
   WORKFLOW_BRIEF_NAME_MAX,
+  workflowDecisionBriefValue,
+  type WorkflowDecisionBrief,
   workflowGateRevisions,
   workflowOutcomeActionLabel,
   workflowOutcomeEffect,
@@ -108,12 +110,14 @@ function gateReview(
     attemptId,
     revision,
   }))
-  // The brief the person decides from: the one written for this gate, or the one carried to it.
+  // The brief the person decides from: the one written for this gate, or the one carried to it. A brief
+  // recorded before the fields were renamed is sent with the current names.
   const reviewBrief = workflowReviewBriefForAttempt(state, attempt)
-  const decisionBrief =
+  const stored =
     reviewBrief.kind === 'authored' || reviewBrief.kind === 'carried-forward'
       ? reviewBrief.sources[0]?.decisionBrief?.value
       : undefined
+  const decisionBrief = stored ? (workflowDecisionBriefValue(stored) as WorkflowDecisionBrief) : undefined
   return {
     ...unresolved,
     ready: decidable && state.status === 'running',

@@ -524,14 +524,14 @@ function HumanGate({
 }
 
 /**
- * What approval allows, word for word, beside the outcomes: a person decides by reading it, on touch
+ * The brief's limits on approval, word for word, beside the outcomes: a person decides by reading it, on touch
  * screens too, so it is never shortened or left to a tooltip (a long one scrolls in its box).
  */
 function ApprovalStatement({ statement }: { statement?: string }) {
   if (!statement) return null
   return (
-    <section aria-label="What approval allows" className="g-materials">
-      <h4 className="g-materials-title">What approval allows</h4>
+    <section aria-label="Limits" className="g-materials">
+      <h4 className="g-materials-title">Limits</h4>
       <ActionText>{statement}</ActionText>
     </section>
   )

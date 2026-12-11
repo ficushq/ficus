@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { workflowDecisionBriefSchema } from './workflow-decision-brief'
+import { workflowDecisionBriefInputSchema, workflowSubmittedDecisionBrief } from './workflow-decision-brief'
+import type { WorkflowDecisionBrief, WorkflowDecisionBriefInput } from './workflow-decision-brief'
 import {
   workflowDefinitionSchema,
   workflowDelegateRejection,
@@ -194,7 +195,7 @@ export const workflowCommandSchema = z.discriminatedUnion('action', [
   z.strictObject({
     ...commandFields,
     action: z.literal('complete'),
-    decisionBrief: workflowDecisionBriefSchema.optional(),
+    decisionBrief: workflowDecisionBriefInputSchema.optional(),
     outcome: z.string().min(1).max(100),
     // May be empty only for a human approval that moves work forward; see workflowOutcomeRequiresEvidence.
     evidence: z.string().trim().max(64_000),
@@ -205,7 +206,7 @@ export const workflowCommandSchema = z.discriminatedUnion('action', [
   z.strictObject({
     ...commandFields,
     action: z.literal('return'),
-    decisionBrief: workflowDecisionBriefSchema.optional(),
+    decisionBrief: workflowDecisionBriefInputSchema.optional(),
     targetStepId: z.string().min(1).max(100),
     resumeAt: z.string().min(1).max(100),
     feedback: z.string().trim().min(1).max(64_000),
@@ -215,7 +216,7 @@ export const workflowCommandSchema = z.discriminatedUnion('action', [
   z.strictObject({
     ...commandFields,
     action: z.literal('amend'),
-    decisionBrief: workflowDecisionBriefSchema,
+    decisionBrief: workflowDecisionBriefInputSchema,
     evidence: z.string().trim().min(1).max(64_000),
     /** Paths of files staged (uploaded) for this amend to publish; they add or replace by path. */
     attachmentPaths: z.array(z.string().min(1).max(1024)).max(10).optional(),
@@ -958,7 +959,7 @@ function amendWorkflowAttempt(previous: WorkflowRun, command: WorkflowAmendComma
   const eligible = workflowAmendEligibility(previous, command.attemptId)
   if (!eligible.ok) throw new Error(eligible.reason)
   const gateStepIds = [...new Set(eligible.gates.map((gate) => gate.stepId))].sort()
-  requireChangesSinceLastReview(previous, gateStepIds, command.decisionBrief)
+  const brief = settleDecisionBrief(previous, gateStepIds, command.decisionBrief)
   const state = structuredClone(previous)
   const attempt = state.attempts.find((entry) => entry.id === command.attemptId)!
   state.version += 1
@@ -984,7 +985,7 @@ function amendWorkflowAttempt(previous: WorkflowRun, command: WorkflowAmendComma
   // revisions and interruptions before the gate opened) still describes it.
   const recorded = attempt.decisionBrief?.contexts ?? []
   attempt.decisionBrief = {
-    value: command.decisionBrief,
+    value: brief,
     submittedVersion: state.version,
     contexts: gateStepIds.map(
       (gateStepId) =>
@@ -1000,18 +1001,24 @@ function amendWorkflowAttempt(previous: WorkflowRun, command: WorkflowAmendComma
   return state
 }
 
-function requireChangesSinceLastReview(
+/** The brief to record for the gates a submission feeds; `changes` belongs only after an earlier decision. */
+function settleDecisionBrief(
   run: WorkflowRun,
   targets: string[],
-  brief: { changesSinceLastReview?: string } | undefined
-) {
+  brief: WorkflowDecisionBriefInput
+): WorkflowDecisionBrief {
   const previous = targets
     .map((id) => ({ id, decision: workflowEarlierHumanDecisions(run, id)[0] }))
     .filter((t) => t.decision)
-  if (previous.length && !brief?.changesSinceLastReview)
+  const settled = workflowSubmittedDecisionBrief(
+    brief,
+    !targets.length ? 'no-gate' : previous.length ? 'repeat' : 'first'
+  )
+  if (previous.length && !settled.changes)
     throw new Error(
-      `decisionBrief.changesSinceLastReview is required because ${previous.map((t) => `human approval '${t.id}' has an earlier decision (attempt ${t.decision!.id})`).join('; ')}.`
+      `decisionBrief.changes is required because ${previous.map((t) => `human approval '${t.id}' has an earlier decision (attempt ${t.decision!.id})`).join('; ')}.`
     )
+  return settled
 }
 
 function recordDecisionBrief(
@@ -1020,10 +1027,10 @@ function recordDecisionBrief(
   attempt: WorkflowAttempt,
   command: WorkflowBriefCommand
 ) {
-  const targets = validateWorkflowDecisionBrief(previous, command)
-  if (command.decisionBrief)
+  const { targets, brief } = checkWorkflowDecisionBrief(previous, command)
+  if (brief)
     attempt.decisionBrief = {
-      value: command.decisionBrief,
+      value: brief,
       submittedVersion: state.version,
       contexts: targets.map((gateStepId) => ({
         gateStepId,
@@ -1177,18 +1184,31 @@ export function workflowCompletionReviewTargets(
 
 /** Contextual validation must run before any persistent state, wait or dispatch side effect. */
 export function validateWorkflowDecisionBrief(run: WorkflowRun, command: WorkflowBriefCommand): string[] {
+  return checkWorkflowDecisionBrief(run, command).targets
+}
+
+function checkWorkflowDecisionBrief(
+  run: WorkflowRun,
+  command: WorkflowBriefCommand
+): { targets: string[]; brief?: WorkflowDecisionBrief } {
   const attempt = run.attempts.find((a) => a.id === command.attemptId)
-  if (!attempt || effectiveWorkflowStep(run, attempt).kind !== 'agent') return []
+  if (!attempt || effectiveWorkflowStep(run, attempt).kind !== 'agent')
+    return {
+      targets: [],
+      ...(command.decisionBrief ? { brief: workflowSubmittedDecisionBrief(command.decisionBrief, 'no-gate') } : {}),
+    }
   const targets =
     command.action === 'complete'
       ? workflowCompletionReviewTargets(run, attempt, command.outcome, command.resume)
       : workflowReturnReviewTargets(run, attempt, command.targetStepId, command.resumeAt)
   if (targets.length && !command.decisionBrief)
     throw new Error(
-      `A decisionBrief is required for ${command.action === 'complete' ? `outcome '${command.outcome}'` : `return to '${command.targetStepId}'`} because it sends this agent's result to human approval '${targets.join("', '")}'. Add decisionBrief to the same advance command JSON, alongside evidence for complete or feedback for return, with decision, recommendation, approvalEffect and risks. Add changesSinceLastReview after an earlier decision on the same gate. Write normal readable prose; preserve exact resource identifiers.`
+      `A decisionBrief is required for ${command.action === 'complete' ? `outcome '${command.outcome}'` : `return to '${command.targetStepId}'`} because it sends this agent's result to human approval '${targets.join("', '")}'. Add decisionBrief to the same advance command JSON, alongside evidence for complete or feedback for return, with what, why and risks, and limits when approval should not allow everything the gate normally does. Add changes only after an earlier decision on the same gate. Write normal readable prose; preserve exact resource identifiers.`
     )
-  requireChangesSinceLastReview(run, targets, command.decisionBrief)
-  return targets
+  return {
+    targets,
+    ...(command.decisionBrief ? { brief: settleDecisionBrief(run, targets, command.decisionBrief) } : {}),
+  }
 }
 
 /**

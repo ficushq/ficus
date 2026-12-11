@@ -7,9 +7,9 @@ import { assistantReviewPromptSection } from './assistant-review-context'
 
 const prefix = `review-context-${randomUUID()}`
 const brief = {
-  decision: 'Approve the design for the retry change.',
-  recommendation: 'Approve it, because every retry test passes.',
-  approvalEffect: 'Approval permits the release.',
+  what: 'Approve the design for the retry change.',
+  why: 'Approve it, because every retry test passes.',
+  limits: 'Approval permits the release.',
   risks: 'Each retried request does one extra lookup.',
 }
 let squadId: string

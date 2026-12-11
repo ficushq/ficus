@@ -144,23 +144,19 @@ const APPROVAL_STATEMENT_LIMIT = { characters: 360, lines: 10 }
 const APPROVAL_STATEMENT_SHEET_LIMIT = { characters: 90, lines: 2 }
 
 /**
- * What approval allows, word for word, right above the outcomes: a person decides by reading this, on
+ * The brief's limits on approval, word for word, right above the outcomes: a person decides by reading this, on
  * touch screens too, so it is never shortened, line-clamped or left to a tooltip. A long one starts as a
  * faded preview with a visible Show all control, so the cut is marked and the decision stays in reach.
  */
 function ApprovalStatement({ gate, collapsed = false }: { gate: HumanGateContext; collapsed?: boolean }) {
   if (!gate.approvalStatement) return null
   return (
-    <section
-      aria-label="What approval allows"
-      data-approval-statement
-      className="rounded-md border border-th-border px-3 py-2.5"
-    >
-      <h3 className="mb-1 text-xs font-medium text-muted">What approval allows</h3>
+    <section aria-label="Limits" data-approval-statement className="rounded-md border border-th-border px-3 py-2.5">
+      <h3 className="mb-1 text-xs font-medium text-muted">Limits</h3>
       <ExpandableMarkdown
-        label="of what approval allows"
-        // On the phone sheet anything past two lines starts as a preview: the brief above shows it too, and
-        // the document keeps its room. The cut is marked and Show all opens it in place.
+        label="of the limits"
+        // On the phone sheet anything past two lines starts as a preview, so the document keeps its room.
+        // The cut is marked and Show all opens it in place.
         limit={collapsed ? APPROVAL_STATEMENT_SHEET_LIMIT : APPROVAL_STATEMENT_LIMIT}
         previewClassName={collapsed ? 'max-h-12' : 'max-h-24'}
         markdownClassName="text-sm leading-relaxed text-primary"
@@ -416,6 +412,7 @@ function ReviewLayout({
           run={run.state}
           attempt={attempt}
           preparedBy={people.authorOf}
+          limitsShownAboveOutcomes={gate.approvalStatement}
           beforeSource={(source) => {
             const unseen = revisions.unseen.find((entry) => entry.attemptId === source.id)
             return unseen ? (

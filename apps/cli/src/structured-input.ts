@@ -131,7 +131,7 @@ export async function readStructuredInput(
 // The schema being validated says which parts of a path it names; this list covers paths it cannot
 // follow (for example into a union member chosen by a custom check).
 const safeFields = new Set(
-  'decisionBrief decision recommendation approvalEffect risks changesSinceLastReview action expectedVersion attemptId outcome evidence feedback resume targetStepId resumeAt operations op reason active participant task kind id definition customizations schemaVersion name description scope squadId participants steps entry routing limits completion mode agentTypeId instructions output outcomes input questions routes when otherwise unavailable type question op probability equals minConfidence level levels label options approver tier tiers delegates session next parallel join returnTo afterRework maxStepAttempts maxDelegations maxParallelAttempts onLimit followChanges changeEventsTo step ids changes transition revision'.split(
+  'decisionBrief what why risks action expectedVersion attemptId outcome evidence feedback resume targetStepId resumeAt operations op reason active participant task kind id definition customizations schemaVersion name description scope squadId participants steps entry routing limits completion mode agentTypeId instructions output outcomes input questions routes when otherwise unavailable type question op probability equals minConfidence level levels label options approver tier tiers delegates session next parallel join returnTo afterRework maxStepAttempts maxDelegations maxParallelAttempts onLimit followChanges changeEventsTo step ids changes transition revision'.split(
     ' '
   )
 )

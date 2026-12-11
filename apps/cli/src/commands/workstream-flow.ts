@@ -14,6 +14,7 @@ import {
   workflowCommandSchema,
   workflowAttemptLimitPause,
   validateWorkflowDecisionBrief,
+  workflowRunWithCurrentBriefNames,
   type WorkflowRun,
   type WorkStreamAssetSource,
 } from '@ficus/shared'
@@ -78,7 +79,12 @@ export function registerWorkstreamFlowCommands(
     .description('Inspect the current flow, version, attempts, effective active outcomes, and return obligations')
     .action((id: string) =>
       run(async () => {
-        deps.output(await deps.apiGet(`/api/workflows/runs/${encodeURIComponent(id)}`))
+        const snapshot = await deps.apiGet<Partial<FlowSnapshot> | null>(
+          `/api/workflows/runs/${encodeURIComponent(id)}`
+        )
+        deps.output(
+          snapshot?.state ? { ...snapshot, state: workflowRunWithCurrentBriefNames(snapshot.state) } : snapshot
+        )
       })
     )
   addStructuredInputOptions(command.command('advance <id>', { hidden: legacy }))
@@ -113,7 +119,7 @@ export function registerWorkstreamFlowCommands(
     )
     .addHelpText(
       'after',
-      '\nThe command must include action, expectedVersion, attemptId, and action-specific fields (e.g. outcome and evidence for complete). When no attempt is active (for example a flow paused at its attempt limit), revise takes no attemptId: omit it or send null.\nAt an attempt-limit pause, {"action":"raise-limit","expectedVersion":N,"maxStepAttempts":<number or null>} raises or removes the limit and starts the held attempt in one step (see workstream raise-limit).\nAuthorized revise active=keep refreshes outcomes for kept running attempts while preserving their initial brief and session. The response outcomeUpdates lists affected attempt/agent IDs; record scope and steer every affected active agent. Inspect activeOutcomes with workstream flow.\nUse active=restart only for deliberate cancellation and a new attempt with a fresh session, even with reuse-within-stream. Revised instructions apply to future attempts, not a kept initial brief.\nAgent-produced completions or explicit returns into human approval require decisionBrief: decision (500 characters), recommendation (1000), approvalEffect (2400), risks (1600), and changesSinceLastReview (2000, required after an earlier decision on the same gate). Each field must use readable prose with normal spacing and complete words; preserve literal identifiers. Briefs are optional on other handoffs; evidence or return feedback stays separate. Contextual preflight runs before attachments.\n--attach uploads each file to the completing attempt before the command is sent; --attach-image, --attach-agent-file and --attach-inbox-attachment attach stored chat images, chat files and inbox attachments by ID instead of uploading. If any attachment fails, the attempt is not advanced.\namend revises your own completed attempt while the human approval gate it feeds is open: send expectedVersion, attemptId, the complete revised decisionBrief and evidence (name the commit SHAs of any changes), optional removeAttachmentPaths, and --attach for files to add or replace (the CLI names them in attachmentPaths); other files and stored references carry over. Stored references are attached only when completing. The gate stays open and it is not a new review round. A decision on an older revision is refused.'
+      '\nThe command must include action, expectedVersion, attemptId, and action-specific fields (e.g. outcome and evidence for complete). When no attempt is active (for example a flow paused at its attempt limit), revise takes no attemptId: omit it or send null.\nAt an attempt-limit pause, {"action":"raise-limit","expectedVersion":N,"maxStepAttempts":<number or null>} raises or removes the limit and starts the held attempt in one step (see workstream raise-limit).\nAuthorized revise active=keep refreshes outcomes for kept running attempts while preserving their initial brief and session. The response outcomeUpdates lists affected attempt/agent IDs; record scope and steer every affected active agent. Inspect activeOutcomes with workstream flow.\nUse active=restart only for deliberate cancellation and a new attempt with a fresh session, even with reuse-within-stream. Revised instructions apply to future attempts, not a kept initial brief.\nAgent-produced completions or explicit returns into human approval require decisionBrief: what (500 characters), why (1000), risks (1600), optional limits (2400), and changes (2000; required after an earlier decision on the same gate and refused on a first review). Each field must use readable prose with normal spacing and complete words; preserve literal identifiers. Briefs are optional on other handoffs; evidence or return feedback stays separate. Contextual preflight runs before attachments.\n--attach uploads each file to the completing attempt before the command is sent; --attach-image, --attach-agent-file and --attach-inbox-attachment attach stored chat images, chat files and inbox attachments by ID instead of uploading. If any attachment fails, the attempt is not advanced.\namend revises your own completed attempt while the human approval gate it feeds is open: send expectedVersion, attemptId, the complete revised decisionBrief and evidence (name the commit SHAs of any changes), optional removeAttachmentPaths, and --attach for files to add or replace (the CLI names them in attachmentPaths); other files and stored references carry over. Stored references are attached only when completing. The gate stays open and it is not a new review round. A decision on an older revision is refused.'
     )
     .action(
       (
@@ -127,7 +133,8 @@ export function registerWorkstreamFlowCommands(
         }
       ) =>
         run(async () => {
-          const parsed = validateStructuredInput(workflowCommandSchema, await readStructuredInput(options))
+          const input = await readStructuredInput(options)
+          const parsed = validateStructuredInput(workflowCommandSchema, input)
           // An amend publishes only the files it names; the files attached here are named for it.
           const value =
             parsed.action === 'amend' && options.attach.length
@@ -184,18 +191,21 @@ export function registerWorkstreamFlowCommands(
               await uploadAttachments(id, value.attemptId, options.attach)
             }
           }
+          // The brief goes as written: an older server knows only the field names its own prompts asked for.
+          const command =
+            'decisionBrief' in value && input.decisionBrief ? { ...value, decisionBrief: input.decisionBrief } : value
           const requestId =
             options.requestId ??
             cliCommandIdempotencyKey('workstream advance', {
               id,
-              command: value,
+              command,
               attach: options.attach,
               references,
             }) ??
             crypto.randomUUID()
           deps.output(
             await deps.apiPost(`/api/workflows/runs/${encodeURIComponent(id)}/advance`, {
-              command: value,
+              command,
               requestId,
             })
           )

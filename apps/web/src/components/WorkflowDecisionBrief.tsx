@@ -1,29 +1,33 @@
 import type { ReactNode } from 'react'
 import {
+  workflowDecisionBriefSections,
   workflowHistoricalStep,
   workflowResultRevision,
   workflowReviewBriefForAttempt,
   type WorkflowAttempt,
   type WorkflowRun,
 } from '@ficus/shared'
-import { DECISION_BRIEF_FIELD_LABELS } from '../lib/workflowReview'
 import { MarkdownContent } from './MarkdownContent'
 
 /**
  * Read-only source provenance: a carried brief is never fresh authorization for this gate. An
  * amended source shows its revision; `beforeSource` adds content (such as what changed) above it.
+ * Limits already shown above the outcomes are left out here, so they appear once.
  */
 export function WorkflowDecisionBrief({
   run,
   attempt,
   beforeSource,
   preparedBy,
+  limitsShownAboveOutcomes,
 }: {
   run: WorkflowRun
   attempt: WorkflowAttempt
   beforeSource?: (source: WorkflowAttempt) => ReactNode
   /** Who prepared a source ("Engineer (Payments)"); without one the brief names the step that did. */
   preparedBy?: (source: WorkflowAttempt) => string | undefined
+  /** The gate's approval statement, shown with the outcomes. */
+  limitsShownAboveOutcomes?: string
 }) {
   const brief = workflowReviewBriefForAttempt(run, attempt)
   if (brief.kind === 'legacy') return null
@@ -41,15 +45,15 @@ export function WorkflowDecisionBrief({
           )}
           <PreparedBy run={run} source={source} author={preparedBy?.(source)} />
           {beforeSource?.(source)}
-          {DECISION_BRIEF_FIELD_LABELS.map(([field, label]) =>
-            source.decisionBrief?.value[field] ? (
+          {workflowDecisionBriefSections(source.decisionBrief?.value, limitsShownAboveOutcomes).map(
+            ({ field, label, text }) => (
               <section key={field}>
                 <h3 className="mb-1 text-sm font-medium text-secondary">{label}</h3>
                 <MarkdownContent variant="document" className="text-base leading-relaxed text-primary">
-                  {source.decisionBrief.value[field]!}
+                  {text}
                 </MarkdownContent>
               </section>
-            ) : null
+            )
           )}
         </section>
       ))}

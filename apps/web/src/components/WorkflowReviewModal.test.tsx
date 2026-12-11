@@ -824,12 +824,11 @@ test('authored brief leads with repeat-round context and collapses independent e
       submittedVersion: 7,
       contexts: [],
       value: {
-        decision: 'Approve the staging migration design.',
-        recommendation: 'Approve because fallback reads are tested.',
-        approvalEffect: 'Approval permits staging implementation only, not deployment.',
+        what: 'Approve the staging migration design.',
+        why: 'Approve because fallback reads are tested.',
+        limits: 'Approval permits staging implementation only, not deployment.',
         risks: 'Parallel paths increase maintenance work.',
-        changesSinceLastReview:
-          'The earlier review requested a smaller scope. This design removes the unrelated rollout.',
+        changes: 'The earlier review requested a smaller scope. This design removes the unrelated rollout.',
       },
     }
     run.state.attempts[3]!.reviewBrief = { kind: 'authored', sourceAttemptIds: [3] }
@@ -843,11 +842,16 @@ test('authored brief leads with repeat-round context and collapses independent e
     expect(article.textContent).toContain('What changed since your last review')
     // Who prepared the brief leads; the step it came from follows.
     expect(article.textContent).toContain('Prepared by Engineer (Gate feedback) · execute · Attempt 3')
-    // What approval allows shows whole beside the outcomes; the buttons keep plain captions.
+    // Limits show whole beside the outcomes, once: the brief leaves them out. The buttons keep plain captions.
     const statement = f.doc.querySelector('[data-review-decision] [data-approval-statement]')!
-    expect(statement.textContent).toBe(
-      'What approval allowsApproval permits staging implementation only, not deployment.'
-    )
+    expect(statement.textContent).toBe('LimitsApproval permits staging implementation only, not deployment.')
+    expect(article.textContent).not.toContain('Approval permits staging implementation only')
+    expect([...article.querySelectorAll('h3')].map((heading) => heading.textContent)).toEqual([
+      'What you’re approving',
+      'Why',
+      'Risks and tradeoffs',
+      'What changed since your last review',
+    ])
     const [approve, sendBack] = f.decisionButtons()
     expect(approve!.textContent).toBe('ApproveCompletes the work stream')
     expect(sendBack!.textContent).toBe('Request changesReturns to the General Purpose agent with your notes')
@@ -873,7 +877,7 @@ test('authored brief leads with repeat-round context and collapses independent e
   }
 })
 test('the decision shows what approval allows whole: every sentence, list step and code block, on every layout', async () => {
-  const approvalEffect = [
+  const limits = [
     '```sh',
     'bun run migrate --target staging',
     '```',
@@ -896,9 +900,9 @@ test('the decision shows what approval allows whole: every sentence, list step a
         submittedVersion: 7,
         contexts: [],
         value: {
-          decision: 'Approve the staging migration.',
-          recommendation: 'Approve because the migration is tested.',
-          approvalEffect,
+          what: 'Approve the staging migration.',
+          why: 'Approve because the migration is tested.',
+          limits,
           risks: 'The migration locks one table briefly.',
         },
       }
@@ -938,15 +942,15 @@ test('a long approval statement starts as a marked preview that Show all opens, 
       { length: 12 },
       (_, index) => `Stage ${index + 1} raises the rollout a little further.`
     )
-    const approvalEffect = `Approval starts a staged rollout. ${sentences.join(' ')} The last stage also deletes the old reader.`
+    const limits = `Approval starts a staged rollout. ${sentences.join(' ')} The last stage also deletes the old reader.`
     const run = gateRun()
     run.state.attempts[2]!.decisionBrief = {
       submittedVersion: 7,
       contexts: [],
       value: {
-        decision: 'Approve the staged rollout.',
-        recommendation: 'Approve because every stage is tested.',
-        approvalEffect,
+        what: 'Approve the staged rollout.',
+        why: 'Approve because every stage is tested.',
+        limits,
         risks: 'Each stage takes a day.',
       },
     }
@@ -959,7 +963,7 @@ test('a long approval statement starts as a marked preview that Show all opens, 
     expect(statement.querySelector('[data-collapsed]')).not.toBeNull()
     const toggle = statement.querySelector<HTMLButtonElement>('button[aria-expanded]')!
     expect(toggle.textContent).toBe('Show all')
-    expect(toggle.getAttribute('aria-label')).toBe('Show all of what approval allows')
+    expect(toggle.getAttribute('aria-label')).toBe('Show all of the limits')
     await f.dom.act(async () => toggle.click())
     expect(statement.querySelector('[data-collapsed]')).toBeNull()
     expect(toggle.textContent).toBe('Show less')
@@ -983,9 +987,9 @@ test('non-agent no-brief notice and carried-forward label preserve the current g
           submittedVersion: 6,
           contexts: [],
           value: {
-            decision: 'Approve the staging design.',
-            recommendation: 'Approve because it is tested.',
-            approvalEffect: 'Approval permits staging only, not production.',
+            what: 'Approve the staging design.',
+            why: 'Approve because it is tested.',
+            limits: 'Approval permits staging only, not production.',
             risks: 'Maintenance effort temporarily increases.',
           },
         }
@@ -1050,9 +1054,9 @@ test('an actual restarted human gate shows its new own message and the exact no-
       outcome: 'completed',
       evidence: 'Original audit handoff.',
       decisionBrief: {
-        decision: 'Approve the original staging scope.',
-        recommendation: 'Approve because tests passed.',
-        approvalEffect: 'Approval permits the original staging work only.',
+        what: 'Approve the original staging scope.',
+        why: 'Approve because tests passed.',
+        limits: 'Approval permits the original staging work only.',
         risks: 'Maintenance work temporarily increases.',
       },
     })
@@ -1138,7 +1142,7 @@ test('a restarted decision fallback excludes the old brief and shows its replace
     const panel = f.doc.querySelector('[role="tabpanel"]')!
     expect(panel.textContent).toContain('No decision brief for this gate')
     expect(panel.textContent).toContain('Choose only the replacement staging scope.')
-    expect(panel.textContent).not.toContain(workflowReviewBriefFixture.decision)
+    expect(panel.textContent).not.toContain(workflowReviewBriefFixture.what)
     expect(panel.textContent).not.toContain('Carried forward from an earlier step')
   } finally {
     await f.cleanup()
@@ -1233,9 +1237,9 @@ test('on the phone sheet a short statement shows whole, with no Show all to reve
       submittedVersion: 7,
       contexts: [],
       value: {
-        decision: 'Approve the staging migration.',
-        recommendation: 'Approve because the migration is tested.',
-        approvalEffect: 'Approval runs the staging migration only.',
+        what: 'Approve the staging migration.',
+        why: 'Approve because the migration is tested.',
+        limits: 'Approval runs the staging migration only.',
         risks: 'The migration locks one table briefly.',
       },
     }
@@ -1243,7 +1247,7 @@ test('on the phone sheet a short statement shows whole, with no Show all to reve
     f.queryClient.setQueryData(queryKeys.workflows.run(stream.id), run)
     await f.render(<WorkflowReviewModal stream={stream} attemptId={4} onClose={() => {}} />)
     const statement = f.doc.querySelector<HTMLElement>('[data-review-sheet] [data-approval-statement]')!
-    expect(statement.textContent).toBe('What approval allowsApproval runs the staging migration only.')
+    expect(statement.textContent).toBe('LimitsApproval runs the staging migration only.')
     expect(statement.querySelector('[data-collapsed]')).toBeNull()
     expect(statement.querySelector('button')).toBeNull()
   } finally {
@@ -1259,9 +1263,9 @@ test('beside a statement the rail starts its notes shorter, so both outcomes sta
       submittedVersion: 7,
       contexts: [],
       value: {
-        decision: 'Approve the staging migration.',
-        recommendation: 'Approve because the migration is tested.',
-        approvalEffect: 'Approval runs the staging migration and turns the new reader on for staging only.',
+        what: 'Approve the staging migration.',
+        why: 'Approve because the migration is tested.',
+        limits: 'Approval runs the staging migration and turns the new reader on for staging only.',
         risks: 'The migration locks one table briefly.',
       },
     }
@@ -1321,6 +1325,42 @@ test('phones switch between the brief and the chat, keeping both mounted and the
   }
 })
 
+test('a brief recorded with the earlier field names reads under the current labels, limits shown once', async () => {
+  const f = await fixture()
+  seedPeople(f.queryClient)
+  try {
+    const run = gateRun()
+    // Runs recorded before the rename keep these names; they are never rewritten.
+    run.state.attempts[2]!.decisionBrief = {
+      submittedVersion: 7,
+      contexts: [],
+      value: {
+        decision: 'Approve the staging migration design.',
+        recommendation: 'Approve because fallback reads are tested.',
+        approvalEffect: 'Approval permits staging implementation only, not deployment.',
+        risks: 'Parallel paths increase maintenance work.',
+        changesSinceLastReview: 'The earlier review requested a smaller scope.',
+      } as never,
+    }
+    run.state.attempts[3]!.reviewBrief = { kind: 'authored', sourceAttemptIds: [3] }
+    f.queryClient.setQueryData(queryKeys.workflows.run(stream.id), run)
+    await f.render(<WorkflowReviewModal stream={stream} attemptId={4} onClose={() => {}} />)
+    const article = f.doc.querySelector('[aria-label="Decision brief"]')!
+    expect([...article.querySelectorAll('h3')].map((heading) => heading.textContent)).toEqual([
+      'What you’re approving',
+      'Why',
+      'Risks and tradeoffs',
+      'What changed since your last review',
+    ])
+    expect(article.textContent).toContain('Approve because fallback reads are tested.')
+    expect(f.doc.querySelector('[data-review-decision] [data-approval-statement]')!.textContent).toBe(
+      'LimitsApproval permits staging implementation only, not deployment.'
+    )
+  } finally {
+    await f.cleanup()
+  }
+})
+
 test('a revision that arrives while the review is open is marked, explained, and must be reviewed first', async () => {
   const f = await fixture()
   const advance = spyOn(client.workflows, 'advance').mockResolvedValue(undefined as never)
@@ -1344,7 +1384,7 @@ test('a revision that arrives while the review is open is marked, explained, and
     expect(changes.textContent).toContain('Risks and tradeoffs')
     expect(changes.textContent).toContain(workflowReviewBriefFixture.risks)
     expect(changes.textContent).toContain('A rollback note now covers the temporary second read path.')
-    expect(changes.textContent).toContain('Unchanged: Decision, Recommendation, What approval allows.')
+    expect(changes.textContent).toContain('Unchanged: What you’re approving, Why, Limits.')
     expect(changes.textContent).toContain('The internal handoff changed.')
     const list = (title: string) =>
       [...changes.querySelectorAll('h4')].find((heading) => heading.textContent === title)!.nextElementSibling!
@@ -1386,7 +1426,7 @@ function joinedRun(): WorkflowRunDetail {
     evidence: 'Second branch proposal.',
     settledVersion: 7,
     decisionBrief: {
-      value: { ...workflowReviewBriefFixture, decision: 'Approve the second branch cache design.' },
+      value: { ...workflowReviewBriefFixture, what: 'Approve the second branch cache design.' },
       submittedVersion: 7,
       contexts: [],
     },

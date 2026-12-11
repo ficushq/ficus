@@ -6,6 +6,7 @@ import {
   workflowIncomingAttempts,
   workflowCompletionReviewTargets,
   workflowDecisionRevisionNote,
+  workflowEarlierHumanDecisions,
   canonicalCompletionMode,
   effectiveCompletionMode,
   readLocalMergeResolution,
@@ -163,12 +164,14 @@ export function flowMessage(
       entry.branch?.branchId === attempt.branch?.branchId
   )
   const outcome = Object.keys(step.outcomes)[0]!
-  let humanNext = false
+  let reviewTargets: string[] = []
   try {
-    humanNext = step.kind === 'agent' && workflowCompletionReviewTargets(run.state, attempt, outcome).length > 0
+    if (step.kind === 'agent') reviewTargets = workflowCompletionReviewTargets(run.state, attempt, outcome)
   } catch {
     /* The current return may require explicit resume. */
   }
+  const humanNext = reviewTargets.length > 0
+  const repeatReview = reviewTargets.some((gate) => workflowEarlierHumanDecisions(run.state, gate).length > 0)
   const example = {
     expectedVersion: run.version,
     attemptId: attempt.id,
@@ -177,13 +180,12 @@ export function flowMessage(
     ...(humanNext
       ? {
           decisionBrief: {
-            decision: 'Approve the proposed staging design.',
-            recommendation: 'Approve because the documented fallback preserves existing reads.',
-            approvalEffect:
-              'Approval permits the described staging implementation, not production deployment. Replace this example with exact scope and resource IDs.',
+            what: 'The proposed staging design, which keeps the existing reader during the cut-over.',
+            why: 'The documented fallback preserves existing reads, and the staging rehearsal passed.',
             risks: 'Temporary parallel read paths increase maintenance work.',
-            changesSinceLastReview:
-              'State the earlier decision, why work returned or stopped, and what changed; omit this field for a first review.',
+            ...(repeatReview
+              ? { changes: 'State the earlier decision, why work returned or stopped, and what changed.' }
+              : {}),
           },
         }
       : {}),

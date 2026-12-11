@@ -34,10 +34,12 @@ import {
   workflowHistoricalStep,
   workflowApprovalStatement as approvalStatement,
   workflowGateApprover,
+  WORKFLOW_DECISION_BRIEF_FIELDS,
+  WORKFLOW_DECISION_BRIEF_LABELS,
   type WorkflowGateApprover,
   type WorkflowAttempt,
   type WorkflowAttemptAttachment,
-  type WorkflowDecisionBrief,
+  type WorkflowDecisionBriefField,
   type WorkflowRun,
   type WorkflowStep,
   type WorkflowTransition,
@@ -305,13 +307,8 @@ export function writeSeenRevisions(key: string, value: Record<string, number>): 
 }
 
 /** The brief's fields in reading order, with their reviewer-facing labels. */
-export const DECISION_BRIEF_FIELD_LABELS: ReadonlyArray<readonly [keyof WorkflowDecisionBrief, string]> = [
-  ['decision', 'Decision'],
-  ['recommendation', 'Recommendation'],
-  ['approvalEffect', 'What approval allows'],
-  ['risks', 'Risks and tradeoffs'],
-  ['changesSinceLastReview', 'What changed since your last review'],
-]
+export const DECISION_BRIEF_FIELD_LABELS: ReadonlyArray<readonly [WorkflowDecisionBriefField, string]> =
+  WORKFLOW_DECISION_BRIEF_FIELDS.map((field) => [field, WORKFLOW_DECISION_BRIEF_LABELS[field]] as const)
 
 /** Every file an attempt has had, current and earlier revisions. */
 export function attemptFiles(

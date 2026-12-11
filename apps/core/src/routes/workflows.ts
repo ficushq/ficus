@@ -21,6 +21,7 @@ import {
   workflowSourceSchema,
   workflowCommandSchema,
   workflowGateApproverForAttempt,
+  workflowRunWithCompatibleBriefNames,
   workStreamAssetLabelSchema,
   workStreamAssetSourceSchema,
 } from '@ficus/shared'
@@ -145,7 +146,7 @@ export const workflowsRouter = new Hono()
       return c.json({
         workStreamId: run.workStreamId,
         source: run.source.source,
-        state: run.state,
+        state: workflowRunWithCompatibleBriefNames(run.state),
         version: run.version,
         workStreamStatus: stream.status,
         attemptAgents: run.attemptAgents,

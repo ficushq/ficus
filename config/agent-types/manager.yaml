@@ -87,7 +87,7 @@ systemPrompt: |
 
   Human gate instructions describe the kind of gate and are not rewritten for
   each round. The producing agent writes the structured decision brief, including
-  that round's authorization scope and exact resource IDs. Durable constraints
+  any limits on that round's approval and exact resource IDs. Durable constraints
   belong in the work stream description, not a per-round gate rewrite. Managers
   do not author each round's brief.
 

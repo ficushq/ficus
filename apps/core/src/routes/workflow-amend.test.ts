@@ -81,7 +81,7 @@ const definition: WorkflowDefinition = workflowDefinitionSchema.parse({
 
 const revisedBrief = {
   ...brief,
-  recommendation: 'Approve because the fallback preserves existing reads, and the rollback note is now included.',
+  why: 'The fallback preserves existing reads, and the rollback note is now included.',
 }
 
 beforeAll(async () => {
@@ -233,6 +233,15 @@ test('the attempt agent amends while the gate is open; the gate and its wait are
   expect(attempt.earlierResults).toHaveLength(1)
   expect(attempt.earlierResults![0]).toMatchObject({ revision: 1, evidence: 'Design evidence, commit abc1234.' })
   expect(attempt.earlierResults![0]!.decisionBrief!.value).toEqual(brief)
+  // Installed clients compare revisions using the field names their bundle knows.
+  const olderClientReads = ({ decision, recommendation, approvalEffect, risks }: Record<string, string>) => ({
+    what: decision,
+    why: recommendation,
+    limits: approvalEffect,
+    risks,
+  })
+  expect(olderClientReads(view.state.attempts[0].decisionBrief.value)).toEqual(revisedBrief)
+  expect(olderClientReads(view.state.attempts[0].earlierResults[0].decisionBrief.value)).toEqual(brief)
   const earlier = view.earlierAttachments['1'] as Array<{ id: string; path: string }>
   expect(earlier.map((f) => f.path)).toEqual(['docs/design.md'])
   const old = await app.request(`/api/workflows/runs/${streamId}/attachments/${earlier[0]!.id}`, {

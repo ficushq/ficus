@@ -21,9 +21,9 @@ const HEAD = 'a'.repeat(40)
 const REWORK = 3
 
 const brief = {
-  decision: 'Approve the design for the retry change.',
-  recommendation: 'Approve it, because every retry test passes.',
-  approvalEffect: 'Approval permits the release.',
+  what: 'The design for the retry change.',
+  why: 'Every retry test passes.',
+  limits: 'Approval permits the release.',
   risks: 'Each retried request does one extra lookup.',
 }
 
@@ -229,6 +229,21 @@ describe('gate review', () => {
     expect(result.review).toMatchObject({
       decisionBrief: { ...brief, risks: 'There is no extra lookup any more.' },
     })
+  })
+
+  // Runs recorded before the brief fields were renamed keep the earlier names; they are never rewritten.
+  test('a brief recorded with the earlier field names is sent with the current names', () => {
+    const state = atGate()
+    const { what, why, risks, limits } = brief
+    state.attempts[0]!.decisionBrief!.value = {
+      decision: what,
+      recommendation: why,
+      approvalEffect: limits,
+      risks,
+    } as never
+    const result = build(state, { openWaits: [gateWait()], waitId: GATE_WAIT })
+    expect(result.review).toMatchObject({ decisionBrief: brief })
+    expect((result.review as { decisionBrief: object }).decisionBrief).not.toHaveProperty('decision')
   })
 
   test('a gate that could not be resolved has no decision brief', () => {

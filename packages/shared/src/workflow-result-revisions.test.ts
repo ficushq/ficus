@@ -81,7 +81,7 @@ test('changes list brief fields, evidence and attachments added, removed and cha
     {
       evidence: 'Two.',
       decisionBrief: {
-        value: { ...brief, risks: 'A new risk sentence.', changesSinceLastReview: 'Added a rollback note.' },
+        value: { ...brief, risks: 'A new risk sentence.', changes: 'Added a rollback note.' },
         submittedVersion: 2,
         contexts: [],
       },
@@ -91,9 +91,9 @@ test('changes list brief fields, evidence and attachments added, removed and cha
   )
   expect(changes.briefFields).toEqual([
     { field: 'risks', before: brief.risks, after: 'A new risk sentence.' },
-    { field: 'changesSinceLastReview', after: 'Added a rollback note.' },
+    { field: 'changes', after: 'Added a rollback note.' },
   ])
-  expect(changes.unchangedBriefFields).toEqual(['decision', 'recommendation', 'approvalEffect'])
+  expect(changes.unchangedBriefFields).toEqual(['what', 'why', 'limits'])
   expect(changes.evidenceChanged).toBe(true)
   expect(changes.attachments.added.map((f) => f.id)).toEqual(['d'])
   expect(changes.attachments.removed.map((f) => f.id)).toEqual(['c'])

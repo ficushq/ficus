@@ -3,6 +3,7 @@ import {
   isWorkflowHumanDecisionAttempt,
   workflowHistoricalStep,
   workflowIncomingAttempts,
+  workflowDecisionBriefValue,
   workflowResultRevision,
   workflowReviewBriefForAttempt,
   workStreamLabel,
@@ -99,7 +100,9 @@ export async function readReview(
       ? binding.sources[0]?.decisionBrief?.value
       : undefined
   const carried = authored ? undefined : binding.carriedSources?.[0]?.decisionBrief?.value
-  const brief = authored ?? carried
+  const stored = authored ?? carried
+  // Read older stored briefs under the current field names.
+  const brief = stored ? (workflowDecisionBriefValue(stored) as WorkflowDecisionBrief) : undefined
   return {
     workStream: { id: stream.id, ref: workStreamLabel(stream), title: stream.title, squadId: stream.squadId },
     gate: { stepId: gate.stepId, name: found.name, attemptId: gate.id, open: !wait.closedAt },

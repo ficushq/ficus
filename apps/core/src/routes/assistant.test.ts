@@ -2139,9 +2139,9 @@ test('saved Assistant needs-input reports share the forensic and exhausted-recov
 
 // --- a conversation that belongs to a review ---
 const reviewBrief = {
-  decision: 'Approve the design for the retry change.',
-  recommendation: 'Approve it, because every retry test passes.',
-  approvalEffect: 'Approval permits the release.',
+  what: 'Approve the design for the retry change.',
+  why: 'Approve it, because every retry test passes.',
+  limits: 'Approval permits the release.',
   risks: 'Each retried request does one extra lookup.',
 }
 async function reviewFixture() {
