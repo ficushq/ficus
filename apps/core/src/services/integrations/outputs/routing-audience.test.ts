@@ -239,3 +239,16 @@ test('the named delivery participant is exactly where merge and close events are
     stepId: 'implement',
   })
 })
+
+test('delivery-owner observations select a current binding, not the stored primary', async () => {
+  const { run, subscription } = await reviewing()
+  const active = run.state.attempts.find((attempt) => attempt.status === 'running')!
+  run.state.attempts.push({ ...active, id: 3 })
+  Object.assign(run.attemptAgents, { '3': 'second-reviewer' })
+  const to = { ...subscription, deliver: { ...subscription.deliver, to: 'delivery-owner' as const } }
+  const stream = { assigneeAgentId: 'stale-legacy-agent' }
+  expect(outputRecipients(run as never, stream as never, to)).toEqual([{ agentId: REVIEWER, attemptId: 2 }])
+  expect(outputRecipients(run as never, stream as never, to, undefined, [{ flowAttemptId: 2 }])).toEqual([
+    { agentId: 'second-reviewer', attemptId: 3 },
+  ])
+})

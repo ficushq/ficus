@@ -474,7 +474,7 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
     .where(and(eq(workStreamArrivals.workStreamId, stream.id), livePending))
     .orderBy(asc(workStreamArrivals.arrivedAt), asc(workStreamArrivals.id))
 
-  const { outputRecipients } = await import('../integrations/outputs/routing-audience')
+  const { currentOutputRecipients } = await import('../integrations/outputs/routing-audience')
   const { routeRecordedDeliveryApproval } = await import('../integrations/outputs/approval-routing')
   const { InboxMessage, formatInboxMessageSenderForPeople } = await import('../../entities/InboxMessage')
   const { questionAnswerSummary } = await import('../inbox/inboxDelivery')
@@ -500,9 +500,8 @@ export async function awaitingCapacityForAgent(agentId: string): Promise<AgentAw
     }
     if (delivery && fact) {
       const routed = await routeRecordedDeliveryApproval(db, run, stream, delivery.subscription, delivery.eventId)
-      const audience = outputRecipients(run, stream, routed).map((target) => target.agentId)
-      const owners = audience.length ? audience : stream.assigneeAgentId ? [stream.assigneeAgentId] : []
-      if (!owners.includes(agentId)) continue
+      const audience = await currentOutputRecipients(db, run, stream, routed)
+      if (!audience.some((target) => target.agentId === agentId)) continue
       items.push({ ...base, senderDisplay: 'GitHub', subject: fact.subject, preview: fact.body.slice(0, 160) })
     }
   }

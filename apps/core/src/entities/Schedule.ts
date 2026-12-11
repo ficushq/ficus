@@ -931,7 +931,11 @@ export class Schedule extends BaseEntity<ScheduleJson, UpdateScheduleInput> impl
           metadata: { scheduleId: this.id },
         })
         workStreamId = stream.id
-        agentId = stream.assigneeAgentId ?? undefined
+        const { currentRoutingFor } = await import('../services/workflows/current-routing-store')
+        const { runnableWorkStreamTargets } = await import('../services/workflows/current-routing')
+        const targets = runnableWorkStreamTargets(await currentRoutingFor(stream.id))
+        // Schedule receipts describe what started; they do not designate a worker.
+        if (targets.length === 1) agentId = targets[0]!.agentId
         break
       }
     }
