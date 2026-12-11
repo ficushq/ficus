@@ -403,6 +403,7 @@ async function dispatchAssistantTaskRequest(
       throw error
     }
   }
+  const forPerson = await speaksForPerson(identity, conversation)
   const { message } = await withForwardedImages(forwarded, () =>
     InboxMessage.sendOnce(
       {
@@ -419,7 +420,7 @@ async function dispatchAssistantTaskRequest(
         metadata: {
           ...(forwarded ? { imageIds: forwarded.ids } : {}),
           source: 'assistant_inbox',
-          ...(speaksForPerson(identity, conversation) ? { [ASSISTANT_FOR_PERSON_KEY]: true } : {}),
+          ...(forPerson ? { [ASSISTANT_FOR_PERSON_KEY]: true } : {}),
           inReplyTo: input.inReplyTo,
           [ASSISTANT_DELEGATION_KEY]: { kind, squadId: targetSquadId, ...(input.label ? { label: input.label } : {}) },
           ...(input.pagePath && previous?.pagePath !== input.pagePath ? { pagePath: input.pagePath } : {}),

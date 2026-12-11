@@ -1,5 +1,5 @@
 import { getSettingsStore } from '../services/settings'
-import { ASSISTANT_FOR_PERSON_KEY } from '../services/assistant-mail-mark'
+import { ASSISTANT_FOR_PERSON_KEY, isAssistantTaskDelegate } from '../services/assistant-mail-mark'
 import { readBoundedMultipart } from '../services/attachments/http'
 import { publicErrorMessage } from '../db/errors'
 import { Hono } from 'hono'
@@ -530,7 +530,17 @@ export const inboxRouter = new Hono()
         senderId,
         subject: body.subject,
         content: body.content,
-        metadata: { ...body.metadata, ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}) },
+        metadata: {
+          ...body.metadata,
+          ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}),
+          // Server-owned: a delegate working a task for a person's Assistant writes to an agent for them.
+          ...(senderType === 'agent' &&
+          recipientType === 'agent' &&
+          senderId &&
+          (await isAssistantTaskDelegate(senderId))
+            ? { [ASSISTANT_FOR_PERSON_KEY]: true }
+            : {}),
+        },
         deliveryMode: body.deliveryMode,
         assistantTaskStatus: body.assistantTaskStatus,
         // A direct send must not wake a finished agent by accident; system-authored sends keep

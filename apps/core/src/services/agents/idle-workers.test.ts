@@ -4,6 +4,8 @@ import { eq, inArray, sql } from 'drizzle-orm'
 import {
   agentQuestions,
   agents,
+  assistantConversations,
+  assistantTasks,
   db,
   executions,
   inbox,
@@ -14,6 +16,8 @@ import {
   slotPools,
   slotWaiters,
   squads,
+  users,
+  workStreamWaits,
   workStreams,
 } from '../../db'
 import { Agent } from '../../entities/Agent'
@@ -188,6 +192,69 @@ describe('idle worker dormancy', () => {
     for (const worker of [finished, canceled, adHoc, reviewer]) expect(await status(worker.id)).toBe('dormant')
     // Dormant workers are no longer candidates.
     expect(await idleIds(own.id)).toEqual([])
+  })
+
+  it('puts the Assistant of a decided review to sleep, and no other Assistant', async () => {
+    const own = await squad()
+    const [owner] = await db
+      .insert(users)
+      .values({ email: `idle-${randomUUID()}@example.test` })
+      .returning()
+    const work = await stream({ squadId: own.id, title: 'reviewed work' })
+    const assistant = async (review: 'open' | 'closed' | 'pruned' | null) => {
+      const created = await Agent.create({ agentTypeId: 'assistant', squadId: null, ownerUserId: owner!.id })
+      agentIds.push(created.id)
+      await db.update(agents).set(old()).where(eq(agents.id, created.id))
+      let waitId: string | null = null
+      if (review === 'pruned') waitId = randomUUID()
+      else if (review) {
+        const [wait] = await db
+          .insert(workStreamWaits)
+          .values({ workStreamId: work.id, type: 'manual', closedAt: review === 'closed' ? now : null })
+          .returning()
+        waitId = wait!.id
+      }
+      const [conversation] = await db
+        .insert(assistantConversations)
+        .values({
+          ownerUserId: owner!.id,
+          agentId: created.id,
+          reviewWaitId: waitId,
+          reviewWorkStreamId: waitId ? work.id : null,
+        })
+        .returning()
+      return { id: created.id, conversationId: conversation!.id }
+    }
+    const everyday = await assistant(null)
+    const waiting = await assistant('open')
+    const decided = await assistant('closed')
+    const pruned = await assistant('pruned')
+    const busy = await assistant('closed')
+    await db.insert(assistantTasks).values({
+      id: randomUUID(),
+      conversationId: busy.conversationId,
+      currentRequestId: randomUUID(),
+      agentId: busy.id,
+      kind: 'background',
+      label: 'Still asking',
+      status: 'working',
+    })
+    try {
+      const mine = [everyday, waiting, decided, pruned, busy].map((a) => a.id)
+      const found = (await findIdleWorkers({ now })).map((row) => row.id).filter((id) => mine.includes(id))
+      expect(found.sort()).toEqual([decided.id, pruned.id].sort())
+      expect(await dormantIfIdleWorker(decided.id, cutoff)).toEqual({ outcome: 'dormant' })
+      expect(await dormantIfIdleWorker(pruned.id, cutoff)).toEqual({ outcome: 'dormant' })
+      for (const kept of [everyday, waiting, busy]) {
+        expect(await dormantIfIdleWorker(kept.id, cutoff)).toEqual({
+          outcome: 'skipped',
+          reason: 'is no longer an automatic-dormancy candidate',
+        })
+        expect(await status(kept.id)).toBe('idle')
+      }
+    } finally {
+      await db.delete(users).where(eq(users.id, owner!.id))
+    }
   })
 
   it('leaves exempt types, persistent agents, subagents, non-idle agents and the grace period alone', async () => {
