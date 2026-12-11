@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { ASSISTANT_FOR_PERSON_KEY } from '../assistant-mail-mark'
 import { z } from 'zod'
 import {
   compareByEffectivePriorityThenCreatedAt,
@@ -108,7 +109,10 @@ export function classifyInboxArrival(
         : row.senderType === 'agent'
           ? 'agent'
           : 'system'
-  return { kind, origin, wantsCapacity: true }
+  // The Assistant's mail for its person is the person speaking: like their chat, it is answered
+  // where the stream stands and asks for no slot (services/work-streams/parked-crew.ts).
+  const forPerson = origin === 'person' && kind === 'message' && row.metadata?.[ASSISTANT_FOR_PERSON_KEY] === true
+  return { kind, origin, wantsCapacity: !forPerson }
 }
 
 /**

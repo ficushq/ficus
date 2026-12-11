@@ -1,4 +1,9 @@
-import { SYSTEM_RECIPIENT_ID, workStreamRef, type ParkedWorkStreamChat } from '@ficus/shared'
+import {
+  parseAssistantInboxConversationId,
+  SYSTEM_RECIPIENT_ID,
+  workStreamRef,
+  type ParkedWorkStreamChat,
+} from '@ficus/shared'
 import { and, eq, inArray, sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
 import { db, executionAdmissionReservations, executions, workStreams, type DbTx } from '../../db'
@@ -6,20 +11,25 @@ import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { acquireAgentQueueLock, releaseExactAdmission, restoreQueueOwnedAdmission } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
+import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assistant-mail-mark'
 
 /**
  * Nothing automatic runs the agent of a parked work stream (docs/wiki/workflows.md, "Pause, park,
  * and resume"). The invariant: an agent bound to a parked started flow has a running execution only
- * if a person started that turn by chatting with it directly. Two places keep it:
+ * if a person started that turn by chatting with it directly, or their Assistant did by messaging it
+ * for them. Two places keep it:
  *
- * - Execution pickup refuses a queued execution of such an agent unless the chat routes marked it as
- *   started by a person (`executions.started_by_person_chat`). Whatever created it waits for admission.
- *   A person's chat never joins or consumes such a held turn: the held turn is set aside (status
- *   `set-aside`, neither active nor ended) while the chat runs a turn of its own, and goes back to the
- *   queue, unchanged, when that chat turn ends. Pending rows bound to a set-aside turn are claimed by
+ * - Execution pickup refuses a queued execution of such an agent unless it is marked as started by a
+ *   person (`executions.started_by_person_chat`): by the chat routes, or by inbox delivery for mail
+ *   the person's Assistant sent ({@link isOwnersAssistantMail}). Whatever created it waits for
+ *   admission. A person's turn never joins or consumes such a held turn: the held turn is set aside
+ *   (status `set-aside`, neither active nor ended) while the person's turn runs, and goes back to the
+ *   queue, unchanged, when that turn ends. Pending rows bound to a set-aside turn are claimed by
  *   no other turn (services/agent/pending-delivery.ts).
  * - The single delivery rule: mail for such an agent is not accepted yet. It stays pending (never
  *   superseded) and reaches the agent in the admission batch. Its job is freshness, not containment.
+ *   The one exception is the Assistant's own mail, which is the person speaking through it: it is
+ *   accepted at once, alone, as a person's turn.
  *
  * The admission reconciler checks the invariant on every pass and raises an alert if it ever breaks.
  */
@@ -27,6 +37,29 @@ import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 const log = createLogger('parked-crew')
 
 type DbHandle = DbTx | typeof db
+
+/**
+ * Whether an inbox row is mail a person's Assistant sent an agent for them. Three things only the
+ * server writes must agree: the mark (`assistantForPerson`, set when the person or the conversation's
+ * own Assistant sent it, never for a background delegate), and the sender: a tracked task request
+ * (`voice_assistant` at an Assistant conversation's mailbox, `assistant:<id>`; the inbox route's own
+ * voice sender is `workspace:<user>`) or the Assistant's message tool (`user`, idempotency key
+ * `assistant-message:…`; a key a client supplies is always stored under `inbox-send:`).
+ */
+export function isOwnersAssistantMail(row: {
+  senderType?: string | null
+  senderId?: string | null
+  idempotencyKey?: string | null
+  metadata?: unknown
+}): boolean {
+  if ((row.metadata as Record<string, unknown> | null | undefined)?.[ASSISTANT_FOR_PERSON_KEY] !== true) return false
+  if (row.senderType === 'voice_assistant') return parseAssistantInboxConversationId(row.senderId) !== null
+  return (
+    row.senderType === 'user' &&
+    typeof row.idempotencyKey === 'string' &&
+    row.idempotencyKey.startsWith(ASSISTANT_MESSAGE_KEY_PREFIX)
+  )
+}
 
 /**
  * SQL condition: the agent named by `agentId` is bound by its flow to a parked started flow, meaning

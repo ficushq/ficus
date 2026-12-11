@@ -448,8 +448,9 @@ export const executions = pgTable(
     imageIds: uuid('image_ids').array(),
     wakeEligible: boolean('wake_eligible').notNull().default(true),
     /**
-     * Set only by the chat routes for a request authenticated as a person: the one kind of turn that may
-     * start for an agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
+     * Set only by the chat routes for a request authenticated as a person, and by inbox delivery for
+     * mail that person's Assistant sent the agent for them: the one kind of turn that may start for an
+     * agent of a parked work stream (docs/wiki/workflows.md, "Pause, park, and resume").
      */
     startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
@@ -530,7 +531,8 @@ export const messages = pgTable(
     pending: boolean('pending').notNull().default(false),
     /**
      * Server-owned: a person sent this in a direct chat (the chat routes, for a request authenticated as
-     * a person). A turn that opens with it may start while the agent's work stream is parked.
+     * a person), or their Assistant sent it for them as inbox mail to an agent of a parked work stream.
+     * A turn that opens with it may start while the agent's work stream is parked.
      */
     fromPersonChat: boolean('from_person_chat').notNull().default(false),
     injectedAt: timestamp('injected_at'),

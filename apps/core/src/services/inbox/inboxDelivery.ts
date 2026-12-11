@@ -142,6 +142,11 @@ async function deliverInboxInPass(
   if (messages.length === 0) return
   if (agent.status === 'terminated') return
   if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
+  // On a parked stream only the person's Assistant's own mail got this far. It is the person speaking
+  // through it, so it is sent as a person's turn, as their chat would be: a turn pickup holds is set
+  // aside, never joined (services/work-streams/parked-crew.ts). Steer and follow-up keep their meaning.
+  const { isOwnersAssistantMail, parkedFlowStreamForAgent } = await import('../work-streams/parked-crew')
+  const personChat = messages.every(isOwnersAssistantMail) && Boolean(await parkedFlowStreamForAgent(agent.id))
 
   const activeExecution = await agent.getActiveExecution()
   // Keep resume instructions durable and unclaimed until the interrupted turn
@@ -155,7 +160,7 @@ async function deliverInboxInPass(
     const inboxDeliveryMode = messages.every((message) => message.deliveryMode === messages[0].deliveryMode)
       ? messages[0].deliveryMode
       : 'steer'
-    await deliverInboxBatch(agent, inboxDeliveryMode, messages, 'steer')
+    await deliverInboxBatch(agent, inboxDeliveryMode, messages, 'steer', undefined, personChat)
     return
   }
 
@@ -164,14 +169,14 @@ async function deliverInboxInPass(
     .filter((message) => message.deliveryMode === 'follow-up')
     .toSorted((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
 
-  if (steer.length > 0) await deliverInboxBatch(agent, 'steer', steer, 'steer')
+  if (steer.length > 0) await deliverInboxBatch(agent, 'steer', steer, 'steer', undefined, personChat)
 
   // Pi processes follow-ups one turn at a time, so preserve one inbox message
   // per SDK queued follow-up. This lets pending DB rows, delivery claims, and
   // session_message_persisted confirmations advance in the same unit/order the
   // SDK consumes them.
   for (const message of followUp) {
-    await deliverInboxBatch(agent, 'follow-up', [message], 'follow-up')
+    await deliverInboxBatch(agent, 'follow-up', [message], 'follow-up', undefined, personChat)
   }
 }
 
@@ -181,7 +186,9 @@ async function deliverInboxBatch(
   messages: InboxMessage[],
   effectiveMode: DeliveryMode,
   /** Each item's own receipt, accepted with the batch (see Agent `receiptAliases`). */
-  receiptAliases?: Map<string, string>
+  receiptAliases?: Map<string, string>,
+  /** The batch is a person's own words to the agent (see Agent `personChat`). */
+  personChat = false
 ): Promise<'delivered' | 'alias-taken' | 'failed'> {
   if (messages.length === 0) return 'failed'
 
@@ -212,12 +219,22 @@ async function deliverInboxBatch(
         .slice(0, 40)}`
     : undefined
 
+  // As the chat routes stamp a person's message: where the stream stands, and to keep the turn to
+  // answering (services/chat/parked-chat-note.ts).
+  const parkedWorkStream = personChat
+    ? await (await import('../work-streams/parked-crew')).parkedChatContext(agent.id)
+    : null
   try {
     const result = await agent.sendMessage(delivery.prompt, {
       deliveryMode: effectiveMode,
-      metadata: clientId ? { ...delivery.metadata, clientId } : delivery.metadata,
+      metadata: {
+        ...delivery.metadata,
+        ...(clientId ? { clientId } : {}),
+        ...(parkedWorkStream ? { parkedWorkStream } : {}),
+      },
       ...(delivery.imageIds.length ? { imageIds: delivery.imageIds } : {}),
       ...(aliases.length ? { receiptAliases: aliases } : {}),
+      ...(personChat ? { personChat: true } : {}),
     })
     if (!result.success) {
       throw new Error(`Agent.sendMessage returned success=false (status: ${result.status})`)
