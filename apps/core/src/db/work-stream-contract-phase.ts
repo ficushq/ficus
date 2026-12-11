@@ -102,8 +102,13 @@ async function writeWorkStreamContract(path: string, record: WorkStreamContractR
 export async function initializeWorkStreamContract(path: string, record: WorkStreamContractRecord) {
   if (record.phase !== 'reserving') throw new Error('A new schema contract must start at reserving')
   await withPhaseLock(path, async () => {
-    if (await readWorkStreamContract(path)) throw new Error('A durable schema contract record already exists')
-    await writeWorkStreamContract(path, record)
+    const expected = parsePhaseRecord(record)
+    const current = await readWorkStreamContract(path)
+    // No reservation has been published at this phase, so the controller
+    // cannot have closed admission for this operation. Never replace a backend.
+    if (current && JSON.stringify(current) === JSON.stringify(expected)) return
+    if (current) throw new Error('A different durable schema contract record already exists')
+    await writeWorkStreamContract(path, expected)
   })
 }
 

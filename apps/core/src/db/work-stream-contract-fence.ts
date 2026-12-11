@@ -3,13 +3,18 @@ import type postgres from 'postgres'
 export const WORK_STREAM_SCHEMA_CONTRACT = 'work-stream-assignees-v1'
 
 /** The updater reads these identities from the old and new release bindings, never from a confirmation flag. */
-export interface WorkStreamSchemaContract {
+export interface WorkStreamSchemaFence {
   runtimeRole: string
   /** Retired NOLOGIN role that still owns the target and its existing schema. */
   ownerRole: string
   retiredRoles: string[]
   /** Cluster administrators or authentication lookups kept outside the Core runtime. */
   administrativeRoles?: string[]
+}
+
+export interface WorkStreamSchemaContract extends WorkStreamSchemaFence {
+  database: { name: string; oid: number }
+  backend: { pid: number; login: string; nonce: string; startedAt: string }
 }
 
 export function dropsWorkStreamAssignment(sql: string): boolean {
@@ -46,20 +51,53 @@ export async function assertWorkStreamSchemaContractFence(
   )
     throw new Error('Administrative access cannot include an old or new runtime login')
 
-  const [target] = await connection<
-    {
-      open: boolean
-      session_role: string
-      database_owner: string
-      other_connections: boolean
-      prepared_transactions: boolean
-    }[]
-  >`SELECT d.datallowconn AS open, session_user AS session_role, pg_get_userbyid(d.datdba) AS database_owner,
+  // PostgreSQL hides backend details from the effective owner role while it
+  // is different from the session login. Inspect as the reserving login and
+  // restore the original DDL role on the same connection/transaction.
+  const [role] = await connection<{ effective: string; login: string }[]>`
+    SELECT current_user AS effective, session_user AS login`
+  const restoreRole = role && role.effective !== role.login ? role.effective : undefined
+  if (restoreRole) await connection`RESET ROLE`
+  const [target] = await (async () => {
+    try {
+      return await connection<
+        {
+          open: boolean
+          database_oid: string
+          database_name: string
+          backend_pid: number
+          backend_started_at: string
+          application_name: string
+          session_role: string
+          database_owner: string
+          other_connections: boolean
+          prepared_transactions: boolean
+        }[]
+      >`SELECT d.datallowconn AS open, d.oid::text AS database_oid, d.datname AS database_name,
+    pg_backend_pid() AS backend_pid, current_setting('application_name') AS application_name,
+    to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS backend_started_at,
+    session_user AS session_role, pg_get_userbyid(d.datdba) AS database_owner,
     EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid = d.oid AND pid <> pg_backend_pid()
       AND (backend_type IS NULL OR backend_type IN ('client backend', 'walsender'))) AS other_connections,
     EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = d.datname) AS prepared_transactions
-    FROM pg_database d WHERE d.datname = current_database()`
+    FROM pg_database d JOIN pg_stat_activity a ON a.pid = pg_backend_pid()
+    WHERE d.datname = current_database()`
+    } finally {
+      if (restoreRole) await connection.unsafe(`SET ROLE "${restoreRole.replaceAll('"', '""')}"`)
+    }
+  })()
   if (!target) throw new Error('The schema migrator cannot verify the database admission fence')
+  if (
+    !contract.backend ||
+    !contract.database ||
+    target.database_name !== contract.database.name ||
+    target.database_oid !== String(contract.database.oid) ||
+    target.backend_pid !== contract.backend.pid ||
+    target.session_role !== contract.backend.login ||
+    target.backend_started_at !== contract.backend.startedAt ||
+    target.application_name !== `ficus-schema-contract:${contract.backend.nonce}`
+  )
+    throw new Error('The schema contract DDL connection does not match the reserved backend')
   if (target.open) throw new Error('The schema contract database admission is still open')
   if (target.other_connections) throw new Error('The schema contract database still has another connection')
   if (target.prepared_transactions) throw new Error('The schema contract database still has a prepared transaction')

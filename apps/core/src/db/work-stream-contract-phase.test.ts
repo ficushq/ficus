@@ -26,6 +26,10 @@ test('a different artifact or backend cannot acknowledge or replace an in-progre
     const path = join(dir, 'phase.json')
     const initial = fixture()
     await initializeWorkStreamContract(path, initial)
+    await initializeWorkStreamContract(path, initial)
+    await expect(
+      initializeWorkStreamContract(path, { ...initial, database: { ...initial.database, oid: 24 } })
+    ).rejects.toThrow('already exists')
     await expect(
       initializeWorkStreamContract(path, {
         ...fixture(),
@@ -37,6 +41,7 @@ test('a different artifact or backend cannot acknowledge or replace an in-progre
     await expect(
       acknowledgeContractFence(path, { operationId: initial.operationId, nonce: crypto.randomUUID() })
     ).rejects.toThrow('reservation')
+    await expect(initializeWorkStreamContract(path, initial)).rejects.toThrow('already exists')
     const fenced = await acknowledgeContractFence(path, { operationId: initial.operationId, nonce: backend.nonce })
     expect(fenced.phase).toBe('fenced')
     await expect(advanceWorkStreamContract(path, reserved, { phase: 'committing' })).rejects.toThrow('changed')

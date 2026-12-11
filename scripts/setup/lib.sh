@@ -4612,7 +4612,7 @@ install_schema_contract_runtime() { # RELEASE_DIR
 
 begin_host_schema_contract() { # DEST RELEASE_DIR
   local dest=$1 release=$2 migration_dsn runtime_dsn
-  [[ ${EUID} -eq 0 && ${DB_MODE:-} == external && ${HL_ETC} == /etc/ficus ]] ||
+  [[ ${EUID} -eq 0 && ${DB_MODE:-} == external && ${HL_ETC} == /etc/ficus && ${HOST_MIGRATE_LOCK_HELD:-0} -eq 1 ]] ||
     die 'Schema contraction requires the guarded external-database updater; no migration or service stop was attempted'
   [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_DATABASE_NAME:-} && \
     ${FICUS_SCHEMA_CONTRACT_DATABASE_OID:-} =~ ^[1-9][0-9]*$ && -n ${FICUS_SCHEMA_CONTRACT_OWNER_ROLE:-} && \
@@ -4919,7 +4919,11 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   if [[ ${schema_contract} != none || -e ${contract_record} || -L ${contract_record} ]]; then
     artifact_matches_expected_pin "${release_dir}/artifact.json" || die "artifact_activate: the candidate is not pinned to the contracted database"
     [[ ${schema_contract} == work-stream-assignees-v1 ]] || die 'an older release cannot be activated after the schema contract'
-    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then
+    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]] ||
+      jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
+        --slurpfile candidate "${release_dir}/artifact.json" '
+        .phase == "reserving" and .operationId == $operation and
+        .artifact.sha == $candidate[0].commit and .artifact.digest == $candidate[0].digest' <"${contract_record}" >/dev/null; then
       begin_host_schema_contract "${dest}" "${release_dir}"
     elif jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
       --slurpfile candidate "${release_dir}/artifact.json" '
@@ -6221,6 +6225,7 @@ host_migrate_install_traps() {
 # HOST_MIGRATE_LOCK_WAIT seconds (default 900) for another run, then dies.
 host_migrate_lock() {
   local root
+  HOST_MIGRATE_LOCK_HELD=0
   root=$(host_migrate_backup_root)
   if ! _hm_is_root; then
     log_warn "not running as root: the host-migration lock is not taken — this run goes on only while this host needs no host migration, restore or reconcile (those are root-only)"
@@ -6236,6 +6241,7 @@ host_migrate_lock() {
   exec 9>>"${root}/.lock" || die "could not open ${root}/.lock"
   flock -w "${HOST_MIGRATE_LOCK_WAIT:-900}" 9 ||
     die "another toolkit run on this host holds ${root}/.lock (an upgrade, setup or artifact sync) — wait for it to finish and re-run"
+  HOST_MIGRATE_LOCK_HELD=1
 }
 
 # -------------------------------------- canonical host readiness and rollback

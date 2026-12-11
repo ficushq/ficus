@@ -47,7 +47,6 @@ if (directive === '--schema-contract-confirm-active') {
 }
 
 async function initializeContract(operationId: string, sha: string, digest: string) {
-  if (await readWorkStreamContract(contractRecordPath)) return
   const runtimeFile = process.env.FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
   const name = process.env.FICUS_SCHEMA_CONTRACT_DATABASE_NAME
   const oid = Number(process.env.FICUS_SCHEMA_CONTRACT_DATABASE_OID)

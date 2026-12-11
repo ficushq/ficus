@@ -65,13 +65,11 @@ test('the contract rejects an online target and existing old sessions, then surv
     connect_timeout: 2,
     onnotice: () => {},
   })
-  const fence = {
-    schemaContract: {
-      runtimeRole: newRole,
-      ownerRole: oldRole,
-      retiredRoles: [oldRole],
-      administrativeRoles: [new URL(getDirectConnectionString()).username],
-    },
+  const roles = {
+    runtimeRole: newRole,
+    ownerRole: oldRole,
+    retiredRoles: [oldRole],
+    administrativeRoles: [new URL(getDirectConnectionString()).username],
   }
   try {
     await admin.unsafe(`CREATE ROLE "${oldRole}" LOGIN PASSWORD '${password}'`)
@@ -85,6 +83,20 @@ test('the contract rejects an online target and existing old sessions, then surv
       await old.unsafe(
         'CREATE TABLE work_streams (id uuid, assignee_agent_id uuid); CREATE TABLE work_stream_continuations (id uuid, assignee_agent_id uuid)'
       )
+      await connection`RESET ROLE`
+      const nonce = crypto.randomUUID()
+      await connection`SELECT set_config('application_name', ${`ficus-schema-contract:${nonce}`}, false)`
+      const [identity] = await connection<{ oid: string; pid: number; started_at: string }[]>`
+        SELECT d.oid::text AS oid, a.pid, to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS started_at
+        FROM pg_database d JOIN pg_stat_activity a ON a.pid = pg_backend_pid() WHERE d.datname = current_database()`
+      const fence = {
+        schemaContract: {
+          ...roles,
+          database: { name: database, oid: Number(identity!.oid) },
+          backend: { nonce, pid: identity!.pid, login: ddlRole, startedAt: identity!.started_at },
+        },
+      }
+      await connection.unsafe(`SET ROLE "${oldRole}"`)
       const columns = () =>
         connection<
           { count: number }[]
@@ -94,6 +106,14 @@ test('the contract rejects an online target and existing old sessions, then surv
       ).toBe(false)
       await expect(applyMigrations(connection, contract())).rejects.toThrow('requires a verified updater fence')
       await expect(applyMigrations(connection, contract(), fence)).rejects.toThrow('admission is still open')
+      await expect(
+        applyMigrations(connection, contract(), {
+          schemaContract: {
+            ...fence.schemaContract,
+            backend: { ...fence.schemaContract.backend, nonce: crypto.randomUUID() },
+          },
+        })
+      ).rejects.toThrow('reserved backend')
       expect((await columns())[0]?.count).toBe(2)
 
       // The updater stops old admissions and disables the legacy login durably,
@@ -137,7 +157,7 @@ test('the contract rejects an online target and existing old sessions, then surv
           artifact,
           operationId,
           database: { name: database, oid: identity!.oid },
-          fence: fence.schemaContract,
+          fence: roles,
         })
         const completion = runWorkStreamContractMigration(
           connection,
@@ -152,12 +172,16 @@ test('the contract rejects an online target and existing old sessions, then surv
           (schemaContract) => applyMigrations(connection, contract(), { schemaContract })
         )
         // Attach a failure consumer before the first asynchronous checkpoint.
-        void completion.catch(() => undefined)
+        let sessionFailure: unknown
+        void completion.catch((error) => {
+          sessionFailure = error
+        })
         let reserved = await readWorkStreamContract(recordPath)
-        for (let n = 0; n < 20 && reserved?.phase === 'reserving'; n++) {
+        for (let n = 0; n < 20 && reserved?.phase === 'reserving' && !sessionFailure; n++) {
           await Bun.sleep(25)
           reserved = await readWorkStreamContract(recordPath)
         }
+        if (sessionFailure) throw sessionFailure
         expect(reserved?.phase).toBe('reserved')
         const nonce = reserved!.reservedBackend!.nonce
         const [backend] =
@@ -166,10 +190,11 @@ test('the contract rejects an online target and existing old sessions, then surv
         expect((await columns())[0]?.count).toBe(2)
         await acknowledgeContractFence(recordPath, { operationId, nonce, phase: 'fenced' })
         let committed = await readWorkStreamContract(recordPath)
-        for (let n = 0; n < 60 && committed?.phase !== 'committed'; n++) {
+        for (let n = 0; n < 60 && committed?.phase !== 'committed' && !sessionFailure; n++) {
           await Bun.sleep(25)
           committed = await readWorkStreamContract(recordPath)
         }
+        if (sessionFailure) throw sessionFailure
         expect(committed?.phase).toBe('committed')
         const [retainedBackend] =
           await admin`SELECT application_name FROM pg_stat_activity WHERE pid = ${reserved!.reservedBackend!.pid}`

@@ -111,12 +111,12 @@ export async function runWorkStreamContractMigration(
   const nonce = randomUUID()
   await connection`RESET ROLE`
   await connection`SELECT set_config('application_name', ${`ficus-schema-contract:${nonce}`}, false)`
-  const [identity] = await connection<{ oid: number; name: string; pid: number; login: string; started_at: string }[]>`
-    SELECT d.oid::int AS oid, d.datname AS name, pg_backend_pid() AS pid, session_user AS login,
+  const [identity] = await connection<{ oid: string; name: string; pid: number; login: string; started_at: string }[]>`
+    SELECT d.oid::text AS oid, d.datname AS name, pg_backend_pid() AS pid, session_user AS login,
       to_char(a.backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS started_at
     FROM pg_database d JOIN pg_stat_activity a ON a.pid = pg_backend_pid()
     WHERE d.datname = current_database()`
-  if (!identity || identity.name !== initial.database.name || identity.oid !== initial.database.oid)
+  if (!identity || identity.name !== initial.database.name || identity.oid !== String(initial.database.oid))
     throw new Error('The schema contract migrator reserved the wrong database')
   const reserved = await advanceWorkStreamContract(options.recordPath, initial, {
     phase: 'reserved',
@@ -124,11 +124,12 @@ export async function runWorkStreamContractMigration(
   })
   const fenced = await waitForAcknowledgement(options, reserved, 'fenced')
   // An acknowledgement authorizes negotiation only, never the DDL itself.
-  await assertWorkStreamSchemaContractFence(connection, fenced.fence)
+  const fence = { ...fenced.fence, database: fenced.database, backend: reserved.reservedBackend! }
+  await assertWorkStreamSchemaContractFence(connection, fence)
   const committing = await advanceWorkStreamContract(options.recordPath, fenced, { phase: 'committing' })
   await connection.unsafe(`SET ROLE "${committing.fence.ownerRole.replaceAll('"', '""')}"`)
   try {
-    await migrate(committing.fence)
+    await migrate(fence)
   } finally {
     await connection`RESET ROLE`
   }
