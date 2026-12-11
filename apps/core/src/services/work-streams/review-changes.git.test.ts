@@ -312,6 +312,29 @@ describe('a squad runtime that returns stderr with stdout (vm, k8s)', () => {
     expect(JSON.stringify(result)).not.toContain('hint:')
   })
 
+  test('a warning git prints while diffing never empties the file list or the patches', async () => {
+    // With a rename limit below the candidates, every diff read prints "exhaustive rename detection
+    // was skipped" on stderr; the repository's config is the agent's, and a large diff hits it too.
+    // Exact renames skip the limit, so this one changes a line too; the added files are candidates.
+    await git('config', 'diff.renameLimit', '1')
+    await rm(join(repo, 'old-name.txt'))
+    await write('new-name.txt', 'same content\nacross a rename\nthat git detects\nplus a line\n')
+    await write('other.txt', 'another\nnew file\n')
+    await write('keep.txt', 'one\nTWO\nthree\n')
+    await write('new.txt', 'hello\n')
+    await write('bin.dat', new Uint8Array([0, 1, 2, 0]))
+    const head = await commit('work')
+    const plain = await compute()
+    const boxed = await compute({}, {}, boxShapedGitExec)
+    expect(boxed).toMatchObject({ status: 'ready', headCommit: head, baseCommit: setupCommit })
+    expect(boxed.summary!.files.length).toBeGreaterThanOrEqual(5)
+    expect(boxed.summary!.filesOmitted).toBe(0)
+    expect(boxed.summary).toEqual(plain.summary!)
+    expect(boxed.patches).toEqual(plain.patches!)
+    expect(Object.keys(boxed.patches!).length).toBeGreaterThan(0)
+    expect(JSON.stringify(boxed)).not.toContain('warning:')
+  })
+
   test('a warning git prints beside a commit never hides it, and two commits are not one', async () => {
     await write('new.txt', 'hello\n')
     const head = await commit('work')

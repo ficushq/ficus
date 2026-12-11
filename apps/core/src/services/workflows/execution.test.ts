@@ -1125,7 +1125,7 @@ describe('a delivery pull request pushed under another branch name', () => {
     expect((await getFlow(id))!.state.attempts[0]!.headCommit).toBe(head)
   })
 
-  test('an agent result recorded without a head logs a warning that says why', async () => {
+  test('an agent result recorded without a head logs a warning that says why, and expected skips do not', async () => {
     const warn = spyOn(console, 'warn').mockImplementation(() => {})
     try {
       const id = await create('active')
@@ -1145,15 +1145,25 @@ describe('a delivery pull request pushed under another branch name', () => {
       const requestId = randomUUID()
       await advanceFlow(id, command, requestId, agent)
       expect((await getFlow(id))!.state.attempts[0]!.headCommit).toBeUndefined()
-      // A retry of the same request is answered from its receipt, also without a head.
+      // A retry of the same request is answered from its receipt, also without a head, and that is
+      // expected: it is not warned about.
       await advanceFlow(id, command, requestId, agent)
+      // So is a stale version, which is refused before anything is recorded.
+      await advanceFlow(id, command, randomUUID(), agent).catch(() => undefined)
       const warnings = warn.mock.calls.map((call) => call.join(' ')).filter((line) => line.includes(id))
       expect(warnings).toEqual([
         expect.stringContaining(
           `Recording no head for attempt 1 of work stream ${id} (agent ${agent.agentId}): git printed no commit for branch work/gone in ${repo}`
         ),
-        expect.stringContaining(`: request ${requestId} was already answered`),
       ])
+      // A stream with no repository has no head to record, and is not warned about either.
+      const plain = await create('active')
+      const plainRun = (await getFlow(plain))!
+      await advanceFlow(plain, { ...command, expectedVersion: plainRun.version }, randomUUID(), {
+        ...agent,
+        agentId: plainRun.attemptAgents['1']!,
+      })
+      expect(warn.mock.calls.map((call) => call.join(' ')).filter((line) => line.includes(plain))).toEqual([])
       // A person's result is not an agent's submission, so nothing is skipped and nothing is logged.
       const person = await create('active')
       warn.mockClear()

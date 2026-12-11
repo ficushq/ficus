@@ -121,6 +121,52 @@ describe('the head a result is submitted at', () => {
     }
   })
 
+  test('a runtime that fails the read is named with its error, never as a missing commit alone', async () => {
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: '/w',
+      exec: async () => {
+        throw new Error(
+          'Command failed with exit code 255: fatal: could not reach\n https://x-access-token:secret-value@github.com/o/r and ghp_abcdefghijklmnopqrstuvwxyz0123'
+        )
+      },
+    })
+    try {
+      const read = await readSubmittedHead(id, stream)
+      expect(read).toEqual({
+        skipped:
+          'git printed no commit for branch work/s in /w/repo (the read failed: Command failed with exit code 255: fatal: could not reach https://<redacted>@github.com/o/r and <redacted>)',
+      })
+      expect(JSON.stringify(read)).not.toContain('secret-value')
+      expect(JSON.stringify(read)).not.toContain('ghp_')
+      // Exit 1 with nothing printed is git's answer for a missing ref (the docker runtime adds no colon).
+      runtime.mockResolvedValue({
+        workspace: '/w',
+        exec: async () => {
+          throw new Error('Command failed with exit code 1')
+        },
+      })
+      expect(await readSubmittedHead(id, stream)).toEqual({
+        skipped: 'git printed no commit for branch work/s in /w/repo (the ref does not exist)',
+      })
+    } finally {
+      runtime.mockRestore()
+    }
+  })
+
+  test('a read that answers with no commit, and no error, says git printed none', async () => {
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      workspace: '/w',
+      exec: async () => 'warning: something else entirely\n',
+    })
+    try {
+      expect(await readSubmittedHead(id, stream)).toEqual({
+        skipped: 'git printed no commit for branch work/s in /w/repo',
+      })
+    } finally {
+      runtime.mockRestore()
+    }
+  })
+
   test('reads the real head from a runtime that returns stderr with stdout (vm, k8s)', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'ficus-submitted-head-')))
     const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
@@ -140,7 +186,7 @@ describe('the head a result is submitted at', () => {
       // A branch that is gone and no worktree: nothing to read, and the reason names where it looked.
       const gone = { ...stream, metadata: { git: { repository: repo, branch: 'work/gone' } } }
       expect(await readSubmittedHead(id, gone)).toEqual({
-        skipped: `git printed no commit for branch work/gone in ${repo}`,
+        skipped: `git printed no commit for branch work/gone in ${repo} (the ref does not exist)`,
       })
     } finally {
       runtime.mockRestore()
@@ -153,6 +199,7 @@ describe('the head a result is submitted at', () => {
     try {
       expect(await readSubmittedHead(id, { ...stream, metadata: {} })).toEqual({
         skipped: 'the stream has no git target (no repository and branch, and no worktree)',
+        expected: true,
       })
       expect(runtime).not.toHaveBeenCalled()
     } finally {
