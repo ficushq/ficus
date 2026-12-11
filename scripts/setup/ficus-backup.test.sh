@@ -459,5 +459,121 @@ bb_backup "${SCRATCH}/bb-absent-work" || bb_rc=$?
 expect_eq 'managed BigBrain: hosts without an installed record are unchanged' \
   "${bb_rc}:$([[ -e ${BB}/calls ]] && echo called || echo untouched)" '0:untouched'
 
+# The artifact upgrade must replace a legacy, installed backup script before
+# retiring its common-environment login. Preserve the target and backup.env.
+CONTRACT_ETC="${SCRATCH}/host-root/etc/ficus"
+CONTRACT_RUNTIME="${CONTRACT_ETC}/core-schema-contract-runtime.env"
+LEGACY_SCRIPT="${SCRATCH}/legacy-installed-backup.sh"
+mkdir -p "${CONTRACT_ETC}"
+cat >"${LEGACY_SCRIPT}" <<EOF
+#!/usr/bin/env bash
+DEST='${DEST}'
+HOME_DIR='${HOME_DIR}'
+DB_MODE='external'
+DB_CONTAINER=''
+S3_ENDPOINT='https://s3.invalid.example'
+S3_REGION='test-region'
+S3_BUCKET='test-bucket'
+S3_PREFIX='tenants/test'
+BACKUP_ENV_FILE='${BACKUP_ENV_FILE}'
+pg_dump -Fc "\$(sed -n 's/^DATABASE_URL=//p' "\${DEST}/.env")"
+EOF
+chmod 755 "${LEGACY_SCRIPT}"
+printf '{"phase":"active"}\n' >"${CONTRACT_ETC}/core-schema-contract.json"
+printf 'DATABASE_DIRECT_URL=postgresql://new-role:protected%%40pw@127.0.0.1:5432/test?sslmode=require\nDATABASE_URL=postgresql://wrong-role:wrong@127.0.0.1:6432/test\n' >"${CONTRACT_RUNTIME}"
+chmod 600 "${CONTRACT_RUNTIME}"
+# The regular shell suite can run without root. Simulate only the ownership
+# result of fixtures we create, not their real permissions or file types.
+stat() {
+  if [[ ${EUID} -ne 0 && $* == '-c %u -- '* && ($4 == "${CONTRACT_RUNTIME}" || $4 == "${LEGACY_SCRIPT}") ]]; then
+    printf '0\n'
+  else
+    command stat "$@"
+  fi
+}
+export CONTRACT_RUNTIME LEGACY_SCRIPT
+export -f stat
+refresh_rc=0
+(
+  export FICUS_HOST_ROOT="${SCRATCH}/host-root" BACKUP_SCRIPT_PATH="${LEGACY_SCRIPT}"
+  # shellcheck source=lib.sh
+  source "${SCRIPT_DIR}/lib.sh"
+  host_layout_resolve fresh
+  refresh_schema_contract_backup "${SCRIPT_DIR}/ficus-backup.sh.tmpl" true
+) >"${SCRATCH}/refresh.log" 2>&1 || refresh_rc=$?
+expect_eq 'guarded upgrade refreshes the installed legacy backup' "${refresh_rc}" 0
+expect_eq 'refresh preserves the existing S3 prefix and backup config' "$(grep -E '^(S3_PREFIX|BACKUP_ENV_FILE)=' "${LEGACY_SCRIPT}")" \
+  "$(printf "S3_PREFIX='tenants/test'\nBACKUP_ENV_FILE='%s'\n" "${BACKUP_ENV_FILE}")"
+
+# Real script, no upload. The dump stand-in checks both the selected DB
+# endpoint and that the protected password does not appear in its argv.
+pg_dump() {
+  [[ $* != *protected* ]] || return 41
+  case ${EXPECT_DUMP_SOURCE} in
+    legacy) [[ $* == *'postgres:pw@127.0.0.1:5432/ficus'* ]] || return 42 ;;
+    guarded) [[ ${PGPASSWORD:-} == 'protected@pw' && $* == *'new-role@127.0.0.1:5432/test?sslmode=require'* ]] || return 43 ;;
+    *) return 44 ;;
+  esac
+  printf 'backup from %s\n' "${EXPECT_DUMP_SOURCE}"
+}
+export -f pg_dump
+backup_source_test() { # LABEL SCRIPT EXPECTED_SOURCE EXPECTED_STATUS [extra env]
+  local label=$1 script=$2 src=$3 expected=$4 rc=0
+  shift 4
+  env FICUS_BACKUP_DRY_RUN=1 FICUS_BACKUP_WORKDIR="${SCRATCH}/${label}-work" \
+    EXPECT_DUMP_SOURCE="${src}" "$@" "${script}" >"${SCRATCH}/${label}.log" 2>&1 || rc=$?
+  expect_eq "${label} backup status" "${rc}" "${expected}"
+  if [[ ${rc} != "${expected}" ]]; then cat "${SCRATCH}/${label}.log" >&2; fi
+}
+backup_source_test upgraded-nightly "${LEGACY_SCRIPT}" guarded 0
+backup_source_test upgraded-termination "${LEGACY_SCRIPT}" guarded 0 FICUS_BACKUP_REQUIRE_COMPLETE=1
+FRESH_SCRIPT="${SCRATCH}/fresh-external-backup.sh"
+render_for_layout fresh external '' "${FRESH_SCRIPT}"
+cp "${DEST}/.env" "${SCRATCH}/common-env"
+sed -i '/^DATABASE_URL=/d' "${DEST}/.env"
+backup_source_test fresh-nightly "${FRESH_SCRIPT}" guarded 0
+backup_source_test fresh-termination "${FRESH_SCRIPT}" guarded 0 FICUS_BACKUP_REQUIRE_COMPLETE=1
+cp "${SCRATCH}/common-env" "${DEST}/.env"
+chmod 640 "${CONTRACT_RUNTIME}"
+backup_source_test exposed "${FRESH_SCRIPT}" guarded 1
+rm -f "${CONTRACT_RUNTIME}"
+backup_source_test missing "${FRESH_SCRIPT}" guarded 1
+rm -f "${CONTRACT_ETC}/core-schema-contract.json"
+backup_source_test unmarked "${FRESH_SCRIPT}" legacy 0
+unset -f pg_dump
+
+# The Core fence fixture supplies two isolated PostgreSQL databases after the
+# old role is retired. Exercise the actual dump, envelope and restore tools.
+if [[ -n ${FICUS_TEST_BACKUP_SOURCE_DSN:-} && -n ${FICUS_TEST_BACKUP_RESTORE_DSN:-} ]]; then
+  printf '{"phase":"active"}\n' >"${CONTRACT_ETC}/core-schema-contract.json"
+  (umask 077; printf 'DATABASE_DIRECT_URL=%s\n' "${FICUS_TEST_BACKUP_SOURCE_DSN}" >"${CONTRACT_RUNTIME}")
+  printf '%s\n' "${PASSPHRASE}" >"${SCRATCH}/recovery-pass"
+  chmod 600 "${SCRATCH}/recovery-pass"
+  for host in upgraded fresh; do
+    if [[ ${host} == upgraded ]]; then
+      script=${LEGACY_SCRIPT}
+    else
+      script=${FRESH_SCRIPT}
+      sed -i '/^DATABASE_URL=/d' "${DEST}/.env"
+    fi
+    for termination in 0 1; do
+      label="real-${host}-${termination}"
+      backup_source_test "${label}" "${script}" unused 0 FICUS_BACKUP_REQUIRE_COMPLETE="${termination}"
+      out="${SCRATCH}/${label}-restore"
+      mkdir -p "${out}"
+      (
+        # shellcheck source=lib.sh
+        source "${SCRIPT_DIR}/lib.sh"
+        restore_unpack_archive "${SCRATCH}/${label}-work/${TODAY}.tar.gz.enc" "${SCRATCH}/recovery-pass" "${out}"
+      )
+      pg_restore --exit-on-error --clean --if-exists --no-owner --dbname="${FICUS_TEST_BACKUP_RESTORE_DSN}" "${out}/db.dump"
+      expect_eq "${label} restored row" "$(psql -XAtq --dbname="${FICUS_TEST_BACKUP_RESTORE_DSN}" -c 'SELECT marker FROM backup_contract_fixture')" 'guarded backup data'
+      expect_eq "${label} has no protected environment file in the envelope" "$(find "${out}" -maxdepth 1 -type f | wc -l | tr -d ' ')" 2
+    done
+  done
+  printf 'Verified guarded backup recovery in PostgreSQL.\n'
+fi
+unset -f stat
+
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
 [[ ${FAIL} -eq 0 ]]

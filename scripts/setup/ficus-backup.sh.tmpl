@@ -78,6 +78,34 @@ _s3_curl_user_config() { # ACCESS SECRET
   printf 'user = "%s:%s"\n' "${a}" "${s}"
 }
 
+# A protected direct URI is data, never sourced. Keep its password out of
+# pg_dump arguments and diagnostic text, preserving the TLS query options.
+dump_contracted_database() {
+  local file='@CONTRACT_ETC_DIR@/core-schema-contract-runtime.env' mode owner line uri user password endpoint key
+  [[ -f ${file} && ! -L ${file} ]] || die 'Protected runtime credentials are not available for the backup'
+  mode=$(stat -c '%a' -- "${file}") || die 'Could not verify protected backup credential permissions'
+  owner=$(stat -c '%u' -- "${file}") || die 'Could not verify protected backup credential ownership'
+  [[ ${owner} == 0 && ${mode} =~ ^[0-7]{3,4}$ && $((8#${mode} & 077)) -eq 0 ]] ||
+    die 'The protected backup credential file is not root-owned and private'
+  line=$(grep -E '^DATABASE_DIRECT_URL=' "${file}") || die 'Protected direct database credentials are missing'
+  uri=${line#DATABASE_DIRECT_URL=}
+  local uri_pattern='^postgres(ql)?://([a-zA-Z0-9_.%-]+):([^@]+)@([^[:space:]@?#]+/[^[:space:]@?#]+)(\?([^[:space:]#]+))?$'
+  [[ ${uri} =~ ${uri_pattern} ]] || die 'The protected direct database URI is invalid'
+  user=${BASH_REMATCH[2]} password=${BASH_REMATCH[3]} endpoint=${BASH_REMATCH[4]}${BASH_REMATCH[5]}
+  local query=${BASH_REMATCH[6]}
+  local -a options
+  IFS='&' read -r -a options <<<"${query}"
+  for key in "${options[@]}"; do
+    key=${key%%=*}
+    [[ ${key} =~ ^[a-z_]+$ && ${key} != *password* ]] || die 'The protected database URI has an unsupported option'
+  done
+  local password_pattern='^([a-zA-Z0-9_.~!$&'"'"'()*+,;=:-]|%[0-9a-fA-F]{2})+$'
+  [[ ${password} =~ ${password_pattern} && ${password} != *%00* ]] || die 'The protected database password encoding is invalid'
+  password=$(printf '%bx' "${password//%/\\x}")
+  PGPASSWORD=${password%x} pg_dump -w -Fc "postgresql://${user}@${endpoint}" >"${DUMP_FILE}" ||
+    die 'pg_dump against the protected direct database failed'
+}
+
 WORKDIR=${FICUS_BACKUP_WORKDIR:-}
 if [[ -z ${WORKDIR} ]]; then
   WORKDIR=$(mktemp -d -t ficus-backup.XXXXXX)
@@ -182,20 +210,22 @@ else
   # A pooled host (database.pool.enabled) also carries DATABASE_DIRECT_URL;
   # pg_dump must reach the cluster directly, never through the loopback
   # transaction pooler. Unpooled hosts have only DATABASE_URL, as before.
-  db_env="${DEST}/.env"
-  if [[ -e /etc/ficus/core-schema-contract.json ]]; then
-    db_env=/etc/ficus/core-schema-contract-runtime.env
-    [[ -f ${db_env} && ! -L ${db_env} ]] || die 'Schema contract runtime credentials are not available for the backup'
-  fi
-  if dsn_line=$(grep -E '^DATABASE_DIRECT_URL=' "${db_env}" | tail -n 1) && [[ -n ${dsn_line#DATABASE_DIRECT_URL=} ]]; then
-    dsn=${dsn_line#DATABASE_DIRECT_URL=}
+  contract_record='@CONTRACT_ETC_DIR@/core-schema-contract.json'
+  contract_runtime='@CONTRACT_ETC_DIR@/core-schema-contract-runtime.env'
+  if [[ -e ${contract_record} || -L ${contract_record} || -e ${contract_runtime} || -L ${contract_runtime} ]]; then
+    [[ -f ${contract_record} && ! -L ${contract_record} ]] || die 'The guarded database record is missing or invalid'
+    dump_contracted_database
   else
-    dsn_line=$(grep -E '^DATABASE_URL=' "${db_env}" | tail -n 1) ||
-      die "DATABASE_URL not found in the configured database environment (database.mode=external)"
-    dsn=${dsn_line#DATABASE_URL=}
+    if dsn_line=$(grep -E '^DATABASE_DIRECT_URL=' "${DEST}/.env" | tail -n 1) && [[ -n ${dsn_line#DATABASE_DIRECT_URL=} ]]; then
+      dsn=${dsn_line#DATABASE_DIRECT_URL=}
+    else
+      dsn_line=$(grep -E '^DATABASE_URL=' "${DEST}/.env" | tail -n 1) ||
+        die "DATABASE_URL not found in the configured database environment (database.mode=external)"
+      dsn=${dsn_line#DATABASE_URL=}
+    fi
+    [[ -n ${dsn} ]] || die "DATABASE_URL in ${DEST}/.env is empty"
+    pg_dump -Fc "${dsn}" >"${DUMP_FILE}" || die "pg_dump against the external DSN failed"
   fi
-  [[ -n ${dsn} ]] || die "DATABASE_URL in ${DEST}/.env is empty"
-  pg_dump -Fc "${dsn}" >"${DUMP_FILE}" || die "pg_dump against the external DSN failed"
 fi
 [[ -s ${DUMP_FILE} ]] || die "pg_dump produced an empty file"
 

@@ -139,12 +139,12 @@ if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
   if [[ -n ${CONTRACT_STATUS} ]]; then
     [[ -z ${CONTRACT_ACK_OP} ]] || die 'choose either schema contract status or acknowledgement'
     if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then printf 'null\n'; exit 0; fi
-    [[ -f ${contract_record} && ! -L ${contract_record} ]] || die 'invalid schema contract record'
+    schema_contract_record_is_protected "${contract_record}" || die 'the schema contract record is not root-owned and protected'
     jq -ce . <"${contract_record}"
     exit 0
   fi
   [[ ${CONTRACT_ACK_PHASE} == fenced || ${CONTRACT_ACK_PHASE} == reopened ]] || die 'expected fenced or reopened'
-  [[ -f ${contract_record} && ! -L ${contract_record} ]] || die 'no schema contract reservation exists'
+  schema_contract_record_is_protected "${contract_record}" || die 'no protected schema contract reservation exists'
   [[ -n ${CONFIG} ]] || CONFIG=${HL_CFG}
   [[ -f ${CONFIG} ]] || die 'the configured install root is required for schema contract acknowledgement'
   ensure_yq
@@ -473,6 +473,8 @@ artifact_upgrade() {
   ARTIFACT_PREFLIP_HOOK=host_migrate_for
   # shellcheck disable=SC2034 # read by lib.sh's artifact_activate
   ARTIFACT_ROLLBACK_HOOK=host_layout_rollback_hook
+  # shellcheck disable=SC2034 # read by lib.sh's artifact_activate
+  GUARDED_BACKUP_REQUIRED=$(cfg_bool '.backup.enabled' false)
   artifact_activate "${SRC_DEST}" "${release_dir}" "${CORE_PORT}"
   # The migrated files are what the serving release reads now. SRC_DEST is the
   # install root the activation ended on (a host layout move relocated it).

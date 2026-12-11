@@ -16,6 +16,7 @@ import { createPostgresConnection, getDirectConnectionString } from './connectio
 
 const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 18)
 const database = `schema_contract_${suffix}`
+const recoveryDatabase = `schema_recovery_${suffix}`
 const oldRole = `schema_old_${suffix}`
 const ddlRole = `schema_ddl_${suffix}`
 const newRole = `schema_new_${suffix}`
@@ -48,7 +49,7 @@ const contract = (statements = sql): MigrationMeta => ({
 })
 
 test('the contract rejects an online target and existing old sessions, then survives interruption and excludes old reconnects', async () => {
-  const password = crypto.randomUUID()
+  const password = `${crypto.randomUUID()}@backup`
   const admin = createPostgresConnection(url('postgres'), { max: 1, connect_timeout: 2, onnotice: () => {} })
   const target = createPostgresConnection(url(database, ddlRole, password), {
     max: 1,
@@ -76,7 +77,7 @@ test('the contract rejects an online target and existing old sessions, then surv
     await admin.unsafe(`CREATE ROLE "${newRole}" LOGIN PASSWORD '${password}'`)
     await admin.unsafe(`CREATE ROLE "${ddlRole}" LOGIN PASSWORD '${password}'`)
     await admin.unsafe(`GRANT "${oldRole}" TO "${ddlRole}", "${newRole}"`)
-    await admin.unsafe(`CREATE DATABASE "${database}" OWNER "${oldRole}"`)
+    await admin.unsafe(`CREATE DATABASE "${database}" OWNER "${oldRole}" TEMPLATE template0`)
     const connection = await target.reserve()
     await connection.unsafe(`SET ROLE "${oldRole}"`)
     try {
@@ -216,14 +217,33 @@ test('the contract rejects an online target and existing old sessions, then surv
     const rollback = connectOnce(url(database, oldRole, password))
     expect(rollback.exitCode).not.toBe(0)
     expect(rollback.stderr.toString()).toContain('not permitted to log in')
+
+    const backupPasswordUrl = url(database, newRole, password)
+    await replacement.unsafe(`CREATE TABLE backup_contract_fixture (marker text);
+      INSERT INTO backup_contract_fixture VALUES ('guarded backup data')`)
+    await admin.unsafe(`CREATE DATABASE "${recoveryDatabase}" TEMPLATE template0`)
+    const backups = Bun.spawnSync(['bash', join(import.meta.dir, '../../../../scripts/setup/ficus-backup.test.sh')], {
+      env: {
+        ...process.env,
+        FICUS_TEST_BACKUP_SOURCE_DSN: backupPasswordUrl,
+        FICUS_TEST_BACKUP_RESTORE_DSN: url(recoveryDatabase),
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      timeout: 20_000,
+    })
+    if (backups.exitCode !== 0)
+      throw new Error(`The disposable backup round-trip failed.\n${backups.stderr.toString()}`)
+    expect(backups.stdout.toString()).toContain('Verified guarded backup recovery in PostgreSQL.')
   } finally {
     await old.end({ timeout: 1 })
     await replacement.end({ timeout: 1 })
     await target.end({ timeout: 1 })
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${recoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${oldRole}"`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${newRole}"`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${ddlRole}"`)
     await admin.end({ timeout: 1 })
   }
-})
+}, 30_000)

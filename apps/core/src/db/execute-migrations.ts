@@ -1,11 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import {
-  acknowledgeContractFence,
-  advanceWorkStreamContract,
   adoptWorkStreamContractArtifact,
   initializeWorkStreamContract,
   readWorkStreamContract,
   WORK_STREAM_SCHEMA_CONTRACT,
+  WORK_STREAM_CONTRACT_RECORD_PATH,
 } from './work-stream-contract-phase'
 import {
   assertArtifactSupportsWorkStreamContract,
@@ -19,33 +18,8 @@ import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
 
-const contractRecordPath = '/etc/ficus/core-schema-contract.json'
-const [directive, operation, nonce, stage] = process.argv.slice(2)
-if (directive === '--schema-contract-status') {
-  console.log(JSON.stringify(await readWorkStreamContract(contractRecordPath)))
-  process.exit(0)
-}
-if (directive === '--schema-contract-ack') {
-  if (!operation || !nonce || (stage !== 'fenced' && stage !== 'reopened') || process.argv.length !== 6)
-    throw new Error('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
-  await acknowledgeContractFence(contractRecordPath, { operationId: operation, nonce, phase: stage })
-  process.exit(0)
-}
-
-if (directive === '--schema-contract-confirm-active') {
-  const current = await readWorkStreamContract(contractRecordPath)
-  if (
-    !current ||
-    current.operationId !== operation ||
-    current.artifact.sha !== process.env.FICUS_EXPECTED_ARTIFACT_SHA ||
-    current.artifact.digest !== process.env.FICUS_EXPECTED_ARTIFACT_DIGEST ||
-    !['reopened', 'active'].includes(current.phase)
-  )
-    throw new Error('The serving release does not match the reopened schema contract')
-  if (current.phase === 'reopened') await advanceWorkStreamContract(contractRecordPath, current, { phase: 'active' })
-  process.exit(0)
-}
-
+const contractRecordPath = WORK_STREAM_CONTRACT_RECORD_PATH
+const directive = process.argv[2]
 async function initializeContract(operationId: string, sha: string, digest: string) {
   const runtimeFile = process.env.FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
   const name = process.env.FICUS_SCHEMA_CONTRACT_DATABASE_NAME

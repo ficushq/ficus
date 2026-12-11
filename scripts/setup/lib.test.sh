@@ -101,6 +101,13 @@ if command -v jq >/dev/null 2>&1; then
   jq -n --arg sha "${CONTRACT_SHA}" --arg digest "${CONTRACT_DIGEST}" \
     '{schemaVersion:1,contract:"work-stream-assignees-v1",phase:"committing",artifact:{sha:$sha,digest:$digest}}' >"${CONTRACT_TMP}/phase.json"
   chmod 0600 "${CONTRACT_TMP}/phase.json"
+  cp "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}/writable.json"
+  chmod 0660 "${CONTRACT_TMP}/writable.json"
+  if schema_contract_record_is_protected "${CONTRACT_TMP}/writable.json"; then STATUS_RC=0; else STATUS_RC=$?; fi
+  expect_eq 'schema readback refuses a group-writable phase record' "${STATUS_RC}" '1'
+  ln -s "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}/linked.json"
+  if schema_contract_record_is_protected "${CONTRACT_TMP}/linked.json"; then STATUS_RC=0; else STATUS_RC=$?; fi
+  expect_eq 'schema readback refuses a symlinked phase record' "${STATUS_RC}" '1'
   START_RC=0
   bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
   expect_eq 'persistent restart guard refuses an outcome still being committed' "${START_RC}" '1'
@@ -6584,7 +6591,8 @@ unset HAVE_SAVED
 # of the file and run with the same globals phase_backup sees; both must
 # produce the same bytes, for both database modes. (One line was added to the
 # golden since: the template's literal container database name became the
-# @DB_NAME@ token, which layout 1 fills with that same name.)
+# @DB_NAME@ token, which layout 1 fills with that same name. The protected
+# credential location is a new substitution for both renders.)
 RBS_TMP=$(mktemp -d)
 _legacy_render_backup_script() {
   sed -e "s|@DEST@|${SRC_DEST}|g" \
@@ -6596,6 +6604,7 @@ _legacy_render_backup_script() {
     -e "s|@S3_BUCKET@|${BACKUP_S3_BUCKET}|g" \
     -e "s|@S3_PREFIX@|${BACKUP_S3_PREFIX}|g" \
     -e "s|@BACKUP_ENV_FILE@|${BACKUP_ENV_TARGET_LEGACY}|g" \
+    -e "s|@CONTRACT_ETC_DIR@|/etc/ficus|g" \
     -e "s|@DB_NAME@|${HL_NEW_DB_NAME}|g" \
     "${SCRIPT_DIR}/ficus-backup.sh.tmpl"
 }

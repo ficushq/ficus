@@ -5,6 +5,7 @@ import { z } from 'zod'
 
 import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
 export { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
+export const WORK_STREAM_CONTRACT_RECORD_PATH = '/etc/ficus/core-schema-contract.json'
 const phases = ['reserving', 'reserved', 'fenced', 'committing', 'committed', 'reopened', 'active'] as const
 const backendSchema = z.strictObject({
   pid: z.number().int().positive(),
@@ -45,7 +46,8 @@ export async function readWorkStreamContract(path: string): Promise<WorkStreamCo
   let bytes: string
   try {
     const info = await lstat(path)
-    if (!info.isFile() || info.mode & 0o022) throw new Error('The schema contract record is not a protected file')
+    if (!info.isFile() || info.mode & 0o022 || (path === WORK_STREAM_CONTRACT_RECORD_PATH && info.uid !== 0))
+      throw new Error('The schema contract record is not a protected file')
     bytes = await readFile(path, 'utf8')
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null

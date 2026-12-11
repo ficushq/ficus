@@ -80,6 +80,24 @@ describeSubprocess('migrate bundle build contract', () => {
 
       expect(runExitCode, `expected a non-zero exit; combined output:\n${runOutput}`).not.toBe(0)
       expect(runOutput).toContain('no explicit DATABASE_URL override was supplied')
+
+      const ack = Bun.spawnSync(['bun', outfile, '--schema-contract-ack'], {
+        cwd: outDir,
+        env,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      expect(ack.exitCode).not.toBe(0)
+      expect(ack.stderr.toString()).toContain('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
+      expect(ack.stderr.toString()).not.toContain('Migration refused')
+      const guarded = Bun.spawnSync(['bun', outfile, '--schema-contract-adopt-artifact'], {
+        cwd: outDir,
+        env,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      expect(guarded.exitCode).not.toBe(0)
+      expect(guarded.stderr.toString()).toContain('no explicit DATABASE_URL override was supplied')
     } finally {
       rmSync(outDir, { recursive: true, force: true })
     }

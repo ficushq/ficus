@@ -2,6 +2,19 @@ import { MONOREPO_ROOT } from '../lib/paths'
 import { loadRootEnvForStandaloneScript, resolveRootEnvDatabaseUrl } from './load-root-env'
 import { runGuardedMigration } from './run-migrations-guard'
 
+// These controls only read and transition the host record. They never import
+// the migrator, load an automatic database URL or require a DDL override.
+const directive = process.argv[2]
+if (
+  directive === '--schema-contract-status' ||
+  directive === '--schema-contract-ack' ||
+  directive === '--schema-contract-confirm-active'
+) {
+  const { runWorkStreamContractControl } = await import('./work-stream-contract-control')
+  await runWorkStreamContractControl(process.argv.slice(2))
+  process.exit(0)
+}
+
 // Capture invocation intent before the root environment can supply defaults.
 const explicitDatabaseUrl = process.env.DATABASE_URL
 const rootDatabaseUrl = resolveRootEnvDatabaseUrl(MONOREPO_ROOT)

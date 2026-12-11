@@ -745,6 +745,16 @@ opening a connection or stopping a service. The status read is JSON, or `null`
 for an untouched host. The protected database credentials are separate files,
 not command-line values or entries in the common `.env`.
 
+On guarded hosts, scheduled backups and the strict backup before termination
+run the same installed script. The updater refreshes an existing script
+before retiring the old login and keeps its storage destination and backup
+passphrase. Fresh setup installs the refreshed template directly. The script
+reads the root-only `DATABASE_DIRECT_URL` in the guarded runtime file without
+sourcing it, does not put the protected password on the command line, and
+never falls back to the old shared environment on a guarded host. That
+protected runtime file is not included in the encrypted backup envelope.
+Unmarked hosts continue to use their existing database environment.
+
 The phase record and systemd start guard live outside release trees and are
 not reversed by the host backup rollback hook. Do not remove them to restart an
 older artifact. Status and acknowledgements are controller primitives, not a

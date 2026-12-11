@@ -3112,6 +3112,7 @@ render_backup_script_content() { # TEMPLATE DEST HOME_DIR DB_MODE DB_CONTAINER S
     -e "s|@S3_BUCKET@|${8}|g" \
     -e "s|@S3_PREFIX@|${9}|g" \
     -e "s|@BACKUP_ENV_FILE@|${10}|g" \
+    -e "s|@CONTRACT_ETC_DIR@|${FICUS_HOST_ROOT:-}/etc/ficus|g" \
     "$1"
 }
 
@@ -3151,6 +3152,39 @@ backup_script_read_values() { # SCRIPT
     _val="LIVE_${_tok}"
     [[ ${!_val} != *[\|\&\\]* ]] || die "${script}'s ${_tok} contains '|', '&' or '\\' — refusing to re-render it"
   done
+}
+
+# Keep the installed backup entry point and credentials. Only re-render the
+# known toolkit script, atomically, before any existing database login retires.
+refresh_schema_contract_backup() { # TEMPLATE EXPECT_INSTALLED
+  local template=$1 required=$2 script=${BACKUP_SCRIPT_PATH} mode owner rendered staged backup_target
+  local LIVE_SCRIPT LIVE_DEST LIVE_HOME_DIR LIVE_DB_MODE LIVE_DB_CONTAINER LIVE_S3_ENDPOINT
+  local LIVE_S3_REGION LIVE_S3_BUCKET LIVE_S3_PREFIX LIVE_BACKUP_ENV_FILE
+  if [[ ! -e ${script} && ! -L ${script} ]]; then
+    [[ ${required} != true ]] || die 'The enabled backup script is missing; database contraction was not attempted'
+    return 0
+  fi
+  [[ -f ${script} && ! -L ${script} && -x ${script} ]] || die 'The installed backup entry point is not a regular executable file'
+  mode=$(stat -c '%a' -- "${script}") || die 'Cannot verify the installed backup permissions'
+  owner=$(stat -c '%u' -- "${script}") || die 'Cannot verify the installed backup owner'
+  [[ ${owner} == 0 && ${mode} =~ ^[0-7]{3,4}$ && $((8#${mode} & 022)) -eq 0 ]] ||
+    die 'The installed backup entry point is not root-owned and protected'
+  backup_script_read_values "${script}"
+  [[ ${LIVE_DB_MODE} == external ]] || die 'The installed backup is not configured for the external database'
+  for backup_target in "${LIVE_S3_ENDPOINT}" "${LIVE_S3_REGION}" "${LIVE_S3_BUCKET}"; do
+    [[ -n ${backup_target} && ${backup_target} != *[\|\&\\]* ]] || die 'The installed backup target cannot be preserved'
+  done
+  rendered=$(render_backup_script_content "${template}" "${LIVE_DEST}" "${LIVE_HOME_DIR}" "${LIVE_DB_MODE}" \
+    "${LIVE_DB_CONTAINER}" "${LIVE_S3_ENDPOINT}" "${LIVE_S3_REGION}" "${LIVE_S3_BUCKET}" "${LIVE_S3_PREFIX}" "${LIVE_BACKUP_ENV_FILE}") ||
+    die 'Could not render the schema-contract-aware backup script'
+  [[ -n ${rendered} && ! ${rendered} =~ @[A-Z_]+@ ]] || die 'The schema-contract-aware backup script render is incomplete'
+  bash -n <<<"${rendered}" || die 'The schema-contract-aware backup script failed syntax validation'
+  [[ ${rendered} != "${LIVE_SCRIPT}" && ${rendered}$'\n' != "${LIVE_SCRIPT}" ]] || return 0
+  stage_file_replacement "${script}" "${rendered}"$'\n' staged || die 'Could not stage the schema-contract-aware backup script'
+  if ! mv -fT -- "${staged}" "${script}"; then
+    rm -f -- "${staged}"
+    die 'Could not install the schema-contract-aware backup script'
+  fi
 }
 
 # Inverse of sh_single_quote, for reading back a file this toolkit (or the
@@ -4545,6 +4579,14 @@ install_core_schema_start_guard() { # SETUP_SCRIPT_DIR DEST
   as_root systemctl daemon-reload
 }
 
+schema_contract_record_is_protected() { # RECORD
+  local file=$1 mode owner
+  [[ -f ${file} && ! -L ${file} ]] || return 1
+  mode=$(stat -c '%a' -- "${file}") || return 1
+  owner=$(stat -c '%u' -- "${file}") || return 1
+  [[ ${owner} == 0 && ${mode} =~ ^[0-7]{3,4}$ && $((8#${mode} & 022)) -eq 0 ]]
+}
+
 schema_contract_secret() { # ROOT_OWNED_FILE
   local src=$1 mode
   [[ -n ${src} && -f ${src} && ! -L ${src} ]] || return 1
@@ -4589,7 +4631,7 @@ stage_compatible_schema_contract_artifact() { # RELEASE_DIR
     DATABASE_DIRECT_URL=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
     export DATABASE_POOL_MODE
     DATABASE_POOL_MODE=$(envfile_get "${runtime_env}" DATABASE_POOL_MODE)
-    export FICUS_ROOT="${release}"
+    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
     exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-adopt-artifact
   ) || die 'The later release could not verify and advance the contracted schema floor'
 }
@@ -4601,7 +4643,7 @@ install_schema_contract_runtime() { # RELEASE_DIR
   require_canonical_database_ca "${runtime_dsn}"
   (
     export DATABASE_URL="${runtime_dsn}" DATABASE_DIRECT_URL="${runtime_dsn}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${release}"
+    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
     exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-verify-reopened
   ) || die 'The protected runtime credential cannot prove the reopened schema contract'
   install_rendered 0600 root root "${HL_ETC}/core-schema-contract-runtime.env" _schema_contract_database_environment "${runtime_dsn}"
@@ -4633,7 +4675,7 @@ begin_host_schema_contract() { # DEST RELEASE_DIR
   # controller verifies the database fence and acknowledges reopening.
   (
     export DATABASE_URL="${migration_dsn}" DATABASE_DIRECT_URL="${migration_dsn}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${release}"
+    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
     exec bun "${release}/apps/core/dist/migrate.js"
   ) || die 'The schema contract did not reopen; older releases remain fenced'
   install_schema_contract_runtime "${release}"
@@ -4919,6 +4961,7 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   if [[ ${schema_contract} != none || -e ${contract_record} || -L ${contract_record} ]]; then
     artifact_matches_expected_pin "${release_dir}/artifact.json" || die "artifact_activate: the candidate is not pinned to the contracted database"
     [[ ${schema_contract} == work-stream-assignees-v1 ]] || die 'an older release cannot be activated after the schema contract'
+    refresh_schema_contract_backup "${SCRIPT_DIR}/ficus-backup.sh.tmpl" "${GUARDED_BACKUP_REQUIRED:-false}"
     if [[ ! -e ${contract_record} && ! -L ${contract_record} ]] ||
       jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
         --slurpfile candidate "${release_dir}/artifact.json" '
