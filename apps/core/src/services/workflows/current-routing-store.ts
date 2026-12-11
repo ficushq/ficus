@@ -5,16 +5,22 @@ import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import { currentWorkStreamRouting, type RoutingRun } from './current-routing'
 import type { WorkStreamRouting } from '@ficus/shared'
 
+export interface WorkStreamWireActors {
+  routing: WorkStreamRouting | null
+  /** Present when the compatibility primary follows live workflow facts. Never use for routing. */
+  assigneeAgentId?: string | null
+}
+
 /**
  * A single snapshot for the full batch. Never return attempt evidence, briefs,
  * or closed waits to the reader. Call under the stream lock for dispatch,
  * where this snapshot is a fence rather than an annotation.
  */
-export async function loadCurrentWorkStreamRouting(
+export async function loadWorkStreamWireActors(
   store: DbHandle,
   ids: string[]
-): Promise<Map<string, WorkStreamRouting | null>> {
-  const result = new Map<string, WorkStreamRouting | null>()
+): Promise<Map<string, WorkStreamWireActors>> {
+  const result = new Map<string, WorkStreamWireActors>()
   if (!ids.length) return result
   const flowState = workStreamFlowRuns.state
   const rows = await store
@@ -58,12 +64,27 @@ export async function loadCurrentWorkStreamRouting(
       row.activated && row.version !== null && row.attemptAgents !== null
         ? { activated: true, version: row.version, state: row.state, attemptAgents: row.attemptAgents }
         : undefined
-    result.set(
-      row.id,
-      currentWorkStreamRouting(row, run, row.waits, { awaitsExternalDelivery: restsOnPullRequest(run, row.metadata) })
-    )
+    const routing = currentWorkStreamRouting(row, run, row.waits, {
+      awaitsExternalDelivery: restsOnPullRequest(run, row.metadata),
+    })
+    // Preserve attempt order and both global and attempt-local holds, just as
+    // the former primary selection did on dispatch. During the bridge, leave
+    // completed and pre-flow attribution on their existing historical surface.
+    const currentFlow =
+      row.status !== 'done' &&
+      row.status !== 'canceled' &&
+      (run?.state.status === 'running' || run?.state.status === 'paused')
+    const primary =
+      run?.state.status === 'paused'
+        ? null
+        : (routing?.attempts.find((attempt) => attempt.agentId && !attempt.waitIds.length)?.agentId ?? null)
+    result.set(row.id, { routing, ...(currentFlow ? { assigneeAgentId: primary } : {}) })
   }
   return result
+}
+
+export async function loadCurrentWorkStreamRouting(store: DbHandle, ids: string[]) {
+  return new Map([...(await loadWorkStreamWireActors(store, ids))].map(([id, { routing }]) => [id, routing]))
 }
 
 export async function currentRoutingFor(workStreamId: string, store: DbHandle = db) {

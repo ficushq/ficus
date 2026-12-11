@@ -1,4 +1,4 @@
-import { loadCurrentWorkStreamRouting } from '../services/workflows/current-routing-store'
+import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 import {
   ensureReviewChanges,
   ensureReviewChangesInBackground,
@@ -131,7 +131,7 @@ import { WorkStreamBusyError, WorkStreamNotParkableError, parkWorkStream } from 
 import { computeDerivedStates } from '../services/work-streams/derived-state'
 import { listWaitHistory, toWaitJson } from '../services/work-streams/waits'
 import { db, workStreamFlowRuns } from '../db'
-import { inArray, sql } from 'drizzle-orm'
+import { eq, inArray, sql } from 'drizzle-orm'
 import { userSessionRequired } from '../services/auth/user-session-required'
 import { ciNotificationSchema, settleCiNotification } from '../services/work-streams/ci-notifications'
 import {
@@ -196,7 +196,7 @@ async function annotateWorkStreams(streams: WorkStream[], identity: Identity | u
     computeDerivedStates(streams),
     loadWorkStreamStepPresentation(streams, identity),
     loadOpenStreamInactiveReviewers(streams),
-    loadCurrentWorkStreamRouting(
+    loadWorkStreamWireActors(
       db,
       streams.map((stream) => stream.id)
     ),
@@ -228,7 +228,7 @@ async function annotateWorkStreams(streams: WorkStream[], identity: Identity | u
   const automatedReviewGates = await computeAutomatedReviewGates(streams, derived)
   return streams.map((stream) => ({
     ...stream.toJson(),
-    routing: routing.get(stream.id) ?? null,
+    ...(routing.get(stream.id) ?? { routing: null }),
     integrationEventSources: sources.get(stream.id) ?? [],
     runtime: runtimes.get(stream.id),
     ...(priorityAnnotations.get(stream.id) ?? {}),
@@ -397,14 +397,14 @@ async function serializeSnapshotPage(orderedIds: string[], identity: Identity | 
 async function serializeTerminalWorkStreams(streams: WorkStream[]) {
   const [runtimes, routing] = await Promise.all([
     WorkStream.computeRuntimes(streams),
-    loadCurrentWorkStreamRouting(
+    loadWorkStreamWireActors(
       db,
       streams.map((stream) => stream.id)
     ),
   ])
   return streams.map((stream) => ({
     ...stream.toJson(),
-    routing: routing.get(stream.id) ?? null,
+    ...(routing.get(stream.id) ?? { routing: null }),
     runtime: runtimes.get(stream.id),
   }))
 }
@@ -1574,6 +1574,21 @@ export const workStreamsRouter = new Hono()
     const existing = await WorkStream.find(id)
     if (!existing) {
       return c.json({ error: 'Work stream not found' }, 404)
+    }
+
+    if (input.assigneeAgentId !== undefined) {
+      const [run] = await db
+        .select({ activated: workStreamFlowRuns.activated })
+        .from(workStreamFlowRuns)
+        .where(eq(workStreamFlowRuns.workStreamId, existing.id))
+      if (run?.activated)
+        return c.json(
+          {
+            error:
+              'The workflow assigns its participants. Use a workflow transition or revision instead of writing assigneeAgentId.',
+          },
+          409
+        )
     }
 
     // Resolve agent ID prefix for assignee

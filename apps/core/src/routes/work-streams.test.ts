@@ -884,6 +884,11 @@ describe('work-streams routes', () => {
       const stream = await res.json()
       expect(stream.agentIds).toHaveLength(1)
       expect(stream.assigneeAgentId).toBe(stream.agentIds[0])
+      // Simulate the stale primary a pre-contract writer could leave behind.
+      await db.update(workStreams).set({ assigneeAgentId: testAgentId }).where(eq(workStreams.id, stream.id))
+      const refusal = await patchJson(`/api/workstreams/${stream.id}`, { assigneeAgentId: crypto.randomUUID() })
+      expect(refusal.status).toBe(409)
+      expect((await refusal.json()).error).toContain('workflow')
       const bodyFromList = await (await apiFetch(`/api/workstreams?squadId=${testSquadId}`)).json()
       const listRow = bodyFromList.find((row: { id: string }) => row.id === stream.id)
       const detail = await (await apiFetch(`/api/workstreams/${stream.id}`)).json()
@@ -907,6 +912,7 @@ describe('work-streams routes', () => {
       }
       const { wait } = await openWait(db, { workStreamId: stream.id, type: 'manual', message: 'Awaiting input' })
       const held = await (await apiFetch(`/api/workstreams/${stream.id}`)).json()
+      expect(held.assigneeAgentId).toBeNull()
       expect(held.routing).toMatchObject({ waitIds: [wait.id], attempts: [{ state: 'waiting', waitIds: [wait.id] }] })
       const { getFlow } = await import('../services/workflows/execution')
       expect((await getFlow(stream.id))!.state.definition.steps).toHaveLength(2)

@@ -2951,8 +2951,9 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   // ---------------------------------------------------------------------------
 
   async toWireJson() {
-    const { currentRoutingFor } = await import('../services/workflows/current-routing-store')
-    return { ...this.toJson(), routing: await currentRoutingFor(this.id) }
+    const { loadWorkStreamWireActors } = await import('../services/workflows/current-routing-store')
+    const actors = (await loadWorkStreamWireActors(db, [this.id])).get(this.id)
+    return { ...this.toJson(), ...(actors ?? { routing: null }) }
   }
 
   toJson(): WorkStreamJson {
