@@ -26,6 +26,7 @@ import {
   recordSettledDelivery,
   settledCandidate,
   settledDeliveryKeys,
+  type SubmittedHead,
 } from './delivery-passes'
 import { deliveryInstructionsForFlow, mergeReviewGuidance } from './completion-prompt'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
@@ -723,8 +724,14 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   let submittedHead: string | undefined
   if (command.action === 'complete' && identity.type === 'agent') {
     const skip = await submittedHeadSkip(id, requestId, command)
-    const read = skip ? { skipped: skip } : await readSubmittedHead(id, streamBefore)
+    const read: SubmittedHead = skip ? { skipped: skip, expected: true } : await readSubmittedHead(id, streamBefore)
     if ('head' in read) submittedHead = read.head
+    // A stream with no repository, a replay and a stale version are normal: nothing to record, or
+    // nothing recorded for this request. Only a read that should have found a head is a warning.
+    else if (read.expected)
+      log.debug(
+        `No head read for attempt ${command.attemptId} of work stream ${id} (agent ${identity.agentId}): ${read.skipped}`
+      )
     else
       log.warn(
         `Recording no head for attempt ${command.attemptId} of work stream ${id} (agent ${identity.agentId}): ${read.skipped}`
