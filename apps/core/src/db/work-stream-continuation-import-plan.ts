@@ -1,10 +1,10 @@
 import type { WorkStreamRouting } from '@ficus/shared'
-import type { executions, workflowContinuations, workStreamContinuations } from './schema'
+import type { executions, workflowContinuations } from './schema'
 import { workflowContinuationKey, workStreamTargetForExecution } from '../services/workflows/current-routing'
 
-type OldCycle = typeof workStreamContinuations.$inferSelect
 type NewCycle = typeof workflowContinuations.$inferSelect
-type ExecutionEvidence = Pick<typeof executions.$inferSelect, 'id' | 'agentId' | 'flowContext' | 'status'>
+export type OldCycle = Omit<NewCycle, 'targetKey'> & { assigneeAgentId: string | null }
+export type ExecutionEvidence = Pick<typeof executions.$inferSelect, 'id' | 'agentId' | 'flowContext' | 'status'>
 
 export type ContinuationImportPlan =
   | { disposition: 'import'; row: NewCycle }
@@ -84,4 +84,16 @@ export function planContinuationImport(
     disposition: 'import',
     row: { ...ledger, ...(spentNormal ? { normalAttemptCount: 1 } : {}), targetKey: [...keys][0]! },
   }
+}
+
+export function continuationImportHeldTargets(
+  plan: Extract<ContinuationImportPlan, { disposition: 'owner-hold' }>,
+  routing: WorkStreamRouting | null
+): string[] | null {
+  if (plan.reason !== 'missing-execution' || !plan.old.assigneeAgentId) return null
+  const keys = [...(routing?.attempts ?? []), ...(routing?.delivery ? [routing.delivery] : [])]
+    .filter((target) => target.agentId === plan.old.assigneeAgentId)
+    .map(workflowContinuationKey)
+    .sort()
+  return keys.length ? keys : null
 }

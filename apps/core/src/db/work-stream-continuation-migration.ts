@@ -1,0 +1,110 @@
+import type postgres from 'postgres'
+import { currentWorkStreamRouting, type RoutingRun } from '../services/workflows/current-routing'
+import {
+  continuationImportHeldTargets,
+  planContinuationImport,
+  type ExecutionEvidence,
+  type OldCycle,
+} from './work-stream-continuation-import-plan'
+
+// Freeze the legacy shape: later runtime edits must not change the data
+// transferred by a migration from the one-cycle-per-stream ledger.
+const legacyColumns = {
+  workStreamId: 'work_stream_id',
+  assigneeAgentId: 'assignee_agent_id',
+  generation: 'generation',
+  cycleStartedAt: 'cycle_started_at',
+  progressExecutionId: 'progress_execution_id',
+  status: 'status',
+  triggerExecutionId: 'trigger_execution_id',
+  normalAttemptCount: 'normal_attempt_count',
+  transportAttemptCount: 'attempt_count',
+  deliveryAttemptCount: 'delivery_attempt_count',
+  clientId: 'client_id',
+  nextAttemptAt: 'next_attempt_at',
+  claimedAt: 'claimed_at',
+  claimToken: 'claim_token',
+  deliveryPrompt: 'delivery_prompt',
+  deliveryMessageId: 'delivery_message_id',
+  deliveryExecutionId: 'delivery_execution_id',
+  lastDeliveredAt: 'last_delivered_at',
+  lastError: 'last_error',
+  createdAt: 'created_at',
+  updatedAt: 'updated_at',
+} satisfies Record<keyof OldCycle, string>
+
+interface LedgerSource {
+  id: string
+  status: string
+  pause: unknown
+  activated: boolean | null
+  version: number | null
+  state: RoutingRun['state'] | null
+  attemptAgents: RoutingRun['attemptAgents'] | null
+  evidence: ExecutionEvidence[]
+  legacy: Record<(typeof legacyColumns)[keyof OldCycle], unknown>
+}
+
+/** Run on the reserved migration connection, inside the contract transaction. */
+export async function backfillWorkflowContinuationLedger(connection: postgres.ReservedSql): Promise<void> {
+  let after: string | null = null
+  for (;;) {
+    const sources: LedgerSource[] = await connection<LedgerSource[]>`
+      SELECT s.id, s.status, s.pause, r.activated, r.version, r.state, r.attempt_agents AS "attemptAgents",
+        to_jsonb(c) AS legacy,
+        (SELECT coalesce(jsonb_agg(jsonb_build_object('id', e.id, 'agentId', e.agent_id, 'status', e.status,
+          'flowContext', e.flow_context)), '[]'::jsonb) FROM executions e
+          WHERE e.id IN (c.trigger_execution_id, c.delivery_execution_id, c.progress_execution_id)) AS evidence
+      FROM work_stream_continuations c JOIN work_streams s ON s.id = c.work_stream_id
+      LEFT JOIN work_stream_flow_runs r ON r.work_stream_id = c.work_stream_id
+      WHERE (${after}::uuid IS NULL OR c.work_stream_id > ${after}::uuid)
+      ORDER BY c.work_stream_id LIMIT 128`
+    if (!sources.length) return
+    for (const source of sources) {
+      const run =
+        source.activated && source.version != null && source.state && source.attemptAgents
+          ? { activated: true, version: source.version, state: source.state, attemptAgents: source.attemptAgents }
+          : undefined
+      // The import only matches identity; every live wake rechecks waits and
+      // delivery eligibility independently on the target dispatcher.
+      const routing = currentWorkStreamRouting(source, run, [])
+      const snapshot = Object.fromEntries(
+        Object.entries(legacyColumns).map(([key, name]) => [key, source.legacy[name]])
+      )
+      // Timestamps are deliberately transferred as raw PostgreSQL strings to
+      // retain microseconds. The classifier only inspects receipt identity and
+      // whether the timestamps are present, not their JavaScript representation.
+      const plan = planContinuationImport(snapshot as unknown as OldCycle, routing, source.evidence)
+      if (plan.disposition === 'import') {
+        const { assignee_agent_id: _assignee, ...legacy } = source.legacy
+        const payload = JSON.stringify({
+          ...legacy,
+          target_key: plan.row.targetKey,
+          normal_attempt_count: plan.row.normalAttemptCount,
+        })
+        const inserted = await connection`
+          INSERT INTO workflow_continuations SELECT (jsonb_populate_record(NULL::workflow_continuations, ${payload}::text::jsonb)).*
+          ON CONFLICT DO NOTHING RETURNING work_stream_id`
+        if (inserted.length) continue
+        const [existing] = await connection<{ same: boolean }[]>`
+          SELECT to_jsonb(c) = ${payload}::text::jsonb AS same FROM workflow_continuations c
+          WHERE work_stream_id = ${source.id} AND target_key = ${plan.row.targetKey}`
+        if (!existing?.same) throw new Error('Continuation migration conflicts with a different target ledger')
+      } else {
+        const keys = continuationImportHeldTargets(plan, routing)
+        const payload = JSON.stringify(snapshot)
+        const inserted = await connection`
+          INSERT INTO workflow_continuation_import_holds (work_stream_id, reason, blocked_target_keys, snapshot)
+          VALUES (${source.id}, ${plan.reason}, ${keys}::text[], ${payload}::text::jsonb)
+          ON CONFLICT DO NOTHING RETURNING work_stream_id`
+        if (inserted.length) continue
+        const [existing] = await connection<{ same: boolean }[]>`
+          SELECT reason = ${plan.reason} AND blocked_target_keys IS NOT DISTINCT FROM ${keys}::text[]
+            AND snapshot = ${payload}::text::jsonb AS same
+          FROM workflow_continuation_import_holds WHERE work_stream_id = ${source.id}`
+        if (!existing?.same) throw new Error('Continuation migration conflicts with a different quarantined ledger')
+      }
+    }
+    after = sources.at(-1)!.id
+  }
+}

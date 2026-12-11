@@ -17,6 +17,7 @@ import {
 } from '../../db'
 import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
 import { openWait } from './waits'
+import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
 
 let squadId: string
 let streamId: string
@@ -229,52 +230,8 @@ test('a trusted failed branch uses only its own transport budget while its sibli
   expect(reconciled?.pending).toBe(false)
 })
 
-test('an additive schema imports the old receipt by exact binding without spending its retries again', async () => {
-  const { loadContinuationImportPlans } = await import('../../db/work-stream-continuation-import')
-  const [execution] = await db.select().from(executions).where(eq(executions.agentId, firstAgent))
-  const [old] = await db
-    .insert(workStreamContinuations)
-    .values({
-      workStreamId: streamId,
-      assigneeAgentId: firstAgent,
-      triggerExecutionId: execution!.id,
-      clientId: 'previous-receipt',
-      nextAttemptAt: endedAt,
-      cycleStartedAt: endedAt,
-      status: 'pending',
-      generation: 3,
-      transportAttemptCount: 2,
-      deliveryAttemptCount: 1,
-    })
-    .returning()
-  const [plan] = await db.transaction((tx) => loadContinuationImportPlans(tx, [streamId]))
-  expect(plan).toMatchObject({
-    disposition: 'import',
-    row: {
-      targetKey: 'attempt:2',
-      clientId: 'previous-receipt',
-      generation: 3,
-      transportAttemptCount: 2,
-      deliveryAttemptCount: 1,
-    },
-  })
-  if (plan?.disposition !== 'import') throw new Error('Expected exact legacy receipt')
-  await db.insert(workflowContinuations).values(plan.row)
-  await sweep()
-  const delivered = await nudges()
-  expect(delivered.find((row) => row.recipientId === firstAgent)?.idempotencyKey).toBe('previous-receipt')
-  expect(
-    (await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, streamId)))[0]
-  ).toEqual(old)
-  const columns = await db.execute<{ column_name: string }>(
-    sql`select column_name from information_schema.columns where table_name = 'workflow_continuations'`
-  )
-  expect(columns.map((column) => column.column_name)).toContain('target_key')
-  expect(columns.map((column) => column.column_name)).not.toContain('assignee_agent_id')
-})
-
 test('a quarantined legacy budget suppresses the disputed target without stopping its sibling', async () => {
-  const { persistContinuationImportPlans } = await import('../../db/work-stream-continuation-import')
+  const { backfillWorkflowContinuationLedger } = await import('../../db/work-stream-continuation-migration')
   const [old] = await db
     .insert(workStreamContinuations)
     .values({
@@ -289,8 +246,18 @@ test('a quarantined legacy budget suppresses the disputed target without stoppin
       nextAttemptAt: endedAt,
     })
     .returning()
-  await db.transaction((tx) => persistContinuationImportPlans(tx, [streamId]))
-  await db.transaction((tx) => persistContinuationImportPlans(tx, [streamId]))
+  const client = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
+  const connection = await client.reserve()
+  try {
+    await connection`BEGIN`
+    await backfillWorkflowContinuationLedger(connection)
+    await backfillWorkflowContinuationLedger(connection)
+    await connection`COMMIT`
+  } finally {
+    await connection`ROLLBACK`.catch(() => undefined)
+    connection.release()
+    await client.end({ timeout: 1 })
+  }
   await sweep()
   await sweep()
   expect((await nudges()).map((receipt) => receipt.recipientId)).toEqual([secondAgent])
@@ -305,4 +272,55 @@ test('a quarantined legacy budget suppresses the disputed target without stoppin
     deliveryAttemptCount: old!.deliveryAttemptCount,
     clientId: old!.clientId,
   })
+})
+
+test('the reserved-session import rolls back with its migration and resumes the exact legacy receipt only once', async () => {
+  const { backfillWorkflowContinuationLedger } = await import('../../db/work-stream-continuation-migration')
+  const [origin] = await db.select().from(executions).where(eq(executions.agentId, firstAgent))
+  await db.insert(workStreamContinuations).values({
+    workStreamId: streamId,
+    assigneeAgentId: firstAgent,
+    generation: 2,
+    status: 'pending',
+    triggerExecutionId: origin!.id,
+    clientId: 'reserved-legacy-receipt',
+    cycleStartedAt: endedAt,
+    deliveryAttemptCount: 1,
+    transportAttemptCount: 2,
+    nextAttemptAt: endedAt,
+  })
+  await db.execute(sql`UPDATE work_stream_continuations SET cycle_started_at = cycle_started_at + INTERVAL '23 microseconds'
+    WHERE work_stream_id = ${streamId}`)
+  const client = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
+  const connection = await client.reserve()
+  const imported = () => db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+  try {
+    await connection`BEGIN`
+    await backfillWorkflowContinuationLedger(connection)
+    const [uncommitted] =
+      await connection`SELECT target_key FROM workflow_continuations WHERE work_stream_id = ${streamId}`
+    expect(uncommitted?.target_key).toBe('attempt:2')
+    const [fidelity] = await connection`SELECT l.cycle_started_at = n.cycle_started_at AS same_cutoff,
+      l.attempt_count = n.attempt_count AS same_transport_budget, NOT (to_jsonb(n) ? 'assignee_agent_id') AS no_assignee
+      FROM work_stream_continuations l JOIN workflow_continuations n USING (work_stream_id) WHERE l.work_stream_id = ${streamId}`
+    expect(fidelity).toEqual({ same_cutoff: true, same_transport_budget: true, no_assignee: true })
+    expect(await imported()).toEqual([])
+    await connection`ROLLBACK`
+    expect(await imported()).toEqual([])
+    await connection`BEGIN`
+    await backfillWorkflowContinuationLedger(connection)
+    await backfillWorkflowContinuationLedger(connection)
+    await connection`COMMIT`
+    expect(await imported()).toMatchObject([
+      { targetKey: 'attempt:2', generation: 2, deliveryAttemptCount: 1, clientId: 'reserved-legacy-receipt' },
+    ])
+    await sweep()
+    expect((await nudges()).find((receipt) => receipt.recipientId === firstAgent)?.idempotencyKey).toBe(
+      'reserved-legacy-receipt'
+    )
+  } finally {
+    await connection`ROLLBACK`.catch(() => undefined)
+    connection.release()
+    await client.end({ timeout: 1 })
+  }
 })
