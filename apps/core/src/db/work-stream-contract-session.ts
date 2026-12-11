@@ -45,6 +45,53 @@ async function waitForAcknowledgement(
   )
 }
 
+export async function assertArtifactSupportsWorkStreamContract(
+  artifactRoot: string,
+  expectedSha: string,
+  expectedDigest: string
+) {
+  const candidate = JSON.parse(await readFile(join(artifactRoot, 'artifact.json'), 'utf8')) as {
+    commit?: unknown
+    digest?: unknown
+    schemaContract?: unknown
+  }
+  if (
+    candidate.commit !== expectedSha ||
+    candidate.digest !== expectedDigest ||
+    candidate.schemaContract !== WORK_STREAM_SCHEMA_CONTRACT
+  )
+    throw new Error('The candidate does not match the signed schema floor and pinned artifact identity')
+}
+
+async function readContractShape(connection: postgres.ReservedSql) {
+  const [shape] = await connection<{ streams_exist: boolean; legacy_columns: boolean }[]>`
+    SELECT to_regclass('public.work_streams') IS NOT NULL AS streams_exist,
+      EXISTS (SELECT 1 FROM pg_attribute WHERE NOT attisdropped AND attname = 'assignee_agent_id'
+        AND attrelid IN (to_regclass('public.work_streams'), to_regclass('public.work_stream_continuations')))
+      AS legacy_columns`
+  return shape?.streams_exist === true && !shape.legacy_columns
+}
+
+/** A compatible release may enter service only on the already-contracted database and existing runtime login. */
+export async function assertReopenedWorkStreamContract(
+  connection: postgres.ReservedSql,
+  record: WorkStreamContractRecord
+) {
+  const [current] = await connection.unsafe<{ open: boolean; role: string; retired: boolean }[]>(
+    `SELECT d.datallowconn AS open, session_user AS role,
+      NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolcanlogin AND rolname = ANY($1::text[])) AS retired
+      FROM pg_database d WHERE d.datname = $2 AND d.datname = current_database() AND d.oid = $3`,
+    [record.fence.retiredRoles, record.database.name, record.database.oid]
+  )
+  if (
+    !current?.open ||
+    current.role !== record.fence.runtimeRole ||
+    !current.retired ||
+    !(await readContractShape(connection))
+  )
+    throw new Error('The existing database does not match the reopened schema contract and runtime identity')
+}
+
 /** Retain the same reserved connection across the controller's admission and role changes. */
 export async function runWorkStreamContractMigration(
   connection: postgres.ReservedSql,
@@ -52,20 +99,13 @@ export async function runWorkStreamContractMigration(
   migrate: (fence: WorkStreamSchemaContract) => Promise<void>
 ): Promise<WorkStreamContractRecord> {
   const initial = await readWorkStreamContract(options.recordPath)
-  const candidate = JSON.parse(await readFile(join(options.artifactRoot, 'artifact.json'), 'utf8')) as {
-    commit?: unknown
-    digest?: unknown
-    schemaContract?: unknown
-  }
+  await assertArtifactSupportsWorkStreamContract(options.artifactRoot, options.expectedSha, options.expectedDigest)
   if (
     !initial ||
     initial.phase !== 'reserving' ||
     initial.operationId !== options.operationId ||
     initial.artifact.sha !== options.expectedSha ||
-    initial.artifact.digest !== options.expectedDigest ||
-    candidate.commit !== options.expectedSha ||
-    candidate.digest !== options.expectedDigest ||
-    candidate.schemaContract !== WORK_STREAM_SCHEMA_CONTRACT
+    initial.artifact.digest !== options.expectedDigest
   )
     throw new Error('The reserved schema contract does not match the pinned release and operation')
   const nonce = randomUUID()
@@ -92,12 +132,7 @@ export async function runWorkStreamContractMigration(
   } finally {
     await connection`RESET ROLE`
   }
-  const [shape] = await connection<{ streams_exist: boolean; legacy_columns: boolean }[]>`
-    SELECT to_regclass('public.work_streams') IS NOT NULL AS streams_exist,
-      EXISTS (SELECT 1 FROM pg_attribute WHERE NOT attisdropped AND attname = 'assignee_agent_id'
-        AND attrelid IN (to_regclass('public.work_streams'), to_regclass('public.work_stream_continuations')))
-      AS legacy_columns`
-  if (!shape?.streams_exist || shape.legacy_columns)
+  if (!(await readContractShape(connection)))
     throw new Error('The expected work stream schema contraction was not applied')
   const committed = await advanceWorkStreamContract(options.recordPath, committing, { phase: 'committed' })
   // Keep the backend alive until Platform verifies its identity, disables the

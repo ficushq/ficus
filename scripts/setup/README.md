@@ -732,3 +732,22 @@ sudo FICUS_API_MEMORY_E2E=1 bash scripts/setup/api-memory-guardrail-e2e.sh
 ```
 
 Never run the memory test on a tenant host.
+
+### Artifacts that declare a database schema floor
+
+For a release whose signed manifest declares `work-stream-assignees-v1`, the
+normal host upgrade requires the guarded controller protocol described in
+[Database](../../docs/wiki/database.md#guarded-work-stream-schema-contract).
+The controller pins `FICUS_EXPECTED_ARTIFACT_SHA`,
+`FICUS_EXPECTED_ARTIFACT_DIGEST`, and `FICUS_EXPECTED_ARTIFACT_CONTRACT`. A
+supported launcher advertises `1` through `--schema-contract-protocol` without
+opening a connection or stopping a service. The status read is JSON, or `null`
+for an untouched host. The protected database credentials are separate files,
+not command-line values or entries in the common `.env`.
+
+The phase record and systemd start guard live outside release trees and are
+not reversed by the host backup rollback hook. Do not remove them to restart an
+older artifact. Status and acknowledgements are controller primitives, not a
+replacement for server-side admission verification. If the controller cannot
+prove the fence or the target's prior contract status, the upgrade must stop
+without dropping columns or allowing an incompatible restart.

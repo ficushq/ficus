@@ -70,6 +70,17 @@ else
 fi
 rm -rf "${ROOT_INSTALL_PROBE_DIR}"
 
+expect_eq 'schema contract protocol can be probed without host configuration' \
+  "$(bash "${SCRIPT_DIR}/upgrade-host.sh" --schema-contract-protocol)" '1'
+expect_eq 'fresh contract enrollment accepts a proven absent old unit' "$(
+  as_root() { [[ $* == *LoadState* ]] && printf 'not-found\n'; }
+  schema_contract_stop_unit ficus-api && printf absent
+)" absent
+expect_eq 'fresh contract enrollment refuses an unknown service-manager result' "$(
+  as_root() { return 1; }
+  if schema_contract_stop_unit ficus-api; then printf allowed; else printf refused; fi
+)" refused
+
 # A re-signed marker can differ without changing the file-map digest. Pin it
 # separately, and fail closed for stale unit starts after a schema boundary.
 if command -v jq >/dev/null 2>&1; then

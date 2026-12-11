@@ -654,8 +654,12 @@ build_env_content() { # redact|real
     core_env=$(preview_core_env_redacted) || die "dry run: could not preview the core.env passthrough of ${CFG_FILE}"
   else
     enc=${FICUS_ENC_VALUE} pw=${FICUS_PW_VALUE} key=${AI_KEY_VALUE} tok=${FICUS_EVENT_TOKEN_VALUE}
-    dsn=$(db_dsn "${DB_PASSWORD}")
-    db_lines=$(render_database_env_lines real "${dsn}" "${POOL_ENABLED}" "${FICUS_PGBOUNCER_PORT}")
+    if [[ ${SCHEMA_ENROLLMENT:-0} -eq 1 ]]; then
+      db_lines='# Database credentials are installed separately after the schema contract reopens.'
+    else
+      dsn=$(db_dsn "${DB_PASSWORD}")
+      db_lines=$(render_database_env_lines real "${dsn}" "${POOL_ENABLED}" "${FICUS_PGBOUNCER_PORT}")
+    fi
     core_env=${CORE_ENV_PAIRS}
   fi
   cat <<EOF
@@ -1654,6 +1658,17 @@ require_ficus_target_release() {
 
 prepare_source_tools
 phase_source
+SCHEMA_ENROLLMENT=0
+if [[ ${SRC_MODE} == artifact ]] &&
+  jq -e '.schemaContract == "work-stream-assignees-v1"' <"${ARTIFACT_RELEASE_DIR}/artifact.json" >/dev/null; then
+  [[ ${DB_MODE} == external && ${EUID} -eq 0 ]] || die 'A marked fresh artifact needs root-managed external database enrollment'
+  [[ -z ${RESTORE_URL} ]] || die 'Fresh schema enrollment cannot restore a backup before database admission is fenced'
+  for database_key in DATABASE_URL DATABASE_DIRECT_URL DATABASE_POOL_MODE; do
+    [[ $'\n'${CORE_ENV_PAIRS} != *$'\n'"${database_key}="* ]] || die 'Guarded database settings cannot be overridden by core.env'
+  done
+  unset database_key
+  SCHEMA_ENROLLMENT=1
+fi
 require_ficus_target_release
 phase_preflight
 phase_build
@@ -1665,7 +1680,7 @@ phase_database
 # every other layout-derived global follows.
 host_migrate "${ARTIFACT_RELEASE_DIR:-${SRC_DEST}}"
 resolve_layout_globals
-phase_pooler
+if [[ ${SCHEMA_ENROLLMENT} -eq 0 ]]; then phase_pooler; fi
 phase_env
 phase_migrate
 [[ -n ${ARTIFACTS_DIR} ]] && phase_artifacts

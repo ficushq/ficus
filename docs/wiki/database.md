@@ -283,3 +283,42 @@ or depend on an earlier test file having initialized the database.
 ## Production
 
 Production uses **AWS RDS PostgreSQL** with SSL. The connection string is provided via the `DATABASE_URL` environment variable. SSL certificate verification is handled automatically by the connection layer (see [Connection](#connection) above).
+
+## Guarded work stream schema contract
+
+A signed artifact carrying the `work-stream-assignees-v1` schema floor cannot
+use the ordinary startup migrator to remove assignment storage. The same check
+applies to direct migration commands: a live-migration flag is not a fence.
+The guarded artifact updater uses one deployment and a bounded service
+interruption, not a second release or a separate operator-run migration.
+
+The updater pins the signed commit, full digest, and schema floor separately.
+It stops old services and any local transaction pooler, installs a persistent
+startup guard, and reserves a PostgreSQL session with a database-scoped
+migration login. Cluster administration stays with the deployment controller.
+Before contraction, the migrator checks that admission is closed, no other
+client backend or prepared transaction remains, old logins are retired, and
+only the declared administrative and new runtime identities can reconnect.
+The migrator runs DDL as the retired database owner to preserve object
+ownership and keeps its reservation open through the controller's reopen
+acknowledgement. Names in the acknowledgement are checked against PostgreSQL;
+receiving an acknowledgement alone does not permit DDL.
+
+A provider session pooler can carry the reservation only if it preserves the
+same backend identity and the controller proves that old and proxy lookup
+backends have drained from the target. A setting named `DATABASE_DIRECT_URL` is
+not proof of either fact. The updater must fail closed on any path that cannot
+prove the fence. Fresh marked artifacts require enrollment by a provisioner
+that can establish the same identities and fence on the new database.
+
+On a guarded Linux artifact host, the persistent phase record is
+`/etc/ficus/core-schema-contract.json`. It carries release and backend identity,
+not credentials. Only the eligible release gets the protected runtime
+credential. A failed health check after contraction cannot trigger automatic
+binary-only rollback. An interrupted `committing` phase must be resolved
+against the schema and migration ledger by the controller; it is not proof of
+either commit or rollback, and it must not reopen the database on its own.
+Proceed with the verified compatible release, or restore a verified matching
+database backup and binary together under a separately authorized recovery
+procedure. A later artifact at the same signed floor verifies the live schema
+and advances the eligible release identity without repeating the contraction.

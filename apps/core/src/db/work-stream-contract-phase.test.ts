@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   acknowledgeContractFence,
+  adoptWorkStreamContractArtifact,
   advanceWorkStreamContract,
   initializeWorkStreamContract,
   readWorkStreamContract,
@@ -48,6 +49,21 @@ test('a different artifact or backend cannot acknowledge or replace an in-progre
     await expect(
       advanceWorkStreamContract(path, committed, { phase: 'reserved', reservedBackend: backend })
     ).rejects.toThrow('transition')
+    await expect(adoptWorkStreamContractArtifact(path, committed, fixture())).rejects.toThrow(
+      'not an active upgrade base'
+    )
+    const reopened = await acknowledgeContractFence(path, {
+      operationId: initial.operationId,
+      nonce: backend.nonce,
+      phase: 'reopened',
+    })
+    const active = await advanceWorkStreamContract(path, reopened, { phase: 'active' })
+    const next = {
+      operationId: crypto.randomUUID(),
+      artifact: { sha: 'c'.repeat(40), digest: `sha256:${'d'.repeat(64)}` },
+    }
+    const adopted = await adoptWorkStreamContractArtifact(path, active, next)
+    expect(adopted).toMatchObject({ ...next, phase: 'reopened', database: fixture().database, fence: fixture().fence })
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

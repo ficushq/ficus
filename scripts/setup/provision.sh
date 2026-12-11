@@ -293,6 +293,29 @@ FORWARD_ENVS=()
 if [[ ${SRC_MODE} == artifact ]]; then
   FORWARD_ENVS+=('FICUS_ARTIFACT_TARBALL_URL' 'FICUS_ARTIFACT_MANIFEST_URL' 'FICUS_ARTIFACT_SIG_URL' 'FICUS_ARTIFACT_PUBKEY_B64')
 fi
+FORWARD_ENVS+=('FICUS_EXPECTED_ARTIFACT_SHA' 'FICUS_EXPECTED_ARTIFACT_DIGEST' 'FICUS_EXPECTED_ARTIFACT_CONTRACT')
+SCHEMA_ENROLLMENT=0
+if [[ ${FICUS_EXPECTED_ARTIFACT_CONTRACT:-} == work-stream-assignees-v1 ]]; then
+  [[ ${SRC_MODE} == artifact && ${SSH_USER} == root ]] ||
+    die 'Guarded schema enrollment requires a root-managed artifact host'
+  [[ ${FICUS_EXPECTED_ARTIFACT_SHA:-} =~ ^[0-9a-f]{40}$ && \
+    ${FICUS_EXPECTED_ARTIFACT_DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Missing pinned artifact identity for schema enrollment'
+  for contract_file in "${FICUS_PROVISION_SCHEMA_MIGRATOR_DSN_FILE:-}" "${FICUS_PROVISION_SCHEMA_RUNTIME_DSN_FILE:-}"; do
+    [[ -f ${contract_file} && ! -L ${contract_file} && -O ${contract_file} ]] || die 'Missing a protected local schema enrollment credential file'
+    contract_mode=$(stat -c '%a' -- "${contract_file}") || die 'Cannot inspect schema enrollment credential file permissions'
+    [[ ${contract_mode} =~ ^[0-7]{3,4}$ && $(( 8#${contract_mode} & 077 )) -eq 0 ]] || die 'Schema enrollment credential file is not private'
+  done
+  unset contract_file contract_mode
+  SCHEMA_ENROLLMENT=1
+  FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE="${REMOTE_DIR}/schema-migrator.dsn"
+  FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE="${REMOTE_DIR}/schema-runtime.dsn"
+  FORWARD_ENVS+=(
+    FICUS_SCHEMA_CONTRACT_OPERATION_ID FICUS_SCHEMA_CONTRACT_DATABASE_NAME FICUS_SCHEMA_CONTRACT_DATABASE_OID
+    FICUS_SCHEMA_CONTRACT_OWNER_ROLE FICUS_SCHEMA_CONTRACT_RETIRED_ROLES_JSON FICUS_SCHEMA_CONTRACT_ADMINISTRATIVE_ROLES_JSON
+    FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
+  )
+fi
+
 [[ -n ${SEC_ENC_ENV} ]] && FORWARD_ENVS+=("${SEC_ENC_ENV}")
 [[ -n ${SEC_PW_ENV} ]] && FORWARD_ENVS+=("${SEC_PW_ENV}")
 FORWARD_ENVS+=('FICUS_SETUP_DATABASE_DSN')
@@ -903,9 +926,13 @@ log_info "SSH is up"
 # ------------------------------------------------------- step 3: push files
 
 SECRETS_PUSHED=0
+SCHEMA_FILES_PUSHED=0
 cleanup_remote_secrets() {
   if [[ ${SECRETS_PUSHED} -eq 1 ]]; then
     "${SSH_BASE[@]}" "${SSH_USER}@${VM_HOST}" "rm -f ${REMOTE_DIR}/secrets.env" 2>/dev/null || true
+  fi
+  if [[ ${SCHEMA_FILES_PUSHED} -eq 1 ]]; then
+    "${SSH_BASE[@]}" "${SSH_USER}@${VM_HOST}" "rm -f ${REMOTE_DIR}/schema-migrator.dsn ${REMOTE_DIR}/schema-runtime.dsn" 2>/dev/null || true
   fi
 }
 trap 'cleanup_remote_secrets; cleanup_host_key_material' EXIT
@@ -956,6 +983,17 @@ export COPYFILE_DISABLE=1
 "${SCP_BASE[@]}" "${SCRIPT_DIR}/lib.sh" "${SCRIPT_DIR}/setup-host.sh" "${SCRIPT_DIR}/seed.sh" \
   "${SCRIPT_DIR}/ficus-backup.sh.tmpl" "${SCRIPT_DIR}/github_known_hosts" \
   "${SSH_USER}@${VM_HOST}:${REMOTE_DIR}/"
+if [[ ${SCHEMA_ENROLLMENT} -eq 1 ]]; then
+  # Stage the exact same control commands the Platform job uses to inspect and
+  # acknowledge the reservation over a separate protected SSH invocation.
+  "${SCP_BASE[@]}" "${SCRIPT_DIR}/upgrade-host.sh" "${SCRIPT_DIR}/core-schema-contract-start.sh" \
+    "${SSH_USER}@${VM_HOST}:${REMOTE_DIR}/"
+  "${SSH_BASE[@]}" "${SSH_USER}@${VM_HOST}" "chmod 700 ${REMOTE_DIR}"
+  SCHEMA_FILES_PUSHED=1
+  "${SCP_BASE[@]}" "${FICUS_PROVISION_SCHEMA_MIGRATOR_DSN_FILE}" "${SSH_USER}@${VM_HOST}:${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE}"
+  "${SCP_BASE[@]}" "${FICUS_PROVISION_SCHEMA_RUNTIME_DSN_FILE}" "${SSH_USER}@${VM_HOST}:${FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE}"
+  "${SSH_BASE[@]}" "${SSH_USER}@${VM_HOST}" "chmod 600 ${REMOTE_DIR}/schema-migrator.dsn ${REMOTE_DIR}/schema-runtime.dsn"
+fi
 # Every template setup-host.sh renders on the VM (PROVISION_UNIT_TEMPLATES,
 # above). A forgotten one fails the provision late, after the droplet exists.
 "${SCP_BASE[@]}" "${PROVISION_UNIT_TEMPLATES[@]/#/${SCRIPT_DIR}/systemd/}" \

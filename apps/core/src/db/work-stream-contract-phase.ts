@@ -141,3 +141,25 @@ export async function acknowledgeContractFence(
     throw new Error('The schema contract acknowledgement does not match the current reservation')
   return advanceWorkStreamContract(path, current, { phase })
 }
+
+/** A later signed candidate remains on the existing schema floor and login fence. */
+export async function adoptWorkStreamContractArtifact(
+  path: string,
+  expected: WorkStreamContractRecord,
+  replacement: Pick<WorkStreamContractRecord, 'operationId' | 'artifact'>
+) {
+  return withPhaseLock(path, async () => {
+    const current = await readWorkStreamContract(path)
+    if (
+      !current ||
+      JSON.stringify(current) !== JSON.stringify(parsePhaseRecord(expected)) ||
+      current.phase !== 'active'
+    )
+      throw new Error('The current schema contract is not an active upgrade base')
+    if (current.operationId === replacement.operationId)
+      throw new Error('A later release requires a new schema contract operation')
+    const updated = parsePhaseRecord({ ...current, ...replacement, phase: 'reopened' })
+    await writeWorkStreamContract(path, updated)
+    return updated
+  })
+}

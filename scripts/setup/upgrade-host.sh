@@ -59,6 +59,10 @@
 # preflight. The last trailer line reports FICUS_HOST_LAYOUT=2.
 
 set -euo pipefail
+if [[ $# -eq 1 && $1 == --schema-contract-protocol ]]; then
+  printf '1\n'
+  exit 0
+fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
@@ -165,6 +169,8 @@ fi
 # verified against its MANIFEST sha256), clear the journal when it names this
 # set, and exit. Nothing else in this script runs.
 if [[ -n ${RESTORE_HOST_SET} ]]; then
+  [[ ! -e ${HL_ETC}/core-schema-contract.json && ! -L ${HL_ETC}/core-schema-contract.json ]] ||
+    die 'a schema contract is recorded; restoring host files must not restart an incompatible release'
   # First: a non-root caller cannot even see into the root 0700 set root.
   [[ ${EUID} -eq 0 ]] ||
     die "--restore-host-backup is root-only (it restores root-owned files and units from ${RESTORE_HOST_SET}, a root 0700 set) — re-run this as root"
@@ -268,6 +274,14 @@ CORE_SERVE_WEB=$(cfg_bool '.core.serve_web' 'true')
 # quietly drop that ordering on a container-database box.
 # shellcheck disable=SC2034 # caller global: lib.sh's render_core_unit reads it
 DB_MODE=$(cfg_get '.database.mode' 'container')
+# Used by the guarded artifact activation in lib.sh.
+# shellcheck disable=SC2034
+POOL_ENABLED=$(cfg_get '.database.pool.enabled' false)
+# shellcheck disable=SC2034
+POOL_SIZE=$(cfg_get '.database.pool.size' 4)
+# shellcheck disable=SC2034
+POOL_RESERVE=$(cfg_get '.database.pool.reserve' 2)
+
 # The managed system Bun, exactly as setup-host.sh renders it into the units
 # (ensure_system_bun_node is what puts it there). Resolving it from PATH
 # instead would rewrite ExecStart to whatever bun this ssh session happened to
@@ -490,6 +504,9 @@ if [[ ${ARTIFACT_MODE} -eq 1 ]]; then
 fi
 
 # ================================================================== git mode
+
+[[ ! -e ${HL_ETC}/core-schema-contract.json && ! -L ${HL_ETC}/core-schema-contract.json ]] ||
+  die 'this database has a schema contract; a source checkout is not a proven compatible activation'
 
 [[ -d ${SRC_DEST}/.git ]] ||
   die "source.dest '${SRC_DEST}' is not a git checkout — nothing to upgrade (was this host set up from a git source?)"

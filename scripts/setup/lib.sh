@@ -4532,15 +4532,111 @@ install_core_schema_start_guard() { # SETUP_SCRIPT_DIR DEST
   local script_dir=$1 dest=$2 unit unit_dir run_root guard
   run_root=$(core_run_root "${dest}")
   guard="${HL_ETC}/core-schema-contract-start.sh"
-  as_root install -m 0755 "${script_dir}/core-schema-contract-start.sh" "${guard}"
+  as_root install -d -m 0755 "${HL_ETC}" || return 1
+  as_root install -o root -g root -m 0755 "${script_dir}/core-schema-contract-start.sh" "${guard}" || return 1
   for unit in "${HL_UNIT_API}" "${HL_UNIT_WORKER}"; do
-    unit_dir="${FICUS_HOST_ROOT:-}/etc/systemd/system/${unit}.service.d"
-    as_root install -d -m 0755 "${unit_dir}"
-    printf '[Service]\nExecStartPre=+%s %s %s\n' "${guard#"${FICUS_HOST_ROOT:-}"}" \
-      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract.json" "${run_root#"${FICUS_HOST_ROOT:-}"}" |
-      as_root tee "${unit_dir}/00-ficus-schema-contract.conf" >/dev/null
+    unit_dir="${FICUS_SYSTEMD_UNIT_DIR}/${unit}.service.d"
+    as_root install -d -m 0755 "${unit_dir}" || return 1
+    printf '[Service]\nExecStartPre=+%s %s %s\nEnvironmentFile=%s\n' "${guard#"${FICUS_HOST_ROOT:-}"}" \
+      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract.json" "${run_root#"${FICUS_HOST_ROOT:-}"}" \
+      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract-runtime.env" |
+      as_root tee "${unit_dir}/99-ficus-schema-contract.conf" >/dev/null || return 1
   done
   as_root systemctl daemon-reload
+}
+
+schema_contract_secret() { # ROOT_OWNED_FILE
+  local src=$1 mode
+  [[ -n ${src} && -f ${src} && ! -L ${src} ]] || return 1
+  [[ $(stat -c '%u' -- "${src}") == 0 ]] || return 1
+  mode=$(stat -c '%a' -- "${src}") || return 1
+  [[ ${mode} =~ ^[0-7]{3,4}$ && $(( 8#${mode} & 077 )) -eq 0 ]] || return 1
+  cat -- "${src}"
+}
+
+# Keep fresh database credentials out of the common .env so a pre-contract
+# executable or restored environment cannot obtain them via an ordinary start.
+_schema_contract_database_environment() { # DSN
+  local role_dsn=$1
+  if [[ ${POOL_ENABLED:-false} == true ]]; then
+    printf 'DATABASE_URL=%s\nDATABASE_DIRECT_URL=%s\nDATABASE_POOL_MODE=transaction\n' \
+      "$(db_pooled_dsn "${role_dsn}" "${FICUS_PGBOUNCER_PORT}")" "${role_dsn}"
+  else
+    printf 'DATABASE_URL=%s\nDATABASE_DIRECT_URL=%s\nDATABASE_POOL_MODE=direct\n' "${role_dsn}" "${role_dsn}"
+  fi
+}
+
+# A fresh provision has not installed the old service units yet. A known
+# missing unit is safe; an unknown service-manager response is not.
+schema_contract_stop_unit() { # UNIT
+  local state
+  state=$(as_root systemctl show "$1" --property=LoadState --value) || return 1
+  case ${state} in
+    not-found) return 0 ;;
+    loaded|masked) as_root systemctl stop "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+stage_compatible_schema_contract_artifact() { # RELEASE_DIR
+  local release=$1 runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
+  schema_contract_secret "${runtime_env}" >/dev/null || die 'The active schema floor has no protected runtime credentials'
+  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} ]] || die 'The compatible artifact upgrade needs a pinned operation ID'
+  (
+    export DATABASE_URL
+    DATABASE_URL=$(envfile_get "${runtime_env}" DATABASE_URL)
+    export DATABASE_DIRECT_URL
+    DATABASE_DIRECT_URL=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
+    export DATABASE_POOL_MODE
+    DATABASE_POOL_MODE=$(envfile_get "${runtime_env}" DATABASE_POOL_MODE)
+    export FICUS_ROOT="${release}"
+    exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-adopt-artifact
+  ) || die 'The later release could not verify and advance the contracted schema floor'
+}
+
+install_schema_contract_runtime() { # RELEASE_DIR
+  local release=$1 runtime_dsn
+  runtime_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE:-}") || die 'Missing protected contract runtime credential'
+  [[ -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* ]] || die 'Invalid protected schema contract credential'
+  require_canonical_database_ca "${runtime_dsn}"
+  (
+    export DATABASE_URL="${runtime_dsn}" DATABASE_DIRECT_URL="${runtime_dsn}" DATABASE_POOL_MODE=direct
+    export FICUS_ROOT="${release}"
+    exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-verify-reopened
+  ) || die 'The protected runtime credential cannot prove the reopened schema contract'
+  install_rendered 0600 root root "${HL_ETC}/core-schema-contract-runtime.env" _schema_contract_database_environment "${runtime_dsn}"
+  if [[ ${POOL_ENABLED:-false} == true ]]; then
+    install_pooler "${runtime_dsn}" "${POOL_SIZE:-4}" "${POOL_RESERVE:-2}" "${SCRIPT_DIR}/systemd"
+  fi
+}
+
+begin_host_schema_contract() { # DEST RELEASE_DIR
+  local dest=$1 release=$2 migration_dsn runtime_dsn
+  [[ ${EUID} -eq 0 && ${DB_MODE:-} == external && ${HL_ETC} == /etc/ficus ]] ||
+    die 'Schema contraction requires the guarded external-database updater; no migration or service stop was attempted'
+  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_DATABASE_NAME:-} && \
+    ${FICUS_SCHEMA_CONTRACT_DATABASE_OID:-} =~ ^[1-9][0-9]*$ && -n ${FICUS_SCHEMA_CONTRACT_OWNER_ROLE:-} && \
+    -n ${FICUS_SCHEMA_CONTRACT_RETIRED_ROLES_JSON:-} ]] || die 'Schema contraction requires the controller database fence inputs'
+  migration_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'Missing protected contract migration credential'
+  runtime_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE:-}") || die 'Missing protected contract runtime credential'
+  [[ -n ${migration_dsn} && -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* && ${migration_dsn} != *$'\n'* ]] ||
+    die 'Invalid protected schema contract credential'
+  require_canonical_database_ca "${migration_dsn}"
+  require_canonical_database_ca "${runtime_dsn}"
+  install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" || die 'Could not establish the persistent Core restart guard'
+  schema_contract_stop_unit "${HL_UNIT_API}" && schema_contract_stop_unit "${HL_UNIT_WORKER}" ||
+    die 'Could not stop the old Core services'
+  if [[ ${POOL_ENABLED:-false} == true ]]; then
+    schema_contract_stop_unit "${HL_UNIT_POOLER}" || die 'Could not drain the local transaction pooler'
+  fi
+  # Exec keeps one candidate process and one reserved backend alive while the
+  # controller verifies the database fence and acknowledges reopening.
+  (
+    export DATABASE_URL="${migration_dsn}" DATABASE_DIRECT_URL="${migration_dsn}" DATABASE_POOL_MODE=direct
+    export FICUS_ROOT="${release}"
+    exec bun "${release}/apps/core/dist/migrate.js"
+  ) || die 'The schema contract did not reopen; older releases remain fenced'
+  install_schema_contract_runtime "${release}"
 }
 
 # Download + verify a core release artifact. Nothing is trusted until the
@@ -4822,8 +4918,21 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
     die "artifact_activate: invalid schema floor in the candidate manifest"
   if [[ ${schema_contract} != none || -e ${contract_record} || -L ${contract_record} ]]; then
     artifact_matches_expected_pin "${release_dir}/artifact.json" || die "artifact_activate: the candidate is not pinned to the contracted database"
-    [[ ${schema_contract} == work-stream-assignees-v1 && -f ${contract_record} && ! -L ${contract_record} ]] ||
-      die "artifact_activate: a contracted release requires a verified updater fence"
+    [[ ${schema_contract} == work-stream-assignees-v1 ]] || die 'an older release cannot be activated after the schema contract'
+    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then
+      begin_host_schema_contract "${dest}" "${release_dir}"
+    elif jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
+      --slurpfile candidate "${release_dir}/artifact.json" '
+      .phase == "active" and
+      (.artifact.sha != $candidate[0].commit or .artifact.digest != $candidate[0].digest or
+        ($operation != "" and .operationId != $operation))' <"${contract_record}" >/dev/null; then
+      stage_compatible_schema_contract_artifact "${release_dir}"
+    elif [[ ! -f ${HL_ETC}/core-schema-contract-runtime.env ]] &&
+      jq -e '.phase == "reopened"' <"${contract_record}" >/dev/null; then
+      install_schema_contract_runtime "${release_dir}"
+    fi
+    [[ -f ${contract_record} && ! -L ${contract_record} && -f ${HL_ETC}/core-schema-contract-runtime.env ]] ||
+      die 'artifact_activate: a contracted release requires the reopened database fence and protected runtime credentials'
     install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" ||
       die "artifact_activate: could not install durable service restart guards"
     "${HL_ETC}/core-schema-contract-start.sh" "${contract_record}" "${release_dir}" ||
@@ -4831,17 +4940,19 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   fi
 
   # --- 1. migrate from the candidate (forward-only, same retry as git mode) --
-  for attempt in 1 2 3; do
-    if env FICUS_ROOT="${release_dir}" FICUS_MIGRATE_LIVE=1 \
-      bash -c "${_ARTIFACT_MIGRATE_PROGRAM}" ficus-migrate "${dest}/.env" "${release_dir}"; then
-      log_info "migrations complete (candidate ${release_dir})"
-      break
-    fi
-    [[ ${attempt} -lt 3 ]] ||
-      die "database migrations failed after 3 attempts from ${release_dir} — 'current' left untouched"
-    log_warn "migrate attempt ${attempt} failed — retrying in 5s (database may still be initializing)"
-    sleep 5
-  done
+  if [[ ${schema_contract} == none ]]; then
+    for attempt in 1 2 3; do
+      if env FICUS_ROOT="${release_dir}" FICUS_MIGRATE_LIVE=1 \
+        bash -c "${_ARTIFACT_MIGRATE_PROGRAM}" ficus-migrate "${dest}/.env" "${release_dir}"; then
+        log_info "migrations complete (candidate ${release_dir})"
+        break
+      fi
+      [[ ${attempt} -lt 3 ]] ||
+        die "database migrations failed after 3 attempts from ${release_dir} — 'current' left untouched"
+      log_warn "migrate attempt ${attempt} failed — retrying in 5s (database may still be initializing)"
+      sleep 5
+    done
+  fi
 
   # --- 2. the flip (one rename; previous only moves on a successful flip) ----
   cur_before=$(readlink "${dest}/current" 2>/dev/null || true)
@@ -4885,10 +4996,19 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   # Unconditional daemon-reload: it is cheap and idempotent, and skipping it
   # would restart into a stale unit whenever the units were re-rendered in the
   # same run (the artifact layout changes WorkingDirectory).
-  as_root systemctl daemon-reload || log_warn "systemctl daemon-reload failed — continuing to the restart"
+  if [[ ${schema_contract} != none ]]; then
+    as_root systemctl daemon-reload || die 'Core restart refused because the schema guard reload failed'
+  else
+    as_root systemctl daemon-reload || log_warn "systemctl daemon-reload failed — continuing to the restart"
+  fi
   # In a SUBSHELL: restart_core_services die()s on an unhealthy box, and a die
   # in this shell would take the rollback with it.
   if (restart_core_services "${core_port}"); then
+    if [[ ${schema_contract} != none ]]; then
+      local operation_id
+      operation_id=$(jq -er '.operationId' <"${contract_record}")
+      FICUS_ROOT="${release_dir}" bun "${release_dir}/apps/core/dist/migrate.js" --schema-contract-confirm-active "${operation_id}"
+    fi
     printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
     return 0
   fi
