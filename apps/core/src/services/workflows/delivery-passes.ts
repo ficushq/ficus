@@ -134,6 +134,12 @@ export const SUBMITTED_HEAD_TIMEOUT_MS = 5_000
 export type SubmittedHead = { head: string } | { skipped: string; expected?: true }
 
 /**
+ * `git rev-parse --verify --quiet` exits 1 and prints nothing for a ref that does not exist; every
+ * runtime reports that as this message, with nothing after it.
+ */
+const MISSING_REF = /^Command failed with exit code 1:?$/
+
+/**
  * An exec failure as one short line for a log: credentials in URLs and token-shaped strings are
  * redacted. The runtimes put only the exit code and the command's output in the message.
  */
@@ -179,7 +185,9 @@ export async function readSubmittedHead(
     const where = read.misses.map(({ place, error }) => {
       const label =
         place === 'branch' ? `branch ${target.branch} in ${target.repository}` : `HEAD of worktree ${target.worktree}`
-      return error === undefined ? label : `${label} (the read failed: ${execErrorText(error)})`
+      if (error === undefined) return label
+      const text = execErrorText(error)
+      return MISSING_REF.test(text) ? `${label} (the ref does not exist)` : `${label} (the read failed: ${text})`
     })
     return { skipped: `git printed no commit for ${where.join(' or ')}` }
   })().catch((error: unknown): SubmittedHead => ({

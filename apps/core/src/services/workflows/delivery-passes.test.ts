@@ -138,6 +138,16 @@ describe('the head a result is submitted at', () => {
       })
       expect(JSON.stringify(read)).not.toContain('secret-value')
       expect(JSON.stringify(read)).not.toContain('ghp_')
+      // Exit 1 with nothing printed is git's answer for a missing ref (the docker runtime adds no colon).
+      runtime.mockResolvedValue({
+        workspace: '/w',
+        exec: async () => {
+          throw new Error('Command failed with exit code 1')
+        },
+      })
+      expect(await readSubmittedHead(id, stream)).toEqual({
+        skipped: 'git printed no commit for branch work/s in /w/repo (the ref does not exist)',
+      })
     } finally {
       runtime.mockRestore()
     }
@@ -176,7 +186,7 @@ describe('the head a result is submitted at', () => {
       // A branch that is gone and no worktree: nothing to read, and the reason names where it looked.
       const gone = { ...stream, metadata: { git: { repository: repo, branch: 'work/gone' } } }
       expect(await readSubmittedHead(id, gone)).toEqual({
-        skipped: `git printed no commit for branch work/gone in ${repo} (the read failed: Command failed with exit code 1:)`,
+        skipped: `git printed no commit for branch work/gone in ${repo} (the ref does not exist)`,
       })
     } finally {
       runtime.mockRestore()
