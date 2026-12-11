@@ -68,7 +68,11 @@ import { monitorSupervisor } from './services/monitors'
 import { registerOnboardingEventSources } from './services/onboarding/events'
 import { registerAgentActivityEventHandlers } from './services/agents/activity-summary'
 import { registerSquadActivityEventHandlers } from './services/squad-activity/event-handlers'
-import { registerWorkStreamContinuationEventHandlers } from './services/work-streams/continuation'
+import {
+  initializeWorkStreamContinuationRuntime,
+  startWorkStreamContinuationRuntime,
+  stopWorkStreamContinuationRuntime,
+} from './services/work-streams/continuation-runtime'
 import { databaseClockNow } from './db/clock'
 import { registerWorkStreamPlatformFailureNoticeHandlers } from './services/work-streams/platform-failure-notice'
 import {
@@ -733,11 +737,7 @@ const subsystems: Subsystem[] = [
       await stopVmSandboxLifecycle()
     }
   ),
-  subsystem(
-    'work-stream-continuation',
-    async () => (await import('./services/work-streams/continuation')).startWorkStreamContinuationSweep(),
-    async () => (await import('./services/work-streams/continuation')).stopWorkStreamContinuationSweep()
-  ),
+  subsystem('work-stream-continuation', startWorkStreamContinuationRuntime, stopWorkStreamContinuationRuntime),
   subsystem(
     'question-answer-delivery',
     async () => (await import('./services/agents/question-answer-delivery')).startQuestionAnswerDeliverySweep(),
@@ -989,7 +989,7 @@ async function startup(): Promise<void> {
 
   // This event-driven backstop must exist before startup recovery or pickup can
   // transition a queued execution to running while a watchdog wait is open.
-  registerWorkStreamContinuationEventHandlers()
+  await initializeWorkStreamContinuationRuntime()
   // Exactly-once owner notification for pre-tool platform refusals — same
   // event-driven, post-commit discipline as the continuation handlers.
   registerWorkStreamPlatformFailureNoticeHandlers()

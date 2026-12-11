@@ -4,6 +4,11 @@ import { join } from 'node:path'
 import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
+import {
+  WORK_STREAM_WATCHDOG_SHAPE_SQL,
+  workStreamWatchdogMode,
+  type WorkStreamWatchdogSchema,
+} from './work-stream-watchdog-schema'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
 
 const migrations = readMigrationFiles({ migrationsFolder: join(MONOREPO_ROOT, 'apps/core/drizzle') })
@@ -55,6 +60,9 @@ test('guarded contraction snapshots a populated database before removing either 
         FROM pg_stat_activity a WHERE a.pid = pg_backend_pid()`
       await connection.unsafe(`SET ROLE "${owner}"`)
       await applyMigrations(connection, migrations)
+      const watchdogMode = async () =>
+        workStreamWatchdogMode((await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL))[0])
+      expect(await watchdogMode()).toBe('legacy')
       const squad = crypto.randomUUID(),
         actor = crypto.randomUUID(),
         stream = crypto.randomUUID(),
@@ -93,6 +101,7 @@ test('guarded contraction snapshots a populated database before removing either 
       await connection`DELETE FROM work_stream_waits WHERE id = ${review}`
       await applyMigrations(connection, candidate, { schemaContract })
       await applyMigrations(connection, candidate)
+      expect(await watchdogMode()).toBe('workflow-targets')
       expect(
         await connection`SELECT column_name FROM information_schema.columns
         WHERE table_name IN ('work_streams', 'work_stream_continuations') AND column_name = 'assignee_agent_id'`
