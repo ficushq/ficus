@@ -1,4 +1,5 @@
 import { readSandboxHostCapacity } from '../services/machines/host-admission'
+import { speaksAsPerson } from '../services/assistant-mail-mark'
 import { ReviewConsultationError, resolveReviewConsultation } from '../services/workflows/review-consultation'
 import { updatePendingMessage } from '../services/agent/pending-message-control'
 import { editLatestMessage, MessageEditError } from '../services/agent/message-edit'
@@ -69,7 +70,6 @@ import {
   permissionMatches,
   resolvePermissions,
   identityUserId,
-  isPersonIdentity,
   type Identity,
 } from '../services/rbac'
 import { resumeHaltedAgentAuthoritatively, listErrorHaltedAgents } from '../services/agents/resume'
@@ -819,7 +819,7 @@ export const agentsRouter = new Hono()
             ? await resolveReviewConsultation(identity, agent, body.reviewConsultation)
             : undefined
         // Server-owned: a person chatting with the agent of a parked stream; the model copy says so.
-        const parkedWorkStream = isPersonIdentity(identity) ? await parkedChatContext(agent.id) : null
+        const parkedWorkStream = (await speaksAsPerson(identity)) ? await parkedChatContext(agent.id) : null
         const sentAt = new Date()
         const result = await agent.sendMessage(body.content, {
           imageIds: body.imageIds,
@@ -827,7 +827,7 @@ export const agentsRouter = new Hono()
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
           // Server-owned: only a request authenticated as a person may start a turn on a parked stream.
-          personChat: isPersonIdentity(identity),
+          personChat: await speaksAsPerson(identity),
           validateNewAcceptance: () => {
             const validationError = validateAgentImageInput(agent, body.imageIds)
             if (validationError) throw new ImageInputUnsupportedError(validationError)
@@ -1167,7 +1167,7 @@ export const agentsRouter = new Hono()
       if (!agent) return c.json({ error: 'Agent not found' }, 404)
       // A person's Send now runs as their chat turn, as direct chat does on a parked stream.
       const identity = c.get('identity') as Identity | undefined
-      const result = await agent.sendQueuedNow({ personChat: isPersonIdentity(identity) })
+      const result = await agent.sendQueuedNow({ personChat: await speaksAsPerson(identity) })
       if (result.ok) return c.json({ success: true, code: result.code })
       if (result.code === 'nothing_queued')
         return c.json({ error: 'There are no queued interrupts to send.', code: result.code }, 409)
@@ -1299,10 +1299,10 @@ export const agentsRouter = new Hono()
           deliveryMode: 'steer',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          personChat: isPersonIdentity(identity),
+          personChat: await speaksAsPerson(identity),
           ...(sender
             ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } }
-            : isPersonIdentity(identity)
+            : (await speaksAsPerson(identity))
               ? { metadata: await parkedChatStamp(agent.id) }
               : {}),
         })
@@ -1342,10 +1342,10 @@ export const agentsRouter = new Hono()
           deliveryMode: 'follow-up',
           attachmentActorUserId: identity ? (identityUserId(identity) ?? undefined) : undefined,
           refuseIfDormant: body.wake !== true,
-          personChat: isPersonIdentity(identity),
+          personChat: await speaksAsPerson(identity),
           ...(sender
             ? { metadata: { source: 'user_chat', sender, ...(await parkedChatStamp(agent.id)) } }
-            : isPersonIdentity(identity)
+            : (await speaksAsPerson(identity))
               ? { metadata: await parkedChatStamp(agent.id) }
               : {}),
         })

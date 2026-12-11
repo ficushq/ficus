@@ -6,6 +6,7 @@ import { agentTypes, agents, db, squads, workflowAttemptAttachments, workStreams
 import { insertReview, reviewGateRun } from '../../test-utils/review-gate'
 import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestUser } from '../../test-utils'
 import { readReview, REVIEW_EVIDENCE_MAX } from './review-reading'
+import { flowWaitReference } from './wait-policy'
 
 const prefix = `review-reading-${randomUUID()}`
 const brief = {
@@ -78,6 +79,40 @@ test('an open gate reads as its brief, the work it reviews and that work’s fil
     ],
     attachments: [{ id: file!.id, filename: 'design.md', contentType: 'text/markdown', size: 120, attemptId: 1 }],
   })
+})
+
+test('a gate no agent step leads into reads with the brief carried to it, and the work and files it was written for', async () => {
+  const second = advanceWorkflowRun(reviewGateRun(`${prefix}-type`, brief, 'Built the retry change.', true), {
+    action: 'complete',
+    expectedVersion: 1,
+    attemptId: 2,
+    outcome: 'approved',
+    evidence: '',
+  })
+  const f = await review(second, { flowAttemptId: 3 })
+  await db
+    .update(workStreamWaits)
+    .set({ referenceId: flowWaitReference(f.stream.id, 'human', 3) })
+    .where(eq(workStreamWaits.id, f.wait.id))
+  await db.insert(workflowAttemptAttachments).values({
+    workStreamId: f.stream.id,
+    attemptId: 1,
+    filename: 'design.md',
+    path: 'docs/design.md',
+    contentType: 'text/markdown',
+    byteSize: 120,
+    sha256: 'c'.repeat(64),
+    storagePath: `${prefix}/carried-design.md`,
+    uploadedByAgentId: agentId,
+  })
+  const reading = await readReview(asReader(), f.ids)
+  expect(reading?.gate).toMatchObject({ stepId: 'release', attemptId: 3, open: true })
+  expect(reading?.brief).toEqual({ ...brief, carriedForward: true })
+  // Whom to ask about it, and what they attached, are the earlier step's.
+  expect(reading?.sources).toMatchObject([
+    { attemptId: 1, stepId: 'implement', agentId, evidence: 'Built the retry change.' },
+  ])
+  expect(reading?.attachments.map((file) => file.filename)).toEqual(['design.md'])
 })
 
 test('a decided gate still reads, as closed', async () => {

@@ -11,7 +11,13 @@ import { db, workStreamFlowRuns, workStreams, workStreamWaits } from '../db'
 import { flowWaitReference } from '../services/workflows/wait-policy'
 
 /** implement (an agent) → Approve design (a person) → finish, waiting at the approval. */
-export function reviewGateRun(agentTypeId: string, brief: WorkflowDecisionBrief, evidence = 'Built.'): WorkflowRun {
+export function reviewGateRun(
+  agentTypeId: string,
+  brief: WorkflowDecisionBrief,
+  evidence = 'Built.',
+  /** A second approval after the first, which no agent step leads into: its brief is carried to it. */
+  secondGate = false
+): WorkflowRun {
   const definition = createBlankWorkflow()
   definition.participants.builder = { agentTypeId, session: 'reuse-within-stream' }
   definition.steps = [
@@ -30,8 +36,24 @@ export function reviewGateRun(agentTypeId: string, brief: WorkflowDecisionBrief,
       approver: 'reviewers',
       instructions: 'Decide.',
       output: 'Decision.',
-      outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+      outcomes: {
+        approved: { next: secondGate ? 'release' : 'finish' },
+        'changes-requested': { returnTo: 'implement' },
+      },
     },
+    ...(secondGate
+      ? [
+          {
+            id: 'release',
+            kind: 'human-approval' as const,
+            name: 'Approve release',
+            approver: 'reviewers' as const,
+            instructions: 'Decide.',
+            output: 'Decision.',
+            outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'implement' } },
+          },
+        ]
+      : []),
   ]
   definition.entry = 'implement'
   definition.completion = { mode: 'review-approval' }

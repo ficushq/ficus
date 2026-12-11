@@ -17,7 +17,8 @@ import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assis
  * Nothing automatic runs the agent of a parked work stream (docs/wiki/workflows.md, "Pause, park,
  * and resume"). The invariant: an agent bound to a parked started flow has a running execution only
  * if a person started that turn by chatting with it directly, or their Assistant did by messaging it
- * for them. Two places keep it:
+ * for them. A delegate working a task the Assistant handed it counts as that Assistant, in chat and
+ * in mail (`speaksAsPerson`, services/assistant-mail-mark.ts). Two places keep it:
  *
  * - Execution pickup refuses a queued execution of such an agent unless it is marked as started by a
  *   person (`executions.started_by_person_chat`): by the chat routes, or by inbox delivery for mail
@@ -39,12 +40,13 @@ const log = createLogger('parked-crew')
 type DbHandle = DbTx | typeof db
 
 /**
- * Whether an inbox row is mail a person's Assistant sent an agent for them. Three things only the
- * server writes must agree: the mark (`assistantForPerson`, set when the person or the conversation's
- * own Assistant sent it, never for a background delegate), and the sender: a tracked task request
- * (`voice_assistant` at an Assistant conversation's mailbox, `assistant:<id>`; the inbox route's own
- * voice sender is `workspace:<user>`) or the Assistant's message tool (`user`, idempotency key
- * `assistant-message:…`; a key a client supplies is always stored under `inbox-send:`).
+ * Whether an inbox row is mail sent to an agent for a person through their Assistant. It must carry
+ * the server's mark (`assistantForPerson`; see services/assistant-mail-mark.ts), and come from one of
+ * the three senders the server marks: a tracked task request (`voice_assistant` at an Assistant
+ * conversation's mailbox, `assistant:<id>`; the inbox route's own voice sender is `workspace:<user>`),
+ * the Assistant's message tool (`user`, idempotency key `assistant-message:…`; a key a client
+ * supplies is always stored under `inbox-send:`), or a delegate working a task the Assistant handed
+ * it (`agent`, marked by the inbox route when it accepted the mail).
  */
 export function isOwnersAssistantMail(row: {
   senderType?: string | null
@@ -53,6 +55,7 @@ export function isOwnersAssistantMail(row: {
   metadata?: unknown
 }): boolean {
   if ((row.metadata as Record<string, unknown> | null | undefined)?.[ASSISTANT_FOR_PERSON_KEY] !== true) return false
+  if (row.senderType === 'agent') return true
   if (row.senderType === 'voice_assistant') return parseAssistantInboxConversationId(row.senderId) !== null
   return (
     row.senderType === 'user' &&

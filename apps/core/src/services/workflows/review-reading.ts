@@ -70,9 +70,18 @@ export async function readReview(
   const { stream, wait, flow, gate } = found
   const { state } = flow
 
-  const sources = workflowIncomingAttempts(state, gate).filter(
+  // The brief the person decides from: the one written for this gate, or the one carried to it.
+  const binding = workflowReviewBriefForAttempt(state, gate)
+  const direct = workflowIncomingAttempts(state, gate).filter(
     (source) => workflowHistoricalStep(state, source)?.kind === 'agent'
   )
+  // A gate no agent step leads into (one after another gate, say) is decided from a brief carried to
+  // it: the work under review, the agent to ask and the files are then that earlier step's.
+  const sources = direct.length
+    ? direct
+    : binding.kind === 'carried-forward'
+      ? binding.sources
+      : (binding.carriedSources ?? [])
   const agentIds = [...new Set(sources.flatMap((source) => flow.attemptAgents[String(source.id)] ?? []))]
   const types = new Map(
     agentIds.length
@@ -86,15 +95,13 @@ export async function readReview(
   )
   const { attachments } = await listWorkflowAttachments(stream.id, state)
 
-  // The brief the person decides from: the one written for this gate, or the one carried to it. A brief
-  // recorded before the fields were renamed is read with the current names.
-  const binding = workflowReviewBriefForAttempt(state, gate)
   const authored =
     binding.kind === 'authored' || binding.kind === 'carried-forward'
       ? binding.sources[0]?.decisionBrief?.value
       : undefined
   const carried = authored ? undefined : binding.carriedSources?.[0]?.decisionBrief?.value
   const stored = authored ?? carried
+  // Read older stored briefs under the current field names.
   const brief = stored ? (workflowDecisionBriefValue(stored) as WorkflowDecisionBrief) : undefined
   return {
     workStream: { id: stream.id, ref: workStreamLabel(stream), title: stream.title, squadId: stream.squadId },

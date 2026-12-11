@@ -32,6 +32,7 @@ import {
   messages as chatMessages,
   workStreamWaits,
   workStreamFlowTransitions,
+  workStreamWorktrees,
   users,
   roles,
   roleAssignments,
@@ -43,6 +44,7 @@ import { Schedule } from '../../entities/Schedule'
 import * as githubApi from '../github/api-client'
 import * as githubConnection from '../integrations/github/resolve-connection'
 import * as localMerge from './local-merge'
+import { boxShapedGitExec } from '../../test-utils/git-stacking-fixture'
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1084,6 +1086,82 @@ describe('a delivery pull request pushed under another branch name', () => {
       { type: 'agent', agentId: run.attemptAgents['1']!, squadId }
     )
     expect((await getFlow(bare))!.state.attempts[0]!.headCommit).toBeUndefined()
+  })
+
+  test("an agent result records its stream's head through the ownership receipt and a runtime that returns stderr with stdout", async () => {
+    const id = await create('active')
+    // As setup leaves a real stream: the receipt names the repository; the editable metadata is stale.
+    await db
+      .update(workStreams)
+      .set({ metadata: { git: { branch: 'work/elsewhere', repository: `${root}/elsewhere` } } })
+      .where(eq(workStreams.id, id))
+    await db.insert(workStreamWorktrees).values({
+      workStreamId: id,
+      squadId,
+      ownership: {
+        workspace: root,
+        repository: repo,
+        commonDirectory: `${repo}/.git`,
+        gitDirectory: `${repo}/.git`,
+        worktree: repo,
+        directoryIdentity: '1:1',
+        branch: 'work/s',
+        baseBranch: 'main',
+      },
+    })
+    // The vm and k8s runtimes return what git prints on stderr with its stdout.
+    const runtime = localMerge.squadRepositoryExec as unknown as {
+      mockResolvedValueOnce(value: Awaited<ReturnType<typeof localMerge.squadRepositoryExec>>): void
+    }
+    runtime.mockResolvedValueOnce({ workspace: root, exec: boxShapedGitExec })
+    const head = await commit('through-the-box')
+    const run = (await getFlow(id))!
+    await advanceFlow(
+      id,
+      { expectedVersion: run.version, attemptId: 1, action: 'complete', outcome: 'completed', evidence: 'Done' },
+      randomUUID(),
+      { type: 'agent', agentId: run.attemptAgents['1']!, squadId }
+    )
+    expect((await getFlow(id))!.state.attempts[0]!.headCommit).toBe(head)
+  })
+
+  test('an agent result recorded without a head logs a warning that says why', async () => {
+    const warn = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const id = await create('active')
+      await db
+        .update(workStreams)
+        .set({ metadata: { git: { branch: 'work/gone', repository: repo } } })
+        .where(eq(workStreams.id, id))
+      const run = (await getFlow(id))!
+      const agent = { type: 'agent' as const, agentId: run.attemptAgents['1']!, squadId }
+      const command = {
+        expectedVersion: run.version,
+        attemptId: 1,
+        action: 'complete',
+        outcome: 'completed',
+        evidence: 'Done',
+      }
+      const requestId = randomUUID()
+      await advanceFlow(id, command, requestId, agent)
+      expect((await getFlow(id))!.state.attempts[0]!.headCommit).toBeUndefined()
+      // A retry of the same request is answered from its receipt, also without a head.
+      await advanceFlow(id, command, requestId, agent)
+      const warnings = warn.mock.calls.map((call) => call.join(' ')).filter((line) => line.includes(id))
+      expect(warnings).toEqual([
+        expect.stringContaining(
+          `Recording no head for attempt 1 of work stream ${id} (agent ${agent.agentId}): git printed no commit for branch work/gone in ${repo}`
+        ),
+        expect.stringContaining(`: request ${requestId} was already answered`),
+      ])
+      // A person's result is not an agent's submission, so nothing is skipped and nothing is logged.
+      const person = await create('active')
+      warn.mockClear()
+      await advance(person, 'completed')
+      expect(warn.mock.calls.map((call) => call.join(' ')).filter((line) => line.includes(person))).toEqual([])
+    } finally {
+      warn.mockRestore()
+    }
   })
 
   test('finishes when the pull request head is the stream branch head, and records the commit match', async () => {

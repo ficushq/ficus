@@ -126,32 +126,45 @@ export async function recordSettledDelivery(
 /** How long a submitted result waits for its branch head before it is recorded without one. */
 export const SUBMITTED_HEAD_TIMEOUT_MS = 5_000
 
+/** The head a result was submitted at, or why none was read (logged by the caller). */
+export type SubmittedHead = { head: string } | { skipped: string }
+
 /**
  * The branch head an agent submits its result at, recorded on the attempt so a review's approval
  * names the exact commit it covers (`ficus pr merge` checks it). Best effort and bounded: a stream
  * with no git target reads nothing, and a slow or unavailable runtime records no head rather than
- * delaying the result; a missing head never approves anything.
+ * delaying the result; a missing head never approves anything. When no head is read, `skipped`
+ * says why.
  */
 export async function readSubmittedHead(
   id: string,
   stream: { metadata: unknown; squadId: string },
   timeoutMs = SUBMITTED_HEAD_TIMEOUT_MS
-): Promise<string | undefined> {
+): Promise<SubmittedHead> {
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<undefined>((resolve) => {
+  const timeout = new Promise<SubmittedHead>((resolve) => {
     timer = setTimeout(() => {
       controller.abort()
-      resolve(undefined)
+      resolve({ skipped: `the squad runtime did not answer within ${timeoutMs} ms` })
     }, timeoutMs)
   })
-  const read = (async () => {
+  const read = (async (): Promise<SubmittedHead> => {
     const target = await readStreamGitTarget(id, stream.metadata)
-    if (!(target.repository && target.branch) && !target.worktree) return undefined
+    if (!(target.repository && target.branch) && !target.worktree)
+      return { skipped: 'the stream has no git target (no repository and branch, and no worktree)' }
     const { exec } = await squadRepositoryExec(stream.squadId)
-    if (controller.signal.aborted) return undefined
-    return await resolveReviewHead(exec, target, controller.signal)
-  })().catch(() => undefined)
+    if (controller.signal.aborted) return { skipped: 'the squad runtime did not answer in time' }
+    const head = await resolveReviewHead(exec, target, controller.signal)
+    if (head) return { head }
+    const where = [
+      target.repository && target.branch ? `branch ${target.branch} in ${target.repository}` : undefined,
+      target.worktree ? `HEAD of worktree ${target.worktree}` : undefined,
+    ].filter(Boolean)
+    return { skipped: `git printed no commit for ${where.join(' or ')}` }
+  })().catch((error: unknown): SubmittedHead => ({
+    skipped: `the head could not be read: ${(error instanceof Error ? error.message : String(error)).slice(0, 500)}`,
+  }))
   try {
     return await Promise.race([read, timeout])
   } finally {
