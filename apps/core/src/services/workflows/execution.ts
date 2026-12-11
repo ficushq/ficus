@@ -2087,6 +2087,19 @@ export async function isCurrentFlowMessage(
         message.recipientId
       )
     )
+  if (metadata?.source === 'work-stream-continuation' && metadata.attemptId) {
+    if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
+    const { currentRoutingFor } = await import('./current-routing-store')
+    const routing = await currentRoutingFor(metadata.workStreamId)
+    return (
+      routing?.attempts.some(
+        (attempt) =>
+          attempt.attemptId === metadata.attemptId &&
+          attempt.agentId === message.recipientId &&
+          attempt.state === 'actionable'
+      ) ?? false
+    )
+  }
   if (metadata?.source !== 'workflow') return true
   if (metadata.workStreamReadmission && message.recipientId) {
     const { listActiveSlotWaits } = await import('../slots/active-waits')

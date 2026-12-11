@@ -3,7 +3,8 @@ import { listActiveSlotWaits } from '../slots/active-waits'
 import { listAgentsWithLiveMonitors } from '../monitors/live-monitors'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { externalDeliveryStreamIds } from '../workflows/delivery-state'
-import { activeWorkflowAttempts, RECOVERY_ATTEMPT_BUDGET } from '@ficus/shared'
+import { RECOVERY_ATTEMPT_BUDGET, type WorkStreamRouting } from '@ficus/shared'
+import { currentRoutingFor, loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
 import { waitsForAgent, waitingAssigneeStreamIds } from './wait-scope'
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -15,7 +16,6 @@ import {
   messages,
   squads,
   workStreamContinuations,
-  workStreamFlowRuns,
   workStreams,
   workStreamWaits,
 } from '../../db/schema'
@@ -117,6 +117,43 @@ function isContinuationWatchdogMessage(message: string | null): boolean {
   )
 }
 
+type ExecutionFlowContext = (typeof executions.$inferSelect)['flowContext']
+
+function triggerBindingStatus(
+  routing: WorkStreamRouting | null | undefined,
+  streamId: string,
+  agentId: string,
+  context: ExecutionFlowContext | undefined
+): 'current' | 'held' | 'superseded' {
+  if (!routing) return 'current' // Pre-flow routing, until legacy assignments are migrated.
+  if (context?.workStreamId !== streamId) return 'superseded'
+  const attempt = routing.attempts.find(
+    (entry) => entry.attemptId === context.attemptId && entry.stepId === context.stepId && entry.agentId === agentId
+  )
+  if (!attempt) return 'superseded'
+  return attempt.state === 'actionable' ? 'current' : 'held'
+}
+
+async function currentTriggerBinding(
+  store: DbExecutor,
+  streamId: string,
+  agentId: string,
+  executionId: string | null | undefined
+) {
+  const routing = await currentRoutingFor(streamId, store)
+  if (!routing) return { status: 'current' as const, attemptId: null }
+  const [source] = executionId
+    ? await store
+        .select({ context: executions.flowContext })
+        .from(executions)
+        .where(and(eq(executions.id, executionId), eq(executions.agentId, agentId)))
+    : []
+  return {
+    status: triggerBindingStatus(routing, streamId, agentId, source?.context),
+    attemptId: source?.context?.attemptId ?? null,
+  }
+}
+
 export async function blockCurrentContinuation(
   workStreamId: string,
   generation: number,
@@ -149,6 +186,13 @@ export async function blockCurrentContinuation(
       return null
     }
     if ((await externalDeliveryStreamIds(tx, [stream])).has(workStreamId)) return null
+    const binding = await currentTriggerBinding(
+      tx,
+      workStreamId,
+      assigneeAgentId,
+      triggerExecutionId ?? cycle.triggerExecutionId
+    )
+    if (binding.status !== 'current') return null
     // Execution.start updates the agent row in its transition transaction. Lock
     // that same row so this final fact check and wait insertion serialize with
     // a concurrent start rather than trusting the earlier idle snapshot.
@@ -171,14 +215,12 @@ export async function blockCurrentContinuation(
       await resetContinuationCycle(tx, workStreamId, assigneeAgentId, now)
       return null
     }
-    let triggerAttemptId: number | undefined
     if (triggerExecutionId) {
       const [trigger] = await tx
-        .select({ endedAt: executions.endedAt, flowContext: executions.flowContext })
+        .select({ endedAt: executions.endedAt })
         .from(executions)
         .where(and(eq(executions.id, triggerExecutionId), eq(executions.agentId, assigneeAgentId)))
         .limit(1)
-      if (trigger?.flowContext?.workStreamId === workStreamId) triggerAttemptId = trigger.flowContext.attemptId
       const [executionStartedAfterTrigger] = trigger?.endedAt
         ? await tx
             .select({ id: executions.id })
@@ -210,17 +252,8 @@ export async function blockCurrentContinuation(
     // Status stays `active`: the exhaustion is recorded as an open manual
     // wait (created_by system) — the maintenance pass parks the stream after
     // the squad grace, and clearing the wait makes it schedulable again.
-    const [flow] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-    const targets = flow?.activated
-      ? activeWorkflowAttempts(flow.state).filter(
-          (attempt) => flow.attemptAgents[String(attempt.id)] === assigneeAgentId
-        )
-      : []
-    const flowAttemptId =
-      targets.find((attempt) => attempt.id === triggerAttemptId)?.id ??
-      (targets.length === 1 ? targets[0]!.id : undefined)
     const { exhaustContinuationRecovery } = await import('../recovery/store')
-    const recovery = await exhaustContinuationRecovery(tx, cycle, kind, flowAttemptId ?? null, triggerExecutionId)
+    const recovery = await exhaustContinuationRecovery(tx, cycle, kind, binding.attemptId, triggerExecutionId)
     if (!recovery.waitId) return null
     const [wait] = await tx.select().from(workStreamWaits).where(eq(workStreamWaits.id, recovery.waitId))
     if (!wait) return null
@@ -447,6 +480,15 @@ export async function reportPersistentIdleIfCurrent(input: {
       return false
 
     if ((await externalDeliveryStreamIds(tx, [stream])).has(input.workStreamId)) return false
+    if (
+      (await currentTriggerBinding(tx, stream.id, input.assigneeAgentId, input.deliveryExecutionId)).status !==
+      'current'
+    )
+      return false
+    if (
+      (await currentTriggerBinding(tx, stream.id, input.assigneeAgentId, input.triggerExecutionId)).status !== 'current'
+    )
+      return false
     const [activeWait] = await waitsForAgent(tx, input.workStreamId, input.assigneeAgentId)
     const [squad] = await tx
       .select({ status: squads.status })
@@ -598,6 +640,11 @@ async function settleContinuationAfterDirectCompletion(input: {
     ) {
       return
     }
+    if (
+      (await currentTriggerBinding(tx, freshStream.id, input.assigneeAgentId, input.completionExecutionId)).status !==
+      'current'
+    )
+      return
     const cycle = input.cycle
     await tx
       .update(workStreamContinuations)
@@ -724,6 +771,10 @@ export async function reconcileWorkStreamContinuationsOnce(
   const slotWaitingAgentIds = new Set((await listActiveSlotWaits(db, idleAgentIds)).map((wait) => wait.agentId))
   const readyAgentIds = new Set(idleAgentIds.filter((id) => !busyAgentIds.has(id) && !slotWaitingAgentIds.has(id)))
   const candidates = streams.filter((s) => readyAgentIds.has(s.assigneeAgentId!))
+  const routingByStream = await loadCurrentWorkStreamRouting(
+    db,
+    candidates.map((candidate) => candidate.id)
+  )
   // An assignee waiting on a live monitor is intentionally idle: suppress the
   // normal idle nudge and persistent-idle notice, like a slot wait. Unlike a
   // slot wait it stays a candidate, because transport retries recover failed
@@ -794,6 +845,7 @@ export async function reconcileWorkStreamContinuationsOnce(
     failureClass: executions.failureClass,
     failureReason: executions.failureReason,
     endedAt: executions.endedAt,
+    flowContext: executions.flowContext,
   }
   const settledStatuses = ['completed', 'stopped', 'failed'] as const
   const pinnedExecutionIds = [
@@ -872,22 +924,12 @@ export async function reconcileWorkStreamContinuationsOnce(
     db,
     settledEvidence.map((row) => ({ agentId: row.agentId, executionId: row.id }))
   )
-  const pinnedAgentIdSet = new Set(pinnedAgentIds)
-  const unpinnedAgentIdSet = new Set(unpinnedAgentIds)
-  const latestSettledByPinnedAgentId = new Map<string, (typeof settledEvidence)[number]>()
-  const latestCompletionByPinnedAgentId = new Map<string, (typeof settledEvidence)[number]>()
-  const latestByAgentId = new Map<string, (typeof settledEvidence)[number]>()
+  const settledByAgentId = new Map<string, typeof settledEvidence>()
   for (const row of settledEvidence) {
     if (watchdogExecutionIds.has(row.id)) continue
-    if (pinnedAgentIdSet.has(row.agentId)) {
-      if (!latestSettledByPinnedAgentId.has(row.agentId)) latestSettledByPinnedAgentId.set(row.agentId, row)
-      if (row.status === 'completed' && !latestCompletionByPinnedAgentId.has(row.agentId)) {
-        latestCompletionByPinnedAgentId.set(row.agentId, row)
-      }
-    }
-    if (unpinnedAgentIdSet.has(row.agentId) && !latestByAgentId.has(row.agentId)) {
-      latestByAgentId.set(row.agentId, row)
-    }
+    let facts = settledByAgentId.get(row.agentId)
+    if (!facts) settledByAgentId.set(row.agentId, (facts = []))
+    facts.push(row)
   }
 
   for (const workStream of scheduleCandidates) {
@@ -939,9 +981,22 @@ export async function reconcileWorkStreamContinuationsOnce(
       cycle.transportAttemptCount = 0
     }
 
-    const pinned = cycle.deliveryExecutionId ? pinnedById.get(cycle.deliveryExecutionId) : undefined
-    const latestSettled = cycle.deliveryExecutionId ? latestSettledByPinnedAgentId.get(agentId) : undefined
-    const latestCompletion = cycle.deliveryExecutionId ? latestCompletionByPinnedAgentId.get(agentId) : undefined
+    const routing = routingByStream.get(workStream.id)
+    const agentFacts = settledByAgentId.get(agentId) ?? []
+    const matching = routing
+      ? agentFacts.filter(
+          (execution) => triggerBindingStatus(routing, workStream.id, agentId, execution.flowContext) === 'current'
+        )
+      : agentFacts
+    const delivered = cycle.deliveryExecutionId ? pinnedById.get(cycle.deliveryExecutionId) : undefined
+    const pinned =
+      triggerBindingStatus(routing, workStream.id, agentId, delivered?.flowContext) === 'current'
+        ? delivered
+        : undefined
+    const latestSettled = cycle.deliveryExecutionId ? matching[0] : undefined
+    const latestCompletion = cycle.deliveryExecutionId
+      ? matching.find((execution) => execution.status === 'completed')
+      : undefined
     const newerSettled =
       pinned?.endedAt &&
       latestSettled?.endedAt &&
@@ -958,7 +1013,7 @@ export async function reconcileWorkStreamContinuationsOnce(
         : undefined
     const latest = cycle.deliveryExecutionId
       ? (newerSettled ?? (pinned && pinned.agentId === agentId ? pinned : undefined))
-      : latestByAgentId.get(agentId)
+      : matching[0]
     if (!latest || !latest.endedAt) continue
     // A pending row already represents a claimed logical continuation. Do not
     // replace its trigger-specific idempotency key while its delivery is still
@@ -1093,6 +1148,7 @@ export async function reconcileWorkStreamContinuationsOnce(
         return false
       }
       await acquireAgentQueueLock(tx, agentId)
+      if ((await currentTriggerBinding(tx, freshStream.id, agentId, latest.id)).status !== 'current') return false
       if ((await listActiveSlotWaits(tx, [agentId])).length) return false
       if (kind === 'normal' && (await listAgentsWithLiveMonitors(tx, [agentId], now)).size) return false
       const [updated] = await tx
@@ -1283,6 +1339,39 @@ export async function reconcileWorkStreamContinuationsOnce(
               )
             )
         }
+        const binding = await currentTriggerBinding(
+          tx,
+          candidate.workStreamId,
+          assigneeAgentId,
+          candidate.triggerExecutionId
+        )
+        if (binding.status === 'superseded') {
+          // A re-used session is not a re-used attempt. Retire this receipt,
+          // preserving every spent attempt and the progress high-water mark.
+          await tx
+            .update(workStreamContinuations)
+            .set({
+              status: 'idle',
+              triggerExecutionId: null,
+              clientId: null,
+              nextAttemptAt: null,
+              claimToken: null,
+              claimedAt: null,
+              deliveryPrompt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(workStreamContinuations.workStreamId, candidate.workStreamId),
+                eq(workStreamContinuations.claimToken, claimToken)
+              )
+            )
+          return
+        }
+        if (currentStream.pause || binding.status === 'held') {
+          await deferClaim()
+          return
+        }
         const [activeWait] = await waitsForAgent(tx, candidate.workStreamId, assigneeAgentId)
         if (activeWait || (await externalDeliveryStreamIds(tx, [currentStream!])).has(candidate.workStreamId)) {
           await deferClaim()
@@ -1459,6 +1548,7 @@ export async function reconcileWorkStreamContinuationsOnce(
           source: 'work-stream-continuation',
           workStreamId: currentStream.id,
           generation: currentCycle.generation,
+          ...(binding.attemptId == null ? {} : { attemptId: binding.attemptId }),
           kind,
           attempt: logicalAttempt,
           clientId,

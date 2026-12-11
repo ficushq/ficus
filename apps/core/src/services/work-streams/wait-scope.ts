@@ -319,15 +319,22 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
       delivery?: boolean
     } | null
     if (
-      (metadata?.source === 'workflow' || metadata?.source === 'workflow-wait-resolution') &&
+      (metadata?.source === 'workflow' ||
+        metadata?.source === 'workflow-wait-resolution' ||
+        metadata?.source === 'work-stream-continuation') &&
       metadata.workStreamId &&
       metadata.attemptId
     )
       targets.push({
         workStreamId: metadata.workStreamId,
         attemptId: metadata.attemptId,
-        assignment: metadata.source === 'workflow' || Boolean(metadata.recoveryId),
-        ...(metadata.workStreamReadmission ? { readmission: true } : {}),
+        assignment:
+          metadata.source === 'workflow' ||
+          metadata.source === 'work-stream-continuation' ||
+          Boolean(metadata.recoveryId),
+        ...(metadata.workStreamReadmission || metadata.source === 'work-stream-continuation'
+          ? { readmission: true }
+          : {}),
         // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
         ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
       })

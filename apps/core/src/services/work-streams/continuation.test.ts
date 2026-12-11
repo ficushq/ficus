@@ -1,3 +1,4 @@
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { maintenanceStore } from '../maintenance/store'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from 'bun:test'
@@ -21,6 +22,7 @@ import {
   slotWaiters,
   slotNotifications,
   workStreamContinuations,
+  workStreamFlowRuns,
   workStreams,
   workStreamWaits,
 } from '../../db/schema'
@@ -711,6 +713,84 @@ describe('work stream continuation', () => {
     expect(row.transportAttemptCount).toBe(0)
     expect(row.clientId).toBe(`work-stream-continuation:${workStream.id}:1:normal:1:${execution.id}`)
     expect(row.nextAttemptAt?.getTime()).toBe(endedAt.getTime() + continuationDelay(1))
+  })
+
+  it('does not deliver a pending nudge after that execution’s attempt hands off to the same agent', async () => {
+    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    const first = state.attempts[0]!
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: workStream.id,
+      state,
+      activated: true,
+      attemptAgents: { '1': agent.id },
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    const endedAt = new Date(Date.now() + 1_000)
+    const exec = await settleAgentExecutions(agent, 'completed', endedAt)
+    await db
+      .update(executions)
+      .set({ flowContext: { workStreamId: workStream.id, attemptId: 1, stepId: first.stepId } })
+      .where(eq(executions.id, exec!.id))
+    await reconcileWorkStreamContinuationsOnce({ now: endedAt })
+    expect((await readCycle()).triggerExecutionId).toBe(exec!.id)
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        version: 1,
+        state: {
+          ...state,
+          version: 1,
+          activeAttemptId: 2,
+          attempts: [
+            { ...first, status: 'completed' },
+            { ...first, id: 2 },
+          ],
+        },
+        attemptAgents: { '1': agent.id, '2': agent.id },
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, workStream.id))
+    const due = new Date(endedAt.getTime() + continuationDelay(1))
+    await reconcileWorkStreamContinuationsOnce({ now: due })
+    const nudges = () =>
+      db
+        .select()
+        .from(inbox)
+        .where(and(eq(inbox.recipientId, agent.id), sql`${inbox.metadata}->>'source' = 'work-stream-continuation'`))
+    expect(await nudges()).toHaveLength(0)
+    expect((await readCycle()).normalAttemptCount).toBe(0)
+    const successorEndedAt = new Date(due.getTime() + 1_000)
+    const [successor] = await db
+      .insert(executions)
+      .values({
+        agentId: agent.id,
+        status: 'completed',
+        endedAt: successorEndedAt,
+        flowContext: { workStreamId: workStream.id, attemptId: 2, stepId: first.stepId },
+      })
+      .returning()
+    await reconcileWorkStreamContinuationsOnce({ now: successorEndedAt })
+    expect((await readCycle()).triggerExecutionId).toBe(successor!.id)
+    await reconcileWorkStreamContinuationsOnce({ now: new Date(successorEndedAt.getTime() + continuationDelay(1)) })
+    const { isCurrentFlowMessage } = await import('../workflows/execution')
+    const [message] = await nudges()
+    expect(message).toBeDefined()
+    expect(message!.metadata?.attemptId).toBe(2)
+    expect(await isCurrentFlowMessage(message!)).toBe(true)
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        version: 2,
+        state: { ...state, version: 2, activeAttemptId: 3, attempts: [{ ...first, id: 3 }] },
+        attemptAgents: { '3': agent.id },
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, workStream.id))
+    expect(await isCurrentFlowMessage(message!)).toBe(false)
+    expect(await nudges()).toHaveLength(1)
   })
 
   it('delivers a due candidate once as a brief system-authored inbox nudge', async () => {
