@@ -1,6 +1,7 @@
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import type { WorkStreamExecutionContext } from '../../db/schema'
-import { eq } from 'drizzle-orm'
+import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm'
+import { unionAll } from 'drizzle-orm/pg-core'
 import { activeWorkflowAttempts, summarizeWorkflowUsage, type SessionUsage, type WorkflowRun } from '@ficus/shared'
 import { db, executions, workflowBindings, workStreamFlowRuns, type DbTx } from '../../db'
 
@@ -27,16 +28,25 @@ export async function executionFlowContext(agentId: string, tx: DbTx): Promise<W
 }
 
 export async function getFlowUsage(workStreamId: string, state: WorkflowRun) {
-  const rows = await db
-    .select({ agentId: executions.agentId, context: executions.flowContext, usage: executions.usage })
-    .from(executions)
-    .innerJoin(workflowBindings, eq(executions.agentId, workflowBindings.agentId))
-    .where(eq(workflowBindings.workStreamId, workStreamId))
+  const facts = { agentId: executions.agentId, context: executions.flowContext, usage: executions.usage }
+  const rows = await unionAll(
+    db
+      .select(facts)
+      .from(executions)
+      .where(and(isNotNull(executions.flowContext), sql`${executions.flowContext}->>'workStreamId' = ${workStreamId}`)),
+    // Pre-context usage on an exclusively owned session is still historical
+    // workflow usage. An execution explicitly scoped elsewhere is not.
+    db
+      .select(facts)
+      .from(executions)
+      .innerJoin(workflowBindings, eq(executions.agentId, workflowBindings.agentId))
+      .where(and(eq(workflowBindings.workStreamId, workStreamId), isNull(executions.flowContext)))
+  )
   return summarizeWorkflowUsage(
     state,
     rows.map((row) => ({
       agentId: row.agentId,
-      attemptId: row.context?.workStreamId === workStreamId ? row.context.attemptId : null,
+      attemptId: row.context?.attemptId ?? null,
       usage: row.usage as SessionUsage | null,
     }))
   )

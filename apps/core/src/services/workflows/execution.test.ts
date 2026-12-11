@@ -1659,6 +1659,26 @@ describe('parallel dispatch and pause', () => {
     expect(usage.steps.build!.tokens).toBe(12)
     expect(usage.steps.review?.tokens ?? 0).toBe(0)
   })
+  test('workflow usage follows the captured execution stream even when the actor belongs to another flow', async () => {
+    const { getFlowUsage } = await import('./usage')
+    const first = await create()
+    const second = await create()
+    const [owned] = await bindings(first)
+    const [borrowed] = await bindings(second)
+    await db.insert(executions).values([
+      { agentId: owned!.agentId, status: 'completed', flowContext: null },
+      {
+        agentId: borrowed!.agentId,
+        status: 'completed',
+        flowContext: { workStreamId: first, stepId: 'build', attemptId: 1 },
+      },
+    ])
+    const usage = await getFlowUsage(first, (await getFlow(first))!.state)
+    expect(usage.attempts['1']!.executions).toBe(1)
+    expect(usage.unattributed.executions).toBe(1)
+    const other = await getFlowUsage(second, (await getFlow(second))!.state)
+    expect(other.total.executions).toBe(0)
+  })
   test('pause stops every queued branch, blocks new executions/advances and watchdog nudges, resume retains attempts', async () => {
     const { pauseWorkStream, resumeWorkStream } = await import('../work-streams/pause')
     const { reconcileWorkStreamContinuationsOnce } = await import('../work-streams/continuation')

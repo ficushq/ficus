@@ -482,6 +482,10 @@ export const executions = pgTable(
   },
   (table) => [
     index('idx_executions_status_started_at').on(table.status, table.startedAt),
+    index('idx_executions_flow_stream')
+      .on(sql`(${table.flowContext}->>'workStreamId')`)
+      .where(sql`${table.flowContext} IS NOT NULL`)
+      .concurrently(),
     // Covers runtime totals without fetching execution history from the heap. Time worked
     // measures from the run start, so it carries run_started_at too.
     index('idx_executions_agent_run_runtime')
