@@ -6,6 +6,7 @@ import {
   executions,
   messages,
   workStreamContinuations,
+  workflowContinuations,
 } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
@@ -92,14 +93,41 @@ export async function reconcileDuplicateActiveExecutions(options?: { agentIds?: 
           )
         )
         .orderBy(desc(messages.createdAt), desc(messages.id))
-      const continuationEvidence = await tx
-        .select({
-          executionId: workStreamContinuations.deliveryExecutionId,
-          updatedAt: workStreamContinuations.updatedAt,
-        })
-        .from(workStreamContinuations)
-        .where(inArray(workStreamContinuations.deliveryExecutionId, activeIds))
-        .orderBy(desc(workStreamContinuations.updatedAt))
+      let continuationEvidence = await tx
+        .select({ executionId: workflowContinuations.deliveryExecutionId, updatedAt: workflowContinuations.updatedAt })
+        .from(workflowContinuations)
+        .innerJoin(executions, eq(executions.id, workflowContinuations.deliveryExecutionId))
+        .where(
+          and(
+            inArray(workflowContinuations.deliveryExecutionId, activeIds),
+            sql`${executions.flowContext}->>'workStreamId' = ${workflowContinuations.workStreamId}::text`,
+            sql`${workflowContinuations.targetKey} = CASE WHEN ${executions.flowContext}->>'deliveryVersion' IS NULL
+            THEN 'attempt:' || (${executions.flowContext}->>'attemptId')
+            ELSE 'delivery:' || (${executions.flowContext}->>'attemptId') || ':' || (${executions.flowContext}->>'deliveryVersion') END`
+          )
+        )
+        .orderBy(desc(workflowContinuations.updatedAt))
+      if (!continuationEvidence.length) {
+        // During the bridge, startup may still see a legacy receipt. The
+        // contracted worker must never query the retired table.
+        const [shape] = await tx.execute<{ legacy: boolean }>(
+          sql`SELECT to_regclass('public.work_stream_continuations') IS NOT NULL AS legacy`
+        )
+        if (shape?.legacy)
+          continuationEvidence = await tx
+            .select({
+              executionId: workStreamContinuations.deliveryExecutionId,
+              updatedAt: workStreamContinuations.updatedAt,
+            })
+            .from(workStreamContinuations)
+            .where(
+              and(
+                inArray(workStreamContinuations.deliveryExecutionId, activeIds),
+                eq(workStreamContinuations.assigneeAgentId, agentId)
+              )
+            )
+            .orderBy(desc(workStreamContinuations.updatedAt))
+      }
       const receiptEvidence = await tx
         .select({ executionId: chatSendReceipts.executionId, clientId: chatSendReceipts.clientId })
         .from(chatSendReceipts)

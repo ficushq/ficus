@@ -2,12 +2,12 @@ import { WorkStream } from '../../entities/WorkStream'
 import { buildNotificationEvent } from '../notifications/event-builders'
 import { pushPreview } from '../push/preview'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
-import { workStreamTitle } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, workStreamTitle } from '@ficus/shared'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as permissions from '../rbac/permissions'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
-import { agents, agentTypes, inbox, squads, users, workStreams } from '../../db/schema'
+import { agents, agentTypes, inbox, squads, users, workStreamFlowRuns, workStreams } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { AgentType } from '../../entities/AgentType'
@@ -129,6 +129,29 @@ describe('work-stream notifications', () => {
     expect(content).toContain('Deploy is done — resume and re-run the gate')
     // Regression: it must NOT be the empty "Response:" body the legacy path produced.
     expect(content).not.toMatch(/Response:\s*$/)
+  })
+
+  it('does not send a legacy wake when a resolved wait belongs to an activated workflow', async () => {
+    const stream = await storedLegacyWorkStream({ squadId, title: `${typeId} flow wait`, assigneeAgentId: agentId })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: stream.id,
+      state,
+      attemptAgents: { '1': assigneeId },
+      version: state.version,
+      activated: true,
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    await notifyWorkStreamResponded(stream, 'manual', 'Resolved by the workflow path')
+    const rows = await db
+      .select()
+      .from(inbox)
+      .where(sql`${inbox.metadata}->>'workStreamId' = ${stream.id}`)
+    expect(rows.filter((row) => row.metadata?.event === 'unblocked')).toHaveLength(0)
   })
 
   it('announces checkpoint approvals as approved, never as send-back feedback', async () => {

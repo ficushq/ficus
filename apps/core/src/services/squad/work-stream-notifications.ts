@@ -11,7 +11,7 @@ import {
 } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
-import { agents, inbox, squads, workStreamWaits } from '../../db/schema'
+import { agents, inbox, squads, workStreamFlowRuns, workStreamWaits } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { InboxMessage, type SendInboxMessageInput } from '../../entities/InboxMessage'
 import { Squad } from '../../entities/Squad'
@@ -650,6 +650,14 @@ export async function notifyWorkStreamCanceled(
  * never be admitted as-is and needs a decision (re-point the dependency or
  * cancel the stream). Sent once per stream by the admission controller.
  */
+async function hasActivatedWorkflow(workStreamId: string): Promise<boolean> {
+  const [run] = await db
+    .select({ activated: workStreamFlowRuns.activated })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+  return run?.activated === true
+}
+
 /**
  * A terminal stream re-entered admission via reopen (spec §6): notify the
  * owner (or manager fallback) + watchers, and the assignee when one is still
@@ -662,6 +670,7 @@ export async function notifyWorkStreamReopened(
   const message = `Work stream "${workStreamTitle(workStream)}" has been reopened and re-entered admission (status: queued; it activates when a slot is free).`
   await notifyWorkStreamOwner(workStream, 'reopened', message, undefined, actorAgentId)
   try {
+    if (await hasActivatedWorkflow(workStream.id)) return
     const recipient = await resolveWorkStreamRecipient(workStream)
     if (
       workStream.assigneeAgentId &&
@@ -740,7 +749,7 @@ export async function notifyWorkStreamOwnerOfNewStream(
     // Avoid double-notify: if the owner is also the assignee and the assignee was
     // already notified by notifyWorkStreamAssigned, skip. That assignee notification
     // is skipped for manager assignees, so only skip here for non-manager assignees.
-    if (workStream.assigneeAgentId && workStream.assigneeAgentId === ownerAgentId) {
+    if (workStream.assigneeAgentId === ownerAgentId && !(await hasActivatedWorkflow(workStream.id))) {
       const squad = await Squad.find(workStream.squadId)
       if (squad?.managerAgentId !== ownerAgentId) return
     }
@@ -801,6 +810,9 @@ export async function notifyWorkStreamResponded(
 ): Promise<void> {
   try {
     if (workStream.status === 'done' || workStream.status === 'canceled') return
+    // The workflow resolution path persists attempt-scoped notices. The
+    // distributed event is not a second opportunity to wake a legacy primary.
+    if (await hasActivatedWorkflow(workStream.id)) return
     // The resolution note recorded on the just-closed wait is the sole source
     // (the legacy workStreams.response column has been retired).
     const responseText = resolutionNote?.trim() ?? ''
