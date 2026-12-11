@@ -9,8 +9,8 @@ import { readReview, REVIEW_EVIDENCE_MAX } from './review-reading'
 
 const prefix = `review-reading-${randomUUID()}`
 const brief = {
-  what: 'Approve the design for the retry change.',
-  why: 'Approve it, because every retry test passes.',
+  what: 'The design for the retry change.',
+  why: 'Every retry test passes.',
   limits: 'Approval permits the release.',
   risks: 'Each retried request does one extra lookup.',
 }
@@ -92,6 +92,22 @@ test('a decided gate still reads, as closed', async () => {
   const reading = await readReview(asReader(), f.ids)
   expect(reading?.gate).toEqual({ stepId: 'approve', name: 'Approve design', attemptId: 2, open: false })
   expect(reading?.brief).toEqual(brief)
+})
+
+// Runs recorded before the brief fields were renamed keep the earlier names; they are never rewritten.
+test('a brief recorded with the earlier field names reads with the current names', async () => {
+  const state = atGate()
+  const { what, why, limits, risks } = brief
+  state.attempts[0]!.decisionBrief!.value = {
+    decision: what,
+    recommendation: why,
+    approvalEffect: limits,
+    risks,
+  } as never
+  const f = await review(state)
+  const reading = await readReview(asReader(), f.ids)
+  expect(reading?.brief).toEqual(brief)
+  expect(reading?.brief).not.toHaveProperty('decision')
 })
 
 test('long evidence is cut, and says so', async () => {

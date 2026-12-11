@@ -3,6 +3,7 @@ import {
   isWorkflowHumanDecisionAttempt,
   workflowHistoricalStep,
   workflowIncomingAttempts,
+  workflowDecisionBriefValue,
   workflowResultRevision,
   workflowReviewBriefForAttempt,
   workStreamLabel,
@@ -85,14 +86,16 @@ export async function readReview(
   )
   const { attachments } = await listWorkflowAttachments(stream.id, state)
 
-  // The brief the person decides from: the one written for this gate, or the one carried to it.
+  // The brief the person decides from: the one written for this gate, or the one carried to it. A brief
+  // recorded before the fields were renamed is read with the current names.
   const binding = workflowReviewBriefForAttempt(state, gate)
   const authored =
     binding.kind === 'authored' || binding.kind === 'carried-forward'
       ? binding.sources[0]?.decisionBrief?.value
       : undefined
   const carried = authored ? undefined : binding.carriedSources?.[0]?.decisionBrief?.value
-  const brief = authored ?? carried
+  const stored = authored ?? carried
+  const brief = stored ? (workflowDecisionBriefValue(stored) as WorkflowDecisionBrief) : undefined
   return {
     workStream: { id: stream.id, ref: workStreamLabel(stream), title: stream.title, squadId: stream.squadId },
     gate: { stepId: gate.stepId, name: found.name, attemptId: gate.id, open: !wait.closedAt },
