@@ -500,18 +500,19 @@ describe('WorkflowDecision · human-approval gate', () => {
       '3. Raise it to all traffic after a day without errors.',
     ].join('\n')
     const run = joined()
-    run.state.attempts.find((attempt) => attempt.id === 3)!.decisionBrief!.value.approvalEffect = statement
+    run.state.attempts.find((attempt) => attempt.id === 3)!.decisionBrief!.value.limits = statement
     const api = fakeApi({
       workflowRun: () => Promise.resolve(run),
       getWorkStream: () => Promise.resolve(stream({ openWaits: [gateWait] })),
     })
     const { container } = await render(<WorkflowDecision workStreamId="ws-1" focusWaitId="gate-wait" />, api)
-    const allows = container.querySelector('section[aria-label="What approval allows"]')!
+    const allows = container.querySelector('section[aria-label="Limits"]')!
     expect(allows.querySelector('.g-action-text')?.textContent).toBe(statement)
-    // One column: the brief points to the decision instead of repeating the statement right above it.
+    // Shown once, with the decision: the brief leaves the limits out.
     expect(container.textContent!.split(statement).length - 1).toBe(1)
     const brief = container.querySelector('[aria-label="Decision brief"]')!
-    expect(brief.textContent).toContain('What approval allowsShown in full with the decision below.')
+    expect(brief.textContent).not.toContain('Limits')
+    expect(brief.textContent).toContain('What you’re approving')
     // It sits in the decision, before the notes and the outcomes, not only in the brief above.
     const notes = byLabel(container, 'Decision notes')
     const following = 4 // Node.DOCUMENT_POSITION_FOLLOWING
@@ -530,12 +531,33 @@ describe('WorkflowDecision · human-approval gate', () => {
         getWorkStream: () => Promise.resolve(stream({ openWaits: [gateWait] })),
       })
       const { container } = await render(<WorkflowDecision workStreamId="ws-1" focusWaitId="gate-wait" />, api)
-      expect(container.querySelector('section[aria-label="What approval allows"]')).toBeNull()
+      expect(container.querySelector('section[aria-label="Limits"]')).toBeNull()
       cleanup()
     }
   })
 
-  it('shows a viewer who cannot decide what approval allows and what each outcome does', async () => {
+  it('reads a brief recorded with the earlier field names under the current labels', async () => {
+    const run = joined()
+    const source = run.state.attempts.find((attempt) => attempt.id === 3)!
+    const { what, why, risks, limits } = workflowReviewBriefFixture
+    // Runs recorded before the rename keep these names; they are never rewritten.
+    source.decisionBrief!.value = { decision: what, recommendation: why, approvalEffect: limits, risks } as never
+    const api = fakeApi({
+      workflowRun: () => Promise.resolve(run),
+      getWorkStream: () => Promise.resolve(stream({ openWaits: [gateWait] })),
+    })
+    const { container } = await render(<WorkflowDecision workStreamId="ws-1" focusWaitId="gate-wait" />, api)
+    const brief = container.querySelector('[aria-label="Decision brief"]')!
+    expect([...brief.querySelectorAll('h5')].map((heading) => heading.textContent)).toEqual([
+      'What you’re approving',
+      'Why',
+      'Risks and tradeoffs',
+    ])
+    expect(brief.textContent).toContain(why)
+    expect(container.querySelector('section[aria-label="Limits"] .g-action-text')?.textContent).toBe(limits)
+  })
+
+  it('shows a viewer who cannot decide the limits and what each outcome does', async () => {
     const run = joined()
     const steps = run.state.definition.steps as Array<{ approver?: string }>
     steps[1]!.approver = 'assigned-reviewers'
@@ -548,8 +570,8 @@ describe('WorkflowDecision · human-approval gate', () => {
     })
     const { container } = await render(<WorkflowDecision workStreamId="ws-1" focusWaitId="gate-wait" />, api)
     expect(hasButton(container, 'Approve')).toBe(false)
-    expect(container.querySelector('section[aria-label="What approval allows"]')?.textContent).toContain(
-      workflowReviewBriefFixture.approvalEffect
+    expect(container.querySelector('section[aria-label="Limits"]')?.textContent).toContain(
+      workflowReviewBriefFixture.limits
     )
     const outcomes = [...container.querySelectorAll('ul[aria-label="Outcomes"] li')].map((item) => item.textContent)
     expect(outcomes).toEqual([
@@ -776,11 +798,11 @@ it('Farm leads with the authored brief, keeps attachment peer tabs and collapses
   const run = workflowRun('gate')
   run.state.attempts[0]!.decisionBrief = {
     value: {
-      decision: 'Approve the staging design.',
-      recommendation: 'Approve because fallback reads are tested.',
-      approvalEffect: 'Approval permits staging work only, not production deployment.',
+      what: 'Approve the staging design.',
+      why: 'Approve because fallback reads are tested.',
+      limits: 'Approval permits staging work only, not production deployment.',
       risks: 'Maintenance work increases temporarily.',
-      changesSinceLastReview: 'The prior review requested a smaller scope. The rollout is now excluded.',
+      changes: 'The prior review requested a smaller scope. The rollout is now excluded.',
     },
     submittedVersion: 6,
     contexts: [],
@@ -827,9 +849,9 @@ it('Farm opens stored references and stream inputs as review documents, fetched 
   const run = workflowRun('gate')
   run.state.attempts[0]!.decisionBrief = {
     value: {
-      decision: 'Approve the staging design.',
-      recommendation: 'Approve because fallback reads are tested.',
-      approvalEffect: 'Approval permits staging work only, not production deployment.',
+      what: 'Approve the staging design.',
+      why: 'Approve because fallback reads are tested.',
+      limits: 'Approval permits staging work only, not production deployment.',
       risks: 'Maintenance work increases temporarily.',
     },
     submittedVersion: 6,
@@ -872,9 +894,9 @@ it('Farm names a labelled stored input by its label, keeping the filename and in
   const run = workflowRun('gate')
   run.state.attempts[0]!.decisionBrief = {
     value: {
-      decision: 'Approve the staging design.',
-      recommendation: 'Approve because fallback reads are tested.',
-      approvalEffect: 'Approval permits staging work only, not production deployment.',
+      what: 'Approve the staging design.',
+      why: 'Approve because fallback reads are tested.',
+      limits: 'Approval permits staging work only, not production deployment.',
       risks: 'Maintenance work increases temporarily.',
     },
     submittedVersion: 6,
@@ -922,9 +944,9 @@ for (const kind of ['carried-forward', 'none'] as const) {
     const run = workflowRun('gate')
     run.state.attempts[0]!.decisionBrief = {
       value: {
-        decision: 'Approve the staging design.',
-        recommendation: 'Approve because fallback reads are tested.',
-        approvalEffect: 'Approval permits staging only, not deployment.',
+        what: 'Approve the staging design.',
+        why: 'Approve because fallback reads are tested.',
+        limits: 'Approval permits staging only, not deployment.',
         risks: 'Maintenance work increases.',
       },
       submittedVersion: 1,
@@ -1080,7 +1102,7 @@ it('Farm restarted decision fallback shows only the new gate message and explici
   )
   const panel = container.querySelector('[role="tabpanel"]')!
   expect(panel.textContent).toContain('Choose only the replacement staging scope.')
-  expect(panel.textContent).not.toContain(workflowReviewBriefFixture.decision)
+  expect(panel.textContent).not.toContain(workflowReviewBriefFixture.what)
   expect(panel.textContent).not.toContain('Carried forward from an earlier step')
 })
 

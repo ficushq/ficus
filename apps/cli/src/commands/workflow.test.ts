@@ -410,25 +410,91 @@ test('decision briefs are preflighted before any attachment upload and transport
   expect(f.calls.map((c) => c.method)).toEqual(['GET'])
   expect(f.errors[0]!.message).toContain('decisionBrief is required')
   const decisionBrief = {
-    decision: 'Approve the staging design.',
-    recommendation: 'Approve because the fallback is tested.',
-    approvalEffect: 'Approval permits staging work only, not production deployment.',
+    what: 'The staging design for the cache migration.',
+    why: 'The fallback is tested.',
     risks: 'The fallback increases maintenance work.',
+    limits: 'Approval permits staging work only, not production deployment.',
   }
   const valid = fixture({ version: 0, state }, undefined, 'workstream')
   await valid.run('advance', 'stream-id', '--content', JSON.stringify({ ...command, decisionBrief }))
   expect(valid.errors).toEqual([])
   expect(valid.calls.at(-1)?.body).toMatchObject({ command: { decisionBrief } })
+  // changes belongs only after an earlier decision on the gate.
+  const first = fixture({ version: 0, state }, undefined, 'workstream')
+  const changes = 'The reviewer asked for a rollback note, which is now added.'
+  await first.run(
+    'advance',
+    'stream-id',
+    '--content',
+    JSON.stringify({ ...command, decisionBrief: { ...decisionBrief, changes } })
+  )
+  expect(first.errors[0]!.message).toContain('decisionBrief.changes is only for a gate with an earlier decision')
+  expect(first.calls.map((c) => c.method)).toEqual(['GET'])
+})
+
+// Fallback: an agent may still use the earlier field names, from an older server's prompts.
+test('a decision brief with the earlier field names passes preflight and is sent as written', async () => {
+  const { createBlankWorkflow, createWorkflowRun } = await import('@ficus/shared')
+  const definition = createBlankWorkflow()
+  definition.steps[0]!.outcomes.completed = { next: 'gate' }
+  definition.steps.push({
+    id: 'gate',
+    kind: 'human-approval',
+    instructions: 'Review staging.',
+    output: 'Decision.',
+    approver: 'reviewers',
+    outcomes: { yes: { next: 'finish' } },
+  })
+  const state = createWorkflowRun(definition)
+  const f = fixture({ version: 0, state }, undefined, 'workstream')
+  const decisionBrief = {
+    decision: 'Approve the staging design.',
+    recommendation: 'Approve because the fallback is tested.',
+    approvalEffect: 'Approval permits staging work only, not production deployment.',
+    risks: 'The fallback increases maintenance work.',
+    changesSinceLastReview: 'This is the first review, with no earlier gate decision.',
+  }
+  const command = { action: 'complete', expectedVersion: 0, attemptId: 1, outcome: 'completed', evidence: 'Audit.' }
+  await f.run('advance', 'stream-id', '--content', JSON.stringify({ ...command, decisionBrief }))
+  expect(f.errors).toEqual([])
+  expect((f.calls.at(-1)?.body as { command: unknown }).command).toMatchObject({ decisionBrief })
+})
+
+test('workstream flow shows a brief recorded with the earlier field names under the current names', async () => {
+  const { createBlankWorkflow, createWorkflowRun } = await import('@ficus/shared')
+  const state = createWorkflowRun(createBlankWorkflow())
+  Object.assign(state.attempts[0]!, {
+    status: 'completed',
+    decisionBrief: {
+      value: {
+        decision: 'Approve the staging design.',
+        recommendation: 'Approve because the fallback is tested.',
+        approvalEffect: 'Approval permits staging work only.',
+        risks: 'The fallback increases maintenance work.',
+      },
+      submittedVersion: 1,
+      contexts: [],
+    },
+  })
+  const f = fixture({ version: 1, state }, undefined, 'workstream')
+  await f.run('flow', 'stream-id')
+  const shown = f.printed[0] as { version: number; state: typeof state }
+  expect(shown.version).toBe(1)
+  expect(shown.state.attempts[0]!.decisionBrief!.value).toEqual({
+    what: 'Approve the staging design.',
+    why: 'Approve because the fallback is tested.',
+    risks: 'The fallback increases maintenance work.',
+    limits: 'Approval permits staging work only.',
+  })
 })
 
 test('malformed or compressed decision fields fail locally without GET, upload or POST', async () => {
   for (const decisionBrief of [
     null,
-    { decision: 'pls approve this' },
+    { what: 'pls approve this' },
     {
-      decision: 'Approve the staging design.',
-      recommendation: 'Approve because tests passed.',
-      approvalEffect: 'Approval permits staging only.',
+      what: 'The staging design for the cache migration.',
+      why: 'The tests passed.',
       risks: 'Please approveTheExactRetryPacket before implementation.',
     },
   ]) {

@@ -114,8 +114,7 @@ test('declared first-review and flexible repeat returns validate and bind the ne
     }
     const before = structuredClone(run)
     expect(() => advanceWorkflowRun(run, command)).toThrow('decisionBrief')
-    if (prior)
-      expect(() => advanceWorkflowRun(run, { ...command, decisionBrief: brief })).toThrow('changesSinceLastReview')
+    if (prior) expect(() => advanceWorkflowRun(run, { ...command, decisionBrief: brief })).toThrow('changes')
     expect(() =>
       advanceWorkflowRun(run, { ...command, decisionBrief: { ...brief, risks: 'pls approve this' } })
     ).toThrow('readable prose')
@@ -123,8 +122,7 @@ test('declared first-review and flexible repeat returns validate and bind the ne
     const decisionBrief = prior
       ? {
           ...brief,
-          changesSinceLastReview:
-            'The previous review approved staging. This revision retains the older reader after a safe stop.',
+          changes: 'The previous review approved staging. This revision retains the older reader after a safe stop.',
         }
       : brief
     const accepted = advanceWorkflowRun(run, { ...command, decisionBrief })

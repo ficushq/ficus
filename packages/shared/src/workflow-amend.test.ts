@@ -21,7 +21,7 @@ import { brief } from './test-fixtures/workflow-review'
 
 const revised = {
   ...brief,
-  recommendation: 'Approve because the fallback preserves existing reads and the reviewer asked for a rollback note.',
+  why: 'Approve because the fallback preserves existing reads and the reviewer asked for a rollback note.',
 }
 
 /** execute (agent) -> gate (human approval) -> second (agent); the gate can send work back. */
@@ -218,10 +218,10 @@ describe('amend', () => {
     const run = atGate()
     expect(() => amend(run, 1, { decisionBrief: undefined })).toThrow()
     expect(() => amend(run, 1, { evidence: '' })).toThrow()
-    expect(() => amend(run, 1, { decisionBrief: { ...revised, decision: 'pls apprv' } })).toThrow('readable prose')
+    expect(() => amend(run, 1, { decisionBrief: { ...revised, what: 'pls apprv' } })).toThrow('readable prose')
   })
 
-  test('requires changesSinceLastReview after an earlier decision, and amending is not a review round', () => {
+  test('requires changes after an earlier decision, and amending is not a review round', () => {
     let run = atGate()
     run = advanceWorkflowRun(run, {
       action: 'complete',
@@ -231,12 +231,24 @@ describe('amend', () => {
       evidence: 'Add a rollback note.',
     })
     const changes = 'The reviewer asked for a rollback note. This version adds it.'
-    run = complete(run, 'ready', { decisionBrief: { ...brief, changesSinceLastReview: changes } })
+    run = complete(run, 'ready', { decisionBrief: { ...brief, changes: changes } })
     const gate = run.attempts.at(-1)!
     expect(gate.reviewBrief).toEqual({ kind: 'authored', sourceAttemptIds: [3] })
     const history = workflowEarlierHumanDecisions(run, 'gate').map((a) => a.id)
-    expect(() => amend(run, 3)).toThrow('decisionBrief.changesSinceLastReview is required')
-    run = amend(run, 3, { decisionBrief: { ...revised, changesSinceLastReview: changes } })
+    expect(() => amend(run, 3)).toThrow('decisionBrief.changes is required')
+    // An older CLI's earlier field names are recorded with the current ones.
+    const { what, why, limits, risks } = revised
+    run = amend(run, 3, {
+      decisionBrief: {
+        decision: what,
+        recommendation: why,
+        approvalEffect: limits,
+        risks,
+        changesSinceLastReview: changes,
+      },
+    })
+    expect(run.attempts[2]!.decisionBrief!.value).toEqual({ ...revised, changes })
+    run = amend(run, 3, { decisionBrief: { ...revised, changes: changes } })
     expect(run.attempts[2]!.decisionBrief!.contexts[0]!.previousDecisionAttemptId).toBe(2)
     expect(workflowEarlierHumanDecisions(run, 'gate').map((a) => a.id)).toEqual(history)
     expect(run.attempts.at(-1)).toEqual(gate)

@@ -112,7 +112,7 @@ try {
             if (['none', 'restarted', 'decision-none', 'decision-restarted', 'transitive-files'].includes(mode))
               await article.getByText('No decision brief for this gate', { exact: true }).waitFor()
             else {
-              await article.getByRole('heading', { name: 'Decision', exact: true }).first().waitFor()
+              await article.getByRole('heading', { name: 'What you’re approving', exact: true }).first().waitFor()
               if (['repeat', 'blocked', 'return'].includes(mode))
                 await article.getByText('What changed since your last review', { exact: true }).waitFor()
               if (
@@ -124,9 +124,12 @@ try {
                 await article.getByText('Carried forward from an earlier step', { exact: true }).waitFor()
             }
             if (mode.startsWith('mixed-')) {
-              await article.getByText('Approve the joined staging design.', { exact: true }).waitFor()
+              await article.getByText('The joined staging design.', { exact: true }).waitFor()
               assert.equal(await article.getByText('Carried forward from an earlier step', { exact: true }).count(), 1)
-              assert.equal(await article.getByRole('heading', { name: 'Decision', exact: true }).count(), 2)
+              assert.equal(
+                await article.getByRole('heading', { name: 'What you’re approving', exact: true }).count(),
+                2
+              )
             }
             if (mode === 'restarted') {
               await review
@@ -136,7 +139,10 @@ try {
                 )
                 .first()
                 .waitFor()
-              assert.equal(await article.getByRole('heading', { name: 'Decision', exact: true }).count(), 0)
+              assert.equal(
+                await article.getByRole('heading', { name: 'What you’re approving', exact: true }).count(),
+                0
+              )
             }
             if (mode.startsWith('decision-') && mode !== 'decision-restarted')
               await review
@@ -145,7 +151,10 @@ try {
                 .waitFor()
             if (mode === 'decision-restarted') {
               await review.getByText('Choose only the replacement staging scope.', { exact: true }).first().waitFor()
-              assert.equal(await article.getByRole('heading', { name: 'Decision', exact: true }).count(), 0)
+              assert.equal(
+                await article.getByRole('heading', { name: 'What you’re approving', exact: true }).count(),
+                0
+              )
               assert.equal(await article.getByText('Carried forward from an earlier step', { exact: true }).count(), 0)
             }
             const disclosure = review
@@ -168,6 +177,11 @@ try {
               false,
               'Literal resource IDs wrap'
             )
+            if (mode === 'first') {
+              // Limits show once, beside the outcomes, not again in the brief.
+              assert.equal(await review.getByRole('region', { name: 'Limits', exact: true }).count(), 1)
+              assert.equal(await article.getByRole('heading', { name: 'Limits', exact: true }).count(), 0)
+            }
             if (mode === 'first' || mode === 'transitive-files') {
               await attachment.click()
               const panel = review.getByRole('tabpanel')

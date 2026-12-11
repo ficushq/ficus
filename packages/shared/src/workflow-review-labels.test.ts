@@ -14,10 +14,11 @@ import { workflowDefinitionSchema, type WorkflowStep } from './workflows'
 
 /** execute (an engineer) → Release approval → finish, or a check (a reviewer) and a sign-off; the gate is open. */
 function gateRun({
-  approvalEffect = 'Approval permits the release.',
+  limits = 'Approval permits the release.',
   authored = true,
   oneForward = false,
-}: { approvalEffect?: string; authored?: boolean; oneForward?: boolean } = {}) {
+  earlierNames = false,
+}: { limits?: string; authored?: boolean; oneForward?: boolean; earlierNames?: boolean } = {}) {
   const definition = createBlankWorkflow()
   definition.participants.builder = { agentTypeId: 'engineer', session: 'reuse-within-stream' }
   definition.participants.checker = { agentTypeId: 'reviewer', session: 'reuse-within-stream' }
@@ -63,12 +64,19 @@ function gateRun({
     outcome: 'completed',
     evidence: 'Built.',
     decisionBrief: {
-      decision: 'Approve releasing the payment retry change to customers.',
-      recommendation: 'Approve it, because every retry test passes on the release branch.',
-      approvalEffect,
+      what: 'Releasing the payment retry change to customers.',
+      why: 'Every retry test passes on the release branch.',
+      limits,
       risks: 'Each retried request does one extra lookup, which adds a little latency.',
     },
   })
+  // A run recorded before the brief fields were renamed keeps the earlier names.
+  if (earlierNames) {
+    const { what, why, limits: approvalEffect, risks } = state.attempts[0]!.decisionBrief!.value
+    Object.assign(state.attempts[0]!.decisionBrief!, {
+      value: { decision: what, recommendation: why, approvalEffect, risks },
+    })
+  }
   if (!authored) state.attempts.at(-1)!.reviewBrief = { kind: 'none' }
   return { state, attemptAgents: { '1': 'builder-agent' } }
 }
@@ -89,9 +97,9 @@ test('outcome effects say who gets the work next, in words', () => {
   )
 })
 
-test('what approval allows is the brief’s whole statement, never a part that reads as the whole', () => {
-  const statement = (approvalEffect: string) => {
-    const { state } = gateRun({ approvalEffect, oneForward: true })
+test('the approval statement is the brief’s whole limits, never a part that reads as the whole', () => {
+  const statement = (limits: string) => {
+    const { state } = gateRun({ limits, oneForward: true })
     return workflowApprovalStatement(state, state.attempts.at(-1)!)
   }
   // Two sentences: the second is part of the promise, so it stays.
@@ -116,11 +124,14 @@ test('what approval allows is the brief’s whole statement, never a part that r
   ].join('\n')
   expect(statement(code)).toBe(code)
   // Two forward outcomes: which one the statement describes is unknown, so neither carries it.
-  const { state: twoForward } = gateRun({ approvalEffect: twoSentences })
+  const { state: twoForward } = gateRun({ limits: twoSentences })
   expect(workflowApprovalStatement(twoForward, twoForward.attempts.at(-1)!)).toBeUndefined()
   // No brief authored for this gate, no statement.
   const { state: none } = gateRun({ authored: false, oneForward: true })
   expect(workflowApprovalStatement(none, none.attempts.at(-1)!)).toBeUndefined()
+  // A brief recorded with the earlier field names still gives its statement.
+  const { state: earlier } = gateRun({ limits: twoSentences, oneForward: true, earlierNames: true })
+  expect(workflowApprovalStatement(earlier, earlier.attempts.at(-1)!)).toBe(twoSentences)
 })
 
 test('an attempt is prepared by its agent type, with the agent’s purpose when it has one', () => {

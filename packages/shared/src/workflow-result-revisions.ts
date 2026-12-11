@@ -1,5 +1,6 @@
 import type { WorkflowAttempt, WorkflowRun } from './workflow-runtime'
 import { workflowHistoricalStep, type WorkflowBriefSubmission } from './workflow-review-history'
+import { WORKFLOW_DECISION_BRIEF_FIELDS, workflowDecisionBriefValue } from './workflow-decision-brief'
 import type { WorkflowDecisionBrief } from './workflow-decision-brief'
 import type { WorkflowAttemptAttachment } from './workflow-attachments'
 
@@ -111,15 +112,6 @@ export function workflowAttemptResults(
   return [...(attempt.earlierResults ?? []), current]
 }
 
-/** Display order of the brief fields, shared by every review surface. */
-export const WORKFLOW_DECISION_BRIEF_FIELDS = [
-  'decision',
-  'recommendation',
-  'approvalEffect',
-  'risks',
-  'changesSinceLastReview',
-] as const satisfies ReadonlyArray<keyof WorkflowDecisionBrief>
-
 export interface WorkflowResultChanges {
   briefFields: Array<{ field: keyof WorkflowDecisionBrief; before?: string; after?: string }>
   unchangedBriefFields: Array<keyof WorkflowDecisionBrief>
@@ -145,8 +137,8 @@ export function workflowResultChanges(
   const briefFields: WorkflowResultChanges['briefFields'] = []
   const unchangedBriefFields: WorkflowResultChanges['unchangedBriefFields'] = []
   for (const field of WORKFLOW_DECISION_BRIEF_FIELDS) {
-    const old = before.decisionBrief?.value[field]
-    const now = after.decisionBrief?.value[field]
+    const old = workflowDecisionBriefValue(before.decisionBrief?.value)[field]
+    const now = workflowDecisionBriefValue(after.decisionBrief?.value)[field]
     if ((old ?? '') === (now ?? '')) {
       if (old !== undefined) unchangedBriefFields.push(field)
     } else

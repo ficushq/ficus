@@ -41,9 +41,9 @@ function gatedRun(approver: WorkflowGateApprover, streamFields: Partial<WorkStre
     outcome: 'completed',
     evidence: 'Designed.',
     decisionBrief: {
-      decision: 'Approve the design for the new settings page.',
-      recommendation: 'Approve it, because the design covers every requirement.',
-      approvalEffect: 'Approval finishes the work on this stream.',
+      what: 'Approve the design for the new settings page.',
+      why: 'Approve it, because the design covers every requirement.',
+      limits: 'Approval finishes the work on this stream.',
       risks: 'There are no known risks beyond the usual review effort.',
     },
   })

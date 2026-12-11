@@ -256,9 +256,9 @@ describe('auto-merge enabling versus delivery', () => {
     expect(deliveryInstructionsForRun(activeStream, state, state.version)).toBeUndefined()
     expect(() => complete(state, 'approved')).toThrow('decisionBrief')
     state = complete(state, 'approved', {
-      decision: 'Approve the independently reviewed synthetic change.',
-      recommendation: 'Approve because independent review verified the change.',
-      approvalEffect:
+      what: 'The independently reviewed synthetic change.',
+      why: 'Independent review verified the change.',
+      limits:
         'Approval allows this synthetic workflow to reach its configured delivery policy, not bypass checks or protections.',
       risks: 'CI or external review may still prevent merging.',
     })

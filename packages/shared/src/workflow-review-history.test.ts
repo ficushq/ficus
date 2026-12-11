@@ -29,11 +29,7 @@ function flow() {
   )
   return createWorkflowRun(def)
 }
-function complete(
-  run: WorkflowRun,
-  outcome: string,
-  decisionBrief?: typeof brief & { changesSinceLastReview?: string }
-) {
+function complete(run: WorkflowRun, outcome: string, decisionBrief?: Record<string, string>) {
   return advanceWorkflowRun(run, {
     action: 'complete',
     expectedVersion: run.version,
@@ -64,14 +60,39 @@ test('earlier decisions include empty-note approval and human return, across reo
   })
   expect(workflowEarlierHumanDecisions(run, 'gate').map((a) => a.id)).toEqual([2])
   run = reopenWorkflowRun(run)
-  expect(() => complete(run, 'ready', brief)).toThrow('changesSinceLastReview')
+  expect(() => complete(run, 'ready', brief)).toThrow('changes')
   expect(() =>
     complete(run, 'ready', {
       ...brief,
-      changesSinceLastReview:
-        'The previous design was approved. The retry keeps the same scope after a stopped execution.',
+      changes: 'The previous design was approved. The retry keeps the same scope after a stopped execution.',
     })
   ).not.toThrow()
+})
+test('changes is refused on a first review, and after an earlier decision it is recorded', () => {
+  const run = flow()
+  const changes = 'The reviewer asked for a rollback note. This version adds it.'
+  expect(() => complete(run, 'ready', { ...brief, changes })).toThrow(
+    'decisionBrief.changes is only for a gate with an earlier decision'
+  )
+  const repeat = complete(complete(complete(run, 'ready', brief), 'again'), 'ready', { ...brief, changes })
+  expect(repeat.attempts[2]!.decisionBrief?.value).toEqual({ ...brief, changes })
+})
+// Fallback: older CLIs and agents mid-step may still send the earlier field names.
+test('a brief with the earlier field names is recorded with the current names', () => {
+  const earlier = {
+    decision: brief.what,
+    recommendation: brief.why,
+    approvalEffect: brief.limits,
+    risks: brief.risks,
+  }
+  const changes = 'The reviewer asked for a rollback note. This version adds it.'
+  // Older prompts asked for this field on every review; on a first review it is dropped silently.
+  const first = complete(flow(), 'ready', { ...earlier, changesSinceLastReview: changes })
+  expect(first.attempts[0]!.decisionBrief?.value).toEqual(brief)
+  const returned = complete(first, 'again')
+  expect(() => complete(returned, 'ready', earlier)).toThrow('decisionBrief.changes is required')
+  const repeat = complete(returned, 'ready', { ...earlier, changesSinceLastReview: changes })
+  expect(repeat.attempts[2]!.decisionBrief?.value).toEqual({ ...brief, changes })
 })
 test('non-agent routing carries a read-only source within current producing lineage', () => {
   let run = complete(flow(), 'ready', brief)
@@ -99,7 +120,7 @@ test('effective return resumes require repeat brief rather than using stale next
   let run = complete(flow(), 'ready', brief)
   run = complete(run, 'again')
   expect(() => complete(run, 'ordinary')).toThrow('decisionBrief')
-  expect(() => complete(run, 'ordinary', brief)).toThrow('changesSinceLastReview')
+  expect(() => complete(run, 'ordinary', brief)).toThrow('changes')
   expect(workflowEarlierHumanDecisions(run, 'gate').map((a) => a.id)).toEqual([2])
 })
 
@@ -114,7 +135,7 @@ test('entry human gate has explicit none; pending gate retains authored binding'
   run.definition.limits.maxStepAttempts = 1
   const changed = {
     ...brief,
-    changesSinceLastReview: 'The reviewer requested rework. This version addresses those findings.',
+    changes: 'The reviewer requested rework. This version addresses those findings.',
   }
   run = complete(run, 'ready', changed)
   expect(run.status).toBe('paused')
@@ -276,7 +297,7 @@ test('a queued pre-deploy gate without binding stays legacy when admitted', () =
   run.definition.limits.maxStepAttempts = 1
   run = complete(run, 'ready', {
     ...brief,
-    changesSinceLastReview: 'The reviewer requested rework. The fallback is now retained.',
+    changes: 'The reviewer requested rework. The fallback is now retained.',
   })
   expect(run.pendingStarts).toHaveLength(1)
   // Persisted shape from before briefs: the queued target and settled sources have no brief metadata.
@@ -344,8 +365,8 @@ test('an already-running producer gets actionable complete and return brief diag
     for (const phrase of [
       'decisionBrief',
       'same advance command JSON',
-      'decision, recommendation, approvalEffect and risks',
-      'changesSinceLastReview',
+      'what, why and risks',
+      'changes',
       'evidence',
       'feedback',
     ])

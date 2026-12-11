@@ -81,7 +81,7 @@ const definition: WorkflowDefinition = workflowDefinitionSchema.parse({
 
 const revisedBrief = {
   ...brief,
-  recommendation: 'Approve because the fallback preserves existing reads, and the rollback note is now included.',
+  why: 'The fallback preserves existing reads, and the rollback note is now included.',
 }
 
 beforeAll(async () => {

@@ -1,5 +1,5 @@
 import type { WorkflowAttempt, WorkflowRun } from './workflow-runtime'
-import type { WorkflowDecisionBrief } from './workflow-decision-brief'
+import { workflowDecisionBriefValue, type WorkflowDecisionBrief } from './workflow-decision-brief'
 
 export interface WorkflowBriefInterruption {
   executionId: string
@@ -161,4 +161,38 @@ export interface WorkflowProducerReviewContext {
   }>
   revisions: Array<{ version: number; reason: string }>
   interruptedExecutions: WorkflowBriefInterruption[]
+}
+
+/**
+ * A copy of a run whose recorded briefs use the current field names, for showing a run as data (such as
+ * `ficus workstream flow`). Stored runs are never rewritten, so briefs recorded before the rename keep
+ * their earlier names there. Anything that is not a run's state is returned unchanged.
+ */
+export function workflowRunWithCurrentBriefNames<T>(state: T): T {
+  const run = state as { attempts?: unknown }
+  if (!run || typeof run !== 'object' || !Array.isArray(run.attempts)) return state
+  const withValue = <B>(submission: B): B => {
+    const brief = submission as { value?: unknown } | undefined
+    return brief && typeof brief === 'object' && brief.value !== undefined
+      ? ({ ...brief, value: workflowDecisionBriefValue(brief.value) } as B)
+      : submission
+  }
+  return {
+    ...run,
+    attempts: (run.attempts as WorkflowAttempt[]).map((attempt) =>
+      !attempt || typeof attempt !== 'object'
+        ? attempt
+        : {
+            ...attempt,
+            ...(attempt.decisionBrief ? { decisionBrief: withValue(attempt.decisionBrief) } : {}),
+            ...(Array.isArray(attempt.earlierResults)
+              ? {
+                  earlierResults: attempt.earlierResults.map((result) =>
+                    result?.decisionBrief ? { ...result, decisionBrief: withValue(result.decisionBrief) } : result
+                  ),
+                }
+              : {}),
+          }
+    ),
+  } as T
 }

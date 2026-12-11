@@ -344,3 +344,35 @@ test('a repeat attempt in an auto-merge pull request flow is told to disable que
   const reviewed = run('reviewed-merge')
   expect(autoMergeReworkNotice(reviewed.state, reviewed.repeat, stream.metadata)).toBe('')
 })
+
+test('the completion example models the current brief fields, with changes only after an earlier decision', () => {
+  const definition = createBlankWorkflow()
+  definition.steps[0]!.outcomes = { completed: { next: 'approval' } }
+  definition.steps.push(
+    workflowStepSchema.parse({
+      id: 'approval',
+      kind: 'human-approval',
+      instructions: 'Approve the design.',
+      output: 'Decision.',
+      outcomes: { approved: { next: 'finish' }, 'changes-requested': { returnTo: 'execute' } },
+    })
+  )
+  const example = (state: ReturnType<typeof createWorkflowRun>) => {
+    const prompt = flowMessage(stream, { state, version: state.version }, state.attempts.at(-1)!)
+    return JSON.parse(prompt.match(/<<'FICUS_COMMAND'\n([\s\S]*?)\nFICUS_COMMAND/)![1]!)
+  }
+  let state = createWorkflowRun(definition)
+  const first = example(state)
+  expect(Object.keys(first.decisionBrief)).toEqual(['what', 'why', 'risks'])
+  state = advanceWorkflowRun(state, first)
+  state = advanceWorkflowRun(state, {
+    action: 'complete',
+    expectedVersion: state.version,
+    attemptId: 2,
+    outcome: 'changes-requested',
+    evidence: 'Keep the older reader.',
+  })
+  const repeat = example(state)
+  expect(Object.keys(repeat.decisionBrief)).toEqual(['what', 'why', 'risks', 'changes'])
+  expect(() => advanceWorkflowRun(state, repeat)).not.toThrow()
+})

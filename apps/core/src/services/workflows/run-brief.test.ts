@@ -21,9 +21,9 @@ const HEAD = 'a'.repeat(40)
 const REWORK = 3
 
 const brief = {
-  decision: 'Approve the design for the retry change.',
-  recommendation: 'Approve it, because every retry test passes.',
-  approvalEffect: 'Approval permits the release.',
+  what: 'The design for the retry change.',
+  why: 'Every retry test passes.',
+  limits: 'Approval permits the release.',
   risks: 'Each retried request does one extra lookup.',
 }
 
