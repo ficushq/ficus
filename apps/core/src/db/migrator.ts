@@ -19,6 +19,10 @@ import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
+import {
+  backfillWorkStreamAssignmentContract,
+  WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER,
+} from './work-stream-assignment-contract'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -399,6 +403,22 @@ export async function applyMigrations(
     (migration) => lastCreatedAt == null || Number(lastCreatedAt) < migration.folderMillis
   )
 
+  const assignmentContracts = new Set(
+    pending.filter((migration) =>
+      migration.sql.some((statement) => statement.includes(`AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`))
+    )
+  )
+  for (const migration of assignmentContracts) {
+    if (
+      !['work_streams', 'work_stream_continuations'].every((table) =>
+        migration.sql.some(
+          (statement) => dropsWorkStreamAssignment(statement) && new RegExp(`\\b${table}\\b`).test(statement)
+        )
+      )
+    )
+      throw new Error('The assignment import must share one migration with both legacy schema removals')
+  }
+
   // A legacy updater or an ordinary API/worker boot cannot cross the boundary.
   // Refuse before applying earlier batches, and check again at the contract DDL.
   if (pending.some((migration) => migration.sql.some(dropsWorkStreamAssignment)))
@@ -421,6 +441,10 @@ export async function applyMigrations(
       for (const migration of ordinary) {
         if (migration.sql.some(dropsWorkStreamAssignment))
           await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
+        if (assignmentContracts.has(migration)) {
+          await backfillWorkStreamAssignmentContract(connection)
+          await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
+        }
         // Backfills belong immediately before their DDL, even when several
         // generated migrations are consolidated into one file. Flush preceding
         // SQL first so the historical tables/columns exist at each boundary.
