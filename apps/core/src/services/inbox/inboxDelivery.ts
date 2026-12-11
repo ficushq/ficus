@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { and, eq, inArray, isNull, or } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { db, chatSendReceipts, inbox, workStreamArrivals } from '../../db'
+import { db, chatSendReceipts, executions, inbox, messages as executionMessages, workStreamArrivals } from '../../db'
 import {
   parseQuestionAnswerCardData,
   QUESTION_ANSWER_INBOX_SOURCE,
@@ -13,6 +13,7 @@ import { readOutputCandidate, readOutputInbox } from '../integrations/github/fee
 import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
 import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
 import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
+import { legacyAssignmentInboxScope, legacyAssignmentInboxStreamId } from '../workflows/legacy-assignment-receipt'
 import {
   formatInboxMessageSenderForPeople,
   formatInboxMessages,
@@ -92,10 +93,11 @@ async function deliverInboxInPass(
   }
   // Ordinary non-GitHub mail keeps its existing batching/lifecycle behavior. GitHub bodies
   // must never be materialized by this unbounded legacy mailbox query.
-  if (paused) return
   const pending = await InboxMessage.listUndeliveredUnread('agent', agent.id, true)
   const { isCurrentFlowMessage } = await import('../workflows/execution')
   const messages: InboxMessage[] = []
+  const borrowed: InboxMessage[] = []
+
   // Observer mail is informational, never a lifecycle wake. Recheck at delivery:
   // an agent may have been stopped/deleted or lost access after the terminal commit.
   const hasObserverMail = pending.some((message) => message.metadata?.source === 'work-stream-observer')
@@ -136,7 +138,50 @@ async function deliverInboxInPass(
       }
       continue
     }
-    if (await isCurrentFlowMessage(message)) messages.push(message)
+    const legacyStreamId = legacyAssignmentInboxStreamId(message)
+    if (legacyStreamId) {
+      const alias = `legacy-assignment-inbox:${message.id}`
+      const [acceptance] = await db
+        .select({ acceptedAt: chatSendReceipts.acceptedAt })
+        .from(chatSendReceipts)
+        .innerJoin(executions, eq(executions.id, chatSendReceipts.executionId))
+        .innerJoin(executionMessages, eq(executionMessages.id, chatSendReceipts.messageId))
+        .where(
+          and(
+            eq(chatSendReceipts.agentId, agent.id),
+            eq(chatSendReceipts.clientId, alias),
+            eq(chatSendReceipts.state, 'accepted'),
+            sql`${executions.flowContext}->>'workStreamId' = ${legacyStreamId}`,
+            sql`${executions.flowContext}->>'borrowedLegacyAssignment' = 'true'`,
+            sql`${executionMessages.metadata}->'inboxMessageIds' = jsonb_build_array(${message.id}::text)`
+          )
+        )
+      if (acceptance?.acceptedAt) {
+        await message.update({ deliveredAt: acceptance.acceptedAt })
+        continue
+      }
+      const scope = await legacyAssignmentInboxScope(db, message, agent.id)
+      if (scope.kind === 'held') continue
+      if (scope.kind === 'borrowed') {
+        if (!admission || scope.context.workStreamId === admission.workStreamId) borrowed.push(message)
+        continue
+      }
+    }
+    if (!paused && (await isCurrentFlowMessage(message))) messages.push(message)
+  }
+  // Do not blend two legacy receipts, or steer one into an unrelated turn.
+  // Receipt aliases make a retry after acceptance settle the same inbox row.
+  for (const item of borrowed.toSorted(
+    (left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id)
+  )) {
+    const result = await deliverInboxBatch(
+      agent,
+      item.deliveryMode,
+      [item],
+      item.deliveryMode,
+      new Map([[item.id, `legacy-assignment-inbox:${item.id}`]])
+    )
+    if (result === 'delivered') break
   }
   if (admission) return deliverAdmissionBatchTo(agent, messages, admission)
   if (messages.length === 0) return

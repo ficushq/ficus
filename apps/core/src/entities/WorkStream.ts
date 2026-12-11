@@ -1,3 +1,4 @@
+import { borrowedWorkflowAgentIds } from '../services/workflows/legacy-assignment-receipt'
 import { observeWorkStreamInTransaction, persistTerminalObservers } from '../services/work-streams/observers'
 import { isValidMetadataPath } from '../services/work-streams/metadata-path'
 import { worktreeAttachmentPaths } from '../services/work-streams/worktree-cleanup-attachments'
@@ -1716,7 +1717,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         (updated.status === 'canceled' && previousStatus !== 'canceled')
       ) {
         await persistTerminalObservers(tx, updated, observerAfterCommit)
-        crewMarkedForDormancy = await markCrewForDormancy(tx, updated.agentIds ?? [])
+        const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+        const borrowed = borrowedWorkflowAgentIds(run)
+        crewMarkedForDormancy = await markCrewForDormancy(
+          tx,
+          (updated.agentIds ?? []).filter((id) => !borrowed.has(id))
+        )
       }
       return updated
     })
@@ -1781,8 +1787,10 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
    */
   async requestStopForActiveAgentExecutions(): Promise<WorkStreamCancellationStopResult[]> {
     const stopResults: WorkStreamCancellationStopResult[] = []
+    const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+    const borrowed = borrowedWorkflowAgentIds(run)
 
-    for (const agentId of this.agentIds ?? []) {
+    for (const agentId of new Set([...(this.agentIds ?? []), ...borrowed])) {
       const agent = await Agent.find(agentId)
       if (!agent) {
         stopResults.push({ agentId, stopped: false, reason: 'agent not found' })
@@ -1792,6 +1800,11 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       const execution = await agent.getActiveExecution()
       if (!execution) {
         stopResults.push({ agentId: agent.id, stopped: false, reason: 'no active execution' })
+        continue
+      }
+
+      if (borrowed.has(agentId) && execution.flowContext?.workStreamId !== this.id) {
+        stopResults.push({ agentId, stopped: false, reason: 'execution belongs to different work' })
         continue
       }
 
@@ -1844,7 +1857,9 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     )
 
     await notifyWorkStreamCanceled(this, capturedAgentIds, opts.actorAgentId)
-    await cleanupAgentsForTerminalWorkStream(capturedAgentIds)
+    const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+    const borrowed = borrowedWorkflowAgentIds(run)
+    await cleanupAgentsForTerminalWorkStream(capturedAgentIds.filter((id) => !borrowed.has(id)))
     eventEmitter.emit('workStream.canceled', {
       workStreamId: this.id,
       squadId: this.squadId,

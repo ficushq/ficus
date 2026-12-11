@@ -1,0 +1,105 @@
+import { eq } from 'drizzle-orm'
+import type { WorkflowRun } from '@ficus/shared'
+import { z } from 'zod'
+import { workStreamFlowRuns, type WorkStreamExecutionContext } from '../../db/schema'
+import type { DbHandle } from '../work-streams/waits'
+import { currentRoutingFor } from './current-routing-store'
+import { runnableWorkStreamTargets } from './current-routing'
+
+export interface LegacyAssignmentInboxFact {
+  id: string
+  recipientId: string
+  recipientType: string
+  senderType: string
+  metadata: Record<string, unknown> | null
+}
+
+export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): string | null {
+  const meta = row.metadata
+  const possible =
+    meta?.event === 'assigned' ||
+    ['workflow-legacy-assignment', 'workflow-legacy-resume', 'work-stream-continuation'].includes(String(meta?.source))
+  return possible && meta?.workStreamId && z.uuid().safeParse(meta.workStreamId).success
+    ? String(meta.workStreamId)
+    : null
+}
+
+export type LegacyInboxScope = { kind: 'ordinary' | 'held' } | { kind: 'borrowed'; context: WorkStreamExecutionContext }
+
+/** Resolve persisted inbox identity, not arbitrary metadata supplied by an Agent API caller. */
+export async function legacyAssignmentInboxScope(
+  store: DbHandle,
+  row: LegacyAssignmentInboxFact,
+  agentId: string
+): Promise<LegacyInboxScope> {
+  const workStreamId = legacyAssignmentInboxStreamId(row)
+  if (!workStreamId) return { kind: 'ordinary' }
+  const [run] = await store
+    .select({ state: workStreamFlowRuns.state, activated: workStreamFlowRuns.activated })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+  if (!run?.activated) return { kind: 'ordinary' }
+  const scopedWake =
+    row.metadata?.source === 'work-stream-continuation' || row.metadata?.source === 'workflow-legacy-resume'
+  const marker = run.state.attempts.find((attempt) =>
+    scopedWake
+      ? attempt.legacyAssignment && attempt.id === row.metadata.attemptId
+      : attempt.legacyAssignment?.disposition === 'pending' && attempt.legacyAssignment.inboxId === row.id
+  )
+  if (!marker) {
+    // Once converted, unmapped old assignment mail is diagnostic evidence,
+    // not an instruction to wake the borrowed actor or a successor.
+    return run.state.attempts.some((attempt) => attempt.legacyAssignment) &&
+      row.metadata?.source !== 'work-stream-continuation'
+      ? { kind: 'held' }
+      : { kind: 'ordinary' }
+  }
+  if (row.senderType !== 'system' || row.recipientType !== 'agent' || row.recipientId !== agentId)
+    return { kind: 'held' }
+  const routing = await currentRoutingFor(workStreamId, store)
+  const deliveryVersion = row.metadata?.deliveryVersion
+  const target = runnableWorkStreamTargets(routing).find(
+    (candidate) =>
+      candidate.attemptId === marker.id &&
+      candidate.agentId === agentId &&
+      (candidate.kind === 'delivery' ? candidate.version === deliveryVersion : deliveryVersion === undefined)
+  )
+  if (!target) return { kind: 'held' }
+  return {
+    kind: 'borrowed',
+    context: {
+      workStreamId,
+      attemptId: target.attemptId,
+      stepId: target.stepId,
+      borrowedLegacyAssignment: true,
+      ...(target.kind === 'delivery' ? { deliveryVersion: target.version } : {}),
+    },
+  }
+}
+
+export function sameBorrowedAssignment(
+  left: WorkStreamExecutionContext | null,
+  right: WorkStreamExecutionContext | null
+): boolean {
+  return Boolean(
+    left &&
+    right &&
+    left.borrowedLegacyAssignment &&
+    right.borrowedLegacyAssignment &&
+    left.workStreamId === right.workStreamId &&
+    left.attemptId === right.attemptId &&
+    left.stepId === right.stepId &&
+    left.deliveryVersion === right.deliveryVersion
+  )
+}
+
+export function borrowedWorkflowAgentIds(
+  run: { state: WorkflowRun; attemptAgents: Record<string, string> } | undefined
+) {
+  return new Set(
+    (run?.state.attempts ?? []).flatMap((attempt) => {
+      const agentId = run?.attemptAgents[String(attempt.id)]
+      return attempt.legacyAssignment && agentId ? [agentId] : []
+    })
+  )
+}

@@ -43,7 +43,13 @@ export interface WorkflowJoin {
   status: 'open' | 'joined' | 'canceled'
 }
 
+/** Server-imported legacy responsibility; the actor is still stored only in attemptAgents. */
+export type LegacyWorkflowAssignment =
+  { disposition: 'pending' | 'accepted'; inboxId: string } | { disposition: 'admit' | 'owner-hold' }
+
 export interface WorkflowAttempt {
+  /** An existing session loaned to this attempt, not an owning workflow binding. */
+  legacyAssignment?: LegacyWorkflowAssignment
   decisionBrief?: WorkflowBriefSubmission
   reviewBrief?: WorkflowReviewBriefBinding
   settledVersion?: number

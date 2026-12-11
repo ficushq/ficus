@@ -1,3 +1,5 @@
+import { legacyAssignmentOwnerWaitRef } from '../../db/legacy-work-stream-assignment'
+import type { WorkStreamExecutionContext } from '../../db/schema'
 import { loadReviewContexts } from './review-context'
 import { z } from 'zod'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
@@ -434,6 +436,35 @@ async function dispatchFlowAttempt(
   caller?: AssignmentCaller
 ) {
   if (attempt.responseAssignment) return
+  if (attempt.legacyAssignment) {
+    if (attempt.legacyAssignment.disposition !== 'admit') return
+    const agentId = run.attemptAgents[String(attempt.id)]
+    if (!agentId || (await waitsForAttempt(tx, stream.id, attempt.id)).length) return
+    const receipt = await InboxMessage.persistSystemAgentOnceInTransaction(
+      tx,
+      {
+        recipientId: agentId,
+        subject: `Work stream admitted: ${stream.title}`,
+        content: flowMessage(stream, run, attempt, await stackNotice(tx, stream)),
+        metadata: {
+          source: 'workflow-legacy-assignment',
+          workStreamId: stream.id,
+          squadId: stream.squadId,
+          attemptId: attempt.id,
+        },
+        wakeEligible: true,
+      },
+      `legacy-assignment:${stream.id}:${attempt.id}`,
+      afterCommit
+    )
+    run.state.attempts.find((item) => item.id === attempt.id)!.legacyAssignment = {
+      disposition: 'pending',
+      inboxId: receipt.id,
+    }
+    await tx.update(workStreamFlowRuns).set({ state: run.state }).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+    return
+  }
+
   const step = attempt.step ?? run.state.definition.steps.find((entry) => entry.id === attempt.stepId)!
   // A decision step that got no automatic decision waits for a person exactly like an approval.
   if (step.kind === 'human-approval' || (step.kind === 'decision' && attempt.decision?.awaitingPerson)) {
@@ -1960,15 +1991,29 @@ export async function flowAgentType(agentId: string): Promise<AgentType | null> 
   return new AgentType(agentSnapshot)
 }
 
-export async function flowWorkerContext(agentId: string) {
-  const [binding] = await db.select().from(workflowBindings).where(eq(workflowBindings.agentId, agentId))
-  if (!binding) return null
-  const run = await getFlow(binding.workStreamId)
+export async function flowWorkerContext(agentId: string, context?: WorkStreamExecutionContext | null) {
+  const [binding] = context?.borrowedLegacyAssignment
+    ? []
+    : await db.select().from(workflowBindings).where(eq(workflowBindings.agentId, agentId))
+  const workStreamId = context?.borrowedLegacyAssignment ? context.workStreamId : binding?.workStreamId
+  if (!workStreamId) return null
+  const run = await getFlow(workStreamId)
   if (!run) return null
-  const stream = await WorkStream.find(binding.workStreamId)
+  let participantId = binding?.participantId
+  if (context?.borrowedLegacyAssignment) {
+    const attempt = run.state.attempts.find(
+      (item) => item.id === context.attemptId && item.stepId === context.stepId && item.legacyAssignment
+    )
+    if (!attempt || run.attemptAgents[String(attempt.id)] !== agentId) return null
+    const step = attempt.step ?? run.state.definition.steps.find((item) => item.id === attempt.stepId)
+    if (step?.kind !== 'agent') return null
+    participantId = step.participant
+  }
+  if (!participantId) return null
+  const stream = await WorkStream.find(workStreamId)
   return {
-    workStreamId: binding.workStreamId,
-    participantId: binding.participantId,
+    workStreamId,
+    participantId,
     state: run.state,
     deliveryInstructions: stream
       ? deliveryInstructionsForFlow(
@@ -2008,7 +2053,11 @@ export async function deliverFlow(id: string) {
     if (!oldId) continue
     const old = await Agent.find(oldId)
     const execution = await old?.getActiveExecution()
-    if (execution) {
+    if (
+      execution &&
+      (!canceled.legacyAssignment ||
+        (execution.flowContext?.workStreamId === id && execution.flowContext.attemptId === canceled.id))
+    ) {
       await execution.requestStopWithSignal()
       if (await old!.getActiveExecution()) return
     }
@@ -2202,6 +2251,7 @@ export async function guardFlowWaitResolution(tx: DbTx | typeof db, id: string, 
   const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
   if (!run?.activated) return
   const refs = new Set([
+    legacyAssignmentOwnerWaitRef(id),
     flowWaitReference(id, 'delivery', 0),
     flowWaitReference(id, 'limit', run.version),
     ...activeWorkflowAttempts(run.state).map((attempt) => flowWaitReference(id, 'human', attempt.id)),

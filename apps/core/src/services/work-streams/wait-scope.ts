@@ -19,6 +19,11 @@ import {
 import type { DbHandle, OpenWaitInput, WorkStreamWaitRow } from './waits'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { pullRequestRestingStreamIds } from './pull-request-rest'
+import {
+  legacyAssignmentInboxScope,
+  legacyAssignmentInboxStreamId,
+  sameBorrowedAssignment,
+} from '../workflows/legacy-assignment-receipt'
 
 export async function resolveWaitAttempt(store: DbHandle, input: OpenWaitInput): Promise<number | null> {
   if (input.scope === 'stream') {
@@ -398,11 +403,21 @@ export async function lockFlowInboxDelivery(
   personChat = false
 ) {
   const validIds = messageIds.filter((id) => z.uuid().safeParse(id).success)
-  const integrationMessages = validIds.length
-    ? (
-        await store.select({ id: inbox.id, metadata: inbox.metadata }).from(inbox).where(inArray(inbox.id, validIds))
-      ).filter((row) => ['integration-output', 'integration-notification'].includes(String(row.metadata?.source)))
+  const inboxRows = validIds.length
+    ? await store
+        .select({
+          id: inbox.id,
+          metadata: inbox.metadata,
+          recipientId: inbox.recipientId,
+          recipientType: inbox.recipientType,
+          senderType: inbox.senderType,
+        })
+        .from(inbox)
+        .where(inArray(inbox.id, validIds))
     : []
+  const integrationMessages = inboxRows.filter((row) =>
+    ['integration-output', 'integration-notification'].includes(String(row.metadata?.source))
+  )
   // Serialize revocation with final acceptance BEFORE stream/agent queue locks. Human trust
   // mutations use this same order; taking it after a stream lock would permit a deadlock.
   if (integrationMessages.length) {
@@ -463,6 +478,7 @@ export async function lockFlowInboxDelivery(
   const ids = [
     ...new Set([
       ...targets.map((target) => target.workStreamId),
+      ...inboxRows.flatMap((row) => legacyAssignmentInboxStreamId(row) ?? []),
       ...integrationMessages
         .map((row) => String(row.metadata?.workStreamId))
         .filter((id) => z.uuid().safeParse(id).success),
@@ -471,13 +487,22 @@ export async function lockFlowInboxDelivery(
   ].sort()
   for (const id of ids)
     await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
+
+  const legacy = await Promise.all(inboxRows.map((row) => legacyAssignmentInboxScope(store, row, agentId)))
+  const borrowed = legacy.flatMap((item) => (item.kind === 'borrowed' ? [item.context] : []))
+  if (
+    legacy.some((item) => item.kind === 'held') ||
+    (borrowed.length &&
+      (borrowed.length !== validIds.length || borrowed.some((item) => !sameBorrowedAssignment(borrowed[0]!, item))))
+  )
+    throw new FlowWaitSupersededError('The imported assignment is held or cannot be combined with another inbox scope.')
   // The single delivery rule, before any per-source check: mail for an agent bound to a parked started
   // flow is not accepted yet. It stays pending, is never superseded, and reaches the agent in the
   // admission batch. A person chatting directly carries no inbox rows, so chat is not affected. Nor
   // is a delivery made only of the person's Assistant's own mail and sent as the person's turn: that
   // is the person, through it. Sent any other way (the stream parked between the look and this
   // lock) it is refused like the rest, stays pending, and the next pass sends it as a person's turn.
-  if (binding) {
+  if (binding && !borrowed.length) {
     const { isOwnersAssistantMail, parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } =
       await import('./parked-crew')
     const senders = await store
@@ -510,17 +535,14 @@ export async function lockFlowInboxDelivery(
         throw new FlowWaitSupersededError()
     }
   }
-  if (validIds.length) {
-    const messages = await store.select().from(inbox).where(inArray(inbox.id, validIds))
-    for (const message of messages) {
-      if (
-        message.metadata?.source === 'recovery-retry' ||
-        message.metadata?.source === 'recovery-decision' ||
-        (message.metadata?.source === 'workflow-wait-resolution' && message.metadata?.recoveryId)
-      ) {
-        const { recoveryContinuationIsCurrent } = await import('../recovery/store')
-        if (!(await recoveryContinuationIsCurrent(store, message.id, agentId))) throw new FlowWaitSupersededError()
-      }
+  for (const message of inboxRows) {
+    if (
+      message.metadata?.source === 'recovery-retry' ||
+      message.metadata?.source === 'recovery-decision' ||
+      (message.metadata?.source === 'workflow-wait-resolution' && message.metadata?.recoveryId)
+    ) {
+      const { recoveryContinuationIsCurrent } = await import('../recovery/store')
+      if (!(await recoveryContinuationIsCurrent(store, message.id, agentId))) throw new FlowWaitSupersededError()
     }
   }
   for (const target of targets) {
@@ -552,12 +574,13 @@ export async function lockFlowInboxDelivery(
         throw new FlowWaitSupersededError()
     }
   }
-  if (targets.some((target) => target.readmission || target.continuation)) {
+  if (borrowed.length || targets.some((target) => target.readmission || target.continuation)) {
     // Same lock as slot claim/subscribe, after stream locks and before acceptance.
     // Selection alone cannot fence a slot queued while delivery was in flight.
     await acquireAgentQueueLock(store, agentId)
     if ((await listActiveSlotWaits(store, [agentId])).length) throw new Error('The flow attempt is waiting for a slot')
   }
+  return borrowed[0] ?? null
 }
 
 /** No new locks or provider I/O. Call again AFTER queue waits and before any acceptance writes. */

@@ -1,6 +1,7 @@
 import { isUserAssistantAgentType } from '@ficus/shared'
 import { consultantSandboxId } from '../services/sandbox/consultant-sandbox'
 import { lockFlowInboxDelivery, assertCurrentIntegrationInbox } from '../services/work-streams/wait-scope'
+import { sameBorrowedAssignment } from '../services/workflows/legacy-assignment-receipt'
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 
 import {
@@ -1911,7 +1912,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // Maintenance must be locked before any execution/agent queue lock so pause
     // acquisition and turn acceptance serialize to one durable outcome.
     const { state: maintenance, databaseNow } = await maintenanceStore.readLocked(tx)
-    await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
+    const borrowed = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
 
     // Two-arg form on purpose: it occupies a lock space disjoint from the
     // single-arg constants, so an agent id whose hashtext collides with one of
@@ -1919,7 +1920,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     await acquireAgentQueueLock(tx, this.id)
     await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
     const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
-    await assertAgentWorkStreamNotPaused(this.id, tx)
+    if (!borrowed) await assertAgentWorkStreamNotPaused(this.id, tx)
 
     const [lifecycleRow] = await tx
       .select({
@@ -2058,7 +2059,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const safeExecutionMessage = message ?? null
     const status = maintenance.effective ? ('waiting-maintenance' as const) : ('queued' as const)
     const { executionFlowContext } = await import('../services/workflows/usage')
-    const flowContext = await executionFlowContext(this.id, tx)
+    const flowContext = borrowed ?? (await executionFlowContext(this.id, tx))
     const [executionRow] = await tx
       .insert(executions)
       .values({
@@ -2216,10 +2217,10 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     const result = await db.transaction(async (tx) => {
       await maintenanceStore.readLocked(tx)
-      await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
+      const borrowed = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
       await acquireAgentQueueLock(tx, this.id)
       const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
-      await assertAgentWorkStreamNotPaused(this.id, tx)
+      if (!borrowed) await assertAgentWorkStreamNotPaused(this.id, tx)
       await sendMessageLockedHook?.(tx, this.id)
       await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
       const [authoritativeAgent] = await tx
@@ -2299,6 +2300,14 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         afterCommit.push(() => emitSetAsideSettlement(this.id, settlement))
         if (settlement.restored)
           active = (await tx.select().from(executions).where(eq(executions.id, settlement.restored)))[0] ?? null
+      }
+
+      if (
+        active &&
+        (borrowed || active.flowContext?.borrowedLegacyAssignment) &&
+        !sameBorrowedAssignment(active.flowContext, borrowed)
+      ) {
+        throw new AgentAlreadyActiveError(this.id, active.id, active.status)
       }
 
       if (clientId && requestHash) {
