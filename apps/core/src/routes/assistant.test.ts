@@ -14,6 +14,8 @@ import {
   inbox,
   squads,
   users,
+  workStreams,
+  workStreamWaits,
 } from '../db'
 import { Agent } from '../entities/Agent'
 import { Squad } from '../entities/Squad'
@@ -32,6 +34,7 @@ import {
   createTestAgentToken,
 } from '../test-utils'
 import { assistantRouter } from './assistant'
+import { flowWaitReference } from '../services/workflows/wait-policy'
 import { sendAssistantTaskRequest, changeAssistantTask } from '../services/assistant-task-requests'
 import {
   closeArchivedSquadAssistantTasks,
@@ -2129,4 +2132,115 @@ test('saved Assistant needs-input reports share the forensic and exhausted-recov
   await expect(f.update(receipt.id, 'Which region?', 'needs-input')).rejects.toThrow('existing typed recovery')
   expect((await f.task(receipt.taskId)).status).toBe('working')
   expect(await db.select().from(assistantUpdates).where(eq(assistantUpdates.taskId, receipt.taskId))).toHaveLength(0)
+})
+
+// --- a conversation that belongs to a review ---
+async function reviewFixture() {
+  const f = await fixture()
+  // The test database is built by a schema push, which leaves partial indexes out.
+  await db.execute(
+    sql`CREATE UNIQUE INDEX IF NOT EXISTS "uq_assistant_conversations_owner_review" ON "assistant_conversations" ("owner_user_id","review_wait_id") WHERE "review_wait_id" IS NOT NULL`
+  )
+  const role = await createTestRole({ prefix, permissions: ['workstreams:read'] })
+  const squad = await Squad.create({ name: `${prefix}-squad-${randomUUID().slice(0, 8)}`, purpose: 'test' })
+  squadIds.push(squad.id)
+  for (const user of [f.owner, f.other]) await assignRole({ userId: user.id, roleId: role.id, scope: 'system' })
+  const outsider = await createTestUser({ prefix })
+  const chatOnly = await createTestRole({ prefix, permissions: ['chat:send'] })
+  await assignRole({ userId: outsider.id, roleId: chatOnly.id, scope: 'system' })
+  const [stream] = await db
+    .insert(workStreams)
+    .values({ squadId: squad.id, title: `${prefix} review`, status: 'active' })
+    .returning()
+  const [elsewhere] = await db
+    .insert(workStreams)
+    .values({ squadId: squad.id, title: `${prefix} other`, status: 'active' })
+    .returning()
+  const gate = async (streamId: string, fields: Partial<typeof workStreamWaits.$inferInsert> = {}) =>
+    (
+      await db
+        .insert(workStreamWaits)
+        .values({
+          workStreamId: streamId,
+          type: 'manual',
+          flowAttemptId: 2,
+          resolutionHandler: 'workflow',
+          referenceId: flowWaitReference(streamId, 'human', 2),
+          ...fields,
+        })
+        .returning()
+    )[0]!
+  const wait = await gate(stream!.id)
+  const create = (review: unknown, token = f.owner.token, id = randomUUID()) => {
+    conversationIds.push(id)
+    return f.request('/', { id, title: 'Review of the schema', review }, token)
+  }
+  return { ...f, outsider, stream: stream!, elsewhere: elsewhere!, wait, gate, create }
+}
+
+test('a conversation can belong to a review: one per person and review, found again by any later request', async () => {
+  const f = await reviewFixture()
+  const review = { workStreamId: f.stream.id, waitId: f.wait.id }
+  const first = await f.create(review)
+  expect(first.status).toBe(200)
+  const created = await first.json()
+  expect(created).toMatchObject({ kind: 'assistant', reviewWorkStreamId: f.stream.id, reviewWaitId: f.wait.id })
+  // A second request, with another id, is answered with the same conversation.
+  const again = await (await f.create(review)).json()
+  expect(again.id).toBe(created.id)
+  // Two at once: still one.
+  const both = await Promise.all([f.create(review), f.create(review)])
+  for (const response of both) expect((await response.json()).id).toBe(created.id)
+  // Another person who can read the stream gets a conversation of their own.
+  const theirs = await (await f.create(review, f.other.token)).json()
+  expect(theirs.id).not.toBe(created.id)
+  expect((await f.request(`/${created.id}`, undefined, f.other.token)).status).toBe(404)
+  const rows = await db.select().from(assistantConversations).where(eq(assistantConversations.reviewWaitId, f.wait.id))
+  expect(rows).toHaveLength(2)
+  // The review closing does not lose the conversation.
+  await db.update(workStreamWaits).set({ closedAt: new Date() }).where(eq(workStreamWaits.id, f.wait.id))
+  expect((await (await f.create(review)).json()).id).toBe(created.id)
+})
+
+test('a review that is not one the caller can read is refused, and no conversation is made', async () => {
+  const f = await reviewFixture()
+  const manual = await f.gate(f.stream.id, { flowAttemptId: null, resolutionHandler: null, referenceId: null })
+  const foreign = await f.gate(f.elsewhere.id)
+  const refused = async (review: unknown, token = f.owner.token) => {
+    const id = randomUUID()
+    const response = await f.create(review, token, id)
+    expect(response.status).toBe(404)
+    expect(await response.json()).toEqual({ error: 'Review not found' })
+    expect(await db.select().from(assistantConversations).where(eq(assistantConversations.id, id))).toHaveLength(0)
+  }
+  await refused({ workStreamId: f.stream.id, waitId: randomUUID() })
+  await refused({ workStreamId: randomUUID(), waitId: f.wait.id })
+  await refused({ workStreamId: f.stream.id, waitId: foreign.id }) // a wait of another stream
+  await refused({ workStreamId: f.stream.id, waitId: manual.id }) // not a flow's review
+  await refused({ workStreamId: f.stream.id, waitId: f.wait.id }, f.outsider.token) // cannot read the stream
+  // A page editor is not about a review.
+  const id = randomUUID()
+  conversationIds.push(id)
+  const editor = await f.request('/', {
+    id,
+    kind: 'page-editor',
+    review: { workStreamId: f.stream.id, waitId: f.wait.id },
+  })
+  expect(editor.status).toBe(400)
+})
+
+test('a review conversation stays out of the list and the activity totals, and its own activity can be read', async () => {
+  const f = await reviewFixture()
+  const created = await (await f.create({ workStreamId: f.stream.id, waitId: f.wait.id })).json()
+  expect(
+    (await f.request(`/${created.id}/entries`, { entries: [entry('q', 'What does approval allow?')] })).status
+  ).toBe(200)
+  expect((await f.request(`/${f.id}/entries`, { entries: [entry('d', 'An ordinary chat')] })).status).toBe(200)
+  const listed = (await (await f.request('/')).json()).conversations.map((c: { id: string }) => c.id)
+  expect(listed).toEqual([f.id])
+  const activity = await (await f.request('/activity')).json()
+  expect(activity.conversations.map((c: { id: string }) => c.id)).not.toContain(created.id)
+  const detail = await f.request(`/${created.id}/activity`)
+  expect(detail.status).toBe(200)
+  expect((await detail.json()).conversation.id).toBe(created.id)
 })

@@ -32,11 +32,22 @@ import {
   type AssistantEntry,
   type AssistantMailbox,
 } from '@ficus/shared'
-import { assistantConversations, assistantEntries, assistantTasks, assistantUpdates, db, inbox, agents } from '../db'
+import {
+  assistantConversations,
+  assistantEntries,
+  assistantTasks,
+  assistantUpdates,
+  db,
+  inbox,
+  agents,
+  workStreamWaits,
+} from '../db'
+import { WorkStream } from '../entities/WorkStream'
+import { isHumanFlowWait } from '../services/workflows/wait-policy'
 import { assistantActivityRouter } from './assistant-activity'
 import { markAssistantUpdatesProcessed } from '../services/assistant-activity/acknowledge'
 import { assistantUpdateSenderName } from '../services/assistant-activity/read'
-import { resolveActingUser } from '../services/rbac'
+import { hasPermission, resolveActingUser } from '../services/rbac'
 import { requirePermission } from '../middleware/require-permission'
 
 const uuid = z.uuid()
@@ -44,7 +55,22 @@ const createSchema = z.object({
   id: uuid,
   title: z.string().trim().min(1).max(120).optional(),
   kind: z.enum(ASSISTANT_CONVERSATION_KINDS).default('assistant'),
+  /** The review this conversation is about: one conversation per person and review. */
+  review: z.strictObject({ workStreamId: uuid, waitId: uuid }).optional(),
 })
+/**
+ * The wait a review conversation may be about: a flow's human approval of a stream the person can
+ * read, open or closed. Anything else reads as not found, so a guess learns nothing.
+ */
+async function reviewWait(userId: string, review: { workStreamId: string; waitId: string }) {
+  const stream = await WorkStream.find(review.workStreamId)
+  if (!stream || !(await hasPermission({ type: 'user', userId }, 'workstreams:read', stream.squadId))) return null
+  const [wait] = await db
+    .select()
+    .from(workStreamWaits)
+    .where(and(eq(workStreamWaits.id, review.waitId), eq(workStreamWaits.workStreamId, stream.id)))
+  return wait && isHumanFlowWait(wait) ? wait : null
+}
 const appendSchema = z.object({ entries: z.array(assistantEntrySchema).min(1).max(50) })
 // Every lookup includes the current human owner, including when called by their system manager.
 async function owned(id: string, userId: string) {
@@ -94,12 +120,34 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
     }
   )
   .post('/', zValidator('json', createSchema), async (c) => {
-    const input = c.req.valid('json')
+    const { review, ...input } = c.req.valid('json')
+    const ownerUserId = c.get('assistantOwner')
+    if (review) {
+      if (input.kind !== 'assistant')
+        return c.json({ error: 'Only an Assistant conversation can be about a review' }, 400)
+      if (!(await reviewWait(ownerUserId, review))) return c.json({ error: 'Review not found' }, 404)
+      // The unique index on (owner, wait) settles two requests at once: one inserts, both read it.
+      await db
+        .insert(assistantConversations)
+        .values({ ...input, ownerUserId, reviewWorkStreamId: review.workStreamId, reviewWaitId: review.waitId })
+        .onConflictDoNothing()
+      const [existing] = await db
+        .select()
+        .from(assistantConversations)
+        .where(
+          and(
+            eq(assistantConversations.ownerUserId, ownerUserId),
+            eq(assistantConversations.reviewWaitId, review.waitId)
+          )
+        )
+      if (!existing) return c.json({ error: 'Conversation not found' }, 404)
+      return c.json(existing)
+    }
     await db
       .insert(assistantConversations)
-      .values({ ...input, ownerUserId: c.get('assistantOwner') })
+      .values({ ...input, ownerUserId })
       .onConflictDoNothing()
-    const row = await owned(input.id, c.get('assistantOwner'))
+    const row = await owned(input.id, ownerUserId)
     if (!row) return c.json({ error: 'Conversation not found' }, 404)
     return c.json(row)
   })

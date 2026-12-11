@@ -5423,6 +5423,15 @@ export const assistantConversations = pgTable(
       .default('assistant'),
     title: text('title').notNull().default('New conversation'),
     editor: jsonb('editor').$type<import('@ficus/shared').AssistantEditorState>(),
+    /**
+     * The review this conversation is about: a flow's human approval wait and its work stream. Both
+     * set or both NULL. One conversation per owner and wait; it outlives the wait closing. No FK on
+     * the wait: a closed wait may be pruned while the conversation is kept.
+     */
+    reviewWorkStreamId: uuid('review_work_stream_id').references(() => workStreams.id, { onDelete: 'cascade' }),
+    reviewWaitId: uuid('review_wait_id'),
+    /** When the owner last read a review conversation's thread; what came after is unread. */
+    reviewSeenAt: timestamp('review_seen_at', { withTimezone: true }),
     /** Durable conversation agent. NULL until the owner first opens the agent-backed conversation. */
     agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'set null' }),
     inboxConsumerId: uuid('inbox_consumer_id'),
@@ -5435,6 +5444,9 @@ export const assistantConversations = pgTable(
   (table) => [
     index('idx_assistant_conversations_owner_updated').on(table.ownerUserId, table.updatedAt),
     uniqueIndex('uq_assistant_conversations_agent').on(table.agentId),
+    uniqueIndex('uq_assistant_conversations_owner_review')
+      .on(table.ownerUserId, table.reviewWaitId)
+      .where(sql`${table.reviewWaitId} IS NOT NULL`),
   ]
 )
 
