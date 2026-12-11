@@ -1,4 +1,5 @@
 import { readSquadFile } from '../services/squad/read-file'
+import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../services/assistant-mail-mark'
 import { toolCallIdempotencyKey } from '@ficus/shared/node'
 import { Type, type TSchema, type Static } from '@sinclair/typebox'
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
@@ -472,9 +473,10 @@ export function createAssistantTools(
               senderType: 'user',
               senderId: user.userId,
               content: input.request,
-              ...(forwarded ? { metadata: { imageIds: forwarded.ids }, persistInTransaction: forwarded.insert } : {}),
+              metadata: { [ASSISTANT_FOR_PERSON_KEY]: true, ...(forwarded ? { imageIds: forwarded.ids } : {}) },
+              ...(forwarded ? { persistInTransaction: forwarded.insert } : {}),
             },
-            `assistant-message:${clientId}`
+            `${ASSISTANT_MESSAGE_KEY_PREFIX}${clientId}`
           )
         )
         return { messageId: result.message.id, agentId: target.id }

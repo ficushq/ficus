@@ -1,4 +1,5 @@
 import { mapMessage } from '../entities/message-mapper'
+import { ASSISTANT_FOR_PERSON_KEY, speaksForPerson } from './assistant-mail-mark'
 import { messageEventData } from '../entities/message-event'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { isDeepStrictEqual } from 'node:util'
@@ -418,6 +419,7 @@ async function dispatchAssistantTaskRequest(
         metadata: {
           ...(forwarded ? { imageIds: forwarded.ids } : {}),
           source: 'assistant_inbox',
+          ...(speaksForPerson(identity, conversation) ? { [ASSISTANT_FOR_PERSON_KEY]: true } : {}),
           inReplyTo: input.inReplyTo,
           [ASSISTANT_DELEGATION_KEY]: { kind, squadId: targetSquadId, ...(input.label ? { label: input.label } : {}) },
           ...(input.pagePath && previous?.pagePath !== input.pagePath ? { pagePath: input.pagePath } : {}),

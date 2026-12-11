@@ -1,4 +1,5 @@
 import { getSettingsStore } from '../services/settings'
+import { ASSISTANT_FOR_PERSON_KEY } from '../services/assistant-mail-mark'
 import { readBoundedMultipart } from '../services/attachments/http'
 import { publicErrorMessage } from '../db/errors'
 import { Hono } from 'hono'
@@ -300,6 +301,9 @@ export const inboxRouter = new Hono()
     // validated top-level field, and only for a local reply to a saved Assistant conversation.
     if (body.metadata && ('assistantTaskStatus' in body.metadata || 'assistantTaskId' in body.metadata)) {
       return c.json({ error: 'metadata.assistantTaskStatus and metadata.assistantTaskId are server-owned' }, 400)
+    }
+    if (body.metadata && ASSISTANT_FOR_PERSON_KEY in body.metadata) {
+      return c.json({ error: `metadata.${ASSISTANT_FOR_PERSON_KEY} is server-owned` }, 400)
     }
     if (
       body.assistantTaskStatus !== undefined &&
