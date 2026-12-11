@@ -112,7 +112,7 @@ describe('GET /api/device/home', () => {
 describe('GET /api/device/home briefs', () => {
   // The parts come from the routes that own them, so a stand-in for those routes shows the composition.
   const WS = '11111111-1111-4111-8111-111111111111'
-  function standIn(pending: unknown[], briefStatus = 200) {
+  function standIn(pending: unknown[], briefStatus = 200, threadStatus = 200) {
     const asked: string[] = []
     const stub = new Hono()
     stub.use('*', identityMiddleware)
@@ -121,6 +121,18 @@ describe('GET /api/device/home briefs', () => {
       createDeviceHomeRouter((path) => {
         asked.push(path)
         if (path === '/api/actions/pending') return Response.json(pending)
+        if (path.startsWith('/api/assistant/review-threads'))
+          return threadStatus === 200
+            ? Response.json(
+                Object.fromEntries(
+                  new URL(path, 'http://x').searchParams
+                    .get('waits')!
+                    .split(',')
+                    .slice(0, 1)
+                    .map((id) => [id, { conversationId: 'c1', unread: 2 }])
+                )
+              )
+            : Response.json({ error: 'Forbidden' }, { status: threadStatus })
         if (path.includes('/brief?wait='))
           return briefStatus === 200
             ? Response.json({ version: 3, path })
@@ -166,8 +178,26 @@ describe('GET /api/device/home briefs', () => {
     )
   })
 
+  test('says which pending reviews have an Assistant thread, keyed like the briefs, from one request', async () => {
+    const W1 = '22222222-2222-4222-8222-222222222222'
+    const W2 = '33333333-3333-4333-8333-333333333333'
+    const { asked, get } = standIn([review(W1), { id: 'agent-question:q1', data: { questionId: 'q1' } }, review(W2)])
+    const body = (await (await get('/api/device/home?parts=threads')).json()) as Record<string, unknown>
+    expect(body).toEqual({ threads: { [`${WS}:${W1}`]: { conversationId: 'c1', unread: 2 } } })
+    expect(asked.filter((path) => path.startsWith('/api/assistant/review-threads'))).toEqual([
+      `/api/assistant/review-threads?waits=${W1},${W2}`,
+    ])
+    // Nothing to ask about: no request. A caller the route refuses gets null.
+    const none = standIn([review('not-a-uuid')])
+    expect(await (await none.get('/api/device/home?parts=threads')).json()).toEqual({ threads: {} })
+    expect(none.asked.some((path) => path.includes('review-threads'))).toBe(false)
+    const refused = standIn([review(W1)], 200, 403)
+    expect(await (await refused.get('/api/device/home?parts=threads')).json()).toEqual({ threads: null })
+  })
+
   test('comes with everything by default', async () => {
     const body = (await (await get('/api/device/home')).json()) as Record<string, unknown>
     expect(body.briefs).toEqual({})
+    expect(body.threads).toEqual({})
   })
 })

@@ -12,6 +12,7 @@ import { z } from 'zod'
  *   voice      GET /api/voice/status
  *   publicUrl  GET /api/public-url
  *   briefs     GET /api/workflows/runs/:streamId/brief?wait=…  for each pending action that names a wait
+ *   threads    GET /api/assistant/review-threads?waits=…       for those same waits
  *
  * `parts` (comma-separated) names the parts wanted; without it, all of them. A part that was not
  * asked for is absent from the response.
@@ -26,9 +27,16 @@ import { z } from 'zod'
  * request: an object keyed `<workStreamId>:<waitId>`, for at most the first eight pending actions
  * that name both, in the list's order. One its route refuses is left out. The pending list is read
  * for it even when `pending` itself was not asked for.
+ *
+ * `threads` says which of those same reviews the caller has an Assistant conversation for, whether
+ * it is working and how much of it is unread: the route's answer, rekeyed `<workStreamId>:<waitId>`
+ * like the briefs. A review with no conversation is absent. Null when the route refuses.
  */
 
-const PARTS = ['presence', 'pending', 'finished', 'voice', 'publicUrl', 'briefs'] as const
+const PARTS = ['presence', 'pending', 'finished', 'voice', 'publicUrl', 'briefs', 'threads'] as const
+/** Parts read off the pending list rather than from a route of their own path. */
+type Derived = 'briefs' | 'threads'
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_BRIEFS = 8
 type Part = (typeof PARTS)[number]
 const REQUIRED: ReadonlySet<Part> = new Set(['presence', 'pending'])
@@ -59,7 +67,7 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       const value = c.req.header(name)
       if (value) headers.set(name, value)
     }
-    const paths: Record<Exclude<Part, 'briefs'>, string | null> = {
+    const paths: Record<Exclude<Part, Derived>, string | null> = {
       presence: '/api/activity/presence?steps=1',
       pending: '/api/actions/pending',
       finished: finishedAfter
@@ -70,8 +78,8 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
     }
     const wanted = new Set<Part>(parts ?? PARTS)
     // The briefs are read off the pending list, so it is read for them even when it is not returned.
-    const read = [...wanted].filter((part): part is Exclude<Part, 'briefs'> => part !== 'briefs')
-    if (wanted.has('briefs') && !wanted.has('pending')) read.push('pending')
+    const read = [...wanted].filter((part): part is Exclude<Part, Derived> => part !== 'briefs' && part !== 'threads')
+    if ((wanted.has('briefs') || wanted.has('threads')) && !wanted.has('pending')) read.push('pending')
     const answers = await Promise.all(
       read.map(async (part) => {
         const path = paths[part]
@@ -85,15 +93,15 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       if (answer.refusal) return answer.refusal
       if (wanted.has(answer.part)) body[answer.part] = answer.value
     }
+    const pending = answers.find((answer) => answer.part === 'pending')?.value
+    const waits = (Array.isArray(pending) ? pending : [])
+      .map((action: { data?: { workStreamId?: unknown; waitId?: unknown } }) => action?.data)
+      .filter(
+        (data): data is { workStreamId: string; waitId: string } =>
+          typeof data?.workStreamId === 'string' && typeof data.waitId === 'string'
+      )
+      .slice(0, MAX_BRIEFS)
     if (wanted.has('briefs')) {
-      const pending = answers.find((answer) => answer.part === 'pending')?.value
-      const waits = (Array.isArray(pending) ? pending : [])
-        .map((action: { data?: { workStreamId?: unknown; waitId?: unknown } }) => action?.data)
-        .filter(
-          (data): data is { workStreamId: string; waitId: string } =>
-            typeof data?.workStreamId === 'string' && typeof data.waitId === 'string'
-        )
-        .slice(0, MAX_BRIEFS)
       const briefs: Record<string, unknown> = {}
       const read = await Promise.all(
         waits.map(async ({ workStreamId, waitId }) => {
@@ -106,6 +114,21 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       )
       for (const { key, value } of read) if (value !== null) briefs[key] = value
       body.briefs = briefs
+    }
+    if (wanted.has('threads')) {
+      const asked = waits.filter(({ waitId }) => UUID.test(waitId))
+      const response = asked.length
+        ? await dispatch(`/api/assistant/review-threads?waits=${asked.map(({ waitId }) => waitId).join(',')}`, headers)
+        : null
+      const byWait = response?.ok ? ((await response.json()) as Record<string, unknown>) : {}
+      body.threads =
+        response && !response.ok
+          ? null
+          : Object.fromEntries(
+              asked.flatMap(({ workStreamId, waitId }) =>
+                byWait[waitId] !== undefined ? [[`${workStreamId}:${waitId}`, byWait[waitId]]] : []
+              )
+            )
     }
     return c.json(body)
   })

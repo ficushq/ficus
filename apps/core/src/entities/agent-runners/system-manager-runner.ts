@@ -1,6 +1,8 @@
 import { db, messages } from '../../db'
 import { eq } from 'drizzle-orm'
 import { createAssistantTools } from '../../tools/assistant'
+import { createReadAttachmentTool } from '../../tools/read-attachment'
+import { assistantReviewPromptSection } from '../../services/assistant-review-context'
 import { linkAssistantActedTasks, linkAssistantSummaries } from '../../services/assistant-conversation-updates'
 import { assistantEditorInstructionsByKind } from '@ficus/shared'
 import { createPageEditorTools } from '../../tools/page-editor'
@@ -258,7 +260,7 @@ export class SystemManagerRunner extends AgentRunner {
     if (!conversation) throw new Error('Assistant conversation binding is missing')
     const identity = { type: 'agent' as const, agentId: this.agent.id, squadId: null }
     const { requireAssistantConversation } = await import('../../services/assistant-task-requests')
-    await requireAssistantConversation(identity, conversation.id)
+    const { conversation: stored, user: owner } = await requireAssistantConversation(identity, conversation.id)
     const configured = await SystemManagerRunner.buildManagerPrompt(identity, 'assistant')
     const pageEditor = conversation.kind === 'page-editor'
     const pageEditorKind = conversation.editor?.kind ?? 'workflow'
@@ -277,12 +279,21 @@ export class SystemManagerRunner extends AgentRunner {
             { allowBlocking: false }
           ),
           ...createAssistantTools(this.agent.id, this.execution.id, conversation.id, this.assistantRoutingDeps),
+          // Reads a review's files (and other stored attachments) in this turn, as the Assistant's own identity.
+          createReadAttachmentTool({ agentId: this.agent.id }),
         ]
+    const reviewSection = pageEditor
+      ? null
+      : await assistantReviewPromptSection(stored, (squadId) => hasPermission(owner, 'workstreams:read', squadId))
     this.routesAssistantMessages = !pageEditor
     return this.createPiSession(scope, async () =>
       AgentSession.create(
         await this.buildBaseSessionOptions({
-          systemPrompt: pageEditor ? assistantEditorInstructionsByKind[pageEditorKind] : configured.systemPrompt,
+          systemPrompt: pageEditor
+            ? assistantEditorInstructionsByKind[pageEditorKind]
+            : reviewSection
+              ? `${configured.systemPrompt}\n\n${reviewSection}`
+              : configured.systemPrompt,
           model: await this.agent.getEffectiveModelSpec(configured.model),
           skillPaths: [],
           extensionPaths: [],
