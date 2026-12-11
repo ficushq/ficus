@@ -21,6 +21,8 @@ export interface RecoveryState {
   requeueLimit?: boolean
   /** The schema conversion could not establish the original execution binding. Never adopt it into a successor. */
   legacyImportUnbound?: boolean
+  /** The target ledger for an exact legacy continuation episode; the original operation key is unchanged. */
+  importedContinuationTargetKey?: string
 }
 
 export function initialRecoveryState(attempted: string): RecoveryState {

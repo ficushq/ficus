@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { initialRecoveryState } from '../services/recovery/policy'
-import { planWorkStreamRecoveryImport } from './work-stream-recovery-migration'
+import { importedRecoveryTargetKey, planWorkStreamRecoveryImport } from './work-stream-recovery-migration'
 
 const first = 'first'
 const actor = 'worker'
@@ -52,4 +52,26 @@ test('does not upgrade a stopped record into a new decision or replay a prior im
       null
     )
   ).toBeNull()
+})
+
+test('maps a legacy continuation key only to its exact still-current attempt and delivery version', () => {
+  const original = { ...episode, operationKey: `continuation:${first}` }
+  expect(importedRecoveryTargetKey(original, routing, { agentId: actor, context: current })).toBe('attempt:7')
+  const delivery = {
+    ...routing,
+    attempts: [],
+    delivery: { ...current, agentId: actor, version: 4, state: 'external' as const, waitIds: [] },
+  }
+  expect(
+    importedRecoveryTargetKey(original, delivery, { agentId: actor, context: { ...current, deliveryVersion: 4 } })
+  ).toBe('delivery:7:4')
+  expect(
+    importedRecoveryTargetKey(original, delivery, { agentId: actor, context: { ...current, deliveryVersion: 3 } })
+  ).toBeUndefined()
+  expect(
+    importedRecoveryTargetKey({ ...original, operationKey: 'execution:run' }, routing, {
+      agentId: actor,
+      context: current,
+    })
+  ).toBeUndefined()
 })

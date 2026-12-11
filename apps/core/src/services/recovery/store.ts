@@ -657,16 +657,29 @@ export async function exhaustContinuationRecovery(
   const count = kind === 'delivery' ? cycle.deliveryAttemptCount : cycle.transportAttemptCount
   if (count < RECOVERY_ATTEMPT_BUDGET) throw new Error('Continuation budget is not exhausted')
   const operationKey = `continuation:${cycle.workStreamId}${cycle.targetKey ? `:${cycle.targetKey}` : ''}`
+  const importedMatch = cycle.targetKey
+    ? and(
+        eq(recoveryEpisodes.operationKey, `continuation:${cycle.workStreamId}`),
+        eq(recoveryEpisodes.agentId, cycle.assigneeAgentId),
+        sql`${recoveryEpisodes.state}->>'importedContinuationTargetKey' = ${cycle.targetKey}`
+      )
+    : undefined
+
   let [record] = await tx
     .select()
     .from(recoveryEpisodes)
-    .where(and(eq(recoveryEpisodes.operationKey, operationKey), sql`${recoveryEpisodes.state}->>'state' <> 'resolved'`))
+    .where(
+      and(
+        or(eq(recoveryEpisodes.operationKey, operationKey), importedMatch),
+        sql`${recoveryEpisodes.state}->>'state' <> 'resolved'`
+      )
+    )
     .for('update')
   if (!record) {
     const [previous] = await tx
       .select()
       .from(recoveryEpisodes)
-      .where(eq(recoveryEpisodes.operationKey, operationKey))
+      .where(or(eq(recoveryEpisodes.operationKey, operationKey), importedMatch))
       .orderBy(desc(recoveryEpisodes.createdAt))
       .limit(1)
     ;[record] = await tx
@@ -990,7 +1003,9 @@ export async function decideRecovery(
         const { resetContinuationCycle, resetWorkflowContinuationCycle } =
           await import('../work-streams/continuation-state')
         const legacyKey = `continuation:${id}`
-        if (updated!.operationKey === legacyKey) await resetContinuationCycle(tx, id, updated!.agentId)
+        if (updated!.state.importedContinuationTargetKey)
+          await resetWorkflowContinuationCycle(tx, id, updated!.state.importedContinuationTargetKey)
+        else if (updated!.operationKey === legacyKey) await resetContinuationCycle(tx, id, updated!.agentId)
         else if (updated!.operationKey.startsWith(`${legacyKey}:`))
           await resetWorkflowContinuationCycle(tx, id, updated!.operationKey.slice(legacyKey.length + 1))
       }

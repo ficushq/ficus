@@ -4,6 +4,7 @@ import type { WorkStreamExecutionContext } from './schema'
 import {
   currentWorkStreamRouting,
   workStreamTargetForExecution,
+  workflowContinuationKey,
   type RoutingRun,
 } from '../services/workflows/current-routing'
 import { recoverySummary, type RecoveryState } from '../services/recovery/policy'
@@ -15,6 +16,24 @@ interface RecoveryOrigin {
   executionId: string | null
   version: number
   state: RecoveryState
+}
+
+export function importedRecoveryTargetKey(
+  episode: RecoveryOrigin & { operationKey: string },
+  routing: WorkStreamRouting | null,
+  execution: { agentId: string; context: WorkStreamExecutionContext | null } | null
+): string | undefined {
+  if (
+    episode.operationKey !== `continuation:${episode.workStreamId}` ||
+    episode.state.legacyImportUnbound ||
+    !episode.executionId ||
+    episode.flowAttemptId == null ||
+    execution?.agentId !== episode.agentId ||
+    execution.context?.attemptId !== episode.flowAttemptId
+  )
+    return undefined
+  const target = workStreamTargetForExecution(routing, episode.workStreamId, episode.agentId, execution.context)
+  return target ? workflowContinuationKey(target) : undefined
 }
 
 export function planWorkStreamRecoveryImport(
@@ -51,6 +70,7 @@ export async function backfillWorkStreamRecovery(connection: postgres.ReservedSq
     status: string
     pause: unknown
     waitId: string | null
+    operationKey: string
     run: RoutingRun | null
     execution: { agentId: string; context: WorkStreamExecutionContext | null } | null
   }
@@ -58,14 +78,15 @@ export async function backfillWorkStreamRecovery(connection: postgres.ReservedSq
   for (;;) {
     const records: Row[] = await connection<Row[]>`
       SELECT r.id, r.agent_id AS "agentId", r.work_stream_id AS "workStreamId", r.flow_attempt_id AS "flowAttemptId",
-        r.execution_id AS "executionId", r.wait_id AS "waitId", r.version, r.state, s.status, s.pause,
+        r.execution_id AS "executionId", r.wait_id AS "waitId", r.operation_key AS "operationKey", r.version, r.state, s.status, s.pause,
         CASE WHEN f.activated THEN jsonb_build_object('activated', f.activated, 'state', f.state,
           'version', f.version, 'attemptAgents', f.attempt_agents) END AS run,
         CASE WHEN e.id IS NOT NULL THEN jsonb_build_object('agentId', e.agent_id, 'context', e.flow_context) END AS execution
       FROM recovery_episodes r JOIN work_streams s ON s.id = r.work_stream_id
       LEFT JOIN work_stream_flow_runs f ON f.work_stream_id = s.id LEFT JOIN executions e ON e.id = r.execution_id
       WHERE (${after}::uuid IS NULL OR r.id > ${after}::uuid) AND s.status IN ('active', 'queued')
-        AND r.state->>'state' NOT IN ('resolved', 'stopped') ORDER BY r.id LIMIT 128`
+        AND (r.state->>'state' NOT IN ('resolved', 'stopped') OR r.operation_key = 'continuation:' || r.work_stream_id::text)
+      ORDER BY r.id LIMIT 128`
     if (!records.length) return
     for (const record of records) {
       const routing = currentWorkStreamRouting(
@@ -74,7 +95,17 @@ export async function backfillWorkStreamRecovery(connection: postgres.ReservedSq
         []
       )
       const update = planWorkStreamRecoveryImport(record, routing, record.execution)
-      if (!update) continue
+      if (!update) {
+        const target = importedRecoveryTargetKey(record, routing, record.execution)
+        if (target && target !== record.state.importedContinuationTargetKey) {
+          const [cycle] = await connection`SELECT status FROM workflow_continuations
+            WHERE work_stream_id = ${record.workStreamId} AND target_key = ${target}`
+          if (cycle)
+            await connection`UPDATE recovery_episodes SET state = state ||
+            jsonb_build_object('importedContinuationTargetKey', ${target}::text) WHERE id = ${record.id}`
+        }
+        continue
+      }
       const state = JSON.stringify(update.state)
       const structured = JSON.stringify({
         request: { schemaVersion: 1, kind: 'continue', recoveryId: record.id, expectedRecoveryVersion: update.version },
