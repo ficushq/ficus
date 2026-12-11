@@ -598,14 +598,6 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .from(sandboxProvisionRecoveries)
               .where(eq(sandboxProvisionRecoveries.executionId, this.id))
               .for('update')
-            const [assignedStream] =
-              outcome.recovery.workStreamId === undefined
-                ? await tx
-                    .select({ id: workStreams.id })
-                    .from(workStreams)
-                    .where(and(eq(workStreams.assigneeAgentId, this.agentId), eq(workStreams.status, 'active')))
-                    .limit(1)
-                : []
             const generation = existing ? existing.generation + 1 : 1
             const timingNow = outcome.recovery.now ?? new Date()
             const deadlineAt =
@@ -623,7 +615,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             const values = {
               executionId: this.id,
               agentId: this.agentId,
-              workStreamId: outcome.recovery.workStreamId ?? assignedStream?.id ?? null,
+              workStreamId: suspended.flowContext?.workStreamId ?? outcome.recovery.workStreamId ?? null,
               scope: outcome.recovery.scope,
               sandboxKey: outcome.recovery.sandboxKey,
               circuitVersion: outcome.recovery.circuitVersion,
@@ -646,6 +638,25 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .onConflictDoUpdate({ target: sandboxProvisionRecoveries.executionId, set: values })
             row = suspended
           } else if (outcome.kind === 'sandbox-recovered') {
+            const [origin] = await tx
+              .select({ context: executions.flowContext, workStreamId: sandboxProvisionRecoveries.workStreamId })
+              .from(sandboxProvisionRecoveries)
+              .innerJoin(executions, eq(executions.id, sandboxProvisionRecoveries.executionId))
+              .where(eq(sandboxProvisionRecoveries.executionId, this.id))
+            const streamId = origin?.context?.workStreamId ?? origin?.workStreamId
+            if (streamId && origin) {
+              await tx
+                .select({ id: workStreams.id })
+                .from(workStreams)
+                .where(eq(workStreams.id, streamId))
+                .for('key share')
+              const { sandboxRecoveryBindingState } = await import('../services/sandbox/k8s/provision-recovery-binding')
+              if (
+                (await sandboxRecoveryBindingState(tx, origin.workStreamId, this.agentId, origin.context)) !== 'ready'
+              )
+                return GUARD_REFUSED
+            }
+
             const [queued] = await tx
               .update(executions)
               .set({ status: 'queued' })
