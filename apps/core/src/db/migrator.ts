@@ -1,3 +1,8 @@
+import {
+  assertWorkStreamSchemaContractFence,
+  dropsWorkStreamAssignment,
+  type WorkStreamSchemaContract,
+} from './work-stream-contract-fence'
 import { backfillWorkStreamNumbers } from './work-stream-number-backfill'
 import { migrateChannelConsultants, migrateAssistantAgentBindings } from './channel-consultant-backfill'
 import { migrateWorkStyleParticipants } from './work-style-participant-backfill'
@@ -155,7 +160,9 @@ export function classifyMigration(migration: MigrationMeta): MigrationClassifica
 
 const quoteIdentifier = (identifier: string): string => `"${identifier.replaceAll('"', '""')}"`
 
-type MigrationRunnerConfig = Pick<MigrationConfig, 'migrationsSchema' | 'migrationsTable'>
+type MigrationRunnerConfig = Pick<MigrationConfig, 'migrationsSchema' | 'migrationsTable'> & {
+  schemaContract?: WorkStreamSchemaContract
+}
 type QueryConnection = postgres.ReservedSql
 
 // postgres.js 3.4.8 declares begin() on ReservedSql but omits it from the
@@ -392,6 +399,11 @@ export async function applyMigrations(
     (migration) => lastCreatedAt == null || Number(lastCreatedAt) < migration.folderMillis
   )
 
+  // A legacy updater or an ordinary API/worker boot cannot cross the boundary.
+  // Refuse before applying earlier batches, and check again at the contract DDL.
+  if (pending.some((migration) => migration.sql.some(dropsWorkStreamAssignment)))
+    await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
+
   for (let index = 0; index < pending.length;) {
     const classification = classifyMigration(pending[index])
     if (classification.kind === 'concurrent-index') {
@@ -407,6 +419,8 @@ export async function applyMigrations(
     }
     await inTransaction(connection, async () => {
       for (const migration of ordinary) {
+        if (migration.sql.some(dropsWorkStreamAssignment))
+          await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
         // Backfills belong immediately before their DDL, even when several
         // generated migrations are consolidated into one file. Flush preceding
         // SQL first so the historical tables/columns exist at each boundary.
@@ -467,7 +481,10 @@ export async function applyMigrations(
   }
 }
 
-export async function migrateDatabase(connection: postgres.ReservedSql, config: MigrationConfig): Promise<void> {
+export async function migrateDatabase(
+  connection: postgres.ReservedSql,
+  config: MigrationConfig & Pick<MigrationRunnerConfig, 'schemaContract'>
+): Promise<void> {
   // Backstop for direct callers; the entry points check before connecting. The backfill
   // hooks above only exist in code built with these migrations, so refuse before any
   // transaction or DDL.

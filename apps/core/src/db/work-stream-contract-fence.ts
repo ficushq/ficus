@@ -1,0 +1,87 @@
+import type postgres from 'postgres'
+
+/** The updater reads these identities from the old and new release bindings, never from a confirmation flag. */
+export interface WorkStreamSchemaContract {
+  runtimeRole: string
+  retiredRoles: string[]
+  /** Cluster administrators or authentication lookups kept outside the Core runtime. */
+  administrativeRoles?: string[]
+}
+
+export function dropsWorkStreamAssignment(sql: string): boolean {
+  return (
+    /\bALTER\s+TABLE\s+(?:"?public"?\s*\.\s*)?"?(?:work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/i.test(
+      sql
+    ) ||
+    /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i.test(sql)
+  )
+}
+
+/**
+ * Fail closed at the DDL boundary, while the migrator still owns its reserved
+ * connection. The updater must keep the old login identities retired and
+ * must never expose the replacement login to an incompatible release. No
+ * change of admission, passwords or grants is performed by the migrator.
+ */
+export async function assertWorkStreamSchemaContractFence(
+  connection: postgres.ReservedSql,
+  contract?: WorkStreamSchemaContract
+): Promise<void> {
+  if (
+    !contract ||
+    !contract.runtimeRole ||
+    !contract.retiredRoles.length ||
+    contract.retiredRoles.includes(contract.runtimeRole)
+  )
+    throw new Error('Work stream schema contraction requires a verified updater fence')
+  const administrators = contract.administrativeRoles ?? []
+  if (
+    administrators.includes(contract.runtimeRole) ||
+    contract.retiredRoles.some((role) => administrators.includes(role))
+  )
+    throw new Error('Administrative access cannot include an old or new runtime login')
+
+  const [target] = await connection<
+    {
+      open: boolean
+      current_role: string
+      other_connections: boolean
+      prepared_transactions: boolean
+    }[]
+  >`SELECT d.datallowconn AS open, current_user AS current_role,
+    EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid = d.oid AND pid <> pg_backend_pid()
+      AND (backend_type IS NULL OR backend_type IN ('client backend', 'walsender'))) AS other_connections,
+    EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = d.datname) AS prepared_transactions
+    FROM pg_database d WHERE d.datname = current_database()`
+  if (!target) throw new Error('The schema migrator cannot verify the database admission fence')
+  if (target.open) throw new Error('The schema contract database admission is still open')
+  if (target.other_connections) throw new Error('The schema contract database still has another connection')
+  if (target.prepared_transactions) throw new Error('The schema contract database still has a prepared transaction')
+  if (contract.retiredRoles.includes(target.current_role) || contract.runtimeRole === target.current_role)
+    throw new Error('The schema migrator must use an identity separate from the old and new runtime logins')
+
+  const identities = [...new Set([contract.runtimeRole, ...contract.retiredRoles])]
+  const roles = await connection.unsafe<{ role: string; login: boolean; connect: boolean }[]>(
+    `SELECT rolname AS role, rolcanlogin AS login, has_database_privilege(oid, current_database(), 'CONNECT') AS connect
+     FROM pg_roles WHERE rolname = ANY($1::text[])`,
+    [identities]
+  )
+  if (roles.length !== identities.length || roles.some((role) => role.role !== contract.runtimeRole && role.login))
+    throw new Error('The schema contract could not verify that every legacy runtime login was retired')
+  const replacement = roles.find((role) => role.role === contract.runtimeRole)
+  if (!replacement?.login || !replacement.connect)
+    throw new Error('The schema contract replacement runtime login does not have database access')
+
+  // Even a fully drained database is unsafe if an unknown API/worker login can
+  // reconnect when admissions reopen. Explicit administrative and proxy-lookup
+  // identities stay outside the serving release. pg_stat_activity exposes the
+  // database and backend identity fields used here to a non-superuser.
+  const unexpected = await connection.unsafe<{ present: boolean }[]>(
+    `SELECT EXISTS (SELECT 1 FROM pg_roles
+       WHERE rolcanlogin AND rolname <> current_user AND NOT (rolname = ANY($1::text[]))
+       AND has_database_privilege(oid, current_database(), 'CONNECT')) AS present`,
+    [[contract.runtimeRole, ...administrators]]
+  )
+  if (unexpected[0]?.present !== false)
+    throw new Error('The schema contract database admits a runtime login the updater did not fence')
+}
