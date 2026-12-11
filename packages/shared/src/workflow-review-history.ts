@@ -176,7 +176,11 @@ export function workflowRunWithCurrentBriefNames<T>(state: T): T {
   return mapWorkflowRunBriefValues(state, workflowDecisionBriefValue)
 }
 
-/** Serialize the run for both current and installed older clients without rewriting stored briefs. */
+/**
+ * Serialize the run for both current and installed older clients without rewriting stored briefs.
+ * Keep the API field aliases until a mobile release that reads the current names has shipped and
+ * older installed versions that still read the aliases have aged out.
+ */
 export function workflowRunWithCompatibleBriefNames(state: WorkflowRun): WorkflowRun {
   return mapWorkflowRunBriefValues(state, workflowDecisionBriefWithCompatibilityAliases)
 }

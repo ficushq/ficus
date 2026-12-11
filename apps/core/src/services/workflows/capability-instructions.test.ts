@@ -236,12 +236,72 @@ test('flexible explicit human returns explain authoring and include a schema-val
   const text = flowCapabilityInstructions(run, attempt)
   expect(text).toContain("For action=return to 'gate', a human decides next")
   expect(text).toContain("Gate 'gate' has an earlier decision (attempt 1); changes is required.")
+  const example = explicitReturnExample(text)
+  expect(example.targetStepId).toBe('gate')
+  expect(() => advanceWorkflowRun(run, example)).not.toThrow()
+})
+
+function explicitReturnExample(text: string) {
   const example = workflowCommandSchema.parse(
     JSON.parse(text.match(/<<'FICUS_COMMAND'\n([\s\S]*?)\nFICUS_COMMAND/)![1]!)
   )
-  expect(example.action).toBe('return')
-  expect('targetStepId' in example && example.targetStepId).toBe('gate')
-  expect(() => advanceWorkflowRun(run, example)).not.toThrow()
+  if (example.action !== 'return') throw new Error('Expected an explicit return example')
+  return example
+}
+
+function declaredHumanReturnRun(gateIds: string[], repeatEligible = true) {
+  const definition = createBlankWorkflow()
+  definition.entry = 'repeat-review'
+  definition.steps[0]!.outcomes = {
+    ...definition.steps[0]!.outcomes,
+    'first-review': { returnTo: 'first-review', afterRework: 'return-to-requester' },
+  }
+  if (repeatEligible)
+    definition.steps[0]!.outcomes['repeat-review'] = { returnTo: 'repeat-review', afterRework: 'return-to-requester' }
+  for (const id of gateIds)
+    definition.steps.push({
+      id,
+      kind: 'human-approval',
+      approver: 'reviewers',
+      instructions: 'Review staging.',
+      output: 'Decision.',
+      outcomes: { yes: { next: 'execute' } },
+    })
+  return advanceWorkflowRun(createWorkflowRun(definition), {
+    action: 'complete',
+    expectedVersion: 0,
+    attemptId: 1,
+    outcome: 'yes',
+    evidence: '',
+  })
+}
+
+test.each([
+  ['first-review', 'repeat-review'],
+  ['repeat-review', 'first-review'],
+])('explicit return examples cover a repeat review with gates ordered %s then %s', (first, second) => {
+  const run = declaredHumanReturnRun([first, second])
+  const text = flowCapabilityInstructions(run, run.attempts.at(-1)!)
+  expect(text).toContain("Gate 'first-review' has no earlier decision, so this is a first review: omit changes.")
+  expect(text).toContain("Gate 'repeat-review' has an earlier decision (attempt 1); changes is required.")
+  const example = explicitReturnExample(text)
+  expect(advanceWorkflowRun(run, example).attempts.at(-1)?.stepId).toBe('repeat-review')
+  expect(example.decisionBrief?.changes).toBeDefined()
+
+  const retargeted = { ...example, targetStepId: 'first-review' }
+  expect(() => advanceWorkflowRun(run, retargeted)).toThrow('Remove it on a first review')
+  const decisionBrief = { ...example.decisionBrief, changes: undefined }
+  expect(advanceWorkflowRun(run, { ...retargeted, decisionBrief }).attempts.at(-1)?.stepId).toBe('first-review')
+  expect(() => advanceWorkflowRun(run, { ...example, decisionBrief })).toThrow('decisionBrief.changes is required')
+})
+
+test('the explicit return example omits changes when the only eligible gate is a first review', () => {
+  const run = declaredHumanReturnRun(['repeat-review', 'first-review'], false)
+  const text = flowCapabilityInstructions(run, run.attempts.at(-1)!)
+  expect(text).not.toContain("For action=return to 'repeat-review'")
+  const example = explicitReturnExample(text)
+  expect(example.decisionBrief).not.toHaveProperty('changes')
+  expect(advanceWorkflowRun(run, example).attempts.at(-1)?.stepId).toBe('first-review')
 })
 
 describe('delivery participant in the step handoff', () => {
