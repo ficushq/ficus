@@ -104,6 +104,7 @@ export interface ExecutionTurnRef {
   id: SQL
   startedByPersonChat: SQL
   agentId: SQL
+  flowContext?: SQL
 }
 
 /**
@@ -157,7 +158,11 @@ export function personChatTurnSql(execution: ExecutionTurnRef): SQL {
 
 /** SQL condition: pickup holds this execution until its stream is admitted. */
 export function heldByParkedStreamSql(execution: ExecutionTurnRef): SQL {
-  return sql`(NOT ${personChatTurnSql(execution)} AND ${boundToParkedFlowSql(execution.agentId)})`
+  const origin = execution.flowContext ?? sql`(SELECT e.flow_context FROM executions e WHERE e.id = ${execution.id})`
+  return sql`(CASE WHEN ${origin}->>'borrowedLegacyAssignment' = 'true' THEN NOT EXISTS (
+    SELECT 1 FROM work_streams borrowed_stream WHERE borrowed_stream.id = (${origin}->>'workStreamId')::uuid
+      AND borrowed_stream.status = 'active' AND borrowed_stream.pause IS NULL
+  ) ELSE (NOT ${personChatTurnSql(execution)} AND ${boundToParkedFlowSql(execution.agentId)}) END)`
 }
 
 /**
@@ -175,6 +180,7 @@ export async function executionHeldByParkedStream(
       id: sql`execution.id`,
       startedByPersonChat: sql`execution.started_by_person_chat`,
       agentId: sql`${agentId}::uuid`,
+      flowContext: sql`execution.flow_context`,
     })} AS held
     FROM executions AS execution
     WHERE execution.id = ${executionId}`)

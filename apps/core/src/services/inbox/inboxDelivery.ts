@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import { z } from 'zod'
-import { db, chatSendReceipts, executions, inbox, messages as executionMessages, workStreamArrivals } from '../../db'
+import { db, chatSendReceipts, inbox, workStreamArrivals } from '../../db'
 import {
   parseQuestionAnswerCardData,
   QUESTION_ANSWER_INBOX_SOURCE,
@@ -13,7 +13,12 @@ import { readOutputCandidate, readOutputInbox } from '../integrations/github/fee
 import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
 import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
 import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
-import { legacyAssignmentInboxScope, legacyAssignmentInboxStreamId } from '../workflows/legacy-assignment-receipt'
+import {
+  findLegacyInboxAcceptance,
+  legacyAssignmentInboxScope,
+  legacyAssignmentInboxStreamId,
+  legacyInboxAcceptanceKey,
+} from '../workflows/legacy-assignment-receipt'
 import {
   formatInboxMessageSenderForPeople,
   formatInboxMessages,
@@ -140,24 +145,9 @@ async function deliverInboxInPass(
     }
     const legacyStreamId = legacyAssignmentInboxStreamId(message)
     if (legacyStreamId) {
-      const alias = `legacy-assignment-inbox:${message.id}`
-      const [acceptance] = await db
-        .select({ acceptedAt: chatSendReceipts.acceptedAt })
-        .from(chatSendReceipts)
-        .innerJoin(executions, eq(executions.id, chatSendReceipts.executionId))
-        .innerJoin(executionMessages, eq(executionMessages.id, chatSendReceipts.messageId))
-        .where(
-          and(
-            eq(chatSendReceipts.agentId, agent.id),
-            eq(chatSendReceipts.clientId, alias),
-            eq(chatSendReceipts.state, 'accepted'),
-            sql`${executions.flowContext}->>'workStreamId' = ${legacyStreamId}`,
-            sql`${executions.flowContext}->>'borrowedLegacyAssignment' = 'true'`,
-            sql`${executionMessages.metadata}->'inboxMessageIds' = jsonb_build_array(${message.id}::text)`
-          )
-        )
-      if (acceptance?.acceptedAt) {
-        await message.update({ deliveredAt: acceptance.acceptedAt })
+      const acceptedAt = await findLegacyInboxAcceptance(db, agent.id, legacyStreamId, message.id)
+      if (acceptedAt) {
+        await message.update({ deliveredAt: acceptedAt })
         continue
       }
       const scope = await legacyAssignmentInboxScope(db, message, agent.id)
@@ -179,7 +169,7 @@ async function deliverInboxInPass(
       item.deliveryMode,
       [item],
       item.deliveryMode,
-      new Map([[item.id, `legacy-assignment-inbox:${item.id}`]])
+      new Map([[item.id, legacyInboxAcceptanceKey(item.id)]])
     )
     if (result === 'delivered') break
   }

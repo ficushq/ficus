@@ -1,7 +1,13 @@
-import { eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import type { WorkflowRun } from '@ficus/shared'
 import { z } from 'zod'
-import { workStreamFlowRuns, type WorkStreamExecutionContext } from '../../db/schema'
+import {
+  chatSendReceipts,
+  executions,
+  messages,
+  workStreamFlowRuns,
+  type WorkStreamExecutionContext,
+} from '../../db/schema'
 import type { DbHandle } from '../work-streams/waits'
 import { currentRoutingFor } from './current-routing-store'
 import { runnableWorkStreamTargets } from './current-routing'
@@ -75,6 +81,29 @@ export async function legacyAssignmentInboxScope(
       ...(target.kind === 'delivery' ? { deliveryVersion: target.version } : {}),
     },
   }
+}
+
+export function legacyInboxAcceptanceKey(id: string): string {
+  return `legacy-assignment-inbox:${id}`
+}
+
+export async function findLegacyInboxAcceptance(store: DbHandle, agentId: string, streamId: string, inboxId: string) {
+  const [receipt] = await store
+    .select({ acceptedAt: chatSendReceipts.acceptedAt })
+    .from(chatSendReceipts)
+    .innerJoin(executions, eq(executions.id, chatSendReceipts.executionId))
+    .innerJoin(messages, eq(messages.id, chatSendReceipts.messageId))
+    .where(
+      and(
+        eq(chatSendReceipts.agentId, agentId),
+        eq(chatSendReceipts.clientId, legacyInboxAcceptanceKey(inboxId)),
+        eq(chatSendReceipts.state, 'accepted'),
+        sql`${executions.flowContext}->>'workStreamId' = ${streamId}`,
+        sql`${executions.flowContext}->>'borrowedLegacyAssignment' = 'true'`,
+        sql`${messages.metadata}->'inboxMessageIds' = jsonb_build_array(${inboxId}::text)`
+      )
+    )
+  return receipt?.acceptedAt ?? null
 }
 
 export function sameBorrowedAssignment(

@@ -24,6 +24,8 @@ import { initialRecoveryState } from '../services/recovery/policy'
 import { ensureFlowDispatch, guardFlowWaitResolution } from '../services/workflows/execution'
 import { deliverInboxMessagesToAgent } from '../services/inbox/inboxDelivery'
 import { pauseWorkStream, resumeWorkStream } from '../services/work-streams/pause'
+import { executionHeldByParkedStream } from '../services/work-streams/parked-crew'
+import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
 
 const cutoff = new Date('2026-12-01T00:00:00Z')
@@ -125,6 +127,12 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     const agent = await Agent.mustFind(worker!.id)
     const directChat = await agent.queueExecution({ message: 'An unrelated conversation.' })
     expect(directChat.flowContext).toBeNull()
+    await db.transaction(async (tx) => {
+      const [promoted] = await tx.select().from(workStreams).where(eq(workStreams.id, first!.id))
+      await persistFlowReadmission(tx, promoted!, [])
+    })
+    expect(await db.select().from(inbox).where(eq(inbox.recipientId, worker!.id))).toHaveLength(3)
+
     const runs = await db.select().from(workStreamFlowRuns).where(inArray(workStreamFlowRuns.workStreamId, ids))
     for (const [index, id] of ids.entries()) {
       const run = runs.find((row) => row.workStreamId === id)
@@ -181,6 +189,11 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     await resumeWorkStream(second!.id)
     expect((await agent.getActiveExecution())?.flowContext).toMatchObject({ workStreamId: second!.id, attemptId: 1 })
     const onSecond = await agent.getActiveExecution()
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, second!.id))
+    expect(await executionHeldByParkedStream(onSecond!.id, worker!.id)).toBe(true)
+    expect(await executionHeldByParkedStream(directChat.id, worker!.id)).toBe(false)
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, second!.id))
+
     const cancelled = await (await WorkStream.mustFind(ambiguous!.id)).cancelWithSideEffects()
     expect(cancelled.stopResults).toMatchObject([{ agentId: worker!.id, stopped: false }])
     expect((await agent.getActiveExecution())?.id).toBe(onSecond!.id)

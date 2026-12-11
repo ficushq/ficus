@@ -11,7 +11,7 @@ import { getSettingsStore } from '../settings'
 import { MAX_CONCURRENT_AGENTS_SETTING_KEY, resolveMaxConcurrentAgents } from './max-concurrent'
 import { maintenanceStore } from '../maintenance'
 import { executionLifecycleRegistry } from './lifecycle-registry'
-import { agents, db, executionAdmissionReservations, executions, instanceMaintenanceState } from '../../db'
+import { agents, db, executionAdmissionReservations, executions, instanceMaintenanceState, workStreams } from '../../db'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { admissionProcessIncarnation } from '../maintenance/process-liveness'
 import { replaceAdmissionReservationForPickup } from '../maintenance/admission-reservation'
@@ -155,7 +155,8 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (execution.status !== 'queued') return 'not-queued'
   if (pickupStopped) return 'worker-stopping'
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
-  if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
+  if (!execution.flowContext?.borrowedLegacyAssignment && (await pausedWorkStreamForAgent(execution.agentId)))
+    return 'work-stream-paused'
   // Nothing automatic runs the agent of a parked work stream: only a turn a person started by chatting
   // with it. Everything else stays queued until admission releases it (services/work-streams/parked-crew.ts).
   const { executionHeldByParkedStream, markPersonChatTurnIfParked } = await import('../work-streams/parked-crew')
@@ -310,9 +311,16 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
       pausedGeneration = maintenance.state.generation
       return false
     }
+    const borrowed = execution.flowContext?.borrowedLegacyAssignment ? execution.flowContext : null
+    if (borrowed)
+      await tx
+        .select({ id: workStreams.id })
+        .from(workStreams)
+        .where(eq(workStreams.id, borrowed.workStreamId))
+        .for('key share')
     await acquireAgentQueueLock(tx, execution.agentId)
     if (await cleanupWorktreeForAgent(execution.agentId, tx)) return false
-    if (await pausedWorkStreamForAgent(execution.agentId, tx)) {
+    if (!borrowed && (await pausedWorkStreamForAgent(execution.agentId, tx))) {
       workStreamPaused = true
       return false
     }
@@ -320,6 +328,23 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
     if (await executionHeldByParkedStream(execution.id, execution.agentId, tx)) {
       workStreamParked = true
       return false
+    }
+    if (borrowed) {
+      const { currentRoutingFor } = await import('../workflows/current-routing-store')
+      const { runnableWorkStreamTargets, workflowContinuationKey } = await import('../workflows/current-routing')
+      const routes = runnableWorkStreamTargets(await currentRoutingFor(borrowed.workStreamId, tx))
+      const key = workflowContinuationKey({ attemptId: borrowed.attemptId, version: borrowed.deliveryVersion })
+      if (
+        !routes.some(
+          (target) =>
+            target.agentId === execution.agentId &&
+            target.stepId === borrowed.stepId &&
+            workflowContinuationKey(target) === key
+        )
+      ) {
+        workStreamParked = true
+        return false
+      }
     }
     const [agentLifecycle] = await tx
       .select({ status: agents.status, pendingDormancyAt: agents.pendingDormancyAt })
@@ -391,7 +416,8 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
           if (!maintenance) throw new Error('Instance maintenance singleton is not initialized')
           if (!claimedExecution.runnerClaimToken) throw new Error('Started execution is missing its runner claim token')
           // The hold check passed under the same locks: a parked crew agent's turn that starts is a person's.
-          await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
+          if (!execution.flowContext?.borrowedLegacyAssignment)
+            await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
           await pickupExecutionLockedHook?.(tx, execution)
           await replaceAdmissionReservationForPickup(tx, {
             executionId: execution.id,
