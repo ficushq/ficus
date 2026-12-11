@@ -16,7 +16,7 @@ import {
   workStreams,
 } from '../../db'
 import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
-import { openWait } from './waits'
+import { closeOpenWaits, openWait } from './waits'
 import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
 
 let squadId: string
@@ -266,6 +266,13 @@ test('a quarantined legacy budget suppresses the disputed target without stoppin
   const [retained] = await db.execute<{ snapshot: Record<string, unknown>; blocked_target_keys: string[] }>(sql`
     SELECT snapshot, blocked_target_keys FROM workflow_continuation_import_holds WHERE work_stream_id = ${streamId}`)
   expect(retained?.blocked_target_keys).toEqual(['attempt:2'])
+  const [diagnostic] = await db.execute<{ actor: string; flow_attempt_id: number }>(sql`
+    SELECT actor, flow_attempt_id FROM work_stream_waits WHERE work_stream_id = ${streamId}`)
+  expect(diagnostic).toMatchObject({ actor: 'owner', flow_attempt_id: 2 })
+  // Even forcibly closing a display wait cannot create a fresh retry budget.
+  await closeOpenWaits(db, { workStreamId: streamId }, 'cleared')
+  await sweep()
+  expect((await nudges()).map((receipt) => receipt.recipientId)).toEqual([secondAgent])
   expect(retained?.snapshot).toMatchObject({
     generation: old!.generation,
     transportAttemptCount: old!.transportAttemptCount,

@@ -8,6 +8,7 @@ import {
   db,
   executions,
   inbox,
+  recoveryEpisodes,
   squads,
   workflowBindings,
   workStreamArrivals,
@@ -18,6 +19,8 @@ import {
 } from './index'
 import { legacyAssignmentReceiptKey } from './legacy-work-stream-assignment'
 import { backfillLegacyWorkStreamAssignments } from './legacy-work-stream-assignment-migration'
+import { backfillWorkStreamRecovery } from './work-stream-recovery-migration'
+import { initialRecoveryState } from '../services/recovery/policy'
 import { ensureFlowDispatch, guardFlowWaitResolution } from '../services/workflows/execution'
 import { deliverInboxMessagesToAgent } from '../services/inbox/inboxDelivery'
 import { pauseWorkStream, resumeWorkStream } from '../services/work-streams/pause'
@@ -98,9 +101,26 @@ test('keeps two legacy obligations on one existing agent without merging or repl
         wantsCapacity: false,
       })
     }
+    const [recovery] = await db
+      .insert(recoveryEpisodes)
+      .values({
+        workStreamId: ambiguous!.id,
+        agentId: worker!.id,
+        operationKey: 'fixture:ambiguous-origin',
+        version: 12,
+        state: {
+          ...initialRecoveryState('continue the prior operation'),
+          failures: 2,
+          cycleFailures: 2,
+          nextRetryAt: 42,
+        },
+      })
+      .returning()
     await connection`BEGIN`
     await backfillLegacyWorkStreamAssignments(connection)
     await backfillLegacyWorkStreamAssignments(connection)
+    await backfillWorkStreamRecovery(connection)
+    await backfillWorkStreamRecovery(connection)
     await connection`COMMIT`
     const agent = await Agent.mustFind(worker!.id)
     const directChat = await agent.queueExecution({ message: 'An unrelated conversation.' })
@@ -115,7 +135,8 @@ test('keeps two legacy obligations on one existing agent without merging or repl
       await ensureFlowDispatch(id)
     }
     expect(await db.select().from(workflowBindings).where(inArray(workflowBindings.workStreamId, ids))).toEqual([])
-    const [diagnostic] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, ambiguous!.id))
+    const diagnostics = await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, ambiguous!.id))
+    const diagnostic = diagnostics.find((wait) => wait.resolutionHandler === 'workflow')
     expect(diagnostic).toMatchObject({ actor: 'owner', flowAttemptId: 1, resolutionHandler: 'workflow' })
     await expect(guardFlowWaitResolution(db, ambiguous!.id, diagnostic!.id)).rejects.toThrow('workflow decision')
     const [budget] = await db
@@ -123,6 +144,19 @@ test('keeps two legacy obligations on one existing agent without merging or repl
       .from(workStreamContinuations)
       .where(eq(workStreamContinuations.workStreamId, ambiguous!.id))
     expect(budget).toMatchObject({ generation: 3, transportAttemptCount: 2 })
+    const [heldRecovery] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, recovery!.id))
+    expect(heldRecovery).toMatchObject({
+      id: recovery!.id,
+      operationKey: recovery!.operationKey,
+      version: 13,
+      flowAttemptId: null,
+      state: { state: 'waiting-owner', failures: 2, cycleFailures: 2, nextRetryAt: null, legacyImportUnbound: true },
+    })
+    const [recoveryWait] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, heldRecovery!.waitId!))
+    expect(recoveryWait).toMatchObject({
+      actor: 'owner',
+      structured: { version: 13, request: { recoveryId: recovery!.id } },
+    })
 
     await deliverInboxMessagesToAgent(worker!.id)
     expect((await db.select().from(inbox).where(inArray(inbox.id, receiptIds))).every((row) => !row.deliveredAt)).toBe(

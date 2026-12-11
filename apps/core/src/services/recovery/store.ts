@@ -225,7 +225,8 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
   // settle a successor's budget just because the session was reused.
   if (!source.participant || !source.current) return undefined
   const predecessors = records.filter(
-    (record) => record.flowAttemptId != null && !source.active.includes(record.flowAttemptId)
+    (record) =>
+      !record.state.legacyImportUnbound && record.flowAttemptId != null && !source.active.includes(record.flowAttemptId)
   )
   // A revised participant may get a fresh agent, but not a fresh retry allowance.
   // Never merge concurrently active sibling records or guess an ambiguous lineage.
@@ -235,6 +236,7 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
 
 async function adoptRecovery(tx: Tx, source: RecoverySource, record: RecoveryRecord): Promise<RecoveryRecord> {
   if (
+    record.state.legacyImportUnbound ||
     !source.current ||
     (record.agentId === source.execution.agentId && record.flowAttemptId === source.flowAttemptId) ||
     (record.flowAttemptId != null && source.active.includes(record.flowAttemptId))
@@ -441,6 +443,7 @@ export function recoveryWaitSnapshot(record: RecoveryRecord): StructuredManualWa
 
 /** A known workflow origin can never be inferred from the agent's current session. */
 async function recoveryAttemptIsCurrent(tx: DbHandle, record: RecoveryRecord): Promise<boolean> {
+  if (record.state.legacyImportUnbound) return false
   if (!record.workStreamId) return record.flowAttemptId == null
   if (record.flowAttemptId == null) {
     const [run] = await tx

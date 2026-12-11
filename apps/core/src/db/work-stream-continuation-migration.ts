@@ -2,6 +2,7 @@ import type postgres from 'postgres'
 import { currentWorkStreamRouting, type RoutingRun } from '../services/workflows/current-routing'
 import {
   continuationImportHeldTargets,
+  legacyContinuationOwnerWaitRef,
   planContinuationImport,
   type ExecutionEvidence,
   type OldCycle,
@@ -97,7 +98,19 @@ export async function backfillWorkflowContinuationLedger(connection: postgres.Re
           INSERT INTO workflow_continuation_import_holds (work_stream_id, reason, blocked_target_keys, snapshot)
           VALUES (${source.id}, ${plan.reason}, ${keys}::text[], ${payload}::text::jsonb)
           ON CONFLICT DO NOTHING RETURNING work_stream_id`
-        if (inserted.length) continue
+        if (inserted.length) {
+          if (source.status !== 'done' && source.status !== 'canceled') {
+            const attempts = keys ? [...new Set(keys.map((key) => Number(key.split(':')[1])))] : [null]
+            for (const attempt of attempts) {
+              const reference = legacyContinuationOwnerWaitRef(source.id, attempt)
+              await connection`
+                INSERT INTO work_stream_waits (work_stream_id, type, actor, flow_attempt_id, reference_id, resolution_handler, message)
+                VALUES (${source.id}, 'manual', 'owner', ${attempt}::int, ${reference}, 'workflow',
+                  'The previous continuation budget has no proven owning execution. Its counters and receipts are preserved; a generic unblock cannot replay it.')`
+            }
+          }
+          continue
+        }
         const [existing] = await connection<{ same: boolean }[]>`
           SELECT reason = ${plan.reason} AND blocked_target_keys IS NOT DISTINCT FROM ${keys}::text[]
             AND snapshot = ${payload}::text::jsonb AS same

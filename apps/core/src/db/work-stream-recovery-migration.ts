@@ -1,0 +1,100 @@
+import type { WorkStreamRouting } from '@ficus/shared'
+import type postgres from 'postgres'
+import type { WorkStreamExecutionContext } from './schema'
+import {
+  currentWorkStreamRouting,
+  workStreamTargetForExecution,
+  type RoutingRun,
+} from '../services/workflows/current-routing'
+import { recoverySummary, type RecoveryState } from '../services/recovery/policy'
+
+interface RecoveryOrigin {
+  workStreamId: string
+  agentId: string
+  flowAttemptId: number | null
+  executionId: string | null
+  version: number
+  state: RecoveryState
+}
+
+export function planWorkStreamRecoveryImport(
+  episode: RecoveryOrigin,
+  routing: WorkStreamRouting | null,
+  execution: { agentId: string; context: WorkStreamExecutionContext | null } | null
+) {
+  if (['resolved', 'stopped'].includes(episode.state.state) || episode.state.legacyImportUnbound) return null
+  if (
+    episode.executionId &&
+    episode.flowAttemptId != null &&
+    execution?.agentId === episode.agentId &&
+    episode.flowAttemptId === execution.context?.attemptId &&
+    workStreamTargetForExecution(routing, episode.workStreamId, episode.agentId, execution.context)
+  )
+    return null
+  return {
+    state: {
+      ...episode.state,
+      state: 'waiting-owner' as const,
+      ownerEscalated: true,
+      ownerFallback: true,
+      nextRetryAt: null,
+      legacyImportUnbound: true,
+    },
+    version: episode.version + 1,
+  }
+}
+
+/** Preserve IDs, attempt history and counters; invalidate only the unproven permission to retry. */
+export async function backfillWorkStreamRecovery(connection: postgres.ReservedSql): Promise<void> {
+  type Row = RecoveryOrigin & {
+    id: string
+    status: string
+    pause: unknown
+    waitId: string | null
+    run: RoutingRun | null
+    execution: { agentId: string; context: WorkStreamExecutionContext | null } | null
+  }
+  let after: string | null = null
+  for (;;) {
+    const records: Row[] = await connection<Row[]>`
+      SELECT r.id, r.agent_id AS "agentId", r.work_stream_id AS "workStreamId", r.flow_attempt_id AS "flowAttemptId",
+        r.execution_id AS "executionId", r.wait_id AS "waitId", r.version, r.state, s.status, s.pause,
+        CASE WHEN f.activated THEN jsonb_build_object('activated', f.activated, 'state', f.state,
+          'version', f.version, 'attemptAgents', f.attempt_agents) END AS run,
+        CASE WHEN e.id IS NOT NULL THEN jsonb_build_object('agentId', e.agent_id, 'context', e.flow_context) END AS execution
+      FROM recovery_episodes r JOIN work_streams s ON s.id = r.work_stream_id
+      LEFT JOIN work_stream_flow_runs f ON f.work_stream_id = s.id LEFT JOIN executions e ON e.id = r.execution_id
+      WHERE (${after}::uuid IS NULL OR r.id > ${after}::uuid) AND s.status IN ('active', 'queued')
+        AND r.state->>'state' NOT IN ('resolved', 'stopped') ORDER BY r.id LIMIT 128`
+    if (!records.length) return
+    for (const record of records) {
+      const routing = currentWorkStreamRouting(
+        { id: record.workStreamId, status: record.status, pause: record.pause },
+        record.run ?? undefined,
+        []
+      )
+      const update = planWorkStreamRecoveryImport(record, routing, record.execution)
+      if (!update) continue
+      const state = JSON.stringify(update.state)
+      const structured = JSON.stringify({
+        request: { schemaVersion: 1, kind: 'continue', recoveryId: record.id, expectedRecoveryVersion: update.version },
+        summary: recoverySummary(update.state),
+        version: update.version,
+      })
+      const [kept] = record.waitId
+        ? await connection<{ id: string }[]>`
+        UPDATE work_stream_waits SET actor = 'owner', structured = ${structured}::text::jsonb
+        WHERE id = ${record.waitId} AND work_stream_id = ${record.workStreamId} AND closed_at IS NULL
+          AND structured->'request'->>'recoveryId' = ${record.id} RETURNING id`
+        : []
+      const [created] = kept
+        ? []
+        : await connection<{ id: string }[]>`
+        INSERT INTO work_stream_waits (work_stream_id, type, actor, structured, created_by_agent_id)
+        VALUES (${record.workStreamId}, 'manual', 'owner', ${structured}::text::jsonb, ${record.agentId}) RETURNING id`
+      await connection`UPDATE recovery_episodes SET state = ${state}::text::jsonb, version = ${update.version},
+        wait_id = ${kept?.id ?? created!.id}, updated_at = now() WHERE id = ${record.id}`
+    }
+    after = records.at(-1)!.id
+  }
+}

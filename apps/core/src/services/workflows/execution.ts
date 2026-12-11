@@ -1,3 +1,4 @@
+import { legacyContinuationOwnerWaitRef } from '../../db/work-stream-continuation-import-plan'
 import { recordCompletionReadyCompatibilityActor } from '../../db/work-stream-compatibility-attribution'
 import { compatibilityPrimaryForRouting } from './current-routing-store'
 import { currentWorkStreamRouting } from './current-routing'
@@ -2264,6 +2265,8 @@ export async function guardFlowWaitResolution(tx: DbTx | typeof db, id: string, 
   if (!run?.activated) return
   const refs = new Set([
     legacyAssignmentOwnerWaitRef(id),
+    legacyContinuationOwnerWaitRef(id, null),
+    ...run.state.attempts.map((attempt) => legacyContinuationOwnerWaitRef(id, attempt.id)),
     flowWaitReference(id, 'delivery', 0),
     flowWaitReference(id, 'limit', run.version),
     ...activeWorkflowAttempts(run.state).map((attempt) => flowWaitReference(id, 'human', attempt.id)),

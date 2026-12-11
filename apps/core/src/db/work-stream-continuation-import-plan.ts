@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { WorkStreamRouting } from '@ficus/shared'
 import type { executions, workflowContinuations } from './schema'
 import { workflowContinuationKey, workStreamTargetForExecution } from '../services/workflows/current-routing'
@@ -96,4 +97,9 @@ export function continuationImportHeldTargets(
     .map(workflowContinuationKey)
     .sort()
   return keys.length ? keys : null
+}
+
+export function legacyContinuationOwnerWaitRef(workStreamId: string, attemptId: number | null): string {
+  const hash = createHash('sha256').update(`legacy-continuation-review:${workStreamId}:${attemptId}`).digest('hex')
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`
 }
