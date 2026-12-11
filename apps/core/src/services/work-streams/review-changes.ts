@@ -36,8 +36,19 @@ const SHA = /^[a-f0-9]{40}$/
  * could change what git reports for a commit without changing the commit is switched off here:
  * replace refs and grafts never apply, on every git call in this module (env reaches the `sh -c`
  * scripts too).
+ *
+ * Reading the empty graft file makes git print a "grafts is deprecated" hint on stderr, and the
+ * squad runtimes (vm, k8s) return stderr in the same output as stdout, so the hint would follow
+ * every SHA and diff read here. It is switched off at command-line scope, which the repository's
+ * config cannot override.
  */
-const PINNED_ENV = { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' }
+const PINNED_ENV = {
+  GIT_NO_REPLACE_OBJECTS: '1',
+  GIT_GRAFT_FILE: '/dev/null',
+  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_KEY_0: 'advice.graftFileDeprecated',
+  GIT_CONFIG_VALUE_0: 'false',
+}
 /** `exec` with the pinned environment added to every call. */
 export function pinnedGitExec(exec: RepositoryExec): RepositoryExec {
   return (args, options) => exec(args, { ...options, env: { ...options?.env, ...PINNED_ENV } })
@@ -66,12 +77,24 @@ async function isAncestor(exec: RepositoryExec, repo: string, ancestor: string, 
   return status === '0' ? true : status === '1' ? false : undefined
 }
 
+/**
+ * The one commit a git command printed. The squad runtimes return stderr with stdout, so a hint or
+ * warning git prints may come with it: only a whole line that is a full SHA counts, and only when
+ * there is exactly one.
+ */
+function printedCommit(out: string): string | undefined {
+  const commits = out
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => SHA.test(line))
+  return commits.length === 1 ? commits[0] : undefined
+}
+
 async function revParse(exec: RepositoryExec, dir: string, ref: string, signal?: AbortSignal) {
   try {
-    const out = (
+    return printedCommit(
       await exec(['git', '-C', dir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { signal })
-    ).trim()
-    return SHA.test(out) ? out : undefined
+    )
   } catch (error) {
     if (signal?.aborted) throw error
     return undefined
@@ -118,8 +141,7 @@ export async function chooseReviewBase(
   }
   let mergeBase: string | undefined
   try {
-    const out = (await exec(['git', '-C', repo, 'merge-base', head, baseRef], { signal })).trim()
-    mergeBase = SHA.test(out) ? out : undefined
+    mergeBase = printedCommit(await exec(['git', '-C', repo, 'merge-base', head, baseRef], { signal }))
   } catch (error) {
     if (signal?.aborted) throw error
   }

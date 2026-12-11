@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { gitFixtureExec as exec } from '../../test-utils/git-stacking-fixture'
+import { boxShapedGitExec, gitFixtureExec as exec } from '../../test-utils/git-stacking-fixture'
 import type { RepositoryExec } from './repository-setup'
 import { computeReviewChanges, resolveReviewHead, type CompleteStreamGitTarget } from './review-changes'
 
@@ -296,6 +296,31 @@ test('the budget stops a slow computation and reports it timed out', async () =>
   const result = await compute({}, { budgetMs: 200 }, slow)
   expect(result.status).toBe('unavailable')
   expect(result.reason).toBe('timed-out')
+})
+
+describe('a squad runtime that returns stderr with stdout (vm, k8s)', () => {
+  test('reads the head and the changes as they are, with no git hint in them', async () => {
+    await write('keep.txt', 'one\nTWO\nthree\n')
+    const head = await commit('work')
+    // The pinned empty graft file is what made git print its "grafts is deprecated" hint.
+    expect(await resolveReviewHead(boxShapedGitExec, { repository: repo, branch: 'work/s' })).toBe(head)
+    const result = await compute({}, {}, boxShapedGitExec)
+    expect(result).toMatchObject({ status: 'ready', headCommit: head, baseCommit: setupCommit })
+    expect(result.summary!.files).toEqual([
+      expect.objectContaining({ path: 'keep.txt', status: 'modified', additions: 1, deletions: 1 }),
+    ])
+    expect(JSON.stringify(result)).not.toContain('hint:')
+  })
+
+  test('a warning git prints beside a commit never hides it, and two commits are not one', async () => {
+    await write('new.txt', 'hello\n')
+    const head = await commit('work')
+    const noisy: RepositoryExec = async (args, options) =>
+      `warning: refname 'work/s' is ambiguous.\n${await exec(args, options)}`
+    expect(await resolveReviewHead(noisy, { repository: repo, branch: 'work/s' })).toBe(head)
+    const doubled: RepositoryExec = async (args, options) => `${setupCommit}\n${await exec(args, options)}`
+    expect(await resolveReviewHead(doubled, { repository: repo, branch: 'work/s' })).toBeUndefined()
+  })
 })
 
 describe('what the repository controls never changes what the snapshot shows', () => {

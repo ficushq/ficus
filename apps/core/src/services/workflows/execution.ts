@@ -675,18 +675,21 @@ function reworkRefusal(
   return `Only ${who.join(', ')} can request rework.${reference}`
 }
 
-/** Whether a completion is new and current enough to be worth reading its branch head for. */
-async function mayRecordSubmittedHead(id: string, requestId: string, command: { expectedVersion: number }) {
-  const [run] = await db
-    .select({ version: workStreamFlowRuns.version })
-    .from(workStreamFlowRuns)
-    .where(eq(workStreamFlowRuns.workStreamId, id))
-  if (!run || run.version !== command.expectedVersion) return false
+/** Why a completion is not worth reading its branch head for: a replay or a stale version. */
+async function submittedHeadSkip(id: string, requestId: string, command: { expectedVersion: number }) {
   const [prior] = await db
     .select({ requestId: workStreamFlowTransitions.requestId })
     .from(workStreamFlowTransitions)
     .where(and(eq(workStreamFlowTransitions.workStreamId, id), eq(workStreamFlowTransitions.requestId, requestId)))
-  return !prior
+  if (prior) return `request ${requestId} was already answered`
+  const [run] = await db
+    .select({ version: workStreamFlowRuns.version })
+    .from(workStreamFlowRuns)
+    .where(eq(workStreamFlowRuns.workStreamId, id))
+  if (!run) return 'the flow was not found'
+  if (run.version !== command.expectedVersion)
+    return `the flow is at version ${run.version}, not the expected ${command.expectedVersion}`
+  return undefined
 }
 
 export async function advanceFlow(id: string, input: unknown, requestId: string, identity: Identity) {
@@ -717,10 +720,16 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   // on the squad runtime. Recorded on the finished attempt below. A replay or a stale version is
   // answered without it, so neither waits on the runtime: an unlocked look first, which the
   // transaction then rechecks under its locks.
-  const submittedHead =
-    command.action === 'complete' && identity.type === 'agent' && (await mayRecordSubmittedHead(id, requestId, command))
-      ? await readSubmittedHead(id, streamBefore)
-      : undefined
+  let submittedHead: string | undefined
+  if (command.action === 'complete' && identity.type === 'agent') {
+    const skip = await submittedHeadSkip(id, requestId, command)
+    const read = skip ? { skipped: skip } : await readSubmittedHead(id, streamBefore)
+    if ('head' in read) submittedHead = read.head
+    else
+      log.warn(
+        `Recording no head for attempt ${command.attemptId} of work stream ${id} (agent ${identity.agentId}): ${read.skipped}`
+      )
+  }
   const actor = actorKey(identity)
   const fingerprint = workflowFingerprint({ command, actor })
   const callbacks: Array<() => void> = []

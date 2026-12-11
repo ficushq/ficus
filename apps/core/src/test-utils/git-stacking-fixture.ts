@@ -24,6 +24,26 @@ export const gitFixtureExec: RepositoryExec = async (args, options) => {
   return out
 }
 
+/**
+ * `gitFixtureExec` shaped like the vm and k8s squad runtimes' `exec`: what the command printed on
+ * stderr comes back in the same output as its stdout (stderr first here, as git prints a hint
+ * before its answer), and a failure carries both.
+ */
+export const boxShapedGitExec: RepositoryExec = async (args, options) => {
+  const child = Bun.spawn(args, {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', ...options?.env },
+  })
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ])
+  if (code !== 0) throw new Error(`Command failed with exit code ${code}: ${err}${out}`)
+  return `${err}${out}`
+}
+
 export const fixtureGit = (dir: string, ...args: string[]) =>
   gitFixtureExec(['git', '-C', dir, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args]).then((out) =>
     out.trim()
