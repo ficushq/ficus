@@ -194,7 +194,7 @@ export function workflowDecisionBriefValue(value: unknown): Partial<WorkflowDeci
 /** The run API serves both spellings for installed clients. Never persist these aliases. */
 export function workflowDecisionBriefWithCompatibilityAliases(value: unknown) {
   const current = workflowDecisionBriefValue(value)
-  const aliases = Object.fromEntries(
+  const aliases: Partial<Record<keyof typeof EARLIER_BRIEF_KEYS, string>> = Object.fromEntries(
     Object.entries(EARLIER_BRIEF_KEYS).flatMap(([earlier, key]) => {
       const text = current[key]
       return text === undefined ? [] : [[earlier, text]]
