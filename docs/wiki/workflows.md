@@ -667,7 +667,13 @@ were, so a `canceled` dependent's leftover running attempt does not block
 cleanup; its executions are still fenced. While a dependent holds the tree, each
 retry reads the dependents from the database first and defers for a minute without
 contacting the sandbox or the code host; delivery is verified only once none is
-found, and the removal claim checks the dependents again under its locks. A settled `done` or `canceled`
+found, and the removal claim checks the dependents again under its locks. The
+tradeoff is that a problem only verification or the claim finds, such as a
+delivery that can never be proven, unresolved evidence or another stream attached
+to the tree, is not reported until the dependents clear; binding mismatches are
+still checked first. Nothing can be removed meanwhile, so this only delays the
+notice; verifying once when a dependent wait begins would surface it sooner if
+that ever matters. A settled `done` or `canceled`
 dependent's old dependency link no longer blocks retries; the link remains in
 history. Explicit worktree/source-repository attachments still block
 cleanup even on terminal streams. During uncertain removal, dependent restarts
