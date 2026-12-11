@@ -423,6 +423,32 @@ describe('GET /api/activity/presence', () => {
     expect(await readPresence(other.token)).toMatchObject({ needsYouCount: 1, streamCount: 1 })
   })
 
+  test('`?order=canonical` returns the same cards in the work stream lists order', async () => {
+    const squad = await seedSquad('presence-order')
+    const viewer = await scopedUser(squad.id, ['squads:read', 'agents:read', 'workstreams:read'])
+    const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 12, minutes))
+    // Newest activity is on the queued and low-priority streams, so the default order leads with them.
+    const [working, urgent, waiting] = await db
+      .insert(workStreams)
+      .values([
+        { squadId: squad.id, title: 'Working', status: 'active', createdAt: at(1), updatedAt: at(1) },
+        { squadId: squad.id, title: 'Urgent', status: 'active', priority: 'high', createdAt: at(2), updatedAt: at(2) },
+        { squadId: squad.id, title: 'Waiting', status: 'queued', createdAt: at(0), updatedAt: at(9) },
+      ])
+      .returning()
+    const mine = new Set([working!.id, urgent!.id, waiting!.id])
+    const order = async (query: string) => {
+      const response = await activityRequest(`/api/activity/presence${query}`, { headers: authHeaders(viewer.token) })
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as GlobalActivityPresence
+      return (body.streams ?? []).filter((card) => mine.has(card.id)).map((card) => card.title)
+    }
+
+    expect(await order('')).toEqual(['Waiting', 'Urgent', 'Working'])
+    expect(await order('?order=canonical')).toEqual(['Urgent', 'Working', 'Waiting'])
+    expect(await order('?steps=1&order=canonical')).toEqual(['Urgent', 'Working', 'Waiting'])
+  })
+
   test('"waiting on you" counts and labels a stream only for a viewer who can act on its wait', async () => {
     const squad = await seedSquad('presence-viewer')
     const reviewerPermissions = ['squads:read', 'agents:read', 'workstreams:read', 'workstreams:review']

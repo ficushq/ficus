@@ -6,7 +6,7 @@ import { z } from 'zod'
  * `GET /api/device/home`: what a small always-on client (Ficus Paper) draws on its home screen,
  * in one response. Each part is the body its own route answers this caller:
  *
- *   presence   GET /api/activity/presence?steps=1
+ *   presence   GET /api/activity/presence?steps=1&order=canonical  (streams in the lists' order)
  *   pending    GET /api/actions/pending
  *   finished   GET /api/workstreams?statuses=done&omitDescription=true&completedAfter=…&limit=…
  *   voice      GET /api/voice/status
@@ -68,7 +68,7 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
       if (value) headers.set(name, value)
     }
     const paths: Record<Exclude<Part, Derived>, string | null> = {
-      presence: '/api/activity/presence?steps=1',
+      presence: '/api/activity/presence?steps=1&order=canonical',
       pending: '/api/actions/pending',
       finished: finishedAfter
         ? `/api/workstreams?statuses=done&limit=${finishedLimit ?? 7}&omitDescription=true&completedAfter=${encodeURIComponent(finishedAfter)}`
