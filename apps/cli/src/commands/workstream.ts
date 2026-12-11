@@ -3,6 +3,7 @@ import { registerWorkstreamAttachmentCommands } from './workstream-attachments'
 import {
   workStreamLabel,
   workStreamRef,
+  workStreamCurrentAgentIds,
   readDeliveryState,
   resolveTrackedResources,
   parseTrackedResourceReference,
@@ -51,6 +52,7 @@ import type {
   TrackedResourcesView,
   WorktreeCleanupSummary,
   WorkStreamCompletionMode,
+  WorkStreamRouting,
   WorkStreamMetrics,
   WorkStreamPriority,
   WorkStreamSourceLink,
@@ -101,6 +103,7 @@ export interface WorkStream {
   /** Park response only: the freed slot went straight back to this stream. */
   reAdmitted?: boolean
   waitingOnDependencies?: boolean
+  routing?: WorkStreamRouting | null
   assigneeAgentId: string | null
   ownerAgentId: string | null
   assignedReviewerIds?: string[]
@@ -772,7 +775,18 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
           }
           console.log(`Squad:       ${ws.squadId}`)
           console.log(`Task:        ${ws.taskId || '(none)'}`)
-          console.log(`Assignee:    ${ws.assigneeAgentId || '(none)'}`)
+          if (ws.routing === undefined) {
+            console.log(`Assignee:    ${ws.assigneeAgentId || '(none)'}`)
+          } else {
+            for (const attempt of ws.routing?.attempts ?? []) {
+              console.log(
+                `Step:        ${attempt.stepId} (${attempt.attemptId}): ${attempt.agentId ?? attempt.actor}, ${attempt.state}`
+              )
+            }
+            const delivery = ws.routing?.delivery
+            if (delivery) console.log(`Delivery:    ${delivery.agentId} (${delivery.stepId}), ${delivery.state}`)
+            if (!ws.routing?.attempts.length && !delivery) console.log('Current:     (no workflow participant)')
+          }
           if (ws.requestingUserId) {
             const who = ws.requestingUserName || ws.requestingUserId.slice(0, 8)
             console.log(`Requested By: ${who} [${ws.requestingUserId.slice(0, 8)}]`)
@@ -1451,7 +1465,10 @@ only when a human actually answered elsewhere, never an inferred answer.
           const uniqueSquadIds = [...new Set(streams.map((ws) => ws.squadId))]
           for (const sid of uniqueSquadIds) console.log(sid)
         } else {
-          outputTable(streams, ['id', 'squadId', 'title', 'status', 'assigneeAgentId'])
+          outputTable(
+            streams.map((stream) => ({ ...stream, currentAgents: workStreamCurrentAgentIds(stream).join(', ') })),
+            ['id', 'squadId', 'title', 'status', 'currentAgents']
+          )
         }
       } catch (error) {
         outputError(error as Error)

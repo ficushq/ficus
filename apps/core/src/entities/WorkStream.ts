@@ -2950,6 +2950,11 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   // Serialization
   // ---------------------------------------------------------------------------
 
+  async toWireJson() {
+    const { currentRoutingFor } = await import('../services/workflows/current-routing-store')
+    return { ...this.toJson(), routing: await currentRoutingFor(this.id) }
+  }
+
   toJson(): WorkStreamJson {
     return {
       id: this.id,

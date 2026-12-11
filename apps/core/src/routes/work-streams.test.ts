@@ -884,6 +884,30 @@ describe('work-streams routes', () => {
       const stream = await res.json()
       expect(stream.agentIds).toHaveLength(1)
       expect(stream.assigneeAgentId).toBe(stream.agentIds[0])
+      const bodyFromList = await (await apiFetch(`/api/workstreams?squadId=${testSquadId}`)).json()
+      const listRow = bodyFromList.find((row: { id: string }) => row.id === stream.id)
+      const detail = await (await apiFetch(`/api/workstreams/${stream.id}`)).json()
+      for (const body of [stream, listRow, detail]) {
+        expect(body.assigneeAgentId).toBe(stream.agentIds[0])
+        expect(body.routing).toMatchObject({
+          version: 0,
+          attempts: [
+            {
+              attemptId: 1,
+              stepId: first.id,
+              actor: 'agent',
+              agentId: stream.agentIds[0],
+              state: 'actionable',
+              waitIds: [],
+            },
+          ],
+          waitIds: [],
+          delivery: null,
+        })
+      }
+      const { wait } = await openWait(db, { workStreamId: stream.id, type: 'manual', message: 'Awaiting input' })
+      const held = await (await apiFetch(`/api/workstreams/${stream.id}`)).json()
+      expect(held.routing).toMatchObject({ waitIds: [wait.id], attempts: [{ state: 'waiting', waitIds: [wait.id] }] })
       const { getFlow } = await import('../services/workflows/execution')
       expect((await getFlow(stream.id))!.state.definition.steps).toHaveLength(2)
     })

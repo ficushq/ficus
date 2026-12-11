@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { workStreamRef } from '@ficus/shared'
 import { workStreamTitle } from '@ficus/shared'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
@@ -873,7 +874,8 @@ function WorkPreview({
       </p>
     )
   const row = work.data
-  const ids = new Set([row.assigneeAgentId, ...(row.agentIds ?? [])].filter(Boolean))
+  const currentAgentIds = new Set(workStreamCurrentAgentIds(row))
+  const ids = new Set([...currentAgentIds, ...(row.agentIds ?? [])])
   const assigned = (agents.data ?? []).filter(
     (a) => ids.has(a.id) && a.id !== origin?.id && a.status !== 'terminated' && a.status !== 'dormant'
   )
@@ -894,7 +896,7 @@ function WorkPreview({
             detail={
               <span className="inline-flex items-center gap-2">
                 <CommandAgentType typeId={a.agentTypeId} />
-                {a.id === row.assigneeAgentId ? 'Assigned' : null}
+                {currentAgentIds.has(a.id) ? (row.routing === undefined ? 'Assigned' : 'Current') : null}
               </span>
             }
             onClick={() =>

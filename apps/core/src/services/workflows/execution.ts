@@ -1860,7 +1860,7 @@ async function verifyAndFinishFlow(
       throw new WorkflowError(error.message, 409, FINISH_STACK_HELD)
     throw error
   }
-  return stream.toJson()
+  return stream.toWireJson()
 }
 
 export async function reconcileFlows() {

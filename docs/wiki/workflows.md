@@ -19,6 +19,62 @@ ficus workstream create "Build the feature" --squad SQUAD_ID --workflow engineer
 
 A squad's `metadata.workflow` is its default source for new streams. `metadata.workflowSetup` contains human-readable selection guidance and alternatives. The manager uses that guidance; it is not an automatic classifier. Existing legacy streams are not retroactively converted.
 
+## Reading current actors from a work stream response
+
+Work stream list, detail, and mutation responses include `routing`. A client
+can read current actors without fetching the full workflow history per row:
+
+```typescript
+routing: null | {
+  version: number;
+  waitIds: string[];
+  attempts: Array<{
+    attemptId: number;
+    stepId: string;
+    actor: 'agent' | 'human' | 'system';
+    agentId: string | null;
+    state: 'actionable' | 'waiting' | 'queued' | 'paused' | 'unbound';
+    waitIds: string[];
+  }>;
+  delivery: null | {
+    attemptId: number;
+    stepId: string;
+    agentId: string;
+    version: number;
+    state: 'actionable' | 'waiting' | 'queued' | 'paused' | 'external';
+    waitIds: string[];
+  };
+}
+```
+
+- `routing: null` means no activated flow. An activated terminal flow has no
+  current attempts or delivery participant. Absence of the field means the
+  server predates this wire contract; for display only, clients can fall back
+  to the older `assigneeAgentId: string | null` field.
+- `attempts` lists current steps in workflow attempt order, including parallel
+  steps and steps requiring a person. `agentId` is a binding, not an idle or
+  presence check; a waiting or paused step keeps its binding. The top-level
+  `waitIds` are whole-stream holds. Each attempt includes its own and any
+  whole-stream hold IDs. Match these IDs to `openWaits` for details.
+- `delivery` exists only on completion-ready flows with a bound delivery
+  participant. It names the finishing obligation, not a running attempt.
+  `external` means the flow is waiting on the linked pull request, not that a
+  participant should act or that any merge is authorized. `version` is the flow
+  version to refresh before making versioned commands. `actionable` means the
+  workflow has no relevant hold in this snapshot; it is not an authorization,
+  live provider readiness proof, or sandbox, slot or execution reservation.
+- `ownerAgentId` and `agentIds` still mean the stable owner and crew. Neither
+  means an actor can take the next step. New clients should render `routing`
+  when present even if `assigneeAgentId` is also present. Older clients can
+  continue reading `assigneeAgentId`; it does not describe all parallel work.
+
+Needs You wait actions are a separate contract. Their existing `assigneeAgentId`,
+`assigneeName`, and `assigneeAgentTypeId` describe who asked, not who can act.
+An attempt-scoped wait names the bound attempt agent or its recorded creator.
+A whole-stream wait names the creator, otherwise the only runnable worker if
+there is exactly one, ignoring the wait being displayed. Unknown requester ID
+and name are `null`; an unknown type is omitted.
+
 ## Visual and conversational editing
 
 Open **Administration → Workflows**, then create, edit, or duplicate a workflow. Describe the flow you want or the changes you need in the conversation. The interactive graph is the main editor, with the assistant alongside it. Manual changes, selection, and preset details are included in the next assistant message. Both editors share Undo/Redo history. The graph represents steps, with the participant shown inside each agent step. Drag step cards to arrange the canvas; drag an outcome handle to a destination card to rewire it, or click both handles. Select a node or connection to open its inspector. The inspector shows only that selection; **Flow settings** opens workflow configuration. Selecting an arrow highlights it, and **Delete** or **Backspace** removes that connection rather than its source step. A selected parallel branch can be removed independently of its siblings. Warnings float inside the canvas. Card positions and zoom stay unchanged through deletion; **Auto arrange** explicitly resets the layout. Canvas positions are local to the editor; connections are saved in the definition. Add an agent step, human approval, or decision step, connect an outcome by selecting its destination on the graph, and configure branches, return paths, participant settings, session reuse, prompts, and results in the inspector. Flow settings contain limits, completion policy, and integration-event subscriptions. The complete JSON definition remains available for advanced editing.

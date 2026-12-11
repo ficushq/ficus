@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { workStreamRef } from '@ficus/shared'
 import { workStreamTitle } from '@ficus/shared'
 import { WorkStreamStatusBadges } from '../WorkStreamStatusBadges'
@@ -484,7 +485,7 @@ function WorkStreamCard({
   isSelected: boolean
   onSelect: () => void
 }) {
-  const assignee = workStream.assigneeAgentId ? agentMap.get(workStream.assigneeAgentId) : null
+  const currentAgents = workStreamCurrentAgentIds(workStream).flatMap((id) => agentMap.get(id) ?? [])
   const typeNames = useAgentTypeNames()
   const displayState = getWsDisplayState(workStream)
   const callout = KANBAN_CALLOUT[displayState]
@@ -541,8 +542,11 @@ function WorkStreamCard({
         <WorkStreamStatusBadges workStream={workStream} showPrimary={false} />
       </div>
 
-      {/* Assignee */}
-      {assignee && <p className="text-xs text-muted mt-2">→ {getAgentLabel(assignee, undefined, typeNames)}</p>}
+      {currentAgents.length > 0 && (
+        <p className="text-xs text-muted mt-2">
+          → {currentAgents.map((agent) => getAgentLabel(agent, undefined, typeNames)).join(', ')}
+        </p>
+      )}
     </div>
   )
 }

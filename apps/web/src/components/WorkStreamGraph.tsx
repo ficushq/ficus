@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { useMemo, useRef } from 'react'
 import clsx from 'clsx'
@@ -159,9 +160,11 @@ function WorkStreamGraphNode({
   const storedPriority = stream.priority ?? 'normal'
   const effectivePriority = stream.effectivePriority ?? storedPriority
   const boosted = effectivePriority !== storedPriority
-  const assignee = stream.assigneeAgentId ? agentMap.get(stream.assigneeAgentId) : undefined
+  const currentAgentIds = workStreamCurrentAgentIds(stream)
+  const assignee = currentAgentIds.length === 1 ? agentMap.get(currentAgentIds[0]!) : undefined
   const assigneeLabel = assignee ? getAgentLabel(assignee, undefined, typeNames) : null
-  const assigneeInitial = assigneeLabel?.charAt(0).toUpperCase() ?? '—'
+  const assigneeInitial =
+    currentAgentIds.length > 1 ? currentAgentIds.length : (assigneeLabel?.charAt(0).toUpperCase() ?? '—')
   const select = () => {
     peek.hover.hide()
     onSelectWorkStream(stream.id)
@@ -205,7 +208,13 @@ function WorkStreamGraphNode({
             </Badge>
             <span
               className="ml-auto flex h-6 w-6 items-center justify-center rounded-full bg-status-human-wait-100 text-xs font-semibold text-status-human-wait-700 dark:bg-status-human-wait-900/50 dark:text-status-human-wait-200"
-              aria-label={assigneeLabel ? `Assigned to ${assigneeLabel}` : 'Unassigned'}
+              aria-label={
+                currentAgentIds.length > 1
+                  ? `${currentAgentIds.length} current participants`
+                  : assigneeLabel
+                    ? `Assigned to ${assigneeLabel}`
+                    : 'Unassigned'
+              }
             >
               {assigneeInitial}
             </span>

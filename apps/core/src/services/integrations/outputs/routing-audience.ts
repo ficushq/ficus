@@ -1,4 +1,9 @@
-import { activeWorkflowAttempts, type IntegrationSubscription } from '@ficus/shared'
+import {
+  activeWorkflowAttempts,
+  type IntegrationSubscription,
+  type WorkflowAttempt,
+  type WorkflowStep,
+} from '@ficus/shared'
 import type { integrationOutputDeliveries, workStreamFlowRuns, workStreams } from '../../../db'
 type Run = typeof workStreamFlowRuns.$inferSelect
 type Stream = typeof workStreams.$inferSelect
@@ -28,13 +33,26 @@ export interface DeliveryOwner {
  * events always, and change events unless the flow sends them to a named step), so every prompt
  * that names the delivery participant agrees with where code-host and merge events go.
  */
-export function completionDeliveryOwner(run: Pick<Run, 'state' | 'attemptAgents'>): DeliveryOwner | undefined {
+export type RoutingAttemptFact = Pick<WorkflowAttempt, 'id' | 'stepId' | 'status'> & {
+  step?: { kind: WorkflowStep['kind']; participant?: string }
+  decision?: { awaitingPerson?: boolean }
+}
+
+type DeliveryOwnerFacts = Pick<Run, 'attemptAgents'> & {
+  state: {
+    status: Run['state']['status']
+    attempts: RoutingAttemptFact[]
+    definition: Pick<Run['state']['definition'], 'steps'>
+  }
+}
+
+export function completionDeliveryOwner(run: DeliveryOwnerFacts): DeliveryOwner | undefined {
   if (run.state.status !== 'completion-ready') return undefined
   for (const attempt of [...run.state.attempts].reverse()) {
     if (attempt.status !== 'completed') continue
     const step = attempt.step ?? run.state.definition.steps.find((step) => step.id === attempt.stepId)
     const agentId = run.attemptAgents[String(attempt.id)]
-    if (step?.kind === 'agent' && agentId)
+    if (step?.kind === 'agent' && step.participant && agentId)
       return { agentId, attemptId: attempt.id, stepId: attempt.stepId, participantId: step.participant }
   }
   return undefined

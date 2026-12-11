@@ -1,3 +1,4 @@
+import type { WorkStreamRouting } from '@ficus/shared'
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import { act } from 'react'
 import { fakeMultiplayer, renderWith } from '../../multiplayer/testing'
@@ -15,7 +16,12 @@ const TITLE = 'Rename the product'
 
 const openChat = mock((_agentId: string) => {})
 
-async function openPlot(assignee: 'w1' | null, halted: string[] = [], description?: string) {
+async function openPlot(
+  assignee: 'w1' | null,
+  halted: string[] = [],
+  description?: string,
+  routing?: WorkStreamRouting
+) {
   openChat.mockClear()
   const squad = makeSquad({ id: 'sq', name: 'Garden', managerAgentId: 'boss' })
   const agents = [
@@ -33,6 +39,7 @@ async function openPlot(assignee: 'w1' | null, halted: string[] = [], descriptio
         squadId: 'sq',
         title: TITLE,
         assigneeAgentId: assignee,
+        routing,
         agentIds: ['w1', 'w2'],
         creatorAgentId: 'c1',
         ...(description ? { description } : {}),
@@ -91,6 +98,22 @@ describe('PlotCard crew', () => {
     // The stream's own title isn't repeated in the names listed on it.
     expect(lead.querySelector('.g-crew-name')?.textContent).toBe('architect')
     expect(lead.textContent).not.toContain(TITLE)
+  })
+
+  it('shows both current workflow participants above the historical crew', async () => {
+    const card = await openPlot('w1', [], undefined, {
+      version: 1,
+      waitIds: [],
+      delivery: null,
+      attempts: [
+        { attemptId: 2, stepId: 'write', agentId: 'w1', actor: 'agent', state: 'actionable', waitIds: [] },
+        { attemptId: 3, stepId: 'review', agentId: 'w2', actor: 'agent', state: 'waiting', waitIds: ['review-wait'] },
+      ],
+    })
+    const lead = card.querySelector('.g-plot-lead')!
+    expect(lead.textContent).toContain('architect')
+    expect(lead.textContent).toContain('Wren')
+    expect([...card.querySelectorAll('.g-crew')].at(-1)!.textContent).not.toContain('Wren')
   })
 
   it('puts a Talk button beside the lead and each crew member, opening their chat in one tap', async () => {
