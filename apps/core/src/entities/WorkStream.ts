@@ -473,6 +473,15 @@ function withTerminalCompletion(
     delete completion.completedAt
   }
 
+  // The inbox identity belongs to this committed done transition, not to an edit or a wall clock.
+  if (nextStatus === 'done' && previousStatus !== 'done') {
+    next.completionNotificationId = crypto.randomUUID()
+  } else if (nextStatus === 'done' && typeof previousMetadata.completionNotificationId === 'string') {
+    next.completionNotificationId = previousMetadata.completionNotificationId
+  } else {
+    delete next.completionNotificationId
+  }
+
   if (Object.keys(completion).length > 0) next.completion = completion
   else delete next.completion
   return next
@@ -627,6 +636,31 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   private async assignMutationRow(row: WorkStreamRow): Promise<void> {
     Object.assign(this, new WorkStream(row))
     await WorkStream.hydrateDependedOnBy([this])
+  }
+
+  /** Persisted identity of the current done transition; legacy rows may not have one. */
+  get completionNotificationId(): string | undefined {
+    const id = this.metadata.completionNotificationId
+    return this.status === 'done' && typeof id === 'string' ? id : undefined
+  }
+
+  private async publishCompletion(
+    row: WorkStreamRow,
+    crew: string[],
+    opts: { actorAgentId?: string | null; approvalNote?: string; approvalWaitId?: string }
+  ): Promise<void> {
+    // Use the committed snapshot, even if this instance or the row was edited after commit.
+    const completed = new WorkStream(row)
+    await notifyWorkStreamDone(completed, opts)
+    await cleanupAgentsForTerminalWorkStream(crew)
+    eventEmitter.emit('workStream.done', {
+      workStreamId: completed.id,
+      squadId: completed.squadId,
+      agentIds: completed.agentIds ?? [],
+      actorAgentId: opts.actorAgentId ?? null,
+      completionId: completed.completionNotificationId,
+      ...(opts.approvalWaitId ? { approvalWaitId: opts.approvalWaitId } : {}),
+    })
   }
 
   /** Immutable terminal transition instant, with updatedAt fallback for legacy rows. */
@@ -1502,7 +1536,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     // eligible set twice would let the two paths disagree about who may sleep.
     let crewMarkedForDormancy: string[] = []
     const observerAfterCommit: Array<() => void> = []
-    const row = await db.transaction(async (tx) => {
+    const { row, completed } = await db.transaction(async (tx) => {
       // Global lock order: transactions that may touch both rows always lock
       // squad before work_stream. Promotion/admission uses the same order.
       await tx.select({ id: squads.id }).from(squads).where(eq(squads.id, this.squadId)).for('update')
@@ -1593,11 +1627,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         dependsOn: dependencies?.ids ?? locked.dependsOn ?? [],
       })
       const nextStatus = input.status ?? locked.status
+      const completed = nextStatus === 'done' && locked.status !== 'done'
 
       // `done` requires a settled conversation ledger (spec §5): any open wait
       // — review, manual, question, dependency — blocks completion. `cancel`
       // remains the force-clear path (abandonment discards conversations).
-      if (nextStatus === 'done' && locked.status !== 'done') {
+      if (completed) {
         if (opts.settleOpenWaits) await opts.settleOpenWaits(tx, locked, await listOpenWaits(tx, this.id))
         const openWaits = await listOpenWaits(tx, this.id)
         if (openWaits.length > 0) {
@@ -1691,7 +1726,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
             )
           )
       }
-      if (updated.status === 'done' && locked.status !== 'done') {
+      if (completed) {
         await enqueueWorktreeCleanup(
           tx,
           this.id,
@@ -1711,14 +1746,11 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       }
       // Durable crew teardown. The post-commit cleanup below is the fast path;
       // this request is what survives a restart between commit and that call.
-      if (
-        (updated.status === 'done' && previousStatus !== 'done') ||
-        (updated.status === 'canceled' && previousStatus !== 'canceled')
-      ) {
+      if (completed || (updated.status === 'canceled' && previousStatus !== 'canceled')) {
         await persistTerminalObservers(tx, updated, observerAfterCommit)
         crewMarkedForDormancy = await markCrewForDormancy(tx, updated.agentIds ?? [])
       }
-      return updated
+      return { row: updated, completed }
     })
 
     await this.assignMutationRow(row)
@@ -1732,16 +1764,8 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
     const payload = { workStreamId: this.id, squadId: this.squadId }
 
-    // Emit status-specific events
-    if (input.status === 'done' && previousStatus !== 'done') {
-      await notifyWorkStreamDone(this, { actorAgentId: opts.actorAgentId })
-      await cleanupAgentsForTerminalWorkStream(crewMarkedForDormancy)
-      eventEmitter.emit('workStream.done', {
-        ...payload,
-        agentIds: this.agentIds ?? [],
-        actorAgentId: opts.actorAgentId ?? null,
-      })
-    }
+    // A competing finish may have won the row lock; only the committed transition publishes done.
+    if (completed) await this.publishCompletion(row, crewMarkedForDormancy, { actorAgentId: opts.actorAgentId })
 
     // Emit assignment events
     if (input.assigneeAgentId && this.status !== 'queued') {
@@ -2135,7 +2159,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       await markCrewForDormancy(tx, updated.agentIds ?? [])
       // Deterministic crash-window boundary for the transactional-approve test.
       if (opts.testHooks?.beforeCommit) await opts.testHooks.beforeCommit()
-      return { row: updated, completed: true as const }
+      return { row: updated, completed: true as const, approvalWaitId: closed[0].id }
     })
     await this.assignMutationRow(result.row)
     await Promise.all(observerAfterCommit.map((callback) => callback()))
@@ -2150,12 +2174,10 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     if (result.completed) {
       // The approval note rides the completion notice (spec §4b): recorded on
       // the wait row AND delivered, so approve is no longer context-free.
-      await notifyWorkStreamDone(this, { approvalNote: note, actorAgentId: opts.actorAgentId })
-      await cleanupAgentsForTerminalWorkStream(this.agentIds ?? [])
-      eventEmitter.emit('workStream.done', {
-        ...payload,
-        agentIds: this.agentIds ?? [],
-        actorAgentId: opts.actorAgentId ?? null,
+      await this.publishCompletion(result.row, result.row.agentIds ?? [], {
+        approvalNote: note,
+        approvalWaitId: result.approvalWaitId,
+        actorAgentId: opts.actorAgentId,
       })
       eventEmitter.emit('workStream.updated', payload)
     } else {

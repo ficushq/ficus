@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as permissions from '../rbac/permissions'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
+import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
 import { agents, agentTypes, inbox, squads, users, workStreams } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { InboxMessage } from '../../entities/InboxMessage'
@@ -16,6 +17,7 @@ import { assignRole, cleanupTestRbac, createTestRole, createTestUser, type TestU
 import { subscribeToWorkStream } from '../work-streams/subscriptions'
 import { openWait } from '../work-streams/waits'
 import { subscribeToSquad } from './subscriptions'
+import { notifyWorkStreamDoneFromEvent } from './event-handlers'
 import {
   findExistingWorkStreamInbox,
   notifyWorkStreamBlocked,
@@ -327,6 +329,94 @@ describe('work-stream notifications', () => {
       )
     expect(completion.content).toContain('Approval note: ship it')
     expect((completion.metadata as Record<string, unknown>).nextSteps).toBe('Monitor the rollout')
+  })
+
+  it('keeps one inbox notice per recipient when a completion event is replayed after an edit', async () => {
+    const workStream = await storedLegacyWorkStream({ squadId, title: `${typeId} completion replay` })
+    await subscribeToWorkStream(workStream.id, streamWatcher.id)
+    await subscribeToSquad(squadId, squadWatcher.id)
+    await workStream.handoffForReview({ message: 'Ready to ship' })
+
+    const events: Array<EventMap['workStream.done']> = []
+    const unsubscribe = eventEmitter.on('workStream.done', (event) => {
+      if (event.workStreamId === workStream.id) events.push(event)
+    })
+    const completionNotices = () =>
+      db
+        .select({
+          id: inbox.id,
+          recipientId: inbox.recipientId,
+          content: inbox.content,
+          readAt: inbox.readAt,
+          pushBody: sql<string | null>`${inbox.metadata}->'push'->>'body'`,
+        })
+        .from(inbox)
+        .where(
+          and(sql`${inbox.metadata}->>'workStreamId' = ${workStream.id}`, sql`${inbox.metadata}->>'event' = 'done'`)
+        )
+    try {
+      const sendOnce = InboxMessage.sendOnce.bind(InboxMessage)
+      // The fallback still has to be able to deliver a notice missed by the direct path.
+      const failOneRecipient = spyOn(InboxMessage, 'sendOnce').mockImplementation((input, key) => {
+        if (input.recipientId === squadWatcher.id) throw new Error('Temporary inbox write failure')
+        return sendOnce(input, key)
+      })
+      try {
+        await workStream.approveReview({ note: 'Ship it' })
+      } finally {
+        failOneRecipient.mockRestore()
+      }
+      expect(events).toHaveLength(1)
+      const firstNotices = await completionNotices()
+      expect(firstNotices.map((notice) => notice.recipientId).sort()).toEqual([managerId, streamWatcher.id].sort())
+      for (const notice of firstNotices) {
+        expect(notice.content).toContain('Approval note: Ship it')
+        expect(notice.readAt).toBeNull()
+      }
+
+      // The peer can reload the row after a metadata edit, with the same status and title
+      // but a different updatedAt. Set the clock difference explicitly instead of sleeping.
+      await db
+        .update(workStreams)
+        .set({ updatedAt: new Date(workStream.updatedAt.getTime() + 1000) })
+        .where(eq(workStreams.id, workStream.id))
+      await Promise.all([notifyWorkStreamDoneFromEvent(events[0]!), notifyWorkStreamDoneFromEvent(events[0]!)])
+      const firstCompletion = await completionNotices()
+      const recipients = [managerId, streamWatcher.id, squadWatcher.id].sort()
+      expect(firstCompletion.map((notice) => notice.recipientId).sort()).toEqual(recipients)
+      expect(firstCompletion).toEqual(expect.arrayContaining(firstNotices))
+      const retriedNotice = firstCompletion.find((notice) => notice.recipientId === squadWatcher.id)
+      const directNotice = firstNotices.find((notice) => notice.recipientId === streamWatcher.id)
+      expect(retriedNotice?.content).toBe(directNotice?.content)
+      expect(retriedNotice?.pushBody).toBe('Ship it')
+
+      await workStream.reopen()
+      await notifyWorkStreamDoneFromEvent(events[0]!)
+      expect(await completionNotices()).toHaveLength(3)
+
+      const competingFinish = await WorkStream.mustFind(workStream.id)
+      await workStream.update({ status: 'done' })
+      await competingFinish.update({ status: 'done' })
+      expect(events).toHaveLength(2)
+      // Even a title change (and therefore new subject text) cannot create a new delivery.
+      await workStream.update({ title: `${workStream.title} renamed` })
+      await subscribeToWorkStream(workStream.id, dualWatcher.id)
+      await notifyWorkStreamDoneFromEvent(events[0]!)
+      const bothCompletions = await completionNotices()
+      expect(bothCompletions.map((notice) => notice.recipientId).sort()).toEqual([...recipients, ...recipients].sort())
+      expect(bothCompletions).toEqual(expect.arrayContaining(firstCompletion))
+      await notifyWorkStreamDoneFromEvent(events[1]!)
+      const withNewWatcher = await completionNotices()
+      expect(withNewWatcher.map((notice) => notice.recipientId).sort()).toEqual(
+        [...recipients, ...recipients, dualWatcher.id].sort()
+      )
+      expect(withNewWatcher).toEqual(expect.arrayContaining(bothCompletions))
+      const laterNotice = withNewWatcher.find((notice) => notice.recipientId === dualWatcher.id)
+      expect(laterNotice?.content).not.toContain('Approval note:')
+      expect(laterNotice?.pushBody).toBe('Completed without notes.')
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('gives human watcher notices phone-ready push copy while the agent copy stays as written', async () => {

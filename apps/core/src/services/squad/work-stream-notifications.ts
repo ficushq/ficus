@@ -80,6 +80,16 @@ async function sendDeduped(input: SendInboxMessageInput & { metadata: Record<str
   const subject = input.subject ?? null
   const event = input.metadata.event as WorkStreamInboxEvent | undefined
   const workStreamId = input.metadata.workStreamId as string | undefined
+  const completionId = input.metadata.completionId
+  if (event === 'done' && workStreamId && typeof completionId === 'string') {
+    // The database picks the winner even across processes. Presentation and the stream's
+    // updatedAt can differ between the direct send and an event replay.
+    await InboxMessage.sendOnce(
+      input,
+      `work-stream:done:${workStreamId}:${completionId}:${input.recipientType}:${input.recipientId}`
+    )
+    return
+  }
   const transitionAt = input.metadata.transitionAt as string | undefined
   if (subject && event && workStreamId && transitionAt) {
     const exists = await findExistingWorkStreamInbox({
@@ -118,6 +128,14 @@ async function sendDeduped(input: SendInboxMessageInput & { metadata: Record<str
 
 function transitionAt(workStream: WorkStream): string {
   return workStream.updatedAt.toISOString()
+}
+
+function ownerTransitionMetadata(workStream: WorkStream, event: WorkStreamInboxEvent) {
+  const completionId = event === 'done' ? workStream.completionNotificationId : undefined
+  return {
+    transitionAt: (completionId ? workStream.completedAt?.toJSON() : undefined) ?? transitionAt(workStream),
+    ...(completionId ? { completionId } : {}),
+  }
 }
 
 export async function resolveWorkStreamRecipient(workStream: WorkStream): Promise<Agent | null> {
@@ -377,7 +395,7 @@ async function notifyWorkStreamSubscribers(
             workStreamId: workStream.id,
             squadId: workStream.squadId,
             event,
-            transitionAt: transitionAt(workStream),
+            ...ownerTransitionMetadata(workStream, event),
             ...(target ?? {}),
             ...(nextSteps ? { nextSteps } : {}),
             ...(push ? { push } : {}),
@@ -439,7 +457,7 @@ async function notifyWorkStreamOwnerAgent(
         workStreamId: workStream.id,
         squadId: workStream.squadId,
         event,
-        transitionAt: transitionAt(workStream),
+        ...ownerTransitionMetadata(workStream, event),
         assigneeAgentId: workStream.assigneeAgentId,
         ownerAgentId: workStream.ownerAgentId,
         ...(target ?? {}),
