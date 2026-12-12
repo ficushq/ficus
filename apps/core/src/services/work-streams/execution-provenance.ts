@@ -33,8 +33,12 @@ export async function listTrustedContinuationExecutionIds(
   const agentIds = [...new Set(inputs.map((input) => input.agentId))]
   const executionIds = new Set(inputs.map((input) => input.executionId))
   const executionMessages = await executor
-    .select({ agentId: messages.agentId, metadata: messages.metadata })
+    .select({ agentId: messages.agentId, metadata: messages.metadata, execution: executions.flowContext })
     .from(messages)
+    .innerJoin(
+      executions,
+      and(eq(executions.agentId, messages.agentId), sql`${executions.id}::text = ${messages.metadata}->>'executionId'`)
+    )
     .where(
       and(
         inArray(messages.agentId, agentIds),
@@ -44,12 +48,14 @@ export async function listTrustedContinuationExecutionIds(
     )
 
   const candidates: Array<{ agentId: string; executionId: string; workStreamId: string }> = []
+  const scoped = new Map<string, string>()
   const inboxIds = new Set<string>()
   const messageFacts: Array<{ agentId: string; executionId: string; inboxIds: string[] }> = []
   for (const message of executionMessages) {
     const metadata = message.metadata as Record<string, unknown> | null
     const executionId = metadata?.executionId
     if (typeof executionId !== 'string' || !executionIds.has(executionId)) continue
+    if (message.execution) scoped.set(executionId, message.execution.workStreamId)
     if (metadata?.source === 'work-stream-continuation' && isUuid(metadata.workStreamId)) {
       candidates.push({ agentId: message.agentId, executionId, workStreamId: metadata.workStreamId })
     }
@@ -84,17 +90,20 @@ export async function listTrustedContinuationExecutionIds(
   const streamIds = [...new Set(candidates.map((candidate) => candidate.workStreamId))]
   if (streamIds.length === 0) return new Set()
   const associatedStreams = await executor
-    .select({ id: workStreams.id, assigneeAgentId: workStreams.assigneeAgentId, agentIds: workStreams.agentIds })
+    .select({ id: workStreams.id, agentIds: workStreams.agentIds })
     .from(workStreams)
     .where(inArray(workStreams.id, streamIds))
   const associations = new Set<string>()
   for (const stream of associatedStreams) {
-    if (stream.assigneeAgentId) associations.add(`${stream.id}:${stream.assigneeAgentId}`)
     for (const agentId of stream.agentIds ?? []) associations.add(`${stream.id}:${agentId}`)
   }
   return new Set(
     candidates
-      .filter((candidate) => associations.has(`${candidate.workStreamId}:${candidate.agentId}`))
+      .filter((candidate) =>
+        scoped.has(candidate.executionId)
+          ? scoped.get(candidate.executionId) === candidate.workStreamId
+          : associations.has(`${candidate.workStreamId}:${candidate.agentId}`)
+      )
       .map((candidate) => candidate.executionId)
   )
 }
@@ -188,13 +197,11 @@ export async function listTrustedWorkStreamOriginsForExecution(
   if (candidateStreamIds.length === 0) return []
 
   const associatedStreams = await executor
-    .select({ id: workStreams.id, assigneeAgentId: workStreams.assigneeAgentId, agentIds: workStreams.agentIds })
+    .select({ id: workStreams.id, agentIds: workStreams.agentIds })
     .from(workStreams)
     .where(inArray(workStreams.id, candidateStreamIds))
   const associatedIds = new Set(
-    associatedStreams
-      .filter((stream) => stream.assigneeAgentId === input.agentId || (stream.agentIds ?? []).includes(input.agentId))
-      .map((stream) => stream.id)
+    associatedStreams.filter((stream) => stream.agentIds?.includes(input.agentId)).map((stream) => stream.id)
   )
 
   const grouped = new Map<string, Set<string>>()
