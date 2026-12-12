@@ -14,6 +14,8 @@ interface Source extends Pick<LegacyAssignmentFacts, 'stream' | 'actor' | 'exist
   agentSnapshot: Record<string, unknown> | null
 }
 
+import { holdAcceptedLegacyWake, resumableLegacyExecutionStatuses } from './legacy-automatic-execution-migration'
+
 interface AcceptedExecution {
   id: string
   status: string
@@ -35,7 +37,7 @@ async function assignmentReceipts(connection: postgres.ReservedSql, workStreamId
       SELECT jsonb_agg(jsonb_build_object('id', accepted.id, 'status', accepted.status, 'exclusive', accepted.exclusive)) AS executions
       FROM (
         SELECT DISTINCT e.id, e.status,
-          e.flow_context IS NULL AND NOT EXISTS (
+          e.flow_context IS NULL AND NOT e.started_by_person_chat AND NOT EXISTS (
             SELECT 1 FROM messages other WHERE other.role = 'human' AND other.agent_id = e.agent_id
               AND other.metadata->>'executionId' = e.id::text
               AND (other.metadata->>'source' IS DISTINCT FROM 'inbox'
@@ -51,32 +53,20 @@ async function assignmentReceipts(connection: postgres.ReservedSql, workStreamId
     ORDER BY i.id LIMIT 2`
 }
 
-const liveExecution = (execution: AcceptedExecution) =>
-  ['queued', 'running', 'stopping', 'waiting-maintenance', 'waiting-sandbox'].includes(execution.status)
-
 async function holdDisputedExecutions(connection: postgres.ReservedSql, streamId: string) {
-  // Use the recorded receipt/message join, not the former assignee's entire
-  // queue. Keep the rows and their messages as evidence, but do not let the
-  // replacement worker replay them as a new conversation or auto-recovery.
-  // The cutoff locks both execution and acceptance stores through commit.
-  const stopped = await connection<{ id: string }[]>`
-    UPDATE executions e SET status = 'stopped', ended_at = clock_timestamp(), execution_version = execution_version + 1
-    WHERE e.status IN ('queued', 'running', 'stopping', 'waiting-maintenance', 'waiting-sandbox')
+  // Use the recorded receipt/message join, not the former assignee's queue.
+  const accepted = await connection<{ id: string; messageIds: string[] }[]>`
+    SELECT e.id, array_agg(DISTINCT m.id) AS "messageIds"
+    FROM executions e JOIN messages m ON m.metadata->>'executionId' = e.id::text AND m.agent_id = e.agent_id
+    JOIN inbox i ON m.metadata->'inboxMessageIds' = jsonb_build_array(i.id)
+    WHERE e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
       AND (e.flow_context IS NULL OR e.flow_context->>'workStreamId' = ${streamId})
-      AND EXISTS (
-        SELECT 1 FROM messages m JOIN inbox i ON m.metadata->'inboxMessageIds' @> jsonb_build_array(i.id)
-        WHERE m.agent_id = e.agent_id AND m.role = 'human' AND m.metadata->>'source' = 'inbox'
-          AND m.metadata->>'executionId' = e.id::text AND i.recipient_id = e.agent_id::text
-          AND i.recipient_type = 'agent' AND i.sender_type = 'system' AND i.metadata->>'event' = 'assigned'
-          AND i.metadata->>'workStreamId' = ${streamId}
-      ) RETURNING e.id`
-  const ids = stopped.map(({ id }) => id)
-  if (!ids.length) return ids
-  await connection`UPDATE messages SET pending = false WHERE pending AND role = 'human'
-    AND metadata->>'executionId' = ANY(${ids}::text[])`
-  await connection`UPDATE execution_admission_reservations SET state = 'released', updated_at = clock_timestamp()
-    WHERE execution_id = ANY(${ids}::uuid[]) AND state IN ('queued', 'waiting-maintenance')`
-  return ids
+      AND m.role = 'human' AND m.metadata->>'source' = 'inbox' AND i.recipient_id = e.agent_id::text
+      AND i.recipient_type = 'agent' AND i.sender_type = 'system' AND i.metadata->>'event' = 'assigned'
+      AND i.metadata->>'workStreamId' = ${streamId}
+    GROUP BY e.id`
+  for (const turn of accepted) await holdAcceptedLegacyWake(connection, turn.id, turn.messageIds)
+  return accepted.map(({ id }) => id)
 }
 
 async function openOwnerDiagnostic(
@@ -176,7 +166,7 @@ export async function backfillLegacyWorkStreamAssignments(connection: postgres.R
           null,
           await holdDisputedExecutions(connection, id)
         )
-      } else if (exact && liveExecution(exact)) {
+      } else if (exact && resumableLegacyExecutionStatuses.includes(exact.status)) {
         const context = { workStreamId: id, attemptId: entry.id, stepId: entry.stepId, borrowedLegacyAssignment: true }
         await connection`UPDATE executions SET flow_context = ${JSON.stringify(context)}::text::jsonb
           WHERE id = ${exact.id} AND agent_id = ${row.actor!.id} AND flow_context IS NULL`

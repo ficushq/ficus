@@ -8,6 +8,41 @@ import {
   type OldCycle,
 } from './work-stream-continuation-import-plan'
 
+import { holdAcceptedLegacyWake, resumableLegacyExecutionStatuses } from './legacy-automatic-execution-migration'
+
+async function reconcileAcceptedDelivery(connection: postgres.ReservedSql, old: OldCycle, exact: boolean) {
+  if (!old.deliveryExecutionId || !old.assigneeAgentId) return
+  const [delivery] = await connection<{ id: string; messageIds: string[]; exclusive: boolean }[]>`
+    SELECT e.id, receipt.ids AS "messageIds", NOT e.started_by_person_chat AND NOT EXISTS (
+      SELECT 1 FROM messages other WHERE other.agent_id = e.agent_id AND other.role = 'human'
+        AND other.metadata->>'executionId' = e.id::text AND NOT (other.id = ANY(receipt.ids))
+    ) AS exclusive
+    FROM executions e JOIN LATERAL (
+      SELECT array_agg(m.id) AS ids FROM messages m
+      LEFT JOIN inbox i ON m.metadata->'inboxMessageIds' = jsonb_build_array(i.id)
+      WHERE m.agent_id = e.agent_id AND m.role = 'human' AND m.metadata->>'source' = 'inbox'
+        AND m.metadata->>'executionId' = e.id::text
+        AND (${old.deliveryMessageId}::uuid IS NULL OR m.id = ${old.deliveryMessageId})
+        AND (
+          (i.recipient_id = e.agent_id::text AND i.recipient_type = 'agent' AND i.sender_type = 'system'
+            AND i.metadata->>'workStreamId' = ${old.workStreamId} AND i.metadata->>'source' = 'work-stream-continuation'
+            AND (${old.clientId}::text IS NULL OR i.idempotency_key = ${old.clientId}))
+          OR (i.id IS NULL AND m.id = ${old.deliveryMessageId} AND ${old.clientId}::text IS NOT NULL
+            AND m.metadata->>'clientId' = ${old.clientId} || ':inbox')
+        )
+    ) receipt ON receipt.ids IS NOT NULL
+    WHERE e.id = ${old.deliveryExecutionId} AND e.agent_id = ${old.assigneeAgentId}
+      AND e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
+      AND (e.flow_context IS NULL OR e.flow_context->>'workStreamId' = ${old.workStreamId})`
+  if (!delivery) return
+  if (!exact || !delivery.exclusive) {
+    await holdAcceptedLegacyWake(connection, delivery.id, delivery.messageIds)
+  } else {
+    await connection`UPDATE executions SET flow_context = flow_context || '{"scopedAutomaticWake":true}'::jsonb
+      WHERE id = ${delivery.id} AND flow_context IS NOT NULL`
+  }
+}
+
 // Freeze the legacy shape: later runtime edits must not change the data
 // transferred by a migration from the one-cycle-per-stream ledger.
 const legacyColumns = {
@@ -75,7 +110,9 @@ export async function backfillWorkflowContinuationLedger(connection: postgres.Re
       // Timestamps are deliberately transferred as raw PostgreSQL strings to
       // retain microseconds. The classifier only inspects receipt identity and
       // whether the timestamps are present, not their JavaScript representation.
-      const plan = planContinuationImport(snapshot as unknown as OldCycle, routing, source.evidence)
+      const old = snapshot as unknown as OldCycle
+      const plan = planContinuationImport(old, routing, source.evidence)
+      await reconcileAcceptedDelivery(connection, old, plan.disposition === 'import')
       if (plan.disposition === 'import') {
         const { assignee_agent_id: _assignee, ...legacy } = source.legacy
         const payload = JSON.stringify({
@@ -86,10 +123,6 @@ export async function backfillWorkflowContinuationLedger(connection: postgres.Re
         const inserted = await connection`
           INSERT INTO workflow_continuations SELECT (jsonb_populate_record(NULL::workflow_continuations, ${payload}::text::jsonb)).*
           ON CONFLICT DO NOTHING RETURNING work_stream_id`
-        if (plan.row.deliveryExecutionId)
-          await connection`UPDATE executions SET flow_context = flow_context || '{"scopedAutomaticWake":true}'::jsonb
-            WHERE id = ${plan.row.deliveryExecutionId} AND flow_context IS NOT NULL AND NOT started_by_person_chat
-              AND status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')`
         if (inserted.length) continue
         const [existing] = await connection<{ same: boolean }[]>`
           SELECT to_jsonb(c) = ${payload}::text::jsonb AS same FROM workflow_continuations c
