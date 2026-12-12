@@ -17,7 +17,6 @@ import {
   workStreamRuntimesSql,
 } from './WorkStream'
 import { closeOpenWaits, listReviewHistory, openWait } from '../services/work-streams/waits'
-import { promoteEligibleQueuedStreams } from '../services/work-streams/admission'
 import { backfillExecutionUsage } from '../services/execution/usage-backfill'
 import { AgentType } from '../entities/AgentType'
 import { User } from '../entities/User'
@@ -490,26 +489,28 @@ describe('WorkStream entity', () => {
     })
   })
 
-  describe('active assignee handling', () => {
-    it('allows active without an assignee (idle is the surfaced alarm, not a rejected state)', async () => {
+  describe('read-only assignment compatibility', () => {
+    it('returns null without an actor and refuses both assignment writes atomically', async () => {
+      const agent = await createTestAgent()
       const ws = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} unowned` })
-      expect(ws.status).toBe('active')
-      await expect(ws.update({ assigneeAgentId: null })).resolves.toBe(ws)
-      expect(ws.assigneeAgentId).toBeNull()
+      expect((await ws.toWireJson()).assigneeAgentId).toBeNull()
+      for (const assigneeAgentId of [agent.id, null])
+        await expect(ws.update({ assigneeAgentId, title: 'Do not change' })).rejects.toThrow('assignee is read-only')
+      expect((await WorkStream.mustFind(ws.id)).title).toBe(`${testPrefix} unowned`)
+      expect(await agent.getActiveExecution()).toBeNull()
     })
 
-    it('rejects removing the assignee agent from an active stream via removeAgent', async () => {
+    it('can remove crew from an unbound stream independently of retired attribution', async () => {
       const agent = await createTestAgent()
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
-        title: `${testPrefix} active bound owner`,
+        title: `${testPrefix} changing crew`,
         agentIds: [agent.id],
         assigneeAgentId: agent.id,
       })
-
-      await expect(ws.removeAgent(agent.id)).rejects.toThrow(/active.*assignee/i)
-      expect(ws.agentIds).toContain(agent.id)
-      expect(ws.assigneeAgentId).toBe(agent.id)
+      await ws.removeAgent(agent.id)
+      expect(ws.agentIds).not.toContain(agent.id)
+      expect((await ws.toWireJson()).assigneeAgentId).toBeNull()
     })
   })
 
@@ -709,12 +710,12 @@ describe('WorkStream entity', () => {
       expect((await terminal.getOpenWaits()).some((wait) => wait.id === manual.id)).toBe(true)
     })
 
-    it('manual + cleared closes exactly that wait and delivers the note to the assignee', async () => {
+    it('manual + cleared closes exactly that wait and delivers the note to the owner', async () => {
       const worker = await createTestAgent()
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
         title: `${testPrefix} targeted clear`,
-        assigneeAgentId: worker.id,
+        ownerAgentId: worker.id,
         agentIds: [worker.id],
       })
       const first = await ws.block({ message: 'first input request' })
@@ -730,29 +731,24 @@ describe('WorkStream entity', () => {
       const open = await ws.getOpenWaits()
       expect(open.map((w) => w.id)).toEqual([second.id])
 
-      // The note reaches the assignee like an unblock does.
+      // The note reaches the owner like an unblock does.
       const content = await getWorkStreamInboxContent(ws.id, 'unblocked', worker.id)
       expect(content).toContain('use the staging key')
     })
   })
 
   describe('durable side effects', () => {
-    it('creates assignment inbox directly and event fallback does not duplicate', async () => {
-      const manager = await createTestAgent()
+    it('ignores delayed legacy assignment events without waking their recipient', async () => {
       const worker = await createTestAgent()
-      await db.update(squads).set({ managerAgentId: manager.id }).where(eq(squads.id, testSquad.id))
-
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
-        title: `${testPrefix} Assigned`,
+        title: `${testPrefix} Old event`,
+        assigneeAgentId: worker.id,
       })
-
-      await ws.update({ assigneeAgentId: worker.id })
-
-      expect(await countWorkStreamInbox(ws.id, 'assigned', worker.id)).toBe(1)
       eventEmitter.emit('workStream.assigned', { workStreamId: ws.id, squadId: ws.squadId, agentId: worker.id })
       await new Promise((resolve) => setTimeout(resolve, 100))
-      expect(await countWorkStreamInbox(ws.id, 'assigned', worker.id)).toBe(1)
+      expect(await countWorkStreamInbox(ws.id, 'assigned', worker.id)).toBe(0)
+      expect(await worker.getActiveExecution()).toBeNull()
     })
 
     it('creates lifecycle inbox directly and allows a later repeated transition', async () => {
@@ -818,14 +814,14 @@ describe('WorkStream entity', () => {
       expect(await countWorkStreamInbox(ws.id, 'review', manager.id)).toBe(1)
 
       await ws.sendBackReview('changes please')
-      expect(await countWorkStreamInbox(ws.id, 'reviewed', worker.id)).toBe(1)
+      expect(await countWorkStreamInbox(ws.id, 'reviewed', manager.id)).toBe(1)
       eventEmitter.emit('workStream.responded', {
         workStreamId: ws.id,
         squadId: ws.squadId,
         resolvedWaitType: 'review',
       })
       await new Promise((resolve) => setTimeout(resolve, 100))
-      expect(await countWorkStreamInbox(ws.id, 'reviewed', worker.id)).toBe(1)
+      expect(await countWorkStreamInbox(ws.id, 'reviewed', manager.id)).toBe(1)
 
       await ws.update({ status: 'done' })
       expect(await countWorkStreamInbox(ws.id, 'done', manager.id)).toBe(1)
@@ -1346,107 +1342,28 @@ describe('WorkStream entity', () => {
   // assignment notifications
   // ---------------------------------------------------------------------------
 
-  describe('assignment notifications', () => {
-    it('persists and delivers an inbox handoff when directly assigning a work stream', async () => {
-      const agent = await createTestAgent()
-      const ws = await storedLegacyWorkStream({
-        squadId: testSquad.id,
-        title: `${testPrefix} Direct handoff`,
-        agentIds: [agent.id],
-      })
-
-      await ws.update({
-        status: 'active',
-        assigneeAgentId: agent.id,
-        handoffMessage: 'Please continue implementation.',
-      })
-
-      const rows = await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))
-      expect(rows).toHaveLength(1)
-      expect(rows[0].subject).toBe(`Work stream handed off to you: #${ws.number} · ${ws.title}`)
-      expect(rows[0].content).toContain('Please continue implementation.')
-      expect(rows[0].deliveredAt).not.toBeNull()
-
-      const execution = await agent.getActiveExecution()
-      expect(execution?.status).toBe('queued')
-    })
-
-    it('defers queued reassignment delivery until promotion', async () => {
-      await testSquad.update({ maxConcurrentWorkStreams: 1 })
-      const holder = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} holder` })
-      const agent = await createTestAgent()
-      const ws = await storedLegacyWorkStream({
-        squadId: testSquad.id,
-        title: `${testPrefix} queued handoff`,
-        agentIds: [agent.id],
-      })
-      expect(ws.status).toBe('queued')
-
-      await ws.update({ assigneeAgentId: agent.id, handoffMessage: 'Review when admitted.' })
-      const prePromotionInbox = await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))
-      const prePromotionExecution = await agent.getActiveExecution()
-      expect({
-        streamStatus: (await WorkStream.mustFind(ws.id)).status,
-        inboxCount: prePromotionInbox.length,
-        executionStatus: prePromotionExecution?.status ?? null,
-      }).toEqual({ streamStatus: 'queued', inboxCount: 0, executionStatus: null })
-
-      await holder.update({ status: 'done' })
-      await promoteEligibleQueuedStreams(testSquad.id)
-      expect((await WorkStream.mustFind(ws.id)).status).toBe('active')
-      expect(await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))).toHaveLength(1)
-      expect((await agent.getActiveExecution())?.status).toBe('queued')
-    })
-
-    it('records queued reassignment behind dependency, manual, and review waits without delivery', async () => {
+  describe('queued assignment compatibility', () => {
+    it('rejects obsolete writes without changing dependency, manual or review holds', async () => {
       await testSquad.update({ maxConcurrentWorkStreams: 1 })
       const holder = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} wait holder` })
       const agent = await createTestAgent()
-      const dependency = await storedLegacyWorkStream({
+      const queued = await storedLegacyWorkStream({
         squadId: testSquad.id,
-        title: `${testPrefix} dependency wait`,
-        agentIds: [agent.id],
+        title: `${testPrefix} queued work`,
         dependsOn: [holder.id],
       })
-      const manual = await storedLegacyWorkStream({
-        squadId: testSquad.id,
-        title: `${testPrefix} manual wait`,
-        agentIds: [agent.id],
-      })
-      const review = await storedLegacyWorkStream({
-        squadId: testSquad.id,
-        title: `${testPrefix} review wait`,
-        agentIds: [agent.id],
-      })
-      await manual.block({ message: 'blocked' })
-      await review.handoffForReview({ message: 'review' })
-      for (const ws of [dependency, manual, review]) {
-        await ws.update({ assigneeAgentId: agent.id, handoffMessage: 'Deferred' })
-        expect((await WorkStream.mustFind(ws.id)).status).toBe('queued')
-      }
-      expect(await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))).toHaveLength(0)
+      await queued.block({ message: 'manual hold' })
+      await queued.handoffForReview({ message: 'review hold' })
+      const waits = (await queued.getOpenWaits()).map(({ id }) => id)
+      expect(waits).toHaveLength(3)
+      await expect(queued.update({ assigneeAgentId: agent.id, handoffMessage: 'Do not write' })).rejects.toThrow(
+        'assignee is read-only'
+      )
+      expect((await WorkStream.mustFind(queued.id)).status).toBe('queued')
+      expect((await WorkStream.mustFind(queued.id)).handoffMessage).toBe('review hold')
+      expect((await queued.getOpenWaits()).map(({ id }) => id)).toEqual(waits)
+      expect(await countWorkStreamInbox(queued.id, 'assigned', agent.id)).toBe(0)
       expect(await agent.getActiveExecution()).toBeNull()
-    })
-
-    it('dedupes assignment notifications from event fallback handlers', async () => {
-      const agent = await createTestAgent()
-      const ws = await storedLegacyWorkStream({
-        squadId: testSquad.id,
-        title: `${testPrefix} Dedupe handoff`,
-        agentIds: [agent.id],
-      })
-
-      await ws.update({
-        status: 'active',
-        assigneeAgentId: agent.id,
-        handoffMessage: 'Same handoff.',
-      })
-
-      const { notifyWorkStreamAssigned } = await import('../services/squad/work-stream-notifications')
-      await notifyWorkStreamAssigned({ workStreamId: ws.id, squadId: ws.squadId, agentId: agent.id })
-
-      const rows = await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))
-      expect(rows).toHaveLength(1)
     })
   })
 
@@ -1524,7 +1441,7 @@ describe('WorkStream entity', () => {
       ).toHaveLength(1)
     })
 
-    it('false: approval resolves the wait only — the stream continues, continuation resets, note delivered', async () => {
+    it('false: approval resolves the wait without reviving a retired continuation budget', async () => {
       const agent = await createTestAgent()
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
@@ -1546,12 +1463,8 @@ describe('WorkStream entity', () => {
       expect(history[0].resolution).toBe('approved')
       expect(history[0].resolutionNote).toBe('looks good so far')
 
-      // Work resumes: fresh continuation retry budget (observable reset).
-      const after = await readContinuation(ws.id)
-      expect(after.generation).toBe(before.generation + 1)
-
-      // Notified like a resolved wait (the assignee gets the note).
-      expect(await countWorkStreamInbox(ws.id, 'reviewed', agent.id)).toBe(1)
+      expect(await readContinuation(ws.id)).toEqual(before)
+      expect(await countWorkStreamInbox(ws.id, 'reviewed', agent.id)).toBe(0)
     })
 
     it('a later completing review still completes after a checkpoint round', async () => {
@@ -1604,12 +1517,12 @@ describe('WorkStream entity', () => {
       expect(notices[0]).toContain('Approval note: ship it — great work')
     })
 
-    it('checkpoint approval records the note on the wait AND delivers it to the assignee', async () => {
+    it('checkpoint approval records the note on the wait AND delivers it to the owner', async () => {
       const agent = await createTestAgent()
       const ws = await storedLegacyWorkStream({
         squadId: testSquad.id,
         title: `${testPrefix} approve note checkpoint`,
-        assigneeAgentId: agent.id,
+        ownerAgentId: agent.id,
       })
       const { wait } = await ws.handoffForReview({ message: 'checkpoint', completesOnApproval: false })
 
@@ -1621,6 +1534,7 @@ describe('WorkStream entity', () => {
 
       const notices = await inboxContents(ws.id, 'reviewed', agent.id)
       expect(notices).toHaveLength(1)
+      expect(notices[0]).toContain('checkpoint was approved')
       expect(notices[0]).toContain('direction confirmed')
     })
 
@@ -1755,7 +1669,7 @@ describe('WorkStream entity', () => {
       unsub()
 
       expect(ws.status).toBe('canceled')
-      expect(ws.assigneeAgentId).toBeNull()
+      expect((await ws.toWireJson()).assigneeAgentId).toBeNull()
       // Terminal transitions clear remaining open waits ('cleared').
       expect(await ws.getOpenWaits()).toHaveLength(0)
       expect(events).toEqual([{ workStreamId: ws.id, squadId: ws.squadId, agentIds: [agent.id], actorAgentId: null }])
@@ -1774,7 +1688,7 @@ describe('WorkStream entity', () => {
       await ws.cancel()
 
       await expect(ws.update({ status: 'active' })).rejects.toThrow(/canceled work stream/i)
-      await expect(ws.update({ assigneeAgentId: agent.id })).rejects.toThrow(/canceled work stream/i)
+      await expect(ws.update({ assigneeAgentId: agent.id })).rejects.toThrow('assignee is read-only')
     })
 
     it('terminal cleanup stops the execution before the secondary stop scan', async () => {
@@ -3249,7 +3163,7 @@ describe('WorkStream entity', () => {
       expect(await countWorkStreamInbox(ws.id, 'created', manager!.id)).toBe(0)
     })
 
-    it('does not double-notify when owner is a non-manager assignee', async () => {
+    it('historic assignment does not suppress the new-stream owner notice', async () => {
       const creator = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquad.id })
       createdAgentIds.push(creator.id)
       const worker = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquad.id })
@@ -3263,8 +3177,7 @@ describe('WorkStream entity', () => {
       })
       const { notifyWorkStreamOwnerOfNewStream } = await import('../services/squad/work-stream-notifications')
       await notifyWorkStreamOwnerOfNewStream(ws)
-      // The assignee notification already reached the worker; skip the owner-on-creation notice.
-      expect(await countWorkStreamInbox(ws.id, 'created', worker.id)).toBe(0)
+      expect(await countWorkStreamInbox(ws.id, 'created', worker.id)).toBe(1)
     })
 
     it('notifies when owner=assignee=manager (manager assignees skip the assignee notice)', async () => {
@@ -3281,60 +3194,6 @@ describe('WorkStream entity', () => {
       const { notifyWorkStreamOwnerOfNewStream } = await import('../services/squad/work-stream-notifications')
       await notifyWorkStreamOwnerOfNewStream(ws)
       expect(await countWorkStreamInbox(ws.id, 'created', manager!.id)).toBe(1)
-    })
-  })
-
-  describe('continuation cycle', () => {
-    async function readContinuation(workStreamId: string) {
-      const [row] = await db
-        .select()
-        .from(workStreamContinuations)
-        .where(eq(workStreamContinuations.workStreamId, workStreamId))
-      return row
-    }
-
-    it('resets assignment generations and invalidates status transitions', async () => {
-      const first = await createTestAgent()
-      const second = await createTestAgent()
-      const ws = await storedLegacyWorkStream({ squadId: testSquad.id, title: 'Continuation lifecycle' })
-
-      await ws.update({ status: 'active', assigneeAgentId: first.id })
-      expect((await readContinuation(ws.id)).generation).toBe(1)
-
-      await ws.update({ assigneeAgentId: first.id, handoffMessage: 'Try again' })
-      let cycle = await readContinuation(ws.id)
-      expect(cycle.generation).toBe(2)
-      await db
-        .update(workStreamContinuations)
-        .set({ status: 'pending', claimedAt: new Date(), normalAttemptCount: 1, transportAttemptCount: 2 })
-        .where(eq(workStreamContinuations.workStreamId, ws.id))
-
-      // Parking (leaving 'active') invalidates the in-flight cycle.
-      await ws.update({ status: 'queued' })
-      cycle = await readContinuation(ws.id)
-      expect(cycle.status).toBe('idle')
-      expect(cycle.claimedAt).toBeNull()
-
-      // Re-activation resets with a fresh generation + retry budget.
-      await ws.update({ status: 'active' })
-      cycle = await readContinuation(ws.id)
-      expect(cycle.generation).toBe(3)
-      expect(cycle.normalAttemptCount).toBe(0)
-      expect(cycle.transportAttemptCount).toBe(0)
-
-      await ws.update({ assigneeAgentId: second.id })
-      cycle = await readContinuation(ws.id)
-      expect(cycle.generation).toBe(4)
-      expect(cycle.assigneeAgentId).toBe(second.id)
-
-      // Leaving 'active' (parking) INVALIDATES the in-flight cycle without
-      // bumping the generation, so a continuation already in flight is
-      // dropped rather than re-armed under a new generation. Pin that.
-      await ws.update({ status: 'queued', assigneeAgentId: null })
-      cycle = await readContinuation(ws.id)
-      expect(cycle.generation).toBe(4)
-      expect(cycle.status).toBe('idle')
-      expect(cycle.claimedAt).toBeNull()
     })
   })
 

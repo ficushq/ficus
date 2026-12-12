@@ -232,44 +232,12 @@ export async function notifyWorkStreamPersistentIdle(
   return persisted
 }
 
-// State the work stream OWNER (the agent to hand back to / report progress to) — resolved from
-// ownerAgentId, falling back to the squad manager. Surfaced on handoff so an assignee knows who
-// owns the stream rather than assuming "the squad manager".
-export async function formatWorkStreamOwner(workStream: WorkStream, recipientAgentId: string): Promise<string | null> {
-  const owner = await resolveWorkStreamRecipient(workStream)
-  if (!owner || owner.id === recipientAgentId) return null
-  const agentType = await owner.getAgentType()
-  const typeName = agentType?.name ?? owner.agentTypeId
-  const displayName = owner.metadata?.name ?? 'Unnamed agent'
-  return `Work stream owner (hand back to / report progress to): ${typeName}: ${displayName} [${owner.id}]`
-}
-
 /** Human-readable attribution of the user who requested this work stream (name + short id), if any. */
 export async function formatRequestingUser(workStream: WorkStream): Promise<string | null> {
   if (!workStream.requestingUserId) return null
   const user = await User.findById(workStream.requestingUserId).catch(() => null)
   const name = user?.displayName || user?.email || 'a user'
   return `Requested by: ${name} [${workStream.requestingUserId.slice(0, 8)}]`
-}
-
-export async function formatOtherWorkStreamAgents(
-  workStream: WorkStream,
-  recipientAgentId: string
-): Promise<string | null> {
-  const otherAgentIds = (workStream.agentIds ?? []).filter((agentId) => agentId !== recipientAgentId)
-  if (otherAgentIds.length === 0) return null
-
-  const lines: string[] = []
-  for (const agentId of otherAgentIds) {
-    const agent = await Agent.find(agentId)
-    if (!agent) continue
-    const agentType = await agent.getAgentType()
-    const typeName = agentType?.name ?? agent.agentTypeId
-    const displayName = agent.metadata?.name ?? 'Unnamed agent'
-    lines.push(`- ${typeName}: ${displayName} [${agent.id}]`)
-  }
-
-  return lines.length ? ['Other agents assigned to this work stream:', ...lines].join('\n') : null
 }
 
 function getWorkStreamNextSteps(workStream: WorkStream): string | undefined {
@@ -480,56 +448,6 @@ async function notifyWorkStreamOwnerAgent(
     })
   } catch (error) {
     log.error(`Failed to notify work stream owner of ${event}:`, error)
-  }
-}
-
-export async function notifyWorkStreamAssigned(
-  workStreamOrInput: WorkStream | { workStreamId: string; squadId: string; agentId: string },
-  agentId?: string,
-  actorAgentId?: WorkStreamActorAgentId
-): Promise<void> {
-  try {
-    const workStream =
-      'workStreamId' in workStreamOrInput
-        ? await import('../../entities/WorkStream').then(({ WorkStream }) =>
-            WorkStream.find(workStreamOrInput.workStreamId)
-          )
-        : workStreamOrInput
-    const targetAgentId = agentId ?? ('agentId' in workStreamOrInput ? workStreamOrInput.agentId : undefined)
-    if (!workStream || !targetAgentId) return
-
-    const assignee = await Agent.find(targetAgentId)
-    if (!assignee) return
-    // An agent that assigned the stream to itself already knows it owns the work.
-    if (isSelfNotification(assignee.id, actorAgentId)) return
-    const squad = await Squad.find(workStream.squadId)
-    if (squad?.managerAgentId === assignee.id) return
-    const ownerContext = await formatWorkStreamOwner(workStream, assignee.id)
-    const otherAgentsContext = await formatOtherWorkStreamAgents(workStream, assignee.id)
-    const parts = [
-      ...(ownerContext ? [ownerContext] : []),
-      ...(workStream.handoffMessage ? [`Handoff message: ${workStream.handoffMessage}`] : []),
-      ...(otherAgentsContext ? [otherAgentsContext] : []),
-      `Query the work stream with \`ficus workstream get ${workStreamRef(workStream)}\` to see the full details.`,
-    ]
-    await sendDeduped({
-      recipientType: 'agent',
-      recipientId: assignee.id,
-      senderType: 'system',
-      wakeEligible: true,
-      subject: `Work stream handed off to you: ${workStreamTitle(workStream)}`,
-      content: parts.join('\n\n'),
-      metadata: {
-        workStreamNumber: workStream.number,
-        workStreamId: workStream.id,
-        squadId: workStream.squadId,
-        event: 'assigned',
-        transitionAt: transitionAt(workStream),
-        handoffMessage: workStream.handoffMessage ?? null,
-      },
-    })
-  } catch (error) {
-    log.error('Failed to notify work stream assignee:', error)
   }
 }
 
@@ -798,7 +716,7 @@ export async function notifyWorkStreamResponded(
   // For review waits: whether this was an approval (a checkpoint gate approving
   // without completing) or a send-back. Wording must not tell an approved
   // assignee their work "needs further work".
-  _reviewResolution: 'approved' | 'sent_back' = 'sent_back',
+  reviewResolution: 'approved' | 'sent_back' = 'sent_back',
   actorAgentId?: WorkStreamActorAgentId
 ): Promise<void> {
   try {
@@ -816,7 +734,9 @@ export async function notifyWorkStreamResponded(
       event,
       isUnblocked
         ? `Work stream "${workStreamTitle(workStream)}" was unblocked with this response:\n\n${responseText}`
-        : `Work stream "${workStreamTitle(workStream)}" received review feedback:\n\n${responseText}`,
+        : reviewResolution === 'approved'
+          ? `Work stream "${workStreamTitle(workStream)}" checkpoint was approved:\n\n${responseText}`
+          : `Work stream "${workStreamTitle(workStream)}" received review feedback:\n\n${responseText}`,
       undefined,
       actorAgentId
     )
