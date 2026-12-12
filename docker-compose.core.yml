@@ -15,7 +15,9 @@
 # listener on the private container network only; never publish port 3003.
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
     environment:
       POSTGRES_USER: ficus
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ficus}

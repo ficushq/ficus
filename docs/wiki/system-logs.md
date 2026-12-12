@@ -16,6 +16,12 @@ There is no auto-detection beyond the pm2 fallback: a systemd install shows "una
 
 Use `docker compose -f docker-compose.core.yml up -d` for the Compose deployment. It supports one deterministic API and worker container; use the file provider where Docker socket access is not acceptable.
 
+The database image builds pgvector for PostgreSQL 16 Alpine. First boot builds
+the image and Core creates the extension through its normal migration. An
+existing PostgreSQL 16 Alpine install keeps its `postgres-data` volume and data
+when Compose replaces the database container; no major or distribution change
+is involved. Do not delete the existing volume to add the extension.
+
 The current Compose file names those containers `ficus-api` and `ficus-worker`.
 If an existing Compose project still runs `tau-api` and `tau-worker`, stop and
 remove only that project's old API and worker containers before starting the
