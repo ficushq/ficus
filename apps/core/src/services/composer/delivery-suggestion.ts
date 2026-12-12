@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, lte, or, sql } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm'
 import type { DecisionAnswer, DecisionQuestions, DeliverySuggestion } from '@ficus/shared'
 import { db, executions, messages, workStreams } from '../../db'
 import type { DecideOptions, DecisionOutcome } from '../decisions/service'
@@ -175,19 +175,13 @@ export async function buildComposerDeliveryState(
           )
           .orderBy(desc(messages.createdAt))
           .limit(1),
-    db
-      .select({ title: workStreams.title })
-      .from(workStreams)
-      .where(
-        execution.flowContext?.workStreamId
-          ? eq(workStreams.id, execution.flowContext.workStreamId)
-          : and(
-              inArray(workStreams.status, ['active', 'queued']),
-              or(eq(workStreams.assigneeAgentId, agentId), sql`${agentId}::uuid = ANY(${workStreams.agentIds})`)
-            )
-      )
-      .orderBy(desc(workStreams.updatedAt))
-      .limit(1),
+    execution.flowContext?.workStreamId
+      ? db
+          .select({ title: workStreams.title })
+          .from(workStreams)
+          .where(eq(workStreams.id, execution.flowContext.workStreamId))
+          .limit(1)
+      : Promise.resolve([]),
     // Newest steps first (idx_messages_agent_execution). Only the text's tail and each tool call's
     // name and argument head leave the database, never tool results.
     db
