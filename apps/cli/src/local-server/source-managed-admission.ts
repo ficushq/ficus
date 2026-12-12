@@ -29,6 +29,34 @@ export function managedAdmissionController(
   roles: Roles,
   query: (sql: string) => Promise<string>
 ): SourceAdmissionController {
+  return admissionController(target, roles, query)
+}
+
+/** Forward keeps the established runtime login. The new migrator exits after durable commit. */
+export function managedForwardAdmissionController(
+  target: Target,
+  roles: Roles,
+  retiredRoles: string[],
+  query: (sql: string) => Promise<string>
+) {
+  if (
+    !retiredRoles.includes('postgres') ||
+    !retiredRoles.includes(roles.owner) ||
+    retiredRoles.includes(roles.migrator) ||
+    retiredRoles.includes(roles.runtime) ||
+    retiredRoles.some((role) => !/^[a-z_][a-z0-9_]{0,62}$/.test(role))
+  )
+    throw new Error('Invalid managed source forward retired role roster')
+  const admission = admissionController(target, roles, query, [...new Set(retiredRoles)])
+  return { closeAndDrain: admission.closeAndDrain, retireAndReopen: admission.reopen }
+}
+
+function admissionController(
+  target: Target,
+  roles: Roles,
+  query: (sql: string) => Promise<string>,
+  forward?: string[]
+): SourceAdmissionController {
   const { database, oid, systemIdentifier } = target
   if (
     !/^[a-z_][a-z0-9_]{0,62}$/.test(database) ||
@@ -61,16 +89,24 @@ export function managedAdmissionController(
   const otherClients = (reservation: SourceContractReservation) =>
     `datid = ${oid} AND pid <> ${reservation.pid} AND backend_type IN ('client backend', 'walsender')`
 
-  function verify(reservation: SourceContractReservation, open: boolean) {
-    const backend = exactBackend(reservation)
-    return `DO $ficus_admission$ BEGIN
-      IF current_database() <> 'postgres' OR NOT EXISTS
+  const unexpectedTarget = (open: boolean) => `current_database() <> 'postgres' OR NOT EXISTS
         (SELECT 1 FROM pg_control_system() WHERE system_identifier::text = '${systemIdentifier}')
         OR NOT EXISTS (SELECT 1 FROM pg_database WHERE oid = ${oid} AND datname = '${database}'
           AND pg_get_userbyid(datdba) = '${roles.owner}' AND datallowconn = ${open})
+        OR EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = '${database}')`
+  const oldRosterChanged = forward
+    ? `OR (SELECT count(*) FROM pg_roles WHERE NOT rolcanlogin AND rolname IN (${forward.map((role) => `'${role}'`).join(', ')})) <> ${forward.length}
+        OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roles.runtime}'
+          AND rolcanlogin AND has_database_privilege(oid, '${database}', 'CONNECT'))`
+    : ''
+
+  function verify(reservation: SourceContractReservation, open: boolean) {
+    const backend = exactBackend(reservation)
+    return `DO $ficus_admission$ BEGIN
+      IF ${unexpectedTarget(open)}
+        ${oldRosterChanged}
         OR NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${backend})
         OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roles.migrator}' AND rolcanlogin)
-        OR EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = '${database}')
         OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roles.owner}' AND rolcanlogin)
       THEN RAISE EXCEPTION 'The managed source reservation changed'; END IF;
       ${
@@ -85,16 +121,44 @@ export function managedAdmissionController(
     END $ficus_admission$;`
   }
 
+  function verifyForwardRetirement(retired: boolean) {
+    return `DO $ficus_forward$ BEGIN
+      IF ${unexpectedTarget(false)}
+        ${oldRosterChanged}
+        OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${roles.migrator}' AND ${retired ? 'NOT rolcanlogin' : 'rolcanlogin'}
+          AND rolconnlimit = 1 AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls))
+        OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid = ${oid} AND backend_type IN ('client backend', 'walsender')
+          ${retired ? '' : `AND usename IS DISTINCT FROM '${roles.migrator}'`})
+        OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = '${roles.migrator}' AND datid IS DISTINCT FROM ${oid})
+      THEN RAISE EXCEPTION 'The managed source forward retirement is not verified'; END IF;
+    END $ficus_forward$;`
+  }
+
   return {
     async closeAndDrain(reservation) {
       await query(`BEGIN; ${verify(reservation, true)}
         ALTER DATABASE "${database}" ALLOW_CONNECTIONS false;
-        ALTER ROLE postgres NOLOGIN PASSWORD NULL;
+        ${forward ? '' : 'ALTER ROLE postgres NOLOGIN PASSWORD NULL;'}
         COMMIT;`)
       await query(`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE ${otherClients(reservation)}`)
       await query(verify(reservation, false))
     },
     async reopen(reservation) {
+      if (forward) {
+        exactBackend(reservation)
+        // The durable committed record was checked by the protocol driver. The
+        // forward child can already have disconnected, unlike first activation.
+        await query(`BEGIN; ${verifyForwardRetirement(false)}
+          ALTER ROLE "${roles.migrator}" NOLOGIN PASSWORD NULL;
+          COMMIT;`)
+        await query(
+          `SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datid = ${oid} AND usename = '${roles.migrator}'`
+        )
+        await query(`BEGIN; ${verifyForwardRetirement(true)}
+          ALTER DATABASE "${database}" ALLOW_CONNECTIONS true;
+          COMMIT;`)
+        return
+      }
       // The source protocol driver calls this only on the shared migrator's
       // exact committed phase; the maintenance socket rechecks the live PID.
       await query(`BEGIN; ${verify(reservation, false)}

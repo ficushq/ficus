@@ -1,5 +1,9 @@
 import { describe, expect, test } from 'bun:test'
-import { managedAdmissionController, sourceScramVerifier } from './source-managed-admission'
+import {
+  managedAdmissionController,
+  managedForwardAdmissionController,
+  sourceScramVerifier,
+} from './source-managed-admission'
 
 const identity = { database: 'ficus', oid: 42, systemIdentifier: '7718239576926081072' }
 const roles = { owner: 'ficus_owner_1946', migrator: 'ficus_migrator_1946', runtime: 'ficus_runtime_1946' }
@@ -44,6 +48,44 @@ describe('managed PostgreSQL source admission', () => {
     await expect(admission.closeAndDrain({ ...reservation, login: 'other' })).rejects.toThrow('reservation is invalid')
     await expect(admission.reopen({ ...reservation, startedAt: 'now' })).rejects.toThrow('reservation is invalid')
     expect(statements).toEqual([])
+  })
+
+  test('forward closes for the live reservation, then retires and drains the new login without touching the serving credential', async () => {
+    const statements: string[] = []
+    const admission = managedForwardAdmissionController(
+      identity,
+      roles,
+      ['postgres', roles.owner, 'earlier_migrator'],
+      async (sql) => {
+        statements.push(sql)
+        return ''
+      }
+    )
+    await admission.closeAndDrain(reservation)
+    expect(statements[0]).toContain('ALTER DATABASE "ficus" ALLOW_CONNECTIONS false')
+    expect(statements[0]).toContain(`application_name = 'ficus-schema-contract:${reservation.nonce}'`)
+    expect(statements[0]).not.toContain('ALTER ROLE')
+    await admission.retireAndReopen(reservation)
+    expect(statements[3]).toContain('datallowconn = false')
+    expect(statements[3]).toContain('earlier_migrator')
+    expect(statements[3]).toContain('ALTER ROLE "ficus_migrator_1946" NOLOGIN PASSWORD NULL')
+    expect(statements[3]).not.toContain('ALLOW_CONNECTIONS true')
+    expect(statements[4]).toContain("datid = 42 AND usename = 'ficus_migrator_1946'")
+    expect(statements[5]).toContain('NOT rolcanlogin')
+    expect(statements[5]).toContain('ALTER DATABASE "ficus" ALLOW_CONNECTIONS true')
+    expect(statements.join('\n')).not.toContain('ALTER ROLE "ficus_runtime_1946"')
+  })
+
+  test('forward does not publish open admission if retiring the scoped login fails', async () => {
+    const statements: string[] = []
+    const admission = managedForwardAdmissionController(identity, roles, ['postgres', roles.owner], async (sql) => {
+      statements.push(sql)
+      if (sql.includes('ALTER ROLE')) throw new Error('fixture retirement refusal')
+      return ''
+    })
+    await expect(admission.retireAndReopen(reservation)).rejects.toThrow('fixture retirement refusal')
+    expect(statements).toHaveLength(1)
+    expect(statements[0]).not.toContain('ALLOW_CONNECTIONS true')
   })
 
   test('uses salted SCRAM verifiers rather than putting serving passwords in control SQL', () => {
