@@ -88,6 +88,17 @@ test('guarded contraction snapshots a populated database before removing either 
         database: { name: dbName, oid: Number(backend!.oid) },
         backend: { pid: backend!.pid, startedAt: backend!.started, nonce, login: migrator },
       }
+      await expect(
+        applyMigrations(connection, { ...candidate, sql: candidate.sql.slice(1) }, { schemaContract })
+      ).rejects.toThrow('requires the guarded assignment import')
+      await expect(
+        applyMigrations(
+          connection,
+          { ...candidate, sql: [candidate.sql[0]!, `${candidate.sql[1]!} /* work_stream_continuations */`] },
+          { schemaContract }
+        )
+      ).rejects.toThrow('same migration with both legacy schema removals')
+      expect(await watchdogMode()).toBe('legacy')
       await expect(applyMigrations(connection, candidate, { schemaContract })).rejects.toThrow(
         'assigned legacy streams require an explicit workflow decision'
       )

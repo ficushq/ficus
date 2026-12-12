@@ -13,6 +13,19 @@ test('only a candidate carrying an assignment schema contraction advertises the 
     await writeFile(join(folder, '0100_expansion.sql'), 'CREATE TABLE "workflow_continuations" (id uuid);')
     expect((await buildManifest(opts)).schemaContract).toBeUndefined()
     await writeFile(join(folder, '0101_contract.sql'), 'ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id";')
+    await expect(buildManifest(opts)).rejects.toThrow('requires the guarded assignment import')
+    await writeFile(
+      join(folder, '0101_contract.sql'),
+      `SELECT 1 AS "ficus_work_stream_assignment_contract_v1";
+      ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id";`
+    )
+    await expect(buildManifest(opts)).rejects.toThrow('both legacy schema removals')
+    await writeFile(
+      join(folder, '0101_contract.sql'),
+      `SELECT 1 AS "ficus_work_stream_assignment_contract_v1";
+      ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id";
+      DROP TABLE "work_stream_continuations";`
+    )
     expect((await buildManifest(opts)).schemaContract).toBe('work-stream-assignees-v1')
   } finally {
     await rm(rootDir, { recursive: true, force: true })

@@ -2423,9 +2423,18 @@ restore_guarded_target() ( # DUMP DIRECT_MIGRATOR_DSN TARGET_NAME TARGET_OID OWN
   [[ ${password} =~ ${password_pattern} && ${password} != *%00* ]] || die 'restore: guarded migrator password encoding is invalid'
   password=$(printf '%bx' "${password//%/\\x}")
   umask 077
-  local staged
+  local staged toc needs_vector=0
   staged=$(mktemp "${dump}.restore.XXXXXX") || die 'restore: could not create guarded SQL staging file'
-  trap 'rm -f -- "${staged}"' EXIT
+  toc=${staged}.toc
+  trap 'rm -f -- "${staged}" "${toc}" "${toc}.all"' EXIT
+  pg_restore --list "${dump}" >"${toc}.all" || die 'restore: could not read the guarded archive catalog'
+  local vector_entry='^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+EXTENSION[[:space:]]+-[[:space:]]+vector[[:space:]]*$'
+  local vector_comment='^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+EXTENSION[[:space:]]+vector[[:space:]]*$'
+  if grep -Eq "${vector_entry}" "${toc}.all"; then needs_vector=1; fi
+  # Provider provisioning owns this extension. Restore application objects
+  # and data without creating or altering the preinstalled provider extension.
+  awk -v extension="${vector_entry}" -v comment="${vector_comment}" '$0 !~ extension && $0 !~ comment' "${toc}.all" >"${toc}" ||
+    die 'restore: could not prepare the guarded archive catalog'
   cat >"${staged}" <<'SQL'
 SELECT pg_advisory_xact_lock(42);
 SELECT EXISTS (
@@ -2441,18 +2450,21 @@ SELECT EXISTS (
   WHERE n.nspname !~ '^(pg_|information_schema$)' AND NOT EXISTS (
     SELECT 1 FROM pg_depend p WHERE p.classid = 'pg_class'::regclass AND p.objid = c.oid AND p.deptype = 'e'
   )
-) AS ficus_empty_target \gset
+) AND (NOT :'needs_vector'::boolean OR EXISTS (
+  SELECT 1 FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace
+  WHERE x.extname = 'vector' AND n.nspname = 'public'
+)) AS ficus_empty_target \gset
 \if :ficus_empty_target
   SET LOCAL ROLE :"owner_role";
 \else
-  \warn 'restore: refusing a non-empty or mismatched guarded database'
+  \warn 'restore: refusing a non-empty or mismatched guarded database or missing provider extension'
   SELECT 1/0;
 \endif
 SQL
-  pg_restore --no-owner --no-privileges --file=- "${dump}" >>"${staged}" || die 'restore: could not prepare the guarded archive'
+  pg_restore --no-owner --no-privileges --use-list="${toc}" --file=- "${dump}" >>"${staged}" || die 'restore: could not prepare the guarded archive'
   if [[ ${strip} == 1 ]]; then printf '\nDELETE FROM public.user_credentials;\n' >>"${staged}"; fi
   PGPASSWORD=${password%x} psql -Xwq --single-transaction --set ON_ERROR_STOP=1 --dbname="${endpoint}" \
-    --set "target_name=${name}" --set "target_oid=${oid}" --set "owner_role=${owner}" --file="${staged}" >/dev/null ||
+    --set "target_name=${name}" --set "target_oid=${oid}" --set "owner_role=${owner}" --set "needs_vector=${needs_vector}" --file="${staged}" >/dev/null ||
     die 'restore: guarded import refused; no target changes were committed'
 )
 

@@ -5,8 +5,6 @@ import { backfillWorkflowContinuationLedger } from './work-stream-continuation-m
 import { backfillWorkStreamRecovery } from './work-stream-recovery-migration'
 import { backfillLegacyWorkStreamSchedules } from './work-stream-schedule-migration'
 
-export const WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER = 'ficus_work_stream_assignment_contract_v1'
-
 /** All imports share the fenced DDL transaction. Nothing here sends a wake. */
 export async function backfillWorkStreamAssignmentContract(connection: postgres.ReservedSql): Promise<void> {
   await backfillWorkStreamCompatibilityAttribution(connection)

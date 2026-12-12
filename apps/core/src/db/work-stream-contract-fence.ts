@@ -1,6 +1,7 @@
 import type postgres from 'postgres'
 
 export const WORK_STREAM_SCHEMA_CONTRACT = 'work-stream-assignees-v1'
+export const WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER = 'ficus_work_stream_assignment_contract_v1'
 
 /** The updater reads these identities from the old and new release bindings, never from a confirmation flag. */
 export interface WorkStreamSchemaFence {
@@ -17,13 +18,40 @@ export interface WorkStreamSchemaContract extends WorkStreamSchemaFence {
   backend: { pid: number; login: string; nonce: string; startedAt: string }
 }
 
-export function dropsWorkStreamAssignment(sql: string): boolean {
-  return (
-    /\bALTER\s+TABLE\s+(?:"?public"?\s*\.\s*)?"?(?:work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/i.test(
-      sql
-    ) ||
-    /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i.test(sql)
+function droppedWorkStreamAssignmentStores(statement: string): Array<'work_streams' | 'work_stream_continuations'> {
+  const stores = new Set<'work_streams' | 'work_stream_continuations'>()
+  const alters =
+    /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/gi
+  for (const match of statement.matchAll(alters))
+    stores.add(match[1]!.toLowerCase() === 'work_streams' ? 'work_streams' : 'work_stream_continuations')
+  if (
+    /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i.test(
+      statement
+    )
   )
+    stores.add('work_stream_continuations')
+  return [...stores]
+}
+
+/** Validate the whole guarded import at both artifact build and migration time. */
+export function workStreamAssignmentContractMigrations<T>(
+  migrations: readonly T[],
+  statementsOf: (migration: T) => readonly string[]
+): Set<T> {
+  const contracts = new Set<T>()
+  for (const migration of migrations) {
+    const statements = statementsOf(migration)
+    const marked = statements.some((statement) => statement.includes(`AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`))
+    const drops = new Set(statements.flatMap(droppedWorkStreamAssignmentStores))
+    if (drops.size && !marked)
+      throw new Error('Retiring a work stream assignment store requires the guarded assignment import')
+    if (!marked) continue
+    if (!drops.has('work_streams') || !drops.has('work_stream_continuations'))
+      throw new Error('The assignment import must share the same migration with both legacy schema removals')
+    contracts.add(migration)
+  }
+  if (contracts.size > 1) throw new Error('The work stream assignment import must run in exactly one migration')
+  return contracts
 }
 
 /**

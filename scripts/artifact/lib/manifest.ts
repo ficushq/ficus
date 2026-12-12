@@ -1,5 +1,5 @@
 import {
-  dropsWorkStreamAssignment,
+  workStreamAssignmentContractMigrations,
   WORK_STREAM_SCHEMA_CONTRACT,
 } from '../../../apps/core/src/db/work-stream-contract-fence'
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
@@ -117,13 +117,12 @@ export async function buildManifest(opts: {
 }): Promise<CoreArtifactManifest> {
   const walked = await computeFilesMap(opts.rootDir)
   const files = Object.fromEntries(Object.entries(walked).sort(([a], [b]) => (a < b ? -1 : 1)))
-  let schemaContract: CoreArtifactManifest['schemaContract']
-  for (const path of Object.keys(files).filter((path) => /^apps\/core\/drizzle\/[^/]+\.sql$/.test(path))) {
-    if (dropsWorkStreamAssignment(await readFile(join(opts.rootDir, path), 'utf8'))) {
-      schemaContract = WORK_STREAM_SCHEMA_CONTRACT
-      break
-    }
-  }
+  const migrations: string[][] = []
+  for (const path of Object.keys(files).filter((path) => /^apps\/core\/drizzle\/[^/]+\.sql$/.test(path)))
+    migrations.push((await readFile(join(opts.rootDir, path), 'utf8')).split('--> statement-breakpoint'))
+  const schemaContract = workStreamAssignmentContractMigrations(migrations, (statements) => statements).size
+    ? WORK_STREAM_SCHEMA_CONTRACT
+    : undefined
   return {
     schema: 1,
     commit: opts.commit,

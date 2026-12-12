@@ -309,7 +309,13 @@ same backend identity and the controller proves that old and proxy lookup
 backends have drained from the target. A setting named `DATABASE_DIRECT_URL` is
 not proof of either fact. The updater must fail closed on any path that cannot
 prove the fence. Fresh marked artifacts require enrollment by a provisioner
-that can establish the same identities and fence on the new database.
+that can establish the same identities and fence on the new database. PostgreSQL
+must already have `vector` installed in `public` on the fresh target, including when the
+host is enrolling from a backup. Installing the extension belongs to the
+provider or provisioning administrator, not the runtime or migration login.
+A guarded restore accepts a new target with provider extensions but refuses
+one containing application objects; it imports the archive without the old
+owners or grants. An import error rolls the database transaction back.
 
 On a guarded Linux artifact host, the persistent phase record is
 `/etc/ficus/core-schema-contract.json`. It carries release and backend identity,

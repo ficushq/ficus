@@ -1,6 +1,6 @@
 import '../test-utils/require-test-db'
 import { expect, test } from 'bun:test'
-import type { MigrationMeta } from 'drizzle-orm/migrator'
+import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,8 @@ import {
 import { runWorkStreamContractMigration } from './work-stream-contract-session'
 import { applyMigrations } from './migrator'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
+import { MONOREPO_ROOT } from '../lib/paths'
+import { WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER } from './work-stream-contract-fence'
 
 const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 18)
 const database = `schema_contract_${suffix}`
@@ -39,20 +41,22 @@ const connectOnce = (dsn: string) =>
     timeout: 5_000,
   })
 
+const beforeContract = readMigrationFiles({ migrationsFolder: join(MONOREPO_ROOT, 'apps/core/drizzle') })
 const sql = [
   'ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id"',
   'ALTER TABLE "work_stream_continuations" DROP COLUMN "assignee_agent_id"',
 ]
 const contract = (statements = sql): MigrationMeta => ({
-  folderMillis: 1,
+  folderMillis: beforeContract.at(-1)!.folderMillis + 1,
   hash: 'contract-fixture',
   bps: true,
-  sql: statements,
+  sql: [`SELECT 1 AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`, ...statements],
 })
 
 test('the contract rejects an online target and existing old sessions, then survives interruption and excludes old reconnects', async () => {
   const password = `${crypto.randomUUID()}@backup`
   const admin = createPostgresConnection(url('postgres'), { max: 1, connect_timeout: 2, onnotice: () => {} })
+  const setup = createPostgresConnection(url(database), { max: 1, onnotice: () => {} })
   const target = createPostgresConnection(url(database, ddlRole, password), {
     max: 1,
     connect_timeout: 2,
@@ -80,12 +84,14 @@ test('the contract rejects an online target and existing old sessions, then surv
     await admin.unsafe(`CREATE ROLE "${ddlRole}" LOGIN PASSWORD '${password}'`)
     await admin.unsafe(`GRANT "${oldRole}" TO "${ddlRole}", "${newRole}"`)
     await admin.unsafe(`CREATE DATABASE "${database}" OWNER "${oldRole}" TEMPLATE template0`)
+    await setup`CREATE EXTENSION IF NOT EXISTS vector`
+    await setup.end({ timeout: 1 })
     const connection = await target.reserve()
     await connection.unsafe(`SET ROLE "${oldRole}"`)
     try {
-      await old.unsafe(
-        'CREATE TABLE work_streams (id uuid, assignee_agent_id uuid); CREATE TABLE work_stream_continuations (id uuid, assignee_agent_id uuid)'
-      )
+      await applyMigrations(connection, beforeContract)
+      // Open the old session before retiring its login so draining is required.
+      await old`SELECT assignee_agent_id FROM work_streams`
       await connection`RESET ROLE`
       const nonce = crypto.randomUUID()
       await connection`SELECT set_config('application_name', ${`ficus-schema-contract:${nonce}`}, false)`
@@ -136,7 +142,9 @@ test('the contract rejects an online target and existing old sessions, then surv
         'division by zero'
       )
       expect((await columns())[0]?.count).toBe(2)
-      expect(await connection`SELECT * FROM drizzle.__drizzle_migrations`).toHaveLength(0)
+      expect(await connection`SELECT * FROM drizzle.__drizzle_migrations WHERE hash = 'contract-fixture'`).toHaveLength(
+        0
+      )
       expect((await admin`SELECT datallowconn FROM pg_database WHERE datname = ${database}`)[0]?.datallowconn).toBe(
         false
       )
@@ -210,7 +218,9 @@ test('the contract rejects an online target and existing old sessions, then surv
       }
       expect((await columns())[0]?.count).toBe(0)
       await applyMigrations(connection, contract())
-      expect(await connection`SELECT * FROM drizzle.__drizzle_migrations`).toHaveLength(1)
+      expect(await connection`SELECT * FROM drizzle.__drizzle_migrations WHERE hash = 'contract-fixture'`).toHaveLength(
+        1
+      )
     } finally {
       connection.release()
     }
@@ -228,6 +238,13 @@ test('the contract rejects an online target and existing old sessions, then surv
       `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`
     )
     await admin.unsafe(`CREATE DATABASE "${guardedRecoveryDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
+    // Provisioning, not Core's scoped migrator, installs provider extensions.
+    const extensionSetup = createPostgresConnection(url(guardedRecoveryDatabase), { max: 1, onnotice: () => {} })
+    try {
+      await extensionSetup`CREATE EXTENSION vector`
+    } finally {
+      await extensionSetup.end({ timeout: 1 })
+    }
     const [recoveryIdentity] = await admin<
       { oid: string }[]
     >`SELECT oid::text AS oid FROM pg_database WHERE datname = ${guardedRecoveryDatabase}`
@@ -243,7 +260,7 @@ test('the contract rejects an online target and existing old sessions, then surv
       },
       stdout: 'pipe',
       stderr: 'pipe',
-      timeout: 20_000,
+      timeout: 60_000,
     })
     if (backups.exitCode !== 0)
       throw new Error(`The disposable backup round-trip failed.\n${backups.stderr.toString()}`)
@@ -251,6 +268,7 @@ test('the contract rejects an online target and existing old sessions, then surv
   } finally {
     await old.end({ timeout: 1 })
     await replacement.end({ timeout: 1 })
+    await setup.end({ timeout: 1 })
     await target.end({ timeout: 1 })
     await admin.unsafe(`DROP DATABASE IF EXISTS "${guardedRecoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${recoveryLogin}"`)
@@ -261,4 +279,4 @@ test('the contract rejects an online target and existing old sessions, then surv
     await admin.unsafe(`DROP ROLE IF EXISTS "${ddlRole}"`)
     await admin.end({ timeout: 1 })
   }
-}, 30_000)
+}, 90_000)
