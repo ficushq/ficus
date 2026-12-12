@@ -360,7 +360,7 @@ test.each(['queued', 'running', 'stopping'] as const)(
         deliveredAt: new Date(),
       })
       .returning()
-    const opener = prepareInboxDelivery([receipt!], 'steer', 'steer')
+    const opener = prepareInboxDelivery([new InboxMessage(receipt!)], 'steer', 'steer')
     await (await Agent.mustFind(agentId)).sendMessage(opener.prompt, { metadata: opener.metadata })
     const execution = (await executionRows(agentId)).find((row) => row.status === 'queued')!
     await db.update(executions).set({ status }).where(eq(executions.id, execution.id))

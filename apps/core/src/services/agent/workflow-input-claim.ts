@@ -1,9 +1,11 @@
-import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
+import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import {
+  chatSendReceipts,
   executions,
   inbox,
   messages,
+  workflowContinuations,
   workStreams,
   workStreamFlowRuns,
   workStreamWaits,
@@ -14,6 +16,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { scopedWakeContext, scopedWakeGate } from '../work-streams/scoped-wake'
 import { sameScopedInboxTurn } from '../work-streams/wait-scope'
+import { workflowContinuationKey } from '../workflows/current-routing'
 import { z } from 'zod'
 
 export async function createSetAsideWorkflowInput(tx: DbTx, agentId: string, scope: WorkStreamExecutionContext) {
@@ -51,6 +54,7 @@ function candidates(tx: DbTx, agentId: string, messageId?: string) {
       originalScope: executions.flowContext,
       originalStatus: executions.status,
       receiptId: receipt.id,
+      receiptKey: receipt.idempotencyKey,
       metadata: receipt.metadata,
     })
     .from(messages)
@@ -72,6 +76,36 @@ function candidates(tx: DbTx, agentId: string, messageId?: string) {
 
 type Candidate = Awaited<ReturnType<typeof candidates>>[number]
 
+/** Old Core's `attempt` was a retry ordinal. Only the imported delivery witnesses workflow scope. */
+async function legacyContinuationScope(tx: DbTx, candidate: Candidate, scope: WorkStreamExecutionContext | null) {
+  const { originalId, messageId, receiptKey, metadata } = candidate
+  if (
+    !scope?.scopedAutomaticWake ||
+    !originalId ||
+    !receiptKey ||
+    metadata.clientId !== receiptKey ||
+    typeof metadata.generation !== 'number'
+  )
+    return null
+  const [delivery] = await tx
+    .select({ targetKey: workflowContinuations.targetKey })
+    .from(workflowContinuations)
+    .where(
+      and(
+        eq(workflowContinuations.workStreamId, scope.workStreamId),
+        eq(
+          workflowContinuations.targetKey,
+          workflowContinuationKey({ attemptId: scope.attemptId, version: scope.deliveryVersion })
+        ),
+        eq(workflowContinuations.generation, metadata.generation),
+        eq(workflowContinuations.clientId, receiptKey),
+        eq(workflowContinuations.deliveryExecutionId, originalId),
+        eq(workflowContinuations.deliveryMessageId, messageId)
+      )
+    )
+  return delivery ? scope : null
+}
+
 async function receiptScope(
   tx: DbTx,
   agentId: string,
@@ -81,13 +115,18 @@ async function receiptScope(
   const workStreamId = metadata.workStreamId
   if (typeof workStreamId !== 'string' || !z.uuid().safeParse(workStreamId).success) return null
   const original = candidate.originalScope?.workStreamId === workStreamId ? candidate.originalScope : null
+  if (metadata.source === 'work-stream-continuation' && metadata.attemptId == null)
+    return legacyContinuationScope(tx, candidate, original)
   const deliveryVersion = typeof metadata.deliveryVersion === 'number' ? metadata.deliveryVersion : undefined
   if (metadata.delivery === true && deliveryVersion === undefined) return null
   const [run] = await tx
     .select({ state: workStreamFlowRuns.state, attemptAgents: workStreamFlowRuns.attemptAgents })
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-  const legacyAttempt = run?.state.attempts.find((item) => item.legacyAssignment?.inboxId === candidate.receiptId)
+  const legacyAttempt = run?.state.attempts.find(
+    ({ legacyAssignment }) =>
+      legacyAssignment && 'inboxId' in legacyAssignment && legacyAssignment.inboxId === candidate.receiptId
+  )
   const attemptId = typeof metadata.attemptId === 'number' ? metadata.attemptId : legacyAttempt?.id
   if (attemptId === undefined) return null
   const originalMatches = !!original && original.attemptId === attemptId && original.deliveryVersion === deliveryVersion
@@ -111,6 +150,51 @@ async function receiptScope(
   }
 }
 
+export type WorkflowOpeningDisposition = 'ready' | 'deferred' | 'refused'
+
+/** A prior claim may have recorded the refusal and died before settling the execution. */
+async function hasRefusedOpening(tx: DbTx, agentId: string, executionId: string) {
+  const [row] = await tx
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(eq(messages.agentId, agentId), sql`${messages.metadata}->>'workflowRefusedExecutionId' = ${executionId}`)
+    )
+    .limit(1)
+  return !!row
+}
+
+async function isExecutionOpening(tx: DbTx, agentId: string, executionId: string, messageId: string) {
+  const [proof] = await tx
+    .select({ clientId: chatSendReceipts.clientId })
+    .from(chatSendReceipts)
+    .where(
+      and(
+        eq(chatSendReceipts.agentId, agentId),
+        eq(chatSendReceipts.executionId, executionId),
+        eq(chatSendReceipts.messageId, messageId),
+        eq(chatSendReceipts.state, 'accepted'),
+        eq(chatSendReceipts.disposition, 'turn')
+      )
+    )
+    .limit(1)
+  if (proof) return true
+  const [first] = await tx
+    .select({ id: messages.id })
+    .from(messages)
+    .where(
+      and(eq(messages.agentId, agentId), eq(messages.activityExecutionId, executionId), eq(messages.role, 'human'))
+    )
+    .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder), asc(messages.id))
+    .limit(1)
+  return first?.id === messageId
+}
+
+function receiptStreamId(metadata: Record<string, unknown>) {
+  const id = metadata.workStreamId
+  return typeof id === 'string' && z.uuid().safeParse(id).success ? id : null
+}
+
 /**
  * Classify inbox work under its stream locks and then the agent queue lock.
  * Ordinary openings remain ordinary. A separate stored intervention that cannot
@@ -124,17 +208,9 @@ export async function prepareWorkflowInputClaim(
     executionId?: string
     messageId?: string
   } = {}
-): Promise<{ allowed: string[]; deferOpening: boolean }> {
+): Promise<{ allowed: string[]; opening: WorkflowOpeningDisposition }> {
   const before = await candidates(tx, agentId, options.messageId)
-  const streams = [
-    ...new Set(
-      before.flatMap(({ metadata }) =>
-        typeof metadata.workStreamId === 'string' && z.uuid().safeParse(metadata.workStreamId).success
-          ? [metadata.workStreamId]
-          : []
-      )
-    ),
-  ].sort()
+  const streams = [...new Set(before.flatMap(({ metadata }) => receiptStreamId(metadata) ?? []))]
   const [openingOwner] =
     options.executionId && !options.messageId
       ? await tx
@@ -144,7 +220,10 @@ export async function prepareWorkflowInputClaim(
       : []
   const openingScope = openingOwner && scopedWakeContext(openingOwner)
   if (openingScope && !streams.includes(openingScope.workStreamId)) streams.push(openingScope.workStreamId)
-  if (!streams.length) return { allowed: [], deferOpening: false }
+  if (!streams.length && !before.length) {
+    const held = openingOwner && options.executionId && (await hasRefusedOpening(tx, agentId, options.executionId))
+    return { allowed: [], opening: held ? 'refused' : 'ready' }
+  }
   for (const id of streams.sort())
     await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
   await acquireAgentQueueLock(tx, agentId)
@@ -153,14 +232,16 @@ export async function prepareWorkflowInputClaim(
     .from(executions)
     .where(and(eq(executions.agentId, agentId), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
   if (options.executionId && (active?.id !== options.executionId || active.status !== 'running'))
-    return { allowed: [], deferOpening: !!openingScope }
+    return { allowed: [], opening: openingScope ? 'deferred' : 'ready' }
+  let opening: WorkflowOpeningDisposition =
+    !options.messageId && active && (await hasRefusedOpening(tx, agentId, active.id)) ? 'refused' : 'ready'
   const ownScope = active && scopedWakeContext(active)
   if (
     !options.messageId &&
     ownScope &&
     (!streams.includes(ownScope.workStreamId) || (await scopedWakeGate(tx, agentId, ownScope)) !== 'ready')
   )
-    return { allowed: [], deferOpening: true }
+    return { allowed: [], opening: 'deferred' }
   const held = await tx
     .select()
     .from(executions)
@@ -171,7 +252,13 @@ export async function prepareWorkflowInputClaim(
   const allowed: string[] = []
   let staged = false
   for (const [messageId, receipts] of byMessage) {
-    if (receipts.some((row) => !streams.includes(String(row.metadata.workStreamId)))) continue
+    if (
+      receipts.some(({ metadata }) => {
+        const streamId = receiptStreamId(metadata)
+        return streamId && !streams.includes(streamId)
+      })
+    )
+      continue
     const { originalId, originalStatus } = receipts[0]!
     if (originalStatus === 'set-aside') continue
     const scopes = await Promise.all(receipts.map((row) => receiptScope(tx, agentId, row)))
@@ -180,6 +267,15 @@ export async function prepareWorkflowInputClaim(
     const combine = (scope: WorkStreamExecutionContext | null) =>
       scope && { ...scope, ...(recoveryWakeInboxIds.length ? { recoveryWakeInboxIds } : {}) }
     const scope = combine(first ?? null)
+    const holdOpening = async () => {
+      if (!originalId || !(await isExecutionOpening(tx, agentId, originalId, messageId))) return null
+      // The receipt stays in history. Clear stale raw fallback and record the
+      // refused execution in the same transaction, even if the row is moved
+      // to the exact turn that can use it later.
+      await tx.update(executions).set({ message: null }).where(eq(executions.id, originalId))
+      if (active?.id === originalId) opening = 'refused'
+      return originalId
+    }
     if (
       !scope ||
       scopes.some((current) => !sameScopedInboxTurn(scope, combine(current))) ||
@@ -187,11 +283,16 @@ export async function prepareWorkflowInputClaim(
     ) {
       // Keep the original body and receipt aliases, but stop automatic input
       // retry. Clearing the diagnostic wait must not replay disputed content.
+      const refusedId = await holdOpening()
       await tx
         .update(messages)
-        .set({ pending: false, metadata: sql`${messages.metadata} || '{"legacyAutomaticWakeHeld":true}'::jsonb` })
+        .set({
+          pending: false,
+          metadata: sql`${messages.metadata} || jsonb_build_object(
+          'legacyAutomaticWakeHeld', true) ${refusedId ? sql`|| jsonb_build_object('workflowRefusedExecutionId', ${refusedId}::text)` : sql.empty()}`,
+        })
         .where(and(eq(messages.id, messageId), eq(messages.pending, true), isNull(messages.injectedAt)))
-      for (const workStreamId of new Set(receipts.map((row) => String(row.metadata.workStreamId)))) {
+      for (const workStreamId of new Set(receipts.flatMap(({ metadata }) => receiptStreamId(metadata) ?? []))) {
         const [stream] = await tx
           .select({ status: workStreams.status })
           .from(workStreams)
@@ -228,10 +329,11 @@ export async function prepareWorkflowInputClaim(
       target = await createSetAsideWorkflowInput(tx, agentId, scope)
       held.push(target)
     }
+    const refusedId = await holdOpening()
     await tx
       .update(messages)
       .set({
-        metadata: sql`coalesce(${messages.metadata}, '{}'::jsonb) || jsonb_build_object('executionId', ${target.id}::text)`,
+        metadata: sql`coalesce(${messages.metadata}, '{}'::jsonb) || jsonb_build_object('executionId', ${target.id}::text) ${refusedId ? sql`|| jsonb_build_object('workflowRefusedExecutionId', ${refusedId}::text)` : sql.empty()}`,
       })
       .where(
         and(
@@ -247,5 +349,5 @@ export async function prepareWorkflowInputClaim(
     const { restoreSetAsideExecution } = await import('../work-streams/parked-crew')
     await restoreSetAsideExecution(tx, agentId)
   }
-  return { allowed, deferOpening: false }
+  return { allowed, opening }
 }

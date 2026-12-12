@@ -204,7 +204,7 @@ export abstract class AgentRunner {
   /** Settled when the most recent agent-session write phase has closed (see sendPromptInAgentSessionPhase). */
   private agentSessionPhase: Promise<void> | null = null
   private agentSessionPhaseOpen = false
-  private workflowPromptDeferred = false
+  private blockedWorkflowOpening: 'deferred' | 'refused' | undefined
   private activeHealthAttempt: ProviderHealthAttempt | undefined
   /** Conservative execution-local fence for same-prompt provider failover. */
   private transportReplaySafe = true
@@ -429,13 +429,15 @@ export abstract class AgentRunner {
       () => undefined
     )
     await run
-    if (this.workflowPromptDeferred) {
-      this.workflowPromptDeferred = false
+    const blocked = this.blockedWorkflowOpening
+    if (blocked) {
+      this.blockedWorkflowOpening = undefined
       this.interventionQueue.clear()
       if (!removeSessionIfCurrent(this.agent.id, this.session)) return
       // The SDK phase has settled, so returning the exact admission to the
       // queue cannot race its own phase-finish bookkeeping or spend a retry.
-      await this.execution.requeue(undefined, this.admissionLease ?? undefined)
+      if (blocked === 'deferred') await this.execution.requeue(undefined, this.admissionLease ?? undefined)
+      else await this.execution.stop(this.admissionLease ?? undefined)
       this.buffer.close()
     }
   }
@@ -1728,12 +1730,16 @@ export abstract class AgentRunner {
       this.deliveriesReconciled = true
     }
     if (getSession(this.agent.id)?.session !== this.session) return
-    const claimed = await this.agent.claimInitialPendingMessagesForSessionDelivery(this.deliveryOwner, () => {
-      this.workflowPromptDeferred = true
-    })
+    const claimed = await this.agent.claimInitialPendingMessagesForSessionDelivery(
+      this.deliveryOwner,
+      (disposition) => {
+        this.blockedWorkflowOpening = disposition
+      }
+    )
     // Do not replay the raw execution.message fallback if a gate opened
-    // between queued pickup and the runner's last authorization check.
-    if (this.workflowPromptDeferred) return
+    // between queued pickup and the runner's last authorization check, or
+    // the original opening could not prove its own authority.
+    if (this.blockedWorkflowOpening) return
     // An edited message leads its batch; rewind the session past the message it replaces first.
     const edited = claimed.find((message) => message.metadata?.editOf)
     if (edited?.metadata?.editOf) await this.applyMessageEdit(edited.id, edited.metadata.editOf)

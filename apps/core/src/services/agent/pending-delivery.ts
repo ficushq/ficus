@@ -15,7 +15,7 @@ import { isQueuedIntervention } from '../chat/queued-messages'
 import { messageEventData } from '../../entities/message-event'
 import { Image } from '../../entities/Image'
 import { createLogger } from '../../lib/infra/logger'
-import { prepareWorkflowInputClaim, workflowInputFence } from './workflow-input-claim'
+import { prepareWorkflowInputClaim, workflowInputFence, type WorkflowOpeningDisposition } from './workflow-input-claim'
 
 const log = createLogger('pending-delivery')
 
@@ -489,16 +489,14 @@ export async function listPendingHumanMessages(agentId: string): Promise<Message
 export async function claimInitialPendingMessagesForSessionDelivery(
   agentId: string,
   owner?: SessionDeliveryOwner,
-  onWorkflowPromptDeferred?: () => void
+  onWorkflowOpeningBlocked?: (disposition: Exclude<WorkflowOpeningDisposition, 'ready'>) => void
 ): Promise<Message[]> {
   const claim = owner ? { id: crypto.randomUUID(), ...owner } : undefined
-  let deferred = false
+  let blockedOpening: Exclude<WorkflowOpeningDisposition, 'ready'> | undefined
   const rows = await db.transaction(async (tx) => {
-    const { allowed, deferOpening } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId })
-    if (deferOpening) {
-      deferred = true
-      return []
-    }
+    const { allowed, opening } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId })
+    if (opening !== 'ready') blockedOpening = opening
+    if (opening === 'deferred') return []
     return (await tx.execute(sql`
     WITH agent_lock AS MATERIALIZED (
       SELECT pg_advisory_xact_lock(${PENDING_CLAIM_LOCK_NAMESPACE}, hashtext(${agentId}))
@@ -568,7 +566,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
   `)) as unknown as Array<typeof messages.$inferSelect & { deliveryOrder: string }>
   })
 
-  if (deferred) onWorkflowPromptDeferred?.()
+  if (blockedOpening && rows.length === 0) onWorkflowOpeningBlocked?.(blockedOpening)
   const claimed = rows.map((row) =>
     mapMessage({
       ...row,

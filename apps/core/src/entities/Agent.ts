@@ -1498,9 +1498,9 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    */
   async claimInitialPendingMessagesForSessionDelivery(
     owner?: pendingDelivery.SessionDeliveryOwner,
-    onWorkflowPromptDeferred?: () => void
+    onWorkflowOpeningBlocked?: Parameters<typeof pendingDelivery.claimInitialPendingMessagesForSessionDelivery>[2]
   ): Promise<Message[]> {
-    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner, onWorkflowPromptDeferred)
+    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner, onWorkflowOpeningBlocked)
   }
 
   /**
