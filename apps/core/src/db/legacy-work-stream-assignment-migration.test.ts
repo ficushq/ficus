@@ -8,6 +8,7 @@ import {
   db,
   executions,
   inbox,
+  messages,
   recoveryEpisodes,
   squads,
   workflowBindings,
@@ -29,6 +30,7 @@ import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
 import { guardManualWorkStreamDemotion, stopSandboxesForDemotedStream } from '../services/work-streams/admission'
 import { computeWorkStreamCapacity } from '../services/work-streams/capacity'
+import { createAgentQuestion, setQuestionBlocking, dismissAgentQuestion } from '../services/agents/questions'
 
 const cutoff = new Date('2026-12-01T00:00:00Z')
 const receiptAt = new Date('2026-12-01T00:00:01Z')
@@ -202,6 +204,33 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     expect(recorded.find((row) => row.id === receiptIds[1])?.deliveredAt).toBeNull()
     expect(recorded.find((row) => row.id === receiptIds[2])?.deliveredAt).toBeNull()
     expect(await db.select().from(executions).where(eq(executions.agentId, worker!.id))).toHaveLength(2)
+    // No legacy column or crew entry is needed to associate an accepted
+    // borrowed execution with its own blocking question.
+    await db.update(workStreams).set({ assigneeAgentId: null, agentIds: [] }).where(eq(workStreams.id, first!.id))
+    await db.insert(messages).values({
+      agentId: worker!.id,
+      role: 'human',
+      content: 'Continue this obligation.',
+      pending: false,
+      metadata: { executionId: active!.id, source: 'user_chat', consumedAt: new Date().toISOString() },
+    })
+    const question = await createAgentQuestion(
+      { agentId: worker!.id, executionId: active!.id },
+      {
+        questions: [{ id: 'q1', type: 'text', question: 'Which result should this task retain?' }],
+      },
+      { blocking: true }
+    )
+    expect(question.openedWaitWorkStreamIds).toEqual([first!.id])
+    const [questionWait] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.referenceId, question.id))
+    expect(questionWait).toMatchObject({ workStreamId: first!.id, flowAttemptId: 1 })
+    await setQuestionBlocking(question.id, false)
+    await setQuestionBlocking(question.id, true)
+    const reopenedWaits = await db.select().from(workStreamWaits).where(eq(workStreamWaits.referenceId, question.id))
+    expect(reopenedWaits.filter((row) => row.closedAt === null)).toMatchObject([
+      { workStreamId: first!.id, flowAttemptId: 1 },
+    ])
+    await dismissAgentQuestion(question.id, { dismissedBy: { type: 'agent', agentId: worker!.id } })
     const execution = await agent.getActiveExecution()
     await execution!.stop()
     await deliverInboxMessagesToAgent(worker!.id)

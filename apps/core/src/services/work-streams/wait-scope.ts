@@ -675,15 +675,12 @@ export async function admissionBlockedStreamIds(store: DbHandle, ids: string[]) 
 }
 
 /** Question mutations must take the same flow-before-agent order as inbox acceptance and pause. */
-export async function lockAgentFlowStream(store: DbHandle, agentId: string) {
+export async function lockAgentFlowStream(store: DbHandle, agentId: string, executionStreamId?: string | null) {
   const [binding] = await store
     .select({ workStreamId: workflowBindings.workStreamId })
     .from(workflowBindings)
     .where(eq(workflowBindings.agentId, agentId))
-  if (binding)
-    await store
-      .select({ id: workStreams.id })
-      .from(workStreams)
-      .where(eq(workStreams.id, binding.workStreamId))
-      .for('update')
+  const ids = [...new Set([binding?.workStreamId, executionStreamId].filter((id): id is string => !!id))].sort()
+  for (const id of ids)
+    await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
 }

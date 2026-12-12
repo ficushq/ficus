@@ -126,10 +126,11 @@ export async function listTrustedWorkStreamOriginsForExecution(
     .select({ flowContext: executions.flowContext })
     .from(executions)
     .where(and(eq(executions.id, input.executionId), eq(executions.agentId, input.agentId)))
+  if (execution?.flowContext)
+    return executionMessages.length
+      ? [{ workStreamId: execution.flowContext.workStreamId, messageIds: executionMessages.map(({ id }) => id).sort() }]
+      : []
   const candidates: CandidateOrigin[] = []
-  if (execution?.flowContext) {
-    for (const message of executionMessages) recordCandidate(candidates, message.id, execution.flowContext.workStreamId)
-  }
   const inboxIds = new Set<string>()
   for (const message of executionMessages) {
     const metadata = message.metadata as Record<string, unknown> | null

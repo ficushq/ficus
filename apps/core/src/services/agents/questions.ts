@@ -19,6 +19,7 @@ import {
   inbox,
   messages,
   workStreams,
+  workStreamFlowRuns,
   workStreamWaits,
 } from '../../db/schema'
 import { createLogger } from '../../lib/infra/logger'
@@ -35,6 +36,8 @@ import {
   reconcileAcceptedQuestionAnswerFailuresOnce,
 } from './question-answer-delivery'
 import { ensureQuestionDeliveryFailureAlert } from './question-delivery-failure-alert'
+import { currentRoutingFor } from '../workflows/current-routing-store'
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 
 const log = createLogger('agent-questions')
 
@@ -72,9 +75,10 @@ async function lockExpectedAgent(
   tx: DbTransaction,
   agentId: string,
   expected: ExpectedAgentScope | undefined,
-  lifecycle: 'live' | 'addressable' | 'any' = 'live'
+  lifecycle: 'live' | 'addressable' | 'any' = 'live',
+  executionStreamId?: string | null
 ): Promise<boolean> {
-  await lockAgentFlowStream(tx, agentId)
+  await lockAgentFlowStream(tx, agentId, executionStreamId)
   const [target] = await tx
     .select({
       ownerUserId: agents.ownerUserId,
@@ -97,8 +101,25 @@ async function lockExpectedAgent(
 }
 
 async function resetChangedContinuations(tx: DbTransaction, rows: ChangedWorkStream[]): Promise<void> {
+  if (rows.length === 0) return
+  const activeFlows = new Set(
+    (
+      await tx
+        .select({ id: workStreamFlowRuns.workStreamId })
+        .from(workStreamFlowRuns)
+        .where(
+          and(
+            inArray(
+              workStreamFlowRuns.workStreamId,
+              rows.map(({ id }) => id)
+            ),
+            eq(workStreamFlowRuns.activated, true)
+          )
+        )
+    ).map(({ id }) => id)
+  )
   for (const row of rows) {
-    if (row.assigneeAgentId && (row.status === 'active' || row.status === 'queued')) {
+    if (!activeFlows.has(row.id) && row.assigneeAgentId && (row.status === 'active' || row.status === 'queued')) {
       await resetContinuationCycle(tx, row.id, row.assigneeAgentId)
     }
   }
@@ -126,16 +147,24 @@ async function promoteChangedWorkStreams(rows: Iterable<ChangedWorkStream>, cont
 }
 
 /** The trusted, persisted origin streams a blocking question may wait on. */
-async function listWaitableOriginStreamIds(tx: DbTransaction, questionId: string, agentId: string): Promise<string[]> {
+async function listWaitableOriginStreamIds(
+  tx: DbTransaction,
+  question: Pick<Row, 'id' | 'agentId' | 'flowWorkStreamId'>
+): Promise<string[]> {
   const rows = await tx
     .select({ id: workStreams.id })
     .from(agentQuestionWorkStreamOrigins)
     .innerJoin(workStreams, eq(agentQuestionWorkStreamOrigins.workStreamId, workStreams.id))
     .where(
       and(
-        eq(agentQuestionWorkStreamOrigins.questionId, questionId),
-        sql`(${workStreams.assigneeAgentId} = ${agentId} OR ${agentId} = ANY(${workStreams.agentIds}))`,
-        inArray(workStreams.status, ['active', 'queued'])
+        eq(agentQuestionWorkStreamOrigins.questionId, question.id),
+        inArray(workStreams.status, ['active', 'queued']),
+        question.flowWorkStreamId
+          ? eq(workStreams.id, question.flowWorkStreamId)
+          : or(
+              eq(workStreams.assigneeAgentId, question.agentId),
+              sql`${question.agentId} = ANY(${workStreams.agentIds})`
+            )
       )
     )
   return rows.map((row) => row.id)
@@ -330,7 +359,7 @@ async function findIdenticalOpenQuestion(
     if (canonicalJson(row.questionData) !== wanted) continue
     const openWaitStreamIds = await listOpenQuestionWaitStreamIds(tx, row.id)
     if (!blocking || openWaitStreamIds.length > 0) return { row, openWaitStreamIds }
-    if ((await listWaitableOriginStreamIds(tx, row.id, origin.agentId)).length === 0) return { row, openWaitStreamIds }
+    if ((await listWaitableOriginStreamIds(tx, row)).length === 0) return { row, openWaitStreamIds }
     if (waitScope !== 'stream') return { row, openWaitStreamIds, convertToBlocking: true }
   }
   return null
@@ -392,7 +421,19 @@ export async function createAgentQuestion(
     // A re-executed call returns its question even if the agent has since become unable to ask.
     const replayed = await reuseByKey()
     if (replayed) return replayed
-    await lockAgentFlowStream(tx, origin.agentId)
+    await lockAgentFlowStream(tx, origin.agentId, execution.flowContext?.workStreamId)
+    if (opts.blocking && execution.flowContext?.borrowedLegacyAssignment) {
+      const context = execution.flowContext
+      if (
+        !workStreamTargetForExecution(
+          await currentRoutingFor(context.workStreamId, tx),
+          context.workStreamId,
+          origin.agentId,
+          context
+        )
+      )
+        throw new Error('The question belongs to a superseded flow attempt')
+    }
     const [agent] = await tx
       .select({
         squadId: agents.squadId,
@@ -523,25 +564,12 @@ export async function createAgentQuestion(
     const openedWaitWorkStreamIds: string[] = []
     let changedWorkStreams: ChangedWorkStream[] = []
     if (opts.blocking && trustedOriginIds.length > 0) {
-      const waitableIds = await tx
-        .select({ id: workStreams.id })
-        .from(workStreams)
-        .where(
-          and(
-            inArray(workStreams.id, trustedOriginIds),
-            sql`(${workStreams.assigneeAgentId} = ${origin.agentId} OR ${origin.agentId} = ANY(${workStreams.agentIds}))`,
-            inArray(workStreams.status, ['active', 'queued'])
-          )
-        )
-      const waitable = (
-        await lockWorkStreams(
-          tx,
-          waitableIds.map(({ id }) => id)
-        )
-      ).filter(
+      const waitable = (await lockWorkStreams(tx, trustedOriginIds)).filter(
         (stream) =>
           (stream.status === 'active' || stream.status === 'queued') &&
-          (stream.assigneeAgentId === origin.agentId || stream.agentIds.includes(origin.agentId))
+          (execution.flowContext
+            ? execution.flowContext.workStreamId === stream.id
+            : stream.assigneeAgentId === origin.agentId || stream.agentIds.includes(origin.agentId))
       )
       const message = questionData.questions
         ?.map((question) => question.question)
@@ -623,10 +651,19 @@ export async function setQuestionBlocking(
 ): Promise<AgentQuestion | null> {
   const result = await db.transaction(async (tx) => {
     const [candidate] = await tx
-      .select({ agentId: agentQuestions.agentId })
+      .select({ agentId: agentQuestions.agentId, executionStreamId: agentQuestions.flowWorkStreamId })
       .from(agentQuestions)
       .where(and(eq(agentQuestions.id, id), eq(agentQuestions.status, 'open')))
-    if (!candidate || !(await lockExpectedAgent(tx, candidate.agentId, opts.expectedAgentScope, 'addressable')))
+    if (
+      !candidate ||
+      !(await lockExpectedAgent(
+        tx,
+        candidate.agentId,
+        opts.expectedAgentScope,
+        'addressable',
+        candidate.executionStreamId
+      ))
+    )
       return null
     const [row] = await tx
       .select()
@@ -647,13 +684,29 @@ export async function setQuestionBlocking(
             .from(executions)
             .where(eq(executions.id, row.executionId))
         : []
-      const streamIds = await listWaitableOriginStreamIds(tx, row.id, row.agentId)
+      const streamIds = await listWaitableOriginStreamIds(tx, row)
       const locked = await lockWorkStreams(tx, streamIds)
       const waitable = locked.filter(
         (stream) =>
           (stream.status === 'active' || stream.status === 'queued') &&
-          (stream.assigneeAgentId === row.agentId || stream.agentIds.includes(row.agentId))
+          (row.flowWorkStreamId
+            ? row.flowWorkStreamId === stream.id
+            : stream.assigneeAgentId === row.agentId || stream.agentIds.includes(row.agentId))
       )
+      const captured = questionExecution?.flowContext
+      if (
+        captured?.borrowedLegacyAssignment &&
+        row.flowWorkStreamId &&
+        (captured.workStreamId !== row.flowWorkStreamId ||
+          captured.attemptId !== row.flowAttemptId ||
+          !workStreamTargetForExecution(
+            await currentRoutingFor(row.flowWorkStreamId, tx),
+            row.flowWorkStreamId,
+            row.agentId,
+            captured
+          ))
+      )
+        throw new Error('The question belongs to a superseded flow attempt')
       const existing = waitable.length
         ? await tx
             .select({ workStreamId: workStreamWaits.workStreamId })
@@ -671,8 +724,9 @@ export async function setQuestionBlocking(
       for (const { id: workStreamId } of waitable) {
         if (already.has(workStreamId)) continue
         if (
-          questionExecution?.flowContext?.workStreamId === workStreamId &&
-          !(await isCurrentQuestionAttempt(tx, workStreamId, questionExecution.flowContext.attemptId, row.agentId))
+          row.flowWorkStreamId === workStreamId &&
+          row.flowAttemptId != null &&
+          !(await isCurrentQuestionAttempt(tx, workStreamId, row.flowAttemptId, row.agentId))
         )
           throw new Error('The question belongs to a superseded flow attempt')
         const [previousWait] = await tx
@@ -694,8 +748,8 @@ export async function setQuestionBlocking(
           scope: previousWait && previousWait.flowAttemptId == null ? 'stream' : undefined,
           flowAttemptId: previousWait
             ? (previousWait.flowAttemptId ?? undefined)
-            : questionExecution?.flowContext?.workStreamId === workStreamId
-              ? questionExecution.flowContext.attemptId
+            : row.flowWorkStreamId === workStreamId
+              ? (row.flowAttemptId ?? undefined)
               : undefined,
           message: message || null,
           createdBy: 'manager',
