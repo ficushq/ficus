@@ -305,9 +305,11 @@ process builds a concurrent index.
 
 The contraction takes transaction-local locks before copying legacy data so an
 older transaction cannot commit a new legacy claim between the copy and the
-schema removal. If a transaction already owns a conflicting lock, the upgrade
-refuses the cutoff without committing. Let the old transaction finish (or stop
-the old services normally), then retry with compatible Core.
+schema removal. The migration waits up to three seconds for a conflicting
+lock request. Short transactions can finish during that wait; if contention
+persists, PostgreSQL rolls back the cutoff without committing any changes.
+Let the old transaction finish (or stop the old services normally), then
+retry with compatible Core.
 
 Once the migration commits, older Core builds can fail when they query the
 removed fields or table. Do not use an earlier binary to recover that database.

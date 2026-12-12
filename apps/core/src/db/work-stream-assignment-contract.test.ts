@@ -280,7 +280,42 @@ test('the real assignment migration takes its write cutoff before copying an ack
           })()
         },
       })
-      await applyMigrations(interleaved, candidate)
+      // A finite lock conflict is not a refusal. Hold a short transaction on
+      // the same table and verify PostgreSQL actually queues the migration.
+      const ready = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const blocker = connect()
+      const transaction = blocker.begin(async (tx) => {
+        await tx`LOCK TABLE schedules IN SHARE UPDATE EXCLUSIVE MODE`
+        ready.resolve()
+        await release.promise
+      })
+      await ready.promise
+      const [backend] = await connection`SELECT pg_backend_pid() AS pid`
+      const upgrade = applyMigrations(interleaved, candidate).then(
+        () => null,
+        (error: unknown) => error
+      )
+      try {
+        const observer = connect()
+        try {
+          let queued = false
+          for (let i = 0; i < 40 && !queued; i++) {
+            const [waiting] = await observer`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${backend!.pid}`
+            queued = waiting?.wait_event_type === 'Lock'
+            if (!queued) await Bun.sleep(25)
+          }
+          expect(queued).toBe(true)
+        } finally {
+          await observer.end({ timeout: 1 })
+        }
+      } finally {
+        release.resolve()
+        await transaction
+        await blocker.end({ timeout: 1 })
+      }
+      expect(await upgrade).toBeNull()
+
       expect(attempted).toBe(true)
       expect(lateWriteCommitted).toBe(false)
       const [retained] =
