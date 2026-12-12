@@ -202,11 +202,7 @@ Core, CLI and web → sandbox image or k3d cluster → run the built Core migrat
 against the selected database (`FICUS_MIGRATE_LIVE=1`) → start worker first and
 API last under the selected supervisor and wait for the API → handoff. Setup
 uses the candidate's own migration bundle and does not migrate if the build or
-sandbox preparation fails. For a schema-contract build on the local managed
-PostgreSQL container, setup verifies the registered checkout and uses the
-protected schema controller instead of the ordinary migrator. With startup
-enabled, it waits for the replacement API and worker to confirm readiness for
-that operation before printing the setup handoff. The registry entry is written
+sandbox preparation fails. The registry entry is written
 **before** the start step — so `ficus server logs` can reach the instance even if
 the health wait fails — and refreshed after it. Each step
 checks before acting: an existing `ficus-sandbox:latest` image or `ficus-dev` k3d
@@ -312,11 +308,6 @@ failed, or an update after a `git pull` made by hand, still rebuilds what is
 owed (the web app, the CLI, Core) even though its own pull changed nothing. The
 status message says when a run planned from an earlier commit than its own pull.
 A build made by hand does not move the record, so the next update may repeat it.
-
-For a build carrying a guarded schema floor, the existing `build:core` command
-can record the exact source commit and build digest before an older updater
-restarts the services. That record contains no credentials. It does not replace
-the guarded migrator or authorize a database change on its own.
 
 Native persistence behavior:
 
