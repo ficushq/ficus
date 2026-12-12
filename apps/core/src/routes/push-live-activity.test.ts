@@ -4,6 +4,7 @@ import {
   createBlankWorkflow,
   createWorkflowRun,
   resolveWorkflow,
+  type WidgetWorkStreamRouting,
   type WorkInterestSnapshot,
   type WorkflowRun,
 } from '@ficus/shared'
@@ -190,7 +191,7 @@ describe('GET /api/push/work-interest', () => {
       for (const field of ['routing', 'agentLabels', 'waitTypesById']) {
         for (const item of visible.liveActivity.top) expect(item).not.toHaveProperty(field)
       }
-      const actors = [
+      const actors: WidgetWorkStreamRouting['attempts'] = [
         { attemptId: 2, stepId: 'implement', actor: 'agent', agentId: worker.id, state: 'actionable', waitIds: [] },
         { attemptId: 3, stepId: 'verify', actor: 'agent', agentId: verifier.id, state: 'actionable', waitIds: [] },
         { attemptId: 4, stepId: 'foreign-branch', actor: 'agent', agentId: null, state: 'waiting', waitIds: [hold.id] },
@@ -212,7 +213,7 @@ describe('GET /api/push/work-interest', () => {
         ...parallelRouting,
         attempts: actors.map((actor) => ({ ...actor, agentId: null })),
       })
-      const deliveryRouting = {
+      const deliveryRouting: NonNullable<WidgetWorkStreamRouting['delivery']> = {
         attemptId: 1,
         stepId: 'execute',
         agentId: verifier.id,
