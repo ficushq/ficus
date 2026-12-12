@@ -99,16 +99,16 @@ kubectl get namespace ficus-sandboxes && kubectl get runtimeclass sysbox-runc
 
 What each manifest is for:
 
-| Manifest                    | Purpose                                                         |
-| --------------------------- | --------------------------------------------------------------- |
-| `k8s/namespace.yaml`        | `ficus-sandboxes` namespace for sandbox pods                    |
-| `k8s/core-namespace.yaml`   | `ficus-core` namespace and service account                     |
-| `k8s/core-deployment.yaml`  | API and worker Deployments and Services                       |
-| `k8s/rbac.yaml`             | Service account + role for managing sandbox pods/PVCs           |
-| `k8s/core-logs-rbac.yaml`   | Extra role letting Core read pod logs for the system-log UI     |
-| `k8s/headless-service.yaml` | DNS for individual sandbox pods                                 |
-| `k8s/network-policy.yaml`   | Restrict sandbox pod network access                             |
-| `k8s/runtime-class.yaml`    | Sysbox RuntimeClass for secure Docker-in-Docker                 |
+| Manifest                    | Purpose                                                     |
+| --------------------------- | ----------------------------------------------------------- |
+| `k8s/namespace.yaml`        | `ficus-sandboxes` namespace for sandbox pods                |
+| `k8s/core-namespace.yaml`   | `ficus-core` namespace and service account                  |
+| `k8s/core-deployment.yaml`  | API and worker Deployments and Services                     |
+| `k8s/rbac.yaml`             | Service account + role for managing sandbox pods/PVCs       |
+| `k8s/core-logs-rbac.yaml`   | Extra role letting Core read pod logs for the system-log UI |
+| `k8s/headless-service.yaml` | DNS for individual sandbox pods                             |
+| `k8s/network-policy.yaml`   | Restrict sandbox pod network access                         |
+| `k8s/runtime-class.yaml`    | Sysbox RuntimeClass for secure Docker-in-Docker             |
 
 ## 5. Create Secrets and ConfigMaps
 
@@ -157,7 +157,6 @@ Before applying the manifest, provision the `ficus-core-data` claim in the Core
 namespace. Both Deployments mount it at `/data`; see [Volumes](volumes.md).
 Use the same immutable image reference for both Deployments. Their `/ready`
 probes hold the rollout until startup completes. `/health` is only liveness.
-Neither probe establishes a database migration fence.
 
 ```bash
 # CORE_IMAGE is the image you pushed in step 2, including its sha256 digest.
@@ -174,9 +173,13 @@ For an existing ECR deployment, `scripts/deploy.sh --target core --namespace
 build, then updates both Deployment image references to its digest. The
 publisher needs pull access to verify the digest. It does not re-read the tag
 or use a restart to pick up a mutable tag. Apply the current manifest first
-if the existing Deployments still use `/health` for readiness. This is the
-ordinary rollout path; the digest pin alone does not authorize a guarded
-schema contraction.
+if the existing Deployments still use `/health` for readiness.
+
+After a forward-only [database migration](../database.md) commits, older Core
+Pods may fail until the new pair is ready. If startup fails, check the Pod logs
+and resume with the same image or a compatible newer image for both
+Deployments. Do not use `kubectl rollout undo` to start an older Core against
+the migrated database.
 
 **Scaling workers:** Each worker handles `MAX_CONCURRENT_AGENTS` concurrent agent runs (default: 10). Scale horizontally:
 

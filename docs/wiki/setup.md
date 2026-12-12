@@ -309,6 +309,12 @@ owed (the web app, the CLI, Core) even though its own pull changed nothing. The
 status message says when a run planned from an earlier commit than its own pull.
 A build made by hand does not move the record, so the next update may repeat it.
 
+After a forward-only [database migration](database.md) commits, an older Core
+may fail until the new API and worker start. If an update leaves the API down,
+use `ficus server update` on the installed checkout to finish with the same or
+a compatible newer Core. Do not check out an older release against the migrated
+database.
+
 Native persistence behavior:
 
 - launchd definitions start at GUI login and stop at logout; they do not prove or provide logged-out execution.
