@@ -2,7 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { reopenManagedSourceContract, type SourceContractInput } from './source-contract-protocol'
+import {
+  verifyInitialSourceContractCli,
+  reopenManagedSourceContract,
+  type SourceContractInput,
+} from './source-contract-protocol'
 
 let root: string
 let input: SourceContractInput
@@ -81,6 +85,16 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe('managed source phase coordination', () => {
+  test('can prove the exact staged controller before a runtime credential has been allocated', async () => {
+    const { phasePath } = coreFixture()
+    await verifyInitialSourceContractCli(input)
+    expect(existsSync(join(root, 'operation.lock/runtime.dsn'))).toBe(false)
+    writeFileSync(phasePath, JSON.stringify({ phase: 'committing' }))
+    await expect(verifyInitialSourceContractCli(input)).rejects.toThrow(
+      'existing source schema contract requires verified recovery'
+    )
+  })
+
   test('uses the exact scoped staged CLI and fences only its reserved backend before reenabling admission', async () => {
     const { eventPath } = coreFixture()
     const runtimePath = await reopenManagedSourceContract(input, {
