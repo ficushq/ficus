@@ -8,6 +8,7 @@ export interface StreamDemandRoute {
   agentId?: string
   attemptId?: number
   stepId?: string
+  deliveryVersion?: number
   responseRequestId?: string
   readyAt: Date
 }
@@ -29,10 +30,10 @@ interface ClockRow extends Record<string, unknown> {
 export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Date) {
   if (routes.length === 0) return new Map<string, ClockRow>()
   const rows = await db.execute<ClockRow>(sql`
-    WITH routes(key, stream_id, agent_id, attempt_id, step_id, request_id, ready_at) AS (VALUES ${sql.join(
+    WITH routes(key, stream_id, agent_id, attempt_id, step_id, delivery_version, request_id, ready_at) AS (VALUES ${sql.join(
       routes.map(
         (route) => sql`(${route.key}::text, ${route.streamId}::uuid, ${route.agentId ?? null}::uuid,
-        ${route.attemptId ?? null}::integer, ${route.stepId ?? null}::text, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
+        ${route.attemptId ?? null}::integer, ${route.stepId ?? null}::text, ${route.deliveryVersion ?? null}::int, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
       ),
       sql`, `
     )})
@@ -58,7 +59,7 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
           AND origin.flow_context->>'workStreamId' = route.stream_id::text
           AND origin.flow_context->>'attemptId' = route.attempt_id::text
           AND origin.flow_context->>'stepId' = route.step_id
-          AND NOT (origin.flow_context ? 'deliveryVersion')
+          AND NOT (origin.flow_context ? 'deliveryVersion') AND route.delivery_version IS NULL
         WHERE waiter.owner_agent_id = route.agent_id AND waiter.status = 'queued'
           AND waiter.ended_at IS NULL AND waiter.resulting_claim_id IS NULL
           AND pool.disabled_at IS NULL AND pool.unregistered_at IS NULL
@@ -100,7 +101,7 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
             AND (route.attempt_id IS NULL OR (
               execution.flow_context->>'attemptId' = route.attempt_id::text
               AND execution.flow_context->>'stepId' = route.step_id
-              AND NOT (execution.flow_context ? 'deliveryVersion')
+              AND (execution.flow_context->>'deliveryVersion') IS NOT DISTINCT FROM route.delivery_version::text
             )))
           OR (route.attempt_id IS NULL AND execution.flow_context IS NULL AND NOT EXISTS (
             -- Legacy executions lack pinned provenance. Only an unambiguous

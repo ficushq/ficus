@@ -488,7 +488,7 @@ describe('human question attribution through demand and incident reconciliation'
           squadId,
           title: 'Unrelated runnable work',
           status: 'active',
-          assigneeAgentId: other!.id,
+          agentIds: [other!.id],
           createdAt: START,
         })
       }
