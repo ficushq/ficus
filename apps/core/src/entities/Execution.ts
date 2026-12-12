@@ -228,6 +228,8 @@ export interface TransitionOptions {
   admissionLease?: AdmissionLease
   /** Test barrier after execution lock/CAS and before reservation settlement. */
   afterExecutionLocked?: (tx: TransactionHandle, row: ExecutionRow) => Promise<void>
+  /** Settle receipt-bound input after the old admission releases. Returns a new queued turn, if needed. */
+  afterAdmissionReleased?: (tx: TransactionHandle, row: ExecutionRow) => Promise<string | null>
 }
 
 /** The disposition to apply to the agent for a given outcome, or null when the agent is untouched. */
@@ -987,7 +989,10 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             // In the same transaction as this turn ends (under the agent queue lock taken above), so the
             // agent is never left with neither turn active (services/work-streams/parked-crew.ts).
             const { restoreSetAsideExecution } = await import('../services/work-streams/parked-crew')
-            setAsideSettlement = await restoreSetAsideExecution(tx, row?.agentId ?? this.agentId)
+            const next = row && (await options?.afterAdmissionReleased?.(tx, row))
+            setAsideSettlement = next
+              ? { restored: next, stopped: null, created: true }
+              : await restoreSetAsideExecution(tx, row?.agentId ?? this.agentId)
           }
 
           if (disposition) {

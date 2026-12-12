@@ -487,7 +487,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
         { kind: 'stopped' },
         {
           queuedStopGuard: async (tx) => (await lockScopedPickup(tx, execution)).kind === 'obsolete',
-          afterExecutionLocked: retireScopedWakeMessages,
+          afterAdmissionReleased: retireScopedWakeMessages,
         }
       )
       return stopped ? 'not-queued' : 'lost-race'

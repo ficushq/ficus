@@ -67,7 +67,7 @@ export async function preservePersonalBatchMail(
         WITH ORDINALITY AS item(id, position) GROUP BY id) origin
       JOIN inbox i ON i.id = CASE WHEN origin.id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN origin.id::uuid END
       WHERE i.recipient_type = 'agent' AND i.recipient_id = m.agent_id::text AND i.sender_type = 'user'
-        AND i.sender_id IS NOT NULL AND NOT (i.metadata ? 'imageIds')
+        AND i.sender_id IS NOT NULL AND NOT (i.metadata ?| ARRAY['imageIds', 'questionId', 'assistantTaskId'])
         AND NOT EXISTS (SELECT 1 FROM inbox_attachments a WHERE a.message_id = i.id)
     ) personal ON personal.ids IS NOT NULL
     WHERE e.id = ${executionId} AND e.run_started_at IS NULL AND m.pending AND m.injected_at IS NULL

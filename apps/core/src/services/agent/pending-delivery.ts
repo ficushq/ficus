@@ -50,8 +50,30 @@ const notHeldFromPersonChatTurn = sql`(${messages.fromPersonChat} OR NOT EXISTS 
     AND chat_turn.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
 ) OR NOT ${personTurnIsolationSql(sql`${messages.agentId}`)})`
 
+// A current control may respond through another wait. That permission must not
+// soak up workflow work stranded on another execution (or a legacy mixed row).
+const notAssignmentInControlTurn = sql`NOT EXISTS (
+  SELECT 1 FROM executions AS control
+  WHERE control.agent_id = ${messages.agentId} AND control.flow_context->>'scopedControlWake' = 'true'
+    AND control.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
+    AND (EXISTS (SELECT 1 FROM executions AS assignment_turn
+      WHERE assignment_turn.agent_id = control.agent_id
+        AND assignment_turn.id::text = ${messages.activityExecutionId}
+        AND assignment_turn.id <> control.id
+        AND (assignment_turn.flow_context->>'scopedAutomaticWake' = 'true'
+          OR assignment_turn.flow_context->>'borrowedLegacyAssignment' = 'true'))
+    OR EXISTS (
+      SELECT 1 FROM inbox receipt WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(receipt.id)
+        AND receipt.recipient_type = 'agent' AND receipt.recipient_id = control.agent_id::text AND receipt.sender_type = 'system'
+        AND (receipt.metadata->>'event' = 'assigned'
+          OR receipt.metadata->>'source' IN ('workflow', 'work-stream-continuation', 'work-stream-stack',
+            'workflow-legacy-assignment', 'workflow-legacy-resume', 'recovery-retry', 'recovery-decision')
+          OR (receipt.metadata->>'source' = 'workflow-wait-resolution' AND receipt.metadata->>'recoveryId' IS NOT NULL))
+    ))
+)`
+
 /** The rows the agent's current turn may take in; see {@link notBoundToSetAsideTurn}. */
-export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn})`
+export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn} AND ${notAssignmentInControlTurn})`
 
 /**
  * Whether pending rows wait because the agent's current turn is a person's chat turn on a parked

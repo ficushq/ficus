@@ -481,7 +481,7 @@ async function borrowedAnswerScope(
   return context
 }
 
-/** Do not steer a scoped notice into another attempt using the same agent session. */
+/** Compare obligation identity only. When joining the same turn, acceptance also preserves the stronger gate. */
 export function sameScopedInboxTurn(left: WorkStreamExecutionContext | null, right: WorkStreamExecutionContext | null) {
   return !!(
     left &&

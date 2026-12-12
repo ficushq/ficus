@@ -279,6 +279,8 @@ async function revokeStaleAdmissions(tx: DbTx, agentId: string, keep?: string): 
 export interface SetAsideSettlement {
   /** Put back in the queue: emit `execution.queued` after commit. */
   restored: string | null
+  /** A new ordinary turn carries independently preserved inbox input. */
+  created?: true
   /** Stopped because its obligation became obsolete or its stream paused. */
   stopped: string | null
 }
@@ -315,6 +317,8 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
       agentId: executions.agentId,
       flowContext: executions.flowContext,
       startedByPersonChat: executions.startedByPersonChat,
+      message: executions.message,
+      runStartedAt: executions.runStartedAt,
     })
     .from(executions)
     .where(and(eq(executions.agentId, agentId), eq(executions.status, 'set-aside')))
@@ -335,6 +339,21 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
     ) AS open`)
       )[0]?.open
   if (!open) {
+    if (scope) {
+      // Retirement can record an owner disposition on this stream. Restoration
+      // already holds the agent queue lock, so never wait for a flow transaction
+      // that may own the stream lock and be about to take the queue lock.
+      const [stream] = await tx
+        .select({ id: workStreams.id })
+        .from(workStreams)
+        .where(eq(workStreams.id, scope.workStreamId))
+        .for('key share', { skipLocked: true })
+      if (
+        !stream &&
+        (await tx.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, scope.workStreamId))).length
+      )
+        return none
+    }
     const [stopped] = await tx
       .update(executions)
       .set({
@@ -344,8 +363,8 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
       })
       .where(and(eq(executions.id, aside.id), eq(executions.status, 'set-aside')))
       .returning({ id: executions.id })
-    if (stopped && scope) await retireScopedWakeMessages(tx, aside)
-    return { restored: null, stopped: stopped?.id ?? null }
+    const next = stopped && scope ? await retireScopedWakeMessages(tx, aside) : null
+    return { restored: next, stopped: stopped?.id ?? null, ...(next ? { created: true as const } : {}) }
   }
   // While still aside, would a new turn of the agent be a person's by pickup's own rule (its opening
   // claim would take a person's pending message)? Then the person's own turn answers it first: put
@@ -370,8 +389,11 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
 
 /** Announce what {@link restoreSetAsideExecution} did, after its transaction committed. */
 export function emitSetAsideSettlement(agentId: string, settlement: SetAsideSettlement): void {
-  if (settlement.restored)
-    eventEmitter.emit('execution.queued', { executionId: settlement.restored, agentId, status: 'queued' })
+  if (settlement.restored) {
+    const turn = { executionId: settlement.restored, agentId, status: 'queued' as const }
+    if (settlement.created) eventEmitter.emit('execution.created', turn)
+    eventEmitter.emit('execution.queued', turn)
+  }
   if (settlement.stopped)
     eventEmitter.emit('execution.stopped', { executionId: settlement.stopped, agentId, status: 'stopped' })
 }

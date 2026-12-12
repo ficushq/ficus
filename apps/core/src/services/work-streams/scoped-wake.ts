@@ -1,8 +1,19 @@
-import { and, eq, sql } from 'drizzle-orm'
-import { messages, type WorkStreamExecutionContext } from '../../db'
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { z } from 'zod'
+import {
+  executions,
+  inbox,
+  inboxAttachments,
+  messages,
+  workStreams,
+  workStreamWaits,
+  type DbTx,
+  type WorkStreamExecutionContext,
+} from '../../db'
 import type { DbHandle } from './waits'
 import { workStreamTargetForExecution } from '../workflows/current-routing'
 import { listActiveSlotWaits } from '../slots/active-waits'
+import { createQueuedAdmission } from '../execution/agent-admission'
 
 export function scopedWakeContext(execution: {
   flowContext: WorkStreamExecutionContext | null
@@ -41,29 +52,181 @@ export async function scopedWakeGate(store: DbHandle, agentId: string, scope: Wo
     : 'held'
 }
 
-/** Retire the proven automatic prompt, not an unrelated ordinary intervention. */
+type InboxReceipt = typeof inbox.$inferSelect
+
+function retiredForScope(receipt: InboxReceipt, scope: WorkStreamExecutionContext) {
+  const metadata = receipt.metadata
+  if (receipt.senderType !== 'system' || metadata?.workStreamId !== scope.workStreamId) return false
+  if (scope.recoveryWakeInboxIds?.includes(receipt.id)) return true
+  if (metadata.attemptId != null && metadata.attemptId !== scope.attemptId) return false
+  if (metadata.deliveryVersion != null && metadata.deliveryVersion !== scope.deliveryVersion) return false
+  return (
+    metadata.event === 'assigned' ||
+    [
+      'workflow',
+      'work-stream-continuation',
+      'work-stream-stack',
+      'workflow-legacy-assignment',
+      'workflow-legacy-resume',
+      'workflow-wait-resolution',
+    ].includes(String(metadata.source))
+  )
+}
+
+/** Run after the obsolete turn's admission is released, still under the agent queue lock. */
 export async function retireScopedWakeMessages(
-  store: DbHandle,
-  row: { id: string; agentId: string; flowContext: WorkStreamExecutionContext | null }
-) {
+  tx: DbTx,
+  row: {
+    id: string
+    agentId: string
+    flowContext: WorkStreamExecutionContext | null
+    message: string | null
+    runStartedAt: Date | null
+  }
+): Promise<string | null> {
   const scope = row.flowContext
-  if (!scope) return
-  await store
-    .update(messages)
-    .set({ pending: false })
+  if (!scope) return null
+  const batches = await tx
+    .select()
+    .from(messages)
     .where(
       and(
         eq(messages.agentId, row.agentId),
-        eq(messages.pending, true),
         eq(messages.role, 'human'),
-        sql`${messages.activityExecutionId} = ${row.id}`,
-        sql`EXISTS (SELECT 1 FROM inbox i WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(i.id)
-      AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = ${row.agentId}
-      AND i.metadata->>'workStreamId' = ${scope.workStreamId}
-      AND (i.metadata->>'source' IN ('work-stream-continuation','work-stream-stack','workflow-legacy-assignment','workflow-legacy-resume','workflow')
-        OR (i.metadata->>'source' = 'workflow-wait-resolution' AND i.metadata->>'attemptId' = ${String(scope.attemptId)})
-        OR ${JSON.stringify(scope.recoveryWakeInboxIds ?? [])}::jsonb @> jsonb_build_array(i.id)
-        OR i.metadata->>'event' = 'assigned'))`
+        eq(messages.pending, true),
+        eq(messages.activityExecutionId, row.id),
+        sql`${messages.metadata}->>'source' = 'inbox'`
       )
     )
+    .orderBy(asc(messages.createdAt), asc(messages.enqueueOrder), asc(messages.id))
+  if (!batches.length) return null
+  const idsFor = (batch: typeof messages.$inferSelect): string[] => {
+    const rawIds = (batch.metadata as { inboxMessageIds?: unknown } | null)?.inboxMessageIds
+    return Array.isArray(rawIds)
+      ? [...new Set(rawIds.filter((value): value is string => typeof value === 'string'))]
+      : []
+  }
+  const validIds = [...new Set(batches.flatMap(idsFor))].filter((id) => z.uuid().safeParse(id).success)
+  const receipts = validIds.length
+    ? await tx
+        .select({
+          record: inbox,
+          hasAttachments: sql<boolean>`EXISTS (
+    SELECT 1 FROM ${inboxAttachments} WHERE ${inboxAttachments.messageId} = ${inbox.id})`,
+        })
+        .from(inbox)
+        .where(and(eq(inbox.recipientType, 'agent'), eq(inbox.recipientId, row.agentId), inArray(inbox.id, validIds)))
+    : []
+  const byId = new Map(receipts.map((receipt) => [receipt.record.id, receipt]))
+  const saved = new Map<string, { batch: typeof messages.$inferSelect; receipts: InboxReceipt[] }>()
+  const preservedIds = new Set<string>()
+  for (const batch of batches) {
+    const ids = idsFor(batch)
+    const stale = new Set(
+      ids.filter((id) => {
+        const receipt = byId.get(id)
+        return receipt && retiredForScope(receipt.record, scope)
+      })
+    )
+    // Even if the inbox was pruned, an obsolete scoped opening itself must
+    // not be soaked up by a later turn. Do not treat other prompts as openings.
+    const missingOpening =
+      stale.size === 0 &&
+      row.message !== null &&
+      row.message === batch.content &&
+      (ids.length === 0 || ids.some((id) => !byId.has(id)))
+    if (!stale.size && !missingOpening) continue
+    const unresolved: string[] = []
+    for (const id of ids) {
+      if (stale.has(id) || preservedIds.has(id)) continue
+      const item = byId.get(id)
+      const personal = item?.record
+      // No replay of an injected prompt, a structured answer, or provider
+      // delivery. Their original receipt, provider aliases and body stay intact.
+      if (
+        !row.runStartedAt &&
+        !batch.injectedAt &&
+        personal?.senderType === 'user' &&
+        personal.senderId &&
+        item?.hasAttachments === false &&
+        !personal.metadata?.imageIds &&
+        !personal.metadata?.questionId &&
+        !personal.metadata?.assistantTaskId
+      ) {
+        const kept = saved.get(batch.id) ?? { batch, receipts: [] }
+        kept.receipts.push(personal)
+        saved.set(batch.id, kept)
+        preservedIds.add(id)
+      } else unresolved.push(id)
+    }
+    await tx
+      .update(messages)
+      .set({ pending: false })
+      .where(and(eq(messages.id, batch.id), eq(messages.pending, true)))
+    if (unresolved.length || (missingOpening && !ids.length)) {
+      const [stream] = await tx
+        .select({ id: workStreams.id })
+        .from(workStreams)
+        .where(eq(workStreams.id, scope.workStreamId))
+      if (
+        stream &&
+        !(
+          await tx
+            .select({ id: workStreamWaits.id })
+            .from(workStreamWaits)
+            .where(and(eq(workStreamWaits.workStreamId, stream.id), eq(workStreamWaits.referenceId, batch.id)))
+            .limit(1)
+        ).length
+      )
+        await tx.insert(workStreamWaits).values({
+          workStreamId: stream.id,
+          type: 'manual',
+          actor: 'owner',
+          referenceId: batch.id,
+          message: `An obsolete workflow turn contained separate inbox material that could not be recovered safely. Inspect message ${batch.id} and its original receipt references before deciding what to deliver. Clearing this hold does not replay the batch.`,
+        })
+    }
+  }
+  if (!saved.size) return null
+  const [next] = await tx
+    .insert(executions)
+    .values({ agentId: row.agentId, status: 'queued' })
+    .returning({ id: executions.id })
+  await createQueuedAdmission(tx, { agentId: row.agentId, executionId: next!.id, state: 'queued' })
+  await tx.insert(messages).values(
+    [...saved.values()].map(({ batch, receipts }) => ({
+      agentId: row.agentId,
+      role: 'human' as const,
+      content: receipts
+        .map(
+          (item) => `### Inbox message ${item.id}\nFrom user ${item.senderId}\n${item.subject ?? ''}\n\n${item.content}`
+        )
+        .join('\n\n---\n\n'),
+      metadata: {
+        source: 'inbox',
+        executionId: next!.id,
+        inboxMessageIds: receipts.map(({ id }) => id),
+        recoveredFromInboxBatch: batch.id,
+        deliveryMode:
+          (batch.metadata as { deliveryMode?: unknown } | null)?.deliveryMode === 'follow-up' ? 'follow-up' : 'steer',
+      },
+      pending: true,
+      fromPersonChat: batch.fromPersonChat,
+      createdAt: batch.createdAt,
+    }))
+  )
+  // Repair an acceptance/ack crash without reopening any inbox receipt. The
+  // surviving prompt and the ack commit together with the old retirement.
+  await tx
+    .update(inbox)
+    .set({ deliveredAt: sql`clock_timestamp()` })
+    .where(
+      and(
+        eq(inbox.recipientType, 'agent'),
+        eq(inbox.recipientId, row.agentId),
+        isNull(inbox.deliveredAt),
+        inArray(inbox.id, [...preservedIds])
+      )
+    )
+  return next!.id
 }

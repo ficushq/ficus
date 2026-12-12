@@ -2477,6 +2477,15 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       const target = setAside ?? active
       if (!target) throw new Error(`Agent ${this.id} has no turn to deliver to`)
 
+      // Joining a queued control must never give the added work its weaker
+      // gate. The queue lock makes this upgrade atomic with message acceptance
+      // and the final pickup CAS. A running control cannot be upgraded safely.
+      if (target.flowContext?.scopedControlWake && scoped && !scoped.scopedControlWake) {
+        if (target.status === 'running' || target.status === 'stopping')
+          throw new AgentAlreadyActiveError(this.id, target.id, target.status)
+        await tx.update(executions).set({ flowContext: scoped }).where(eq(executions.id, target.id))
+      }
+
       const persisted = await this.recordMessageInTransaction(tx, {
         role: 'human',
         content,

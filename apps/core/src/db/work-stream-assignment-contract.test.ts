@@ -61,6 +61,7 @@ test('ordinary migration imports legacy obligations atomically and does not need
       const assignment = crypto.randomUUID(),
         personal = crypto.randomUUID(),
         batch = crypto.randomUUID()
+      const flowWork = crypto.randomUUID()
       const flowInbox = crypto.randomUUID(),
         batchMessage = crypto.randomUUID()
       const definition = createBlankWorkflow(),
@@ -76,13 +77,16 @@ test('ordinary migration imports legacy obligations atomically and does not need
       await connection`INSERT INTO inbox (id, recipient_type, recipient_id, sender_type, sender_id, content, metadata, delivered_at) VALUES
         (${assignment}, 'agent', ${actor}, 'system', NULL, 'Disputed assignment', ${connection.json({ event: 'assigned', workStreamId: disputed })}, now()),
         (${personal}, 'agent', ${actor}, 'user', ${crypto.randomUUID()}, 'Keep my personal note', '{}'::jsonb, now()),
-        (${flowInbox}, 'agent', ${flowAgent}, 'system', NULL, 'Scoped assignment',
+        (${flowInbox}, 'agent', ${flowAgent}, 'system', NULL, 'Scoped input resolved',
+          ${connection.json({ source: 'workflow-wait-resolution', workStreamId: flowStream, attemptId: 1 })}, now()),
+        (${flowWork}, 'agent', ${flowAgent}, 'system', NULL, 'Scoped assignment',
           ${connection.json({ source: 'workflow', workStreamId: flowStream, attemptId: 1 })}, now())`
       await connection`INSERT INTO executions (id, agent_id, status, message, flow_context) VALUES
-        (${flowExecution}, ${flowAgent}, 'queued', 'Scoped assignment', ${connection.json(oldScope)}),
+        (${flowExecution}, ${flowAgent}, 'queued', 'Scoped input resolved', ${connection.json(oldScope)}),
         (${batch}, ${actor}, 'queued', 'Disputed assignment mixed with a personal note', NULL)`
       await connection`INSERT INTO messages (agent_id, role, content, metadata, pending, id) VALUES
-        (${flowAgent}, 'human', 'Scoped assignment', ${connection.json({ source: 'inbox', executionId: flowExecution, inboxMessageIds: [flowInbox] })}, true, ${crypto.randomUUID()}),
+        (${flowAgent}, 'human', 'Scoped input resolved', ${connection.json({ source: 'inbox', executionId: flowExecution, inboxMessageIds: [flowInbox] })}, true, ${crypto.randomUUID()}),
+        (${flowAgent}, 'human', 'Scoped assignment', ${connection.json({ source: 'inbox', executionId: flowExecution, inboxMessageIds: [flowWork] })}, true, ${crypto.randomUUID()}),
         (${actor}, 'human', 'Disputed assignment mixed with a personal note',
           ${connection.json({ source: 'inbox', executionId: batch, inboxMessageIds: [assignment, personal] })}, true, ${batchMessage})`
       const [before] =
