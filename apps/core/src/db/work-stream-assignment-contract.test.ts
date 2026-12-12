@@ -9,6 +9,7 @@ import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
 import { workStreamAssignmentContractMigrations } from './work-stream-contract-marker'
 import { eq } from 'drizzle-orm'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import {
   WORK_STREAM_WATCHDOG_SHAPE_SQL,
   workStreamWatchdogMode,
@@ -145,6 +146,92 @@ test('ordinary migration imports legacy obligations atomically and does not need
     await admin.end({ timeout: 1 })
   }
 }, 60_000)
+
+test('the real assignment migration takes its write cutoff before copying an acknowledged lease', async () => {
+  const name = `contract_cutoff_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`
+  const url = new URL(getDirectConnectionString())
+  url.pathname = '/postgres'
+  const connect = () => createPostgresConnection(url.toString(), { max: 1, onnotice: () => {} })
+  const admin = connect()
+  url.pathname = `/${name}`
+  const client = connect(),
+    writer = connect()
+  try {
+    await admin.unsafe(`CREATE DATABASE "${name}" TEMPLATE template0`)
+    await writer`SET statement_timeout = '1200ms'`
+    const connection = await client.reserve()
+    try {
+      await applyMigrations(connection, previous)
+      const [squad] = await connection`INSERT INTO squads (name, purpose) VALUES ('Fixture', 'Cutoff') RETURNING id`
+      await connection`INSERT INTO agent_types (id, name, model, system_prompt) VALUES ('cutoff-worker', 'Worker', 'model', 'Fixture')`
+      const [actor] =
+        await connection`INSERT INTO agents (agent_type_id, squad_id) VALUES ('cutoff-worker', ${squad!.id}) RETURNING id`
+      const [stream] =
+        await connection`INSERT INTO work_streams (title, squad_id, assignee_agent_id) VALUES ('Current attempt', ${squad!.id}, ${actor!.id}) RETURNING id`
+      const definition = createBlankWorkflow(),
+        state = createWorkflowRun(definition)
+      await connection`INSERT INTO work_stream_flow_runs (work_stream_id, activated, attempt_agents, create_request_id, create_request_hash, source, state, version, created_by)
+        VALUES (${stream!.id}, true, ${connection.json({ 1: actor!.id })}, ${crypto.randomUUID()}, 'fixture',
+          ${connection.json(resolveWorkflow({ kind: 'inline', definition }))}, ${connection.json(state)}, ${state.version}, 'fixture')`
+      const [trigger] =
+        await connection`INSERT INTO executions (agent_id,status,flow_context) VALUES (${actor!.id}, 'completed',
+        ${connection.json({ workStreamId: stream!.id, stepId: definition.entry, attemptId: 1 })}) RETURNING id`
+      const lease = crypto.randomUUID()
+      await writer`INSERT INTO work_stream_continuations (work_stream_id,assignee_agent_id,trigger_execution_id,generation,status,client_id,claim_token,claimed_at)
+        VALUES (${stream!.id},${actor!.id},${trigger!.id},1,'pending','old-key',${lease},now())`
+      const racing = crypto.randomUUID()
+      let attempted = false,
+        lateWriteCommitted = false
+      const interleaved = new Proxy(connection, {
+        apply(fn, self, args) {
+          const query = Reflect.apply(fn, self, args)
+          if (attempted || !args[0].join(' ').includes('to_jsonb(c) AS legacy')) return query
+          return (async () => {
+            const rows = await query
+            attempted = true
+            try {
+              await writer.begin(async (tx) => {
+                await tx`SET LOCAL lock_timeout = '200ms'`
+                await tx`SELECT id FROM work_streams WHERE id = ${stream!.id} FOR UPDATE`
+                await tx`UPDATE work_stream_continuations SET claim_token = ${racing}, claimed_at = now() WHERE work_stream_id = ${stream!.id}`
+              })
+              lateWriteCommitted = true
+            } catch (error) {
+              expect(error).toMatchObject({ code: '55P03' })
+            }
+            for (const table of ['schedules', 'inbox', 'chat_send_receipts', 'recovery_episodes']) {
+              await expect(
+                writer.begin(async (tx) => {
+                  await tx`SET LOCAL lock_timeout = '200ms'`
+                  await tx.unsafe(`LOCK TABLE ${table} IN ROW EXCLUSIVE MODE NOWAIT`)
+                })
+              ).rejects.toMatchObject({ code: '55P03' })
+            }
+            return rows
+          })()
+        },
+      })
+      await applyMigrations(interleaved, candidate)
+      expect(attempted).toBe(true)
+      expect(lateWriteCommitted).toBe(false)
+      const [retained] =
+        await connection`SELECT target_key, claim_token FROM workflow_continuations WHERE work_stream_id = ${stream!.id}`
+      expect(retained).toEqual({ target_key: 'attempt:1', claim_token: lease })
+      await expect(
+        (async () => await writer`UPDATE work_stream_continuations SET claim_token = ${racing}`)()
+      ).rejects.toMatchObject({
+        code: '42P01',
+      })
+    } finally {
+      connection.release()
+    }
+  } finally {
+    await writer.end({ timeout: 1 })
+    await client.end({ timeout: 1 })
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`)
+    await admin.end({ timeout: 1 })
+  }
+}, 45_000)
 
 test('the complete journal freshly contracts before the first serving query', async () => {
   const name = `contract_fresh_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`
