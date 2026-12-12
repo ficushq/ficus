@@ -33,7 +33,7 @@ Core loads flow, binding, policy and routed integration evidence in batch, witho
 
 ### Widget workflow routing
 
-`GET /api/push/work-interest` adds routing only to the signed-in snapshot's widget `top[]` rows. The endpoint uses the same current workflow facts as work-stream list and detail; it does not infer a primary participant, change row order or counts, or add any fields to `liveActivity.top[]` or APNs updates.
+`GET /api/push/work-interest` adds routing only to widget `top[]` rows for authenticated user identities, including paired devices. Account-linked agent credentials still get the prior aggregate without the widget routing fields. The endpoint uses the same current workflow facts as work-stream list and detail; it does not infer a primary participant, change row order or counts, or add any fields to `liveActivity.top[]` or APNs updates.
 
 | Widget row field     | Wire value                                                                                                                                                                                                                                                                                                  |
 | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

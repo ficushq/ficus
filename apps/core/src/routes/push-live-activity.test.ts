@@ -12,7 +12,15 @@ import { Hono } from 'hono'
 import { db } from '../db'
 import { agents, liveActivityTokens, squads, workStreamFlowRuns, workStreams, workStreamWaits } from '../db/schema'
 import { identityMiddleware } from '../middleware/identity'
-import { assignRole, createTestRole, authHeaders, cleanupTestRbac, createTestUser, type TestUser } from '../test-utils'
+import {
+  assignRole,
+  createTestRole,
+  authHeaders,
+  cleanupTestRbac,
+  createTestAgentToken,
+  createTestUser,
+  type TestUser,
+} from '../test-utils'
 import { subscribeToSquad } from '../services/squad/subscriptions'
 import { subscribeToWorkStream } from '../services/work-streams/subscriptions'
 import { listWorkStreamNotifyUserIds } from '../services/attention/resolver'
@@ -60,7 +68,7 @@ describe('GET /api/push/work-interest', () => {
     })
   })
 
-  test('projects authoritative routing and only readable labels into widget rows', async () => {
+  test('projects authoritative widget routing and readable labels only for user identities', async () => {
     const [squad, foreignSquad] = await db
       .insert(squads)
       .values([
@@ -159,16 +167,21 @@ describe('GET /api/push/work-interest', () => {
       await attach(delivery.id, completed, { '1': verifier.id })
       await attach(empty.id, completed)
 
-      const get = async (as: TestUser): Promise<WorkInterestSnapshot> => {
-        const response = await app.request('/api/push/work-interest', { headers: authHeaders(as.token) })
+      const get = async (token: string): Promise<WorkInterestSnapshot> => {
+        const response = await app.request('/api/push/work-interest', { headers: authHeaders(token) })
         expect(response.status).toBe(200)
         return response.json()
       }
-      const visible = await get(user)
-      const limited = await get(other)
+      const visible = await get(user.token)
+      const limited = await get(other.token)
+      const linkedAgent = await createTestAgentToken({ agentId: worker.id, squadId: squad.id, userId: user.id })
+      const agentView = await get(linkedAgent.token)
       const row = (snapshot: WorkInterestSnapshot, id: string) => snapshot.top.find((work) => work.id === id)!
       const base = await loadWorkInterestSnapshot(user.id)
       expect(base.top.every((work) => !Object.hasOwn(work, 'routing'))).toBe(true)
+      // The account association preserves legacy access, but is not a signed-in widget session.
+      expect(agentView.top.some((work) => Object.hasOwn(work, 'routing'))).toBe(false)
+      expect({ ...agentView, asOf: base.asOf }).toEqual(base)
       expect(visible.top.map(({ id }) => id)).toEqual(base.top.map(({ id }) => id))
       expect(visible.totalCount).toBe(4)
       expect(visible.bucketCounts).toEqual(base.bucketCounts)
