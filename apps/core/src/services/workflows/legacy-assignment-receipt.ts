@@ -6,11 +6,13 @@ import {
   executions,
   messages,
   workStreamFlowRuns,
+  workStreamWaits,
   type WorkStreamExecutionContext,
 } from '../../db/schema'
 import type { DbHandle } from '../work-streams/waits'
 import { currentRoutingFor } from './current-routing-store'
 import { runnableWorkStreamTargets } from './current-routing'
+import { legacyAssignmentOwnerWaitRef } from '../../db/legacy-work-stream-assignment'
 
 export interface LegacyAssignmentInboxFact {
   id: string
@@ -49,7 +51,24 @@ export async function legacyAssignmentInboxScope(
     .select({ state: workStreamFlowRuns.state, activated: workStreamFlowRuns.activated })
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-  if (!run?.activated) return { kind: 'ordinary' }
+  // An assignment quarantined at migration cannot become ordinary mail just
+  // because staffing was unavailable or an existing workflow was unactivated.
+  // The retained reference continues fencing old receipts after disposition.
+  const wasQuarantined = async () => {
+    const [hold] = await store
+      .select({ id: workStreamWaits.id })
+      .from(workStreamWaits)
+      .where(
+        and(
+          eq(workStreamWaits.workStreamId, workStreamId),
+          eq(workStreamWaits.referenceId, legacyAssignmentOwnerWaitRef(workStreamId)),
+          eq(workStreamWaits.resolutionHandler, 'workflow')
+        )
+      )
+      .limit(1)
+    return !!hold
+  }
+  if (!run?.activated) return { kind: (await wasQuarantined()) ? 'held' : 'ordinary' }
   const recovery = isScopedRecoveryWake(row)
   const scopedWake =
     recovery || row.metadata?.source === 'work-stream-continuation' || row.metadata?.source === 'workflow-legacy-resume'
@@ -61,7 +80,7 @@ export async function legacyAssignmentInboxScope(
   if (!marker) {
     // Once converted, unmapped old assignment mail is diagnostic evidence,
     // not an instruction to wake the borrowed actor or a successor.
-    return run.state.attempts.some((attempt) => attempt.legacyAssignment) &&
+    return (run.state.attempts.some((attempt) => attempt.legacyAssignment) || (await wasQuarantined())) &&
       row.metadata?.source !== 'work-stream-continuation' &&
       !recovery
       ? { kind: 'held' }

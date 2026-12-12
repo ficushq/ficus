@@ -36,10 +36,12 @@ async function openOwnerDiagnostic(
   connection: postgres.ReservedSql,
   id: string,
   reason: string,
-  attempt: number | null
+  attempt: number | null,
+  formerAssignee: string | null = null
 ) {
   const reference = legacyAssignmentOwnerWaitRef(id)
-  const message = `The legacy assignment could not be safely routed (${reason}). Inspect the original assignment and any pending execution before revising the workflow or canceling the stream. Clearing this wait cannot replay a disputed receipt.`
+  const former = formerAssignee ? ` The former assignee was ${formerAssignee}.` : ''
+  const message = `The legacy assignment could not be safely routed (${reason}).${former} Inspect any pending execution before revising the workflow or canceling the stream. Clearing this wait cannot replay a disputed receipt.`
   await connection`
     INSERT INTO work_stream_waits (work_stream_id, type, flow_attempt_id, reference_id, resolution_handler, actor, message)
     SELECT ${id}::uuid, 'manual', ${attempt}::int, ${reference}::uuid, 'workflow', 'owner', ${message}::text
@@ -81,7 +83,7 @@ export async function backfillLegacyWorkStreamAssignments(connection: postgres.R
       })
       if (plan.disposition === 'preserve') continue
       if (plan.disposition === 'owner-hold') {
-        await openOwnerDiagnostic(connection, id, plan.reason, null)
+        await openOwnerDiagnostic(connection, id, plan.reason, null, row.stream.assigneeAgentId)
         continue
       }
       const state = createWorkflowRun(plan.definition)

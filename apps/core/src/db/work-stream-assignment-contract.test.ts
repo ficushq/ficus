@@ -1,6 +1,9 @@
 import '../test-utils/require-test-db'
 import { expect, test } from 'bun:test'
 import { join } from 'node:path'
+import { drizzle } from 'drizzle-orm/postgres-js'
+import * as schema from './schema'
+import { legacyAssignmentInboxScope } from '../services/workflows/legacy-assignment-receipt'
 import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
@@ -52,6 +55,10 @@ test('ordinary migration imports legacy obligations atomically and does not need
       await connection`INSERT INTO work_streams (id, title, squad_id, owner_agent_id, assignee_agent_id, status) VALUES
         (${stream}, 'In flight', ${squad}, ${actor}, ${actor}, 'active'), (${terminal}, 'Historical', ${squad}, ${actor}, ${actor}, 'done')`
       await connection`INSERT INTO work_stream_continuations (work_stream_id, assignee_agent_id, generation, attempt_count) VALUES (${stream}, ${actor}, 2, 2)`
+      const disputed = crypto.randomUUID()
+      await connection`INSERT INTO work_streams (id, title, squad_id, owner_agent_id, assignee_agent_id, status)
+        VALUES (${disputed}, 'Needs an owner decision', ${squad}, ${actor}, ${actor}, 'active')`
+      await connection`INSERT INTO work_stream_waits (work_stream_id, type) VALUES (${disputed}, 'review')`
       const [before] =
         await old`SELECT pg_backend_pid() AS pid, assignee_agent_id FROM work_streams WHERE id = ${stream}`
       expect(before?.assignee_agent_id).toBe(actor)
@@ -75,6 +82,27 @@ test('ordinary migration imports legacy obligations atomically and does not need
       await applyMigrations(connection, candidate)
       await applyMigrations(connection, candidate)
       expect(await watchdogMode()).toBe('workflow-targets')
+      const [held] = await connection`SELECT actor, message, resolution_handler FROM work_stream_waits
+        WHERE work_stream_id = ${disputed} AND type = 'manual'`
+      expect(held).toMatchObject({ actor: 'owner', resolution_handler: 'workflow' })
+      expect(held?.message).toContain(actor)
+      expect(
+        await connection`SELECT work_stream_id FROM work_stream_flow_runs WHERE work_stream_id = ${disputed}`
+      ).toHaveLength(0)
+      expect(
+        await legacyAssignmentInboxScope(
+          drizzle(old, { schema }),
+          {
+            id: crypto.randomUUID(),
+            recipientId: actor,
+            recipientType: 'agent',
+            senderType: 'system',
+            metadata: { event: 'assigned', workStreamId: disputed },
+          },
+          actor
+        )
+      ).toEqual({ kind: 'held' })
+
       await expect((async () => await old`SELECT assignee_agent_id FROM work_streams`)()).rejects.toThrow(
         'does not exist'
       )
