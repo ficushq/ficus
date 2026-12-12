@@ -101,7 +101,7 @@ async function deliverInboxInPass(
   const pending = await InboxMessage.listUndeliveredUnread('agent', agent.id, true)
   const { isCurrentFlowMessage } = await import('../workflows/execution')
   const messages: InboxMessage[] = []
-  const borrowed: InboxMessage[] = []
+  const scoped: InboxMessage[] = []
 
   // Observer mail is informational, never a lifecycle wake. Recheck at delivery:
   // an agent may have been stopped/deleted or lost access after the terminal commit.
@@ -153,15 +153,22 @@ async function deliverInboxInPass(
       const scope = await legacyAssignmentInboxScope(db, message, agent.id)
       if (scope.kind === 'held') continue
       if (scope.kind === 'borrowed') {
-        if (!admission || scope.context.workStreamId === admission.workStreamId) borrowed.push(message)
+        if (!admission || scope.context.workStreamId === admission.workStreamId) scoped.push(message)
         continue
       }
     }
-    if (!paused && (await isCurrentFlowMessage(message))) messages.push(message)
+    if (!paused && (await isCurrentFlowMessage(message))) {
+      if (
+        message.metadata?.source === 'work-stream-stack' ||
+        (message.metadata?.source === 'work-stream-continuation' && message.metadata.attemptId != null)
+      ) {
+        if (!admission || message.metadata.workStreamId === admission.workStreamId) scoped.push(message)
+      } else messages.push(message)
+    }
   }
-  // Do not blend two legacy receipts, or steer one into an unrelated turn.
+  // Do not blend two scoped receipts, or steer one into an unrelated turn.
   // Receipt aliases make a retry after acceptance settle the same inbox row.
-  for (const item of borrowed.toSorted(
+  for (const item of scoped.toSorted(
     (left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id)
   )) {
     const result = await deliverInboxBatch(

@@ -484,9 +484,8 @@ async function recordDeliveryFailure(target: Candidate, observed: Cycle, error: 
 }
 
 /**
- * Reconcile idle and transport continuation by exact workflow target. The periodic
- * worker is not switched over while the old per-stream watchdog is still
- * authoritative. The cutover must fence old workers and import their receipts.
+ * Reconcile idle and transport continuation by exact workflow target. The
+ * ordinary migration imports retained receipts before this worker runs.
  */
 export async function reconcileWorkflowTargetContinuationsOnce({
   squadId,

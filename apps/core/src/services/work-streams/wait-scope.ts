@@ -15,6 +15,7 @@ import {
   integrationOutputEvents,
   integrationOutputDeliveries,
   type DbTx,
+  type WorkStreamExecutionContext,
 } from '../../db'
 import type { DbHandle, OpenWaitInput, WorkStreamWaitRow } from './waits'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
@@ -460,6 +461,19 @@ async function borrowedAnswerScope(
   return answer.origin
 }
 
+/** Do not steer a scoped notice into another attempt using the same agent session. */
+export function sameScopedInboxTurn(left: WorkStreamExecutionContext | null, right: WorkStreamExecutionContext | null) {
+  return !!(
+    left &&
+    right &&
+    left.workStreamId === right.workStreamId &&
+    left.attemptId === right.attemptId &&
+    left.stepId === right.stepId &&
+    left.deliveryVersion === right.deliveryVersion &&
+    !!left.borrowedLegacyAssignment === !!right.borrowedLegacyAssignment
+  )
+}
+
 /** Must run in the acceptance transaction, before stream/agent queue locks. */
 export async function lockFlowInboxDelivery(
   store: DbTx,
@@ -617,6 +631,21 @@ export async function lockFlowInboxDelivery(
       if (!(await recoveryContinuationIsCurrent(store, message.id, agentId))) throw new FlowWaitSupersededError()
     }
   }
+  let scoped: WorkStreamExecutionContext | undefined
+  const exactInbox = inboxRows.filter(
+    (row) =>
+      row.metadata?.source === 'work-stream-stack' ||
+      (row.metadata?.source === 'work-stream-continuation' && row.metadata.attemptId != null)
+  )
+  if (
+    exactInbox.length &&
+    (exactInbox.length !== validIds.length ||
+      exactInbox.length !== targets.length ||
+      exactInbox.some(
+        (row) => row.senderType !== 'system' || row.recipientType !== 'agent' || row.recipientId !== agentId
+      ))
+  )
+    throw new FlowWaitSupersededError('A scoped receipt cannot be combined with unrelated inbox mail.')
   for (const target of targets) {
     if (target.continuation) {
       const { currentRoutingFor } = await import('../workflows/current-routing-store')
@@ -634,6 +663,17 @@ export async function lockFlowInboxDelivery(
         (target.continuation.stepId !== undefined && current.stepId !== target.continuation.stepId)
       )
         throw new FlowWaitSupersededError()
+      const context = {
+        workStreamId: target.workStreamId,
+        attemptId: target.attemptId,
+        stepId: current.stepId,
+        ...(target.continuation.deliveryVersion === undefined
+          ? {}
+          : { deliveryVersion: target.continuation.deliveryVersion }),
+      }
+      if (scoped && !sameScopedInboxTurn(scoped, context))
+        throw new FlowWaitSupersededError('The inbox receipts target different workflow obligations.')
+      scoped = context
       continue
     }
     const current = target.answer || target.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt
@@ -660,7 +700,7 @@ export async function lockFlowInboxDelivery(
       throw new Error('The flow attempt is waiting for a slot')
     }
   }
-  return borrowed[0] ?? null
+  return borrowed[0] ?? scoped ?? null
 }
 
 /** No new locks or provider I/O. Call again AFTER queue waits and before any acceptance writes. */

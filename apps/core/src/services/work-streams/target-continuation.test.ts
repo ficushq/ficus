@@ -19,6 +19,7 @@ import {
   workStreamFlowRuns,
   workStreams,
 } from '../../db'
+import { Execution } from '../../entities/Execution'
 import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
 import { closeOpenWaits, openWait } from './waits'
 import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
@@ -135,6 +136,39 @@ test('two idle parallel attempts wake independently and an overlapping sweep doe
   const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
   expect(cycles.map((cycle) => cycle.targetKey).sort()).toEqual(['attempt:2', 'attempt:3'])
   expect(cycles.every((cycle) => cycle.status === 'delivered' && cycle.normalAttemptCount === 1)).toBe(true)
+})
+
+test('two idle attempts linked to the same agent capture their own scope in consecutive turns', async () => {
+  await db
+    .update(workStreamFlowRuns)
+    .set({ attemptAgents: { '2': firstAgent, '3': firstAgent } })
+    .where(eq(workStreamFlowRuns.workStreamId, streamId))
+  await db.insert(executions).values({
+    agentId: firstAgent,
+    status: 'completed',
+    endedAt,
+    flowContext: { workStreamId: streamId, attemptId: 3, stepId: 'peer' },
+  })
+  const scopedTurns = async () =>
+    db
+      .select()
+      .from(executions)
+      .where(and(eq(executions.agentId, firstAgent), eq(executions.status, 'queued')))
+  await sweep()
+  const [first] = await scopedTurns()
+  expect(first?.flowContext).toMatchObject({ workStreamId: streamId, attemptId: 2, stepId: 'first' })
+  await (await Execution.mustFind(first!.id)).stop()
+  await reconcileWorkflowTargetContinuationsOnce({ squadId, now: new Date(now.getTime() + 120_000) })
+  const [second] = await scopedTurns()
+  if (!second) {
+    const rows = await db
+      .select({ lastError: workflowContinuations.lastError })
+      .from(workflowContinuations)
+      .where(and(eq(workflowContinuations.workStreamId, streamId), eq(workflowContinuations.targetKey, 'attempt:3')))
+    throw new Error(`Second scoped execution missing: ${rows[0]?.lastError ?? 'no recorded delivery error'}`)
+  }
+  expect(second?.flowContext).toMatchObject({ workStreamId: streamId, attemptId: 3, stepId: 'peer' })
+  expect((await nudges()).map((row) => row.metadata?.attemptId).sort()).toEqual([2, 3])
 })
 
 test('each completed idle nudge reports its own attempt to the stable owner without a second wake', async () => {
