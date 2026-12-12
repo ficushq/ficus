@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type postgres from 'postgres'
+import {
+  WORK_STREAM_WATCHDOG_SHAPE_SQL,
+  isContractedWorkStreamSchema,
+  type WorkStreamWatchdogSchema,
+} from './work-stream-watchdog-schema'
 import { assertWorkStreamSchemaContractFence, type WorkStreamSchemaContract } from './work-stream-contract-fence'
 import {
   advanceWorkStreamContract,
@@ -63,13 +68,10 @@ export async function assertArtifactSupportsWorkStreamContract(
     throw new Error('The candidate does not match the signed schema floor and pinned artifact identity')
 }
 
-async function readContractShape(connection: postgres.ReservedSql) {
-  const [shape] = await connection<{ streams_exist: boolean; legacy_columns: boolean }[]>`
-    SELECT to_regclass('public.work_streams') IS NOT NULL AS streams_exist,
-      EXISTS (SELECT 1 FROM pg_attribute WHERE NOT attisdropped AND attname = 'assignee_agent_id'
-        AND attrelid IN (to_regclass('public.work_streams'), to_regclass('public.work_stream_continuations')))
-      AS legacy_columns`
-  return shape?.streams_exist === true && !shape.legacy_columns
+export async function assertContractedWorkStreamSchema(connection: postgres.ReservedSql) {
+  const [shape] = await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL)
+  if (!isContractedWorkStreamSchema(shape))
+    throw new Error('The expected work stream schema contraction was not applied')
 }
 
 /** A compatible release may enter service only on the already-contracted database and existing runtime login. */
@@ -83,13 +85,9 @@ export async function assertReopenedWorkStreamContract(
       FROM pg_database d WHERE d.datname = $2 AND d.datname = current_database() AND d.oid = $3`,
     [record.fence.retiredRoles, record.database.name, record.database.oid]
   )
-  if (
-    !current?.open ||
-    current.role !== record.fence.runtimeRole ||
-    !current.retired ||
-    !(await readContractShape(connection))
-  )
+  if (!current?.open || current.role !== record.fence.runtimeRole || !current.retired)
     throw new Error('The existing database does not match the reopened schema contract and runtime identity')
+  await assertContractedWorkStreamSchema(connection)
 }
 
 /** Retain the same reserved connection across the controller's admission and role changes. */
@@ -133,8 +131,7 @@ export async function runWorkStreamContractMigration(
   } finally {
     await connection`RESET ROLE`
   }
-  if (!(await readContractShape(connection)))
-    throw new Error('The expected work stream schema contraction was not applied')
+  await assertContractedWorkStreamSchema(connection)
   const committed = await advanceWorkStreamContract(options.recordPath, committing, { phase: 'committed' })
   // Keep the backend alive until Platform verifies its identity, disables the
   // ephemeral login and reopens admission. A cached provider backend is not a

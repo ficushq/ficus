@@ -43,10 +43,7 @@ const connectOnce = (dsn: string) =>
   })
 
 const beforeContract = readMigrationFiles({ migrationsFolder: join(MONOREPO_ROOT, 'apps/core/drizzle') })
-const sql = [
-  'ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id"',
-  'ALTER TABLE "work_stream_continuations" DROP COLUMN "assignee_agent_id"',
-]
+const sql = ['ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id"', 'DROP TABLE "work_stream_continuations"']
 const contract = (statements = sql): MigrationMeta => ({
   folderMillis: beforeContract.at(-1)!.folderMillis + 1,
   hash: 'contract-fixture',

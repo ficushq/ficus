@@ -18,20 +18,10 @@ export interface WorkStreamSchemaContract extends WorkStreamSchemaFence {
   backend: { pid: number; login: string; nonce: string; startedAt: string }
 }
 
-function droppedWorkStreamAssignmentStores(statement: string): Array<'work_streams' | 'work_stream_continuations'> {
-  const stores = new Set<'work_streams' | 'work_stream_continuations'>()
-  const alters =
-    /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/gi
-  for (const match of statement.matchAll(alters))
-    stores.add(match[1]!.toLowerCase() === 'work_streams' ? 'work_streams' : 'work_stream_continuations')
-  if (
-    /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i.test(
-      statement
-    )
-  )
-    stores.add('work_stream_continuations')
-  return [...stores]
-}
+const DROPPED_ASSIGNEE =
+  /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/i
+const DROPPED_LEGACY_LEDGER =
+  /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i
 
 /** Validate the whole guarded import at both artifact build and migration time. */
 export function workStreamAssignmentContractMigrations<T>(
@@ -42,11 +32,14 @@ export function workStreamAssignmentContractMigrations<T>(
   for (const migration of migrations) {
     const statements = statementsOf(migration)
     const marked = statements.some((statement) => statement.includes(`AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`))
-    const drops = new Set(statements.flatMap(droppedWorkStreamAssignmentStores))
-    if (drops.size && !marked)
+    const dropsAssignee = statements.some(
+      (statement) => DROPPED_ASSIGNEE.exec(statement)?.[1]?.toLowerCase() === 'work_streams'
+    )
+    const dropsLegacyLedger = statements.some((statement) => DROPPED_LEGACY_LEDGER.test(statement))
+    if (!marked && (dropsLegacyLedger || statements.some((statement) => DROPPED_ASSIGNEE.test(statement))))
       throw new Error('Retiring a work stream assignment store requires the guarded assignment import')
     if (!marked) continue
-    if (!drops.has('work_streams') || !drops.has('work_stream_continuations'))
+    if (!dropsAssignee || !dropsLegacyLedger)
       throw new Error('The assignment import must share the same migration with both legacy schema removals')
     contracts.add(migration)
   }

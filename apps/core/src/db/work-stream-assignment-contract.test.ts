@@ -98,6 +98,19 @@ test('guarded contraction snapshots a populated database before removing either 
           { schemaContract }
         )
       ).rejects.toThrow('same migration with both legacy schema removals')
+      await expect(
+        applyMigrations(
+          connection,
+          {
+            ...candidate,
+            sql: [
+              ...candidate.sql.slice(0, -1),
+              'ALTER TABLE "work_stream_continuations" DROP COLUMN "assignee_agent_id"',
+            ],
+          },
+          { schemaContract }
+        )
+      ).rejects.toThrow('same migration with both legacy schema removals')
       expect(await watchdogMode()).toBe('legacy')
       await expect(applyMigrations(connection, candidate, { schemaContract })).rejects.toThrow(
         'assigned legacy streams require an explicit workflow decision'
@@ -110,6 +123,21 @@ test('guarded contraction snapshots a populated database before removing either 
         await connection`SELECT work_stream_id FROM work_stream_compatibility_attributions WHERE work_stream_id = ${terminal}`
       ).toHaveLength(0)
       await connection`DELETE FROM work_stream_waits WHERE id = ${review}`
+      // Even a marked migration which drops the correct stores can leave the wrong physical shape.
+      await expect(
+        applyMigrations(
+          connection,
+          {
+            ...candidate,
+            sql: [...candidate.sql, 'CREATE TABLE "work_stream_continuations" (work_stream_id uuid PRIMARY KEY)'],
+          },
+          { schemaContract }
+        )
+      ).rejects.toThrow('expected work stream schema contraction was not applied')
+      expect(await watchdogMode()).toBe('legacy')
+      expect(
+        await connection`SELECT hash FROM drizzle.__drizzle_migrations WHERE hash = ${candidate.hash}`
+      ).toHaveLength(0)
       await applyMigrations(connection, candidate, { schemaContract })
       await applyMigrations(connection, candidate)
       expect(await watchdogMode()).toBe('workflow-targets')

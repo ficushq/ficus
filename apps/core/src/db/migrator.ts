@@ -20,6 +20,7 @@ import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
 import { backfillWorkStreamAssignmentContract } from './work-stream-assignment-contract'
+import { assertContractedWorkStreamSchema } from './work-stream-contract-session'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -480,6 +481,7 @@ export async function applyMigrations(
         if (migration.sql.some((statement) => /CREATE TABLE "work_stream_arrivals"/.test(statement))) {
           await backfillParkedStreamArrivals(connection)
         }
+        if (assignmentContracts.has(migration)) await assertContractedWorkStreamSchema(connection)
         await insertLedger(connection, qualifiedLedger, migration)
       }
     })
