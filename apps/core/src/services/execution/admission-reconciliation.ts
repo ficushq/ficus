@@ -5,7 +5,6 @@ import {
   executionAdmissionReservations,
   executions,
   messages,
-  workStreamContinuations,
   workflowContinuations,
 } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -13,6 +12,8 @@ import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock, classifyStrandedQueuedAdmission, restoreQueueOwnedAdmission } from './agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from './status'
 import { databaseClockNow } from '../../db/clock'
+import { loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 
 const log = createLogger('admission-reconciliation')
 const TERMINAL_ADMISSION_STATES = ['released', 'revoked'] as const
@@ -93,8 +94,13 @@ export async function reconcileDuplicateActiveExecutions(options?: { agentIds?: 
           )
         )
         .orderBy(desc(messages.createdAt), desc(messages.id))
-      let continuationEvidence = await tx
-        .select({ executionId: workflowContinuations.deliveryExecutionId, updatedAt: workflowContinuations.updatedAt })
+      const continuationReceipts = await tx
+        .select({
+          executionId: executions.id,
+          updatedAt: workflowContinuations.updatedAt,
+          streamId: workflowContinuations.workStreamId,
+          context: executions.flowContext,
+        })
         .from(workflowContinuations)
         .innerJoin(executions, eq(executions.id, workflowContinuations.deliveryExecutionId))
         .where(
@@ -107,27 +113,12 @@ export async function reconcileDuplicateActiveExecutions(options?: { agentIds?: 
           )
         )
         .orderBy(desc(workflowContinuations.updatedAt))
-      if (!continuationEvidence.length) {
-        // During the bridge, startup may still see a legacy receipt. The
-        // contracted worker must never query the retired table.
-        const [shape] = await tx.execute<{ legacy: boolean }>(
-          sql`SELECT to_regclass('public.work_stream_continuations') IS NOT NULL AS legacy`
-        )
-        if (shape?.legacy)
-          continuationEvidence = await tx
-            .select({
-              executionId: workStreamContinuations.deliveryExecutionId,
-              updatedAt: workStreamContinuations.updatedAt,
-            })
-            .from(workStreamContinuations)
-            .where(
-              and(
-                inArray(workStreamContinuations.deliveryExecutionId, activeIds),
-                eq(workStreamContinuations.assigneeAgentId, agentId)
-              )
-            )
-            .orderBy(desc(workStreamContinuations.updatedAt))
-      }
+      const routing = await loadCurrentWorkStreamRouting(tx, [
+        ...new Set(continuationReceipts.map(({ streamId }) => streamId)),
+      ])
+      const continuationEvidence = continuationReceipts.filter(({ streamId, context }) =>
+        workStreamTargetForExecution(routing.get(streamId), streamId, agentId, context)
+      )
       const receiptEvidence = await tx
         .select({ executionId: chatSendReceipts.executionId, clientId: chatSendReceipts.clientId })
         .from(chatSendReceipts)

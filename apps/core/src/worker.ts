@@ -69,7 +69,6 @@ import { registerOnboardingEventSources } from './services/onboarding/events'
 import { registerAgentActivityEventHandlers } from './services/agents/activity-summary'
 import { registerSquadActivityEventHandlers } from './services/squad-activity/event-handlers'
 import {
-  initializeWorkStreamContinuationRuntime,
   startWorkStreamContinuationRuntime,
   stopWorkStreamContinuationRuntime,
 } from './services/work-streams/continuation-runtime'
@@ -987,11 +986,7 @@ async function startup(): Promise<void> {
     },
   }).start()
 
-  // This event-driven backstop must exist before startup recovery or pickup can
-  // transition a queued execution to running while a watchdog wait is open.
-  await initializeWorkStreamContinuationRuntime()
-  // Exactly-once owner notification for pre-tool platform refusals — same
-  // event-driven, post-commit discipline as the continuation handlers.
+  // Exactly-once owner notification for pre-tool platform refusals.
   registerWorkStreamPlatformFailureNoticeHandlers()
 
   // Pick up queued executions via distributed events
