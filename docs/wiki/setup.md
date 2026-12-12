@@ -309,6 +309,11 @@ owed (the web app, the CLI, Core) even though its own pull changed nothing. The
 status message says when a run planned from an earlier commit than its own pull.
 A build made by hand does not move the record, so the next update may repeat it.
 
+For a build carrying a guarded schema floor, the existing `build:core` command
+can record the exact source commit and build digest before an older updater
+restarts the services. That record contains no credentials. It does not replace
+the guarded migrator or authorize a database change on its own.
+
 Native persistence behavior:
 
 - launchd definitions start at GUI login and stop at logout; they do not prove or provide logged-out execution.

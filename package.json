@@ -59,7 +59,7 @@
     "deploy:sandbox": "./scripts/deploy.sh --target sandbox",
     "deploy:web": "./scripts/deploy.sh --target web",
     "build": "bun run --filter '!@ficus/docs' build",
-    "build:core": "bun run --filter core build",
+    "build:core": "bun run --filter core build && bun --no-env-file apps/cli/src/local-server/source-release-receipt.ts",
     "build:cli": "bun run --filter cli build",
     "build:web": "bun run --filter web build && bash scripts/sync-web-dist-if-configured.sh",
     "typecheck": "bun run --filter '*' typecheck",
