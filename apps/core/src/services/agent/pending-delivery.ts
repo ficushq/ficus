@@ -6,7 +6,7 @@
 import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import { db, messages, chatSendReceipts } from '../../db'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
-import { boundToParkedFlowSql } from '../work-streams/parked-crew'
+import { personTurnIsolationSql } from '../work-streams/parked-crew'
 import { jsonbObjectRecovered } from '../../db/jsonb'
 import { Message, MessageMetadata } from '@ficus/shared'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -15,6 +15,7 @@ import { isQueuedIntervention } from '../chat/queued-messages'
 import { messageEventData } from '../../entities/message-event'
 import { Image } from '../../entities/Image'
 import { createLogger } from '../../lib/infra/logger'
+import { prepareWorkflowInputClaim, workflowInputFence, type WorkflowOpeningDisposition } from './workflow-input-claim'
 
 const log = createLogger('pending-delivery')
 
@@ -26,12 +27,12 @@ type DbExecutor = typeof db | DbTransaction
 export const PENDING_CLAIM_LOCK_NAMESPACE = 421_101
 
 /**
- * Which pending rows the agent's turn may take in. Two fences for a parked work stream
+ * Which pending rows the agent's turn may take in. Two fences for parked or scoped held work
  * (services/work-streams/parked-crew.ts), both on server-owned data:
  *
  * - A row bound to a set-aside execution waits for that turn: a person's chat with a parked agent runs
  *   its own turn while the held one is set aside, and no other turn takes what the held one carries.
- * - A person's chat turn on a parked stream takes in only what a person sent in a direct chat
+ * - An isolated person's chat turn takes in only what a person sent in a direct chat
  *   (`messages.from_person_chat`). Anything else pending, wherever it is bound (a held turn that was
  *   superseded or stopped, an agent's steer into the chat turn), waits for a turn that is not a
  *   person's, which pickup holds until admission.
@@ -48,10 +49,34 @@ const notHeldFromPersonChatTurn = sql`(${messages.fromPersonChat} OR NOT EXISTS 
   WHERE chat_turn.agent_id = ${messages.agentId}
     AND chat_turn.started_by_person_chat
     AND chat_turn.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
-) OR NOT ${boundToParkedFlowSql(sql`${messages.agentId}`)})`
+) OR NOT ${personTurnIsolationSql(sql`${messages.agentId}`)})`
+
+// A current control may respond through another wait. That permission must not
+// soak up workflow work stranded on another execution (or a legacy mixed row).
+const notAssignmentInControlTurn = sql`NOT EXISTS (
+  SELECT 1 FROM executions AS control
+  WHERE control.agent_id = ${messages.agentId} AND control.flow_context->>'scopedControlWake' = 'true'
+    AND control.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
+    AND (EXISTS (SELECT 1 FROM executions AS assignment_turn
+      WHERE assignment_turn.agent_id = control.agent_id
+        AND assignment_turn.id::text = ${messages.activityExecutionId}
+        AND assignment_turn.id <> control.id
+        AND (assignment_turn.flow_context->>'scopedAutomaticWake' = 'true'
+          OR assignment_turn.flow_context->>'borrowedLegacyAssignment' = 'true'))
+    OR EXISTS (
+      SELECT 1 FROM inbox receipt WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(receipt.id)
+        AND receipt.recipient_type = 'agent' AND receipt.recipient_id = control.agent_id::text AND receipt.sender_type = 'system'
+        AND (receipt.metadata->>'event' = 'assigned'
+          OR receipt.metadata->>'source' IN ('workflow', 'work-stream-continuation',
+            'workflow-legacy-assignment', 'workflow-legacy-resume', 'recovery-retry', 'recovery-decision')
+          OR (receipt.metadata->>'source' = 'work-stream-stack' AND NOT (
+            receipt.metadata->>'event' IS NOT DISTINCT FROM 'dependency_merged' AND receipt.metadata->>'deliveryVersion' IS NOT NULL))
+          OR (receipt.metadata->>'source' = 'workflow-wait-resolution' AND receipt.metadata->>'recoveryId' IS NOT NULL))
+    ))
+)`
 
 /** The rows the agent's current turn may take in; see {@link notBoundToSetAsideTurn}. */
-export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn})`
+export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn} AND ${notAssignmentInControlTurn})`
 
 /**
  * Whether pending rows wait because the agent's current turn is a person's chat turn on a parked
@@ -465,10 +490,16 @@ export async function listPendingHumanMessages(agentId: string): Promise<Message
  */
 export async function claimInitialPendingMessagesForSessionDelivery(
   agentId: string,
-  owner?: SessionDeliveryOwner
+  owner?: SessionDeliveryOwner,
+  onWorkflowOpeningBlocked?: (disposition: Exclude<WorkflowOpeningDisposition, 'ready'>) => void
 ): Promise<Message[]> {
   const claim = owner ? { id: crypto.randomUUID(), ...owner } : undefined
-  const rows = (await db.execute(sql`
+  let blockedOpening: Exclude<WorkflowOpeningDisposition, 'ready'> | undefined
+  const rows = await db.transaction(async (tx) => {
+    const { allowed, opening } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId })
+    if (opening !== 'ready') blockedOpening = opening
+    if (opening === 'deferred') return []
+    return (await tx.execute(sql`
     WITH agent_lock AS MATERIALIZED (
       SELECT pg_advisory_xact_lock(${PENDING_CLAIM_LOCK_NAMESPACE}, hashtext(${agentId}))
     ),
@@ -482,6 +513,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.injectedAt} IS NULL
         AND COALESCE(${messages.metadata}->>'deliveryMode', 'steer') <> 'follow-up'
         AND ${claimableByCurrentTurn}
+        AND ${workflowInputFence(allowed)}
       ORDER BY edit_priority ASC, created_at ASC, enqueue_order ASC
       FOR UPDATE SKIP LOCKED
     ),
@@ -494,6 +526,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.injectedAt} IS NULL
         AND ${messages.metadata}->>'deliveryMode' = 'follow-up'
         AND ${claimableByCurrentTurn}
+        AND ${workflowInputFence(allowed)}
         AND NOT EXISTS (SELECT 1 FROM steer_rows)
       ORDER BY created_at ASC, enqueue_order ASC
       LIMIT 1
@@ -533,7 +566,9 @@ export async function claimInitialPendingMessagesForSessionDelivery(
     JOIN selected ON selected.id = updated.id
     ORDER BY selected.delivery_priority ASC, selected.edit_priority ASC, selected.created_at ASC, selected.enqueue_order ASC
   `)) as unknown as Array<typeof messages.$inferSelect & { deliveryOrder: string }>
+  })
 
+  if (blockedOpening && rows.length === 0) onWorkflowOpeningBlocked?.(blockedOpening)
   const claimed = rows.map((row) =>
     mapMessage({
       ...row,
@@ -579,27 +614,31 @@ export async function claimPendingInterventionForSessionDelivery(
   messageId: string,
   owner?: SessionDeliveryOwner
 ): Promise<Message | null> {
-  const [updated] = await db
-    .update(messages)
-    .set({
-      injectedAt: new Date(),
-      ...(owner
-        ? {
-            metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} || ${JSON.stringify({ sessionDelivery: { id: crypto.randomUUID(), ...owner } })}::jsonb`,
-          }
-        : {}),
-    })
-    .where(
-      and(
-        eq(messages.id, messageId),
-        eq(messages.agentId, agentId),
-        eq(messages.role, 'human'),
-        eq(messages.pending, true),
-        isNull(messages.injectedAt),
-        claimableByCurrentTurn
+  const [updated] = await db.transaction(async (tx) => {
+    const { allowed } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId, messageId })
+    return tx
+      .update(messages)
+      .set({
+        injectedAt: new Date(),
+        ...(owner
+          ? {
+              metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} || ${JSON.stringify({ sessionDelivery: { id: crypto.randomUUID(), ...owner } })}::jsonb`,
+            }
+          : {}),
+      })
+      .where(
+        and(
+          eq(messages.id, messageId),
+          eq(messages.agentId, agentId),
+          eq(messages.role, 'human'),
+          eq(messages.pending, true),
+          isNull(messages.injectedAt),
+          claimableByCurrentTurn,
+          workflowInputFence(allowed)
+        )
       )
-    )
-    .returning({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })
+      .returning({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })
+  })
 
   if (!updated) return null
 

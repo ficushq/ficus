@@ -3,15 +3,9 @@ import { isLiveAgentStatus } from '@ficus/shared'
 import { randomUUID } from 'crypto'
 import { and, eq, sql } from 'drizzle-orm'
 import { db as defaultDb } from '../../../db'
-import {
-  agents,
-  executions,
-  k8sProvisionControls,
-  sandboxProvisionRecoveries,
-  squads,
-  workStreams,
-} from '../../../db/schema'
+import { agents, executions, k8sProvisionControls, sandboxProvisionRecoveries, squads } from '../../../db/schema'
 import { Execution } from '../../../entities/Execution'
+import { sandboxRecoveryBindingState } from './provision-recovery-binding'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { createLogger } from '../../../lib/infra/logger'
 import { createPeriodicRunner, type PeriodicRunner } from '../../../lib/infra/PeriodicRunner'
@@ -194,13 +188,19 @@ export class SandboxProvisionRecoveryService {
     }
 
     const [agent] = await this.db.select().from(agents).where(eq(agents.id, lease.agentId))
+    const binding = await sandboxRecoveryBindingState(
+      this.db,
+      lease.workStreamId,
+      lease.agentId,
+      executionRow.flowContext
+    )
     const permanentlyIneligible =
       !agent ||
       !isLiveAgentStatus(agent.status) ||
       agent.pendingDormancyAt ||
       executionRow.status !== 'waiting-sandbox' ||
       !(await this.isSquadEligible(agent.squadId)) ||
-      !(await this.isWorkStreamEligible(lease.workStreamId, lease.agentId))
+      binding === 'obsolete'
     if (permanentlyIneligible) {
       if (executionRow.status === 'waiting-sandbox') {
         const cancelled = await execution.transitionTo({
@@ -233,7 +233,7 @@ export class SandboxProvisionRecoveryService {
       (lease.claimKind === 'ordinary'
         ? control.state === 'closed'
         : control.state === 'open' && Boolean(control.retryAt && control.retryAt <= now))
-    if (!controlEligible) {
+    if (!controlEligible || binding === 'held') {
       const retryAfterMs = control?.retryAt ? Math.max(0, control.retryAt.getTime() - now.getTime()) : 5_000
       const timing = computeProvisionRecoveryTiming({
         executionId: lease.executionId,
@@ -296,15 +296,6 @@ export class SandboxProvisionRecoveryService {
     if (!squadId) return true
     const [squad] = await this.db.select({ status: squads.status }).from(squads).where(eq(squads.id, squadId))
     return squad?.status === 'active'
-  }
-
-  private async isWorkStreamEligible(workStreamId: string | null, agentId: string): Promise<boolean> {
-    if (!workStreamId) return true
-    const [workStream] = await this.db
-      .select({ status: workStreams.status, assigneeAgentId: workStreams.assigneeAgentId })
-      .from(workStreams)
-      .where(eq(workStreams.id, workStreamId))
-    return workStream?.status === 'active' && workStream.assigneeAgentId === agentId
   }
 
   private async getControl(scope: string) {

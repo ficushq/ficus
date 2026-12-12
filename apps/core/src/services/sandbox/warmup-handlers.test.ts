@@ -31,7 +31,7 @@ describe('warmWorkStreamAgents', () => {
   test('warms all attached agents of a non-terminal stream', async () => {
     const ensureAgent = mock(async () => 'ensured' as const)
     await warmWorkStreamAgents('ws1', {
-      loadStream: async () => ({ status: 'in_progress', assigneeAgentId: 'a', agentIds: ['b'] }) as any,
+      loadStream: async () => ({ status: 'active', assigneeAgentId: 'historical', agentIds: ['a', 'b'] }) as any,
       loadAgent: async (id: string) => agent(id),
       ensureAgent,
     })

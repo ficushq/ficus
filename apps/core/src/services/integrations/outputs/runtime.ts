@@ -81,7 +81,7 @@ import { setConfiguredGitHubAppClientId } from '../github/ficus-app'
 import { resolveGitHubAppCredentials } from '../authorization/github-app'
 import { getSecretStore } from '../../secrets/store'
 
-import { isInferredCIObservation, outputRecipients } from './routing-audience'
+import { isInferredCIObservation, currentOutputRecipients } from './routing-audience'
 import { routeDeliveryApproval } from './approval-routing'
 export { outputRecipients } from './routing-audience'
 
@@ -150,7 +150,7 @@ export async function heldEventReachesSomeone(
   subscription: IntegrationSubscription,
   managerId: string | null
 ): Promise<boolean> {
-  for (const target of outputRecipients(run, stream, subscription, managerId ?? undefined)) {
+  for (const target of await currentOutputRecipients(store, run, stream, subscription, managerId)) {
     // The delivery pass skips these, so they cannot be who the event reaches: counting one would admit
     // the stream for an event that is then never delivered, and do it again after every idle park.
     const [agent] = await store.select({ status: agents.status }).from(agents).where(eq(agents.id, target.agentId))
@@ -476,7 +476,6 @@ async function routeOutputEvent(event: Event, only?: string[]) {
         // the stream is active or parked; its audience is resolved again at delivery.
         for (const row of inserted) {
           const { recordDeliveryArrival } = await import('../../work-streams/arrivals')
-          const { outputRecipients } = await import('./routing-audience')
           const routed = run ? await routeDeliveryApproval(tx, run, stream, subscription, matching.fact) : subscription
           arrivals.push(
             await recordDeliveryArrival(tx, {
@@ -484,7 +483,9 @@ async function routeOutputEvent(event: Event, only?: string[]) {
               workStreamId: stream.id,
               squadId: stream.squadId,
               fact: event.fact,
-              audience: run ? outputRecipients(run, stream, routed).map((target) => target.agentId) : [],
+              audience: run
+                ? (await currentOutputRecipients(tx, run, stream, routed)).map((target) => target.agentId)
+                : [],
               parked: stream.status === 'queued',
             })
           )
@@ -831,7 +832,7 @@ async function reconcileOutputDeliveryCandidates(
         }
         continue
       }
-      const audience = outputRecipients(run, stream, routed, squad?.managerId)
+      const audience = await currentOutputRecipients(tx, run, stream, routed, squad?.managerId)
       const recipients = [] as typeof audience
       for (const target of audience)
         if (
@@ -1114,7 +1115,7 @@ export async function isCurrentIntegrationDelivery(store: Store, deliveryId: str
   return (
     !!target &&
     !(await recipientBlocked(store, stream, run, routed, agentId)) &&
-    outputRecipients(run, stream, routed, squad?.managerId).some(
+    (await currentOutputRecipients(store, run, stream, routed, squad?.managerId)).some(
       (recipient) =>
         recipient.agentId === agentId &&
         recipient.attemptId === target.attemptId &&

@@ -4,7 +4,7 @@ The `ficus workstream` (or `ficus ws`) command provides functionality for managi
 
 ## Workflows
 
-New work can use a squad default, `--workflow PRESET_ID`, or `--flow-content '<JSON source>'` / `--flow-stdin` (or optional `--flow` for saved files) for a saved/customized or inline source. Flow participants are created lazily. Read [Workflows, flows, and squads](../workflows.md) for authoring, parallel joins, scoped waits, pause/resume, and delivery policies. Use `ficus workstream flow/advance/finish` for flow-controlled handoffs and completion; the legacy direct assignment commands below apply to non-flow streams.
+New work can use a squad default, `--workflow PRESET_ID`, or `--flow-content '<JSON source>'` / `--flow-stdin` (or optional `--flow` for saved files) for a saved/customized or inline source. Flow participants are created lazily. Read [Workflows, flows, and squads](../workflows.md) for authoring, parallel joins, scoped waits, pause/resume, and delivery policies. Use `ficus workstream flow/advance/finish` for flow-controlled handoffs and completion; direct assignment commands are retired, including on stored non-flow streams.
 
 ### Inspect and advance an active flow
 
@@ -440,20 +440,12 @@ ficus workstream update|edit [options] <id>
 | `--clear-dependencies` / `--remove-dependency` | Clear all dependencies (removes every dependency; cannot be combined with `--depends-on`)                                         |
 | `--title <title>`                              | New title                                                                                                                         |
 | `--description <desc>`                         | New description                                                                                                                   |
-| `--assign <agentId>`                           | Assign to a specific agent                                                                                                        |
-| `--unassign`                                   | Remove current assignee                                                                                                           |
 
 **Examples:**
 
 ```bash
 # Update title
 ficus workstream update ws-123 --title "Updated title"
-
-# Assign to an agent
-ficus ws update ws-123 --assign agent-456
-
-# Unassign current agent
-ficus ws update ws-123 --unassign
 
 # Replace the dependency list
 ficus ws update ws-123 --depends-on ws-api --depends-on ws-database
@@ -660,31 +652,13 @@ ficus workstream send-back ws-123 -m "Missing error handling in edge cases"
 
 ---
 
-### handoff
+### handoff (retired)
 
-Hand off (reassign) a work stream to another agent. Reassignment only —
-opening a review is `request-review`.
-
-```bash
-ficus workstream handoff [options] <id>
-```
-
-**Options:**
-
-| Option                | Description                                                 |
-| --------------------- | ----------------------------------------------------------- |
-| `--to <agentId>`      | Agent to hand off to (required)                             |
-| `-m, --message <msg>` | Message explaining what was done and what's next (required) |
-| `-f, --file <path>`   | File to include for context (can be repeated)               |
-
-**Examples:**
-
-```bash
-ficus workstream handoff ws-123 --to agent-456 -m "Implementation complete, ready for review"
-```
-
-Message-only handoff (no `--to`) is an error — use
-`ficus workstream request-review <id> -m "<msg>"` to ask for review.
+Direct assignment is read-only. `ficus workstream handoff`, `update --assign`,
+and `update --unassign` return an error without changing the stream. Report a
+step outcome with `ficus workstream advance`; use an authorized workflow
+revision when the staffing or step definition needs to change. See
+[Revising an active workflow](../workflows.md).
 
 ---
 
@@ -1038,13 +1012,7 @@ ficus ws create "Implement data layer" --depends-on ws-schema --squad s1
 
 ### Agent Coordination
 
-```bash
-# Manager creates work stream and spawns agent
-ficus squad spawn engineer squad-123 --workstream ws-feature
-
-# Agent hands off to the reviewer when done
-ficus ws handoff ws-feature --to agent-reviewer -m "Feature complete, ready for review"
-```
+Create the work stream with a workflow. The workflow starts each agent when its step becomes runnable. Submit outcomes or authorize a participant revision through `ficus workstream advance`; do not spawn or hand off agents by writing a stream assignee.
 
 ## Pause and resume
 

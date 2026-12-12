@@ -82,7 +82,7 @@ export class SquadWorkerRunner extends AgentRunner {
 
   private async buildSquadWorkerPrompt(): Promise<string> {
     const { flowWorkerContext } = await import('../../services/workflows/execution')
-    const flow = await flowWorkerContext(this.agent.id)
+    const flow = await flowWorkerContext(this.agent.id, this.execution.flowContext)
     // Keep only the manager in the squad roster. Other worker status changes are
     // volatile and workers receive shared-work-stream collaborators via inbox.
     const manager = (await this.squad.getActiveAgents()).find((a) => a.id === this.squad.managerAgentId)

@@ -179,7 +179,6 @@ async function fixture(action: 'notify-manager' | 'notify-consultant' | 'start-w
           squadId,
           title: 'Test',
           status: 'active',
-          assigneeAgentId: manager!.id,
           metadata: branch
             ? {
                 codeHost: { integration: 'github', repository: 'acme/project' },
@@ -844,7 +843,7 @@ test('a pre-existing raw delivery cannot leak prose during reconcile or parked-o
     expect(await h.effects()).toEqual(before)
     await db
       .update(workStreams)
-      .set({ status: 'queued', ownerAgentId: h.managerId, assigneeAgentId: null })
+      .set({ status: 'queued', ownerAgentId: h.managerId })
       .where(eq(workStreams.id, streamId))
     await db
       .update(workStreamFlowRuns)

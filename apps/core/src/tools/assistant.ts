@@ -62,7 +62,7 @@ const imageIds = Type.Optional(
 
 type StreamRow = Pick<
   typeof workStreams.$inferSelect,
-  'id' | 'number' | 'title' | 'squadId' | 'status' | 'pause' | 'assigneeAgentId' | 'agentIds' | 'updatedAt'
+  'id' | 'number' | 'title' | 'squadId' | 'status' | 'pause' | 'agentIds' | 'updatedAt'
 >
 const streamColumns = {
   id: workStreams.id,
@@ -71,7 +71,6 @@ const streamColumns = {
   squadId: workStreams.squadId,
   status: workStreams.status,
   pause: workStreams.pause,
-  assigneeAgentId: workStreams.assigneeAgentId,
   agentIds: workStreams.agentIds,
   updatedAt: workStreams.updatedAt,
 }
@@ -317,8 +316,9 @@ export function createAssistantTools(
           const stream = await WorkStream.find(input.workStreamId.replace(/^work:/, ''))
           if (!stream || !(await hasPermission(user, 'workstreams:read', stream.squadId)))
             throw new Error('Work stream not found')
-          const facts = (await computeDerivedStates([stream])).get(stream.id)
-          return { ...stream.toJson(), ...facts, ...presentStream(stream, facts) }
+          const [derived, wire] = await Promise.all([computeDerivedStates([stream]), stream.toWireJson()])
+          const facts = derived.get(stream.id)
+          return { ...wire, ...facts, ...presentStream(stream, facts) }
         }
         const readable = await resolveGlobalActivityAccess(user)
         const scoped = input.squadId ? readable.filter((entry) => entry.squadId === input.squadId) : readable

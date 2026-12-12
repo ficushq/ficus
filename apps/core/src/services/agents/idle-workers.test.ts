@@ -1,3 +1,4 @@
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { randomUUID } from 'crypto'
 import { eq, inArray, sql } from 'drizzle-orm'
@@ -19,6 +20,7 @@ import {
   users,
   workStreamWaits,
   workStreams,
+  workStreamFlowRuns,
 } from '../../db'
 import { Agent } from '../../entities/Agent'
 import { Squad } from '../../entities/Squad'
@@ -150,8 +152,10 @@ describe('idle worker dormancy', () => {
         schedule: { runAt: new Date(now.getTime() + HOUR).toISOString() },
       }),
     'recurring schedule assigned to it': (squadId, agentId) => schedule(squadId, agentId),
-    'schedule listing it among its agents': (squadId, agentId) =>
-      schedule(squadId, agentId, { action: { type: 'inbox_message', agentIds: [agentId], content: 'x' } }),
+    'schedule naming it as an explicit inbox target': (squadId, agentId) =>
+      schedule(squadId, agentId, {
+        action: { type: 'inbox_message', target: { type: 'agent', agentId }, content: 'x' },
+      }),
     'webhook-only schedule': (squadId, agentId) =>
       schedule(squadId, agentId, { schedule: {}, nextTriggerAt: null, webhookEnabled: true }),
     'answer still being delivered': (squadId, agentId) =>
@@ -280,7 +284,7 @@ describe('idle worker dormancy', () => {
     expect(await status(subagent.id)).toBe('idle')
   })
 
-  it('keeps a worker on an open, reopened or reused stream live: crew, assignee or owner', async () => {
+  it('keeps a worker on an open, reopened or reused stream live: crew, current workflow actor or owner', async () => {
     const own = await squad()
     const crew = await agent(own.id, old())
     const assignee = await agent(own.id, old())
@@ -289,7 +293,21 @@ describe('idle worker dormancy', () => {
     const reused = await agent(own.id, old())
     const queuedStream = await agent(own.id, old())
     await stream({ squadId: own.id, title: 'crew', agentIds: [crew.id] })
-    await stream({ squadId: own.id, title: 'assigned', assigneeAgentId: assignee.id })
+    const borrowed = await stream({ squadId: own.id, title: 'borrowed' })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    state.attempts[0]!.legacyAssignment = { disposition: 'admit' }
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: borrowed.id,
+      state,
+      version: state.version,
+      activated: true,
+      attemptAgents: { '1': assignee.id },
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
     await stream({ squadId: own.id, title: 'owned', ownerAgentId: owner.id })
     const wasDone = await stream({ squadId: own.id, title: 'reopen', agentIds: [reopened.id] }, 'done')
     await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, wasDone.id))
@@ -301,6 +319,32 @@ describe('idle worker dormancy', () => {
     expect(await runIdleWorkerDormancySweep({ now, squadIds: [own.id] })).toBe(0)
     for (const worker of [crew, assignee, owner, reopened, reused, queuedStream])
       expect(await status(worker.id)).toBe('idle')
+  })
+
+  it('protects only the current delivery actor when durable crew membership is absent', async () => {
+    const own = await squad()
+    const former = await agent(own.id, old())
+    const deliverer = await agent(own.id, old())
+    const ws = await stream({ squadId: own.id, title: 'delivery' })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    const attempt = state.attempts[0]!
+    const second = { ...attempt, id: 2, status: 'completed' as const }
+    delete second.step // Historical attempt uses the definition snapshot fallback.
+    state.status = 'completion-ready'
+    state.attempts = [{ ...attempt, status: 'completed' }, second]
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: ws.id,
+      state,
+      version: state.version,
+      activated: true,
+      attemptAgents: { '1': former.id, '2': deliverer.id },
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    expect(await idleIds(own.id)).toEqual([former.id])
   })
 
   it('never selects a worker with queued work, a pending message, undelivered mail, a wake or lifecycle request in progress', async () => {

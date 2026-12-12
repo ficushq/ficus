@@ -16,7 +16,6 @@ function candidate(id: string, squadId: string, overrides: Partial<WorkInterestC
     squadId,
     title: id,
     status: 'active',
-    assigneeAgentId: null,
     agentIds: [],
     updatedAt: new Date(`2026-08-29T12:${id.replace(/\D/g, '').padStart(2, '0') || '00'}:00Z`),
     ...overrides,
@@ -30,6 +29,7 @@ function loader(options: {
   streamAttention?: Record<string, Attention>
   candidates?: WorkInterestCandidate[]
   deniedSquads?: string[]
+  compatibilityActors?: Record<string, string | null>
   attention?: string[]
   slotWaiting?: string[]
   activeUser?: boolean
@@ -79,19 +79,22 @@ function loader(options: {
       new Map(
         streams.map((stream) => [
           stream.id,
-          options.waits?.[stream.id]
-            ? { ...options.waits[stream.id]! }
-            : (options.attention ?? []).includes(stream.id)
-              ? {
-                  derivedState: 'waiting_on_answer' as const,
-                  openWaits: [{ type: 'question' }] as NonNullable<WorkStream['openWaits']>,
-                }
-              : {
-                  derivedState: (options.slotWaiting?.includes(stream.id) ? 'idle' : 'in_progress') as
-                    'idle' | 'in_progress',
-                  hasActiveSlotWait: options.slotWaiting?.includes(stream.id),
-                  openWaits: [] as NonNullable<WorkStream['openWaits']>,
-                },
+          {
+            assigneeAgentId: options.compatibilityActors?.[stream.id] ?? null,
+            ...(options.waits?.[stream.id]
+              ? { ...options.waits[stream.id]! }
+              : (options.attention ?? []).includes(stream.id)
+                ? {
+                    derivedState: 'waiting_on_answer' as const,
+                    openWaits: [{ type: 'question' }] as NonNullable<WorkStream['openWaits']>,
+                  }
+                : {
+                    derivedState: (options.slotWaiting?.includes(stream.id) ? 'idle' : 'in_progress') as
+                      'idle' | 'in_progress',
+                    hasActiveSlotWait: options.slotWaiting?.includes(stream.id),
+                    openWaits: [] as NonNullable<WorkStream['openWaits']>,
+                  }),
+          },
         ])
       ),
     now: () => now,
@@ -106,6 +109,16 @@ describe('work interest selector', () => {
       candidates: [candidate('watched-stream', 'watched'), candidate('other-stream', 'other')],
     })
     expect((await load('user-1')).top.map(({ id }) => id)).toEqual(['other-stream', 'watched-stream'])
+  })
+
+  test('keeps the old Live Activity agent link as a projection, never a crew fallback', async () => {
+    const { load } = loader({
+      candidates: [candidate('routed1', 'visible'), candidate('waiting2', 'visible', { agentIds: ['crew-only'] })],
+      compatibilityActors: { routed1: 'current-worker' },
+    })
+    const rows = (await load('user-1')).liveActivity.top
+    expect(rows.find(({ id }) => id === 'routed1')?.agentId).toBe('current-worker')
+    expect(rows.find(({ id }) => id === 'waiting2')).not.toHaveProperty('agentId')
   })
 
   test('includes directly subscribed work and default-Show siblings', async () => {

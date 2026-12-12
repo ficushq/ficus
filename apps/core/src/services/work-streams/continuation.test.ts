@@ -1,3 +1,11 @@
+import { bindWorkflowAttempt } from '../../test-utils/bind-workflow-attempt'
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  legacyWorkStreams as workStreams,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type UpdateWorkStreamInput } from '@ficus/shared'
 import { maintenanceStore } from '../maintenance/store'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from 'bun:test'
@@ -5,7 +13,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { db } from '../../db'
 import * as clockModule from '../../db/clock'
-import { resetContinuationCycle } from './continuation-state'
+import { invalidateContinuationCycle, resetContinuationCycle } from '../../test-utils/legacy-continuation-state'
 import {
   agents,
   agentExtraScopes,
@@ -20,8 +28,7 @@ import {
   slotClaims,
   slotWaiters,
   slotNotifications,
-  workStreamContinuations,
-  workStreams,
+  workStreamFlowRuns,
   workStreamWaits,
 } from '../../db/schema'
 import {
@@ -48,7 +55,7 @@ import {
   startWorkStreamContinuationSweep,
   stopWorkStreamContinuationSweep,
   transportContinuationDelay,
-} from './continuation'
+} from '../../test-utils/legacy-work-stream-continuation'
 import { listPeriodicRunnerNames } from '../../lib/infra/PeriodicRunner'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { Agent } from '../../entities/Agent'
@@ -65,7 +72,41 @@ import * as workStreamNotifications from '../squad/work-stream-notifications'
 import { Monitor } from '../../entities/Monitor'
 import { MONITOR_LIVENESS_WINDOW_MS } from '../monitors/liveness'
 
-describe('work stream continuation', () => {
+// Set up the old database state directly. The current WorkStream API must not
+// write the retired primary or the one-per-stream ledger even in this suite.
+async function seedLegacyAssignment(stream: WorkStream, input: UpdateWorkStreamInput) {
+  const { assigneeAgentId, ...other } = input
+  const previousStatus = stream.status
+  await stream.update({
+    ...other,
+    ...(assigneeAgentId && other.agentIds === undefined
+      ? { agentIds: [...new Set([...(stream.agentIds ?? []), assigneeAgentId])] }
+      : {}),
+  })
+  await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(workStreams)
+      .set({ ...(assigneeAgentId !== undefined ? { assigneeAgentId } : {}), updatedAt: new Date() })
+      .where(eq(workStreams.id, stream.id))
+      .returning()
+    if (stream.status === 'active' && (assigneeAgentId !== undefined || previousStatus !== 'active'))
+      await resetContinuationCycle(tx, stream.id, row?.assigneeAgentId ?? null)
+    else if (previousStatus === 'active' && stream.status !== 'active') await invalidateContinuationCycle(tx, stream.id)
+  })
+  if (assigneeAgentId && stream.status === 'active' && (await stream.getSquad())?.managerAgentId !== assigneeAgentId) {
+    await InboxMessage.send({
+      recipientType: 'agent',
+      recipientId: assigneeAgentId,
+      senderType: 'system',
+      wakeEligible: true,
+      subject: 'Historical assignment fixture',
+      content: stream.handoffMessage ?? 'Continue the fixture task',
+      metadata: { workStreamId: stream.id, squadId: stream.squadId, event: 'assigned' },
+    })
+  }
+}
+
+describe('pre-contraction continuation fixture', () => {
   let agentTypeId: string
   let squad: Squad
   let agent: Agent
@@ -97,6 +138,14 @@ describe('work stream continuation', () => {
       .from(workStreamContinuations)
       .where(eq(workStreamContinuations.workStreamId, workStream.id))
     return cycle
+  }
+
+  async function readLegacyRecovery() {
+    const [record] = await db
+      .select()
+      .from(schema.recoveryEpisodes)
+      .where(eq(schema.recoveryEpisodes.operationKey, `continuation:${workStream.id}`))
+    return record
   }
 
   // Historical untyped rows retain their narrow execution-start cleanup contract.
@@ -214,7 +263,7 @@ describe('work stream continuation', () => {
   }
 
   async function idleSlotCandidate() {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     return new Date(endedAt.getTime() + 60_000)
@@ -496,7 +545,7 @@ describe('work stream continuation', () => {
     })
 
     it('suppresses the first nudge for a monitor created just before the turn ended', async () => {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
       const endedAt = new Date(Date.now() + 1_000)
       await liveMonitor(new Date(endedAt.getTime() - 1_000))
       await settleAgentExecutions(agent, 'completed', endedAt)
@@ -636,8 +685,8 @@ describe('work stream continuation', () => {
       const otherAgent = await Agent.create({ agentTypeId, squadId: otherSquad.id })
       extraAgentIds.push(otherAgent.id)
       const otherStream = await storedLegacyWorkStream({ squadId: otherSquad.id, title: 'Unrelated stream' })
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
-      await otherStream.update({ status: 'active', assigneeAgentId: otherAgent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(otherStream, { status: 'active', assigneeAgentId: otherAgent.id })
       const now = new Date(Date.now() + 1000)
       await settleAgentExecutions(agent, 'completed', now)
       await settleAgentExecutions(otherAgent, 'completed', now)
@@ -689,7 +738,7 @@ describe('work stream continuation', () => {
   })
 
   it('schedules an eligible completed execution without consuming an attempt', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await db
       .update(executions)
@@ -713,9 +762,87 @@ describe('work stream continuation', () => {
     expect(row.nextAttemptAt?.getTime()).toBe(endedAt.getTime() + continuationDelay(1))
   })
 
+  it('does not deliver a pending nudge after that execution’s attempt hands off to the same agent', async () => {
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    const first = state.attempts[0]!
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: workStream.id,
+      state,
+      activated: true,
+      attemptAgents: { '1': agent.id },
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    const endedAt = new Date(Date.now() + 1_000)
+    const exec = await settleAgentExecutions(agent, 'completed', endedAt)
+    await db
+      .update(executions)
+      .set({ flowContext: { workStreamId: workStream.id, attemptId: 1, stepId: first.stepId } })
+      .where(eq(executions.id, exec!.id))
+    await reconcileWorkStreamContinuationsOnce({ now: endedAt })
+    expect((await readCycle()).triggerExecutionId).toBe(exec!.id)
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        version: 1,
+        state: {
+          ...state,
+          version: 1,
+          activeAttemptId: 2,
+          attempts: [
+            { ...first, status: 'completed' },
+            { ...first, id: 2 },
+          ],
+        },
+        attemptAgents: { '1': agent.id, '2': agent.id },
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, workStream.id))
+    const due = new Date(endedAt.getTime() + continuationDelay(1))
+    await reconcileWorkStreamContinuationsOnce({ now: due })
+    const nudges = () =>
+      db
+        .select()
+        .from(inbox)
+        .where(and(eq(inbox.recipientId, agent.id), sql`${inbox.metadata}->>'source' = 'work-stream-continuation'`))
+    expect(await nudges()).toHaveLength(0)
+    expect((await readCycle()).normalAttemptCount).toBe(0)
+    const successorEndedAt = new Date(due.getTime() + 1_000)
+    const [successor] = await db
+      .insert(executions)
+      .values({
+        agentId: agent.id,
+        status: 'completed',
+        endedAt: successorEndedAt,
+        flowContext: { workStreamId: workStream.id, attemptId: 2, stepId: first.stepId },
+      })
+      .returning()
+    await reconcileWorkStreamContinuationsOnce({ now: successorEndedAt })
+    expect((await readCycle()).triggerExecutionId).toBe(successor!.id)
+    await reconcileWorkStreamContinuationsOnce({ now: new Date(successorEndedAt.getTime() + continuationDelay(1)) })
+    const { isCurrentFlowMessage } = await import('../workflows/execution')
+    const [message] = await nudges()
+    expect(message).toBeDefined()
+    expect(message!.metadata?.attemptId).toBe(2)
+    expect(await isCurrentFlowMessage(message!)).toBe(true)
+    await db
+      .update(workStreamFlowRuns)
+      .set({
+        version: 2,
+        state: { ...state, version: 2, activeAttemptId: 3, attempts: [{ ...first, id: 3 }] },
+        attemptAgents: { '3': agent.id },
+      })
+      .where(eq(workStreamFlowRuns.workStreamId, workStream.id))
+    expect(await isCurrentFlowMessage(message!)).toBe(false)
+    expect(await nudges()).toHaveLength(1)
+  })
+
   it('delivers a due candidate once as a brief system-authored inbox nudge', async () => {
     const sentinel = 'SENTINEL_SECRET_NOISY_CONTEXT'
-    await workStream.update({
+    await seedLegacyAssignment(workStream, {
       status: 'active',
       assigneeAgentId: agent.id,
       description: `Description containing ${sentinel}`,
@@ -780,14 +907,14 @@ describe('work stream continuation', () => {
   })
 
   it('does not block a reset same-assignee generation from stale exhaustion', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db
       .update(workStreamContinuations)
       .set({ transportAttemptCount: 3 })
       .where(eq(workStreamContinuations.workStreamId, workStream.id))
     const staleGeneration = 1
 
-    await workStream.update({ assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { assigneeAgentId: agent.id })
     const blocked = await blockCurrentContinuation(
       workStream.id,
       staleGeneration,
@@ -802,7 +929,7 @@ describe('work stream continuation', () => {
   })
 
   it('counts concurrent delivery failures atomically and ignores stale success/reset catches', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const clientId = `work-stream-continuation:${workStream.id}:1:1`
     const claimToken = crypto.randomUUID()
     await db
@@ -832,20 +959,20 @@ describe('work stream continuation', () => {
       .where(eq(workStreamContinuations.workStreamId, workStream.id))
     expect(await recordContinuationDeliveryFailure(input)).toBeNull()
 
-    await workStream.update({ assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { assigneeAgentId: agent.id })
     expect(await recordContinuationDeliveryFailure(input)).toBeNull()
     await workStream.reload()
     expect(workStream.status).toBe('active')
   })
 
   it('recovers stopped turns but excludes the newest failed/provider-halted turn', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const stoppedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'stopped', stoppedAt)
     await reconcileWorkStreamContinuationsOnce({ now: stoppedAt })
     expect((await readCycle()).status).toBe('pending')
 
-    await workStream.update({ assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { assigneeAgentId: agent.id })
     const failedAt = new Date(stoppedAt.getTime() + 1_000)
     await settleAgentExecutions(agent, 'failed', failedAt)
     await db.update(agents).set({ status: 'waiting-input' }).where(eq(agents.id, agent.id))
@@ -854,7 +981,7 @@ describe('work stream continuation', () => {
   })
 
   it('a stored platform_pre_tool_refusal failure consumes neither nudge budget while a voluntary stop still nudges once', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -898,7 +1025,7 @@ describe('work stream continuation', () => {
   })
 
   it('a stored provider_transport class behaves identically to the legacy prose sentinel', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -949,7 +1076,7 @@ describe('work stream continuation', () => {
   })
 
   it('schedules only canonical failed provider transport executions', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -977,7 +1104,7 @@ describe('work stream continuation', () => {
   })
 
   it('does not continue a canonical transport failure from an unrelated direct turn', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     const failedAt = new Date(Date.now() + 1_000)
     const [failed] = await db
@@ -1032,7 +1159,7 @@ describe('work stream continuation', () => {
   })
 
   it('recovers the first socket-close handoff exactly once without changing the original delivery', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -1102,12 +1229,19 @@ describe('work stream continuation', () => {
   })
 
   it('recovers an exact first-handoff socket close through a successful continuation execution', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    const scope = await bindWorkflowAttempt(workStream.id, agent)
+    await db.insert(inbox).values({
+      recipientType: 'agent',
+      recipientId: agent.id,
+      senderType: 'system',
+      content: 'Initial workflow assignment',
+      metadata: { source: 'workflow', workStreamId: workStream.id, attemptId: scope.attemptId },
+    })
     await deliverInboxMessagesToAgent(agent.id)
 
     const assignmentInbox = (await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))).find((row) => {
       const metadata = row.metadata as Record<string, unknown>
-      return metadata.workStreamId === workStream.id && metadata.event === 'assigned'
+      return metadata.workStreamId === workStream.id && metadata.source === 'workflow'
     })
     expect(assignmentInbox).toBeDefined()
     const [originalMessage] = await db
@@ -1139,10 +1273,18 @@ describe('work stream continuation', () => {
     expect(failed.error).toBe('Provider transport failure: The socket connection was closed unexpectedly')
     expect((await db.select().from(messages).where(eq(messages.id, originalMessage!.id)))[0]?.pending).toBe(true)
 
-    await reconcileWorkStreamContinuationsOnce({ now: failed.endedAt! })
-    const scheduled = await readCycle()
-    await reconcileWorkStreamContinuationsOnce({ now: scheduled.nextAttemptAt! })
-    const delivered = await readCycle()
+    const { reconcileWorkflowTargetContinuationsOnce } = await import('./target-continuation')
+    const readTarget = async () =>
+      (
+        await db
+          .select()
+          .from(schema.workflowContinuations)
+          .where(eq(schema.workflowContinuations.workStreamId, workStream.id))
+      )[0]!
+    await reconcileWorkflowTargetContinuationsOnce({ now: failed.endedAt!, squadId: workStream.squadId })
+    const scheduled = await readTarget()
+    await reconcileWorkflowTargetContinuationsOnce({ now: scheduled.nextAttemptAt!, squadId: workStream.squadId })
+    const delivered = await readTarget()
     expect(delivered.status).toBe('delivered')
     expect(delivered.deliveryExecutionId).not.toBe(firstExecution.id)
 
@@ -1170,7 +1312,7 @@ describe('work stream continuation', () => {
       await continuationRunner.run()
       expect(continuationSession.pi.promptCalls).toHaveLength(1)
       expect(continuationSession.pi.promptCalls[0]?.text).toContain(
-        `Continue working on work stream ${workStream.id}: ${workStream.title}.`
+        `Continue working on #${workStream.number}: ${workStream.title}.`
       )
       expect(continuationSession.pi.promptCalls[0]?.text).not.toContain('Query the work stream with')
       const pending = await agent.listPendingHumanMessages()
@@ -1216,7 +1358,7 @@ describe('work stream continuation', () => {
     'Operation aborted by user',
   ]) {
     it(`does not continue failed execution without canonical transport provenance: ${excludedError}`, async () => {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
       const failedAt = new Date(Date.now() + 1_000)
       await db
         .insert(executions)
@@ -1229,7 +1371,7 @@ describe('work stream continuation', () => {
   }
 
   it('uses terminal endedAt ordering rather than execution start ordering', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     const laterEnd = new Date(Date.now() + 2_000)
     const [expected] = await db
@@ -1250,7 +1392,7 @@ describe('work stream continuation', () => {
   it('excludes owners, other bound agents, and unassigned streams', async () => {
     const owner = await createExtraAgent()
     const bound = await createExtraAgent()
-    await workStream.update({
+    await seedLegacyAssignment(workStream, {
       status: 'active',
       assigneeAgentId: agent.id,
       ownerAgentId: owner.id,
@@ -1270,7 +1412,7 @@ describe('work stream continuation', () => {
   })
 
   it('excludes every non-active stream state AND active streams with an open wait', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     for (const status of ['queued', 'done', 'canceled'] as const) {
@@ -1300,7 +1442,7 @@ describe('work stream continuation', () => {
   })
 
   it('uses status rather than an inconsistent lifecycle audit timestamp for scheduling and dispatch', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await db
@@ -1315,7 +1457,7 @@ describe('work stream continuation', () => {
   })
 
   it('excludes non-idle, terminating, terminated, inactive-squad, and active-execution agents', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     for (const status of ['active', 'waiting-input', 'compacting', 'resetting'] as const) {
@@ -1343,7 +1485,7 @@ describe('work stream continuation', () => {
   })
 
   it('a stale scheduler cannot restore pending after concurrent delivery', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({
@@ -1371,7 +1513,7 @@ describe('work stream continuation', () => {
   })
 
   it('does not create a zombie candidate when cancellation wins the scheduling boundary', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({
@@ -1389,7 +1531,7 @@ describe('work stream continuation', () => {
   })
 
   it('defers a pending candidate when a wait opens before the locked delivery boundary', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1416,7 +1558,7 @@ describe('work stream continuation', () => {
 
   for (const staleKind of ['normal', 'transport'] as const) {
     it(`invalidates a stale pending ${staleKind} candidate at the final delivery boundary`, async () => {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
       const triggerEndedAt = new Date(Date.now() + 1_000)
       const trigger = await settleAgentExecutions(
         agent,
@@ -1470,7 +1612,7 @@ describe('work stream continuation', () => {
   }
 
   it('defers a due candidate behind a sandbox-waiting execution without injecting a message', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1487,7 +1629,7 @@ describe('work stream continuation', () => {
   })
 
   it('recovers solely from persisted legacy rows after restart', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, workStream.id))
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
@@ -1500,7 +1642,7 @@ describe('work stream continuation', () => {
   })
 
   it('reclaims an expired delivery lease without duplicating the inbox nudge or execution', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1531,7 +1673,7 @@ describe('work stream continuation', () => {
   })
 
   it('defers to a normal inbox delivery that already claimed the continuation nudge', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1612,7 +1754,7 @@ describe('work stream continuation', () => {
   })
 
   it('drains a persisted crash-window inbox delivery without duplicating the inbox nudge or execution', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1667,8 +1809,8 @@ describe('work stream continuation', () => {
     ).toHaveLength(1)
   })
 
-  it('persists queue-error backoff and opens a generated manager recovery after the real dispatch budget', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+  it('persists queue-error backoff and retains exhausted unbound work for its owner', async () => {
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const sentinel = 'SENTINEL_SECRET_DELIVERY_FAILURE'
     const endedAt = new Date(Date.now() + 1_000)
     const olderErrorAt = new Date(endedAt.getTime() - 1_000)
@@ -1696,99 +1838,67 @@ describe('work stream continuation', () => {
       Agent.prototype.queueExecutionInTransaction = original
     }
     await workStream.reload()
-    // Exhaustion opens a system manual wait; status stays active.
     expect(workStream.status).toBe('active')
-    const deliveryWaits = await workStream.getOpenWaits()
-    const deliveryWait = deliveryWaits.find((wait) => wait.structured?.request.kind === 'continue')
-    expect(deliveryWait).toBeDefined()
-    expect(deliveryWait?.actor).toBe('manager')
-    expect(deliveryWait?.structured?.summary).toMatchObject({
-      attemptCount: CONTINUATION_MAX_DELIVERY_ATTEMPTS,
-      lastError: 'The retained task could not be delivered.',
+    expect(await workStream.getOpenWaits()).toHaveLength(0)
+    const diagnostic = await readLegacyRecovery()
+    expect(diagnostic).toMatchObject({
+      workStreamId: workStream.id,
+      flowAttemptId: null,
+      waitId: null,
+      state: {
+        state: 'waiting-owner',
+        failures: CONTINUATION_MAX_DELIVERY_ATTEMPTS,
+        lastError: 'The retained task could not be delivered.',
+      },
     })
-    expect(deliveryWait?.message).not.toContain('Watchdog evidence')
-    expect(deliveryWait?.message).not.toContain('execution_stopped')
-    expect(deliveryWait?.message).not.toContain('simulated queue failure')
-    expect(deliveryWait?.message).not.toContain(sentinel)
+    expect(JSON.stringify(diagnostic?.state)).not.toContain(sentinel)
+    expect(JSON.stringify(diagnostic?.state)).not.toContain('simulated queue failure')
   })
 
-  it('requires typed authorization for watchdog recovery and retains the manager limit after real progress', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+  it('keeps an unbound recovery diagnostic after unrelated execution starts without granting retry authority', async () => {
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await settleAgentExecutions(agent, 'stopped', new Date())
     await db
       .update(workStreamContinuations)
       .set({ transportAttemptCount: 3 })
       .where(eq(workStreamContinuations.workStreamId, workStream.id))
     const initial = await readCycle()
-    await blockCurrentContinuation(
-      workStream.id,
-      initial.generation,
-      agent.id,
-      'transport',
-      (cycle) => cycle.transportAttemptCount === 3
-    )
-    const [wait] = await workStream.getOpenWaits()
-    const request = wait!.structured!.request
-    if (request.kind !== 'continue') throw new Error('Expected a recovery wait')
+    expect(
+      await blockCurrentContinuation(
+        workStream.id,
+        initial.generation,
+        agent.id,
+        'transport',
+        (cycle) => cycle.transportAttemptCount === 3
+      )
+    ).toBe(false)
+    const diagnostic = await readLegacyRecovery()
+    expect(diagnostic).toMatchObject({
+      state: { state: 'waiting-owner', failures: 3 },
+      flowAttemptId: null,
+      waitId: null,
+    })
     const probe = await agent.queueExecution({ message: 'Unrelated execution-start event' })
     await probe.start()
     expect(await resolveContinuationWaitOnExecutionStarted(probe.id, agent.id)).toBe(false)
-    expect((await workStream.getOpenWaits()).map((wait) => wait.id)).toContain(wait!.id)
-    await settleAgentExecutions(agent, 'stopped', new Date())
     const api = await import('../recovery/store')
-    const continued = await api.decideRecovery(
-      request.recoveryId,
-      { action: 'continue', expectedVersion: request.expectedRecoveryVersion },
-      { agentId: squad.managerAgentId }
-    )
-    expect(await readCycle()).toMatchObject({
-      status: 'idle',
-      generation: initial.generation + 1,
-      transportAttemptCount: 0,
-    })
-    const [queued] = await db
-      .select()
-      .from(executions)
-      .where(and(eq(executions.agentId, agent.id), eq(executions.status, 'queued')))
-    expect(queued).toBeDefined()
-    const resumed = await Execution.mustFind(queued!.id)
-    await resumed.start()
-    await api.settleRecoveryOnModelTool({ agentId: agent.id, executionId: resumed.id })
-    const [settled] = await db
-      .select()
-      .from(schema.recoveryEpisodes)
-      .where(eq(schema.recoveryEpisodes.id, continued.id))
-    expect(settled!.state).toMatchObject({ state: 'resolved', managerCycles: 1 })
-    await settleAgentExecutions(agent, 'completed', new Date())
-    await db
-      .update(workStreamContinuations)
-      .set({ transportAttemptCount: 3 })
-      .where(eq(workStreamContinuations.workStreamId, workStream.id))
-    await blockCurrentContinuation(
-      workStream.id,
-      (await readCycle()).generation,
-      agent.id,
-      'transport',
-      (cycle) => cycle.transportAttemptCount === 3
-    )
-    const [ownerWait] = await workStream.getOpenWaits()
-    expect(ownerWait).toMatchObject({
-      actor: 'human',
-      structured: { request: { kind: 'continue' }, summary: { attemptCount: 6 } },
-    })
-    const ownerRequest = ownerWait!.structured!.request
-    if (ownerRequest.kind !== 'continue') throw new Error('Expected a recovery wait')
     await expect(
       api.decideRecovery(
-        ownerRequest.recoveryId,
-        { action: 'continue', expectedVersion: ownerRequest.expectedRecoveryVersion },
+        diagnostic!.id,
+        { action: 'continue', expectedVersion: diagnostic!.version },
         { agentId: squad.managerAgentId }
       )
-    ).rejects.toThrow('owner')
+    ).rejects.toThrow('authorized owner')
+    expect(await readLegacyRecovery()).toEqual(diagnostic)
+    expect(await readCycle()).toMatchObject({
+      generation: initial.generation,
+      status: 'exhausted',
+      transportAttemptCount: 3,
+    })
   })
 
   it('serializes an ordinary queue racing continuation delivery', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1806,7 +1916,7 @@ describe('work stream continuation', () => {
   })
 
   it('cancellation racing paused dispatch stops the continuation and prevents revival', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id, agentIds: [agent.id] })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id, agentIds: [agent.id] })
     const endedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', endedAt)
     await reconcileWorkStreamContinuationsOnce({ now: endedAt })
@@ -1833,7 +1943,7 @@ describe('work stream continuation', () => {
   })
 
   it('rechecks a barrier-started execution before opening a wait and clears stale strikes', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db
       .update(workStreamContinuations)
       .set({ transportAttemptCount: 3 })
@@ -1872,7 +1982,7 @@ describe('work stream continuation', () => {
   })
 
   it('does not open a stale wait when a barrier-started execution completes before the final check', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -1928,7 +2038,7 @@ describe('work stream continuation', () => {
    */
   it('does not open a spurious wait when the host clock runs ahead of the database', async () => {
     const HOST_SKEW_MS = 5_000
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -1984,7 +2094,7 @@ describe('work stream continuation', () => {
     // The cycle is (re)stamped while this host runs 5s ahead of the database.
     setSystemTime(new Date(Date.now() + HOST_SKEW_MS))
     try {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
       await db.transaction(async (tx) => resetContinuationCycle(tx, workStream.id, agent.id))
     } finally {
       setSystemTime()
@@ -2009,7 +2119,7 @@ describe('work stream continuation', () => {
   })
 
   it('production exhaustion path rejects a same-assignee reset at its block boundary', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db
       .update(workStreamContinuations)
       .set({ transportAttemptCount: 3 })
@@ -2032,7 +2142,9 @@ describe('work stream continuation', () => {
     await attachTrustedWorkStreamMessage(failed.id)
     await reconcileWorkStreamContinuationsOnce({
       now: endedAt,
-      testHooks: { beforeExhaustionBlock: () => workStream.update({ assigneeAgentId: agent.id }).then(() => {}) },
+      testHooks: {
+        beforeExhaustionBlock: () => seedLegacyAssignment(workStream, { assigneeAgentId: agent.id }).then(() => {}),
+      },
     })
     await workStream.reload()
     expect(workStream.status).toBe('active')
@@ -2049,7 +2161,7 @@ describe('work stream continuation', () => {
   })
 
   it('lets a newer direct completion reset a cycle pinned to an older stopped watchdog execution', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const firstStoppedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'stopped', firstStoppedAt)
     await reconcileWorkStreamContinuationsOnce({ now: firstStoppedAt })
@@ -2080,7 +2192,7 @@ describe('work stream continuation', () => {
   })
 
   it('bounds repeated provider transport continuations at three attempts', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2125,12 +2237,15 @@ describe('work stream continuation', () => {
         .from(inbox)
         .where(sql`${inbox.idempotencyKey} like ${`work-stream-continuation:${workStream.id}:%`}`)
     ).toHaveLength(3)
-    expect((await workStream.getOpenWaits()).some((wait) => wait.structured?.request.kind === 'continue')).toBe(true)
+    expect(await readLegacyRecovery()).toMatchObject({
+      state: { state: 'waiting-owner', failures: 3 },
+      flowAttemptId: null,
+    })
   })
 
   for (const legacyStatus of ['pending', 'delivered'] as const) {
     it(`adopts a legacy ${legacyStatus} normal continuation without consuming transport budget`, async () => {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
       await db.delete(executions).where(eq(executions.agentId, agent.id))
       await db
         .update(executionAdmissionReservations)
@@ -2186,7 +2301,7 @@ describe('work stream continuation', () => {
   }
 
   async function seedPinnedNormalWithTransportDebt() {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2372,7 +2487,7 @@ describe('work stream continuation', () => {
   })
 
   it('schedules transport attempt one after a normal delivery and later independent transport failure', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2419,7 +2534,7 @@ describe('work stream continuation', () => {
   })
 
   it('keeps three trusted transport attempts after the one normal continuation', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2472,14 +2587,17 @@ describe('work stream continuation', () => {
       normalAttemptCount: 1,
       transportAttemptCount: 3,
     })
-    expect((await workStream.getOpenWaits())[0]?.structured?.summary).toMatchObject({
-      attemptCount: 3,
-      lastError: 'The model connection closed before the task could continue.',
+    expect(await readLegacyRecovery()).toMatchObject({
+      state: {
+        state: 'waiting-owner',
+        failures: 3,
+        lastError: 'The model connection closed before the task could continue.',
+      },
     })
   })
 
   it('keeps the transport streak when its delivery ends normally before the normal continuation', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2531,7 +2649,7 @@ describe('work stream continuation', () => {
   })
 
   async function finishNormalContinuationForNotice() {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
     const triggerEndedAt = new Date(Date.now() + 1_000)
     await settleAgentExecutions(agent, 'completed', triggerEndedAt)
     await reconcileWorkStreamContinuationsOnce({ now: triggerEndedAt })
@@ -2605,9 +2723,9 @@ describe('work stream continuation', () => {
       if (exclusion === 'open wait') await workStream.block({ message: 'Intentional wait' })
       if (exclusion === 'reassignment') {
         const replacement = await createExtraAgent()
-        await workStream.update({ assigneeAgentId: replacement.id })
+        await seedLegacyAssignment(workStream, { assigneeAgentId: replacement.id })
       }
-      if (exclusion === 'inactive stream') await workStream.update({ status: 'queued' })
+      if (exclusion === 'inactive stream') await seedLegacyAssignment(workStream, { status: 'queued' })
       if (exclusion === 'inactive squad') {
         await db.update(squads).set({ status: 'paused' }).where(eq(squads.id, squad.id))
       }
@@ -2673,7 +2791,7 @@ describe('work stream continuation', () => {
   })
 
   it('does not report a normally completed transport retry as persistent normal idle', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id, ownerAgentId: agent.id })
     await db.delete(executions).where(eq(executions.agentId, agent.id))
     await db
       .update(executionAdmissionReservations)
@@ -2775,7 +2893,7 @@ describe('work stream continuation', () => {
   })
 
   it('records one owner notice after 60 seconds of persistent idle without waking the assignee', async () => {
-    await workStream.update({
+    await seedLegacyAssignment(workStream, {
       status: 'active',
       assigneeAgentId: agent.id,
       ownerAgentId: agent.id,
@@ -2819,7 +2937,7 @@ describe('work stream continuation', () => {
 
   for (const status of ['completed', 'stopped'] as const) {
     it(`limits ${status} evidence to one normal continuation without opening a wait`, async () => {
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+      await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
       await db.delete(executions).where(eq(executions.agentId, agent.id))
       await db
         .update(executionAdmissionReservations)
@@ -2870,7 +2988,7 @@ describe('work stream continuation', () => {
   }
 
   it('an execution start immediately clears only its current assignee watchdog wait', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await settleAgentExecutions(agent, 'stopped', new Date())
     await db
       .update(workStreamContinuations)
@@ -2930,7 +3048,7 @@ describe('work stream continuation', () => {
   })
 
   it('is idempotent when targeted operator closure wins the execution-start resolution race', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     await settleAgentExecutions(agent, 'stopped', new Date())
     await db
       .update(workStreamContinuations)
@@ -2964,11 +3082,11 @@ describe('work stream continuation', () => {
 
     expect(await eventResolution).toBe(false)
     expect((await workStream.getOpenWaits()).map((wait) => wait.id)).toEqual([unrelated.id])
-    expect(await readCycle()).toMatchObject({ status: 'idle', transportAttemptCount: 0, generation: 2 })
+    expect(await readCycle()).toMatchObject({ status: 'exhausted', transportAttemptCount: 3, generation: 1 })
   })
 
   it('does not create or clear a watchdog wait across execution-start and assignee races', async () => {
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     const staleTrigger = await settleAgentExecutions(agent, 'stopped', new Date())
     await db
       .update(workStreamContinuations)
@@ -3033,7 +3151,7 @@ describe('work stream continuation', () => {
     // (assignee+squad, active-execution probe, continuation cycle, latest
     // settled execution). This measures the marginal cost of four extra
     // eligible streams; with the per-stream lookups it is ~16 statements.
-    await workStream.update({ status: 'active', assigneeAgentId: agent.id })
+    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
     // Build all fixtures before choosing the terminal timestamp. Under load,
     // creating four agents can exceed the old 1s offset; an execution ending
     // before its assignment is correctly ineligible, not a query-count failure.
@@ -3044,7 +3162,7 @@ describe('work stream continuation', () => {
       fanoutAgents.push(extraAgent)
       const extraStream = await storedLegacyWorkStream({ squadId: squad.id, title: `Continuation fanout ${index}` })
       extraStreams.push(extraStream)
-      await extraStream.update({ status: 'active', assigneeAgentId: extraAgent.id })
+      await seedLegacyAssignment(extraStream, { status: 'active', assigneeAgentId: extraAgent.id })
       await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, extraStream.id))
     }
     const endedAt = new Date(Date.now() + 1_000)
@@ -3115,3 +3233,5 @@ describe('work stream continuation', () => {
     }
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

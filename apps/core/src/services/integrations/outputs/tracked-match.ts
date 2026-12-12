@@ -60,7 +60,7 @@ export function defaultStreamMatches(metadata: unknown, event: Event): boolean {
   )
 }
 
-/** Preserve the existing pre-flow recipient preference in both planning and delivery. */
+/** Preserve explicit recipient and reviewer preferences for streams without subscriptions. */
 export function preFlowRecipient(
   stream: typeof workStreams.$inferSelect,
   available: Array<typeof agents.$inferSelect>,
@@ -70,7 +70,6 @@ export function preFlowRecipient(
   return (
     available.find((agent) => agent.id === preferred) ??
     available.find((agent) => stream.agentIds?.includes(agent.id) && agent.agentTypeId === 'reviewer') ??
-    available.find((agent) => agent.id === stream.assigneeAgentId) ??
     available.find((agent) => agent.id === managerId)
   )
 }

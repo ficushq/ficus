@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -123,13 +124,14 @@ async function inboxFile(
 
 /** A work stream in squad A the manager owns and the worker is assigned to. */
 async function stream(squadId = squadA) {
+  await ensureLegacyWorkStreamFixtureSchema()
   const [row] = await db
-    .insert(workStreams)
+    .insert(legacyWorkStreams)
     .values({
       squadId,
       title: prefix,
       status: 'active',
-      ...(squadId === squadA ? { assigneeAgentId: worker.agentId, ownerAgentId: manager.agentId } : {}),
+      ...(squadId === squadA ? { agentIds: [worker.agentId], ownerAgentId: manager.agentId } : {}),
     })
     .returning()
   streams.push(row!.id)

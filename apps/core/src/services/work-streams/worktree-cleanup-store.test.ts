@@ -91,6 +91,37 @@ test('unrelated workspace execution does not block a quiescent owned worktree', 
   expect(await claim()).not.toBeNull()
 })
 
+test('a borrowed assignment fences only executions that can use its worktree', async () => {
+  const { createBlankWorkflow } = await import('@ficus/shared')
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  state.attempts[0]!.legacyAssignment = { disposition: 'admit' }
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: streamId,
+    activated: true,
+    state,
+    version: state.version,
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    attemptAgents: { '1': agentId },
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  const flowContext = {
+    workStreamId: streamId,
+    attemptId: 1,
+    stepId: 'execute',
+    borrowedLegacyAssignment: true as const,
+  }
+  const [scoped] = await db.insert(executions).values({ agentId, status: 'running', flowContext }).returning()
+  expect(await claim()).toBeNull()
+  await db.update(executions).set({ status: 'completed' }).where(eq(executions.id, scoped!.id))
+  await db.insert(executions).values({ agentId, status: 'running' })
+  expect(await claim()).not.toBeNull()
+  expect(await store.cleanupWorktreeForAgent(agentId, db, flowContext)).toBe(streamId)
+  expect(await store.cleanupWorktreeForAgent(agentId)).toBeNull()
+})
+
 for (const reason of [
   'disabled',
   'reopened',
@@ -456,14 +487,14 @@ for (const kind of ['active', 'queued', 'paused', 'parked', 'external-wait'] as 
   })
 }
 
-for (const association of ['assignee', 'crew', 'binding', 'origin'] as const) {
+for (const association of ['crew', 'binding', 'origin'] as const) {
   test(`terminal dependent ${association} remains execution-fenced after removal is claimed`, async () => {
     await db.update(workStreams).set({ agentIds: [] }).where(eq(workStreams.id, streamId))
     const other = await dependent()
-    if (association === 'assignee' || association === 'crew')
+    if (association === 'crew')
       await db
         .update(workStreams)
-        .set(association === 'assignee' ? { assigneeAgentId: agentId } : { agentIds: [agentId] })
+        .set({ agentIds: [agentId] })
         .where(eq(workStreams.id, other.id))
     if (association === 'binding') {
       const [snapshot] = await db.select().from(agentTypes).where(eq(agentTypes.id, typeId))

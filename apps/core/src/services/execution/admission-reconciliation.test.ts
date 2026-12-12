@@ -1,3 +1,9 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import {
@@ -7,7 +13,8 @@ import {
   executions,
   messages,
   squads,
-  workStreamContinuations,
+  workStreamFlowRuns,
+  workflowContinuations,
   workStreams,
 } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -28,7 +35,6 @@ afterEach(async () => {
       await db.select({ id: executions.id }).from(executions).where(inArray(executions.agentId, agentIds))
     ).map(({ id }) => id)
     await db.delete(workStreamContinuations).where(inArray(workStreamContinuations.assigneeAgentId, agentIds))
-    await db.delete(workStreams).where(inArray(workStreams.assigneeAgentId, agentIds))
     await db.delete(messages).where(inArray(messages.agentId, agentIds))
     if (executionIds.length) {
       await db
@@ -302,7 +308,7 @@ describe('startup duplicate admission reconciliation', () => {
     expect(admission?.executionId).toBe(streamOwner.id)
   })
 
-  test('uses exact continuation delivery evidence when no admission or stream output exists', async () => {
+  test('does not use a legacy primary receipt to choose between active executions', async () => {
     const [squad] = await db.insert(squads).values({ name: 'Reconciliation squad', purpose: 'test' }).returning()
     seededSquadIds.add(squad.id)
     const [agent] = await db
@@ -323,7 +329,7 @@ describe('startup duplicate admission reconciliation', () => {
     const continuationOwner = rows[1]!
     const [workStream] = await db
       .insert(workStreams)
-      .values({ squadId: squad.id, title: 'Continuation owner', assigneeAgentId: agent.id })
+      .values({ squadId: squad.id, title: 'Continuation owner' })
       .returning()
     await db.insert(workStreamContinuations).values({
       workStreamId: workStream.id,
@@ -338,8 +344,78 @@ describe('startup duplicate admission reconciliation', () => {
       .select()
       .from(executionAdmissionReservations)
       .where(eq(executionAdmissionReservations.agentId, agent.id))
-    expect(admission?.executionId).toBe(continuationOwner.id)
+    expect(admission?.executionId).toBe(rows[0]!.id)
   })
+
+  test.each([true, false])(
+    'requires the exact target ledger receipt and current binding (current: %s)',
+    async (current) => {
+      const [squad] = await db.insert(squads).values({ name: 'Target reconciliation', purpose: 'test' }).returning()
+      seededSquadIds.add(squad!.id)
+      const [agent] = await db
+        .insert(agents)
+        .values({ agentTypeId: 'reconciliation-test', squadId: squad!.id })
+        .returning()
+      seededAgentIds.add(agent!.id)
+      const [stream] = await db.insert(workStreams).values({ squadId: squad!.id, title: 'Workflow target' }).returning()
+      const definition = createBlankWorkflow()
+      const state = createWorkflowRun(definition)
+      const attempt = state.attempts[0]!
+      state.status = 'completion-ready'
+      attempt.id = 7
+      attempt.status = 'completed'
+      await db.insert(workStreamFlowRuns).values({
+        workStreamId: stream!.id,
+        activated: true,
+        version: current ? 12 : 14,
+        state,
+        source: resolveWorkflow({ kind: 'inline', definition }),
+        attemptAgents: { '7': agent!.id },
+        createRequestId: crypto.randomUUID(),
+        createRequestHash: 'fixture',
+        createdBy: 'fixture',
+      })
+      const [other, exact, wrongPass] = await db
+        .insert(executions)
+        .values([
+          { agentId: agent!.id, status: 'running', startedAt: new Date(1_000) },
+          {
+            agentId: agent!.id,
+            status: 'running',
+            startedAt: new Date(2_000),
+            flowContext: { workStreamId: stream!.id, stepId: attempt.stepId, attemptId: 7, deliveryVersion: 12 },
+          },
+          {
+            agentId: agent!.id,
+            status: 'running',
+            startedAt: new Date(3_000),
+            flowContext: { workStreamId: stream!.id, stepId: attempt.stepId, attemptId: 7, deliveryVersion: 10 },
+          },
+        ])
+        .returning()
+      await db.insert(workflowContinuations).values([
+        {
+          workStreamId: stream!.id,
+          targetKey: 'delivery:7:12',
+          status: 'delivered',
+          deliveryExecutionId: exact!.id,
+          updatedAt: new Date(4_000),
+        },
+        {
+          workStreamId: stream!.id,
+          targetKey: 'delivery:7:13',
+          status: 'delivered',
+          deliveryExecutionId: wrongPass!.id,
+          updatedAt: new Date(5_000),
+        },
+      ])
+      expect(await reconcileDuplicateActiveExecutions({ agentIds: [agent!.id] })).toBe(2)
+      const rows = await db.select().from(executions).where(eq(executions.agentId, agent!.id))
+      expect(rows.find(({ id }) => id === exact!.id)?.status).toBe(current ? 'running' : 'stopped')
+      expect(rows.find(({ id }) => id === other!.id)?.status).toBe(current ? 'stopped' : 'running')
+      expect(rows.find(({ id }) => id === wrongPass!.id)?.status).toBe('stopped')
+    }
+  )
 
   test('repairs a single active legacy row with no admission', async () => {
     const [agent] = await db.insert(agents).values({ agentTypeId: 'reconciliation-test' }).returning()
@@ -356,3 +432,5 @@ describe('startup duplicate admission reconciliation', () => {
     expect((await db.select().from(executions).where(eq(executions.id, execution.id)))[0]?.status).toBe('queued')
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

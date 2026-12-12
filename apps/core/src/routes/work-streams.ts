@@ -1,3 +1,5 @@
+import { isBoundWorkStreamWorker } from '../services/work-streams/worker-authority'
+import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 import {
   ensureReviewChanges,
   ensureReviewChangesInBackground,
@@ -85,6 +87,7 @@ import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } fr
 import { localMergeWarnings } from '@ficus/shared'
 import {
   WorkStream,
+  WORK_STREAM_ASSIGNMENT_READ_ONLY,
   SquadArchivedError,
   WorkStreamEventAlreadyHandledError,
   WorkStreamNotReopenableError,
@@ -189,12 +192,16 @@ function inactiveReviewerField(inactive: Map<string, string[]>, streamId: string
 
 /** `identity` is the viewer: some annotations (the stream summary) depend on what it may read. */
 async function annotateWorkStreams(streams: WorkStream[], identity: Identity | undefined) {
-  const [runtimes, priorityAnnotations, derived, steps, inactiveReviewers] = await Promise.all([
+  const [runtimes, priorityAnnotations, derived, steps, inactiveReviewers, routing] = await Promise.all([
     WorkStream.computeRuntimes(streams),
     computePriorityAnnotations(streams),
     computeDerivedStates(streams),
     loadWorkStreamStepPresentation(streams, identity),
     loadOpenStreamInactiveReviewers(streams),
+    loadWorkStreamWireActors(
+      db,
+      streams.map((stream) => stream.id)
+    ),
   ])
   // Only the integrations a flow subscribes to, not the whole flow state: this runs for every
   // row of every list.
@@ -223,6 +230,7 @@ async function annotateWorkStreams(streams: WorkStream[], identity: Identity | u
   const automatedReviewGates = await computeAutomatedReviewGates(streams, derived)
   return streams.map((stream) => ({
     ...stream.toJson(),
+    ...(routing.get(stream.id) ?? { routing: null }),
     integrationEventSources: sources.get(stream.id) ?? [],
     runtime: runtimes.get(stream.id),
     ...(priorityAnnotations.get(stream.id) ?? {}),
@@ -389,8 +397,18 @@ async function serializeSnapshotPage(orderedIds: string[], identity: Identity | 
 }
 
 async function serializeTerminalWorkStreams(streams: WorkStream[]) {
-  const runtimes = await WorkStream.computeRuntimes(streams)
-  return streams.map((stream) => ({ ...stream.toJson(), runtime: runtimes.get(stream.id) }))
+  const [runtimes, routing] = await Promise.all([
+    WorkStream.computeRuntimes(streams),
+    loadWorkStreamWireActors(
+      db,
+      streams.map((stream) => stream.id)
+    ),
+  ])
+  return streams.map((stream) => ({
+    ...stream.toJson(),
+    ...(routing.get(stream.id) ?? { routing: null }),
+    runtime: runtimes.get(stream.id),
+  }))
 }
 
 function completeVolatilePage<T>(items: T[]) {
@@ -508,11 +526,7 @@ const requireWorkStreamUpdatePermission = createMiddleware(async (c, next) => {
   if (await check('workstreams:update')) return next()
 
   if (ws && identity.type === 'agent' && (await check('workstreams:respond'))) {
-    const bound =
-      ws.assigneeAgentId === identity.agentId ||
-      ws.ownerAgentId === identity.agentId ||
-      (ws.agentIds ?? []).includes(identity.agentId)
-    if (bound) {
+    if (await isBoundWorkStreamWorker(ws, identity.agentId)) {
       const body = (await c.req.json()) as { status?: string; agentIds?: unknown; assignedReviewerIds?: unknown }
       if (body.status === 'canceled') return c.json({ error: 'Workers cannot cancel work streams' }, 403)
       if (body.assignedReviewerIds !== undefined)
@@ -682,7 +696,7 @@ export const workStreamsRouter = new Hono()
     const rows = <T extends { description: string | null }>(items: T[]): T[] =>
       omitDescription ? items.map((item) => ({ ...item, description: null })) : items
     const cursor = c.req.query('cursor')
-    // One agent's finished history (the agent panel pages it): assignee, owner, creator or attached.
+    // One agent's finished history (the agent panel pages it): credited actor, owner, creator or attached.
     const agentIdParam = c.req.query('agentId')
     const agentFilter = z
       .uuid()
@@ -692,9 +706,8 @@ export const workStreamsRouter = new Hono()
     const agentId = agentFilter.data
     if (agentId && (limitParam === undefined || countOnly))
       return c.json({ error: 'agentId requires a paginated terminal-status query' }, 400)
-    // The agent predicate (assignee, owner, creator or any attached agent) has no index: serving it
-    // would take three btree indexes and a GIN on agent_ids, each a write cost on a hot table, and
-    // the page still sorts by completion time. An agent belongs to one squad, so the page is scoped
+    // The agent predicate over attribution, owner, creator and crew still sorts by completion time.
+    // An agent belongs to one squad, so the page is scoped
     // to that squad's history (idx_work_streams_squad_created_at) instead of every finished stream
     // the caller can read. A full ID: a prefix compares as text and uses no index.
     if (agentId && !z.uuid().safeParse(squadId).success)
@@ -1182,7 +1195,7 @@ export const workStreamsRouter = new Hono()
       if (requestingUserId) await subscribeToWorkStream(stream.id, requestingUserId)
       const { workflowSourceWarnings, withWarnings } = await import('../services/workflows/decision-step-warnings')
       const body = {
-        ...stream.toJson(),
+        ...(await stream.toWireJson()),
         ...withWarnings([
           ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
           ...localMergeWarnings(stream.completionMode, stream.metadata),
@@ -1209,7 +1222,7 @@ export const workStreamsRouter = new Hono()
         const { workflowSourceWarnings, withWarnings } = await import('../services/workflows/decision-step-warnings')
         return c.json(
           {
-            ...existing.toJson(),
+            ...(await existing.toWireJson()),
             ...(replayedKey
               ? withWarnings([
                   ...(input.workflow ? await workflowSourceWarnings(input.workflow) : []),
@@ -1293,7 +1306,7 @@ export const workStreamsRouter = new Hono()
         : null
       const identity = c.get('identity') as Identity | undefined
       const json = {
-        ...stream.toJson(),
+        ...(await stream.toWireJson()),
         ...(identity?.type === 'agent' ? { observing: await isObservingWorkStream(stream.id, identity.agentId) } : {}),
         runtime,
         requestingUserName,
@@ -1560,30 +1573,7 @@ export const workStreamsRouter = new Hono()
       return c.json({ error: 'Work stream not found' }, 404)
     }
 
-    // Resolve agent ID prefix for assignee
-    if (input.assigneeAgentId) {
-      const agent = await Agent.find(input.assigneeAgentId)
-      if (!agent) {
-        return c.json({ error: `Agent not found: ${input.assigneeAgentId}` }, 404)
-      }
-      input.assigneeAgentId = agent.id
-
-      // Validate assignee is in agent list (if set)
-      // Use input.agentIds if provided, otherwise fall back to existing
-      // Supports both full UUIDs and UUID prefixes in the agent list
-      const agentIdsList = input.agentIds !== undefined ? input.agentIds : existing.agentIds
-      if (agentIdsList && agentIdsList.length > 0) {
-        const isAllowed = agentIdsList.some((allowedId) => agent.id === allowedId || agent.id.startsWith(allowedId))
-        if (!isAllowed) {
-          return c.json(
-            {
-              error: `Agent ${agent.id} is not in the agents list for this work stream. Agents: ${agentIdsList.join(', ')}`,
-            },
-            400
-          )
-        }
-      }
-    }
+    if (input.assigneeAgentId !== undefined) return c.json({ error: WORK_STREAM_ASSIGNMENT_READ_ONLY }, 409)
 
     if (input.ownerAgentId) {
       const owner = await Agent.find(input.ownerAgentId)
@@ -1608,7 +1598,7 @@ export const workStreamsRouter = new Hono()
         if (branchWarning) warnings.push(branchWarning)
       }
       return c.json({
-        ...existing.toJson(),
+        ...(await existing.toWireJson()),
         ...(warnings.length ? { warnings } : {}),
       })
     } catch (error) {
@@ -1644,7 +1634,7 @@ export const workStreamsRouter = new Hono()
           ...input,
           actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined),
         })
-        return c.json({ ...existing.toJson(), wait: toWaitJson(wait) })
+        return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait) })
       } catch (error) {
         if (error instanceof WorkStreamWaitResolveError) {
           const status =
@@ -1674,7 +1664,7 @@ export const workStreamsRouter = new Hono()
           userId: identity?.type === 'user' ? identity.userId : null,
         })
         await existing.reload()
-        return c.json({ ...existing.toJson(), wait: toWaitJson(wait) })
+        return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait) })
       } catch (error) {
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -1698,7 +1688,7 @@ export const workStreamsRouter = new Hono()
         })
         // The review's Changes snapshot is computed by Core, in the background.
         ensureReviewChangesInBackground(existing.id)
-        return c.json({ ...existing.toJson(), wait: toWaitJson(wait), alreadyOpen })
+        return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait), alreadyOpen })
       } catch (error) {
         return (await flowRefusal(c, error)) ?? c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -1758,7 +1748,7 @@ export const workStreamsRouter = new Hono()
         ...(parsed.data.note ? { note: parsed.data.note } : {}),
         actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined),
       })
-      return c.json(existing.toJson())
+      return c.json(await existing.toWireJson())
     } catch (error) {
       const refused = await flowRefusal(c, error)
       if (refused) return refused
@@ -1778,7 +1768,7 @@ export const workStreamsRouter = new Hono()
         await existing.sendBackReview(input.note, {
           actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined),
         })
-        return c.json(existing.toJson())
+        return c.json(await existing.toWireJson())
       } catch (error) {
         const refused = await flowRefusal(c, error)
         if (refused) return refused
@@ -1812,7 +1802,7 @@ export const workStreamsRouter = new Hono()
           changedByAgentId: identity?.type === 'agent' ? identity.agentId : null,
           changedByUserId: identity?.type === 'user' ? identity.userId : null,
         })
-        return c.json({ ...existing.toJson(), wait: toWaitJson(wait), changed })
+        return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait), changed })
       } catch (error) {
         if (error instanceof WorkStreamWaitResolveError) {
           const status =
@@ -1845,7 +1835,7 @@ export const workStreamsRouter = new Hono()
             ? await requestStructuredInput(existing.id, input, attribution)
             : await existing.block({ ...input, ...attribution })
         await existing.reload()
-        return c.json({ ...existing.toJson(), wait: toWaitJson(wait) })
+        return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait) })
       } catch (error) {
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -1863,7 +1853,7 @@ export const workStreamsRouter = new Hono()
       if (closed.length === 0) {
         return c.json({ error: 'Work stream has no open manual wait to clear' }, 409)
       }
-      return c.json({ ...existing.toJson(), closedWaits: closed.map((row) => toWaitJson(row)) })
+      return c.json({ ...(await existing.toWireJson()), closedWaits: closed.map((row) => toWaitJson(row)) })
     } catch (error) {
       return c.json({ error: publicErrorMessage(error) }, 400)
     }
@@ -1875,7 +1865,7 @@ export const workStreamsRouter = new Hono()
       try {
         const text = await c.req.text()
         const stream = await pauseWorkStream(await routeWorkStreamId(c), text ? JSON.parse(text) : {})
-        return c.json(stream.toJson())
+        return c.json(await stream.toWireJson())
       } catch (error) {
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -1886,7 +1876,7 @@ export const workStreamsRouter = new Hono()
     requireEntityPermission('workstreams:update', async (c) => routeWorkStreamSquadId(c)),
     async (c) => {
       try {
-        return c.json((await resumeWorkStream(await routeWorkStreamId(c))).toJson())
+        return c.json(await (await resumeWorkStream(await routeWorkStreamId(c))).toWireJson())
       } catch (error) {
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -1914,7 +1904,7 @@ export const workStreamsRouter = new Hono()
       try {
         const { stream, reAdmitted } = await parkWorkStream(existing.id, parsed.data)
         const annotations = (await computePriorityAnnotations([stream])).get(stream.id) ?? {}
-        return c.json({ ...stream.toJson(), ...annotations, reAdmitted })
+        return c.json({ ...(await stream.toWireJson()), ...annotations, reAdmitted })
       } catch (error) {
         if (error instanceof WorkStreamBusyError) {
           return c.json(
@@ -1946,7 +1936,7 @@ export const workStreamsRouter = new Hono()
       }
       try {
         await existing.reopen({ actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined) })
-        return c.json(existing.toJson())
+        return c.json(await existing.toWireJson())
       } catch (error) {
         if (error instanceof WorktreeCleanupConflictError)
           return c.json({ error: error.message, code: 'worktree_cleanup_conflict' }, 409)
@@ -1970,7 +1960,7 @@ export const workStreamsRouter = new Hono()
         const { stopResults } = await existing.cancelWithSideEffects({
           actorAgentId: actorAgentIdFrom(c.get('identity') as Identity | undefined),
         })
-        return c.json({ ...existing.toJson(), cancellation: { stopResults } })
+        return c.json({ ...(await existing.toWireJson()), cancellation: { stopResults } })
       } catch (error) {
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
@@ -2025,7 +2015,7 @@ export const workStreamsRouter = new Hono()
 
       try {
         await ws.addAgent(agentId)
-        return c.json(ws.toJson())
+        return c.json(await ws.toWireJson())
       } catch (error) {
         return (await flowRefusal(c, error)) ?? c.json({ error: 'Failed to add agent' }, 400)
       }
@@ -2040,7 +2030,7 @@ export const workStreamsRouter = new Hono()
 
       try {
         await ws.removeAgent(agentId)
-        return c.json(ws.toJson())
+        return c.json(await ws.toWireJson())
       } catch (error) {
         return (await flowRefusal(c, error)) ?? c.json({ error: 'Failed to remove agent' }, 400)
       }

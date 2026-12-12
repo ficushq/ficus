@@ -1,3 +1,4 @@
+import { currentWorkStreamRouting, runnableWorkStreamTargets } from '../workflows/current-routing'
 import { isHumanFlowWait } from '../workflows/wait-policy'
 import { recoveryRecipients, recoveryRecipientsById } from '../recovery/recipients'
 import {
@@ -422,18 +423,26 @@ export async function listPendingActions(options: PendingActionListOptions = {})
         ? workflowAttemptLimitPause(limitRun.state)
         : null
 
-    // A sibling may be the stream's current assignee while this attempt waits.
-    let assigneeAgentId = ws.assigneeAgentId
+    // These legacy wire fields identify the requester, not a routing destination.
+    // Ignore this wait itself when finding the worker it is asking for help;
+    // other gates, including a different whole-stream wait, still count.
+    let assigneeAgentId = wait.createdByAgentId ?? null
     if (wait.flowAttemptId != null) {
-      const run = runsByStream.get(ws.id)
-      assigneeAgentId = run?.attemptAgents[String(wait.flowAttemptId)] ?? wait.createdByAgentId ?? null
+      assigneeAgentId = limitRun?.attemptAgents[String(wait.flowAttemptId)] ?? assigneeAgentId
+    } else if (!assigneeAgentId) {
+      const otherWaits = (allWaits.get(ws.id) ?? []).filter((row) => row.id !== wait.id)
+      const targets = runnableWorkStreamTargets(currentWorkStreamRouting(ws, limitRun, otherWaits)).filter(
+        (target) => target.kind === 'attempt'
+      )
+      if (targets.length === 1) assigneeAgentId = targets[0]!.agentId
     }
     let assigneeName: string | null = null
     let assigneeAgentTypeId: string | undefined
     if (assigneeAgentId) {
       const [assignee] = await db.select().from(agents).where(eq(agents.id, assigneeAgentId))
       if (assignee) {
-        assigneeName = (assignee.metadata as Record<string, unknown>)?.name as string | null
+        const name = (assignee.metadata as Record<string, unknown> | null)?.name
+        assigneeName = typeof name === 'string' ? name : null
         assigneeAgentTypeId = assignee.agentTypeId
       }
     }

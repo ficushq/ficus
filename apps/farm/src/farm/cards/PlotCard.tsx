@@ -1,4 +1,4 @@
-import type { WorkStream } from '@ficus/shared'
+import { workStreamCurrentAgentIds, type WorkStream } from '@ficus/shared'
 import { plantStateLabel } from '../selection'
 import { deliveryNote } from '../delivery'
 import { findPlot } from '../find'
@@ -16,11 +16,11 @@ import { farmRefText } from '../../multiplayer/messageTokens'
  * nothing new). Owner and creator are labelled, and merged when the same agent.
  */
 export function crewFor(
-  stream: Pick<WorkStream, 'agentIds' | 'assigneeAgentId' | 'ownerAgentId' | 'creatorAgentId'>,
+  stream: Pick<WorkStream, 'agentIds' | 'routing' | 'assigneeAgentId' | 'ownerAgentId' | 'creatorAgentId'>,
   isManager: (agentId: string) => boolean
 ): { ids: string[]; notes: Record<string, string> } {
   const ids = new Set(stream.agentIds ?? [])
-  if (stream.assigneeAgentId) ids.add(stream.assigneeAgentId)
+  for (const id of workStreamCurrentAgentIds(stream)) ids.add(id)
   const notes: Record<string, string> = {}
   const tag = (id: string | null, label: string) => {
     if (!id || isManager(id)) return
@@ -44,10 +44,14 @@ export function PlotCard({ streamId }: { streamId: string }) {
     stream,
     (id) => id === squad?.managerAgentId || env.agentsById.get(id)?.agentTypeId === 'manager'
   )
-  // Who's on it: the assignee, else the robot tending the plant.
-  const lead = stream.assigneeAgentId ?? plot.tender?.agent.id ?? null
-  const leadAgent = lead ? env.agentsById.get(lead) : undefined
-  const rest = crew.ids.filter((id) => id !== lead)
+  // Only older servers need the visual tender as a fallback for missing current facts.
+  const leads = workStreamCurrentAgentIds(stream)
+  if (stream.routing === undefined && !leads.length && plot.tender) leads.push(plot.tender.agent.id)
+  const working = leads.some((id) => {
+    const agent = env.agentsById.get(id)
+    return agent && statusTone(agent.status, env.halted.has(id)) === 'working'
+  })
+  const rest = crew.ids.filter((id) => !leads.includes(id))
   const openAgent = (id: string) => env.select({ kind: 'robot', agentId: id })
   return (
     <>
@@ -63,13 +67,17 @@ export function PlotCard({ streamId }: { streamId: string }) {
       {note && <p className="g-card-text g-delivery-note">{note}</p>}
       <section className="g-plot-lead" aria-label="Who's on it">
         <h3 className="g-plot-lead-label">
-          {leadAgent && statusTone(leadAgent.status, env.halted.has(leadAgent.id)) === 'working'
+          {working
             ? 'Working on it'
-            : 'Assigned to'}
+            : stream.routing === undefined
+              ? 'Assigned to'
+              : stream.routing?.delivery
+                ? 'Delivery participant'
+                : 'Current participants'}
         </h3>
-        {lead ? (
+        {leads.length ? (
           <Crew
-            agentIds={[lead]}
+            agentIds={leads}
             notes={crew.notes}
             omit={stream.title}
             known={env.agentsById}
@@ -109,7 +117,7 @@ export function PlotCard({ streamId }: { streamId: string }) {
       <PlotActions stream={stream} />
       {rest.length > 0 && (
         <>
-          <h3 className="g-card-subtitle">{lead ? 'Also on the crew' : 'Crew'}</h3>
+          <h3 className="g-card-subtitle">{leads.length ? 'Also on the crew' : 'Crew'}</h3>
           <Crew
             agentIds={rest}
             notes={crew.notes}

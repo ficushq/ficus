@@ -1,11 +1,14 @@
 import { sql } from 'drizzle-orm'
 import { db } from '../../db'
+import { currentWorkflowActorSql } from '../workflows/membership-sql'
 
 export interface StreamDemandRoute {
   key: string
   streamId: string
   agentId?: string
   attemptId?: number
+  stepId?: string
+  deliveryVersion?: number
   responseRequestId?: string
   readyAt: Date
 }
@@ -27,10 +30,10 @@ interface ClockRow extends Record<string, unknown> {
 export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Date) {
   if (routes.length === 0) return new Map<string, ClockRow>()
   const rows = await db.execute<ClockRow>(sql`
-    WITH routes(key, stream_id, agent_id, attempt_id, request_id, ready_at) AS (VALUES ${sql.join(
+    WITH routes(key, stream_id, agent_id, attempt_id, step_id, delivery_version, request_id, ready_at) AS (VALUES ${sql.join(
       routes.map(
         (route) => sql`(${route.key}::text, ${route.streamId}::uuid, ${route.agentId ?? null}::uuid,
-        ${route.attemptId ?? null}::integer, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
+        ${route.attemptId ?? null}::integer, ${route.stepId ?? null}::text, ${route.deliveryVersion ?? null}::int, ${route.responseRequestId ?? null}::uuid, ${route.readyAt.toISOString()}::timestamptz)`
       ),
       sql`, `
     )})
@@ -55,6 +58,8 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
           AND (origin.ended_at IS NULL OR origin.ended_at >= waiter.queued_at)
           AND origin.flow_context->>'workStreamId' = route.stream_id::text
           AND origin.flow_context->>'attemptId' = route.attempt_id::text
+          AND origin.flow_context->>'stepId' = route.step_id
+          AND NOT (origin.flow_context ? 'deliveryVersion') AND route.delivery_version IS NULL
         WHERE waiter.owner_agent_id = route.agent_id AND waiter.status = 'queued'
           AND waiter.ended_at IS NULL AND waiter.resulting_claim_id IS NULL
           AND pool.disabled_at IS NULL AND pool.unregistered_at IS NULL
@@ -93,13 +98,18 @@ export async function getStreamDemandClocks(routes: StreamDemandRoute[], now: Da
         AND execution.run_started_at IS NOT NULL AND execution.run_started_at <= ${now.toISOString()}::timestamptz
         AND (
           (execution.flow_context->>'workStreamId' = route.stream_id::text
-            AND (route.attempt_id IS NULL OR execution.flow_context->>'attemptId' = route.attempt_id::text))
-          OR (execution.flow_context IS NULL AND NOT EXISTS (
+            AND (route.attempt_id IS NULL OR (
+              execution.flow_context->>'attemptId' = route.attempt_id::text
+              AND execution.flow_context->>'stepId' = route.step_id
+              AND (execution.flow_context->>'deliveryVersion') IS NOT DISTINCT FROM route.delivery_version::text
+            )))
+          OR (route.attempt_id IS NULL AND execution.flow_context IS NULL AND NOT EXISTS (
             -- Legacy executions lack pinned provenance. Only an unambiguous
             -- owner/stream association may use their progress as a fallback.
             SELECT 1 FROM work_streams AS other
             WHERE other.id <> route.stream_id AND other.status IN ('active', 'queued')
-              AND (other.assignee_agent_id = route.agent_id OR route.agent_id = ANY(COALESCE(other.agent_ids, '{}'::uuid[])))
+              AND (route.agent_id = ANY(COALESCE(other.agent_ids, '{}'::uuid[]))
+                OR ${currentWorkflowActorSql(sql`other.id`, sql`route.agent_id`)})
           ))
         )
       ORDER BY execution.run_started_at DESC, execution.started_at DESC, execution.id DESC

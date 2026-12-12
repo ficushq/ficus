@@ -5,13 +5,15 @@ import {
   executionAdmissionReservations,
   executions,
   messages,
-  workStreamContinuations,
+  workflowContinuations,
 } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { acquireAgentQueueLock, classifyStrandedQueuedAdmission, restoreQueueOwnedAdmission } from './agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from './status'
 import { databaseClockNow } from '../../db/clock'
+import { loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 
 const log = createLogger('admission-reconciliation')
 const TERMINAL_ADMISSION_STATES = ['released', 'revoked'] as const
@@ -92,14 +94,31 @@ export async function reconcileDuplicateActiveExecutions(options?: { agentIds?: 
           )
         )
         .orderBy(desc(messages.createdAt), desc(messages.id))
-      const continuationEvidence = await tx
+      const continuationReceipts = await tx
         .select({
-          executionId: workStreamContinuations.deliveryExecutionId,
-          updatedAt: workStreamContinuations.updatedAt,
+          executionId: executions.id,
+          updatedAt: workflowContinuations.updatedAt,
+          streamId: workflowContinuations.workStreamId,
+          context: executions.flowContext,
         })
-        .from(workStreamContinuations)
-        .where(inArray(workStreamContinuations.deliveryExecutionId, activeIds))
-        .orderBy(desc(workStreamContinuations.updatedAt))
+        .from(workflowContinuations)
+        .innerJoin(executions, eq(executions.id, workflowContinuations.deliveryExecutionId))
+        .where(
+          and(
+            inArray(workflowContinuations.deliveryExecutionId, activeIds),
+            sql`${executions.flowContext}->>'workStreamId' = ${workflowContinuations.workStreamId}::text`,
+            sql`${workflowContinuations.targetKey} = CASE WHEN ${executions.flowContext}->>'deliveryVersion' IS NULL
+            THEN 'attempt:' || (${executions.flowContext}->>'attemptId')
+            ELSE 'delivery:' || (${executions.flowContext}->>'attemptId') || ':' || (${executions.flowContext}->>'deliveryVersion') END`
+          )
+        )
+        .orderBy(desc(workflowContinuations.updatedAt))
+      const routing = await loadCurrentWorkStreamRouting(tx, [
+        ...new Set(continuationReceipts.map(({ streamId }) => streamId)),
+      ])
+      const continuationEvidence = continuationReceipts.filter(({ streamId, context }) =>
+        workStreamTargetForExecution(routing.get(streamId), streamId, agentId, context)
+      )
       const receiptEvidence = await tx
         .select({ executionId: chatSendReceipts.executionId, clientId: chatSendReceipts.clientId })
         .from(chatSendReceipts)

@@ -4746,8 +4746,49 @@ done <"$1"
 export FICUS_ROOT="$2"
 cd "$2/apps/core" && exec bun dist/migrate.js'
 
+# Enumerate registered migrations without skipping malformed tags. Hyphens
+# occur in shipped tags; path separators and traversal never do.
+_artifact_migration_tags() { # SQL_DIR
+  jq -er '
+    (.entries | if type == "array" then map(.tag) else error("invalid migration journal") end) as $tags
+    | if ($tags | length) == 0 or ($tags | unique | length) != ($tags | length)
+        or any($tags[]; type != "string" or (test("^[a-zA-Z0-9_-]+\\z") | not))
+      then error("invalid migration tags") else $tags[] end
+  ' "$1/meta/_journal.json" 2>/dev/null
+}
+
+# Returns grep's status: marked (0), complete unmarked (1), or unknown (2).
+_artifact_scan_migration_floor() { # RELEASE
+  local sql_dir="$1/apps/core/drizzle" tags tag path
+  local -a files=()
+  tags=$(_artifact_migration_tags "${sql_dir}") || return 2
+  while IFS= read -r tag; do
+    path="${sql_dir}/${tag}.sql"
+    [[ -f ${path} && -r ${path} && -s ${path} ]] || return 2
+    files+=("${path}")
+  done <<<"${tags}"
+  # Do not use grep -q: a matching file must not mask another file's read error.
+  grep -Fx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${files[@]}" >/dev/null 2>&1
+}
+
+# Same staged migration floor: both verified release trees name exactly the
+# same journal and each registered step has identical bytes. Never execute
+# an earlier binary to discover whether it understands a newer CLI option.
+_artifact_same_migration_floor() { # CANDIDATE PREVIOUS
+  local candidate=$1 previous=$2 candidate_sql previous_sql tags tag
+  [[ -n ${previous} ]] && release_is_complete "${previous}" || return 1
+  candidate_sql="${candidate}/apps/core/drizzle"
+  previous_sql="${previous}/apps/core/drizzle"
+  cmp -s "${candidate_sql}/meta/_journal.json" "${previous_sql}/meta/_journal.json" || return 1
+  tags=$(_artifact_migration_tags "${candidate_sql}") || return 1
+  while IFS= read -r tag; do
+    cmp -s "${candidate_sql}/${tag}.sql" "${previous_sql}/${tag}.sql" || return 1
+  done <<<"${tags}"
+}
+
 # Put a staged release into service: migrate from the CANDIDATE, flip the
-# symlink, restart, and roll back if the box does not come up.
+# symlink, restart, and roll back on a failed health check only when the
+# previous release can serve the migrated database.
 #
 # The migrate runs BEFORE the flip so a migration failure leaves `current`
 # untouched, and it runs from the candidate with FICUS_ROOT pinned to it — never
@@ -4775,7 +4816,7 @@ cd "$2/apps/core" && exec bun dist/migrate.js'
 #                           Its failure is logged; the rollback restart still
 #                           runs.
 artifact_activate() { # DEST RELEASE_DIR CORE_PORT
-  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc
+  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc previous_release contract_scan=0
   require_host_layout_ready "${release_dir}"
   release_is_complete "${release_dir}" ||
     die "artifact_activate: ${release_dir} has no ${HL_NEW_RELEASE_MARKER} marker — refusing to activate an unverified tree"
@@ -4847,6 +4888,29 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
 
   # --- 4. auto-rollback -----------------------------------------------------
   log_error "core did not come up on $(basename "${release_dir}")"
+  # These files came from the verified candidate and its migration succeeded.
+  # This marker is shared with work-stream-contract-marker.ts. Do not invoke
+  # an older migration bundle just to see whether it understands inspection.
+  _artifact_scan_migration_floor "${release_dir}" || contract_scan=$?
+  case ${contract_scan} in
+    1) ;; # Readable, unmarked migration set: keep the usual rollback behavior.
+    0)
+      previous_release=${cur_before}
+      if [[ -n ${previous_release} && ${previous_release} != /* ]]; then
+        previous_release="${dest}/${previous_release}"
+      fi
+      if ! _artifact_same_migration_floor "${release_dir}" "${previous_release}"; then
+        log_error "the previous release cannot be verified at this migration floor — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
+        printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+        return 1
+      fi
+      ;;
+    *)
+      log_error "could not verify the migration floor — ${dest}/current remains on the candidate; restore the verified candidate files and roll forward with compatible Core"
+      printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+      return 1
+      ;;
+  esac
   # Nothing to roll back to when there was no `current`, and equally when
   # `current` was already THIS release: flipping it to itself would report a
   # rollback that never happened.

@@ -2,7 +2,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { listActiveSlotWaits } from '../slots/active-waits'
 import { z } from 'zod'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
-import { activeWorkflowAttempts, type AgentQuestionAnswerRefusal } from '@ficus/shared'
+import { activeWorkflowAttempts, QUESTION_ANSWER_INBOX_SOURCE, type AgentQuestionAnswerRefusal } from '@ficus/shared'
 import {
   db,
   inbox,
@@ -15,10 +15,17 @@ import {
   integrationOutputEvents,
   integrationOutputDeliveries,
   type DbTx,
+  type WorkStreamExecutionContext,
 } from '../../db'
 import type { DbHandle, OpenWaitInput, WorkStreamWaitRow } from './waits'
 import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
 import { pullRequestRestingStreamIds } from './pull-request-rest'
+import { scopedWakeAllowsState, scopedWakeContext } from './scoped-wake'
+import {
+  legacyAssignmentInboxScope,
+  legacyAssignmentInboxStreamId,
+  sameBorrowedAssignment,
+} from '../workflows/legacy-assignment-receipt'
 
 export async function resolveWaitAttempt(store: DbHandle, input: OpenWaitInput): Promise<number | null> {
   if (input.scope === 'stream') {
@@ -50,6 +57,15 @@ export async function resolveWaitAttempt(store: DbHandle, input: OpenWaitInput):
   // Completion-ready: nothing runs, and the delivery participant holds the stream. Its blocking
   // question holds the whole stream, so the agent sees it whichever attempt a later rework gives it.
   const delivery = run?.activated ? completionDeliveryOwner(run) : undefined
+  if (
+    delivery &&
+    input.type === 'manual' &&
+    input.structured?.request.kind === 'continue' &&
+    input.createdBy === 'system' &&
+    input.flowAttemptId === delivery.attemptId &&
+    input.createdByAgentId === delivery.agentId
+  )
+    return delivery.attemptId
   if (
     delivery &&
     input.type === 'question' &&
@@ -212,7 +228,13 @@ export async function notifyFlowWaitResolution(
         subject: 'Input resolved for delivery',
         content: `Work stream ${workStreamId}, delivery (step ${delivery.stepId}, attempt ${delivery.attemptId})\nWait resolved: ${wait.message ?? 'Requested input'}\n\n${wait.resolutionNote ?? 'The blocker was cleared.'}`,
         deliveryMode: 'steer',
-        metadata: { source: 'workflow-wait-resolution', workStreamId, attemptId: delivery.attemptId, delivery: true },
+        metadata: {
+          source: 'workflow-wait-resolution',
+          workStreamId,
+          attemptId: delivery.attemptId,
+          delivery: true,
+          deliveryVersion: run.version,
+        },
       },
       `flow-wait:${wait.id}:${delivery.attemptId}`
     )
@@ -297,7 +319,10 @@ async function supersededAnswerError(store: DbHandle, workStreamId: string): Pro
 export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
   messageIds = messageIds.filter((id) => z.uuid().safeParse(id).success)
   if (!messageIds.length) return []
-  const rows = await store.select({ metadata: inbox.metadata }).from(inbox).where(inArray(inbox.id, messageIds))
+  const rows = await store
+    .select({ id: inbox.id, metadata: inbox.metadata })
+    .from(inbox)
+    .where(inArray(inbox.id, messageIds))
   const targets: Array<{
     workStreamId: string
     attemptId: number
@@ -307,27 +332,58 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
     answer?: boolean
     /** Addressed to the delivery participant at completion-ready (see isCurrentQuestionAttempt). */
     delivery?: boolean
+    automatic?: { receiptId: string; deliveryVersion?: number; stepId?: string; recovery?: true; control?: true }
   }> = []
   for (const row of rows) {
     const metadata = row.metadata as {
       source?: string
+      event?: string
       workStreamId?: string
       attemptId?: number
+      stepId?: string
       questionId?: string
       recoveryId?: string
       workStreamReadmission?: boolean
       delivery?: boolean
+      deliveryVersion?: number
     } | null
     if (
-      (metadata?.source === 'workflow' || metadata?.source === 'workflow-wait-resolution') &&
+      (metadata?.source === 'workflow' ||
+        metadata?.source === 'workflow-wait-resolution' ||
+        metadata?.source === 'work-stream-continuation' ||
+        metadata?.source === 'work-stream-stack') &&
       metadata.workStreamId &&
       metadata.attemptId
     )
       targets.push({
         workStreamId: metadata.workStreamId,
         attemptId: metadata.attemptId,
-        assignment: metadata.source === 'workflow' || Boolean(metadata.recoveryId),
+        assignment:
+          metadata.source === 'workflow' ||
+          metadata.source === 'work-stream-continuation' ||
+          Boolean(metadata.recoveryId),
         ...(metadata.workStreamReadmission ? { readmission: true } : {}),
+        ...(metadata.source === 'workflow' ||
+        metadata.source === 'work-stream-continuation' ||
+        metadata.source === 'work-stream-stack' ||
+        metadata.source === 'workflow-wait-resolution'
+          ? {
+              automatic: {
+                receiptId: row.id,
+                deliveryVersion: metadata.deliveryVersion,
+                ...(metadata.source === 'work-stream-stack' ? { stepId: metadata.stepId ?? '' } : {}),
+                ...(metadata.source === 'workflow-wait-resolution'
+                  ? metadata.recoveryId
+                    ? { recovery: true as const }
+                    : { control: true as const }
+                  : metadata.source === 'work-stream-stack' &&
+                      metadata.event === 'dependency_merged' &&
+                      typeof metadata.deliveryVersion === 'number'
+                    ? { control: true as const }
+                    : {}),
+              },
+            }
+          : {}),
         // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
         ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
       })
@@ -370,6 +426,81 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
   return targets
 }
 
+export class BorrowedInboxDeliveryDeferredError extends Error {
+  constructor() {
+    super('The borrowed workflow assignment is not runnable yet')
+    this.name = 'BorrowedInboxDeliveryDeferredError'
+  }
+}
+
+async function borrowedAnswerScope(
+  store: DbHandle,
+  inboxRow: Pick<
+    typeof inbox.$inferSelect,
+    'idempotencyKey' | 'recipientId' | 'recipientType' | 'senderId' | 'senderType' | 'metadata'
+  >,
+  agentId: string
+) {
+  if (inboxRow.metadata?.source !== QUESTION_ANSWER_INBOX_SOURCE) return null
+  const questionId = inboxRow.metadata.questionId
+  if (!z.uuid().safeParse(questionId).success || typeof questionId !== 'string') return null
+  const [answer] = await store
+    .select({
+      id: agentQuestions.id,
+      agentId: agentQuestions.agentId,
+      userId: agentQuestions.answeredByUserId,
+      status: agentQuestions.status,
+      workStreamId: agentQuestions.flowWorkStreamId,
+      attemptId: agentQuestions.flowAttemptId,
+      origin: executions.flowContext,
+      executionAgentId: executions.agentId,
+    })
+    .from(agentQuestions)
+    .innerJoin(executions, eq(executions.id, agentQuestions.executionId))
+    .where(eq(agentQuestions.id, questionId))
+  if (!answer?.origin?.borrowedLegacyAssignment) return null
+  if (
+    answer.status !== 'answered' ||
+    answer.agentId !== agentId ||
+    answer.executionAgentId !== agentId ||
+    answer.origin.workStreamId !== answer.workStreamId ||
+    answer.origin.attemptId !== answer.attemptId ||
+    inboxRow.recipientId !== agentId ||
+    inboxRow.recipientType !== 'agent' ||
+    inboxRow.senderType !== 'user' ||
+    inboxRow.senderId !== answer.userId ||
+    inboxRow.idempotencyKey !== `agent-question-answer:v1:${answer.id}`
+  )
+    throw new FlowWaitSupersededError()
+  const { currentRoutingFor } = await import('../workflows/current-routing-store')
+  const { workStreamTargetForExecution } = await import('../workflows/current-routing')
+  const target = workStreamTargetForExecution(
+    await currentRoutingFor(answer.origin.workStreamId, store),
+    answer.origin.workStreamId,
+    agentId,
+    answer.origin
+  )
+  if (!target) throw await supersededAnswerError(store, answer.origin.workStreamId)
+  if (target.state !== 'actionable') throw new BorrowedInboxDeliveryDeferredError()
+  const { recoveryWakeInboxIds: _recovery, ...context } = answer.origin
+  return context
+}
+
+/** Compare obligation identity only. When joining the same turn, acceptance also preserves the stronger gate. */
+export function sameScopedInboxTurn(left: WorkStreamExecutionContext | null, right: WorkStreamExecutionContext | null) {
+  return !!(
+    left &&
+    right &&
+    left.workStreamId === right.workStreamId &&
+    left.attemptId === right.attemptId &&
+    left.stepId === right.stepId &&
+    left.deliveryVersion === right.deliveryVersion &&
+    (left.recoveryWakeInboxIds?.length ?? 0) === (right.recoveryWakeInboxIds?.length ?? 0) &&
+    (left.recoveryWakeInboxIds?.every((id, index) => id === right.recoveryWakeInboxIds?.[index]) ?? true) &&
+    !!left.borrowedLegacyAssignment === !!right.borrowedLegacyAssignment
+  )
+}
+
 /** Must run in the acceptance transaction, before stream/agent queue locks. */
 export async function lockFlowInboxDelivery(
   store: DbTx,
@@ -379,11 +510,23 @@ export async function lockFlowInboxDelivery(
   personChat = false
 ) {
   const validIds = messageIds.filter((id) => z.uuid().safeParse(id).success)
-  const integrationMessages = validIds.length
-    ? (
-        await store.select({ id: inbox.id, metadata: inbox.metadata }).from(inbox).where(inArray(inbox.id, validIds))
-      ).filter((row) => ['integration-output', 'integration-notification'].includes(String(row.metadata?.source)))
+  const inboxRows = validIds.length
+    ? await store
+        .select({
+          id: inbox.id,
+          metadata: inbox.metadata,
+          recipientId: inbox.recipientId,
+          recipientType: inbox.recipientType,
+          senderType: inbox.senderType,
+          senderId: inbox.senderId,
+          idempotencyKey: inbox.idempotencyKey,
+        })
+        .from(inbox)
+        .where(inArray(inbox.id, validIds))
     : []
+  const integrationMessages = inboxRows.filter((row) =>
+    ['integration-output', 'integration-notification'].includes(String(row.metadata?.source))
+  )
   // Serialize revocation with final acceptance BEFORE stream/agent queue locks. Human trust
   // mutations use this same order; taking it after a stream lock would permit a deadlock.
   if (integrationMessages.length) {
@@ -441,9 +584,24 @@ export async function lockFlowInboxDelivery(
         .from(workflowBindings)
         .where(eq(workflowBindings.agentId, agentId))
     : []
+  const personalScopes = personChat
+    ? (
+        await store
+          .select({ flowContext: executions.flowContext, startedByPersonChat: executions.startedByPersonChat })
+          .from(executions)
+          .where(
+            and(
+              eq(executions.agentId, agentId),
+              inArray(executions.status, ['queued', 'waiting-maintenance', 'set-aside'])
+            )
+          )
+      ).flatMap((row) => scopedWakeContext(row)?.workStreamId ?? [])
+    : []
   const ids = [
     ...new Set([
       ...targets.map((target) => target.workStreamId),
+      ...personalScopes,
+      ...inboxRows.flatMap((row) => legacyAssignmentInboxStreamId(row) ?? []),
       ...integrationMessages
         .map((row) => String(row.metadata?.workStreamId))
         .filter((id) => z.uuid().safeParse(id).success),
@@ -452,13 +610,26 @@ export async function lockFlowInboxDelivery(
   ].sort()
   for (const id of ids)
     await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
+
+  const legacy = await Promise.all(inboxRows.map((row) => legacyAssignmentInboxScope(store, row, agentId)))
+  const borrowed = legacy.flatMap((item) => (item.kind === 'borrowed' ? [item.context] : []))
+  for (const row of inboxRows) {
+    const scope = await borrowedAnswerScope(store, row, agentId)
+    if (scope) borrowed.push(scope)
+  }
+  if (
+    legacy.some((item) => item.kind === 'held') ||
+    (borrowed.length &&
+      (borrowed.length !== validIds.length || borrowed.some((item) => !sameBorrowedAssignment(borrowed[0]!, item))))
+  )
+    throw new FlowWaitSupersededError('The imported assignment is held or cannot be combined with another inbox scope.')
   // The single delivery rule, before any per-source check: mail for an agent bound to a parked started
   // flow is not accepted yet. It stays pending, is never superseded, and reaches the agent in the
   // admission batch. A person chatting directly carries no inbox rows, so chat is not affected. Nor
   // is a delivery made only of the person's Assistant's own mail and sent as the person's turn: that
   // is the person, through it. Sent any other way (the stream parked between the look and this
   // lock) it is refused like the rest, stays pending, and the next pass sends it as a person's turn.
-  if (binding) {
+  if (binding && !borrowed.length) {
     const { isOwnersAssistantMail, parkedFlowStreamForAgent, WorkStreamParkedDeliveryError } =
       await import('./parked-crew')
     const senders = await store
@@ -491,20 +662,71 @@ export async function lockFlowInboxDelivery(
         throw new FlowWaitSupersededError()
     }
   }
-  if (validIds.length) {
-    const messages = await store.select().from(inbox).where(inArray(inbox.id, validIds))
-    for (const message of messages) {
-      if (
-        message.metadata?.source === 'recovery-retry' ||
-        message.metadata?.source === 'recovery-decision' ||
-        (message.metadata?.source === 'workflow-wait-resolution' && message.metadata?.recoveryId)
-      ) {
-        const { recoveryContinuationIsCurrent } = await import('../recovery/store')
-        if (!(await recoveryContinuationIsCurrent(store, message.id, agentId))) throw new FlowWaitSupersededError()
-      }
+  for (const message of inboxRows) {
+    if (
+      message.metadata?.source === 'recovery-retry' ||
+      message.metadata?.source === 'recovery-decision' ||
+      (message.metadata?.source === 'workflow-wait-resolution' && message.metadata?.recoveryId)
+    ) {
+      const { recoveryContinuationIsCurrent } = await import('../recovery/store')
+      if (!(await recoveryContinuationIsCurrent(store, message.id, agentId))) throw new FlowWaitSupersededError()
     }
   }
+  let scoped: WorkStreamExecutionContext | undefined
+  const exactInbox = inboxRows.filter(
+    (row) =>
+      row.metadata?.source === 'work-stream-stack' ||
+      (row.metadata?.source === 'work-stream-continuation' && row.metadata.attemptId != null)
+  )
+  if (
+    exactInbox.length &&
+    (exactInbox.length !== validIds.length ||
+      exactInbox.length !== targets.length ||
+      exactInbox.some(
+        (row) => row.senderType !== 'system' || row.recipientType !== 'agent' || row.recipientId !== agentId
+      ))
+  )
+    throw new FlowWaitSupersededError('A scoped receipt cannot be combined with unrelated inbox mail.')
   for (const target of targets) {
+    if (target.automatic) {
+      const { receiptId, deliveryVersion, stepId, recovery, control } = target.automatic
+      const receipt = inboxRows.find((row) => row.id === receiptId)
+      if (
+        personChat ||
+        receipt?.senderType !== 'system' ||
+        receipt.recipientType !== 'agent' ||
+        receipt.recipientId !== agentId
+      )
+        throw new FlowWaitSupersededError()
+      const { currentRoutingFor } = await import('../workflows/current-routing-store')
+      const routing = await currentRoutingFor(target.workStreamId, store)
+      if (control && target.delivery && deliveryVersion === undefined) throw new FlowWaitSupersededError()
+      const current =
+        deliveryVersion !== undefined
+          ? routing?.delivery?.attemptId === target.attemptId && routing.delivery.version === deliveryVersion
+            ? routing.delivery
+            : undefined
+          : routing?.attempts.find((attempt) => attempt.attemptId === target.attemptId)
+      if (current?.agentId !== agentId || (stepId !== undefined && current.stepId !== stepId))
+        throw new FlowWaitSupersededError()
+      if (!scopedWakeAllowsState(current.state, control)) {
+        if (current.state === 'waiting' && target.assignment) throw new Error('The flow attempt is waiting for input')
+        throw new FlowWaitSupersededError()
+      }
+      const context: WorkStreamExecutionContext = {
+        workStreamId: target.workStreamId,
+        attemptId: target.attemptId,
+        stepId: current.stepId,
+        ...(control ? { scopedControlWake: true } : { scopedAutomaticWake: true }),
+        ...('version' in current ? { deliveryVersion: current.version } : {}),
+        ...(recovery ? { recoveryWakeInboxIds: [receiptId] } : {}),
+      }
+      if (scoped && !sameScopedInboxTurn(scoped, context))
+        throw new FlowWaitSupersededError('The inbox receipts target different workflow obligations.')
+      // A supplemental control notice must not loosen an assignment gate.
+      if (!scoped || !control) scoped = context
+      continue
+    }
     const current = target.answer || target.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt
     if (!(await current(store, target.workStreamId, target.attemptId, agentId)))
       throw target.answer ? await supersededAnswerError(store, target.workStreamId) : new FlowWaitSupersededError()
@@ -520,12 +742,19 @@ export async function lockFlowInboxDelivery(
         throw new FlowWaitSupersededError()
     }
   }
-  if (targets.some((target) => target.readmission)) {
+  if (
+    borrowed.length ||
+    targets.some((target) => target.readmission || (target.automatic && !target.automatic.control))
+  ) {
     // Same lock as slot claim/subscribe, after stream locks and before acceptance.
     // Selection alone cannot fence a slot queued while delivery was in flight.
     await acquireAgentQueueLock(store, agentId)
-    if ((await listActiveSlotWaits(store, [agentId])).length) throw new Error('The flow attempt is waiting for a slot')
+    if ((await listActiveSlotWaits(store, [agentId])).length) {
+      if (borrowed.length) throw new BorrowedInboxDeliveryDeferredError()
+      throw new Error('The flow attempt is waiting for a slot')
+    }
   }
+  return borrowed[0] ?? scoped ?? null
 }
 
 /** No new locks or provider I/O. Call again AFTER queue waits and before any acceptance writes. */
@@ -620,15 +849,12 @@ export async function admissionBlockedStreamIds(store: DbHandle, ids: string[]) 
 }
 
 /** Question mutations must take the same flow-before-agent order as inbox acceptance and pause. */
-export async function lockAgentFlowStream(store: DbHandle, agentId: string) {
+export async function lockAgentFlowStream(store: DbHandle, agentId: string, executionStreamId?: string | null) {
   const [binding] = await store
     .select({ workStreamId: workflowBindings.workStreamId })
     .from(workflowBindings)
     .where(eq(workflowBindings.agentId, agentId))
-  if (binding)
-    await store
-      .select({ id: workStreams.id })
-      .from(workStreams)
-      .where(eq(workStreams.id, binding.workStreamId))
-      .for('update')
+  const ids = [...new Set([binding?.workStreamId, executionStreamId].filter((id): id is string => !!id))].sort()
+  for (const id of ids)
+    await store.select({ id: workStreams.id }).from(workStreams).where(eq(workStreams.id, id)).for('update')
 }

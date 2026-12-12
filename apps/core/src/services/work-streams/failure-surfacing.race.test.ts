@@ -1,3 +1,8 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { afterAll as maintenanceAfterAll, beforeAll as maintenanceBeforeAll } from 'bun:test'
 import { acquireMaintenanceTestIsolation } from '../../test-utils/maintenance-test-isolation'
@@ -9,13 +14,13 @@ maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { eq, inArray, like, sql } from 'drizzle-orm'
 import { db } from '../../db'
-import { agents, agentTypes, executions, inbox, squads, workStreamContinuations, workStreams } from '../../db/schema'
+import { agents, agentTypes, executions, inbox, squads, workStreams } from '../../db/schema'
 import { AgentType } from '../../entities/AgentType'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
 import { computeDerivedStates } from './derived-state'
 import { notifyWorkStreamOwnersOfPlatformRefusal } from './platform-failure-notice'
-import { reconcileWorkStreamContinuationsOnce } from './continuation'
+import { reconcileWorkStreamContinuationsOnce } from '../../test-utils/legacy-work-stream-continuation'
 
 /**
  * Race + recovery coverage for pre-tool failure surfacing: a refusal landing
@@ -188,3 +193,5 @@ describe('failure surfacing race + recovery', () => {
     expect(await refusalNoticeCount()).toBe(1)
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

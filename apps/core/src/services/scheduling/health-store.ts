@@ -293,11 +293,10 @@ export async function recordScheduleFailure(
     if (options.lifecycleTarget) {
       const action = current.action as {
         target?: { type?: string; agentId?: string }
-        assigneeAgentId?: string
-        agentIds?: string[]
+        type?: string
       }
       let targetsSquadManager = false
-      if (current.scopeType === 'squad' && action.target?.type === 'squad_manager') {
+      if (current.scopeType === 'squad' && action.type === 'inbox_message' && action.target?.type === 'squad_manager') {
         const [scope] = await tx
           .select({ managerAgentId: squads.managerAgentId })
           .from(squads)
@@ -307,9 +306,7 @@ export async function recordScheduleFailure(
       }
       const stillTargetsAgent =
         (current.scopeType === 'agent' && current.scopeId === options.lifecycleTarget.agentId) ||
-        action.target?.agentId === options.lifecycleTarget.agentId ||
-        action.assigneeAgentId === options.lifecycleTarget.agentId ||
-        action.agentIds?.includes(options.lifecycleTarget.agentId) === true ||
+        (action.type === 'inbox_message' && action.target?.agentId === options.lifecycleTarget.agentId) ||
         targetsSquadManager
       const [target] = await tx
         .select({ status: agents.status, dormantAt: agents.dormantAt, terminatedAt: agents.terminatedAt })

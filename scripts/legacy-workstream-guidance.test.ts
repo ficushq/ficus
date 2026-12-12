@@ -49,9 +49,12 @@ test('squad agents keep the flow invariants the warnings protected', () => {
   }
 })
 
-test('workstream help marks every pre-flow verb as legacy and names the flow replacement', () => {
+test('workstream help distinguishes retired assignment from supported pre-flow verbs', () => {
   const cli = read('apps/cli/src/commands/workstream.ts').replace(/\s+/g, ' ')
-  expect(cli.split("'Legacy, streams without a flow: ").length - 1).toBe(7)
+  expect(cli.split("'Legacy, streams without a flow: ").length - 1).toBe(6)
+  expect(cli).toContain(
+    ".description('Retired direct assignment. Use ficus workstream advance for workflow transitions or revisions')"
+  )
   expect(cli).toContain('Commands marked "Legacy" serve only streams without a flow')
   expect(cli).toContain('"ficus workstream advance"')
   expect(cli).toContain('"ficus workstream finish"')

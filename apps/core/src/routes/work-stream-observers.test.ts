@@ -286,6 +286,7 @@ it('expires without disclosing results after read access is revoked', async () =
 it('delivers available result links and notes without modifying ownership or membership', async () => {
   await request(`${stream.id}/observe`, 'POST')
   const before = await WorkStream.mustFind(stream.id)
+  const previousAssignee = (await before.toWireJson()).assigneeAgentId
   // Fixture metadata avoids provider calls; the binding shape is validated by the shared resolver.
   await db
     .update(workStreams)
@@ -304,7 +305,7 @@ it('delivers available result links and notes without modifying ownership or mem
   const after = await WorkStream.mustFind(stream.id)
   expect(after.ownerAgentId).toBe(before.ownerAgentId)
   expect(after.agentIds).toEqual(before.agentIds)
-  expect(after.assigneeAgentId).toBe(before.assigneeAgentId)
+  expect((await after.toWireJson()).assigneeAgentId).toBe(previousAssignee)
   const [notice] = await notices()
   expect(notice.content).toContain('https://github.com/ficushq/ficus/pull/123')
   expect(notice.content).toContain('Verified result')

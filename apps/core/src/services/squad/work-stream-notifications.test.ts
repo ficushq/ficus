@@ -2,13 +2,13 @@ import { WorkStream } from '../../entities/WorkStream'
 import { buildNotificationEvent } from '../notifications/event-builders'
 import { pushPreview } from '../push/preview'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
-import { workStreamTitle } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, workStreamTitle } from '@ficus/shared'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as permissions from '../rbac/permissions'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
-import { agents, agentTypes, inbox, squads, users, workStreams } from '../../db/schema'
+import { agents, agentTypes, inbox, squads, users, workStreamFlowRuns, workStreams } from '../../db/schema'
 import { Agent } from '../../entities/Agent'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { AgentType } from '../../entities/AgentType'
@@ -112,11 +112,12 @@ describe('work-stream notifications', () => {
     })
   })
 
-  it('delivers the operator resolution note to the assignee on unblock (not the legacy response column)', async () => {
+  it('delivers the operator resolution note to the owner on unblock (not the legacy response column)', async () => {
     const workStream = await storedLegacyWorkStream({
       squadId,
       title: `${typeId} note stream`,
-      assigneeAgentId: agentId,
+      ownerAgentId: agentId,
+      assigneeAgentId: assigneeId,
       agentIds: [agentId],
     })
     await notifyWorkStreamResponded(workStream, 'manual', 'Deploy is done — resume and re-run the gate')
@@ -133,31 +134,56 @@ describe('work-stream notifications', () => {
     expect(content).not.toMatch(/Response:\s*$/)
   })
 
+  it('does not send a legacy wake when a resolved wait belongs to an activated workflow', async () => {
+    const stream = await storedLegacyWorkStream({ squadId, title: `${typeId} flow wait`, assigneeAgentId: agentId })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: stream.id,
+      state,
+      attemptAgents: { '1': assigneeId },
+      version: state.version,
+      activated: true,
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    await notifyWorkStreamResponded(stream, 'manual', 'Resolved by the workflow path')
+    const rows = await db
+      .select()
+      .from(inbox)
+      .where(sql`${inbox.metadata}->>'workStreamId' = ${stream.id}`)
+    expect(rows.filter((row) => row.metadata?.event === 'unblocked')).toHaveLength(0)
+  })
+
   it('announces checkpoint approvals as approved, never as send-back feedback', async () => {
     const workStream = await storedLegacyWorkStream({
       squadId,
       title: `${typeId} checkpoint stream`,
-      assigneeAgentId: agentId,
+      ownerAgentId: agentId,
+      assigneeAgentId: assigneeId,
       agentIds: [agentId],
     })
     await notifyWorkStreamResponded(workStream, 'review', 'Ship it — gate passed', 'approved')
 
     const rows = await db.select().from(inbox).where(eq(inbox.recipientId, agentId))
-    const msg = rows.find((row) => String(row.subject ?? '').includes('Checkpoint approved'))
+    const msg = rows.find((row) => String(row.subject ?? '').includes('reviewed'))
     expect(msg).toBeDefined()
     const content = String(msg!.content)
-    expect(content).toContain('APPROVED')
+    expect(content).toContain('checkpoint was approved')
     expect(content).toContain('Ship it — gate passed')
     // The defect this guards: approved checkpoints previously rendered the
     // send-back branch's wording.
-    expect(content).not.toContain('needs further work')
+    expect(content).not.toContain('received review feedback')
   })
 
   it('keeps send-back wording for review resolutions that are not approvals', async () => {
     const workStream = await storedLegacyWorkStream({
       squadId,
       title: `${typeId} sendback stream`,
-      assigneeAgentId: agentId,
+      ownerAgentId: agentId,
+      assigneeAgentId: assigneeId,
       agentIds: [agentId],
     })
     // Default (no resolution passed) must stay the send-back wording — the
@@ -165,14 +191,14 @@ describe('work-stream notifications', () => {
     await notifyWorkStreamResponded(workStream, 'review', 'Fix the flaky test first')
 
     const rows = await db.select().from(inbox).where(eq(inbox.recipientId, agentId))
-    const msg = rows.find((row) => String(row.subject ?? '').includes('Review feedback'))
+    const msg = rows.find((row) => String(row.subject ?? '').includes('reviewed'))
     expect(msg).toBeDefined()
     const content = String(msg!.content)
-    expect(content).toContain('needs further work')
+    expect(content).toContain('received review feedback')
     expect(content).toContain('Fix the flaky test first')
   })
 
-  it('shows requester attribution at agent-facing lifecycle boundaries, not handoffs', async () => {
+  it('shows requester attribution at agent-facing lifecycle boundaries', async () => {
     const workStream = await storedLegacyWorkStream({
       squadId,
       title: `${typeId} attributed stream`,
@@ -183,20 +209,12 @@ describe('work-stream notifications', () => {
     })
 
     await notifyWorkStreamOwnerOfNewStream(workStream)
-    await workStream.update({
-      assigneeAgentId: assigneeId,
-      handoffMessage: 'Continue the implementation.',
-    })
     await subscribeToWorkStream(workStream.id, streamWatcher.id)
 
     const created = (await db.select().from(inbox).where(eq(inbox.recipientId, agentId))).find(
       (row) => (row.metadata as Record<string, unknown>).event === 'created'
     )
-    const assigned = (await db.select().from(inbox).where(eq(inbox.recipientId, assigneeId))).find(
-      (row) => (row.metadata as Record<string, unknown>).event === 'assigned'
-    )
     expect(created?.content).toContain('Requested by:')
-    expect(assigned?.content).not.toContain('Requested by:')
 
     await notifyWorkStreamDone(workStream)
     await notifyWorkStreamCanceled(workStream, [assigneeId])
@@ -263,7 +281,7 @@ describe('work-stream notifications', () => {
       expect(await countLifecycleInbox(workStream.id, event, 'agent', agentId)).toBe(1)
     }
     expect(await countLifecycleInbox(workStream.id, 'canceled', 'agent', assigneeId)).toBe(1)
-    expect(await countLifecycleInbox(workStream.id, 'reopened', 'agent', assigneeId)).toBe(1)
+    expect(await countLifecycleInbox(workStream.id, 'reopened', 'agent', assigneeId)).toBe(0)
 
     const fallback = await storedLegacyWorkStream({ squadId, title: `${typeId} fallback stream` })
     await subscribeToWorkStream(fallback.id, streamWatcher.id)
@@ -620,7 +638,7 @@ describe('work-stream notifications', () => {
     const rows = await db
       .select()
       .from(inbox)
-      .where(eq(inbox.subject, `Work stream unblocked: #${workStream.number} · ${workStream.title}`))
+      .where(eq(inbox.subject, `Work Stream unblocked: #${workStream.number} · ${workStream.title}`))
     expect(rows).toHaveLength(1)
   })
   // ── Self-notification suppression ──────────────────────────────────────
@@ -700,17 +718,18 @@ describe('work-stream notifications', () => {
     expect(await inboxFor(assigneeId, 'Work stream canceled')).toHaveLength(1)
   })
 
-  it('does not steer a wait resolution back at the assignee that resolved it', async () => {
+  it('does not steer a wait resolution back at the owner that resolved it', async () => {
     const workStream = await storedLegacyWorkStream({
       squadId,
       title: `${typeId} self-unblock`,
-      assigneeAgentId: agentId,
+      ownerAgentId: agentId,
+      assigneeAgentId: assigneeId,
       agentIds: [agentId],
     })
     await notifyWorkStreamResponded(workStream, 'manual', 'resuming', 'sent_back', agentId)
     expect(await inboxFor(agentId, 'unblocked')).toHaveLength(0)
 
-    // Resolved by anyone else, the assignee must still be told.
+    // Resolved by anyone else, the owner must still be told.
     await notifyWorkStreamResponded(workStream, 'manual', 'resuming', 'sent_back', assigneeId)
     expect(await inboxFor(agentId, 'unblocked')).toHaveLength(1)
   })

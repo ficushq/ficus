@@ -1,3 +1,4 @@
+import { bindWorkflowAttempt } from '../../test-utils/bind-workflow-attempt'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
@@ -273,6 +274,7 @@ test('a resumed run refused at pickup by a recovery hold tells the manager it is
 
 test('a paused stream is not bypassed: the wake waits and the manager is told instead', async () => {
   const claimId = await holdSlot()
+  await bindWorkflowAttempt(stream.id, worker)
   const queued = await worker.queueExecution({ message: 'Ship it' })
   await db
     .update(workStreams)

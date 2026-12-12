@@ -206,7 +206,7 @@ describe('work-stream derived state', () => {
         .set({ activated: true, state: { ...flow.state, status: 'completion-ready' } })
         .where(eq(workStreamFlowRuns.workStreamId, ws.id))
     })
-    const states = await computeDerivedStates([{ id: ws.id, status: 'active', assigneeAgentId: null, agentIds: [] }])
+    const states = await computeDerivedStates([{ id: ws.id, status: 'active', agentIds: [] }])
     expect(states.get(ws.id)).toMatchObject({
       derivedState: 'in_review',
       delivery: { kind: 'approval' },

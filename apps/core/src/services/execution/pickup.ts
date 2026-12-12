@@ -1,5 +1,6 @@
 import { reserveExecutionHostCapacity } from '../machines/host-admission'
 import { cleanupWorktreeForAgent } from '../work-streams/worktree-cleanup-store'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { Execution } from '../../entities/Execution'
 import { Agent } from '../../entities/Agent'
@@ -11,13 +12,15 @@ import { getSettingsStore } from '../settings'
 import { MAX_CONCURRENT_AGENTS_SETTING_KEY, resolveMaxConcurrentAgents } from './max-concurrent'
 import { maintenanceStore } from '../maintenance'
 import { executionLifecycleRegistry } from './lifecycle-registry'
-import { agents, db, executionAdmissionReservations, executions, instanceMaintenanceState } from '../../db'
+import { agents, db, executionAdmissionReservations, executions, instanceMaintenanceState, workStreams } from '../../db'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { admissionProcessIncarnation } from '../maintenance/process-liveness'
 import { replaceAdmissionReservationForPickup } from '../maintenance/admission-reservation'
 import { acquireAgentQueueLock, loadCurrentAdmission } from './agent-admission'
 import { settleExecutionForRemovedAgent } from './orphan-settlement'
 import { ACTIVE_EXECUTION_STATUSES } from './status'
+import { sameScopedInboxTurn } from '../work-streams/wait-scope'
+import { retireScopedWakeMessages, scopedWakeContext, scopedWakeGate } from '../work-streams/scoped-wake'
 
 const log = createLogger('pickup')
 
@@ -151,15 +154,56 @@ export async function attemptPickup(execution: Execution): Promise<PickupResult>
   return pickupInflight.run(execution.id, () => doAttemptPickup(execution))
 }
 
+/** Serialize pickup with workflow transitions, waits, and the agent queue. */
+async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
+  const read = async () =>
+    (
+      await tx
+        .select({
+          flowContext: executions.flowContext,
+          startedByPersonChat: executions.startedByPersonChat,
+          status: executions.status,
+        })
+        .from(executions)
+        .where(eq(executions.id, execution.id))
+    )[0]
+  const before = await read()
+  if (before?.status !== 'queued') return { kind: 'changed' } as const
+  const context = scopedWakeContext(before)
+  if (context)
+    await tx
+      .select({ id: workStreams.id })
+      .from(workStreams)
+      .where(eq(workStreams.id, context.workStreamId))
+      .for('update')
+  await acquireAgentQueueLock(tx, execution.agentId)
+  const current = await read()
+  if (current?.status !== 'queued') return { kind: 'changed' } as const
+  const captured = scopedWakeContext(current)
+  if (!context && !captured) return { kind: 'ordinary', context: current.flowContext } as const
+  if (!captured || !sameScopedInboxTurn(context, captured) || context?.scopedControlWake !== captured.scopedControlWake)
+    return { kind: 'changed' } as const
+  return { kind: await scopedWakeGate(tx, execution.agentId, captured), context: captured } as const
+}
+
 async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (execution.status !== 'queued') return 'not-queued'
   if (pickupStopped) return 'worker-stopping'
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
-  if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
+  const automatic = scopedWakeContext(execution)
+  if (automatic) {
+    // Preserve the explicit refusal even when pause has already stopped the
+    // queued row. Another stream's pause must not affect this captured scope.
+    const [stream] = await db
+      .select({ pause: workStreams.pause })
+      .from(workStreams)
+      .where(eq(workStreams.id, automatic.workStreamId))
+    if (stream?.pause) return 'work-stream-paused'
+  } else if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
   // Nothing automatic runs the agent of a parked work stream: only a turn a person started by chatting
   // with it. Everything else stays queued until admission releases it (services/work-streams/parked-crew.ts).
   const { executionHeldByParkedStream, markPersonChatTurnIfParked } = await import('../work-streams/parked-crew')
-  if (await executionHeldByParkedStream(execution.id, execution.agentId)) return 'work-stream-parked'
+  if (!automatic && (await executionHeldByParkedStream(execution.id, execution.agentId))) return 'work-stream-parked'
   // The claim CAS also enforces this against the database clock. This fast
   // path avoids sandbox/admission work on every poll during the backoff.
   if (execution.startupRetryAt && execution.startupRetryAt.getTime() > Date.now()) return 'not-queued'
@@ -298,6 +342,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   let fenced = false
   let workStreamPaused = false
   let workStreamParked = false
+  let obsoleteScopedWake = false
   let instancePaused = false
   let hostFull = false
   let pausedGeneration: number | undefined
@@ -310,16 +355,31 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
       pausedGeneration = maintenance.state.generation
       return false
     }
-    await acquireAgentQueueLock(tx, execution.agentId)
-    if (await cleanupWorktreeForAgent(execution.agentId, tx)) return false
-    if (await pausedWorkStreamForAgent(execution.agentId, tx)) {
+    const scope = await lockScopedPickup(tx, execution)
+    if (scope.kind === 'changed') return false
+    if (scope.kind === 'obsolete') {
+      obsoleteScopedWake = true
+      return false
+    }
+    if (scope.kind === 'paused') {
       workStreamPaused = true
       return false
     }
-    // Under the agent queue lock, which parking takes too: a stream parked after the fast check holds it here.
-    if (await executionHeldByParkedStream(execution.id, execution.agentId, tx)) {
+    if (scope.kind === 'held') {
       workStreamParked = true
       return false
+    }
+    if (await cleanupWorktreeForAgent(execution.agentId, tx, scope.context)) return false
+    if (scope.kind === 'ordinary') {
+      if (await pausedWorkStreamForAgent(execution.agentId, tx)) {
+        workStreamPaused = true
+        return false
+      }
+      // Under the queue lock, parking cannot slip past the ordinary turn check.
+      if (await executionHeldByParkedStream(execution.id, execution.agentId, tx)) {
+        workStreamParked = true
+        return false
+      }
     }
     const [agentLifecycle] = await tx
       .select({ status: agents.status, pendingDormancyAt: agents.pendingDormancyAt })
@@ -391,7 +451,8 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
           if (!maintenance) throw new Error('Instance maintenance singleton is not initialized')
           if (!claimedExecution.runnerClaimToken) throw new Error('Started execution is missing its runner claim token')
           // The hold check passed under the same locks: a parked crew agent's turn that starts is a person's.
-          await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
+          if (!scopedWakeContext(claimedExecution))
+            await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
           await pickupExecutionLockedHook?.(tx, execution)
           await replaceAdmissionReservationForPickup(tx, {
             executionId: execution.id,
@@ -420,9 +481,37 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
 
   if (!started) {
     if (key && !alreadyHeld) concurrencyLimiter.release(execution.id)
+    if (obsoleteScopedWake) {
+      // Recheck under the same stream and agent locks before writing. A
+      // concurrent queued→running claim or replacement scope wins instead.
+      const stopped = await execution.transitionTo(
+        { kind: 'stopped' },
+        {
+          queuedStopGuard: async (tx) => (await lockScopedPickup(tx, execution)).kind === 'obsolete',
+          afterAdmissionReleased: retireScopedWakeMessages,
+        }
+      )
+      return stopped ? 'not-queued' : 'lost-race'
+    }
     if (instancePaused) {
       await execution.parkForMaintenance(pausedGeneration ?? maintenanceStore.cachedGeneration())
       return 'instance-paused'
+    }
+    if (workStreamParked && automatic?.legacyIndependentInterventionIds?.length) {
+      const { separateHeldLegacyInterventions } = await import('../work-streams/parked-crew')
+      const ordinary = await db.transaction(async (tx) => {
+        const maintenance = await maintenanceStore.readLocked(tx)
+        if (maintenance.state.effective) return null
+        const current = await lockScopedPickup(tx, execution)
+        return current.kind === 'held'
+          ? separateHeldLegacyInterventions(tx, execution.agentId, execution.id, current.context)
+          : null
+      })
+      if (ordinary) {
+        const payload = { executionId: ordinary, agentId: execution.agentId, status: 'queued' as const }
+        eventEmitter.emit('execution.created', payload)
+        eventEmitter.emit('execution.queued', payload)
+      }
     }
     // The box-migration refusal leaves the row queued for a later tick; a
     // genuine lost CAS means another worker owns the row now.

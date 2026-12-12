@@ -222,10 +222,14 @@ export interface TransitionOptions {
   startGuard?: (tx: TransactionHandle) => Promise<boolean>
   /** Runs after the queued→running CAS in the same transaction. */
   afterStarted?: (tx: TransactionHandle, row: ExecutionRow) => Promise<void>
+  /** Stop a still-queued turn only if this guard re-verifies its obsolete scope before the agent lock. */
+  queuedStopGuard?: (tx: TransactionHandle) => Promise<boolean>
   /** Exact runner admission identity required for runner-owned terminal/requeue transitions. */
   admissionLease?: AdmissionLease
   /** Test barrier after execution lock/CAS and before reservation settlement. */
   afterExecutionLocked?: (tx: TransactionHandle, row: ExecutionRow) => Promise<void>
+  /** Settle receipt-bound input after the old admission releases. Returns a new queued turn, if needed. */
+  afterAdmissionReleased?: (tx: TransactionHandle, row: ExecutionRow) => Promise<string | null>
 }
 
 /** The disposition to apply to the agent for a given outcome, or null when the agent is untouched. */
@@ -516,7 +520,8 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     // so the disposition is known before entering the transaction.
     const route =
       outcome.kind === 'failed' ? routeFailure(outcome.error, this.restartContext, outcome.cause) : undefined
-    const disposition = agentDispositionFor(outcome, route?.disposition)
+    const guardedQueuedStop = outcome.kind === 'stopped' && options?.queuedStopGuard
+    const disposition = guardedQueuedStop ? null : agentDispositionFor(outcome, route?.disposition)
 
     // Capture the agent's pre-write snapshot BEFORE the transaction — needed
     // by finishAgentWrite post-commit to detect transitions into waiting-input.
@@ -557,6 +562,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             ['completed', 'failed', 'stopped', 'force-stopped', 'superseded'].includes(outcome.kind)
           if (settlesAdmission) {
             await tx.execute(sql`SELECT id FROM instance_maintenance_state WHERE id = 'global' FOR SHARE`)
+            if (guardedQueuedStop && !(await guardedQueuedStop(tx))) return GUARD_REFUSED
             // Every producer (message send, inbox and CI delivery, resume, pickup)
             // takes this lock before it locks the agent row and then this
             // execution's admission reservation. These kinds lock the execution
@@ -598,14 +604,6 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .from(sandboxProvisionRecoveries)
               .where(eq(sandboxProvisionRecoveries.executionId, this.id))
               .for('update')
-            const [assignedStream] =
-              outcome.recovery.workStreamId === undefined
-                ? await tx
-                    .select({ id: workStreams.id })
-                    .from(workStreams)
-                    .where(and(eq(workStreams.assigneeAgentId, this.agentId), eq(workStreams.status, 'active')))
-                    .limit(1)
-                : []
             const generation = existing ? existing.generation + 1 : 1
             const timingNow = outcome.recovery.now ?? new Date()
             const deadlineAt =
@@ -623,7 +621,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             const values = {
               executionId: this.id,
               agentId: this.agentId,
-              workStreamId: outcome.recovery.workStreamId ?? assignedStream?.id ?? null,
+              workStreamId: suspended.flowContext?.workStreamId ?? outcome.recovery.workStreamId ?? null,
               scope: outcome.recovery.scope,
               sandboxKey: outcome.recovery.sandboxKey,
               circuitVersion: outcome.recovery.circuitVersion,
@@ -646,6 +644,25 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .onConflictDoUpdate({ target: sandboxProvisionRecoveries.executionId, set: values })
             row = suspended
           } else if (outcome.kind === 'sandbox-recovered') {
+            const [origin] = await tx
+              .select({ context: executions.flowContext, workStreamId: sandboxProvisionRecoveries.workStreamId })
+              .from(sandboxProvisionRecoveries)
+              .innerJoin(executions, eq(executions.id, sandboxProvisionRecoveries.executionId))
+              .where(eq(sandboxProvisionRecoveries.executionId, this.id))
+            const streamId = origin?.context?.workStreamId ?? origin?.workStreamId
+            if (streamId && origin) {
+              await tx
+                .select({ id: workStreams.id })
+                .from(workStreams)
+                .where(eq(workStreams.id, streamId))
+                .for('key share')
+              const { sandboxRecoveryBindingState } = await import('../services/sandbox/k8s/provision-recovery-binding')
+              if (
+                (await sandboxRecoveryBindingState(tx, origin.workStreamId, this.agentId, origin.context)) !== 'ready'
+              )
+                return GUARD_REFUSED
+            }
+
             const [queued] = await tx
               .update(executions)
               .set({ status: 'queued' })
@@ -828,6 +845,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             })()
 
             const executionPredicates = [eq(executions.id, this.id)]
+            if (guardedQueuedStop) executionPredicates.push(eq(executions.status, 'queued'))
             const startupRetry = outcome.kind === 'requeued' && outcome.startupRetryDelayMs !== undefined
             if (startupRetry) {
               executionPredicates.push(
@@ -871,7 +889,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .where(and(...executionPredicates))
               .returning()
             if (!updated) {
-              if (options?.admissionLease || startupRetry) return null
+              if (options?.admissionLease || startupRetry || guardedQueuedStop) return null
               throw new Error(`Execution ${this.id} not found`)
             }
             row = updated
@@ -971,7 +989,10 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             // In the same transaction as this turn ends (under the agent queue lock taken above), so the
             // agent is never left with neither turn active (services/work-streams/parked-crew.ts).
             const { restoreSetAsideExecution } = await import('../services/work-streams/parked-crew')
-            setAsideSettlement = await restoreSetAsideExecution(tx, row?.agentId ?? this.agentId)
+            const next = row && (await options?.afterAdmissionReleased?.(tx, row))
+            setAsideSettlement = next
+              ? { restored: next, stopped: null, created: true }
+              : await restoreSetAsideExecution(tx, row?.agentId ?? this.agentId)
           }
 
           if (disposition) {

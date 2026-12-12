@@ -68,9 +68,8 @@ function isRelevantToAgent(schedule: Schedule, agentId: string): boolean {
       if (action.target.type === 'squad_manager') return false
       return action.target.agentId === agentId
     case 'create_work_stream':
-      return action.assigneeAgentId === agentId
     case 'spawn_agent':
-      // Spawn actions aren't relevant to existing workers
+      // New workflow and spawn actions aren't addressed to existing workers.
       return false
   }
 }

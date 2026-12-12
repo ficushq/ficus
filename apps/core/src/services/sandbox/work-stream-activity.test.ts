@@ -17,9 +17,10 @@ describe('collectWorkStreamAgentIds', () => {
     expect(collectWorkStreamAgentIds).toBe(canonicalCollectWorkStreamAgentIds)
   })
 
-  test('dedupes assignee and agentIds, drops nulls', () => {
-    expect(collectWorkStreamAgentIds({ assigneeAgentId: 'a', agentIds: ['a', 'b'] })).toEqual(['a', 'b'])
-    expect(collectWorkStreamAgentIds({ assigneeAgentId: null, agentIds: null })).toEqual([])
+  test('dedupes the crew without treating compatibility attribution as membership', () => {
+    const withHistoricalActor = { assigneeAgentId: 'historical', agentIds: ['a', 'a', 'b'] }
+    expect(collectWorkStreamAgentIds(withHistoricalActor)).toEqual(['a', 'b'])
+    expect(collectWorkStreamAgentIds({ agentIds: null })).toEqual([])
   })
 })
 
@@ -124,7 +125,7 @@ describe('hasRecentWorkStreamActivityForSandbox', () => {
     expect(await hasRecentWorkStreamActivityForSandbox('system_manager_u1')).toBe(false)
   })
   test('delegates for agent_<id> sandboxes', async () => {
-    const listStreams = async () => [{ assigneeAgentId: 'self', agentIds: [] }] as any
+    const listStreams = async () => [{ agentIds: ['self'] }] as any
     const loadAgent = async (id: string) => agent(id, new Date(minsAgo(1)))
     expect(await hasRecentWorkStreamActivityForSandbox('agent_self', { listStreams, loadAgent })).toBe(true)
   })

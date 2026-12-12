@@ -1,3 +1,5 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../../test-utils/legacy-work-stream-schema'
+import { sandboxRecoveryBindingState } from './provision-recovery-binding'
 import { afterAll as maintenanceAfterAll, beforeAll as maintenanceBeforeAll } from 'bun:test'
 import { acquireMaintenanceTestIsolation } from '../../../test-utils/maintenance-test-isolation'
 
@@ -7,6 +9,7 @@ maintenanceAfterAll(() => releaseMaintenanceIsolation?.())
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { and, eq, inArray } from 'drizzle-orm'
+import { advanceWorkflowRun, createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { db } from '../../../db'
 import {
   agents,
@@ -16,6 +19,10 @@ import {
   k8sProvisionAttempts,
   k8sProvisionControls,
   sandboxProvisionRecoveries,
+  squads,
+  workStreamFlowRuns,
+  workStreamWaits,
+  workStreams,
 } from '../../../db/schema'
 import {
   SandboxProvisionRecoveryService,
@@ -32,6 +39,21 @@ let agentId: string
 let typeId: string
 let scopeId: string
 const now = new Date('2026-08-09T02:00:00Z')
+
+test('an ambiguous provisioning receipt remains held even when the legacy primary matches', async () => {
+  const [squad] = await db.insert(squads).values({ name: scopeId, purpose: 'Recovery fixture' }).returning()
+  try {
+    await ensureLegacyWorkStreamFixtureSchema()
+    const [stream] = await db
+      .insert(legacyWorkStreams)
+      .values({ squadId: squad!.id, title: 'Legacy scoped receipt', assigneeAgentId: agentId })
+      .returning()
+    expect(await sandboxRecoveryBindingState(db, stream!.id, agentId, null)).toBe('held')
+  } finally {
+    await db.delete(workStreams).where(eq(workStreams.squadId, squad!.id))
+    await db.delete(squads).where(eq(squads.id, squad!.id))
+  }
+})
 
 beforeEach(async () => {
   scopeId = crypto.randomUUID()
@@ -382,4 +404,85 @@ describe('SandboxProvisionRecoveryService', () => {
       .where(eq(sandboxProvisionRecoveries.executionId, executionId))
     expect(recovery.status).toBe('exhausted')
   })
+})
+
+test('sandbox recovery follows the exact attempt rather than a stream primary or another attempt of the same agent', async () => {
+  const [squad] = await db.insert(squads).values({ name: scopeId, purpose: 'Sandbox recovery test' }).returning()
+  const [stream] = await db
+    .insert(workStreams)
+    .values({ squadId: squad!.id, status: 'active', title: 'Recover exact attempt' })
+    .returning()
+  try {
+    const definition = createBlankWorkflow()
+    const entry = definition.steps[0]!
+    const next = { ...entry, id: 'next' }
+    entry.outcomes = { completed: { next: next.id } }
+    definition.steps.push(next)
+    let state = createWorkflowRun(definition)
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: stream!.id,
+      activated: true,
+      version: state.version,
+      state,
+      attemptAgents: { '1': agentId },
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      createRequestId: crypto.randomUUID(),
+      createRequestHash: 'fixture',
+      createdBy: 'test',
+    })
+    const first = await seedWait()
+    const scopeExecution = async (id: string, stepId: string) => {
+      await db
+        .update(executions)
+        .set({ flowContext: { workStreamId: stream!.id, attemptId: 1, stepId } })
+        .where(eq(executions.id, id))
+      await db
+        .update(sandboxProvisionRecoveries)
+        .set({ workStreamId: stream!.id })
+        .where(eq(sandboxProvisionRecoveries.executionId, id))
+    }
+    const status = async (id: string) => (await db.select().from(executions).where(eq(executions.id, id)))[0]!.status
+    await scopeExecution(first, entry.id)
+    const [wait] = await db
+      .insert(workStreamWaits)
+      .values({ workStreamId: stream!.id, flowAttemptId: 1, type: 'manual', actor: 'human' })
+      .returning()
+    const service = new SandboxProvisionRecoveryService({ ownerId: 'worker' })
+    await service.reconcileOnce(now)
+    expect(await status(first)).toBe('waiting-sandbox')
+    await db.delete(workStreamWaits).where(eq(workStreamWaits.id, wait!.id))
+    await db
+      .update(sandboxProvisionRecoveries)
+      .set({ nextAttemptAt: now })
+      .where(eq(sandboxProvisionRecoveries.executionId, first))
+    await service.reconcileOnce(now)
+    expect(await status(first)).toBe('queued')
+    const [resumed] = await db.select().from(executions).where(eq(executions.id, first))
+    await new Execution(resumed!).stop()
+    const stale = await seedWait()
+    await scopeExecution(stale, entry.id)
+    state = advanceWorkflowRun(state, {
+      action: 'complete',
+      expectedVersion: state.version,
+      attemptId: 1,
+      outcome: 'completed',
+      evidence: 'Proceed to the next attempt.',
+    })
+    await db
+      .update(workStreamFlowRuns)
+      .set({ state, version: state.version, attemptAgents: { '1': agentId, '2': agentId } })
+      .where(eq(workStreamFlowRuns.workStreamId, stream!.id))
+    await ensureLegacyWorkStreamFixtureSchema()
+    await db.update(legacyWorkStreams).set({ assigneeAgentId: agentId }).where(eq(workStreams.id, stream!.id))
+    await service.reconcileOnce(now)
+    expect(await status(stale)).toBe('stopped')
+    const [recovery] = await db
+      .select()
+      .from(sandboxProvisionRecoveries)
+      .where(eq(sandboxProvisionRecoveries.executionId, stale))
+    expect(recovery).toMatchObject({ status: 'cancelled', attemptCount: 0 })
+  } finally {
+    await db.delete(workStreams).where(eq(workStreams.id, stream!.id))
+    await db.delete(squads).where(eq(squads.id, squad!.id))
+  }
 })

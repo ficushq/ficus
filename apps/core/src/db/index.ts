@@ -16,6 +16,7 @@ import { withQueryCancellation } from './query-cancellation'
 import { createLogger } from '../lib/infra/logger'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { migrateDatabase } from './migrator'
+import { withMigrationLock } from './migration-lock'
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
 
 const log = createLogger('db')
@@ -119,22 +120,7 @@ export async function waitForDbAndMigrate(): Promise<void> {
     try {
       const connection = await direct.reserve()
       try {
-        await connection`SELECT pg_advisory_lock(42)`
-        let migrationError: unknown
-        let unlockError: unknown
-        try {
-          await migrateDatabase(connection, { migrationsFolder })
-        } catch (error) {
-          migrationError = error
-          throw error
-        } finally {
-          try {
-            await connection`SELECT pg_advisory_unlock(42)`
-          } catch (error) {
-            if (!migrationError) unlockError = error
-          }
-        }
-        if (unlockError) throw unlockError
+        await withMigrationLock(connection, () => migrateDatabase(connection, { migrationsFolder }))
         log.info('Database migrations applied')
       } finally {
         connection.release()

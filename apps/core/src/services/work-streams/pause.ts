@@ -1,4 +1,6 @@
-import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
+import { borrowedWorkflowActorSql } from '../workflows/membership-sql'
+import { borrowedWorkflowAgentIds } from '../workflows/legacy-assignment-receipt'
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { activeWorkflowAttempts } from '@ficus/shared'
 import { db, workStreams, squads, executions, workStreamFlowRuns, type DbTx } from '../../db'
@@ -7,7 +9,6 @@ import { Execution } from '../../entities/Execution'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
-import { invalidateContinuationCycle, resetContinuationCycle } from './continuation-state'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { promoteEligibleQueuedStreams } from './admission'
 import { createLogger } from '../../lib/infra/logger'
@@ -30,7 +31,8 @@ export async function pausedWorkStreamForAgent(agentId: string, store: DbTx | ty
       and(
         inArray(workStreams.status, ['active', 'queued']),
         isNotNull(workStreams.pause),
-        or(eq(workStreams.assigneeAgentId, agentId), sql`${workStreams.agentIds} @> ARRAY[${agentId}]::uuid[]`)
+        sql`${workStreams.agentIds} @> ARRAY[${agentId}]::uuid[]`,
+        sql`NOT ${borrowedWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)}`
       )
     )
     .limit(1)
@@ -50,17 +52,18 @@ export async function pauseWorkStream(workStreamId: string, input: unknown = {},
     const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
     if (!stream || !['active', 'queued'].includes(stream.status)) throw new Error('Only unfinished work can be paused')
     if (expectedPauseId && stream.pause?.id !== expectedPauseId) return { stream, live: [] }
-    const crew = [
-      ...new Set([...(stream.agentIds ?? []), ...(stream.assigneeAgentId ? [stream.assigneeAgentId] : [])]),
-    ].sort()
+    const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
+    const borrowed = borrowedWorkflowAgentIds(run)
+    const crew = [...new Set([...(stream.agentIds ?? []), ...borrowed])].sort()
     // Serialize with queue acceptance and pickup. Do not acquire stream/agent row locks after this point.
     for (const agentId of crew) await acquireAgentQueueLock(tx, agentId)
-    const live = crew.length
+    const liveRows = crew.length
       ? await tx
           .select()
           .from(executions)
           .where(and(inArray(executions.agentId, crew), inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES])))
       : []
+    const live = liveRows.filter((row) => !borrowed.has(row.agentId) || row.flowContext?.workStreamId === id)
     if (stream.pause) return { stream, live }
     const [clock] = await tx
       .select({ now: sql<string>`clock_timestamp()::text` })
@@ -81,7 +84,6 @@ export async function pauseWorkStream(workStreamId: string, input: unknown = {},
       .set({ pause, updatedAt: new Date(pausedAt) })
       .where(eq(workStreams.id, id))
       .returning()
-    await invalidateContinuationCycle(tx, id)
     return { stream: updated!, live }
   })
   if (!existing.pause) eventEmitter.emit('workStream.updated', { workStreamId: id, squadId: existing.squadId })
@@ -107,18 +109,21 @@ export async function resumeWorkStream(workStreamId: string) {
       ? run.state.status === 'running'
         ? activeWorkflowAttempts(run.state).flatMap((attempt) => {
             const agentId = run.attemptAgents[String(attempt.id)]
-            return agentId ? [{ agentId, attemptId: attempt.id }] : []
+            if (
+              attempt.legacyAssignment &&
+              (!agentId || !pause.agentIds.includes(agentId) || attempt.legacyAssignment.disposition === 'owner-hold')
+            )
+              return []
+            return agentId ? [{ agentId, attemptId: attempt.id, borrowed: !!attempt.legacyAssignment }] : []
           })
         : []
-      : [
-          ...new Set([
-            ...(stream.assigneeAgentId ? [stream.assigneeAgentId] : []),
-            ...pause.agentIds.filter((agentId) => stream.agentIds?.includes(agentId)),
-          ]),
-        ].map((agentId) => ({ agentId, attemptId: undefined }))
+      : [...new Set([...pause.agentIds.filter((agentId) => stream.agentIds?.includes(agentId))])].map((agentId) => ({
+          agentId,
+          attemptId: undefined,
+          borrowed: false,
+        }))
     await tx.update(workStreams).set({ pause: null, updatedAt: new Date() }).where(eq(workStreams.id, id))
-    await resetContinuationCycle(tx, id, stream.assigneeAgentId)
-    for (const { agentId, attemptId } of targets)
+    for (const { agentId, attemptId, borrowed } of targets)
       await InboxMessage.persistSystemAgentOnceInTransaction(
         tx,
         {
@@ -126,7 +131,7 @@ export async function resumeWorkStream(workStreamId: string) {
           subject: 'Work stream resumed',
           content: `Work stream ${id} has been explicitly resumed.${pause.reason ? `\nPrevious pause reason: ${pause.reason}` : ''}`,
           metadata: {
-            source: attemptId ? 'workflow' : 'work-stream-resume',
+            source: borrowed ? 'workflow-legacy-resume' : attemptId ? 'workflow' : 'work-stream-resume',
             workStreamResume: true,
             workStreamId: id,
             squadId: stream.squadId,

@@ -439,7 +439,7 @@ ficus squad spawn [options] <agentType> <squadId>
 
 | Option                            | Description                               |
 | --------------------------------- | ----------------------------------------- |
-| `-w, --workstream <workstreamId>` | Assign the spawned agent to a work stream |
+| `--model <model>` | Override the standalone agent’s model |
 
 **Examples:**
 
@@ -447,8 +447,6 @@ ficus squad spawn [options] <agentType> <squadId>
 # Spawn an engineer in a squad
 ficus squad spawn engineer abc123
 
-# Spawn and assign to a work stream
-ficus squad spawn architect abc123 --workstream ws-456
 ```
 
 ---
@@ -598,10 +596,12 @@ Use `archive` (or `delete`) for the full archive lifecycle. The legacy `update -
 
 ### Scaling a Squad
 
+A workflow starts its own participants. `squad spawn --workstream` is retired and does not create an agent. Use `ficus workstream advance` for workflow transitions or authorized revisions.
+
 ```bash
-# Spawn additional engineers for a sprint
-ficus squad spawn engineer abc123 --workstream ws-sprint-1
-ficus squad spawn engineer abc123 --workstream ws-sprint-2
+# Spawn additional standalone engineers
+ficus squad spawn engineer abc123
+ficus squad spawn engineer abc123
 
 # Clean up after sprint
 ficus squad unspawn agent-1

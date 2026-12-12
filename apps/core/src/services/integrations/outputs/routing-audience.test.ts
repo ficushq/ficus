@@ -240,6 +240,19 @@ test('the named delivery participant is exactly where merge and close events are
   })
 })
 
+test('delivery-owner observations select a current binding, not the stored primary', async () => {
+  const { run, subscription } = await reviewing()
+  const active = run.state.attempts.find((attempt) => attempt.status === 'running')!
+  run.state.attempts.push({ ...active, id: 3 })
+  Object.assign(run.attemptAgents, { '3': 'second-reviewer' })
+  const to = { ...subscription, deliver: { ...subscription.deliver, to: 'delivery-owner' as const } }
+  const stream = { assigneeAgentId: 'stale-legacy-agent' }
+  expect(outputRecipients(run as never, stream as never, to)).toEqual([{ agentId: REVIEWER, attemptId: 2 }])
+  expect(outputRecipients(run as never, stream as never, to, undefined, [{ flowAttemptId: 2 }])).toEqual([
+    { agentId: 'second-reviewer', attemptId: 3 },
+  ])
+})
+
 test('delivery ownership prefers the completed attempt snapshot, with a definition fallback for older runs', async () => {
   const definition = await reviewedCoding()
   const state = complete(complete(createWorkflowRun(definition), 'completed'), 'approved')
@@ -250,27 +263,4 @@ test('delivery ownership prefers the completed attempt snapshot, with a definiti
   expect(completionDeliveryOwner(run)?.participantId).toBe('reviewer')
   delete state.attempts.at(-1)!.step
   expect(completionDeliveryOwner(run)?.participantId).toBe('updated-reviewer')
-})
-
-test('running delivery-owner observations still prefer the stored primary', async () => {
-  const { run } = await reviewing()
-  const definition = run.state.definition
-  definition.steps[0]!.outcomes = { completed: { parallel: ['review', 'security'], join: 'join' } }
-  definition.steps[1]!.outcomes = { approved: { next: 'join' } }
-  definition.steps.push(
-    { ...definition.steps[1]!, id: 'security' },
-    { ...definition.steps[1]!, id: 'join', outcomes: { approved: { next: 'finish' } } }
-  )
-  run.state = complete(createWorkflowRun(definition), 'completed')
-  run.version = run.state.version
-  Object.assign(run.attemptAgents, { '3': 'security-agent' })
-  const subscription = registry
-    .subscriptions(definition, metadata)
-    .find((sub) => sub.source.output === 'pull_request.merged')!
-  expect(outputRecipients(run as never, { assigneeAgentId: REVIEWER } as never, subscription)).toEqual([
-    { agentId: REVIEWER, attemptId: 2 },
-  ])
-  expect(outputRecipients(run as never, { assigneeAgentId: null } as never, subscription)).toEqual([
-    { agentId: 'security-agent', attemptId: 3 },
-  ])
 })

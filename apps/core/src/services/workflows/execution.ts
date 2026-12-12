@@ -1,3 +1,9 @@
+import { legacyContinuationOwnerWaitRef } from '../../db/work-stream-continuation-import-plan'
+import { recordCompletionReadyCompatibilityActor } from '../../db/work-stream-compatibility-attribution'
+import { compatibilityPrimaryForRouting } from './current-routing-store'
+import { currentWorkStreamRouting } from './current-routing'
+import { legacyAssignmentOwnerWaitRef } from '../../db/legacy-work-stream-assignment'
+import type { WorkStreamExecutionContext } from '../../db/schema'
 import { loadReviewContexts } from './review-context'
 import { z } from 'zod'
 import { flowWaitReference, isDeliveryApprovalWait } from './wait-policy'
@@ -46,7 +52,7 @@ import {
 } from '../work-streams/wait-scope'
 import { checkWorkflowScope } from './access'
 import { createLogger } from '../../lib/infra/logger'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, isNull, sql } from 'drizzle-orm'
 import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
@@ -84,6 +90,7 @@ import {
   workStreamFlowRuns,
   workStreamFlowTransitions,
   workflowBindings,
+  workflowContinuationImportHolds,
   workStreamWorktrees,
   executions,
   inbox,
@@ -98,7 +105,6 @@ import { WorkStream, WorkStreamOpenWaitsError } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { hasPermission, type Identity } from '../rbac'
 import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
-import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import type { CodeHostingAdapter } from '../integrations/code-hosting/registry'
@@ -284,7 +290,12 @@ export async function attachFlow(
 }
 
 /** Immediate self-handoffs are recorded in the attempt; other handoffs use durable inbox intents. */
-type AssignmentCaller = { agentId: string; requestId: string; sourceAttemptId: number | null }
+type AssignmentCaller = {
+  agentId: string
+  requestId: string
+  sourceAttemptId: number | null
+  sourceDelivery?: { agentId: string; attemptId: number; version: number }
+}
 
 function responseAssignments(id: string, run: Run, requestId: string, identity: Identity) {
   const assignments = run.state.attempts.flatMap((attempt) => {
@@ -359,7 +370,6 @@ export async function dispatchFlow(
     note: 'Delivery approval no longer applies to this flow.',
   })
   if (run.state.status === 'paused') {
-    await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
     const referenceId = flowWaitReference(stream.id, 'limit', run.version)
     if (!(await listOpenWaits(tx, stream.id)).some((w) => w.referenceId === referenceId))
       await openWait(tx, {
@@ -372,22 +382,11 @@ export async function dispatchFlow(
     return
   }
   if (run.state.status !== 'running' || stream.status !== 'active') return
-  const previousAssignee = stream.assigneeAgentId
   for (const attempt of activeWorkflowAttempts(run.state)) {
     await dispatchFlowAttempt(tx, stream, run, attempt, afterCommit, caller)
     stream = (await tx.select().from(workStreams).where(eq(workStreams.id, stream.id)))[0]!
     run = (await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id)))[0]!
   }
-  let primary: string | null = null
-  for (const attempt of activeWorkflowAttempts(run.state)) {
-    const agentId = run.attemptAgents[String(attempt.id)]
-    if (agentId && (await waitsForAttempt(tx, stream.id, attempt.id)).length === 0) {
-      primary = agentId
-      break
-    }
-  }
-  await tx.update(workStreams).set({ assigneeAgentId: primary }).where(eq(workStreams.id, stream.id))
-  if (primary && primary !== previousAssignee) await resetContinuationCycle(tx, stream.id, primary)
 }
 /** The base branch a local merge goes into, for the merge review's wording. */
 async function mergeBaseBranch(tx: DbTx, stream: Stream): Promise<string> {
@@ -429,6 +428,35 @@ async function dispatchFlowAttempt(
   caller?: AssignmentCaller
 ) {
   if (attempt.responseAssignment) return
+  if (attempt.legacyAssignment) {
+    if (attempt.legacyAssignment.disposition !== 'admit') return
+    const agentId = run.attemptAgents[String(attempt.id)]
+    if (!agentId || (await waitsForAttempt(tx, stream.id, attempt.id)).length) return
+    const receipt = await InboxMessage.persistSystemAgentOnceInTransaction(
+      tx,
+      {
+        recipientId: agentId,
+        subject: `Work stream admitted: ${stream.title}`,
+        content: flowMessage(stream, run, attempt, await stackNotice(tx, stream)),
+        metadata: {
+          source: 'workflow-legacy-assignment',
+          workStreamId: stream.id,
+          squadId: stream.squadId,
+          attemptId: attempt.id,
+        },
+        wakeEligible: true,
+      },
+      `legacy-assignment:${stream.id}:${attempt.id}`,
+      afterCommit
+    )
+    run.state.attempts.find((item) => item.id === attempt.id)!.legacyAssignment = {
+      disposition: 'pending',
+      inboxId: receipt.id,
+    }
+    await tx.update(workStreamFlowRuns).set({ state: run.state }).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+    return
+  }
+
   const step = attempt.step ?? run.state.definition.steps.find((entry) => entry.id === attempt.stepId)!
   // A decision step that got no automatic decision waits for a person exactly like an approval.
   if (step.kind === 'human-approval' || (step.kind === 'decision' && attempt.decision?.awaitingPerson)) {
@@ -445,7 +473,6 @@ async function dispatchFlowAttempt(
             ? `${step.instructions}\n\n${describeWorkflowDecision(step, attempt.decision!)}`
             : step.instructions,
       })
-    await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
     return
   }
   // Core evaluates decision steps itself (decision-steps.ts); no agent is bound to them.
@@ -532,10 +559,7 @@ async function dispatchFlowAttempt(
     .set({ attemptAgents, state: run.state })
     .where(eq(workStreamFlowRuns.workStreamId, stream.id))
   const crew = [...new Set([...(stream.agentIds ?? []), binding!.agentId])]
-  await tx
-    .update(workStreams)
-    .set({ assigneeAgentId: binding!.agentId, agentIds: crew, updatedAt: new Date() })
-    .where(eq(workStreams.id, stream.id))
+  await tx.update(workStreams).set({ agentIds: crew, updatedAt: new Date() }).where(eq(workStreams.id, stream.id))
   if (caller?.agentId === binding!.agentId) {
     // An inline handoff is an authoritative continuation of the caller's one
     // running execution, not permission to adopt a stale/queued/foreign origin.
@@ -554,11 +578,17 @@ async function dispatchFlowAttempt(
       .limit(2)
       .for('update')
     const origin = running.length === 1 ? running[0] : undefined
+    const originContext = origin?.flowContext
     const canBind =
       !!origin &&
-      (origin.flowContext === null ||
-        (origin.flowContext.workStreamId === stream.id && origin.flowContext.attemptId === caller.sourceAttemptId)) &&
-      run.attemptAgents[String(caller.sourceAttemptId)] === caller.agentId
+      (originContext?.deliveryVersion !== undefined
+        ? caller.sourceDelivery?.agentId === caller.agentId &&
+          originContext.workStreamId === stream.id &&
+          caller.sourceDelivery.attemptId === originContext.attemptId &&
+          caller.sourceDelivery.version === originContext.deliveryVersion
+        : (originContext === null ||
+            (originContext?.workStreamId === stream.id && originContext.attemptId === caller.sourceAttemptId)) &&
+          run.attemptAgents[String(caller.sourceAttemptId)] === caller.agentId)
     if (canBind)
       await tx
         .update(executions)
@@ -674,6 +704,80 @@ function reworkRefusal(
   const reference =
     run.state.status === 'completion-ready' ? ` The request must reference ${workflowReworkReference(run.state)}.` : ''
   return `Only ${who.join(', ')} can request rework.${reference}`
+}
+
+const LEGACY_IMPORT_DISPOSITION_HINT =
+  'This legacy import needs a workflow decision. A flow manager may revise with active: restart and retireLegacyImport: true to replace the exact disputed attempt. If the scope cannot be isolated, cancel the stream and plan replacement work explicitly.'
+
+function isLegacyImportWait(
+  id: string,
+  wait: { referenceId: string | null; flowAttemptId: number | null; resolutionHandler: string | null }
+) {
+  return (
+    wait.resolutionHandler === 'workflow' &&
+    (wait.referenceId === legacyAssignmentOwnerWaitRef(id) ||
+      wait.referenceId === legacyContinuationOwnerWaitRef(id, wait.flowAttemptId))
+  )
+}
+
+/** A versioned manager revision is an auditable decision, not permission to retry old work. */
+async function retireLegacyImport(
+  tx: DbTx,
+  stream: Stream,
+  run: Run,
+  state: WorkflowRun,
+  command: z.infer<typeof workflowCommandSchema>,
+  canRevise: boolean
+) {
+  if (command.action !== 'revise' && command.action !== 'rework') return
+  if (command.action === 'revise' && command.active !== 'restart' && !command.retireLegacyImport) return
+  const active = activeWorkflowAttempts(run.state)
+  const oldAttempt = active.find((attempt) => attempt.id === command.attemptId)
+  const replaced =
+    oldAttempt && state.attempts.some((attempt) => attempt.id === oldAttempt.id && attempt.status === 'canceled')
+  const holds = (await listOpenWaits(tx, stream.id)).filter((wait) => isLegacyImportWait(stream.id, wait))
+  const relevant = holds.filter(
+    (wait) =>
+      wait.flowAttemptId === null ||
+      wait.flowAttemptId === oldAttempt?.id ||
+      (command.action === 'rework' &&
+        (run.state.status === 'completion-ready' || wait.flowAttemptId === command.attemptId))
+  )
+  if (command.action !== 'revise' || !command.retireLegacyImport) {
+    if (relevant.length) throw new WorkflowError(LEGACY_IMPORT_DISPOSITION_HINT, 409)
+    return
+  }
+  if (!canRevise) throw new WorkflowError('Flow management permission is required to retire a legacy import', 403)
+  if (
+    command.active !== 'restart' ||
+    !oldAttempt ||
+    !replaced ||
+    !activeWorkflowAttempts(state).some(
+      (attempt) => attempt.stepId === oldAttempt.stepId && !active.some((old) => old.id === attempt.id)
+    ) ||
+    !relevant.length ||
+    (relevant.some((wait) => wait.flowAttemptId === null) && active.length !== 1)
+  )
+    throw new WorkflowError(
+      'The legacy import cannot be isolated to the exact replaced attempt. Its wait and retry receipts were retained.',
+      409
+    )
+  for (const wait of relevant)
+    await closeOpenWaits(tx, { waitId: wait.id }, 'cleared', {
+      note: `Legacy import retired with attempt ${oldAttempt.id}; old work was not replayed. ${command.reason}`,
+    })
+  // Keep the original snapshot and continue fencing the retired attempt. A
+  // whole-stream hold may narrow only under the explicit singleton decision.
+  if (relevant.some((wait) => wait.referenceId === legacyContinuationOwnerWaitRef(stream.id, null)))
+    await tx
+      .update(workflowContinuationImportHolds)
+      .set({ blockedTargetKeys: [`attempt:${oldAttempt.id}`] })
+      .where(
+        and(
+          eq(workflowContinuationImportHolds.workStreamId, stream.id),
+          isNull(workflowContinuationImportHolds.blockedTargetKeys)
+        )
+      )
 }
 
 /** Why a completion is not worth reading its branch head for: a replay or a stale version. */
@@ -889,6 +993,16 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     } catch (error) {
       throw new WorkflowError((error as Error).message, 409)
     }
+    await retireLegacyImport(tx, stream, run, state, command, canRevise)
+    if (state.status === 'completion-ready' && run.state.status !== 'completion-ready') {
+      const prior = currentWorkStreamRouting(stream, run, await listOpenWaits(tx, id))
+      await recordCompletionReadyCompatibilityActor(
+        tx,
+        id,
+        state.version,
+        compatibilityPrimaryForRouting(prior, run.state.status === 'paused')
+      )
+    }
     if (submittedHead && command.action === 'complete' && step?.kind === 'agent') {
       const finished = state.attempts.find((entry) => entry.id === command.attemptId)
       if (finished && finished.status !== 'running') finished.headCommit = submittedHead
@@ -1041,13 +1155,19 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
         },
       })
       .where(eq(workStreams.id, id))
+    const priorDelivery = completionDeliveryOwner(run)
     await dispatchFlow(
       tx,
       stream,
       updated,
       callbacks,
       identity.type === 'agent'
-        ? { agentId: identity.agentId, requestId, sourceAttemptId: command.attemptId ?? null }
+        ? {
+            agentId: identity.agentId,
+            requestId,
+            sourceAttemptId: command.attemptId ?? null,
+            ...(priorDelivery ? { sourceDelivery: { ...priorDelivery, version: run.version } } : {}),
+          }
         : undefined
     )
     const receipt = { version: state.version, stateStatus: state.status, activeAttemptId: state.activeAttemptId }
@@ -1860,7 +1980,7 @@ async function verifyAndFinishFlow(
       throw new WorkflowError(error.message, 409, FINISH_STACK_HELD)
     throw error
   }
-  return stream.toJson()
+  return stream.toWireJson()
 }
 
 export async function reconcileFlows() {
@@ -1943,15 +2063,29 @@ export async function flowAgentType(agentId: string): Promise<AgentType | null> 
   return new AgentType(agentSnapshot)
 }
 
-export async function flowWorkerContext(agentId: string) {
-  const [binding] = await db.select().from(workflowBindings).where(eq(workflowBindings.agentId, agentId))
-  if (!binding) return null
-  const run = await getFlow(binding.workStreamId)
+export async function flowWorkerContext(agentId: string, context?: WorkStreamExecutionContext | null) {
+  const [binding] = context?.borrowedLegacyAssignment
+    ? []
+    : await db.select().from(workflowBindings).where(eq(workflowBindings.agentId, agentId))
+  const workStreamId = context?.borrowedLegacyAssignment ? context.workStreamId : binding?.workStreamId
+  if (!workStreamId) return null
+  const run = await getFlow(workStreamId)
   if (!run) return null
-  const stream = await WorkStream.find(binding.workStreamId)
+  let participantId = binding?.participantId
+  if (context?.borrowedLegacyAssignment) {
+    const attempt = run.state.attempts.find(
+      (item) => item.id === context.attemptId && item.stepId === context.stepId && item.legacyAssignment
+    )
+    if (!attempt || run.attemptAgents[String(attempt.id)] !== agentId) return null
+    const step = attempt.step ?? run.state.definition.steps.find((item) => item.id === attempt.stepId)
+    if (step?.kind !== 'agent') return null
+    participantId = step.participant
+  }
+  if (!participantId) return null
+  const stream = await WorkStream.find(workStreamId)
   return {
-    workStreamId: binding.workStreamId,
-    participantId: binding.participantId,
+    workStreamId,
+    participantId,
     state: run.state,
     deliveryInstructions: stream
       ? deliveryInstructionsForFlow(
@@ -1991,7 +2125,11 @@ export async function deliverFlow(id: string) {
     if (!oldId) continue
     const old = await Agent.find(oldId)
     const execution = await old?.getActiveExecution()
-    if (execution) {
+    if (
+      execution &&
+      (!canceled.legacyAssignment ||
+        (execution.flowContext?.workStreamId === id && execution.flowContext.attemptId === canceled.id))
+    ) {
       await execution.requestStopWithSignal()
       if (await old!.getActiveExecution()) return
     }
@@ -2022,12 +2160,15 @@ export async function isCurrentFlowMessage(
 ) {
   const metadata = message.metadata as {
     source?: string
+    event?: string
     recoveryId?: string
     workStreamId?: string
     attemptId?: number
+    stepId?: string
     integrationDeliveryId?: string
     workStreamReadmission?: boolean
     delivery?: boolean
+    deliveryVersion?: number
   } | null
   // The single delivery rule (services/work-streams/parked-crew.ts), before any per-source check: mail
   // for an agent bound to a parked started flow is not accepted yet. It stays pending, not superseded.
@@ -2087,6 +2228,35 @@ export async function isCurrentFlowMessage(
         message.recipientId
       )
     )
+  if (
+    (metadata?.source === 'work-stream-continuation' || metadata?.source === 'work-stream-stack') &&
+    metadata.attemptId
+  ) {
+    if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
+    const { currentRoutingFor } = await import('./current-routing-store')
+    const routing = await currentRoutingFor(metadata.workStreamId)
+    const stepMatches = (stepId: string) => metadata.source !== 'work-stream-stack' || metadata.stepId === stepId
+    if (metadata.deliveryVersion !== undefined)
+      return (
+        routing?.delivery?.attemptId === metadata.attemptId &&
+        routing.delivery.agentId === message.recipientId &&
+        stepMatches(routing.delivery.stepId) &&
+        routing.delivery.version === metadata.deliveryVersion &&
+        (routing.delivery.state === 'actionable' ||
+          (metadata.source === 'work-stream-stack' &&
+            metadata.event === 'dependency_merged' &&
+            (routing.delivery.state === 'external' || (ignoreParked && routing.delivery.state === 'queued'))))
+      )
+    return (
+      routing?.attempts.some(
+        (attempt) =>
+          attempt.attemptId === metadata.attemptId &&
+          attempt.agentId === message.recipientId &&
+          stepMatches(attempt.stepId) &&
+          attempt.state === 'actionable'
+      ) ?? false
+    )
+  }
   if (metadata?.source !== 'workflow') return true
   if (metadata.workStreamReadmission && message.recipientId) {
     const { listActiveSlotWaits } = await import('../slots/active-waits')
@@ -2157,20 +2327,19 @@ export async function reopenFlow(tx: DbTx, id: string) {
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })
     .where(eq(workStreamFlowRuns.workStreamId, id))
-  await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, id))
 }
 
 export async function guardFlowWaitResolution(tx: DbTx | typeof db, id: string, waitId?: string) {
   const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
+  const open = (await listOpenWaits(tx, id)).filter((wait) => !waitId || wait.id === waitId)
+  if (open.some((wait) => isLegacyImportWait(id, wait))) throw new WorkflowError(LEGACY_IMPORT_DISPOSITION_HINT, 409)
   if (!run?.activated) return
   const refs = new Set([
     flowWaitReference(id, 'delivery', 0),
     flowWaitReference(id, 'limit', run.version),
     ...activeWorkflowAttempts(run.state).map((attempt) => flowWaitReference(id, 'human', attempt.id)),
   ])
-  const waits = (await listOpenWaits(tx, id)).filter(
-    (wait) => (!waitId || wait.id === waitId) && wait.referenceId && refs.has(wait.referenceId)
-  )
+  const waits = open.filter((wait) => wait.referenceId && refs.has(wait.referenceId))
   if (waits.some((wait) => wait.referenceId === flowWaitReference(id, 'limit', run.version))) {
     const [stream] = await tx.select({ number: workStreams.number }).from(workStreams).where(eq(workStreams.id, id))
     throw new WorkflowError(attemptLimitResolutionHint(stream?.number ?? id), 409)

@@ -1,9 +1,10 @@
 import { eq } from 'drizzle-orm'
 import { normalizeDependencyInputs, type CreateWorkStreamInput } from '@ficus/shared'
 import { nextDependencyEdges } from '../services/work-streams/dependency-edges'
-import { db, squads, workStreams } from '../db'
+import { db, squads } from '../db'
 import { WorkStream } from '../entities/WorkStream'
-import { resetContinuationCycle } from '../services/work-streams/continuation-state'
+import { resetContinuationCycle } from './legacy-continuation-state'
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams as workStreams } from './legacy-work-stream-schema'
 import { syncDependencyWaits } from '../services/work-streams/waits'
 import { admitOrQueueAtCreation } from '../services/work-streams/admission'
 
@@ -14,6 +15,7 @@ import { admitOrQueueAtCreation } from '../services/work-streams/admission'
  */
 export async function storedLegacyWorkStream(input: CreateWorkStreamInput): Promise<WorkStream> {
   if (input.workflow) throw new Error('A stored legacy fixture cannot contain a flow')
+  await ensureLegacyWorkStreamFixtureSchema()
   const [squad] = await db.select().from(squads).where(eq(squads.id, input.squadId))
   const metadata = { ...input.metadata }
   if (input.completionMode) metadata.completion = { ...(metadata.completion as object), mode: input.completionMode }

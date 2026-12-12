@@ -235,7 +235,7 @@ This is not signature verification or permission to migrate; the caller must ver
 
 New indexes on existing hot tables must use Drizzle's `.concurrently()` option. The generated migration must contain only that single `CREATE INDEX CONCURRENTLY` statement. Both startup migration and `bun db:migrate` apply this isolated shape outside a transaction while ordinary migrations remain transactional. Interrupted builds are recovered: invalid indexes are dropped concurrently and retried, while unexpected same-name indexes fail closed.
 
-Always generate migration SQL with `bun db:generate`; never hand-edit generated SQL.
+Generate migration SQL with `bun db:generate`; keep the generated DDL and its snapshot together. The work stream assignment contraction adds a dedicated marker statement after the generated DDL so the ordinary runner knows to import legacy records in the same transaction.
 
 ## pgvector
 
@@ -290,3 +290,49 @@ or depend on an earlier test file having initialized the database.
 ## Production
 
 Production uses **AWS RDS PostgreSQL** with SSL. The connection string is provided via the `DATABASE_URL` environment variable. SSL certificate verification is handled automatically by the connection layer (see [Connection](#connection) above).
+
+
+## Work stream assignment migration: roll forward only
+
+The ordinary Core migration imports legacy assignment and continuation state
+before removing the old work stream assignee column and continuation ledger.
+The import and removal are one PostgreSQL transaction. API and worker startup
+use the existing migration lock and the normal database credentials. No
+separate enrollment, role changes, or special deployment procedure is needed. On
+concurrent startup, Core polls the session lock in short autocommit statements.
+A waiting startup does not hold a virtual transaction open while another
+process builds a concurrent index.
+
+The contraction takes transaction-local locks before copying legacy data so an
+older transaction cannot commit a new legacy claim between the copy and the
+schema removal. The migration waits up to three seconds for a conflicting
+lock request. Short transactions can finish during that wait; if contention
+persists, PostgreSQL rolls back the cutoff without committing any changes.
+Let the old transaction finish (or stop the old services normally), then
+retry with compatible Core.
+
+Before removing the old stores, Core also adopts in-flight delivery openings
+whose old completion-ready records omitted a delivery version. The current
+pass needs a dated workflow transition and matching accepted wait-resolution
+or continuation evidence. Each independently accepted delivery control is
+checked at its own acceptance time, including notices attached after the
+opening turn. A separately accepted direct chat or receipted provider notice
+is not part of the continuation's proof. Direct chat without an idempotency
+key still has a server-owned person mark and the original execution link;
+there is no receipt to recreate. When a wait holds the continuation,
+pickup can answer its independent, uninjected text in an ordinary turn without
+claiming the continuation or altering either acceptance receipt. Parked streams
+still admit only personal chat. This keeps the existing execution, receipts, and
+continuation counters. A receipt from an earlier pass or a mixed
+opening without one provable scope is held for the owner, not replayed.
+
+Once the migration commits, older Core builds can fail when they query the
+removed fields or table. Do not use an earlier binary to recover that database.
+Restart with the same or a compatible newer Core build and let ordinary startup
+finish. If a BYO artifact upgrade fails its health check after changing the
+migration floor, `current` stays on the migrated release and the upgrade exits
+nonzero rather than restarting an incompatible binary. A verified previous
+artifact with the same migration journal and SQL can still roll back. If the migration fails before commit,
+PostgreSQL rolls back the import and DDL together. Verify the migration result
+and retry with the compatible build. A database restored from an ordinary backup should likewise
+be started with a Core version compatible with its recorded migration journal.

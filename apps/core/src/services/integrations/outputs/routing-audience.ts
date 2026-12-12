@@ -1,3 +1,4 @@
+import type { DbHandle } from '../../work-streams/waits'
 import { activeWorkflowAttempts, type IntegrationSubscription } from '@ficus/shared'
 import type { integrationOutputDeliveries, workStreamFlowRuns, workStreams } from '../../../db'
 import { completionDeliveryOwner } from '../../workflows/delivery-owner'
@@ -20,9 +21,10 @@ export function isInferredCIObservation(subscription: IntegrationSubscription): 
 
 export function outputRecipients(
   run: Run,
-  stream: Stream,
+  _stream: Stream,
   subscription: IntegrationSubscription,
-  managerId?: string | null
+  managerId?: string | null,
+  waits: readonly { flowAttemptId: number | null }[] = []
 ): Target[] {
   const to = subscription.deliver.to
   const matches = (attempt: Run['state']['attempts'][number]) => {
@@ -56,10 +58,15 @@ export function outputRecipients(
       const agentId = run.attemptAgents[String(attempt.id)]
       return step?.kind === 'agent' && agentId ? [{ agentId, attemptId: attempt.id }] : []
     })
-  if (to === 'delivery-owner')
-    targets = stream.assigneeAgentId
-      ? targets.filter((target) => target.agentId === stream.assigneeAgentId).slice(0, 1)
-      : targets.slice(-1)
+  if (to === 'delivery-owner' && run.state.status === 'running') {
+    // Before there is a delivery obligation, retain the deterministic current
+    // observer behavior without using a mutable primary assignment. When every
+    // target is held, retain one pending target; delivery still checks its gate.
+    const current = targets.find(
+      (target) => !waits.some((wait) => wait.flowAttemptId == null || wait.flowAttemptId === target.attemptId)
+    )
+    targets = current ? [current] : targets.slice(-1)
+  }
   if (!targets.length && to === 'delivery-owner') {
     const owner = completionDeliveryOwner(run)
     if (owner) targets = [{ agentId: owner.agentId, version: run.version }]
@@ -73,4 +80,20 @@ export function outputRecipients(
   if (!targets.length && subscription.deliver.whenInactive === 'manager' && managerId)
     targets = [{ agentId: managerId, version: run.version }]
   return targets
+}
+
+/** Route and recheck using the same scoped wait facts; most subscriptions need no additional query. */
+export async function currentOutputRecipients(
+  store: DbHandle,
+  run: Run,
+  stream: Stream,
+  subscription: IntegrationSubscription,
+  managerId?: string | null
+): Promise<Target[]> {
+  const { listOpenWaits } = await import('../../work-streams/waits')
+  const waits =
+    subscription.deliver.to === 'delivery-owner' && run.state.status === 'running'
+      ? await listOpenWaits(store, stream.id)
+      : []
+  return outputRecipients(run, stream, subscription, managerId, waits)
 }

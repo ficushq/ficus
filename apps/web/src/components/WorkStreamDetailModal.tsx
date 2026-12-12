@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { StructuredInputActions } from './StructuredInputActions'
 import { ReviewChanges, useReviewChanges } from './ReviewChanges'
 import { WorktreeCleanupSettings } from './WorktreeCleanupSettings'
@@ -198,11 +199,13 @@ export function WorkStreamDetailModal({
     if (query.data) resolvedWorkStreamMap.set(query.data.id, query.data)
   })
 
+  const currentAgentIds = workStreamCurrentAgentIds(workStream)
+  const heldUpdatesAgent = currentAgentIds.length === 1 ? currentAgentIds[0] : null
   const knownAgentIds = Array.from(agentMap.keys())
   const missingAgentIds = Array.from(
     new Set(
       [
-        workStream.assigneeAgentId,
+        ...currentAgentIds,
         workStream.ownerAgentId,
         ...(workStream.agentIds ?? []),
         ...Object.keys(metrics?.byAgent ?? {}),
@@ -220,7 +223,6 @@ export function WorkStreamDetailModal({
   historicalAgentQueries.forEach((query) => {
     if (query.data) resolvedAgentMap.set(query.data.id, query.data)
   })
-  const assignee = workStream.assigneeAgentId ? resolvedAgentMap.get(workStream.assigneeAgentId) : null
   const owner = workStream.ownerAgentId ? resolvedAgentMap.get(workStream.ownerAgentId) : null
   const matchAgent = (idOrPrefix: string) =>
     resolvedAgentMap.get(idOrPrefix) ??
@@ -235,7 +237,7 @@ export function WorkStreamDetailModal({
     if (agentId) stepOfAgent.set(agentId, step ? workflowStepDisplayName(step) : attempt.stepId)
   }
   const shownAgents = [
-    assignee,
+    ...currentAgentIds.map(matchAgent),
     owner,
     ...(workStream.agentIds ?? []).map(matchAgent),
     ...Object.keys(metrics?.byAgent ?? {}).map((agentId) => resolvedAgentMap.get(agentId)),
@@ -326,11 +328,7 @@ export function WorkStreamDetailModal({
       <WorkStreamStatusBadges workStream={workStream} showQueuePosition />
       <HeldUpdatesLink
         workStream={workStream}
-        agentHref={
-          workStream.assigneeAgentId
-            ? `/squads/${slugFor(workStream.squadId)}?agent=${workStream.assigneeAgentId}`
-            : null
-        }
+        agentHref={heldUpdatesAgent ? `/squads/${slugFor(workStream.squadId)}?agent=${heldUpdatesAgent}` : null}
         onNavigate={onClose}
       />
     </span>
@@ -610,19 +608,30 @@ export function WorkStreamDetailModal({
         {/* Everything else: who works on it, who owns it and who asked for it. */}
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-4">
           <div>
-            <label className="text-xs font-medium text-secondary">Assignee</label>
-            {assignee ? (
-              <div className="mt-0.5">
-                <Link
-                  to={`/squads/${slugFor(workStream.squadId)}?agent=${assignee.id}`}
-                  className="text-accent-light hover:text-link-hover hover:underline"
-                  title={agentTitle(assignee)}
-                  onClick={onClose}
-                >
-                  {agentLabel(assignee)}
-                </Link>
-              </div>
-            ) : squad?.managerAgentId ? (
+            <label className="text-xs font-medium text-secondary">
+              {workStream.routing === undefined
+                ? 'Assignee'
+                : workStream.routing?.delivery
+                  ? 'Delivery participant'
+                  : 'Current participants'}
+            </label>
+            {currentAgentIds.length ? (
+              currentAgentIds.map((id) => {
+                const agent = matchAgent(id)
+                return (
+                  <div className="mt-0.5" key={id}>
+                    <Link
+                      to={`/squads/${slugFor(workStream.squadId)}?agent=${id}`}
+                      className="text-accent-light hover:text-link-hover hover:underline"
+                      title={agent ? agentTitle(agent) : undefined}
+                      onClick={onClose}
+                    >
+                      {agent ? agentLabel(agent) : id.slice(0, 8)}
+                    </Link>
+                  </div>
+                )
+              })
+            ) : workStream.routing === undefined && squad?.managerAgentId ? (
               <div className="mt-0.5">
                 <Link
                   to={`/squads/${slugFor(workStream.squadId)}?agent=${squad.managerAgentId}`}
@@ -633,7 +642,9 @@ export function WorkStreamDetailModal({
                 </Link>
               </div>
             ) : (
-              <p className="text-muted mt-0.5 italic">Unassigned</p>
+              <p className="text-muted mt-0.5 italic">
+                {workStream.routing === undefined ? 'Unassigned' : 'No current agent'}
+              </p>
             )}
           </div>
           <div>

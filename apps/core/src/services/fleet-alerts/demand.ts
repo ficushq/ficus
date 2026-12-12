@@ -4,12 +4,14 @@ import {
   type InboxMessageSenderType,
   LIVE_AGENT_STATUSES,
 } from '@ficus/shared'
-import { sql, type SQL } from 'drizzle-orm'
+import { sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { isInboxMessageWakeEligible } from '../../entities/InboxMessage'
 import { liveMonitorCondition } from '../monitors/live-monitors'
 import { getStreamDemandClocks, type StreamDemandRoute } from './scoped-progress'
 import { awaitsCodeHostDelivery } from '../workflows/delivery-state'
+import { borrowedWorkflowActorSql, currentWorkflowActorSql } from '../workflows/membership-sql'
+import { currentWorkStreamRouting } from '../workflows/current-routing'
 import { heldByParkedStreamSql } from '../work-streams/parked-crew'
 
 export interface SquadDemandSnapshot {
@@ -39,15 +41,16 @@ export const SUPERVISED_ACTIVITY_WINDOW_MS = 2 * 60 * 60_000
 interface StreamDemand {
   id: string
   flowCreatedAt?: string
+  flowVersion?: number
   createdAt: string
   metadata: unknown
   participants: string[]
   busy: boolean
-  waits: Array<{ flowAttemptId: number | null }>
+  waits: Array<{ id?: string; flowAttemptId: number | null }>
   state: WorkflowRun | null
   attemptAgents: Record<string, string>
   /**
-   * Stream agents (assignee, participants, flow attempt agents) whose supervised
+   * Owned stream agents whose supervised
    * background work has a recent health confirmation: a running monitor
    * confirmed alive by its supervisor, or a running managed
    * local app the agent created in the stream's squad while the agent ran recently.
@@ -58,17 +61,9 @@ interface StreamDemand {
 interface RunnableStreamRoute {
   agentId?: string
   attemptId?: number
+  stepId?: string
+  deliveryVersion?: number
   responseRequestId?: string
-}
-
-/** Historical bindings alone must not expand the current routing audience. */
-function currentAttemptOwner(agentId: SQL): SQL {
-  return sql`EXISTS (
-    SELECT 1 FROM jsonb_each_text(COALESCE(flow.attempt_agents, '{}'::jsonb)) AS binding
-    JOIN jsonb_array_elements(COALESCE(flow.state->'attempts', '[]'::jsonb)) AS attempt
-      ON attempt->>'id' = binding.key
-    WHERE flow.activated AND attempt->>'status' = 'running' AND binding.value = ${agentId}::text
-  )`
 }
 
 /** Match workflow dispatch: a blocked branch must not hide a runnable sibling. */
@@ -79,10 +74,29 @@ function runnableStreamRoutes(stream: StreamDemand): RunnableStreamRoute[] {
     return !stream.busy && stream.waits.length === 0 && supervising.size === 0
       ? stream.participants.map((agentId) => ({ agentId }))
       : []
-  if (stream.state.status === 'paused' || awaitsCodeHostDelivery(stream.state, stream.metadata)) return []
   if (stream.state.status === 'completion-ready') {
-    return !stream.busy && stream.state.definition.completion.mode !== 'review-approval' && supervising.size === 0
-      ? stream.participants.map((agentId) => ({ agentId }))
+    const delivery = currentWorkStreamRouting(
+      { id: stream.id, status: 'active' },
+      {
+        activated: true,
+        version: stream.flowVersion ?? stream.state.version,
+        state: stream.state,
+        attemptAgents: stream.attemptAgents,
+      },
+      stream.waits.map((wait, index) => ({ id: wait.id ?? String(index), flowAttemptId: wait.flowAttemptId })),
+      { awaitsExternalDelivery: awaitsCodeHostDelivery(stream.state, stream.metadata) }
+    )?.delivery
+    return delivery?.state === 'actionable' &&
+      stream.participants.includes(delivery.agentId) &&
+      !supervising.has(delivery.agentId)
+      ? [
+          {
+            agentId: delivery.agentId,
+            attemptId: delivery.attemptId,
+            stepId: delivery.stepId,
+            deliveryVersion: delivery.version,
+          },
+        ]
       : []
   }
   if (stream.state.status !== 'running') return []
@@ -101,6 +115,7 @@ function runnableStreamRoutes(stream: StreamDemand): RunnableStreamRoute[] {
     return owners.map((agentId) => ({
       agentId,
       attemptId: attempt.id,
+      stepId: attempt.stepId,
       responseRequestId: attempt.responseAssignment?.requestId,
     }))
   })
@@ -159,7 +174,8 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
       WHERE EXISTS (
         SELECT 1 FROM work_streams AS stream
         WHERE stream.status IN ('active', 'queued') AND stream.pause IS NOT NULL
-          AND (stream.assignee_agent_id = agent.id OR stream.agent_ids @> ARRAY[agent.id])
+          AND stream.agent_ids @> ARRAY[agent.id]
+          AND NOT ${borrowedWorkflowActorSql(sql`stream.id`, sql`agent.id`)}
       )
     ), slot_ready_agents AS (
       SELECT owner.id, MAX(waiter.ended_at) AS ready_at
@@ -318,16 +334,16 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
     )
     , stream_candidates AS (
       SELECT stream.squad_id, jsonb_build_object(
-        'id', stream.id, 'createdAt', stream.created_at, 'flowCreatedAt', flow.created_at, 'metadata', stream.metadata,
+        'id', stream.id, 'createdAt', stream.created_at, 'flowCreatedAt', flow.created_at, 'flowVersion', flow.version, 'metadata', stream.metadata,
         'busy', (EXISTS (SELECT 1 FROM executions AS execution JOIN agents AS participant ON participant.id = execution.agent_id
           WHERE participant.squad_id = stream.squad_id
-            AND (participant.id = stream.assignee_agent_id OR participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentAttemptOwner(sql`participant.id`)})
+            AND (participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
+              OR ${currentWorkflowActorSql(sql`stream.id`, sql`participant.id`)})
             AND (execution.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox')
               OR execution.id IN (SELECT id FROM progressing_executions)))),
         'state', CASE WHEN flow.activated THEN flow.state ELSE NULL END,
         'attemptAgents', COALESCE(flow.attempt_agents, '{}'::jsonb),
-        'waits', (SELECT COALESCE(jsonb_agg(jsonb_build_object('flowAttemptId', wait.flow_attempt_id)), '[]'::jsonb)
+        'waits', (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', wait.id, 'flowAttemptId', wait.flow_attempt_id)), '[]'::jsonb)
           FROM work_stream_waits AS wait WHERE wait.work_stream_id = stream.id AND wait.closed_at IS NULL),
         -- Idle agents whose background work is supervised. Monitor process
         -- confirmation is independent of stdout; local apps retain their existing
@@ -335,8 +351,9 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
         'supervisingAgents', (SELECT COALESCE(jsonb_agg(owner.id), '[]'::jsonb)
           FROM agents AS owner
           WHERE owner.squad_id = stream.squad_id
-            AND (owner.id = stream.assignee_agent_id OR owner.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentAttemptOwner(sql`owner.id`)})
+            AND (owner.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
+              OR ${currentWorkflowActorSql(sql`stream.id`, sql`owner.id`)})
+            AND NOT ${borrowedWorkflowActorSql(sql`stream.id`, sql`owner.id`)}
             AND (
               -- Shared with the work-stream idle nudge: recent process
               -- confirmation, not stdout or a stale status row.
@@ -358,8 +375,8 @@ export async function getSquadDemandSnapshots(input: { now: Date }): Promise<Map
           WHERE participant.squad_id = stream.squad_id
             AND participant.pending_dormancy_at IS NULL
             AND participant.status::text IN (${liveAgentStatusSql})
-            AND (participant.id = stream.assignee_agent_id OR participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
-              OR ${currentAttemptOwner(sql`participant.id`)})
+            AND (participant.id = ANY(COALESCE(stream.agent_ids, '{}'::uuid[]))
+              OR ${currentWorkflowActorSql(sql`stream.id`, sql`participant.id`)})
             AND NOT EXISTS (SELECT 1 FROM paused_agents WHERE id = participant.id)
             AND NOT EXISTS (SELECT 1 FROM executions AS execution
               WHERE execution.agent_id = participant.id AND (execution.status IN

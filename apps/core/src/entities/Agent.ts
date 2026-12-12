@@ -1,6 +1,11 @@
 import { isUserAssistantAgentType } from '@ficus/shared'
 import { consultantSandboxId } from '../services/sandbox/consultant-sandbox'
-import { lockFlowInboxDelivery, assertCurrentIntegrationInbox } from '../services/work-streams/wait-scope'
+import {
+  lockFlowInboxDelivery,
+  assertCurrentIntegrationInbox,
+  sameScopedInboxTurn,
+} from '../services/work-streams/wait-scope'
+import { scopedWakeContext } from '../services/work-streams/scoped-wake'
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 
 import {
@@ -101,6 +106,9 @@ export class AgentAlreadyActiveError extends Error {
     this.name = 'AgentAlreadyActiveError'
   }
 }
+
+/** The receipt must wait for the shared agent, rather than join another assignment. */
+export class BorrowedInboxAgentBusyError extends AgentAlreadyActiveError {}
 
 export class AgentTerminatedError extends AgentTargetUnavailableError {
   override readonly code = 'AGENT_TERMINATED'
@@ -1489,9 +1497,10 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * same pending row.
    */
   async claimInitialPendingMessagesForSessionDelivery(
-    owner?: pendingDelivery.SessionDeliveryOwner
+    owner?: pendingDelivery.SessionDeliveryOwner,
+    onWorkflowOpeningBlocked?: Parameters<typeof pendingDelivery.claimInitialPendingMessagesForSessionDelivery>[2]
   ): Promise<Message[]> {
-    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner)
+    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner, onWorkflowOpeningBlocked)
   }
 
   /**
@@ -1911,7 +1920,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // Maintenance must be locked before any execution/agent queue lock so pause
     // acquisition and turn acceptance serialize to one durable outcome.
     const { state: maintenance, databaseNow } = await maintenanceStore.readLocked(tx)
-    await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
+    const scoped = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
 
     // Two-arg form on purpose: it occupies a lock space disjoint from the
     // single-arg constants, so an agent id whose hashtext collides with one of
@@ -1919,7 +1928,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     await acquireAgentQueueLock(tx, this.id)
     await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
     const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
-    await assertAgentWorkStreamNotPaused(this.id, tx)
+    if (!scoped?.borrowedLegacyAssignment) await assertAgentWorkStreamNotPaused(this.id, tx)
 
     const [lifecycleRow] = await tx
       .select({
@@ -2047,7 +2056,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     // A person's chat never joins a turn pickup holds for a parked stream: set it aside, unchanged,
     // and open the chat's own turn (services/work-streams/parked-crew.ts).
-    const { setAsideHeldExecution } = await import('../services/work-streams/parked-crew')
+    const { setAsideHeldExecution, hasScopedSetAsideSql } = await import('../services/work-streams/parked-crew')
     if (active && !(personChat && (await setAsideHeldExecution(tx, this.id, active)))) {
       throw new AgentAlreadyActiveError(this.id, active.id, active.status)
     }
@@ -2058,7 +2067,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const safeExecutionMessage = message ?? null
     const status = maintenance.effective ? ('waiting-maintenance' as const) : ('queued' as const)
     const { executionFlowContext } = await import('../services/workflows/usage')
-    const flowContext = await executionFlowContext(this.id, tx)
+    const chatOnly =
+      personChat &&
+      (
+        await tx.execute<{ isolated: boolean }>(sql`
+      SELECT ${hasScopedSetAsideSql(sql`${this.id}::uuid`)} AS isolated`)
+      )[0]?.isolated
+    const flowContext = chatOnly ? null : (scoped ?? (await executionFlowContext(this.id, tx)))
     const [executionRow] = await tx
       .insert(executions)
       .values({
@@ -2216,10 +2231,10 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     const result = await db.transaction(async (tx) => {
       await maintenanceStore.readLocked(tx)
-      await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
+      const scoped = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
       await acquireAgentQueueLock(tx, this.id)
       const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
-      await assertAgentWorkStreamNotPaused(this.id, tx)
+      if (!scoped?.borrowedLegacyAssignment) await assertAgentWorkStreamNotPaused(this.id, tx)
       await sendMessageLockedHook?.(tx, this.id)
       await assertCurrentIntegrationInbox(tx, this.id, metadata?.inboxMessageIds)
       const [authoritativeAgent] = await tx
@@ -2301,6 +2316,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           active = (await tx.select().from(executions).where(eq(executions.id, settlement.restored)))[0] ?? null
       }
 
+      // A supplemental notice for a turn already opened on the same attempt
+      // does not change what opened it. In particular do not relabel an existing
+      // provider or person turn as automatic. A recovery receipt is a separate
+      // identity in sameScopedInboxTurn, even on the same attempt.
+      const acceptsScopedInbox = (turn: Pick<typeof executions.$inferSelect, 'flowContext'>) =>
+        sameScopedInboxTurn(turn.flowContext, scoped)
+
       if (clientId && requestHash) {
         const [insertedReceipt] = await tx
           .insert(chatSendReceipts)
@@ -2354,20 +2376,45 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         }
       }
 
-      // A person's chat never joins a turn pickup holds for a parked stream: that turn is set aside,
-      // unchanged, and the chat opens a turn of its own below. Answered replays returned above.
+      // Keep a person's chat separate from parked work or a held scoped turn.
+      // Answered replays returned above without putting any work aside.
       const heldSetAside = personChat && active ? await setAsideHeldExecution(tx, this.id, active) : false
       // Anything that is not a person's chat goes with a turn set aside for one, whether the chat turn
       // is still running or the set-aside turn waits for a person's pending message to be answered: it
       // runs when that turn does, never in a person's turn.
-      const [setAside] = personChat
+      let [setAside] = personChat
         ? []
         : await tx
-            .select({ id: executions.id, status: executions.status, imageIds: executions.imageIds })
+            .select({
+              id: executions.id,
+              status: executions.status,
+              imageIds: executions.imageIds,
+              flowContext: executions.flowContext,
+            })
             .from(executions)
             .where(and(eq(executions.agentId, this.id), eq(executions.status, 'set-aside')))
             .orderBy(asc(executions.startedAt), asc(executions.id))
             .limit(1)
+
+      if (
+        active &&
+        !heldSetAside &&
+        !setAside &&
+        (scoped || active.flowContext?.borrowedLegacyAssignment) &&
+        !acceptsScopedInbox(active)
+      ) {
+        if (scoped?.borrowedLegacyAssignment) throw new BorrowedInboxAgentBusyError(this.id, active.id, active.status)
+        throw new AgentAlreadyActiveError(this.id, active.id, active.status)
+      }
+      if (setAside && scoped && !acceptsScopedInbox(setAside))
+        throw new AgentAlreadyActiveError(this.id, setAside.id, setAside.status)
+      if (active && !setAside && scoped?.scopedAutomaticWake && !scopedWakeContext(active)) {
+        // An ordinary opening does not lend its admission to supplemental
+        // work. Bind new acceptance (including aliases/images) to the exact
+        // obligation, without granting it a competing active reservation.
+        const { createSetAsideWorkflowInput } = await import('../services/agent/workflow-input-claim')
+        setAside = await createSetAsideWorkflowInput(tx, this.id, scoped)
+      }
 
       if ((!active || heldSetAside) && !setAside) {
         const execution = await this.queueExecutionInTransaction(
@@ -2438,6 +2485,15 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
       const target = setAside ?? active
       if (!target) throw new Error(`Agent ${this.id} has no turn to deliver to`)
+
+      // Joining a queued control must never give the added work its weaker
+      // gate. The queue lock makes this upgrade atomic with message acceptance
+      // and the final pickup CAS. A running control cannot be upgraded safely.
+      if (target.flowContext?.scopedControlWake && scoped && !scoped.scopedControlWake) {
+        if (target.status === 'running' || target.status === 'stopping')
+          throw new AgentAlreadyActiveError(this.id, target.id, target.status)
+        await tx.update(executions).set({ flowContext: scoped }).where(eq(executions.id, target.id))
+      }
 
       const persisted = await this.recordMessageInTransaction(tx, {
         role: 'human',

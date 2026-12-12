@@ -55,7 +55,7 @@ interface Logger {
   warn: (...args: unknown[]) => void
 }
 
-type StreamMembership = { assigneeAgentId: string | null; agentIds: string[] | null }
+type StreamMembership = { agentIds: string[] | null }
 
 interface WarmupOptions {
   ensureAgent?: (
@@ -98,7 +98,20 @@ export async function warmupWorkStreamAgentSandboxes(log: Logger, options: Warmu
   const { maintenanceStore } = await import('../maintenance/store')
   if (maintenanceStore.isPausedCached()) return
   const ensureAgent = options.ensureAgent ?? ensureAgentSandbox
-  const listStreams = options.listStreams ?? (() => WorkStream.list({ statuses: NON_TERMINAL_WORK_STREAM_STATUSES }))
+  const listStreams =
+    options.listStreams ??
+    (async () => {
+      const { db } = await import('../../db')
+      const { loadBorrowedWorkStreamActors } = await import('../workflows/legacy-assignment-receipt')
+      const streams = await WorkStream.list({ statuses: NON_TERMINAL_WORK_STREAM_STATUSES })
+      const borrowed = await loadBorrowedWorkStreamActors(
+        db,
+        streams.map(({ id }) => id)
+      )
+      return streams.map((stream) => ({
+        agentIds: collectWorkStreamAgentIds(stream).filter((id) => !borrowed.get(stream.id)?.has(id)),
+      }))
+    })
   // The warm step needs a whole agent row, but only row fields — never the
   // eager squad/agent-type loads `Agent.find` does by default.
   const loadAgent = options.loadAgent ?? ((id: string) => Agent.find(id, { eager: false }))

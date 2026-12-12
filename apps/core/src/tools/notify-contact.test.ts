@@ -68,12 +68,9 @@ describe('notify_contact tool', () => {
       squadId: squad.id,
       title: `${testPrefix} Owned`,
       ownerAgentId: owner.id,
-      assigneeAgentId: worker.id,
       agentIds: [worker.id],
     })
-    // An active (in_progress) work stream must have an assignee — the worker is the one doing the
-    // work here, while `owner` owns the stream. Routing keys off ownership, not assignment.
-    await workStream.update({ status: 'active', assigneeAgentId: worker.id })
+    expect(workStream.status).toBe('active')
 
     const result = await createNotifyContactTool({ agentId: worker.id }).execute(
       'tool-call-1',

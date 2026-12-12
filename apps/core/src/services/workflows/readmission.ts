@@ -3,6 +3,7 @@ import { and, eq, isNull, sql } from 'drizzle-orm'
 import { inbox, workStreamFlowRuns, type DbTx } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
 import type { WorkStreamRow } from '../../entities/WorkStream'
+import { findLegacyInboxAcceptance } from './legacy-assignment-receipt'
 
 /**
  * Called only by the guarded queued -> active transition, while its stream row
@@ -23,6 +24,13 @@ export async function persistFlowReadmission(
     // New work still gets its first assignment from dispatchFlow. Never reopen
     // completed delivery steps or rebind an existing participant here.
     if (!agentId) continue
+    const legacy = attempt.legacyAssignment
+    if (legacy?.disposition === 'admit' || legacy?.disposition === 'owner-hold') continue
+    // A parked imported assignment still has its original receipt. The
+    // arrival batch must deliver that receipt, not manufacture a second one.
+    if (legacy?.disposition === 'pending' && !(await findLegacyInboxAcceptance(tx, agentId, stream.id, legacy.inboxId)))
+      continue
+
     const [pending] = await tx
       .select({ id: inbox.id })
       .from(inbox)
@@ -45,7 +53,7 @@ export async function persistFlowReadmission(
         subject: 'Work stream re-admitted',
         content: `Work stream ${stream.id} has been re-admitted after parking. Continue the existing ${attempt.stepId} attempt ${attempt.id} from its saved state; do not restart completed work. Any remaining waits still apply.`,
         metadata: {
-          source: 'workflow',
+          source: legacy ? 'workflow-legacy-resume' : 'workflow',
           workStreamId: stream.id,
           squadId: stream.squadId,
           attemptId: attempt.id,
