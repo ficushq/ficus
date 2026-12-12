@@ -239,3 +239,38 @@ test('the named delivery participant is exactly where merge and close events are
     stepId: 'implement',
   })
 })
+
+test('delivery ownership prefers the completed attempt snapshot, with a definition fallback for older runs', async () => {
+  const definition = await reviewedCoding()
+  const state = complete(complete(createWorkflowRun(definition), 'completed'), 'approved')
+  const run = { state, attemptAgents: { '1': ENGINEER, '2': REVIEWER } }
+  const review = state.definition.steps.find((step) => step.id === 'review')!
+  if (review.kind !== 'agent') throw new Error('Expected an agent review step')
+  review.participant = 'updated-reviewer'
+  expect(completionDeliveryOwner(run)?.participantId).toBe('reviewer')
+  delete state.attempts.at(-1)!.step
+  expect(completionDeliveryOwner(run)?.participantId).toBe('updated-reviewer')
+})
+
+test('running delivery-owner observations still prefer the stored primary', async () => {
+  const { run } = await reviewing()
+  const definition = run.state.definition
+  definition.steps[0]!.outcomes = { completed: { parallel: ['review', 'security'], join: 'join' } }
+  definition.steps[1]!.outcomes = { approved: { next: 'join' } }
+  definition.steps.push(
+    { ...definition.steps[1]!, id: 'security' },
+    { ...definition.steps[1]!, id: 'join', outcomes: { approved: { next: 'finish' } } }
+  )
+  run.state = complete(createWorkflowRun(definition), 'completed')
+  run.version = run.state.version
+  Object.assign(run.attemptAgents, { '3': 'security-agent' })
+  const subscription = registry
+    .subscriptions(definition, metadata)
+    .find((sub) => sub.source.output === 'pull_request.merged')!
+  expect(outputRecipients(run as never, { assigneeAgentId: REVIEWER } as never, subscription)).toEqual([
+    { agentId: REVIEWER, attemptId: 2 },
+  ])
+  expect(outputRecipients(run as never, { assigneeAgentId: null } as never, subscription)).toEqual([
+    { agentId: 'security-agent', attemptId: 3 },
+  ])
+})
