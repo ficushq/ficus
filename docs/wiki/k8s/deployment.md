@@ -83,9 +83,8 @@ allowVolumeExpansion: true
 ## 4. Apply K8s Manifests
 
 ```bash
-# Create ficus-core namespace
-kubectl create namespace ficus-core --dry-run=client -o yaml | kubectl apply -f -
-kubectl label namespace ficus-core app=ficus component=core --overwrite
+# Create the Core namespace and service account
+kubectl apply -f k8s/core-namespace.yaml
 
 # Apply sandbox infrastructure
 kubectl apply -f k8s/namespace.yaml      # ficus-sandboxes namespace
@@ -103,8 +102,8 @@ What each manifest is for:
 | Manifest                    | Purpose                                                         |
 | --------------------------- | --------------------------------------------------------------- |
 | `k8s/namespace.yaml`        | `ficus-sandboxes` namespace for sandbox pods                    |
-| `k8s/core-namespace.yaml`   | `ficus-core` namespace for the API/worker/web deployments       |
-| `k8s/core-deployment.yaml`  | Core API, worker, and web Deployments in `ficus-core` namespace |
+| `k8s/core-namespace.yaml`   | `ficus-core` namespace and service account                     |
+| `k8s/core-deployment.yaml`  | API and worker Deployments and Services                       |
 | `k8s/rbac.yaml`             | Service account + role for managing sandbox pods/PVCs           |
 | `k8s/core-logs-rbac.yaml`   | Extra role letting Core read pod logs for the system-log UI     |
 | `k8s/headless-service.yaml` | DNS for individual sandbox pods                                 |
@@ -115,13 +114,14 @@ What each manifest is for:
 
 ### Core Configuration
 
-> **Note:** `k8s/core-deployment.yaml` includes a ConfigMap and Secret with placeholder values. You can either edit that file directly, or create them separately with `kubectl` (shown below). If using `kubectl`, delete the ConfigMap/Secret sections from the manifest first.
+Create the ConfigMap and Secret separately. Both Deployments reference them.
 
 ```bash
 kubectl -n ficus-core create configmap ficus-core-config \
   --from-literal=FICUS_SANDBOX_RUNTIME="k8s" \
   --from-literal=PORT="3000" \
   --from-literal=WORKER_PORT="3002" \
+  --from-literal=HOME_DIR="/data" \
   --from-literal=MAX_CONCURRENT_AGENTS="10"
 
 kubectl -n ficus-core create secret generic ficus-core-secrets \
@@ -144,32 +144,39 @@ kubectl -n ficus-sandboxes create configmap ficus-git-config \
 
 ## 6. Deploy Core
 
-Core runs as three separate Deployments from the same Docker image:
+Core runs as two separate Deployments from the same Docker image:
 
 | Deployment     | Purpose                                      | Scale                                       |
 | -------------- | -------------------------------------------- | ------------------------------------------- |
 | `ficus-api`    | HTTP API server (port 3000)                  | 1 replica (stateful — manages sandbox pods) |
 | `ficus-worker` | Agent execution, scheduling, background jobs | Scale based on agent load                   |
-| `ficus-web`    | Vite frontend (port 5173)                    | 1 replica                                   |
 
-`FICUS_SERVE_WEB` is intended for single-VM and self-hosted single-origin deployments. Kubernetes installs keep the split topology: `ficus-api` serves API/WebSocket traffic, `ficus-web` serves the frontend, and production static hosting/CDN choices remain separate.
+Deploy the web frontend separately, such as on a static host or CDN.
 
-The manifest at `k8s/core-deployment.yaml` includes all three Deployments, their Services, and the shared ConfigMap/Secret. Edit it to set your image registry and credentials:
+Before applying the manifest, provision the `ficus-core-data` claim in the Core
+namespace. Both Deployments mount it at `/data`; see [Volumes](volumes.md).
+Use the same immutable image reference for both Deployments. Their `/ready`
+probes hold the rollout until startup completes. `/health` is only liveness.
+Neither probe establishes a database migration fence.
 
 ```bash
-# Update image references in k8s/core-deployment.yaml
-sed -i "s|ficus-core:latest|$REGISTRY/ficus-core:latest|g" k8s/core-deployment.yaml
-
-# Update secrets (DATABASE_URL, FICUS_PASSWORD, etc.)
-# Edit k8s/core-deployment.yaml or use kubectl create secret (step 5)
-
-kubectl apply -f k8s/core-deployment.yaml
-
-# Verify all three deployments are running
+# CORE_IMAGE is the image you pushed in step 2, including its sha256 digest.
+sed "s|IMAGE_PLACEHOLDER|$CORE_IMAGE|g" k8s/core-deployment.yaml | kubectl apply -f -
+kubectl -n ficus-core rollout status deployment/ficus-api --timeout=300s
+kubectl -n ficus-core rollout status deployment/ficus-worker --timeout=300s
 kubectl -n ficus-core get pods
 kubectl -n ficus-core logs deployment/ficus-api --tail=20
 kubectl -n ficus-core logs deployment/ficus-worker --tail=20
 ```
+
+For an existing ECR deployment, `scripts/deploy.sh --target core --namespace
+<namespace> --tag <tag>` checks that the pushed manifest refers to the selected
+build, then updates both Deployment image references to its digest. The
+publisher needs pull access to verify the digest. It does not re-read the tag
+or use a restart to pick up a mutable tag. Apply the current manifest first
+if the existing Deployments still use `/health` for readiness. This is the
+ordinary rollout path; the digest pin alone does not authorize a guarded
+schema contraction.
 
 **Scaling workers:** Each worker handles `MAX_CONCURRENT_AGENTS` concurrent agent runs (default: 10). Scale horizontally:
 
