@@ -349,7 +349,19 @@ test.each(['queued', 'running', 'stopping'] as const)(
   'readmission does not duplicate a %s execution',
   async (status) => {
     const { id, agentId, intent } = await pendingReadmission()
-    await (await Agent.mustFind(agentId)).sendMessage('Already resumed elsewhere')
+    const [receipt] = await db
+      .insert(inbox)
+      .values({
+        recipientType: 'agent',
+        recipientId: agentId,
+        senderType: 'system',
+        content: 'Already resumed this attempt',
+        metadata: { source: 'workflow', attemptId: 1, workStreamId: id },
+        deliveredAt: new Date(),
+      })
+      .returning()
+    const opener = prepareInboxDelivery([receipt!], 'steer', 'steer')
+    await (await Agent.mustFind(agentId)).sendMessage(opener.prompt, { metadata: opener.metadata })
     const execution = (await executionRows(agentId)).find((row) => row.status === 'queued')!
     await db.update(executions).set({ status }).where(eq(executions.id, execution.id))
     await ensureFlowDispatch(id)
@@ -363,6 +375,24 @@ test.each(['queued', 'running', 'stopping'] as const)(
     } else expect(message!.deliveredAt).not.toBeNull()
   }
 )
+
+test('readmission retains one exact held turn when the active opening was ordinary chat', async () => {
+  const { id, agentId, intent } = await pendingReadmission()
+  const agent = await Agent.mustFind(agentId)
+  await agent.sendMessage('How is it going?', { personChat: true })
+  const ordinary = (await agent.getActiveExecution())!
+  await ensureFlowDispatch(id)
+  await ensureFlowDispatch(id)
+  const rows = await executionRows(agentId)
+  expect(rows).toHaveLength(3)
+  expect(rows.find((row) => row.id === ordinary.id)).toMatchObject({ status: 'queued', startedByPersonChat: true })
+  const held = rows.find((row) => row.status === 'set-aside')!
+  expect(held.flowContext).toMatchObject({ workStreamId: id, attemptId: 1, scopedAutomaticWake: true })
+  const [accepted] = await db.select().from(inbox).where(eq(inbox.id, intent.id))
+  expect(accepted!.deliveredAt).not.toBeNull()
+  await ordinary.complete()
+  expect((await agent.getActiveExecution())?.id).toBe(held.id)
+})
 
 test('maintenance promotion uses the same durable resume and repeated parking reuses a pending intent', async () => {
   const { id, agentId, squadId, competitorId } = await fixture()

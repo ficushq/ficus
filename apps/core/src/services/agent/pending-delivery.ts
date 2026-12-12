@@ -15,6 +15,7 @@ import { isQueuedIntervention } from '../chat/queued-messages'
 import { messageEventData } from '../../entities/message-event'
 import { Image } from '../../entities/Image'
 import { createLogger } from '../../lib/infra/logger'
+import { prepareWorkflowInputClaim, workflowInputFence } from './workflow-input-claim'
 
 const log = createLogger('pending-delivery')
 
@@ -487,10 +488,18 @@ export async function listPendingHumanMessages(agentId: string): Promise<Message
  */
 export async function claimInitialPendingMessagesForSessionDelivery(
   agentId: string,
-  owner?: SessionDeliveryOwner
+  owner?: SessionDeliveryOwner,
+  onWorkflowPromptDeferred?: () => void
 ): Promise<Message[]> {
   const claim = owner ? { id: crypto.randomUUID(), ...owner } : undefined
-  const rows = (await db.execute(sql`
+  let deferred = false
+  const rows = await db.transaction(async (tx) => {
+    const { allowed, deferOpening } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId })
+    if (deferOpening) {
+      deferred = true
+      return []
+    }
+    return (await tx.execute(sql`
     WITH agent_lock AS MATERIALIZED (
       SELECT pg_advisory_xact_lock(${PENDING_CLAIM_LOCK_NAMESPACE}, hashtext(${agentId}))
     ),
@@ -504,6 +513,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.injectedAt} IS NULL
         AND COALESCE(${messages.metadata}->>'deliveryMode', 'steer') <> 'follow-up'
         AND ${claimableByCurrentTurn}
+        AND ${workflowInputFence(allowed)}
       ORDER BY edit_priority ASC, created_at ASC, enqueue_order ASC
       FOR UPDATE SKIP LOCKED
     ),
@@ -516,6 +526,7 @@ export async function claimInitialPendingMessagesForSessionDelivery(
         AND ${messages.injectedAt} IS NULL
         AND ${messages.metadata}->>'deliveryMode' = 'follow-up'
         AND ${claimableByCurrentTurn}
+        AND ${workflowInputFence(allowed)}
         AND NOT EXISTS (SELECT 1 FROM steer_rows)
       ORDER BY created_at ASC, enqueue_order ASC
       LIMIT 1
@@ -555,7 +566,9 @@ export async function claimInitialPendingMessagesForSessionDelivery(
     JOIN selected ON selected.id = updated.id
     ORDER BY selected.delivery_priority ASC, selected.edit_priority ASC, selected.created_at ASC, selected.enqueue_order ASC
   `)) as unknown as Array<typeof messages.$inferSelect & { deliveryOrder: string }>
+  })
 
+  if (deferred) onWorkflowPromptDeferred?.()
   const claimed = rows.map((row) =>
     mapMessage({
       ...row,
@@ -601,27 +614,31 @@ export async function claimPendingInterventionForSessionDelivery(
   messageId: string,
   owner?: SessionDeliveryOwner
 ): Promise<Message | null> {
-  const [updated] = await db
-    .update(messages)
-    .set({
-      injectedAt: new Date(),
-      ...(owner
-        ? {
-            metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} || ${JSON.stringify({ sessionDelivery: { id: crypto.randomUUID(), ...owner } })}::jsonb`,
-          }
-        : {}),
-    })
-    .where(
-      and(
-        eq(messages.id, messageId),
-        eq(messages.agentId, agentId),
-        eq(messages.role, 'human'),
-        eq(messages.pending, true),
-        isNull(messages.injectedAt),
-        claimableByCurrentTurn
+  const [updated] = await db.transaction(async (tx) => {
+    const { allowed } = await prepareWorkflowInputClaim(tx, agentId, { executionId: owner?.executionId, messageId })
+    return tx
+      .update(messages)
+      .set({
+        injectedAt: new Date(),
+        ...(owner
+          ? {
+              metadata: sql<MessageMetadata>`${jsonbObjectRecovered(messages.metadata)} || ${JSON.stringify({ sessionDelivery: { id: crypto.randomUUID(), ...owner } })}::jsonb`,
+            }
+          : {}),
+      })
+      .where(
+        and(
+          eq(messages.id, messageId),
+          eq(messages.agentId, agentId),
+          eq(messages.role, 'human'),
+          eq(messages.pending, true),
+          isNull(messages.injectedAt),
+          claimableByCurrentTurn,
+          workflowInputFence(allowed)
+        )
       )
-    )
-    .returning({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })
+      .returning({ ...getTableColumns(messages), deliveryOrder: messageDeliveryOrder })
+  })
 
   if (!updated) return null
 

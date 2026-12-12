@@ -5,6 +5,7 @@ import {
   assertCurrentIntegrationInbox,
   sameScopedInboxTurn,
 } from '../services/work-streams/wait-scope'
+import { scopedWakeContext } from '../services/work-streams/scoped-wake'
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql, type SQL } from 'drizzle-orm'
 
 import {
@@ -1496,9 +1497,10 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * same pending row.
    */
   async claimInitialPendingMessagesForSessionDelivery(
-    owner?: pendingDelivery.SessionDeliveryOwner
+    owner?: pendingDelivery.SessionDeliveryOwner,
+    onWorkflowPromptDeferred?: () => void
   ): Promise<Message[]> {
-    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner)
+    return pendingDelivery.claimInitialPendingMessagesForSessionDelivery(this.id, owner, onWorkflowPromptDeferred)
   }
 
   /**
@@ -2380,7 +2382,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       // Anything that is not a person's chat goes with a turn set aside for one, whether the chat turn
       // is still running or the set-aside turn waits for a person's pending message to be answered: it
       // runs when that turn does, never in a person's turn.
-      const [setAside] = personChat
+      let [setAside] = personChat
         ? []
         : await tx
             .select({
@@ -2406,6 +2408,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       }
       if (setAside && scoped && !acceptsScopedInbox(setAside))
         throw new AgentAlreadyActiveError(this.id, setAside.id, setAside.status)
+      if (active && !setAside && scoped?.scopedAutomaticWake && !scopedWakeContext(active)) {
+        // An ordinary opening does not lend its admission to supplemental
+        // work. Bind new acceptance (including aliases/images) to the exact
+        // obligation, without granting it a competing active reservation.
+        const { createSetAsideWorkflowInput } = await import('../services/agent/workflow-input-claim')
+        setAside = await createSetAsideWorkflowInput(tx, this.id, scoped)
+      }
 
       if ((!active || heldSetAside) && !setAside) {
         const execution = await this.queueExecutionInTransaction(
