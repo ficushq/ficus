@@ -280,17 +280,6 @@ export function buildSteps(opts: SetupOptions, deps: StepDeps): Step[] {
   }
 
   steps.push({
-    id: 'migrate',
-    title: 'Database migrations',
-    plan: () => ['bun run db:migrate (FICUS_MIGRATE_LIVE=1, DATABASE_URL explicit)'],
-    run: () =>
-      run(deps, root, ['bun', 'run', 'db:migrate'], {
-        DATABASE_URL: opts.databaseUrl,
-        FICUS_MIGRATE_LIVE: '1',
-      }),
-  })
-
-  steps.push({
     id: 'build',
     title: 'Build',
     plan: () => ['bun run build:core', 'bun run build:cli', 'bun run build:web'],
@@ -327,6 +316,20 @@ export function buildSteps(opts: SetupOptions, deps: StepDeps): Step[] {
       },
     })
   }
+
+  // Do not change the schema if the candidate or its configured runtime could
+  // not be built. Use that candidate's migrator and its build-matched journal.
+  steps.push({
+    id: 'migrate',
+    title: 'Database migrations',
+    plan: () => ['bun run apps/core/dist/migrate.js (FICUS_MIGRATE_LIVE=1, DATABASE_URL explicit)'],
+    run: () =>
+      run(deps, root, ['bun', 'run', 'apps/core/dist/migrate.js'], {
+        DATABASE_URL: opts.databaseUrl,
+        FICUS_ROOT: root,
+        FICUS_MIGRATE_LIVE: '1',
+      }),
+  })
 
   if (opts.start) {
     steps.push({
