@@ -13,6 +13,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { recordManagedSourceActivation } from './source-activation-owner'
 import { stageSourceReleaseReceipt, verifySourceReleaseReceipt } from './source-release-receipt'
 
 const operationId = '3d0136de-60a6-495f-ba6c-d1a907d37f72'
@@ -77,7 +78,7 @@ beforeEach(() => {
     },
   }
   writeFileSync(join(home, '.ficus/cli/local-server.json'), JSON.stringify(registry), { mode: 0o600 })
-  writeFileSync(join(root, '.gitignore'), '.ficus/\ndist/\n')
+  writeFileSync(join(root, '.gitignore'), '.ficus/\ndist/\n.env\n')
   writeFileSync(
     join(root, 'apps/core/drizzle/meta/_journal.json'),
     JSON.stringify({ entries: [{ tag: '0000_start', when: 1 }] }),
@@ -207,5 +208,74 @@ await Bun.write('apps/core/dist/candidate-hook-ran', 'after build');`
     writeFileSync(join(root, 'apps/core/dist/worker.js'), 'new bytes during the same update')
     await expect(stageSourceReleaseReceipt(root, home)).rejects.toThrow('different build receipt')
     expect(readFileSync(path, 'utf8')).toBe(original)
+  })
+})
+
+const target = {
+  containerId: 'a'.repeat(64),
+  imageId: `sha256:${'b'.repeat(64)}`,
+  volume: 'ficus_postgres-data',
+  database: 'ficus',
+  oid: 16384,
+  systemIdentifier: '7550827100506381801',
+}
+const managedUrl = 'postgres://postgres:postgres@localhost:5432/ficus'
+
+async function stageManagedUpdate() {
+  writeFileSync(join(root, '.env'), `DATABASE_URL=${managedUrl}\n`, { mode: 0o600 })
+  writeRun()
+  const receipt = await stageSourceReleaseReceipt(root, home)
+  expect(receipt).not.toBeNull()
+}
+
+describe('source activation coordinator ownership', () => {
+  test('one coordinator claims the instance before database access and binds protected copies to its parent identity', async () => {
+    await stageManagedUpdate()
+    const input = { root, home, operationId }
+    let probes = 0
+    const verifyDatabase = async (database: { label: string; root: string; databaseUrl: string }) => {
+      probes++
+      expect(database).toEqual({ label: 'ficus', root, databaseUrl: managedUrl })
+      return target
+    }
+    const results = await Promise.allSettled([
+      recordManagedSourceActivation(input, verifyDatabase),
+      recordManagedSourceActivation(input, verifyDatabase),
+    ])
+    expect(probes).toBe(1)
+    const [leader] = results.filter((result) => result.status === 'fulfilled')
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1)
+    const claim = leader?.value
+    expect(claim).toBeTruthy()
+    if (!claim) return
+    expect(lstatSync(claim.path).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(readFileSync(claim.path, 'utf8'))).toMatchObject({
+      pid: process.pid,
+      operationId,
+      commit,
+      target,
+      schemaContract: 'work-stream-assignees-v1',
+    })
+    expect(readFileSync(claim.path, 'utf8')).not.toContain(managedUrl)
+    expect(existsSync(claim.recordPath)).toBe(false)
+    writeFileSync(join(root, 'apps/core/dist/migrate.js'), 'replaced working directory bundle')
+    expect(readFileSync(join(claim.stage, 'apps/core/dist/migrate.js'), 'utf8')).toContain(
+      '--schema-contract-build-info'
+    )
+  })
+
+  test('never claims a stage for an external database or after the exact checkout bytes have changed', async () => {
+    await stageManagedUpdate()
+    const input = { root, home, operationId }
+    let probes = 0
+    const refuse = async () => {
+      probes++
+      throw new Error('Expected setup-managed PostgreSQL')
+    }
+    await expect(recordManagedSourceActivation(input, refuse)).rejects.toThrow('Expected setup-managed PostgreSQL')
+    expect(existsSync(join(home, '.ficus/cli/schema-activation/ficus/operation.lock'))).toBe(false)
+    writeFileSync(join(root, 'apps/core/dist/index.js'), 'tampered')
+    await expect(recordManagedSourceActivation(input, refuse)).rejects.toThrow('does not match the receipt')
+    expect(probes).toBe(1)
   })
 })

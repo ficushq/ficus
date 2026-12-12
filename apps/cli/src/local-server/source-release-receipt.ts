@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, readFile, readdir, realpath, unlink } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { readRegistryStrict } from './state'
 import { LOCAL_SUPERVISORS, type LocalSupervisor } from './types'
 
@@ -136,40 +137,87 @@ async function carriesGuardedFloor(root: string) {
   throw new Error('Could not verify the source candidate schema floor')
 }
 
-async function releaseDigest(root: string, expectedCommit: string) {
-  assertCleanCheckout(root, expectedCommit)
+async function releaseFiles(root: string) {
   const core = join(root, 'apps/core')
   for (const directory of ['', 'apps', 'apps/core', 'apps/core/dist', 'apps/core/drizzle', 'apps/core/drizzle/meta']) {
     await assertOwnedPath(join(root, directory), 'directory', 0o022)
   }
   const migrations = (await readdir(join(core, 'drizzle'))).filter((name) => name.endsWith('.sql')).sort()
-  // Include the journal and actual SQL bytes; the journal list alone is not
-  // proof that the SQL and the API, worker and migration bundles were staged together.
-  const paths = [
+  // Include the actual packaged SQL, not just its journal names.
+  return [
     ...nativeBundles.map((file) => `dist/${file}`),
     'drizzle/meta/_journal.json',
     ...migrations.map((file) => `drizzle/${file}`),
   ]
+}
+
+async function readReleaseFile(path: string, forbiddenMode = 0o022) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = await file.stat()
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & forbiddenMode) !== 0) {
+      throw new Error(`The source release path is not a private owned file: ${path}`)
+    }
+    return await file.readFile()
+  } finally {
+    await file.close()
+  }
+}
+
+async function releaseDigest(root: string, paths: string[]) {
   const digest = createHash('sha256')
   for (const path of paths) {
-    const absolute = join(core, path)
-    await assertOwnedPath(absolute, 'file', 0o022)
-    digest
-      .update(path)
-      .update('\0')
-      .update(
-        createHash('sha256')
-          .update(await readFile(absolute))
-          .digest()
-      )
-      .update('\0')
+    const file = await readReleaseFile(join(root, 'apps/core', path))
+    digest.update(path).update('\0').update(createHash('sha256').update(file).digest()).update('\0')
   }
   return `sha256:${digest.digest('hex')}`
 }
 
+async function checkoutReleaseDigest(root: string, commit: string) {
+  assertCleanCheckout(root, commit)
+  return releaseDigest(root, await releaseFiles(root))
+}
+
+async function syncDirectory(path: string) {
+  const handle = await open(path, 'r')
+  try {
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+/** Copy and verify the exact migration and serving bundles within an already-claimed controller directory. */
+export async function stageVerifiedSourceRelease(receipt: SourceReleaseReceipt, stage: string) {
+  const paths = await releaseFiles(receipt.root)
+  await mkdir(stage, { mode: 0o700 })
+  const directories = new Set([stage])
+  for (const path of paths) {
+    const destination = join(stage, 'apps/core', path)
+    const parent = dirname(destination)
+    await mkdir(parent, { mode: 0o700, recursive: true })
+    for (let dir = parent; !directories.has(dir); dir = dirname(dir)) directories.add(dir)
+    const bytes = await readReleaseFile(join(receipt.root, 'apps/core', path))
+    const file = await open(destination, 'wx', 0o400)
+    try {
+      await file.writeFile(bytes)
+      await file.sync()
+    } finally {
+      await file.close()
+    }
+  }
+  if (
+    (await releaseDigest(stage, await releaseFiles(stage))) !== receipt.digest ||
+    !(await carriesGuardedFloor(stage))
+  ) {
+    throw new Error('The protected source stage does not match the verified build receipt')
+  }
+  // Do not reserve the database until the stage file names and contents are durable.
+  for (const directory of [...directories].sort((a, b) => b.length - a.length)) await syncDirectory(directory)
+}
+
 async function readReceipt(path: string) {
-  await assertOwnedPath(path, 'file', 0o077)
-  return JSON.parse(await readFile(path, 'utf8')) as Partial<SourceReleaseReceipt>
+  return JSON.parse((await readReleaseFile(path, 0o077)).toString('utf8')) as Partial<SourceReleaseReceipt>
 }
 
 /** This records the build selection; it never verifies DB control or authorizes startup or DDL. */
@@ -182,7 +230,7 @@ export async function stageSourceReleaseReceipt(root: string, home: string): Pro
   if (run.supervisor !== registration.supervisor) {
     throw new Error('The updater supervisor does not match the source registration')
   }
-  const digest = await releaseDigest(checkout, run.commit)
+  const digest = await checkoutReleaseDigest(checkout, run.commit)
   const receipt: SourceReleaseReceipt = {
     schemaVersion: 1,
     ...run,
@@ -215,12 +263,7 @@ export async function stageSourceReleaseReceipt(root: string, home: string): Pro
         throw new Error('This source update has a different build receipt', { cause: error })
       }
     }
-    const dir = await open(directory, 'r')
-    try {
-      await dir.sync()
-    } finally {
-      await dir.close()
-    }
+    await syncDirectory(directory)
   } finally {
     await unlink(temp).catch((error) => {
       if (!isMissing(error)) throw error
@@ -230,7 +273,11 @@ export async function stageSourceReleaseReceipt(root: string, home: string): Pro
 }
 
 /** Revalidate receipt bytes before a controller can independently decide whether to activate them. */
-export async function verifySourceReleaseReceipt(root: string, home: string, operationId: string) {
+export async function verifySourceReleaseReceipt(
+  root: string,
+  home: string,
+  operationId: string
+): Promise<SourceReleaseReceipt> {
   if (!operationPattern.test(operationId)) throw new Error('Invalid source update operation ID')
   const checkout = await realpath(root)
   const registration = await registryFor(checkout, home)
@@ -246,11 +293,20 @@ export async function verifySourceReleaseReceipt(root: string, home: string, ope
     record.schemaContract !== contract ||
     typeof record.commit !== 'string' ||
     !shaPattern.test(record.commit) ||
-    record.digest !== (await releaseDigest(checkout, record.commit)) ||
+    record.digest !== (await checkoutReleaseDigest(checkout, record.commit)) ||
     !(await carriesGuardedFloor(checkout))
   )
     throw new Error('The staged source release does not match the receipt')
-  return record
+  return {
+    schemaVersion: 1,
+    operationId,
+    root: checkout,
+    label: registration.label,
+    supervisor: registration.supervisor,
+    schemaContract: contract,
+    commit: record.commit,
+    digest: record.digest,
+  }
 }
 
 if (import.meta.main) {
