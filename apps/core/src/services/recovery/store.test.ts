@@ -64,18 +64,10 @@ async function store() {
   return module
 }
 
-test('a contracted database does not infer recovery scope from crew without a captured stream', async () => {
+test('recovery scope is captured, not inferred from legacy assignment or crew', async () => {
   const { recoveryScopeForAgent } = await store()
-  expect(await recoveryScopeForAgent(db, worker.id, null)).toBe(stream.id)
-  const rollback = new Error('Restore the legacy test schema')
-  await expect(
-    db.transaction(async (tx) => {
-      await tx.execute(sql`ALTER TABLE work_streams RENAME COLUMN assignee_agent_id TO fixture_archived_assignee`)
-      expect(await recoveryScopeForAgent(tx, worker.id, null)).toBeNull()
-      expect(await recoveryScopeForAgent(tx, worker.id, { workStreamId: stream.id })).toBe(stream.id)
-      throw rollback
-    })
-  ).rejects.toBe(rollback)
+  expect(await recoveryScopeForAgent(db, worker.id, null)).toBeNull()
+  expect(await recoveryScopeForAgent(db, worker.id, { workStreamId: stream.id })).toBe(stream.id)
 })
 
 test('durably counts real failures once, opens manager wait on third and automatically escalates after its one extra cycle', async () => {
@@ -2281,7 +2273,7 @@ test.each([
   ['wrong-step', 2],
 ] as const)('a %s execution failure cannot rebind to the current session', async (origin, attemptId) => {
   const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
-  const { executions, workStreamFlowRuns } = await import('../../db')
+  const { executions, workStreamFlowRuns, workflowBindings } = await import('../../db')
   const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
   const definition = createBlankWorkflow()
   const state = createWorkflowRun(definition)
@@ -2301,6 +2293,16 @@ test.each([
     createRequestHash: 'fixture',
     createdBy: 'test',
   })
+  if (origin === 'unscoped') {
+    const [snapshot] = await db.select().from(agentTypes).where(eq(agentTypes.id, prefix))
+    await db.insert(workflowBindings).values({
+      workStreamId: stream.id,
+      agentId: worker.id,
+      participantId: 'executor',
+      bindingKey: 'fixture',
+      agentSnapshot: snapshot!,
+    })
+  }
   await db
     .update(executions)
     .set({

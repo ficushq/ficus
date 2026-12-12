@@ -31,6 +31,7 @@ import {
   workStreamWaits,
   workStreamFlowRuns,
   workflowContinuations,
+  workflowBindings,
 } from '../../db'
 import { successorRecoveryState, failedRecovery, continueRecovery, recoverySummary } from './policy'
 import { openWait, type DbHandle } from '../work-streams/waits'
@@ -103,7 +104,26 @@ async function trustedOrigin(tx: DbHandle, origin: RecoveryOrigin, lock = true) 
   const [execution] = await tx.select().from(executions).where(eq(executions.id, origin.executionId))
   if (!execution || execution.agentId !== origin.agentId)
     throw new Error('Recovery execution does not belong to this agent')
-  const workStreamId = await recoveryScopeForAgent(tx, origin.agentId, execution.flowContext)
+  const capturedStreamId = await recoveryScopeForAgent(tx, origin.agentId, execution.flowContext)
+  // An exclusive workflow session with missing execution attribution is not a
+  // standalone retry. The binding identifies a diagnostic owner only; it can
+  // never populate the attempt, spend its budget, or authorize Continue.
+  const [diagnosticBinding] = !capturedStreamId
+    ? await tx
+        .select({ workStreamId: workflowBindings.workStreamId })
+        .from(workflowBindings)
+        .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workflowBindings.workStreamId))
+        .innerJoin(workStreams, eq(workStreams.id, workflowBindings.workStreamId))
+        .where(
+          and(
+            eq(workflowBindings.agentId, origin.agentId),
+            eq(workStreamFlowRuns.activated, true),
+            sql`${workStreams.status} IN ('active', 'queued')`,
+            sql`${workStreamFlowRuns.state}->>'status' IN ('running', 'paused', 'completion-ready')`
+          )
+        )
+    : []
+  const workStreamId = capturedStreamId ?? diagnosticBinding?.workStreamId ?? null
   const flowAttemptId = execution.flowContext?.attemptId ?? null
   if (lock) {
     if (workStreamId) await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId)).for('update')
@@ -127,7 +147,7 @@ async function trustedOrigin(tx: DbHandle, origin: RecoveryOrigin, lock = true) 
     participant,
     active,
     deliveryVersion: context?.deliveryVersion,
-    hasFlow: run?.activated === true,
+    hasFlow: !!diagnosticBinding || run?.activated === true,
     current:
       flowAttemptId != null &&
       (context?.deliveryVersion === undefined
@@ -438,13 +458,9 @@ export function recoveryWaitSnapshot(record: RecoveryRecord): StructuredManualWa
 async function recoveryAttemptIsCurrent(tx: DbHandle, record: RecoveryRecord): Promise<boolean> {
   if (record.state.legacyImportUnbound) return false
   if (!record.workStreamId) return record.flowAttemptId == null
-  if (record.flowAttemptId == null) {
-    const [run] = await tx
-      .select({ activated: workStreamFlowRuns.activated })
-      .from(workStreamFlowRuns)
-      .where(eq(workStreamFlowRuns.workStreamId, record.workStreamId))
-    return !run?.activated
-  }
+  // A stream diagnostic without a captured attempt cannot acquire one later,
+  // even if that flow is removed or superseded before the owner decides.
+  if (record.flowAttemptId == null) return false
   const routing = await currentRoutingFor(record.workStreamId, tx)
   const [execution] = record.executionId
     ? await tx
