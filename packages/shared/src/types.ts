@@ -1775,7 +1775,38 @@ export interface WorktreeCleanupSummary {
   operationId: string | null
 }
 
+/** Current workflow facts, not historical crew membership or permission to act. */
+export interface WorkStreamRouting {
+  version: number
+  /** Open whole-stream holds. Scoped holds appear on the corresponding attempt. */
+  waitIds: string[]
+  attempts: WorkStreamAttemptRouting[]
+  delivery: WorkStreamDeliveryRouting | null
+}
+
+export type WorkStreamRoutingState = 'actionable' | 'waiting' | 'queued' | 'paused' | 'unbound'
+
+export interface WorkStreamAttemptRouting {
+  attemptId: number
+  stepId: string
+  actor: 'agent' | 'human' | 'system'
+  agentId: string | null
+  state: WorkStreamRoutingState
+  waitIds: string[]
+}
+
+export interface WorkStreamDeliveryRouting {
+  attemptId: number
+  stepId: string
+  agentId: string
+  version: number
+  state: Exclude<WorkStreamRoutingState, 'unbound'> | 'external'
+  waitIds: string[]
+}
+
 export interface WorkStream {
+  /** Absent on older servers. Null means there is no activated workflow. */
+  routing?: WorkStreamRouting | null
   delivery?: import('./status-presentation').WorkStreamDeliveryPresentation
   /** Durable platform cleanup state, when an intent exists. */
   worktreeCleanup?: WorktreeCleanupSummary | null

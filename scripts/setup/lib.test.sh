@@ -4903,6 +4903,9 @@ PYEOF
     local tree
     tree=$(art_tree "$1" "$2")
     mkdir -p "${tree}/apps/core/dist" "${tree}/apps/cli/dist" "${tree}/config" "${1}/dist"
+    mkdir -p "${tree}/apps/core/drizzle/meta"
+    printf 'SELECT 1;\n' >"${tree}/apps/core/drizzle/ordinary.sql"
+    printf '%s\n' '{"entries":[{"tag":"ordinary"}]}' >"${tree}/apps/core/drizzle/meta/_journal.json"
     cat >"${tree}/apps/core/dist/migrate.js" <<'JSEOF'
 const fs = require('node:fs')
 fs.writeFileSync(
@@ -4982,6 +4985,7 @@ PYREPACK
       # Fail exactly once: the rollback restart that follows must succeed, so
       # the test can tell "rolled back and recovered" from "died twice".
       rm -f "${ART_TMP}/restart-fails"
+      if [[ -n ${ART_REMOVE_ON_FAILED_HEALTH:-} ]]; then rm -- "${ART_REMOVE_ON_FAILED_HEALTH}"; fi
       die 'fake restart_core_services: core API failed to start'
     fi
   }
@@ -5168,6 +5172,79 @@ PYREPACK
     "$(readlink "${ART_DEST}/previous")" "${ART_RELEASE_A}"
   expect_eq 'artifact_activate: the rollback restarts the services again' \
     "$(grep -c '^restart 3000$' "${ART_CALLS}" || true)" '2'
+
+  # --- a migrated contraction keeps the candidate selected ---
+  # Use the complete shipping journal and SQL, including older hyphenated tags.
+  ART_SOURCE_DRIZZLE="${SCRIPT_DIR}/../../apps/core/drizzle"
+  ART_CONTRACT_SQL=0296_sweet_fantastic_four.sql
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/c-unmarked"
+  cp -R "${ART_SOURCE_DRIZZLE}" "${ART_RELEASE_C}/apps/core/drizzle"
+  epr_hook() { echo hook >>"${ART_CALLS}"; }
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/forward-error") || ART_RC=$?
+  expect_eq 'artifact_activate: failed post-contract startup stays failed and reports no rollback' \
+    "${ART_RC}:${ART_ACT_OUT}" '1:FICUS_RELEASE_ROLLED_BACK=0'
+  expect_eq 'artifact_activate: leaves the migrated candidate selected' "$(readlink "${ART_DEST}/current")" "${ART_RELEASE_C}"
+  expect_eq 'artifact_activate: does not invoke the rollback hook or restart again' \
+    "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
+  expect_match 'artifact_activate: failed post-contract startup explains compatible forward recovery' \
+    "$(cat "${ART_TMP}/forward-error")" 'roll forward with compatible Core'
+  # A single missing registered step is unknown, not evidence of no contraction.
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ART_REMOVE_ON_FAILED_HEALTH="${ART_RELEASE_C}/apps/core/drizzle/${ART_CONTRACT_SQL}" \
+    ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/missing-error") || ART_RC=$?
+  expect_eq 'artifact_activate: missing one registered candidate SQL does not authorize rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  expect_eq 'artifact_activate: missing registered bytes never restart the previous release' \
+    "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
+  cp "${ART_SOURCE_DRIZZLE}/${ART_CONTRACT_SQL}" "${ART_RELEASE_C}/apps/core/drizzle/"
+  # The exact shipped floor in both verified trees permits normal rollback.
+  mv "${ART_RELEASE_B}/apps/core/drizzle" "${ART_TMP}/b-unmarked"
+  cp -R "${ART_SOURCE_DRIZZLE}" "${ART_RELEASE_B}/apps/core/drizzle"
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/compatible-error") || ART_RC=$?
+  expect_eq 'artifact_activate: compatible marked rollback restores current and previous' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current"):$(readlink "${ART_DEST}/previous")" "1:FICUS_RELEASE_ROLLED_BACK=1:${ART_RELEASE_B}:${ART_RELEASE_A}"
+  expect_match 'artifact_activate: compatible marked rollback runs the normal hook and restart' \
+    "$(tr '\n' '|' <"${ART_CALLS}")" 'restart 3000\|hook\|restart 3000\|'
+  # Matching journals do not authorize rollback if any registered SQL differs.
+  printf '\n-- changed previous migration bytes\n' >>"${ART_RELEASE_B}/apps/core/drizzle/0241_bun-runtime-failure.sql"
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/different-error") || ART_RC=$?
+  expect_eq 'artifact_activate: marked journals with different SQL do not authorize rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  mv "${ART_RELEASE_B}/apps/core/drizzle" "${ART_TMP}/b-marked"
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/c-marked"
+  mv "${ART_TMP}/b-unmarked" "${ART_RELEASE_B}/apps/core/drizzle"
+  mv "${ART_TMP}/c-unmarked" "${ART_RELEASE_C}/apps/core/drizzle"
+  unset -f epr_hook
+  # Missing migration bytes cannot prove that restarting the old release is safe.
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/unknown-sql"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/unknown-error") || ART_RC=$?
+  expect_eq 'artifact_activate: unknown contraction status reports failure without rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  expect_match 'artifact_activate: unknown contraction status is named' "$(cat "${ART_TMP}/unknown-error")" \
+    'could not verify the migration floor'
+  mv "${ART_TMP}/unknown-sql" "${ART_RELEASE_C}/apps/core/drizzle"
+
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
 
   # --- re-activating the release that is already current ---
   # Regression: activate set previous=cur_before unconditionally, so a re-run

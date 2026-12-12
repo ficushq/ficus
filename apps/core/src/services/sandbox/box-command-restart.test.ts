@@ -51,7 +51,7 @@ test('box-only graceful restart preserves genuine tool recovery and leaves anoth
   const [execution] = await db.insert(executions).values({ agentId: agent!.id, status: 'running' }).returning()
   const [stream] = await db
     .insert(workStreams)
-    .values({ squadId: squad!.id, title: typeId, status: 'active', assigneeAgentId: agent!.id })
+    .values({ squadId: squad!.id, title: typeId, status: 'active', agentIds: [agent!.id] })
     .returning()
   // Real executor process, HTTP, streaming client, SDK Bash, recovery wrapper,
   // cancellation and on-disk registry. No production worker/box is restarted.

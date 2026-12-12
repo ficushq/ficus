@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { workStreamTitle } from '@ficus/shared'
 import { WorkStreamStatusBadges } from '../WorkStreamStatusBadges'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -20,7 +21,7 @@ function agentIdMatches(agentId: string, candidateId: string | null | undefined)
 }
 
 function isAgentAttachedToWorkStream(workStream: WorkStream, agentId: string): boolean {
-  if (agentIdMatches(agentId, workStream.assigneeAgentId)) return true
+  if (workStreamCurrentAgentIds(workStream).some((id) => agentIdMatches(agentId, id))) return true
   if (agentIdMatches(agentId, workStream.ownerAgentId)) return true
   if (agentIdMatches(agentId, workStream.creatorAgentId)) return true
   return !!workStream.agentIds?.some((allowedId) => agentIdMatches(agentId, allowedId))
@@ -152,7 +153,7 @@ export function AgentWorkStreamsPanel({ agent, squadId }: Props) {
       <div className="space-y-2">
         {sortedWorkStreams.map((ws) => {
           const pullRequests = workStreamPullRequests(ws.metadata ?? {})
-          const isAssigned = ws.assigneeAgentId === agent.id
+          const isAssigned = workStreamCurrentAgentIds(ws).some((id) => agentIdMatches(agent.id, id))
           const isOwner = ws.ownerAgentId === agent.id
           const isCreator = agentIdMatches(agent.id, ws.creatorAgentId)
 
@@ -168,7 +169,7 @@ export function AgentWorkStreamsPanel({ agent, squadId }: Props) {
                     <WorkStreamStatusBadges workStream={ws} />
                     {isAssigned && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-accent/20 text-accent-light shrink-0">
-                        Assigned
+                        {ws.routing === undefined ? 'Assigned' : 'Current'}
                       </span>
                     )}
                     {isOwner && (

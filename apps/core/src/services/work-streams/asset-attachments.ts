@@ -16,6 +16,8 @@
  * Retention and source deletion share one lock per source, `hashtext(sourceId)`, the same advisory
  * lock Image.deleteMany and AgentFileAttachment take, so a reference and a deletion never race.
  */
+import { isBoundWorkStreamWorker } from './worker-authority'
+import type { DbHandle } from './waits'
 import { createHash } from 'node:crypto'
 import { readFile, unlink } from 'node:fs/promises'
 import { and, asc, count, eq, inArray, isNotNull, isNull, lte, or, sql, notExists } from 'drizzle-orm'
@@ -154,15 +156,12 @@ export async function canReadStreamAssets(identity: Identity, stream: Pick<Strea
  */
 export async function canWriteStreamInputs(
   identity: Identity,
-  stream: Pick<StreamRow, 'squadId' | 'assigneeAgentId' | 'ownerAgentId' | 'agentIds'>
+  stream: Pick<StreamRow, 'id' | 'squadId' | 'ownerAgentId' | 'agentIds'>,
+  store: DbHandle = db
 ): Promise<boolean> {
   if (await hasPermission(identity, 'workstreams:update', stream.squadId)) return true
   if (identity.type !== 'agent' || !(await hasPermission(identity, 'workstreams:respond', stream.squadId))) return false
-  return (
-    stream.assigneeAgentId === identity.agentId ||
-    stream.ownerAgentId === identity.agentId ||
-    (stream.agentIds ?? []).includes(identity.agentId)
-  )
+  return isBoundWorkStreamWorker(stream, identity.agentId, store)
 }
 
 interface ResolvedSource {
@@ -469,6 +468,7 @@ export async function attachStreamAsset(input: {
     await tx.select({ id: squads.id }).from(squads).where(eq(squads.id, stream.squadId)).for('update')
     const [locked] = await tx.select().from(workStreams).where(eq(workStreams.id, stream.id)).for('update')
     if (!locked) throw new AssetAttachmentError('Work stream not found', 404)
+    if (!(await canWriteStreamInputs(input.identity, locked, tx))) throw new AssetAttachmentError('Forbidden', 403)
     assertInputsCanChange(locked)
     return insertShare(
       tx,
@@ -721,6 +721,8 @@ export async function removeStreamAsset(input: {
         .where(eq(workStreamFlowRuns.workStreamId, stream.id))
         .for('update')
       assertCanAttach(locked, run, share.attemptId, input.identity)
+    } else if (!(await canWriteStreamInputs(input.identity, locked, tx))) {
+      throw new AssetAttachmentError('Forbidden', 403)
     }
     const [row] = await tx
       .update(workStreamAssetAttachments)
@@ -778,6 +780,8 @@ export async function updateStreamAssetLabel(input: {
         .where(eq(workStreamFlowRuns.workStreamId, stream.id))
         .for('update')
       assertCanAttach(locked, run, share.attemptId, input.identity)
+    } else if (!(await canWriteStreamInputs(input.identity, locked, tx))) {
+      throw new AssetAttachmentError('Forbidden', 403)
     }
     const [row] = await tx
       .update(workStreamAssetAttachments)

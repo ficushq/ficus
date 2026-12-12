@@ -34,7 +34,7 @@ describe('trusted work stream execution provenance', () => {
       .values({
         squadId,
         title: 'Origin',
-        assigneeAgentId: associated ? agentId : null,
+
         agentIds: associated ? [agentId] : [],
       })
       .returning()
@@ -117,6 +117,7 @@ describe('trusted work stream execution provenance', () => {
 
   test('pins follow-up questions to the server-owned workflow execution context', async () => {
     const workStreamId = await createWorkStream()
+    const unrelatedStreamId = await createWorkStream()
     await db
       .update(executions)
       .set({ flowContext: { workStreamId, attemptId: 2, stepId: 'review' } })
@@ -128,14 +129,16 @@ describe('trusted work stream execution provenance', () => {
         role: 'human',
         content: 'Please clarify the answer',
         pending: false,
-        metadata: { source: 'user_chat', executionId },
+        metadata: { source: 'work-stream-continuation', executionId, workStreamId: unrelatedStreamId },
       })
       .returning()
     expect(await listTrustedWorkStreamOriginsForExecution(db, { agentId, executionId })).toEqual([
       { workStreamId, messageIds: [message!.id] },
     ])
     await db.update(executions).set({ flowContext: null }).where(eq(executions.id, executionId))
-    expect(await listTrustedWorkStreamOriginsForExecution(db, { agentId, executionId })).toEqual([])
+    expect(await listTrustedWorkStreamOriginsForExecution(db, { agentId, executionId })).toEqual([
+      { workStreamId: unrelatedStreamId, messageIds: [message!.id] },
+    ])
   })
 
   test('classifies continuation executions set-wise without treating assignments as watchdogs', async () => {

@@ -78,53 +78,36 @@ describe('squad-event-handlers', () => {
     })
   })
 
-  describe('assignment notifications', () => {
-    it('includes other bound agents in initial assignment messages', async () => {
-      const stream = await storedLegacyWorkStream({
-        squadId,
-        title: `${testPrefix} Assignment context`,
-        agentIds: [workerId, reviewerId],
-      })
-      await stream.update({ assigneeAgentId: workerId, handoffMessage: 'Please implement and hand off to reviewer.' })
-
-      const messages = await InboxMessage.listUnread('agent', workerId)
-      const assignment = messages.find((m) => m.subject?.includes('Work stream handed off to you'))
-      expect(assignment).toBeDefined()
-      expect(assignment!.content).toContain('Other agents assigned to this work stream:')
-      expect(assignment!.content).toContain(`- Test Agent Type: Review Owl [${reviewerId}]`)
-      expect(assignment!.content).not.toContain(workerId)
-      expect(assignment!.content).not.toContain('ficus workstream handoff')
-    })
-
-    it('includes other bound agents in handoff messages after reassignment', async () => {
-      const ws = await storedLegacyWorkStream({
-        squadId,
-        title: `${testPrefix} Handoff context`,
-        assigneeAgentId: workerId,
-        agentIds: [workerId, reviewerId],
-      })
-      await waitForEventHandlers()
-      await db.delete(inbox).where(eq(inbox.recipientId, reviewerId))
-
-      await ws.update({ assigneeAgentId: reviewerId, handoffMessage: 'Implementation complete.' })
-      await waitForEventHandlers()
-
-      const messages = await InboxMessage.listUnread('agent', reviewerId)
-      const handoff = messages.find((m) => m.subject?.includes('Work stream handed off to you'))
-      expect(handoff).toBeDefined()
-      expect(handoff!.content).toContain('Other agents assigned to this work stream:')
-      expect(handoff!.content).toContain(`- Test Agent Type: Worker Bee [${workerId}]`)
-      expect(handoff!.content).not.toContain(reviewerId)
-      expect(handoff!.content).not.toContain('ficus workstream handoff')
-    })
+  describe('retired assignment notifications', () => {
+    it.each([false, true])(
+      'a rejected assignment write leaves crew, handoff, and inbox unchanged (previous assignment: %s)',
+      async (hadAssignment) => {
+        const stream = await storedLegacyWorkStream({
+          squadId,
+          title: `${testPrefix} Assignment context`,
+          assigneeAgentId: hadAssignment ? workerId : undefined,
+          agentIds: [workerId, reviewerId],
+          handoffMessage: 'Original brief',
+        })
+        await expect(stream.update({ assigneeAgentId: reviewerId, handoffMessage: 'Do not apply' })).rejects.toThrow(
+          'read-only'
+        )
+        const current = await stream.reload()
+        expect(current.handoffMessage).toBe('Original brief')
+        expect(current.agentIds).toEqual([workerId, reviewerId])
+        const messages = await InboxMessage.listUnread('agent', reviewerId)
+        expect(messages.some((message) => message.metadata?.event === 'assigned')).toBe(false)
+      }
+    )
   })
 
   describe('review rejection notifications', () => {
-    it('notifies assignee when review is rejected', async () => {
+    it('notifies the stable owner when a legacy review is rejected', async () => {
       const ws = await storedLegacyWorkStream({
         squadId,
         title: `${testPrefix} Review reject`,
-        assigneeAgentId: workerId,
+        ownerAgentId: workerId,
+        assigneeAgentId: reviewerId,
       })
       await ws.handoffForReview({ message: 'Review this' })
 
@@ -138,7 +121,7 @@ describe('squad-event-handlers', () => {
       await waitForEventHandlers()
 
       const messages = await InboxMessage.listUnread('agent', workerId)
-      const rejection = messages.find((m) => m.subject?.includes('Review feedback'))
+      const rejection = messages.find((m) => m.metadata?.event === 'reviewed')
       expect(rejection).toBeDefined()
       expect(rejection!.content).toContain('Needs more tests')
       expect(rejection!.content).toContain(ws.title)
@@ -170,7 +153,7 @@ describe('squad-event-handlers', () => {
       expect(history[0].resolutionNote).toBe('Not ready')
     })
 
-    it('notifies assignee on review approval', async () => {
+    it('records legacy review approval and terminalizes the stream', async () => {
       const ws = await storedLegacyWorkStream({
         squadId,
         title: `${testPrefix} Review approve`,
@@ -194,11 +177,12 @@ describe('squad-event-handlers', () => {
       expect(approvedHistory[0].resolution).toBe('approved')
     })
 
-    it('notifies assignee when blocked work stream is unblocked', async () => {
+    it('notifies the stable owner when a legacy stream is unblocked', async () => {
       const ws = await storedLegacyWorkStream({
         squadId,
         title: `${testPrefix} Blocked response`,
-        assigneeAgentId: workerId,
+        ownerAgentId: workerId,
+        assigneeAgentId: reviewerId,
       })
       await ws.block({ message: 'Which approach?' })
 
@@ -211,7 +195,7 @@ describe('squad-event-handlers', () => {
       await waitForEventHandlers()
 
       const workerMessages = await InboxMessage.listUnread('agent', workerId)
-      const unblocked = workerMessages.find((m) => m.subject?.includes('Work stream unblocked'))
+      const unblocked = workerMessages.find((m) => m.metadata?.event === 'unblocked')
       expect(unblocked).toBeDefined()
       expect(unblocked!.content).toContain('Use approach A')
       expect(unblocked!.content).toContain(ws.title)

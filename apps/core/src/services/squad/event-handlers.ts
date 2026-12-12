@@ -5,7 +5,6 @@ import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { WorkStream } from '../../entities/WorkStream'
 import {
-  notifyWorkStreamAssigned,
   notifyWorkStreamBlocked,
   notifyWorkStreamCanceled,
   notifyWorkStreamDone,
@@ -100,11 +99,6 @@ export function initSquadEventHandlers(): void {
   eventEmitter.on('workStream.canceled', async ({ workStreamId, agentIds, actorAgentId }) => {
     const workStream = await WorkStream.find(workStreamId)
     if (workStream) await notifyWorkStreamCanceled(workStream, agentIds ?? [], actorAgentId)
-  })
-
-  eventEmitter.on('workStream.assigned', async ({ workStreamId, agentId, actorAgentId }) => {
-    const workStream = await WorkStream.find(workStreamId)
-    if (workStream) await notifyWorkStreamAssigned(workStream, agentId, actorAgentId)
   })
 
   eventEmitter.on(

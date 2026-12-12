@@ -2,8 +2,8 @@ import { sql, type SQL } from 'drizzle-orm'
 import { schedules } from '../../db/schema'
 
 /**
- * Schedules that name an agent directly: agent-scoped, or an action whose
- * target, assignee or agent list holds it. `agentId` is a text-valued SQL
+ * Schedules that name an agent directly: agent-scoped, or an inbox action
+ * addressed to that agent. `agentId` is a text-valued SQL
  * expression — a bound id (sql`${id}`) or a correlated column (sql`${agents.id}::text`).
  *
  * Shared by target discovery (Schedule.listTargetingAgent), dormancy
@@ -14,8 +14,6 @@ import { schedules } from '../../db/schema'
 export function scheduleNamesAgent(agentId: SQL): SQL {
   return sql`(
     (${schedules.scopeType} = 'agent' AND ${schedules.scopeId} = (${agentId})::uuid)
-    OR ${schedules.action}->'target'->>'agentId' = (${agentId})::text
-    OR ${schedules.action}->>'assigneeAgentId' = (${agentId})::text
-    OR ${schedules.action}->'agentIds' @> jsonb_build_array((${agentId})::text)
+    OR (${schedules.action}->>'type' = 'inbox_message' AND ${schedules.action}->'target'->>'agentId' = (${agentId})::text)
   )`
 }

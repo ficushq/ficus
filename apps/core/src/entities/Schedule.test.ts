@@ -1615,7 +1615,7 @@ describe('Schedule trigger', () => {
       title: `${testPrefix}-stored-orphan`,
       metadata: { scheduleId: schedule.id },
     })
-    await db.update(workStreams).set({ status: 'active', assigneeAgentId: null }).where(eq(workStreams.id, orphan.id))
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, orphan.id))
     await db
       .update(schedules)
       .set({ nextTriggerAt: new Date(Date.now() - 60_000) })
@@ -1626,7 +1626,7 @@ describe('Schedule trigger', () => {
     expect(orphan.status).toBe('active')
     const orphanWaits = await orphan.getOpenWaits()
     const reviewWait = orphanWaits.find((w) => w.type === 'review')
-    expect(reviewWait?.message).toContain('no assignee or active execution')
+    expect(reviewWait?.message).toContain('no workflow or active execution')
     expect(orphan.metadata.scheduleRecovery).toMatchObject({ reason: 'unassigned-in-progress' })
     const reloaded = await Schedule.mustFind(schedule.id)
     expect(reloaded.triggerCount).toBe(0)
@@ -1677,7 +1677,7 @@ describe('Schedule trigger', () => {
     expect(tagged[0].completionMode).toBe('review-approval')
     expect(tagged[0].description).toContain('Do scheduled work')
     expect((await getFlow(tagged[0].id))?.state.definition.completion.mode).toBe('review-approval')
-    const assignedAgent = await Agent.mustFind(tagged[0].assigneeAgentId!)
+    const assignedAgent = await Agent.mustFind((await tagged[0].toWireJson()).assigneeAgentId!)
     expect((await assignedAgent.getActiveExecution())?.message).toContain('Do scheduled work')
 
     await db
@@ -2039,7 +2039,7 @@ describe('Schedule webhook', () => {
       expect(ws.description).toContain('Webhook Context')
       expect(ws.description).toContain('deploy')
       expect((await getFlow(ws.id))?.state.definition.completion.mode).toBe('direct-merge')
-      const agent = await Agent.mustFind(ws.assigneeAgentId!)
+      const agent = await Agent.mustFind((await ws.toWireJson()).assigneeAgentId!)
       expect((await agent.getActiveExecution())?.message).toContain('Inspect the event')
     })
 

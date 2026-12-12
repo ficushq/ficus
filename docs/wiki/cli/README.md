@@ -263,7 +263,7 @@ ficus ws unblock <id> -m "<note>"        # Resolve the input request
 ficus ws request-review <id> -m "<msg>"  # Open the review wait (--no-complete = checkpoint gate)
 ficus ws approve <id> [-m "<note>"]      # Approve review (completes the stream by default)
 ficus ws send-back <id> --note "<msg>"   # Send review back with feedback
-ficus ws handoff <id> --to <agent>       # Reassign to another agent
+ficus ws advance <id> --content <json>  # Advance or revise a workflow
 ficus ws done <id>            # Mark as complete (rejected while waits are open)
 ficus ws reopen <id>          # Reopen a done/canceled stream
 ```

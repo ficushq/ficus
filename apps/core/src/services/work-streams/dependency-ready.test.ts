@@ -11,6 +11,7 @@ import { db } from '../../db'
 import {
   agentTypes,
   agents,
+  chatSendReceipts,
   executions,
   inbox,
   squads,
@@ -84,6 +85,7 @@ describe('ready dependencies', () => {
     await db.delete(workStreams).where(eq(workStreams.squadId, squad.id))
     if (agentIds.length > 0) {
       await db.delete(inbox).where(inArray(inbox.recipientId, agentIds))
+      await db.delete(chatSendReceipts).where(inArray(chatSendReceipts.agentId, agentIds))
       await db.delete(executions).where(inArray(executions.agentId, agentIds))
       await db.update(squads).set({ managerAgentId: null }).where(eq(squads.id, squad.id))
       await db.delete(agents).where(inArray(agents.id, agentIds))
@@ -92,8 +94,14 @@ describe('ready dependencies', () => {
     await db.delete(agentTypes).where(like(agentTypes.id, `${prefix}%`))
   })
 
-  const createStream = (title: string, overrides: Partial<Parameters<typeof WorkStream.create>[0]> = {}) =>
-    storedLegacyWorkStream({ squadId: squad.id, title: `${prefix} ${title}`, ...overrides })
+  const createStream = async (
+    title: string,
+    { assigneeAgentId: agentId, ...overrides }: Partial<Parameters<typeof WorkStream.create>[0]> = {}
+  ) => {
+    const stream = await storedLegacyWorkStream({ squadId: squad.id, title: `${prefix} ${title}`, ...overrides })
+    if (agentId) await setFlow(stream, 'running', { agentId })
+    return stream
+  }
   const reload = (stream: { id: string }) => WorkStream.mustFind(stream.id)
   const statusOf = async (stream: { id: string }) => (await reload(stream)).status
   const ready = (stream: { id: string }) => ({ id: stream.id, condition: 'ready' as const })
@@ -102,23 +110,27 @@ describe('ready dependencies', () => {
   async function setFlow(
     stream: { id: string },
     status: 'running' | 'completion-ready',
-    options: { pullRequest?: number; mode?: WorkflowDefinition['completion']['mode'] } = {}
+    options: { pullRequest?: number; mode?: WorkflowDefinition['completion']['mode']; agentId?: string } = {}
   ) {
     const definition = createBlankWorkflow()
     definition.completion.mode = options.mode ?? 'reviewed-merge'
     const state = { ...createWorkflowRun(definition), status }
+    if (status === 'completion-ready') state.attempts[0]!.status = 'completed'
+    const attemptAgents: Record<string, string> = options.agentId ? { '1': options.agentId } : {}
+    if (options.agentId) state.attempts[0]!.legacyAssignment = { disposition: 'accepted', inboxId: crypto.randomUUID() }
     await db
       .insert(workStreamFlowRuns)
       .values({
         workStreamId: stream.id,
         activated: true,
         state,
+        attemptAgents,
         source: resolveWorkflow({ kind: 'inline', definition }),
         createRequestId: crypto.randomUUID(),
         createRequestHash: 'test',
         createdBy: 'test',
       })
-      .onConflictDoUpdate({ target: workStreamFlowRuns.workStreamId, set: { state } })
+      .onConflictDoUpdate({ target: workStreamFlowRuns.workStreamId, set: { state, attemptAgents } })
     if (options.pullRequest !== undefined) {
       const current = await reload(stream)
       await db
@@ -152,7 +164,7 @@ describe('ready dependencies', () => {
     })
   const notices = (stream: { id: string }, event: string) =>
     db
-      .select({ recipientId: inbox.recipientId, content: inbox.content, deliveryMode: inbox.deliveryMode })
+      .select()
       .from(inbox)
       .where(and(sql`${inbox.metadata}->>'workStreamId' = ${stream.id}`, sql`${inbox.metadata}->>'event' = ${event}`))
 
@@ -360,6 +372,25 @@ describe('ready dependencies', () => {
       const sent = await notices(dependent, 'dependency_canceled_after_unlock')
       expect(sent.map((notice) => notice.recipientId).sort()).toEqual([assigneeId, ownerId].sort())
       expect(sent.find((notice) => notice.recipientId === assigneeId)!.deliveryMode).toBe('steer')
+      const actorNotice = sent.find((notice) => notice.recipientId === assigneeId)!
+      expect(actorNotice.metadata).toMatchObject({
+        source: 'work-stream-stack',
+        attemptId: 1,
+        stepId: createBlankWorkflow().entry,
+      })
+      const { legacyAssignmentInboxScope } = await import('../workflows/legacy-assignment-receipt')
+      expect(await legacyAssignmentInboxScope(db, actorNotice, assigneeId)).toMatchObject({
+        kind: 'borrowed',
+        context: { workStreamId: dependent.id, attemptId: 1, borrowedLegacyAssignment: true },
+      })
+      // A stale step cannot turn that notification into an unrelated wake.
+      expect(
+        await legacyAssignmentInboxScope(
+          db,
+          { ...actorNotice, metadata: { ...actorNotice.metadata, stepId: 'wrong-step' } },
+          assigneeId
+        )
+      ).toEqual({ kind: 'held' })
       expect(sent[0]!.content).toContain('Nothing was paused or blocked')
     })
 
@@ -835,7 +866,7 @@ describe('ready dependencies', () => {
       })
     })
 
-    it('a merge with nobody to tell stays owed until the stream has an assignee', async () => {
+    it('a merge with nobody to tell stays owed until the stream has a current actor', async () => {
       const dependency = await createStream('dependency')
       const dependent = await createStream('dependent', { dependsOn: [ready(dependency)] })
       await makeReady(dependency)
@@ -846,7 +877,7 @@ describe('ready dependencies', () => {
       await deliverStackNoticesForDependency(dependency.id)
       expect(await notices(dependent, 'dependency_merged')).toEqual([])
 
-      await db.update(workStreams).set({ assigneeAgentId: assigneeId }).where(eq(workStreams.id, dependent.id))
+      await setFlow(dependent, 'running', { agentId: assigneeId })
       await reconcileStackedStreams()
       await reconcileStackedStreams()
       expect((await notices(dependent, 'dependency_merged')).map((notice) => notice.recipientId)).toEqual([assigneeId])

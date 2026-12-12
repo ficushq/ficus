@@ -1,3 +1,4 @@
+import { Schedule } from '../../entities/Schedule'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { db } from '../../db'
 import { agents, scheduleHealthEvents, scheduleHealthNotifications, schedules, squads } from '../../db/schema'
@@ -275,11 +276,6 @@ describe('schedule target reconciliation', () => {
           content: 'x',
         },
       },
-      {
-        scopeType: 'squad' as const,
-        scopeId: squadId,
-        action: { type: 'create_work_stream' as const, title: 'x', agentIds: [target.id], assigneeAgentId: target.id },
-      },
     ]
     const created = []
     for (const [index, value] of values.entries()) {
@@ -293,6 +289,19 @@ describe('schedule target reconciliation', () => {
       .update(agents)
       .set({ status: 'terminated', terminatedAt: new Date(Date.now() + 1_000) })
       .where(eq(agents.id, target.id))
+    const [retired] = await db
+      .insert(schedules)
+      .values({
+        scopeType: 'squad',
+        scopeId: squadId,
+        name: 'retained migration evidence',
+        enabled: false,
+        webhookEnabled: false,
+        schedule: { interval: '1h' },
+        action: { type: 'create_work_stream', title: 'Legacy', agentIds: [target.id], assigneeAgentId: target.id },
+      })
+      .returning()
+    expect((await Schedule.listTargetingAgent(target.id)).map(({ id }) => id)).not.toContain(retired!.id)
     const terminated = await Agent.mustFind(target.id)
     await reconcileSchedulesForTerminatedAgent(terminated)
     await reconcileSchedulesForTerminatedAgent(terminated)

@@ -15,7 +15,7 @@ export { collectWorkStreamAgentIds } from '../work-streams/agent-ids'
 export const NON_TERMINAL_WORK_STREAM_STATUSES: WorkStreamStatus[] = WORK_STREAM_ADMITTED_STATUSES
 
 export type AgentActivity = Pick<Agent, 'id' | 'lastMessageAt' | 'status'>
-type StreamMembership = { assigneeAgentId: string | null; agentIds: string[] | null }
+type StreamMembership = { agentIds: string[] | null }
 type LoadAgent = (id: string) => Promise<AgentActivity | null>
 /** Set-based membership loader; missing ids are simply absent from the result. */
 export type LoadAgents = (ids: string[]) => Promise<AgentActivity[]>
@@ -53,8 +53,8 @@ export async function anyAgentRecentlyActive(
 }
 
 /**
- * True if any non-terminal work stream the agent participates in (as assignee or
- * member) has a member that has been active at or after `cutoff`. This is the
+ * True if any non-terminal work stream in the agent’s crew has a member active
+ * at or after `cutoff`. This is the
  * cross-agent signal: a quiet agent is kept warm while a teammate is active.
  */
 export async function hasRecentWorkStreamActivityForAgent(
@@ -63,7 +63,19 @@ export async function hasRecentWorkStreamActivityForAgent(
   deps: { listStreams?: ListStreams; loadAgent?: LoadAgent; loadAgents?: LoadAgents } = {}
 ): Promise<boolean> {
   const listStreams =
-    deps.listStreams ?? ((id: string) => WorkStream.listForAgent(id, NON_TERMINAL_WORK_STREAM_STATUSES))
+    deps.listStreams ??
+    (async (id: string) => {
+      const { db } = await import('../../db')
+      const { loadBorrowedWorkStreamActors } = await import('../workflows/legacy-assignment-receipt')
+      const streams = await WorkStream.listForAgent(id, NON_TERMINAL_WORK_STREAM_STATUSES)
+      const borrowed = await loadBorrowedWorkStreamActors(
+        db,
+        streams.map(({ id }) => id)
+      )
+      return streams.map((stream) => ({
+        agentIds: collectWorkStreamAgentIds(stream).filter((agent) => !borrowed.get(stream.id)?.has(agent)),
+      }))
+    })
   // The owner check is a single row, so it stays a point lookup — but it only
   // reads authoritative `status`, so it never needs eager squad/agent-type loads.
   const loadOwner = deps.loadAgent ?? ((id: string) => Agent.find(id, { eager: false }))

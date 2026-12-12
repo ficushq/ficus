@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { useQuery } from '@tanstack/react-query'
 import { workStreamTitle, type Agent, type WorkStream } from '@ficus/shared'
 import { useMemo, type RefObject, type MouseEvent } from 'react'
@@ -83,6 +84,7 @@ function WorkSummary({ work, onNavigate, onOpenAgent }: { work: WorkStream } & A
   })
   if (isError) return <Unavailable />
   const pullRequests = workStreamPullRequests(data.metadata ?? {})
+  const currentAgentIds = workStreamCurrentAgentIds(data)
   const priority = data.effectivePriority ?? data.priority ?? 'normal'
   return (
     <div className="space-y-2">
@@ -94,8 +96,12 @@ function WorkSummary({ work, onNavigate, onOpenAgent }: { work: WorkStream } & A
         <span className="text-xs text-muted">{priority.charAt(0).toUpperCase() + priority.slice(1)} priority</span>
       </div>
       <div className="flex items-center justify-between gap-3 border-t border-th-border pt-1">
-        {data.assigneeAgentId ? (
-          <AssignedAgent id={data.assigneeAgentId} onNavigate={onNavigate} onOpenAgent={onOpenAgent} />
+        {currentAgentIds.length ? (
+          <div className="flex flex-wrap gap-2">
+            {currentAgentIds.map((id) => (
+              <AssignedAgent key={id} id={id} onNavigate={onNavigate} onOpenAgent={onOpenAgent} />
+            ))}
+          </div>
         ) : (
           <span className="text-xs text-muted">Unassigned</span>
         )}

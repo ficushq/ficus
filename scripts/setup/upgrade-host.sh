@@ -401,12 +401,14 @@ artifact_upgrade() {
   # changed template reaches it — and artifact_activate daemon-reloads before
   # it restarts, so a changed unit and the flip take effect together.
 
-  log_step 'artifact upgrade 5/5: migrate → host migrations → flip → restart (auto-rollback on a failed health check)'
+  log_step 'artifact upgrade 5/5: migrate → host migrations → flip → restart (roll forward after an assignment contract migration)'
   # No `||` and no `if`: a failed activation must abort this script through
   # set -e. artifact_activate emits FICUS_RELEASE_ROLLED_BACK itself — it is the
   # only code that knows whether the flip survived. Its rollback hook puts the
-  # host backup set back before the rollback restart; the EXIT trap does the
-  # same for any other failure after a host migration. Both hooks are the host
+  # host backup set back before the rollback restart. On a forward-only
+  # health failure, current stays on the candidate and the EXIT trap settles
+  # the host migrations forward. On other failures it follows the usual
+  # reconciliation rules. Both hooks are the host
   # layout's wrappers: the pre-flip one stops both units first on a flip across
   # host layouts, then runs host_migrate_for (every registered migration,
   # host_layout included, exactly once); the rollback one stops both units

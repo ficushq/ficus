@@ -105,6 +105,7 @@ beforeAll(async () => {
     .values({
       agentId: busy.id,
       status: 'running',
+      flowContext: { workStreamId, stepId: 'implementation', attemptId: 1 },
       message: 'Fix the login bug where the password field clears on error',
       latestText: 'I found the cause in LoginForm.tsx and I am now updating the reset logic.',
       startedAt,

@@ -1,3 +1,6 @@
+import { completionDeliveryOwner } from '../integrations/outputs/routing-audience'
+import { workflowContinuationKey, workStreamTargetForExecution } from '../workflows/current-routing'
+import { currentRoutingFor } from '../workflows/current-routing-store'
 import { SandboxOutageError } from '../sandbox/outage'
 import { bashOutcomeUnknownForError } from '../sandbox/client/http-client'
 import { ProviderRequestValidationError } from '../execution/provider-request-validation'
@@ -27,7 +30,8 @@ import {
   workStreams,
   workStreamWaits,
   workStreamFlowRuns,
-  workStreamContinuations,
+  workflowContinuations,
+  workflowBindings,
 } from '../../db'
 import { successorRecoveryState, failedRecovery, continueRecovery, recoverySummary } from './policy'
 import { openWait, type DbHandle } from '../work-streams/waits'
@@ -93,55 +97,108 @@ export async function recoveryScopeForAgent(
       .limit(2)
     if (running.length === 1) flowContext = running[0]!.flowContext
   }
-  if (flowContext) return flowContext.workStreamId
-  const assigned = await tx
-    .select({ id: workStreams.id })
-    .from(workStreams)
-    .where(and(eq(workStreams.assigneeAgentId, agentId), inArray(workStreams.status, ['active', 'queued'])))
-    .limit(2)
-  return assigned.length === 1 ? assigned[0]!.id : null
+  return flowContext?.workStreamId ?? null
 }
 
 async function trustedOrigin(tx: DbHandle, origin: RecoveryOrigin, lock = true) {
   const [execution] = await tx.select().from(executions).where(eq(executions.id, origin.executionId))
   if (!execution || execution.agentId !== origin.agentId)
     throw new Error('Recovery execution does not belong to this agent')
-  const workStreamId = await recoveryScopeForAgent(tx, origin.agentId, execution.flowContext)
+  const capturedStreamId = await recoveryScopeForAgent(tx, origin.agentId, execution.flowContext)
+  // An exclusive workflow session with missing execution attribution is not a
+  // standalone retry. The binding identifies a diagnostic owner only; it can
+  // never populate the attempt, spend its budget, or authorize Continue.
+  const [diagnosticBinding] = !capturedStreamId
+    ? await tx
+        .select({ workStreamId: workflowBindings.workStreamId })
+        .from(workflowBindings)
+        .innerJoin(workStreamFlowRuns, eq(workStreamFlowRuns.workStreamId, workflowBindings.workStreamId))
+        .innerJoin(workStreams, eq(workStreams.id, workflowBindings.workStreamId))
+        .where(
+          and(
+            eq(workflowBindings.agentId, origin.agentId),
+            eq(workStreamFlowRuns.activated, true),
+            sql`${workStreams.status} IN ('active', 'queued')`,
+            sql`${workStreamFlowRuns.state}->>'status' IN ('running', 'paused', 'completion-ready')`
+          )
+        )
+    : []
+  const workStreamId = capturedStreamId ?? diagnosticBinding?.workStreamId ?? null
   const flowAttemptId = execution.flowContext?.attemptId ?? null
   if (lock) {
     if (workStreamId) await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId)).for('update')
     await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, origin.agentId)).for('update')
   }
-  const [run] =
-    workStreamId && flowAttemptId != null
-      ? await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-      : []
+  const [run] = workStreamId
+    ? await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
+    : []
   const attempt = run?.state.attempts.find((item) => item.id === flowAttemptId)
   const participant = attempt?.step?.kind === 'agent' ? attempt.step.participant : undefined
-  const active = run?.activated ? activeWorkflowAttempts(run.state).map((item) => item.id) : []
+  const context = execution.flowContext
+  const delivery = run?.activated && context?.deliveryVersion === run.version ? completionDeliveryOwner(run) : undefined
+  const active =
+    run?.activated && context?.deliveryVersion === undefined
+      ? activeWorkflowAttempts(run.state).map((item) => item.id)
+      : []
   return {
     execution,
     workStreamId,
     flowAttemptId,
     participant,
     active,
+    deliveryVersion: context?.deliveryVersion,
+    hasFlow: !!diagnosticBinding || run?.activated === true,
     current:
       flowAttemptId != null &&
-      active.includes(flowAttemptId) &&
-      run?.attemptAgents[String(flowAttemptId)] === origin.agentId,
+      (context?.deliveryVersion === undefined
+        ? active.includes(flowAttemptId) &&
+          attempt?.stepId === context?.stepId &&
+          run?.attemptAgents[String(flowAttemptId)] === origin.agentId
+        : delivery?.attemptId === flowAttemptId &&
+          delivery.stepId === context.stepId &&
+          delivery.agentId === origin.agentId),
   }
 }
 
 function scopedOperation(
-  source: { workStreamId: string | null; flowAttemptId: number | null; participant?: string },
+  source: { workStreamId: string | null; flowAttemptId: number | null; participant?: string; deliveryVersion?: number },
   operation: string
 ): string {
   return createHash('sha256')
-    .update(JSON.stringify([source.workStreamId, source.participant, operation]))
+    .update(
+      JSON.stringify([
+        source.workStreamId,
+        source.participant,
+        operation,
+        ...(source.deliveryVersion === undefined ? [] : [source.deliveryVersion]),
+      ])
+    )
     .digest('hex')
 }
 
 type RecoverySource = Awaited<ReturnType<typeof trustedOrigin>>
+
+function unboundRecoveryOrigin(source: RecoverySource): boolean {
+  return (source.hasFlow || source.flowAttemptId != null) && !source.current
+}
+
+function recoveryOperationKey(source: RecoverySource, operation: string): string {
+  // Hold late facts without taking the live successor's operation key or
+  // inheriting its counters. For an ambiguous origin use only the captured execution.
+  return unboundRecoveryOrigin(source)
+    ? createHash('sha256')
+        .update(
+          JSON.stringify([
+            source.workStreamId,
+            source.execution.agentId,
+            source.flowAttemptId ?? source.execution.id,
+            'unbound',
+            operation,
+          ])
+        )
+        .digest('hex')
+    : scopedOperation(source, operation)
+}
 
 async function activeRecovery(executor: DbHandle, source: RecoverySource, operation: string, lock = false) {
   const query = executor
@@ -149,7 +206,12 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
     .from(recoveryEpisodes)
     .where(
       and(
-        eq(recoveryEpisodes.operationKey, scopedOperation(source, operation)),
+        inArray(
+          recoveryEpisodes.operationKey,
+          unboundRecoveryOrigin(source)
+            ? [recoveryOperationKey(source, operation), scopedOperation(source, operation)]
+            : [recoveryOperationKey(source, operation)]
+        ),
         source.participant && source.workStreamId
           ? eq(recoveryEpisodes.workStreamId, source.workStreamId)
           : eq(recoveryEpisodes.agentId, source.execution.agentId),
@@ -158,23 +220,38 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
     )
     .orderBy(desc(recoveryEpisodes.updatedAt))
   const records = await (lock ? query.for('update') : query)
-  const own = records.find((record) => record.agentId === source.execution.agentId)
-  if (own) return own
-  if (!source.participant) return undefined
+  if (unboundRecoveryOrigin(source)) {
+    // A current attempt number on a malformed or stale execution does not
+    // make another execution's budget part of this episode.
+    return records.find(
+      (record) =>
+        record.executionId === source.execution.id &&
+        record.agentId === source.execution.agentId &&
+        record.flowAttemptId === source.flowAttemptId
+    )
+  }
+  const exact = records.find(
+    (record) => record.agentId === source.execution.agentId && record.flowAttemptId === source.flowAttemptId
+  )
+  if (exact) return exact
+  // A late execution may record a fact about its own attempt, not consume or
+  // settle a successor's budget just because the session was reused.
+  if (!source.participant || !source.current) return undefined
   const predecessors = records.filter(
-    (record) => record.flowAttemptId != null && !source.active.includes(record.flowAttemptId)
+    (record) =>
+      !record.state.legacyImportUnbound && record.flowAttemptId != null && !source.active.includes(record.flowAttemptId)
   )
   // A revised participant may get a fresh agent, but not a fresh retry allowance.
   // Never merge concurrently active sibling records or guess an ambiguous lineage.
-  if (source.current && predecessors.length === 1) return predecessors[0]
-  if (!source.current && records.length === 1) return records[0]
+  if (predecessors.length === 1) return predecessors[0]
   return undefined
 }
 
 async function adoptRecovery(tx: Tx, source: RecoverySource, record: RecoveryRecord): Promise<RecoveryRecord> {
   if (
+    record.state.legacyImportUnbound ||
     !source.current ||
-    record.agentId === source.execution.agentId ||
+    (record.agentId === source.execution.agentId && record.flowAttemptId === source.flowAttemptId) ||
     (record.flowAttemptId != null && source.active.includes(record.flowAttemptId))
   )
     return record
@@ -182,6 +259,7 @@ async function adoptRecovery(tx: Tx, source: RecoverySource, record: RecoveryRec
     .update(recoveryEpisodes)
     .set({
       agentId: source.execution.agentId,
+      executionId: source.execution.id,
       flowAttemptId: source.flowAttemptId,
       waitId: null,
       version: record.version + 1,
@@ -261,12 +339,20 @@ export async function settleRecoveryOnModelTool(origin: RecoveryOrigin): Promise
   if (startup?.state.startupOnly && startup.state.state === 'recovering')
     await settleRecoveryOperation(origin, 'execution:run', `${origin.executionId}:model-tool`)
   if (!source.workStreamId) return
+  const continuationKey = `continuation:${source.workStreamId}`
+  const scopedKey =
+    source.flowAttemptId == null
+      ? continuationKey
+      : `${continuationKey}:${workflowContinuationKey({ attemptId: source.flowAttemptId, version: source.deliveryVersion })}`
   const [candidate] = await db
     .select()
     .from(recoveryEpisodes)
     .where(
       and(
-        eq(recoveryEpisodes.operationKey, `continuation:${source.workStreamId}`),
+        inArray(recoveryEpisodes.operationKey, [scopedKey, continuationKey]),
+        source.flowAttemptId == null
+          ? isNull(recoveryEpisodes.flowAttemptId)
+          : eq(recoveryEpisodes.flowAttemptId, source.flowAttemptId),
         eq(recoveryEpisodes.agentId, origin.agentId),
         sql`${recoveryEpisodes.state}->>'state' = 'recovering'`
       )
@@ -368,9 +454,55 @@ export function recoveryWaitSnapshot(record: RecoveryRecord): StructuredManualWa
   }
 }
 
+/** A known workflow origin can never be inferred from the agent's current session. */
+async function recoveryAttemptIsCurrent(tx: DbHandle, record: RecoveryRecord): Promise<boolean> {
+  if (record.state.legacyImportUnbound) return false
+  if (!record.workStreamId) return record.flowAttemptId == null
+  // A stream diagnostic without a captured attempt cannot acquire one later,
+  // even if that flow is removed or superseded before the owner decides.
+  if (record.flowAttemptId == null) return false
+  const routing = await currentRoutingFor(record.workStreamId, tx)
+  const [execution] = record.executionId
+    ? await tx
+        .select({ context: executions.flowContext })
+        .from(executions)
+        .where(and(eq(executions.id, record.executionId), eq(executions.agentId, record.agentId)))
+    : []
+  // A record's attempt number isn't sufficient proof: the execution may
+  // have been rebound inline, or the captured step or delivery pass may be
+  // stale. Keep the episode and its counters, but do not make it retryable.
+  return (
+    execution?.context?.attemptId === record.flowAttemptId &&
+    !!workStreamTargetForExecution(routing, record.workStreamId, record.agentId, execution.context)
+  )
+}
+
 async function ensureRecoveryHold(tx: Tx, record: RecoveryRecord): Promise<RecoveryRecord> {
   if (!['waiting-manager', 'waiting-owner', 'stopped'].includes(record.state.state))
     throw new Error('Recovery is not awaiting a decision')
+  if (!(await recoveryAttemptIsCurrent(tx, record))) {
+    // Keep the original attempt and its counters. Only the owner can settle this
+    // diagnostic; a replacement attempt must not inherit a wake by coincidence.
+    if (record.state.state !== 'stopped' && (record.state.state !== 'waiting-owner' || !record.state.ownerEscalated)) {
+      const [held] = await tx
+        .update(recoveryEpisodes)
+        .set({
+          state: {
+            ...record.state,
+            state: 'waiting-owner',
+            nextRetryAt: null,
+            ownerEscalated: true,
+            ownerFallback: true,
+          },
+          version: record.version + 1,
+        })
+        .where(eq(recoveryEpisodes.id, record.id))
+        .returning()
+      record = held!
+    }
+    await reportUnroutableRecovery(record, 'attempt', tx)
+    return record
+  }
   const recipients = await recoveryRecipients(record, tx)
   if (recipients.target === 'owner' && !record.state.ownerEscalated) {
     const [routed] = await tx
@@ -403,31 +535,6 @@ async function ensureRecoveryHold(tx: Tx, record: RecoveryRecord): Promise<Recov
       return record
     }
   }
-  const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-  if (run?.activated) {
-    const current = activeWorkflowAttempts(run.state).filter(
-      (attempt) => run.attemptAgents[String(attempt.id)] === record.agentId
-    )
-    // A late failure is durable even when its original attempt has ended. Never
-    // bind an unrelated/ambiguous successor or roll the failure back with a stale wait.
-    const target =
-      current.find((attempt) => attempt.id === record.flowAttemptId) ?? (current.length === 1 ? current[0] : undefined)
-    if (!target) {
-      await reportUnroutableRecovery(record, 'attempt', tx)
-      return record
-    }
-    if (record.flowAttemptId !== target.id) {
-      const [rebound] = await tx
-        .update(recoveryEpisodes)
-        .set({ flowAttemptId: target.id, waitId: null, version: record.version + 1 })
-        .where(eq(recoveryEpisodes.id, record.id))
-        .returning()
-      record = rebound!
-    }
-  } else if (record.flowAttemptId != null) {
-    await reportUnroutableRecovery(record, 'attempt', tx)
-    return record
-  }
   const payload = recoveryWaitSnapshot(record)
   const { wait } = await openWait(tx, {
     workStreamId,
@@ -451,8 +558,23 @@ async function publish(record: RecoveryRecord): Promise<void> {
   if (!['waiting-manager', 'waiting-owner'].includes(record.state.state)) return
   // A late outcome with no current owning attempt remains durable. A later
   // valid retry must rebind its hold before executing the operation.
-  if (record.workStreamId && !record.waitId) {
+  if (record.workStreamId && (!record.waitId || !(await recoveryAttemptIsCurrent(db, record)))) {
     await reportUnroutableRecovery(record, 'attempt')
+    const audience = await recoveryRecipients({ ...record, state: { ...record.state, ownerEscalated: true } })
+    const { InboxMessage } = await import('../../entities/InboxMessage')
+    for (const recipientId of audience.ownerUserIds) {
+      await InboxMessage.sendOnce(
+        {
+          recipientType: 'user',
+          recipientId,
+          senderType: 'system',
+          subject: 'Recovery has no current owning attempt',
+          content: `Recovery ${record.id} (version ${record.version}) retained its counters, but no current owning attempt can accept a retry. Inspect the workflow and stop this recovery if its attempt has ended. Do not retry it through another agent.`,
+          metadata: { source: 'recovery-unroutable', recoveryId: record.id, workStreamId: record.workStreamId },
+        },
+        `recovery-unroutable:${record.id}:owner:${recipientId}`
+      )
+    }
     return
   }
   const audience = await recoveryRecipients(record)
@@ -524,7 +646,10 @@ export async function publishRecoveryDecision(id: string): Promise<void> {
 /** Import only the watchdog's locked, durable counters, never model-supplied counts. */
 export async function exhaustContinuationRecovery(
   tx: Tx,
-  cycle: typeof workStreamContinuations.$inferSelect,
+  cycle: Pick<
+    typeof workflowContinuations.$inferSelect,
+    'workStreamId' | 'generation' | 'deliveryAttemptCount' | 'transportAttemptCount'
+  > & { assigneeAgentId: string | null; targetKey?: string },
   kind: 'transport' | 'delivery',
   flowAttemptId: number | null,
   triggerExecutionId?: string
@@ -532,17 +657,30 @@ export async function exhaustContinuationRecovery(
   if (!cycle.assigneeAgentId) throw new Error('Continuation recovery needs its current assignee')
   const count = kind === 'delivery' ? cycle.deliveryAttemptCount : cycle.transportAttemptCount
   if (count < RECOVERY_ATTEMPT_BUDGET) throw new Error('Continuation budget is not exhausted')
-  const operationKey = `continuation:${cycle.workStreamId}`
+  const operationKey = `continuation:${cycle.workStreamId}${cycle.targetKey ? `:${cycle.targetKey}` : ''}`
+  const importedMatch = cycle.targetKey
+    ? and(
+        eq(recoveryEpisodes.operationKey, `continuation:${cycle.workStreamId}`),
+        eq(recoveryEpisodes.agentId, cycle.assigneeAgentId),
+        sql`${recoveryEpisodes.state}->>'importedContinuationTargetKey' = ${cycle.targetKey}`
+      )
+    : undefined
+
   let [record] = await tx
     .select()
     .from(recoveryEpisodes)
-    .where(and(eq(recoveryEpisodes.operationKey, operationKey), sql`${recoveryEpisodes.state}->>'state' <> 'resolved'`))
+    .where(
+      and(
+        or(eq(recoveryEpisodes.operationKey, operationKey), importedMatch),
+        sql`${recoveryEpisodes.state}->>'state' <> 'resolved'`
+      )
+    )
     .for('update')
   if (!record) {
     const [previous] = await tx
       .select()
       .from(recoveryEpisodes)
-      .where(eq(recoveryEpisodes.operationKey, operationKey))
+      .where(or(eq(recoveryEpisodes.operationKey, operationKey), importedMatch))
       .orderBy(desc(recoveryEpisodes.createdAt))
       .limit(1)
     ;[record] = await tx
@@ -649,7 +787,7 @@ export async function recordRecoveryFailure(
             source.participant && source.workStreamId
               ? eq(recoveryEpisodes.workStreamId, source.workStreamId)
               : eq(recoveryEpisodes.agentId, origin.agentId),
-            eq(recoveryEpisodes.operationKey, scopedOperation(source, input.operationKey))
+            eq(recoveryEpisodes.operationKey, recoveryOperationKey(source, input.operationKey))
           )
         )
         .orderBy(desc(recoveryEpisodes.createdAt))
@@ -661,7 +799,7 @@ export async function recordRecoveryFailure(
           executionId: origin.executionId,
           workStreamId: source.workStreamId,
           flowAttemptId: source.flowAttemptId,
-          operationKey: scopedOperation(source, input.operationKey),
+          operationKey: recoveryOperationKey(source, input.operationKey),
           state: {
             ...successorRecoveryState(input.attempted, predecessor?.state),
             startupOnly: !requestValidation && input.retryStartupMessage !== undefined,
@@ -685,7 +823,7 @@ export async function recordRecoveryFailure(
         )
       )
     if (prior) return current
-    const nextState =
+    let nextState =
       current.state.state !== 'recovering'
         ? {
             ...current.state,
@@ -713,6 +851,9 @@ export async function recordRecoveryFailure(
       if (current.state.state === 'recovering') nextState.validationHoldVersion = current.version + 1
     }
     if (!restart && input.retryStartupMessage === undefined && nextState.startupOnly) nextState.startupOnly = false
+    if (unboundRecoveryOrigin(source) && nextState.state !== 'stopped') {
+      nextState = { ...nextState, state: 'waiting-owner', nextRetryAt: null, ownerEscalated: true, ownerFallback: true }
+    }
     await tx.insert(recoveryAttempts).values({
       recoveryId: current.id,
       executionId: origin.executionId,
@@ -740,6 +881,9 @@ export async function recordRecoveryFailure(
             retryVersion: updated!.version,
             workStreamId: updated!.workStreamId,
             attemptId: updated!.flowAttemptId,
+            ...(source.deliveryVersion === undefined
+              ? {}
+              : { delivery: true, deliveryVersion: source.deliveryVersion }),
           },
           wakeEligible: true,
           recordOnly: true,
@@ -795,6 +939,8 @@ export async function decideRecovery(
         ? Boolean(actor.agentId && actor.agentId === audience.managerAgentId)
         : Boolean(actor.userId && audience.ownerUserIds.includes(actor.userId))
     if (!authorized) throw new Error(`Only the authorized ${target} may decide this recovery`)
+    if (parsed.action === 'continue' && !(await recoveryAttemptIsCurrent(tx, current)))
+      throw new Error('Recovery has no current owning attempt; Continue cannot rebind it')
     let state =
       target === 'owner'
         ? {
@@ -854,8 +1000,13 @@ export async function decideRecovery(
     }
     if (parsed.action === 'continue') {
       if (updated!.workStreamId && updated!.operationKey.startsWith('continuation:')) {
-        const { resetContinuationCycle } = await import('../work-streams/continuation-state')
-        await resetContinuationCycle(tx, updated!.workStreamId, updated!.agentId)
+        const id = updated!.workStreamId
+        const { resetWorkflowContinuationCycle } = await import('../work-streams/continuation-state')
+        const legacyKey = `continuation:${id}`
+        if (updated!.state.importedContinuationTargetKey)
+          await resetWorkflowContinuationCycle(tx, id, updated!.state.importedContinuationTargetKey)
+        else if (updated!.operationKey.startsWith(`${legacyKey}:`))
+          await resetWorkflowContinuationCycle(tx, id, updated!.operationKey.slice(legacyKey.length + 1))
       }
       await persistRecoveryContinuation(tx, updated!, afterCommit)
     }
@@ -884,6 +1035,13 @@ export async function decideRecovery(
 
 /** The authorized cycle and its wake intent commit together; admission delivers it. */
 async function persistRecoveryContinuation(tx: Tx, record: RecoveryRecord, afterCommit: Array<() => void>) {
+  const [origin] = record.executionId
+    ? await tx
+        .select({ context: executions.flowContext })
+        .from(executions)
+        .where(and(eq(executions.id, record.executionId), eq(executions.agentId, record.agentId)))
+    : []
+  const deliveryVersion = origin?.context?.deliveryVersion
   const { InboxMessage } = await import('../../entities/InboxMessage')
   await InboxMessage.persistSystemAgentOnceInTransaction(
     tx,
@@ -899,6 +1057,7 @@ async function persistRecoveryContinuation(tx: Tx, record: RecoveryRecord, after
         decisionVersion: record.version,
         workStreamId: record.workStreamId,
         attemptId: record.flowAttemptId,
+        ...(deliveryVersion === undefined ? {} : { delivery: true, deliveryVersion }),
       },
       wakeEligible: true,
       recordOnly: true,
@@ -912,7 +1071,8 @@ async function persistRecoveryContinuation(tx: Tx, record: RecoveryRecord, after
 export async function recoveryContinuationIsCurrent(
   dbx: DbHandle,
   messageId: string,
-  agentId: string
+  agentId: string,
+  { authorityOnly = false }: { authorityOnly?: boolean } = {}
 ): Promise<boolean> {
   const [message] = await dbx.select().from(inbox).where(eq(inbox.id, messageId))
   const id = message?.metadata?.recoveryId
@@ -920,6 +1080,7 @@ export async function recoveryContinuationIsCurrent(
   const version = automatic ? message?.metadata?.retryVersion : message?.metadata?.decisionVersion
   if (
     message?.senderType !== 'system' ||
+    message.recipientType !== 'agent' ||
     message.recipientId !== agentId ||
     typeof id !== 'string' ||
     !z.uuid().safeParse(id).success ||
@@ -929,6 +1090,8 @@ export async function recoveryContinuationIsCurrent(
     return false
   const [record] = await dbx.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, id))
   if (!record || record.agentId !== agentId || record.state.state !== 'recovering') return false
+  if (record.workStreamId !== message.metadata?.workStreamId || record.flowAttemptId !== message.metadata?.attemptId)
+    return false
   if (automatic) {
     if (record.version !== version) return false
   } else {
@@ -940,6 +1103,14 @@ export async function recoveryContinuationIsCurrent(
       .limit(1)
     if (!latest || latest.action !== 'continue' || latest.version + 1 !== version) return false
   }
+  if (!(await recoveryAttemptIsCurrent(dbx, record))) return false
+  if (authorityOnly) {
+    // Pickup separately checks pause, waits and actionability under the stream
+    // lock. A replaced permission should settle rather than remain parked.
+    if (!record.workStreamId) return message.metadata?.deliveryVersion === undefined
+    const routing = await currentRoutingFor(record.workStreamId, dbx)
+    return message.metadata?.deliveryVersion === routing?.delivery?.version
+  }
   const [agent] = await dbx.select().from(agents).where(eq(agents.id, agentId))
   if (!agent || ['waiting-input', 'terminated'].includes(agent.status)) return false
   if (record.state.requestValidation && agent.parentAgentId) {
@@ -950,10 +1121,23 @@ export async function recoveryContinuationIsCurrent(
   if (record.workStreamId) {
     const [stream] = await dbx.select().from(workStreams).where(eq(workStreams.id, record.workStreamId))
     if (!stream || stream.status !== 'active' || stream.pause) return false
-    const { waitsForAgent, isCurrentWaitAttempt } = await import('../work-streams/wait-scope')
-    if ((await waitsForAgent(dbx, stream.id, agentId)).length) return false
-    if (record.flowAttemptId != null && !(await isCurrentWaitAttempt(dbx, stream.id, record.flowAttemptId, agentId)))
-      return false
+    if (record.flowAttemptId != null) {
+      const routing = await currentRoutingFor(stream.id, dbx)
+      if (routing?.delivery && message.metadata?.deliveryVersion !== routing.delivery.version) return false
+      if (!routing?.delivery && message.metadata?.deliveryVersion !== undefined) return false
+      const actionable =
+        (routing?.delivery?.attemptId === record.flowAttemptId &&
+          routing.delivery.agentId === agentId &&
+          routing.delivery.state === 'actionable') ||
+        routing?.attempts.some(
+          (attempt) =>
+            attempt.attemptId === record.flowAttemptId && attempt.agentId === agentId && attempt.state === 'actionable'
+        )
+      if (!actionable) return false
+    } else {
+      const { waitsForAgent } = await import('../work-streams/wait-scope')
+      if ((await waitsForAgent(dbx, stream.id, agentId)).length) return false
+    }
   }
   return true
 }

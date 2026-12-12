@@ -15,6 +15,7 @@ import {
   workStreams,
 } from '../../db'
 import { scheduleNamesAgent } from '../scheduling/agent-targets'
+import { currentWorkflowActorSql } from '../workflows/membership-sql'
 import type { DbTransaction } from '../machines/queries'
 import { Agent } from '../../entities/Agent'
 import { Monitor } from '../../entities/Monitor'
@@ -46,7 +47,7 @@ const EXPECTED_REFUSALS = new Set([
 type AgentRef = SQL | typeof agents.id
 
 /**
- * An open (non-terminal) work stream the agent is crewed on, assigned to or owns.
+ * An open work stream the agent owns, crews, or currently has a workflow obligation on.
  * A reopened stream is open again, so its crew counts as busy.
  */
 const openWorkStreamOf = (agentId: AgentRef, executor: Executor = db) =>
@@ -58,7 +59,7 @@ const openWorkStreamOf = (agentId: AgentRef, executor: Executor = db) =>
         sql`${workStreams.status} NOT IN ('done', 'canceled')`,
         or(
           sql`${agentId} = ANY(${workStreams.agentIds})`,
-          eq(workStreams.assigneeAgentId, agentId),
+          currentWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`),
           eq(workStreams.ownerAgentId, agentId)
         )
       )

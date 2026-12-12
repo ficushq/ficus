@@ -5,13 +5,13 @@ import { collectWorkStreamAgentIds } from './agent-ids'
 import { pendingArrivalCounts } from './arrivals'
 import { admissionBlockedSince, admissionBlockedStreamIds } from './wait-scope'
 import type { DbHandle } from './waits'
+import { borrowedWorkflowAgentIds } from '../workflows/legacy-assignment-receipt'
 
 export interface CapacityStreamRow {
   id: string
   status: string
   pause?: WorkStreamPause | null
   createdAt: Date
-  assigneeAgentId: string | null
   agentIds: string[] | null
 }
 
@@ -85,7 +85,10 @@ export async function deriveWorkStreamCapacities(
   // A crew execution that is live keeps an admitted stream working. Flow agents are bound to one
   // stream; agents of a stream without a flow are its assignee and members.
   const active = live.filter((row) => row.status === 'active')
-  const crewOf = new Map(active.map((row) => [row.id, collectWorkStreamAgentIds(row)]))
+  const borrowedOf = new Map(active.map((row) => [row.id, borrowedWorkflowAgentIds(runOf.get(row.id))]))
+  const crewOf = new Map(
+    active.map((row) => [row.id, [...new Set([...collectWorkStreamAgentIds(row), ...borrowedOf.get(row.id)!])]])
+  )
   if (active.length) {
     const bindings = await store
       .select({ agentId: workflowBindings.agentId, workStreamId: workflowBindings.workStreamId })
@@ -102,15 +105,15 @@ export async function deriveWorkStreamCapacities(
     }
   }
   const crewIds = [...new Set([...crewOf.values()].flat())]
-  const busyAgents = new Set(
-    crewIds.length
-      ? (
-          await store
-            .select({ agentId: executions.agentId })
-            .from(executions)
-            .where(and(inArray(executions.agentId, crewIds), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
-        ).map((row) => row.agentId)
-      : []
+  const liveExecutions = crewIds.length
+    ? await store
+        .select({ agentId: executions.agentId, context: executions.flowContext })
+        .from(executions)
+        .where(and(inArray(executions.agentId, crewIds), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
+    : []
+  const busyAgents = new Set(liveExecutions.map(({ agentId }) => agentId))
+  const busyScopes = new Set(
+    liveExecutions.flatMap(({ agentId, context }) => (context ? [`${context.workStreamId}:${agentId}`] : []))
   )
 
   for (const row of live) {
@@ -131,7 +134,9 @@ export async function deriveWorkStreamCapacities(
         since = closed !== undefined ? new Date(closed) : started ? null : row.createdAt
       }
     } else {
-      const crewBusy = (crewOf.get(row.id) ?? []).some((agentId) => busyAgents.has(agentId))
+      const crewBusy = (crewOf.get(row.id) ?? []).some((agentId) =>
+        borrowedOf.get(row.id)?.has(agentId) ? busyScopes.has(`${row.id}:${agentId}`) : busyAgents.has(agentId)
+      )
       const deliverable = !blocked.has(row.id) && (!run?.activated || run.state.status === 'running')
       state = crewBusy || deliverable ? 'working' : 'resting'
       if (state === 'resting' && blockedSince != null) since = new Date(blockedSince)

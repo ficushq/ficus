@@ -440,6 +440,19 @@ describe('a stream stacked on another that parks while it waits for its pull req
     await deliverStackNoticesForDependency(dependencyId)
     const [notice] = await notices(id, 'dependency_merged')
     expect(notice?.recipientId).toBe(await deliveryAgent(id))
+    const run = (await getFlow(id))!
+    expect(notice?.metadata).toMatchObject({
+      source: 'work-stream-stack',
+      attemptId: run.state.attempts.at(-1)!.id,
+      deliveryVersion: run.version,
+    })
+    expect(await isCurrentFlowMessage(notice!, { ignoreParked: true })).toBe(true)
+    expect(
+      await isCurrentFlowMessage(
+        { ...notice!, metadata: { ...notice!.metadata, deliveryVersion: run.version - 1 } },
+        { ignoreParked: true }
+      )
+    ).toBe(false)
     expect(await capacityOf(id)).toMatchObject({ state: 'waiting_for_capacity', pendingCount: 1 })
     await promoteEligibleQueuedStreams(squadId)
     expect(await statusOf(id)).toBe('active')

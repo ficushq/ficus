@@ -43,7 +43,13 @@ export interface WorkflowJoin {
   status: 'open' | 'joined' | 'canceled'
 }
 
+/** Server-imported legacy responsibility; the actor is still stored only in attemptAgents. */
+export type LegacyWorkflowAssignment =
+  { disposition: 'pending' | 'accepted'; inboxId: string } | { disposition: 'admit' | 'owner-hold' }
+
 export interface WorkflowAttempt {
+  /** An existing session loaned to this attempt, not an owning workflow binding. */
+  legacyAssignment?: LegacyWorkflowAssignment
   decisionBrief?: WorkflowBriefSubmission
   reviewBrief?: WorkflowReviewBriefBinding
   settledVersion?: number
@@ -191,6 +197,8 @@ export const workflowCommandSchema = z.discriminatedUnion('action', [
     operations: z.array(workflowCustomizationSchema).min(1).max(512),
     reason: z.string().trim().min(1).max(4000),
     active: z.enum(['keep', 'restart']),
+    // Explicitly retire, never adopt or reset, a quarantined imported attempt.
+    retireLegacyImport: z.literal(true).optional(),
   }),
   z.strictObject({
     ...commandFields,

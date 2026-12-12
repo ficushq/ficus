@@ -8,7 +8,7 @@ A squad defines a purpose, shared workspace, permissions, integrations, and opti
 
 ## Choose a starting point
 
-Use the squad manager conversation and the `setup-workflows` skill to describe recurring work, cost preferences, approval needs, and delivery expectations. The manager can configure a default and alternatives without creating workers. Squad settings also expose these choices. Manage reusable definitions in **Administration → Workflows**, with search, previews, and an edit modal. Squad settings select workflows and usage guidance; they do not edit the shared definitions. New squads created through the UI start with **Solo** unless their selected squad preset specifies a default (Engineering selects **Solo Coding**). Solo uses one general-purpose worker without delegation. Every new stream resolves its explicit source, then the saved squad default, and finally Solo. Squad presets are copied once at creation. The upgrade snapshots defaults for older squads so they no longer inherit live preset changes. Invalid or disabled defaults produce a setup error, not an unstyled stream. Existing streams retain their flow or manual assignment behavior.
+Use the squad manager conversation and the `setup-workflows` skill to describe recurring work, cost preferences, approval needs, and delivery expectations. The manager can configure a default and alternatives without creating workers. Squad settings also expose these choices. Manage reusable definitions in **Administration → Workflows**, with search, previews, and an edit modal. Squad settings select workflows and usage guidance; they do not edit the shared definitions. New squads created through the UI start with **Solo** unless their selected squad preset specifies a default (Engineering selects **Solo Coding**). Solo uses one general-purpose worker without delegation. Every new stream resolves its explicit source, then the saved squad default, and finally Solo. Squad presets are copied once at creation. The upgrade snapshots defaults for older squads so they no longer inherit live preset changes. Invalid or disabled defaults produce a setup error, not an unstyled stream.
 
 ```sh
 ficus workflow list
@@ -17,7 +17,88 @@ ficus workstream create "Investigate the issue" --squad SQUAD_ID --workflow solo
 ficus workstream create "Build the feature" --squad SQUAD_ID --workflow engineering
 ```
 
-A squad's `metadata.workflow` is its default source for new streams. `metadata.workflowSetup` contains human-readable selection guidance and alternatives. The manager uses that guidance; it is not an automatic classifier. Existing legacy streams are not retroactively converted.
+A squad's `metadata.workflow` is its default source for new streams. `metadata.workflowSetup` contains human-readable selection guidance and alternatives. The manager uses that guidance; it is not an automatic classifier.
+
+The upgrade preserves existing activated flows. It converts supported pre-flow assignments into workflow attempts without replaying old work. If attribution or an existing gate makes the import ambiguous, the owner gets a hold to inspect the retained work and decide how to proceed. Clearing the hold cannot replay a disputed assignment. Use a workflow transition or authorized revision for changes; manual assignment is no longer available.
+
+## Reading current actors from a work stream response
+
+Work stream list, detail, and mutation responses include `routing`. A client
+can read current actors without fetching the full workflow history per row:
+
+```typescript
+routing: null | {
+  version: number;
+  waitIds: string[];
+  attempts: Array<{
+    attemptId: number;
+    stepId: string;
+    actor: 'agent' | 'human' | 'system';
+    agentId: string | null;
+    state: 'actionable' | 'waiting' | 'queued' | 'paused' | 'unbound';
+    waitIds: string[];
+  }>;
+  delivery: null | {
+    attemptId: number;
+    stepId: string;
+    agentId: string;
+    version: number;
+    state: 'actionable' | 'waiting' | 'queued' | 'paused' | 'external';
+    waitIds: string[];
+  };
+}
+```
+
+- `routing: null` means no activated flow. An activated terminal flow has no
+  current attempts or delivery participant. Absence of the field means the
+  server predates this wire contract; for display only, clients can fall back
+  to the older `assigneeAgentId: string | null` field.
+- `attempts` lists current steps in workflow attempt order, including parallel
+  steps and steps requiring a person. `agentId` is a binding, not an idle or
+  presence check; a waiting or paused step keeps its binding. The top-level
+  `waitIds` are whole-stream holds. Each attempt includes its own and any
+  whole-stream hold IDs. Match these IDs to `openWaits` for details.
+- `delivery` exists only on completion-ready flows with a bound delivery
+  participant. It names the finishing obligation, not a running attempt.
+  `external` means the flow is waiting on the linked pull request, not that a
+  participant should act or that any merge is authorized. `version` is the flow
+  version to refresh before making versioned commands. `actionable` means the
+  workflow has no relevant hold in this snapshot; it is not an authorization,
+  live provider readiness proof, or sandbox, slot or execution reservation.
+- `ownerAgentId` and `agentIds` still mean the stable owner and crew. Neither
+  means an actor can take the next step. New clients should render `routing`
+  when present even if `assigneeAgentId` is also present. Older clients can
+  continue reading `assigneeAgentId`; it does not describe all parallel work. The
+  compatibility field picks the first bound attempt without a relevant wait,
+  in workflow attempt order. It is `null` when there is no such actor or the
+  underlying run is paused by a workflow limit. For delivery and terminal
+  history it preserves the observed primary, including `null`, for that pass;
+  it never names a delivery participant by inference from that history. It is
+  read-only and does not grant access or authorize a wake. A PATCH containing
+  `assigneeAgentId`, including `null`, returns HTTP 409 without applying any
+  part of the patch. Use a workflow transition or revision instead of the
+  retired CLI `handoff`, `--assign`, and `--unassign` commands.
+
+Needs You wait actions are a separate contract. Their existing `assigneeAgentId`,
+`assigneeName`, and `assigneeAgentTypeId` describe who asked, not who can act.
+An attempt-scoped wait names the bound attempt agent or its recorded creator.
+A whole-stream wait names the creator, otherwise the only runnable worker if
+there is exactly one, ignoring the wait being displayed. Unknown requester ID
+and name are `null`; an unknown type is omitted.
+
+## Disputed legacy assignments and retry budgets
+
+If an older assignment or retry could not be attributed safely, the owner
+sees a workflow-owned wait. Clearing the wait or restarting a process does not
+resume the old work. Its retained receipts, counters and history stay intact.
+A flow manager can explicitly retire one disputed running attempt with a
+versioned `revise` command: set `active: restart` and
+`retireLegacyImport: true`, name the attempt, and explain the replacement in
+`reason`. This starts a different attempt, not a replay of the original. The
+accepted command records the decision. A whole-stream hold can be retired
+this way only if there is exactly one active attempt. If the scope cannot be
+isolated, or there is no running attempt to replace, cancel the held stream
+and plan any replacement work explicitly; do not infer a retry target.
 
 ## Visual and conversational editing
 
@@ -210,6 +291,8 @@ An ordinary agent question is nonblocking. With `blocking: true`, a question fro
 
 A relevant open wait prevents advancement and automatic continuance nudges for that attempt. It does not forcibly interrupt the agent's current execution; the agent is instructed to end its turn and await input. Incoming answers can still be delivered. Integration notifications are retained behind unrelated waits and retried after resolution. At completion-ready, final delivery review allows code-host CI/review feedback through; the delivery participant can request [tracked rework](cli/workstream-commands.md#rework-after-delivery-becomes-ready) before making corrections. Answering resumes the same current attempt and is not step approval. Replacing an attempt retires its scoped waits; late answers remain in history and must not wake a replacement session. The attempt the delivery participant delivers from is completed once the flow is completion-ready, but it is not replaced: a question that agent asked from it (for example whether to merge) is still answered to it, and a blocking question it asks then holds the whole stream. A rework replaces that attempt like any other.
 
+A personal or provider turn does not grant permission to deliver a workflow assignment alongside it. Pending assignment input keeps its own attempt or delivery-pass scope. It waits for that same obligation to become actionable and does not replay into a replacement. Separately accepted ordinary input can still be delivered on its own turn; a current wait-resolution notice can report the change without carrying blocked assignment work with it.
+
 Use a whole-stream wait for shared blockers. The async question tool accepts `waitScope: stream`; a manual request accepts `--scope stream`. Human/operator manual requests default to whole-stream unless an attempt is selected explicitly.
 
 ```sh
@@ -279,6 +362,8 @@ On admission each recipient gets one turn (the admission batch, `services/work-s
 Nothing automatic runs the agent of a parked work stream (queued, not paused, with a started flow). The guarantee sits where every agent turn starts: execution pickup (`services/execution/pickup.ts`) refuses a queued execution of an agent bound to a parked started flow with `work-stream-parked`, as it refuses a paused stream's with `work-stream-paused`, unless a person started that turn by chatting with the agent directly, or their Assistant did by messaging it for them. Whatever else created the execution (an answer, an unblock, other mail from a person, the manager or another agent, a code-host event, a schedule, a continuation nudge, Continue on a halted agent) stays queued, and admission releases it (`services/work-streams/parked-crew.ts`). The chat mark is a column on the execution (`executions.started_by_person_chat`) that only the chat routes set, for a request authenticated as a person: the agent message, steer and follow-up routes, the chat route, editing one's own last message, and Send now when one of the queued interrupts is the person's own chat message. A person's own chat message is marked too (`messages.from_person_chat`), so a turn that opens with one is still that person's turn. "Opens with" follows the opening claim: every pending interrupt, or, only when there is none, the oldest pending follow-up; and the turn must have no opening message of its own from anyone else. So Send now and the requeue of a message that landed as a chat turn settled start at once and are marked by pickup when they start, while a monitor notice, schedule prompt or agent message queued behind a person's pending follow-up stays held. A retry of a person's chat turn keeps its mark: provider auto-restart, sandbox-restart resume, a hook restart and Continue after it halted. A signed-in user and the bootstrap-password session count as a person. So does a delegate of a person's Assistant while it works a task that Assistant handed it (`speaksAsPerson` in `services/assistant-mail-mark.ts`): an agent registered as a delegate of an Assistant conversation (the general worker or a squad consultant) with a task of that conversation still open (`working`, `waiting` or `needs-input`). Its chat with a parked stream's agent is the person's chat, reached through the Assistant. Once the task ends it is an agent like any other. Other agents and system tokens never count. Beyond that, what the turn causes afterwards waits for admission like anything else, and the turn neither delivers held items nor admits the stream. A held turn that is not inbox mail (a schedule prompt, a monitor notice, another agent's direct message, a continuation nudge) is announced live, listed in the agent's held-messages line as a queued turn, counted among the updates waiting and asks for capacity, since no wait would hold a direct turn on an admitted stream. Continue on a halted agent of a parked stream resumes step work, so it waits for admission too: the response says so (`heldUntilAdmission`, and `heldActionIds` or `held` for bulk Continue) and the chat shows the turn as held. A held turn asks for capacity once per admission, like an arrival: only when what it carries came after the stream was last admitted. On upgrade, a turn already running on a parked stream when this shipped raises the invariant alert once; shutdown requeues running turns, so that needs a turn that survived the deploy, and the alert is accepted as a real signal. This phase deploys together with the change that gives a person's chat its own turn instead of joining a held one. The model copy of such a chat message carries a short server note saying the stream is parked and why, to answer the person, to record a result only if asked, and not to continue the step. The host budget still applies to chat turns. A queued execution held this way is not a stalled worker: the queue watchdog and the fleet stall alert skip it.
 
 A person's chat never joins or consumes a held turn (queued or waiting for maintenance, not marked as a person's, its agent bound to a parked started flow): that turn is set aside (execution status `set-aside`, neither active nor ended) while the chat runs a turn of its own, and anything else sent to the agent meanwhile goes with the held turn. Rows bound to a set-aside turn are claimed by no other turn and are left out of the rule above for what counts as a person's turn, so a held turn's own messages neither make a turn a person's nor keep a person's follow-up from opening one. A person's chat turn on a parked stream takes in only what a person sent in a direct chat (`messages.from_person_chat`); anything else pending waits for a turn that is not a person's, and if a person's turn ends any other way than completing with such rows waiting, a held turn is queued for them. When the chat turn ends, the held turn goes back to the queue unchanged, in the same transaction, and pickup holds it again until admission. It stays aside instead while a new turn would be a person's by the rule above (a follow-up the chat turn did not take in, interrupts Send now released): the person's own turn (Send now, the requeue of the stranded message, Continue of a halted chat turn, the next chat) answers the message and puts the held turn back when it ends, and admission puts it back too. A person's Send now opens that turn the way chat does: a held turn still queued beside the person's pending message is set aside rather than left to start with it, so the person is answered at once and the held turn waits for admission. Send now by an agent or the server keeps leaving a starting turn to claim the interrupts itself. If the stream was paused, canceled or finished meanwhile, the held turn is stopped instead, as a held queued turn would be. A set-aside turn is still listed as held in the agent's chat and asks for capacity, and the admission reconciler settles any set-aside turn whose chat turn ended some other way. Continue on a halted agent that already has a held turn clears the halt and reports it as held, unless it continues a person's chat turn.
+
+The same separation applies on an active stream when an exact workflow assignment is waiting on its own gate. A person's direct chat can start independently while the assignment stays set aside, including when an imported assignment uses a borrowed agent. The chat does not consume the held prompt or grant authority to continue the step. When it ends, the same assignment returns to the queue if it is still current; pickup checks its gate again. If the attempt or delivery pass was replaced, the obsolete turn is stopped instead. A current wait-resolution notice can still deliver information while another wait is open, but it cannot authorize a replaced attempt or delivery pass. If its turn also accepts an assignment, the assignment gate applies to that turn. When an obsolete inbox batch is retired, independently recoverable personal mail stays pending and unseparable material remains recorded for the owner without replaying the batch.
 
 The second layer is one delivery rule, checked before any per-source check by `isCurrentFlowMessage` and by `lockFlowInboxDelivery` in the acceptance transaction: mail for an agent bound to a parked started flow is not accepted yet. It stays pending (never superseded), stays listed in the agent's chat as held, and reaches the agent in the admission batch with the currency checks of the moment. The one exception is mail a person's Assistant sent the agent for them, which is the person speaking through it: a tracked task request (`delegate_task`, sender `voice_assistant` at the conversation's `assistant:<id>` mailbox) or a plain message (`message_agent`, sender `user` with the server's `assistant-message:` idempotency key). It must also carry the server's mark `metadata.assistantForPerson`, set when the person, the conversation's own Assistant agent, or a delegate working one of the Assistant's tasks sent it. A working delegate's own inbox mail to an agent (sender `agent`) gets the mark from the inbox route and qualifies the same way; the usual rules on which agents may write to each other still apply, so a squad consultant can write to an agent of its squad while the squad-less general worker reaches it by chat. All of these are written only by the server (the inbox route refuses the mark from a client); any other agent's mail, the inbox route's workspace voice sender and a person's ordinary inbox mail never qualify. Such mail is accepted at once and travels alone: inbox delivery sends it as a person's turn (`personChat`), so the execution and its message carry the chat marks, a held turn is set aside exactly as for a chat, a dormant agent is woken, and the message carries the same parked note a chat message does. Steer and follow-up keep their meaning, so a follow-up waits behind the person's running turn. Like a chat it asks for no slot (its arrival is recorded with `wantsCapacity: false`), and acceptance exempts it only when it is being sent as the person's turn, so mail caught by a stream parking mid-delivery stays pending for the next pass. A batch that mixes it with other mail is refused at acceptance like any other, and delivery then sends the Assistant's mail alone and leaves the rest for admission. On a stream that is not parked it is ordinary mail. An answer to a question is held the same way: the question closes at once, its answer stays in the agent's inbox, the answer-delivery protocol stops retrying without spending an attempt (`Held until the work stream is admitted`), and the admission batch carries the answer under that protocol's own receipt, which then settles the question as delivered. The admission reconciler checks the invariant on every pass: a running execution on a parked started flow that neither a person's chat nor their Assistant's mail started raises a system alert (`An agent of a parked work stream is running`) naming the stream and the execution.
 

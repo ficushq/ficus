@@ -1,3 +1,4 @@
+import { borrowedWorkflowActorSql } from '../workflows/membership-sql'
 import { vmSetupLeaseIsHeld } from '../sandbox/vm/setup-lock'
 import { WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
 import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from 'drizzle-orm'
@@ -33,13 +34,16 @@ function ownerKey(owner: HostCapacityOwner): string {
 
 /** Match pickup's queued-owner lifecycle guards. A live running turn remains
  * tracked until it settles; a queued turn that cannot resume holds no claim. */
-function queuedOwnerCanResume(agentId: SQL, wakeEligible: SQL): SQL {
+function queuedOwnerCanResume(agentId: SQL, wakeEligible: SQL, context: SQL): SQL {
   return sql`EXISTS (SELECT 1 FROM agents queued_owner WHERE queued_owner.id = ${agentId}
     AND queued_owner.status <> 'terminated' AND queued_owner.pending_dormancy_at IS NULL
     AND (queued_owner.status <> 'dormant' OR ${wakeEligible})
     AND NOT EXISTS (SELECT 1 FROM work_streams paused
       WHERE paused.status IN ('active', 'queued') AND paused.pause IS NOT NULL
-        AND (paused.assignee_agent_id = queued_owner.id OR queued_owner.id = ANY(paused.agent_ids))))`
+        AND CASE WHEN ${context}->>'borrowedLegacyAssignment' = 'true'
+          THEN paused.id::text = ${context}->>'workStreamId'
+          ELSE queued_owner.id = ANY(paused.agent_ids) AND NOT ${borrowedWorkflowActorSql(sql`paused.id`, sql`queued_owner.id`)}
+        END))`
 }
 
 /** Ignore settled owners immediately, even before opportunistic row cleanup. */
@@ -59,7 +63,11 @@ async function validClaims(tx: DbTransaction, incomingProvisionId = 0): Promise<
             inArray(executions.status, ['running', 'waiting-sandbox', 'stopping']),
             and(
               eq(executions.status, 'queued'),
-              queuedOwnerCanResume(sql`${executions.agentId}`, sql`${executions.wakeEligible}`)
+              queuedOwnerCanResume(
+                sql`${executions.agentId}`,
+                sql`${executions.wakeEligible}`,
+                sql`${executions.flowContext}`
+              )
             )
           )
         ),
@@ -116,7 +124,7 @@ async function validClaims(tx: DbTransaction, incomingProvisionId = 0): Promise<
       FROM agents a JOIN executions e ON e.agent_id = a.id
       WHERE (e.status IN ('running', 'waiting-sandbox', 'stopping')
         OR (e.status = 'queued' AND e.run_started_at IS NOT NULL
-          AND ${queuedOwnerCanResume(sql`e.agent_id`, sql`e.wake_eligible`)})) AND a.agent_type_id <> 'assistant'
+          AND ${queuedOwnerCanResume(sql`e.agent_id`, sql`e.wake_eligible`, sql`e.flow_context`)})) AND a.agent_type_id <> 'assistant'
       UNION ALL
       SELECT p.id, p.parent_agent_id, p.agent_type_id, p.owner_user_id, p.squad_id,
              o.origin_squad_id, o.path || p.id
@@ -159,7 +167,7 @@ async function streamBoxIdentities(tx: DbTransaction): Promise<Map<string, Set<s
     WITH RECURSIVE members AS (
       SELECT w.id AS stream_id, a.id, a.parent_agent_id, a.agent_type_id,
         a.owner_user_id, a.squad_id, ARRAY[a.id] AS path
-      FROM work_streams w JOIN agents a ON (w.assignee_agent_id = a.id OR a.id = ANY(w.agent_ids))
+      FROM work_streams w JOIN agents a ON (a.id = ANY(w.agent_ids))
       WHERE w.status IN (${sql.join(
         WORK_STREAM_ADMITTED_STATUSES.map((status) => sql`${status}`),
         sql`, `

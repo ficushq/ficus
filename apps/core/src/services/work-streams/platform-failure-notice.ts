@@ -1,10 +1,13 @@
-import { and, arrayContains, eq, or } from 'drizzle-orm'
+import { and, arrayContains, eq, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { executions, workStreams } from '../../db/schema'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { listOpenWaitsForStreams } from './waits'
+import { borrowedWorkflowActorSql } from '../workflows/membership-sql'
+import { currentRoutingFor } from '../workflows/current-routing-store'
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 
 const log = createLogger('work-stream-platform-failure-notice')
 
@@ -78,6 +81,7 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
       failureClass: executions.failureClass,
       failureReason: executions.failureReason,
       endedAt: executions.endedAt,
+      scope: executions.flowContext,
     })
     .from(executions)
     .where(eq(executions.id, event.executionId))
@@ -94,7 +98,12 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
     .where(
       and(
         eq(workStreams.status, 'active'),
-        or(eq(workStreams.assigneeAgentId, execution.agentId), arrayContains(workStreams.agentIds, [execution.agentId]))
+        execution.scope
+          ? eq(workStreams.id, execution.scope.workStreamId)
+          : and(
+              arrayContains(workStreams.agentIds, [execution.agentId]),
+              sql`NOT ${borrowedWorkflowActorSql(sql`${workStreams.id}`, sql`${execution.agentId}`)}`
+            )
       )
     )
   if (candidates.length === 0) return 0
@@ -128,12 +137,22 @@ export async function notifyWorkStreamOwnersOfPlatformRefusal(event: PlatformFai
     ].join('\n')
 
     try {
+      const current = execution.scope
+        ? workStreamTargetForExecution(
+            await currentRoutingFor(stream.id),
+            stream.id,
+            execution.agentId,
+            execution.scope
+          )
+        : undefined
+      const wakeOwner = !execution.scope || (!!current && execution.agentId !== stream.ownerAgentId)
       await InboxMessage.sendOnce(
         {
           recipientType: 'agent',
           recipientId: stream.ownerAgentId,
           senderType: 'system',
-          wakeEligible: true,
+          wakeEligible: wakeOwner,
+          deferDelivery: !wakeOwner,
           subject: `Work stream execution failed: ${title}`,
           content,
           metadata: {

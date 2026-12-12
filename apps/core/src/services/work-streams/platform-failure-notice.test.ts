@@ -255,6 +255,22 @@ describe('work-stream platform failure notice', () => {
     expect(notices[0].metadata).toMatchObject({ workStreamId: stream.id })
   })
 
+  test('a scoped refusal notifies only the owner of the captured stream', async () => {
+    const first = await createStream()
+    await createStream()
+    const execution = await insertExecution({ status: 'failed', failureClass: 'platform_pre_tool_refusal' })
+    await db
+      .update(executions)
+      .set({ flowContext: { workStreamId: first.id, attemptId: 1, stepId: 'build' } })
+      .where(eq(executions.id, execution.id))
+    expect(await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: execution.id, agentId: assigneeAgentId })).toBe(
+      1
+    )
+    const notices = await ownerNotices()
+    expect(notices).toHaveLength(1)
+    expect(notices[0].metadata).toMatchObject({ workStreamId: first.id, wakeEligible: false })
+  })
+
   test('an unknown execution id is a no-op, not an error', async () => {
     expect(
       await notifyWorkStreamOwnersOfPlatformRefusal({

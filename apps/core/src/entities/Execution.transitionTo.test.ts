@@ -1121,7 +1121,7 @@ describe('Execution.transitionTo', () => {
         squadId,
         title: `${testPrefix}-stream`,
         status: 'active',
-        assigneeAgentId: testAgentId,
+        agentIds: [testAgentId],
       })
       const queueHolder = createPostgresConnection(getConnectionString(), { max: 1, onnotice: () => {} })
       try {

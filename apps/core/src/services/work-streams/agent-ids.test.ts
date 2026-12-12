@@ -2,12 +2,11 @@ import { describe, expect, it } from 'bun:test'
 import { collectWorkStreamAgentIds } from './agent-ids'
 
 describe('collectWorkStreamAgentIds', () => {
-  it('returns assignee plus members exactly once in stable order', () => {
+  it('returns stable crew in order without duplicates', () => {
     expect(
       collectWorkStreamAgentIds({
-        assigneeAgentId: 'assignee',
-        agentIds: ['member', 'assignee', 'member'],
+        agentIds: ['member', 'peer', 'member'],
       })
-    ).toEqual(['assignee', 'member'])
+    ).toEqual(['member', 'peer'])
   })
 })

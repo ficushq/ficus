@@ -1,4 +1,4 @@
-import { and, desc, inArray, isNotNull } from 'drizzle-orm'
+import { and, desc, inArray, isNotNull, sql, type SQL } from 'drizzle-orm'
 import {
   WORK_STREAM_WAIT_DISPLAY_PRECEDENCE,
   WORK_STREAM_WAIT_STATE,
@@ -24,6 +24,9 @@ import { loadDeliveryPresentations } from '../workflows/delivery-state'
 import { loadStreamSlotWaits } from './slot-waits'
 import { loadAgentsWithActiveMonitors } from './active-monitors'
 import { flowWaitReference } from '../workflows/wait-policy'
+import { loadBorrowedWorkStreamActors } from '../workflows/legacy-assignment-receipt'
+import { loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
+import { workStreamTargetForExecution } from '../workflows/current-routing'
 
 /**
  * Display-state derivation (spec: computed in serializers, never stored).
@@ -87,7 +90,6 @@ interface StreamShape {
   pause?: unknown
   id: string
   status: WorkStreamStatus
-  assigneeAgentId: string | null
   agentIds: string[] | null
   /** Read for `metadata.completion`, which tells an approved merge review (a local merge) from review-approval. */
   metadata?: unknown
@@ -124,7 +126,8 @@ async function defaultLoadBusyAgentIds(agentIds: string[]): Promise<Set<string>>
  */
 export async function loadSurfacedFailures(
   agentIds: string[],
-  store: Pick<typeof db, 'selectDistinctOn'> = db
+  store: Pick<typeof db, 'selectDistinctOn'> = db,
+  scope?: SQL
 ): Promise<Map<string, WorkStreamTerminalFailure>> {
   const surfaced = new Map<string, WorkStreamTerminalFailure>()
   if (agentIds.length === 0) return surfaced
@@ -142,7 +145,8 @@ export async function loadSurfacedFailures(
       and(
         inArray(executions.agentId, agentIds),
         inArray(executions.status, ['completed', 'failed', 'stopped']),
-        isNotNull(executions.endedAt)
+        isNotNull(executions.endedAt),
+        scope
       )
     )
     .orderBy(executions.agentId, desc(executions.endedAt), desc(executions.id))
@@ -205,7 +209,54 @@ export async function computeDerivedStates(
   const executionCandidates = streams.filter(
     (s) => !s.pause && s.status === 'active' && (waitsByStream.get(s.id)?.length ?? 0) === 0
   )
-  const probeAgentIds = [...new Set(executionCandidates.flatMap(collectWorkStreamAgentIds))]
+  const borrowed = await loadBorrowedWorkStreamActors(
+    db,
+    executionCandidates.map(({ id }) => id)
+  )
+  const crewOf = (stream: StreamShape) =>
+    collectWorkStreamAgentIds(stream).filter((id) => !borrowed.get(stream.id)?.has(id))
+  const probeAgentIds = [...new Set(executionCandidates.flatMap(crewOf))]
+  const scopedBusy = new Set<string>()
+  const scopedFailures = new Map<string, WorkStreamTerminalFailure>()
+  if (borrowed.size) {
+    const scopes = await loadCurrentWorkStreamRouting(db, [...borrowed.keys()])
+    const busyRows = await db
+      .select({ agentId: executions.agentId, context: executions.flowContext })
+      .from(executions)
+      .where(
+        and(
+          inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
+          inArray(sql`${executions.flowContext}->>'workStreamId'`, [...borrowed.keys()])
+        )
+      )
+    for (const { agentId, context } of busyRows) {
+      if (!context || !borrowed.get(context.workStreamId)?.has(agentId)) continue
+      if (workStreamTargetForExecution(scopes.get(context.workStreamId), context.workStreamId, agentId, context))
+        scopedBusy.add(context.workStreamId)
+    }
+    for (const [streamId, scope] of scopes) {
+      if (scopedBusy.has(streamId)) continue
+      const scopedActors = [...(scope?.attempts ?? []), ...(scope?.delivery ? [scope.delivery] : [])].filter(
+        ({ agentId }) => agentId && borrowed.get(streamId)?.has(agentId)
+      )
+      for (const actor of scopedActors) {
+        const version = 'version' in actor ? String(actor.version) : null
+        const failures = await loadSurfacedFailures(
+          [actor.agentId!],
+          db,
+          sql`${executions.flowContext}->>'workStreamId' = ${streamId}
+          AND ${executions.flowContext}->>'attemptId' = ${String(actor.attemptId)}
+          AND ${executions.flowContext}->>'stepId' = ${actor.stepId}
+          AND (${executions.flowContext}->>'deliveryVersion') IS NOT DISTINCT FROM ${version}::text`
+        )
+        const failure = failures.get(actor.agentId!)
+        if (failure) {
+          scopedFailures.set(streamId, failure)
+          break
+        }
+      }
+    }
+  }
   const loadBusy = deps.loadBusyAgentIds ?? defaultLoadBusyAgentIds
   const loadMonitoring = deps.loadMonitoringAgentIds ?? loadAgentsWithActiveMonitors
   const [busyAgents, monitoringAgents] = await Promise.all([loadBusy(probeAgentIds), loadMonitoring(probeAgentIds)])
@@ -249,11 +300,11 @@ export async function computeDerivedStates(
     } else if (openWaits.length > 0) {
       derivedState = WORK_STREAM_WAIT_STATE[workStreamWaitDisplayType(openWaits[0])]
     } else if (stream.status === 'active') {
-      const agentIds = collectWorkStreamAgentIds(stream)
-      if (agentIds.some((id) => busyAgents.has(id))) {
+      const agentIds = crewOf(stream)
+      if (scopedBusy.has(stream.id) || agentIds.some((id) => busyAgents.has(id))) {
         derivedState = 'in_progress'
       } else {
-        const failure = agentIds.map((id) => surfacedFailures.get(id)).find(Boolean)
+        const failure = agentIds.map((id) => surfacedFailures.get(id)).find(Boolean) ?? scopedFailures.get(stream.id)
         if (failure) {
           derivedState = 'execution_failed'
           terminalFailure = failure
@@ -297,8 +348,7 @@ export async function computeDerivedStates(
     result.set(stream.id, {
       hasActiveSlotWait: slotWait !== undefined,
       ...(slotWait ? { slotWait } : {}),
-      hasActiveMonitor:
-        candidateIds.has(stream.id) && collectWorkStreamAgentIds(stream).some((id) => monitoringAgents.has(id)),
+      hasActiveMonitor: candidateIds.has(stream.id) && crewOf(stream).some((id) => monitoringAgents.has(id)),
       derivedState,
       openWaits,
       ...(delivery ? { delivery } : {}),

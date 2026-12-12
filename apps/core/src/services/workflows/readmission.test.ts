@@ -12,7 +12,7 @@ import {
   inbox,
   workflowBindings,
   workStreamFlowRuns,
-  workStreamContinuations,
+  workflowContinuations,
   slotPools,
   slotWaiters,
 } from '../../db'
@@ -108,10 +108,13 @@ async function fixture(inline = false, park = true) {
   // The worker consumed its assignment and ended its turn at the parking checkpoint.
   await db.update(inbox).set({ readAt: new Date() }).where(eq(inbox.recipientId, agentId))
   await db.update(executions).set({ status: 'completed', endedAt: new Date() }).where(eq(executions.agentId, agentId))
-  await db
-    .update(workStreamContinuations)
-    .set({ normalAttemptCount: 1, transportAttemptCount: 2 })
-    .where(eq(workStreamContinuations.workStreamId, id))
+  await db.insert(workflowContinuations).values({
+    workStreamId: id,
+    targetKey: inline ? 'attempt:2' : 'attempt:1',
+    generation: 4,
+    normalAttemptCount: 1,
+    transportAttemptCount: 2,
+  })
   const [competitor] = await db
     .insert(workStreams)
     .values({ squadId: squad!.id, title: prefix, status: 'queued', priority: 'high' })
@@ -132,7 +135,8 @@ for (const inline of [false, true])
     const { id, agentId, squadId, competitorId } = await fixture(inline)
     const before = (await getFlow(id))!
     const bindings = await db.select().from(workflowBindings).where(eq(workflowBindings.workStreamId, id))
-    const [budget] = await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, id))
+    const [budget] = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, id))
+    expect(budget).toMatchObject({ generation: 4, normalAttemptCount: 1, transportAttemptCount: 2 })
     expect(await executionRows(agentId)).toHaveLength(1)
     await promoteEligibleQueuedStreams(squadId)
     await ensureFlowDispatch(id)
@@ -147,6 +151,7 @@ for (const inline of [false, true])
       workStreamId: id,
       stepId: inline ? 'review' : 'build',
       attemptId: inline ? 2 : 1,
+      scopedAutomaticWake: true,
     })
     await Promise.all([promoteEligibleQueuedStreams(squadId), ensureFlowDispatch(id), ensureFlowDispatch(id)])
     expect(await executionRows(agentId)).toHaveLength(2)
@@ -161,8 +166,8 @@ for (const inline of [false, true])
     ).toHaveLength(1)
     const [afterBudget] = await db
       .select()
-      .from(workStreamContinuations)
-      .where(eq(workStreamContinuations.workStreamId, id))
+      .from(workflowContinuations)
+      .where(eq(workflowContinuations.workStreamId, id))
     expect(afterBudget).toEqual(budget)
     // Finishing the resumed turn does not make repeated dispatch an automatic idle-nudge loop.
     await db
@@ -344,7 +349,19 @@ test.each(['queued', 'running', 'stopping'] as const)(
   'readmission does not duplicate a %s execution',
   async (status) => {
     const { id, agentId, intent } = await pendingReadmission()
-    await (await Agent.mustFind(agentId)).sendMessage('Already resumed elsewhere')
+    const [receipt] = await db
+      .insert(inbox)
+      .values({
+        recipientType: 'agent',
+        recipientId: agentId,
+        senderType: 'system',
+        content: 'Already resumed this attempt',
+        metadata: { source: 'workflow', attemptId: 1, workStreamId: id },
+        deliveredAt: new Date(),
+      })
+      .returning()
+    const opener = prepareInboxDelivery([new InboxMessage(receipt!)], 'steer', 'steer')
+    await (await Agent.mustFind(agentId)).sendMessage(opener.prompt, { metadata: opener.metadata })
     const execution = (await executionRows(agentId)).find((row) => row.status === 'queued')!
     await db.update(executions).set({ status }).where(eq(executions.id, execution.id))
     await ensureFlowDispatch(id)
@@ -358,6 +375,24 @@ test.each(['queued', 'running', 'stopping'] as const)(
     } else expect(message!.deliveredAt).not.toBeNull()
   }
 )
+
+test('readmission retains one exact held turn when the active opening was ordinary chat', async () => {
+  const { id, agentId, intent } = await pendingReadmission()
+  const agent = await Agent.mustFind(agentId)
+  await agent.sendMessage('How is it going?', { personChat: true })
+  const ordinary = (await agent.getActiveExecution())!
+  await ensureFlowDispatch(id)
+  await ensureFlowDispatch(id)
+  const rows = await executionRows(agentId)
+  expect(rows).toHaveLength(3)
+  expect(rows.find((row) => row.id === ordinary.id)).toMatchObject({ status: 'queued', startedByPersonChat: true })
+  const held = rows.find((row) => row.status === 'set-aside')!
+  expect(held.flowContext).toMatchObject({ workStreamId: id, attemptId: 1, scopedAutomaticWake: true })
+  const [accepted] = await db.select().from(inbox).where(eq(inbox.id, intent.id))
+  expect(accepted!.deliveredAt).not.toBeNull()
+  await ordinary.complete()
+  expect((await agent.getActiveExecution())?.id).toBe(held.id)
+})
 
 test('maintenance promotion uses the same durable resume and repeated parking reuses a pending intent', async () => {
   const { id, agentId, squadId, competitorId } = await fixture()

@@ -14,6 +14,12 @@ import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
 import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
 import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
 import {
+  findLegacyInboxAcceptance,
+  legacyAssignmentInboxScope,
+  legacyAssignmentInboxStreamId,
+  legacyInboxAcceptanceKey,
+} from '../workflows/legacy-assignment-receipt'
+import {
   formatInboxMessageSenderForPeople,
   formatInboxMessages,
   InboxMessage,
@@ -92,10 +98,11 @@ async function deliverInboxInPass(
   }
   // Ordinary non-GitHub mail keeps its existing batching/lifecycle behavior. GitHub bodies
   // must never be materialized by this unbounded legacy mailbox query.
-  if (paused) return
   const pending = await InboxMessage.listUndeliveredUnread('agent', agent.id, true)
   const { isCurrentFlowMessage } = await import('../workflows/execution')
-  const messages: InboxMessage[] = []
+  const mailbox: InboxMessage[] = []
+  const scoped: InboxMessage[] = []
+
   // Observer mail is informational, never a lifecycle wake. Recheck at delivery:
   // an agent may have been stopped/deleted or lost access after the terminal commit.
   const hasObserverMail = pending.some((message) => message.metadata?.source === 'work-stream-observer')
@@ -136,9 +143,52 @@ async function deliverInboxInPass(
       }
       continue
     }
-    if (await isCurrentFlowMessage(message)) messages.push(message)
+    const legacyStreamId = legacyAssignmentInboxStreamId(message)
+    if (legacyStreamId) {
+      const acceptedAt = await findLegacyInboxAcceptance(db, agent.id, legacyStreamId, message.id)
+      if (acceptedAt) {
+        await message.update({ deliveredAt: acceptedAt })
+        continue
+      }
+      const scope = await legacyAssignmentInboxScope(db, message, agent.id)
+      if (scope.kind === 'held') continue
+      if (scope.kind === 'borrowed') {
+        if (!admission || scope.context.workStreamId === admission.workStreamId) scoped.push(message)
+        continue
+      }
+    }
+    const exactWake =
+      message.metadata?.source === 'work-stream-stack' ||
+      (message.metadata?.source === 'work-stream-continuation' && message.metadata.attemptId != null) ||
+      (message.metadata?.source === 'workflow-wait-resolution' &&
+        message.metadata.recoveryId &&
+        message.metadata.attemptId != null)
+    if (exactWake && (await agent.hasAcceptedClientSend(legacyInboxAcceptanceKey(message.id)))) {
+      await message.update({ deliveredAt: new Date() })
+      continue
+    }
+    if (!paused && (await isCurrentFlowMessage(message))) {
+      if (exactWake) {
+        if (!admission || message.metadata?.workStreamId === admission.workStreamId) scoped.push(message)
+      } else mailbox.push(message)
+    }
   }
-  if (admission) return deliverAdmissionBatchTo(agent, messages, admission)
+  // Do not blend two scoped receipts, or steer one into an unrelated turn.
+  // Receipt aliases make a retry after acceptance settle the same inbox row.
+  for (const item of scoped.toSorted(
+    (left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id.localeCompare(right.id)
+  )) {
+    const result = await deliverInboxBatch(
+      agent,
+      item.deliveryMode,
+      [item],
+      item.deliveryMode,
+      new Map([[item.id, legacyInboxAcceptanceKey(item.id)]])
+    )
+    if (result === 'delivered') break
+  }
+  if (admission) return deliverAdmissionBatchTo(agent, mailbox, admission)
+  const messages = oneWorkflowAssignmentScope(mailbox)
   if (messages.length === 0) return
   if (agent.status === 'terminated') return
   if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
@@ -329,8 +379,20 @@ async function deliverAdmissionBatchTo(agent: Agent, mailbox: InboxMessage[], ad
     // The same wake rule as the ordinary path: a dormant agent is woken only by wake-eligible mail.
     if (agent.status === 'dormant' && !messages.some(isInboxMessageWakeEligible)) return
     const ordered = await admissionOrdered(admission.workStreamId, messages)
-    if ((await deliverInboxBatch(agent, 'steer', ordered, 'steer', aliases)) !== 'alias-taken') return
+    const batch = oneWorkflowAssignmentScope(ordered)
+    if ((await deliverInboxBatch(agent, 'steer', batch, 'steer', aliases)) !== 'alias-taken') return
   }
+}
+
+/** Preserve ordinary mail batching for one workflow scope and leave other assignments pending. */
+function oneWorkflowAssignmentScope(messages: InboxMessage[]): InboxMessage[] {
+  const assignment = messages.find((item) => item.metadata?.source === 'workflow')?.metadata
+  if (!assignment) return messages
+  return messages.filter(
+    (item) =>
+      item.metadata?.source !== 'workflow' ||
+      (item.metadata.workStreamId === assignment.workStreamId && item.metadata.attemptId === assignment.attemptId)
+  )
 }
 
 async function admissionOrdered(workStreamId: string, messages: InboxMessage[]): Promise<InboxMessage[]> {

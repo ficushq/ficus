@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY "idx_executions_flow_stream" ON "executions" USING btree (("flow_context"->>'workStreamId')) WHERE "executions"."flow_context" IS NOT NULL;

@@ -49,7 +49,6 @@ export async function computePriorityAnnotations(
       dependencyEdges: workStreams.dependencyEdges,
       createdAt: workStreams.createdAt,
       pause: workStreams.pause,
-      assigneeAgentId: workStreams.assigneeAgentId,
       agentIds: workStreams.agentIds,
     })
     .from(workStreams)

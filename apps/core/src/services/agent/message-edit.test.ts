@@ -478,7 +478,7 @@ describe('editLatestMessage', () => {
           squadId: squad!.id,
           title: 'Paused work',
           status: 'active',
-          assigneeAgentId: agent.id,
+          agentIds: [agent.id],
           pause: {
             id: crypto.randomUUID(),
             pausedAt: new Date().toISOString(),

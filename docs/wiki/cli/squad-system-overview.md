@@ -180,8 +180,8 @@ ficus ws request-input ws-123 --actor owner -m "Hold until #353 passes review"
 ### Agent Collaboration
 
 ```bash
-# Engineer hands off to the reviewer
-ficus ws handoff ws-123 --to reviewer-agent-id -m "Implementation complete, ready for review"
+# Complete an attempt whose workflow sends the outcome to review
+ficus workstream advance ws-123 --content '{"action":"complete","expectedVersion":0,"attemptId":1,"outcome":"completed","evidence":"Implementation complete and ready for review."}'
 
 # Reviewer requests final review (approval completes the stream)
 ficus ws request-review ws-123 -m "Code review complete"

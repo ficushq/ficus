@@ -1,3 +1,4 @@
+import { workStreamAssignmentContractMigrations } from './work-stream-contract-marker'
 import { backfillWorkStreamNumbers } from './work-stream-number-backfill'
 import { migrateChannelConsultants, migrateAssistantAgentBindings } from './channel-consultant-backfill'
 import { migrateWorkStyleParticipants } from './work-style-participant-backfill'
@@ -14,6 +15,12 @@ import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
+import { backfillWorkStreamAssignmentContract } from './work-stream-assignment-contract'
+import {
+  isContractedWorkStreamSchema,
+  WORK_STREAM_WATCHDOG_SHAPE_SQL,
+  type WorkStreamWatchdogSchema,
+} from './work-stream-watchdog-schema'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -382,15 +389,18 @@ export async function applyMigrations(
   const table = config.migrationsTable ?? '__drizzle_migrations'
   const qualifiedLedger = `${quoteIdentifier(schema)}.${quoteIdentifier(table)}`
   const qualifiedIntents = `${quoteIdentifier(schema)}.${quoteIdentifier(INTENTS_TABLE)}`
+  const allMigrations = Array.isArray(migrations) ? migrations : [migrations]
   await prepareLedger(connection, schema, table)
 
   const latest = await connection.unsafe<{ created_at: string | number | null }[]>(
     `SELECT created_at FROM ${qualifiedLedger} ORDER BY created_at DESC LIMIT 1`
   )
   const lastCreatedAt = latest[0]?.created_at
-  const pending = (Array.isArray(migrations) ? migrations : [migrations]).filter(
+  const pending = allMigrations.filter(
     (migration) => lastCreatedAt == null || Number(lastCreatedAt) < migration.folderMillis
   )
+
+  const assignmentContracts = workStreamAssignmentContractMigrations(pending, (migration) => migration.sql)
 
   for (let index = 0; index < pending.length;) {
     const classification = classifyMigration(pending[index])
@@ -407,6 +417,7 @@ export async function applyMigrations(
     }
     await inTransaction(connection, async () => {
       for (const migration of ordinary) {
+        if (assignmentContracts.has(migration)) await backfillWorkStreamAssignmentContract(connection)
         // Backfills belong immediately before their DDL, even when several
         // generated migrations are consolidated into one file. Flush preceding
         // SQL first so the historical tables/columns exist at each boundary.
@@ -460,6 +471,11 @@ export async function applyMigrations(
         // the table, its foreign keys and its unique indexes all exist.
         if (migration.sql.some((statement) => /CREATE TABLE "work_stream_arrivals"/.test(statement))) {
           await backfillParkedStreamArrivals(connection)
+        }
+        if (assignmentContracts.has(migration)) {
+          const [shape] = await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL)
+          if (!isContractedWorkStreamSchema(shape))
+            throw new Error('The expected work stream schema contraction was not applied')
         }
         await insertLedger(connection, qualifiedLedger, migration)
       }

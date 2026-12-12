@@ -48,7 +48,7 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
         squadId,
         title: 'Scoped demand',
         status: 'active',
-        assigneeAgentId: owner,
+
         agentIds: [owner],
         createdAt: START,
       })
@@ -291,6 +291,28 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
     }
   )
 
+  test.each(['unscoped work', 'wrong step', 'prior delivery'] as const)(
+    '%s cannot reset the current pinned attempt progress clock',
+    async (origin) => {
+      await run(owner, 10)
+      const [late] = await run(owner, 44, origin === 'unscoped work' ? null : 1)
+      if (origin !== 'unscoped work') {
+        await db
+          .update(executions)
+          .set({
+            flowContext: {
+              workStreamId: streamId,
+              attemptId: 1,
+              stepId: origin === 'wrong step' ? 'earlier-step' : definition.steps[0]!.id,
+              ...(origin === 'prior delivery' ? { deliveryVersion: 2 } : {}),
+            },
+          })
+          .where(eq(executions.id, late!.id))
+      }
+      expect((await observe()).snapshot.unservedSince).toEqual(at(10))
+    }
+  )
+
   test('a subscription queued for several hours is a capacity wait, not a stall', async () => {
     await db
       .update(workStreams)
@@ -331,7 +353,38 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
     expect(waiting.notices.filter((row) => row.kind === 'recovery')).toEqual([])
   })
 
-  test.each(['legacy', 'completion-ready', 'unbound attempt'] as const)(
+  test('only the exact delivery obligation supplies an actionable delivery clock', async () => {
+    const state = createWorkflowRun(definition)
+    state.status = 'completion-ready'
+    state.attempts[0]!.status = 'completed'
+    const version = 9
+    await db.update(workStreamFlowRuns).set({ state, version }).where(eq(workStreamFlowRuns.workStreamId, streamId))
+    await db
+      .update(workStreams)
+      .set({ agentIds: [owner, sibling] })
+      .where(eq(workStreams.id, streamId))
+    for (const [agentId, minutes, deliveryVersion] of [
+      [owner, 10, version],
+      [owner, 43, version - 1],
+      [sibling, 44, version],
+    ] as const) {
+      const [execution] = await run(agentId, minutes)
+      await db
+        .update(executions)
+        .set({
+          flowContext: {
+            workStreamId: streamId,
+            attemptId: 1,
+            stepId: definition.entry,
+            deliveryVersion,
+          },
+        })
+        .where(eq(executions.id, execution!.id))
+    }
+    expect((await observe()).snapshot.unservedSince).toEqual(at(10))
+  })
+
+  test.each(['legacy', 'unbound attempt'] as const)(
     'alternative owners of a %s route use newest progress, then expire',
     async (mode) => {
       await db
@@ -341,14 +394,9 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
       if (mode === 'legacy') await db.delete(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, streamId))
       else {
         const state = createWorkflowRun(definition)
-        if (mode === 'completion-ready') {
-          state.status = 'completion-ready'
-          state.attempts[0]!.status = 'completed'
-          state.definition.completion = { mode: 'auto-merge', followChanges: true }
-        }
         await db
           .update(workStreamFlowRuns)
-          .set({ state, attemptAgents: mode === 'unbound attempt' ? {} : { '1': owner } })
+          .set({ state, attemptAgents: {} })
           .where(eq(workStreamFlowRuns.workStreamId, streamId))
       }
       await run(owner, 44, mode === 'legacy' ? null : 1)
@@ -369,7 +417,7 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
         .values({ squadId, agentTypeId: 'engineer', status: 'idle' })
         .returning()
       const state = createWorkflowRun(definition)
-      state.attempts.push({ ...state.attempts[0]!, id: 99, status: 'completed' })
+      state.attempts.push({ ...state.attempts[0]!, id: 99, status: 'canceled' })
       if (mode === 'completion-ready') {
         state.status = 'completion-ready'
         state.attempts[0]!.status = 'completed'
@@ -377,13 +425,22 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
       }
       await db
         .update(workStreamFlowRuns)
-        .set({ state, attemptAgents: { '99': historical!.id } })
+        .set({
+          state,
+          version: 9,
+          attemptAgents: mode === 'completion-ready' ? { '1': owner, '99': historical!.id } : { '99': historical!.id },
+        })
         .where(eq(workStreamFlowRuns.workStreamId, streamId))
       await db
         .update(workStreams)
         .set({ agentIds: [owner, sibling] })
         .where(eq(workStreams.id, streamId))
-      await run(owner, 2)
+      const [bound] = await run(owner, 2)
+      if (mode === 'completion-ready')
+        await db
+          .update(executions)
+          .set({ flowContext: { workStreamId: streamId, attemptId: 1, stepId: definition.entry, deliveryVersion: 9 } })
+          .where(eq(executions.id, bound!.id))
       await run(sibling, -5)
       await run(historical!.id, 44, 99)
       const result = await observe()

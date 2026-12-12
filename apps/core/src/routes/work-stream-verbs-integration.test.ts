@@ -5,9 +5,9 @@
  *
  * 1. checkpoint journey: request-review --no-complete → typed resolve
  *    approve WITH note → stream still active, note recorded AND delivered
- *    to the assignee → done then succeeds (no open waits left).
+ *    to the owner → done then succeeds (no open waits left).
  * 2. input journey: request-input → typed resolve cleared with note →
- *    derived state back to normal, note in the assignee's inbox.
+ *    derived state back to normal, note in the owner's inbox.
  * 3. reopen under a full cap queues; freeing the cap promotes it.
  * 4. cross-stream waitId isolation at the ROUTE level (attacker-shaped
  *    probe: resolving another stream's wait id must 404 and leave it open).
@@ -66,7 +66,7 @@ afterAll(async () => {
 
 describe('work-stream verbs end-to-end integration probes', () => {
   let squadId: string
-  let assigneeId: string
+  let recipientId: string
 
   async function apiFetch(url: string, init?: { method?: string; body?: string }): Promise<Response> {
     return app.fetch(
@@ -83,13 +83,13 @@ describe('work-stream verbs end-to-end integration probes', () => {
   const postJson = (url: string, body: unknown) => apiFetch(url, { method: 'POST', body: JSON.stringify(body) })
   const patchJson = (url: string, body: unknown) => apiFetch(url, { method: 'PATCH', body: JSON.stringify(body) })
 
-  async function assigneeInbox(workStreamId: string, event: string): Promise<string[]> {
+  async function ownerInbox(workStreamId: string, event: string): Promise<string[]> {
     const rows = await db
       .select({ content: inbox.content })
       .from(inbox)
       .where(
         and(
-          eq(inbox.recipientId, assigneeId),
+          eq(inbox.recipientId, recipientId),
           sql`${inbox.metadata}->>'workStreamId' = ${workStreamId}`,
           sql`${inbox.metadata}->>'event' = ${event}`
         )
@@ -110,15 +110,15 @@ describe('work-stream verbs end-to-end integration probes', () => {
     })
     squadId = squad.id
     const assignee = await Agent.create({ agentTypeId: `${probePrefix}-agent-type`, squadId })
-    assigneeId = assignee.id
+    recipientId = assignee.id
   })
 
   it('probe 1: checkpoint review journey — request-review --no-complete, approve with note via typed resolve, then done', async () => {
     const created = await storedStream({
       squadId,
       title: `${probePrefix} checkpoint journey`,
-      assigneeAgentId: assigneeId,
-      agentIds: [assigneeId],
+      ownerAgentId: recipientId,
+      agentIds: [recipientId],
     })
     expect(created.status).toBe('active')
 
@@ -142,8 +142,8 @@ describe('work-stream verbs end-to-end integration probes', () => {
     expect(resolved.wait.resolution).toBe('approved')
     expect(resolved.wait.resolutionNote).toBe('direction confirmed — keep going')
 
-    // The note reached the assignee (notification layer, not just the row).
-    const notices = await assigneeInbox(created.id, 'reviewed')
+    // The note reached the owner (notification layer, not just the row).
+    const notices = await ownerInbox(created.id, 'reviewed')
     expect(notices).toHaveLength(1)
     expect(notices[0]).toContain('direction confirmed — keep going')
 
@@ -159,8 +159,8 @@ describe('work-stream verbs end-to-end integration probes', () => {
     const created = await storedStream({
       squadId,
       title: `${probePrefix} input journey`,
-      assigneeAgentId: assigneeId,
-      agentIds: [assigneeId],
+      ownerAgentId: recipientId,
+      agentIds: [recipientId],
     })
 
     const inputRes = await postJson(`/api/workstreams/${created.id}/request-input`, {
@@ -196,8 +196,8 @@ describe('work-stream verbs end-to-end integration probes', () => {
     const detail = await (await apiFetch(`/api/workstreams/${created.id}`)).json()
     expect(detail.openWaits ?? []).toHaveLength(0)
 
-    // The note reached the assignee's inbox.
-    const notices = await assigneeInbox(created.id, 'unblocked')
+    // The note reached the owner's inbox.
+    const notices = await ownerInbox(created.id, 'unblocked')
     expect(notices).toHaveLength(1)
     expect(notices[0]).toContain(note)
   })

@@ -193,7 +193,8 @@ describe('attempt-limit pause', () => {
     expect(transition!.actorKey).toBe(`user:${reviewer.id}`)
     expect(transition!.command).toMatchObject({ action: 'raise-limit', maxStepAttempts: 4 })
     // The held build attempt is dispatched again to the builder.
-    expect((await db.select().from(workStreams).where(eq(workStreams.id, id)))[0]!.assigneeAgentId).not.toBeNull()
+    const { currentRoutingFor } = await import('./current-routing-store')
+    expect((await currentRoutingFor(id))?.attempts[0]?.agentId).toBeTruthy()
   })
 
   test('the squad manager agent removes the limit; the stream owner agent may raise it', async () => {

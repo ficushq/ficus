@@ -25,7 +25,7 @@ export const PULL_REQUEST_DELIVERY_MODES = ['reviewed-merge', 'auto-merge', 'pr-
  * pull request) or would never hear about it, so it does not rest here. Pure.
  */
 export function restsOnPullRequest(
-  run: { activated: boolean; state: WorkflowRun } | undefined,
+  run: { activated: boolean; state: Pick<WorkflowRun, 'status' | 'definition' | 'settledDeliveries'> } | undefined,
   metadata: unknown
 ): boolean {
   if (!run?.activated || run.state.status !== 'completion-ready') return false

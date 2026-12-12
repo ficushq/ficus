@@ -3,7 +3,6 @@ import { readFileSync } from 'fs'
 import { expandTilde } from '@ficus/shared/node'
 import { apiGet, apiPost, apiPatch, apiPut, apiDelete, apiGetRaw } from '../client'
 import { output, outputTable, outputError, isJsonMode, isQuietMode } from '../output'
-import { WorkStream } from './workstream'
 import { registerSquadGrantCommands } from './squad-grant'
 import { registerSquadStorageCommand } from './squad-storage'
 import { registerSquadIdleConsultantsCommand } from './squad-idle-consultants'
@@ -776,17 +775,20 @@ Examples:
       }
     })
 
-  // ficus squad spawn <agentType> <squadId> [--workstream <wsId>]
+  // ficus squad spawn <agentType> <squadId>
   squad
     .command('spawn <agentType> <squadId>')
-    .description('Spawn an agent in a squad, optionally assigning it to a work stream')
-    .option('-w, --workstream <workstreamId>', 'Assign to work stream')
+    .description('Spawn a standalone agent in a squad')
+    .option('-w, --workstream <workstreamId>', 'Retired. Use ficus workstream advance to change workflow participants')
     .option('--model <model>', 'Override model spec for this agent (provider:model-id[:thinking-level])')
     .action(async (agentType, squadId, options) => {
       try {
+        if (options.workstream !== undefined)
+          throw new Error(
+            'Direct assignment is no longer supported. Use ficus workstream advance for a workflow transition or revision.'
+          )
         const body: {
           agentTypeId: string
-          workStreamId?: string
           model?: string
         } = {
           agentTypeId: agentType,
@@ -795,25 +797,12 @@ Examples:
 
         const agent = await apiPost<Agent>(`/api/squads/${squadId}/spawn`, body)
 
-        let workStream
-        if (options.workstream) {
-          workStream = await apiPatch<WorkStream>(`/api/workstreams/${options.workstream}`, {
-            assigneeAgentId: agent.id,
-          })
-        }
-
         if (isJsonMode()) {
-          output({
-            agent,
-            workStream,
-          })
+          output({ agent })
         } else {
           console.log(`Spawned ${agent.agentTypeId} agent: ${agent.id.slice(0, 8)}`)
           if (agent.configuredModel) {
             console.log(`  Model: ${agent.configuredModel}`)
-          }
-          if (workStream) {
-            console.log(`  Assigned to work stream: ${workStream.id.slice(0, 8)}`)
           }
         }
       } catch (error) {

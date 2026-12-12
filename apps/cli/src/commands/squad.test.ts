@@ -34,6 +34,42 @@ describe('squad CLI commands', () => {
     await program.parseAsync(['--quiet', ...args], { from: 'user' })
   }
 
+  describe('spawn', () => {
+    it.each(['--workstream', '-w'])('refuses retired %s before creating or assigning an agent', async (flag) => {
+      ;(apiPost as ReturnType<typeof mock>).mockResolvedValue({ id: 'agent-1', agentTypeId: 'engineer' })
+      ;(apiPatch as ReturnType<typeof mock>).mockRejectedValue(new Error('Server rejected the assignment'))
+      const rejected = new Error('CLI exited')
+      const exit = spyOn(process, 'exit').mockImplementation(() => {
+        throw rejected
+      })
+      try {
+        await expect(run(['squad', 'spawn', 'engineer', 'squad-1', flag, 'stream-1'])).rejects.toBe(rejected)
+        expect(apiPost).not.toHaveBeenCalled()
+        expect(apiPatch).not.toHaveBeenCalled()
+        expect(exit).toHaveBeenCalledWith(1)
+        expect(outputError).toHaveBeenCalledWith(
+          expect.objectContaining({ message: expect.stringContaining('ficus workstream advance') })
+        )
+      } finally {
+        exit.mockRestore()
+        ;(apiPatch as ReturnType<typeof mock>).mockReset()
+      }
+    })
+
+    it('still spawns a standalone squad agent with the requested model', async () => {
+      const agent = { id: 'agent-1', agentTypeId: 'engineer' }
+      ;(apiPost as ReturnType<typeof mock>).mockResolvedValue(agent)
+      ;(isJsonMode as ReturnType<typeof mock>).mockReturnValue(true)
+      await run(['squad', 'spawn', 'engineer', 'squad-1', '--model', 'test:model', '--json'])
+      expect(apiPost).toHaveBeenCalledWith('/api/squads/squad-1/spawn', {
+        agentTypeId: 'engineer',
+        model: 'test:model',
+      })
+      expect(apiPatch).not.toHaveBeenCalled()
+      expect(output).toHaveBeenCalledWith({ agent })
+    })
+  })
+
   describe('cleanup-agents', () => {
     const result = { checked: 3, terminated: 1, agents: [], deferred: 1, deferredAgents: [] }
 

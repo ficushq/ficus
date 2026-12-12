@@ -1,3 +1,4 @@
+import { bindWorkflowAttempt } from '../../test-utils/bind-workflow-attempt'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { afterAll as maintenanceAfterAll, beforeAll as maintenanceBeforeAll } from 'bun:test'
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -1093,14 +1094,23 @@ describe('agent-cleanup', () => {
     })
 
     it('captures the exact in-progress work-stream assignment when suspending', async () => {
-      const agent = await Agent.create({ agentTypeId: 'engineer', squadId: testSquadId, persist: false })
+      const { AgentType } = await import('../../entities/AgentType')
+      const fixtureTypeId = 'cleanup-sandbox-recovery-fixture'
+      await AgentType.upsert({
+        id: fixtureTypeId,
+        name: 'Recovery fixture',
+        systemPrompt: 'Test worker',
+        model: 'test:model',
+      })
+      const agent = await Agent.create({ agentTypeId: fixtureTypeId, squadId: testSquadId, persist: false })
       const workStream = await storedLegacyWorkStream({
         squadId: testSquadId,
         title: 'Assigned recovery',
         agentIds: [agent.id],
       })
-      await workStream.update({ status: 'active', assigneeAgentId: agent.id })
-      const execution = (await agent.getActiveExecution()) ?? (await agent.queueExecution({ message: 'waiting' }))
+      const scope = await bindWorkflowAttempt(workStream.id, agent)
+      const execution = await agent.queueExecution({ message: 'waiting' })
+      expect(execution.flowContext).toMatchObject(scope)
       await execution.start()
       await execution.transitionTo({
         kind: 'waiting-sandbox',

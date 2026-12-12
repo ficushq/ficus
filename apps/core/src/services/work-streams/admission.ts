@@ -1,7 +1,8 @@
 import { HostCapacityUnavailableError, reserveWorkStreamHostCapacity } from '../machines/host-admission'
 import { persistFlowReadmission } from '../workflows/readmission'
+import { borrowedActorsForWorkStream } from '../workflows/legacy-assignment-receipt'
 import { admissionBlockingWaits, admissionBlockedSince, admissionBlockedStreamIds } from './wait-scope'
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from 'drizzle-orm'
 import {
   WORK_STREAM_ADMITTED_STATUSES,
   computeEffectivePriorities,
@@ -20,7 +21,6 @@ import { collectWorkStreamAgentIds } from './agent-ids'
 import { admissionOrder, streamsWantingCapacity } from './arrivals'
 import { restsOnPullRequest } from './pull-request-rest'
 import { LIVE_EXECUTION_STATUSES } from './capacity'
-import { invalidateContinuationCycle } from './continuation-state'
 import type { DbHandle } from './waits'
 import {
   loadReadyDependencyIds,
@@ -207,7 +207,7 @@ export interface DemotionStopDeps {
  * reaper + keepalive gate collect anything missed).
  */
 export async function stopSandboxesForDemotedStream(
-  ws: Pick<WorkStream, 'id' | 'assigneeAgentId' | 'agentIds'>,
+  ws: Pick<WorkStream, 'id' | 'agentIds'>,
   deps: DemotionStopDeps = {}
 ): Promise<void> {
   const loadAgent = deps.loadAgent ?? (async (id: string) => (await import('../../entities/Agent')).Agent.find(id))
@@ -217,7 +217,10 @@ export async function stopSandboxesForDemotedStream(
     deps.removeSandbox ??
     (async (sandboxId: string) => (await import('../sandbox')).getSandboxManager().removeSandbox(sandboxId))
 
+  const borrowed = await borrowedActorsForWorkStream(db, ws.id)
   for (const agentId of collectWorkStreamAgentIds(ws)) {
+    // A borrowed session's sandbox belongs to its agent, not to this stream.
+    if (borrowed.has(agentId)) continue
     try {
       const agent = await loadAgent(agentId)
       if (!agent || !isLiveAgentStatus(agent.status)) continue
@@ -273,7 +276,7 @@ type InFlightExecution = {
   status: Extract<ExecutionStatus, 'running' | 'stopping'>
 }
 
-type DemotionBinding = Pick<WorkStreamRow, 'id' | 'title' | 'assigneeAgentId' | 'agentIds'>
+type DemotionBinding = Pick<WorkStreamRow, 'id' | 'title' | 'agentIds'>
 
 let demotionLockObserver: ((agentIds: string[]) => Promise<void>) | undefined
 let demotionLockStepObserver: ((phase: 'before' | 'after', agentId: string) => Promise<void>) | undefined
@@ -299,26 +302,39 @@ async function lockDemotionAgents(tx: DbTransaction, agentIds: string[]): Promis
   }
 }
 
+function borrowedExecutionScope(streamId: string, borrowed: Set<string>): SQL | undefined {
+  return borrowed.size
+    ? or(notInArray(executions.agentId, [...borrowed]), sql`${executions.flowContext}->>'workStreamId' = ${streamId}`)
+    : undefined
+}
+
 /** Guard a manual active -> queued write while its work-stream row is locked. */
 export async function guardManualWorkStreamDemotion(
   tx: DbTransaction,
   stream: DemotionBinding,
   preemptRunning = false
 ): Promise<InFlightExecution | null> {
-  const agentIds = collectWorkStreamAgentIds(stream)
+  const borrowed = await borrowedActorsForWorkStream(tx, stream.id)
+  const agentIds = [...new Set([...collectWorkStreamAgentIds(stream), ...borrowed])]
   // Queue locks serialize against execution creation. Sort independently of
   // diagnostic preference so overlapping streams cannot deadlock each other.
   await lockDemotionAgents(tx, agentIds)
   await demotionLockObserver?.(agentIds)
   if (agentIds.length === 0) return null
 
-  const assigneeRank = sql<number>`case when ${executions.agentId} = ${stream.assigneeAgentId}::uuid then 0 else 1 end`
+  const scopeRank = sql<number>`case when ${executions.flowContext}->>'workStreamId' = ${stream.id} then 0 else 1 end`
   const statusRank = sql<number>`case when ${executions.status} = 'running' then 0 else 1 end`
   const [execution] = await tx
     .select({ id: executions.id, agentId: executions.agentId, status: executions.status })
     .from(executions)
-    .where(and(inArray(executions.agentId, agentIds), inArray(executions.status, ['running', 'stopping'])))
-    .orderBy(assigneeRank, statusRank, desc(executions.startedAt), desc(executions.id))
+    .where(
+      and(
+        inArray(executions.agentId, agentIds),
+        inArray(executions.status, ['running', 'stopping']),
+        borrowedExecutionScope(stream.id, borrowed)
+      )
+    )
+    .orderBy(scopeRank, statusRank, desc(executions.startedAt), desc(executions.id))
     .limit(1)
   const inFlight = (execution as InFlightExecution | undefined) ?? null
   if (inFlight && !preemptRunning) {
@@ -365,11 +381,14 @@ export async function parkWorkStream(id: string, options: ParkWorkStreamOptions 
       .where(and(eq(workStreams.id, id), inArray(workStreams.status, WORK_STREAM_ADMITTED_STATUSES)))
       .returning()
     if (!updated) throw new WorkStreamNotParkableError(row.status)
-    await invalidateContinuationCycle(tx, id)
     return { parkedRow: updated, preemptedExecution: liveExecution }
   })
 
   if (preemptedExecution) {
+    const { Execution } = await import('../../entities/Execution')
+    const scoped = await Execution.find(preemptedExecution.id)
+    if (scoped?.flowContext?.borrowedLegacyAssignment && scoped.flowContext.workStreamId === id)
+      await scoped.requestStopWithSignal()
     log.warn(
       `Preempted in-flight work for work stream ${parkedRow.id} ("${parkedRow.title}"): agent ${preemptedExecution.agentId}, execution ${preemptedExecution.id}, status ${preemptedExecution.status}`
     )
@@ -568,22 +587,7 @@ async function emitPromotionEffects(promoted: WorkStream[]): Promise<void> {
     const { releaseHeldExecutions } = await import('./parked-crew')
     await releaseHeldExecutions(ws.id)
     const { ensureFlowDispatch } = await import('../workflows/execution')
-    if (await ensureFlowDispatch(ws.id)) continue
-    if (ws.assigneeAgentId) {
-      // Deferred from creation (assignment notifications are suppressed while
-      // queued so the crew doesn't start work without a slot).
-      try {
-        const { notifyWorkStreamAssigned } = await import('../squad/work-stream-notifications')
-        await notifyWorkStreamAssigned(ws, ws.assigneeAgentId)
-      } catch (err) {
-        log.warn(`Failed to notify assignee of admitted work stream ${ws.id}:`, err)
-      }
-      eventEmitter.emit('workStream.assigned', {
-        workStreamId: ws.id,
-        squadId: ws.squadId,
-        agentId: ws.assigneeAgentId,
-      })
-    }
+    await ensureFlowDispatch(ws.id)
   }
 }
 
@@ -710,7 +714,6 @@ export async function runSquadAdmissionMaintenance(
         .returning()
       if (updated) {
         parkedRows.push(updated)
-        await invalidateContinuationCycle(tx, id)
       }
     }
 
@@ -761,7 +764,7 @@ export async function runSquadAdmissionMaintenance(
  * parks here.
  */
 async function crewOf(tx: DbTransaction, stream: WorkStreamRow): Promise<string[]> {
-  const crew = new Set(collectWorkStreamAgentIds(stream))
+  const crew = new Set([...collectWorkStreamAgentIds(stream), ...(await borrowedActorsForWorkStream(tx, stream.id))])
   const bindings = await tx
     .select({ agentId: workflowBindings.agentId })
     .from(workflowBindings)
@@ -781,11 +784,12 @@ async function idleForGrace(
   if (since == null) return { idle: false }
   const crew = knownCrew ?? (await crewOf(tx, stream))
   let lastTurnEnded: number | null = null
+  const scope = borrowedExecutionScope(stream.id, await borrowedActorsForWorkStream(tx, stream.id))
   if (crew.length) {
     const [live] = await tx
       .select({ id: executions.id })
       .from(executions)
-      .where(and(inArray(executions.agentId, crew), inArray(executions.status, [...LIVE_EXECUTION_STATUSES])))
+      .where(and(inArray(executions.agentId, crew), inArray(executions.status, [...LIVE_EXECUTION_STATUSES]), scope))
       .limit(1)
     if (live) return { idle: false }
     // A delivery turn that failed needs attention, which only an admitted stream shows
@@ -793,9 +797,9 @@ async function idleForGrace(
     // turn settles it.
     if (waitSince == null) {
       const { loadSurfacedFailures } = await import('./derived-state')
-      if ((await loadSurfacedFailures(crew, tx)).size) return { idle: false }
+      if ((await loadSurfacedFailures(crew, tx, scope)).size) return { idle: false }
     }
-    lastTurnEnded = (await lastCrewTurnEnded(tx, crew))?.getTime() ?? null
+    lastTurnEnded = (await lastCrewTurnEnded(tx, crew, scope))?.getTime() ?? null
   }
   // clock_timestamp(), not now(): now() is frozen at BEGIN, before the lock waits above.
   const [clock] = await tx.execute<{ now: Date }>(sql`SELECT clock_timestamp() AS now`)
@@ -809,12 +813,12 @@ async function idleForGrace(
  * hands it over as text, so it is mapped through the column (read as UTC), never `new Date(text)`,
  * which would read it in the host's zone.
  */
-export async function lastCrewTurnEnded(store: DbHandle, crew: string[]): Promise<Date | null> {
+export async function lastCrewTurnEnded(store: DbHandle, crew: string[], scope?: SQL): Promise<Date | null> {
   if (!crew.length) return null
   const [ended] = await store
     .select({ at: sql<Date | null>`max(${executions.endedAt})`.mapWith(executions.endedAt) })
     .from(executions)
-    .where(inArray(executions.agentId, crew))
+    .where(and(inArray(executions.agentId, crew), scope))
   return ended?.at ?? null
 }
 

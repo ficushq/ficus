@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import type {
   Agent,
   AgentErrorActionData,
@@ -300,9 +301,12 @@ export function layoutFarm(input: FarmInput): FarmLayout {
       const badge = badgeFor(state, stream)
       if (badge) needsYou++
 
-      const ids = new Set<string>(stream.agentIds ?? [])
-      if (stream.assigneeAgentId) ids.add(stream.assigneeAgentId)
-      if (stream.ownerAgentId) ids.add(stream.ownerAgentId)
+      const ids = new Set(workStreamCurrentAgentIds(stream, { actionableOnly: true }))
+      if (stream.routing === undefined) {
+        // Older servers cannot distinguish a current binding from a historical crew member.
+        for (const id of stream.agentIds ?? []) ids.add(id)
+        if (stream.ownerAgentId) ids.add(stream.ownerAgentId)
+      }
       const candidates: { agent: Agent; rank: number }[] = []
       for (const id of ids) {
         const agent = agentsById.get(id)

@@ -1,4 +1,9 @@
-import { AnswerNoRecipientError, FlowWaitStreamEndedError, FlowWaitSupersededError } from '../work-streams/wait-scope'
+import {
+  AnswerNoRecipientError,
+  BorrowedInboxDeliveryDeferredError,
+  FlowWaitStreamEndedError,
+  FlowWaitSupersededError,
+} from '../work-streams/wait-scope'
 import { boundToParkedFlowSql, WorkStreamParkedDeliveryError } from '../work-streams/parked-crew'
 import { forwardedAnswerNote, resolveQuestionAnswerRoute, type ForwardRoute } from './question-answer-routing'
 import {
@@ -13,7 +18,7 @@ import {
 import { and, asc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { agentQuestions, agents, chatSendReceipts, executions, inbox, messages } from '../../db/schema'
-import { Agent } from '../../entities/Agent'
+import { Agent, BorrowedInboxAgentBusyError } from '../../entities/Agent'
 import { chatSendRequestHashes } from './chat-send-request-hash'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { createPeriodicRunner, type PeriodicRunner } from '../../lib/infra/PeriodicRunner'
@@ -317,6 +322,26 @@ async function deliverClaim(
     return authoritative?.status === 'delivered' ? 'delivered' : 'retry'
   } catch (error) {
     if (error instanceof WorkStreamParkedDeliveryError) return holdForAdmission(claim)
+    if (error instanceof BorrowedInboxAgentBusyError || error instanceof BorrowedInboxDeliveryDeferredError) {
+      await db
+        .update(agentQuestions)
+        .set({
+          answerDeliveryStatus: 'pending',
+          answerDeliveryNextAttemptAt: new Date(now.getTime() + QUESTION_ANSWER_DELIVERY_INTERVAL_MS),
+          answerDeliveryClaimToken: null,
+          answerDeliveryClaimedAt: null,
+          answerDeliveryLastError: null,
+        })
+        .where(
+          and(
+            eq(agentQuestions.id, claim.id),
+            eq(agentQuestions.answerDeliveryGeneration, claim.generation),
+            eq(agentQuestions.answerDeliveryStatus, 'delivering'),
+            eq(agentQuestions.answerDeliveryClaimToken, claim.token)
+          )
+        )
+      return 'retry'
+    }
     if (error instanceof FlowWaitSupersededError) {
       // The attempt stopped running between routing and acceptance: route again, so the answer is
       // passed on rather than dropped. Only an ended stream refuses it.

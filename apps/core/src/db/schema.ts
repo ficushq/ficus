@@ -427,6 +427,24 @@ export const agents = pgTable(
   ]
 )
 
+export interface WorkStreamExecutionContext {
+  workStreamId: string
+  attemptId: number
+  stepId: string
+  /** Delivery is a separate versioned obligation, never a running attempt. */
+  deliveryVersion?: number
+  /** Captured from an exact system wake receipt, never from ordinary chat or integration mail. */
+  scopedAutomaticWake?: true
+  /** A current wait resolution can deliver information while another wait is open. */
+  scopedControlWake?: true
+  /** Accepted bounded recovery receipts, rechecked at pickup even on the same attempt. */
+  recoveryWakeInboxIds?: string[]
+  /** Independently accepted pre-contract interventions, not authority for the scoped opening. */
+  legacyIndependentInterventionIds?: string[]
+  /** The recipient is loaned to one exact assignment, not owned by this workflow. */
+  borrowedLegacyAssignment?: true
+}
+
 export const executions = pgTable(
   'executions',
   {
@@ -454,7 +472,7 @@ export const executions = pgTable(
      */
     startedByPersonChat: boolean('started_by_person_chat').notNull().default(false),
     usage: jsonb('usage'),
-    flowContext: jsonb('flow_context').$type<{ workStreamId: string; attemptId: number; stepId: string }>(),
+    flowContext: jsonb('flow_context').$type<WorkStreamExecutionContext>(),
     error: text('error'),
     /** Structural failure classification; only ever written together with status='failed'. */
     failureClass: executionFailureClassEnum('failure_class'),
@@ -474,6 +492,10 @@ export const executions = pgTable(
   },
   (table) => [
     index('idx_executions_status_started_at').on(table.status, table.startedAt),
+    index('idx_executions_flow_stream')
+      .on(sql`(${table.flowContext}->>'workStreamId')`)
+      .where(sql`${table.flowContext} IS NOT NULL`)
+      .concurrently(),
     // Covers runtime totals without fetching execution history from the heap. Time worked
     // measures from the run start, so it carries run_started_at too.
     index('idx_executions_agent_run_runtime')
@@ -1330,55 +1352,52 @@ export const memoryAccessAudit = pgTable(
 
 export const workStreamNumberSequence = pgSequence('work_stream_number_seq', { maxValue: 2147483647 })
 
+export const workStreamColumns = () => ({
+  id: uuid('id').primaryKey().defaultRandom(),
+  number: integer('number')
+    .notNull()
+    .default(sql`nextval('work_stream_number_seq')`)
+    .unique(),
+  squadId: uuid('squad_id')
+    .notNull()
+    .references(() => squads.id, { onDelete: 'cascade' }),
+  title: varchar('title', { length: 500 }).notNull(),
+  description: text('description').notNull().default(''),
+  status: workStreamStatusEnum('status').notNull().default('active'),
+  // Existing rows retain their worktree. New creation opts in explicitly.
+  autoCleanupWorktree: boolean('auto_cleanup_worktree').notNull().default(false),
+  pause: jsonb('pause').$type<import('@ficus/shared').WorkStreamPause>(),
+  // When admission last moved the stream from queued to admitted. Idle parking measures its grace
+  // from here too, so a stream admitted past an old wait is not parked again mid-turn.
+  lastAdmittedAt: timestamp('last_admitted_at', { withTimezone: true }),
+  priority: workStreamPriorityEnum('priority').notNull().default('normal'),
+  ownerAgentId: uuid('owner_agent_id').references(() => agents.id, { onDelete: 'set null' }),
+  // The agent that created this work stream (provenance). Null for user-created streams.
+  creatorAgentId: uuid('creator_agent_id').references(() => agents.id, { onDelete: 'set null' }),
+  // The human user who requested this work stream (provenance). Immutable; not reassigned on
+  // agent hand-off. Lets agents address the requester's personal inbox.
+  requestingUserId: uuid('requesting_user_id').references(() => users.id, { onDelete: 'set null' }),
+  agentIds: uuid('agent_ids').array(),
+  assignedReviewerIds: uuid('assigned_reviewer_ids').array().notNull().default([]),
+  dependsOn: uuid('depends_on').array().notNull().default([]),
+  // Server-owned state of `ready` edges, keyed by dependency ID. `dependsOn`
+  // stays the authoritative ID list; an ID without an entry waits for `done`.
+  dependencyEdges: jsonb('dependency_edges')
+    .$type<Record<string, import('@ficus/shared').WorkStreamDependencyEdgeState>>()
+    .notNull()
+    .default({}),
+  handoffMessage: text('handoff_message'),
+  files: jsonb('files').notNull().default([]),
+  metadata: jsonb('metadata').notNull().default({}),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+})
+
 // Work Streams table
-export const workStreams = pgTable(
-  'work_streams',
-  {
-    id: uuid('id').primaryKey().defaultRandom(),
-    number: integer('number')
-      .notNull()
-      .default(sql`nextval('work_stream_number_seq')`)
-      .unique(),
-    squadId: uuid('squad_id')
-      .notNull()
-      .references(() => squads.id, { onDelete: 'cascade' }),
-    title: varchar('title', { length: 500 }).notNull(),
-    description: text('description').notNull().default(''),
-    status: workStreamStatusEnum('status').notNull().default('active'),
-    // Existing rows retain their worktree. New creation opts in explicitly.
-    autoCleanupWorktree: boolean('auto_cleanup_worktree').notNull().default(false),
-    pause: jsonb('pause').$type<import('@ficus/shared').WorkStreamPause>(),
-    // When admission last moved the stream from queued to admitted. Idle parking measures its grace
-    // from here too, so a stream admitted past an old wait is not parked again mid-turn.
-    lastAdmittedAt: timestamp('last_admitted_at', { withTimezone: true }),
-    priority: workStreamPriorityEnum('priority').notNull().default('normal'),
-    assigneeAgentId: uuid('assignee_agent_id').references(() => agents.id, { onDelete: 'set null' }),
-    ownerAgentId: uuid('owner_agent_id').references(() => agents.id, { onDelete: 'set null' }),
-    // The agent that created this work stream (provenance). Null for user-created streams.
-    creatorAgentId: uuid('creator_agent_id').references(() => agents.id, { onDelete: 'set null' }),
-    // The human user who requested this work stream (provenance). Immutable; not reassigned on
-    // agent hand-off. Lets agents address the requester's personal inbox.
-    requestingUserId: uuid('requesting_user_id').references(() => users.id, { onDelete: 'set null' }),
-    agentIds: uuid('agent_ids').array(),
-    assignedReviewerIds: uuid('assigned_reviewer_ids').array().notNull().default([]),
-    dependsOn: uuid('depends_on').array().notNull().default([]),
-    // Server-owned state of `ready` edges, keyed by dependency ID. `dependsOn`
-    // stays the authoritative ID list; an ID without an entry waits for `done`.
-    dependencyEdges: jsonb('dependency_edges')
-      .$type<Record<string, import('@ficus/shared').WorkStreamDependencyEdgeState>>()
-      .notNull()
-      .default({}),
-    handoffMessage: text('handoff_message'),
-    files: jsonb('files').notNull().default([]),
-    metadata: jsonb('metadata').notNull().default({}),
-    createdAt: timestamp('created_at').notNull().defaultNow(),
-    updatedAt: timestamp('updated_at').notNull().defaultNow(),
-  },
-  (table) => [
-    index('idx_work_streams_squad_created_at').on(table.squadId, table.createdAt),
-    index('idx_work_streams_status_updated_at').on(table.status, table.updatedAt),
-  ]
-)
+export const workStreams = pgTable('work_streams', workStreamColumns(), (table) => [
+  index('idx_work_streams_squad_created_at').on(table.squadId, table.createdAt),
+  index('idx_work_streams_status_updated_at').on(table.status, table.updatedAt),
+])
 
 /** Server-owned creation provenance. Never derived from editable work-stream metadata. */
 export const workStreamWorktrees = pgTable(
@@ -1480,6 +1499,21 @@ export const workStreamFlowRuns = pgTable('work_stream_flow_runs', {
   createdAt: timestamp('created_at').notNull().defaultNow(),
   updatedAt: timestamp('updated_at').notNull().defaultNow(),
 })
+
+/** Read-only wire attribution after a live primary can no longer be derived. Never a routing source. */
+export const workStreamCompatibilityAttributions = pgTable(
+  'work_stream_compatibility_attributions',
+  {
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreams.id, { onDelete: 'cascade' }),
+    phase: text('phase').$type<'completion-ready' | 'done' | 'canceled'>().notNull(),
+    passKey: text('pass_key').notNull(),
+    agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'set null' }),
+    recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.workStreamId, table.phase, table.passKey] })]
+)
 
 export const workflowBindings = pgTable(
   'workflow_bindings',
@@ -2320,37 +2354,61 @@ export const squadPersonSummaries = pgTable(
 
 export type WorkStreamContinuationStatus = 'idle' | 'pending' | 'delivered' | 'exhausted'
 
-export const workStreamContinuations = pgTable(
-  'work_stream_continuations',
+// Both ledgers preserve the same receipt, retry budgets and progress high-water mark.
+export const continuationLedgerColumns = () => ({
+  generation: integer('generation').notNull().default(1),
+  cycleStartedAt: timestamp('cycle_started_at').notNull().defaultNow(),
+  // Exclusive progress watermark paired with cycleStartedAt. Intentionally
+  // not a foreign key: deleting old executions must not reopen consumed work.
+  progressExecutionId: uuid('progress_execution_id'),
+  status: varchar('status', { length: 20 }).$type<WorkStreamContinuationStatus>().notNull().default('idle'),
+  triggerExecutionId: uuid('trigger_execution_id').references(() => executions.id, { onDelete: 'set null' }),
+  normalAttemptCount: integer('normal_attempt_count').notNull().default(0),
+  transportAttemptCount: integer('attempt_count').notNull().default(0),
+  deliveryAttemptCount: integer('delivery_attempt_count').notNull().default(0),
+  clientId: text('client_id'),
+  nextAttemptAt: timestamp('next_attempt_at'),
+  claimedAt: timestamp('claimed_at'),
+  claimToken: uuid('claim_token'),
+  deliveryPrompt: text('delivery_prompt'),
+  deliveryMessageId: uuid('delivery_message_id').references(() => messages.id, { onDelete: 'set null' }),
+  deliveryExecutionId: uuid('delivery_execution_id').references(() => executions.id, { onDelete: 'set null' }),
+  lastDeliveredAt: timestamp('last_delivered_at'),
+  lastError: text('last_error'),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+  updatedAt: timestamp('updated_at').notNull().defaultNow(),
+})
+
+/** One durable cycle per workflow attempt or versioned delivery obligation, never per primary agent. */
+export const workflowContinuations = pgTable(
+  'workflow_continuations',
   {
     workStreamId: uuid('work_stream_id')
-      .primaryKey()
+      .notNull()
       .references(() => workStreams.id, { onDelete: 'cascade' }),
-    assigneeAgentId: uuid('assignee_agent_id').references(() => agents.id, { onDelete: 'cascade' }),
-    generation: integer('generation').notNull().default(1),
-    cycleStartedAt: timestamp('cycle_started_at').notNull().defaultNow(),
-    // Exclusive progress watermark paired with cycleStartedAt. Intentionally
-    // not a foreign key: deleting old executions must not reopen consumed work.
-    progressExecutionId: uuid('progress_execution_id'),
-    status: varchar('status', { length: 20 }).$type<WorkStreamContinuationStatus>().notNull().default('idle'),
-    triggerExecutionId: uuid('trigger_execution_id').references(() => executions.id, { onDelete: 'set null' }),
-    normalAttemptCount: integer('normal_attempt_count').notNull().default(0),
-    transportAttemptCount: integer('attempt_count').notNull().default(0),
-    deliveryAttemptCount: integer('delivery_attempt_count').notNull().default(0),
-    clientId: text('client_id'),
-    nextAttemptAt: timestamp('next_attempt_at'),
-    claimedAt: timestamp('claimed_at'),
-    claimToken: uuid('claim_token'),
-    deliveryPrompt: text('delivery_prompt'),
-    deliveryMessageId: uuid('delivery_message_id').references(() => messages.id, { onDelete: 'set null' }),
-    deliveryExecutionId: uuid('delivery_execution_id').references(() => executions.id, { onDelete: 'set null' }),
-    lastDeliveredAt: timestamp('last_delivered_at'),
-    lastError: text('last_error'),
-    createdAt: timestamp('created_at').notNull().defaultNow(),
-    updatedAt: timestamp('updated_at').notNull().defaultNow(),
+    targetKey: text('target_key').notNull(),
+    ...continuationLedgerColumns(),
   },
-  (table) => [index('idx_work_stream_continuations_due').on(table.status, table.nextAttemptAt)]
+  (table) => [
+    primaryKey({ columns: [table.workStreamId, table.targetKey] }),
+    index('idx_workflow_continuations_due').on(table.status, table.nextAttemptAt),
+    check(
+      'workflow_continuation_target_key',
+      sql`${table.targetKey} ~ '^(attempt:[1-9][0-9]*|delivery:[1-9][0-9]*:(0|[1-9][0-9]*))$'`
+    ),
+  ]
 )
+
+/** Immutable legacy evidence kept out of the per-target dispatcher. A null scope cannot be disambiguated. */
+export const workflowContinuationImportHolds = pgTable('workflow_continuation_import_holds', {
+  workStreamId: uuid('work_stream_id')
+    .primaryKey()
+    .references(() => workStreams.id, { onDelete: 'cascade' }),
+  reason: text('reason').$type<'missing-execution' | 'unbound-execution' | 'mixed-executions'>().notNull(),
+  blockedTargetKeys: text('blocked_target_keys').array(),
+  snapshot: jsonb('snapshot').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at').notNull().defaultNow(),
+})
 
 // Unified Schedules table - supports squad-scoped and agent-scoped schedules
 export const schedules = pgTable(

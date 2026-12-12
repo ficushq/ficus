@@ -78,7 +78,7 @@ async function queuedStream(squadId: string) {
   const owner = await agent(squadId)
   const [stream] = await db
     .insert(workStreams)
-    .values({ squadId, title: 'Queued for capacity', status: 'active', assigneeAgentId: owner, agentIds: [owner] })
+    .values({ squadId, title: 'Queued for capacity', status: 'active', agentIds: [owner] })
     .returning()
   const definition = createBlankWorkflow()
   await db.insert(workStreamFlowRuns).values({

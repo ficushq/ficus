@@ -1,3 +1,4 @@
+import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { workStreamRef, workStreamTimeTickMs } from '@ficus/shared'
 import { workStreamTitle } from '@ficus/shared'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
@@ -521,13 +522,8 @@ function WorkStreamRow({
   // What the status badges show (the state, and the delivery pill when there is no pull request
   // link to carry it): a change while the list is on screen briefly emphasizes them (LiveListMotion).
   const liveStatus = `${wsFilterState(workStream)}|${deliveryTag && deliveryLabelMode === 'pill' ? (workStream.delivery?.kind ?? '') : ''}`
-  const assignee = workStream.assigneeAgentId ? agentMap.get(workStream.assigneeAgentId) : null
+  const currentAgents = workStreamCurrentAgentIds(workStream).flatMap((id) => agentMap.get(id) ?? [])
   const sharedTypeNames = useAgentTypeNames()
-  // The type as every other surface names it: the configured name, else the title-cased id, never the raw id.
-  const assigneeTypeName = assignee
-    ? agentTypeDisplayName(assignee.agentTypeId, (id) => agentTypeNameMap.get(id) || sharedTypeNames(id))
-    : null
-  const assigneeTarget = assignee ? `/squads/${slugFor(workStream.squadId)}/agents?agent=${assignee.id}` : null
 
   const queuePositionText =
     workStream.status === 'queued' && workStream.queuePosition != null ? `#${workStream.queuePosition} in queue` : null
@@ -535,14 +531,14 @@ function WorkStreamRow({
   const completedAt = new Date(workStream.completedAt ?? workStream.updatedAt)
   // On the squad pages the assignee link selects the agent in the side panel; a second press on
   // the agent already selected moves focus to that panel instead of re-navigating.
-  const onAssigneeClick = (event: MouseEvent) => {
-    const alreadySelected = `${location.pathname}${location.search}` === assigneeTarget
-    if (alreadySelected || pendingAssigneeTargetRef.current === assigneeTarget) {
+  const onParticipantClick = (event: MouseEvent, target: string) => {
+    const alreadySelected = `${location.pathname}${location.search}` === target
+    if (alreadySelected || pendingAssigneeTargetRef.current === target) {
       event.preventDefault()
       focusVisibleSquadAgentPanel()
       return
     }
-    pendingAssigneeTargetRef.current = assigneeTarget
+    pendingAssigneeTargetRef.current = target
     queueMicrotask(() => {
       pendingAssigneeTargetRef.current = null
     })
@@ -564,18 +560,20 @@ function WorkStreamRow({
       ),
     })
   }
-  if (assignee && assigneeTypeName && assigneeTarget) {
+  for (const agent of currentAgents) {
+    const name = agentTypeDisplayName(agent.agentTypeId, (id) => agentTypeNameMap.get(id) || sharedTypeNames(id))
+    const target = `/squads/${slugFor(workStream.squadId)}/agents?agent=${agent.id}`
     context.push({
-      key: 'assignee',
+      key: `participant:${agent.id}`,
       node: (
         <Link
-          to={assigneeTarget}
-          onClick={onAssigneeClick}
+          to={target}
+          onClick={(event) => onParticipantClick(event, target)}
           className={clsx(FEED_METADATA_LINK_CLASS, 'gap-1')}
-          title={agentThreadLinkTitle(assigneeTypeName)}
+          title={agentThreadLinkTitle(name)}
         >
-          {!isDone && <AgentActivityDot status={assignee.status} />}
-          {assigneeTypeName}
+          {!isDone && <AgentActivityDot status={agent.status} />}
+          {name}
         </Link>
       ),
     })

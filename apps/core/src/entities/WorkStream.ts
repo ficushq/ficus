@@ -1,3 +1,9 @@
+import { borrowedWorkflowActorSql } from '../services/workflows/membership-sql'
+import {
+  recordTerminalCompatibilityActor,
+  terminalCompatibilityAttributionSql,
+} from '../db/work-stream-compatibility-attribution'
+import { borrowedWorkflowAgentIds } from '../services/workflows/legacy-assignment-receipt'
 import { observeWorkStreamInTransaction, persistTerminalObservers } from '../services/work-streams/observers'
 import { isValidMetadataPath } from '../services/work-streams/metadata-path'
 import { worktreeAttachmentPaths } from '../services/work-streams/worktree-cleanup-attachments'
@@ -95,7 +101,6 @@ import type { InferSelectModel } from 'drizzle-orm'
 import { Agent } from './Agent'
 import { IndexingService } from '../services/memory/indexer/IndexingService'
 import {
-  notifyWorkStreamAssigned,
   notifyWorkStreamBlocked,
   notifyWorkStreamCanceled,
   notifyWorkStreamDone,
@@ -106,7 +111,6 @@ import {
 } from '../services/squad/work-stream-notifications'
 import { cleanupAgentsForTerminalWorkStream, cleanupRemovedAgent } from '../services/agents/cleanup'
 import { markCrewForDormancy } from '../services/agents/crew-dormancy'
-import { invalidateContinuationCycle, resetContinuationCycle } from '../services/work-streams/continuation-state'
 import {
   closeDependencyWaitsForCompletedStream,
   closeOpenWaits,
@@ -121,6 +125,8 @@ import { Squad } from './Squad'
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 export type WorkStreamRow = InferSelectModel<typeof workStreams>
+export const WORK_STREAM_ASSIGNMENT_READ_ONLY =
+  'The work stream assignee is read-only. Use a workflow transition or revision to change participants.'
 
 export type WorkStreamWaitResolveErrorCode =
   | 'wait_not_found' // no such wait, or it belongs to another stream
@@ -215,7 +221,6 @@ export interface NonTerminalOrderCandidate {
   squadId: string
   status: WorkStreamStatus
   priority: WorkStreamPriority
-  assigneeAgentId: string | null
   agentIds: string[] | null
   dependsOn: string[]
   metadata: unknown
@@ -498,7 +503,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   declare lastAdmittedAt: WorkStreamRow['lastAdmittedAt']
   declare status: WorkStreamStatus
   declare priority: WorkStreamPriority
-  declare assigneeAgentId: string | null
   declare ownerAgentId: string | null
   declare creatorAgentId: string | null
   worktreeCleanup: WorktreeCleanupSummary | null = null
@@ -521,7 +525,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
   // Relation cache
   private _squad?: Squad | null
-  private _assignee?: Agent | null
   private _agents?: Agent[]
 
   constructor(data: WorkStreamRow) {
@@ -733,7 +736,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       pause: workStreams.pause,
       lastAdmittedAt: workStreams.lastAdmittedAt,
       priority: workStreams.priority,
-      assigneeAgentId: workStreams.assigneeAgentId,
+
       ownerAgentId: workStreams.ownerAgentId,
       creatorAgentId: workStreams.creatorAgentId,
       requestingUserId: workStreams.requestingUserId,
@@ -1053,7 +1056,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
             squadId: input.squadId,
             title: input.title,
             description: input.description ?? '',
-            assigneeAgentId: null,
+
             ownerAgentId,
             creatorAgentId: input.creatorAgentId ?? null,
             requestingUserId: input.requestingUserId ?? null,
@@ -1143,7 +1146,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           status: workStreams.status,
           pause: workStreams.pause,
           priority: workStreams.priority,
-          assigneeAgentId: workStreams.assigneeAgentId,
+
           agentIds: workStreams.agentIds,
           dependsOn: workStreams.dependsOn,
           metadata: workStreams.metadata,
@@ -1221,7 +1224,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     if (options.squadIds) conditions.push(inArray(workStreams.squadId, options.squadIds))
     if (options.agentId) {
       const agentId = options.agentId
-      conditions.push(sql`(${workStreams.assigneeAgentId} = ${agentId}::uuid
+      conditions.push(sql`((${terminalCompatibilityAttributionSql}->>'agentId') = ${agentId}
         OR ${workStreams.ownerAgentId} = ${agentId}::uuid
         OR ${workStreams.creatorAgentId} = ${agentId}::uuid
         OR ${agentId}::uuid = ANY(${workStreams.agentIds}))`)
@@ -1294,13 +1297,16 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   }
 
   /**
-   * List work streams where the agent is the assignee OR a member of agentIds,
-   * optionally filtered to the given statuses. Backs the sandbox keepalive/idle
-   * checks, which must consider both assignment shapes.
+   * List streams owning sandbox or session lifecycle for this agent. A borrowed
+   * attempt is linked by its execution context, not by owning the agent's box.
    */
   static async listForAgent(agentId: string, statuses?: WorkStreamStatus[]): Promise<WorkStream[]> {
     const conditions: SQL[] = [
-      sql`(${workStreams.assigneeAgentId} = ${agentId} OR ${agentId} = ANY(${workStreams.agentIds}))`,
+      sql`(
+      (${agentId} = ANY(${workStreams.agentIds}) AND NOT ${borrowedWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)})
+      OR EXISTS (SELECT 1 FROM ${workflowBindings} WHERE ${workflowBindings.workStreamId} = ${workStreams.id}
+        AND ${workflowBindings.agentId} = ${agentId})
+    )`,
     ]
     if (statuses && statuses.length > 0) {
       conditions.push(inArray(workStreams.status, statuses))
@@ -1396,6 +1402,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       ) => Promise<void>
     } = {}
   ): Promise<this> {
+    if (input.assigneeAgentId !== undefined) throw new Error(WORK_STREAM_ASSIGNMENT_READ_ONLY)
     const safe = {
       title: input.title,
       description: input.description,
@@ -1433,16 +1440,10 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
     if (input.gitRemote && !input.repository) throw new RepositorySetupError('gitRemote requires repository')
     if (input.baseSource && !input.repository) throw new RepositorySetupError('baseSource requires repository')
-    const assertSetupAllowed = (stream: {
-      agentIds: string[] | null
-      assigneeAgentId: string | null
-      status: string
-      pause: unknown
-    }) => {
+    const assertSetupAllowed = (stream: { agentIds: string[] | null; status: string; pause: unknown }) => {
       if (
         ['done', 'canceled'].includes(stream.status) ||
         stream.agentIds?.length ||
-        stream.assigneeAgentId ||
         (stream.status !== 'queued' && !stream.pause)
       )
         throw new Error('Repository setup requires a queued or paused work stream whose agents have not started')
@@ -1481,6 +1482,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       worktree: _worktree,
       baseBranch: _baseBranch,
       dependsOn: _dependsOn,
+      assigneeAgentId: _assigneeAgentId,
       ...dbInput
     } = input
 
@@ -1682,12 +1684,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         .where(eq(workStreams.id, this.id))
         .returning()
 
-      if (updated.status === 'active' && (input.assigneeAgentId !== undefined || previousStatus !== 'active')) {
-        await resetContinuationCycle(tx, this.id, updated.assigneeAgentId)
-      } else if (previousStatus === 'active' && updated.status !== 'active') {
-        await invalidateContinuationCycle(tx, this.id)
-      }
-
       // Keep the system-maintained dependency waits in lockstep with the
       // authoritative dependsOn edge list (same transaction as the write).
       if (dependencies) {
@@ -1747,8 +1743,14 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       // Durable crew teardown. The post-commit cleanup below is the fast path;
       // this request is what survives a restart between commit and that call.
       if (completed || (updated.status === 'canceled' && previousStatus !== 'canceled')) {
+        await recordTerminalCompatibilityActor(tx, updated)
         await persistTerminalObservers(tx, updated, observerAfterCommit)
-        crewMarkedForDormancy = await markCrewForDormancy(tx, updated.agentIds ?? [])
+        const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+        const borrowed = borrowedWorkflowAgentIds(run)
+        crewMarkedForDormancy = await markCrewForDormancy(
+          tx,
+          (updated.agentIds ?? []).filter((id) => !borrowed.has(id))
+        )
       }
       return { row: updated, completed }
     })
@@ -1766,16 +1768,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
     // A competing finish may have won the row lock; only the committed transition publishes done.
     if (completed) await this.publishCompletion(row, crewMarkedForDormancy, { actorAgentId: opts.actorAgentId })
-
-    // Emit assignment events
-    if (input.assigneeAgentId && this.status !== 'queued') {
-      await notifyWorkStreamAssigned(this, input.assigneeAgentId, opts.actorAgentId)
-      eventEmitter.emit('workStream.assigned', {
-        ...payload,
-        agentId: input.assigneeAgentId,
-        actorAgentId: opts.actorAgentId ?? null,
-      })
-    }
 
     eventEmitter.emit('workStream.updated', payload)
 
@@ -1805,8 +1797,10 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
    */
   async requestStopForActiveAgentExecutions(): Promise<WorkStreamCancellationStopResult[]> {
     const stopResults: WorkStreamCancellationStopResult[] = []
+    const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+    const borrowed = borrowedWorkflowAgentIds(run)
 
-    for (const agentId of this.agentIds ?? []) {
+    for (const agentId of new Set([...(this.agentIds ?? []), ...borrowed])) {
       const agent = await Agent.find(agentId)
       if (!agent) {
         stopResults.push({ agentId, stopped: false, reason: 'agent not found' })
@@ -1816,6 +1810,11 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       const execution = await agent.getActiveExecution()
       if (!execution) {
         stopResults.push({ agentId: agent.id, stopped: false, reason: 'no active execution' })
+        continue
+      }
+
+      if (borrowed.has(agentId) && execution.flowContext?.workStreamId !== this.id) {
+        stopResults.push({ agentId, stopped: false, reason: 'execution belongs to different work' })
         continue
       }
 
@@ -1862,13 +1861,14 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     await this.update(
       {
         status: 'canceled',
-        assigneeAgentId: null,
       },
       opts
     )
 
     await notifyWorkStreamCanceled(this, capturedAgentIds, opts.actorAgentId)
-    await cleanupAgentsForTerminalWorkStream(capturedAgentIds)
+    const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, this.id))
+    const borrowed = borrowedWorkflowAgentIds(run)
+    await cleanupAgentsForTerminalWorkStream(capturedAgentIds.filter((id) => !borrowed.has(id)))
     eventEmitter.emit('workStream.canceled', {
       workStreamId: this.id,
       squadId: this.squadId,
@@ -2112,11 +2112,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
           .where(eq(workStreams.id, this.id))
           .returning()
         if (!updated) throw new Error(`Work stream ${this.id} not found`)
-        // Work resumes with a fresh continuation retry budget (same as
-        // send-back/unblock).
-        if (updated.status === 'active' && updated.assigneeAgentId) {
-          await resetContinuationCycle(tx, this.id, updated.assigneeAgentId)
-        }
         if (opts.testHooks?.beforeCommit) await opts.testHooks.beforeCommit()
         return { row: updated, completed: false as const }
       }
@@ -2146,10 +2141,8 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         throw new Error('Work stream status changed concurrently; approval aborted')
       }
       await persistTerminalObservers(tx, updated, observerAfterCommit)
+      await recordTerminalCompatibilityActor(tx, updated)
       await enqueueWorktreeCleanup(tx, this.id, updated.metadata as Record<string, unknown>)
-      if (locked.status === 'active') {
-        await invalidateContinuationCycle(tx, this.id)
-      }
       // Transactional with the terminal transition: dependents' dependency
       // waits close (`satisfied`) and any remaining own waits clear.
       await closeDependencyWaitsForCompletedStream(tx, this.id)
@@ -2238,16 +2231,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         }
         throw new Error('Work stream has no open review wait to send back')
       }
-      const [updated] = await tx
-        .update(workStreams)
-        .set({ updatedAt: now })
-        .where(eq(workStreams.id, this.id))
-        .returning()
-      // The assignee resumes with a fresh continuation retry budget (the old
-      // review -> in_progress bounce did this via the status transition).
-      if (updated?.status === 'active' && updated.assigneeAgentId) {
-        await resetContinuationCycle(tx, this.id, updated.assigneeAgentId)
-      }
+      await tx.update(workStreams).set({ updatedAt: now }).where(eq(workStreams.id, this.id))
     })
     await this.reload()
 
@@ -2342,16 +2326,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         closedAt: now,
       })
       if (rows.length > 0) {
-        const [updated] = await tx
-          .update(workStreams)
-          .set({ updatedAt: now })
-          .where(eq(workStreams.id, this.id))
-          .returning()
-        // Unblocking hands the assignee a fresh continuation retry budget
-        // (the old blocked -> in_progress bounce did this via the transition).
-        if (updated?.status === 'active' && updated.assigneeAgentId) {
-          await resetContinuationCycle(tx, this.id, updated.assigneeAgentId)
-        }
+        await tx.update(workStreams).set({ updatedAt: now }).where(eq(workStreams.id, this.id))
       }
       return rows
     })
@@ -2590,16 +2565,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
         closedAt: now,
       })
       if (rows.length > 0) {
-        const [updated] = await tx
-          .update(workStreams)
-          .set({ updatedAt: now })
-          .where(eq(workStreams.id, this.id))
-          .returning()
-        // Clearing hands the assignee a fresh continuation retry budget
-        // (same as unblock).
-        if (updated?.status === 'active' && updated.assigneeAgentId) {
-          await resetContinuationCycle(tx, this.id, updated.assigneeAgentId)
-        }
+        await tx.update(workStreams).set({ updatedAt: now }).where(eq(workStreams.id, this.id))
       }
       return rows
     })
@@ -2686,17 +2652,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
 
     const newIds = currentIds.filter((id) => id !== agentId)
 
-    if (this.status === 'active' && this.assigneeAgentId === agentId) {
-      throw new Error('Cannot leave an active work stream without an assignee')
-    }
-
-    // Clear assignee if it was this agent
-    const updates: UpdateWorkStreamInput = { agentIds: newIds }
-    if (this.assigneeAgentId === agentId) {
-      updates.assigneeAgentId = null
-    }
-
-    await this.update(updates)
+    await this.update({ agentIds: newIds })
     await cleanupRemovedAgent(agentId)
     eventEmitter.emit('workStream.agentRemoved', {
       workStreamId: this.id,
@@ -2946,17 +2902,6 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   }
 
   /**
-   * Load the assignee agent for this work stream.
-   */
-  async getAssignee(): Promise<Agent | null> {
-    if (!this.assigneeAgentId) return null
-    if (this._assignee === undefined) {
-      this._assignee = await Agent.find(this.assigneeAgentId)
-    }
-    return this._assignee
-  }
-
-  /**
    * Load all agents assigned to this work stream.
    */
   async getAgents(): Promise<Agent[]> {
@@ -2972,6 +2917,12 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   // Serialization
   // ---------------------------------------------------------------------------
 
+  async toWireJson() {
+    const { loadWorkStreamWireActors } = await import('../services/workflows/current-routing-store')
+    const actors = (await loadWorkStreamWireActors(db, [this.id])).get(this.id)
+    return { ...this.toJson(), ...(actors ?? { routing: null }) }
+  }
+
   toJson(): WorkStreamJson {
     return {
       id: this.id,
@@ -2984,7 +2935,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
       status: this.status,
       pause: this.pause,
       priority: this.priority,
-      assigneeAgentId: this.assigneeAgentId,
+      assigneeAgentId: null,
       ownerAgentId: this.ownerAgentId,
       creatorAgentId: this.creatorAgentId,
       requestingUserId: this.requestingUserId,

@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
 import { eq, inArray } from 'drizzle-orm'
@@ -145,14 +146,38 @@ describe('actionable squad demand', () => {
       squadId: targetSquadId,
       title: `demand-work-${id}`,
       status: input.status ?? 'active',
-      assigneeAgentId: input.assigneeAgentId,
-      agentIds: input.agentIds,
+      agentIds: [...new Set([...(input.agentIds ?? []), ...(input.assigneeAgentId ? [input.assigneeAgentId] : [])])],
       metadata: input.metadata ?? {},
       createdAt: input.createdAt ?? at(1),
       updatedAt: input.createdAt ?? at(1),
     })
     return id
   }
+
+  test('a historical primary outside stable crew neither creates demand nor suppresses unrelated mail', async () => {
+    const id = await addWorkStream({ assigneeAgentId: targetAgentId, agentIds: [] })
+    await ensureLegacyWorkStreamFixtureSchema()
+    await db
+      .update(legacyWorkStreams)
+      .set({ assigneeAgentId: targetAgentId, agentIds: [] })
+      .where(eq(legacyWorkStreams.id, id))
+    const count = async () => (await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count
+    expect(await count()).toBe(0)
+    await db
+      .update(workStreams)
+      .set({
+        pause: { id: crypto.randomUUID(), pausedAt: NOW.toISOString(), reason: null, parkAt: null, agentIds: [] },
+      })
+      .where(eq(workStreams.id, id))
+    await db.insert(inbox).values({
+      recipientType: 'agent',
+      recipientId: targetAgentId,
+      senderType: 'user',
+      content: 'Unrelated request',
+      createdAt: at(1),
+    })
+    expect(await count()).toBe(1)
+  })
 
   test('paused streams suppress idle work, queued turns and inbox until explicitly resumed', async () => {
     const id = await addWorkStream({ assigneeAgentId: targetAgentId, agentIds: [secondTargetAgentId] })
@@ -282,6 +307,7 @@ describe('actionable squad demand', () => {
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, id))
     expect((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count).toBe(1)
     state.status = 'completion-ready'
+    for (const attempt of state.attempts) attempt.status = 'completed'
     state.definition.completion = { mode: 'auto-merge', followChanges: true }
     await db.update(workStreamFlowRuns).set({ state }).where(eq(workStreamFlowRuns.workStreamId, id))
     expect((await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count).toBe(1)
@@ -454,6 +480,7 @@ describe('actionable squad demand', () => {
         status: 'running',
         startedAt: at(90),
         runStartedAt: at(60),
+        flowContext: { workStreamId: id, attemptId: 1, stepId: definition.entry },
       })
       .returning()
     // A fresh generic heartbeat/update and unrelated output cannot cover a stuck turn.

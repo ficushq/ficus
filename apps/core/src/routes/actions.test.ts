@@ -12,6 +12,7 @@ import {
   integrationEventPollingCursors,
   squads,
   workStreamFlowRuns,
+  workStreamWaits,
   workStreams,
 } from '../db/schema'
 import { Agent } from '../entities/Agent'
@@ -257,17 +258,16 @@ describe('GET /api/actions/pending policy matrix', () => {
     }
   })
 
-  test('carries the work stream assignee type, and never an agent purpose, so clients name agents type first', async () => {
+  test('carries the wait requester without a stored assignee and never exposes the agent purpose', async () => {
     const purposeful = await Agent.create({
       agentTypeId: `${prefix}-type`,
       squadId: squad.id,
       ownerUserId: responder.id,
-      metadata: { purpose: 'SYNTHETIC_PRIVATE_PURPOSE' },
+      metadata: { name: 'Requester', purpose: 'SYNTHETIC_PRIVATE_PURPOSE' },
     })
     const held = await storedLegacyWorkStream({
       squadId: squad.id,
-      title: `${prefix} assignee type`,
-      assigneeAgentId: purposeful.id,
+      title: `${prefix} requester type`,
     })
     const [question] = await db
       .insert(agentQuestions)
@@ -279,25 +279,118 @@ describe('GET /api/actions/pending policy matrix', () => {
       })
       .returning()
     try {
-      await held.block({ message: 'Need input' })
+      await openWait(db, {
+        workStreamId: held.id,
+        type: 'manual',
+        createdBy: 'agent',
+        createdByAgentId: purposeful.id,
+        structured: {
+          version: 0,
+          request: {
+            schemaVersion: 1,
+            kind: 'provide',
+            purpose: 'task-input',
+            input: { type: 'file', path: 'inputs/destinations.json' },
+            use: 'Choose the destinations',
+          },
+          summary: {
+            text: 'Choose the destinations',
+            attempted: 'Choose the destinations',
+            attemptCount: 0,
+            lastError: null,
+          },
+        },
+      })
       const response = await app.request('/api/actions/pending', { headers: authHeaders(responder.token) })
       expect(response.status).toBe(200)
       const body = await response.text()
       // Seeing an action does not grant reading the agent, so its purpose never rides along.
       expect(body).not.toContain('SYNTHETIC_PRIVATE_PURPOSE')
-      const actions = JSON.parse(body) as Array<{
-        id: string
-        data: { agentTypeId?: string; assigneeAgentTypeId?: string; workStreamId?: string }
-      }>
+      const actions = JSON.parse(body) as Array<{ id: string; data: WorkStreamActionData & { agentTypeId?: string } }>
       expect(actions.find((action) => action.id === `agent-question:${question!.id}`)?.data.agentTypeId).toBe(
         `${prefix}-type`
       )
       const blocked = actions.find((action) => action.data.workStreamId === held.id)
-      expect(blocked?.data.assigneeAgentTypeId).toBe(`${prefix}-type`)
+      expect(blocked?.data).toMatchObject({
+        assigneeAgentId: purposeful.id,
+        assigneeName: purposeful.metadata?.name,
+        assigneeAgentTypeId: `${prefix}-type`,
+      })
     } finally {
       await db.delete(agentQuestions).where(eq(agentQuestions.id, question!.id))
       await db.delete(workStreams).where(eq(workStreams.id, held.id))
       await db.delete(agents).where(eq(agents.id, purposeful.id))
+    }
+  })
+
+  test('uses a single runnable step for unattributed waits and never guesses between siblings', async () => {
+    const single = await storedLegacyWorkStream({ squadId: squad.id, title: `${prefix} single step` })
+    const parallel = await storedLegacyWorkStream({
+      squadId: squad.id,
+      title: `${prefix} parallel steps`,
+      assigneeAgentId: agentIds[0],
+    })
+    const definition = createBlankWorkflow()
+    const state = createWorkflowRun(definition)
+    const second = { ...state.attempts[0]!, id: 2 }
+    try {
+      for (const [stream, parallelRun] of [
+        [single, false],
+        [parallel, true],
+      ] as const) {
+        await db.insert(workStreamFlowRuns).values({
+          workStreamId: stream.id,
+          activated: true,
+          state: parallelRun ? { ...state, attempts: [...state.attempts, second] } : state,
+          attemptAgents: parallelRun ? { '1': agentIds[0]!, '2': agentIds[1]! } : { '1': agentIds[1]! },
+          source: { schemaVersion: 1, source: { kind: 'inline' }, definition },
+          createRequestId: crypto.randomUUID(),
+          createRequestHash: 'fixture',
+          createdBy: 'test',
+        })
+      }
+      const { wait: singleWait } = await openWait(db, { workStreamId: single.id, type: 'manual', message: 'Input' })
+      const { wait: parallelWait } = await openWait(db, { workStreamId: parallel.id, type: 'manual', message: 'Input' })
+      const response = await app.request('/api/actions/pending', { headers: authHeaders(responder.token) })
+      expect(response.status).toBe(200)
+      const actions = (await response.json()) as Array<{ data: WorkStreamActionData }>
+      const requester = (id: string) => actions.find(({ data }) => data.waitId === id)!.data
+      expect(requester(singleWait.id)).toMatchObject({
+        assigneeAgentId: agentIds[1],
+        assigneeAgentTypeId: `${prefix}-type`,
+      })
+      expect(requester(parallelWait.id)).toMatchObject({ assigneeAgentId: null, assigneeName: null })
+      expect(requester(parallelWait.id)).not.toHaveProperty('assigneeAgentTypeId')
+
+      // Persist historical attribution from a different creator, as can be present on older waits.
+      const [scoped, creatorOnly] = await db
+        .insert(workStreamWaits)
+        .values([
+          {
+            workStreamId: parallel.id,
+            type: 'manual',
+            flowAttemptId: second.id,
+            createdBy: 'agent',
+            createdByAgentId: agentIds[0],
+            message: 'Scoped input',
+          },
+          {
+            workStreamId: parallel.id,
+            type: 'manual',
+            flowAttemptId: 99,
+            createdBy: 'agent',
+            createdByAgentId: agentIds[0],
+            message: 'Historical input',
+          },
+        ])
+        .returning()
+      const updated = await app.request('/api/actions/pending', { headers: authHeaders(responder.token) })
+      expect(updated.status).toBe(200)
+      const scopedActions = (await updated.json()) as Array<{ data: WorkStreamActionData }>
+      expect(scopedActions.find(({ data }) => data.waitId === scoped!.id)?.data.assigneeAgentId).toBe(agentIds[1]!)
+      expect(scopedActions.find(({ data }) => data.waitId === creatorOnly!.id)?.data.assigneeAgentId).toBe(agentIds[0]!)
+    } finally {
+      await db.delete(workStreams).where(inArray(workStreams.id, [single.id, parallel.id]))
     }
   })
 

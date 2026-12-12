@@ -28,7 +28,7 @@ import { defaultStreamMatches, preFlowRecipient } from './tracked-match'
 import { planChangeRequestBinding } from './delivery-binding'
 import { githubContentHash } from '../github/feedback-envelope'
 import { isGitHubAuthorFilterEnabled } from '../github/author-filter'
-import { outputRecipients } from './routing-audience'
+import { currentOutputRecipients } from './routing-audience'
 import { consultantAgentId } from '../../chat/consultant-idempotency'
 import { changeRequestBindingMetadata } from '../../work-streams/change-request-binding'
 
@@ -144,7 +144,7 @@ export async function planOutputRouting(
         outputSourceMatches(subscription, event) &&
         integrationSubscriptionMatches(subscription, event.fact, stream.metadata, descriptor)
       ) {
-        routes.push(flowRoute('subscription', subscription, stream, run, squad.managerAgentId))
+        routes.push(await flowRoute(store, 'subscription', subscription, stream, run, squad.managerAgentId))
         defaultAudienceOwned = true
       }
     }
@@ -163,7 +163,14 @@ export async function planOutputRouting(
           integrationSubscriptionMatches(subscription, event.fact, metadata, descriptor)
         ) {
           routes.push(
-            flowRoute('delivery-branch', subscription, { ...target.stream, metadata }, target.run, squad.managerAgentId)
+            await flowRoute(
+              store,
+              'delivery-branch',
+              subscription,
+              { ...target.stream, metadata },
+              target.run,
+              squad.managerAgentId
+            )
           )
           defaultAudienceOwned = true
         }
@@ -231,17 +238,18 @@ export const routeHash = (value: unknown) => createHash('sha256').update(JSON.st
 export function outputLogicalEventKey(event: Event, suffix: string) {
   return routeHash([event.integration, event.fact.eventKey, suffix])
 }
-function flowRoute(
+async function flowRoute(
+  store: typeof db | DbTx,
   kind: string,
   subscription: IntegrationSubscription,
   stream: typeof workStreams.$inferSelect,
   run: typeof workStreamFlowRuns.$inferSelect,
   managerId: string | null
-): OutputRoutingRoute {
+): Promise<OutputRoutingRoute> {
   const bindings = Object.values(subscription.match).flatMap((match) =>
     'streamMetadata' in match ? [[match.streamMetadata, integrationValueAt(stream.metadata, match.streamMetadata)]] : []
   )
-  const targets = outputRecipients(run, stream, subscription, managerId)
+  const targets = await currentOutputRecipients(store, run, stream, subscription, managerId)
   const to = subscription.deliver.to
   const slots = run.state.attempts
     .filter((attempt) => ['ready', 'running'].includes(attempt.status))

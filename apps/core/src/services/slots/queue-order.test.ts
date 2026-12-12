@@ -1,7 +1,18 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { type WorkStreamPriority } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkStreamPriority } from '@ficus/shared'
 import { eq, inArray, sql } from 'drizzle-orm'
-import { agents, db, slotClaims, slotNotifications, slotPools, slotWaiters, squads, workStreams } from '../../db'
+import {
+  agents,
+  db,
+  slotClaims,
+  slotNotifications,
+  slotPools,
+  slotWaiters,
+  squads,
+  workStreamFlowRuns,
+  workStreams,
+} from '../../db'
 import { Squad } from '../../entities/Squad'
 import { orderedSlotWaiters, SLOT_WAIT_AGING_INTERVAL_MS } from './queue-order'
 import {
@@ -180,7 +191,7 @@ for (const invalid of ['removed-member', 'other-squad', 'done', 'canceled', 'own
   })
 }
 
-test('uses the highest priority across crew membership and assignment, including work joined after subscribing', async () => {
+test('uses the highest priority across crew membership, including work joined after subscribing', async () => {
   const high = await enqueue('high')
   const multiple = await enqueue('low')
   expect(await queue()).toEqual([high.waiterId, multiple.waiterId])
@@ -190,12 +201,12 @@ test('uses the highest priority across crew membership and assignment, including
       squadId,
       title: 'another work stream',
       priority: 'critical',
-      assigneeAgentId: multiple.agentId,
+      agentIds: [multiple.agentId],
     })
     .returning()
   expect(await queue()).toEqual([multiple.waiterId, high.waiterId])
-  // Removing only the high-priority assignment restores the remaining low priority.
-  await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, critical!.id))
+  // Removing only the critical crew membership restores the remaining low priority.
+  await db.update(workStreams).set({ agentIds: [] }).where(eq(workStreams.id, critical!.id))
   expect(await queue()).toEqual([high.waiterId, multiple.waiterId])
   await db
     .update(workStreams)
@@ -203,4 +214,38 @@ test('uses the highest priority across crew membership and assignment, including
     .where(eq(workStreams.id, critical!.id))
   await releaseHolder()
   expect(await queue()).toEqual([high.waiterId])
+})
+
+test('ranks a current attempt above a stale primary that is not crew', async () => {
+  const normal = await enqueue('normal')
+  const stale = await enqueue()
+  const current = await enqueue()
+  await ensureLegacyWorkStreamFixtureSchema()
+  const [stream] = await db
+    .insert(legacyWorkStreams)
+    .values({
+      squadId,
+      title: 'Current attempt',
+      status: 'active',
+      priority: 'critical',
+      assigneeAgentId: stale.agentId,
+      agentIds: [],
+    })
+    .returning()
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  // Before a workflow exists, historical attribution is not a slot bid.
+  expect(await queue()).toEqual([normal.waiterId, stale.waiterId, current.waiterId])
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: stream!.id,
+    state,
+    version: state.version,
+    activated: true,
+    attemptAgents: { '1': current.agentId },
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  expect(await queue()).toEqual([current.waiterId, normal.waiterId, stale.waiterId])
 })
