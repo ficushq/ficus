@@ -312,9 +312,10 @@ the old services normally), then retry with compatible Core.
 Once the migration commits, older Core builds can fail when they query the
 removed fields or table. Do not use an earlier binary to recover that database.
 Restart with the same or a compatible newer Core build and let ordinary startup
-finish. On a BYO artifact upgrade that fails its health check after the flip,
-`current` stays on the migrated release and the upgrade exits nonzero rather
-than restarting the earlier binary. If the migration fails before commit,
+finish. If a BYO artifact upgrade fails its health check after changing the
+migration floor, `current` stays on the migrated release and the upgrade exits
+nonzero rather than restarting an incompatible binary. A verified previous
+artifact with the same migration journal and SQL can still roll back. If the migration fails before commit,
 PostgreSQL rolls back the import and DDL together. Verify the migration result
 and retry with the compatible build. A database restored from an ordinary backup should likewise
 be started with a Core version compatible with its recorded migration journal.

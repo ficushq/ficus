@@ -4746,8 +4746,25 @@ done <"$1"
 export FICUS_ROOT="$2"
 cd "$2/apps/core" && exec bun dist/migrate.js'
 
+# Same staged migration floor: both verified release trees name exactly the
+# same journal and each registered step has identical bytes. Never execute
+# an earlier binary to discover whether it understands a newer CLI option.
+_artifact_same_migration_floor() { # CANDIDATE PREVIOUS
+  local candidate=$1 previous=$2 candidate_sql previous_sql tags tag
+  [[ -n ${previous} ]] && release_is_complete "${previous}" || return 1
+  candidate_sql="${candidate}/apps/core/drizzle"
+  previous_sql="${previous}/apps/core/drizzle"
+  cmp -s "${candidate_sql}/meta/_journal.json" "${previous_sql}/meta/_journal.json" || return 1
+  tags=$(jq -er '.entries[] | .tag | select(type == "string")' "${candidate_sql}/meta/_journal.json") || return 1
+  while IFS= read -r tag; do
+    [[ ${tag} =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+    cmp -s "${candidate_sql}/${tag}.sql" "${previous_sql}/${tag}.sql" || return 1
+  done <<<"${tags}"
+}
+
 # Put a staged release into service: migrate from the CANDIDATE, flip the
-# symlink, restart, and roll back on a failed health check only for unmarked releases.
+# symlink, restart, and roll back on a failed health check only when the
+# previous release can serve the migrated database.
 #
 # The migrate runs BEFORE the flip so a migration failure leaves `current`
 # untouched, and it runs from the candidate with FICUS_ROOT pinned to it — never
@@ -4775,7 +4792,7 @@ cd "$2/apps/core" && exec bun dist/migrate.js'
 #                           Its failure is logged; the rollback restart still
 #                           runs.
 artifact_activate() { # DEST RELEASE_DIR CORE_PORT
-  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc contract_scan=0
+  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc previous_release contract_scan=0
   require_host_layout_ready "${release_dir}"
   release_is_complete "${release_dir}" ||
     die "artifact_activate: ${release_dir} has no ${HL_NEW_RELEASE_MARKER} marker — refusing to activate an unverified tree"
@@ -4854,9 +4871,15 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   case ${contract_scan} in
     1) ;; # Readable, unmarked migration set: keep the usual rollback behavior.
     0)
-      log_error "database migration does not support rollback — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
-      printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
-      return 1
+      previous_release=${cur_before}
+      if [[ -n ${previous_release} && ${previous_release} != /* ]]; then
+        previous_release="${dest}/${previous_release}"
+      fi
+      if ! _artifact_same_migration_floor "${release_dir}" "${previous_release}"; then
+        log_error "the previous release cannot be verified at this migration floor — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
+        printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+        return 1
+      fi
       ;;
     *)
       log_error "could not verify the migration floor — ${dest}/current remains on the candidate; restore the verified candidate files and roll forward with compatible Core"

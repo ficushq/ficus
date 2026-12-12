@@ -5186,6 +5186,36 @@ PYREPACK
     "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
   expect_match 'artifact_activate: failed post-contract startup explains compatible forward recovery' \
     "$(cat "${ART_TMP}/forward-error")" 'roll forward with compatible Core'
+  # A previous verified release with the exact contracted migration set is
+  # compatible. It should still get the usual rollback/restart on failure.
+  for compatible_release in "${ART_RELEASE_B}" "${ART_RELEASE_C}"; do
+    mkdir -p "${compatible_release}/apps/core/drizzle/meta"
+    printf '%s\n' '{"entries":[{"tag":"ordinary"},{"tag":"fixture"}]}' >"${compatible_release}/apps/core/drizzle/meta/_journal.json"
+  done
+  cp "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql" "${ART_RELEASE_B}/apps/core/drizzle/fixture.sql"
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/compatible-error") || ART_RC=$?
+  expect_eq 'artifact_activate: compatible marked rollback restores current and previous' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current"):$(readlink "${ART_DEST}/previous")" "1:FICUS_RELEASE_ROLLED_BACK=1:${ART_RELEASE_B}:${ART_RELEASE_A}"
+  expect_match 'artifact_activate: compatible marked rollback runs the normal hook and restart' \
+    "$(tr '\n' '|' <"${ART_CALLS}")" 'restart 3000\|hook\|restart 3000\|'
+  # A matching journal alone is not sufficient if the old SQL is unreadable
+  # or differs. Retain the candidate rather than guessing at compatibility.
+  printf '\n-- changed previous migration bytes\n' >>"${ART_RELEASE_B}/apps/core/drizzle/ordinary.sql"
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/different-error") || ART_RC=$?
+  expect_eq 'artifact_activate: marked journals with different SQL do not authorize rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  cp "${ART_RELEASE_C}/apps/core/drizzle/ordinary.sql" "${ART_RELEASE_B}/apps/core/drizzle/ordinary.sql"
+  rm "${ART_RELEASE_B}/apps/core/drizzle/fixture.sql" "${ART_RELEASE_B}/apps/core/drizzle/meta/_journal.json" \
+    "${ART_RELEASE_C}/apps/core/drizzle/meta/_journal.json"
   unset -f epr_hook
   rm "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
   # Missing migration bytes cannot prove that restarting the old release is safe.
