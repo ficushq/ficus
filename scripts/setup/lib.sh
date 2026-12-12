@@ -4750,7 +4750,7 @@ cd "$2/apps/core" && exec bun dist/migrate.js'
 # occur in shipped tags; path separators and traversal never do.
 _artifact_migration_tags() { # SQL_DIR
   jq -er '
-    .entries | if type == "array" then map(.tag) else error("invalid migration journal") end as $tags
+    (.entries | if type == "array" then map(.tag) else error("invalid migration journal") end) as $tags
     | if ($tags | length) == 0 or ($tags | unique | length) != ($tags | length)
         or any($tags[]; type != "string" or (test("^[a-zA-Z0-9_-]+\\z") | not))
       then error("invalid migration tags") else $tags[] end
