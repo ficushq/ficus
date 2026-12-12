@@ -433,6 +433,8 @@ export interface WorkStreamExecutionContext {
   stepId: string
   /** Delivery is a separate versioned obligation, never a running attempt. */
   deliveryVersion?: number
+  /** Captured from an exact system wake receipt, never from ordinary chat or integration mail. */
+  scopedAutomaticWake?: true
   /** The recipient is loaned to one exact assignment, not owned by this workflow. */
   borrowedLegacyAssignment?: true
 }

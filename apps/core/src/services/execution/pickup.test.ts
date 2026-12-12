@@ -20,6 +20,9 @@ import {
   messages,
   squads,
   workStreams,
+  workStreamFlowRuns,
+  inbox,
+  chatSendReceipts,
   workStreamWorktrees,
   worktreeCleanupJobs,
 } from '../../db/schema'
@@ -503,6 +506,8 @@ describeSubprocess('attemptPickup result matrix', () => {
     const ownedAgentIds = createdAgentIds.splice(0)
     for (const agentId of ownedAgentIds) {
       removeSession(agentId)
+      await db.delete(chatSendReceipts).where(eq(chatSendReceipts.agentId, agentId))
+      await db.delete(inbox).where(eq(inbox.recipientId, agentId))
       await db.delete(messages).where(eq(messages.agentId, agentId))
       await db.delete(executions).where(eq(executions.agentId, agentId))
       await db.delete(agents).where(eq(agents.id, agentId))
@@ -545,6 +550,107 @@ describeSubprocess('attemptPickup result matrix', () => {
     createdAgentIds.push(agent.id)
     return agent
   }
+
+  async function scopedWakeFixture(borrowed: boolean) {
+    const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
+    const agent = await createSquadAgent('zai:glm-5')
+    const [stream] = await db
+      .insert(workStreams)
+      .values({ squadId: agent.squadId!, title: 'Scoped wake', status: 'active' })
+      .returning()
+    const definition = createBlankWorkflow(),
+      state = createWorkflowRun(definition)
+    const [receipt] = await db
+      .insert(inbox)
+      .values({
+        recipientId: agent.id,
+        recipientType: 'agent',
+        senderType: 'system',
+        content: 'Scoped turn',
+        metadata: {
+          source: borrowed ? 'workflow-legacy-assignment' : 'work-stream-continuation',
+          workStreamId: stream!.id,
+          attemptId: 1,
+        },
+      })
+      .returning()
+    if (borrowed) state.attempts[0]!.legacyAssignment = { disposition: 'pending', inboxId: receipt!.id }
+    await db.insert(workStreamFlowRuns).values({
+      workStreamId: stream!.id,
+      activated: true,
+      state,
+      source: resolveWorkflow({ kind: 'inline', definition }),
+      attemptAgents: { '1': agent.id },
+      createdBy: 'fixture',
+      createRequestId: randomUUID(),
+      createRequestHash: 'fixture',
+    })
+    const execution = await agent.queueExecution({
+      message: 'Scoped turn',
+      metadata: { source: 'inbox', inboxMessageIds: [receipt!.id] },
+    })
+    createdExecutionIds.push(execution.id)
+    return { agent, stream: stream!, execution, definition, state }
+  }
+
+  test('a scoped continuation is held by an attempt wait opened after enqueue, then starts when cleared', async () => {
+    const { WorkStream } = await import('../../entities/WorkStream')
+    const { closeOpenWaits } = await import('../work-streams/waits')
+    const { stream, execution } = await scopedWakeFixture(false)
+    expect(execution.flowContext).toMatchObject({ workStreamId: stream.id, attemptId: 1 })
+    const current = await WorkStream.mustFind(stream.id)
+    const wait = await current.block({ message: 'Hold while reviewing the inputs', flowAttemptId: 1 })
+    const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+    try {
+      expect(await attemptPickup(execution)).toBe('work-stream-parked')
+      expect((await Execution.mustFind(execution.id)).status).toBe('queued')
+      expect(run).not.toHaveBeenCalled()
+      await closeOpenWaits(db, { waitId: wait.id }, 'cleared')
+      expect(await attemptPickup(execution)).toBe('started')
+      expect(run).toHaveBeenCalledTimes(1)
+    } finally {
+      run.mockRestore()
+    }
+  })
+
+  test('an obsolete borrowed wake settles without occupying its agent’s next obligation', async () => {
+    const { stream, agent, execution, state, definition } = await scopedWakeFixture(true)
+    expect(execution.flowContext).toMatchObject({ borrowedLegacyAssignment: true, attemptId: 1 })
+    const active = state.attempts[0]!
+    state.attempts = [
+      { ...active, status: 'canceled' },
+      { ...active, id: 2, legacyAssignment: undefined },
+    ]
+    await db
+      .update(workStreamFlowRuns)
+      .set({ state, attemptAgents: { '1': agent.id, '2': agent.id } })
+      .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+    const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+    try {
+      expect(await attemptPickup(execution)).toBe('not-queued')
+      expect((await Execution.mustFind(execution.id)).status).toBe('stopped')
+      expect(run).not.toHaveBeenCalled()
+      const [receipt] = await db
+        .insert(inbox)
+        .values({
+          recipientId: agent.id,
+          recipientType: 'agent',
+          senderType: 'system',
+          content: 'Next turn',
+          metadata: { source: 'work-stream-continuation', workStreamId: stream.id, attemptId: 2 },
+        })
+        .returning()
+      const next = await agent.queueExecution({
+        message: 'Next turn',
+        metadata: { source: 'inbox', inboxMessageIds: [receipt!.id] },
+      })
+      createdExecutionIds.push(next.id)
+      expect(next.flowContext).toMatchObject({ workStreamId: stream.id, attemptId: 2, stepId: definition.entry })
+      expect(await attemptPickup(next)).toBe('started')
+    } finally {
+      run.mockRestore()
+    }
+  })
 
   async function seedStrandedQueuedAdmission(agent: Agent, execution: Execution, ownerIncarnation: string) {
     const lease = {

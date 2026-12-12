@@ -86,6 +86,10 @@ export async function backfillWorkflowContinuationLedger(connection: postgres.Re
         const inserted = await connection`
           INSERT INTO workflow_continuations SELECT (jsonb_populate_record(NULL::workflow_continuations, ${payload}::text::jsonb)).*
           ON CONFLICT DO NOTHING RETURNING work_stream_id`
+        if (plan.row.deliveryExecutionId)
+          await connection`UPDATE executions SET flow_context = flow_context || '{"scopedAutomaticWake":true}'::jsonb
+            WHERE id = ${plan.row.deliveryExecutionId} AND flow_context IS NOT NULL AND NOT started_by_person_chat
+              AND status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')`
         if (inserted.length) continue
         const [existing] = await connection<{ same: boolean }[]>`
           SELECT to_jsonb(c) = ${payload}::text::jsonb AS same FROM workflow_continuations c

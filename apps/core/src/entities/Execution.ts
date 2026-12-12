@@ -222,6 +222,8 @@ export interface TransitionOptions {
   startGuard?: (tx: TransactionHandle) => Promise<boolean>
   /** Runs after the queued→running CAS in the same transaction. */
   afterStarted?: (tx: TransactionHandle, row: ExecutionRow) => Promise<void>
+  /** Stop a still-queued turn only if this guard re-verifies its obsolete scope before the agent lock. */
+  queuedStopGuard?: (tx: TransactionHandle) => Promise<boolean>
   /** Exact runner admission identity required for runner-owned terminal/requeue transitions. */
   admissionLease?: AdmissionLease
   /** Test barrier after execution lock/CAS and before reservation settlement. */
@@ -516,7 +518,8 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     // so the disposition is known before entering the transaction.
     const route =
       outcome.kind === 'failed' ? routeFailure(outcome.error, this.restartContext, outcome.cause) : undefined
-    const disposition = agentDispositionFor(outcome, route?.disposition)
+    const guardedQueuedStop = outcome.kind === 'stopped' && options?.queuedStopGuard
+    const disposition = guardedQueuedStop ? null : agentDispositionFor(outcome, route?.disposition)
 
     // Capture the agent's pre-write snapshot BEFORE the transaction — needed
     // by finishAgentWrite post-commit to detect transitions into waiting-input.
@@ -557,6 +560,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             ['completed', 'failed', 'stopped', 'force-stopped', 'superseded'].includes(outcome.kind)
           if (settlesAdmission) {
             await tx.execute(sql`SELECT id FROM instance_maintenance_state WHERE id = 'global' FOR SHARE`)
+            if (guardedQueuedStop && !(await guardedQueuedStop(tx))) return GUARD_REFUSED
             // Every producer (message send, inbox and CI delivery, resume, pickup)
             // takes this lock before it locks the agent row and then this
             // execution's admission reservation. These kinds lock the execution
@@ -839,6 +843,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
             })()
 
             const executionPredicates = [eq(executions.id, this.id)]
+            if (guardedQueuedStop) executionPredicates.push(eq(executions.status, 'queued'))
             const startupRetry = outcome.kind === 'requeued' && outcome.startupRetryDelayMs !== undefined
             if (startupRetry) {
               executionPredicates.push(
@@ -882,7 +887,7 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
               .where(and(...executionPredicates))
               .returning()
             if (!updated) {
-              if (options?.admissionLease || startupRetry) return null
+              if (options?.admissionLease || startupRetry || guardedQueuedStop) return null
               throw new Error(`Execution ${this.id} not found`)
             }
             row = updated

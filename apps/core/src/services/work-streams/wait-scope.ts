@@ -663,10 +663,11 @@ export async function lockFlowInboxDelivery(
         (target.continuation.stepId !== undefined && current.stepId !== target.continuation.stepId)
       )
         throw new FlowWaitSupersededError()
-      const context = {
+      const context: WorkStreamExecutionContext = {
         workStreamId: target.workStreamId,
         attemptId: target.attemptId,
         stepId: current.stepId,
+        scopedAutomaticWake: true,
         ...(target.continuation.deliveryVersion === undefined
           ? {}
           : { deliveryVersion: target.continuation.deliveryVersion }),
