@@ -106,13 +106,17 @@ export async function recoveryScopeForAgent(
     .where(eq(workflowBindings.agentId, agentId))
     .limit(2)
   if (bindings.length) return bindings.length === 1 ? bindings[0]!.id : null
-  // This compatibility path serves records whose pre-flow assignment has not
-  // yet been converted to a workflow binding.
-  const assigned = await tx
-    .select({ id: workStreams.id })
-    .from(workStreams)
-    .where(and(eq(workStreams.assigneeAgentId, agentId), inArray(workStreams.status, ['active', 'queued'])))
-    .limit(2)
+  // Only an unconverted installation still has legacy scope evidence. The
+  // contracted runtime must not infer an execution's stream from crew or the
+  // compatibility projection, and must not query a column we have removed.
+  const [shape] = await tx.execute<{ legacy: boolean }>(sql`
+    SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.work_streams')
+      AND NOT attisdropped AND attname = 'assignee_agent_id') AS legacy
+  `)
+  if (!shape?.legacy) return null
+  const assigned = await tx.execute<{ id: string }>(sql`
+    SELECT id FROM work_streams WHERE assignee_agent_id = ${agentId} AND status IN ('active', 'queued') LIMIT 2
+  `)
   return assigned.length === 1 ? assigned[0]!.id : null
 }
 

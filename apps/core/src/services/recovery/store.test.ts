@@ -64,6 +64,20 @@ async function store() {
   return module
 }
 
+test('a contracted database does not infer recovery scope from crew without a captured stream', async () => {
+  const { recoveryScopeForAgent } = await store()
+  expect(await recoveryScopeForAgent(db, worker.id, null)).toBe(stream.id)
+  const rollback = new Error('Restore the legacy test schema')
+  await expect(
+    db.transaction(async (tx) => {
+      await tx.execute(sql`ALTER TABLE work_streams RENAME COLUMN assignee_agent_id TO fixture_archived_assignee`)
+      expect(await recoveryScopeForAgent(tx, worker.id, null)).toBeNull()
+      expect(await recoveryScopeForAgent(tx, worker.id, { workStreamId: stream.id })).toBe(stream.id)
+      throw rollback
+    })
+  ).rejects.toBe(rollback)
+})
+
 test('durably counts real failures once, opens manager wait on third and automatically escalates after its one extra cycle', async () => {
   const api = await store()
   // The recovery manager is not the work-stream owner.
