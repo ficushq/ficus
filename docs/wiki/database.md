@@ -338,5 +338,9 @@ procedure. A later artifact at the same signed floor verifies the live schema
 and advances the eligible release identity without repeating the contraction.
 For a marked build, API and worker startup compare the complete physical shape
 and applied migration journal with the packaged build. They do not prepare or
-write the migration ledger. A binary-only downgrade with a different journal
+write the migration ledger. The guarded migrator grants the new login
+application data access, sequence usage, and read access for migration journal
+verification and backups. The replacement login cannot be a member of the
+schema owner. Defaults cover future objects created by that owner; no extension
+ownership is transferred. A binary-only downgrade with a different journal
 is not compatible, even if it carries the same schema floor.

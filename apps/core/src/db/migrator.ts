@@ -21,6 +21,7 @@ import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
 import { backfillWorkStreamAssignmentContract } from './work-stream-assignment-contract'
 import { assertContractedWorkStreamSchema } from './work-stream-contract-session'
+import { grantContractedRuntimeAccess } from './work-stream-runtime-access'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -481,7 +482,11 @@ export async function applyMigrations(
         if (migration.sql.some((statement) => /CREATE TABLE "work_stream_arrivals"/.test(statement))) {
           await backfillParkedStreamArrivals(connection)
         }
-        if (assignmentContracts.has(migration)) await assertContractedWorkStreamSchema(connection)
+        if (assignmentContracts.has(migration)) {
+          await assertContractedWorkStreamSchema(connection)
+          // This is still the fenced DDL transaction, and the runtime has no owner membership.
+          await grantContractedRuntimeAccess(connection, config.schemaContract!.runtimeRole)
+        }
         await insertLedger(connection, qualifiedLedger, migration)
       }
     })

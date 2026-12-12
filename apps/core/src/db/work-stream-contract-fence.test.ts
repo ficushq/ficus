@@ -80,14 +80,19 @@ test('the contract rejects an online target and existing old sessions, then surv
     await admin.unsafe(`CREATE ROLE "${oldRole}" LOGIN PASSWORD '${password}'`)
     await admin.unsafe(`CREATE ROLE "${newRole}" LOGIN PASSWORD '${password}'`)
     await admin.unsafe(`CREATE ROLE "${ddlRole}" LOGIN PASSWORD '${password}'`)
-    await admin.unsafe(`GRANT "${oldRole}" TO "${ddlRole}", "${newRole}"`)
+    await admin.unsafe(`GRANT "${oldRole}" TO "${ddlRole}"`)
     await admin.unsafe(`CREATE DATABASE "${database}" OWNER "${oldRole}" TEMPLATE template0`)
     await setup`CREATE EXTENSION IF NOT EXISTS vector`
     await setup.end({ timeout: 1 })
+    await admin.unsafe(
+      `REVOKE CONNECT, TEMPORARY ON DATABASE "${database}" FROM PUBLIC; GRANT CONNECT ON DATABASE "${database}" TO "${ddlRole}", "${newRole}"`
+    )
     const connection = await target.reserve()
     await connection.unsafe(`SET ROLE "${oldRole}"`)
     try {
       await applyMigrations(connection, beforeContract)
+      await connection`CREATE TABLE backup_contract_fixture (marker text, embedding vector(2))`
+      await connection`INSERT INTO backup_contract_fixture VALUES ('guarded backup data', '[1,2]')`
       // Open the old session before retiring its login so draining is required.
       await old`SELECT assignee_agent_id FROM work_streams`
       await connection`RESET ROLE`
@@ -229,8 +234,6 @@ test('the contract rejects an online target and existing old sessions, then surv
     expect(rollback.stderr.toString()).toContain('not permitted to log in')
 
     const backupPasswordUrl = url(database, newRole, password)
-    await replacement.unsafe(`CREATE TABLE backup_contract_fixture (marker text, embedding vector(2));
-      INSERT INTO backup_contract_fixture VALUES ('guarded backup data', '[1,2]')`)
     await admin.unsafe(`CREATE DATABASE "${recoveryDatabase}" TEMPLATE template0`)
     await admin.unsafe(
       `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`

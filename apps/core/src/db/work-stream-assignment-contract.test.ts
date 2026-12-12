@@ -22,6 +22,7 @@ test('guarded contraction snapshots a populated database before removing either 
   const owner = `contract_owner_${suffix}`
   const migrator = `contract_migrate_${suffix}`
   const runtime = `contract_run_${suffix}`
+  const stream = crypto.randomUUID()
   const password = crypto.randomUUID()
   const adminUrl = new URL(getDirectConnectionString())
   adminUrl.pathname = '/postgres'
@@ -52,7 +53,7 @@ test('guarded contraction snapshots a populated database before removing either 
       CREATE ROLE "${runtime}" LOGIN PASSWORD '${password}'; GRANT "${owner}" TO "${migrator}"`)
     await admin.unsafe(`CREATE DATABASE "${dbName}" OWNER "${owner}" TEMPLATE template0`)
     await admin.unsafe(
-      `REVOKE CONNECT ON DATABASE "${dbName}" FROM PUBLIC; GRANT CONNECT ON DATABASE "${dbName}" TO "${migrator}", "${runtime}"`
+      `REVOKE CONNECT, TEMPORARY ON DATABASE "${dbName}" FROM PUBLIC; GRANT CONNECT ON DATABASE "${dbName}" TO "${migrator}", "${runtime}"`
     )
     await setup`CREATE EXTENSION IF NOT EXISTS vector`
     await setup.end({ timeout: 1 })
@@ -70,7 +71,6 @@ test('guarded contraction snapshots a populated database before removing either 
       expect(await watchdogMode()).toBe('legacy')
       const squad = crypto.randomUUID(),
         actor = crypto.randomUUID(),
-        stream = crypto.randomUUID(),
         terminal = crypto.randomUUID()
       await connection`INSERT INTO squads (id, name, purpose) VALUES (${squad}, 'Fixture', 'Migration fixture')`
       await connection`INSERT INTO agent_types (id, name, model, system_prompt) VALUES ('contract-worker', 'Worker', 'model', 'Fixture')`
@@ -143,6 +143,15 @@ test('guarded contraction snapshots a populated database before removing either 
       expect(
         await connection`SELECT hash FROM drizzle.__drizzle_migrations WHERE hash = ${candidate.hash}`
       ).toHaveLength(0)
+      await admin.unsafe(`GRANT "${owner}" TO "${runtime}"`)
+      try {
+        await expect(applyMigrations(connection, candidate, { schemaContract })).rejects.toThrow(
+          'runtime login has elevated or owner privileges'
+        )
+        expect(await watchdogMode()).toBe('legacy')
+      } finally {
+        await admin.unsafe(`REVOKE "${owner}" FROM "${runtime}"`)
+      }
       await applyMigrations(connection, candidate, { schemaContract })
       await applyMigrations(connection, candidate)
       expect(await watchdogMode()).toBe('workflow-targets')
@@ -171,9 +180,7 @@ test('guarded contraction snapshots a populated database before removing either 
           await connection`SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = 'fixture-routing-contract'`
         )[0]?.count
       ).toBe(1)
-      await connection.unsafe(
-        `GRANT USAGE ON SCHEMA drizzle TO "${runtime}"; GRANT SELECT ON drizzle.__drizzle_migrations TO "${runtime}"`
-      )
+      await connection`CREATE TABLE public.contract_forward_object (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note text)`
     } finally {
       connection.release()
     }
@@ -181,6 +188,21 @@ test('guarded contraction snapshots a populated database before removing either 
     const runtimeConnection = await serving.reserve()
     try {
       await expect((async () => await runtimeConnection`CREATE SCHEMA forbidden_runtime_ddl`)()).rejects.toThrow(
+        'permission denied'
+      )
+      await expect(
+        (async () => await runtimeConnection`CREATE TEMP TABLE forbidden_runtime_temp (id int)`)()
+      ).rejects.toThrow('permission denied')
+      const [updated] =
+        await runtimeConnection`UPDATE work_streams SET title = 'Runtime updated' WHERE id = ${stream} RETURNING title`
+      expect(updated?.title).toBe('Runtime updated')
+      const [forward] =
+        await runtimeConnection`INSERT INTO contract_forward_object (note) VALUES ('Future object') RETURNING id`
+      expect(String(forward?.id)).toBe('1')
+      await expect((async () => await runtimeConnection.unsafe(`SET ROLE "${owner}"`))()).rejects.toThrow(
+        'permission denied'
+      )
+      await expect((async () => await runtimeConnection`DELETE FROM drizzle.__drizzle_migrations`)()).rejects.toThrow(
         'permission denied'
       )
       await expect(
