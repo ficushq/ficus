@@ -221,6 +221,19 @@ publisher needs pull access to verify the digest. It does not re-read the tag
 or use a restart to pick up a mutable tag. Apply the current manifest first
 if the existing Deployments still use `/health` for readiness.
 
+**Configuration-only updates:** Setting the same image digest again does not
+change either Pod template, so rerunning `scripts/deploy.sh` does not restart
+the API or worker. Both load `ficus-core-config` (ConfigMap) and
+`ficus-core-secrets` (Secret) as environment variables at startup. After updating
+either, restart both Deployments to pick up the new values and wait for their
+`/ready` probes to pass:
+
+```bash
+kubectl -n ficus-core rollout restart deployment/ficus-api deployment/ficus-worker
+kubectl -n ficus-core rollout status deployment/ficus-api --timeout=300s
+kubectl -n ficus-core rollout status deployment/ficus-worker --timeout=300s
+```
+
 After a forward-only [database migration](../database.md) commits, older Core
 Pods may fail until the new pair is ready. If startup fails, check the Pod logs
 and resume with the same image or a compatible newer image for both
