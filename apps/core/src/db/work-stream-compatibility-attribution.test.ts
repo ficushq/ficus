@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../test-utils/legacy-work-stream-schema'
 import { expect, test } from 'bun:test'
 import { eq } from 'drizzle-orm'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
@@ -11,6 +12,7 @@ import {
 import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 
 test('terminal projection retains the observed legacy actor and explicit null without restoring routing', async () => {
+  await ensureLegacyWorkStreamFixtureSchema()
   const [squad] = await db
     .insert(squads)
     .values({ name: `projection-${crypto.randomUUID()}`, purpose: 'Retention test' })
@@ -23,7 +25,7 @@ test('terminal projection retains the observed legacy actor and explicit null wi
     ])
     .returning()
   const [done, canceled] = await db
-    .insert(workStreams)
+    .insert(legacyWorkStreams)
     .values([
       { squadId: squad!.id, status: 'done', title: 'Done', agentIds: [crew!.id], assigneeAgentId: former!.id },
       { squadId: squad!.id, status: 'canceled', title: 'Canceled', agentIds: [crew!.id], assigneeAgentId: null },
@@ -38,11 +40,11 @@ test('terminal projection retains the observed legacy actor and explicit null wi
     await connection`COMMIT`
     // The pre-contraction bridge still has a column. Change it after capture
     // to distinguish a historical projection from a read of the mutable row.
-    await db.update(workStreams).set({ assigneeAgentId: crew!.id }).where(eq(workStreams.id, done!.id))
+    await db.update(legacyWorkStreams).set({ assigneeAgentId: crew!.id }).where(eq(workStreams.id, done!.id))
     const actors = await loadWorkStreamWireActors(db, [done!.id, canceled!.id])
     expect(actors.get(done!.id)).toEqual({ routing: null, assigneeAgentId: former!.id })
     expect(actors.get(canceled!.id)).toEqual({ routing: null, assigneeAgentId: null })
-    await db.update(workStreams).set({ status: 'queued', assigneeAgentId: null }).where(eq(workStreams.id, done!.id))
+    await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, done!.id))
     expect((await loadWorkStreamWireActors(db, [done!.id])).get(done!.id)).toEqual({ routing: null })
   } finally {
     await connection`ROLLBACK`.catch(() => undefined)

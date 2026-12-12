@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../test-utils/legacy-work-stream-schema'
 import { storedLegacyWorkStream } from '../test-utils/stored-legacy-work-stream'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type CreateWorkStreamInput } from '@ficus/shared'
 import { createHmac } from 'node:crypto'
@@ -914,7 +915,11 @@ describe('work-streams routes', () => {
       expect(stream.agentIds).toHaveLength(1)
       expect(stream.assigneeAgentId).toBe(stream.agentIds[0])
       // Simulate the stale primary a pre-contract writer could leave behind.
-      await db.update(workStreams).set({ assigneeAgentId: testAgentId }).where(eq(workStreams.id, stream.id))
+      await ensureLegacyWorkStreamFixtureSchema()
+      await db
+        .update(legacyWorkStreams)
+        .set({ assigneeAgentId: testAgentId })
+        .where(eq(legacyWorkStreams.id, stream.id))
       const refusal = await patchJson(`/api/workstreams/${stream.id}`, { assigneeAgentId: crypto.randomUUID() })
       expect(refusal.status).toBe(409)
       expect((await refusal.json()).error).toContain('workflow')
@@ -2831,7 +2836,12 @@ describe('work-streams routes', () => {
       expect((await cleared.json()).error).toContain('workflow transition or revision')
       await created.reload()
       expect(created.title).toBe(`${testPrefix} read-only`)
-      expect(created.assigneeAgentId).toBe(testAgentId)
+      expect((await created.toWireJson()).assigneeAgentId).toBeNull()
+      const [preMigration] = await db
+        .select({ actor: legacyWorkStreams.assigneeAgentId })
+        .from(legacyWorkStreams)
+        .where(eq(legacyWorkStreams.id, created.id))
+      expect(preMigration?.actor).toBe(testAgentId)
     })
 
     it('maps legacy status writes and rejects removed blocked/review statuses', async () => {
@@ -3478,7 +3488,7 @@ describe('work-streams routes', () => {
   })
 
   describe('agentIds', () => {
-    it('rejects removing the active assignee from an in_progress stream', async () => {
+    it('removes a crew member from an unbound stream independently of retired attribution', async () => {
       const ws = await storedLegacyWorkStream({
         squadId: testSquadId,
         title: `${testPrefix} active removal guard`,
@@ -3488,10 +3498,10 @@ describe('work-streams routes', () => {
       await ws.update({ status: 'active' })
 
       const response = await del(`/api/workstreams/${ws.id}/agents/${testAgentId}`)
-      expect(response.status).toBe(400)
+      expect(response.ok).toBe(true)
       await ws.reload()
-      expect(ws.agentIds).toContain(testAgentId)
-      expect(ws.assigneeAgentId).toBe(testAgentId)
+      expect(ws.agentIds).not.toContain(testAgentId)
+      expect((await ws.toWireJson()).assigneeAgentId).toBeNull()
     })
   })
 
