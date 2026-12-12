@@ -613,6 +613,23 @@ describeSubprocess('attemptPickup result matrix', () => {
     }
   })
 
+  test('an attempt wait does not apply the automatic-wake rule to a person-chat turn', async () => {
+    const { WorkStream } = await import('../../entities/WorkStream')
+    const { stream, execution } = await scopedWakeFixture(false)
+    // This is the server-stamped person-chat provenance, not a client-supplied
+    // inbox source. It may retain the captured current workflow context.
+    await db.update(executions).set({ startedByPersonChat: true }).where(eq(executions.id, execution.id))
+    await execution.reload()
+    await (await WorkStream.mustFind(stream.id)).block({ message: 'Hold automatic work', flowAttemptId: 1 })
+    const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+    try {
+      expect(await attemptPickup(execution)).toBe('started')
+      expect(run).toHaveBeenCalledTimes(1)
+    } finally {
+      run.mockRestore()
+    }
+  })
+
   test('an obsolete borrowed wake settles without occupying its agent’s next obligation', async () => {
     const { stream, agent, execution, state, definition } = await scopedWakeFixture(true)
     expect(execution.flowContext).toMatchObject({ borrowedLegacyAssignment: true, attemptId: 1 })
@@ -629,6 +646,22 @@ describeSubprocess('attemptPickup result matrix', () => {
     try {
       expect(await attemptPickup(execution)).toBe('not-queued')
       expect((await Execution.mustFind(execution.id)).status).toBe('stopped')
+      const [admission] = await db
+        .select()
+        .from(executionAdmissionReservations)
+        .where(eq(executionAdmissionReservations.executionId, execution.id))
+      expect(admission?.state).toBe('released')
+      const [origin] = await db
+        .select()
+        .from(messages)
+        .where(
+          and(
+            eq(messages.agentId, agent.id),
+            sql`${messages.metadata}->>'executionId' = ${execution.id}`,
+            eq(messages.role, 'human')
+          )
+        )
+      expect(origin).toMatchObject({ pending: false })
       expect(run).not.toHaveBeenCalled()
       const [receipt] = await db
         .insert(inbox)

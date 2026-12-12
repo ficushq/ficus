@@ -179,6 +179,17 @@ test('the real assignment migration takes its write cutoff before copying an ack
       const lease = crypto.randomUUID()
       await writer`INSERT INTO work_stream_continuations (work_stream_id,assignee_agent_id,trigger_execution_id,generation,status,client_id,claim_token,claimed_at)
         VALUES (${stream!.id},${actor!.id},${trigger!.id},1,'pending','old-key',${lease},now())`
+      // A transaction still holding a scheduling claim must complete or cause
+      // a clean migration refusal, not leave partially applied data or DDL.
+      await writer.begin(async (tx) => {
+        await tx`LOCK TABLE schedules IN ROW EXCLUSIVE MODE NOWAIT`
+        await expect(applyMigrations(connection, candidate)).rejects.toMatchObject({ code: '55P03' })
+        const [old] = await tx`SELECT claim_token FROM work_stream_continuations WHERE work_stream_id = ${stream!.id}`
+        expect(old?.claim_token).toBe(lease)
+      })
+      expect(await connection`SELECT 1 FROM drizzle.__drizzle_migrations WHERE hash = ${candidate.hash}`).toHaveLength(
+        0
+      )
       const racing = crypto.randomUUID()
       let attempted = false,
         lateWriteCommitted = false
