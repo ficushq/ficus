@@ -1,5 +1,8 @@
-import { borrowedWorkflowActorSql, currentWorkflowActorSql } from '../services/workflows/membership-sql'
-import { recordTerminalCompatibilityActor } from '../db/work-stream-compatibility-attribution'
+import { borrowedWorkflowActorSql } from '../services/workflows/membership-sql'
+import {
+  recordTerminalCompatibilityActor,
+  terminalCompatibilityAttributionSql,
+} from '../db/work-stream-compatibility-attribution'
 import { borrowedWorkflowAgentIds } from '../services/workflows/legacy-assignment-receipt'
 import { observeWorkStreamInTransaction, persistTerminalObservers } from '../services/work-streams/observers'
 import { isValidMetadataPath } from '../services/work-streams/metadata-path'
@@ -1222,7 +1225,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     if (options.squadIds) conditions.push(inArray(workStreams.squadId, options.squadIds))
     if (options.agentId) {
       const agentId = options.agentId
-      conditions.push(sql`(${currentWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)}
+      conditions.push(sql`((${terminalCompatibilityAttributionSql}->>'agentId') = ${agentId}
         OR ${workStreams.ownerAgentId} = ${agentId}::uuid
         OR ${workStreams.creatorAgentId} = ${agentId}::uuid
         OR ${agentId}::uuid = ANY(${workStreams.agentIds}))`)

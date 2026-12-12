@@ -1,7 +1,19 @@
 import { and, desc, eq, sql } from 'drizzle-orm'
 import type postgres from 'postgres'
 import type { DbTx } from './index'
-import { workStreamCompatibilityAttributions, workStreamFlowRuns, type workStreams } from './schema'
+import { workStreamCompatibilityAttributions, workStreamFlowRuns, workStreams } from './schema'
+
+/** Read the current terminal pass only. A stored null must not resurrect an older actor. */
+export const terminalCompatibilityAttributionSql = sql<{ agentId: string | null } | null>`(
+  SELECT jsonb_build_object('agentId', attribution.agent_id)
+  FROM ${workStreamCompatibilityAttributions} attribution
+  LEFT JOIN ${workStreamFlowRuns} flow ON flow.work_stream_id = attribution.work_stream_id
+  WHERE attribution.work_stream_id = ${workStreams.id}
+    AND ${workStreams.status} IN ('done', 'canceled') AND attribution.phase = ${workStreams.status}::text
+    AND (NOT flow.activated OR flow.state->>'reopenedAt' IS NULL
+      OR attribution.recorded_at >= (flow.state->>'reopenedAt')::timestamptz)
+  ORDER BY attribution.recorded_at DESC, attribution.pass_key DESC LIMIT 1
+)`
 
 export async function recordCompletionReadyCompatibilityActor(
   tx: DbTx,

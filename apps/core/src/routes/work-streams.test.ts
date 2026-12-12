@@ -18,6 +18,7 @@ import {
   workStreamWorktrees,
   workStreamOrderSnapshots,
   workStreamOrderSnapshotItems,
+  workStreamCompatibilityAttributions,
   squads,
   agents,
   agentTypes,
@@ -1303,7 +1304,18 @@ describe('work-streams routes', () => {
         await ws.update({ status })
         return ws
       }
-      const assigned = await finished('agent assigned', { assigneeAgentId: agent.id })
+      const assigned = await finished('agent assigned', {})
+      const obsolete = await finished('superseded attribution', {})
+      await db.insert(workStreamCompatibilityAttributions).values([
+        {
+          workStreamId: assigned.id,
+          phase: 'done',
+          passKey: 'imported-assignment',
+          agentId: agent.id,
+          recordedAt: new Date(Date.now() + 1000),
+        },
+        { workStreamId: obsolete.id, phase: 'done', passKey: 'old-pass', agentId: agent.id, recordedAt: new Date(0) },
+      ])
       const owned = await finished('agent owned', { ownerAgentId: agent.id })
       const created = await finished('agent created', { creatorAgentId: agent.id })
       const attached = await finished('agent attached', { agentIds: [agent.id] }, 'canceled')

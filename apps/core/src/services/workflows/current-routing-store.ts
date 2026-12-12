@@ -4,6 +4,7 @@ import type { DbHandle } from '../work-streams/waits'
 import { restsOnPullRequest } from '../work-streams/pull-request-rest'
 import { currentWorkStreamRouting, type RoutingRun } from './current-routing'
 import type { WorkStreamRouting } from '@ficus/shared'
+import { terminalCompatibilityAttributionSql } from '../../db/work-stream-compatibility-attribution'
 
 /** Legacy wire selection only. Wake code consumes the routing targets instead. */
 export function compatibilityPrimaryForRouting(routing: WorkStreamRouting | null, runPaused: boolean): string | null {
@@ -59,17 +60,15 @@ export async function loadWorkStreamWireActors(
                 (${flowState}->>'status' = 'completion-ready' and entry->>'status' = 'completed')
         ), '[]'::jsonb)
       )`,
-      attribution: sql<{ agentId: string | null } | null>`(
-        SELECT jsonb_build_object('agentId', a.agent_id) FROM ${workStreamCompatibilityAttributions} a
-        WHERE a.work_stream_id = ${workStreams.id} AND a.phase = CASE
-          WHEN ${workStreams.status} IN ('done', 'canceled') THEN ${workStreams.status}::text
-          WHEN ${workStreamFlowRuns.activated} AND ${flowState}->>'status' = 'completion-ready' THEN 'completion-ready'
-        END
-        AND (NOT ${workStreamFlowRuns.activated} OR ${flowState}->>'reopenedAt' IS NULL
-          OR a.recorded_at >= (${flowState}->>'reopenedAt')::timestamptz)
-        AND CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int <= ${workStreamFlowRuns.version} ELSE true END
-        ORDER BY CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int END DESC NULLS LAST,
-          a.recorded_at DESC, a.pass_key DESC LIMIT 1)`,
+      attribution: sql<{ agentId: string | null } | null>`CASE
+        WHEN ${workStreams.status} IN ('done', 'canceled') THEN ${terminalCompatibilityAttributionSql}
+        WHEN ${workStreamFlowRuns.activated} AND ${flowState}->>'status' = 'completion-ready' THEN (
+          SELECT jsonb_build_object('agentId', a.agent_id) FROM ${workStreamCompatibilityAttributions} a
+          WHERE a.work_stream_id = ${workStreams.id} AND a.phase = 'completion-ready'
+            AND (${flowState}->>'reopenedAt' IS NULL OR a.recorded_at >= (${flowState}->>'reopenedAt')::timestamptz)
+            AND (CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int END) <= ${workStreamFlowRuns.version}
+          ORDER BY (CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int END) DESC, a.recorded_at DESC LIMIT 1
+        ) END`,
       waits: sql<Array<{ id: string; flowAttemptId: number | null }>>`coalesce((
         select jsonb_agg(jsonb_build_object('id', w.id, 'flowAttemptId', w.flow_attempt_id) order by w.opened_at, w.id)
         from work_stream_waits w where w.work_stream_id = ${workStreams.id} and w.closed_at is null
@@ -87,8 +86,8 @@ export async function loadWorkStreamWireActors(
       awaitsExternalDelivery: restsOnPullRequest(run, row.metadata),
     })
     // Preserve attempt order and both global and attempt-local holds, just as
-    // the former primary selection did on dispatch. During the bridge, leave
-    // completed and pre-flow attribution on their existing historical surface.
+    // the former primary selection did on dispatch. Settled phases use only
+    // the historical attribution retained for that pass.
     const currentFlow =
       row.status !== 'done' &&
       row.status !== 'canceled' &&
