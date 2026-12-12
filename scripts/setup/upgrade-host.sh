@@ -59,14 +59,6 @@
 # preflight. The last trailer line reports FICUS_HOST_LAYOUT=2.
 
 set -euo pipefail
-if [[ $# -eq 1 && $1 == --schema-contract-protocol ]]; then
-  printf '1\n'
-  exit 0
-fi
-if [[ $# -eq 1 && $1 == --schema-contract-forward-protocol ]]; then
-  printf '1\n'
-  exit 0
-fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
@@ -80,12 +72,6 @@ Upgrades the Ficus instance ON THIS HOST to a source ref: source sync → build
 (core AND web) → migrations → service restart + health wait.
 
 Options:
-  --schema-contract-forward-status
-                  read the protected forward hold without connecting to the database
-  --schema-contract-forward-ack OPERATION NONCE fenced
-                  stop the previous pair and acknowledge the exact closed reservation
-  --schema-contract-forward-finalize OPERATION NONCE
-                  prove migration login retirement with the scoped runtime, then adopt the pinned release
   --config FILE   the config this host was set up with (see
                   ficus-setup.example.yaml). Only source.*, core.* and
                   ingress.* are read (ingress.* to re-render the Caddyfile).
@@ -107,7 +93,7 @@ Options:
 EOF
 }
 
-CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET='' CONTRACT_STATUS='' CONTRACT_ACK_OP='' CONTRACT_ACK_NONCE='' CONTRACT_ACK_PHASE='' CONTRACT_FORWARD='' CONTRACT_FINALIZE=''
+CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
@@ -117,33 +103,6 @@ while [[ $# -gt 0 ]]; do
     --ref)
       REF_OVERRIDE=${2:?--ref needs a value}
       shift 2
-      ;;
-    --schema-contract-forward-status)
-      CONTRACT_FORWARD=1 CONTRACT_STATUS=1
-      shift
-      ;;
-    --schema-contract-forward-ack)
-      CONTRACT_FORWARD=1
-      CONTRACT_ACK_OP=${2:?--schema-contract-forward-ack needs its operation ID}
-      CONTRACT_ACK_NONCE=${3:?--schema-contract-forward-ack needs its reservation nonce}
-      CONTRACT_ACK_PHASE=${4:?--schema-contract-forward-ack needs fenced}
-      shift 4
-      ;;
-    --schema-contract-forward-finalize)
-      CONTRACT_FORWARD=1 CONTRACT_FINALIZE=1
-      CONTRACT_ACK_OP=${2:?--schema-contract-forward-finalize needs its operation ID}
-      CONTRACT_ACK_NONCE=${3:?--schema-contract-forward-finalize needs its reservation nonce}
-      shift 3
-      ;;
-    --schema-contract-status)
-      CONTRACT_STATUS=1
-      shift
-      ;;
-    --schema-contract-ack)
-      CONTRACT_ACK_OP=${2:?--schema-contract-ack needs its operation ID}
-      CONTRACT_ACK_NONCE=${3:?--schema-contract-ack needs its reservation nonce}
-      CONTRACT_ACK_PHASE=${4:?--schema-contract-ack needs fenced or reopened}
-      shift 4
       ;;
     --restore-host-backup)
       RESTORE_HOST_SET=${2:?--restore-host-backup needs a backup set directory}
@@ -157,72 +116,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Readback and acknowledgements are separate from activation. Neither command
-# starts services or accesses the database. The migrator verifies the real DB
-# fence after seeing the acknowledgement on disk.
-if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
-  [[ ${EUID} -eq 0 ]] || die 'schema contract control is root-only'
-  contract_record="${HL_ETC}/core-schema-contract.json"
-  if [[ -n ${CONTRACT_FORWARD} ]]; then contract_record="${HL_ETC}/core-schema-contract-forward.json"; fi
-  if [[ -n ${CONTRACT_STATUS} ]]; then
-    [[ -z ${CONTRACT_ACK_OP} ]] || die 'choose either schema contract status or acknowledgement'
-    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then printf 'null\n'; exit 0; fi
-    schema_contract_record_is_protected "${contract_record}" || die 'the schema contract record is not root-owned and protected'
-    jq -ce . <"${contract_record}"
-    exit 0
-  fi
-  if [[ -n ${CONTRACT_FORWARD} ]]; then
-    [[ -n ${CONTRACT_FINALIZE} || ${CONTRACT_ACK_PHASE} == fenced ]] || die 'expected fenced for a forward acknowledgement'
-  else
-    [[ ${CONTRACT_ACK_PHASE} == fenced || ${CONTRACT_ACK_PHASE} == reopened ]] || die 'expected fenced or reopened'
-  fi
-  schema_contract_record_is_protected "${contract_record}" || die 'no protected schema contract reservation exists'
-  [[ -n ${CONFIG} ]] || CONFIG=${HL_CFG}
-  [[ -f ${CONFIG} ]] || die 'the configured install root is required for schema contract acknowledgement'
-  ensure_yq
-  cfg_load "${CONFIG}"
-  contract_dest=$(cfg_source_dest)
-  contract_sha=$(jq -er '.artifact.sha' <"${contract_record}")
-  contract_digest=$(jq -er '.artifact.digest' <"${contract_record}")
-  [[ ${contract_sha} =~ ^[0-9a-f]{40}$ && ${contract_digest} =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid contract artifact identity'
-  contract_release=$(artifact_release_dir "${contract_dest}" "${contract_sha}" "$(artifact_digest12 "${contract_digest}")")
-  release_is_complete "${contract_release}" || die 'the contract candidate is not staged'
-  FICUS_EXPECTED_ARTIFACT_SHA=${contract_sha} FICUS_EXPECTED_ARTIFACT_DIGEST=${contract_digest} \
-    FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 artifact_matches_expected_pin "${contract_release}/artifact.json" ||
-    die 'the staged candidate does not match the contract reservation'
-  bun_path_prepend
-  if [[ -n ${CONTRACT_FINALIZE} ]]; then
-    runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
-    schema_contract_secret "${runtime_env}" >/dev/null || die 'Missing the protected forward runtime credential'
-    runtime_db=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
-    [[ -n ${runtime_db} && ${runtime_db} != *$'\n'* ]] || die 'Invalid protected forward runtime credential'
-    require_canonical_database_ca "${runtime_db}"
-    export DATABASE_URL="${runtime_db}" DATABASE_DIRECT_URL="${runtime_db}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${contract_release}" FICUS_MIGRATE_LIVE=1
-    export FICUS_EXPECTED_ARTIFACT_SHA="${contract_sha}" FICUS_EXPECTED_ARTIFACT_DIGEST="${contract_digest}"
-    export FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 FICUS_SCHEMA_CONTRACT_OPERATION_ID="${CONTRACT_ACK_OP}"
-    exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-forward-finalize "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}"
-  fi
-  if [[ -n ${CONTRACT_FORWARD} ]]; then
-    jq -e --arg operation "${CONTRACT_ACK_OP}" --arg nonce "${CONTRACT_ACK_NONCE}" '
-      .phase == "reserved" and .operationId == $operation and .reservedBackend.nonce == $nonce' <"${contract_record}" >/dev/null ||
-      die 'The forward acknowledgement does not match the held reservation'
-    schema_contract_stop_unit "${HL_UNIT_API}" || die 'Could not stop the previous Core API'
-    schema_contract_stop_unit "${HL_UNIT_WORKER}" || die 'Could not stop the previous Core worker'
-    exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-forward-ack "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}" fenced
-  fi
-  exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-ack \
-    "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}" "${CONTRACT_ACK_PHASE}"
-fi
-
 # ====================================================== --restore-host-backup
 #
 # The manual way back from a host migration: put a backup set back (every file
 # verified against its MANIFEST sha256), clear the journal when it names this
 # set, and exit. Nothing else in this script runs.
 if [[ -n ${RESTORE_HOST_SET} ]]; then
-  [[ ! -e ${HL_ETC}/core-schema-contract.json && ! -L ${HL_ETC}/core-schema-contract.json ]] ||
-    die 'a schema contract is recorded; restoring host files must not restart an incompatible release'
   # First: a non-root caller cannot even see into the root 0700 set root.
   [[ ${EUID} -eq 0 ]] ||
     die "--restore-host-backup is root-only (it restores root-owned files and units from ${RESTORE_HOST_SET}, a root 0700 set) — re-run this as root"
@@ -326,14 +225,6 @@ CORE_SERVE_WEB=$(cfg_bool '.core.serve_web' 'true')
 # quietly drop that ordering on a container-database box.
 # shellcheck disable=SC2034 # caller global: lib.sh's render_core_unit reads it
 DB_MODE=$(cfg_get '.database.mode' 'container')
-# Used by the guarded artifact activation in lib.sh.
-# shellcheck disable=SC2034
-POOL_ENABLED=$(cfg_get '.database.pool.enabled' false)
-# shellcheck disable=SC2034
-POOL_SIZE=$(cfg_get '.database.pool.size' 4)
-# shellcheck disable=SC2034
-POOL_RESERVE=$(cfg_get '.database.pool.reserve' 2)
-
 # The managed system Bun, exactly as setup-host.sh renders it into the units
 # (ensure_system_bun_node is what puts it there). Resolving it from PATH
 # instead would rewrite ExecStart to whatever bun this ssh session happened to
@@ -525,8 +416,6 @@ artifact_upgrade() {
   ARTIFACT_PREFLIP_HOOK=host_migrate_for
   # shellcheck disable=SC2034 # read by lib.sh's artifact_activate
   ARTIFACT_ROLLBACK_HOOK=host_layout_rollback_hook
-  # shellcheck disable=SC2034 # read by lib.sh's artifact_activate
-  GUARDED_BACKUP_REQUIRED=$(cfg_bool '.backup.enabled' false)
   artifact_activate "${SRC_DEST}" "${release_dir}" "${CORE_PORT}"
   # The migrated files are what the serving release reads now. SRC_DEST is the
   # install root the activation ended on (a host layout move relocated it).
@@ -558,9 +447,6 @@ if [[ ${ARTIFACT_MODE} -eq 1 ]]; then
 fi
 
 # ================================================================== git mode
-
-[[ ! -e ${HL_ETC}/core-schema-contract.json && ! -L ${HL_ETC}/core-schema-contract.json ]] ||
-  die 'this database has a schema contract; a source checkout is not a proven compatible activation'
 
 [[ -d ${SRC_DEST}/.git ]] ||
   die "source.dest '${SRC_DEST}' is not a git checkout — nothing to upgrade (was this host set up from a git source?)"

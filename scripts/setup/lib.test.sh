@@ -70,88 +70,6 @@ else
 fi
 rm -rf "${ROOT_INSTALL_PROBE_DIR}"
 
-expect_eq 'schema contract protocol can be probed without host configuration' \
-  "$(bash "${SCRIPT_DIR}/upgrade-host.sh" --schema-contract-protocol)" '1'
-expect_eq 'forward schema contract protocol can be probed without host configuration' \
-  "$(bash "${SCRIPT_DIR}/upgrade-host.sh" --schema-contract-forward-protocol)" '1'
-
-expect_eq 'fresh contract enrollment accepts a proven absent old unit' "$(
-  as_root() { [[ $* == *LoadState* ]] && printf 'not-found\n'; }
-  schema_contract_stop_unit ficus-api && printf absent
-)" absent
-expect_eq 'fresh contract enrollment refuses an unknown service-manager result' "$(
-  as_root() { return 1; }
-  if schema_contract_stop_unit ficus-api; then printf allowed; else printf refused; fi
-)" refused
-
-# A re-signed marker can differ without changing the file-map digest. Pin it
-# separately, and fail closed for stale unit starts after a schema boundary.
-if command -v jq >/dev/null 2>&1; then
-  CONTRACT_TMP=$(mktemp -d)
-  CONTRACT_SHA=$(printf '%040d' 1)
-  CONTRACT_DIGEST="sha256:$(printf '%064d' 2)"
-  jq -n --arg sha "${CONTRACT_SHA}" --arg digest "${CONTRACT_DIGEST}" \
-    '{commit:$sha,digest:$digest,schemaContract:"work-stream-assignees-v1"}' >"${CONTRACT_TMP}/artifact.json"
-  PIN_RC=0
-  FICUS_EXPECTED_ARTIFACT_SHA=${CONTRACT_SHA} FICUS_EXPECTED_ARTIFACT_DIGEST=${CONTRACT_DIGEST} \
-    FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 \
-    artifact_matches_expected_pin "${CONTRACT_TMP}/artifact.json" || PIN_RC=$?
-  expect_eq 'artifact pin accepts the exact signed schema marker' "${PIN_RC}" '0'
-  PIN_RC=0
-  FICUS_EXPECTED_ARTIFACT_SHA=${CONTRACT_SHA} FICUS_EXPECTED_ARTIFACT_DIGEST=${CONTRACT_DIGEST} \
-    FICUS_EXPECTED_ARTIFACT_CONTRACT=none artifact_matches_expected_pin "${CONTRACT_TMP}/artifact.json" || PIN_RC=$?
-  expect_eq 'an identical artifact digest cannot substitute a different schema marker' "${PIN_RC}" '1'
-  jq -n --arg sha "${CONTRACT_SHA}" --arg digest "${CONTRACT_DIGEST}" \
-    '{schemaVersion:1,contract:"work-stream-assignees-v1",phase:"committing",artifact:{sha:$sha,digest:$digest}}' >"${CONTRACT_TMP}/phase.json"
-  chmod 0600 "${CONTRACT_TMP}/phase.json"
-  cp "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}/writable.json"
-  chmod 0660 "${CONTRACT_TMP}/writable.json"
-  if schema_contract_record_is_protected "${CONTRACT_TMP}/writable.json"; then STATUS_RC=0; else STATUS_RC=$?; fi
-  expect_eq 'schema readback refuses a group-writable phase record' "${STATUS_RC}" '1'
-  ln -s "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}/linked.json"
-  if schema_contract_record_is_protected "${CONTRACT_TMP}/linked.json"; then STATUS_RC=0; else STATUS_RC=$?; fi
-  expect_eq 'schema readback refuses a symlinked phase record' "${STATUS_RC}" '1'
-  START_RC=0
-  bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/phase.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-  expect_eq 'persistent restart guard refuses an outcome still being committed' "${START_RC}" '1'
-  if [[ ${EUID} -eq 0 ]]; then
-    jq '.phase="reopened"' <"${CONTRACT_TMP}/phase.json" >"${CONTRACT_TMP}/ready.json"
-    chmod 0600 "${CONTRACT_TMP}/ready.json"
-    START_RC=0
-    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-    expect_eq 'restart guard admits only the pinned reopened release' "${START_RC}" '0'
-    jq '.operationId="old-operation" | .database={name:"tenant",oid:97}' "${CONTRACT_TMP}/ready.json" > "${CONTRACT_TMP}/full.json"
-    mv "${CONTRACT_TMP}/full.json" "${CONTRACT_TMP}/ready.json"
-    chmod 0600 "${CONTRACT_TMP}/ready.json"
-    local_forward="${CONTRACT_TMP}/core-schema-contract-forward.json"
-    jq '.phase="committed" | .baseOperationId=.operationId | .operationId="new-operation"' "${CONTRACT_TMP}/ready.json" > "${local_forward}"
-    chmod 0600 "${local_forward}"
-    START_RC=0
-    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-    expect_eq 'forward hold refuses the old release after migration commit' "${START_RC}" '1'
-    jq '.phase="reopened"' "${local_forward}" > "${CONTRACT_TMP}/finalized.json"
-    mv "${CONTRACT_TMP}/finalized.json" "${local_forward}"
-    chmod 0600 "${local_forward}"
-    START_RC=0
-    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-    expect_eq 'finalized retirement still requires the matching active operation' "${START_RC}" '1'
-    jq '.operationId="new-operation"' "${CONTRACT_TMP}/ready.json" > "${CONTRACT_TMP}/adopted.json"
-    mv "${CONTRACT_TMP}/adopted.json" "${CONTRACT_TMP}/ready.json"
-    chmod 0600 "${CONTRACT_TMP}/ready.json"
-    START_RC=0
-    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-    expect_eq 'forward hold admits the exact adopted reopened release' "${START_RC}" '0'
-    rm "${local_forward}"
-
-    jq 'del(.schemaContract)' <"${CONTRACT_TMP}/artifact.json" >"${CONTRACT_TMP}/previous.json"
-    mv "${CONTRACT_TMP}/previous.json" "${CONTRACT_TMP}/artifact.json"
-    START_RC=0
-    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
-    expect_eq 'restart guard denies a binary without the schema floor after reopening' "${START_RC}" '1'
-  fi
-  rm -rf "${CONTRACT_TMP}"
-fi
-
 # --- gen_hex_secret ---------------------------------------------------------
 expect_match 'gen_hex_secret default is 64 hex chars' "$(gen_hex_secret)" '^[0-9a-f]{64}$'
 expect_match 'gen_hex_secret 16 is 32 hex chars' "$(gen_hex_secret 16)" '^[0-9a-f]{32}$'
@@ -6617,8 +6535,7 @@ unset HAVE_SAVED
 # of the file and run with the same globals phase_backup sees; both must
 # produce the same bytes, for both database modes. (One line was added to the
 # golden since: the template's literal container database name became the
-# @DB_NAME@ token, which layout 1 fills with that same name. The protected
-# credential location is a new substitution for both renders.)
+# @DB_NAME@ token, which layout 1 fills with that same name.)
 RBS_TMP=$(mktemp -d)
 _legacy_render_backup_script() {
   sed -e "s|@DEST@|${SRC_DEST}|g" \
@@ -6630,7 +6547,6 @@ _legacy_render_backup_script() {
     -e "s|@S3_BUCKET@|${BACKUP_S3_BUCKET}|g" \
     -e "s|@S3_PREFIX@|${BACKUP_S3_PREFIX}|g" \
     -e "s|@BACKUP_ENV_FILE@|${BACKUP_ENV_TARGET_LEGACY}|g" \
-    -e "s|@CONTRACT_ETC_DIR@|/etc/ficus|g" \
     -e "s|@DB_NAME@|${HL_NEW_DB_NAME}|g" \
     "${SCRIPT_DIR}/ficus-backup.sh.tmpl"
 }

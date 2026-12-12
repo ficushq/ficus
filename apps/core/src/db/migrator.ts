@@ -1,8 +1,4 @@
-import {
-  assertWorkStreamSchemaContractFence,
-  workStreamAssignmentContractMigrations,
-  type WorkStreamSchemaContract,
-} from './work-stream-contract-fence'
+import { workStreamAssignmentContractMigrations } from './work-stream-contract-marker'
 import { backfillWorkStreamNumbers } from './work-stream-number-backfill'
 import { migrateChannelConsultants, migrateAssistantAgentBindings } from './channel-consultant-backfill'
 import { migrateWorkStyleParticipants } from './work-style-participant-backfill'
@@ -20,9 +16,6 @@ import { backfillStoredText } from './stored-text-backfill'
 import { backfillDeliveryModeNames } from './delivery-mode-rename-backfill'
 import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
 import { backfillWorkStreamAssignmentContract } from './work-stream-assignment-contract'
-import { assertContractedWorkStreamSchema } from './work-stream-contract-session'
-import { grantContractedRuntimeAccess } from './work-stream-runtime-access'
-import { verifyContractedMigrationJournal, verifyContractedServingDatabase } from './work-stream-serving-schema'
 import {
   isContractedWorkStreamSchema,
   WORK_STREAM_WATCHDOG_SHAPE_SQL,
@@ -169,9 +162,7 @@ export function classifyMigration(migration: MigrationMeta): MigrationClassifica
 
 const quoteIdentifier = (identifier: string): string => `"${identifier.replaceAll('"', '""')}"`
 
-type MigrationRunnerConfig = Pick<MigrationConfig, 'migrationsSchema' | 'migrationsTable'> & {
-  schemaContract?: WorkStreamSchemaContract
-}
+type MigrationRunnerConfig = Pick<MigrationConfig, 'migrationsSchema' | 'migrationsTable'>
 type QueryConnection = postgres.ReservedSql
 
 // postgres.js 3.4.8 declares begin() on ReservedSql but omits it from the
@@ -399,23 +390,6 @@ export async function applyMigrations(
   const qualifiedLedger = `${quoteIdentifier(schema)}.${quoteIdentifier(table)}`
   const qualifiedIntents = `${quoteIdentifier(schema)}.${quoteIdentifier(INTENTS_TABLE)}`
   const allMigrations = Array.isArray(migrations) ? migrations : [migrations]
-  const fence = config.schemaContract
-  let restoredContract = false
-  if (fence) {
-    const [shape] = await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL)
-    restoredContract = isContractedWorkStreamSchema(shape)
-    if (restoredContract) {
-      await assertWorkStreamSchemaContractFence(connection, fence)
-      const marked = workStreamAssignmentContractMigrations(allMigrations, ({ sql }) => sql)
-      const boundary = allMigrations.findIndex((migration) => marked.has(migration))
-      if (boundary < 0) throw new Error('The restore candidate does not contain the guarded assignment migration')
-      const applied = await verifyContractedMigrationJournal(connection, allMigrations, boundary + 1)
-      if (applied === allMigrations.length) {
-        await enrollRestoredRuntime(connection, allMigrations, fence)
-        return
-      }
-    }
-  }
   await prepareLedger(connection, schema, table)
 
   const latest = await connection.unsafe<{ created_at: string | number | null }[]>(
@@ -427,10 +401,6 @@ export async function applyMigrations(
   )
 
   const assignmentContracts = workStreamAssignmentContractMigrations(pending, (migration) => migration.sql)
-
-  // A legacy updater or an ordinary API/worker boot cannot cross the boundary.
-  // Refuse before applying earlier batches, and check again at the contract DDL.
-  if (assignmentContracts.size) await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
 
   for (let index = 0; index < pending.length;) {
     const classification = classifyMigration(pending[index])
@@ -447,11 +417,7 @@ export async function applyMigrations(
     }
     await inTransaction(connection, async () => {
       for (const migration of ordinary) {
-        if (assignmentContracts.has(migration)) {
-          await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
-          await backfillWorkStreamAssignmentContract(connection)
-          await assertWorkStreamSchemaContractFence(connection, config.schemaContract)
-        }
+        if (assignmentContracts.has(migration)) await backfillWorkStreamAssignmentContract(connection)
         // Backfills belong immediately before their DDL, even when several
         // generated migrations are consolidated into one file. Flush preceding
         // SQL first so the historical tables/columns exist at each boundary.
@@ -507,33 +473,17 @@ export async function applyMigrations(
           await backfillParkedStreamArrivals(connection)
         }
         if (assignmentContracts.has(migration)) {
-          await assertContractedWorkStreamSchema(connection)
-          // This is still the fenced DDL transaction, and the runtime has no owner membership.
-          await grantContractedRuntimeAccess(connection, config.schemaContract!.runtimeRole)
+          const [shape] = await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL)
+          if (!isContractedWorkStreamSchema(shape))
+            throw new Error('The expected work stream schema contraction was not applied')
         }
         await insertLedger(connection, qualifiedLedger, migration)
       }
     })
   }
-  if (restoredContract && fence) await enrollRestoredRuntime(connection, allMigrations, fence)
 }
 
-async function enrollRestoredRuntime(
-  connection: postgres.ReservedSql,
-  migrations: MigrationMeta[],
-  fence: WorkStreamSchemaContract
-) {
-  await inTransaction(connection, async () => {
-    await assertWorkStreamSchemaContractFence(connection, fence)
-    await verifyContractedServingDatabase(connection, migrations)
-    await grantContractedRuntimeAccess(connection, fence.runtimeRole)
-  })
-}
-
-export async function migrateDatabase(
-  connection: postgres.ReservedSql,
-  config: MigrationConfig & Pick<MigrationRunnerConfig, 'schemaContract'>
-): Promise<void> {
+export async function migrateDatabase(connection: postgres.ReservedSql, config: MigrationConfig): Promise<void> {
   // Backstop for direct callers; the entry points check before connecting. The backfill
   // hooks above only exist in code built with these migrations, so refuse before any
   // transaction or DDL.

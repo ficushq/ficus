@@ -1,17 +1,6 @@
 import '../test-utils/require-test-db'
 import { describe, expect, test } from 'bun:test'
-import {
-  chmodSync,
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  symlinkSync,
-  writeFileSync,
-} from 'fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createPostgresConnection, getConnectionString } from './connection'
@@ -45,7 +34,7 @@ describeSubprocess('migrate bundle build contract', () => {
   // top-level await ever imports execute-migrations (the only module that
   // touches the database) — so this proves the refusal happens with zero DB
   // access, not merely that the process eventually errors.
-  test('the bundled migrate entrypoint refuses to run without FICUS_MIGRATE_LIVE, before any DB access', async () => {
+  test('the bundled migrate entrypoint keeps inspection file-only and refuses ordinary migration without an override', async () => {
     const migrateBuildCommand = buildScript
       .split('&&')
       .map((part) => part.trim())
@@ -151,108 +140,6 @@ describeSubprocess('migrate bundle build contract', () => {
       expectRefusal('The assignment import must share the same migration with both legacy schema removals')
       rmSync(lastSql)
       expectRefusal(`/${last.tag}.sql`)
-
-      const desktopHome = join(realpathSync(outDir), 'desktop-home')
-      const databaseDirectory = join(desktopHome, 'desktop-database')
-      mkdirSync(desktopHome, { mode: 0o700 })
-      mkdirSync(databaseDirectory, { mode: 0o700 })
-      const desktopStatus = () =>
-        Bun.spawnSync(['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-status'], {
-          cwd: outDir,
-          env: { ...env, DATABASE_URL: 'not a database URL' },
-          stdout: 'pipe',
-          stderr: 'pipe',
-        })
-      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract requires both supervisor locks')
-      for (const root of [desktopHome, databaseDirectory]) {
-        mkdirSync(`${root}.lock`, { mode: 0o700 })
-        writeFileSync(join(`${root}.lock`, 'owner.json'), JSON.stringify({ pid: process.pid, root }), { mode: 0o600 })
-      }
-      // Finder-created managed homes can be readable; the DB and locks stay private.
-      chmodSync(desktopHome, 0o775)
-      expect(desktopStatus().stderr.toString()).toContain('protected canonical home and database directory')
-      chmodSync(desktopHome, 0o755)
-      const desktop = desktopStatus()
-      expect(desktop.exitCode, desktop.stderr.toString()).toBe(0)
-      expect(JSON.parse(desktop.stdout.toString())).toBeNull()
-      const record = join(databaseDirectory, 'core-schema-contract.json')
-      symlinkSync(join(desktopHome, 'missing'), record)
-      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract record is not protected')
-      rmSync(record)
-      const desktopMigrate = (runtimeCredential: string) =>
-        Bun.spawnSync(['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-migrate'], {
-          cwd: outDir,
-          env: {
-            ...env,
-            FICUS_ROOT: join(CORE_DIR, '../..'),
-            DATABASE_URL: 'postgres://fixture-migrator:fixture@127.0.0.1:1/ficus',
-            FICUS_SCHEMA_CONTRACT_OPERATION_ID: crypto.randomUUID(),
-            FICUS_EXPECTED_ARTIFACT_SHA: 'a'.repeat(40),
-            FICUS_EXPECTED_ARTIFACT_DIGEST: `sha256:${'b'.repeat(64)}`,
-            FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE: runtimeCredential,
-          },
-          stdout: 'pipe',
-          stderr: 'pipe',
-          timeout: 5_000,
-        })
-      expect(desktopMigrate(join(desktopHome, 'creds')).stderr.toString()).toContain(
-        'private file in the embedded database directory'
-      )
-      const credential = join(databaseDirectory, 'runtime.dsn')
-      symlinkSync(join(desktopHome, 'missing'), credential)
-      expect(desktopMigrate(credential).stderr.toString()).toContain('Desktop runtime credential is not protected')
-      rmSync(credential)
-      writeFileSync(credential, 'postgres://fixture-runtime:fixture@127.0.0.1:2/ficus', { mode: 0o600 })
-      expect(desktopMigrate(credential).stderr.toString()).toContain('distinct logins on the same database')
-      expect(desktopStatus().stdout.toString().trim()).toBe('null')
-      writeFileSync(
-        join(`${databaseDirectory}.lock`, 'owner.json'),
-        JSON.stringify({ pid: process.pid + 1, root: databaseDirectory })
-      )
-      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract requires both supervisor locks')
-
-      const source = Bun.spawnSync(
-        ['bun', outfile, '--schema-contract-source', '../outside', '--schema-contract-status'],
-        {
-          cwd: outDir,
-          env: { ...env, DATABASE_URL: 'not a database URL' },
-          stdout: 'pipe',
-          stderr: 'pipe',
-        }
-      )
-      expect(source.exitCode).not.toBe(0)
-      expect(source.stderr.toString()).toContain('registered instance label')
-      expect(source.stderr.toString()).not.toContain('Migration refused')
-
-      const ack = Bun.spawnSync(['bun', outfile, '--schema-contract-ack'], {
-        cwd: outDir,
-        env,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      })
-      expect(ack.exitCode).not.toBe(0)
-      expect(ack.stderr.toString()).toContain('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
-      expect(ack.stderr.toString()).not.toContain('Migration refused')
-      const invalidForward = Bun.spawnSync(
-        ['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-forward-finalize'],
-        {
-          cwd: outDir,
-          env,
-          stdout: 'pipe',
-          stderr: 'pipe',
-        }
-      )
-      expect(invalidForward.exitCode).not.toBe(0)
-      expect(invalidForward.stderr.toString()).toContain('supported command')
-      expect(invalidForward.stderr.toString()).not.toContain('Migration refused')
-      const guarded = Bun.spawnSync(['bun', outfile, '--schema-contract-adopt-artifact'], {
-        cwd: outDir,
-        env,
-        stdout: 'pipe',
-        stderr: 'pipe',
-      })
-      expect(guarded.exitCode).not.toBe(0)
-      expect(guarded.stderr.toString()).toContain('no explicit DATABASE_URL override was supplied')
     } finally {
       rmSync(outDir, { recursive: true, force: true })
     }
@@ -302,7 +189,7 @@ describeSubprocess('migrate bundle build contract', () => {
       writeFileSync(journalPath, JSON.stringify({ ...journal, entries: [...journal.entries, future] }))
 
       await admin.unsafe(`CREATE DATABASE "${databaseName}"`)
-      const runBundle = async (ficusRoot: string, args: string[] = []) => {
+      const runBundle = async (ficusRoot: string) => {
         const env: Record<string, string> = {}
         for (const [key, value] of Object.entries(process.env)) {
           if (value === undefined || /^(DATABASE_URL|FICUS_MIGRATE_LIVE|FICUS_ROOT|FICUS_TEST_MODE)$/.test(key))
@@ -310,7 +197,7 @@ describeSubprocess('migrate bundle build contract', () => {
           env[key] = value
         }
         Object.assign(env, { DATABASE_URL: databaseUrl.toString(), FICUS_ROOT: ficusRoot, NODE_ENV: 'production' })
-        const run = Bun.spawn(['bun', outfile, ...args], { cwd: ficusRoot, env, stdout: 'pipe', stderr: 'pipe' })
+        const run = Bun.spawn(['bun', outfile], { cwd: ficusRoot, env, stdout: 'pipe', stderr: 'pipe' })
         const [exitCode, stdout, stderr] = await Promise.all([
           run.exited,
           new Response(run.stdout).text(),
@@ -319,9 +206,6 @@ describeSubprocess('migrate bundle build contract', () => {
         return { exitCode, output: stdout + stderr }
       }
 
-      const buildInfoRefused = await runBundle(newer, ['--schema-contract-build-info'])
-      expect(buildInfoRefused.exitCode, buildInfoRefused.output).not.toBe(0)
-      expect(buildInfoRefused.output).toContain('[FICUS_MIGRATION_BUILD_MISMATCH]')
       const refused = await runBundle(newer)
       expect(refused.exitCode, refused.output).not.toBe(0)
       // Bun.main is the realpath (/private/var on macOS), so match the bundle by name.

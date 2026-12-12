@@ -50,7 +50,7 @@ export async function recordTerminalCompatibilityActor(tx: DbTx, stream: typeof 
     .onConflictDoNothing()
 }
 
-/** Capture old wire facts under the schema fence, without inventing a delivery or a historical attempt. */
+/** Capture old wire facts in the contraction transaction, without inventing a delivery or a historical attempt. */
 export async function backfillWorkStreamCompatibilityAttribution(connection: postgres.ReservedSql) {
   await connection`
     INSERT INTO work_stream_compatibility_attributions (work_stream_id, phase, pass_key, agent_id)

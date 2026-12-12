@@ -2403,71 +2403,6 @@ restore_unpack_archive() { # ENC_FILE PASSFILE OUT_DIR
   [[ -f ${out}/.env ]] || die "restore: archive is missing .env — not a Ficus backup envelope"
 }
 
-# A guarded restore is an import into a new database, never a destructive
-# restore into the source or a prior attempt. Validate and restore in one DB
-# session and one transaction; a partial pg_restore render is never applied.
-restore_guarded_target() ( # DUMP DIRECT_MIGRATOR_DSN TARGET_NAME TARGET_OID OWNER_ROLE STRIP_PASSKEYS
-  local dump=$1 dsn=$2 name=$3 oid=$4 owner=$5 strip=$6
-  [[ -n ${name} && ${oid} =~ ^[1-9][0-9]*$ && -n ${owner} && ${strip} =~ ^[01]$ ]] || die 'restore: missing guarded database identity'
-  local pattern='^(postgres(ql)?://[a-zA-Z0-9_.%-]+):([^@]+)@([^[:space:]@?#]+/[^[:space:]@?#]+)(\?([^[:space:]#]+))?$'
-  [[ ${dsn} =~ ${pattern} ]] || die 'restore: guarded migrator URI is invalid'
-  local endpoint=${BASH_REMATCH[1]}@${BASH_REMATCH[4]}${BASH_REMATCH[5]} password=${BASH_REMATCH[3]}
-  local query=${BASH_REMATCH[6]} key
-  local -a options
-  IFS='&' read -r -a options <<<"${query}"
-  for key in "${options[@]}"; do
-    key=${key%%=*}
-    [[ ${key} =~ ^[a-z_]+$ && ${key} != *password* ]] || die 'restore: guarded migrator URI has an unsupported option'
-  done
-  local password_pattern='^([a-zA-Z0-9_.~!$&'"'"'()*+,;=:-]|%[0-9a-fA-F]{2})+$'
-  [[ ${password} =~ ${password_pattern} && ${password} != *%00* ]] || die 'restore: guarded migrator password encoding is invalid'
-  password=$(printf '%bx' "${password//%/\\x}")
-  umask 077
-  local staged toc needs_vector=0
-  staged=$(mktemp "${dump}.restore.XXXXXX") || die 'restore: could not create guarded SQL staging file'
-  toc=${staged}.toc
-  trap 'rm -f -- "${staged}" "${toc}" "${toc}.all"' EXIT
-  pg_restore --list "${dump}" >"${toc}.all" || die 'restore: could not read the guarded archive catalog'
-  local vector_entry='^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+EXTENSION[[:space:]]+-[[:space:]]+vector[[:space:]]*$'
-  local vector_comment='^[0-9]+;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+COMMENT[[:space:]]+-[[:space:]]+EXTENSION[[:space:]]+vector[[:space:]]*$'
-  if grep -Eq "${vector_entry}" "${toc}.all"; then needs_vector=1; fi
-  # Provider provisioning owns this extension. Restore application objects
-  # and data without creating or altering the preinstalled provider extension.
-  awk -v extension="${vector_entry}" -v comment="${vector_comment}" '$0 !~ extension && $0 !~ comment' "${toc}.all" >"${toc}" ||
-    die 'restore: could not prepare the guarded archive catalog'
-  cat >"${staged}" <<'SQL'
-SELECT pg_advisory_xact_lock(42);
-SELECT EXISTS (
-  SELECT 1 FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
-  WHERE d.datname = current_database() AND d.datname = :'target_name' AND d.oid = :'target_oid'::oid
-    AND o.rolname = :'owner_role' AND NOT o.rolcanlogin AND o.rolname <> session_user
-    AND d.datallowconn AND NOT EXISTS (
-      SELECT 1 FROM pg_stat_activity a WHERE a.datid = d.oid AND a.pid <> pg_backend_pid()
-        AND (a.backend_type IS NULL OR a.backend_type IN ('client backend', 'walsender'))
-    ) AND NOT EXISTS (SELECT 1 FROM pg_prepared_xacts WHERE database = d.datname)
-) AND NOT EXISTS (
-  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname !~ '^(pg_|information_schema$)' AND NOT EXISTS (
-    SELECT 1 FROM pg_depend p WHERE p.classid = 'pg_class'::regclass AND p.objid = c.oid AND p.deptype = 'e'
-  )
-) AND (NOT :'needs_vector'::boolean OR EXISTS (
-  SELECT 1 FROM pg_extension x JOIN pg_namespace n ON n.oid = x.extnamespace
-  WHERE x.extname = 'vector' AND n.nspname = 'public'
-)) AS ficus_empty_target \gset
-\if :ficus_empty_target
-  SET LOCAL ROLE :"owner_role";
-\else
-  \warn 'restore: refusing a non-empty or mismatched guarded database or missing provider extension'
-  SELECT 1/0;
-\endif
-SQL
-  pg_restore --no-owner --no-privileges --use-list="${toc}" --file=- "${dump}" >>"${staged}" || die 'restore: could not prepare the guarded archive'
-  if [[ ${strip} == 1 ]]; then printf '\nDELETE FROM public.user_credentials;\n' >>"${staged}"; fi
-  PGPASSWORD=${password%x} psql -Xwq --single-transaction --set ON_ERROR_STOP=1 --dbname="${endpoint}" \
-    --set "target_name=${name}" --set "target_oid=${oid}" --set "owner_role=${owner}" --set "needs_vector=${needs_vector}" --file="${staged}" >/dev/null ||
-    die 'restore: guarded import refused; no target changes were committed'
-)
-
 # The sole top-level DIRECTORY extracted from a backup envelope — the HOME_DIR
 # workspace tree (db.dump and .env are files, so they're excluded). Prints its
 # path, or nothing if the archive carried no workspace directory. Kept separate
@@ -3177,7 +3112,6 @@ render_backup_script_content() { # TEMPLATE DEST HOME_DIR DB_MODE DB_CONTAINER S
     -e "s|@S3_BUCKET@|${8}|g" \
     -e "s|@S3_PREFIX@|${9}|g" \
     -e "s|@BACKUP_ENV_FILE@|${10}|g" \
-    -e "s|@CONTRACT_ETC_DIR@|${FICUS_HOST_ROOT:-}/etc/ficus|g" \
     "$1"
 }
 
@@ -3217,39 +3151,6 @@ backup_script_read_values() { # SCRIPT
     _val="LIVE_${_tok}"
     [[ ${!_val} != *[\|\&\\]* ]] || die "${script}'s ${_tok} contains '|', '&' or '\\' — refusing to re-render it"
   done
-}
-
-# Keep the installed backup entry point and credentials. Only re-render the
-# known toolkit script, atomically, before any existing database login retires.
-refresh_schema_contract_backup() { # TEMPLATE EXPECT_INSTALLED
-  local template=$1 required=$2 script=${BACKUP_SCRIPT_PATH} mode owner rendered staged backup_target
-  local LIVE_SCRIPT LIVE_DEST LIVE_HOME_DIR LIVE_DB_MODE LIVE_DB_CONTAINER LIVE_S3_ENDPOINT
-  local LIVE_S3_REGION LIVE_S3_BUCKET LIVE_S3_PREFIX LIVE_BACKUP_ENV_FILE
-  if [[ ! -e ${script} && ! -L ${script} ]]; then
-    [[ ${required} != true ]] || die 'The enabled backup script is missing; database contraction was not attempted'
-    return 0
-  fi
-  [[ -f ${script} && ! -L ${script} && -x ${script} ]] || die 'The installed backup entry point is not a regular executable file'
-  mode=$(stat -c '%a' -- "${script}") || die 'Cannot verify the installed backup permissions'
-  owner=$(stat -c '%u' -- "${script}") || die 'Cannot verify the installed backup owner'
-  [[ ${owner} == 0 && ${mode} =~ ^[0-7]{3,4}$ && $((8#${mode} & 022)) -eq 0 ]] ||
-    die 'The installed backup entry point is not root-owned and protected'
-  backup_script_read_values "${script}"
-  [[ ${LIVE_DB_MODE} == external ]] || die 'The installed backup is not configured for the external database'
-  for backup_target in "${LIVE_S3_ENDPOINT}" "${LIVE_S3_REGION}" "${LIVE_S3_BUCKET}"; do
-    [[ -n ${backup_target} && ${backup_target} != *[\|\&\\]* ]] || die 'The installed backup target cannot be preserved'
-  done
-  rendered=$(render_backup_script_content "${template}" "${LIVE_DEST}" "${LIVE_HOME_DIR}" "${LIVE_DB_MODE}" \
-    "${LIVE_DB_CONTAINER}" "${LIVE_S3_ENDPOINT}" "${LIVE_S3_REGION}" "${LIVE_S3_BUCKET}" "${LIVE_S3_PREFIX}" "${LIVE_BACKUP_ENV_FILE}") ||
-    die 'Could not render the schema-contract-aware backup script'
-  [[ -n ${rendered} && ! ${rendered} =~ @[A-Z_]+@ ]] || die 'The schema-contract-aware backup script render is incomplete'
-  bash -n <<<"${rendered}" || die 'The schema-contract-aware backup script failed syntax validation'
-  [[ ${rendered} != "${LIVE_SCRIPT}" && ${rendered}$'\n' != "${LIVE_SCRIPT}" ]] || return 0
-  stage_file_replacement "${script}" "${rendered}"$'\n' staged || die 'Could not stage the schema-contract-aware backup script'
-  if ! mv -fT -- "${staged}" "${script}"; then
-    rm -f -- "${staged}"
-    die 'Could not install the schema-contract-aware backup script'
-  fi
 }
 
 # Inverse of sh_single_quote, for reading back a file this toolkit (or the
@@ -4609,167 +4510,6 @@ _artifact_curl_download() { # OUT_FILE URL
     curl -fsSL --retry 3 --retry-delay 2 -o "${out}" --config - 2>/dev/null
 }
 
-# Compare all signed identity fields. The file-map digest does not cover the
-# schema floor metadata, so check that separately before extracting or staging.
-artifact_matches_expected_pin() { # VERIFIED_MANIFEST
-  local file=$1 marker expected_sha expected_digest expected_contract
-  expected_sha=${FICUS_EXPECTED_ARTIFACT_SHA:-}
-  expected_digest=${FICUS_EXPECTED_ARTIFACT_DIGEST:-}
-  expected_contract=${FICUS_EXPECTED_ARTIFACT_CONTRACT:-}
-  marker=$(jq -er 'if has("schemaContract") then .schemaContract else "none" end' <"${file}") || return 1
-  [[ ${marker} == none || ${marker} == work-stream-assignees-v1 ]] || return 1
-  if [[ -z ${expected_sha}${expected_digest}${expected_contract} && ${marker} == none ]]; then return 0; fi
-  [[ ${expected_sha} =~ ^[0-9a-f]{40}$ && ${expected_digest} =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-  [[ ${expected_contract} == "${marker}" ]] || return 1
-  jq -e --arg sha "${expected_sha}" --arg digest "${expected_digest}" \
-    '.commit == $sha and .digest == $digest' <"${file}" >/dev/null
-}
-
-# Persists outside both release trees and host rollback backup sets. Install
-# BEFORE starting the hosted reservation and exposing a new runtime login.
-install_core_schema_start_guard() { # SETUP_SCRIPT_DIR DEST
-  local script_dir=$1 dest=$2 unit unit_dir run_root guard
-  run_root=$(core_run_root "${dest}")
-  guard="${HL_ETC}/core-schema-contract-start.sh"
-  as_root install -d -m 0755 "${HL_ETC}" || return 1
-  as_root install -o root -g root -m 0755 "${script_dir}/core-schema-contract-start.sh" "${guard}" || return 1
-  for unit in "${HL_UNIT_API}" "${HL_UNIT_WORKER}"; do
-    unit_dir="${FICUS_SYSTEMD_UNIT_DIR}/${unit}.service.d"
-    as_root install -d -m 0755 "${unit_dir}" || return 1
-    printf '[Service]\nExecStartPre=+%s %s %s\nEnvironmentFile=%s\n' "${guard#"${FICUS_HOST_ROOT:-}"}" \
-      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract.json" "${run_root#"${FICUS_HOST_ROOT:-}"}" \
-      "${HL_ETC#"${FICUS_HOST_ROOT:-}"}/core-schema-contract-runtime.env" |
-      as_root tee "${unit_dir}/99-ficus-schema-contract.conf" >/dev/null || return 1
-  done
-  as_root systemctl daemon-reload
-}
-
-schema_contract_record_is_protected() { # RECORD
-  local file=$1 mode owner
-  [[ -f ${file} && ! -L ${file} ]] || return 1
-  mode=$(stat -c '%a' -- "${file}") || return 1
-  owner=$(stat -c '%u' -- "${file}") || return 1
-  [[ ${owner} == 0 && ${mode} =~ ^[0-7]{3,4}$ && $((8#${mode} & 022)) -eq 0 ]]
-}
-
-schema_contract_secret() { # ROOT_OWNED_FILE
-  local src=$1 mode
-  [[ -n ${src} && -f ${src} && ! -L ${src} ]] || return 1
-  [[ $(stat -c '%u' -- "${src}") == 0 ]] || return 1
-  mode=$(stat -c '%a' -- "${src}") || return 1
-  [[ ${mode} =~ ^[0-7]{3,4}$ && $(( 8#${mode} & 077 )) -eq 0 ]] || return 1
-  cat -- "${src}"
-}
-
-# Keep fresh database credentials out of the common .env so a pre-contract
-# executable or restored environment cannot obtain them via an ordinary start.
-_schema_contract_database_environment() { # DSN
-  local role_dsn=$1
-  if [[ ${POOL_ENABLED:-false} == true ]]; then
-    printf 'DATABASE_URL=%s\nDATABASE_DIRECT_URL=%s\nDATABASE_POOL_MODE=transaction\n' \
-      "$(db_pooled_dsn "${role_dsn}" "${FICUS_PGBOUNCER_PORT}")" "${role_dsn}"
-  else
-    printf 'DATABASE_URL=%s\nDATABASE_DIRECT_URL=%s\nDATABASE_POOL_MODE=direct\n' "${role_dsn}" "${role_dsn}"
-  fi
-}
-
-# A fresh provision has not installed the old service units yet. A known
-# missing unit is safe; an unknown service-manager response is not.
-schema_contract_stop_unit() { # UNIT
-  local state
-  state=$(as_root systemctl show "$1" --property=LoadState --value) || return 1
-  case ${state} in
-    not-found) return 0 ;;
-    loaded|masked) as_root systemctl stop "$1" ;;
-    *) return 1 ;;
-  esac
-}
-
-stage_compatible_schema_contract_artifact() { # RELEASE_DIR DEST
-  local release=$1 dest=$2 runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
-  local primary="${HL_ETC}/core-schema-contract.json" forward="${HL_ETC}/core-schema-contract-forward.json"
-  local migrator_dsn runtime_dsn deadline
-  schema_contract_secret "${runtime_env}" >/dev/null || die 'The active schema floor has no protected runtime credentials'
-  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE:-} ]] ||
-    die 'The compatible artifact upgrade needs a pinned operation and scoped migration role'
-  migrator_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'Missing protected forward migration credential'
-  [[ -n ${migrator_dsn} && ${migrator_dsn} != *$'\n'* ]] || die 'Invalid protected forward migration credential'
-  require_canonical_database_ca "${migrator_dsn}"
-  # This read-only check must precede the hold. An existing exact operation instead follows its recorded phase.
-  if [[ ! -e ${forward} && ! -L ${forward} ]] ||
-    { schema_contract_record_is_protected "${forward}" &&
-      jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID}" '.operationId != $operation' <"${forward}" >/dev/null; }; then
-    runtime_dsn=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
-    [[ -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* ]] || die 'Invalid protected forward runtime credential'
-    require_canonical_database_ca "${runtime_dsn}"
-    (
-      export DATABASE_URL="${runtime_dsn}" DATABASE_DIRECT_URL="${runtime_dsn}" DATABASE_POOL_MODE=direct
-      export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
-      exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-forward-check
-    ) || die 'The candidate is not compatible with the active journal; no forward hold was armed'
-  fi
-  # Install the new hold-aware guard before a reserved session can publish the forward hold.
-  install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" || die 'Could not install the durable forward restart hold'
-  (
-    export DATABASE_URL="${migrator_dsn}" DATABASE_DIRECT_URL="${migrator_dsn}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
-    exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-adopt-artifact
-  ) || die 'The scoped forward migration failed; no earlier release was restarted'
-  # The independent controller retires the migrator, reopens admission, then calls the checked finalizer.
-  deadline=$((SECONDS + 240))
-  until schema_contract_record_is_protected "${primary}" &&
-    jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID}" '.operationId == $operation and .phase == "reopened"' <"${primary}" >/dev/null &&
-    "${HL_ETC}/core-schema-contract-start.sh" "${primary}" "${release}"; do
-    (( SECONDS < deadline )) || die 'The forward migration remains held until the controller verifies retirement'
-    sleep 1
-  done
-}
-
-install_schema_contract_runtime() { # RELEASE_DIR
-  local release=$1 runtime_dsn
-  runtime_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE:-}") || die 'Missing protected contract runtime credential'
-  [[ -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* ]] || die 'Invalid protected schema contract credential'
-  require_canonical_database_ca "${runtime_dsn}"
-  (
-    export DATABASE_URL="${runtime_dsn}" DATABASE_DIRECT_URL="${runtime_dsn}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
-    exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-verify-reopened
-  ) || die 'The protected runtime credential cannot prove the reopened schema contract'
-  install_rendered 0600 root root "${HL_ETC}/core-schema-contract-runtime.env" _schema_contract_database_environment "${runtime_dsn}"
-  if [[ ${POOL_ENABLED:-false} == true ]]; then
-    install_pooler "${runtime_dsn}" "${POOL_SIZE:-4}" "${POOL_RESERVE:-2}" "${SCRIPT_DIR}/systemd"
-  fi
-}
-
-begin_host_schema_contract() { # DEST RELEASE_DIR
-  local dest=$1 release=$2 migration_dsn runtime_dsn
-  [[ ${EUID} -eq 0 && ${DB_MODE:-} == external && ${HL_ETC} == /etc/ficus && ${HOST_MIGRATE_LOCK_HELD:-0} -eq 1 ]] ||
-    die 'Schema contraction requires the guarded external-database updater; no migration or service stop was attempted'
-  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_DATABASE_NAME:-} && \
-    ${FICUS_SCHEMA_CONTRACT_DATABASE_OID:-} =~ ^[1-9][0-9]*$ && -n ${FICUS_SCHEMA_CONTRACT_OWNER_ROLE:-} && \
-    -n ${FICUS_SCHEMA_CONTRACT_RETIRED_ROLES_JSON:-} ]] || die 'Schema contraction requires the controller database fence inputs'
-  migration_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'Missing protected contract migration credential'
-  runtime_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE:-}") || die 'Missing protected contract runtime credential'
-  [[ -n ${migration_dsn} && -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* && ${migration_dsn} != *$'\n'* ]] ||
-    die 'Invalid protected schema contract credential'
-  require_canonical_database_ca "${migration_dsn}"
-  require_canonical_database_ca "${runtime_dsn}"
-  install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" || die 'Could not establish the persistent Core restart guard'
-  schema_contract_stop_unit "${HL_UNIT_API}" && schema_contract_stop_unit "${HL_UNIT_WORKER}" ||
-    die 'Could not stop the old Core services'
-  if [[ ${POOL_ENABLED:-false} == true ]]; then
-    schema_contract_stop_unit "${HL_UNIT_POOLER}" || die 'Could not drain the local transaction pooler'
-  fi
-  # Exec keeps one candidate process and one reserved backend alive while the
-  # controller verifies the database fence and acknowledges reopening.
-  (
-    export DATABASE_URL="${migration_dsn}" DATABASE_DIRECT_URL="${migration_dsn}" DATABASE_POOL_MODE=direct
-    export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
-    exec bun "${release}/apps/core/dist/migrate.js"
-  ) || die 'The schema contract did not reopen; older releases remain fenced'
-  install_schema_contract_runtime "${release}"
-}
-
 # Download + verify a core release artifact. Nothing is trusted until the
 # signature over artifact.json checks out, and nothing is staged until every
 # file in the extracted tree matches the manifest.
@@ -4854,8 +4594,6 @@ artifact_acquire() { # DEST TARBALL_URL MANIFEST_URL SIG_URL PUBKEY_PEM_PATH
   digest=$(jq -r '.digest // empty' <"${incoming}/artifact.json")
   [[ ${digest} =~ ^sha256:[0-9a-f]{64}$ ]] ||
     _artifact_fail "${incoming}" manifest_invalid "artifact digest '${digest}' is not a sha256:<hex> digest"
-  artifact_matches_expected_pin "${incoming}/artifact.json" ||
-    _artifact_fail "${incoming}" manifest_invalid "the signed artifact does not match the requested commit, digest and schema floor"
   files_n=$(jq -r '(.files // {}) | length' <"${incoming}/artifact.json")
   [[ ${files_n} =~ ^[0-9]+$ && ${files_n} -gt 0 ]] ||
     _artifact_fail "${incoming}" manifest_invalid "artifact manifest lists no files"
@@ -5044,51 +4782,18 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   [[ -f ${dest}/.env ]] ||
     die "artifact_activate: ${dest}/.env is missing — a release tree carries no environment of its own"
 
-  local schema_contract contract_record="${HL_ETC}/core-schema-contract.json"
-  schema_contract=$(jq -er 'if has("schemaContract") then .schemaContract else "none" end' <"${release_dir}/artifact.json") ||
-    die "artifact_activate: invalid schema floor in the candidate manifest"
-  if [[ ${schema_contract} != none || -e ${contract_record} || -L ${contract_record} ]]; then
-    artifact_matches_expected_pin "${release_dir}/artifact.json" || die "artifact_activate: the candidate is not pinned to the contracted database"
-    [[ ${schema_contract} == work-stream-assignees-v1 ]] || die 'an older release cannot be activated after the schema contract'
-    refresh_schema_contract_backup "${SCRIPT_DIR}/ficus-backup.sh.tmpl" "${GUARDED_BACKUP_REQUIRED:-false}"
-    if [[ ! -e ${contract_record} && ! -L ${contract_record} ]] ||
-      jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
-        --slurpfile candidate "${release_dir}/artifact.json" '
-        .phase == "reserving" and .operationId == $operation and
-        .artifact.sha == $candidate[0].commit and .artifact.digest == $candidate[0].digest' <"${contract_record}" >/dev/null; then
-      begin_host_schema_contract "${dest}" "${release_dir}"
-    elif jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-}" \
-      --slurpfile candidate "${release_dir}/artifact.json" '
-      .phase == "active" and
-      (.artifact.sha != $candidate[0].commit or .artifact.digest != $candidate[0].digest or
-        ($operation != "" and .operationId != $operation))' <"${contract_record}" >/dev/null; then
-      stage_compatible_schema_contract_artifact "${release_dir}" "${dest}"
-    elif [[ ! -f ${HL_ETC}/core-schema-contract-runtime.env ]] &&
-      jq -e '.phase == "reopened"' <"${contract_record}" >/dev/null; then
-      install_schema_contract_runtime "${release_dir}"
-    fi
-    [[ -f ${contract_record} && ! -L ${contract_record} && -f ${HL_ETC}/core-schema-contract-runtime.env ]] ||
-      die 'artifact_activate: a contracted release requires the reopened database fence and protected runtime credentials'
-    install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" ||
-      die "artifact_activate: could not install durable service restart guards"
-    "${HL_ETC}/core-schema-contract-start.sh" "${contract_record}" "${release_dir}" ||
-      die "artifact_activate: the schema contract is not ready for this release; no service was restarted"
-  fi
-
   # --- 1. migrate from the candidate (forward-only, same retry as git mode) --
-  if [[ ${schema_contract} == none ]]; then
-    for attempt in 1 2 3; do
-      if env FICUS_ROOT="${release_dir}" FICUS_MIGRATE_LIVE=1 \
-        bash -c "${_ARTIFACT_MIGRATE_PROGRAM}" ficus-migrate "${dest}/.env" "${release_dir}"; then
-        log_info "migrations complete (candidate ${release_dir})"
-        break
-      fi
-      [[ ${attempt} -lt 3 ]] ||
-        die "database migrations failed after 3 attempts from ${release_dir} — 'current' left untouched"
-      log_warn "migrate attempt ${attempt} failed — retrying in 5s (database may still be initializing)"
-      sleep 5
-    done
-  fi
+  for attempt in 1 2 3; do
+    if env FICUS_ROOT="${release_dir}" FICUS_MIGRATE_LIVE=1 \
+      bash -c "${_ARTIFACT_MIGRATE_PROGRAM}" ficus-migrate "${dest}/.env" "${release_dir}"; then
+      log_info "migrations complete (candidate ${release_dir})"
+      break
+    fi
+    [[ ${attempt} -lt 3 ]] ||
+      die "database migrations failed after 3 attempts from ${release_dir} — 'current' left untouched"
+    log_warn "migrate attempt ${attempt} failed — retrying in 5s (database may still be initializing)"
+    sleep 5
+  done
 
   # --- 2. the flip (one rename; previous only moves on a successful flip) ----
   cur_before=$(readlink "${dest}/current" 2>/dev/null || true)
@@ -5132,30 +4837,16 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   # Unconditional daemon-reload: it is cheap and idempotent, and skipping it
   # would restart into a stale unit whenever the units were re-rendered in the
   # same run (the artifact layout changes WorkingDirectory).
-  if [[ ${schema_contract} != none ]]; then
-    as_root systemctl daemon-reload || die 'Core restart refused because the schema guard reload failed'
-  else
-    as_root systemctl daemon-reload || log_warn "systemctl daemon-reload failed — continuing to the restart"
-  fi
+  as_root systemctl daemon-reload || log_warn "systemctl daemon-reload failed — continuing to the restart"
   # In a SUBSHELL: restart_core_services die()s on an unhealthy box, and a die
   # in this shell would take the rollback with it.
   if (restart_core_services "${core_port}"); then
-    if [[ ${schema_contract} != none ]]; then
-      local operation_id
-      operation_id=$(jq -er '.operationId' <"${contract_record}")
-      FICUS_ROOT="${release_dir}" bun "${release_dir}/apps/core/dist/migrate.js" --schema-contract-confirm-active "${operation_id}"
-    fi
     printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
     return 0
   fi
 
   # --- 4. auto-rollback -----------------------------------------------------
   log_error "core did not come up on $(basename "${release_dir}")"
-  if [[ ${schema_contract} != none ]]; then
-    log_error "schema contraction is forward-only; refusing to restart an earlier release"
-    printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
-    return 1
-  fi
   # Nothing to roll back to when there was no `current`, and equally when
   # `current` was already THIS release: flipping it to itself would report a
   # rollback that never happened.
@@ -6357,7 +6048,6 @@ host_migrate_install_traps() {
 # HOST_MIGRATE_LOCK_WAIT seconds (default 900) for another run, then dies.
 host_migrate_lock() {
   local root
-  HOST_MIGRATE_LOCK_HELD=0
   root=$(host_migrate_backup_root)
   if ! _hm_is_root; then
     log_warn "not running as root: the host-migration lock is not taken — this run goes on only while this host needs no host migration, restore or reconcile (those are root-only)"
@@ -6373,7 +6063,6 @@ host_migrate_lock() {
   exec 9>>"${root}/.lock" || die "could not open ${root}/.lock"
   flock -w "${HOST_MIGRATE_LOCK_WAIT:-900}" 9 ||
     die "another toolkit run on this host holds ${root}/.lock (an upgrade, setup or artifact sync) — wait for it to finish and re-run"
-  HOST_MIGRATE_LOCK_HELD=1
 }
 
 # -------------------------------------- canonical host readiness and rollback

@@ -291,128 +291,19 @@ or depend on an earlier test file having initialized the database.
 
 Production uses **AWS RDS PostgreSQL** with SSL. The connection string is provided via the `DATABASE_URL` environment variable. SSL certificate verification is handled automatically by the connection layer (see [Connection](#connection) above).
 
-## Guarded work stream schema contract
 
-A signed artifact carrying the `work-stream-assignees-v1` schema floor cannot
-use the ordinary startup migrator to remove assignment storage. The same check
-applies to direct migration commands: a live-migration flag is not a fence.
-The guarded artifact updater uses one deployment and a bounded service
-interruption, not a second release or a separate operator-run migration.
+## Work stream assignment migration: roll forward only
 
-The updater pins the signed commit, full digest, and schema floor separately.
-It stops old services and any local transaction pooler, installs a persistent
-startup guard, and reserves a PostgreSQL session with a database-scoped
-migration login. Cluster administration stays with the deployment controller.
-Before contraction, the migrator checks that admission is closed, no other
-client backend or prepared transaction remains, old logins are retired, and
-only the declared administrative and new runtime identities can reconnect.
-The migrator runs DDL as the retired database owner to preserve object
-ownership and keeps its reservation open through the controller's reopen
-acknowledgement. Names in the acknowledgement are checked against PostgreSQL;
-receiving an acknowledgement alone does not permit DDL.
+The ordinary Core migration imports legacy assignment and continuation state
+before removing the old work stream assignee column and continuation ledger.
+The import and removal are one PostgreSQL transaction. API and worker startup
+use the existing migration lock and the normal database credentials. No
+separate enrollment, role changes, or special deployment procedure is needed.
 
-A launch controller can inspect the packaged migration floor with
-`bun apps/core/dist/migrate.js --schema-contract-build-info`. The command checks
-that the bundle matches the migration journal and reports either
-`{"schemaContract":"work-stream-assignees-v1"}` or `{"schemaContract":null}`.
-It does not load database settings or connect. This is not artifact
-verification: the controller must independently verify and pin the release
-before trusting the result or retiring any login.
-
-A provider session pooler can carry the reservation only if it preserves the
-same backend identity and the controller proves that old and proxy lookup
-backends have drained from the target. A setting named `DATABASE_DIRECT_URL` is
-not proof of either fact. The updater must fail closed on any path that cannot
-prove the fence. Fresh marked artifacts require enrollment by a provisioner
-that can establish the same identities and fence on the new database. PostgreSQL
-must already have `vector` installed in `public` on the fresh target, including when the
-host is enrolling from a backup. Installing the extension belongs to the
-provider or provisioning administrator, not the runtime or migration login.
-A guarded restore accepts a new target with provider extensions but refuses
-one containing application objects; it imports the archive without the old
-owners or grants. An import error rolls the database transaction back. If the
-archive already contains the contraction, enrollment verifies the restored
-journal through that boundary before applying any forward migrations. While the
-same database fence remains closed, it grants the new runtime normal access
-against the exact applied journal without replaying the contraction. A restored
-journal that is not a prefix of the pinned candidate is refused.
-
-For a registered, dedicated source installation, the local coordinator uses
-`--schema-contract-source LABEL COMMAND` from its staged `migrate.js`. Core
-requires the registered checkout, direct parent PID, pinned stage bytes,
-operation and target database to agree with the protected owner receipt under
-`~/.ficus/cli/schema-activation/LABEL/operation.lock`. It verifies the actual
-scoped session's database name and OID before reserving the migration. The
-receipt does not grant database authority or allow the use of a serving or
-administrator credential for migration. The controller still has to enforce
-and acknowledge the same database fence. The marked source API and worker
-resolve the protected runtime connection before creating their pools. They check
-both the staged and live bundle bytes and the `reopened` or `active` phase, then
-verify the runtime login and applied journal before reporting readiness. They do
-not fall back to the checkout's database URL. Their readiness identity is the
-verified activation operation, not an instance ID inherited from the launcher.
-
-The packaged Desktop supervisor uses the same initial reservation phases via
-`--schema-contract-desktop CANONICAL_HOME COMMAND`. Core requires the calling
-supervisor to hold both the canonical home and embedded database locks. It
-uses `desktop-database/core-schema-contract.json` under that home and does not
-read Desktop's administrator credential. The supervisor supplies an explicit
-scoped loopback URL and, for `--schema-contract-migrate`, a temporary mode-0600
-runtime DSN file directly inside the embedded database directory. Status and
-acknowledgements do not contact the database. The signed Desktop release
-verifier, not a path passed to Core, establishes artifact trust.
-
-On a guarded Linux artifact host, the persistent phase record is
-`/etc/ficus/core-schema-contract.json`. It carries release and backend identity,
-not credentials. Only the eligible release gets the protected runtime
-credential. A failed health check after contraction cannot trigger automatic
-binary-only rollback. An interrupted `committing` phase must be resolved
-against the schema and migration ledger by the controller; it is not proof of
-either commit or rollback, and it must not reopen the database on its own.
-Proceed with the verified compatible release, or restore a verified matching
-database backup and binary together under a separately authorized recovery
-procedure. A later artifact at the same signed floor uses a separate, durable forward
-hold and never gives the serving credential migration authority. Keep the
-previous runtime stopped while the hold is open. On the hosted launcher,
-`--schema-contract-forward-protocol` reports support for this handshake. For
-Core's portable CLI, use the existing host, Desktop, or source controller scope:
-
-Before creating an upgrade intent or arming the hold, run
-`--schema-contract-forward-check` with the candidate pins and the existing
-scoped runtime URL. It verifies the active database and journal read-only. An
-exact journal (including compatible binary rollback) or a candidate with a
-forward suffix is eligible; a shorter or divergent journal is refused before
-changing the activation record. The scoped migrator repeats this check before
-arming the hold and again after admission closes.
-
-1. Invoke `--schema-contract-adopt-artifact` with the pinned operation, exact
-   marked release, and the scoped direct migrator URL. Set
-   `FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE` to the expected one-connection
-   migration login. The protected sibling `core-schema-contract-forward.json`
-   blocks restarts and records its reservation. `--schema-contract-forward-status`
-   reads that record without database access.
-2. Stop the old API and worker, close database admission and drain competing
-   connections. Acknowledge the exact reservation with
-   `--schema-contract-forward-ack OPERATION NONCE fenced`. Core verifies the
-   PostgreSQL fence and the exact applied journal prefix through contraction.
-   The migration session exits after recording `committed` durably.
-3. Using the exact committed record, retire and drain the scoped migrator, then
-   reopen database admission. Use the existing restricted runtime URL with
-   `--schema-contract-forward-finalize OPERATION NONCE`. Core verifies the
-   runtime identity, retired migration role and absence of its connections,
-   plus the complete candidate journal before adopting that release. Until the
-   adopted primary record matches the forward hold, no prior runtime may start.
-
-For a source install, stage the next candidate under the registered instance's
-`forward-OPERATION.lock`; preserve the existing `operation.lock/runtime.dsn`.
-An interrupted `committing` or missing reservation is not permission to retry
-or reopen. After a verified `committed` record, retirement and finalization can
-resume for that exact operation. They do not replay the migration.
-For a marked build, API and worker startup compare the complete physical shape
-and applied migration journal with the packaged build. They do not prepare or
-write the migration ledger. The guarded migrator grants the new login
-application data access, sequence usage, and read access for migration journal
-verification and backups. The replacement login cannot be a member of the
-schema owner. Defaults cover future objects created by that owner; no extension
-ownership is transferred. A binary-only downgrade with a different journal
-is not compatible, even if it carries the same schema floor.
+Once the migration commits, older Core builds can fail when they query the
+removed fields or table. Do not use an earlier binary to recover that database.
+Restart with the same or a compatible newer Core build and let ordinary startup
+finish. If the migration fails before commit, PostgreSQL rolls back its import
+and DDL together; verify the usual migration result and retry with the
+compatible build. A database restored from an ordinary backup should likewise
+be started with a Core version compatible with its recorded migration journal.

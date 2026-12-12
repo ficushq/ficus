@@ -38,7 +38,7 @@ import type { StreamEvent } from '@ficus/shared'
 import { Execution } from './entities/Execution'
 import type { Machine } from './services/machines/queries'
 import { ensureSessionDataDir } from './lib/infra/session-files'
-import { sourceRuntimeInstanceId, waitForDbAndMigrate, db } from './db'
+import { waitForDbAndMigrate, db } from './db'
 import { installPgTeardownRejectionGuard } from './db/connection'
 import { reconcileKeylessAmtpRegistrations } from './services/amtp/registration-reconciliation'
 import { sql } from 'drizzle-orm'
@@ -109,7 +109,7 @@ setStreamBufferFactory((id: string) => {
 // --- Stream HTTP Server ---
 
 export const workerApp = new Hono()
-const readiness = new RuntimeReadiness('worker', sourceRuntimeInstanceId ?? process.env.FICUS_RUNTIME_INSTANCE_ID)
+const readiness = new RuntimeReadiness('worker', process.env.FICUS_RUNTIME_INSTANCE_ID)
 workerApp.get('/ready', () => readiness.response())
 
 workerApp.get('/health', (c) => {
