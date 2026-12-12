@@ -4685,20 +4685,30 @@ schema_contract_stop_unit() { # UNIT
   esac
 }
 
-stage_compatible_schema_contract_artifact() { # RELEASE_DIR
-  local release=$1 runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
+stage_compatible_schema_contract_artifact() { # RELEASE_DIR DEST
+  local release=$1 dest=$2 runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
+  local primary="${HL_ETC}/core-schema-contract.json" migrator_dsn deadline
   schema_contract_secret "${runtime_env}" >/dev/null || die 'The active schema floor has no protected runtime credentials'
-  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} ]] || die 'The compatible artifact upgrade needs a pinned operation ID'
+  [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE:-} ]] ||
+    die 'The compatible artifact upgrade needs a pinned operation and scoped migration role'
+  migrator_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'Missing protected forward migration credential'
+  [[ -n ${migrator_dsn} && ${migrator_dsn} != *$'\n'* ]] || die 'Invalid protected forward migration credential'
+  require_canonical_database_ca "${migrator_dsn}"
+  # Install the new hold-aware guard before a reserved session can publish the forward hold.
+  install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" || die 'Could not install the durable forward restart hold'
   (
-    export DATABASE_URL
-    DATABASE_URL=$(envfile_get "${runtime_env}" DATABASE_URL)
-    export DATABASE_DIRECT_URL
-    DATABASE_DIRECT_URL=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
-    export DATABASE_POOL_MODE
-    DATABASE_POOL_MODE=$(envfile_get "${runtime_env}" DATABASE_POOL_MODE)
+    export DATABASE_URL="${migrator_dsn}" DATABASE_DIRECT_URL="${migrator_dsn}" DATABASE_POOL_MODE=direct
     export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
     exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-adopt-artifact
-  ) || die 'The later release could not verify and advance the contracted schema floor'
+  ) || die 'The scoped forward migration failed; no earlier release was restarted'
+  # The independent controller retires the migrator, reopens admission, then calls the checked finalizer.
+  deadline=$((SECONDS + 240))
+  until schema_contract_record_is_protected "${primary}" &&
+    jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID}" '.operationId == $operation and .phase == "reopened"' <"${primary}" >/dev/null &&
+    "${HL_ETC}/core-schema-contract-start.sh" "${primary}" "${release}"; do
+    (( SECONDS < deadline )) || die 'The forward migration remains held until the controller verifies retirement'
+    sleep 1
+  done
 }
 
 install_schema_contract_runtime() { # RELEASE_DIR
@@ -5038,7 +5048,7 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
       .phase == "active" and
       (.artifact.sha != $candidate[0].commit or .artifact.digest != $candidate[0].digest or
         ($operation != "" and .operationId != $operation))' <"${contract_record}" >/dev/null; then
-      stage_compatible_schema_contract_artifact "${release_dir}"
+      stage_compatible_schema_contract_artifact "${release_dir}" "${dest}"
     elif [[ ! -f ${HL_ETC}/core-schema-contract-runtime.env ]] &&
       jq -e '.phase == "reopened"' <"${contract_record}" >/dev/null; then
       install_schema_contract_runtime "${release_dir}"

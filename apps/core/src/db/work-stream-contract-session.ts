@@ -24,6 +24,7 @@ export interface ContractSessionOptions {
   expectedSha: string
   expectedDigest: string
   verifyRelease?: () => Promise<void>
+  forward?: boolean
   /** A tighter bound for disposable fixtures only. */
   timeoutMs?: number
 }
@@ -103,6 +104,7 @@ export async function runWorkStreamContractMigration(
   if (
     !initial ||
     initial.phase !== 'reserving' ||
+    !!initial.baseOperationId !== !!options.forward ||
     initial.operationId !== options.operationId ||
     initial.artifact.sha !== options.expectedSha ||
     initial.artifact.digest !== options.expectedDigest
@@ -118,6 +120,8 @@ export async function runWorkStreamContractMigration(
     WHERE d.datname = current_database()`
   if (!identity || identity.name !== initial.database.name || identity.oid !== String(initial.database.oid))
     throw new Error('The schema contract migrator reserved the wrong database')
+  if (initial.migratorRole && identity.login !== initial.migratorRole)
+    throw new Error('The forward schema reservation uses the wrong migration login')
   const reserved = await advanceWorkStreamContract(options.recordPath, initial, {
     phase: 'reserved',
     reservedBackend: { nonce, pid: identity.pid, login: identity.login, startedAt: identity.started_at },
@@ -135,6 +139,8 @@ export async function runWorkStreamContractMigration(
   }
   await assertContractedWorkStreamSchema(connection)
   const committed = await advanceWorkStreamContract(options.recordPath, committing, { phase: 'committed' })
+  // Forward finalization uses a separate read-only session after the controller retires and drains this login.
+  if (options.forward) return committed
   // Keep the backend alive until Platform verifies its identity, disables the
   // ephemeral login and reopens admission. A cached provider backend is not a
   // replacement for the original live reservation.

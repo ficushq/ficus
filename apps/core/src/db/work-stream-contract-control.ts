@@ -4,6 +4,7 @@ import {
   readWorkStreamContract,
   WORK_STREAM_CONTRACT_RECORD_PATH,
 } from './work-stream-contract-phase'
+import { assertForwardReleaseEligible, forwardContractPath, readForwardContract } from './work-stream-contract-forward'
 
 /** No database access or implicit migration is possible from this command path. */
 export async function runWorkStreamContractControl(args: string[], controller?: { recordPath: string }) {
@@ -15,6 +16,21 @@ export async function runWorkStreamContractControl(args: string[], controller?: 
   )
     throw new Error('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
   if (!controller && process.getuid?.() !== 0) throw new Error('Schema contract control is root-only')
+  if (directive === '--schema-contract-forward-status' && args.length === 1) {
+    console.log(JSON.stringify(await readForwardContract(recordPath)))
+    return
+  }
+  if (
+    directive === '--schema-contract-forward-ack' &&
+    args.length === 4 &&
+    operationId &&
+    nonce &&
+    stage === 'fenced'
+  ) {
+    await readForwardContract(recordPath)
+    await acknowledgeContractFence(forwardContractPath(recordPath), { operationId, nonce, phase: 'fenced' })
+    return
+  }
   if (directive === '--schema-contract-status' && args.length === 1) {
     console.log(JSON.stringify(await readWorkStreamContract(recordPath)))
     return
@@ -33,6 +49,7 @@ export async function runWorkStreamContractControl(args: string[], controller?: 
       !['reopened', 'active'].includes(current.phase)
     )
       throw new Error('The serving release does not match the reopened schema contract')
+    await assertForwardReleaseEligible(recordPath, current)
     if (current.phase === 'reopened') await advanceWorkStreamContract(recordPath, current, { phase: 'active' })
     return
   }

@@ -11,6 +11,13 @@ import {
   confirmSourceServingContract,
 } from './work-stream-contract-source'
 import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
+import {
+  adoptWorkStreamContractArtifact,
+  initializeForwardWorkStreamContract,
+  advanceWorkStreamContract,
+  type WorkStreamContractRecord,
+} from './work-stream-contract-phase'
+import { forwardContractPath } from './work-stream-contract-forward'
 
 test('the source schema controller is bound to one registered parent, staged release and database', async () => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'ficus-source-controller-')))
@@ -204,7 +211,52 @@ test('the source schema controller is bound to one registered parent, staged rel
     )
     await expect(confirmSourceServingContract(root, runtime, verifyDatabase, () => true, api)).resolves.toBe(true)
     expect(databaseProofs).toBe(1)
-    expect((await loadSourceServingContract(root, api)).record.phase).toBe('active')
+    const current = await loadSourceServingContract(root, api)
+    expect(current.record.phase).toBe('active')
+    const operationId = randomUUID()
+    const forwardLock = join(scope, `forward-${operationId}.lock`)
+    const laterStage = join(forwardLock, 'release')
+    const laterCommit = '9'.repeat(40)
+    await mkdir(laterStage, { recursive: true, mode: 0o700 })
+    await cp(join(stage, 'apps'), join(laterStage, 'apps'), { recursive: true })
+    await writeFile(join(forwardLock, 'owner.json'), JSON.stringify({ ...owner, operationId, commit: laterCommit }), {
+      mode: 0o600,
+    })
+    const later = await authorizeSourceWorkStreamContract(
+      label,
+      laterStage,
+      {
+        ...caller,
+        script: join(laterStage, 'apps/core/dist/migrate.js'),
+        env: { ...env, FICUS_SCHEMA_CONTRACT_OPERATION_ID: operationId, FICUS_EXPECTED_ARTIFACT_SHA: laterCommit },
+      },
+      true
+    )
+    expect(later.runtimePath).toBe(runtimePath)
+    const forwardPath = forwardContractPath(authorized.recordPath)
+    let forwardRecord: WorkStreamContractRecord = {
+      ...current.record,
+      operationId,
+      artifact: { ...current.record.artifact, sha: laterCommit },
+      baseOperationId: current.record.operationId,
+      migratorRole: 'new-scoped-migrator',
+      reservedBackend: undefined,
+      phase: 'reserving',
+    }
+    await initializeForwardWorkStreamContract(forwardPath, current.record, forwardRecord)
+    await expect(loadSourceServingContract(root, worker)).rejects.toThrow('held by a forward schema migration')
+    forwardRecord = await advanceWorkStreamContract(forwardPath, forwardRecord, {
+      phase: 'reserved',
+      reservedBackend: { ...record.reservedBackend, login: 'new-scoped-migrator' },
+    })
+    for (const phase of ['fenced', 'committing', 'committed', 'reopened'] as const)
+      forwardRecord = await advanceWorkStreamContract(forwardPath, forwardRecord, { phase })
+    await expect(loadSourceServingContract(root, worker)).rejects.toThrow('held by a forward schema migration')
+    await adoptWorkStreamContractArtifact(authorized.recordPath, current.record, {
+      operationId,
+      artifact: forwardRecord.artifact,
+    })
+    expect((await loadSourceServingContract(root, worker)).record.operationId).toBe(operationId)
 
     await writeFile(runtimePath, 'postgres://legacy:fixture@127.0.0.1:4000/fixture')
     await expect(loadSourceServingContract(root, worker)).rejects.toThrow('recorded runtime role')

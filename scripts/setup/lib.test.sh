@@ -72,6 +72,9 @@ rm -rf "${ROOT_INSTALL_PROBE_DIR}"
 
 expect_eq 'schema contract protocol can be probed without host configuration' \
   "$(bash "${SCRIPT_DIR}/upgrade-host.sh" --schema-contract-protocol)" '1'
+expect_eq 'forward schema contract protocol can be probed without host configuration' \
+  "$(bash "${SCRIPT_DIR}/upgrade-host.sh" --schema-contract-forward-protocol)" '1'
+
 expect_eq 'fresh contract enrollment accepts a proven absent old unit' "$(
   as_root() { [[ $* == *LoadState* ]] && printf 'not-found\n'; }
   schema_contract_stop_unit ficus-api && printf absent
@@ -117,6 +120,29 @@ if command -v jq >/dev/null 2>&1; then
     START_RC=0
     bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
     expect_eq 'restart guard admits only the pinned reopened release' "${START_RC}" '0'
+    jq '.operationId="old-operation" | .database={name:"tenant",oid:97}' "${CONTRACT_TMP}/ready.json" > "${CONTRACT_TMP}/full.json"
+    mv "${CONTRACT_TMP}/full.json" "${CONTRACT_TMP}/ready.json"
+    chmod 0600 "${CONTRACT_TMP}/ready.json"
+    local_forward="${CONTRACT_TMP}/core-schema-contract-forward.json"
+    jq '.phase="committed" | .baseOperationId=.operationId | .operationId="new-operation"' "${CONTRACT_TMP}/ready.json" > "${local_forward}"
+    chmod 0600 "${local_forward}"
+    START_RC=0
+    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+    expect_eq 'forward hold refuses the old release after migration commit' "${START_RC}" '1'
+    jq '.phase="reopened"' "${local_forward}" > "${CONTRACT_TMP}/finalized.json"
+    mv "${CONTRACT_TMP}/finalized.json" "${local_forward}"
+    chmod 0600 "${local_forward}"
+    START_RC=0
+    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+    expect_eq 'finalized retirement still requires the matching active operation' "${START_RC}" '1'
+    jq '.operationId="new-operation"' "${CONTRACT_TMP}/ready.json" > "${CONTRACT_TMP}/adopted.json"
+    mv "${CONTRACT_TMP}/adopted.json" "${CONTRACT_TMP}/ready.json"
+    chmod 0600 "${CONTRACT_TMP}/ready.json"
+    START_RC=0
+    bash "${SCRIPT_DIR}/core-schema-contract-start.sh" "${CONTRACT_TMP}/ready.json" "${CONTRACT_TMP}" 2>/dev/null || START_RC=$?
+    expect_eq 'forward hold admits the exact adopted reopened release' "${START_RC}" '0'
+    rm "${local_forward}"
+
     jq 'del(.schemaContract)' <"${CONTRACT_TMP}/artifact.json" >"${CONTRACT_TMP}/previous.json"
     mv "${CONTRACT_TMP}/previous.json" "${CONTRACT_TMP}/artifact.json"
     START_RC=0

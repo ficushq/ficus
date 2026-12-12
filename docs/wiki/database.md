@@ -371,8 +371,35 @@ against the schema and migration ledger by the controller; it is not proof of
 either commit or rollback, and it must not reopen the database on its own.
 Proceed with the verified compatible release, or restore a verified matching
 database backup and binary together under a separately authorized recovery
-procedure. A later artifact at the same signed floor verifies the live schema
-and advances the eligible release identity without repeating the contraction.
+procedure. A later artifact at the same signed floor uses a separate, durable forward
+hold and never gives the serving credential migration authority. Keep the
+previous runtime stopped while the hold is open. On the hosted launcher,
+`--schema-contract-forward-protocol` reports support for this handshake. For
+Core's portable CLI, use the existing host, Desktop, or source controller scope:
+
+1. Invoke `--schema-contract-adopt-artifact` with the pinned operation, exact
+   marked release, and the scoped direct migrator URL. Set
+   `FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE` to the expected one-connection
+   migration login. The protected sibling `core-schema-contract-forward.json`
+   blocks restarts and records its reservation. `--schema-contract-forward-status`
+   reads that record without database access.
+2. Stop the old API and worker, close database admission and drain competing
+   connections. Acknowledge the exact reservation with
+   `--schema-contract-forward-ack OPERATION NONCE fenced`. Core verifies the
+   PostgreSQL fence and the exact applied journal prefix through contraction.
+   The migration session exits after recording `committed` durably.
+3. Using the exact committed record, retire and drain the scoped migrator, then
+   reopen database admission. Use the existing restricted runtime URL with
+   `--schema-contract-forward-finalize OPERATION NONCE`. Core verifies the
+   runtime identity, retired migration role and absence of its connections,
+   plus the complete candidate journal before adopting that release. Until the
+   adopted primary record matches the forward hold, no prior runtime may start.
+
+For a source install, stage the next candidate under the registered instance's
+`forward-OPERATION.lock`; preserve the existing `operation.lock/runtime.dsn`.
+An interrupted `committing` or missing reservation is not permission to retry
+or reopen. After a verified `committed` record, retirement and finalization can
+resume for that exact operation. They do not replay the migration.
 For a marked build, API and worker startup compare the complete physical shape
 and applied migration journal with the packaged build. They do not prepare or
 write the migration ledger. The guarded migrator grants the new login

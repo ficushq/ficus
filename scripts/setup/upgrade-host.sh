@@ -63,6 +63,10 @@ if [[ $# -eq 1 && $1 == --schema-contract-protocol ]]; then
   printf '1\n'
   exit 0
 fi
+if [[ $# -eq 1 && $1 == --schema-contract-forward-protocol ]]; then
+  printf '1\n'
+  exit 0
+fi
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
@@ -76,6 +80,12 @@ Upgrades the Ficus instance ON THIS HOST to a source ref: source sync → build
 (core AND web) → migrations → service restart + health wait.
 
 Options:
+  --schema-contract-forward-status
+                  read the protected forward hold without connecting to the database
+  --schema-contract-forward-ack OPERATION NONCE fenced
+                  stop the previous pair and acknowledge the exact closed reservation
+  --schema-contract-forward-finalize OPERATION NONCE
+                  prove migration login retirement with the scoped runtime, then adopt the pinned release
   --config FILE   the config this host was set up with (see
                   ficus-setup.example.yaml). Only source.*, core.* and
                   ingress.* are read (ingress.* to re-render the Caddyfile).
@@ -97,7 +107,7 @@ Options:
 EOF
 }
 
-CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET='' CONTRACT_STATUS='' CONTRACT_ACK_OP='' CONTRACT_ACK_NONCE='' CONTRACT_ACK_PHASE=''
+CONFIG='' REF_OVERRIDE='' RESTORE_HOST_SET='' CONTRACT_STATUS='' CONTRACT_ACK_OP='' CONTRACT_ACK_NONCE='' CONTRACT_ACK_PHASE='' CONTRACT_FORWARD='' CONTRACT_FINALIZE=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
@@ -107,6 +117,23 @@ while [[ $# -gt 0 ]]; do
     --ref)
       REF_OVERRIDE=${2:?--ref needs a value}
       shift 2
+      ;;
+    --schema-contract-forward-status)
+      CONTRACT_FORWARD=1 CONTRACT_STATUS=1
+      shift
+      ;;
+    --schema-contract-forward-ack)
+      CONTRACT_FORWARD=1
+      CONTRACT_ACK_OP=${2:?--schema-contract-forward-ack needs its operation ID}
+      CONTRACT_ACK_NONCE=${3:?--schema-contract-forward-ack needs its reservation nonce}
+      CONTRACT_ACK_PHASE=${4:?--schema-contract-forward-ack needs fenced}
+      shift 4
+      ;;
+    --schema-contract-forward-finalize)
+      CONTRACT_FORWARD=1 CONTRACT_FINALIZE=1
+      CONTRACT_ACK_OP=${2:?--schema-contract-forward-finalize needs its operation ID}
+      CONTRACT_ACK_NONCE=${3:?--schema-contract-forward-finalize needs its reservation nonce}
+      shift 3
       ;;
     --schema-contract-status)
       CONTRACT_STATUS=1
@@ -136,6 +163,7 @@ done
 if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
   [[ ${EUID} -eq 0 ]] || die 'schema contract control is root-only'
   contract_record="${HL_ETC}/core-schema-contract.json"
+  if [[ -n ${CONTRACT_FORWARD} ]]; then contract_record="${HL_ETC}/core-schema-contract-forward.json"; fi
   if [[ -n ${CONTRACT_STATUS} ]]; then
     [[ -z ${CONTRACT_ACK_OP} ]] || die 'choose either schema contract status or acknowledgement'
     if [[ ! -e ${contract_record} && ! -L ${contract_record} ]]; then printf 'null\n'; exit 0; fi
@@ -143,7 +171,11 @@ if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
     jq -ce . <"${contract_record}"
     exit 0
   fi
-  [[ ${CONTRACT_ACK_PHASE} == fenced || ${CONTRACT_ACK_PHASE} == reopened ]] || die 'expected fenced or reopened'
+  if [[ -n ${CONTRACT_FORWARD} ]]; then
+    [[ -n ${CONTRACT_FINALIZE} || ${CONTRACT_ACK_PHASE} == fenced ]] || die 'expected fenced for a forward acknowledgement'
+  else
+    [[ ${CONTRACT_ACK_PHASE} == fenced || ${CONTRACT_ACK_PHASE} == reopened ]] || die 'expected fenced or reopened'
+  fi
   schema_contract_record_is_protected "${contract_record}" || die 'no protected schema contract reservation exists'
   [[ -n ${CONFIG} ]] || CONFIG=${HL_CFG}
   [[ -f ${CONFIG} ]] || die 'the configured install root is required for schema contract acknowledgement'
@@ -159,6 +191,26 @@ if [[ -n ${CONTRACT_STATUS}${CONTRACT_ACK_OP} ]]; then
     FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 artifact_matches_expected_pin "${contract_release}/artifact.json" ||
     die 'the staged candidate does not match the contract reservation'
   bun_path_prepend
+  if [[ -n ${CONTRACT_FINALIZE} ]]; then
+    runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
+    schema_contract_secret "${runtime_env}" >/dev/null || die 'Missing the protected forward runtime credential'
+    runtime_db=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
+    [[ -n ${runtime_db} && ${runtime_db} != *$'\n'* ]] || die 'Invalid protected forward runtime credential'
+    require_canonical_database_ca "${runtime_db}"
+    export DATABASE_URL="${runtime_db}" DATABASE_DIRECT_URL="${runtime_db}" DATABASE_POOL_MODE=direct
+    export FICUS_ROOT="${contract_release}" FICUS_MIGRATE_LIVE=1
+    export FICUS_EXPECTED_ARTIFACT_SHA="${contract_sha}" FICUS_EXPECTED_ARTIFACT_DIGEST="${contract_digest}"
+    export FICUS_EXPECTED_ARTIFACT_CONTRACT=work-stream-assignees-v1 FICUS_SCHEMA_CONTRACT_OPERATION_ID="${CONTRACT_ACK_OP}"
+    exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-forward-finalize "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}"
+  fi
+  if [[ -n ${CONTRACT_FORWARD} ]]; then
+    jq -e --arg operation "${CONTRACT_ACK_OP}" --arg nonce "${CONTRACT_ACK_NONCE}" '
+      .phase == "reserved" and .operationId == $operation and .reservedBackend.nonce == $nonce' <"${contract_record}" >/dev/null ||
+      die 'The forward acknowledgement does not match the held reservation'
+    schema_contract_stop_unit "${HL_UNIT_API}" || die 'Could not stop the previous Core API'
+    schema_contract_stop_unit "${HL_UNIT_WORKER}" || die 'Could not stop the previous Core worker'
+    exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-forward-ack "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}" fenced
+  fi
   exec bun "${contract_release}/apps/core/dist/migrate.js" --schema-contract-ack \
     "${CONTRACT_ACK_OP}" "${CONTRACT_ACK_NONCE}" "${CONTRACT_ACK_PHASE}"
 fi

@@ -18,6 +18,8 @@ const recordSchema = z
     schemaVersion: z.literal(1),
     contract: z.literal(WORK_STREAM_SCHEMA_CONTRACT),
     operationId: z.uuid(),
+    baseOperationId: z.uuid().optional(),
+    migratorRole: z.string().min(1).optional(),
     artifact: z.strictObject({
       sha: z.string().regex(/^[a-f0-9]{40}$/),
       digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -32,6 +34,12 @@ const recordSchema = z
       administrativeRoles: z.array(z.string().min(1)).optional(),
     }),
   })
+  .refine(
+    (record) => !!record.baseOperationId === !!record.migratorRole && record.baseOperationId !== record.operationId
+  )
+  .refine(
+    (record) => !record.migratorRole || !record.reservedBackend || record.migratorRole === record.reservedBackend.login
+  )
   .refine((record) => (record.phase === 'reserving') === (record.reservedBackend === undefined))
 export type WorkStreamContractRecord = z.infer<typeof recordSchema>
 type Backend = z.infer<typeof backendSchema>
@@ -46,7 +54,11 @@ export async function readWorkStreamContract(path: string): Promise<WorkStreamCo
   let bytes: string
   try {
     const info = await lstat(path)
-    if (!info.isFile() || info.mode & 0o022 || (path === WORK_STREAM_CONTRACT_RECORD_PATH && info.uid !== 0))
+    if (
+      !info.isFile() ||
+      info.mode & 0o022 ||
+      info.uid !== (path === WORK_STREAM_CONTRACT_RECORD_PATH ? 0 : process.getuid?.())
+    )
       throw new Error('The schema contract record is not a protected file')
     bytes = await readFile(path, 'utf8')
   } catch (error) {
@@ -114,6 +126,36 @@ export async function initializeWorkStreamContract(path: string, record: WorkStr
   })
 }
 
+/** Replace only the previous, already adopted forward hold; never replace a published reservation. */
+export async function initializeForwardWorkStreamContract(
+  path: string,
+  active: WorkStreamContractRecord,
+  next: WorkStreamContractRecord
+) {
+  if (
+    active.phase !== 'active' ||
+    active.baseOperationId ||
+    next.phase !== 'reserving' ||
+    next.baseOperationId !== active.operationId
+  )
+    throw new Error('The forward migration does not have a matching active base')
+  await withPhaseLock(path, async () => {
+    const current = await readWorkStreamContract(path)
+    if (JSON.stringify(current) === JSON.stringify(next)) return
+    if (
+      current &&
+      (current.phase !== 'reopened' ||
+        current.operationId !== active.operationId ||
+        current.artifact.sha !== active.artifact.sha ||
+        current.artifact.digest !== active.artifact.digest ||
+        current.database.name !== active.database.name ||
+        current.database.oid !== active.database.oid)
+    )
+      throw new Error('An earlier forward migration is still unresolved')
+    await writeWorkStreamContract(path, next)
+  })
+}
+
 export async function advanceWorkStreamContract(
   path: string,
   expected: WorkStreamContractRecord,
@@ -153,7 +195,7 @@ export async function acknowledgeContractFence(
 export async function adoptWorkStreamContractArtifact(
   path: string,
   expected: WorkStreamContractRecord,
-  replacement: Pick<WorkStreamContractRecord, 'operationId' | 'artifact'>
+  replacement: Pick<WorkStreamContractRecord, 'operationId' | 'artifact' | 'reservedBackend'>
 ) {
   return withPhaseLock(path, async () => {
     const current = await readWorkStreamContract(path)

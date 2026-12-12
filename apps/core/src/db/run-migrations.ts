@@ -14,27 +14,46 @@ if (process.argv.slice(2).includes('--schema-contract-build-info')) {
   process.exit(0)
 }
 
-const controls = ['--schema-contract-status', '--schema-contract-ack', '--schema-contract-confirm-active']
+const forwardCommands = [
+  '--schema-contract-forward-status',
+  '--schema-contract-forward-ack',
+  '--schema-contract-adopt-artifact',
+  '--schema-contract-forward-finalize',
+]
+const controls = [
+  '--schema-contract-status',
+  '--schema-contract-ack',
+  '--schema-contract-confirm-active',
+  ...forwardCommands.slice(0, 2),
+]
 if (directive === '--schema-contract-desktop' || directive === '--schema-contract-source') {
   const [target, command, ...args] = process.argv.slice(3)
   if (
     !target ||
     !command ||
     (!controls.includes(command) &&
-      (!['--schema-contract-migrate', '--schema-contract-verify-reopened'].includes(command) || args.length))
+      (command === '--schema-contract-forward-finalize'
+        ? args.length !== 2
+        : ![
+            '--schema-contract-migrate',
+            '--schema-contract-verify-reopened',
+            '--schema-contract-adopt-artifact',
+          ].includes(command) || args.length !== 0))
   )
     throw new Error('Expected a schema contract controller identity followed by a supported command')
   const controller =
     directive === '--schema-contract-desktop'
       ? await (await import('./work-stream-contract-desktop')).authorizeDesktopWorkStreamContract(target)
-      : await (await import('./work-stream-contract-source')).authorizeSourceWorkStreamContract(target, MONOREPO_ROOT)
+      : await (
+          await import('./work-stream-contract-source')
+        ).authorizeSourceWorkStreamContract(target, MONOREPO_ROOT, undefined, forwardCommands.includes(command))
   if (controls.includes(command)) {
     const { runWorkStreamContractControl } = await import('./work-stream-contract-control')
     await runWorkStreamContractControl([command, ...args], controller)
   } else {
     // The controller supplies an explicit, scoped loopback URL. Do not load ambient settings.
     const { executeMigrations } = await import('./execute-migrations')
-    await executeMigrations(command, controller)
+    await executeMigrations(command, controller, args)
   }
   process.exit(0)
 }
@@ -63,6 +82,6 @@ await runGuardedMigration(
   // propagates the canonical runner's exit status unchanged.
   async () => {
     const { executeMigrations } = await import('./execute-migrations')
-    await executeMigrations(process.argv[2])
+    await executeMigrations(process.argv[2], undefined, process.argv.slice(3))
   }
 )

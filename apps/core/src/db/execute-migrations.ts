@@ -8,7 +8,6 @@ import {
   type SourceWorkStreamContract,
 } from './work-stream-contract-source'
 import {
-  adoptWorkStreamContractArtifact,
   initializeWorkStreamContract,
   readWorkStreamContract,
   WORK_STREAM_SCHEMA_CONTRACT,
@@ -24,6 +23,15 @@ import { createPostgresConnection, getDirectConnectionString, withDedicatedConne
 import { migrateDatabase } from './migrator'
 import { verifyContractedServingDatabase } from './work-stream-serving-schema'
 import { assertMigrationsMatchBuild, inspectMigrationBuild } from './migration-build-manifest'
+import { readWorkStreamContractBuildFloor } from './schema-contract-build-info'
+import {
+  assertForwardReleaseEligible,
+  finalizeForwardContract,
+  forwardContractPath,
+  prepareForwardContract,
+  readForwardContract,
+  verifyForwardMigrationBase,
+} from './work-stream-contract-forward'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
 
@@ -65,7 +73,8 @@ async function initializeContract(recordPath: string, operationId: string, sha: 
 
 export async function executeMigrations(
   directive: string | undefined,
-  controller?: DesktopWorkStreamContract | SourceWorkStreamContract
+  controller?: DesktopWorkStreamContract | SourceWorkStreamContract,
+  args: string[] = []
 ) {
   const contractRecordPath = controller?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
   const source = controller && 'stage' in controller ? controller : undefined
@@ -99,6 +108,42 @@ export async function executeMigrations(
     else await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
   }
   if (verifySourceRelease && directive === '--schema-contract-verify-reopened') await verifySourceRelease()
+  const forward = directive === '--schema-contract-adopt-artifact' || directive === '--schema-contract-forward-finalize'
+  const pins = {
+    operationId: process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID,
+    sha: process.env.FICUS_EXPECTED_ARTIFACT_SHA,
+    digest: process.env.FICUS_EXPECTED_ARTIFACT_DIGEST,
+  }
+  if (forward) {
+    if (
+      !pins.operationId ||
+      !pins.sha ||
+      !pins.digest ||
+      process.env.FICUS_EXPECTED_ARTIFACT_CONTRACT !== WORK_STREAM_SCHEMA_CONTRACT
+    )
+      throw new Error('The forward upgrade requires a pinned operation, artifact and schema floor')
+    if (
+      directive === '--schema-contract-forward-finalize' &&
+      (args.length !== 2 || args[0] !== pins.operationId || !args[1])
+    )
+      throw new Error('Expected --schema-contract-forward-finalize OPERATION_ID NONCE')
+    if (directive === '--schema-contract-adopt-artifact' && !process.env.FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE)
+      throw new Error('The forward upgrade requires the job-pinned scoped migration role')
+    if (!readWorkStreamContractBuildFloor(migrationsFolder))
+      throw new Error('The forward upgrade candidate does not carry the verified schema floor')
+    if (verifySourceRelease) await verifySourceRelease()
+    else await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, pins.sha, pins.digest)
+    if (directive === '--schema-contract-adopt-artifact') {
+      const previous = await readForwardContract(contractRecordPath)
+      if (previous?.operationId === pins.operationId) {
+        if (previous.artifact.sha !== pins.sha || previous.artifact.digest !== pins.digest)
+          throw new Error('The existing forward reservation belongs to a different candidate')
+        if (previous.phase === 'committed' || previous.phase === 'reopened') return
+        if (previous.phase !== 'reserving')
+          throw new Error('The existing forward reservation requires checked recovery; no migration was replayed')
+      }
+    }
+  }
   // The migration lock (42) is a SESSION lock and the DDL must run on the same
   // backend, so this goes over the direct DSN — never a transaction pooler —
   // and takes a dedicated-connection slot while it runs.
@@ -135,27 +180,45 @@ export async function executeMigrations(
             )
               throw new Error('The protected runtime credential does not have a matching reopened contract')
             if (!source) await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
+            await assertForwardReleaseEligible(contractRecordPath, current)
             await assertReopenedWorkStreamContract(connection, current)
             await verifyContractedServingDatabase(connection, readMigrationFiles({ migrationsFolder }))
-          } else if (directive === '--schema-contract-adopt-artifact') {
-            const current = await readWorkStreamContract(contractRecordPath)
-            const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
-            const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
-            if (!current || current.phase !== 'active' || !sha || !digest || !operationId)
-              throw new Error('The compatible upgrade requires an active schema floor and a pinned operation')
-            await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
-            await assertReopenedWorkStreamContract(connection, current)
-            await connection.unsafe(`SET ROLE "${current.fence.ownerRole.replaceAll('"', '""')}"`)
-            try {
-              // No contract claim: a second destructive boundary must not run here.
-              await migrateDatabase(connection, { migrationsFolder })
-            } finally {
-              await connection`RESET ROLE`
+          } else if (forward) {
+            const candidate = { operationId: pins.operationId!, artifact: { sha: pins.sha!, digest: pins.digest! } }
+            const migrations = readMigrationFiles({ migrationsFolder })
+            if (directive === '--schema-contract-forward-finalize') {
+              await finalizeForwardContract(
+                connection,
+                contractRecordPath,
+                { ...candidate, nonce: args[1]! },
+                migrations
+              )
+            } else {
+              await prepareForwardContract(
+                connection,
+                contractRecordPath,
+                candidate,
+                process.env.FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE!
+              )
+              await runWorkStreamContractMigration(
+                connection,
+                {
+                  recordPath: forwardContractPath(contractRecordPath),
+                  artifactRoot: MONOREPO_ROOT,
+                  operationId: candidate.operationId,
+                  expectedSha: pins.sha!,
+                  expectedDigest: pins.digest!,
+                  verifyRelease: verifySourceRelease,
+                  forward: true,
+                },
+                async () => {
+                  await verifyForwardMigrationBase(connection, migrations)
+                  // The earlier contraction is already in the exact prefix. No contract claim can replay it.
+                  await migrateDatabase(connection, { migrationsFolder })
+                  await verifyContractedServingDatabase(connection, migrations)
+                }
+              )
             }
-            await adoptWorkStreamContractArtifact(contractRecordPath, current, {
-              operationId,
-              artifact: { sha, digest },
-            })
           } else if (operationId) {
             const expectedSha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
             const expectedDigest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST

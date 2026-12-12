@@ -16,6 +16,7 @@ import {
   readWorkStreamContract,
   type WorkStreamContractRecord,
 } from './work-stream-contract-phase'
+import { assertForwardReleaseEligible, readForwardContract } from './work-stream-contract-forward'
 
 const release = z.strictObject({
   schemaVersion: z.literal(1),
@@ -91,14 +92,15 @@ async function readSourceRegistration(caller: SourceControllerCaller) {
 async function readSourceActivation(
   label: string,
   caller: SourceControllerCaller,
-  local: Awaited<ReturnType<typeof readSourceRegistration>>
+  local: Awaited<ReturnType<typeof readSourceRegistration>>,
+  forwardOperation?: string
 ) {
   if (!LOCAL_INSTANCE_LABEL_RE.test(label))
     throw new Error('Source schema contract requires a registered instance label')
   const { cli, instances } = local
   const activation = join(cli, 'schema-activation')
   const scope = join(activation, label)
-  const lock = join(scope, 'operation.lock')
+  const lock = join(scope, forwardOperation ? `forward-${z.uuid().parse(forwardOperation)}.lock` : 'operation.lock')
   const stage = join(lock, 'release')
   try {
     for (const directory of [activation, scope, lock, stage]) {
@@ -130,7 +132,7 @@ async function readSourceActivation(
     scope: {
       uid: caller.uid,
       recordPath,
-      runtimePath: join(lock, 'runtime.dsn'),
+      runtimePath: join(scope, 'operation.lock', 'runtime.dsn'),
       stage,
       digest: owner.digest,
       database: { name: owner.target.database, oid: owner.target.oid },
@@ -142,12 +144,18 @@ async function readSourceActivation(
 export async function authorizeSourceWorkStreamContract(
   label: string,
   candidateRoot: string,
-  caller: SourceControllerCaller = currentSourceControllerCaller()
+  caller: SourceControllerCaller = currentSourceControllerCaller(),
+  forward = false
 ): Promise<SourceWorkStreamContract> {
   if (!LOCAL_INSTANCE_LABEL_RE.test(label))
     throw new Error('Source schema contract requires a registered instance label')
   const local = await readSourceRegistration(caller)
-  const { owner, scope } = await readSourceActivation(label, caller, local)
+  const { owner, scope } = await readSourceActivation(
+    label,
+    caller,
+    local,
+    forward ? z.uuid().parse(caller.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID) : undefined
+  )
   const entry = join(scope.stage, 'apps/core/dist/migrate.js')
   if (candidateRoot !== scope.stage || caller.script !== entry)
     throw new Error('The source schema contract must run from the registered staged release')
@@ -188,10 +196,16 @@ export async function loadSourceServingContract(
   if (candidates.length !== 1) throw new Error('Marked source runtime requires one canonical registered checkout')
   if (!['index.js', 'worker.js'].some((entry) => caller.script === join(checkout, 'apps/core/dist', entry)))
     throw new Error('Marked source runtime requires the exact registered API or worker bundle')
-  const { owner, scope } = await readSourceActivation(candidates[0]!, caller, local)
-  const record = await readWorkStreamContract(scope.recordPath)
+  const primary = join(local.cli, 'schema-activation', candidates[0]!, 'core-schema-contract.json')
+  const record = await readWorkStreamContract(primary)
   if (!record || !['reopened', 'active'].includes(record.phase))
     throw new Error('Marked source runtime requires a reopened or active schema contract')
+  await assertForwardReleaseEligible(primary, record)
+  const forward = await readForwardContract(primary)
+  const { owner, scope } = await readSourceActivation(candidates[0]!, caller, local, forward?.operationId)
+  // Preserve the original runtime credential without traversing a replacement lock directory.
+  if (!(await isProtectedDirectory(dirname(scope.runtimePath), scope.uid)))
+    throw new Error('The protected source runtime lock is missing or unsafe')
   if (
     record.operationId !== owner.operationId ||
     record.artifact.sha !== owner.commit ||

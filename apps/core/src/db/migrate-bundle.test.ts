@@ -233,6 +233,18 @@ describeSubprocess('migrate bundle build contract', () => {
       expect(ack.exitCode).not.toBe(0)
       expect(ack.stderr.toString()).toContain('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
       expect(ack.stderr.toString()).not.toContain('Migration refused')
+      const invalidForward = Bun.spawnSync(
+        ['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-forward-finalize'],
+        {
+          cwd: outDir,
+          env,
+          stdout: 'pipe',
+          stderr: 'pipe',
+        }
+      )
+      expect(invalidForward.exitCode).not.toBe(0)
+      expect(invalidForward.stderr.toString()).toContain('supported command')
+      expect(invalidForward.stderr.toString()).not.toContain('Migration refused')
       const guarded = Bun.spawnSync(['bun', outfile, '--schema-contract-adopt-artifact'], {
         cwd: outDir,
         env,
