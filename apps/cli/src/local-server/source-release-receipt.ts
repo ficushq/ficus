@@ -230,12 +230,21 @@ export async function stageSourceReleaseReceipt(root: string, home: string): Pro
   if (run.supervisor !== registration.supervisor) {
     throw new Error('The updater supervisor does not match the source registration')
   }
+  return writeCandidateReceipt(checkout, run, registration)
+}
+
+async function writeCandidateReceipt(
+  checkout: string,
+  run: { operationId: string; commit: string },
+  registration: Awaited<ReturnType<typeof registryFor>>
+) {
   const digest = await checkoutReleaseDigest(checkout, run.commit)
   const receipt: SourceReleaseReceipt = {
     schemaVersion: 1,
     ...run,
     root: checkout,
     label: registration.label,
+    supervisor: registration.supervisor,
     schemaContract: contract,
     digest,
   }
@@ -307,6 +316,21 @@ export async function verifySourceReleaseReceipt(
     commit: record.commit,
     digest: record.digest,
   }
+}
+
+/** Explicit setup pins its own registered candidate; it never synthesizes an in-app update status. */
+export async function stageRegisteredSourceCandidate(input: {
+  root: string
+  home: string
+  operationId: string
+  commit: string
+}): Promise<string | null> {
+  if (!operationPattern.test(input.operationId) || !shaPattern.test(input.commit))
+    throw new Error('Invalid source setup release or operation identity')
+  const root = await realpath(input.root)
+  if (!(await carriesGuardedFloor(root))) return null
+  const registration = await registryFor(root, input.home)
+  return writeCandidateReceipt(root, { operationId: input.operationId, commit: input.commit }, registration)
 }
 
 if (import.meta.main) {

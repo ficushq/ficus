@@ -14,7 +14,11 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { recordManagedSourceActivation } from './source-activation-owner'
-import { stageSourceReleaseReceipt, verifySourceReleaseReceipt } from './source-release-receipt'
+import {
+  stageRegisteredSourceCandidate,
+  stageSourceReleaseReceipt,
+  verifySourceReleaseReceipt,
+} from './source-release-receipt'
 
 const operationId = '3d0136de-60a6-495f-ba6c-d1a907d37f72'
 let dir: string
@@ -130,6 +134,17 @@ await Bun.write('apps/core/dist/candidate-hook-ran', 'after build');`
     writeFileSync(join(root, 'apps/core/fixture-build.ts'), 'process.exit(2);')
     expect(run().exitCode).not.toBe(0)
     expect(existsSync(hook)).toBe(false)
+  })
+
+  test('an explicit fresh setup can pin its registered candidate without fabricating a legacy updater run', async () => {
+    expect(await stageSourceReleaseReceipt(root, home)).toBeNull()
+    await expect(stageRegisteredSourceCandidate({ root, home, operationId, commit: prior })).rejects.toThrow(
+      'exact clean update checkout'
+    )
+    const path = await stageRegisteredSourceCandidate({ root, home, operationId, commit })
+    expect(path).not.toBeNull()
+    expect(await verifySourceReleaseReceipt(root, home, operationId)).toMatchObject({ root, commit, operationId })
+    expect(existsSync(join(root, '.ficus/local-update-status.json'))).toBe(false)
   })
 
   test('binds the exact installed checkout, Core bundles and SQL to the update operation', async () => {
