@@ -120,7 +120,8 @@ const nudges = () =>
     .where(
       and(
         sql`${inbox.metadata}->>'workStreamId' = ${streamId}`,
-        sql`${inbox.metadata}->>'source' = 'work-stream-continuation'`
+        sql`${inbox.metadata}->>'source' = 'work-stream-continuation'`,
+        sql`${inbox.metadata}->>'kind' IN ('normal', 'transport')`
       )
     )
 
@@ -130,6 +131,48 @@ test('two idle parallel attempts wake independently and an overlapping sweep doe
   const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
   expect(cycles.map((cycle) => cycle.targetKey).sort()).toEqual(['attempt:2', 'attempt:3'])
   expect(cycles.every((cycle) => cycle.status === 'delivered' && cycle.normalAttemptCount === 1)).toBe(true)
+})
+
+test('each completed idle nudge reports its own attempt to the stable owner without a second wake', async () => {
+  await db.update(workStreams).set({ ownerAgentId: firstAgent }).where(eq(workStreams.id, streamId))
+  await sweep()
+  const cycles = await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+  expect(cycles).toHaveLength(2)
+  for (const cycle of cycles) {
+    await db
+      .update(executions)
+      .set({ status: 'completed', endedAt: now })
+      .where(eq(executions.id, cycle.deliveryExecutionId!))
+  }
+  await db.update(agents).set({ status: 'idle' }).where(eq(agents.squadId, squadId))
+  const future = new Date(now.getTime() + 60_001)
+  await Promise.all([
+    reconcileWorkflowTargetContinuationsOnce({ squadId, now: future }),
+    reconcileWorkflowTargetContinuationsOnce({ squadId, now: future }),
+  ])
+  const notices = await db
+    .select()
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.recipientId, firstAgent),
+        sql`${inbox.metadata}->>'workStreamId' = ${streamId}`,
+        sql`${inbox.metadata}->>'event' = 'idle'`
+      )
+    )
+  expect(notices.map(({ metadata }) => metadata?.targetKey).sort()).toEqual(['attempt:2', 'attempt:3'])
+  expect(notices.every(({ metadata, deliveredAt }) => metadata?.wakeEligible === false && deliveredAt === null)).toBe(
+    true
+  )
+  expect(await nudges()).toHaveLength(2)
+  expect(
+    (await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))).map(
+      ({ generation, normalAttemptCount }) => [generation, normalAttemptCount]
+    )
+  ).toEqual([
+    [1, 1],
+    [1, 1],
+  ])
 })
 
 test('a hold on one attempt leaves its runnable sibling eligible', async () => {

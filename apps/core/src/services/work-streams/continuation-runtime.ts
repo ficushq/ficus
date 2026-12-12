@@ -1,3 +1,4 @@
+import { CONTINUATION_SWEEP_MS } from './continuation-policy'
 import { sql } from 'drizzle-orm'
 import { db } from '../../db'
 import {
@@ -27,14 +28,13 @@ export async function initializeWorkStreamContinuationRuntime() {
 }
 
 export async function startWorkStreamContinuationRuntime() {
-  const legacy = await import('./continuation')
-  if ((await loadMode()) === 'legacy') return legacy.startWorkStreamContinuationSweep()
+  if ((await loadMode()) === 'legacy') return (await import('./continuation')).startWorkStreamContinuationSweep()
   if (targetRunner) return
   const { reconcileWorkflowTargetContinuationsOnce } = await import('./target-continuation')
   if (targetRunner) return
   targetRunner = createPeriodicRunner({
     name: 'work-stream-continuation',
-    intervalMs: legacy.CONTINUATION_SWEEP_MS,
+    intervalMs: CONTINUATION_SWEEP_MS,
     runImmediately: true,
     task: () => reconcileWorkflowTargetContinuationsOnce(),
   })

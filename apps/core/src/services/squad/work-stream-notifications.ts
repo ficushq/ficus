@@ -139,7 +139,7 @@ type PersistentIdleStream = { number?: number } & Pick<
 export async function persistWorkStreamPersistentIdleInTransaction(
   tx: DbTransaction,
   workStream: PersistentIdleStream,
-  input: { generation: number; normalExecutionId: string; endedAt: Date },
+  input: { generation: number; normalExecutionId: string; endedAt: Date; targetKey?: string; actorAgentId?: string },
   afterCommit: Array<() => void>
 ): Promise<boolean> {
   const [squad] = await tx
@@ -160,12 +160,28 @@ export async function persistWorkStreamPersistentIdleInTransaction(
     .find((candidate) => candidate && candidate.status !== 'terminated')
   if (!recipient) return false
 
+  const legacyKey = `work-stream-continuation-idle:v1:${workStream.id}:${input.generation}`
+  if (input.targetKey) {
+    // A migrated cycle may already have sent exactly this notice before the
+    // boundary. Do not suppress the notice for a different parallel attempt.
+    const [legacy] = await tx
+      .select({ id: inbox.id })
+      .from(inbox)
+      .where(
+        and(
+          eq(inbox.idempotencyKey, legacyKey),
+          sql`${inbox.metadata}->>'normalExecutionId' = ${input.normalExecutionId}`
+        )
+      )
+      .limit(1)
+    if (legacy) return true
+  }
   await InboxMessage.persistSystemAgentOnceInTransaction(
     tx,
     {
       recipientId: recipient.id,
       subject: `Work stream still idle: ${workStreamTitle(workStream)}`,
-      content: `Work stream "${workStreamTitle(workStream)}" remains active and idle 60 seconds after its one automatic continuation. No wait was opened; no action is required if the agent is intentionally waiting for an event.`,
+      content: `Work stream "${workStreamTitle(workStream)}"${input.targetKey ? ` (${input.targetKey})` : ''} remains active and idle 60 seconds after its one automatic continuation. No wait was opened; no action is required if the agent is intentionally waiting for an event.`,
       metadata: {
         workStreamNumber: workStream.number,
         workStreamId: workStream.id,
@@ -175,13 +191,17 @@ export async function persistWorkStreamPersistentIdleInTransaction(
         normalExecutionId: input.normalExecutionId,
         normalExecutionEndedAt: input.endedAt.toISOString(),
         source: 'work-stream-continuation',
-        assigneeAgentId: workStream.assigneeAgentId,
+        ...(input.targetKey
+          ? { targetKey: input.targetKey, actorAgentId: input.actorAgentId }
+          : { assigneeAgentId: workStream.assigneeAgentId }),
         ownerAgentId: workStream.ownerAgentId,
       },
       wakeEligible: false,
       recordOnly: true,
     },
-    `work-stream-continuation-idle:v1:${workStream.id}:${input.generation}`,
+    input.targetKey
+      ? `work-stream-continuation-idle:v2:${workStream.id}:${input.targetKey}:${input.generation}`
+      : legacyKey,
     afterCommit
   )
   return true

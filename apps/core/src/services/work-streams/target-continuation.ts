@@ -39,9 +39,11 @@ import {
   transportContinuationDelay,
   CONTINUATION_CLAIM_LEASE_MS,
   CONTINUATION_MAX_DELIVERY_ATTEMPTS,
+  NORMAL_IDLE_NOTICE_DELAY_MS,
   TRANSPORT_CONTINUATION_MAX_ATTEMPTS,
-} from './continuation'
+} from './continuation-policy'
 import { exhaustContinuationRecovery, lastErrorLine, publishRecoveryDecision } from '../recovery/store'
+import { persistWorkStreamPersistentIdleInTransaction } from '../squad/work-stream-notifications'
 
 const log = createLogger('workflow-target-continuation')
 type Cycle = typeof workflowContinuations.$inferSelect
@@ -188,7 +190,7 @@ async function exhaustTarget(
   return { recoveryId: record.id } as const
 }
 
-async function prepareTargetContinuation(target: Candidate, now: Date) {
+async function prepareTargetContinuation(target: Candidate, now: Date, afterCommit: Array<() => void>) {
   return db.transaction(async (tx) => {
     const locked = await lockCandidate(tx, target)
     if (!locked) return
@@ -219,6 +221,39 @@ async function prepareTargetContinuation(target: Candidate, now: Date) {
       )
     const transportAttemptCount = directCompletion ? 0 : (cycle?.transportAttemptCount ?? 0)
     if (kind === 'normal' && cycle?.normalAttemptCount) {
+      if (
+        cycle.status === 'delivered' &&
+        cycle.deliveryExecutionId === latest.id &&
+        cycle.triggerExecutionId &&
+        cycle.clientId &&
+        !cycle.clientId.includes(':transport:') &&
+        latest.endedAt.getTime() + NORMAL_IDLE_NOTICE_DELAY_MS <= now.getTime()
+      ) {
+        const [trigger] = await tx
+          .select({ status: executions.status, context: executions.flowContext })
+          .from(executions)
+          .where(and(eq(executions.id, cycle.triggerExecutionId), eq(executions.agentId, target.agentId)))
+        const routing = await currentRoutingFor(target.workStreamId, tx)
+        if (
+          trigger &&
+          ['completed', 'stopped'].includes(trigger.status) &&
+          workStreamTargetForExecution(routing, target.workStreamId, target.agentId, trigger.context)?.attemptId ===
+            target.attemptId
+        ) {
+          await persistWorkStreamPersistentIdleInTransaction(
+            tx,
+            locked.stream,
+            {
+              generation: cycle.generation,
+              normalExecutionId: latest.id,
+              endedAt: latest.endedAt,
+              targetKey: identity.targetKey,
+              actorAgentId: target.agentId,
+            },
+            afterCommit
+          )
+        }
+      }
       if (directCompletion)
         await tx
           .update(workflowContinuations)
@@ -475,7 +510,9 @@ export async function reconcileWorkflowTargetContinuationsOnce({
   for (const [workStreamId, view] of routing) {
     for (const target of runnableWorkStreamTargets(view)) {
       const candidate = { ...target, workStreamId }
-      const result = await prepareTargetContinuation(candidate, observedAt)
+      const afterCommit: Array<() => void> = []
+      const result = await prepareTargetContinuation(candidate, observedAt, afterCommit)
+      for (const emit of afterCommit) emit()
       if (result && 'recoveryId' in result) await publishRecoveryDecision(result.recoveryId)
       else if (result?.clientId && result.nextAttemptAt && result.nextAttemptAt <= observedAt) {
         try {

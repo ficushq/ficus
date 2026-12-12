@@ -4,7 +4,7 @@ import { listActiveSlotWaits } from '../slots/active-waits'
 import { listAgentsWithLiveMonitors } from '../monitors/live-monitors'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { externalDeliveryStreamIds } from '../workflows/delivery-state'
-import { RECOVERY_ATTEMPT_BUDGET, type WorkStreamRouting } from '@ficus/shared'
+import { type WorkStreamRouting } from '@ficus/shared'
 import { currentRoutingFor, loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
 import { waitsForAgent, waitingAssigneeStreamIds } from './wait-scope'
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm'
@@ -47,15 +47,19 @@ import { resetContinuationCycle } from './continuation-state'
 
 const log = createLogger('work-stream-continuation')
 
-export const CONTINUATION_SWEEP_MS = 30_000
-export const CONTINUATION_BASE_BACKOFF_MS = 30_000
-export const CONTINUATION_MAX_BACKOFF_MS = 5 * 60_000
+import {
+  CONTINUATION_SWEEP_MS,
+  CONTINUATION_CLAIM_LEASE_MS,
+  CONTINUATION_MAX_DELIVERY_ATTEMPTS,
+  TRANSPORT_CONTINUATION_MAX_ATTEMPTS,
+  NORMAL_IDLE_NOTICE_DELAY_MS,
+  continuationDelay,
+  transportContinuationDelay,
+  buildNormalContinuationPrompt,
+} from './continuation-policy'
+export * from './continuation-policy'
+
 const NORMAL_CONTINUATION_MAX_ATTEMPTS = 1
-export const TRANSPORT_CONTINUATION_MAX_ATTEMPTS = 3
-export const CONTINUATION_MAX_ATTEMPTS = TRANSPORT_CONTINUATION_MAX_ATTEMPTS
-export const CONTINUATION_CLAIM_LEASE_MS = 2 * 60_000
-export const CONTINUATION_MAX_DELIVERY_ATTEMPTS = RECOVERY_ATTEMPT_BUDGET
-export const NORMAL_IDLE_NOTICE_DELAY_MS = 60_000
 
 let continuationRunner: PeriodicRunner | null = null
 let continuationEventUnsubscribe: (() => void) | null = null
@@ -87,25 +91,6 @@ export async function stopWorkStreamContinuationSweep(): Promise<void> {
   if (!continuationRunner) return
   await continuationRunner.stop()
   continuationRunner = null
-}
-
-export function continuationDelay(attempt: number): number {
-  return Math.min(CONTINUATION_BASE_BACKOFF_MS * 2 ** (attempt - 1), CONTINUATION_MAX_BACKOFF_MS)
-}
-
-function stableHash(value: string): number {
-  let hash = 2166136261
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 16777619)
-  }
-  return hash >>> 0
-}
-
-export function transportContinuationDelay(attempt: number, seed: string): number {
-  const base = continuationDelay(attempt)
-  const jitterWindow = Math.floor(base * 0.2)
-  return Math.min(CONTINUATION_MAX_BACKOFF_MS, base + (stableHash(seed) % (jitterWindow + 1)))
 }
 
 function isContinuationWatchdogMessage(message: string | null): boolean {
@@ -356,10 +341,6 @@ type ContinuationKind = 'normal' | 'transport'
 function isLegacyContinuationClientId(workStreamId: string, generation: number, clientId: string | null): boolean {
   if (!clientId?.startsWith(`work-stream-continuation:${workStreamId}:${generation}:`)) return false
   return !clientId.includes(':normal:') && !clientId.includes(':transport:')
-}
-
-export function buildNormalContinuationPrompt(workStream: Pick<WorkStream, 'id' | 'title'>): string {
-  return `It seems like you stopped working on work stream ${workStream.id}: ${workStream.title} without handing it off. If you are intentionally waiting for an event, keep waiting; otherwise continue working.`
 }
 
 function buildTransportContinuationPrompt(workStream: Pick<WorkStream, 'id' | 'title'>): string {
