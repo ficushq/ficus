@@ -100,7 +100,6 @@ export async function projectActivityPresence(
             pause: workStreams.pause,
             metadata: workStreams.metadata,
             updatedAt: workStreams.updatedAt,
-            assigneeAgentId: workStreams.assigneeAgentId,
             agentIds: workStreams.agentIds,
             assignedReviewerIds: workStreams.assignedReviewerIds,
             requestingUserId: workStreams.requestingUserId,

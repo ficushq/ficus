@@ -1,3 +1,4 @@
+import { borrowedWorkflowActorSql, currentWorkflowActorSql } from '../services/workflows/membership-sql'
 import { recordTerminalCompatibilityActor } from '../db/work-stream-compatibility-attribution'
 import { borrowedWorkflowAgentIds } from '../services/workflows/legacy-assignment-receipt'
 import { observeWorkStreamInTransaction, persistTerminalObservers } from '../services/work-streams/observers'
@@ -1191,7 +1192,7 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
     if (options.squadIds) conditions.push(inArray(workStreams.squadId, options.squadIds))
     if (options.agentId) {
       const agentId = options.agentId
-      conditions.push(sql`(${workStreams.assigneeAgentId} = ${agentId}::uuid
+      conditions.push(sql`(${currentWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)}
         OR ${workStreams.ownerAgentId} = ${agentId}::uuid
         OR ${workStreams.creatorAgentId} = ${agentId}::uuid
         OR ${agentId}::uuid = ANY(${workStreams.agentIds}))`)
@@ -1264,13 +1265,16 @@ export class WorkStream extends BaseEntity<WorkStreamJson, UpdateWorkStreamInput
   }
 
   /**
-   * List work streams where the agent is the assignee OR a member of agentIds,
-   * optionally filtered to the given statuses. Backs the sandbox keepalive/idle
-   * checks, which must consider both assignment shapes.
+   * List streams owning sandbox or session lifecycle for this agent. A borrowed
+   * attempt is linked by its execution context, not by owning the agent's box.
    */
   static async listForAgent(agentId: string, statuses?: WorkStreamStatus[]): Promise<WorkStream[]> {
     const conditions: SQL[] = [
-      sql`(${workStreams.assigneeAgentId} = ${agentId} OR ${agentId} = ANY(${workStreams.agentIds}))`,
+      sql`(
+      (${agentId} = ANY(${workStreams.agentIds}) AND NOT ${borrowedWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)})
+      OR EXISTS (SELECT 1 FROM ${workflowBindings} WHERE ${workflowBindings.workStreamId} = ${workStreams.id}
+        AND ${workflowBindings.agentId} = ${agentId})
+    )`,
     ]
     if (statuses && statuses.length > 0) {
       conditions.push(inArray(workStreams.status, statuses))

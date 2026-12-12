@@ -52,10 +52,7 @@ test('dedupes an agent shared across two active streams', async () => {
 // single set-based activity query for the whole pass.
 test('resolves the activity of every member of every stream with ONE batched query', async () => {
   const listStreams = async () =>
-    [
-      { assigneeAgentId: null, agentIds: ['a', 'shared'] },
-      { assigneeAgentId: 'shared', agentIds: ['c'] },
-    ] as any
+    [{ assigneeAgentId: null, agentIds: ['a', 'shared'] }, { agentIds: ['shared', 'c'] }] as any
   const calls: string[][] = []
   const loadAgentActivity = async (ids: string[]) => {
     calls.push([...ids].sort())

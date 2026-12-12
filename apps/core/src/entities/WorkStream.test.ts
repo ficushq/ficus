@@ -3341,7 +3341,7 @@ describe('WorkStream entity', () => {
   })
 
   describe('WorkStream.listForAgent', () => {
-    it('returns streams where the agent is assignee or in agentIds, filtered by status', async () => {
+    it('returns owned crew streams by status and excludes historical attribution alone', async () => {
       const a = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquad.id })
       createdAgentIds.push(a.id)
       const b = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquad.id })
@@ -3360,7 +3360,8 @@ describe('WorkStream entity', () => {
       const active = await WorkStream.listForAgent(a.id, ['active'])
       const ids = active.map((w) => w.id).sort()
 
-      expect(ids).toEqual([asMember.id, asAssignee.id].sort())
+      expect(ids).toEqual([asMember.id])
+      expect(ids).not.toContain(asAssignee.id)
       expect(ids).not.toContain(other.id)
       expect(ids).not.toContain(doneOne.id)
     })

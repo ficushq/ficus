@@ -16,7 +16,6 @@ function candidate(id: string, squadId: string, overrides: Partial<WorkInterestC
     squadId,
     title: id,
     status: 'active',
-    assigneeAgentId: null,
     agentIds: [],
     updatedAt: new Date(`2026-08-29T12:${id.replace(/\D/g, '').padStart(2, '0') || '00'}:00Z`),
     ...overrides,

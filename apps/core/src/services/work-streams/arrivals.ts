@@ -144,7 +144,6 @@ async function arrivalStream(store: DbHandle, recipientId: string, metadata: Rec
       id: workStreams.id,
       squadId: workStreams.squadId,
       status: workStreams.status,
-      assigneeAgentId: workStreams.assigneeAgentId,
       agentIds: workStreams.agentIds,
     })
     .from(workStreams)

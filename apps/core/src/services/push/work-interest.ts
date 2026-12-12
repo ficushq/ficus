@@ -24,7 +24,6 @@ export interface WorkInterestCandidate {
   squadId: string
   title: string
   status: WorkStreamStatus
-  assigneeAgentId: string | null
   agentIds: string[] | null
   /** Who may decide an assigned-reviewers gate: read by the "waiting on you" viewer rule. */
   assignedReviewerIds?: string[]
@@ -131,7 +130,6 @@ async function loadCandidates(userId: string): Promise<WorkInterestCandidate[]> 
       title: workStreams.title,
       status: workStreams.status,
       pause: workStreams.pause,
-      assigneeAgentId: workStreams.assigneeAgentId,
       agentIds: workStreams.agentIds,
       assignedReviewerIds: workStreams.assignedReviewerIds,
       requestingUserId: workStreams.requestingUserId,

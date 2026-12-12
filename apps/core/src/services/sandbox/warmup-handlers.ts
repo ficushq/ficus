@@ -60,7 +60,15 @@ export async function warmWorkStreamAgents(
     // would defeat the sandbox gate — demotion just stopped these boxes.
     if (ws.status === 'queued') return
     const { collectWorkStreamAgentIds } = await import('./work-stream-activity')
+    const borrowed = deps.loadStream
+      ? new Set<string>()
+      : await (async () => {
+          const { db } = await import('../../db')
+          const { borrowedActorsForWorkStream } = await import('../workflows/legacy-assignment-receipt')
+          return borrowedActorsForWorkStream(db, ws.id)
+        })()
     for (const id of collectWorkStreamAgentIds(ws)) {
+      if (borrowed.has(id)) continue
       const agent = await loadAgent(id)
       if (!agent || !isLiveAgentStatus(agent.status)) continue
       await ensureAgent(agent)

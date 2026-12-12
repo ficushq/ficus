@@ -62,7 +62,7 @@ const imageIds = Type.Optional(
 
 type StreamRow = Pick<
   typeof workStreams.$inferSelect,
-  'id' | 'number' | 'title' | 'squadId' | 'status' | 'pause' | 'assigneeAgentId' | 'agentIds' | 'updatedAt'
+  'id' | 'number' | 'title' | 'squadId' | 'status' | 'pause' | 'agentIds' | 'updatedAt'
 >
 const streamColumns = {
   id: workStreams.id,
@@ -71,7 +71,6 @@ const streamColumns = {
   squadId: workStreams.squadId,
   status: workStreams.status,
   pause: workStreams.pause,
-  assigneeAgentId: workStreams.assigneeAgentId,
   agentIds: workStreams.agentIds,
   updatedAt: workStreams.updatedAt,
 }

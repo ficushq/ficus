@@ -392,23 +392,24 @@ describe('work-stream admission', () => {
       expect(removed).toEqual([])
     })
 
-    it('selects assignee, running status, then most recent execution for diagnostics', async () => {
+    it('selects captured stream scope, running status, then most recent execution for diagnostics', async () => {
       const assignee = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
       const member = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
       createdAgentIds.push(assignee.id, member.id)
       const active = await createStream('diagnostic-order', {
-        assigneeAgentId: assignee.id,
+        assigneeAgentId: member.id,
         agentIds: [member.id, assignee.id],
       })
+      const flowContext = { workStreamId: active.id, attemptId: 1, stepId: 'implement' }
       const base = Date.now() - 10_000
       await db.insert(executions).values([
         { agentId: member.id, status: 'running', startedAt: new Date(base + 9000) },
-        { agentId: assignee.id, status: 'stopping', startedAt: new Date(base + 8000) },
-        { agentId: assignee.id, status: 'running', startedAt: new Date(base + 1000) },
+        { agentId: assignee.id, flowContext, status: 'stopping', startedAt: new Date(base + 8000) },
+        { agentId: assignee.id, flowContext, status: 'running', startedAt: new Date(base + 1000) },
       ])
       const [expected] = await db
         .insert(executions)
-        .values({ agentId: assignee.id, status: 'running', startedAt: new Date(base + 2000) })
+        .values({ agentId: assignee.id, flowContext, status: 'running', startedAt: new Date(base + 2000) })
         .returning({ id: executions.id })
 
       let error: unknown
@@ -764,8 +765,7 @@ describe('work-stream admission', () => {
     it('keeps the box of an agent that still has another admitted stream', async () => {
       const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
       createdAgentIds.push(agent.id)
-      // assignee-only binding so completing this stream cannot terminate the agent
-      const admitted = await createStream('still-admitted', { assigneeAgentId: agent.id })
+      const admitted = await createStream('still-admitted', { agentIds: [agent.id] })
       const demoted = await createStream('demoted', { agentIds: [agent.id] })
 
       const removed: string[] = []
@@ -778,7 +778,7 @@ describe('work-stream admission', () => {
       void admitted
 
       // Once the other stream closes, the same demotion stop DOES stop the box.
-      await WorkStream.update(admitted.id, { status: 'done' })
+      await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, admitted.id))
       await stopSandboxesForDemotedStream(demoted, {
         removeSandbox: async (sandboxId) => {
           removed.push(sandboxId)

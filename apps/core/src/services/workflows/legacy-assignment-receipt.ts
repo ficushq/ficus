@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import type { WorkflowRun } from '@ficus/shared'
 import { z } from 'zod'
 import {
@@ -144,10 +144,23 @@ export function borrowedWorkflowAgentIds(
   )
 }
 
-export async function borrowedActorsForWorkStream(store: DbHandle, workStreamId: string): Promise<Set<string>> {
-  const [run] = await store
-    .select({ state: workStreamFlowRuns.state, attemptAgents: workStreamFlowRuns.attemptAgents })
+export async function loadBorrowedWorkStreamActors(
+  store: DbHandle,
+  workStreamIds: string[]
+): Promise<Map<string, Set<string>>> {
+  if (!workStreamIds.length) return new Map()
+  const rows = await store
+    .select({
+      id: workStreamFlowRuns.workStreamId,
+      actors: sql<string[]>`ARRAY(SELECT DISTINCT ${workStreamFlowRuns.attemptAgents}->>(entry->>'id')
+      FROM jsonb_array_elements(${workStreamFlowRuns.state}->'attempts') AS entry
+      WHERE entry ? 'legacyAssignment' AND ${workStreamFlowRuns.attemptAgents}->>(entry->>'id') IS NOT NULL)`,
+    })
     .from(workStreamFlowRuns)
-    .where(and(eq(workStreamFlowRuns.workStreamId, workStreamId), eq(workStreamFlowRuns.activated, true)))
-  return borrowedWorkflowAgentIds(run)
+    .where(and(inArray(workStreamFlowRuns.workStreamId, workStreamIds), eq(workStreamFlowRuns.activated, true)))
+  return new Map(rows.filter((row) => row.actors.length).map(({ id, actors }) => [id, new Set(actors)]))
+}
+
+export async function borrowedActorsForWorkStream(store: DbHandle, workStreamId: string): Promise<Set<string>> {
+  return (await loadBorrowedWorkStreamActors(store, [workStreamId])).get(workStreamId) ?? new Set()
 }

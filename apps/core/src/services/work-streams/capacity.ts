@@ -12,7 +12,6 @@ export interface CapacityStreamRow {
   status: string
   pause?: WorkStreamPause | null
   createdAt: Date
-  assigneeAgentId: string | null
   agentIds: string[] | null
 }
 

@@ -31,6 +31,7 @@ import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
 import { guardManualWorkStreamDemotion, stopSandboxesForDemotedStream } from '../services/work-streams/admission'
 import { computeWorkStreamCapacity } from '../services/work-streams/capacity'
+import { computeDerivedStates } from '../services/work-streams/derived-state'
 import { answerAgentQuestion, createAgentQuestion, setQuestionBlocking } from '../services/agents/questions'
 import {
   reconcileQuestionAnswerDeliveriesOnce,
@@ -138,6 +139,8 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     const directChat = await agent.queueExecution({ message: 'An unrelated conversation.' })
     expect(directChat.flowContext).toBeNull()
     await directChat.start()
+    expect((await computeDerivedStates([first!, second!])).get(first!.id)?.derivedState).toBe('idle')
+    expect(await WorkStream.listForAgent(worker!.id)).toHaveLength(0)
     await db.transaction(async (tx) => {
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, first!.id)).for('update')
       expect(await guardManualWorkStreamDemotion(tx, stream!)).toBeNull()
@@ -206,6 +209,7 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     await deliverInboxMessagesToAgent(worker!.id)
     const active = await agent.getActiveExecution()
     expect(active?.flowContext).toMatchObject({ workStreamId: first!.id, attemptId: 1, stepId: 'execute' })
+    expect((await computeDerivedStates([first!, second!])).get(first!.id)?.derivedState).toBe('in_progress')
     const recorded = await db.select().from(inbox).where(inArray(inbox.id, receiptIds))
     expect(recorded.find((row) => row.id === receiptIds[0])?.deliveredAt).toBeInstanceOf(Date)
     expect(recorded.find((row) => row.id === receiptIds[1])?.deliveredAt).toBeNull()

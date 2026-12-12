@@ -208,7 +208,7 @@ export interface DemotionStopDeps {
  * reaper + keepalive gate collect anything missed).
  */
 export async function stopSandboxesForDemotedStream(
-  ws: Pick<WorkStream, 'id' | 'assigneeAgentId' | 'agentIds'>,
+  ws: Pick<WorkStream, 'id' | 'agentIds'>,
   deps: DemotionStopDeps = {}
 ): Promise<void> {
   const loadAgent = deps.loadAgent ?? (async (id: string) => (await import('../../entities/Agent')).Agent.find(id))
@@ -277,7 +277,7 @@ type InFlightExecution = {
   status: Extract<ExecutionStatus, 'running' | 'stopping'>
 }
 
-type DemotionBinding = Pick<WorkStreamRow, 'id' | 'title' | 'assigneeAgentId' | 'agentIds'>
+type DemotionBinding = Pick<WorkStreamRow, 'id' | 'title' | 'agentIds'>
 
 let demotionLockObserver: ((agentIds: string[]) => Promise<void>) | undefined
 let demotionLockStepObserver: ((phase: 'before' | 'after', agentId: string) => Promise<void>) | undefined
@@ -323,7 +323,7 @@ export async function guardManualWorkStreamDemotion(
   await demotionLockObserver?.(agentIds)
   if (agentIds.length === 0) return null
 
-  const assigneeRank = sql<number>`case when ${executions.agentId} = ${stream.assigneeAgentId}::uuid then 0 else 1 end`
+  const scopeRank = sql<number>`case when ${executions.flowContext}->>'workStreamId' = ${stream.id} then 0 else 1 end`
   const statusRank = sql<number>`case when ${executions.status} = 'running' then 0 else 1 end`
   const [execution] = await tx
     .select({ id: executions.id, agentId: executions.agentId, status: executions.status })
@@ -335,7 +335,7 @@ export async function guardManualWorkStreamDemotion(
         borrowedExecutionScope(stream.id, borrowed)
       )
     )
-    .orderBy(assigneeRank, statusRank, desc(executions.startedAt), desc(executions.id))
+    .orderBy(scopeRank, statusRank, desc(executions.startedAt), desc(executions.id))
     .limit(1)
   const inFlight = (execution as InFlightExecution | undefined) ?? null
   if (inFlight && !preemptRunning) {
