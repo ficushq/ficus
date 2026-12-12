@@ -19,6 +19,7 @@ import { WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER } from './work-stream-contract-f
 const suffix = crypto.randomUUID().replaceAll('-', '').slice(0, 18)
 const database = `schema_contract_${suffix}`
 const guardedRecoveryDatabase = `schema_guarded_recovery_${suffix}`
+const missingVectorDatabase = `schema_missing_vector_${suffix}`
 const recoveryLogin = `schema_recovery_login_${suffix}`
 const recoveryDatabase = `schema_recovery_${suffix}`
 const oldRole = `schema_old_${suffix}`
@@ -231,17 +232,22 @@ test('the contract rejects an online target and existing old sessions, then surv
     expect(rollback.stderr.toString()).toContain('not permitted to log in')
 
     const backupPasswordUrl = url(database, newRole, password)
-    await replacement.unsafe(`CREATE TABLE backup_contract_fixture (marker text);
-      INSERT INTO backup_contract_fixture VALUES ('guarded backup data')`)
+    await replacement.unsafe(`CREATE TABLE backup_contract_fixture (marker text, embedding vector(2));
+      INSERT INTO backup_contract_fixture VALUES ('guarded backup data', '[1,2]')`)
     await admin.unsafe(`CREATE DATABASE "${recoveryDatabase}" TEMPLATE template0`)
     await admin.unsafe(
       `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`
     )
     await admin.unsafe(`CREATE DATABASE "${guardedRecoveryDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
+    await admin.unsafe(`CREATE DATABASE "${missingVectorDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
+    const [missingVectorIdentity] = await admin<
+      { oid: string }[]
+    >`SELECT oid::text AS oid FROM pg_database WHERE datname = ${missingVectorDatabase}`
     // Provisioning, not Core's scoped migrator, installs provider extensions.
     const extensionSetup = createPostgresConnection(url(guardedRecoveryDatabase), { max: 1, onnotice: () => {} })
     try {
       await extensionSetup`CREATE EXTENSION vector`
+      await extensionSetup`COMMENT ON EXTENSION vector IS 'managed by the provider'`
     } finally {
       await extensionSetup.end({ timeout: 1 })
     }
@@ -257,6 +263,9 @@ test('the contract rejects an online target and existing old sessions, then surv
         FICUS_TEST_GUARDED_RESTORE_DATABASE: guardedRecoveryDatabase,
         FICUS_TEST_GUARDED_RESTORE_OID: recoveryIdentity!.oid,
         FICUS_TEST_GUARDED_RESTORE_OWNER: oldRole,
+        FICUS_TEST_GUARDED_MISSING_VECTOR_DSN: url(missingVectorDatabase, recoveryLogin, password),
+        FICUS_TEST_GUARDED_MISSING_VECTOR_DATABASE: missingVectorDatabase,
+        FICUS_TEST_GUARDED_MISSING_VECTOR_OID: missingVectorIdentity!.oid,
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -265,12 +274,24 @@ test('the contract rejects an online target and existing old sessions, then surv
     if (backups.exitCode !== 0)
       throw new Error(`The disposable backup round-trip failed.\n${backups.stderr.toString()}`)
     expect(backups.stdout.toString()).toContain('Verified guarded backup recovery in PostgreSQL.')
+    const recovered = createPostgresConnection(url(guardedRecoveryDatabase, recoveryLogin, password), { max: 1 })
+    try {
+      expect((await recovered`SELECT embedding::text FROM backup_contract_fixture`)[0]?.embedding).toBe('[1,2]')
+      expect(
+        (
+          await recovered`SELECT obj_description(oid, 'pg_extension') AS note FROM pg_extension WHERE extname = 'vector'`
+        )[0]?.note
+      ).toBe('managed by the provider')
+    } finally {
+      await recovered.end({ timeout: 1 })
+    }
   } finally {
     await old.end({ timeout: 1 })
     await replacement.end({ timeout: 1 })
     await setup.end({ timeout: 1 })
     await target.end({ timeout: 1 })
     await admin.unsafe(`DROP DATABASE IF EXISTS "${guardedRecoveryDatabase}" WITH (FORCE)`)
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${missingVectorDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${recoveryLogin}"`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${recoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)

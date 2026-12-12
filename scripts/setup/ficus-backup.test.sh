@@ -577,6 +577,15 @@ if [[ -n ${FICUS_TEST_BACKUP_SOURCE_DSN:-} && -n ${FICUS_TEST_BACKUP_RESTORE_DSN
             "${FICUS_TEST_GUARDED_RESTORE_DATABASE}" 1 "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0); then
             die 'a mismatched database OID was accepted'
           fi
+          if [[ -n ${FICUS_TEST_GUARDED_MISSING_VECTOR_DSN:-} ]]; then
+            if (restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_MISSING_VECTOR_DSN}" \
+              "${FICUS_TEST_GUARDED_MISSING_VECTOR_DATABASE}" "${FICUS_TEST_GUARDED_MISSING_VECTOR_OID}" "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0); then
+              die 'a database missing pgvector was accepted'
+            fi
+            expect_eq 'missing extension leaves the target unapplied' \
+              "$(psql -XAtqw --dbname="${FICUS_TEST_GUARDED_MISSING_VECTOR_DSN}" -c \
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public'")" 0
+          fi
           restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_RESTORE_DSN}" \
             "${FICUS_TEST_GUARDED_RESTORE_DATABASE}" "${FICUS_TEST_GUARDED_RESTORE_OID}" "${FICUS_TEST_GUARDED_RESTORE_OWNER}" 0
           if (restore_guarded_target "${out}/db.dump" "${FICUS_TEST_GUARDED_RESTORE_DSN}" \
