@@ -1,3 +1,4 @@
+import '../test-utils/require-test-db'
 import { describe, expect, test } from 'bun:test'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
@@ -153,7 +154,6 @@ describeSubprocess('migrate bundle build contract', () => {
       .split('&&')
       .map((part) => part.trim())
       .find((part) => part.includes('dist/migrate.js'))!
-    await import('../test-utils/require-test-db')
     const outDir = mkdtempSync(join(tmpdir(), 'migrate-bundle-guard-'))
     const databaseName = `migrate_bundle_guard_${crypto.randomUUID().replaceAll('-', '')}`
     const adminUrl = new URL(getConnectionString())
