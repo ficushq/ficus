@@ -2054,7 +2054,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     // A person's chat never joins a turn pickup holds for a parked stream: set it aside, unchanged,
     // and open the chat's own turn (services/work-streams/parked-crew.ts).
-    const { setAsideHeldExecution } = await import('../services/work-streams/parked-crew')
+    const { setAsideHeldExecution, hasScopedSetAsideSql } = await import('../services/work-streams/parked-crew')
     if (active && !(personChat && (await setAsideHeldExecution(tx, this.id, active)))) {
       throw new AgentAlreadyActiveError(this.id, active.id, active.status)
     }
@@ -2065,7 +2065,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     const safeExecutionMessage = message ?? null
     const status = maintenance.effective ? ('waiting-maintenance' as const) : ('queued' as const)
     const { executionFlowContext } = await import('../services/workflows/usage')
-    const flowContext = scoped ?? (await executionFlowContext(this.id, tx))
+    const chatOnly =
+      personChat &&
+      (
+        await tx.execute<{ isolated: boolean }>(sql`
+      SELECT ${hasScopedSetAsideSql(sql`${this.id}::uuid`)} AS isolated`)
+      )[0]?.isolated
+    const flowContext = chatOnly ? null : (scoped ?? (await executionFlowContext(this.id, tx)))
     const [executionRow] = await tx
       .insert(executions)
       .values({
@@ -2314,10 +2320,6 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       // identity in sameScopedInboxTurn, even on the same attempt.
       const acceptsScopedInbox = (turn: Pick<typeof executions.$inferSelect, 'flowContext'>) =>
         sameScopedInboxTurn(turn.flowContext, scoped)
-      if (active && (scoped || active.flowContext?.borrowedLegacyAssignment) && !acceptsScopedInbox(active)) {
-        if (scoped?.borrowedLegacyAssignment) throw new BorrowedInboxAgentBusyError(this.id, active.id, active.status)
-        throw new AgentAlreadyActiveError(this.id, active.id, active.status)
-      }
 
       if (clientId && requestHash) {
         const [insertedReceipt] = await tx
@@ -2372,8 +2374,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         }
       }
 
-      // A person's chat never joins a turn pickup holds for a parked stream: that turn is set aside,
-      // unchanged, and the chat opens a turn of its own below. Answered replays returned above.
+      // Keep a person's chat separate from parked work or a held scoped turn.
+      // Answered replays returned above without putting any work aside.
       const heldSetAside = personChat && active ? await setAsideHeldExecution(tx, this.id, active) : false
       // Anything that is not a person's chat goes with a turn set aside for one, whether the chat turn
       // is still running or the set-aside turn waits for a person's pending message to be answered: it
@@ -2392,6 +2394,16 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
             .orderBy(asc(executions.startedAt), asc(executions.id))
             .limit(1)
 
+      if (
+        active &&
+        !heldSetAside &&
+        !setAside &&
+        (scoped || active.flowContext?.borrowedLegacyAssignment) &&
+        !acceptsScopedInbox(active)
+      ) {
+        if (scoped?.borrowedLegacyAssignment) throw new BorrowedInboxAgentBusyError(this.id, active.id, active.status)
+        throw new AgentAlreadyActiveError(this.id, active.id, active.status)
+      }
       if (setAside && scoped && !acceptsScopedInbox(setAside))
         throw new AgentAlreadyActiveError(this.id, setAside.id, setAside.status)
 

@@ -11,26 +11,15 @@ import { getSettingsStore } from '../settings'
 import { MAX_CONCURRENT_AGENTS_SETTING_KEY, resolveMaxConcurrentAgents } from './max-concurrent'
 import { maintenanceStore } from '../maintenance'
 import { executionLifecycleRegistry } from './lifecycle-registry'
-import {
-  agents,
-  db,
-  executionAdmissionReservations,
-  executions,
-  instanceMaintenanceState,
-  messages,
-  workStreams,
-  type WorkStreamExecutionContext,
-} from '../../db'
+import { agents, db, executionAdmissionReservations, executions, instanceMaintenanceState, workStreams } from '../../db'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { admissionProcessIncarnation } from '../maintenance/process-liveness'
 import { replaceAdmissionReservationForPickup } from '../maintenance/admission-reservation'
 import { acquireAgentQueueLock, loadCurrentAdmission } from './agent-admission'
 import { settleExecutionForRemovedAgent } from './orphan-settlement'
 import { ACTIVE_EXECUTION_STATUSES } from './status'
-import { currentRoutingFor } from '../workflows/current-routing-store'
-import { workStreamTargetForExecution } from '../workflows/current-routing'
 import { sameScopedInboxTurn } from '../work-streams/wait-scope'
-import { listActiveSlotWaits } from '../slots/active-waits'
+import { retireScopedWakeMessages, scopedWakeContext, scopedWakeGate } from '../work-streams/scoped-wake'
 
 const log = createLogger('pickup')
 
@@ -164,13 +153,6 @@ export async function attemptPickup(execution: Execution): Promise<PickupResult>
   return pickupInflight.run(execution.id, () => doAttemptPickup(execution))
 }
 
-function automaticScope(execution: { flowContext: WorkStreamExecutionContext | null; startedByPersonChat: boolean }) {
-  const context = execution.flowContext
-  return !execution.startedByPersonChat && (context?.scopedAutomaticWake || context?.borrowedLegacyAssignment)
-    ? context
-    : null
-}
-
 /** Serialize pickup with workflow transitions, waits, and the agent queue. */
 async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
   const read = async () =>
@@ -186,7 +168,7 @@ async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
     )[0]
   const before = await read()
   if (before?.status !== 'queued') return { kind: 'changed' } as const
-  const context = automaticScope(before)
+  const context = scopedWakeContext(before)
   if (context)
     await tx
       .select({ id: workStreams.id })
@@ -196,33 +178,18 @@ async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
   await acquireAgentQueueLock(tx, execution.agentId)
   const current = await read()
   if (current?.status !== 'queued') return { kind: 'changed' } as const
-  const captured = automaticScope(current)
+  const captured = scopedWakeContext(current)
   if (!context && !captured) return { kind: 'ordinary', context: current.flowContext } as const
-  if (!captured || !sameScopedInboxTurn(context, captured)) return { kind: 'changed' } as const
-  const target = workStreamTargetForExecution(
-    await currentRoutingFor(captured.workStreamId, tx),
-    captured.workStreamId,
-    execution.agentId,
-    captured
-  )
-  if (!target) return { kind: 'obsolete' } as const
-  if (captured.recoveryWakeInboxIds?.length) {
-    const { recoveryContinuationIsCurrent } = await import('../recovery/store')
-    for (const id of captured.recoveryWakeInboxIds)
-      if (!(await recoveryContinuationIsCurrent(tx, id, execution.agentId, { authorityOnly: true })))
-        return { kind: 'obsolete' } as const
-  }
-  if (target.state === 'paused') return { kind: 'paused' } as const
-  const kind =
-    target.state === 'actionable' && !(await listActiveSlotWaits(tx, [execution.agentId])).length ? 'ready' : 'held'
-  return { kind, context: captured } as const
+  if (!captured || !sameScopedInboxTurn(context, captured) || context?.scopedControlWake !== captured.scopedControlWake)
+    return { kind: 'changed' } as const
+  return { kind: await scopedWakeGate(tx, execution.agentId, captured), context: captured } as const
 }
 
 async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (execution.status !== 'queued') return 'not-queued'
   if (pickupStopped) return 'worker-stopping'
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
-  const automatic = automaticScope(execution)
+  const automatic = scopedWakeContext(execution)
   if (automatic) {
     // Preserve the explicit refusal even when pause has already stopped the
     // queued row. Another stream's pause must not affect this captured scope.
@@ -483,7 +450,8 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
           if (!maintenance) throw new Error('Instance maintenance singleton is not initialized')
           if (!claimedExecution.runnerClaimToken) throw new Error('Started execution is missing its runner claim token')
           // The hold check passed under the same locks: a parked crew agent's turn that starts is a person's.
-          if (!automaticScope(claimedExecution)) await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
+          if (!scopedWakeContext(claimedExecution))
+            await markPersonChatTurnIfParked(tx, execution.id, execution.agentId)
           await pickupExecutionLockedHook?.(tx, execution)
           await replaceAdmissionReservationForPickup(tx, {
             executionId: execution.id,
@@ -519,25 +487,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
         { kind: 'stopped' },
         {
           queuedStopGuard: async (tx) => (await lockScopedPickup(tx, execution)).kind === 'obsolete',
-          afterExecutionLocked: async (tx, row) => {
-            await tx
-              .update(messages)
-              .set({ pending: false })
-              .where(
-                and(
-                  eq(messages.agentId, row.agentId),
-                  eq(messages.pending, true),
-                  eq(messages.role, 'human'),
-                  sql`${messages.metadata}->>'executionId' = ${row.id}`,
-                  sql`EXISTS (SELECT 1 FROM inbox i WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(i.id)
-              AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = ${row.agentId}
-              AND i.metadata->>'workStreamId' = ${row.flowContext?.workStreamId ?? null}
-              AND (i.metadata->>'source' IN ('work-stream-continuation','work-stream-stack','workflow-legacy-assignment','workflow-legacy-resume','workflow')
-                OR ${JSON.stringify(row.flowContext?.recoveryWakeInboxIds ?? [])}::jsonb @> jsonb_build_array(i.id)
-                OR i.metadata->>'event' = 'assigned'))`
-                )
-              )
-          },
+          afterExecutionLocked: retireScopedWakeMessages,
         }
       )
       return stopped ? 'not-queued' : 'lost-race'

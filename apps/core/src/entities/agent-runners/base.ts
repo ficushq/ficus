@@ -1594,8 +1594,8 @@ export abstract class AgentRunner {
     // A person's turn on a parked stream runs only what a person sent (services/agent/pending-delivery.ts):
     // when it claimed nothing (the person cleared their message meanwhile), its own automatic text waits
     // for admission in its fenced row instead of running here outside the cap.
-    const { executionIsPersonTurnOnParkedStream } = await import('../../services/work-streams/parked-crew')
-    if (await executionIsPersonTurnOnParkedStream(this.execution.id, this.agent.id)) return 'Continue.'
+    const { executionIsIsolatedPersonTurn } = await import('../../services/work-streams/parked-crew')
+    if (await executionIsIsolatedPersonTurn(this.execution.id, this.agent.id)) return 'Continue.'
     const entryIds = await this.agent.sessionDeliveredExecutionPromptEntryIds(this.execution.id)
     const sessionManager = this.session.pi.sessionManager
     return entryIds.some((entryId) => sessionManager.getEntry(entryId) !== undefined) ? 'Continue.' : original

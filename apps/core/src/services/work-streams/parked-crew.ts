@@ -12,6 +12,7 @@ import { eventEmitter } from '../../lib/infra/event-emitter'
 import { acquireAgentQueueLock, releaseExactAdmission, restoreQueueOwnedAdmission } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assistant-mail-mark'
+import { retireScopedWakeMessages, scopedWakeContext, scopedWakeGate } from './scoped-wake'
 
 /**
  * Nothing automatic runs the agent of a parked work stream (docs/wiki/workflows.md, "Pause, park,
@@ -81,6 +82,19 @@ export function boundToParkedFlowSql(agentId: SQL): SQL {
       AND parked_run.state->>'status' IS DISTINCT FROM 'paused'
       AND parked_run.attempt_agents <> '{}'::jsonb
   )`
+}
+
+/** Also isolate a person answering separately from a held, exact obligation on an active stream. */
+export function hasScopedSetAsideSql(agentId: SQL): SQL {
+  return sql`EXISTS (SELECT 1 FROM executions isolated
+    WHERE isolated.agent_id = ${agentId} AND isolated.status = 'set-aside'
+      AND (isolated.flow_context->>'scopedAutomaticWake' = 'true'
+        OR isolated.flow_context->>'borrowedLegacyAssignment' = 'true'
+        OR isolated.flow_context->>'scopedControlWake' = 'true'))`
+}
+
+export function personTurnIsolationSql(agentId: SQL): SQL {
+  return sql`(${boundToParkedFlowSql(agentId)} OR ${hasScopedSetAsideSql(agentId)})`
 }
 
 /** The parked started flow this agent is bound to, or null. Pass the transaction to read under its locks. */
@@ -207,8 +221,9 @@ export async function markPersonChatTurnIfParked(tx: DbTx, executionId: string, 
  * must not join it either. Message edit uses the same condition, so it never refuses as busy for a
  * turn its own edit would set aside.
  */
-export function setAsideCandidateSql(): SQL {
-  return sql`(${executions.status} IN ('queued', 'waiting-maintenance') AND NOT ${executions.startedByPersonChat} AND ${boundToParkedFlowSql(sql`${executions.agentId}`)})`
+export function setAsideCandidateSql(scopedHeld = false): SQL {
+  return sql`(${executions.status} IN ('queued', 'waiting-maintenance') AND NOT ${executions.startedByPersonChat}
+    AND (${scopedHeld} OR ${boundToParkedFlowSql(sql`${executions.agentId}`)}))`
 }
 
 /**
@@ -219,10 +234,25 @@ export function setAsideCandidateSql(): SQL {
  * the agent queue lock (pickup and demotion take it too). Returns false when it is not such a turn.
  */
 export async function setAsideHeldExecution(tx: DbTx, agentId: string, active: { id: string }): Promise<boolean> {
+  const [turn] = await tx
+    .select({ flowContext: executions.flowContext, startedByPersonChat: executions.startedByPersonChat })
+    .from(executions)
+    .where(
+      and(
+        eq(executions.id, active.id),
+        eq(executions.agentId, agentId),
+        inArray(executions.status, ['queued', 'waiting-maintenance'])
+      )
+    )
+  if (!turn) return false
+  const scope = scopedWakeContext(turn)
+  // The acceptance path already owns the captured stream lock for a person
+  // send. This transition only sets work aside; final pickup still grants start.
+  const scopedHeld = !!scope && (await scopedWakeGate(tx, agentId, scope)) !== 'ready'
   const [aside] = await tx
     .update(executions)
     .set({ status: 'set-aside', maintenanceGeneration: null, maintenanceQueuedAt: null })
-    .where(and(eq(executions.id, active.id), eq(executions.agentId, agentId), setAsideCandidateSql()))
+    .where(and(eq(executions.id, active.id), eq(executions.agentId, agentId), setAsideCandidateSql(scopedHeld)))
     .returning({ id: executions.id })
   if (!aside) return false
   // The held turn should own the agent's one current reservation. If stale state says otherwise, the
@@ -249,7 +279,7 @@ async function revokeStaleAdmissions(tx: DbTx, agentId: string, keep?: string): 
 export interface SetAsideSettlement {
   /** Put back in the queue: emit `execution.queued` after commit. */
   restored: string | null
-  /** Stopped because its stream was paused, canceled or finished: emit `execution.stopped` after commit. */
+  /** Stopped because its obligation became obsolete or its stream paused. */
   stopped: string | null
 }
 
@@ -259,7 +289,7 @@ export interface SetAsideSettlement {
  *
  * - If the agent's stream was paused, canceled or finished meanwhile, the turn is stopped, as those
  *   paths stop a held turn that is queued.
- * - While the stream is parked and a person's message is waiting for a turn of its own (by pickup's
+ * - While isolated from held work and a person's message is waiting for a turn of its own (by pickup's
  *   own rule, {@link personChatTurnSql}: a new turn's opening claim would take it, such as a follow-up
  *   the chat turn did not take in or interrupts Send now released), the turn stays aside. Put back, it
  *   would either take that message in and keep it until admission, or be started by pickup as the
@@ -269,7 +299,7 @@ export interface SetAsideSettlement {
  *   own steer rows is answered first; a follow-up behind other automatic steer rows is not a person's
  *   turn, so it does not keep the held turn aside.
  * - Otherwise it goes back to the queue with its admission reservation. Pickup holds it again while
- *   the stream is parked, or starts it if the stream was admitted meanwhile.
+ *   its exact obligation still waits, or starts it if its gates have cleared.
  */
 export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promise<SetAsideSettlement> {
   const none = { restored: null, stopped: null }
@@ -280,32 +310,48 @@ export async function restoreSetAsideExecution(tx: DbTx, agentId: string): Promi
     .limit(1)
   if (active) return none
   const [aside] = await tx
-    .select({ id: executions.id })
+    .select({
+      id: executions.id,
+      agentId: executions.agentId,
+      flowContext: executions.flowContext,
+      startedByPersonChat: executions.startedByPersonChat,
+    })
     .from(executions)
     .where(and(eq(executions.agentId, agentId), eq(executions.status, 'set-aside')))
     .orderBy(executions.startedAt, executions.id)
     .limit(1)
     .for('update')
   if (!aside) return none
-  const [state] = await tx.execute<{ open: boolean }>(sql`
+  const scope = scopedWakeContext(aside)
+  const gate = scope ? await scopedWakeGate(tx, agentId, scope) : null
+  const open = scope
+    ? gate !== 'paused' && gate !== 'obsolete'
+    : (
+        await tx.execute<{ open: boolean }>(sql`
     SELECT EXISTS (
       SELECT 1 FROM workflow_bindings AS binding
       JOIN work_streams AS stream ON stream.id = binding.work_stream_id
       WHERE binding.agent_id = ${agentId} AND stream.status IN ('queued', 'active') AND stream.pause IS NULL
     ) AS open`)
-  if (!state?.open) {
+      )[0]?.open
+  if (!open) {
     const [stopped] = await tx
       .update(executions)
-      .set({ status: 'stopped', endedAt: sql`clock_timestamp()` })
+      .set({
+        status: 'stopped',
+        endedAt: sql`clock_timestamp()`,
+        executionVersion: sql`${executions.executionVersion} + 1`,
+      })
       .where(and(eq(executions.id, aside.id), eq(executions.status, 'set-aside')))
       .returning({ id: executions.id })
+    if (stopped && scope) await retireScopedWakeMessages(tx, aside)
     return { restored: null, stopped: stopped?.id ?? null }
   }
   // While still aside, would a new turn of the agent be a person's by pickup's own rule (its opening
   // claim would take a person's pending message)? Then the person's own turn answers it first: put
   // back now, the held turn would take that message in and keep it until admission.
   const [waiting] = await tx.execute<{ for_person: boolean }>(sql`
-    SELECT (${boundToParkedFlowSql(sql`${agentId}::uuid`)} AND ${personChatTurnSql({
+    SELECT ((${gate === 'held'} OR ${boundToParkedFlowSql(sql`${agentId}::uuid`)}) AND ${personChatTurnSql({
       id: sql`NULL::uuid`,
       startedByPersonChat: sql`false`,
       agentId: sql`${agentId}::uuid`,
@@ -358,7 +404,8 @@ export async function restoreStrandedSetAsideExecutions(
         )
         ${
           options.workStreamId
-            ? sql`AND aside.agent_id IN (SELECT agent_id FROM workflow_bindings WHERE work_stream_id = ${options.workStreamId})`
+            ? sql`AND (aside.flow_context->>'workStreamId' = ${options.workStreamId}
+              OR (aside.flow_context IS NULL AND aside.agent_id IN (SELECT agent_id FROM workflow_bindings WHERE work_stream_id = ${options.workStreamId})))`
             : sql``
         }
         ${
@@ -390,17 +437,17 @@ export async function restoreStrandedSetAsideExecutions(
   return restored
 }
 
-/** Whether this execution is marked as a person's turn and its agent is bound to a parked started flow. */
-export async function executionIsPersonTurnOnParkedStream(executionId: string, agentId: string): Promise<boolean> {
+/** Whether this marked chat turn should only claim personal messages. */
+export async function executionIsIsolatedPersonTurn(executionId: string, agentId: string): Promise<boolean> {
   if (!z.uuid().safeParse(executionId).success || !z.uuid().safeParse(agentId).success) return false
   try {
     const [row] = await db.execute<{ yes: boolean }>(sql`
-      SELECT (execution.started_by_person_chat AND ${boundToParkedFlowSql(sql`${agentId}::uuid`)}) AS yes
+      SELECT (execution.started_by_person_chat AND ${personTurnIsolationSql(sql`${agentId}::uuid`)}) AS yes
       FROM executions AS execution WHERE execution.id = ${executionId}::uuid`)
     return row?.yes === true
   } catch (error) {
     // Unknown: keep the runner's usual prompt rather than fail the turn.
-    log.warn(`Could not read whether execution ${executionId} is a person's turn on a parked stream`, error)
+    log.warn(`Could not read whether execution ${executionId} is an isolated personal turn`, error)
     return false
   }
 }

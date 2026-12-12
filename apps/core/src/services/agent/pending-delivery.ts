@@ -6,7 +6,7 @@
 import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import { db, messages, chatSendReceipts } from '../../db'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
-import { boundToParkedFlowSql } from '../work-streams/parked-crew'
+import { personTurnIsolationSql } from '../work-streams/parked-crew'
 import { jsonbObjectRecovered } from '../../db/jsonb'
 import { Message, MessageMetadata } from '@ficus/shared'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -26,12 +26,12 @@ type DbExecutor = typeof db | DbTransaction
 export const PENDING_CLAIM_LOCK_NAMESPACE = 421_101
 
 /**
- * Which pending rows the agent's turn may take in. Two fences for a parked work stream
+ * Which pending rows the agent's turn may take in. Two fences for parked or scoped held work
  * (services/work-streams/parked-crew.ts), both on server-owned data:
  *
  * - A row bound to a set-aside execution waits for that turn: a person's chat with a parked agent runs
  *   its own turn while the held one is set aside, and no other turn takes what the held one carries.
- * - A person's chat turn on a parked stream takes in only what a person sent in a direct chat
+ * - An isolated person's chat turn takes in only what a person sent in a direct chat
  *   (`messages.from_person_chat`). Anything else pending, wherever it is bound (a held turn that was
  *   superseded or stopped, an agent's steer into the chat turn), waits for a turn that is not a
  *   person's, which pickup holds until admission.
@@ -48,7 +48,7 @@ const notHeldFromPersonChatTurn = sql`(${messages.fromPersonChat} OR NOT EXISTS 
   WHERE chat_turn.agent_id = ${messages.agentId}
     AND chat_turn.started_by_person_chat
     AND chat_turn.status IN ('queued', 'waiting-maintenance', 'waiting-sandbox', 'running', 'stopping')
-) OR NOT ${boundToParkedFlowSql(sql`${messages.agentId}`)})`
+) OR NOT ${personTurnIsolationSql(sql`${messages.agentId}`)})`
 
 /** The rows the agent's current turn may take in; see {@link notBoundToSetAsideTurn}. */
 export const claimableByCurrentTurn = sql`(${notBoundToSetAsideTurn} AND ${notHeldFromPersonChatTurn})`

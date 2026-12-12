@@ -26,6 +26,7 @@ import {
   workflowBindings,
   workStreamWaits,
   recoveryEpisodes,
+  recoveryDecisions,
   workStreamWorktrees,
   worktreeCleanupJobs,
 } from '../../db/schema'
@@ -832,6 +833,263 @@ describeSubprocess('attemptPickup result matrix', () => {
     const [wait] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, stream.id))
     expect(wait).toMatchObject({ actor: 'owner' })
   })
+
+  test.each(['retry', 'decision', 'standalone', 'settled-unbound'])(
+    'accepted old recovery is held only when its stream authority is unproven (%s)',
+    async (kind) => {
+      const { ensureLegacyWorkStreamFixtureSchema } = await import('../../test-utils/legacy-work-stream-schema')
+      const { initialRecoveryState } = await import('../recovery/policy')
+      const { createQueuedAdmission } = await import('./agent-admission')
+      await ensureLegacyWorkStreamFixtureSchema()
+      const agent = await createSquadAgent('zai:glm-5')
+      const [stream] =
+        kind === 'standalone'
+          ? []
+          : await db
+              .insert(workStreams)
+              .values({
+                squadId: agent.squadId!,
+                title: 'Unbound recovery fixture',
+                status: 'active',
+              })
+              .returning()
+      if (stream) await db.execute(sql`UPDATE work_streams SET assignee_agent_id = ${agent.id} WHERE id = ${stream.id}`)
+      const [origin] = await db
+        .insert(executions)
+        .values({ agentId: agent.id, status: 'failed', endedAt: new Date() })
+        .returning()
+      createdExecutionIds.push(origin!.id)
+      const [episode] = await db
+        .insert(recoveryEpisodes)
+        .values({
+          agentId: agent.id,
+          workStreamId: stream?.id,
+          executionId: origin!.id,
+          flowAttemptId: null,
+          operationKey: 'execution:run',
+          version: 2,
+          state: {
+            ...initialRecoveryState('Keep the recovery budget'),
+            ...(kind === 'settled-unbound' ? { state: 'resolved' as const } : {}),
+            failures: 1,
+            cycleFailures: 1,
+          },
+        })
+        .returning()
+      if (kind === 'decision')
+        await db.insert(recoveryDecisions).values({ recoveryId: episode!.id, version: 1, action: 'continue' })
+      const [receipt] = await db
+        .insert(inbox)
+        .values({
+          recipientId: agent.id,
+          recipientType: 'agent',
+          senderType: 'system',
+          content: 'Accepted bounded recovery',
+          deliveredAt: new Date(),
+          metadata: {
+            source: kind === 'decision' ? 'recovery-decision' : 'recovery-retry',
+            recoveryId: episode!.id,
+            workStreamId: stream?.id ?? null,
+            attemptId: null,
+            ...(kind === 'decision' ? { decisionVersion: 2 } : { retryVersion: 2 }),
+          },
+          idempotencyKey: `${kind === 'decision' ? 'recovery-continued' : 'recovery-startup'}:${episode!.id}:2`,
+        })
+        .returning()
+      const [row] = await db
+        .insert(executions)
+        .values({ agentId: agent.id, status: 'queued', message: receipt!.content })
+        .returning()
+      createdExecutionIds.push(row!.id)
+      const [opening] = await db
+        .insert(messages)
+        .values({
+          agentId: agent.id,
+          role: 'human',
+          pending: true,
+          content: receipt!.content,
+          metadata: { source: 'inbox', executionId: row!.id, inboxMessageIds: [receipt!.id] },
+        })
+        .returning()
+      await db.transaction((tx) =>
+        createQueuedAdmission(tx, { agentId: agent.id, executionId: row!.id, state: 'queued' })
+      )
+      await applyAssignmentContract()
+      const [record] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, episode!.id))
+      const execution = await Execution.mustFind(row!.id)
+      expect(execution.flowContext).toBeNull()
+      expect(record?.state).toMatchObject({ failures: 1, cycleFailures: 1 })
+      const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+      try {
+        if (stream) {
+          if (kind === 'settled-unbound') {
+            expect(record).toMatchObject({ version: 2, state: { state: 'resolved' } })
+            const [diagnostic] = await db
+              .select()
+              .from(workStreamWaits)
+              .where(
+                and(
+                  eq(workStreamWaits.workStreamId, stream.id),
+                  sql`${workStreamWaits.message} LIKE 'The accepted workflow inbox batch%'`
+                )
+              )
+            expect(diagnostic?.actor).toBe('owner')
+          } else {
+            expect(record).toMatchObject({ version: 3, state: { state: 'waiting-owner', legacyImportUnbound: true } })
+            expect(record?.waitId).toBeTruthy()
+          }
+          expect((await db.select().from(messages).where(eq(messages.id, opening!.id)))[0]).toMatchObject({
+            pending: false,
+            content: receipt!.content,
+          })
+          expect(await attemptPickup(execution)).toBe('not-queued')
+          expect(execution).toMatchObject({ status: 'stopped', message: null })
+          expect(run).not.toHaveBeenCalled()
+        } else {
+          expect(record).toMatchObject({ version: 2, state: { state: 'recovering' }, waitId: null })
+          expect(await attemptPickup(execution)).toBe('started')
+        }
+      } finally {
+        run.mockRestore()
+      }
+    }
+  )
+
+  test.each(['current', 'replaced', 'precontract-current', 'precontract-replaced'])(
+    'wait-clear notice rechecks identity without delaying current control (%s)',
+    async (kind) => {
+      const { WorkStream } = await import('../../entities/WorkStream')
+      const { stream, agent, execution: old, state } = await scopedWakeFixture(false, 'workflow')
+      await old.stop()
+      await (
+        await WorkStream.mustFind(stream.id)
+      ).block({ message: 'A separate input is still needed', flowAttemptId: 1 })
+      const [receipt] = await db
+        .insert(inbox)
+        .values({
+          recipientId: agent.id,
+          recipientType: 'agent',
+          senderType: 'system',
+          content: 'The earlier input was resolved',
+          metadata: { source: 'workflow-wait-resolution', workStreamId: stream.id, attemptId: 1 },
+        })
+        .returning()
+      const execution = await agent.queueExecution({
+        message: receipt!.content,
+        metadata: { source: 'inbox', inboxMessageIds: [receipt!.id] },
+      })
+      createdExecutionIds.push(execution.id)
+      if (kind.startsWith('precontract-')) await convertPrecontractWake(execution)
+      if (kind.endsWith('replaced')) {
+        const first = state.attempts[0]!
+        state.attempts = [
+          { ...first, status: 'canceled' },
+          { ...first, id: 2 },
+        ]
+        await db
+          .update(workStreamFlowRuns)
+          .set({ state, attemptAgents: { '1': agent.id, '2': agent.id } })
+          .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+      }
+      const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+      try {
+        if (kind.endsWith('replaced')) {
+          expect(await attemptPickup(execution)).toBe('not-queued')
+          expect(execution.status).toBe('stopped')
+          const [obsolete] = await db
+            .select()
+            .from(messages)
+            .where(and(eq(messages.activityExecutionId, execution.id), eq(messages.role, 'human')))
+          expect(obsolete?.pending).toBe(false)
+          expect(run).not.toHaveBeenCalled()
+        } else expect(await attemptPickup(execution)).toBe('started')
+      } finally {
+        run.mockRestore()
+      }
+    }
+  )
+
+  test.each(['bound', 'borrowed', 'borrowed-replaced'])(
+    'a person can chat independently while an exact assignment is set aside (%s)',
+    async (kind) => {
+      const borrowed = kind.startsWith('borrowed')
+      const { WorkStream } = await import('../../entities/WorkStream')
+      const { closeOpenWaits } = await import('../work-streams/waits')
+      const { claimInitialPendingMessagesForSessionDelivery } = await import('../agent/pending-delivery')
+      const { stream, agent, execution, state } = await scopedWakeFixture(
+        borrowed,
+        borrowed ? 'workflow-legacy-assignment' : 'workflow'
+      )
+      const context = execution.flowContext
+      const wait = await (
+        await WorkStream.mustFind(stream.id)
+      ).block({ message: 'Hold the assignment only', flowAttemptId: 1 })
+      const run = spyOn(Execution.prototype, 'run').mockResolvedValue(undefined)
+      try {
+        expect(await attemptPickup(execution)).toBe('work-stream-parked')
+        expect(
+          (
+            await agent.sendMessage('What is your status?', {
+              personChat: true,
+              metadata: { source: 'user_chat' },
+              deliveryMode: 'steer',
+            })
+          ).success
+        ).toBe(true)
+        const personal = await agent.getActiveExecution()
+        if (personal && personal.id !== execution.id) createdExecutionIds.push(personal.id)
+        expect(personal).toMatchObject({ status: 'queued', startedByPersonChat: true, flowContext: null })
+        expect(personal!.id).not.toBe(execution.id)
+        expect((await Execution.mustFind(execution.id)).status).toBe('set-aside')
+        const [mail] = await db
+          .insert(messages)
+          .values({ agentId: agent.id, role: 'human', content: 'An unrelated automatic prompt', pending: true })
+          .returning()
+        expect(await attemptPickup(personal!)).toBe('started')
+        const claimed = await claimInitialPendingMessagesForSessionDelivery(agent.id)
+        expect(claimed.map(({ content }) => content)).toEqual(['What is your status?'])
+        await db
+          .update(messages)
+          .set({ pending: false })
+          .where(inArray(messages.id, [...claimed.map(({ id }) => id), mail!.id]))
+        if (kind.endsWith('replaced')) {
+          const first = state.attempts[0]!
+          state.attempts = [
+            { ...first, status: 'canceled' },
+            { ...first, id: 2, legacyAssignment: undefined },
+          ]
+          await db
+            .update(workStreamFlowRuns)
+            .set({ state, attemptAgents: { '1': agent.id, '2': agent.id } })
+            .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+        }
+        await personal!.complete()
+        await execution.reload()
+        if (kind.endsWith('replaced')) {
+          expect(await attemptPickup(execution)).toBe('not-queued')
+          expect(execution.status).toBe('stopped')
+          const [heldMessage] = await db
+            .select()
+            .from(messages)
+            .where(
+              and(
+                eq(messages.agentId, agent.id),
+                eq(messages.role, 'human'),
+                eq(messages.activityExecutionId, execution.id)
+              )
+            )
+          expect(heldMessage?.pending).toBe(false)
+          return
+        }
+        expect(execution).toMatchObject({ status: 'queued', flowContext: context })
+        expect(await attemptPickup(execution)).toBe('work-stream-parked')
+        await closeOpenWaits(db, { waitId: wait.id }, 'cleared')
+        expect(await attemptPickup(execution)).toBe('started')
+      } finally {
+        run.mockRestore()
+      }
+    }
+  )
 
   test.each(['automatic', 'personal', 'partial', 'inseparable'])(
     'a disputed pre-flow batch retains receipt history without running its assignment (%s)',

@@ -11,7 +11,8 @@ import {
 } from '../../db/schema'
 import type { DbHandle } from '../work-streams/waits'
 import { currentRoutingFor } from './current-routing-store'
-import { runnableWorkStreamTargets } from './current-routing'
+import { workStreamTargetForExecution } from './current-routing'
+import { scopedWakeAllowsState } from '../work-streams/scoped-wake'
 import { legacyAssignmentOwnerWaitRef } from '../../db/legacy-work-stream-assignment'
 
 export interface LegacyAssignmentInboxFact {
@@ -26,11 +27,16 @@ function isScopedRecoveryWake(row: LegacyAssignmentInboxFact): boolean {
   return row.metadata?.source === 'workflow-wait-resolution' && typeof row.metadata.recoveryId === 'string'
 }
 
+function isScopedWaitControl(row: LegacyAssignmentInboxFact): boolean {
+  return row.metadata?.source === 'workflow-wait-resolution' && !row.metadata.recoveryId
+}
+
 export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): string | null {
   const meta = row.metadata
   const possible =
     meta?.event === 'assigned' ||
     isScopedRecoveryWake(row) ||
+    isScopedWaitControl(row) ||
     ['workflow-legacy-assignment', 'workflow-legacy-resume', 'work-stream-continuation', 'work-stream-stack'].includes(
       String(meta?.source)
     )
@@ -72,9 +78,11 @@ export async function legacyAssignmentInboxScope(
   }
   if (!run?.activated) return { kind: (await wasQuarantined()) ? 'held' : 'ordinary' }
   const recovery = isScopedRecoveryWake(row)
+  const control = isScopedWaitControl(row)
   const stack = row.metadata?.source === 'work-stream-stack'
   const scopedWake =
     recovery ||
+    control ||
     stack ||
     row.metadata?.source === 'work-stream-continuation' ||
     row.metadata?.source === 'workflow-legacy-resume'
@@ -89,7 +97,8 @@ export async function legacyAssignmentInboxScope(
     return (run.state.attempts.some((attempt) => attempt.legacyAssignment) || (await wasQuarantined())) &&
       row.metadata?.source !== 'work-stream-continuation' &&
       !stack &&
-      !recovery
+      !recovery &&
+      !control
       ? { kind: 'held' }
       : { kind: 'ordinary' }
   }
@@ -100,24 +109,30 @@ export async function legacyAssignmentInboxScope(
     if (!(await recoveryContinuationIsCurrent(store, row.id, agentId))) return { kind: 'held' }
   }
   const routing = await currentRoutingFor(workStreamId, store)
-  const deliveryVersion = row.metadata?.deliveryVersion
-  const target = runnableWorkStreamTargets(routing).find(
-    (candidate) =>
-      candidate.attemptId === marker.id &&
-      candidate.agentId === agentId &&
-      (!stack || candidate.stepId === row.metadata?.stepId) &&
-      (candidate.kind === 'delivery' ? candidate.version === deliveryVersion : deliveryVersion === undefined)
-  )
-  if (!target) return { kind: 'held' }
+  const version = typeof row.metadata?.deliveryVersion === 'number' ? row.metadata.deliveryVersion : undefined
+  if (control && row.metadata?.delivery && version === undefined) return { kind: 'held' }
+  const attempt =
+    version === undefined
+      ? routing?.attempts.find((item) => item.attemptId === marker.id)
+      : routing?.delivery?.attemptId === marker.id
+        ? routing.delivery
+        : undefined
+  if (!attempt || (stack && attempt.stepId !== row.metadata?.stepId)) return { kind: 'held' }
+  const context = {
+    workStreamId,
+    attemptId: marker.id,
+    stepId: attempt.stepId,
+    ...(version === undefined ? {} : { deliveryVersion: version }),
+  }
+  const target = workStreamTargetForExecution(routing, workStreamId, agentId, context)
+  if (!target || !scopedWakeAllowsState(target.state, control ? true : undefined)) return { kind: 'held' }
   return {
     kind: 'borrowed',
     context: {
-      workStreamId,
-      attemptId: target.attemptId,
-      stepId: target.stepId,
+      ...context,
       borrowedLegacyAssignment: true,
       ...(recovery ? { recoveryWakeInboxIds: [row.id] } : {}),
-      ...(target.kind === 'delivery' ? { deliveryVersion: target.version } : {}),
+      ...(control ? { scopedControlWake: true } : {}),
     },
   }
 }
