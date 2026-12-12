@@ -206,14 +206,11 @@ async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
     captured
   )
   if (!target) return { kind: 'obsolete' } as const
-  if (captured.recoveryWakeInboxId) {
+  if (captured.recoveryWakeInboxIds?.length) {
     const { recoveryContinuationIsCurrent } = await import('../recovery/store')
-    if (
-      !(await recoveryContinuationIsCurrent(tx, captured.recoveryWakeInboxId, execution.agentId, {
-        authorityOnly: true,
-      }))
-    )
-      return { kind: 'obsolete' } as const
+    for (const id of captured.recoveryWakeInboxIds)
+      if (!(await recoveryContinuationIsCurrent(tx, id, execution.agentId, { authorityOnly: true })))
+        return { kind: 'obsolete' } as const
   }
   if (target.state === 'paused') return { kind: 'paused' } as const
   const kind =
@@ -536,7 +533,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
               AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = ${row.agentId}
               AND i.metadata->>'workStreamId' = ${row.flowContext?.workStreamId ?? null}
               AND (i.metadata->>'source' IN ('work-stream-continuation','work-stream-stack','workflow-legacy-assignment','workflow-legacy-resume','workflow')
-                OR i.id = ${row.flowContext?.recoveryWakeInboxId ?? null}::uuid
+                OR ${JSON.stringify(row.flowContext?.recoveryWakeInboxIds ?? [])}::jsonb @> jsonb_build_array(i.id)
                 OR i.metadata->>'event' = 'assigned'))`
                 )
               )

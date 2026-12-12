@@ -55,6 +55,36 @@ test('ordinary migration imports legacy obligations atomically and does not need
       await connection`INSERT INTO work_streams (id, title, squad_id, owner_agent_id, assignee_agent_id, status)
         VALUES (${disputed}, 'Needs an owner decision', ${squad}, ${actor}, ${actor}, 'active')`
       await connection`INSERT INTO work_stream_waits (work_stream_id, type) VALUES (${disputed}, 'review')`
+      const flowStream = crypto.randomUUID(),
+        flowAgent = crypto.randomUUID(),
+        flowExecution = crypto.randomUUID()
+      const assignment = crypto.randomUUID(),
+        personal = crypto.randomUUID(),
+        batch = crypto.randomUUID()
+      const flowInbox = crypto.randomUUID(),
+        batchMessage = crypto.randomUUID()
+      const definition = createBlankWorkflow(),
+        state = createWorkflowRun(definition)
+      const oldScope = { workStreamId: flowStream, attemptId: 1, stepId: definition.entry }
+      await connection`INSERT INTO agents (id, agent_type_id, squad_id) VALUES (${flowAgent}, 'contract-worker', ${squad})`
+      await connection`INSERT INTO work_streams (id, title, squad_id, assignee_agent_id, status)
+        VALUES (${flowStream}, 'Activated workflow', ${squad}, ${flowAgent}, 'active')`
+      await connection`INSERT INTO work_stream_flow_runs (work_stream_id, activated, attempt_agents, create_request_id,
+        create_request_hash, source, state, version, created_by) VALUES (${flowStream}, true,
+        ${connection.json({ 1: flowAgent })}, ${crypto.randomUUID()}, 'fixture',
+        ${connection.json(resolveWorkflow({ kind: 'inline', definition }))}, ${connection.json(state)}, ${state.version}, 'fixture')`
+      await connection`INSERT INTO inbox (id, recipient_type, recipient_id, sender_type, sender_id, content, metadata, delivered_at) VALUES
+        (${assignment}, 'agent', ${actor}, 'system', NULL, 'Disputed assignment', ${connection.json({ event: 'assigned', workStreamId: disputed })}, now()),
+        (${personal}, 'agent', ${actor}, 'user', ${crypto.randomUUID()}, 'Keep my personal note', '{}'::jsonb, now()),
+        (${flowInbox}, 'agent', ${flowAgent}, 'system', NULL, 'Scoped assignment',
+          ${connection.json({ source: 'workflow', workStreamId: flowStream, attemptId: 1 })}, now())`
+      await connection`INSERT INTO executions (id, agent_id, status, message, flow_context) VALUES
+        (${flowExecution}, ${flowAgent}, 'queued', 'Scoped assignment', ${connection.json(oldScope)}),
+        (${batch}, ${actor}, 'queued', 'Disputed assignment mixed with a personal note', NULL)`
+      await connection`INSERT INTO messages (agent_id, role, content, metadata, pending, id) VALUES
+        (${flowAgent}, 'human', 'Scoped assignment', ${connection.json({ source: 'inbox', executionId: flowExecution, inboxMessageIds: [flowInbox] })}, true, ${crypto.randomUUID()}),
+        (${actor}, 'human', 'Disputed assignment mixed with a personal note',
+          ${connection.json({ source: 'inbox', executionId: batch, inboxMessageIds: [assignment, personal] })}, true, ${batchMessage})`
       const [before] =
         await old`SELECT pg_backend_pid() AS pid, assignee_agent_id FROM work_streams WHERE id = ${stream}`
       expect(before?.assignee_agent_id).toBe(actor)
@@ -78,9 +108,33 @@ test('ordinary migration imports legacy obligations atomically and does not need
       expect(
         await connection`SELECT hash FROM drizzle.__drizzle_migrations WHERE hash = ${candidate.hash}`
       ).toHaveLength(0)
+      expect(
+        (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
+      ).toEqual(oldScope)
+      expect(await connection`SELECT id, pending FROM messages WHERE activity_execution_id = ${batch}`).toEqual([
+        { id: batchMessage, pending: true },
+      ])
       await applyMigrations(connection, candidate)
       await applyMigrations(connection, candidate)
       expect(await watchdogMode()).toBe('workflow-targets')
+      expect(
+        (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
+      ).toEqual({ ...oldScope, scopedAutomaticWake: true })
+      const prompts =
+        await connection`SELECT id, content, metadata, pending FROM messages WHERE activity_execution_id = ${batch}`
+      expect(prompts).toHaveLength(2)
+      expect(prompts.find((item) => item.id === batchMessage)).toMatchObject({
+        pending: false,
+        metadata: { inboxMessageIds: [assignment, personal] },
+      })
+      const recovered = prompts.find((item) => item.pending)
+      expect(recovered?.metadata).toMatchObject({
+        inboxMessageIds: [personal],
+        legacyRecoveredFromInboxBatch: batchMessage,
+      })
+      expect(recovered?.content).toContain('Keep my personal note')
+      expect(recovered?.content).not.toContain('Disputed assignment')
+      expect((await connection`SELECT message FROM executions WHERE id = ${batch}`)[0]?.message).toBeNull()
       const serving = drizzle(old, { schema })
       const [row] = await serving.select().from(schema.workStreams).where(eq(schema.workStreams.id, stream))
       expect(row?.title).toBe('In flight')

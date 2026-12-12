@@ -323,7 +323,7 @@ test('keeps two legacy obligations on one existing agent without merging or repl
       attemptId: 1,
       stepId: 'execute',
       borrowedLegacyAssignment: true,
-      recoveryWakeInboxId: retryMail!.id,
+      recoveryWakeInboxIds: [retryMail!.id],
     })
     expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeInstanceOf(Date)
     // A crash after acceptance but before the inbox timestamp must settle the

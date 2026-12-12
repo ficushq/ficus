@@ -116,7 +116,7 @@ export async function legacyAssignmentInboxScope(
       attemptId: target.attemptId,
       stepId: target.stepId,
       borrowedLegacyAssignment: true,
-      ...(recovery ? { recoveryWakeInboxId: row.id } : {}),
+      ...(recovery ? { recoveryWakeInboxIds: [row.id] } : {}),
       ...(target.kind === 'delivery' ? { deliveryVersion: target.version } : {}),
     },
   }

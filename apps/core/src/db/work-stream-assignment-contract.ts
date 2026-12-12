@@ -4,6 +4,7 @@ import { backfillWorkStreamCompatibilityAttribution } from './work-stream-compat
 import { backfillWorkflowContinuationLedger } from './work-stream-continuation-migration'
 import { backfillWorkStreamRecovery } from './work-stream-recovery-migration'
 import { backfillLegacyWorkStreamSchedules } from './work-stream-schedule-migration'
+import { backfillAcceptedWorkflowWakes } from './precontract-workflow-wake-migration'
 
 /** All imports share the ordinary migration transaction with the DDL. Nothing here sends a wake. */
 export async function backfillWorkStreamAssignmentContract(connection: postgres.ReservedSql): Promise<void> {
@@ -18,13 +19,14 @@ export async function backfillWorkStreamAssignmentContract(connection: postgres.
   // transaction cannot write an old lease between copy and DROP. These locks
   // end at commit and are not a startup fence or a change to runtime roles.
   await connection`LOCK TABLE agents, agent_types, work_stream_flow_runs, work_stream_waits,
-    work_stream_arrivals, executions, inbox, messages, chat_send_receipts,
+    work_stream_arrivals, executions, inbox, inbox_attachments, messages, chat_send_receipts,
     execution_admission_reservations, recovery_episodes, recovery_attempts, recovery_decisions,
     schedules, schedule_health_events, workflow_continuations, workflow_continuation_import_holds,
     work_stream_compatibility_attributions IN EXCLUSIVE MODE NOWAIT`
   await backfillWorkStreamCompatibilityAttribution(connection)
   await backfillLegacyWorkStreamAssignments(connection)
   await backfillWorkflowContinuationLedger(connection)
+  await backfillAcceptedWorkflowWakes(connection)
   await backfillWorkStreamRecovery(connection)
   await backfillLegacyWorkStreamSchedules(connection)
 }

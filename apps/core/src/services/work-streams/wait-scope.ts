@@ -466,7 +466,7 @@ async function borrowedAnswerScope(
   )
   if (!target) throw await supersededAnswerError(store, answer.origin.workStreamId)
   if (target.state !== 'actionable') throw new BorrowedInboxDeliveryDeferredError()
-  const { recoveryWakeInboxId: _recovery, ...context } = answer.origin
+  const { recoveryWakeInboxIds: _recovery, ...context } = answer.origin
   return context
 }
 
@@ -479,7 +479,8 @@ export function sameScopedInboxTurn(left: WorkStreamExecutionContext | null, rig
     left.attemptId === right.attemptId &&
     left.stepId === right.stepId &&
     left.deliveryVersion === right.deliveryVersion &&
-    left.recoveryWakeInboxId === right.recoveryWakeInboxId &&
+    (left.recoveryWakeInboxIds?.length ?? 0) === (right.recoveryWakeInboxIds?.length ?? 0) &&
+    (left.recoveryWakeInboxIds?.every((id, index) => id === right.recoveryWakeInboxIds?.[index]) ?? true) &&
     !!left.borrowedLegacyAssignment === !!right.borrowedLegacyAssignment
   )
 }
@@ -687,7 +688,7 @@ export async function lockFlowInboxDelivery(
         stepId: current.stepId,
         scopedAutomaticWake: true,
         ...(deliveryVersion === undefined ? {} : { deliveryVersion }),
-        ...(recovery ? { recoveryWakeInboxId: receiptId } : {}),
+        ...(recovery ? { recoveryWakeInboxIds: [receiptId] } : {}),
       }
       if (scoped && !sameScopedInboxTurn(scoped, context))
         throw new FlowWaitSupersededError('The inbox receipts target different workflow obligations.')

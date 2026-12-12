@@ -10,11 +10,15 @@ import {
   type LegacyAssignmentFacts,
 } from './legacy-work-stream-assignment'
 
+import {
+  holdAcceptedLegacyWake,
+  preservePersonalBatchMail,
+  resumableLegacyExecutionStatuses,
+} from './legacy-automatic-execution-migration'
+
 interface Source extends Pick<LegacyAssignmentFacts, 'stream' | 'actor' | 'existingFlow' | 'cycle' | 'hasReviewWait'> {
   agentSnapshot: Record<string, unknown> | null
 }
-
-import { holdAcceptedLegacyWake, resumableLegacyExecutionStatuses } from './legacy-automatic-execution-migration'
 
 interface AcceptedExecution {
   id: string
@@ -58,14 +62,16 @@ async function holdDisputedExecutions(connection: postgres.ReservedSql, streamId
   const accepted = await connection<{ id: string; messageIds: string[] }[]>`
     SELECT e.id, array_agg(DISTINCT m.id) AS "messageIds"
     FROM executions e JOIN messages m ON m.metadata->>'executionId' = e.id::text AND m.agent_id = e.agent_id
-    JOIN inbox i ON m.metadata->'inboxMessageIds' = jsonb_build_array(i.id)
+    JOIN inbox i ON m.metadata->'inboxMessageIds' @> jsonb_build_array(i.id)
     WHERE e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
-      AND (e.flow_context IS NULL OR e.flow_context->>'workStreamId' = ${streamId})
       AND m.role = 'human' AND m.metadata->>'source' = 'inbox' AND i.recipient_id = e.agent_id::text
       AND i.recipient_type = 'agent' AND i.sender_type = 'system' AND i.metadata->>'event' = 'assigned'
       AND i.metadata->>'workStreamId' = ${streamId}
     GROUP BY e.id`
-  for (const turn of accepted) await holdAcceptedLegacyWake(connection, turn.id, turn.messageIds)
+  for (const turn of accepted) {
+    for (const id of turn.messageIds) await preservePersonalBatchMail(connection, turn.id, id)
+    await holdAcceptedLegacyWake(connection, turn.id, turn.messageIds, { preservePersonTurn: false })
+  }
   return accepted.map(({ id }) => id)
 }
 
@@ -80,9 +86,9 @@ async function openOwnerDiagnostic(
   const reference = legacyAssignmentOwnerWaitRef(id)
   const former = formerAssignee ? ` The former assignee was ${formerAssignee}.` : ''
   const held = heldExecutionIds.length
-    ? ` Accepted executions retained without replay: ${heldExecutionIds.join(', ')}.`
+    ? ` Accepted executions retained for inspection: ${heldExecutionIds.join(', ')}.`
     : ''
-  const message = `The legacy assignment could not be safely routed (${reason}).${former}${held} Inspect any pending execution before revising the workflow or canceling the stream. Clearing this wait cannot replay a disputed receipt.`
+  const message = `The legacy assignment could not be safely routed (${reason}).${former}${held} Inspect the original inbox batches and any pending execution before revising the workflow or canceling the stream. Clearing this wait cannot replay a disputed receipt.`
   await connection`
     INSERT INTO work_stream_waits (work_stream_id, type, flow_attempt_id, reference_id, resolution_handler, actor, message)
     SELECT ${id}::uuid, 'manual', ${attempt}::int, ${reference}::uuid, 'workflow', 'owner', ${message}::text
