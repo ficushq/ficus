@@ -58,6 +58,39 @@ afterEach(async () => {
   await db.delete(agentTypes).where(eq(agentTypes.id, prefix))
   await cleanupTestRbac(prefix)
 })
+async function captureFixtureAttempt() {
+  const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
+  const { executions, workStreamFlowRuns, workflowBindings } = await import('../../db')
+  const { workflowFingerprint } = await import('../workflows/catalog')
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  const attempt = state.attempts[0]!
+  const [snapshot] = await db.select().from(agentTypes).where(eq(agentTypes.id, prefix))
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: stream.id,
+    activated: true,
+    state,
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    attemptAgents: { [String(attempt.id)]: worker.id },
+    participantSnapshots: { worker: snapshot! },
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'fixture',
+  })
+  await db.insert(workflowBindings).values({
+    workStreamId: stream.id,
+    agentId: worker.id,
+    participantId: 'worker',
+    bindingKey: `worker:${workflowFingerprint(snapshot)}:reuse-0`,
+    agentSnapshot: snapshot!,
+  })
+  await db
+    .update(executions)
+    .set({ flowContext: { workStreamId: stream.id, stepId: attempt.stepId, attemptId: attempt.id } })
+    .where(eq(executions.id, execution.id))
+  await execution.reload()
+}
+
 async function store() {
   const module = await import('./store')
   expect(typeof module.recordRecoveryFailure).toBe('function')
@@ -71,6 +104,7 @@ test('recovery scope is captured, not inferred from legacy assignment or crew', 
 })
 
 test('durably counts real failures once, opens manager wait on third and automatically escalates after its one extra cycle', async () => {
+  await captureFixtureAttempt()
   const api = await store()
   // The recovery manager is not the work-stream owner.
   await db
@@ -162,6 +196,7 @@ test('durably counts real failures once, opens manager wait on third and automat
 })
 
 test('unknown or foreign recovery references cannot open an early wait and Stop retains the scoped hold', async () => {
+  await captureFixtureAttempt()
   const api = await store()
   const origin = { agentId: worker.id, executionId: execution.id }
   const input = {
@@ -413,6 +448,7 @@ test('concurrent delivery and decisions cannot double count, reset the manager l
 })
 
 test('runtime tools enforce persistent backoff, stop the fourth unexplained attempt, and never replay a command automatically', async () => {
+  await captureFixtureAttempt()
   const { Type } = await import('@sinclair/typebox')
   const { wrapToolWithRecovery } = await import('./runtime')
   let calls = 0
@@ -478,6 +514,7 @@ test('runtime restart is free, inspection remains possible, and a safe explicit 
 })
 
 test('unexplained execution failures share a durable three-attempt budget across replacement executions', async () => {
+  await captureFixtureAttempt()
   for (let attempt = 1; attempt <= 3; attempt++) {
     await execution.fail('Unexpected setup result', undefined, {
       failureClass: 'execution_failure',
@@ -493,6 +530,7 @@ test('unexplained execution failures share a durable three-attempt budget across
 })
 
 test('inner idempotent transport retries spend the same tool budget instead of multiplying it', async () => {
+  await captureFixtureAttempt()
   const { Type } = await import('@sinclair/typebox')
   const { wrapToolWithRecovery } = await import('./runtime')
   const { runIdempotentSandboxOperation } = await import('../sandbox/vm/retry')
@@ -688,7 +726,6 @@ test('Continue preserves provider and other manual gates while recording a scope
 test('standalone HTTP decisions enforce owner, scope, kind and version instead of generic Continue', async () => {
   const api = await store()
   await db.update(agents).set({ ownerUserId: ownerId }).where(eq(agents.id, worker.id))
-  await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
   let record
   for (const invocationId of ['one', 'two', 'three'])
     record = await api.recordRecoveryFailure(
@@ -837,12 +874,14 @@ test.each(['no-manager', 'self-manager', 'no-squad'] as const)(
     const api = await store()
     if (mode === 'no-squad') {
       await db.update(agents).set({ squadId: null, ownerUserId: ownerId }).where(eq(agents.id, worker.id))
-      await db.update(workStreams).set({ assigneeAgentId: null, agentIds: [] }).where(eq(workStreams.id, stream.id))
-    } else
+      await db.update(workStreams).set({ agentIds: [] }).where(eq(workStreams.id, stream.id))
+    } else {
+      await captureFixtureAttempt()
       await db
         .update(squads)
         .set({ managerAgentId: mode === 'self-manager' ? worker.id : null })
         .where(eq(squads.id, squad.id))
+    }
     try {
       let record
       for (let n = 0; n < 3; n++)
@@ -883,6 +922,7 @@ test.each(['no-manager', 'self-manager', 'no-squad'] as const)(
 )
 
 test('an agent-created stream uses the same eligible admin fallback for notice, visibility and decision', async () => {
+  await captureFixtureAttempt()
   await db.update(workStreams).set({ requestingUserId: null }).where(eq(workStreams.id, stream.id))
   const api = await store()
   let record
@@ -1035,6 +1075,7 @@ test.each([1, 2])('a %i-failure automatic retry does not gate task inputs', asyn
 })
 
 test.each([3])('a %i-failure held episode gates task inputs only in its own stream', async (count) => {
+  await captureFixtureAttempt()
   const api = await store()
   const { requestStructuredInput } = await import('./structured-input')
   let record
@@ -1251,6 +1292,7 @@ test('model-tool progress cannot settle an unexplained post-startup execution fa
 })
 
 test('work-stream detail projects the same current owner fallback as the decision surface', async () => {
+  await captureFixtureAttempt()
   const { recordRecoveryFailure } = await store()
   const { computeDerivedStates } = await import('../work-streams/derived-state')
   for (const invocationId of ['projection-1', 'projection-2', 'projection-3'])
@@ -1271,6 +1313,7 @@ test('work-stream detail projects the same current owner fallback as the decisio
 })
 
 test('manager prose compatibility does not bypass its own held same-scope recovery', async () => {
+  await captureFixtureAttempt()
   await db.update(squads).set({ managerAgentId: worker.id }).where(eq(squads.id, squad.id))
   const api = await store()
   const fail = (invocationId: string) =>
@@ -1602,6 +1645,7 @@ test('a standalone validation hold permits only authorized versioned correction 
 })
 
 test('validation Continue retains pauses, provider questions and other waits rather than admitting a blocked task', async () => {
+  await captureFixtureAttempt()
   const { recoveryEpisodes } = await import('../../db')
   const { classifyTurnFailure } = await import('../execution/failure-classification')
   await execution.fail(toolNameRejection, undefined, classifyTurnFailure(toolNameRejection, false))
@@ -1651,6 +1695,7 @@ test('validation Continue retains pauses, provider questions and other waits rat
 })
 
 test('late validation outcomes update real counts and versions without repeating the same hold notification', async () => {
+  await captureFixtureAttempt()
   const api = await store()
   const { ProviderRequestValidationError } = await import('../execution/provider-request-validation')
   const origin = { agentId: worker.id, executionId: execution.id }
@@ -1857,7 +1902,6 @@ test.each(['flow', 'standalone'] as const)(
         agentSnapshot: snapshot!,
       })
     } else {
-      await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
       await db.update(agents).set({ ownerUserId: ownerId }).where(eq(agents.id, worker.id))
     }
     await db
@@ -2054,6 +2098,7 @@ test('a lost foreground outcome never invents a recovery decision when accountin
 })
 
 test('mapped outage reasons survive nested transport provenance in the generated recovery decision', async () => {
+  await captureFixtureAttempt()
   const api = await store()
   const { BashOutcomeUnknownError } = await import('../sandbox/client/http-client')
   const { SandboxOutageError } = await import('../sandbox/outage')
@@ -2094,9 +2139,8 @@ test.each(['flow', 'standalone'] as const)(
   async (mode) => {
     const api = await store()
     if (mode === 'standalone') {
-      await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
       await db.update(agents).set({ ownerUserId: ownerId }).where(eq(agents.id, worker.id))
-    }
+    } else await captureFixtureAttempt()
     let record
     for (let n = 0; n < 3; n++)
       record = await api.recordRecoveryFailure(
@@ -2124,6 +2168,7 @@ test.each(['flow', 'standalone'] as const)(
 )
 
 test('an execution at the requeue cap opens the native recovery hold at once, counted once per recovery notice', async () => {
+  await captureFixtureAttempt()
   const { holdExecutionAtRequeueLimit } = await import('../execution/requeue-limit')
   const { recoveryAttempts } = await import('../../db')
   const api = await store()
