@@ -1858,7 +1858,7 @@ test.each(['flow', 'standalone'] as const)(
       .update(executions)
       .set({
         status: 'running',
-        flowContext: mode === 'flow' ? { workStreamId: stream.id, attemptId: 1, stepId: 'work' } : null,
+        flowContext: mode === 'flow' ? { workStreamId: stream.id, attemptId: 1, stepId: 'execute' } : null,
       })
       .where(eq(executions.id, execution.id))
     const invocationIds: string[] = []
@@ -1969,7 +1969,7 @@ test.each(['flow', 'standalone'] as const)(
         .values({
           agentId: worker.id,
           status: 'running',
-          flowContext: mode === 'flow' ? { workStreamId: stream.id, attemptId: 1, stepId: 'work' } : null,
+          flowContext: mode === 'flow' ? { workStreamId: stream.id, attemptId: 1, stepId: 'execute' } : null,
         })
         .returning()
       currentExecutionId = next!.id
@@ -2261,82 +2261,87 @@ test('Continue after the requeue cap hands the continued run the repeated cut-of
   await continued.stop()
 })
 
-test.each([1, null])(
-  'a failure with obsolete or missing attempt %s cannot rebind to the current session',
-  async (attemptId) => {
-    const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
-    const { executions, workStreamFlowRuns } = await import('../../db')
-    const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
-    const definition = createBlankWorkflow()
-    const state = createWorkflowRun(definition)
-    const first = state.attempts[0]!
-    state.attempts = [
-      { ...first, status: 'completed' },
-      { ...first, id: 2 },
-    ]
-    state.activeAttemptId = 2
-    await db.insert(workStreamFlowRuns).values({
-      workStreamId: stream.id,
-      activated: true,
-      state,
-      source: resolveWorkflow({ kind: 'inline', definition }),
-      attemptAgents: { '1': worker.id, '2': worker.id },
-      createRequestId: crypto.randomUUID(),
-      createRequestHash: 'fixture',
-      createdBy: 'test',
+test.each([
+  ['obsolete', 1],
+  ['unscoped', null],
+  ['wrong-step', 2],
+] as const)('a %s execution failure cannot rebind to the current session', async (origin, attemptId) => {
+  const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
+  const { executions, workStreamFlowRuns } = await import('../../db')
+  const { recoveryContinuationIsCurrent, recordRecoveryFailure, decideRecovery } = await store()
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  const first = state.attempts[0]!
+  state.attempts = [
+    { ...first, status: 'completed' },
+    { ...first, id: 2 },
+  ]
+  state.activeAttemptId = 2
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId: stream.id,
+    activated: true,
+    state,
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    attemptAgents: { '1': worker.id, '2': worker.id },
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+  await db
+    .update(executions)
+    .set({
+      flowContext:
+        attemptId === null
+          ? null
+          : { workStreamId: stream.id, attemptId, stepId: origin === 'wrong-step' ? 'stale-step' : first.stepId },
     })
-    await db
-      .update(executions)
-      .set({ flowContext: attemptId === null ? null : { workStreamId: stream.id, attemptId, stepId: first.stepId } })
-      .where(eq(executions.id, execution.id))
-    const [successor] = await db
-      .insert(executions)
-      .values({
-        agentId: worker.id,
-        status: 'stopped',
-        flowContext: { workStreamId: stream.id, attemptId: 2, stepId: first.stepId },
-      })
-      .returning()
-    const successorRecord = await recordRecoveryFailure(
-      { agentId: worker.id, executionId: successor!.id },
-      {
-        operationKey: 'exact-attempt',
-        invocationId: 'successor',
-        attempted: 'Run the tests',
-        error: new Error('Unknown outcome'),
-      }
-    )
-    const before = await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))
-    const record = await recordRecoveryFailure(
-      { agentId: worker.id, executionId: execution.id },
-      {
-        operationKey: 'exact-attempt',
-        invocationId: 'late',
-        attempted: 'Run the tests',
-        error: new Error('Unknown outcome'),
-        retryStartupMessage: 'Retained task',
-      }
-    )
-    expect(record.id).not.toBe(successorRecord.id)
-    const { recoveryEpisodes } = await import('../../db')
-    const [untouched] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, successorRecord.id))
-    expect(untouched?.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1 })
-    expect(record.flowAttemptId).toBe(attemptId)
-    expect(record.waitId).toBeNull()
-    expect(record.state).toMatchObject({ state: 'waiting-owner', failures: 1, cycleFailures: 1 })
-    await expect(
-      decideRecovery(record.id, { action: 'continue', expectedVersion: record.version }, { userId: ownerId })
-    ).rejects.toThrow('owning attempt')
-    const diagnostics = await db
-      .select()
-      .from(inbox)
-      .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
-    expect(diagnostics.some((row) => row.recipientId === ownerId && row.recipientType === 'user')).toBe(true)
-    expect(await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))).toHaveLength(before.length)
-    for (const message of diagnostics)
-      expect(await recoveryContinuationIsCurrent(db, message.id, worker.id)).toBe(false)
-  }
-)
+    .where(eq(executions.id, execution.id))
+  const [successor] = await db
+    .insert(executions)
+    .values({
+      agentId: worker.id,
+      status: 'stopped',
+      flowContext: { workStreamId: stream.id, attemptId: 2, stepId: first.stepId },
+    })
+    .returning()
+  const successorRecord = await recordRecoveryFailure(
+    { agentId: worker.id, executionId: successor!.id },
+    {
+      operationKey: 'exact-attempt',
+      invocationId: 'successor',
+      attempted: 'Run the tests',
+      error: new Error('Unknown outcome'),
+    }
+  )
+  const before = await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))
+  const record = await recordRecoveryFailure(
+    { agentId: worker.id, executionId: execution.id },
+    {
+      operationKey: 'exact-attempt',
+      invocationId: 'late',
+      attempted: 'Run the tests',
+      error: new Error('Unknown outcome'),
+      retryStartupMessage: 'Retained task',
+    }
+  )
+  expect(record.id).not.toBe(successorRecord.id)
+  const { recoveryEpisodes } = await import('../../db')
+  const [untouched] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, successorRecord.id))
+  expect(untouched?.state).toMatchObject({ state: 'recovering', failures: 1, cycleFailures: 1 })
+  expect(record.flowAttemptId).toBe(attemptId)
+  expect(record.waitId).toBeNull()
+  expect(record.state).toMatchObject({ state: 'waiting-owner', failures: 1, cycleFailures: 1 })
+  await expect(
+    decideRecovery(record.id, { action: 'continue', expectedVersion: record.version }, { userId: ownerId })
+  ).rejects.toThrow('owning attempt')
+  const diagnostics = await db
+    .select()
+    .from(inbox)
+    .where(sql`${inbox.metadata}->>'recoveryId' = ${record.id}`)
+  expect(diagnostics.some((row) => row.recipientId === ownerId && row.recipientType === 'user')).toBe(true)
+  expect(await db.select().from(inbox).where(eq(inbox.recipientId, worker.id))).toHaveLength(before.length)
+  for (const message of diagnostics) expect(await recoveryContinuationIsCurrent(db, message.id, worker.id)).toBe(false)
+})
 
 test('recovery for an actionable delivery retains its exact completed attempt and flow version', async () => {
   const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')

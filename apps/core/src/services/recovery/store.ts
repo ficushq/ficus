@@ -217,6 +217,16 @@ async function activeRecovery(executor: DbHandle, source: RecoverySource, operat
     )
     .orderBy(desc(recoveryEpisodes.updatedAt))
   const records = await (lock ? query.for('update') : query)
+  if (unboundRecoveryOrigin(source)) {
+    // A current attempt number on a malformed or stale execution does not
+    // make another execution's budget part of this episode.
+    return records.find(
+      (record) =>
+        record.executionId === source.execution.id &&
+        record.agentId === source.execution.agentId &&
+        record.flowAttemptId === source.flowAttemptId
+    )
+  }
   const exact = records.find(
     (record) => record.agentId === source.execution.agentId && record.flowAttemptId === source.flowAttemptId
   )
@@ -459,20 +469,12 @@ async function recoveryAttemptIsCurrent(tx: DbHandle, record: RecoveryRecord): P
         .from(executions)
         .where(and(eq(executions.id, record.executionId), eq(executions.agentId, record.agentId)))
     : []
-  if (routing?.delivery) {
-    return (
-      execution?.context?.attemptId === record.flowAttemptId &&
-      execution.context.deliveryVersion !== undefined &&
-      !!workStreamTargetForExecution(routing, record.workStreamId, record.agentId, execution.context)
-    )
-  }
-  // An inline handoff may have rebound the execution, so match the recovery's
-  // own captured attempt too, not just today's context on the execution row.
-  if (execution?.context?.deliveryVersion !== undefined) return false
+  // A record's attempt number isn't sufficient proof: the execution may
+  // have been rebound inline, or the captured step or delivery pass may be
+  // stale. Keep the episode and its counters, but do not make it retryable.
   return (
-    routing?.attempts.some(
-      (attempt) => attempt.attemptId === record.flowAttemptId && attempt.agentId === record.agentId
-    ) ?? false
+    execution?.context?.attemptId === record.flowAttemptId &&
+    !!workStreamTargetForExecution(routing, record.workStreamId, record.agentId, execution.context)
   )
 }
 
