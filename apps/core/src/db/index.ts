@@ -20,7 +20,7 @@ import { MONOREPO_ROOT } from '../lib/paths'
 import { migrateDatabase } from './migrator'
 import { inspectMigrationBuild } from './migration-build-manifest'
 import { verifyContractedServingDatabase } from './work-stream-serving-schema'
-import { loadSourceServingContract } from './work-stream-contract-source'
+import { confirmSourceServingContract, loadSourceServingContract } from './work-stream-contract-source'
 import { assertReopenedWorkStreamContract } from './work-stream-contract-session'
 
 const log = createLogger('db')
@@ -38,6 +38,36 @@ const sourceServing =
     : undefined
 if (sourceServing) configureSourceRuntimeConnection(sourceServing.databaseUrl)
 export const sourceRuntimeInstanceId = sourceServing?.record.operationId
+export const pendingSourceActivationId =
+  sourceServing?.record.phase === 'reopened' ? sourceServing.record.operationId : undefined
+
+export async function confirmReadySourceRuntime(operationId: string, ready: () => boolean): Promise<boolean> {
+  if (!sourceServing || operationId !== sourceServing.record.operationId) return false
+  return confirmSourceServingContract(
+    MONOREPO_ROOT,
+    sourceServing,
+    async (record) => {
+      const build = inspectMigrationBuild(migrationsFolder)
+      if (!build.schemaContract) throw new Error('The running source release no longer has its verified schema floor')
+      await withDedicatedConnectionSlot(async () => {
+        const direct = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
+        try {
+          const connection = await direct.reserve()
+          try {
+            await assertReopenedWorkStreamContract(connection, record)
+            await verifyContractedServingDatabase(connection, build.migrations)
+          } finally {
+            connection.release()
+          }
+        } finally {
+          await direct.end({ timeout: 5 })
+        }
+      })
+    },
+    ready
+  )
+}
+
 const connectionString = getConnectionString()
 validateDatabaseConnection(connectionString, 'db/index')
 

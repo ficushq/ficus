@@ -133,7 +133,14 @@ import {
   setLinearActionConfig,
 } from './services/webhooks'
 
-import { sourceRuntimeInstanceId, waitForDbAndMigrate } from './db'
+import {
+  confirmReadySourceRuntime,
+  pendingSourceActivationId,
+  sourceRuntimeInstanceId,
+  waitForDbAndMigrate,
+} from './db'
+import { confirmSourceActivationIfReady } from './services/updates/source-activation-readiness'
+import { getWorkerUrl } from './services/worker/health'
 import { installPgTeardownRejectionGuard } from './db/connection'
 import { reconcileKeylessAmtpRegistrations } from './services/amtp/registration-reconciliation'
 import { syncAllConfig } from './services/config-sync'
@@ -290,6 +297,7 @@ app.use(
 )
 
 const readiness = new RuntimeReadiness('api', sourceRuntimeInstanceId ?? process.env.FICUS_RUNTIME_INSTANCE_ID)
+const sourceActivationShutdown = new AbortController()
 app.get('/ready', () => readiness.response())
 app.get('/health', (c) => c.json({ status: 'ok' }))
 // Lets Settings → Server address check that an address leads back to this server (routes/public-url.ts).
@@ -1193,7 +1201,29 @@ if (import.meta.main) {
         }
       }
     })
-    .then(() => readiness.markReady())
+    .then(async () => {
+      readiness.markReady()
+      if (!pendingSourceActivationId) return
+      const operationId = pendingSourceActivationId
+      const signal = AbortSignal.any([sourceActivationShutdown.signal, AbortSignal.timeout(120_000)])
+      const apiIsReady = () => readiness.isReady() && !signal.aborted
+      while (apiIsReady()) {
+        let confirmed = false
+        await confirmSourceActivationIfReady({
+          operationId,
+          workerUrl: getWorkerUrl(),
+          apiIsReady,
+          signal,
+          activate: async () => {
+            confirmed = await confirmReadySourceRuntime(operationId, apiIsReady)
+          },
+        })
+        if (confirmed) return
+        await Bun.sleep(500)
+      }
+      if (!sourceActivationShutdown.signal.aborted)
+        log.warn('Source schema contract remains reopened: the verified replacement worker was not ready')
+    })
     .catch((error) => {
       log.error('Failed to initialize:', error)
       process.exit(1)
@@ -1214,6 +1244,7 @@ if (import.meta.main) {
   let server: ReturnType<typeof Bun.serve> | null = null
   const gracefulShutdown = async (signal: string) => {
     readiness.markStopping()
+    sourceActivationShutdown.abort()
     log.info(`Received ${signal}, shutting down...`)
     // First, while the server still runs: relayed app sockets get 1012 (service
     // restart) and reconnect once Core is back, instead of dying with 1006.

@@ -8,6 +8,7 @@ import {
   verifySourceContractRelease,
   readSourceContractRuntimeUrl,
   loadSourceServingContract,
+  confirmSourceServingContract,
 } from './work-stream-contract-source'
 import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
 
@@ -167,6 +168,44 @@ test('the source schema controller is bound to one registered parent, staged rel
     expect(runtime.record.operationId).toBe(owner.operationId)
     const worker = { ...api, script: join(root, 'apps/core/dist/worker.js') }
     expect((await loadSourceServingContract(root, worker)).record.operationId).toBe(owner.operationId)
+    let databaseProofs = 0
+    const verifyDatabase = async () => {
+      databaseProofs++
+    }
+    await expect(confirmSourceServingContract(root, runtime, verifyDatabase, () => false, api)).resolves.toBe(false)
+    expect(databaseProofs).toBe(0)
+    await expect(
+      confirmSourceServingContract(
+        root,
+        runtime,
+        async () => {
+          throw new Error('database fenced')
+        },
+        () => true,
+        api
+      )
+    ).rejects.toThrow('database fenced')
+    expect((await loadSourceServingContract(root, api)).record.phase).toBe('reopened')
+    let stillReady = true
+    await expect(
+      confirmSourceServingContract(
+        root,
+        runtime,
+        async () => {
+          stillReady = false
+        },
+        () => stillReady,
+        api
+      )
+    ).resolves.toBe(false)
+    expect((await loadSourceServingContract(root, api)).record.phase).toBe('reopened')
+    await expect(confirmSourceServingContract(root, runtime, verifyDatabase, () => true, worker)).rejects.toThrow(
+      'API bundle'
+    )
+    await expect(confirmSourceServingContract(root, runtime, verifyDatabase, () => true, api)).resolves.toBe(true)
+    expect(databaseProofs).toBe(1)
+    expect((await loadSourceServingContract(root, api)).record.phase).toBe('active')
+
     await writeFile(runtimePath, 'postgres://legacy:fixture@127.0.0.1:4000/fixture')
     await expect(loadSourceServingContract(root, worker)).rejects.toThrow('recorded runtime role')
     await writeFile(runtimePath, 'postgres://runtime:fixture@127.0.0.1:4000/fixture')

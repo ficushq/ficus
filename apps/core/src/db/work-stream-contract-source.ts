@@ -11,7 +11,11 @@ import {
   scopedLoopbackContractDatabaseUrl,
 } from './work-stream-contract-local'
 import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
-import { readWorkStreamContract, type WorkStreamContractRecord } from './work-stream-contract-phase'
+import {
+  advanceWorkStreamContract,
+  readWorkStreamContract,
+  type WorkStreamContractRecord,
+} from './work-stream-contract-phase'
 
 const release = z.strictObject({
   schemaVersion: z.literal(1),
@@ -212,6 +216,31 @@ export async function loadSourceServingContract(
   )
     throw new Error('The protected source connection does not match the recorded runtime role and database')
   return { record, recordPath: scope.recordPath, databaseUrl: databaseUrl.href }
+}
+
+/** Only the serving API can settle the adopted pair, never reopen or migrate the database. */
+export async function confirmSourceServingContract(
+  checkout: string,
+  expected: SourceServingContract,
+  verifyDatabase: (record: WorkStreamContractRecord) => Promise<void>,
+  ready: () => boolean,
+  caller: SourceControllerCaller = currentSourceControllerCaller()
+): Promise<boolean> {
+  if (!ready()) return false
+  if (caller.script !== join(checkout, 'apps/core/dist/index.js'))
+    throw new Error('Only the registered source API bundle can confirm activation')
+  const current = await loadSourceServingContract(checkout, caller)
+  if (
+    current.recordPath !== expected.recordPath ||
+    current.databaseUrl !== expected.databaseUrl ||
+    JSON.stringify({ ...current.record, phase: expected.record.phase }) !== JSON.stringify(expected.record)
+  )
+    throw new Error('The verified source activation changed before readiness confirmation')
+  await verifyDatabase(current.record)
+  if (!ready()) return false
+  if (current.record.phase === 'reopened')
+    await advanceWorkStreamContract(current.recordPath, current.record, { phase: 'active' })
+  return true
 }
 
 /** The source receipt hashes this exact ordered set: the built pair, migrator, journal and sorted SQL. */

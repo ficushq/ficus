@@ -7,6 +7,10 @@ export class RuntimeReadiness {
     private readonly instanceId: string | undefined
   ) {}
 
+  isReady(): boolean {
+    return this.ready
+  }
+
   markReady(): void {
     this.ready = true
   }
