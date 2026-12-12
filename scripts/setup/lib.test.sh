@@ -4903,6 +4903,8 @@ PYEOF
     local tree
     tree=$(art_tree "$1" "$2")
     mkdir -p "${tree}/apps/core/dist" "${tree}/apps/cli/dist" "${tree}/config" "${1}/dist"
+    mkdir -p "${tree}/apps/core/drizzle"
+    printf 'SELECT 1;\n' >"${tree}/apps/core/drizzle/ordinary.sql"
     cat >"${tree}/apps/core/dist/migrate.js" <<'JSEOF'
 const fs = require('node:fs')
 fs.writeFileSync(
@@ -5186,6 +5188,19 @@ PYREPACK
     "$(cat "${ART_TMP}/forward-error")" 'roll forward with compatible Core'
   unset -f epr_hook
   rm "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
+  # Missing migration bytes cannot prove that restarting the old release is safe.
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/unknown-sql"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/unknown-error") || ART_RC=$?
+  expect_eq 'artifact_activate: unknown contraction status reports failure without rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  expect_match 'artifact_activate: unknown contraction status is named' "$(cat "${ART_TMP}/unknown-error")" \
+    'could not verify the migration floor'
+  mv "${ART_TMP}/unknown-sql" "${ART_RELEASE_C}/apps/core/drizzle"
+
   ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
   ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
 

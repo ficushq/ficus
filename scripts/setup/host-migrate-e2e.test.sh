@@ -406,7 +406,8 @@ PYEOF
 # A release tree: the root package.json, and a migrate.js the candidate
 # migration runs (a no-op here).
 make_tree() { # DIR
-  mkdir -p "$1/apps/core/dist"
+  mkdir -p "$1/apps/core/dist" "$1/apps/core/drizzle"
+  printf 'SELECT 1;\n' >"$1/apps/core/drizzle/ordinary.sql"
   printf '{"name":"ficus","private":true,"workspaces":[]}\n' >"$1/package.json"
   printf '// the candidate migration (test fixture: nothing to migrate)\n' >"$1/apps/core/dist/migrate.js"
 }

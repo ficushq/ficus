@@ -4775,7 +4775,7 @@ cd "$2/apps/core" && exec bun dist/migrate.js'
 #                           Its failure is logged; the rollback restart still
 #                           runs.
 artifact_activate() { # DEST RELEASE_DIR CORE_PORT
-  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc
+  local dest=$1 release_dir=$2 core_port=$3 cur_before prev_before attempt hook_rc contract_scan=0
   require_host_layout_ready "${release_dir}"
   release_is_complete "${release_dir}" ||
     die "artifact_activate: ${release_dir} has no ${HL_NEW_RELEASE_MARKER} marker — refusing to activate an unverified tree"
@@ -4850,11 +4850,20 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   # These files came from the verified candidate and its migration succeeded.
   # This marker is shared with work-stream-contract-marker.ts. Do not invoke
   # an older migration bundle just to see whether it understands inspection.
-  if grep -qFx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${release_dir}"/apps/core/drizzle/*.sql 2>/dev/null; then
-    log_error "database migration does not support rollback — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
-    printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
-    return 1
-  fi
+  grep -qFx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${release_dir}"/apps/core/drizzle/*.sql 2>/dev/null || contract_scan=$?
+  case ${contract_scan} in
+    1) ;; # Readable, unmarked migration set: keep the usual rollback behavior.
+    0)
+      log_error "database migration does not support rollback — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
+      printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+      return 1
+      ;;
+    *)
+      log_error "could not verify the migration floor — ${dest}/current remains on the candidate; restore the verified candidate files and roll forward with compatible Core"
+      printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+      return 1
+      ;;
+  esac
   # Nothing to roll back to when there was no `current`, and equally when
   # `current` was already THIS release: flipping it to itself would report a
   # rollback that never happened.

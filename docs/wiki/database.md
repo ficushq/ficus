@@ -235,7 +235,7 @@ This is not signature verification or permission to migrate; the caller must ver
 
 New indexes on existing hot tables must use Drizzle's `.concurrently()` option. The generated migration must contain only that single `CREATE INDEX CONCURRENTLY` statement. Both startup migration and `bun db:migrate` apply this isolated shape outside a transaction while ordinary migrations remain transactional. Interrupted builds are recovered: invalid indexes are dropped concurrently and retried, while unexpected same-name indexes fail closed.
 
-Always generate migration SQL with `bun db:generate`; never hand-edit generated SQL.
+Generate migration SQL with `bun db:generate`; keep the generated DDL and its snapshot together. The work stream assignment contraction adds a dedicated marker statement after the generated DDL so the ordinary runner knows to import legacy records in the same transaction.
 
 ## pgvector
 
@@ -309,7 +309,6 @@ Restart with the same or a compatible newer Core build and let ordinary startup
 finish. On a BYO artifact upgrade that fails its health check after the flip,
 `current` stays on the migrated release and the upgrade exits nonzero rather
 than restarting the earlier binary. If the migration fails before commit,
-PostgreSQL rolls back its import
-and DDL together; verify the usual migration result and retry with the
-compatible build. A database restored from an ordinary backup should likewise
+PostgreSQL rolls back the import and DDL together. Verify the migration result
+and retry with the compatible build. A database restored from an ordinary backup should likewise
 be started with a Core version compatible with its recorded migration journal.
