@@ -77,10 +77,13 @@ export function assertMigrationsMatchBuild(migrationsFolder: string, context: Mi
 }
 
 /** Classify the packaged SQL only after ruling out a stale migrator bundle. No database access. */
-export function readWorkStreamContractBuildFloor(migrationsFolder: string): typeof WORK_STREAM_SCHEMA_CONTRACT | null {
+export function inspectMigrationBuild(migrationsFolder: string) {
   assertMigrationsMatchBuild(migrationsFolder)
   const migrations = readMigrationFiles({ migrationsFolder })
-  return workStreamAssignmentContractMigrations(migrations, ({ sql }) => sql).size ? WORK_STREAM_SCHEMA_CONTRACT : null
+  const schemaContract = workStreamAssignmentContractMigrations(migrations, ({ sql }) => sql).size
+    ? WORK_STREAM_SCHEMA_CONTRACT
+    : null
+  return { migrations, schemaContract }
 }
 
 export const CORE_BUNDLES = ['apps/core/dist/index.js', 'apps/core/dist/worker.js', 'apps/core/dist/migrate.js']

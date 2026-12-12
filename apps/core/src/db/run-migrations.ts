@@ -8,8 +8,8 @@ import { runGuardedMigration } from './run-migrations-guard'
 const directive = process.argv[2]
 if (directive === '--schema-contract-build-info') {
   if (process.argv.length !== 3) throw new Error('Expected --schema-contract-build-info without arguments')
-  const { readWorkStreamContractBuildFloor } = await import('./migration-build-manifest')
-  const schemaContract = readWorkStreamContractBuildFloor(join(MONOREPO_ROOT, 'apps/core/drizzle'))
+  const { inspectMigrationBuild } = await import('./migration-build-manifest')
+  const { schemaContract } = inspectMigrationBuild(join(MONOREPO_ROOT, 'apps/core/drizzle'))
   console.log(JSON.stringify({ schemaContract }))
   process.exit(0)
 }

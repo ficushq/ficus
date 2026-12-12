@@ -16,7 +16,8 @@ import { withQueryCancellation } from './query-cancellation'
 import { createLogger } from '../lib/infra/logger'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { migrateDatabase } from './migrator'
-import { assertMigrationsMatchBuild } from './migration-build-manifest'
+import { inspectMigrationBuild } from './migration-build-manifest'
+import { verifyContractedServingDatabase } from './work-stream-serving-schema'
 
 const log = createLogger('db')
 
@@ -107,7 +108,7 @@ export async function waitForDbAndMigrate(): Promise<void> {
   const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
   // A bundle older or newer than the migrations folder refuses before connecting,
   // taking the advisory lock, or opening any transaction or DDL.
-  assertMigrationsMatchBuild(migrationsFolder)
+  const build = inspectMigrationBuild(migrationsFolder)
   await waitForDb(() => client`SELECT 1`)
 
   // PostgreSQL advisory locks are session-scoped, so locking, migration, and
@@ -119,6 +120,11 @@ export async function waitForDbAndMigrate(): Promise<void> {
     try {
       const connection = await direct.reserve()
       try {
+        if (build.schemaContract) {
+          await verifyContractedServingDatabase(connection, build.migrations)
+          log.info('Contracted database schema verified')
+          return
+        }
         await connection`SELECT pg_advisory_lock(42)`
         let migrationError: unknown
         let unlockError: unknown

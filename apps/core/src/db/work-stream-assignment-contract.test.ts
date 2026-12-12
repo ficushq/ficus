@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
+import { verifyContractedServingDatabase } from './work-stream-serving-schema'
 import {
   WORK_STREAM_WATCHDOG_SHAPE_SQL,
   workStreamWatchdogMode,
@@ -29,6 +30,10 @@ test('guarded contraction snapshots a populated database before removing either 
   const migrateUrl = new URL(targetUrl)
   migrateUrl.username = migrator
   migrateUrl.password = password
+  const runtimeUrl = new URL(targetUrl)
+  runtimeUrl.username = runtime
+  runtimeUrl.password = password
+  const serving = createPostgresConnection(runtimeUrl.toString(), { max: 1, connect_timeout: 3, onnotice: () => {} })
   const admin = createPostgresConnection(adminUrl.toString(), { max: 1, onnotice: () => {} })
   const setup = createPostgresConnection(targetUrl.toString(), { max: 1, onnotice: () => {} })
   const client = createPostgresConnection(migrateUrl.toString(), { max: 1, onnotice: () => {} })
@@ -44,7 +49,7 @@ test('guarded contraction snapshots a populated database before removing either 
   }
   try {
     await admin.unsafe(`CREATE ROLE "${owner}" NOLOGIN; CREATE ROLE "${migrator}" LOGIN PASSWORD '${password}';
-      CREATE ROLE "${runtime}" LOGIN PASSWORD '${password}'; GRANT "${owner}" TO "${migrator}", "${runtime}"`)
+      CREATE ROLE "${runtime}" LOGIN PASSWORD '${password}'; GRANT "${owner}" TO "${migrator}"`)
     await admin.unsafe(`CREATE DATABASE "${dbName}" OWNER "${owner}" TEMPLATE template0`)
     await admin.unsafe(
       `REVOKE CONNECT ON DATABASE "${dbName}" FROM PUBLIC; GRANT CONNECT ON DATABASE "${dbName}" TO "${migrator}", "${runtime}"`
@@ -166,10 +171,42 @@ test('guarded contraction snapshots a populated database before removing either 
           await connection`SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = 'fixture-routing-contract'`
         )[0]?.count
       ).toBe(1)
+      await connection.unsafe(
+        `GRANT USAGE ON SCHEMA drizzle TO "${runtime}"; GRANT SELECT ON drizzle.__drizzle_migrations TO "${runtime}"`
+      )
     } finally {
       connection.release()
     }
+    await admin.unsafe(`ALTER ROLE "${migrator}" NOLOGIN; ALTER DATABASE "${dbName}" ALLOW_CONNECTIONS true`)
+    const runtimeConnection = await serving.reserve()
+    try {
+      await expect((async () => await runtimeConnection`CREATE SCHEMA forbidden_runtime_ddl`)()).rejects.toThrow(
+        'permission denied'
+      )
+      await expect(
+        verifyContractedServingDatabase(runtimeConnection, [...migrations, candidate])
+      ).resolves.toBeUndefined()
+      await expect(verifyContractedServingDatabase(runtimeConnection, migrations)).rejects.toThrow(
+        'exact packaged migration journal'
+      )
+      await expect(
+        verifyContractedServingDatabase(runtimeConnection, [
+          ...migrations,
+          { ...candidate, hash: 'different-artifact' },
+        ])
+      ).rejects.toThrow('exact packaged migration journal')
+      await expect(
+        verifyContractedServingDatabase(runtimeConnection, [
+          ...migrations,
+          candidate,
+          { ...candidate, folderMillis: candidate.folderMillis + 1 },
+        ])
+      ).rejects.toThrow('exact packaged migration journal')
+    } finally {
+      runtimeConnection.release()
+    }
   } finally {
+    await serving.end({ timeout: 1 })
     await client.end({ timeout: 1 })
     await setup.end({ timeout: 1 })
     await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)

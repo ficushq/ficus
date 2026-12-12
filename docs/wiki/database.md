@@ -336,3 +336,7 @@ Proceed with the verified compatible release, or restore a verified matching
 database backup and binary together under a separately authorized recovery
 procedure. A later artifact at the same signed floor verifies the live schema
 and advances the eligible release identity without repeating the contraction.
+For a marked build, API and worker startup compare the complete physical shape
+and applied migration journal with the packaged build. They do not prepare or
+write the migration ledger. A binary-only downgrade with a different journal
+is not compatible, even if it carries the same schema floor.
