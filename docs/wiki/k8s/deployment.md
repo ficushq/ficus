@@ -174,9 +174,10 @@ For an existing ECR deployment, `scripts/deploy.sh --target core --namespace
 build, then updates both Deployment image references to its digest. The
 publisher needs pull access to verify the digest. It does not re-read the tag
 or use a restart to pick up a mutable tag. Apply the current manifest first
-if the existing Deployments still use `/health` for readiness. This is the
-ordinary rollout path; the digest pin alone does not authorize a guarded
-schema contraction.
+if the existing Deployments still use `/health` for readiness. The script checks
+the packaged schema floor before changing either Deployment. A guarded image
+is refused by the ordinary rollout path: a digest pin does not prove that old
+processes have been blocked from the database.
 
 **Scaling workers:** Each worker handles `MAX_CONCURRENT_AGENTS` concurrent agent runs (default: 10). Scale horizontally:
 

@@ -10,7 +10,13 @@ const configId = 'sha256:' + 'a3'.repeat(32)
 const registry = '123456789012.dkr.ecr.us-east-2.amazonaws.com'
 const image = `${registry}/ficus-core@${digest}`
 
-function deploy(target: 'core' | 'api' | 'worker', pushResult: string, pushedConfig = configId, skipBuild = false) {
+function deploy(
+  target: 'core' | 'api' | 'worker',
+  pushResult: string,
+  pushedConfig = configId,
+  skipBuild = false,
+  buildInfo = '{"schemaContract":null}'
+) {
   const dir = mkdtempSync(join(tmpdir(), 'ficus-deploy-test-'))
   try {
     const stub = (name: string, code: string) => {
@@ -32,6 +38,10 @@ function deploy(target: 'core' | 'api' | 'worker', pushResult: string, pushedCon
           done ;;
         push) printf '%s\\n' "$TEST_PUSH" ;;
         pull) [[ $2 == --platform && $3 == linux/amd64 && $4 == "$TEST_PINNED_IMAGE" ]] ;;
+        run)
+          [[ $* == *'--network none'* && $* == *'--read-only'* && $* == *"$TEST_PINNED_IMAGE"* ]]
+          if [[ $TEST_BUILD_INFO == error ]]; then exit 7; fi
+          printf '%s\\n' "$TEST_BUILD_INFO" ;;
         image)
           [[ $2 == inspect && $3 == --format && $4 == '{{.Id}}' ]]
           case "$5" in
@@ -59,6 +69,7 @@ function deploy(target: 'core' | 'api' | 'worker', pushResult: string, pushedCon
         TEST_BUILT_CONFIG: configId,
         TEST_PUSHED_CONFIG: pushedConfig,
         TEST_PINNED_IMAGE: image,
+        TEST_BUILD_INFO: buildInfo,
         TEST_KUBE_CALLS: calls,
       },
     })
@@ -90,6 +101,41 @@ describe('Kubernetes Core image activation', () => {
       ])
     })
   }
+
+  test('does not turn a marked release into an independent API, worker, or pair rollout', () => {
+    for (const target of ['api', 'worker', 'core'] as const) {
+      const result = deploy(
+        target,
+        `next: digest: ${digest} size: 1573`,
+        configId,
+        false,
+        '{"schemaContract":"work-stream-assignees-v1"}'
+      )
+      expect(result.code).not.toBe(0)
+      expect(result.stderr).toContain('guarded Core release coordinator')
+      expect(result.calls).toBe('')
+    }
+  })
+
+  test('preserves an ordinary image from before the floor inspector', () => {
+    const result = deploy('core', `next: digest: ${digest} size: 1573`, configId, true, 'legacy')
+    expect(result.code).toBe(0)
+    expect(result.calls).toContain(`deployment/ficus-worker ficus-worker=${image}`)
+  })
+
+  test('refuses an unknown or failed inspection instead of treating it as ordinary', () => {
+    for (const info of [
+      '{"schemaContract":"unknown"}',
+      '{"badField":null}',
+      '{"schemaContract":null}\nlegacy',
+      'error',
+    ]) {
+      const result = deploy('core', `next: digest: ${digest} size: 1573`, configId, false, info)
+      expect(result.code).not.toBe(0)
+      expect(result.stderr).toContain('Could not verify the schema floor')
+      expect(result.calls).toBe('')
+    }
+  })
 
   test('checks a selected prebuilt local image against the remote manifest too', () => {
     const result = deploy('core', `next: digest: ${digest} size: 1573`, configId, true)

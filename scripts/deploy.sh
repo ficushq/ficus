@@ -66,7 +66,40 @@ build_and_push() {
   echo ""
 }
 
+assert_ordinary_core_rollout() {
+  local schema_info
+  # Use the immutable image, with no DB credentials or network access. An
+  # older migrate.js can treat an unknown option as an ordinary migration.
+  if ! schema_info=$(docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint sh "$CORE_IMAGE" -eu -c '
+      migrator=apps/core/dist/migrate.js
+      test -f "$migrator"
+      if grep -qF -- "--schema-contract-build-info" "$migrator"; then
+        exec bun --no-env-file --no-install "$migrator" --schema-contract-build-info
+      else test "$?" -eq 1
+      fi
+      test -f apps/core/drizzle/meta/_journal.json
+      # A recognizable contraction with no inspector is a broken build, not
+      # permission to proceed as though it were an older release.
+      if grep -qF -- ficus_work_stream_assignment_contract_v1 apps/core/drizzle/*.sql; then exit 1
+      else test "$?" -eq 1
+      fi
+      printf "%s\n" legacy
+    '); then
+    echo 'Error: Could not verify the schema floor of the selected Core image.' >&2
+    return 1
+  fi
+  case "$schema_info" in
+    'legacy'|'{"schemaContract":null}') return 0 ;;
+    '{"schemaContract":"work-stream-assignees-v1"}')
+      echo 'Error: this image requires the guarded Core release coordinator, not an ordinary rollout.' >&2 ;;
+    *) echo 'Error: Could not verify the schema floor of the selected Core image.' >&2 ;;
+  esac
+  return 1
+}
+
 rollout_core_image() {
+  assert_ordinary_core_rollout
   local deploy
   local deployments=("$@")
   echo "=== Roll Out $CORE_IMAGE (namespace: $NAMESPACE) ==="
