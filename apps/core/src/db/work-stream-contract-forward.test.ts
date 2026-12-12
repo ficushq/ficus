@@ -8,6 +8,7 @@ import { createPostgresConnection, getDirectConnectionString } from './connectio
 import { applyMigrations } from './migrator'
 import {
   assertForwardReleaseEligible,
+  checkForwardContract,
   finalizeForwardContract,
   forwardContractPath,
   prepareForwardContract,
@@ -37,8 +38,14 @@ const marker: MigrationMeta = {
     'DROP TABLE "work_stream_continuations"',
   ],
 }
-const next: MigrationMeta = {
+const baseline: MigrationMeta = {
   folderMillis: 2,
+  hash: 'already-applied-change',
+  bps: true,
+  sql: ['SELECT 1'],
+}
+const next: MigrationMeta = {
+  folderMillis: 3,
   hash: 'forward-additive-change',
   bps: true,
   sql: ['CREATE TABLE next_app_data (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, label text)'],
@@ -87,7 +94,7 @@ test('forward DDL holds the previous release until the exact scoped migrator is 
         CREATE TABLE workflow_continuation_import_holds (id uuid);
         CREATE SCHEMA drizzle;
         CREATE TABLE drizzle.__drizzle_migrations (id serial PRIMARY KEY, hash text, created_at bigint);
-        INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('${marker.hash}', ${marker.folderMillis})`)
+        INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ('${marker.hash}', ${marker.folderMillis}), ('${baseline.hash}', ${baseline.folderMillis})`)
       await grantContractedRuntimeAccess(setupConnection, runtime)
     } finally {
       setupConnection.release()
@@ -125,15 +132,28 @@ test('forward DDL holds the previous release until the exact scoped migrator is 
     }
     const previous = await old.reserve()
     try {
-      await expect(prepareForwardContract(previous, primary, candidate, runtime)).rejects.toThrow(
-        'distinct scoped migration login'
+      await expect(
+        prepareForwardContract(previous, primary, candidate, runtime, [marker, baseline, next])
+      ).rejects.toThrow('distinct scoped migration login')
+      await checkForwardContract(previous, primary, candidate, [marker, baseline])
+      await checkForwardContract(previous, primary, candidate, [marker, baseline, next])
+      await expect(checkForwardContract(previous, primary, candidate, [marker])).rejects.toThrow(
+        'exact packaged migration journal'
       )
+      await expect(
+        checkForwardContract(previous, primary, candidate, [marker, { ...baseline, hash: 'divergent' }, next])
+      ).rejects.toThrow('exact packaged migration journal')
       expect(await readForwardContract(primary)).toBeNull()
+      await assertForwardReleaseEligible(primary, active)
     } finally {
       previous.release()
     }
     const reservedConnection = await scoped.reserve()
-    await prepareForwardContract(reservedConnection, primary, candidate, migrator)
+    await expect(prepareForwardContract(reservedConnection, primary, candidate, migrator, [marker])).rejects.toThrow(
+      'exact packaged migration journal'
+    )
+    expect(await readForwardContract(primary)).toBeNull()
+    await prepareForwardContract(reservedConnection, primary, candidate, migrator, [marker, baseline, next])
     await expect(assertForwardReleaseEligible(primary, active)).rejects.toThrow('held by a forward schema migration')
     const moves = runWorkStreamContractMigration(
       reservedConnection,
@@ -149,11 +169,11 @@ test('forward DDL holds the previous release until the exact scoped migrator is 
       },
       async () => {
         await expect(
-          verifyForwardMigrationBase(reservedConnection, [{ ...marker, hash: 'wrong-prefix' }, next])
+          verifyForwardMigrationBase(reservedConnection, [marker, { ...baseline, hash: 'wrong-prefix' }, next])
         ).rejects.toThrow('exact packaged migration journal')
-        await verifyForwardMigrationBase(reservedConnection, [marker, next])
-        await applyMigrations(reservedConnection, [marker, next])
-        await verifyContractedServingDatabase(reservedConnection, [marker, next])
+        await verifyForwardMigrationBase(reservedConnection, [marker, baseline, next])
+        await applyMigrations(reservedConnection, [marker, baseline, next])
+        await verifyContractedServingDatabase(reservedConnection, [marker, baseline, next])
       }
     )
     void moves.catch(() => {})
@@ -183,21 +203,21 @@ test('forward DDL holds the previous release until the exact scoped migrator is 
     const verify = await newer.reserve()
     try {
       const request = { ...candidate, nonce }
-      await expect(finalizeForwardContract(verify, primary, request, [marker, next])).rejects.toThrow(
+      await expect(finalizeForwardContract(verify, primary, request, [marker, baseline, next])).rejects.toThrow(
         'retired and drained'
       )
       await admin.unsafe(`ALTER ROLE "${migrator}" NOLOGIN`)
-      await expect(finalizeForwardContract(verify, primary, request, [marker, next])).rejects.toThrow(
+      await expect(finalizeForwardContract(verify, primary, request, [marker, baseline, next])).rejects.toThrow(
         'retired and drained'
       )
       reservedConnection.release()
       await scoped.end({ timeout: 1 })
       await expect(
-        finalizeForwardContract(verify, primary, { ...request, nonce: crypto.randomUUID() }, [marker, next])
+        finalizeForwardContract(verify, primary, { ...request, nonce: crypto.randomUUID() }, [marker, baseline, next])
       ).rejects.toThrow('does not match')
       await expect(assertForwardReleaseEligible(primary, active)).rejects.toThrow('held by a forward schema migration')
-      await finalizeForwardContract(verify, primary, request, [marker, next])
-      await finalizeForwardContract(verify, primary, request, [marker, next])
+      await finalizeForwardContract(verify, primary, request, [marker, baseline, next])
+      await finalizeForwardContract(verify, primary, request, [marker, baseline, next])
       const adopted = (await readWorkStreamContract(primary))!
       expect(adopted).toMatchObject({ ...candidate, phase: 'reopened' })
       await assertForwardReleaseEligible(primary, adopted)

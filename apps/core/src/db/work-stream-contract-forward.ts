@@ -40,15 +40,34 @@ export async function assertForwardReleaseEligible(primary: string, active: Work
 
 type Candidate = Pick<WorkStreamContractRecord, 'operationId' | 'artifact'>
 
+async function forwardBase(primary: string, candidate: Candidate) {
+  const active = await readWorkStreamContract(primary)
+  if (!active || active.phase !== 'active' || active.operationId === candidate.operationId)
+    throw new Error('The compatible upgrade requires a different operation on an active schema floor')
+  return active
+}
+
+/** An invalid candidate must not arm a hold or require the controller to retire anything. */
+export async function checkForwardContract(
+  connection: postgres.ReservedSql,
+  primary: string,
+  candidate: Candidate,
+  migrations: MigrationMeta[]
+) {
+  const active = await forwardBase(primary, candidate)
+  await assertForwardReleaseEligible(primary, active)
+  await assertReopenedWorkStreamContract(connection, active)
+  await verifyForwardMigrationBase(connection, migrations)
+}
+
 export async function prepareForwardContract(
   connection: postgres.ReservedSql,
   primary: string,
   candidate: Candidate,
-  expectedRole: string
+  expectedRole: string,
+  migrations: MigrationMeta[]
 ) {
-  const active = await readWorkStreamContract(primary)
-  if (!active || active.phase !== 'active' || active.operationId === candidate.operationId)
-    throw new Error('The compatible upgrade requires a different operation on an active schema floor')
+  const active = await forwardBase(primary, candidate)
   const [scope] = await connection.unsafe<{ role: string; allowed: boolean }[]>(
     `SELECT session_user AS role,
        pg_get_userbyid(d.datdba) = $3 AND pg_has_role(r.oid, d.datdba, 'MEMBER') AND r.rolcanlogin
@@ -66,6 +85,14 @@ export async function prepareForwardContract(
     active.fence.administrativeRoles?.includes(scope.role)
   )
     throw new Error('The compatible upgrade requires a distinct scoped migration login for the exact database')
+  // Recheck on the migration connection before arming the hold. The exact
+  // prefix is checked again under the closed reservation before any DDL.
+  await connection.unsafe(`SET ROLE "${active.fence.ownerRole.replaceAll('"', '""')}"`)
+  try {
+    await verifyForwardMigrationBase(connection, migrations)
+  } finally {
+    await connection`RESET ROLE`
+  }
   const record: WorkStreamContractRecord = {
     ...active,
     ...candidate,

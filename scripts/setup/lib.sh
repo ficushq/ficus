@@ -4687,13 +4687,27 @@ schema_contract_stop_unit() { # UNIT
 
 stage_compatible_schema_contract_artifact() { # RELEASE_DIR DEST
   local release=$1 dest=$2 runtime_env="${HL_ETC}/core-schema-contract-runtime.env"
-  local primary="${HL_ETC}/core-schema-contract.json" migrator_dsn deadline
+  local primary="${HL_ETC}/core-schema-contract.json" forward="${HL_ETC}/core-schema-contract-forward.json"
+  local migrator_dsn runtime_dsn deadline
   schema_contract_secret "${runtime_env}" >/dev/null || die 'The active schema floor has no protected runtime credentials'
   [[ -n ${FICUS_SCHEMA_CONTRACT_OPERATION_ID:-} && -n ${FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE:-} ]] ||
     die 'The compatible artifact upgrade needs a pinned operation and scoped migration role'
   migrator_dsn=$(schema_contract_secret "${FICUS_SCHEMA_CONTRACT_MIGRATOR_DSN_FILE:-}") || die 'Missing protected forward migration credential'
   [[ -n ${migrator_dsn} && ${migrator_dsn} != *$'\n'* ]] || die 'Invalid protected forward migration credential'
   require_canonical_database_ca "${migrator_dsn}"
+  # This read-only check must precede the hold. An existing exact operation instead follows its recorded phase.
+  if [[ ! -e ${forward} && ! -L ${forward} ]] ||
+    { schema_contract_record_is_protected "${forward}" &&
+      jq -e --arg operation "${FICUS_SCHEMA_CONTRACT_OPERATION_ID}" '.operationId != $operation' <"${forward}" >/dev/null; }; then
+    runtime_dsn=$(envfile_get "${runtime_env}" DATABASE_DIRECT_URL)
+    [[ -n ${runtime_dsn} && ${runtime_dsn} != *$'\n'* ]] || die 'Invalid protected forward runtime credential'
+    require_canonical_database_ca "${runtime_dsn}"
+    (
+      export DATABASE_URL="${runtime_dsn}" DATABASE_DIRECT_URL="${runtime_dsn}" DATABASE_POOL_MODE=direct
+      export FICUS_ROOT="${release}" FICUS_MIGRATE_LIVE=1
+      exec bun "${release}/apps/core/dist/migrate.js" --schema-contract-forward-check
+    ) || die 'The candidate is not compatible with the active journal; no forward hold was armed'
+  fi
   # Install the new hold-aware guard before a reserved session can publish the forward hold.
   install_core_schema_start_guard "${SCRIPT_DIR}" "${dest}" || die 'Could not install the durable forward restart hold'
   (

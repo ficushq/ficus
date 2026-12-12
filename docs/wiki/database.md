@@ -377,6 +377,14 @@ previous runtime stopped while the hold is open. On the hosted launcher,
 `--schema-contract-forward-protocol` reports support for this handshake. For
 Core's portable CLI, use the existing host, Desktop, or source controller scope:
 
+Before creating an upgrade intent or arming the hold, run
+`--schema-contract-forward-check` with the candidate pins and the existing
+scoped runtime URL. It verifies the active database and journal read-only. An
+exact journal (including compatible binary rollback) or a candidate with a
+forward suffix is eligible; a shorter or divergent journal is refused before
+changing the activation record. The scoped migrator repeats this check before
+arming the hold and again after admission closes.
+
 1. Invoke `--schema-contract-adopt-artifact` with the pinned operation, exact
    marked release, and the scoped direct migrator URL. Set
    `FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE` to the expected one-connection

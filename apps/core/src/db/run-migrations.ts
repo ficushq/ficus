@@ -18,6 +18,7 @@ const forwardCommands = [
   '--schema-contract-forward-status',
   '--schema-contract-forward-ack',
   '--schema-contract-adopt-artifact',
+  '--schema-contract-forward-check',
   '--schema-contract-forward-finalize',
 ]
 const controls = [
@@ -38,6 +39,7 @@ if (directive === '--schema-contract-desktop' || directive === '--schema-contrac
             '--schema-contract-migrate',
             '--schema-contract-verify-reopened',
             '--schema-contract-adopt-artifact',
+            '--schema-contract-forward-check',
           ].includes(command) || args.length !== 0))
   )
     throw new Error('Expected a schema contract controller identity followed by a supported command')

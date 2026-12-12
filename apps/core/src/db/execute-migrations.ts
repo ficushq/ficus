@@ -26,6 +26,7 @@ import { assertMigrationsMatchBuild, inspectMigrationBuild } from './migration-b
 import { readWorkStreamContractBuildFloor } from './schema-contract-build-info'
 import {
   assertForwardReleaseEligible,
+  checkForwardContract,
   finalizeForwardContract,
   forwardContractPath,
   prepareForwardContract,
@@ -108,7 +109,11 @@ export async function executeMigrations(
     else await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
   }
   if (verifySourceRelease && directive === '--schema-contract-verify-reopened') await verifySourceRelease()
-  const forward = directive === '--schema-contract-adopt-artifact' || directive === '--schema-contract-forward-finalize'
+  const forwardCheck = directive === '--schema-contract-forward-check'
+  const forward =
+    forwardCheck ||
+    directive === '--schema-contract-adopt-artifact' ||
+    directive === '--schema-contract-forward-finalize'
   const pins = {
     operationId: process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID,
     sha: process.env.FICUS_EXPECTED_ARTIFACT_SHA,
@@ -122,6 +127,7 @@ export async function executeMigrations(
       process.env.FICUS_EXPECTED_ARTIFACT_CONTRACT !== WORK_STREAM_SCHEMA_CONTRACT
     )
       throw new Error('The forward upgrade requires a pinned operation, artifact and schema floor')
+    if (forwardCheck && args.length !== 0) throw new Error('Expected --schema-contract-forward-check without arguments')
     if (
       directive === '--schema-contract-forward-finalize' &&
       (args.length !== 2 || args[0] !== pins.operationId || !args[1])
@@ -159,6 +165,18 @@ export async function executeMigrations(
             SELECT datname AS name, oid::text AS oid FROM pg_database WHERE datname = current_database()`
           if (identity?.name !== source.database.name || identity.oid !== String(source.database.oid))
             throw new Error('The source schema contract connection reached a different database')
+        }
+        if (forwardCheck) {
+          await checkForwardContract(
+            connection,
+            contractRecordPath,
+            {
+              operationId: pins.operationId!,
+              artifact: { sha: pins.sha!, digest: pins.digest! },
+            },
+            readMigrationFiles({ migrationsFolder })
+          )
+          return
         }
         await connection`SELECT pg_advisory_lock(42)`
         let migrationError: unknown
@@ -198,7 +216,8 @@ export async function executeMigrations(
                 connection,
                 contractRecordPath,
                 candidate,
-                process.env.FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE!
+                process.env.FICUS_SCHEMA_CONTRACT_FORWARD_MIGRATOR_ROLE!,
+                migrations
               )
               await runWorkStreamContractMigration(
                 connection,
