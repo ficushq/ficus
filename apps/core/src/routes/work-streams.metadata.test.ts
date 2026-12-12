@@ -244,7 +244,7 @@ describe('metadata lookup authorization boundary', () => {
   it('restricts accessible squads in SQL before fetching, including SQL-looking match keys', async () => {
     let observed = false
     setDatabaseQueryObserverForTest((query, params) => {
-      if (!query.includes('from "work_streams"') || !query.includes('metadata')) return
+      if (!query.includes('from "work_streams"') || !params.includes(injectionPath)) return
       expect(query).toMatch(/"work_streams"\."squad_id" in \(\$\d+\)/)
       expect(params).toContain(squadIds[0])
       expect(params).not.toContain(squadIds[1])

@@ -30,6 +30,7 @@ const ALLOWED = new Set([
   'packages/shared/src/assistant-editors.test.ts',
   'apps/core/src/db/delivery-mode-rename-backfill.test.ts',
   'apps/core/src/db/delivery-mode-rename-migration.test.ts',
+  'apps/core/src/db/work-stream-schedule-migration.test.ts',
   'apps/core/src/db/terminal-completion-backfill-migration.test.ts',
   'apps/core/src/entities/WorkStream.test.ts',
   'apps/core/src/routes/work-streams.test.ts',

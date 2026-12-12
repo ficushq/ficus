@@ -131,7 +131,7 @@ async function stream(squadId = squadA) {
       squadId,
       title: prefix,
       status: 'active',
-      ...(squadId === squadA ? { assigneeAgentId: worker.agentId, ownerAgentId: manager.agentId } : {}),
+      ...(squadId === squadA ? { agentIds: [worker.agentId], ownerAgentId: manager.agentId } : {}),
     })
     .returning()
   streams.push(row!.id)

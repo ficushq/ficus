@@ -1,9 +1,11 @@
+import { bindWorkflowAttempt } from '../../test-utils/bind-workflow-attempt'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import { eq, sql } from 'drizzle-orm'
 import {
   db,
   agentExtraScopes,
   agents,
+  chatSendReceipts,
   agentTypes,
   executions,
   inbox,
@@ -206,10 +208,10 @@ describe('exhausted startup retries never leave a stream admitted and idle', () 
     stream = await storedLegacyWorkStream({
       squadId: squad.id,
       title: 'Startup exhaustion',
-      assigneeAgentId: worker.id,
       agentIds: [worker.id],
       requestingUserId: owner.id,
     })
+    await bindWorkflowAttempt(stream.id, worker, { assigned: true })
     succeed = false
     dispatched = []
     failed = []
@@ -237,6 +239,7 @@ describe('exhausted startup retries never leave a stream admitted and idle', () 
     await db.delete(inbox).where(eq(inbox.recipientId, worker.id))
     await db.delete(inbox).where(sql`${inbox.metadata}->>'workStreamId' = ${stream.id}`)
     await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.agentId, worker.id))
+    await db.delete(chatSendReceipts).where(eq(chatSendReceipts.agentId, worker.id))
     await db.delete(executions).where(eq(executions.agentId, worker.id))
     await db.delete(workStreams).where(eq(workStreams.squadId, squad.id))
     await db.delete(agents).where(eq(agents.squadId, squad.id))

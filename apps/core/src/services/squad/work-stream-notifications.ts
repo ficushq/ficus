@@ -710,12 +710,12 @@ export async function notifyWorkStreamResponded(
   resolvedWaitType: 'manual' | 'review',
   // The resolution note recorded on the just-closed wait — the source of truth
   // in the open-waits model. Prefer it over the legacy `workStreams.response`
-  // column so an operator `unblock -m <note>` actually reaches the assignee
+  // column so an operator `unblock -m <note>` actually reaches the owner
   // (the note lives on the wait row, never in `response`).
   resolutionNote?: string,
   // For review waits: whether this was an approval (a checkpoint gate approving
   // without completing) or a send-back. Wording must not tell an approved
-  // assignee their work "needs further work".
+  // recipient their work "needs further work".
   reviewResolution: 'approved' | 'sent_back' = 'sent_back',
   actorAgentId?: WorkStreamActorAgentId
 ): Promise<void> {

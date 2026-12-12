@@ -152,8 +152,10 @@ describe('idle worker dormancy', () => {
         schedule: { runAt: new Date(now.getTime() + HOUR).toISOString() },
       }),
     'recurring schedule assigned to it': (squadId, agentId) => schedule(squadId, agentId),
-    'schedule listing it among its agents': (squadId, agentId) =>
-      schedule(squadId, agentId, { action: { type: 'inbox_message', agentIds: [agentId], content: 'x' } }),
+    'schedule naming it as an explicit inbox target': (squadId, agentId) =>
+      schedule(squadId, agentId, {
+        action: { type: 'inbox_message', target: { type: 'agent', agentId }, content: 'x' },
+      }),
     'webhook-only schedule': (squadId, agentId) =>
       schedule(squadId, agentId, { schedule: {}, nextTriggerAt: null, webhookEnabled: true }),
     'answer still being delivered': (squadId, agentId) =>

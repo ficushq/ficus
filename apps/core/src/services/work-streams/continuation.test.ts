@@ -1,3 +1,4 @@
+import { bindWorkflowAttempt } from '../../test-utils/bind-workflow-attempt'
 import {
   ensureLegacyWorkStreamFixtureSchema,
   legacyWorkStreams as workStreams,
@@ -1228,12 +1229,19 @@ describe('pre-contraction continuation fixture', () => {
   })
 
   it('recovers an exact first-handoff socket close through a successful continuation execution', async () => {
-    await seedLegacyAssignment(workStream, { status: 'active', assigneeAgentId: agent.id })
+    const scope = await bindWorkflowAttempt(workStream.id, agent)
+    await db.insert(inbox).values({
+      recipientType: 'agent',
+      recipientId: agent.id,
+      senderType: 'system',
+      content: 'Initial workflow assignment',
+      metadata: { source: 'workflow', workStreamId: workStream.id, attemptId: scope.attemptId },
+    })
     await deliverInboxMessagesToAgent(agent.id)
 
     const assignmentInbox = (await db.select().from(inbox).where(eq(inbox.recipientId, agent.id))).find((row) => {
       const metadata = row.metadata as Record<string, unknown>
-      return metadata.workStreamId === workStream.id && metadata.event === 'assigned'
+      return metadata.workStreamId === workStream.id && metadata.source === 'workflow'
     })
     expect(assignmentInbox).toBeDefined()
     const [originalMessage] = await db
@@ -1265,10 +1273,18 @@ describe('pre-contraction continuation fixture', () => {
     expect(failed.error).toBe('Provider transport failure: The socket connection was closed unexpectedly')
     expect((await db.select().from(messages).where(eq(messages.id, originalMessage!.id)))[0]?.pending).toBe(true)
 
-    await reconcileWorkStreamContinuationsOnce({ now: failed.endedAt! })
-    const scheduled = await readCycle()
-    await reconcileWorkStreamContinuationsOnce({ now: scheduled.nextAttemptAt! })
-    const delivered = await readCycle()
+    const { reconcileWorkflowTargetContinuationsOnce } = await import('./target-continuation')
+    const readTarget = async () =>
+      (
+        await db
+          .select()
+          .from(schema.workflowContinuations)
+          .where(eq(schema.workflowContinuations.workStreamId, workStream.id))
+      )[0]!
+    await reconcileWorkflowTargetContinuationsOnce({ now: failed.endedAt!, squadId: workStream.squadId })
+    const scheduled = await readTarget()
+    await reconcileWorkflowTargetContinuationsOnce({ now: scheduled.nextAttemptAt!, squadId: workStream.squadId })
+    const delivered = await readTarget()
     expect(delivered.status).toBe('delivered')
     expect(delivered.deliveryExecutionId).not.toBe(firstExecution.id)
 
@@ -1296,7 +1312,7 @@ describe('pre-contraction continuation fixture', () => {
       await continuationRunner.run()
       expect(continuationSession.pi.promptCalls).toHaveLength(1)
       expect(continuationSession.pi.promptCalls[0]?.text).toContain(
-        `Continue working on work stream ${workStream.id}: ${workStream.title}.`
+        `Continue working on #${workStream.number}: ${workStream.title}.`
       )
       expect(continuationSession.pi.promptCalls[0]?.text).not.toContain('Query the work stream with')
       const pending = await agent.listPendingHumanMessages()
