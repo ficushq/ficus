@@ -1,3 +1,4 @@
+import { isBoundWorkStreamWorker } from '../services/work-streams/worker-authority'
 import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 import {
   ensureReviewChanges,
@@ -524,11 +525,7 @@ const requireWorkStreamUpdatePermission = createMiddleware(async (c, next) => {
   if (await check('workstreams:update')) return next()
 
   if (ws && identity.type === 'agent' && (await check('workstreams:respond'))) {
-    const bound =
-      ws.assigneeAgentId === identity.agentId ||
-      ws.ownerAgentId === identity.agentId ||
-      (ws.agentIds ?? []).includes(identity.agentId)
-    if (bound) {
+    if (await isBoundWorkStreamWorker(ws, identity.agentId)) {
       const body = (await c.req.json()) as { status?: string; agentIds?: unknown; assignedReviewerIds?: unknown }
       if (body.status === 'canceled') return c.json({ error: 'Workers cannot cancel work streams' }, 403)
       if (body.assignedReviewerIds !== undefined)

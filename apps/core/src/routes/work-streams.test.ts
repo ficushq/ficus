@@ -1,5 +1,5 @@
 import { storedLegacyWorkStream } from '../test-utils/stored-legacy-work-stream'
-import { createBlankWorkflow, createWorkflowRun, type CreateWorkStreamInput } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type CreateWorkStreamInput } from '@ficus/shared'
 import { createHmac } from 'node:crypto'
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, setSystemTime, spyOn } from 'bun:test'
 import * as githubConnection from '../services/integrations/github/resolve-connection'
@@ -551,6 +551,35 @@ describe('work-streams routes', () => {
     it('lets a bound worker set in_progress', async () => {
       const { token, ws } = await boundWorker()
       expect((await patchAs(token, ws.id, { status: 'in_progress' })).status).toBe(200)
+    })
+
+    it('uses the current workflow binding instead of a historical primary for worker edits', async () => {
+      await seedWorkerRole()
+      const worker = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquadId })
+      const former = await Agent.create({ agentTypeId: testAgentTypeId, squadId: testSquadId })
+      const ws = await storedLegacyWorkStream({
+        squadId: testSquadId,
+        title: `${testPrefix} borrowed`,
+        assigneeAgentId: former.id,
+      })
+      const definition = createBlankWorkflow()
+      const state = createWorkflowRun(definition)
+      await db.insert(workStreamFlowRuns).values({
+        workStreamId: ws.id,
+        activated: true,
+        state,
+        version: state.version,
+        attemptAgents: { '1': worker.id },
+        source: resolveWorkflow({ kind: 'inline', definition }),
+        createRequestId: crypto.randomUUID(),
+        createRequestHash: 'fixture',
+        createdBy: 'test',
+      })
+      const stale = (await former.getOrCreateToken())!
+      const current = (await worker.getOrCreateToken())!
+      expect((await patchAs(stale, ws.id, { title: 'Stale edit' })).status).toBe(403)
+      expect((await patchAs(current, ws.id, { title: 'Current edit' })).status).toBe(200)
+      expect((await patchAs(current, ws.id, { status: 'canceled' })).status).toBe(403)
     })
 
     it('forbids a bound worker from canceling', async () => {
