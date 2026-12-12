@@ -321,13 +321,14 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
     answer?: boolean
     /** Addressed to the delivery participant at completion-ready (see isCurrentQuestionAttempt). */
     delivery?: boolean
-    continuation?: { deliveryVersion?: number }
+    continuation?: { deliveryVersion?: number; stepId?: string }
   }> = []
   for (const row of rows) {
     const metadata = row.metadata as {
       source?: string
       workStreamId?: string
       attemptId?: number
+      stepId?: string
       questionId?: string
       recoveryId?: string
       workStreamReadmission?: boolean
@@ -337,7 +338,8 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
     if (
       (metadata?.source === 'workflow' ||
         metadata?.source === 'workflow-wait-resolution' ||
-        metadata?.source === 'work-stream-continuation') &&
+        metadata?.source === 'work-stream-continuation' ||
+        metadata?.source === 'work-stream-stack') &&
       metadata.workStreamId &&
       metadata.attemptId
     )
@@ -349,8 +351,13 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
           metadata.source === 'work-stream-continuation' ||
           Boolean(metadata.recoveryId),
         ...(metadata.workStreamReadmission ? { readmission: true } : {}),
-        ...(metadata.source === 'work-stream-continuation'
-          ? { continuation: { deliveryVersion: metadata.deliveryVersion } }
+        ...(metadata.source === 'work-stream-continuation' || metadata.source === 'work-stream-stack'
+          ? {
+              continuation: {
+                deliveryVersion: metadata.deliveryVersion,
+                ...(metadata.source === 'work-stream-stack' ? { stepId: metadata.stepId ?? '' } : {}),
+              },
+            }
           : {}),
         // A resolution sent to the delivery participant at completion-ready, whose attempt is completed.
         ...(metadata.source === 'workflow-wait-resolution' && metadata.delivery ? { delivery: true } : {}),
@@ -621,7 +628,12 @@ export async function lockFlowInboxDelivery(
               routing.delivery.version === target.continuation.deliveryVersion
             ? routing.delivery
             : undefined
-      if (current?.agentId !== agentId || current.state !== 'actionable') throw new FlowWaitSupersededError()
+      if (
+        current?.agentId !== agentId ||
+        current.state !== 'actionable' ||
+        (target.continuation.stepId !== undefined && current.stepId !== target.continuation.stepId)
+      )
+        throw new FlowWaitSupersededError()
       continue
     }
     const current = target.answer || target.delivery ? isCurrentQuestionAttempt : isCurrentWaitAttempt

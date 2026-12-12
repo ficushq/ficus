@@ -2,10 +2,20 @@ import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stre
 import { describe, it, expect, beforeEach, afterEach, afterAll, spyOn } from 'bun:test'
 import { eq, inArray, like, sql } from 'drizzle-orm'
 import type postgres from 'postgres'
-import { WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
+import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
 import { db } from '../../db'
 import { createPostgresConnection, getConnectionString } from '../../db/connection'
-import { agentTypes, agents, executions, inbox, squads, workStreams, workflowContinuations } from '../../db/schema'
+import {
+  agentTypes,
+  agents,
+  chatSendReceipts,
+  executions,
+  inbox,
+  squads,
+  workStreams,
+  workflowContinuations,
+  workStreamFlowRuns,
+} from '../../db/schema'
 import { Squad } from '../../entities/Squad'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
@@ -30,6 +40,24 @@ afterAll(async () => {
   await lockProbeConnection.end()
 })
 
+async function seedImportedAttempt(workStreamId: string, agentId: string, pending = true) {
+  const definition = createBlankWorkflow()
+  const state = createWorkflowRun(definition)
+  state.attempts[0]!.legacyAssignment = pending
+    ? { disposition: 'admit' }
+    : { disposition: 'accepted', inboxId: crypto.randomUUID() }
+  await db.insert(workStreamFlowRuns).values({
+    workStreamId,
+    activated: true,
+    state,
+    source: resolveWorkflow({ kind: 'inline', definition }),
+    attemptAgents: { '1': agentId },
+    createRequestId: crypto.randomUUID(),
+    createRequestHash: 'fixture',
+    createdBy: 'test',
+  })
+}
+
 describe('work-stream admission', () => {
   let testPrefix: string
   let squad: Squad
@@ -51,6 +79,7 @@ describe('work-stream admission', () => {
   afterEach(async () => {
     if (createdAgentIds.length > 0) {
       await db.delete(inbox).where(inArray(inbox.recipientId, createdAgentIds))
+      await db.delete(chatSendReceipts).where(inArray(chatSendReceipts.agentId, createdAgentIds))
       await db.delete(executions).where(inArray(executions.agentId, createdAgentIds))
       await db.delete(agents).where(inArray(agents.id, createdAgentIds))
       createdAgentIds.length = 0
@@ -89,8 +118,8 @@ describe('work-stream admission', () => {
           Array.from({ length: 5 }, (_, i) => createStream(`nolimit-${i}`, i === 0 ? { agentIds: [agent.id] } : {}))
         )
         for (const ws of streams) expect(ws.status).toBe('active')
-        await streams[0]!.update({ assigneeAgentId: agent.id })
-        expect(assignedEvents).toContain(streams[0].id)
+        await expect(streams[0]!.update({ assigneeAgentId: agent.id })).rejects.toThrow('assignee is read-only')
+        expect(assignedEvents).not.toContain(streams[0].id)
       } finally {
         unsubscribe()
       }
@@ -118,7 +147,7 @@ describe('work-stream admission', () => {
 
       expect(third.status).toBe('queued')
       // Crew stays bound and addressable — only the slot is withheld.
-      expect(third.assigneeAgentId).toBe(agent.id)
+      expect(third.agentIds).toContain(agent.id)
       expect(assignedEvents).not.toContain(third.id)
       expect(await admittedCount()).toBe(2)
     })
@@ -266,6 +295,8 @@ describe('work-stream admission', () => {
         agentIds: [worker.id],
       })
 
+      await seedImportedAttempt(dependent.id, worker.id)
+
       expect(dependent.status).toBe('queued')
       // The bug: a "handed off to you" message here is what made the agent
       // start working on a stream that was supposed to be gated.
@@ -326,7 +357,7 @@ describe('work-stream admission', () => {
       })
       expect(parked.status).toBe('queued')
       expect(reAdmitted).toBe(false)
-      expect(parked.assigneeAgentId).toBe(agent.id)
+      expect(parked.agentIds).toContain(agent.id)
       // Parking is an admission gate; it does not change the target's receipt or retry budget.
       const [continuation] = await db
         .select()
@@ -748,7 +779,8 @@ describe('work-stream admission', () => {
       await parkWorkStream(active.id, { preemptRunning: true, removeSandbox: async () => {} })
       expect((await WorkStream.mustFind(active.id)).status).toBe('queued')
       await db.update(executions).set({ status: 'completed', endedAt: new Date() }).where(eq(executions.id, running.id))
-      await active.update({ assigneeAgentId: reviewer.id, handoffMessage: 'Ready for review' })
+      await active.update({ handoffMessage: 'Ready for review' })
+      await seedImportedAttempt(active.id, reviewer.id)
       expect((await WorkStream.mustFind(active.id)).status).toBe('queued')
       expect(await reviewer.getActiveExecution()).toBeNull()
       expect(await db.select().from(inbox).where(eq(inbox.recipientId, reviewer.id))).toHaveLength(0)
@@ -871,7 +903,7 @@ describe('work-stream admission', () => {
       await expect(WorkStream.update(q.id, { status: 'active' })).rejects.toThrow(/concurrency cap/)
       // Handoff-shaped write (status + assignee) refused too.
       await expect(WorkStream.update(q.id, { status: 'active', assigneeAgentId: agent.id })).rejects.toThrow(
-        /park an admitted stream/
+        'assignee is read-only'
       )
       expect((await WorkStream.mustFind(q.id)).status).toBe('queued')
       expect(await admittedCount()).toBe(2)
@@ -883,7 +915,7 @@ describe('work-stream admission', () => {
 
       // With a free slot the manual admission is allowed (human override of
       // dependency order is a judgment call; the CAP is the invariant).
-      await WorkStream.update(q.id, { status: 'active', assigneeAgentId: agent.id })
+      await WorkStream.update(q.id, { status: 'active' })
       expect((await WorkStream.mustFind(q.id)).status).toBe('active')
       expect(await admittedCount()).toBe(2)
     })
@@ -1055,6 +1087,7 @@ describe('work-stream admission', () => {
       const agent = await Agent.create({ agentTypeId: testAgentTypeId, squadId: squad.id })
       createdAgentIds.push(agent.id)
       const ws = await parkedOnWait('undeliverable', agent.id)
+      await seedImportedAttempt(ws.id, agent.id, false)
       // Every delivery of the batch and of the ordinary path fails, as when the recipient cannot accept.
       const send = spyOn(Agent.prototype, 'sendMessage').mockRejectedValue(new Error('cannot accept'))
       try {

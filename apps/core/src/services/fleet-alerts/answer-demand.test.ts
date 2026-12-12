@@ -71,7 +71,7 @@ describe('question answers as squad demand', () => {
         squadId,
         title: 'Merge after approval',
         status: 'active',
-        assigneeAgentId: agentId,
+
         agentIds: [agentId],
         createdAt: START,
       })

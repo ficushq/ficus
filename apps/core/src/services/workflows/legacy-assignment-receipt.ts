@@ -31,7 +31,9 @@ export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): s
   const possible =
     meta?.event === 'assigned' ||
     isScopedRecoveryWake(row) ||
-    ['workflow-legacy-assignment', 'workflow-legacy-resume', 'work-stream-continuation'].includes(String(meta?.source))
+    ['workflow-legacy-assignment', 'workflow-legacy-resume', 'work-stream-continuation', 'work-stream-stack'].includes(
+      String(meta?.source)
+    )
   return possible && meta?.workStreamId && z.uuid().safeParse(meta.workStreamId).success
     ? String(meta.workStreamId)
     : null
@@ -70,8 +72,12 @@ export async function legacyAssignmentInboxScope(
   }
   if (!run?.activated) return { kind: (await wasQuarantined()) ? 'held' : 'ordinary' }
   const recovery = isScopedRecoveryWake(row)
+  const stack = row.metadata?.source === 'work-stream-stack'
   const scopedWake =
-    recovery || row.metadata?.source === 'work-stream-continuation' || row.metadata?.source === 'workflow-legacy-resume'
+    recovery ||
+    stack ||
+    row.metadata?.source === 'work-stream-continuation' ||
+    row.metadata?.source === 'workflow-legacy-resume'
   const marker = run.state.attempts.find((attempt) =>
     scopedWake
       ? attempt.legacyAssignment && attempt.id === row.metadata.attemptId
@@ -82,6 +88,7 @@ export async function legacyAssignmentInboxScope(
     // not an instruction to wake the borrowed actor or a successor.
     return (run.state.attempts.some((attempt) => attempt.legacyAssignment) || (await wasQuarantined())) &&
       row.metadata?.source !== 'work-stream-continuation' &&
+      !stack &&
       !recovery
       ? { kind: 'held' }
       : { kind: 'ordinary' }
@@ -98,6 +105,7 @@ export async function legacyAssignmentInboxScope(
     (candidate) =>
       candidate.attemptId === marker.id &&
       candidate.agentId === agentId &&
+      (!stack || candidate.stepId === row.metadata?.stepId) &&
       (candidate.kind === 'delivery' ? candidate.version === deliveryVersion : deliveryVersion === undefined)
   )
   if (!target) return { kind: 'held' }

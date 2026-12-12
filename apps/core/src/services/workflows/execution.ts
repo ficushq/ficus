@@ -2163,6 +2163,7 @@ export async function isCurrentFlowMessage(
     recoveryId?: string
     workStreamId?: string
     attemptId?: number
+    stepId?: string
     integrationDeliveryId?: string
     workStreamReadmission?: boolean
     delivery?: boolean
@@ -2226,14 +2227,19 @@ export async function isCurrentFlowMessage(
         message.recipientId
       )
     )
-  if (metadata?.source === 'work-stream-continuation' && metadata.attemptId) {
+  if (
+    (metadata?.source === 'work-stream-continuation' || metadata?.source === 'work-stream-stack') &&
+    metadata.attemptId
+  ) {
     if (message.senderType !== 'system' || !metadata.workStreamId || !message.recipientId) return false
     const { currentRoutingFor } = await import('./current-routing-store')
     const routing = await currentRoutingFor(metadata.workStreamId)
+    const stepMatches = (stepId: string) => metadata.source !== 'work-stream-stack' || metadata.stepId === stepId
     if (metadata.deliveryVersion !== undefined)
       return (
         routing?.delivery?.attemptId === metadata.attemptId &&
         routing.delivery.agentId === message.recipientId &&
+        stepMatches(routing.delivery.stepId) &&
         routing.delivery.version === metadata.deliveryVersion &&
         routing.delivery.state === 'actionable'
       )
@@ -2242,6 +2248,7 @@ export async function isCurrentFlowMessage(
         (attempt) =>
           attempt.attemptId === metadata.attemptId &&
           attempt.agentId === message.recipientId &&
+          stepMatches(attempt.stepId) &&
           attempt.state === 'actionable'
       ) ?? false
     )

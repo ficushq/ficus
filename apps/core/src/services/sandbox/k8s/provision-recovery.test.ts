@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../../test-utils/legacy-work-stream-schema'
 import { sandboxRecoveryBindingState } from './provision-recovery-binding'
 import { afterAll as maintenanceAfterAll, beforeAll as maintenanceBeforeAll } from 'bun:test'
 import { acquireMaintenanceTestIsolation } from '../../../test-utils/maintenance-test-isolation'
@@ -42,8 +43,9 @@ const now = new Date('2026-08-09T02:00:00Z')
 test('an ambiguous provisioning receipt remains held even when the legacy primary matches', async () => {
   const [squad] = await db.insert(squads).values({ name: scopeId, purpose: 'Recovery fixture' }).returning()
   try {
+    await ensureLegacyWorkStreamFixtureSchema()
     const [stream] = await db
-      .insert(workStreams)
+      .insert(legacyWorkStreams)
       .values({ squadId: squad!.id, title: 'Legacy scoped receipt', assigneeAgentId: agentId })
       .returning()
     expect(await sandboxRecoveryBindingState(db, stream!.id, agentId, null)).toBe('held')
@@ -470,7 +472,8 @@ test('sandbox recovery follows the exact attempt rather than a stream primary or
       .update(workStreamFlowRuns)
       .set({ state, version: state.version, attemptAgents: { '1': agentId, '2': agentId } })
       .where(eq(workStreamFlowRuns.workStreamId, stream!.id))
-    await db.update(workStreams).set({ assigneeAgentId: agentId }).where(eq(workStreams.id, stream!.id))
+    await ensureLegacyWorkStreamFixtureSchema()
+    await db.update(legacyWorkStreams).set({ assigneeAgentId: agentId }).where(eq(workStreams.id, stream!.id))
     await service.reconcileOnce(now)
     expect(await status(stale)).toBe('stopped')
     const [recovery] = await db

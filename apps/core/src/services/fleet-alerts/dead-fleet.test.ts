@@ -386,7 +386,7 @@ describe('dead fleet reconciliation', () => {
       squadId,
       title: `supervised-${streamId}`,
       status: 'active',
-      assigneeAgentId: agentId,
+      agentIds: [agentId],
       createdAt: START,
       updatedAt: START,
     })
@@ -471,7 +471,7 @@ describe('dead fleet reconciliation', () => {
             squadId,
             title: 'foreground progress fixture',
             status: 'active',
-            assigneeAgentId: owner,
+            agentIds: [owner],
             createdAt: START,
           })
           .returning()
@@ -572,7 +572,6 @@ describe('dead fleet reconciliation', () => {
         squadId,
         title: 'Abandoned work',
         status: 'active',
-        assigneeAgentId: owner!.id,
         agentIds: [agentId],
         createdAt: START,
       })
@@ -631,12 +630,12 @@ describe('dead fleet reconciliation', () => {
           squadId,
           title: 'Recent own completed progress',
           status: 'active',
-          assigneeAgentId: agentId,
+          agentIds: [agentId],
           createdAt: START,
         })
         .returning()
+      const definition = createBlankWorkflow()
       if (flow) {
-        const definition = createBlankWorkflow()
         await db.insert(workStreamFlowRuns).values({
           workStreamId: stream!.id,
           activated: true,
@@ -659,7 +658,7 @@ describe('dead fleet reconciliation', () => {
           startedAt: at(59 * 60_000),
           runStartedAt: at(59 * 60_000),
           endedAt: progressedAt,
-          flowContext: flow ? { workStreamId: stream!.id, attemptId: 1, stepId: 'implement' } : null,
+          flowContext: flow ? { workStreamId: stream!.id, attemptId: 1, stepId: definition.entry } : null,
         })
         .returning()
       await db.insert(messages).values({
@@ -692,7 +691,7 @@ describe('dead fleet reconciliation', () => {
       squadId,
       title: 'Pending episode progress',
       status: 'active',
-      assigneeAgentId: agentId,
+      agentIds: [agentId],
       createdAt: START,
     })
 
@@ -724,7 +723,7 @@ describe('dead fleet reconciliation', () => {
       squadId,
       title: 'Alerted episode progress',
       status: 'active',
-      assigneeAgentId: agentId,
+      agentIds: [agentId],
       createdAt: START,
     })
     const reconcileAt = async (now: Date) => {
@@ -756,7 +755,7 @@ describe('dead fleet reconciliation', () => {
       squadId,
       title: 'Still abandoned after restart',
       status: 'active',
-      assigneeAgentId: agentId,
+      agentIds: [agentId],
       createdAt: START,
     })
     const initialAt = at(31 * 60_000)
@@ -775,7 +774,7 @@ describe('dead fleet reconciliation', () => {
       squadId,
       title: 'Missed progress observation',
       status: 'active',
-      assigneeAgentId: agentId,
+      agentIds: [agentId],
       createdAt: START,
     })
     const reconcileAt = async (now: Date) => {
@@ -837,7 +836,7 @@ describe('dead fleet reconciliation', () => {
           squadId,
           title: 'Newly executable work',
           status: 'active',
-          assigneeAgentId: agentId,
+          agentIds: [agentId],
           createdAt: START,
         })
         .returning()
@@ -928,7 +927,7 @@ describe('dead fleet reconciliation', () => {
           squadId,
           title: 'Unproven inline assignment',
           status: 'active',
-          assigneeAgentId: agentId,
+          agentIds: [agentId],
           createdAt: START,
         })
         .returning()
@@ -993,7 +992,7 @@ describe('dead fleet reconciliation', () => {
     const definition = createBlankWorkflow()
     const [stream] = await db
       .insert(workStreams)
-      .values({ squadId, title: 'Stale current attempt', status: 'active', assigneeAgentId: agentId, createdAt: START })
+      .values({ squadId, title: 'Stale current attempt', status: 'active', agentIds: [agentId], createdAt: START })
       .returning()
     const state = createWorkflowRun(definition)
     state.attempts[0]!.id = 2

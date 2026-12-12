@@ -75,7 +75,7 @@ describe('human question attribution through demand and incident reconciliation'
         squadId,
         title: 'Waiting for a human choice',
         status: 'active',
-        assigneeAgentId: agentId,
+
         agentIds: [agentId],
         createdAt: START,
       })
