@@ -38,6 +38,7 @@ export async function loadWorkStreamWireActors(
       metadata: workStreams.metadata,
       activated: workStreamFlowRuns.activated,
       version: workStreamFlowRuns.version,
+      reopenedAt: sql<string | null>`${flowState}->>'reopenedAt'`,
       attemptAgents: workStreamFlowRuns.attemptAgents,
       state: sql<RoutingRun['state']>`jsonb_build_object(
         'status', ${flowState}->'status',
@@ -64,6 +65,9 @@ export async function loadWorkStreamWireActors(
           WHEN ${workStreams.status} IN ('done', 'canceled') THEN ${workStreams.status}::text
           WHEN ${workStreamFlowRuns.activated} AND ${flowState}->>'status' = 'completion-ready' THEN 'completion-ready'
         END
+        AND (NOT ${workStreamFlowRuns.activated} OR ${flowState}->>'reopenedAt' IS NULL
+          OR a.recorded_at >= (${flowState}->>'reopenedAt')::timestamptz)
+        AND CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int <= ${workStreamFlowRuns.version} ELSE true END
         ORDER BY CASE WHEN a.phase = 'completion-ready' THEN a.pass_key::int END DESC NULLS LAST,
           a.recorded_at DESC, a.pass_key DESC LIMIT 1)`,
       waits: sql<Array<{ id: string; flowAttemptId: number | null }>>`coalesce((
@@ -96,7 +100,9 @@ export async function loadWorkStreamWireActors(
         ? { assigneeAgentId: primary }
         : row.attribution
           ? { assigneeAgentId: row.attribution.agentId }
-          : {}),
+          : run && row.reopenedAt
+            ? { assigneeAgentId: null }
+            : {}),
     })
   }
   return result

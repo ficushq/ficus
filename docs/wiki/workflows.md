@@ -66,7 +66,13 @@ routing: null | {
 - `ownerAgentId` and `agentIds` still mean the stable owner and crew. Neither
   means an actor can take the next step. New clients should render `routing`
   when present even if `assigneeAgentId` is also present. Older clients can
-  continue reading `assigneeAgentId`; it does not describe all parallel work.
+  continue reading `assigneeAgentId`; it does not describe all parallel work. The
+  compatibility field picks the first bound attempt without a relevant wait,
+  in workflow attempt order. It is `null` when there is no such actor or the
+  underlying run is paused by a workflow limit. For delivery and terminal
+  history it preserves the observed primary, including `null`, for that pass;
+  it never names a delivery participant by inference from that history. It is
+  read-only and does not grant access or authorize a wake.
 
 Needs You wait actions are a separate contract. Their existing `assigneeAgentId`,
 `assigneeName`, and `assigneeAgentTypeId` describe who asked, not who can act.

@@ -317,8 +317,9 @@ export function createAssistantTools(
           const stream = await WorkStream.find(input.workStreamId.replace(/^work:/, ''))
           if (!stream || !(await hasPermission(user, 'workstreams:read', stream.squadId)))
             throw new Error('Work stream not found')
-          const facts = (await computeDerivedStates([stream])).get(stream.id)
-          return { ...stream.toJson(), ...facts, ...presentStream(stream, facts) }
+          const [derived, wire] = await Promise.all([computeDerivedStates([stream]), stream.toWireJson()])
+          const facts = derived.get(stream.id)
+          return { ...wire, ...facts, ...presentStream(stream, facts) }
         }
         const readable = await resolveGlobalActivityAccess(user)
         const scoped = input.squadId ? readable.filter((entry) => entry.squadId === input.squadId) : readable

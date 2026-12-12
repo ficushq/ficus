@@ -1,7 +1,7 @@
 import { and, desc, eq, sql } from 'drizzle-orm'
 import type postgres from 'postgres'
 import type { DbTx } from './index'
-import { workStreamCompatibilityAttributions, type workStreams } from './schema'
+import { workStreamCompatibilityAttributions, workStreamFlowRuns, type workStreams } from './schema'
 
 export async function recordCompletionReadyCompatibilityActor(
   tx: DbTx,
@@ -21,16 +21,26 @@ export async function recordTerminalCompatibilityActor(tx: DbTx, stream: typeof 
   const passKey = typeof completion?.completedAt === 'string' ? completion.completedAt : stream.updatedAt.toISOString()
   let agentId = stream.status === 'canceled' ? null : stream.assigneeAgentId
   if (stream.status === 'done') {
+    const readyVersion = sql`CASE WHEN ${workStreamCompatibilityAttributions.phase} = 'completion-ready'
+      THEN ${workStreamCompatibilityAttributions.passKey}::int END`
     const [ready] = await tx
       .select({ agentId: workStreamCompatibilityAttributions.agentId })
       .from(workStreamCompatibilityAttributions)
+      .innerJoin(
+        workStreamFlowRuns,
+        eq(workStreamCompatibilityAttributions.workStreamId, workStreamFlowRuns.workStreamId)
+      )
       .where(
         and(
           eq(workStreamCompatibilityAttributions.workStreamId, stream.id),
-          eq(workStreamCompatibilityAttributions.phase, 'completion-ready')
+          eq(workStreamCompatibilityAttributions.phase, 'completion-ready'),
+          eq(workStreamFlowRuns.activated, true),
+          sql`${readyVersion} <= ${workStreamFlowRuns.version}`,
+          sql`(${workStreamFlowRuns.state}->>'reopenedAt' IS NULL OR
+            ${workStreamCompatibilityAttributions.recordedAt} >= (${workStreamFlowRuns.state}->>'reopenedAt')::timestamptz)`
         )
       )
-      .orderBy(desc(sql`${workStreamCompatibilityAttributions.passKey}::int`))
+      .orderBy(desc(readyVersion))
       .limit(1)
     if (ready) agentId = ready.agentId
   }
