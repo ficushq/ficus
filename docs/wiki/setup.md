@@ -799,9 +799,10 @@ differently, or debug a step that failed:
    repeatedly (ParadeDB restarts once during first init), and create the
    database if it is not named `ficus`. A labelled instance uses
    `postgres-ficus-<label>`, the volume `ficus-<label>_postgres-data` and its own
-   host port. Managed PostgreSQL works too — point `DATABASE_URL` at it and skip
-   the container. pgvector, which memory search needs, is created by the
-   migrations; nothing to install by hand.
+   host port. For an external PostgreSQL server, point `DATABASE_URL` at it and
+   skip the container. The server must provide pgvector: its `vector` extension
+   must already be enabled in the Core database or installable by the Core
+   migration role. The managed ParadeDB image already provides it.
 5. **Build.** `bun run build:core && bun run build:cli && bun run build:web`.
 6. **Sandbox runtime.** `docker-socket` / `docker-sysbox`:
    `bun run sandbox:build:docker`. k3d: `bun run k3d:setup` (creates the
