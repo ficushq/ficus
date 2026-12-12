@@ -5169,6 +5169,26 @@ PYREPACK
   expect_eq 'artifact_activate: the rollback restarts the services again' \
     "$(grep -c '^restart 3000$' "${ART_CALLS}" || true)" '2'
 
+  # --- a migrated contraction keeps the candidate selected ---
+  mkdir -p "${ART_RELEASE_C}/apps/core/drizzle"
+  printf '%s\n' 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' >"${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
+  epr_hook() { echo hook >>"${ART_CALLS}"; }
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/forward-error") || ART_RC=$?
+  expect_eq 'artifact_activate: failed post-contract startup stays failed and reports no rollback' \
+    "${ART_RC}:${ART_ACT_OUT}" '1:FICUS_RELEASE_ROLLED_BACK=0'
+  expect_eq 'artifact_activate: leaves the migrated candidate selected' "$(readlink "${ART_DEST}/current")" "${ART_RELEASE_C}"
+  expect_eq 'artifact_activate: does not invoke the rollback hook or restart again' \
+    "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
+  expect_match 'artifact_activate: failed post-contract startup explains compatible forward recovery' \
+    "$(cat "${ART_TMP}/forward-error")" 'roll forward with compatible Core'
+  unset -f epr_hook
+  rm "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
+
   # --- re-activating the release that is already current ---
   # Regression: activate set previous=cur_before unconditionally, so a re-run
   # of the SAME release made previous==current — losing the rollback target and

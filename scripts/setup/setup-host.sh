@@ -872,7 +872,7 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
   fi
   plan "systemctl daemon-reload && enable ${HL_UNIT_API} ${HL_UNIT_WORKER}"
   if [[ ${SRC_MODE} == artifact ]]; then
-    plan "artifact_activate ${SRC_DEST} <release_dir> ${CORE_PORT}: migrate → flip ${SRC_DEST}/current → restart → health-check (auto-rollback on a failed check; no rollback target on a fresh box)"
+    plan "artifact_activate ${SRC_DEST} <release_dir> ${CORE_PORT}: migrate → flip ${SRC_DEST}/current → restart → health-check (auto-rollback only for unmarked releases with a rollback target)"
     plan "artifact_retention ${SRC_DEST}: prune old releases"
   else
     plan "restart; wait for GET /health → 401/200 (journald tail on failure)"

@@ -4747,7 +4747,7 @@ export FICUS_ROOT="$2"
 cd "$2/apps/core" && exec bun dist/migrate.js'
 
 # Put a staged release into service: migrate from the CANDIDATE, flip the
-# symlink, restart, and roll back if the box does not come up.
+# symlink, restart, and roll back on a failed health check only for unmarked releases.
 #
 # The migrate runs BEFORE the flip so a migration failure leaves `current`
 # untouched, and it runs from the candidate with FICUS_ROOT pinned to it — never
@@ -4847,6 +4847,14 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
 
   # --- 4. auto-rollback -----------------------------------------------------
   log_error "core did not come up on $(basename "${release_dir}")"
+  # These files came from the verified candidate and its migration succeeded.
+  # This marker is shared with work-stream-contract-marker.ts. Do not invoke
+  # an older migration bundle just to see whether it understands inspection.
+  if grep -qFx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${release_dir}"/apps/core/drizzle/*.sql 2>/dev/null; then
+    log_error "database migration does not support rollback — ${dest}/current remains on the candidate; restart it or roll forward with compatible Core"
+    printf 'FICUS_RELEASE_ROLLED_BACK=0\n'
+    return 1
+  fi
   # Nothing to roll back to when there was no `current`, and equally when
   # `current` was already THIS release: flipping it to itself would report a
   # rollback that never happened.
