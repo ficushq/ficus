@@ -8,15 +8,26 @@ export async function verifyContractedServingDatabase(
   migrations: readonly MigrationMeta[]
 ): Promise<void> {
   await assertContractedWorkStreamSchema(connection)
+  await verifyContractedMigrationJournal(connection, migrations)
+}
+
+/** Restoration may apply a forward suffix, but only after proving the recorded prefix through contraction. */
+export async function verifyContractedMigrationJournal(
+  connection: postgres.ReservedSql,
+  migrations: readonly MigrationMeta[],
+  minimumApplied = migrations.length
+): Promise<number> {
   const applied = await connection<{ createdAt: string; hash: string }[]>`
     SELECT created_at::text AS "createdAt", hash FROM drizzle.__drizzle_migrations ORDER BY created_at`
   if (
     !migrations.length ||
-    applied.length !== migrations.length ||
-    migrations.some(
-      (migration, index) =>
-        applied[index]?.createdAt !== String(migration.folderMillis) || applied[index]?.hash !== migration.hash
+    applied.length < minimumApplied ||
+    applied.length > migrations.length ||
+    applied.some(
+      ({ createdAt, hash }, index) =>
+        createdAt !== String(migrations[index]?.folderMillis) || hash !== migrations[index]?.hash
     )
   )
     throw new Error('The contracted database does not have the exact packaged migration journal')
+  return applied.length
 }

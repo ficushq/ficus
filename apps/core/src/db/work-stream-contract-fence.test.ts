@@ -12,6 +12,7 @@ import {
 } from './work-stream-contract-phase'
 import { runWorkStreamContractMigration } from './work-stream-contract-session'
 import { applyMigrations } from './migrator'
+import { verifyContractedServingDatabase } from './work-stream-serving-schema'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER } from './work-stream-contract-fence'
@@ -21,6 +22,7 @@ const database = `schema_contract_${suffix}`
 const guardedRecoveryDatabase = `schema_guarded_recovery_${suffix}`
 const missingVectorDatabase = `schema_missing_vector_${suffix}`
 const recoveryLogin = `schema_recovery_login_${suffix}`
+const recoveryRuntime = `schema_recovery_runtime_${suffix}`
 const recoveryDatabase = `schema_recovery_${suffix}`
 const oldRole = `schema_old_${suffix}`
 const ddlRole = `schema_ddl_${suffix}`
@@ -236,9 +238,12 @@ test('the contract rejects an online target and existing old sessions, then surv
     const backupPasswordUrl = url(database, newRole, password)
     await admin.unsafe(`CREATE DATABASE "${recoveryDatabase}" TEMPLATE template0`)
     await admin.unsafe(
-      `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`
+      `CREATE ROLE "${recoveryLogin}" LOGIN PASSWORD '${password}';
+       CREATE ROLE "${recoveryRuntime}" LOGIN PASSWORD '${password}'; GRANT "${oldRole}" TO "${recoveryLogin}"`
     )
     await admin.unsafe(`CREATE DATABASE "${guardedRecoveryDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
+    await admin.unsafe(`REVOKE CONNECT, TEMPORARY ON DATABASE "${guardedRecoveryDatabase}" FROM PUBLIC;
+      GRANT CONNECT ON DATABASE "${guardedRecoveryDatabase}" TO "${recoveryLogin}", "${recoveryRuntime}"`)
     await admin.unsafe(`CREATE DATABASE "${missingVectorDatabase}" OWNER "${oldRole}" TEMPLATE template0`)
     const [missingVectorIdentity] = await admin<
       { oid: string }[]
@@ -274,6 +279,14 @@ test('the contract rejects an online target and existing old sessions, then surv
     if (backups.exitCode !== 0)
       throw new Error(`The disposable backup round-trip failed.\n${backups.stderr.toString()}`)
     expect(backups.stdout.toString()).toContain('Verified guarded backup recovery in PostgreSQL.')
+    const archivedMigrations = [...beforeContract, contract()]
+    const forwardMigration: MigrationMeta = {
+      ...contract(),
+      folderMillis: contract().folderMillis + 1,
+      hash: 'restore-forward-fixture',
+      sql: ['CREATE TABLE public.restore_forward_object (id bigint GENERATED ALWAYS AS IDENTITY, note text)'],
+    }
+    const restoreCandidate = [...archivedMigrations, forwardMigration]
     const recovered = createPostgresConnection(url(guardedRecoveryDatabase, recoveryLogin, password), { max: 1 })
     try {
       expect((await recovered`SELECT embedding::text FROM backup_contract_fixture`)[0]?.embedding).toBe('[1,2]')
@@ -282,8 +295,67 @@ test('the contract rejects an online target and existing old sessions, then surv
           await recovered`SELECT obj_description(oid, 'pg_extension') AS note FROM pg_extension WHERE extname = 'vector'`
         )[0]?.note
       ).toBe('managed by the provider')
+      const recoveredSession = await recovered.reserve()
+      try {
+        const nonce = crypto.randomUUID()
+        await recoveredSession`SELECT set_config('application_name', ${`ficus-schema-contract:${nonce}`}, false)`
+        const [backend] = await recoveredSession<{ pid: number; start: string }[]>`
+          SELECT pid, to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS start
+          FROM pg_stat_activity WHERE pid = pg_backend_pid()`
+        const schemaContract = {
+          ...roles,
+          runtimeRole: recoveryRuntime,
+          database: { name: guardedRecoveryDatabase, oid: Number(recoveryIdentity!.oid) },
+          backend: { pid: backend!.pid, startedAt: backend!.start, login: recoveryLogin, nonce },
+        }
+        await recoveredSession.unsafe(`SET ROLE "${oldRole}"`)
+        await admin.unsafe(`ALTER DATABASE "${guardedRecoveryDatabase}" ALLOW_CONNECTIONS false`)
+        const differentBuild = [...beforeContract, { ...contract(), hash: 'not-the-restored-hash' }]
+        await expect(applyMigrations(recoveredSession, differentBuild, { schemaContract })).rejects.toThrow(
+          'exact packaged migration journal'
+        )
+        expect(
+          (await recoveredSession`SELECT has_schema_privilege(${recoveryRuntime}, 'drizzle', 'USAGE') AS access`)[0]
+            ?.access
+        ).toBe(false)
+        await applyMigrations(recoveredSession, archivedMigrations, { schemaContract })
+        await applyMigrations(recoveredSession, restoreCandidate, { schemaContract })
+        expect(
+          (
+            await recoveredSession`SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations WHERE hash = 'contract-fixture'`
+          )[0]?.n
+        ).toBe(1)
+      } finally {
+        recoveredSession.release()
+      }
     } finally {
       await recovered.end({ timeout: 1 })
+    }
+    await admin.unsafe(
+      `ALTER ROLE "${recoveryLogin}" NOLOGIN; ALTER DATABASE "${guardedRecoveryDatabase}" ALLOW_CONNECTIONS true`
+    )
+    const restoredRuntime = createPostgresConnection(url(guardedRecoveryDatabase, recoveryRuntime, password), {
+      max: 1,
+      connect_timeout: 3,
+    })
+    try {
+      const readOnly = await restoredRuntime.reserve()
+      try {
+        await verifyContractedServingDatabase(readOnly, restoreCandidate)
+        const [forwardData] = await readOnly`INSERT INTO restore_forward_object (note) VALUES ('restored') RETURNING id`
+        expect(String(forwardData?.id)).toBe('1')
+        expect(
+          (await readOnly`UPDATE backup_contract_fixture SET marker = 'restored runtime' RETURNING embedding::text`)[0]
+            ?.embedding
+        ).toBe('[1,2]')
+        await expect((async () => await readOnly`CREATE TABLE forbidden_restore_ddl (id int)`)()).rejects.toThrow(
+          'permission denied'
+        )
+      } finally {
+        readOnly.release()
+      }
+    } finally {
+      await restoredRuntime.end({ timeout: 1 })
     }
   } finally {
     await old.end({ timeout: 1 })
@@ -292,7 +364,7 @@ test('the contract rejects an online target and existing old sessions, then surv
     await target.end({ timeout: 1 })
     await admin.unsafe(`DROP DATABASE IF EXISTS "${guardedRecoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${missingVectorDatabase}" WITH (FORCE)`)
-    await admin.unsafe(`DROP ROLE IF EXISTS "${recoveryLogin}"`)
+    await admin.unsafe(`DROP ROLE IF EXISTS "${recoveryLogin}", "${recoveryRuntime}"`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${recoveryDatabase}" WITH (FORCE)`)
     await admin.unsafe(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
     await admin.unsafe(`DROP ROLE IF EXISTS "${oldRole}"`)

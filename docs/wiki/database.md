@@ -323,7 +323,12 @@ host is enrolling from a backup. Installing the extension belongs to the
 provider or provisioning administrator, not the runtime or migration login.
 A guarded restore accepts a new target with provider extensions but refuses
 one containing application objects; it imports the archive without the old
-owners or grants. An import error rolls the database transaction back.
+owners or grants. An import error rolls the database transaction back. If the
+archive already contains the contraction, enrollment verifies the restored
+journal through that boundary before applying any forward migrations. While the
+same database fence remains closed, it grants the new runtime normal access
+against the exact applied journal without replaying the contraction. A restored
+journal that is not a prefix of the pinned candidate is refused.
 
 The packaged Desktop supervisor uses the same initial reservation phases via
 `--schema-contract-desktop CANONICAL_HOME COMMAND`. Core requires the calling

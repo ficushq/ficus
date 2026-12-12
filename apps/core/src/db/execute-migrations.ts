@@ -1,3 +1,4 @@
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { readFile } from 'node:fs/promises'
 import {
   desktopContractDatabaseUrl,
@@ -19,6 +20,7 @@ import {
 import { join } from 'path'
 import { createPostgresConnection, getDirectConnectionString, withDedicatedConnectionSlot } from './connection'
 import { migrateDatabase } from './migrator'
+import { verifyContractedServingDatabase } from './work-stream-serving-schema'
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
@@ -109,6 +111,7 @@ export async function executeMigrations(directive: string | undefined, desktop?:
               throw new Error('The protected runtime credential does not have a matching reopened contract')
             await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
             await assertReopenedWorkStreamContract(connection, current)
+            await verifyContractedServingDatabase(connection, readMigrationFiles({ migrationsFolder }))
           } else if (directive === '--schema-contract-adopt-artifact') {
             const current = await readWorkStreamContract(contractRecordPath)
             const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA

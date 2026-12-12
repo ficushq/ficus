@@ -22,6 +22,12 @@ import { backfillParkedStreamArrivals } from './work-stream-arrivals-backfill'
 import { backfillWorkStreamAssignmentContract } from './work-stream-assignment-contract'
 import { assertContractedWorkStreamSchema } from './work-stream-contract-session'
 import { grantContractedRuntimeAccess } from './work-stream-runtime-access'
+import { verifyContractedMigrationJournal, verifyContractedServingDatabase } from './work-stream-serving-schema'
+import {
+  isContractedWorkStreamSchema,
+  WORK_STREAM_WATCHDOG_SHAPE_SQL,
+  type WorkStreamWatchdogSchema,
+} from './work-stream-watchdog-schema'
 
 const rewriteStoredText = async (connection: postgres.ReservedSql) => {
   await backfillStoredText(connection)
@@ -392,13 +398,31 @@ export async function applyMigrations(
   const table = config.migrationsTable ?? '__drizzle_migrations'
   const qualifiedLedger = `${quoteIdentifier(schema)}.${quoteIdentifier(table)}`
   const qualifiedIntents = `${quoteIdentifier(schema)}.${quoteIdentifier(INTENTS_TABLE)}`
+  const allMigrations = Array.isArray(migrations) ? migrations : [migrations]
+  const fence = config.schemaContract
+  let restoredContract = false
+  if (fence) {
+    const [shape] = await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL)
+    restoredContract = isContractedWorkStreamSchema(shape)
+    if (restoredContract) {
+      await assertWorkStreamSchemaContractFence(connection, fence)
+      const marked = workStreamAssignmentContractMigrations(allMigrations, ({ sql }) => sql)
+      const boundary = allMigrations.findIndex((migration) => marked.has(migration))
+      if (boundary < 0) throw new Error('The restore candidate does not contain the guarded assignment migration')
+      const applied = await verifyContractedMigrationJournal(connection, allMigrations, boundary + 1)
+      if (applied === allMigrations.length) {
+        await enrollRestoredRuntime(connection, allMigrations, fence)
+        return
+      }
+    }
+  }
   await prepareLedger(connection, schema, table)
 
   const latest = await connection.unsafe<{ created_at: string | number | null }[]>(
     `SELECT created_at FROM ${qualifiedLedger} ORDER BY created_at DESC LIMIT 1`
   )
   const lastCreatedAt = latest[0]?.created_at
-  const pending = (Array.isArray(migrations) ? migrations : [migrations]).filter(
+  const pending = allMigrations.filter(
     (migration) => lastCreatedAt == null || Number(lastCreatedAt) < migration.folderMillis
   )
 
@@ -491,6 +515,19 @@ export async function applyMigrations(
       }
     })
   }
+  if (restoredContract && fence) await enrollRestoredRuntime(connection, allMigrations, fence)
+}
+
+async function enrollRestoredRuntime(
+  connection: postgres.ReservedSql,
+  migrations: MigrationMeta[],
+  fence: WorkStreamSchemaContract
+) {
+  await inTransaction(connection, async () => {
+    await assertWorkStreamSchemaContractFence(connection, fence)
+    await verifyContractedServingDatabase(connection, migrations)
+    await grantContractedRuntimeAccess(connection, fence.runtimeRole)
+  })
 }
 
 export async function migrateDatabase(
