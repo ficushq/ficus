@@ -317,7 +317,9 @@ pass needs a dated workflow transition and matching accepted wait-resolution
 or continuation evidence. Each independently accepted delivery control is
 checked at its own acceptance time, including notices attached after the
 opening turn. A separately accepted direct chat or receipted provider notice
-is not part of the continuation's proof. When a wait holds the continuation,
+is not part of the continuation's proof. Direct chat without an idempotency
+key still has a server-owned person mark and the original execution link;
+there is no receipt to recreate. When a wait holds the continuation,
 pickup can answer its independent, uninjected text in an ordinary turn without
 claiming the continuation or altering either acceptance receipt. Parked streams
 still admit only personal chat. This keeps the existing execution, receipts, and

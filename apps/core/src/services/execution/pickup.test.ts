@@ -652,6 +652,11 @@ describeSubprocess('attemptPickup result matrix', () => {
     'supplemental-continuation',
     'personal-control',
     'personal-continuation',
+    'unkeyed-personal-continuation',
+    'legacy-personal-continuation',
+    'blocked-unkeyed-personal-continuation',
+    'blocked-legacy-personal-follow-up-continuation',
+    'conflicting-key-personal-continuation',
     'provider-continuation',
     'blocked-personal-continuation',
     'blocked-provider-continuation',
@@ -817,25 +822,60 @@ describeSubprocess('attemptPickup result matrix', () => {
     const blocked = mode.startsWith('blocked')
     let blockingWaitId: string | undefined
     let ordinaryAlias: string | undefined
-    if (mode.includes('personal') || mode.includes('provider')) {
+    let supplementText = 'Later delivery input'
+    const personal = mode.includes('personal')
+    const conflictingKey = mode.startsWith('conflicting-key')
+    if (personal) {
+      const unkeyed = mode.includes('unkeyed') || mode.includes('legacy')
+      ordinaryAlias = unkeyed ? undefined : randomUUID()
+      const metadata = mode.includes('legacy')
+        ? undefined
+        : {
+            source: 'user_chat' as const,
+            sender: { userId: randomUUID(), name: 'Test user' },
+            ...(ordinaryAlias ? { clientId: ordinaryAlias } : {}),
+          }
+      await db.update(messages).set({ createdAt: receiptTime }).where(eq(messages.id, opening!.id))
+      const accepted = await agent.sendMessage('Later delivery input', {
+        personChat: true,
+        metadata,
+        deliveryMode: mode.includes('follow-up') ? 'follow-up' : 'steer',
+      })
+      expect(accepted).toMatchObject({ success: true, status: 'queued', queued: true })
+      const [stored] = await db
+        .select()
+        .from(messages)
+        .where(and(eq(messages.activityExecutionId, execution.id), eq(messages.fromPersonChat, true)))
+      expect(stored).toMatchObject({ pending: true, content: 'Later delivery input' })
+      supplementId = stored!.id
+      const { messageTextForModel } = await import('../chat/message-context')
+      supplementText = messageTextForModel({ content: stored!.content, metadata })
+      const receipts = await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.messageId, supplementId))
+      if (unkeyed) expect(receipts).toEqual([])
+      else
+        expect(receipts).toMatchObject([
+          { clientId: ordinaryAlias, executionId: execution.id, disposition: 'intervention' },
+        ])
+      if (conflictingKey) {
+        // A key was provided, but its acceptance does not prove this execution.
+        await db.update(chatSendReceipts).set({ executionId: null }).where(eq(chatSendReceipts.messageId, supplementId))
+      }
+    } else if (mode.includes('provider')) {
       const createdAt = new Date(receiptTime.getTime() + 3000)
-      const provider = mode.includes('provider')
       const deliveryId = randomUUID()
-      const [event] = provider
-        ? await db
-            .insert(inbox)
-            .values({
-              recipientType: 'agent',
-              recipientId: agent.id,
-              senderType: 'system',
-              content: 'Later delivery input',
-              createdAt,
-              deliveredAt: createdAt,
-              metadata: { source: 'integration-output', integrationDeliveryId: deliveryId, workStreamId: stream.id },
-            })
-            .returning()
-        : []
-      ordinaryAlias = provider ? `integration-output:${deliveryId}:${event!.id}` : randomUUID()
+      const [event] = await db
+        .insert(inbox)
+        .values({
+          recipientType: 'agent',
+          recipientId: agent.id,
+          senderType: 'system',
+          content: 'Later delivery input',
+          createdAt,
+          deliveredAt: createdAt,
+          metadata: { source: 'integration-output', integrationDeliveryId: deliveryId, workStreamId: stream.id },
+        })
+        .returning()
+      ordinaryAlias = `integration-output:${deliveryId}:${event!.id}`
       await db.update(messages).set({ createdAt: receiptTime }).where(eq(messages.id, opening!.id))
       const [accepted] = await db
         .insert(messages)
@@ -843,15 +883,14 @@ describeSubprocess('attemptPickup result matrix', () => {
           agentId: agent.id,
           role: 'human',
           pending: true,
-          fromPersonChat: !provider,
           content: 'Later delivery input',
           createdAt,
           metadata: {
             executionId: execution.id,
-            source: provider ? 'inbox' : 'user_chat',
+            source: 'inbox',
             deliveryMode: 'steer',
             clientId: ordinaryAlias,
-            ...(event ? { inboxMessageIds: [event.id] } : {}),
+            inboxMessageIds: [event!.id],
           },
         })
         .returning()
@@ -867,13 +906,13 @@ describeSubprocess('attemptPickup result matrix', () => {
           state: 'accepted',
           acceptedAt: createdAt,
         })
-      if (blocked) {
-        const [wait] = await db
-          .insert(workStreamWaits)
-          .values({ workStreamId: stream.id, type: 'manual', actor: 'owner' })
-          .returning()
-        blockingWaitId = wait!.id
-      }
+    }
+    if (blocked) {
+      const [wait] = await db
+        .insert(workStreamWaits)
+        .values({ workStreamId: stream.id, type: 'manual', actor: 'owner' })
+        .returning()
+      blockingWaitId = wait!.id
     }
     await applyAssignmentContract()
     await execution.reload()
@@ -881,6 +920,14 @@ describeSubprocess('attemptPickup result matrix', () => {
       .select()
       .from(workStreamWaits)
       .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
+    if (conflictingKey) {
+      expect(execution.flowContext).toBeNull()
+      expect(waits).toMatchObject([{ actor: 'owner' }])
+      const [retained] = await db.select().from(messages).where(eq(messages.id, opening!.id))
+      expect(retained).toMatchObject({ pending: false, injectedAt: null, content: opening!.content })
+      expect(createdSessions).toEqual([])
+      return
+    }
     if (
       mode.startsWith('prior') ||
       mode.startsWith('stale') ||
@@ -952,7 +999,7 @@ describeSubprocess('attemptPickup result matrix', () => {
         description: 'independent input only',
       })
       const ordinaryPi = createdSessions[0]!.pi
-      expect(ordinaryPi.promptCalls[0]?.text).toBe('Later delivery input')
+      expect(ordinaryPi.promptCalls[0]?.text).toBe(supplementText)
       ordinaryPi.persistUserPrompt('ordinary-supplement-entry')
       ordinaryPi.simulateNormalEnd('ordinary response')
       await waitFor(async () => (await Execution.mustFind(ordinary!.id)).status === 'completed', {
@@ -972,7 +1019,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     })
     const pi = createdSessions[blocked ? 1 : 0]!.pi
     expect(pi.promptCalls[0]?.text).toBe(
-      supplementId && !blocked ? `${opening!.content}\n\nLater delivery input` : opening!.content
+      supplementId && !blocked ? `${opening!.content}\n\n${supplementText}` : opening!.content
     )
     pi.persistUserPrompt('legacy-delivery-entry')
     pi.simulateNormalEnd('delivery response')
@@ -990,6 +1037,8 @@ describeSubprocess('attemptPickup result matrix', () => {
       if (ordinaryAlias) {
         const [accepted] = await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.clientId, ordinaryAlias))
         expect(accepted).toMatchObject({ state: 'accepted', messageId: supplementId, executionId: execution.id })
+      } else if (personal) {
+        expect(await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.messageId, supplementId))).toEqual([])
       }
     }
     expect(await agent.getActiveExecution()).toBeFalsy()
