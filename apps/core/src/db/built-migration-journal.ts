@@ -1,3 +1,4 @@
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { join } from 'node:path'
 import { migrationListFingerprint, readMigrationJournal, type MigrationJournalEntry } from './migration-journal'
 
@@ -16,4 +17,9 @@ import { migrationListFingerprint, readMigrationJournal, type MigrationJournalEn
 export function builtMigrationJournal(): { entries: MigrationJournalEntry[]; fingerprint: string } {
   const entries = readMigrationJournal(join(import.meta.dir, '../../drizzle'))
   return { entries, fingerprint: migrationListFingerprint(entries) }
+}
+
+/** Freeze the journaled SQL hashes for the file-only probe, not for normal startup. */
+export function builtMigrationSqlHashes(): string[] {
+  return readMigrationFiles({ migrationsFolder: join(import.meta.dir, '../../drizzle') }).map(({ hash }) => hash)
 }
