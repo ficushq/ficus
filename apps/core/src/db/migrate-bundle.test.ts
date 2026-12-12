@@ -1,6 +1,17 @@
 import '../test-utils/require-test-db'
 import { describe, expect, test } from 'bun:test'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { createPostgresConnection, getConnectionString } from './connection'
@@ -89,6 +100,65 @@ describeSubprocess('migrate bundle build contract', () => {
       })
       expect(buildInfo.exitCode, buildInfo.stderr.toString()).toBe(0)
       expect(JSON.parse(buildInfo.stdout.toString())).toEqual({ schemaContract: null })
+
+      const desktopHome = join(realpathSync(outDir), 'desktop-home')
+      const databaseDirectory = join(desktopHome, 'desktop-database')
+      mkdirSync(desktopHome, { mode: 0o700 })
+      mkdirSync(databaseDirectory, { mode: 0o700 })
+      const desktopStatus = () =>
+        Bun.spawnSync(['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-status'], {
+          cwd: outDir,
+          env: { ...env, DATABASE_URL: 'not a database URL' },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract requires both supervisor locks')
+      for (const root of [desktopHome, databaseDirectory]) {
+        mkdirSync(`${root}.lock`, { mode: 0o700 })
+        writeFileSync(join(`${root}.lock`, 'owner.json'), JSON.stringify({ pid: process.pid, root }), { mode: 0o600 })
+      }
+      // Finder-created managed homes can be readable; the DB and locks stay private.
+      chmodSync(desktopHome, 0o775)
+      expect(desktopStatus().stderr.toString()).toContain('protected canonical home and database directory')
+      chmodSync(desktopHome, 0o755)
+      const desktop = desktopStatus()
+      expect(desktop.exitCode, desktop.stderr.toString()).toBe(0)
+      expect(JSON.parse(desktop.stdout.toString())).toBeNull()
+      const record = join(databaseDirectory, 'core-schema-contract.json')
+      symlinkSync(join(desktopHome, 'missing'), record)
+      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract record is not protected')
+      rmSync(record)
+      const desktopMigrate = (runtimeCredential: string) =>
+        Bun.spawnSync(['bun', outfile, '--schema-contract-desktop', desktopHome, '--schema-contract-migrate'], {
+          cwd: outDir,
+          env: {
+            ...env,
+            FICUS_ROOT: join(CORE_DIR, '../..'),
+            DATABASE_URL: 'postgres://fixture-migrator:fixture@127.0.0.1:1/ficus',
+            FICUS_SCHEMA_CONTRACT_OPERATION_ID: crypto.randomUUID(),
+            FICUS_EXPECTED_ARTIFACT_SHA: 'a'.repeat(40),
+            FICUS_EXPECTED_ARTIFACT_DIGEST: `sha256:${'b'.repeat(64)}`,
+            FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE: runtimeCredential,
+          },
+          stdout: 'pipe',
+          stderr: 'pipe',
+          timeout: 5_000,
+        })
+      expect(desktopMigrate(join(desktopHome, 'creds')).stderr.toString()).toContain(
+        'private file in the embedded database directory'
+      )
+      const credential = join(databaseDirectory, 'runtime.dsn')
+      symlinkSync(join(desktopHome, 'missing'), credential)
+      expect(desktopMigrate(credential).stderr.toString()).toContain('Desktop runtime credential is not protected')
+      rmSync(credential)
+      writeFileSync(credential, 'postgres://fixture-runtime:fixture@127.0.0.1:2/ficus', { mode: 0o600 })
+      expect(desktopMigrate(credential).stderr.toString()).toContain('distinct logins on the same database')
+      expect(desktopStatus().stdout.toString().trim()).toBe('null')
+      writeFileSync(
+        join(`${databaseDirectory}.lock`, 'owner.json'),
+        JSON.stringify({ pid: process.pid + 1, root: databaseDirectory })
+      )
+      expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract requires both supervisor locks')
 
       const ack = Bun.spawnSync(['bun', outfile, '--schema-contract-ack'], {
         cwd: outDir,

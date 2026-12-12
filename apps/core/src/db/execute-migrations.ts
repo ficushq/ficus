@@ -1,5 +1,10 @@
 import { readFile } from 'node:fs/promises'
 import {
+  desktopContractDatabaseUrl,
+  readDesktopContractRuntimeUrl,
+  type DesktopWorkStreamContract,
+} from './work-stream-contract-desktop'
+import {
   adoptWorkStreamContractArtifact,
   initializeWorkStreamContract,
   readWorkStreamContract,
@@ -18,9 +23,7 @@ import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
 
-const contractRecordPath = WORK_STREAM_CONTRACT_RECORD_PATH
-const directive = process.argv[2]
-async function initializeContract(operationId: string, sha: string, digest: string) {
+async function initializeContract(recordPath: string, operationId: string, sha: string, digest: string, runtime?: URL) {
   const runtimeFile = process.env.FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
   const name = process.env.FICUS_SCHEMA_CONTRACT_DATABASE_NAME
   const oid = Number(process.env.FICUS_SCHEMA_CONTRACT_DATABASE_OID)
@@ -38,13 +41,14 @@ async function initializeContract(operationId: string, sha: string, digest: stri
   let retiredRoles: string[]
   let administrativeRoles: string[]
   try {
-    runtimeRole = decodeURIComponent(new URL((await readFile(runtimeFile, 'utf8')).trim()).username)
+    const runtimeUrl = runtime ?? new URL((await readFile(runtimeFile, 'utf8')).trim())
+    runtimeRole = decodeURIComponent(runtimeUrl.username)
     retiredRoles = JSON.parse(process.env.FICUS_SCHEMA_CONTRACT_RETIRED_ROLES_JSON ?? '[]')
     administrativeRoles = JSON.parse(process.env.FICUS_SCHEMA_CONTRACT_ADMINISTRATIVE_ROLES_JSON ?? '[]')
   } catch {
     throw new Error('The schema contract runtime identity or role roster is invalid')
   }
-  await initializeWorkStreamContract(contractRecordPath, {
+  await initializeWorkStreamContract(recordPath, {
     schemaVersion: 1,
     contract: WORK_STREAM_SCHEMA_CONTRACT,
     phase: 'reserving',
@@ -55,91 +59,111 @@ async function initializeContract(operationId: string, sha: string, digest: stri
   })
 }
 
-const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
-// A bundle older or newer than the migrations folder refuses before connecting,
-// taking the advisory lock, or opening any transaction or DDL.
-assertMigrationsMatchBuild(migrationsFolder)
-// The migration lock (42) is a SESSION lock and the DDL must run on the same
-// backend, so this goes over the direct DSN — never a transaction pooler —
-// and takes a dedicated-connection slot while it runs.
-const connectionString = getDirectConnectionString()
-validateDatabaseConnection(connectionString, 'db/run-migrations')
-await withDedicatedConnectionSlot(async () => {
-  const client = createPostgresConnection(connectionString, { max: 1, onnotice: () => {} })
-  try {
-    const connection = await client.reserve()
-    try {
-      await connection`SELECT pg_advisory_lock(42)`
-      let migrationError: unknown
-      let unlockError: unknown
-      try {
-        const operationId = process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID
-        if (directive === '--schema-contract-verify-reopened') {
-          const current = await readWorkStreamContract(contractRecordPath)
-          const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
-          const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
-          if (
-            !current ||
-            !['reopened', 'active'].includes(current.phase) ||
-            current.operationId !== operationId ||
-            !sha ||
-            !digest ||
-            current.artifact.sha !== sha ||
-            current.artifact.digest !== digest
-          )
-            throw new Error('The protected runtime credential does not have a matching reopened contract')
-          await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
-          await assertReopenedWorkStreamContract(connection, current)
-        } else if (directive === '--schema-contract-adopt-artifact') {
-          const current = await readWorkStreamContract(contractRecordPath)
-          const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
-          const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
-          if (!current || current.phase !== 'active' || !sha || !digest || !operationId)
-            throw new Error('The compatible upgrade requires an active schema floor and a pinned operation')
-          await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
-          await assertReopenedWorkStreamContract(connection, current)
-          await connection.unsafe(`SET ROLE "${current.fence.ownerRole.replaceAll('"', '""')}"`)
-          try {
-            // No contract claim: a second destructive boundary must not run here.
-            await migrateDatabase(connection, { migrationsFolder })
-          } finally {
-            await connection`RESET ROLE`
-          }
-          await adoptWorkStreamContractArtifact(contractRecordPath, current, { operationId, artifact: { sha, digest } })
-        } else if (operationId) {
-          const expectedSha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
-          const expectedDigest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
-          if (!expectedSha || !expectedDigest) throw new Error('Schema contraction requires a pinned artifact identity')
-          await initializeContract(operationId, expectedSha, expectedDigest)
-          await runWorkStreamContractMigration(
-            connection,
-            {
-              recordPath: contractRecordPath,
-              artifactRoot: MONOREPO_ROOT,
-              operationId,
-              expectedSha,
-              expectedDigest,
-            },
-            (schemaContract) => migrateDatabase(connection, { migrationsFolder, schemaContract })
-          )
-        } else {
-          await migrateDatabase(connection, { migrationsFolder })
-        }
-      } catch (error) {
-        migrationError = error
-        throw error
-      } finally {
-        try {
-          await connection`SELECT pg_advisory_unlock(42)`
-        } catch (error) {
-          if (!migrationError) unlockError = error
-        }
-      }
-      if (unlockError) throw unlockError
-    } finally {
-      connection.release()
-    }
-  } finally {
-    await client.end()
+export async function executeMigrations(directive: string | undefined, desktop?: DesktopWorkStreamContract) {
+  const contractRecordPath = desktop?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
+  const desktopUrl = desktop ? desktopContractDatabaseUrl(process.env.DATABASE_URL) : undefined
+  if (directive === '--schema-contract-migrate' && !process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID)
+    throw new Error('Schema contraction requires a pinned operation ID')
+  const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
+  // A bundle older or newer than the migrations folder refuses before connecting,
+  // taking the advisory lock, or opening any transaction or DDL.
+  assertMigrationsMatchBuild(migrationsFolder)
+  let desktopRuntime: URL | undefined
+  if (desktop && desktopUrl && directive === '--schema-contract-migrate') {
+    const runtimeFile = process.env.FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
+    const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
+    const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
+    if (!runtimeFile || !sha || !digest)
+      throw new Error('Desktop schema contract requires a scoped runtime credential and pinned artifact')
+    desktopRuntime = await readDesktopContractRuntimeUrl(desktop, runtimeFile, desktopUrl)
+    await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
   }
-})
+  // The migration lock (42) is a SESSION lock and the DDL must run on the same
+  // backend, so this goes over the direct DSN — never a transaction pooler —
+  // and takes a dedicated-connection slot while it runs.
+  const connectionString = desktopUrl?.href ?? getDirectConnectionString()
+  validateDatabaseConnection(connectionString, 'db/run-migrations')
+  await withDedicatedConnectionSlot(async () => {
+    const client = createPostgresConnection(connectionString, { max: 1, onnotice: () => {} })
+    try {
+      const connection = await client.reserve()
+      try {
+        await connection`SELECT pg_advisory_lock(42)`
+        let migrationError: unknown
+        let unlockError: unknown
+        try {
+          const operationId = process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID
+          if (directive === '--schema-contract-verify-reopened') {
+            const current = await readWorkStreamContract(contractRecordPath)
+            const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
+            const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
+            if (
+              !current ||
+              !['reopened', 'active'].includes(current.phase) ||
+              current.operationId !== operationId ||
+              !sha ||
+              !digest ||
+              current.artifact.sha !== sha ||
+              current.artifact.digest !== digest
+            )
+              throw new Error('The protected runtime credential does not have a matching reopened contract')
+            await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
+            await assertReopenedWorkStreamContract(connection, current)
+          } else if (directive === '--schema-contract-adopt-artifact') {
+            const current = await readWorkStreamContract(contractRecordPath)
+            const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
+            const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
+            if (!current || current.phase !== 'active' || !sha || !digest || !operationId)
+              throw new Error('The compatible upgrade requires an active schema floor and a pinned operation')
+            await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
+            await assertReopenedWorkStreamContract(connection, current)
+            await connection.unsafe(`SET ROLE "${current.fence.ownerRole.replaceAll('"', '""')}"`)
+            try {
+              // No contract claim: a second destructive boundary must not run here.
+              await migrateDatabase(connection, { migrationsFolder })
+            } finally {
+              await connection`RESET ROLE`
+            }
+            await adoptWorkStreamContractArtifact(contractRecordPath, current, {
+              operationId,
+              artifact: { sha, digest },
+            })
+          } else if (operationId) {
+            const expectedSha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
+            const expectedDigest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
+            if (!expectedSha || !expectedDigest)
+              throw new Error('Schema contraction requires a pinned artifact identity')
+            await initializeContract(contractRecordPath, operationId, expectedSha, expectedDigest, desktopRuntime)
+            await runWorkStreamContractMigration(
+              connection,
+              {
+                recordPath: contractRecordPath,
+                artifactRoot: MONOREPO_ROOT,
+                operationId,
+                expectedSha,
+                expectedDigest,
+              },
+              (schemaContract) => migrateDatabase(connection, { migrationsFolder, schemaContract })
+            )
+          } else {
+            await migrateDatabase(connection, { migrationsFolder })
+          }
+        } catch (error) {
+          migrationError = error
+          throw error
+        } finally {
+          try {
+            await connection`SELECT pg_advisory_unlock(42)`
+          } catch (error) {
+            if (!migrationError) unlockError = error
+          }
+        }
+        if (unlockError) throw unlockError
+      } finally {
+        connection.release()
+      }
+    } finally {
+      await client.end()
+    }
+  })
+}

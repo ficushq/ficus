@@ -325,6 +325,16 @@ A guarded restore accepts a new target with provider extensions but refuses
 one containing application objects; it imports the archive without the old
 owners or grants. An import error rolls the database transaction back.
 
+The packaged Desktop supervisor uses the same initial reservation phases via
+`--schema-contract-desktop CANONICAL_HOME COMMAND`. Core requires the calling
+supervisor to hold both the canonical home and embedded database locks. It
+uses `desktop-database/core-schema-contract.json` under that home and does not
+read Desktop's administrator credential. The supervisor supplies an explicit
+scoped loopback URL and, for `--schema-contract-migrate`, a temporary mode-0600
+runtime DSN file directly inside the embedded database directory. Status and
+acknowledgements do not contact the database. The signed Desktop release
+verifier, not a path passed to Core, establishes artifact trust.
+
 On a guarded Linux artifact host, the persistent phase record is
 `/etc/ficus/core-schema-contract.json`. It carries release and backend identity,
 not credentials. Only the eligible release gets the protected runtime
