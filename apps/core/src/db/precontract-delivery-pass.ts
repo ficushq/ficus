@@ -68,3 +68,35 @@ export async function precontractDeliveryControlsMatch(
       )`
   return matched?.exact === true
 }
+
+/** Ordinary intervention evidence is independent of the workflow opening. */
+export async function precontractOrdinaryInterventions(
+  connection: postgres.ReservedSql,
+  executionId: string,
+  openingMessageId: string
+) {
+  return connection<{ id: string }[]>`
+    SELECT m.id FROM messages m JOIN executions e ON e.id = ${executionId} AND e.agent_id = m.agent_id
+      AND e.id::text = m.activity_execution_id
+    WHERE m.id <> ${openingMessageId} AND m.role = 'human' AND m.pending
+      AND m.created_at >= e.started_at AND m.metadata->>'legacyAutomaticWakeHeld' IS DISTINCT FROM 'true'
+      AND EXISTS (
+        SELECT 1 FROM chat_send_receipts r WHERE r.agent_id = m.agent_id AND r.execution_id = e.id
+          AND r.message_id = m.id AND r.state = 'accepted' AND r.disposition = 'intervention'
+          AND r.accepted_at >= m.created_at
+          AND (
+            (m.from_person_chat AND m.metadata->>'source' = 'user_chat'
+              AND NOT (m.metadata ? 'inboxMessageIds') AND r.client_id = m.metadata->>'clientId')
+            OR (m.metadata->>'source' = 'inbox' AND NOT m.from_person_chat AND EXISTS (
+              SELECT 1 FROM inbox i WHERE m.metadata->'inboxMessageIds' = jsonb_build_array(i.id)
+                AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = m.agent_id::text
+                AND i.created_at <= m.created_at AND (
+                  (i.metadata->>'source' = 'integration-output' AND i.metadata->>'integrationDeliveryId' IS NOT NULL
+                    AND r.client_id = concat('integration-output:', i.metadata->>'integrationDeliveryId', ':', i.id))
+                  OR (i.metadata->>'source' = 'integration-notification' AND i.metadata->>'integrationEventId' IS NOT NULL
+                    AND r.client_id = concat('github-feedback:', i.metadata->>'integrationEventId', ':', i.id))
+                )
+            ))
+          )
+      )`
+}

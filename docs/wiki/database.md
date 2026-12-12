@@ -316,8 +316,12 @@ whose old completion-ready records omitted a delivery version. The current
 pass needs a dated workflow transition and matching accepted wait-resolution
 or continuation evidence. Each independently accepted delivery control is
 checked at its own acceptance time, including notices attached after the
-opening turn. This keeps the existing execution, receipts, and continuation
-counters. A receipt from an earlier pass or a mixed
+opening turn. A separately accepted direct chat or receipted provider notice
+is not part of the continuation's proof. When a wait holds the continuation,
+pickup can answer its independent, uninjected text in an ordinary turn without
+claiming the continuation or altering either acceptance receipt. Parked streams
+still admit only personal chat. This keeps the existing execution, receipts, and
+continuation counters. A receipt from an earlier pass or a mixed
 opening without one provable scope is held for the owner, not replayed.
 
 Once the migration commits, older Core builds can fail when they query the

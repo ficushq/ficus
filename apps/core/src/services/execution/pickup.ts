@@ -1,5 +1,6 @@
 import { reserveExecutionHostCapacity } from '../machines/host-admission'
 import { cleanupWorktreeForAgent } from '../work-streams/worktree-cleanup-store'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { Execution } from '../../entities/Execution'
 import { Agent } from '../../entities/Agent'
@@ -495,6 +496,22 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
     if (instancePaused) {
       await execution.parkForMaintenance(pausedGeneration ?? maintenanceStore.cachedGeneration())
       return 'instance-paused'
+    }
+    if (workStreamParked && automatic?.legacyIndependentInterventionIds?.length) {
+      const { separateHeldLegacyInterventions } = await import('../work-streams/parked-crew')
+      const ordinary = await db.transaction(async (tx) => {
+        const maintenance = await maintenanceStore.readLocked(tx)
+        if (maintenance.state.effective) return null
+        const current = await lockScopedPickup(tx, execution)
+        return current.kind === 'held'
+          ? separateHeldLegacyInterventions(tx, execution.agentId, execution.id, current.context)
+          : null
+      })
+      if (ordinary) {
+        const payload = { executionId: ordinary, agentId: execution.agentId, status: 'queued' as const }
+        eventEmitter.emit('execution.created', payload)
+        eventEmitter.emit('execution.queued', payload)
+      }
     }
     // The box-migration refusal leaves the row queued for a later tick; a
     // genuine lost CAS means another worker owns the row now.

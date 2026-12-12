@@ -650,6 +650,13 @@ describeSubprocess('attemptPickup result matrix', () => {
     'delivery-continuation',
     'supplemental-control',
     'supplemental-continuation',
+    'personal-control',
+    'personal-continuation',
+    'provider-continuation',
+    'blocked-personal-continuation',
+    'blocked-provider-continuation',
+    'parked-provider-continuation',
+    'unproven-provider-continuation',
     'stale-supplement-control',
     'stale-supplement-continuation',
     'predecessor-continuation',
@@ -807,13 +814,79 @@ describeSubprocess('attemptPickup result matrix', () => {
         .returning()
       supplementId = accepted!.id
     }
+    const blocked = mode.startsWith('blocked')
+    let blockingWaitId: string | undefined
+    let ordinaryAlias: string | undefined
+    if (mode.includes('personal') || mode.includes('provider')) {
+      const createdAt = new Date(receiptTime.getTime() + 3000)
+      const provider = mode.includes('provider')
+      const deliveryId = randomUUID()
+      const [event] = provider
+        ? await db
+            .insert(inbox)
+            .values({
+              recipientType: 'agent',
+              recipientId: agent.id,
+              senderType: 'system',
+              content: 'Later delivery input',
+              createdAt,
+              deliveredAt: createdAt,
+              metadata: { source: 'integration-output', integrationDeliveryId: deliveryId, workStreamId: stream.id },
+            })
+            .returning()
+        : []
+      ordinaryAlias = provider ? `integration-output:${deliveryId}:${event!.id}` : randomUUID()
+      await db.update(messages).set({ createdAt: receiptTime }).where(eq(messages.id, opening!.id))
+      const [accepted] = await db
+        .insert(messages)
+        .values({
+          agentId: agent.id,
+          role: 'human',
+          pending: true,
+          fromPersonChat: !provider,
+          content: 'Later delivery input',
+          createdAt,
+          metadata: {
+            executionId: execution.id,
+            source: provider ? 'inbox' : 'user_chat',
+            deliveryMode: 'steer',
+            clientId: ordinaryAlias,
+            ...(event ? { inboxMessageIds: [event.id] } : {}),
+          },
+        })
+        .returning()
+      supplementId = accepted!.id
+      if (!mode.startsWith('unproven'))
+        await db.insert(chatSendReceipts).values({
+          agentId: agent.id,
+          clientId: ordinaryAlias,
+          executionId: execution.id,
+          messageId: supplementId,
+          requestHash: 'fixture',
+          disposition: 'intervention',
+          state: 'accepted',
+          acceptedAt: createdAt,
+        })
+      if (blocked) {
+        const [wait] = await db
+          .insert(workStreamWaits)
+          .values({ workStreamId: stream.id, type: 'manual', actor: 'owner' })
+          .returning()
+        blockingWaitId = wait!.id
+      }
+    }
     await applyAssignmentContract()
     await execution.reload()
     const waits = await db
       .select()
       .from(workStreamWaits)
       .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
-    if (mode.startsWith('prior') || mode.startsWith('stale') || mode === 'mixed-control') {
+    if (
+      mode.startsWith('prior') ||
+      mode.startsWith('stale') ||
+      mode.startsWith('unproven') ||
+      mode === 'mixed-control'
+    ) {
       expect(execution.status).toBe('stopped')
       expect(waits).toHaveLength(1)
       expect(waits[0]?.actor).toBe('owner')
@@ -834,7 +907,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       deliveryVersion: ready.version,
       ...(mode.endsWith('control') ? { scopedControlWake: true } : { scopedAutomaticWake: true }),
     })
-    expect(waits).toEqual([])
+    expect(waits.map(({ id }) => id)).toEqual(blockingWaitId ? [blockingWaitId] : [])
     if (mode.endsWith('continuation')) {
       const [imported] = await db
         .select()
@@ -853,13 +926,53 @@ describeSubprocess('attemptPickup result matrix', () => {
         mode === 'predecessor-continuation' ? { workStreamId: stream.id, attemptId: 1, stepId: definition.entry } : null
       )
     }
+    if (mode.startsWith('parked')) {
+      await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, stream.id))
+      expect(await attemptPickup(execution)).toBe('work-stream-parked')
+      const [retained] = await db.select().from(messages).where(eq(messages.id, supplementId!))
+      expect(retained).toMatchObject({ pending: true, injectedAt: null, activityExecutionId: execution.id })
+      expect((await agent.getActiveExecution())?.id).toBe(execution.id)
+      expect(createdSessions).toEqual([])
+      await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, stream.id))
+    }
+    if (blocked) {
+      expect(await attemptPickup(execution)).toBe('work-stream-parked')
+      await execution.reload()
+      expect(execution.status).toBe('set-aside')
+      expect(createdSessions).toEqual([])
+      const ordinary = await agent.getActiveExecution()
+      expect(ordinary).toMatchObject({
+        status: 'queued',
+        flowContext: null,
+        startedByPersonChat: mode.includes('personal'),
+      })
+      createdExecutionIds.push(ordinary!.id)
+      expect(await attemptPickup(ordinary!)).toBe('started')
+      await waitFor(async () => createdSessions[0]?.pi.promptCalls.length === 1, {
+        description: 'independent input only',
+      })
+      const ordinaryPi = createdSessions[0]!.pi
+      expect(ordinaryPi.promptCalls[0]?.text).toBe('Later delivery input')
+      ordinaryPi.persistUserPrompt('ordinary-supplement-entry')
+      ordinaryPi.simulateNormalEnd('ordinary response')
+      await waitFor(async () => (await Execution.mustFind(ordinary!.id)).status === 'completed', {
+        description: 'ordinary response settles',
+      })
+      const [original] = await db.select().from(messages).where(eq(messages.id, opening!.id))
+      expect(original).toMatchObject({ pending: true, injectedAt: null, activityExecutionId: execution.id })
+      await db
+        .update(workStreamWaits)
+        .set({ closedAt: new Date(), resolution: 'cleared' })
+        .where(eq(workStreamWaits.id, blockingWaitId!))
+      await execution.reload()
+    }
     expect(await attemptPickup(execution)).toBe('started')
-    await waitFor(async () => createdSessions[0]?.pi.promptCalls.length === 1, {
+    await waitFor(async () => createdSessions[blocked ? 1 : 0]?.pi.promptCalls.length === 1, {
       description: 'the old delivery prompt',
     })
-    const pi = createdSessions[0]!.pi
+    const pi = createdSessions[blocked ? 1 : 0]!.pi
     expect(pi.promptCalls[0]?.text).toBe(
-      supplementId ? `${opening!.content}\n\nLater delivery input` : opening!.content
+      supplementId && !blocked ? `${opening!.content}\n\nLater delivery input` : opening!.content
     )
     pi.persistUserPrompt('legacy-delivery-entry')
     pi.simulateNormalEnd('delivery response')
@@ -870,7 +983,14 @@ describeSubprocess('attemptPickup result matrix', () => {
     expect(saved).toMatchObject({ pending: false, metadata: { sessionEntryId: 'legacy-delivery-entry' } })
     if (supplementId) {
       const [supplement] = await db.select().from(messages).where(eq(messages.id, supplementId))
-      expect(supplement).toMatchObject({ pending: false, metadata: { sessionEntryId: 'legacy-delivery-entry' } })
+      expect(supplement).toMatchObject({
+        pending: false,
+        metadata: { sessionEntryId: blocked ? 'ordinary-supplement-entry' : 'legacy-delivery-entry' },
+      })
+      if (ordinaryAlias) {
+        const [accepted] = await db.select().from(chatSendReceipts).where(eq(chatSendReceipts.clientId, ordinaryAlias))
+        expect(accepted).toMatchObject({ state: 'accepted', messageId: supplementId, executionId: execution.id })
+      }
     }
     expect(await agent.getActiveExecution()).toBeFalsy()
   })

@@ -439,6 +439,8 @@ export interface WorkStreamExecutionContext {
   scopedControlWake?: true
   /** Accepted bounded recovery receipts, rechecked at pickup even on the same attempt. */
   recoveryWakeInboxIds?: string[]
+  /** Independently accepted pre-contract interventions, not authority for the scoped opening. */
+  legacyIndependentInterventionIds?: string[]
   /** The recipient is loaned to one exact assignment, not owned by this workflow. */
   borrowedLegacyAssignment?: true
 }

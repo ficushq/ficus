@@ -4,12 +4,25 @@ import {
   workStreamRef,
   type ParkedWorkStreamChat,
 } from '@ficus/shared'
-import { and, eq, inArray, sql, type SQL } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { z } from 'zod'
-import { db, executionAdmissionReservations, executions, workStreams, type DbTx } from '../../db'
+import {
+  db,
+  executionAdmissionReservations,
+  executions,
+  messages,
+  workStreams,
+  type DbTx,
+  type WorkStreamExecutionContext,
+} from '../../db'
 import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
-import { acquireAgentQueueLock, releaseExactAdmission, restoreQueueOwnedAdmission } from '../execution/agent-admission'
+import {
+  acquireAgentQueueLock,
+  createQueuedAdmission,
+  releaseExactAdmission,
+  restoreQueueOwnedAdmission,
+} from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../assistant-mail-mark'
 import { retireScopedWakeMessages, scopedWakeContext, scopedWakeGate } from './scoped-wake'
@@ -260,6 +273,63 @@ export async function setAsideHeldExecution(tx: DbTx, agentId: string, active: {
   // revoke it, as the send path's repair does, so the chat's own turn can take the reservation.
   if (!(await releaseExactAdmission(tx, agentId, active.id))) await revokeStaleAdmissions(tx, agentId)
   return true
+}
+
+/** Split only independently accepted, not-yet-injected legacy input. Pickup holds both scope and queue locks. */
+export async function separateHeldLegacyInterventions(
+  tx: DbTx,
+  agentId: string,
+  heldId: string,
+  scope: WorkStreamExecutionContext
+): Promise<string | null> {
+  const ids = scope.legacyIndependentInterventionIds
+  if (!ids?.length) return null
+  const [held] = await tx
+    .select({
+      imageIds: executions.imageIds,
+      runStartedAt: executions.runStartedAt,
+      personOnly: sql<boolean>`${boundToParkedFlowSql(sql`${agentId}::uuid`)} OR ${workStreams.status} = 'queued'`,
+    })
+    .from(executions)
+    .innerJoin(workStreams, eq(workStreams.id, scope.workStreamId))
+    .where(
+      and(
+        eq(executions.id, heldId),
+        sql`NOT EXISTS (
+      SELECT 1 FROM executions other WHERE other.agent_id = ${agentId}::uuid
+        AND other.id <> ${heldId}::uuid AND other.status IN (${sql.join(
+          ACTIVE_EXECUTION_STATUSES.map((status) => sql`${status}::execution_status`),
+          sql`, `
+        )})
+    )`
+      )
+    )
+  // Do not move material that may already be present in a runner or share an attachment manifest.
+  if (!held || held.runStartedAt || held.imageIds?.length) return null
+  const movable = and(
+    eq(messages.agentId, agentId),
+    eq(messages.activityExecutionId, heldId),
+    eq(messages.role, 'human'),
+    eq(messages.pending, true),
+    isNull(messages.injectedAt),
+    inArray(messages.id, ids),
+    held.personOnly ? eq(messages.fromPersonChat, true) : undefined,
+    sql`NOT (${messages.metadata} ? 'imageIds')`,
+    sql`${messages.metadata}->>'legacyAutomaticWakeHeld' IS DISTINCT FROM 'true'`
+  )
+  const input = await tx.select({ id: messages.id, personal: messages.fromPersonChat }).from(messages).where(movable)
+  if (!input.length || !(await setAsideHeldExecution(tx, agentId, { id: heldId }))) return null
+  const [next] = await tx
+    .insert(executions)
+    .values({ agentId, startedByPersonChat: input.some(({ personal }) => personal) })
+    .returning({ id: executions.id })
+  await createQueuedAdmission(tx, { agentId, executionId: next!.id, state: 'queued' })
+  // Leave the original acceptance receipt unchanged. Only the pending message's delivery target moves.
+  await tx
+    .update(messages)
+    .set({ metadata: sql`${messages.metadata} || jsonb_build_object('executionId', ${next!.id}::uuid)` })
+    .where(movable)
+  return next!.id
 }
 
 /** Revoke the agent's current admission reservations not owned by `keep`; the caller has checked they are stale. */

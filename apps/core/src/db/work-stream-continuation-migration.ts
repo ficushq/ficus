@@ -1,6 +1,10 @@
 import type postgres from 'postgres'
 import type { WorkStreamExecutionContext } from './schema'
-import { precontractDeliveryControlsMatch, precontractDeliveryPass } from './precontract-delivery-pass'
+import {
+  precontractDeliveryControlsMatch,
+  precontractDeliveryPass,
+  precontractOrdinaryInterventions,
+} from './precontract-delivery-pass'
 import { currentWorkStreamRouting, type RoutingRun } from '../services/workflows/current-routing'
 import {
   continuationImportHeldTargets,
@@ -49,16 +53,15 @@ async function reconcileAcceptedDelivery(
   if (!exact || (!adoptedScope && !delivery.exclusive)) {
     // The opening is disputed. Do not leave a pending scoped supplement
     // behind to enter a different execution after the opening is suppressed.
+    const ordinary = await precontractOrdinaryInterventions(connection, delivery.id, delivery.messageIds[0]!)
     const supplemental = await connection<{ id: string }[]>`
-      SELECT DISTINCT m.id FROM messages m JOIN inbox i ON m.metadata->'inboxMessageIds' @> jsonb_build_array(i.id)
-      WHERE m.agent_id = ${old.assigneeAgentId} AND m.activity_execution_id = ${delivery.id}
+      SELECT m.id FROM messages m WHERE m.agent_id = ${old.assigneeAgentId} AND m.activity_execution_id = ${delivery.id}
         AND m.role = 'human' AND m.pending AND m.metadata->>'source' = 'inbox'
-        AND i.recipient_type = 'agent' AND i.recipient_id = m.agent_id::text AND i.sender_type = 'system'
-        AND (i.metadata->>'event' = 'assigned' OR i.metadata->>'source' IN ('workflow', 'workflow-wait-resolution',
-          'work-stream-continuation', 'work-stream-stack', 'workflow-legacy-assignment', 'workflow-legacy-resume',
-          'recovery-retry', 'recovery-decision'))`
+        AND NOT (m.id = ANY(${ordinary.map(({ id }) => id)}::uuid[]))`
     const held = [...new Set([...delivery.messageIds, ...supplemental.map(({ id }) => id)])]
-    for (const { id } of supplemental) await preservePersonalBatchMail(connection, delivery.id, id)
+    for (const { id } of supplemental) {
+      if (!delivery.messageIds.includes(id)) await preservePersonalBatchMail(connection, delivery.id, id)
+    }
     await holdAcceptedLegacyWake(connection, delivery.id, held)
   } else {
     await connection`UPDATE executions SET flow_context = coalesce(flow_context, ${JSON.stringify(adoptedScope ?? null)}::text::jsonb)
@@ -110,17 +113,21 @@ async function adoptedContinuationScope(connection: postgres.ReservedSql, old: O
         AND opening.role = 'human' AND opening.activity_execution_id = e.id::text
         ORDER BY opening.created_at, opening.enqueue_order, opening.id LIMIT 1)`
   if (!accepted) return null
+  const ordinary = await precontractOrdinaryInterventions(connection, old.deliveryExecutionId, old.deliveryMessageId)
+  const ordinaryIds = ordinary.map(({ id }) => id)
   const supplements = await connection<{ id: string }[]>`
     SELECT id FROM messages WHERE agent_id = ${pass.agentId} AND activity_execution_id = ${old.deliveryExecutionId}
-      AND role = 'human' AND id <> ${old.deliveryMessageId} AND pending`
-  return (await precontractDeliveryControlsMatch(
-    connection,
-    pass,
-    old.deliveryExecutionId,
-    supplements.map(({ id }) => id)
-  ))
-    ? pass.scope
-    : null
+      AND role = 'human' AND id <> ${old.deliveryMessageId} AND pending AND NOT (id = ANY(${ordinaryIds}::uuid[]))`
+  if (
+    !(await precontractDeliveryControlsMatch(
+      connection,
+      pass,
+      old.deliveryExecutionId,
+      supplements.map(({ id }) => id)
+    ))
+  )
+    return null
+  return { ...pass.scope, ...(ordinaryIds.length ? { legacyIndependentInterventionIds: ordinaryIds } : {}) }
 }
 
 // Freeze the legacy shape: later runtime edits must not change the data
