@@ -84,7 +84,9 @@ pushRouter.get('/work-interest', async (c) => {
   const userId = getPushUserId(c)
   if (!userId) return c.json({ error: 'User identity required' }, 401)
   c.set('authzChecked', true)
-  return c.json(await loadWorkInterestSnapshot(userId))
+  // Account-linked agents keep the legacy aggregate, not the signed-in widget projection.
+  const includeWidgetRouting = c.get('identity')?.type === 'user'
+  return c.json(await loadWorkInterestSnapshot(userId, { includeWidgetRouting }))
 })
 
 // GET /api/push/vapid-public-key
