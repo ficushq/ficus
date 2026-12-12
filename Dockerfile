@@ -142,9 +142,9 @@ RUN mkdir -p data/sessions && \
 # Default port (API server)
 EXPOSE 3000
 
-# Health check against API (only applies when running as API)
+# The default API command gets a liveness check; worker launchers set their own probe.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD bun -e "fetch('http://localhost:${process.env.PORT||3000}/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"
+  CMD ["bun", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
 
 # Default: run API server. Override in K8s Deployment for worker/web.
 CMD ["bun", "run", "apps/core/dist/index.js"]

@@ -129,17 +129,18 @@ describe('runSetup', () => {
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       'docker exec postgres-ficus psql -h 127.0.0.1 -U postgres -tAc SELECT 1',
       "docker exec postgres-ficus psql -U postgres -tAc SELECT 1 FROM pg_database WHERE datname='ficus'",
-      'bun run db:migrate',
       'bun run build:core',
       'bun run build:cli',
       'bun run build:web',
+      'bun run apps/core/dist/migrate.js',
       'bunx pm2 jlist',
       'bunx pm2 start ecosystem.config.js --only ficus-api,ficus-worker --update-env',
       'bunx pm2 save',
     ])
-    const migrate = calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!
+    const migrate = calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!
     expect(migrate.options.env).toEqual({
       DATABASE_URL: 'postgres://postgres:postgres@localhost:5432/ficus',
+      FICUS_ROOT: root,
       FICUS_MIGRATE_LIVE: '1',
     })
     expect(migrate.options.cwd).toBe(root)
@@ -154,6 +155,22 @@ describe('runSetup', () => {
     expect(result.handoff.join('\n')).toContain('passkey')
     expect(result.handoff.join('\n')).toContain('http://localhost:3000/#setup=bootstrap-token')
     expect(lines.some((l) => l.includes('Preflight'))).toBe(true)
+  })
+  it('does not run migrations or touch the supervisor if the candidate is not built', async () => {
+    const { d, calls } = deps({ 'bun run build:web': { code: 1 } })
+    await expect(runSetup(opts(), d)).rejects.toThrow('bun run build:web exited with 1')
+    expect(calls.map((call) => call.command.join(' ')).filter((command) => /migrat|pm2/.test(command))).toEqual([])
+    expect(existsSync(join(root, 'state.json'))).toBe(false)
+  })
+  it('does not run migrations when the configured sandbox runtime cannot be prepared', async () => {
+    const { d, calls } = deps({
+      'docker image inspect ficus-sandbox:latest': { code: 1 },
+      'bun run sandbox:build:docker': { code: 1 },
+    })
+    await expect(runSetup(opts({ runtime: 'docker-socket' }), d)).rejects.toThrow(
+      'bun run sandbox:build:docker exited with 1'
+    )
+    expect(calls.map((call) => call.command.join(' ')).filter((command) => /migrat|pm2/.test(command))).toEqual([])
   })
   it('refuses an install whose .env predates the Ficus naming before any command runs or any file changes', async () => {
     const old = `${PRE_FICUS_ENCRYPTION_KEY}=old-key-value\nOLD_PASSWORD=real-password\n`
@@ -201,7 +218,7 @@ describe('runSetup', () => {
     ])
     expect(existsSync(join(root, '.env'))).toBe(false)
     expect(lines.join('\n')).toContain('FICUS_ENCRYPTION_KEY=<redacted>')
-    expect(lines.join('\n')).toContain('bun run db:migrate')
+    expect(lines.join('\n')).toContain('bun run apps/core/dist/migrate.js')
     expect(lines.join('\n')).not.toContain('ab'.repeat(32))
   })
   it('fails fast on a preflight failure', async () => {
@@ -276,7 +293,9 @@ describe('runSetup', () => {
     )
     const url = 'postgres://postgres:postgres@localhost:5433/ficus'
     expect(readFileSync(join(root, '.env'), 'utf8')).toContain(`DATABASE_URL=${url}\n`)
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(url)
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe(url)
   })
   it('follows the port the instance own container already publishes, without probing', async () => {
     // The container's mapping is fixed at creation, and .env says nothing yet.
@@ -296,9 +315,9 @@ describe('runSetup', () => {
     expect(readFileSync(join(root, '.env'), 'utf8')).toContain(
       'DATABASE_URL=postgres://postgres:postgres@localhost:5433/ficus\n'
     )
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(
-      'postgres://postgres:postgres@localhost:5433/ficus'
-    )
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe('postgres://postgres:postgres@localhost:5433/ficus')
   })
   it('follows the mapping of a STOPPED container and refuses a --db-port it cannot honour', async () => {
     // Its live Ports are empty; only HostConfig.PortBindings says 5434.
@@ -346,7 +365,9 @@ describe('runSetup', () => {
       joined.some((c) => c.startsWith('docker run') || c.startsWith('docker exec') || c.startsWith('docker start'))
     ).toBe(false)
     expect(readFileSync(join(root, '.env'), 'utf8')).toContain(`DATABASE_URL=${dsn}\n`)
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(dsn)
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe(dsn)
     expect(lines).toContain('▸ PostgreSQL (external)')
   })
   it('treats a native loopback DSN as external even when its port is closed right now, and waits for it', async () => {
@@ -372,7 +393,9 @@ describe('runSetup', () => {
     ])
     expect(lines).toContain('▸ PostgreSQL (external)')
     expect(readFileSync(join(root, '.env'), 'utf8')).toContain(`DATABASE_URL=${dsn}\n`)
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(dsn)
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe(dsn)
   })
   it('refuses container flags when the checkout DATABASE_URL is a Postgres the installer does not manage', async () => {
     const dsn = 'postgres://me:pw@localhost:5432/app'
@@ -417,7 +440,9 @@ describe('runSetup', () => {
     expect(joined).toContain('docker exec postgres-ficus-smoke psql -h 127.0.0.1 -U postgres -tAc SELECT 1')
     const url = 'postgres://postgres:postgres@localhost:5433/ficus'
     expect(readFileSync(join(root, '.env'), 'utf8')).toContain(`DATABASE_URL=${url}\n`)
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(url)
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe(url)
   })
   it('refuses to share a port that is occupied by something container-shaped but not our container', async () => {
     // Default credentials mean the installer wrote this line, so whatever holds
@@ -482,9 +507,9 @@ describe('runSetup', () => {
       'docker exec postgres-ficus psql -U postgres -tAc SELECT 1 FROM pg_database': { stdout: '' },
     })
     await runSetup(opts(), d)
-    expect(calls.find((c) => c.command.join(' ') === 'bun run db:migrate')!.options.env?.DATABASE_URL).toBe(
-      'postgres://postgres:postgres@localhost:5432/other'
-    )
+    expect(
+      calls.find((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')!.options.env?.DATABASE_URL
+    ).toBe('postgres://postgres:postgres@localhost:5432/other')
     const joined = calls.map((c) => c.command.join(' '))
     expect(joined).toContain(
       "docker exec postgres-ficus psql -U postgres -tAc SELECT 1 FROM pg_database WHERE datname='other'"
@@ -615,11 +640,11 @@ describe('runSetup', () => {
     // the container port lookup) and before any step ran
     expect(confirms).toEqual(['Proceed with setup? @2'])
     // plan-only lines (the run loop logs titles, never the plan bodies)
-    expect(lines).toContain('    bun run db:migrate (FICUS_MIGRATE_LIVE=1, DATABASE_URL explicit)')
+    expect(lines).toContain('    bun run apps/core/dist/migrate.js (FICUS_MIGRATE_LIVE=1, DATABASE_URL explicit)')
     expect(lines).toContain(
       '    docker run paradedb/paradedb:latest as postgres-ficus on 127.0.0.1:5432 (or start the existing container)'
     )
-    expect(calls.some((c) => c.command.join(' ') === 'bun run db:migrate')).toBe(true)
+    expect(calls.some((c) => c.command.join(' ') === 'bun run apps/core/dist/migrate.js')).toBe(true)
   })
   it('runs no step and rejects when the confirmation is declined', async () => {
     const { d, calls } = deps()

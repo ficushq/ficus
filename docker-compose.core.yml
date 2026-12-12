@@ -15,7 +15,9 @@
 # listener on the private container network only; never publish port 3003.
 services:
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: ./docker/postgres
+      dockerfile: Dockerfile
     environment:
       POSTGRES_USER: ficus
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ficus}
@@ -28,6 +30,8 @@ services:
     ports: ['3000:3000']
     environment:
       DATABASE_URL: postgres://ficus:${POSTGRES_PASSWORD:-ficus}@postgres:5432/ficus
+      # The published port targets the container network address, not loopback.
+      HOST: 0.0.0.0
       WORKER_URL: http://ficus-worker:3002
       FICUS_SYSTEM_LOG_PROVIDER: docker
       # Core logs at debug unless LOG_LEVEL is set; change to debug when diagnosing.
@@ -65,6 +69,12 @@ services:
       FICUS_WORKER_EVENT_BIND: 0.0.0.0
       FICUS_SANDBOX_RUNTIME: docker-socket
       FICUS_API_EVENT_URL: http://ficus-api:3000/internal/events
+    healthcheck:
+      test:
+        - CMD
+        - bun
+        - '-e'
+        - "fetch('http://127.0.0.1:' + (process.env.WORKER_PORT || 3002) + '/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
     volumes: [core-data:/data]
     depends_on: [postgres]
 volumes:

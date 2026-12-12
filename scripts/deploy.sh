@@ -58,14 +58,21 @@ build_and_push() {
   ecr_login
 
   echo "=== Build & Push Images ==="
-  IMAGE_TAG="$TAG" "$SCRIPT_DIR/ecr-push-images.sh" $filter
+  case "$filter" in
+    --sandbox-only) IMAGE_TAG="$TAG" "$SCRIPT_DIR/ecr-push-images.sh" "$filter" ;;
+    --core-only) CORE_IMAGE=$(IMAGE_TAG="$TAG" "$SCRIPT_DIR/ecr-push-images.sh" "$filter" --print-core-image) ;;
+    '') CORE_IMAGE=$(IMAGE_TAG="$TAG" "$SCRIPT_DIR/ecr-push-images.sh" --print-core-image) ;;
+  esac
   echo ""
 }
 
-restart_deployments() {
+rollout_core_image() {
+  local deploy
   local deployments=("$@")
-  echo "=== Restart Deployments (namespace: $NAMESPACE) ==="
-  kubectl -n "$NAMESPACE" rollout restart deployment "${deployments[@]}"
+  echo "=== Roll Out $CORE_IMAGE (namespace: $NAMESPACE) ==="
+  for deploy in "${deployments[@]}"; do
+    kubectl -n "$NAMESPACE" set image "deployment/$deploy" "$deploy=$CORE_IMAGE"
+  done
 
   echo ""
   echo "=== Waiting for rollout ==="
@@ -79,21 +86,21 @@ restart_deployments() {
 deploy_core() {
   ensure_kubeconfig
   build_and_push --core-only
-  restart_deployments ficus-api ficus-worker
+  rollout_core_image ficus-api ficus-worker
   echo "Core deploy complete."
 }
 
 deploy_api() {
   ensure_kubeconfig
   build_and_push --core-only
-  restart_deployments ficus-api
+  rollout_core_image ficus-api
   echo "API deploy complete."
 }
 
 deploy_worker() {
   ensure_kubeconfig
   build_and_push --core-only
-  restart_deployments ficus-worker
+  rollout_core_image ficus-worker
   echo "Worker deploy complete."
 }
 
@@ -158,7 +165,7 @@ case "$TARGET" in
   all)
     ensure_kubeconfig
     build_and_push
-    restart_deployments ficus-api ficus-worker
+    rollout_core_image ficus-api ficus-worker
 
     SANDBOX_NS="${NAMESPACE/ficus-core-/ficus-sandboxes-}"
     echo "=== Kill sandbox pods (namespace: $SANDBOX_NS) ==="

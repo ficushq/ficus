@@ -14,7 +14,30 @@ Native local launchd and systemd-user installs intentionally set `FICUS_SYSTEM_L
 
 There is no auto-detection beyond the pm2 fallback: a systemd install shows "unavailable" until `FICUS_SYSTEM_LOG_PROVIDER=systemd` is present in the service environment. The setup toolkit writes it into the generated `.env`; installs created before that line existed add it to `<dest>/.env` manually and restart `ficus-api`/`ficus-worker`.
 
-Use `docker compose -f docker-compose.core.yml up -d` for the Compose deployment. It supports one deterministic API and worker container; use the file provider where Docker socket access is not acceptable.
+For a fresh Compose deployment, run `docker compose -f docker-compose.core.yml up -d`. It supports one deterministic API and worker container; use the file provider where Docker socket access is not acceptable.
+
+To upgrade, switch to the same or a compatible newer Core checkout and use the
+same Compose project name and environment as the existing install. Rebuild and
+start the project explicitly:
+
+```bash
+docker compose -f docker-compose.core.yml up -d --build
+```
+
+Compose rebuilds the API and worker images from that checkout and recreates
+containers whose images changed. Plain `up -d` can reuse both older images.
+Keep the existing `postgres-data` and `core-data` volumes. Check the published
+API `/ready` and the worker's health status before calling the upgrade ready.
+
+The database image builds pgvector for PostgreSQL 16 Alpine. First boot builds
+the image and Core creates the extension through its normal migration. An
+existing PostgreSQL 16 Alpine install keeps its `postgres-data` volume and data
+when Compose replaces the database container; no major or distribution change
+is involved. Do not delete the existing volume to add the extension.
+
+The published API port exposes `/health` for liveness and `/ready` for completed
+startup. The worker checks its own `/ready` endpoint inside the container; its
+port is not published on the host.
 
 The current Compose file names those containers `ficus-api` and `ficus-worker`.
 If an existing Compose project still runs `tau-api` and `tau-worker`, stop and
