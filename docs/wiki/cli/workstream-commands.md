@@ -1038,13 +1038,7 @@ ficus ws create "Implement data layer" --depends-on ws-schema --squad s1
 
 ### Agent Coordination
 
-```bash
-# Manager creates work stream and spawns agent
-ficus squad spawn engineer squad-123 --workstream ws-feature
-
-# Agent hands off to the reviewer when done
-ficus ws handoff ws-feature --to agent-reviewer -m "Feature complete, ready for review"
-```
+Create the work stream with a workflow. The workflow starts each agent when its step becomes runnable. Submit outcomes or authorize a participant revision through `ficus workstream advance`; do not spawn or hand off agents by writing a stream assignee.
 
 ## Pause and resume
 

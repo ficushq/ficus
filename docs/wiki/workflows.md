@@ -8,7 +8,7 @@ A squad defines a purpose, shared workspace, permissions, integrations, and opti
 
 ## Choose a starting point
 
-Use the squad manager conversation and the `setup-workflows` skill to describe recurring work, cost preferences, approval needs, and delivery expectations. The manager can configure a default and alternatives without creating workers. Squad settings also expose these choices. Manage reusable definitions in **Administration → Workflows**, with search, previews, and an edit modal. Squad settings select workflows and usage guidance; they do not edit the shared definitions. New squads created through the UI start with **Solo** unless their selected squad preset specifies a default (Engineering selects **Solo Coding**). Solo uses one general-purpose worker without delegation. Every new stream resolves its explicit source, then the saved squad default, and finally Solo. Squad presets are copied once at creation. The upgrade snapshots defaults for older squads so they no longer inherit live preset changes. Invalid or disabled defaults produce a setup error, not an unstyled stream. Existing streams retain their flow or manual assignment behavior.
+Use the squad manager conversation and the `setup-workflows` skill to describe recurring work, cost preferences, approval needs, and delivery expectations. The manager can configure a default and alternatives without creating workers. Squad settings also expose these choices. Manage reusable definitions in **Administration → Workflows**, with search, previews, and an edit modal. Squad settings select workflows and usage guidance; they do not edit the shared definitions. New squads created through the UI start with **Solo** unless their selected squad preset specifies a default (Engineering selects **Solo Coding**). Solo uses one general-purpose worker without delegation. Every new stream resolves its explicit source, then the saved squad default, and finally Solo. Squad presets are copied once at creation. The upgrade snapshots defaults for older squads so they no longer inherit live preset changes. Invalid or disabled defaults produce a setup error, not an unstyled stream.
 
 ```sh
 ficus workflow list
@@ -17,7 +17,9 @@ ficus workstream create "Investigate the issue" --squad SQUAD_ID --workflow solo
 ficus workstream create "Build the feature" --squad SQUAD_ID --workflow engineering
 ```
 
-A squad's `metadata.workflow` is its default source for new streams. `metadata.workflowSetup` contains human-readable selection guidance and alternatives. The manager uses that guidance; it is not an automatic classifier. Existing legacy streams are not retroactively converted.
+A squad's `metadata.workflow` is its default source for new streams. `metadata.workflowSetup` contains human-readable selection guidance and alternatives. The manager uses that guidance; it is not an automatic classifier.
+
+The upgrade preserves existing activated flows. It converts supported pre-flow assignments into workflow attempts without replaying old work. If attribution or an existing gate makes the import ambiguous, the owner gets a hold to inspect the retained work and decide how to proceed. Clearing the hold cannot replay a disputed assignment. Use a workflow transition or authorized revision for changes; manual assignment is no longer available.
 
 ## Reading current actors from a work stream response
 

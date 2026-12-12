@@ -64,7 +64,7 @@ database on startup:
 
 ### 3. Work Streams
 
-A **work stream** is one deliverable. Its selected workflow controls the flow steps and participants; legacy streams without a flow use assignment-based orchestration. Keep design, implementation and review phases on the same deliverable rather than creating a new stream for each phase.
+A **work stream** is one deliverable. Its selected workflow controls the flow steps and participants; the upgrade converts supported legacy assignments and holds uncertain ones for an owner decision. Keep design, implementation and review phases on the same deliverable rather than creating a new stream for each phase.
 
 Stored status is `queued | active | done | canceled`. An `active` stream holds a squad concurrency slot; `queued` and terminal streams do not. Dependency, question, review and manual waits are separate typed records. Display states such as blocked or in review are derived from those waits, not additional stored lifecycle statuses. Legacy status spellings are compatibility inputs, not the current data model.
 
@@ -96,7 +96,7 @@ Key invariants:
 - **The manager owns ongoing coordination.** A consultant can start work and hand ownership to the squad manager while keeping the user conversation separate.
 - **Flow participants are created lazily.** Do not pre-spawn future-step agents or mix legacy assignment/completion flags into flow creation.
 
-See [Workflows, flows, and squads](workflows.md) and the shipped definitions in `config/workflows/`. Every human review on a stream with a repository shows the changes Core computed from its branch, and a `reviewed-merge` or `auto-merge` stream that merges locally needs a person's approval (for `auto-merge`, only while `allowAutoMerge` is not true) of the exact commit first: see [Review changes and the reviewed local merge](review-changes.md). Legacy streams without a flow still use assignment-based orchestration and squad-preset workflow instructions; those instructions do not override an explicit workflow.
+See [Workflows, flows, and squads](workflows.md) and the shipped definitions in `config/workflows/`. Every human review on a stream with a repository shows the changes Core computed from its branch, and a `reviewed-merge` or `auto-merge` stream that merges locally needs a person's approval (for `auto-merge`, only while `allowAutoMerge` is not true) of the exact commit first: see [Review changes and the reviewed local merge](review-changes.md). For an ambiguous legacy import, inspect the owner hold and the retained work before revising or canceling the stream. Squad-preset guidance does not override an explicit workflow.
 
 ## Agent Runners
 
