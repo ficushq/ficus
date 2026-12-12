@@ -15,24 +15,26 @@ if (directive === '--schema-contract-build-info') {
 }
 
 const controls = ['--schema-contract-status', '--schema-contract-ack', '--schema-contract-confirm-active']
-if (directive === '--schema-contract-desktop') {
-  const [home, command, ...args] = process.argv.slice(3)
+if (directive === '--schema-contract-desktop' || directive === '--schema-contract-source') {
+  const [target, command, ...args] = process.argv.slice(3)
   if (
-    !home ||
+    !target ||
     !command ||
     (!controls.includes(command) &&
       (!['--schema-contract-migrate', '--schema-contract-verify-reopened'].includes(command) || args.length))
   )
-    throw new Error('Expected --schema-contract-desktop CANONICAL_HOME followed by a schema contract command')
-  const { authorizeDesktopWorkStreamContract } = await import('./work-stream-contract-desktop')
-  const desktop = await authorizeDesktopWorkStreamContract(home)
+    throw new Error('Expected a schema contract controller identity followed by a supported command')
+  const controller =
+    directive === '--schema-contract-desktop'
+      ? await (await import('./work-stream-contract-desktop')).authorizeDesktopWorkStreamContract(target)
+      : await (await import('./work-stream-contract-source')).authorizeSourceWorkStreamContract(target, MONOREPO_ROOT)
   if (controls.includes(command)) {
     const { runWorkStreamContractControl } = await import('./work-stream-contract-control')
-    await runWorkStreamContractControl([command, ...args], desktop)
+    await runWorkStreamContractControl([command, ...args], controller)
   } else {
     // The controller supplies an explicit, scoped loopback URL. Do not load ambient settings.
     const { executeMigrations } = await import('./execute-migrations')
-    await executeMigrations(command, desktop)
+    await executeMigrations(command, controller)
   }
   process.exit(0)
 }

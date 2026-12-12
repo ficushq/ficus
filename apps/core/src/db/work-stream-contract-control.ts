@@ -1,4 +1,3 @@
-import type { DesktopWorkStreamContract } from './work-stream-contract-desktop'
 import {
   acknowledgeContractFence,
   advanceWorkStreamContract,
@@ -7,15 +6,15 @@ import {
 } from './work-stream-contract-phase'
 
 /** No database access or implicit migration is possible from this command path. */
-export async function runWorkStreamContractControl(args: string[], desktop?: DesktopWorkStreamContract) {
-  const recordPath = desktop?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
+export async function runWorkStreamContractControl(args: string[], controller?: { recordPath: string }) {
+  const recordPath = controller?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
   const [directive, operationId, nonce, stage] = args
   if (
     directive === '--schema-contract-ack' &&
     (args.length !== 4 || !operationId || !nonce || (stage !== 'fenced' && stage !== 'reopened'))
   )
     throw new Error('Expected --schema-contract-ack OPERATION_ID NONCE fenced|reopened')
-  if (!desktop && process.getuid?.() !== 0) throw new Error('Schema contract control is root-only')
+  if (!controller && process.getuid?.() !== 0) throw new Error('Schema contract control is root-only')
   if (directive === '--schema-contract-status' && args.length === 1) {
     console.log(JSON.stringify(await readWorkStreamContract(recordPath)))
     return

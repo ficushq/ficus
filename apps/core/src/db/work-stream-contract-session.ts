@@ -23,6 +23,7 @@ export interface ContractSessionOptions {
   operationId: string
   expectedSha: string
   expectedDigest: string
+  verifyRelease?: () => Promise<void>
   /** A tighter bound for disposable fixtures only. */
   timeoutMs?: number
 }
@@ -97,7 +98,8 @@ export async function runWorkStreamContractMigration(
   migrate: (fence: WorkStreamSchemaContract) => Promise<void>
 ): Promise<WorkStreamContractRecord> {
   const initial = await readWorkStreamContract(options.recordPath)
-  await assertArtifactSupportsWorkStreamContract(options.artifactRoot, options.expectedSha, options.expectedDigest)
+  if (options.verifyRelease) await options.verifyRelease()
+  else await assertArtifactSupportsWorkStreamContract(options.artifactRoot, options.expectedSha, options.expectedDigest)
   if (
     !initial ||
     initial.phase !== 'reserving' ||

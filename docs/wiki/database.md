@@ -330,6 +330,16 @@ same database fence remains closed, it grants the new runtime normal access
 against the exact applied journal without replaying the contraction. A restored
 journal that is not a prefix of the pinned candidate is refused.
 
+For a registered, dedicated source installation, the local coordinator uses
+`--schema-contract-source LABEL COMMAND` from its staged `migrate.js`. Core
+requires the registered checkout, direct parent PID, pinned stage bytes,
+operation and target database to agree with the protected owner receipt under
+`~/.ficus/cli/schema-activation/LABEL/operation.lock`. It verifies the actual
+scoped session's database name and OID before reserving the migration. The
+receipt does not grant database authority or allow the use of a serving or
+administrator credential for migration. The controller still has to enforce
+and acknowledge the same database fence.
+
 The packaged Desktop supervisor uses the same initial reservation phases via
 `--schema-contract-desktop CANONICAL_HOME COMMAND`. Core requires the calling
 supervisor to hold both the canonical home and embedded database locks. It

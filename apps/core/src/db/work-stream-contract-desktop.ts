@@ -1,28 +1,15 @@
-import { constants } from 'node:fs'
-import { lstat, open, realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import {
+  isProtectedDirectory,
+  readPrivateContractFile,
+  scopedLoopbackContractDatabaseUrl,
+} from './work-stream-contract-local'
 
 export interface DesktopWorkStreamContract {
   uid: number
   databaseDirectory: string
   recordPath: string
-}
-
-async function isProtectedDirectory(path: string, uid: number, forbiddenMode = 0o077) {
-  const info = await lstat(path)
-  return info.isDirectory() && info.uid === uid && (info.mode & forbiddenMode) === 0
-}
-
-async function readPrivateFile(path: string, uid: number, limit: number): Promise<string> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const info = await file.stat()
-    if (!info.isFile() || info.uid !== uid || (info.mode & 0o777) !== 0o600 || info.nlink !== 1 || info.size > limit)
-      throw new Error('Expected a private file owned by the desktop supervisor')
-    return await file.readFile('utf8')
-  } finally {
-    await file.close()
-  }
 }
 
 /** This is the packaged supervisor's same-user lock boundary, not authorization by an arbitrary path. */
@@ -53,7 +40,7 @@ export async function authorizeDesktopWorkStreamContract(home: string): Promise<
     for (const root of [home, databaseDirectory]) {
       const lock = `${root}.lock`
       if (!(await isProtectedDirectory(lock, uid))) throw new Error('Unprotected supervisor lock')
-      const owner: unknown = JSON.parse(await readPrivateFile(join(lock, 'owner.json'), uid, 4096))
+      const owner: unknown = JSON.parse(await readPrivateContractFile(join(lock, 'owner.json'), uid, 4096))
       if (
         !owner ||
         typeof owner !== 'object' ||
@@ -70,32 +57,12 @@ export async function authorizeDesktopWorkStreamContract(home: string): Promise<
   const recordPath = join(databaseDirectory, 'core-schema-contract.json')
   try {
     // Check against the same owner and no-follow policy before using the shared phase reader.
-    await readPrivateFile(recordPath, uid, 16_384)
+    await readPrivateContractFile(recordPath, uid, 16_384)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
       throw new Error('Desktop schema contract record is not protected', { cause: error })
   }
   return { uid, databaseDirectory, recordPath }
-}
-
-export function desktopContractDatabaseUrl(raw: string | undefined): URL {
-  try {
-    const url = new URL(raw ?? '')
-    if (
-      !['postgres:', 'postgresql:'].includes(url.protocol) ||
-      !['127.0.0.1', '[::1]'].includes(url.hostname) ||
-      !url.port ||
-      !url.username ||
-      !url.password ||
-      url.pathname.length < 2 ||
-      url.search ||
-      url.hash
-    )
-      throw new Error('Expected an explicit loopback connection')
-    return url
-  } catch {
-    throw new Error('Desktop schema contract requires an explicit scoped loopback database URL')
-  }
 }
 
 export async function readDesktopContractRuntimeUrl(
@@ -111,11 +78,11 @@ export async function readDesktopContractRuntimeUrl(
     throw new Error('Desktop runtime credential must be a private file in the embedded database directory')
   let raw: string
   try {
-    raw = await readPrivateFile(path, scope.uid, 4096)
+    raw = await readPrivateContractFile(path, scope.uid, 4096)
   } catch {
     throw new Error('The Desktop runtime credential is not protected')
   }
-  const runtime = desktopContractDatabaseUrl(raw.trim())
+  const runtime = scopedLoopbackContractDatabaseUrl(raw.trim())
   if (
     runtime.host !== migrator.host ||
     runtime.pathname !== migrator.pathname ||

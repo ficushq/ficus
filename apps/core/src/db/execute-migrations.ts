@@ -1,10 +1,12 @@
 import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { readFile } from 'node:fs/promises'
+import { readDesktopContractRuntimeUrl, type DesktopWorkStreamContract } from './work-stream-contract-desktop'
+import { scopedLoopbackContractDatabaseUrl } from './work-stream-contract-local'
 import {
-  desktopContractDatabaseUrl,
-  readDesktopContractRuntimeUrl,
-  type DesktopWorkStreamContract,
-} from './work-stream-contract-desktop'
+  readSourceContractRuntimeUrl,
+  verifySourceContractRelease,
+  type SourceWorkStreamContract,
+} from './work-stream-contract-source'
 import {
   adoptWorkStreamContractArtifact,
   initializeWorkStreamContract,
@@ -21,7 +23,7 @@ import { join } from 'path'
 import { createPostgresConnection, getDirectConnectionString, withDedicatedConnectionSlot } from './connection'
 import { migrateDatabase } from './migrator'
 import { verifyContractedServingDatabase } from './work-stream-serving-schema'
-import { assertMigrationsMatchBuild } from './migration-build-manifest'
+import { assertMigrationsMatchBuild, inspectMigrationBuild } from './migration-build-manifest'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
 
@@ -61,35 +63,58 @@ async function initializeContract(recordPath: string, operationId: string, sha: 
   })
 }
 
-export async function executeMigrations(directive: string | undefined, desktop?: DesktopWorkStreamContract) {
-  const contractRecordPath = desktop?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
-  const desktopUrl = desktop ? desktopContractDatabaseUrl(process.env.DATABASE_URL) : undefined
+export async function executeMigrations(
+  directive: string | undefined,
+  controller?: DesktopWorkStreamContract | SourceWorkStreamContract
+) {
+  const contractRecordPath = controller?.recordPath ?? WORK_STREAM_CONTRACT_RECORD_PATH
+  const source = controller && 'stage' in controller ? controller : undefined
+  const localDatabaseUrl = controller
+    ? scopedLoopbackContractDatabaseUrl(process.env.DATABASE_URL, source ? 'Source' : 'Desktop')
+    : undefined
   if (directive === '--schema-contract-migrate' && !process.env.FICUS_SCHEMA_CONTRACT_OPERATION_ID)
     throw new Error('Schema contraction requires a pinned operation ID')
   const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
   // A bundle older or newer than the migrations folder refuses before connecting,
   // taking the advisory lock, or opening any transaction or DDL.
   assertMigrationsMatchBuild(migrationsFolder)
-  let desktopRuntime: URL | undefined
-  if (desktop && desktopUrl && directive === '--schema-contract-migrate') {
+  const verifySourceRelease = source
+    ? async () => {
+        await verifySourceContractRelease(source)
+        if (!inspectMigrationBuild(migrationsFolder).schemaContract)
+          throw new Error('The staged source release does not contain the guarded schema migration')
+      }
+    : undefined
+  let localRuntime: URL | undefined
+  if (controller && localDatabaseUrl && directive === '--schema-contract-migrate') {
     const runtimeFile = process.env.FICUS_SCHEMA_CONTRACT_RUNTIME_DSN_FILE
     const sha = process.env.FICUS_EXPECTED_ARTIFACT_SHA
     const digest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
     if (!runtimeFile || !sha || !digest)
-      throw new Error('Desktop schema contract requires a scoped runtime credential and pinned artifact')
-    desktopRuntime = await readDesktopContractRuntimeUrl(desktop, runtimeFile, desktopUrl)
-    await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
+      throw new Error('Local schema contract requires a scoped runtime credential and pinned release')
+    if ('stage' in controller)
+      localRuntime = await readSourceContractRuntimeUrl(controller, runtimeFile, localDatabaseUrl)
+    else localRuntime = await readDesktopContractRuntimeUrl(controller, runtimeFile, localDatabaseUrl)
+    if (verifySourceRelease) await verifySourceRelease()
+    else await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
   }
+  if (verifySourceRelease && directive === '--schema-contract-verify-reopened') await verifySourceRelease()
   // The migration lock (42) is a SESSION lock and the DDL must run on the same
   // backend, so this goes over the direct DSN — never a transaction pooler —
   // and takes a dedicated-connection slot while it runs.
-  const connectionString = desktopUrl?.href ?? getDirectConnectionString()
+  const connectionString = localDatabaseUrl?.href ?? getDirectConnectionString()
   validateDatabaseConnection(connectionString, 'db/run-migrations')
   await withDedicatedConnectionSlot(async () => {
     const client = createPostgresConnection(connectionString, { max: 1, onnotice: () => {} })
     try {
       const connection = await client.reserve()
       try {
+        if (source) {
+          const [identity] = await connection<{ name: string; oid: string }[]>`
+            SELECT datname AS name, oid::text AS oid FROM pg_database WHERE datname = current_database()`
+          if (identity?.name !== source.database.name || identity.oid !== String(source.database.oid))
+            throw new Error('The source schema contract connection reached a different database')
+        }
         await connection`SELECT pg_advisory_lock(42)`
         let migrationError: unknown
         let unlockError: unknown
@@ -109,7 +134,7 @@ export async function executeMigrations(directive: string | undefined, desktop?:
               current.artifact.digest !== digest
             )
               throw new Error('The protected runtime credential does not have a matching reopened contract')
-            await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
+            if (!source) await assertArtifactSupportsWorkStreamContract(MONOREPO_ROOT, sha, digest)
             await assertReopenedWorkStreamContract(connection, current)
             await verifyContractedServingDatabase(connection, readMigrationFiles({ migrationsFolder }))
           } else if (directive === '--schema-contract-adopt-artifact') {
@@ -136,7 +161,7 @@ export async function executeMigrations(directive: string | undefined, desktop?:
             const expectedDigest = process.env.FICUS_EXPECTED_ARTIFACT_DIGEST
             if (!expectedSha || !expectedDigest)
               throw new Error('Schema contraction requires a pinned artifact identity')
-            await initializeContract(contractRecordPath, operationId, expectedSha, expectedDigest, desktopRuntime)
+            await initializeContract(contractRecordPath, operationId, expectedSha, expectedDigest, localRuntime)
             await runWorkStreamContractMigration(
               connection,
               {
@@ -145,6 +170,7 @@ export async function executeMigrations(directive: string | undefined, desktop?:
                 operationId,
                 expectedSha,
                 expectedDigest,
+                verifyRelease: verifySourceRelease,
               },
               (schemaContract) => migrateDatabase(connection, { migrationsFolder, schemaContract })
             )

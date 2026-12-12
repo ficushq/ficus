@@ -160,6 +160,19 @@ describeSubprocess('migrate bundle build contract', () => {
       )
       expect(desktopStatus().stderr.toString()).toContain('Desktop schema contract requires both supervisor locks')
 
+      const source = Bun.spawnSync(
+        ['bun', outfile, '--schema-contract-source', '../outside', '--schema-contract-status'],
+        {
+          cwd: outDir,
+          env: { ...env, DATABASE_URL: 'not a database URL' },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        }
+      )
+      expect(source.exitCode).not.toBe(0)
+      expect(source.stderr.toString()).toContain('registered instance label')
+      expect(source.stderr.toString()).not.toContain('Migration refused')
+
       const ack = Bun.spawnSync(['bun', outfile, '--schema-contract-ack'], {
         cwd: outDir,
         env,

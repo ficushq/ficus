@@ -1,0 +1,201 @@
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
+import { userInfo } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { LOCAL_INSTANCE_LABEL_RE } from '@ficus/shared'
+import { z } from 'zod'
+import {
+  isProtectedDirectory,
+  readPrivateContractFile,
+  scopedLoopbackContractDatabaseUrl,
+} from './work-stream-contract-local'
+import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
+
+const release = z.strictObject({
+  schemaVersion: z.literal(1),
+  pid: z.number().int().positive(),
+  root: z.string(),
+  label: z.string(),
+  operationId: z.uuid(),
+  commit: z.string().regex(/^[a-f0-9]{40}$/),
+  digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  schemaContract: z.literal(WORK_STREAM_SCHEMA_CONTRACT),
+  target: z.strictObject({
+    containerId: z.string().regex(/^[a-f0-9]{64}$/),
+    imageId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    volume: z.string().min(1),
+    database: z.string().min(1),
+    oid: z.int().positive().max(0xffffffff),
+    systemIdentifier: z.string().regex(/^[0-9]{1,20}$/),
+  }),
+})
+const registry = z.object({
+  version: z.literal(3),
+  instances: z.record(z.string(), z.unknown()),
+})
+const registration = z.object({ root: z.string(), identity: z.literal(2) })
+
+interface SourceControllerCaller {
+  home: string
+  uid: number
+  parentPid: number
+  script: string
+  env: NodeJS.ProcessEnv
+}
+
+export interface SourceWorkStreamContract {
+  uid: number
+  recordPath: string
+  runtimePath: string
+  stage: string
+  digest: string
+  database: { name: string; oid: number }
+}
+
+function currentSourceControllerCaller(): SourceControllerCaller {
+  const { uid, homedir } = userInfo()
+  return { uid, home: homedir, parentPid: process.ppid, script: Bun.main, env: process.env }
+}
+
+/** A source coordinator proves its authority under the fixed user registration, not a caller-chosen record path. */
+export async function authorizeSourceWorkStreamContract(
+  label: string,
+  candidateRoot: string,
+  caller: SourceControllerCaller = currentSourceControllerCaller()
+): Promise<SourceWorkStreamContract> {
+  if (!LOCAL_INSTANCE_LABEL_RE.test(label))
+    throw new Error('Source schema contract requires a registered instance label')
+  const home = await realpath(caller.home)
+  for (let dir = home; ; dir = dirname(dir)) {
+    const info = await lstat(dir)
+    const stickyRoot = info.uid === 0 && (info.mode & 0o1000) !== 0 && dir !== home
+    if (
+      !info.isDirectory() ||
+      (info.uid !== 0 && info.uid !== caller.uid) ||
+      ((info.mode & 0o022) !== 0 && !stickyRoot)
+    )
+      throw new Error('Source schema contract requires a protected canonical user home')
+    if (dir === dirname(dir)) break
+  }
+  const ficus = join(home, '.ficus')
+  const cli = join(ficus, 'cli')
+  const activation = join(cli, 'schema-activation')
+  const scope = join(activation, label)
+  const lock = join(scope, 'operation.lock')
+  const stage = join(lock, 'release')
+  try {
+    for (const directory of [ficus, cli]) {
+      if (!(await isProtectedDirectory(directory, caller.uid, 0o022))) throw new Error('Unprotected registration')
+    }
+    for (const directory of [activation, scope, lock, stage]) {
+      if (!(await isProtectedDirectory(directory, caller.uid))) throw new Error('Unprotected activation')
+    }
+  } catch {
+    throw new Error('Schema contract requires a protected source activation directory')
+  }
+  const entry = join(stage, 'apps/core/dist/migrate.js')
+  if (candidateRoot !== stage || caller.script !== entry)
+    throw new Error('The source schema contract must run from the registered staged release')
+  const owner = release.parse(JSON.parse(await readPrivateContractFile(join(lock, 'owner.json'), caller.uid, 8192)))
+  if (owner.pid !== caller.parentPid || owner.label !== label)
+    throw new Error('The source schema contract must be run by the registered controller parent')
+  const instances = registry.parse(
+    JSON.parse(await readPrivateContractFile(join(cli, 'local-server.json'), caller.uid, 1024 * 1024))
+  ).instances
+  const registered = registration.safeParse(instances[label])
+  if (
+    !registered.success ||
+    registered.data.root !== owner.root ||
+    !isAbsolute(owner.root) ||
+    resolve(owner.root) !== owner.root ||
+    (await realpath(owner.root)) !== owner.root
+  )
+    throw new Error('The source schema contract checkout does not match its canonical registration')
+  const env = caller.env
+  if (
+    owner.operationId !== env.FICUS_SCHEMA_CONTRACT_OPERATION_ID ||
+    owner.commit !== env.FICUS_EXPECTED_ARTIFACT_SHA ||
+    owner.digest !== env.FICUS_EXPECTED_ARTIFACT_DIGEST ||
+    owner.schemaContract !== env.FICUS_EXPECTED_ARTIFACT_CONTRACT
+  )
+    throw new Error('The source schema contract does not match the pinned operation and release')
+  if (
+    owner.target.database !== env.FICUS_SCHEMA_CONTRACT_DATABASE_NAME ||
+    String(owner.target.oid) !== env.FICUS_SCHEMA_CONTRACT_DATABASE_OID
+  )
+    throw new Error('The source schema contract does not match the verified database identity')
+  const recordPath = join(scope, 'core-schema-contract.json')
+  try {
+    await readPrivateContractFile(recordPath, caller.uid, 16_384)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw new Error('The source schema contract record is not protected', { cause: error })
+  }
+  return {
+    uid: caller.uid,
+    recordPath,
+    runtimePath: join(lock, 'runtime.dsn'),
+    stage,
+    digest: owner.digest,
+    database: { name: owner.target.database, oid: owner.target.oid },
+  }
+}
+
+/** The source receipt hashes this exact ordered set: the built pair, migrator, journal and sorted SQL. */
+export async function verifySourceContractRelease(scope: SourceWorkStreamContract) {
+  const core = join(scope.stage, 'apps/core')
+  for (const directory of ['apps', 'apps/core', 'apps/core/dist', 'apps/core/drizzle', 'apps/core/drizzle/meta']) {
+    if (!(await isProtectedDirectory(join(scope.stage, directory), scope.uid, 0o022)))
+      throw new Error('The staged source release directory is not protected')
+  }
+  const migrations = (await readdir(join(core, 'drizzle'))).filter((entry) => entry.endsWith('.sql')).sort()
+  const paths = [
+    'dist/index.js',
+    'dist/worker.js',
+    'dist/migrate.js',
+    'drizzle/meta/_journal.json',
+    ...migrations.map((entry) => `drizzle/${entry}`),
+  ]
+  const digest = createHash('sha256')
+  for (const path of paths) {
+    const file = await open(join(core, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const info = await file.stat()
+      if (!info.isFile() || info.uid !== scope.uid || (info.mode & 0o022) !== 0 || info.nlink !== 1)
+        throw new Error('The staged source release file is not protected')
+      digest
+        .update(path)
+        .update('\0')
+        .update(
+          createHash('sha256')
+            .update(await file.readFile())
+            .digest()
+        )
+        .update('\0')
+    } finally {
+      await file.close()
+    }
+  }
+  if (`sha256:${digest.digest('hex')}` !== scope.digest)
+    throw new Error('The staged source release digest does not match the protected receipt')
+}
+
+export async function readSourceContractRuntimeUrl(scope: SourceWorkStreamContract, path: string, migrator: URL) {
+  if (path !== scope.runtimePath)
+    throw new Error('Source schema contract requires the lock-local runtime credential file')
+  let raw: string
+  try {
+    raw = await readPrivateContractFile(path, scope.uid, 4096)
+  } catch {
+    throw new Error('The source runtime credential is not protected')
+  }
+  const runtime = scopedLoopbackContractDatabaseUrl(raw.trim(), 'Source')
+  if (
+    runtime.host !== migrator.host ||
+    runtime.pathname !== migrator.pathname ||
+    runtime.username === migrator.username
+  )
+    throw new Error('Source migrator and runtime credentials must use distinct logins on the same database')
+  return runtime
+}
