@@ -96,37 +96,40 @@ export async function recordManagedSourceActivation(
   const stage = join(lock, 'release')
   const path = join(lock, 'owner.json')
   const recordPath = join(scope, 'core-schema-contract.json')
-  try {
-    await stageVerifiedSourceRelease(receipt, stage)
-    const databaseUrl = await configuredDatabase(receipt.root, uid)
-    const target = await verifyDatabase({ label: receipt.label, root: receipt.root, databaseUrl })
-    const owner = {
-      schemaVersion: 1,
-      pid: process.pid,
-      root: receipt.root,
-      label: receipt.label,
-      operationId: receipt.operationId,
-      commit: receipt.commit,
-      digest: receipt.digest,
-      schemaContract: receipt.schemaContract,
-      target,
-    }
-    const temp = join(lock, '.owner-new')
-    const file = await open(temp, 'wx', 0o600)
+  const prepared = await (async () => {
     try {
-      await file.writeFile(JSON.stringify(owner) + '\n')
-      await file.sync()
-    } finally {
-      await file.close()
+      await stageVerifiedSourceRelease(receipt, stage)
+      const databaseUrl = await configuredDatabase(receipt.root, uid)
+      const target = await verifyDatabase({ label: receipt.label, root: receipt.root, databaseUrl })
+      const owner = {
+        schemaVersion: 1,
+        pid: process.pid,
+        root: receipt.root,
+        label: receipt.label,
+        operationId: receipt.operationId,
+        commit: receipt.commit,
+        digest: receipt.digest,
+        schemaContract: receipt.schemaContract,
+        target,
+      }
+      const temp = join(lock, '.owner-new')
+      const file = await open(temp, 'wx', 0o600)
+      try {
+        await file.writeFile(JSON.stringify(owner) + '\n')
+        await file.sync()
+      } finally {
+        await file.close()
+      }
+      await rename(temp, path)
+      return { owner, databaseUrl }
+    } catch (error) {
+      // No migration has been started here, so a confirmed preparation failure
+      // can release the lock this invocation created. A crashed process never
+      // takes this branch: its protected lock remains for checked recovery.
+      await rm(lock, { recursive: true })
+      throw error
     }
-    await rename(temp, path)
-  } catch (error) {
-    // No migration has been started here, so a confirmed preparation failure
-    // can release the lock this invocation created. A crashed process never
-    // takes this branch: its protected lock remains for checked recovery.
-    await rm(lock, { recursive: true })
-    throw error
-  }
+  })()
   for (const directory of [lock, scope, activationDir, cli]) await syncDirectory(directory)
-  return { stage, path, recordPath }
+  return { stage, path, recordPath, ...prepared }
 }
