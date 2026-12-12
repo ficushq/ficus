@@ -836,7 +836,12 @@ describe('WorkStream entity', () => {
 
       await ws.update({ status: 'done' })
       expect(await countWorkStreamInbox(ws.id, 'done', manager.id)).toBe(1)
-      eventEmitter.emit('workStream.done', { workStreamId: ws.id, squadId: ws.squadId, agentIds: [] })
+      eventEmitter.emit('workStream.done', {
+        workStreamId: ws.id,
+        squadId: ws.squadId,
+        agentIds: [],
+        completionId: ws.completionNotificationId,
+      })
       await new Promise((resolve) => setTimeout(resolve, 100))
       expect(await countWorkStreamInbox(ws.id, 'done', manager.id)).toBe(1)
 

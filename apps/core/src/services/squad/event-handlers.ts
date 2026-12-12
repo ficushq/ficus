@@ -1,4 +1,7 @@
-import { eventEmitter } from '../../lib/infra/event-emitter'
+import { and, eq } from 'drizzle-orm'
+import { db } from '../../db'
+import { workStreamWaits } from '../../db/schema'
+import { eventEmitter, type EventMap } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { WorkStream } from '../../entities/WorkStream'
 import {
@@ -14,6 +17,47 @@ export { resolveWorkStreamRecipient } from './work-stream-notifications'
 const log = createLogger('squad')
 
 let initialized = false
+
+export async function notifyWorkStreamDoneFromEvent({
+  workStreamId,
+  actorAgentId,
+  completionId,
+  approvalWaitId,
+}: EventMap['workStream.done']): Promise<void> {
+  // An old event must not pick up a different completion after the stream is reopened.
+  if (!completionId) return
+  try {
+    const workStream = await WorkStream.find(workStreamId)
+    if (workStream?.completionNotificationId !== completionId) return
+
+    let approvalNote: string | undefined
+    if (approvalWaitId) {
+      // The event carries the reference, not the reviewer's text. Only the notification
+      // service sends the note to its existing permission-checked audience.
+      const [approval] = await db
+        .select({ note: workStreamWaits.resolutionNote })
+        .from(workStreamWaits)
+        .where(
+          and(
+            eq(workStreamWaits.id, approvalWaitId),
+            eq(workStreamWaits.workStreamId, workStreamId),
+            eq(workStreamWaits.type, 'review'),
+            eq(workStreamWaits.resolution, 'approved'),
+            eq(workStreamWaits.completesOnApproval, true)
+          )
+        )
+        .limit(1)
+      if (!approval) {
+        log.warn(`Completion notification for work stream ${workStreamId} is missing its approval wait`)
+        return
+      }
+      approvalNote = approval.note ?? undefined
+    }
+    await notifyWorkStreamDone(workStream, { actorAgentId, approvalNote })
+  } catch (error) {
+    log.error(`Failed to replay completion notification for work stream ${workStreamId}:`, error)
+  }
+}
 
 /**
  * Initialize event handlers for squad-related events.
@@ -51,10 +95,7 @@ export function initSquadEventHandlers(): void {
       )
   })
 
-  eventEmitter.on('workStream.done', async ({ workStreamId, actorAgentId }) => {
-    const workStream = await WorkStream.find(workStreamId)
-    if (workStream) await notifyWorkStreamDone(workStream, { actorAgentId })
-  })
+  eventEmitter.on('workStream.done', notifyWorkStreamDoneFromEvent)
 
   eventEmitter.on('workStream.canceled', async ({ workStreamId, agentIds, actorAgentId }) => {
     const workStream = await WorkStream.find(workStreamId)

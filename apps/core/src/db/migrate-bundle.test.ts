@@ -92,14 +92,65 @@ describeSubprocess('migrate bundle build contract', () => {
       expect(runExitCode, `expected a non-zero exit; combined output:\n${runOutput}`).not.toBe(0)
       expect(runOutput).toContain('no explicit DATABASE_URL override was supplied')
 
-      const buildInfo = Bun.spawnSync(['bun', outfile, '--schema-contract-build-info'], {
-        cwd: outDir,
-        env: { ...env, FICUS_ROOT: join(CORE_DIR, '../..'), DATABASE_URL: 'not a database URL' },
-        stdout: 'pipe',
-        stderr: 'pipe',
+      const artifact = join(outDir, 'artifact')
+      const migrations = join(artifact, 'apps/core/drizzle')
+      mkdirSync(join(artifact, 'apps/core'), { recursive: true })
+      cpSync(join(CORE_DIR, 'drizzle'), migrations, {
+        recursive: true,
+        filter: (source) => !source.endsWith('_snapshot.json'),
       })
-      expect(buildInfo.exitCode, buildInfo.stderr.toString()).toBe(0)
-      expect(JSON.parse(buildInfo.stdout.toString())).toEqual({ schemaContract: null })
+      const inspect = (args = ['--schema-contract-build-info'], databaseUrl?: string) => {
+        const result = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', outfile, ...args], {
+          cwd: outDir,
+          env: { FICUS_ROOT: artifact, NODE_ENV: 'production', ...(databaseUrl && { DATABASE_URL: databaseUrl }) },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        })
+        return { code: result.exitCode, out: result.stdout.toString(), err: result.stderr.toString() }
+      }
+      for (const databaseUrl of [undefined, 'not a database URL']) {
+        const result = inspect(undefined, databaseUrl)
+        expect(result.code, result.err).toBe(0)
+        expect(result.err).toBe('')
+        expect(JSON.parse(result.out)).toEqual({ schemaContract: null })
+      }
+      for (const args of [
+        ['--schema-contract-build-info', '--live'],
+        ['--live', '--schema-contract-build-info'],
+      ]) {
+        const result = inspect(args)
+        expect(result.code).not.toBe(0)
+        expect(result.out).toBe('')
+        expect(result.err).toContain('Expected --schema-contract-build-info without arguments')
+      }
+
+      function expectRefusal(message: string) {
+        const result = inspect()
+        expect(result.code, result.out + result.err).not.toBe(0)
+        expect(result.out).toBe('')
+        expect(result.err).toContain(message)
+      }
+      const journalPath = join(migrations, 'meta/_journal.json')
+      const originalJournal = readFileSync(journalPath, 'utf8')
+      const journal = JSON.parse(originalJournal) as { entries: { idx: number; when: number; tag: string }[] }
+      const last = journal.entries.at(-1)!
+      for (const entries of [
+        journal.entries.slice(0, -1),
+        [...journal.entries, { ...last, idx: last.idx + 1, when: last.when + 1, tag: 'future_migration' }],
+        [...journal.entries.slice(0, -1), { ...last, when: last.when + 1 }],
+      ]) {
+        writeFileSync(journalPath, JSON.stringify({ ...journal, entries }))
+        expectRefusal('[FICUS_MIGRATION_BUILD_MISMATCH]')
+      }
+      writeFileSync(journalPath, originalJournal)
+      const lastSql = join(migrations, `${last.tag}.sql`)
+      const originalSql = readFileSync(lastSql, 'utf8')
+      writeFileSync(lastSql, `${originalSql}\n-- changed SQL under the same journal entry`)
+      expectRefusal('[FICUS_MIGRATION_BUILD_MISMATCH]')
+      writeFileSync(lastSql, 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";')
+      expectRefusal('The assignment import must share the same migration with both legacy schema removals')
+      rmSync(lastSql)
+      expectRefusal(`/${last.tag}.sql`)
 
       const desktopHome = join(realpathSync(outDir), 'desktop-home')
       const databaseDirectory = join(desktopHome, 'desktop-database')

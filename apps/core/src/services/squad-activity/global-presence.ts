@@ -15,6 +15,9 @@ import {
   workStreamDeliveryCiState,
   workStreamDeliveryLabel,
   workStreamDeliveryShortLabel,
+  sortCanonicalWorkStreams,
+  type WorkStreamPriority,
+  type WorkStreamStatus,
 } from '@ficus/shared'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
@@ -23,6 +26,8 @@ import type { Identity } from '../rbac'
 import { resolveWorkStreamViewers } from '../rbac/work-stream-viewer'
 import { EMPTY_USER_ATTENTION, loadUserAttention } from '../attention/resolver'
 import { computeDerivedStates } from '../work-streams/derived-state'
+import { computePriorityAnnotations } from '../work-streams/priority-annotations'
+import { computeAutomatedReviewGates, type AutomatedReviewGateStream } from '../work-streams/automated-review-gate'
 import { loadInactiveAssignedReviewersForOpenGates } from '../workflows/reviewers'
 import { resolveGlobalActivityAccess, resolveSquadActivityAccess } from './access'
 import type { GlobalActivitySquadAccess } from './global-activity'
@@ -35,9 +40,15 @@ import { activityRetentionFloor } from '../squad/activity-cursor'
  * types the authenticated identity may read. Callers supply no squad ids: the
  * same per-squad resolver as the global activity feed is authoritative here.
  */
-/** `steps`: each card also carries its flow's Progress list (one more read for the returned cards). */
+/**
+ * `steps`: each card also carries its flow's Progress list (one more read for the returned cards).
+ * `order: 'canonical'`: the returned cards are in the order every work stream list uses
+ * (sortCanonicalWorkStreams: what is being worked on first, waiting and queued after). Which cards are
+ * returned is decided as before; only their order changes.
+ */
 export interface ActivityPresenceOptions {
   steps?: boolean
+  order?: 'canonical'
 }
 
 export async function projectGlobalActivityPresence(
@@ -97,8 +108,10 @@ export async function projectActivityPresence(
             title: workStreams.title,
             squadId: workStreams.squadId,
             status: workStreams.status,
+            priority: workStreams.priority,
             pause: workStreams.pause,
             metadata: workStreams.metadata,
+            createdAt: workStreams.createdAt,
             updatedAt: workStreams.updatedAt,
             agentIds: workStreams.agentIds,
             assignedReviewerIds: workStreams.assignedReviewerIds,
@@ -180,6 +193,8 @@ async function buildWorkStreamCards(
     status: 'queued' | 'active' | 'done' | 'canceled'
     pause?: unknown
     metadata: unknown
+    priority: WorkStreamPriority
+    createdAt: Date
     updatedAt: Date
   }>,
   derived: Awaited<ReturnType<typeof computeDerivedStates>>,
@@ -217,7 +232,7 @@ async function buildWorkStreamCards(
   }
 
   // Order and cap first: only the returned cards pay for reading their flow step.
-  const shown = [...streams]
+  const newest = [...streams]
     .sort(
       (a, b) =>
         Number(needsYou.has(b.id)) - Number(needsYou.has(a.id)) ||
@@ -225,6 +240,7 @@ async function buildWorkStreamCards(
         b.number - a.number
     )
     .slice(0, ACTIVITY_WORK_STREAM_CARD_LIMIT)
+  const shown = options.order === 'canonical' ? await inCanonicalOrder(newest, derived) : newest
   const [steps, progress] = await Promise.all([
     loadWorkStreamSteps(shown),
     options.steps
@@ -281,6 +297,26 @@ async function buildWorkStreamCards(
       ...(progress?.has(stream.id) ? { steps: progress.get(stream.id) } : {}),
     }
   })
+}
+
+/** The cards' streams in the order the work stream lists use, from the same facts those lists sort by. */
+async function inCanonicalOrder<
+  T extends AutomatedReviewGateStream & { status: WorkStreamStatus; priority: WorkStreamPriority; createdAt: Date },
+>(streams: T[], derived: Awaited<ReturnType<typeof computeDerivedStates>>): Promise<T[]> {
+  if (streams.length < 2) return streams
+  const [priorities, automatedReviewGates] = await Promise.all([
+    computePriorityAnnotations(streams),
+    computeAutomatedReviewGates(streams, derived),
+  ])
+  const byId = new Map(streams.map((stream) => [stream.id, stream]))
+  return sortCanonicalWorkStreams(
+    streams.map((stream) => ({
+      ...stream,
+      ...(priorities.get(stream.id) ?? {}),
+      ...(derived.get(stream.id) ?? {}),
+      ...(automatedReviewGates.has(stream.id) ? { automatedReviewGate: true } : {}),
+    }))
+  ).map((sorted) => byId.get(sorted.id)!)
 }
 
 const uuidList = (ids: string[]) =>

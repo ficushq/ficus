@@ -226,6 +226,13 @@ bun db:push                         # Push schema directly (dev only, no migrati
 
 The migration runner fails closed without an explicit non-root `DATABASE_URL` or the deliberate live-migration confirmation shown above.
 
+From the root of a built Core tree, `bun --no-env-file apps/core/dist/migrate.js --schema-contract-build-info`
+reports the migration floor without loading database settings or running migrations. It checks that the migration
+journal and its SQL match the bundle, and prints one JSON object: `{"schemaContract":null}` for unmarked builds, or
+`{"schemaContract":"work-stream-assignees-v1"}` for a build with the canonical assignment contract. It exits nonzero
+for missing or mismatched files or malformed markers. Use `FICUS_ROOT` when invoking it outside the artifact root.
+This is not signature verification or permission to migrate; the caller must verify and pin the release separately.
+
 New indexes on existing hot tables must use Drizzle's `.concurrently()` option. The generated migration must contain only that single `CREATE INDEX CONCURRENTLY` statement. Both startup migration and `bun db:migrate` apply this isolated shape outside a transaction while ordinary migrations remain transactional. Interrupted builds are recovered: invalid indexes are dropped concurrently and retried, while unexpected same-name indexes fail closed.
 
 Always generate migration SQL with `bun db:generate`; never hand-edit generated SQL.

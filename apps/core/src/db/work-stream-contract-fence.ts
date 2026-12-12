@@ -1,7 +1,10 @@
 import type postgres from 'postgres'
 
-export const WORK_STREAM_SCHEMA_CONTRACT = 'work-stream-assignees-v1'
-export const WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER = 'ficus_work_stream_assignment_contract_v1'
+export {
+  WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER,
+  WORK_STREAM_SCHEMA_CONTRACT,
+  workStreamAssignmentContractMigrations,
+} from './work-stream-contract-marker'
 
 /** The updater reads these identities from the old and new release bindings, never from a confirmation flag. */
 export interface WorkStreamSchemaFence {
@@ -16,35 +19,6 @@ export interface WorkStreamSchemaFence {
 export interface WorkStreamSchemaContract extends WorkStreamSchemaFence {
   database: { name: string; oid: number }
   backend: { pid: number; login: string; nonce: string; startedAt: string }
-}
-
-const DROPPED_ASSIGNEE =
-  /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:"?public"?\s*\.\s*)?"?(work_streams|work_stream_continuations)"?\s+DROP\s+COLUMN\s+(?:IF\s+EXISTS\s+)?"?assignee_agent_id"?(?![a-z_0-9])/i
-const DROPPED_LEGACY_LEDGER =
-  /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:"?public"?\s*\.\s*)?"?work_stream_continuations"?(?![a-z_0-9])/i
-
-/** Validate the whole guarded import at both artifact build and migration time. */
-export function workStreamAssignmentContractMigrations<T>(
-  migrations: readonly T[],
-  statementsOf: (migration: T) => readonly string[]
-): Set<T> {
-  const contracts = new Set<T>()
-  for (const migration of migrations) {
-    const statements = statementsOf(migration)
-    const marked = statements.some((statement) => statement.includes(`AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`))
-    const dropsAssignee = statements.some(
-      (statement) => DROPPED_ASSIGNEE.exec(statement)?.[1]?.toLowerCase() === 'work_streams'
-    )
-    const dropsLegacyLedger = statements.some((statement) => DROPPED_LEGACY_LEDGER.test(statement))
-    if (!marked && (dropsLegacyLedger || statements.some((statement) => DROPPED_ASSIGNEE.test(statement))))
-      throw new Error('Retiring a work stream assignment store requires the guarded assignment import')
-    if (!marked) continue
-    if (!dropsAssignee || !dropsLegacyLedger)
-      throw new Error('The assignment import must share the same migration with both legacy schema removals')
-    contracts.add(migration)
-  }
-  if (contracts.size > 1) throw new Error('The work stream assignment import must run in exactly one migration')
-  return contracts
 }
 
 /**

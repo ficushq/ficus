@@ -1,7 +1,8 @@
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import {
   workStreamAssignmentContractMigrations,
   WORK_STREAM_SCHEMA_CONTRACT,
-} from '../../../apps/core/src/db/work-stream-contract-fence'
+} from '../../../apps/core/src/db/work-stream-contract-marker'
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
@@ -117,10 +118,8 @@ export async function buildManifest(opts: {
 }): Promise<CoreArtifactManifest> {
   const walked = await computeFilesMap(opts.rootDir)
   const files = Object.fromEntries(Object.entries(walked).sort(([a], [b]) => (a < b ? -1 : 1)))
-  const migrations: string[][] = []
-  for (const path of Object.keys(files).filter((path) => /^apps\/core\/drizzle\/[^/]+\.sql$/.test(path)))
-    migrations.push((await readFile(join(opts.rootDir, path), 'utf8')).split('--> statement-breakpoint'))
-  const schemaContract = workStreamAssignmentContractMigrations(migrations, (statements) => statements).size
+  const migrations = readMigrationFiles({ migrationsFolder: join(opts.rootDir, 'apps/core/drizzle') })
+  const schemaContract = workStreamAssignmentContractMigrations(migrations, ({ sql }) => sql).size
     ? WORK_STREAM_SCHEMA_CONTRACT
     : undefined
   return {

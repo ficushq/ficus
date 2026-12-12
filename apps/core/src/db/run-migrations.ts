@@ -6,10 +6,10 @@ import { runGuardedMigration } from './run-migrations-guard'
 // These controls only read and transition the host record. They never import
 // the migrator, load an automatic database URL or require a DDL override.
 const directive = process.argv[2]
-if (directive === '--schema-contract-build-info') {
+if (process.argv.slice(2).includes('--schema-contract-build-info')) {
   if (process.argv.length !== 3) throw new Error('Expected --schema-contract-build-info without arguments')
-  const { inspectMigrationBuild } = await import('./migration-build-manifest')
-  const { schemaContract } = inspectMigrationBuild(join(MONOREPO_ROOT, 'apps/core/drizzle'))
+  const { readWorkStreamContractBuildFloor } = await import('./schema-contract-build-info')
+  const schemaContract = readWorkStreamContractBuildFloor(join(MONOREPO_ROOT, 'apps/core/drizzle'))
   console.log(JSON.stringify({ schemaContract }))
   process.exit(0)
 }

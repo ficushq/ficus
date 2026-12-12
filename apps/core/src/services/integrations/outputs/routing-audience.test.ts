@@ -252,3 +252,15 @@ test('delivery-owner observations select a current binding, not the stored prima
     { agentId: 'second-reviewer', attemptId: 3 },
   ])
 })
+
+test('delivery ownership prefers the completed attempt snapshot, with a definition fallback for older runs', async () => {
+  const definition = await reviewedCoding()
+  const state = complete(complete(createWorkflowRun(definition), 'completed'), 'approved')
+  const run = { state, attemptAgents: { '1': ENGINEER, '2': REVIEWER } }
+  const review = state.definition.steps.find((step) => step.id === 'review')!
+  if (review.kind !== 'agent') throw new Error('Expected an agent review step')
+  review.participant = 'updated-reviewer'
+  expect(completionDeliveryOwner(run)?.participantId).toBe('reviewer')
+  delete state.attempts.at(-1)!.step
+  expect(completionDeliveryOwner(run)?.participantId).toBe('updated-reviewer')
+})

@@ -71,7 +71,7 @@ describe('GET /api/device/home', () => {
     // Finished rows carry the time they were computed: compare which streams they are.
     const ids = (value: unknown) => (value as { items: Array<{ id: string }> }).items.map((item) => item.id)
     expect(ids(body.finished)).toEqual(ids(await (await get(finishedPath)).json()))
-    expect(body.presence).toEqual(await (await get('/api/activity/presence?steps=1')).json())
+    expect(body.presence).toEqual(await (await get('/api/activity/presence?steps=1&order=canonical')).json())
     const titles = (body.finished as { items: Array<{ title: string }> }).items.map((item) => item.title)
     expect(titles).toContain('Finished')
     expect((body.presence as { streams: Array<{ title: string }> }).streams.map((s) => s.title)).toContain('Working')
