@@ -1,6 +1,6 @@
 import type postgres from 'postgres'
 import type { WorkStreamExecutionContext } from './schema'
-import { precontractDeliveryPass } from './precontract-delivery-pass'
+import { precontractDeliveryControlsMatch, precontractDeliveryPass } from './precontract-delivery-pass'
 import { currentWorkStreamRouting, type RoutingRun } from '../services/workflows/current-routing'
 import {
   continuationImportHeldTargets,
@@ -10,7 +10,11 @@ import {
   type OldCycle,
 } from './work-stream-continuation-import-plan'
 
-import { holdAcceptedLegacyWake, resumableLegacyExecutionStatuses } from './legacy-automatic-execution-migration'
+import {
+  holdAcceptedLegacyWake,
+  preservePersonalBatchMail,
+  resumableLegacyExecutionStatuses,
+} from './legacy-automatic-execution-migration'
 
 async function reconcileAcceptedDelivery(
   connection: postgres.ReservedSql,
@@ -42,8 +46,20 @@ async function reconcileAcceptedDelivery(
       AND e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
       AND (e.flow_context IS NULL OR e.flow_context->>'workStreamId' = ${old.workStreamId})`
   if (!delivery) return
-  if (!exact || !delivery.exclusive) {
-    await holdAcceptedLegacyWake(connection, delivery.id, delivery.messageIds)
+  if (!exact || (!adoptedScope && !delivery.exclusive)) {
+    // The opening is disputed. Do not leave a pending scoped supplement
+    // behind to enter a different execution after the opening is suppressed.
+    const supplemental = await connection<{ id: string }[]>`
+      SELECT DISTINCT m.id FROM messages m JOIN inbox i ON m.metadata->'inboxMessageIds' @> jsonb_build_array(i.id)
+      WHERE m.agent_id = ${old.assigneeAgentId} AND m.activity_execution_id = ${delivery.id}
+        AND m.role = 'human' AND m.pending AND m.metadata->>'source' = 'inbox'
+        AND i.recipient_type = 'agent' AND i.recipient_id = m.agent_id::text AND i.sender_type = 'system'
+        AND (i.metadata->>'event' = 'assigned' OR i.metadata->>'source' IN ('workflow', 'workflow-wait-resolution',
+          'work-stream-continuation', 'work-stream-stack', 'workflow-legacy-assignment', 'workflow-legacy-resume',
+          'recovery-retry', 'recovery-decision'))`
+    const held = [...new Set([...delivery.messageIds, ...supplemental.map(({ id }) => id)])]
+    for (const { id } of supplemental) await preservePersonalBatchMail(connection, delivery.id, id)
+    await holdAcceptedLegacyWake(connection, delivery.id, held)
   } else {
     await connection`UPDATE executions SET flow_context = coalesce(flow_context, ${JSON.stringify(adoptedScope ?? null)}::text::jsonb)
         || '{"scopedAutomaticWake":true}'::jsonb
@@ -87,9 +103,24 @@ async function adoptedContinuationScope(connection: postgres.ReservedSql, old: O
       AND NOT trigger.started_by_person_chat
       AND (${old.progressExecutionId}::uuid IS NULL OR (progress.agent_id = e.agent_id AND progress.ended_at <= e.started_at
         AND (progress.flow_context IS NOT NULL OR (NOT progress.started_by_person_chat AND progress.ended_at >= ${pass.since}::timestamp))))
-      AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.agent_id = e.agent_id AND other.role = 'human'
-        AND other.activity_execution_id = e.id::text AND other.id <> m.id)`
-  return accepted ? pass.scope : null
+      AND (m.content = e.message OR EXISTS (SELECT 1 FROM chat_send_receipts r
+        WHERE r.agent_id = e.agent_id AND r.execution_id = e.id AND r.message_id = m.id
+          AND r.state = 'accepted' AND r.disposition = 'turn'))
+      AND m.id = (SELECT opening.id FROM messages opening WHERE opening.agent_id = e.agent_id
+        AND opening.role = 'human' AND opening.activity_execution_id = e.id::text
+        ORDER BY opening.created_at, opening.enqueue_order, opening.id LIMIT 1)`
+  if (!accepted) return null
+  const supplements = await connection<{ id: string }[]>`
+    SELECT id FROM messages WHERE agent_id = ${pass.agentId} AND activity_execution_id = ${old.deliveryExecutionId}
+      AND role = 'human' AND id <> ${old.deliveryMessageId} AND pending`
+  return (await precontractDeliveryControlsMatch(
+    connection,
+    pass,
+    old.deliveryExecutionId,
+    supplements.map(({ id }) => id)
+  ))
+    ? pass.scope
+    : null
 }
 
 // Freeze the legacy shape: later runtime edits must not change the data

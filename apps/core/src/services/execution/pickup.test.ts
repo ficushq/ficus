@@ -648,6 +648,10 @@ describeSubprocess('attemptPickup result matrix', () => {
   test.each([
     'delivery-control',
     'delivery-continuation',
+    'supplemental-control',
+    'supplemental-continuation',
+    'stale-supplement-control',
+    'stale-supplement-continuation',
     'predecessor-continuation',
     'prior-pass-control',
     'prior-pass-continuation',
@@ -768,18 +772,57 @@ describeSubprocess('attemptPickup result matrix', () => {
           .where(eq(messages.id, opening!.id))
       }
     }
+    let supplementId: string | undefined
+    if (mode.startsWith('supplemental') || mode.startsWith('stale-supplement')) {
+      const createdAt = new Date(receiptTime.getTime() + 3000)
+      const closedAt = mode.startsWith('stale') ? prior : createdAt
+      const [wait] = await db
+        .insert(workStreamWaits)
+        .values({ workStreamId: stream.id, type: 'manual', openedAt: prior, closedAt, resolution: 'cleared' })
+        .returning()
+      const [later] = await db
+        .insert(inbox)
+        .values({
+          recipientType: 'agent',
+          recipientId: agent.id,
+          senderType: 'system',
+          content: 'Later delivery input',
+          idempotencyKey: `flow-wait:${wait!.id}:1`,
+          createdAt,
+          deliveredAt: createdAt,
+          metadata: { source: 'workflow-wait-resolution', workStreamId: stream.id, attemptId: 1, delivery: true },
+        })
+        .returning()
+      await db.update(messages).set({ createdAt: receiptTime }).where(eq(messages.id, opening!.id))
+      const [accepted] = await db
+        .insert(messages)
+        .values({
+          agentId: agent.id,
+          role: 'human',
+          pending: true,
+          content: later!.content,
+          createdAt,
+          metadata: { source: 'inbox', executionId: execution.id, inboxMessageIds: [later!.id] },
+        })
+        .returning()
+      supplementId = accepted!.id
+    }
     await applyAssignmentContract()
     await execution.reload()
     const waits = await db
       .select()
       .from(workStreamWaits)
       .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
-    if (mode.startsWith('prior') || mode === 'mixed-control') {
+    if (mode.startsWith('prior') || mode.startsWith('stale') || mode === 'mixed-control') {
       expect(execution.status).toBe('stopped')
       expect(waits).toHaveLength(1)
       expect(waits[0]?.actor).toBe('owner')
       const [retained] = await db.select().from(messages).where(eq(messages.id, opening!.id))
       expect(retained).toMatchObject({ content: opening!.content, pending: false, injectedAt: null })
+      if (supplementId) {
+        const [supplement] = await db.select().from(messages).where(eq(messages.id, supplementId))
+        expect(supplement).toMatchObject({ content: 'Later delivery input', pending: false, injectedAt: null })
+      }
       expect(await attemptPickup(execution)).toBe('not-queued')
       expect(createdSessions).toEqual([])
       return
@@ -789,7 +832,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       attemptId: 1,
       stepId: definition.entry,
       deliveryVersion: ready.version,
-      ...(mode === 'delivery-control' ? { scopedControlWake: true } : { scopedAutomaticWake: true }),
+      ...(mode.endsWith('control') ? { scopedControlWake: true } : { scopedAutomaticWake: true }),
     })
     expect(waits).toEqual([])
     if (mode.endsWith('continuation')) {
@@ -815,7 +858,9 @@ describeSubprocess('attemptPickup result matrix', () => {
       description: 'the old delivery prompt',
     })
     const pi = createdSessions[0]!.pi
-    expect(pi.promptCalls[0]?.text).toBe(opening!.content)
+    expect(pi.promptCalls[0]?.text).toBe(
+      supplementId ? `${opening!.content}\n\nLater delivery input` : opening!.content
+    )
     pi.persistUserPrompt('legacy-delivery-entry')
     pi.simulateNormalEnd('delivery response')
     await waitFor(async () => (await Execution.mustFind(execution.id)).status === 'completed', {
@@ -823,6 +868,10 @@ describeSubprocess('attemptPickup result matrix', () => {
     })
     const [saved] = await db.select().from(messages).where(eq(messages.id, opening!.id))
     expect(saved).toMatchObject({ pending: false, metadata: { sessionEntryId: 'legacy-delivery-entry' } })
+    if (supplementId) {
+      const [supplement] = await db.select().from(messages).where(eq(messages.id, supplementId))
+      expect(supplement).toMatchObject({ pending: false, metadata: { sessionEntryId: 'legacy-delivery-entry' } })
+    }
     expect(await agent.getActiveExecution()).toBeFalsy()
   })
 
