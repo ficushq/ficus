@@ -319,7 +319,7 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
         .where(eq(workStreams.id, borrowed.workStreamId))
         .for('key share')
     await acquireAgentQueueLock(tx, execution.agentId)
-    if (await cleanupWorktreeForAgent(execution.agentId, tx)) return false
+    if (await cleanupWorktreeForAgent(execution.agentId, tx, execution.flowContext)) return false
     if (!borrowed && (await pausedWorkStreamForAgent(execution.agentId, tx))) {
       workStreamPaused = true
       return false

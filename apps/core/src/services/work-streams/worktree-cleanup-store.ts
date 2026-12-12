@@ -1,3 +1,6 @@
+import { borrowedWorkflowAgentIds } from '../workflows/legacy-assignment-receipt'
+import { borrowedWorkflowActorSql } from '../workflows/membership-sql'
+import type { WorkStreamExecutionContext } from '../../db/schema'
 import {
   resolveWorktreeAttachments,
   worktreeAttachmentPaths,
@@ -5,7 +8,7 @@ import {
 } from './worktree-cleanup-attachments'
 import { posix as path } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { and, eq, inArray, isNull, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import {
   db,
@@ -202,20 +205,27 @@ export async function claimWorktreeCleanup(
       .from(workflowBindings)
       .where(inArray(workflowBindings.workStreamId, protectedIds))
     const origins = await tx
-      .select({ agentId: executions.agentId })
+      .select({ agentId: executions.agentId, context: executions.flowContext })
       .from(executions)
       .where(inArray(sql<string>`${executions.flowContext}->>'workStreamId'`, protectedIds))
+    const imports = await tx
+      .select({
+        id: workStreamFlowRuns.workStreamId,
+        state: workStreamFlowRuns.state,
+        attemptAgents: workStreamFlowRuns.attemptAgents,
+      })
+      .from(workStreamFlowRuns)
+      .where(and(inArray(workStreamFlowRuns.workStreamId, protectedIds), eq(workStreamFlowRuns.activated, true)))
+    const borrowed = new Map(imports.map((run) => [run.id, borrowedWorkflowAgentIds(run)]))
     const crew = [
       ...new Set([
-        ...protectedStreams.flatMap((entry) => [
-          ...(entry.agentIds ?? []),
-          ...(entry.assigneeAgentId ? [entry.assigneeAgentId] : []),
-        ]),
-        ...bindings.map((row) => row.agentId),
-        ...origins.map((row) => row.agentId),
+        ...protectedStreams.flatMap((entry) => (entry.agentIds ?? []).filter((id) => !borrowed.get(entry.id)?.has(id))),
+        ...bindings.map(({ agentId }) => agentId),
+        ...origins.filter(({ context }) => !context?.borrowedLegacyAssignment).map(({ agentId }) => agentId),
       ]),
-    ].sort()
-    for (const agentId of crew) await acquireAgentQueueLock(tx, agentId)
+    ]
+    for (const agentId of [...new Set([...crew, ...origins.map(({ agentId }) => agentId)])].sort())
+      await acquireAgentQueueLock(tx, agentId)
     const active = await tx
       .select({ id: executions.id })
       .from(executions)
@@ -223,7 +233,7 @@ export async function claimWorktreeCleanup(
         and(
           inArray(executions.status, [...ACTIVE_EXECUTION_STATUSES]),
           or(
-            crew.length ? inArray(executions.agentId, crew) : sql`false`,
+            crew.length ? and(isNull(executions.flowContext), inArray(executions.agentId, crew)) : undefined,
             inArray(sql<string>`${executions.flowContext}->>'workStreamId'`, protectedIds)
           )
         )
@@ -321,8 +331,22 @@ export async function assertOwnedWorktreeBindingUnchanged(
 
 /** Read under the same agent queue lock used by final cleanup claim and pickup.
  * The SELECT deliberately does not lock a stream row (avoids inverted lock order). */
-export async function cleanupWorktreeForAgent(agentId: string, tx: Store = db): Promise<string | null> {
+export async function cleanupWorktreeForAgent(
+  agentId: string,
+  tx: Store = db,
+  context?: WorkStreamExecutionContext | null
+): Promise<string | null> {
   const dependent = alias(workStreams, 'cleanup_dependent')
+  const uses = (id: SQL, crew: SQL) =>
+    context
+      ? sql`${id} = ${context.workStreamId}::uuid`
+      : sql`(
+    (${crew} @> ARRAY[${agentId}]::uuid[] AND NOT ${borrowedWorkflowActorSql(id, sql`${agentId}`)})
+    OR EXISTS (SELECT 1 FROM ${workflowBindings} WHERE ${workflowBindings.workStreamId} = ${id} AND ${workflowBindings.agentId} = ${agentId})
+    OR EXISTS (SELECT 1 FROM ${executions} WHERE ${executions.agentId} = ${agentId}
+      AND ${executions.flowContext}->>'workStreamId' = ${id}::text
+      AND ${executions.flowContext}->>'borrowedLegacyAssignment' IS DISTINCT FROM 'true')
+  )`
   const rows = await tx
     .select({ id: workStreams.id })
     .from(workStreams)
@@ -334,21 +358,12 @@ export async function cleanupWorktreeForAgent(agentId: string, tx: Store = db): 
           and(eq(worktreeCleanupJobs.status, 'error'), sql`${worktreeCleanupJobs.operationId} IS NOT NULL`)
         ),
         or(
-          eq(workStreams.assigneeAgentId, agentId),
-          sql`${workStreams.agentIds} @> ARRAY[${agentId}]::uuid[]`,
-          sql`EXISTS (SELECT 1 FROM ${workflowBindings} WHERE ${workflowBindings.workStreamId} = ${workStreams.id} AND ${workflowBindings.agentId} = ${agentId})`,
-          sql`EXISTS (SELECT 1 FROM ${executions} WHERE ${executions.agentId} = ${agentId} AND ${executions.flowContext}->>'workStreamId' = ${workStreams.id}::text)`,
-          // Same queue locks as final claim: late dependent work cannot start
-          // after we observed settlement and handed the tree to removal.
-          sql`EXISTS (SELECT 1 FROM ${workStreams} AS cleanup_dependent
-            WHERE ${dependent.squadId} = ${workStreams.squadId}
-              AND ${dependent.dependsOn} @> ARRAY[${workStreams.id}]::uuid[]
-              AND (
-                ${dependent.assigneeAgentId} = ${agentId}
-                OR ${dependent.agentIds} @> ARRAY[${agentId}]::uuid[]
-                OR EXISTS (SELECT 1 FROM ${workflowBindings} WHERE ${workflowBindings.workStreamId} = ${dependent.id} AND ${workflowBindings.agentId} = ${agentId})
-                OR EXISTS (SELECT 1 FROM ${executions} WHERE ${executions.agentId} = ${agentId} AND ${executions.flowContext}->>'workStreamId' = ${dependent.id}::text)
-              ))`
+          uses(sql`${workStreams.id}`, sql`${workStreams.agentIds}`),
+          sql`EXISTS (
+        SELECT 1 FROM ${workStreams} AS cleanup_dependent WHERE ${dependent.squadId} = ${workStreams.squadId}
+          AND ${dependent.dependsOn} @> ARRAY[${workStreams.id}]::uuid[]
+          AND ${uses(sql`${dependent.id}`, sql`${dependent.agentIds}`)}
+      )`
         )
       )
     )
