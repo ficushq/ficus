@@ -1223,7 +1223,7 @@ describe('async agent questions', () => {
       expect(await openQuestionWaits(unrelated.id)).toHaveLength(0)
     })
 
-    it('fences continuation claims when blocking opens and resets the generation when answered', async () => {
+    it('keeps a retained continuation generation and receipt when a question opens or resolves', async () => {
       const agent = await createAgent({ squadId: squad.id })
       const origin = await createStreamFor(agent.id, 'continuation-fence')
       await db
@@ -1241,17 +1241,17 @@ describe('async agent questions', () => {
         .select()
         .from(workStreamContinuations)
         .where(eq(workStreamContinuations.workStreamId, origin.id))
-      expect(cycle.generation).toBe(5)
-      expect(cycle.status).toBe('idle')
-      expect(cycle.claimToken).toBeNull()
+      expect(cycle.generation).toBe(4)
+      expect(cycle.status).toBe('pending')
+      expect(cycle.claimToken).not.toBeNull()
 
       await answerAgentQuestion(q.id, 'done', user.id)
       ;[cycle] = await db
         .select()
         .from(workStreamContinuations)
         .where(eq(workStreamContinuations.workStreamId, origin.id))
-      expect(cycle.generation).toBe(6)
-      expect(cycle.status).toBe('idle')
+      expect(cycle.generation).toBe(4)
+      expect(cycle.status).toBe('pending')
     })
 
     it('opens and clears trusted origin waits for a dormant question', async () => {
@@ -1708,7 +1708,7 @@ describe('async agent questions', () => {
       expect(dismissed?.dismissedByUserId).toBeNull()
     })
 
-    it('closes blocking waits as cleared and resets continuations in the same transaction', async () => {
+    it('closes blocking waits as cleared without granting a new continuation cycle', async () => {
       const agent = await createAgent({ squadId: squad.id })
       const origin = await createStreamFor(agent.id, 'dismiss-wait')
       await db
@@ -1727,9 +1727,9 @@ describe('async agent questions', () => {
         .select()
         .from(workStreamContinuations)
         .where(eq(workStreamContinuations.workStreamId, origin.id))
-      expect(cycle.generation).toBe(6)
-      expect(cycle.status).toBe('idle')
-      expect(cycle.claimToken).toBeNull()
+      expect(cycle.generation).toBe(4)
+      expect(cycle.status).toBe('pending')
+      expect(cycle.claimToken).not.toBeNull()
     })
 
     it('rolls back the status and wait close when dismissal fails', async () => {
@@ -1867,8 +1867,8 @@ describe('async agent questions', () => {
         .select()
         .from(workStreamContinuations)
         .where(eq(workStreamContinuations.workStreamId, origin.id))
-      expect(cycle.status).toBe('idle')
-      expect(cycle.claimToken).toBeNull()
+      expect(cycle.status).toBe('pending')
+      expect(cycle.claimToken).not.toBeNull()
 
       const msgs = await db
         .select()

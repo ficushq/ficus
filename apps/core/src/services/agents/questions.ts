@@ -19,13 +19,11 @@ import {
   inbox,
   messages,
   workStreams,
-  workStreamFlowRuns,
   workStreamWaits,
 } from '../../db/schema'
 import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { closeOpenWaits, openWait } from '../work-streams/waits'
-import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { isUuid, listTrustedWorkStreamOriginsForExecution } from '../work-streams/execution-provenance'
 import { listSquadScopeNotifyUserIds } from '../attention/resolver'
 import { getUserIdsWithPermission } from '../rbac/permissions'
@@ -49,7 +47,6 @@ type ChangedWorkStream = {
   id: string
   squadId: string
   status: 'active' | 'queued' | 'done' | 'canceled'
-  assigneeAgentId: string | null
   agentIds: string[]
 }
 
@@ -61,7 +58,6 @@ async function lockWorkStreams(tx: DbTransaction, workStreamIds: Iterable<string
       id: workStreams.id,
       squadId: workStreams.squadId,
       status: workStreams.status,
-      assigneeAgentId: workStreams.assigneeAgentId,
       agentIds: workStreams.agentIds,
     })
     .from(workStreams)
@@ -100,31 +96,6 @@ async function lockExpectedAgent(
   )
 }
 
-async function resetChangedContinuations(tx: DbTransaction, rows: ChangedWorkStream[]): Promise<void> {
-  if (rows.length === 0) return
-  const activeFlows = new Set(
-    (
-      await tx
-        .select({ id: workStreamFlowRuns.workStreamId })
-        .from(workStreamFlowRuns)
-        .where(
-          and(
-            inArray(
-              workStreamFlowRuns.workStreamId,
-              rows.map(({ id }) => id)
-            ),
-            eq(workStreamFlowRuns.activated, true)
-          )
-        )
-    ).map(({ id }) => id)
-  )
-  for (const row of rows) {
-    if (!activeFlows.has(row.id) && row.assigneeAgentId && (row.status === 'active' || row.status === 'queued')) {
-      await resetContinuationCycle(tx, row.id, row.assigneeAgentId)
-    }
-  }
-}
-
 function emitChangedWorkStreams(rows: Iterable<ChangedWorkStream>): void {
   const byId = new Map([...rows].map((row) => [row.id, row]))
   for (const row of byId.values()) {
@@ -161,10 +132,7 @@ async function listWaitableOriginStreamIds(
         inArray(workStreams.status, ['active', 'queued']),
         question.flowWorkStreamId
           ? eq(workStreams.id, question.flowWorkStreamId)
-          : or(
-              eq(workStreams.assigneeAgentId, question.agentId),
-              sql`${question.agentId} = ANY(${workStreams.agentIds})`
-            )
+          : sql`${question.agentId} = ANY(${workStreams.agentIds})`
       )
     )
   return rows.map((row) => row.id)
@@ -569,7 +537,7 @@ export async function createAgentQuestion(
           (stream.status === 'active' || stream.status === 'queued') &&
           (execution.flowContext
             ? execution.flowContext.workStreamId === stream.id
-            : stream.assigneeAgentId === origin.agentId || stream.agentIds.includes(origin.agentId))
+            : stream.agentIds.includes(origin.agentId))
       )
       const message = questionData.questions
         ?.map((question) => question.question)
@@ -598,7 +566,6 @@ export async function createAgentQuestion(
         await opts.testHooks?.afterWaitOpened?.(wait.workStreamId, openedWaitWorkStreamIds.length)
       }
       changedWorkStreams = waitable.filter((row) => openedWaitWorkStreamIds.includes(row.id))
-      await resetChangedContinuations(tx, changedWorkStreams)
     }
     return { row: created, openedWaitWorkStreamIds, changedWorkStreams }
   })
@@ -689,9 +656,7 @@ export async function setQuestionBlocking(
       const waitable = locked.filter(
         (stream) =>
           (stream.status === 'active' || stream.status === 'queued') &&
-          (row.flowWorkStreamId
-            ? row.flowWorkStreamId === stream.id
-            : stream.assigneeAgentId === row.agentId || stream.agentIds.includes(row.agentId))
+          (row.flowWorkStreamId ? row.flowWorkStreamId === stream.id : stream.agentIds.includes(row.agentId))
       )
       const captured = questionExecution?.flowContext
       if (
@@ -777,7 +742,6 @@ export async function setQuestionBlocking(
       const closedIds = new Set(closed.map((wait) => wait.workStreamId))
       changedWorkStreams = locked.filter((stream) => closedIds.has(stream.id))
     }
-    await resetChangedContinuations(tx, changedWorkStreams)
     return { row, changedWorkStreams }
   })
   if (!result) return null
@@ -1054,7 +1018,6 @@ export async function reconcileQuestionsForTerminatedAgentInTransaction(
   }
   const changedIds = new Set(waits.map((wait) => wait.workStreamId))
   const changedWorkStreams = locked.filter((stream) => changedIds.has(stream.id))
-  await resetChangedContinuations(tx, changedWorkStreams)
   return { dismissed, delivered, failed, changedWorkStreams }
 }
 
@@ -1239,7 +1202,6 @@ export async function answerAgentQuestion(
     const closedWaits = await closeOpenWaits(tx, { type: 'question', referenceId: id }, 'answered')
     const closedIds = new Set(closedWaits.map((wait) => wait.workStreamId))
     const changedWorkStreams = locked.filter((stream) => closedIds.has(stream.id))
-    await resetChangedContinuations(tx, changedWorkStreams)
     await opts.testHooks?.beforeAnswerCommit?.()
     return { updated, closedWaits, changedWorkStreams }
   })
@@ -1340,7 +1302,6 @@ export async function resolveAgentQuestionWithRelayedAnswer(
     })
     const closedIds = new Set(closedWaits.map((wait) => wait.workStreamId))
     const changedWorkStreams = locked.filter((stream) => closedIds.has(stream.id))
-    await resetChangedContinuations(tx, changedWorkStreams)
     return { updated, closedWaits, changedWorkStreams }
   })
   if (!result) return null
@@ -1419,7 +1380,6 @@ export async function dismissAgentQuestion(
     const closedWaits = await closeOpenWaits(tx, { type: 'question', referenceId: id }, 'cleared')
     const closedIds = new Set(closedWaits.map((wait) => wait.workStreamId))
     const changedWorkStreams = locked.filter((stream) => closedIds.has(stream.id))
-    await resetChangedContinuations(tx, changedWorkStreams)
     return { updated, closedWaits, changedWorkStreams }
   })
   if (!result) return null

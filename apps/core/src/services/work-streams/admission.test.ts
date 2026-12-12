@@ -5,7 +5,7 @@ import type postgres from 'postgres'
 import { WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
 import { db } from '../../db'
 import { createPostgresConnection, getConnectionString } from '../../db/connection'
-import { agentTypes, agents, executions, inbox, squads, workStreams, workStreamContinuations } from '../../db/schema'
+import { agentTypes, agents, executions, inbox, squads, workStreams, workflowContinuations } from '../../db/schema'
 import { Squad } from '../../entities/Squad'
 import { Agent } from '../../entities/Agent'
 import { WorkStream } from '../../entities/WorkStream'
@@ -303,6 +303,17 @@ describe('work-stream admission', () => {
       // Higher effective priority than the parked stream, so it wins the freed
       // slot (equal priorities would tie-break on created_at, where the parked
       // stream is older — spec: no express lane, but also no demotion penalty).
+      const [receipt] = await db
+        .insert(workflowContinuations)
+        .values({
+          workStreamId: active.id,
+          targetKey: 'attempt:1',
+          generation: 9,
+          status: 'pending',
+          clientId: 'retained-receipt',
+          transportAttemptCount: 2,
+        })
+        .returning()
       const waiting = await createStream('waiting', { priority: 'high' })
       expect(waiting.status).toBe('queued')
 
@@ -316,15 +327,12 @@ describe('work-stream admission', () => {
       expect(parked.status).toBe('queued')
       expect(reAdmitted).toBe(false)
       expect(parked.assigneeAgentId).toBe(agent.id)
-      // Continuation is invalidated when parking an active stream (same
-      // reset update() applies when a stream leaves active).
+      // Parking is an admission gate; it does not change the target's receipt or retry budget.
       const [continuation] = await db
         .select()
-        .from(workStreamContinuations)
-        .where(eq(workStreamContinuations.workStreamId, active.id))
-      expect(continuation?.status).toBe('idle')
-      expect(continuation?.nextAttemptAt).toBeNull()
-      expect(continuation?.claimedAt).toBeNull()
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, active.id))
+      expect(continuation).toEqual(receipt)
       // The crew's personal box was gracefully stopped (no terminate, no archive).
       expect(removed).toEqual([`agent_${agent.id}`])
       expect((await Agent.find(agent.id))?.terminatedAt ?? null).toBeNull()
@@ -525,17 +533,16 @@ describe('work-stream admission', () => {
       const nextAttemptAt = new Date(Date.now() + 60_000)
       const claimedAt = new Date(Date.now() - 60_000)
       await db
-        .update(workStreamContinuations)
-        .set({ status: 'pending', nextAttemptAt, claimedAt })
-        .where(eq(workStreamContinuations.workStreamId, active.id))
+        .insert(workflowContinuations)
+        .values({ workStreamId: active.id, targetKey: 'attempt:1', status: 'pending', nextAttemptAt, claimedAt })
       const before = await db
         .select({
-          status: workStreamContinuations.status,
-          nextAttemptAt: workStreamContinuations.nextAttemptAt,
-          claimedAt: workStreamContinuations.claimedAt,
+          status: workflowContinuations.status,
+          nextAttemptAt: workflowContinuations.nextAttemptAt,
+          claimedAt: workflowContinuations.claimedAt,
         })
-        .from(workStreamContinuations)
-        .where(eq(workStreamContinuations.workStreamId, active.id))
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, active.id))
       const removed: string[] = []
       let releaseInsert!: () => void
       let inserted!: () => void
@@ -591,12 +598,12 @@ describe('work-stream admission', () => {
       }
       const after = await db
         .select({
-          status: workStreamContinuations.status,
-          nextAttemptAt: workStreamContinuations.nextAttemptAt,
-          claimedAt: workStreamContinuations.claimedAt,
+          status: workflowContinuations.status,
+          nextAttemptAt: workflowContinuations.nextAttemptAt,
+          claimedAt: workflowContinuations.claimedAt,
         })
-        .from(workStreamContinuations)
-        .where(eq(workStreamContinuations.workStreamId, active.id))
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, active.id))
       expect({
         busy: error instanceof WorkStreamBusyError,
         status: (await WorkStream.mustFind(active.id)).status,
@@ -662,17 +669,16 @@ describe('work-stream admission', () => {
       const nextAttemptAt = new Date(Date.now() + 60_000)
       const claimedAt = new Date(Date.now() - 60_000)
       await db
-        .update(workStreamContinuations)
-        .set({ status: 'pending', nextAttemptAt, claimedAt })
-        .where(eq(workStreamContinuations.workStreamId, active.id))
+        .insert(workflowContinuations)
+        .values({ workStreamId: active.id, targetKey: 'attempt:1', status: 'pending', nextAttemptAt, claimedAt })
       const before = await db
         .select({
-          status: workStreamContinuations.status,
-          nextAttemptAt: workStreamContinuations.nextAttemptAt,
-          claimedAt: workStreamContinuations.claimedAt,
+          status: workflowContinuations.status,
+          nextAttemptAt: workflowContinuations.nextAttemptAt,
+          claimedAt: workflowContinuations.claimedAt,
         })
-        .from(workStreamContinuations)
-        .where(eq(workStreamContinuations.workStreamId, active.id))
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, active.id))
       const removeSandbox = spyOn(getSandboxManager(), 'removeSandbox').mockResolvedValue()
       try {
         let error: unknown
@@ -683,12 +689,12 @@ describe('work-stream admission', () => {
         }
         const after = await db
           .select({
-            status: workStreamContinuations.status,
-            nextAttemptAt: workStreamContinuations.nextAttemptAt,
-            claimedAt: workStreamContinuations.claimedAt,
+            status: workflowContinuations.status,
+            nextAttemptAt: workflowContinuations.nextAttemptAt,
+            claimedAt: workflowContinuations.claimedAt,
           })
-          .from(workStreamContinuations)
-          .where(eq(workStreamContinuations.workStreamId, active.id))
+          .from(workflowContinuations)
+          .where(eq(workflowContinuations.workStreamId, active.id))
         expect({
           busy: error instanceof WorkStreamBusyError,
           status: (await WorkStream.mustFind(active.id)).status,

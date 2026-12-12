@@ -21,7 +21,6 @@ import { collectWorkStreamAgentIds } from './agent-ids'
 import { admissionOrder, streamsWantingCapacity } from './arrivals'
 import { restsOnPullRequest } from './pull-request-rest'
 import { LIVE_EXECUTION_STATUSES } from './capacity'
-import { invalidateContinuationCycle } from './continuation-state'
 import type { DbHandle } from './waits'
 import {
   loadReadyDependencyIds,
@@ -382,7 +381,6 @@ export async function parkWorkStream(id: string, options: ParkWorkStreamOptions 
       .where(and(eq(workStreams.id, id), inArray(workStreams.status, WORK_STREAM_ADMITTED_STATUSES)))
       .returning()
     if (!updated) throw new WorkStreamNotParkableError(row.status)
-    if (!(await borrowedActorsForWorkStream(tx, id)).size) await invalidateContinuationCycle(tx, id)
     return { parkedRow: updated, preemptedExecution: liveExecution }
   })
 
@@ -731,7 +729,6 @@ export async function runSquadAdmissionMaintenance(
         .returning()
       if (updated) {
         parkedRows.push(updated)
-        await invalidateContinuationCycle(tx, id)
       }
     }
 
