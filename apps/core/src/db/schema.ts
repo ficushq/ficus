@@ -435,6 +435,8 @@ export interface WorkStreamExecutionContext {
   deliveryVersion?: number
   /** Captured from an exact system wake receipt, never from ordinary chat or integration mail. */
   scopedAutomaticWake?: true
+  /** The accepted bounded recovery receipt, rechecked at pickup even on the same attempt. */
+  recoveryWakeInboxId?: string
   /** The recipient is loaned to one exact assignment, not owned by this workflow. */
   borrowedLegacyAssignment?: true
 }

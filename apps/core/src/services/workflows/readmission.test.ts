@@ -151,6 +151,7 @@ for (const inline of [false, true])
       workStreamId: id,
       stepId: inline ? 'review' : 'build',
       attemptId: inline ? 2 : 1,
+      scopedAutomaticWake: true,
     })
     await Promise.all([promoteEligibleQueuedStreams(squadId), ensureFlowDispatch(id), ensureFlowDispatch(id)])
     expect(await executionRows(agentId)).toHaveLength(2)

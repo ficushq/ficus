@@ -2308,11 +2308,13 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
           active = (await tx.select().from(executions).where(eq(executions.id, settlement.restored)))[0] ?? null
       }
 
-      if (
-        active &&
-        (scoped || active.flowContext?.borrowedLegacyAssignment) &&
-        !sameScopedInboxTurn(active.flowContext, scoped)
-      ) {
+      // A supplemental notice for a turn already opened on the same attempt
+      // does not change what opened it. In particular do not relabel an existing
+      // provider or person turn as automatic. A recovery receipt is a separate
+      // identity in sameScopedInboxTurn, even on the same attempt.
+      const acceptsScopedInbox = (turn: Pick<typeof executions.$inferSelect, 'flowContext'>) =>
+        sameScopedInboxTurn(turn.flowContext, scoped)
+      if (active && (scoped || active.flowContext?.borrowedLegacyAssignment) && !acceptsScopedInbox(active)) {
         if (scoped?.borrowedLegacyAssignment) throw new BorrowedInboxAgentBusyError(this.id, active.id, active.status)
         throw new AgentAlreadyActiveError(this.id, active.id, active.status)
       }
@@ -2379,11 +2381,19 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       const [setAside] = personChat
         ? []
         : await tx
-            .select({ id: executions.id, status: executions.status, imageIds: executions.imageIds })
+            .select({
+              id: executions.id,
+              status: executions.status,
+              imageIds: executions.imageIds,
+              flowContext: executions.flowContext,
+            })
             .from(executions)
             .where(and(eq(executions.agentId, this.id), eq(executions.status, 'set-aside')))
             .orderBy(asc(executions.startedAt), asc(executions.id))
             .limit(1)
+
+      if (setAside && scoped && !acceptsScopedInbox(setAside))
+        throw new AgentAlreadyActiveError(this.id, setAside.id, setAside.status)
 
       if ((!active || heldSetAside) && !setAside) {
         const execution = await this.queueExecutionInTransaction(

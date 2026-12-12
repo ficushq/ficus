@@ -1071,7 +1071,8 @@ async function persistRecoveryContinuation(tx: Tx, record: RecoveryRecord, after
 export async function recoveryContinuationIsCurrent(
   dbx: DbHandle,
   messageId: string,
-  agentId: string
+  agentId: string,
+  { authorityOnly = false }: { authorityOnly?: boolean } = {}
 ): Promise<boolean> {
   const [message] = await dbx.select().from(inbox).where(eq(inbox.id, messageId))
   const id = message?.metadata?.recoveryId
@@ -1079,6 +1080,7 @@ export async function recoveryContinuationIsCurrent(
   const version = automatic ? message?.metadata?.retryVersion : message?.metadata?.decisionVersion
   if (
     message?.senderType !== 'system' ||
+    message.recipientType !== 'agent' ||
     message.recipientId !== agentId ||
     typeof id !== 'string' ||
     !z.uuid().safeParse(id).success ||
@@ -1101,6 +1103,14 @@ export async function recoveryContinuationIsCurrent(
       .limit(1)
     if (!latest || latest.action !== 'continue' || latest.version + 1 !== version) return false
   }
+  if (!(await recoveryAttemptIsCurrent(dbx, record))) return false
+  if (authorityOnly) {
+    // Pickup separately checks pause, waits and actionability under the stream
+    // lock. A replaced permission should settle rather than remain parked.
+    if (!record.workStreamId) return message.metadata?.deliveryVersion === undefined
+    const routing = await currentRoutingFor(record.workStreamId, dbx)
+    return message.metadata?.deliveryVersion === routing?.delivery?.version
+  }
   const [agent] = await dbx.select().from(agents).where(eq(agents.id, agentId))
   if (!agent || ['waiting-input', 'terminated'].includes(agent.status)) return false
   if (record.state.requestValidation && agent.parentAgentId) {
@@ -1111,7 +1121,6 @@ export async function recoveryContinuationIsCurrent(
   if (record.workStreamId) {
     const [stream] = await dbx.select().from(workStreams).where(eq(workStreams.id, record.workStreamId))
     if (!stream || stream.status !== 'active' || stream.pause) return false
-    if (!(await recoveryAttemptIsCurrent(dbx, record))) return false
     if (record.flowAttemptId != null) {
       const routing = await currentRoutingFor(stream.id, dbx)
       if (routing?.delivery && message.metadata?.deliveryVersion !== routing.delivery.version) return false

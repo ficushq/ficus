@@ -30,6 +30,7 @@ import { ACTIVE_EXECUTION_STATUSES } from './status'
 import { currentRoutingFor } from '../workflows/current-routing-store'
 import { workStreamTargetForExecution } from '../workflows/current-routing'
 import { sameScopedInboxTurn } from '../work-streams/wait-scope'
+import { listActiveSlotWaits } from '../slots/active-waits'
 
 const log = createLogger('pickup')
 
@@ -204,7 +205,18 @@ async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
     execution.agentId,
     captured
   )
-  const kind = !target ? 'obsolete' : target.state === 'actionable' ? 'ready' : 'held'
+  if (!target) return { kind: 'obsolete' } as const
+  if (captured.recoveryWakeInboxId) {
+    const { recoveryContinuationIsCurrent } = await import('../recovery/store')
+    if (
+      !(await recoveryContinuationIsCurrent(tx, captured.recoveryWakeInboxId, execution.agentId, {
+        authorityOnly: true,
+      }))
+    )
+      return { kind: 'obsolete' } as const
+  }
+  const kind =
+    target.state === 'actionable' && !(await listActiveSlotWaits(tx, [execution.agentId])).length ? 'ready' : 'held'
   return { kind, context: captured } as const
 }
 
@@ -508,9 +520,10 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
                   eq(messages.role, 'human'),
                   sql`${messages.metadata}->>'executionId' = ${row.id}`,
                   sql`EXISTS (SELECT 1 FROM inbox i WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(i.id)
-              AND i.recipient_type = 'agent' AND i.recipient_id = ${row.agentId}
+              AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = ${row.agentId}
               AND i.metadata->>'workStreamId' = ${row.flowContext?.workStreamId ?? null}
-              AND (i.metadata->>'source' IN ('work-stream-continuation','work-stream-stack','workflow-legacy-assignment','workflow-legacy-resume')
+              AND (i.metadata->>'source' IN ('work-stream-continuation','work-stream-stack','workflow-legacy-assignment','workflow-legacy-resume','workflow')
+                OR i.id = ${row.flowContext?.recoveryWakeInboxId ?? null}::uuid
                 OR i.metadata->>'event' = 'assigned'))`
                 )
               )

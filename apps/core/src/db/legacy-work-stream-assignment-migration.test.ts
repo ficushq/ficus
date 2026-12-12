@@ -323,6 +323,7 @@ test('keeps two legacy obligations on one existing agent without merging or repl
       attemptId: 1,
       stepId: 'execute',
       borrowedLegacyAssignment: true,
+      recoveryWakeInboxId: retryMail!.id,
     })
     expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeInstanceOf(Date)
     // A crash after acceptance but before the inbox timestamp must settle the
@@ -351,9 +352,14 @@ test('keeps two legacy obligations on one existing agent without merging or repl
   }
 })
 
-test.each([true, false])(
-  'an already accepted queued legacy turn is bound exactly or held without replay (unique: %s)',
-  async (unique) => {
+test.each([
+  [true, 'queued'],
+  [false, 'queued'],
+  [true, 'set-aside'],
+  [false, 'set-aside'],
+] as const)(
+  'an accepted legacy turn is bound exactly or held without replay (unique: %s, status: %s)',
+  async (unique, status) => {
     const typeId = `accepted-legacy-${crypto.randomUUID()}`
     const [squad] = await db.insert(squads).values({ name: typeId, purpose: 'Fixture' }).returning()
     await db
@@ -370,7 +376,7 @@ test.each([true, false])(
         .insert(workStreams)
         .values({
           squadId: squad!.id,
-          title: 'Already queued',
+          title: 'Already accepted',
           assigneeAgentId: worker!.id,
           status: 'active',
           createdAt: cutoff,
@@ -413,7 +419,7 @@ test.each([true, false])(
         inboxMessageId: receipt!.id,
         wantsCapacity: false,
       })
-      const [execution] = await db.insert(executions).values({ agentId: worker!.id, status: 'queued' }).returning()
+      const [execution] = await db.insert(executions).values({ agentId: worker!.id, status }).returning()
       const [origin] = await db
         .insert(messages)
         .values({
@@ -430,7 +436,7 @@ test.each([true, false])(
       const [current] = await db.select().from(executions).where(eq(executions.id, execution!.id))
       if (unique) {
         expect(current).toMatchObject({
-          status: 'queued',
+          status,
           flowContext: {
             workStreamId: stream!.id,
             attemptId: 1,
@@ -439,7 +445,7 @@ test.each([true, false])(
           },
         })
         await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, stream!.id))
-        expect(await executionHeldByParkedStream(execution!.id, worker!.id)).toBe(true)
+        if (status === 'queued') expect(await executionHeldByParkedStream(execution!.id, worker!.id)).toBe(true)
       } else {
         expect(current).toMatchObject({ status: 'stopped', flowContext: null })
         const [held] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, stream!.id))
