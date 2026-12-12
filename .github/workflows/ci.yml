@@ -468,6 +468,14 @@ jobs:
         run: bun test ./setup-shell-ci-gate.test.ts
         working-directory: .github
 
+      - name: Validate Kubernetes Core deployment
+        run: bun test ./k8s-core-deploy.test.ts ./k8s-core-deployment.test.ts
+        working-directory: .github
+
+      - name: Validate the Core Compose configuration
+        run: bun test ./core-compose.test.ts
+        working-directory: .github
+
       - name: Validate rootless containment CI guard
         run: bun test ./rootless-box-containment.test.ts
         working-directory: .github

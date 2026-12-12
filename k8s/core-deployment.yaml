@@ -11,6 +11,7 @@
 #   - ServiceAccount: ficus-core
 #   - ConfigMap: ficus-core-config
 #   - Secret: ficus-core-secrets
+#   - PersistentVolumeClaim: ficus-core-data (ReadWriteMany)
 #
 # Image placeholder: IMAGE_PLACEHOLDER (replaced at deploy time)
 
@@ -80,16 +81,20 @@ spec:
               cpu: "1000m"
           readinessProbe:
             httpGet:
-              path: /health
-              port: 3000
+              path: /ready
+              port: http
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /health
-              port: 3000
+              port: http
             initialDelaySeconds: 15
             periodSeconds: 20
+      volumes:
+        - name: core-data
+          persistentVolumeClaim:
+            claimName: ficus-core-data
 
 ---
 # =============================================================================
@@ -149,15 +154,21 @@ spec:
               memory: "4Gi"
               cpu: "4000m"
           readinessProbe:
-            exec:
-              command: ["bun", "-e", "fetch('http://localhost:3002/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
+            httpGet:
+              path: /ready
+              port: worker
             initialDelaySeconds: 10
             periodSeconds: 15
           livenessProbe:
-            exec:
-              command: ["bun", "-e", "fetch('http://localhost:3002/health').then(r=>r.ok?process.exit(0):process.exit(1)).catch(()=>process.exit(1))"]
+            httpGet:
+              path: /health
+              port: worker
             initialDelaySeconds: 20
             periodSeconds: 30
+      volumes:
+        - name: core-data
+          persistentVolumeClaim:
+            claimName: ficus-core-data
 
 ---
 # =============================================================================

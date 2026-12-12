@@ -197,9 +197,12 @@ you passed the flag (or env mirror) that owns it. One exception is baked in —
 so setup always replaces it. Secrets are generated once and
 never regenerated — re-running setup on a working install cannot lock you out.
 
-The steps, in order: preflight → config files → `.env` → PostgreSQL → migrate
-(`FICUS_MIGRATE_LIVE=1`) → build core, CLI and web → sandbox image or k3d cluster
-→ start worker first and API last under the selected supervisor and wait for the API → handoff. The registry entry is written
+The steps, in order: preflight → config files → `.env` → PostgreSQL → build
+Core, CLI and web → sandbox image or k3d cluster → run the built Core migrator
+against the selected database (`FICUS_MIGRATE_LIVE=1`) → start worker first and
+API last under the selected supervisor and wait for the API → handoff. Setup
+uses the candidate's own migration bundle and does not migrate if the build or
+sandbox preparation fails. The registry entry is written
 **before** the start step — so `ficus server logs` can reach the instance even if
 the health wait fails — and refreshed after it. Each step
 checks before acting: an existing `ficus-sandbox:latest` image or `ficus-dev` k3d
@@ -305,6 +308,12 @@ failed, or an update after a `git pull` made by hand, still rebuilds what is
 owed (the web app, the CLI, Core) even though its own pull changed nothing. The
 status message says when a run planned from an earlier commit than its own pull.
 A build made by hand does not move the record, so the next update may repeat it.
+
+After a forward-only [database migration](database.md) commits, an older Core
+may fail until the new API and worker start. If an update leaves the API down,
+use `ficus server update` on the installed checkout to finish with the same or
+a compatible newer Core. Do not check out an older release against the migrated
+database.
 
 Native persistence behavior:
 
@@ -790,20 +799,21 @@ differently, or debug a step that failed:
    repeatedly (ParadeDB restarts once during first init), and create the
    database if it is not named `ficus`. A labelled instance uses
    `postgres-ficus-<label>`, the volume `ficus-<label>_postgres-data` and its own
-   host port. Managed PostgreSQL works too — point `DATABASE_URL` at it and skip
-   the container. pgvector, which memory search needs, is created by the
-   migrations; nothing to install by hand.
-5. **Migrate.** `FICUS_MIGRATE_LIVE=1 bun run db:migrate`. The flag is the
-   explicit confirmation required to migrate the database configured by the
-   repository-root `.env`; for a scratch database pass its `DATABASE_URL`
-   inline instead.
-6. **Build.** `bun run build:core && bun run build:cli && bun run build:web`.
-7. **Sandbox runtime.** `docker-socket` / `docker-sysbox`:
+   host port. For an external PostgreSQL server, point `DATABASE_URL` at it and
+   skip the container. The server must provide pgvector: its `vector` extension
+   must already be enabled in the Core database or installable by the Core
+   migration role. The managed ParadeDB image already provides it.
+5. **Build.** `bun run build:core && bun run build:cli && bun run build:web`.
+6. **Sandbox runtime.** `docker-socket` / `docker-sysbox`:
    `bun run sandbox:build:docker`. k3d: `bun run k3d:setup` (creates the
    `ficus-dev` cluster, the `ficus-sandboxes-dev` namespace and the PVC, and imports
    the image). `host`: nothing. `k8s` and `vm` are not local installs — see
    [docs/wiki/k8s/deployment.md](k8s/deployment.md) and
    [docs/wiki/machines/runtime.md](machines/runtime.md).
+7. **Migrate.** From the checkout root, run
+   `FICUS_MIGRATE_LIVE=1 bun run apps/core/dist/migrate.js`. The flag confirms
+   migration of the database configured by the root `.env`; for a scratch
+   database pass its `DATABASE_URL` inline instead.
 8. **Start.** Use the recorded supervisor. PM2 starts its ecosystem and saves it; launchd uses `launchctl bootstrap gui/$UID` and systemd-user uses `systemctl --user enable --now`, always worker first and API last.
 9. **Verify.** `curl http://localhost:3000/health`, then open the app.
 
