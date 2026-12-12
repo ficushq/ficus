@@ -26,7 +26,7 @@ export async function backfillWorkStreamAssignmentContract(connection: postgres.
   await backfillWorkStreamCompatibilityAttribution(connection)
   await backfillLegacyWorkStreamAssignments(connection)
   await backfillWorkflowContinuationLedger(connection)
-  await backfillAcceptedWorkflowWakes(connection)
   await backfillWorkStreamRecovery(connection)
+  await backfillAcceptedWorkflowWakes(connection)
   await backfillLegacyWorkStreamSchedules(connection)
 }

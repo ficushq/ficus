@@ -9,6 +9,36 @@ import {
 } from '../services/workflows/current-routing'
 import { recoverySummary, type RecoveryState } from '../services/recovery/policy'
 
+import {
+  holdAcceptedLegacyWake,
+  preservePersonalBatchMail,
+  resumableLegacyExecutionStatuses,
+} from './legacy-automatic-execution-migration'
+
+async function holdAcceptedRecoveryReceipts(connection: postgres.ReservedSql, record: RecoveryOrigin & { id: string }) {
+  // The failed execution is not necessarily the accepted retry turn. Bind the
+  // recorded system receipt to the human inbox batch and its exact execution.
+  const accepted = await connection<{ id: string; messageIds: string[] }[]>`
+    SELECT e.id, array_agg(DISTINCT m.id) AS "messageIds"
+    FROM inbox i JOIN messages m ON m.metadata->'inboxMessageIds' @> jsonb_build_array(i.id)
+    JOIN executions e ON e.id::text = m.activity_execution_id AND e.agent_id = m.agent_id
+    WHERE i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = ${record.agentId}
+      AND i.metadata->>'recoveryId' = ${record.id} AND i.metadata->>'workStreamId' = ${record.workStreamId}
+      AND ((i.metadata->>'source' IN ('recovery-retry', 'workflow-wait-resolution')
+        AND i.metadata->>'retryVersion' ~ '^[0-9]+$'
+        AND i.idempotency_key = 'recovery-startup:' || ${record.id} || ':' || (i.metadata->>'retryVersion'))
+        OR (i.metadata->>'source' IN ('recovery-decision', 'workflow-wait-resolution')
+          AND i.metadata->>'decisionVersion' ~ '^[0-9]+$'
+          AND i.idempotency_key = 'recovery-continued:' || ${record.id} || ':' || (i.metadata->>'decisionVersion')))
+      AND e.agent_id = ${record.agentId} AND m.role = 'human' AND m.metadata->>'source' = 'inbox'
+      AND e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
+    GROUP BY e.id`
+  for (const turn of accepted) {
+    for (const id of turn.messageIds) await preservePersonalBatchMail(connection, turn.id, id)
+    await holdAcceptedLegacyWake(connection, turn.id, turn.messageIds, { preservePersonTurn: false })
+  }
+}
+
 interface RecoveryOrigin {
   workStreamId: string
   agentId: string
@@ -96,6 +126,7 @@ export async function backfillWorkStreamRecovery(connection: postgres.ReservedSq
       )
       const update = planWorkStreamRecoveryImport(record, routing, record.execution)
       if (!update) {
+        if (record.state.legacyImportUnbound) await holdAcceptedRecoveryReceipts(connection, record)
         const target = importedRecoveryTargetKey(record, routing, record.execution)
         if (target && target !== record.state.importedContinuationTargetKey) {
           const [cycle] = await connection`SELECT status FROM workflow_continuations
@@ -106,6 +137,7 @@ export async function backfillWorkStreamRecovery(connection: postgres.ReservedSq
         }
         continue
       }
+      await holdAcceptedRecoveryReceipts(connection, record)
       const state = JSON.stringify(update.state)
       const structured = JSON.stringify({
         request: { schemaVersion: 1, kind: 'continue', recoveryId: record.id, expectedRecoveryVersion: update.version },
