@@ -298,7 +298,10 @@ The ordinary Core migration imports legacy assignment and continuation state
 before removing the old work stream assignee column and continuation ledger.
 The import and removal are one PostgreSQL transaction. API and worker startup
 use the existing migration lock and the normal database credentials. No
-separate enrollment, role changes, or special deployment procedure is needed.
+separate enrollment, role changes, or special deployment procedure is needed. On
+concurrent startup, Core polls the session lock in short autocommit statements.
+A waiting startup does not hold a virtual transaction open while another
+process builds a concurrent index.
 
 Once the migration commits, older Core builds can fail when they query the
 removed fields or table. Do not use an earlier binary to recover that database.

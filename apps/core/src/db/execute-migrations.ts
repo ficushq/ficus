@@ -1,6 +1,7 @@
 import { join } from 'path'
 import { createPostgresConnection, getDirectConnectionString, withDedicatedConnectionSlot } from './connection'
 import { migrateDatabase } from './migrator'
+import { withMigrationLock } from './migration-lock'
 import { assertMigrationsMatchBuild } from './migration-build-manifest'
 import { validateDatabaseConnection } from './validate-connection'
 import { MONOREPO_ROOT } from '../lib/paths'
@@ -19,22 +20,7 @@ await withDedicatedConnectionSlot(async () => {
   try {
     const connection = await client.reserve()
     try {
-      await connection`SELECT pg_advisory_lock(42)`
-      let migrationError: unknown
-      let unlockError: unknown
-      try {
-        await migrateDatabase(connection, { migrationsFolder })
-      } catch (error) {
-        migrationError = error
-        throw error
-      } finally {
-        try {
-          await connection`SELECT pg_advisory_unlock(42)`
-        } catch (error) {
-          if (!migrationError) unlockError = error
-        }
-      }
-      if (unlockError) throw unlockError
+      await withMigrationLock(connection, () => migrateDatabase(connection, { migrationsFolder }))
     } finally {
       connection.release()
     }
