@@ -304,6 +304,14 @@ ownership and keeps its reservation open through the controller's reopen
 acknowledgement. Names in the acknowledgement are checked against PostgreSQL;
 receiving an acknowledgement alone does not permit DDL.
 
+A launch controller can inspect the packaged migration floor with
+`bun apps/core/dist/migrate.js --schema-contract-build-info`. The command checks
+that the bundle matches the migration journal and reports either
+`{"schemaContract":"work-stream-assignees-v1"}` or `{"schemaContract":null}`.
+It does not load database settings or connect. This is not artifact
+verification: the controller must independently verify and pin the release
+before trusting the result or retiring any login.
+
 A provider session pooler can carry the reservation only if it preserves the
 same backend identity and the controller proves that old and proxy lookup
 backends have drained from the target. A setting named `DATABASE_DIRECT_URL` is

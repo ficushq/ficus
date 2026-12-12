@@ -1,7 +1,9 @@
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { builtMigrationJournal } from './built-migration-journal' with { type: 'macro' }
 import { migrationListFingerprint, readMigrationJournal, type MigrationJournalEntry } from './migration-journal'
+import { WORK_STREAM_SCHEMA_CONTRACT, workStreamAssignmentContractMigrations } from './work-stream-contract-fence'
 
 export type { MigrationJournalEntry } from './migration-journal'
 
@@ -72,6 +74,13 @@ export function assertMigrationsMatchBuild(migrationsFolder: string, context: Mi
         ficusRoot: 'ficusRoot' in context ? context.ficusRoot : process.env.FICUS_ROOT,
       })
   )
+}
+
+/** Classify the packaged SQL only after ruling out a stale migrator bundle. No database access. */
+export function readWorkStreamContractBuildFloor(migrationsFolder: string): typeof WORK_STREAM_SCHEMA_CONTRACT | null {
+  assertMigrationsMatchBuild(migrationsFolder)
+  const migrations = readMigrationFiles({ migrationsFolder })
+  return workStreamAssignmentContractMigrations(migrations, ({ sql }) => sql).size ? WORK_STREAM_SCHEMA_CONTRACT : null
 }
 
 export const CORE_BUNDLES = ['apps/core/dist/index.js', 'apps/core/dist/worker.js', 'apps/core/dist/migrate.js']

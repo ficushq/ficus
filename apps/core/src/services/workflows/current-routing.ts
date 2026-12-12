@@ -1,6 +1,6 @@
 import type { WorkStreamExecutionContext } from '../../db/schema'
 import { canonicalCompletionMode, type WorkflowRun, type WorkStreamRouting } from '@ficus/shared'
-import { completionDeliveryOwner, type RoutingAttemptFact } from '../integrations/outputs/routing-audience'
+import { completionDeliveryOwner, type RoutingAttemptFact } from './delivery-owner'
 
 interface RoutingStream {
   id: string

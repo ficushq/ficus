@@ -81,6 +81,15 @@ describeSubprocess('migrate bundle build contract', () => {
       expect(runExitCode, `expected a non-zero exit; combined output:\n${runOutput}`).not.toBe(0)
       expect(runOutput).toContain('no explicit DATABASE_URL override was supplied')
 
+      const buildInfo = Bun.spawnSync(['bun', outfile, '--schema-contract-build-info'], {
+        cwd: outDir,
+        env: { ...env, FICUS_ROOT: join(CORE_DIR, '../..'), DATABASE_URL: 'not a database URL' },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+      expect(buildInfo.exitCode, buildInfo.stderr.toString()).toBe(0)
+      expect(JSON.parse(buildInfo.stdout.toString())).toEqual({ schemaContract: null })
+
       const ack = Bun.spawnSync(['bun', outfile, '--schema-contract-ack'], {
         cwd: outDir,
         env,
@@ -147,7 +156,7 @@ describeSubprocess('migrate bundle build contract', () => {
       writeFileSync(journalPath, JSON.stringify({ ...journal, entries: [...journal.entries, future] }))
 
       await admin.unsafe(`CREATE DATABASE "${databaseName}"`)
-      const runBundle = async (ficusRoot: string) => {
+      const runBundle = async (ficusRoot: string, args: string[] = []) => {
         const env: Record<string, string> = {}
         for (const [key, value] of Object.entries(process.env)) {
           if (value === undefined || /^(DATABASE_URL|FICUS_MIGRATE_LIVE|FICUS_ROOT|FICUS_TEST_MODE)$/.test(key))
@@ -155,7 +164,7 @@ describeSubprocess('migrate bundle build contract', () => {
           env[key] = value
         }
         Object.assign(env, { DATABASE_URL: databaseUrl.toString(), FICUS_ROOT: ficusRoot, NODE_ENV: 'production' })
-        const run = Bun.spawn(['bun', outfile], { cwd: ficusRoot, env, stdout: 'pipe', stderr: 'pipe' })
+        const run = Bun.spawn(['bun', outfile, ...args], { cwd: ficusRoot, env, stdout: 'pipe', stderr: 'pipe' })
         const [exitCode, stdout, stderr] = await Promise.all([
           run.exited,
           new Response(run.stdout).text(),
@@ -164,6 +173,9 @@ describeSubprocess('migrate bundle build contract', () => {
         return { exitCode, output: stdout + stderr }
       }
 
+      const buildInfoRefused = await runBundle(newer, ['--schema-contract-build-info'])
+      expect(buildInfoRefused.exitCode, buildInfoRefused.output).not.toBe(0)
+      expect(buildInfoRefused.output).toContain('[FICUS_MIGRATION_BUILD_MISMATCH]')
       const refused = await runBundle(newer)
       expect(refused.exitCode, refused.output).not.toBe(0)
       // Bun.main is the realpath (/private/var on macOS), so match the bundle by name.
