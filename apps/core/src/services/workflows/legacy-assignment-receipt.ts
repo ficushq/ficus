@@ -20,10 +20,15 @@ export interface LegacyAssignmentInboxFact {
   metadata: Record<string, unknown> | null
 }
 
+function isScopedRecoveryWake(row: LegacyAssignmentInboxFact): boolean {
+  return row.metadata?.source === 'workflow-wait-resolution' && typeof row.metadata.recoveryId === 'string'
+}
+
 export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): string | null {
   const meta = row.metadata
   const possible =
     meta?.event === 'assigned' ||
+    isScopedRecoveryWake(row) ||
     ['workflow-legacy-assignment', 'workflow-legacy-resume', 'work-stream-continuation'].includes(String(meta?.source))
   return possible && meta?.workStreamId && z.uuid().safeParse(meta.workStreamId).success
     ? String(meta.workStreamId)
@@ -45,8 +50,9 @@ export async function legacyAssignmentInboxScope(
     .from(workStreamFlowRuns)
     .where(eq(workStreamFlowRuns.workStreamId, workStreamId))
   if (!run?.activated) return { kind: 'ordinary' }
+  const recovery = isScopedRecoveryWake(row)
   const scopedWake =
-    row.metadata?.source === 'work-stream-continuation' || row.metadata?.source === 'workflow-legacy-resume'
+    recovery || row.metadata?.source === 'work-stream-continuation' || row.metadata?.source === 'workflow-legacy-resume'
   const marker = run.state.attempts.find((attempt) =>
     scopedWake
       ? attempt.legacyAssignment && attempt.id === row.metadata.attemptId
@@ -56,12 +62,17 @@ export async function legacyAssignmentInboxScope(
     // Once converted, unmapped old assignment mail is diagnostic evidence,
     // not an instruction to wake the borrowed actor or a successor.
     return run.state.attempts.some((attempt) => attempt.legacyAssignment) &&
-      row.metadata?.source !== 'work-stream-continuation'
+      row.metadata?.source !== 'work-stream-continuation' &&
+      !recovery
       ? { kind: 'held' }
       : { kind: 'ordinary' }
   }
   if (row.senderType !== 'system' || row.recipientType !== 'agent' || row.recipientId !== agentId)
     return { kind: 'held' }
+  if (recovery) {
+    const { recoveryContinuationIsCurrent } = await import('../recovery/store')
+    if (!(await recoveryContinuationIsCurrent(store, row.id, agentId))) return { kind: 'held' }
+  }
   const routing = await currentRoutingFor(workStreamId, store)
   const deliveryVersion = row.metadata?.deliveryVersion
   const target = runnableWorkStreamTargets(routing).find(

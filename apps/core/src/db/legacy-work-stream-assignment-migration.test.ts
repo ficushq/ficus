@@ -218,6 +218,56 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     expect(cancelled.stopResults).toMatchObject([{ agentId: worker!.id, stopped: false }])
     expect((await agent.getActiveExecution())?.id).toBe(onSecond!.id)
 
+    const [retry] = await db
+      .insert(recoveryEpisodes)
+      .values({
+        agentId: worker!.id,
+        executionId: active!.id,
+        workStreamId: first!.id,
+        flowAttemptId: 1,
+        operationKey: 'borrowed-startup-fixture',
+        version: 2,
+        state: initialRecoveryState('retain the first task'),
+      })
+      .returning()
+    const [retryMail] = await db
+      .insert(inbox)
+      .values({
+        senderType: 'system',
+        recipientId: worker!.id,
+        recipientType: 'agent',
+        subject: 'Startup retry',
+        content: 'Continue the first task.',
+        metadata: {
+          source: 'workflow-wait-resolution',
+          recoveryId: retry!.id,
+          retryVersion: retry!.version,
+          workStreamId: first!.id,
+          attemptId: 1,
+        },
+        idempotencyKey: `recovery-startup:${retry!.id}:${retry!.version}`,
+      })
+      .returning()
+    await deliverInboxMessagesToAgent(worker!.id)
+    expect((await agent.getActiveExecution())?.id).toBe(onSecond!.id)
+    expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeNull()
+    await onSecond!.stop()
+    await deliverInboxMessagesToAgent(worker!.id)
+    expect((await agent.getActiveExecution())?.flowContext).toEqual({
+      workStreamId: first!.id,
+      attemptId: 1,
+      stepId: 'execute',
+      borrowedLegacyAssignment: true,
+    })
+    expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeInstanceOf(Date)
+    // A crash after acceptance but before the inbox timestamp must settle the
+    // exact receipt, not open another turn or spend another retry.
+    const acceptedRetry = await agent.getActiveExecution()
+    await db.update(inbox).set({ deliveredAt: null }).where(eq(inbox.id, retryMail!.id))
+    await deliverInboxMessagesToAgent(worker!.id)
+    expect((await agent.getActiveExecution())?.id).toBe(acceptedRetry!.id)
+    expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeInstanceOf(Date)
+
     expect((await db.select().from(workStreams).where(eq(workStreams.id, second!.id)))[0]).toMatchObject({
       ownerAgentId: owner!.id,
       agentIds: [worker!.id],
