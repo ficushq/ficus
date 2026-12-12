@@ -4,7 +4,14 @@ import {
   workStreamNeedsHumanAttention,
   type WorkStreamPresentationFacts,
 } from './status-presentation'
-import type { WorkStream, WorkStreamDerivedState, WorkStreamStatus, WorkStreamWaitType } from './types'
+import type {
+  WorkStream,
+  WorkStreamDeliveryRouting,
+  WorkStreamDerivedState,
+  WorkStreamRouting,
+  WorkStreamStatus,
+  WorkStreamWaitType,
+} from './types'
 import { workStreamWaitsOnViewer, type WorkStreamViewer } from './work-stream-time'
 
 /** Explicit reduced vocabulary used by WidgetKit and ActivityKit. */
@@ -59,6 +66,11 @@ export interface LiveActivityState {
 export const LIVE_ACTIVITY_TOP_LIMIT = 3
 export const WIDGET_TOP_LIMIT = 8
 
+/** Same workflow state as WorkStream.routing, with unreadable widget agent IDs replaced by null. */
+export interface WidgetWorkStreamRouting extends Omit<WorkStreamRouting, 'delivery'> {
+  delivery: (Omit<WorkStreamDeliveryRouting, 'agentId'> & { agentId: string | null }) | null
+}
+
 /** Safe server-owned row consumed by the native widget. */
 export interface WidgetWorkStreamSummary {
   /** Authoritative projection, including legacy omitted-wait compatibility. Older servers omit it. */
@@ -75,7 +87,14 @@ export interface WidgetWorkStreamSummary {
   /** Detailed row presentation only; never exposes monitor details. */
   hasActiveMonitor?: boolean
   derivedState?: WorkStreamDerivedState
+  /** Compatibility only. Never use it to identify a routed actor. */
   assigneeAgentId?: string
+  /** Absent on older servers. Null means no activated workflow; an empty object projection is authoritative. */
+  routing?: WidgetWorkStreamRouting | null
+  /** Display names for readable agents referenced by this row's routing, keyed by agent ID. */
+  agentLabels?: Record<string, string>
+  /** Coarse types of the referenced open holds, keyed by wait ID. Never includes messages or targets. */
+  waitTypesById?: Record<string, WorkStreamWaitType>
   /** An explicit empty array is authoritative and must survive serialization. */
   openWaitTypes: WorkStreamWaitType[]
   updatedAt: string

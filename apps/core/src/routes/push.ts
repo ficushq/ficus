@@ -84,7 +84,7 @@ pushRouter.get('/work-interest', async (c) => {
   const userId = getPushUserId(c)
   if (!userId) return c.json({ error: 'User identity required' }, 401)
   c.set('authzChecked', true)
-  return c.json(await loadWorkInterestSnapshot(userId))
+  return c.json(await loadWorkInterestSnapshot(userId, { includeWidgetRouting: true }))
 })
 
 // GET /api/push/vapid-public-key

@@ -1,14 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { eq } from 'drizzle-orm'
+import {
+  advanceWorkflowRun,
+  createBlankWorkflow,
+  createWorkflowRun,
+  resolveWorkflow,
+  type WorkInterestSnapshot,
+  type WorkflowRun,
+} from '@ficus/shared'
+import { eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { db } from '../db'
-import { liveActivityTokens, squads, workStreams, workStreamWaits } from '../db/schema'
+import { agents, liveActivityTokens, squads, workStreamFlowRuns, workStreams, workStreamWaits } from '../db/schema'
 import { identityMiddleware } from '../middleware/identity'
 import { assignRole, createTestRole, authHeaders, cleanupTestRbac, createTestUser, type TestUser } from '../test-utils'
 import { subscribeToSquad } from '../services/squad/subscriptions'
 import { subscribeToWorkStream } from '../services/work-streams/subscriptions'
 import { listWorkStreamNotifyUserIds } from '../services/attention/resolver'
 import { registerLiveActivityFanout } from '../services/push/live-activity'
+import { loadWorkInterestSnapshot } from '../services/push/work-interest'
 import { pushRouter } from './push'
 
 const prefix = `la-route-${crypto.randomUUID().slice(0, 8)}`
@@ -49,6 +58,189 @@ describe('GET /api/push/work-interest', () => {
       top: [],
       liveActivity: { activeCount: 0, needsYouCount: 0, top: [] },
     })
+  })
+
+  test('projects authoritative routing and only readable labels into widget rows', async () => {
+    const [squad, foreignSquad] = await db
+      .insert(squads)
+      .values([
+        { name: `${prefix}-routing`, purpose: 'Widget routing' },
+        { name: `${prefix}-foreign`, purpose: 'Other squad' },
+      ])
+      .returning()
+    const [worker, verifier, foreign, privateAgent] = await db
+      .insert(agents)
+      .values([
+        {
+          squadId: squad.id,
+          agentTypeId: 'engineer',
+          metadata: { name: 'Example Worker', purpose: 'Not a widget label' },
+        },
+        { squadId: squad.id, agentTypeId: 'engineer', metadata: { name: 'Example Verifier' } },
+        { squadId: foreignSquad.id, agentTypeId: 'engineer', metadata: { name: 'Hidden foreign agent' } },
+        { agentTypeId: 'manager', ownerUserId: other.id, metadata: { name: 'Hidden private agent' } },
+      ])
+      .returning()
+    try {
+      const [parallel, delivery, empty, noFlow, forbidden] = await db
+        .insert(workStreams)
+        .values([
+          { squadId: squad.id, title: 'Parallel workflow', status: 'active' },
+          { squadId: squad.id, title: 'Delivery workflow', status: 'active' },
+          { squadId: squad.id, title: 'Empty workflow', status: 'active' },
+          { squadId: squad.id, title: 'No activated workflow', status: 'queued' },
+          { squadId: foreignSquad.id, title: 'Hidden foreign work', status: 'active' },
+        ])
+        .returning()
+      const readable = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read', 'agents:read'] })
+      const workOnly = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read'] })
+      await assignRole({ userId: user.id, roleId: readable.id, scope: 'squad', squadId: squad.id })
+      await assignRole({ userId: other.id, roleId: workOnly.id, scope: 'squad', squadId: squad.id })
+
+      const attach = async (workStreamId: string, state: WorkflowRun, attemptAgents: Record<string, string> = {}) => {
+        await db.insert(workStreamFlowRuns).values({
+          workStreamId,
+          activated: true,
+          version: state.version,
+          state,
+          attemptAgents,
+          source: resolveWorkflow({ kind: 'inline', definition: state.definition }),
+          createRequestId: crypto.randomUUID(),
+          createRequestHash: 'fixture',
+          createdBy: 'test',
+        })
+      }
+      const completeEntry = (state: WorkflowRun) =>
+        advanceWorkflowRun(state, {
+          expectedVersion: state.version,
+          action: 'complete',
+          attemptId: 1,
+          outcome: 'completed',
+          evidence: 'Fixture evidence',
+        })
+      const definition = createBlankWorkflow()
+      const step = definition.steps[0]!
+      const branchIds = ['implement', 'verify', 'foreign-branch', 'private-branch']
+      const parallelState = completeEntry(
+        createWorkflowRun({
+          ...definition,
+          steps: [
+            { ...step, outcomes: { completed: { parallel: branchIds } } },
+            ...branchIds.map((id) => ({ ...step, id })),
+          ],
+        })
+      )
+      await attach(parallel.id, parallelState, {
+        '2': worker.id,
+        '3': verifier.id,
+        '4': foreign.id,
+        '5': privateAgent.id,
+      })
+      const [hold, closed] = await db
+        .insert(workStreamWaits)
+        .values([
+          {
+            workStreamId: parallel.id,
+            flowAttemptId: 4,
+            type: 'dependency',
+            referenceId: forbidden.id,
+            message: 'Hidden wait reason',
+          },
+          {
+            workStreamId: parallel.id,
+            flowAttemptId: 3,
+            type: 'manual',
+            closedAt: new Date(),
+            message: 'Hidden closed reason',
+          },
+        ])
+        .returning()
+      const completed = completeEntry(createWorkflowRun(definition))
+      await attach(delivery.id, completed, { '1': verifier.id })
+      await attach(empty.id, completed)
+
+      const get = async (as: TestUser): Promise<WorkInterestSnapshot> => {
+        const response = await app.request('/api/push/work-interest', { headers: authHeaders(as.token) })
+        expect(response.status).toBe(200)
+        return response.json()
+      }
+      const visible = await get(user)
+      const limited = await get(other)
+      const row = (snapshot: WorkInterestSnapshot, id: string) => snapshot.top.find((work) => work.id === id)!
+      const base = await loadWorkInterestSnapshot(user.id)
+      expect(base.top.every((work) => !Object.hasOwn(work, 'routing'))).toBe(true)
+      expect(visible.top.map(({ id }) => id)).toEqual(base.top.map(({ id }) => id))
+      expect(visible.totalCount).toBe(4)
+      expect(visible.bucketCounts).toEqual(base.bucketCounts)
+      expect(visible.liveActivity).toEqual(base.liveActivity)
+      expect(limited.liveActivity).toEqual(visible.liveActivity)
+      for (const field of ['routing', 'agentLabels', 'waitTypesById']) {
+        for (const item of visible.liveActivity.top) expect(item).not.toHaveProperty(field)
+      }
+      const actors = [
+        { attemptId: 2, stepId: 'implement', actor: 'agent', agentId: worker.id, state: 'actionable', waitIds: [] },
+        { attemptId: 3, stepId: 'verify', actor: 'agent', agentId: verifier.id, state: 'actionable', waitIds: [] },
+        { attemptId: 4, stepId: 'foreign-branch', actor: 'agent', agentId: null, state: 'waiting', waitIds: [hold.id] },
+        { attemptId: 5, stepId: 'private-branch', actor: 'agent', agentId: null, state: 'actionable', waitIds: [] },
+      ]
+      const parallelRouting = { version: parallelState.version, attempts: actors, waitIds: [], delivery: null }
+      expect(row(visible, parallel.id)).toMatchObject({
+        assigneeAgentId: worker.id,
+        agentLabels: { [worker.id]: 'Example Worker', [verifier.id]: 'Example Verifier' },
+        waitTypesById: { [hold.id]: 'dependency' },
+      })
+      expect(row(visible, parallel.id).routing).toEqual(parallelRouting)
+      expect(row(limited, parallel.id)).toMatchObject({
+        assigneeAgentId: worker.id,
+        waitTypesById: { [hold.id]: 'dependency' },
+      })
+      expect(row(limited, parallel.id)).not.toHaveProperty('agentLabels')
+      expect(row(limited, parallel.id).routing).toEqual({
+        ...parallelRouting,
+        attempts: actors.map((actor) => ({ ...actor, agentId: null })),
+      })
+      const deliveryRouting = {
+        attemptId: 1,
+        stepId: 'execute',
+        agentId: verifier.id,
+        version: completed.version,
+        state: 'actionable',
+        waitIds: [],
+      }
+      expect(row(visible, delivery.id).routing).toEqual({
+        version: completed.version,
+        waitIds: [],
+        attempts: [],
+        delivery: deliveryRouting,
+      })
+      expect(row(limited, delivery.id).routing?.delivery).toEqual({ ...deliveryRouting, agentId: null })
+      expect(row(visible, empty.id).routing).toEqual({
+        version: completed.version,
+        waitIds: [],
+        attempts: [],
+        delivery: null,
+      })
+      expect(row(visible, noFlow.id).routing).toBeNull()
+      for (const snapshot of [visible, limited]) {
+        const wire = JSON.stringify(snapshot)
+        for (const forbiddenValue of [
+          forbidden.id,
+          forbidden.title,
+          foreign.id,
+          privateAgent.id,
+          closed.id,
+          'Hidden ',
+          'Fixture evidence',
+          'Not a widget label',
+        ]) {
+          expect(wire).not.toContain(forbiddenValue)
+        }
+      }
+    } finally {
+      await db.delete(workStreams).where(inArray(workStreams.squadId, [squad.id, foreignSquad.id]))
+      await db.delete(agents).where(inArray(agents.id, [worker.id, verifier.id, foreign.id, privateAgent.id]))
+      await db.delete(squads).where(inArray(squads.id, [squad.id, foreignSquad.id]))
+    }
   })
 })
 

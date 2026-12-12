@@ -1,6 +1,7 @@
 import { UserNotificationPreferences } from '../../entities/UserNotificationPreferences'
-import { and, eq, inArray, isNull } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import {
+  agentTypeLabel,
   buildWorkInterestSnapshot,
   type WorkInterestSnapshot,
   type WorkStream,
@@ -11,7 +12,7 @@ import {
   workStreamNeedsHumanAttention,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { users, workStreams } from '../../db/schema'
+import { agents, users, workStreams } from '../../db/schema'
 import { getAccessibleSquadIds, hasPermission } from '../rbac/permissions'
 import { resolveWorkStreamViewer } from '../rbac/work-stream-viewer'
 import { loadUserAttention, type UserAttention } from '../attention/resolver'
@@ -35,6 +36,7 @@ export interface WorkInterestCandidate {
 interface DerivedFacts {
   /** Read-only compatibility link for existing Live Activity clients. */
   assigneeAgentId?: string | null
+  routing?: WorkStream['routing']
   hasActiveSlotWait?: boolean
   hasActiveMonitor?: boolean
   delivery?: WorkStream['delivery']
@@ -77,8 +79,62 @@ async function filterAuthorizedSquads(
   return authorized
 }
 
+type LoadWidgetAgentLabels = (
+  userId: string,
+  actorIdsBySquad: ReadonlyMap<string, Set<string>>
+) => Promise<Map<string, { squadId: string; label: string }>>
+
+/** Enrich only the ranked, authorized widget rows. Never pass routing to the Live Activity builder. */
+async function addWidgetRouting(
+  snapshot: WorkInterestSnapshot,
+  derived: ReadonlyMap<string, DerivedFacts>,
+  userId: string,
+  loadLabels: LoadWidgetAgentLabels
+) {
+  const actorIdsBySquad = new Map<string, Set<string>>()
+  for (const row of snapshot.top) {
+    const routing = derived.get(row.id)?.routing
+    if (!routing) continue
+    const ids = actorIdsBySquad.get(row.squadId) ?? new Set<string>()
+    for (const { agentId } of routing.attempts) if (agentId) ids.add(agentId)
+    if (routing.delivery) ids.add(routing.delivery.agentId)
+    if (ids.size) actorIdsBySquad.set(row.squadId, ids)
+  }
+  const labels = await loadLabels(userId, actorIdsBySquad)
+  for (const row of snapshot.top) {
+    const facts = derived.get(row.id)
+    if (!facts?.routing) {
+      row.routing = null
+      continue
+    }
+    const { routing } = facts
+    const agentLabels = new Map<string, string>()
+    const visibleAgentId = (id: string | null) => {
+      if (!id) return null
+      const identity = labels.get(id)
+      if (!identity || identity.squadId !== row.squadId) return null
+      agentLabels.set(id, identity.label)
+      return id
+    }
+    row.routing = {
+      version: routing.version,
+      waitIds: routing.waitIds,
+      attempts: routing.attempts.map((attempt) => ({ ...attempt, agentId: visibleAgentId(attempt.agentId) })),
+      delivery: routing.delivery && { ...routing.delivery, agentId: visibleAgentId(routing.delivery.agentId) },
+    }
+    if (agentLabels.size) row.agentLabels = Object.fromEntries(agentLabels)
+    const waitIds = new Set([
+      ...routing.waitIds,
+      ...routing.attempts.flatMap((attempt) => attempt.waitIds),
+      ...(routing.delivery?.waitIds ?? []),
+    ])
+    const waitTypes = facts.openWaits.filter(({ id }) => waitIds.has(id)).map(({ id, type }) => [id, type] as const)
+    if (waitTypes.length) row.waitTypesById = Object.fromEntries(waitTypes)
+  }
+}
+
 export function createWorkInterestLoader(deps: WorkInterestLoaderDeps) {
-  return async (userId: string): Promise<WorkInterestSnapshot> => {
+  return async (userId: string, loadLabels?: LoadWidgetAgentLabels): Promise<WorkInterestSnapshot> => {
     if (!(await deps.isActiveUser(userId))) return buildWorkInterestSnapshot([], { now: deps.now() })
 
     // Show (including the default without a saved row) is passive visibility. Notify adds
@@ -96,7 +152,10 @@ export function createWorkInterestLoader(deps: WorkInterestLoaderDeps) {
     )
     const authorized = interested.filter((stream) => authorizedSquads.has(stream.squadId))
     const derived = await deps.derive(authorized)
-    const streams = authorized.map((stream) => ({ ...stream, assigneeAgentId: null, ...derived.get(stream.id) }))
+    const streams = authorized.map((stream) => {
+      const { routing: _routing, ...facts } = derived.get(stream.id) ?? {}
+      return { ...stream, assigneeAgentId: null, ...facts }
+    })
     // "N waiting on you" is this user's count, by the same rule and mutes as Activity's: a stream
     // counts only when the user can act on it, and never while they muted its decisions. Only
     // squads holding such a stream resolve the user's permissions (cached: just read above).
@@ -114,10 +173,12 @@ export function createWorkInterestLoader(deps: WorkInterestLoaderDeps) {
         viewerSquadIds.map(async (squadId) => [squadId, await deps.loadViewer(userId, squadId)] as const)
       )
     )
-    return buildWorkInterestSnapshot(streams, {
+    const snapshot = buildWorkInterestSnapshot(streams, {
       now: deps.now(),
       viewerFor: (stream) => (decisionsShown(stream) ? viewers.get(stream.squadId) : undefined),
     })
+    if (loadLabels) await addWidgetRouting(snapshot, derived, userId, loadLabels)
+    return snapshot
   }
 }
 
@@ -175,6 +236,7 @@ const loadSnapshot = createWorkInterestLoader({
         {
           ...facts,
           assigneeAgentId: actors.get(id)?.assigneeAgentId ?? null,
+          routing: actors.get(id)?.routing ?? null,
           inactiveAssignedReviewerIds: inactiveReviewers.get(id),
         },
       ])
@@ -183,9 +245,43 @@ const loadSnapshot = createWorkInterestLoader({
   now: () => new Date(),
 })
 
-/** Live Activity content is lock-screen data, even when seeded by the signed-in app. */
-export async function loadWorkInterestSnapshot(userId: string): Promise<WorkInterestSnapshot> {
-  const [snapshot, preferences] = await Promise.all([loadSnapshot(userId), UserNotificationPreferences.get(userId)])
+const loadWidgetAgentLabels: LoadWidgetAgentLabels = async (userId, actorIdsBySquad) => {
+  const readable = await filterAuthorizedSquads([...actorIdsBySquad.keys()], (squadId) =>
+    hasPermission({ type: 'user', userId }, 'agents:read', squadId)
+  )
+  if (!readable.size) return new Map()
+
+  const actorIds = [...new Set([...readable].flatMap((squadId) => [...(actorIdsBySquad.get(squadId) ?? [])]))]
+  const rows = await db
+    .select({
+      id: agents.id,
+      squadId: agents.squadId,
+      agentTypeId: agents.agentTypeId,
+      name: sql<
+        string | null
+      >`case when jsonb_typeof(${agents.metadata}->'name') = 'string' then ${agents.metadata}->>'name' end`,
+    })
+    .from(agents)
+    .where(and(inArray(agents.id, actorIds), inArray(agents.squadId, [...readable]), isNull(agents.ownerUserId)))
+  const labels = new Map<string, { squadId: string; label: string }>()
+  for (const { id, squadId, agentTypeId, name } of rows) {
+    if (squadId && actorIdsBySquad.get(squadId)?.has(id)) {
+      labels.set(id, { squadId, label: name?.trim() || agentTypeLabel(agentTypeId) })
+    }
+  }
+  return labels
+}
+
+/** Only the signed-in widget fetch requests routing. APNs fanout and relay outbox do not load labels. */
+export async function loadWorkInterestSnapshot(
+  userId: string,
+  { includeWidgetRouting = false }: { includeWidgetRouting?: boolean } = {}
+): Promise<WorkInterestSnapshot> {
+  const [snapshot, preferences] = await Promise.all([
+    loadSnapshot(userId, includeWidgetRouting ? loadWidgetAgentLabels : undefined),
+    UserNotificationPreferences.get(userId),
+  ])
+  // Live Activity content is lock-screen data, even when seeded by the signed-in app.
   if (!preferences.showPreviews)
     snapshot.liveActivity = {
       ...snapshot.liveActivity,
