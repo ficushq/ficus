@@ -29,7 +29,7 @@ export async function recordCompletionReadyCompatibilityActor(
 
 export async function recordTerminalCompatibilityActor(tx: DbTx, stream: typeof workStreams.$inferSelect) {
   if (stream.status !== 'done' && stream.status !== 'canceled') return
-  const completion = stream.metadata?.completion as { completedAt?: unknown } | undefined
+  const completion = (stream.metadata as { completion?: { completedAt?: unknown } } | null)?.completion
   const passKey = typeof completion?.completedAt === 'string' ? completion.completedAt : stream.updatedAt.toISOString()
   let agentId: string | null = null
   if (stream.status === 'done') {

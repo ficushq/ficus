@@ -102,12 +102,17 @@ describe('worker slot reconciliation ordering', () => {
 })
 
 describe('worker continuation watchdog startup ordering', () => {
-  it('source-pins execution-start wait resolution before the first queued-execution pickup', () => {
+  it('starts the exact-target sweep only through the managed post-migration subsystem', () => {
     const source = readFileSync(join(import.meta.dir, 'worker.ts'), 'utf8')
-    const register = source.indexOf('registerWorkStreamContinuationEventHandlers()')
-    const pickup = source.indexOf('  await pickupQueuedExecutions()')
-    expect(register).toBeGreaterThan(0)
-    expect(pickup).toBeGreaterThan(register)
+    const runtime = readFileSync(join(import.meta.dir, 'services/work-streams/continuation-runtime.ts'), 'utf8')
+    expect(source).toContain(
+      "subsystem('work-stream-continuation', startWorkStreamContinuationRuntime, stopWorkStreamContinuationRuntime)"
+    )
+    expect(source).not.toContain('registerWorkStreamContinuationEventHandlers')
+    expect(source.lastIndexOf('await startSubsystems(subsystems, log)')).toBeGreaterThan(
+      source.indexOf('await waitForDbAndMigrate()')
+    )
+    expect(runtime).toContain('reconcileWorkflowTargetContinuationsOnce()')
   })
 })
 

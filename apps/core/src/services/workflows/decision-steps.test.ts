@@ -266,7 +266,7 @@ describe('decision steps', () => {
     })
     expect(wait!.message).toContain('Decide whether the change can ship.')
     expect(wait!.message).toContain('no decision provider is configured')
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBeNull()
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBeNull()
     await expect(db.transaction((tx) => guardFlowWaitResolution(tx, id, wait!.id))).rejects.toThrow(
       'Use the workflow decision'
     )

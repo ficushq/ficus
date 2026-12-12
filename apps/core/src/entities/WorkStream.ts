@@ -221,7 +221,6 @@ export interface NonTerminalOrderCandidate {
   squadId: string
   status: WorkStreamStatus
   priority: WorkStreamPriority
-  assigneeAgentId: string | null
   agentIds: string[] | null
   dependsOn: string[]
   metadata: unknown

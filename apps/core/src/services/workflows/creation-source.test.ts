@@ -112,7 +112,7 @@ describe('inherited creation defaults', () => {
     const second = await WorkStream.create({ squadId: squad.id, title: 'Queued' })
     expect(first.status).toBe('active')
     expect(second.status).toBe('queued')
-    expect(second.assigneeAgentId).toBeNull()
+    expect((await second.toWireJson()).assigneeAgentId).toBeNull()
     expect((await getFlow(second.id))!.state.definition.name).toBe('Preset default')
     expect(await squad.getAgents()).toHaveLength(1)
   })
@@ -148,7 +148,7 @@ describe('inherited creation defaults', () => {
     const second = streams.find((row) => row.id !== first!.id)!
     expect((await getFlow(first!.id))!.state.definition.name).toBe('Preset default')
     expect((await getFlow(second.id))!.state.definition.name).toBe('Approval default')
-    expect(second.assigneeAgentId).toBeNull()
+    expect((await second.toWireJson()).assigneeAgentId).toBeNull()
     expect(await Schedule.hasUnresolvedWorkStreams(schedule.id)).toBe(true)
     await second.reload()
     expect(second.metadata.scheduleRecovery).toBeUndefined()

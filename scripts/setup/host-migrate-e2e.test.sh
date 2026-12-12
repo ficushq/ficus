@@ -406,8 +406,12 @@ PYEOF
 # A release tree: the root package.json, and a migrate.js the candidate
 # migration runs (a no-op here).
 make_tree() { # DIR
-  mkdir -p "$1/apps/core/dist" "$1/apps/core/drizzle"
+  mkdir -p "$1/apps/core/dist" "$1/apps/core/drizzle/meta"
   printf 'SELECT 1;\n' >"$1/apps/core/drizzle/ordinary.sql"
+  # This synthetic release has a complete, unmarked migration floor. The
+  # rollback cases must not be mistaken for an incomplete staged release.
+  printf '{"version":"7","dialect":"postgresql","entries":[{"idx":0,"version":"7","when":1,"tag":"ordinary","breakpoints":true}]}\n' \
+    >"$1/apps/core/drizzle/meta/_journal.json"
   printf '{"name":"ficus","private":true,"workspaces":[]}\n' >"$1/package.json"
   printf '// the candidate migration (test fixture: nothing to migrate)\n' >"$1/apps/core/dist/migrate.js"
 }

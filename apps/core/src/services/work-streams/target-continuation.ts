@@ -59,7 +59,7 @@ const cycleWhere = ({ workStreamId, targetKey }: CycleIdentity) =>
 
 /** Lock order matches execution acceptance: maintenance, stream, then the shared agent queue fence. */
 async function lockCandidate(tx: DbTx, target: Candidate) {
-  if ((await maintenanceStore.readLocked(tx)).effective) return
+  if (await maintenanceStore.isPausedLocked(tx)) return
   const [locked] = await tx.select().from(workStreams).where(eq(workStreams.id, target.workStreamId)).for('update')
   if (!locked || locked.status !== 'active' || locked.pause) return
   const [hold] = await tx

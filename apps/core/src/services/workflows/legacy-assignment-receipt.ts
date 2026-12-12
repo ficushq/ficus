@@ -88,7 +88,7 @@ export async function legacyAssignmentInboxScope(
     row.metadata?.source === 'workflow-legacy-resume'
   const marker = run.state.attempts.find((attempt) =>
     scopedWake
-      ? attempt.legacyAssignment && attempt.id === row.metadata.attemptId
+      ? attempt.legacyAssignment && attempt.id === row.metadata?.attemptId
       : attempt.legacyAssignment?.disposition === 'pending' && attempt.legacyAssignment.inboxId === row.id
   )
   if (!marker) {

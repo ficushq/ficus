@@ -3,7 +3,7 @@ import {
   workStreamContinuations,
 } from '../../test-utils/legacy-work-stream-schema'
 import { beforeAll as prepareLegacyFixture } from 'bun:test'
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { advanceWorkflowRun, createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { and, eq, sql } from 'drizzle-orm'
 import {
@@ -23,6 +23,8 @@ import { Execution } from '../../entities/Execution'
 import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
 import { closeOpenWaits, openWait } from './waits'
 import { createPostgresConnection, getDirectConnectionString } from '../../db/connection'
+
+import { maintenanceStore } from '../maintenance/store'
 
 let squadId: string
 let streamId: string
@@ -129,6 +131,26 @@ const nudges = () =>
         sql`${inbox.metadata}->>'kind' IN ('normal', 'transport')`
       )
     )
+
+test('a maintenance hold seen under lock does not reserve or spend a continuation', async () => {
+  const readLocked = maintenanceStore.readLocked.bind(maintenanceStore)
+  const hold = spyOn(maintenanceStore, 'readLocked').mockImplementation(async (tx) => {
+    const snapshot = await readLocked(tx)
+    return { ...snapshot, state: { ...snapshot.state, effective: true } }
+  })
+  try {
+    await sweep()
+    expect(hold).toHaveBeenCalled()
+    expect(await nudges()).toEqual([])
+    expect(
+      await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, streamId))
+    ).toEqual([])
+  } finally {
+    hold.mockRestore()
+  }
+  await sweep()
+  expect((await nudges()).map(({ recipientId }) => recipientId).sort()).toEqual([firstAgent, secondAgent].sort())
+})
 
 test('two idle parallel attempts wake independently and an overlapping sweep does not duplicate either', async () => {
   await Promise.all([sweep(), sweep()])

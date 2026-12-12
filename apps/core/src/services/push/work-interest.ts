@@ -16,6 +16,7 @@ import { getAccessibleSquadIds, hasPermission } from '../rbac/permissions'
 import { resolveWorkStreamViewer } from '../rbac/work-stream-viewer'
 import { loadUserAttention, type UserAttention } from '../attention/resolver'
 import { computeDerivedStates } from '../work-streams/derived-state'
+import { loadWorkStreamWireActors } from '../workflows/current-routing-store'
 import { loadInactiveAssignedReviewersForOpenGates } from '../workflows/reviewers'
 
 export interface WorkInterestCandidate {
@@ -32,6 +33,8 @@ export interface WorkInterestCandidate {
 }
 
 interface DerivedFacts {
+  /** Read-only compatibility link for existing Live Activity clients. */
+  assigneeAgentId?: string | null
   hasActiveSlotWait?: boolean
   hasActiveMonitor?: boolean
   delivery?: WorkStream['delivery']
@@ -93,7 +96,7 @@ export function createWorkInterestLoader(deps: WorkInterestLoaderDeps) {
     )
     const authorized = interested.filter((stream) => authorizedSquads.has(stream.squadId))
     const derived = await deps.derive(authorized)
-    const streams = authorized.map((stream) => ({ ...stream, ...derived.get(stream.id) }))
+    const streams = authorized.map((stream) => ({ ...stream, assigneeAgentId: null, ...derived.get(stream.id) }))
     // "N waiting on you" is this user's count, by the same rule and mutes as Activity's: a stream
     // counts only when the user can act on it, and never while they muted its decisions. Only
     // squads holding such a stream resolve the user's permissions (cached: just read above).
@@ -158,10 +161,23 @@ const loadSnapshot = createWorkInterestLoader({
   canReadSquad: (userId, squadId) => hasPermission({ type: 'user', userId }, 'workstreams:read', squadId),
   loadViewer: (userId, squadId) => resolveWorkStreamViewer({ type: 'user', userId }, squadId),
   derive: async (streams) => {
-    const derived = await computeDerivedStates(streams)
+    const [derived, actors] = await Promise.all([
+      computeDerivedStates(streams),
+      loadWorkStreamWireActors(
+        db,
+        streams.map(({ id }) => id)
+      ),
+    ])
     const inactiveReviewers = await loadInactiveAssignedReviewersForOpenGates(streams, derived)
     return new Map(
-      [...derived].map(([id, facts]) => [id, { ...facts, inactiveAssignedReviewerIds: inactiveReviewers.get(id) }])
+      [...derived].map(([id, facts]) => [
+        id,
+        {
+          ...facts,
+          assigneeAgentId: actors.get(id)?.assigneeAgentId ?? null,
+          inactiveAssignedReviewerIds: inactiveReviewers.get(id),
+        },
+      ])
     )
   },
   now: () => new Date(),

@@ -115,7 +115,7 @@ test('ordinary migration imports legacy obligations atomically and does not need
       expect(
         (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
       ).toEqual(oldScope)
-      expect(await connection`SELECT id, pending FROM messages WHERE activity_execution_id = ${batch}`).toEqual([
+      expect([...(await connection`SELECT id, pending FROM messages WHERE activity_execution_id = ${batch}`)]).toEqual([
         { id: batchMessage, pending: true },
       ])
       await applyMigrations(connection, candidate)

@@ -44,13 +44,8 @@ const old = {
 
 test('preserves a due receipt, watermark and all budgets for an exact but held attempt', () => {
   const plan = planContinuationImport(old, route, [execution])
-  expect(plan).toEqual({
-    disposition: 'import',
-    row: {
-      ...Object.fromEntries(Object.entries(old).filter(([field]) => field !== 'assigneeAgentId')),
-      targetKey: 'attempt:1',
-    },
-  })
+  const { assigneeAgentId: _assignee, ...ledger } = old
+  expect(plan).toEqual({ disposition: 'import', row: { ...ledger, targetKey: 'attempt:1' } })
 })
 
 test('never attributes mixed sibling, missing, or obsolete execution evidence to the current primary', () => {

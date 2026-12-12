@@ -107,7 +107,12 @@ test('a borrowed assignment fences only executions that can use its worktree', a
     createRequestHash: 'fixture',
     createdBy: 'test',
   })
-  const flowContext = { workStreamId: streamId, attemptId: 1, stepId: 'execute', borrowedLegacyAssignment: true }
+  const flowContext = {
+    workStreamId: streamId,
+    attemptId: 1,
+    stepId: 'execute',
+    borrowedLegacyAssignment: true as const,
+  }
   const [scoped] = await db.insert(executions).values({ agentId, status: 'running', flowContext }).returning()
   expect(await claim()).toBeNull()
   await db.update(executions).set({ status: 'completed' }).where(eq(executions.id, scoped!.id))

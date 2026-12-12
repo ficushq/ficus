@@ -33,7 +33,7 @@ test('converts a single explicitly assigned agent type without changing the sche
   expect(plan.action).not.toHaveProperty('assigneeAgentIndex')
   expect(plan.action).not.toHaveProperty('agentTypes')
   expect(plan.action).not.toHaveProperty('completionMode')
-  expect(planLegacyWorkStreamSchedule(plan.action)).toEqual({ disposition: 'unchanged' })
+  expect(planLegacyWorkStreamSchedule({ ...plan.action })).toEqual({ disposition: 'unchanged' })
 })
 
 test.each([

@@ -38,7 +38,7 @@ describe('current workflow routing', () => {
       { id: 'human-wait', flowAttemptId: 20 },
       { id: 'old-wait', flowAttemptId: 3 },
     ])
-    expect(scoped.attempts.map(({ actor, state, waitIds }) => ({ actor, state, waitIds }))).toEqual([
+    expect(scoped?.attempts.map(({ actor, state, waitIds }) => ({ actor, state, waitIds }))).toEqual([
       { actor: 'agent', state: 'waiting', waitIds: ['first-wait'] },
       { actor: 'agent', state: 'actionable', waitIds: [] },
       { actor: 'human', state: 'waiting', waitIds: ['human-wait'] },
@@ -78,7 +78,7 @@ describe('current workflow routing', () => {
     run.state.status = 'completion-ready'
     run.state.definition.completion.mode = 'pr-review'
     const ready = currentWorkStreamRouting(stream, run, [])
-    expect(ready.attempts).toEqual([])
+    expect(ready?.attempts).toEqual([])
     expect(runnableWorkStreamTargets(ready)).toEqual([
       {
         kind: 'delivery',
@@ -89,10 +89,10 @@ describe('current workflow routing', () => {
       },
     ])
     const held = currentWorkStreamRouting(stream, run, [{ id: 'approval', flowAttemptId: null }])
-    expect(held.delivery).toMatchObject({ agentId: 'agent-two', state: 'waiting', waitIds: ['approval'] })
+    expect(held?.delivery).toMatchObject({ agentId: 'agent-two', state: 'waiting', waitIds: ['approval'] })
     expect(runnableWorkStreamTargets(held)).toEqual([])
     const external = currentWorkStreamRouting(stream, run, [], { awaitsExternalDelivery: true })
-    expect(external.delivery).toMatchObject({ agentId: 'agent-two', state: 'external' })
+    expect(external?.delivery).toMatchObject({ agentId: 'agent-two', state: 'external' })
     expect(runnableWorkStreamTargets(external)).toEqual([])
   })
 })

@@ -67,7 +67,7 @@ test('keeps two legacy obligations on one existing agent without merging or repl
         ['First', 'Second', 'Ambiguous'].map((title) => ({
           title,
           squadId: squad!.id,
-          status: 'active',
+          status: 'active' as const,
           assigneeAgentId: worker!.id,
           ownerAgentId: owner!.id,
           agentIds: [worker!.id],
