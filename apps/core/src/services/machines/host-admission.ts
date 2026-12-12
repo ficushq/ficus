@@ -1,8 +1,18 @@
 import { db } from '../../db'
 import { currentVmProvisionAttemptId } from '../sandbox/vm/provision-flight'
-import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 import { WORK_STREAM_ADMITTED_STATUSES } from '@ficus/shared'
-import { agents, executions, machineBoxes, machineCapacityClaims, machines, squads, workStreams } from '../../db/schema'
+import {
+  agents,
+  executions,
+  machineBoxes,
+  machineCapacityClaims,
+  machines,
+  squads,
+  workflowBindings,
+  workStreamFlowRuns,
+  workStreams,
+} from '../../db/schema'
 import { isVmRuntime } from '../sandbox/runtime'
 import type { DbTransaction } from './queries'
 import {
@@ -64,17 +74,37 @@ export async function reserveExecutionHostCapacity(
   input: { executionId: string; agentId: string; sandboxIds: string[] }
 ): Promise<HostClaimResult> {
   if (!isVmRuntime() || !input.sandboxIds.length) return { allowed: true }
-  const [stream] = await tx
-    .select({ id: workStreams.id })
-    .from(workStreams)
-    .where(
-      and(
-        inArray(workStreams.status, WORK_STREAM_ADMITTED_STATUSES),
-        sql`(${workStreams.assigneeAgentId} = ${input.agentId} OR ${input.agentId} = ANY(${workStreams.agentIds}))`
-      )
-    )
-    .orderBy(desc(workStreams.createdAt))
-    .limit(1)
+  const [turn] = await tx
+    .select({ context: executions.flowContext })
+    .from(executions)
+    .where(and(eq(executions.id, input.executionId), eq(executions.agentId, input.agentId)))
+  const [owned] =
+    turn && !turn.context
+      ? await tx
+          .select({ id: workflowBindings.workStreamId })
+          .from(workflowBindings)
+          .where(eq(workflowBindings.agentId, input.agentId))
+      : []
+  const scopeId = turn?.context?.workStreamId ?? owned?.id
+  // The execution's captured scope wins. For old unattributed crew turns,
+  // substitute a pending box only when one pre-flow stream owns the demand.
+  const scopes = turn
+    ? await tx
+        .select({ id: workStreams.id })
+        .from(workStreams)
+        .where(
+          and(
+            inArray(workStreams.status, WORK_STREAM_ADMITTED_STATUSES),
+            scopeId
+              ? eq(workStreams.id, scopeId)
+              : sql`${input.agentId}::uuid = ANY(${workStreams.agentIds}) AND NOT EXISTS (
+        SELECT 1 FROM ${workStreamFlowRuns} WHERE ${workStreamFlowRuns.workStreamId} = ${workStreams.id} AND ${workStreamFlowRuns.activated}
+      )`
+          )
+        )
+        .limit(2)
+    : []
+  const stream = scopes.length === 1 ? scopes[0] : undefined
   const [reserved] = stream
     ? await tx
         .select({ id: machineCapacityClaims.machineId })
@@ -189,15 +219,14 @@ async function streamForSandbox(tx: DbTransaction, sandboxId: string): Promise<s
   if (!sandboxId.startsWith('agent_')) return undefined
   const [stream] = await tx
     .select({ id: workStreams.id })
-    .from(workStreams)
+    .from(workflowBindings)
+    .innerJoin(workStreams, eq(workStreams.id, workflowBindings.workStreamId))
     .where(
       and(
         inArray(workStreams.status, WORK_STREAM_ADMITTED_STATUSES),
-        sql`(${workStreams.assigneeAgentId}::text = ${sandboxId.slice(6)}
-        OR ${sandboxId.slice(6)} = ANY(${workStreams.agentIds}::text[]))`
+        sql`${workflowBindings.agentId}::text = ${sandboxId.slice(6)}`
       )
     )
-    .orderBy(desc(workStreams.createdAt))
     .limit(1)
   return stream?.id
 }

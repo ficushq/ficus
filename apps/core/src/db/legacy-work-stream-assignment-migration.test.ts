@@ -25,7 +25,7 @@ import { backfillWorkStreamRecovery } from './work-stream-recovery-migration'
 import { initialRecoveryState } from '../services/recovery/policy'
 import { ensureFlowDispatch, guardFlowWaitResolution } from '../services/workflows/execution'
 import { deliverInboxMessagesToAgent } from '../services/inbox/inboxDelivery'
-import { pauseWorkStream, resumeWorkStream } from '../services/work-streams/pause'
+import { pausedWorkStreamForAgent, pauseWorkStream, resumeWorkStream } from '../services/work-streams/pause'
 import { executionHeldByParkedStream } from '../services/work-streams/parked-crew'
 import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
@@ -199,6 +199,7 @@ test('keeps two legacy obligations on one existing agent without merging or repl
       true
     )
     await pauseWorkStream(second!.id)
+    expect(await pausedWorkStreamForAgent(worker!.id)).toBeNull()
     expect((await agent.getActiveExecution())?.id).toBe(directChat.id)
     await directChat.stop()
     await deliverInboxMessagesToAgent(worker!.id)

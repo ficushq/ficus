@@ -1,5 +1,6 @@
+import { borrowedWorkflowActorSql } from '../workflows/membership-sql'
 import { borrowedWorkflowAgentIds } from '../workflows/legacy-assignment-receipt'
-import { and, eq, inArray, isNotNull, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNotNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { activeWorkflowAttempts } from '@ficus/shared'
 import { db, workStreams, squads, executions, workStreamFlowRuns, type DbTx } from '../../db'
@@ -31,7 +32,8 @@ export async function pausedWorkStreamForAgent(agentId: string, store: DbTx | ty
       and(
         inArray(workStreams.status, ['active', 'queued']),
         isNotNull(workStreams.pause),
-        or(eq(workStreams.assigneeAgentId, agentId), sql`${workStreams.agentIds} @> ARRAY[${agentId}]::uuid[]`)
+        sql`${workStreams.agentIds} @> ARRAY[${agentId}]::uuid[]`,
+        sql`NOT ${borrowedWorkflowActorSql(sql`${workStreams.id}`, sql`${agentId}`)}`
       )
     )
     .limit(1)

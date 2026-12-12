@@ -758,6 +758,37 @@ describe('durable host capacity claims', () => {
     })
   }
 
+  test('execution capacity uses its captured stream rather than another stream on the same agent', async () => {
+    const runtime = process.env.FICUS_SANDBOX_RUNTIME
+    process.env.FICUS_SANDBOX_RUNTIME = 'vm'
+    try {
+      const bound = await stream()
+      const other = await stream()
+      const run = await execution()
+      await db.update(workStreams).set({ assigneeAgentId: run.agentId }).where(eq(workStreams.id, other.id))
+      await db
+        .update(executions)
+        .set({ flowContext: { workStreamId: bound.id, stepId: 'execute', attemptId: 7 } })
+        .where(eq(executions.id, run.id))
+      expect(
+        (
+          await db.transaction((tx) =>
+            reserveExecutionHostCapacity(tx, {
+              executionId: run.id,
+              agentId: run.agentId,
+              sandboxIds: [`agent_${run.agentId}`],
+            })
+          )
+        ).allowed
+      ).toBe(true)
+      const claims = await db.select().from(machineCapacityClaims).where(eq(machineCapacityClaims.executionId, run.id))
+      expect(claims).toMatchObject([{ workStreamId: bound.id }])
+    } finally {
+      if (runtime === undefined) delete process.env.FICUS_SANDBOX_RUNTIME
+      else process.env.FICUS_SANDBOX_RUNTIME = runtime
+    }
+  })
+
   test('execution admission plans actual boxes, substitutes its stream slot, and allows more forks', async () => {
     const runtime = process.env.FICUS_SANDBOX_RUNTIME
     process.env.FICUS_SANDBOX_RUNTIME = 'vm'
