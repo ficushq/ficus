@@ -2,7 +2,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { listActiveSlotWaits } from '../slots/active-waits'
 import { z } from 'zod'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
-import { activeWorkflowAttempts, type AgentQuestionAnswerRefusal } from '@ficus/shared'
+import { activeWorkflowAttempts, QUESTION_ANSWER_INBOX_SOURCE, type AgentQuestionAnswerRefusal } from '@ficus/shared'
 import {
   db,
   inbox,
@@ -394,6 +394,65 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
   return targets
 }
 
+export class BorrowedInboxDeliveryDeferredError extends Error {
+  constructor() {
+    super('The borrowed workflow assignment is not runnable yet')
+    this.name = 'BorrowedInboxDeliveryDeferredError'
+  }
+}
+
+async function borrowedAnswerScope(
+  store: DbHandle,
+  inboxRow: Pick<
+    typeof inbox.$inferSelect,
+    'idempotencyKey' | 'recipientId' | 'recipientType' | 'senderId' | 'senderType' | 'metadata'
+  >,
+  agentId: string
+) {
+  if (inboxRow.metadata?.source !== QUESTION_ANSWER_INBOX_SOURCE) return null
+  const questionId = inboxRow.metadata.questionId
+  if (!z.uuid().safeParse(questionId).success || typeof questionId !== 'string') return null
+  const [answer] = await store
+    .select({
+      id: agentQuestions.id,
+      agentId: agentQuestions.agentId,
+      userId: agentQuestions.answeredByUserId,
+      status: agentQuestions.status,
+      workStreamId: agentQuestions.flowWorkStreamId,
+      attemptId: agentQuestions.flowAttemptId,
+      origin: executions.flowContext,
+      executionAgentId: executions.agentId,
+    })
+    .from(agentQuestions)
+    .innerJoin(executions, eq(executions.id, agentQuestions.executionId))
+    .where(eq(agentQuestions.id, questionId))
+  if (!answer?.origin?.borrowedLegacyAssignment) return null
+  if (
+    answer.status !== 'answered' ||
+    answer.agentId !== agentId ||
+    answer.executionAgentId !== agentId ||
+    answer.origin.workStreamId !== answer.workStreamId ||
+    answer.origin.attemptId !== answer.attemptId ||
+    inboxRow.recipientId !== agentId ||
+    inboxRow.recipientType !== 'agent' ||
+    inboxRow.senderType !== 'user' ||
+    inboxRow.senderId !== answer.userId ||
+    inboxRow.idempotencyKey !== `agent-question-answer:v1:${answer.id}`
+  )
+    throw new FlowWaitSupersededError()
+  const { currentRoutingFor } = await import('../workflows/current-routing-store')
+  const { workStreamTargetForExecution } = await import('../workflows/current-routing')
+  const target = workStreamTargetForExecution(
+    await currentRoutingFor(answer.origin.workStreamId, store),
+    answer.origin.workStreamId,
+    agentId,
+    answer.origin
+  )
+  if (!target) throw await supersededAnswerError(store, answer.origin.workStreamId)
+  if (target.state !== 'actionable') throw new BorrowedInboxDeliveryDeferredError()
+  return answer.origin
+}
+
 /** Must run in the acceptance transaction, before stream/agent queue locks. */
 export async function lockFlowInboxDelivery(
   store: DbTx,
@@ -411,6 +470,8 @@ export async function lockFlowInboxDelivery(
           recipientId: inbox.recipientId,
           recipientType: inbox.recipientType,
           senderType: inbox.senderType,
+          senderId: inbox.senderId,
+          idempotencyKey: inbox.idempotencyKey,
         })
         .from(inbox)
         .where(inArray(inbox.id, validIds))
@@ -490,6 +551,10 @@ export async function lockFlowInboxDelivery(
 
   const legacy = await Promise.all(inboxRows.map((row) => legacyAssignmentInboxScope(store, row, agentId)))
   const borrowed = legacy.flatMap((item) => (item.kind === 'borrowed' ? [item.context] : []))
+  for (const row of inboxRows) {
+    const scope = await borrowedAnswerScope(store, row, agentId)
+    if (scope) borrowed.push(scope)
+  }
   if (
     legacy.some((item) => item.kind === 'held') ||
     (borrowed.length &&
@@ -578,7 +643,10 @@ export async function lockFlowInboxDelivery(
     // Same lock as slot claim/subscribe, after stream locks and before acceptance.
     // Selection alone cannot fence a slot queued while delivery was in flight.
     await acquireAgentQueueLock(store, agentId)
-    if ((await listActiveSlotWaits(store, [agentId])).length) throw new Error('The flow attempt is waiting for a slot')
+    if ((await listActiveSlotWaits(store, [agentId])).length) {
+      if (borrowed.length) throw new BorrowedInboxDeliveryDeferredError()
+      throw new Error('The flow attempt is waiting for a slot')
+    }
   }
   return borrowed[0] ?? null
 }

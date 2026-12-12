@@ -3,6 +3,7 @@ import { eq, inArray } from 'drizzle-orm'
 import { Agent } from '../entities/Agent'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
 import {
+  agentQuestions,
   agents,
   agentTypes,
   db,
@@ -30,7 +31,12 @@ import { persistFlowReadmission } from '../services/workflows/readmission'
 import { WorkStream } from '../entities/WorkStream'
 import { guardManualWorkStreamDemotion, stopSandboxesForDemotedStream } from '../services/work-streams/admission'
 import { computeWorkStreamCapacity } from '../services/work-streams/capacity'
-import { createAgentQuestion, setQuestionBlocking, dismissAgentQuestion } from '../services/agents/questions'
+import { answerAgentQuestion, createAgentQuestion, setQuestionBlocking } from '../services/agents/questions'
+import {
+  reconcileQuestionAnswerDeliveriesOnce,
+  waitForQuestionAnswerDeliveryDrains,
+} from '../services/agents/question-answer-delivery'
+import { cleanupTestRbac, createTestUser } from '../test-utils/rbac'
 
 const cutoff = new Date('2026-12-01T00:00:00Z')
 const receiptAt = new Date('2026-12-01T00:00:01Z')
@@ -230,7 +236,6 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     expect(reopenedWaits.filter((row) => row.closedAt === null)).toMatchObject([
       { workStreamId: first!.id, flowAttemptId: 1 },
     ])
-    await dismissAgentQuestion(question.id, { dismissedBy: { type: 'agent', agentId: worker!.id } })
     const execution = await agent.getActiveExecution()
     await execution!.stop()
     await deliverInboxMessagesToAgent(worker!.id)
@@ -238,6 +243,14 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     await resumeWorkStream(second!.id)
     expect((await agent.getActiveExecution())?.flowContext).toMatchObject({ workStreamId: second!.id, attemptId: 1 })
     const onSecond = await agent.getActiveExecution()
+    const person = await createTestUser({ prefix: typeId })
+    const answered = await answerAgentQuestion(question.id, 'Keep the first verified result.', person.id)
+    expect(answered).not.toBeNull()
+    await waitForQuestionAnswerDeliveryDrains()
+    const [heldAnswer] = await db.select().from(agentQuestions).where(eq(agentQuestions.id, question.id))
+    expect(heldAnswer).toMatchObject({ answerDeliveryStatus: 'pending', answerDeliveryAttemptCount: 0 })
+    expect((await agent.getActiveExecution())?.id).toBe(onSecond!.id)
+
     await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, second!.id))
     expect(await executionHeldByParkedStream(onSecond!.id, worker!.id)).toBe(true)
     expect(await executionHeldByParkedStream(directChat.id, worker!.id)).toBe(false)
@@ -281,6 +294,21 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     expect((await agent.getActiveExecution())?.id).toBe(onSecond!.id)
     expect((await db.select().from(inbox).where(eq(inbox.id, retryMail!.id)))[0]?.deliveredAt).toBeNull()
     await onSecond!.stop()
+    await reconcileQuestionAnswerDeliveriesOnce({ questionId: question.id, now: new Date(Date.now() + 60_000) })
+    const [deliveredAnswer] = await db.select().from(agentQuestions).where(eq(agentQuestions.id, question.id))
+    const answerTurn = await agent.getActiveExecution()
+    expect(deliveredAnswer).toMatchObject({
+      answerDeliveryStatus: 'delivered',
+      answerDeliveryExecutionId: answerTurn!.id,
+    })
+    expect(answerTurn?.flowContext).toEqual({
+      workStreamId: first!.id,
+      attemptId: 1,
+      stepId: 'execute',
+      borrowedLegacyAssignment: true,
+    })
+    await answerTurn!.stop()
+
     await deliverInboxMessagesToAgent(worker!.id)
     expect((await agent.getActiveExecution())?.flowContext).toEqual({
       workStreamId: first!.id,
@@ -311,5 +339,6 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     await db.delete(agents).where(eq(agents.squadId, squad!.id))
     await db.delete(squads).where(eq(squads.id, squad!.id))
     await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+    await cleanupTestRbac(typeId)
   }
 })

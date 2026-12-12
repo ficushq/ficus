@@ -1183,12 +1183,21 @@ export async function answerAgentQuestion(
   // waiting state cannot exist.
   const result = await db.transaction(async (tx) => {
     const [candidate] = await tx
-      .select({ agentId: agentQuestions.agentId })
+      .select({ agentId: agentQuestions.agentId, executionStreamId: agentQuestions.flowWorkStreamId })
       .from(agentQuestions)
       .where(and(eq(agentQuestions.id, id), eq(agentQuestions.status, 'open')))
     if (!candidate) return null
     await opts.testHooks?.beforeAgentScopeLock?.()
-    if (!(await lockExpectedAgent(tx, candidate.agentId, opts.expectedAgentScope, 'addressable'))) return null
+    if (
+      !(await lockExpectedAgent(
+        tx,
+        candidate.agentId,
+        opts.expectedAgentScope,
+        'addressable',
+        candidate.executionStreamId
+      ))
+    )
+      return null
     const [question] = await tx
       .select()
       .from(agentQuestions)
@@ -1278,11 +1287,12 @@ export async function resolveAgentQuestionWithRelayedAnswer(
 
   const result = await db.transaction(async (tx) => {
     const [candidate] = await tx
-      .select({ agentId: agentQuestions.agentId })
+      .select({ agentId: agentQuestions.agentId, executionStreamId: agentQuestions.flowWorkStreamId })
       .from(agentQuestions)
       .where(and(eq(agentQuestions.id, id), eq(agentQuestions.status, 'open')))
     if (!candidate || candidate.agentId !== opts.relayedByAgentId) return null
-    if (!(await lockExpectedAgent(tx, candidate.agentId, opts.expectedAgentScope, 'any'))) return null
+    if (!(await lockExpectedAgent(tx, candidate.agentId, opts.expectedAgentScope, 'any', candidate.executionStreamId)))
+      return null
     const [question] = await tx
       .select()
       .from(agentQuestions)

@@ -103,6 +103,9 @@ export class AgentAlreadyActiveError extends Error {
   }
 }
 
+/** The receipt must wait for the shared agent, rather than join another assignment. */
+export class BorrowedInboxAgentBusyError extends AgentAlreadyActiveError {}
+
 export class AgentTerminatedError extends AgentTargetUnavailableError {
   override readonly code = 'AGENT_TERMINATED'
 
@@ -2307,6 +2310,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         (borrowed || active.flowContext?.borrowedLegacyAssignment) &&
         !sameBorrowedAssignment(active.flowContext, borrowed)
       ) {
+        if (borrowed) throw new BorrowedInboxAgentBusyError(this.id, active.id, active.status)
         throw new AgentAlreadyActiveError(this.id, active.id, active.status)
       }
 
