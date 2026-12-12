@@ -318,6 +318,14 @@ export async function verifySourceReleaseReceipt(
   }
 }
 
+/** Inspect the built candidate without loading database settings. */
+export async function inspectMarkedSourceBuild(root: string): Promise<string | null> {
+  if (!(await carriesGuardedFloor(root))) return null
+  const commit = git(root, 'rev-parse', 'HEAD')
+  assertCleanCheckout(root, commit)
+  return commit
+}
+
 /** Explicit setup pins its own registered candidate; it never synthesizes an in-app update status. */
 export async function stageRegisteredSourceCandidate(input: {
   root: string

@@ -202,7 +202,11 @@ Core, CLI and web → sandbox image or k3d cluster → run the built Core migrat
 against the selected database (`FICUS_MIGRATE_LIVE=1`) → start worker first and
 API last under the selected supervisor and wait for the API → handoff. Setup
 uses the candidate's own migration bundle and does not migrate if the build or
-sandbox preparation fails. The registry entry is written
+sandbox preparation fails. For a schema-contract build on the local managed
+PostgreSQL container, setup verifies the registered checkout and uses the
+protected schema controller instead of the ordinary migrator. With startup
+enabled, it waits for the replacement API and worker to confirm readiness for
+that operation before printing the setup handoff. The registry entry is written
 **before** the start step — so `ficus server logs` can reach the instance even if
 the health wait fails — and refreshed after it. Each step
 checks before acting: an existing `ficus-sandbox:latest` image or `ficus-dev` k3d

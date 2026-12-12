@@ -156,6 +156,58 @@ describe('runSetup', () => {
     expect(result.handoff.join('\n')).toContain('http://localhost:3000/#setup=bootstrap-token')
     expect(lines.some((l) => l.includes('Preflight'))).toBe(true)
   })
+  it('uses the guarded managed-source coordinator and verifies both services before announcing setup', async () => {
+    const { d, calls } = deps()
+    const seen: string[] = []
+    const commit = 'a'.repeat(40)
+    d.guardedSource = {
+      inspect: async (checkout) => {
+        expect(checkout).toBe(root)
+        expect(calls.at(-1)?.command.join(' ')).toBe('bun run build:web')
+        seen.push('inspect')
+        return commit
+      },
+      activate: async (activation) => {
+        expect(activation).toEqual({ root, commit, statePath: d.statePath })
+        expect(readRegistry(d.statePath).instances.ficus?.root).toBe(root)
+        seen.push('activate')
+        return async () => {
+          expect(calls.some((call) => call.command.join(' ').startsWith('bunx pm2 start'))).toBe(true)
+          seen.push('ready')
+        }
+      },
+    }
+    const result = await runSetup(opts(), d)
+    expect(calls.some((call) => call.command.join(' ') === 'bun run apps/core/dist/migrate.js')).toBe(false)
+    expect(seen).toEqual(['inspect', 'activate', 'ready'])
+    expect(result.handoff.join('\n')).toContain('Ficus is running')
+  })
+  it('never announces a running guarded source while its operation is still unconfirmed', async () => {
+    const { d, lines } = deps()
+    d.guardedSource = {
+      inspect: async () => 'a'.repeat(40),
+      activate: async () => async () => {
+        throw new Error('the replacement worker did not confirm readiness')
+      },
+    }
+    await expect(runSetup(opts(), d)).rejects.toThrow('replacement worker did not confirm readiness')
+    expect(lines.join('\n')).not.toContain('Ficus is running')
+    expect(readRegistry(d.statePath).instances.ficus?.root).toBe(root)
+  })
+  it('does not fall through to ordinary migration for a guarded checkout without enrolled external authority', async () => {
+    const { d, calls } = deps()
+    d.connect = async () => {}
+    d.guardedSource = {
+      inspect: async () => 'b'.repeat(40),
+      activate: async () => {
+        throw new Error('should not start an external activation')
+      },
+    }
+    await expect(
+      runSetup(opts({ databaseMode: 'external', databaseUrl: 'postgres://runtime:fixture@db.example/ficus' }), d)
+    ).rejects.toThrow('external database authority')
+    expect(calls.some((call) => /migrate\.js|pm2/.test(call.command.join(' ')))).toBe(false)
+  })
   it('does not run migrations or touch the supervisor if the candidate is not built', async () => {
     const { d, calls } = deps({ 'bun run build:web': { code: 1 } })
     await expect(runSetup(opts(), d)).rejects.toThrow('bun run build:web exited with 1')

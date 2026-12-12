@@ -21,6 +21,7 @@ import { canPrompt, terminalPrompter } from './prompt'
 import { defaultRunner, type Runner } from './runner'
 import { RETIRED_DEFAULT_INSTANCE, canonicalRoot, getStatePath, readRegistryStrict, upsertInstance } from './state'
 import { buildSteps, SetupFailure, type Secrets, type StepDeps } from './steps'
+import { guardedManagedSourceSetup } from './source-managed-activation'
 import type { ExplicitKey, SetupOptions } from './types'
 import { narrate } from './log'
 import { defaultDesktopDeps, installDesktop } from '../desktop-installer'
@@ -38,6 +39,7 @@ export interface SetupDeps extends StepDeps {
   which(cmd: string): string | null
   env: Record<string, string | undefined>
   home: string
+  guardedSource?: typeof guardedManagedSourceSetup
   desktopPlatform?: string
   installDesktopApp?(): Promise<void>
 }
@@ -61,6 +63,7 @@ export function defaultSetupDeps(root: string, runner: Runner = defaultRunner): 
     which: (cmd) => Bun.which(cmd),
     env: process.env,
     home: process.env.HOME ?? homedir(),
+    guardedSource: guardedManagedSourceSetup,
     desktopPlatform: platform(),
     installDesktopApp: async () => {
       await installDesktop(defaultDesktopDeps())
@@ -295,12 +298,28 @@ export async function runSetup(
     )
   }
 
+  let verifyGuardedReadiness: (() => Promise<void>) | undefined
   for (const step of steps) {
     deps.log(`▸ ${step.title}`)
+    if (step.id === 'migrate' && deps.guardedSource) {
+      const commit = await deps.guardedSource.inspect(root)
+      if (commit) {
+        if (opts.databaseMode !== 'compose')
+          throw new SetupFailure(
+            'This release needs verified external database authority before it can change the schema'
+          )
+        // Core's source controller verifies the installed registration before it
+        // can allocate a scoped role or modify the database.
+        persistState()
+        verifyGuardedReadiness = await deps.guardedSource.activate({ root, commit, statePath: deps.statePath })
+        continue
+      }
+    }
     // Everything before the start step is already durable — persist state now so a
     // pm2-start/health-probe failure still leaves a state file `ficus server logs` can use.
     if (step.id === 'start') persistState()
     await step.run()
+    if (step.id === 'start') await verifyGuardedReadiness?.()
   }
   // Refresh updatedAt after a successful start (or write for the first time when --no-start).
   persistState()
