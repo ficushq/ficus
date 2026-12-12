@@ -1,3 +1,4 @@
+import { sandboxRecoveryBindingState } from './provision-recovery-binding'
 import { afterAll as maintenanceAfterAll, beforeAll as maintenanceBeforeAll } from 'bun:test'
 import { acquireMaintenanceTestIsolation } from '../../../test-utils/maintenance-test-isolation'
 
@@ -37,6 +38,20 @@ let agentId: string
 let typeId: string
 let scopeId: string
 const now = new Date('2026-08-09T02:00:00Z')
+
+test('an ambiguous provisioning receipt remains held even when the legacy primary matches', async () => {
+  const [squad] = await db.insert(squads).values({ name: scopeId, purpose: 'Recovery fixture' }).returning()
+  try {
+    const [stream] = await db
+      .insert(workStreams)
+      .values({ squadId: squad!.id, title: 'Legacy scoped receipt', assigneeAgentId: agentId })
+      .returning()
+    expect(await sandboxRecoveryBindingState(db, stream!.id, agentId, null)).toBe('held')
+  } finally {
+    await db.delete(workStreams).where(eq(workStreams.squadId, squad!.id))
+    await db.delete(squads).where(eq(squads.id, squad!.id))
+  }
+})
 
 beforeEach(async () => {
   scopeId = crypto.randomUUID()

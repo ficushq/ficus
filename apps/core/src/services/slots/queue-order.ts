@@ -57,7 +57,6 @@ export async function rankedSlotWaiters(reader: Reader, poolIds: string[], now: 
       id: workStreams.id,
       priority: workStreams.priority,
       crew: workStreams.agentIds,
-      legacyAssignee: workStreams.assigneeAgentId,
     })
     .from(slotPools)
     .innerJoin(workStreams, eq(workStreams.squadId, slotPools.squadId))
@@ -66,9 +65,7 @@ export async function rankedSlotWaiters(reader: Reader, poolIds: string[], now: 
   const base = new Map<string, number>()
   for (const stream of streams) {
     const run = routing.get(stream.id)
-    const actors = run
-      ? [...run.attempts.map((attempt) => attempt.agentId), run.delivery?.agentId]
-      : [stream.legacyAssignee]
+    const actors = run ? [...run.attempts.map((attempt) => attempt.agentId), run.delivery?.agentId] : []
     const rank = priorityRank(stream.priority)
     // This is priority, not permission to wake or advance a held actor. Crew
     // remain eligible even when they are not the current attempt participant.
