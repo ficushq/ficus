@@ -75,9 +75,6 @@ async function lockDeliverableScheduleAgents(
         .limit(1)
       if (squad?.managerAgentId) ids.add(squad.managerAgentId)
     }
-  } else if (input.action.type === 'create_work_stream') {
-    for (const id of input.action.agentIds ?? []) ids.add(id)
-    if (input.action.assigneeAgentId) ids.add(input.action.assigneeAgentId)
   }
   const sortedIds = [...ids].sort()
   for (const id of sortedIds) {
@@ -257,14 +254,16 @@ export class Schedule extends BaseEntity<ScheduleJson, UpdateScheduleInput> impl
     const terminal: WorkStreamStatus[] = ['done', 'canceled']
     const all = await WorkStream.findByMetadata({ scheduleId })
     for (const ws of all) {
-      if (ws.status !== 'active' || ws.assigneeAgentId || (await getFlow(ws.id))) continue
+      if (ws.status !== 'active' || (await getFlow(ws.id))) continue
+      const waits = await ws.getOpenWaits()
+      if (waits.some((wait) => wait.resolutionHandler === 'workflow' && wait.actor === 'owner')) continue
       const runtime = await ws.getRuntime()
       if (runtime.activeCount > 0) continue
       // Flag the orphaned stream for a human/manager decision: a review wait
       // carries the reason (statuses no longer encode "review").
       await ws.handoffForReview({
         message:
-          'This schedule-created work stream had no assignee or active execution. Reassign it, explicitly verify and complete it, or cancel it.',
+          'This schedule-created work stream had no workflow or active execution. Verify and complete it, set up a workflow for replacement work, or cancel it.',
         createdBy: 'system',
       })
       await ws.update({

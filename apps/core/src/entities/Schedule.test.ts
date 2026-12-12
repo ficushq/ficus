@@ -1626,7 +1626,7 @@ describe('Schedule trigger', () => {
     expect(orphan.status).toBe('active')
     const orphanWaits = await orphan.getOpenWaits()
     const reviewWait = orphanWaits.find((w) => w.type === 'review')
-    expect(reviewWait?.message).toContain('no assignee or active execution')
+    expect(reviewWait?.message).toContain('no workflow or active execution')
     expect(orphan.metadata.scheduleRecovery).toMatchObject({ reason: 'unassigned-in-progress' })
     const reloaded = await Schedule.mustFind(schedule.id)
     expect(reloaded.triggerCount).toBe(0)
