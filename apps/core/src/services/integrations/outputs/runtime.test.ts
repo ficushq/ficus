@@ -935,7 +935,7 @@ test('native review requests create one bound flow and keep code-host delivery i
     expect(waiting.status).toBe('queued')
     expect(waiting.pause?.reason).toContain('awaiting owner preparation')
     expect(waiting.agentIds?.length ?? 0).toBe(0)
-    expect(waiting.assigneeAgentId).toBeNull()
+    expect((await waiting.toWireJson()).assigneeAgentId).toBeNull()
     expect(flow!.attemptAgents).toEqual({})
     const { ensureFlowDispatch } = await import('../../workflows/execution')
     const { promoteEligibleQueuedStreams } = await import('../../work-streams/admission')
@@ -1028,7 +1028,6 @@ test('native notices preserve pre-flow recipients and do not message completed l
       .values({
         squadId,
         title: prefix,
-        assigneeAgentId: managerId,
         metadata: { github: { repo: `${prefix}/repo`, pr: { number: 33 } } },
       })
       .returning()
@@ -2764,7 +2763,6 @@ test('code-host delivery returns to the active engineer after its question clear
   const { openWait, closeOpenWaits } = await import('../../work-streams/waits')
   const id = await create(902, { codeHost: true })
   const run = (await getFlow(id))!
-  await db.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, id))
   const { wait } = await openWait(db, {
     workStreamId: id,
     type: 'question',
@@ -3218,7 +3216,6 @@ test('squad-fallback notifications carry an actionable event reference; stream-s
     await db.insert(workStreams).values({
       squadId,
       title: prefix,
-      assigneeAgentId: managerId,
       metadata: { github: { repo: `${prefix}/repo`, pr: { number: 42 } } },
     })
     const compatId = await publishIntegrationOutput('github', fact(42, { output: 'pull_request.merged' }), authority)
@@ -3789,7 +3786,6 @@ test('manager fallback and legacy recipients get compact bodies without losing E
         await db.insert(workStreams).values({
           squadId,
           title: prefix,
-          assigneeAgentId: managerId,
           metadata: { github: { repo: `${prefix}/repo`, pr: { number } } },
         })
       const event = descriptionFact(number)

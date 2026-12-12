@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -210,7 +211,8 @@ async function runningStream(agentId: string) {
     .update(workStreamFlowRuns)
     .set({ attemptAgents: { '1': agentId } })
     .where(eq(workStreamFlowRuns.workStreamId, stream!.id))
-  await db.update(workStreams).set({ assigneeAgentId: agentId }).where(eq(workStreams.id, stream!.id))
+  await ensureLegacyWorkStreamFixtureSchema()
+  await db.update(legacyWorkStreams).set({ assigneeAgentId: agentId }).where(eq(workStreams.id, stream!.id))
   return stream!
 }
 

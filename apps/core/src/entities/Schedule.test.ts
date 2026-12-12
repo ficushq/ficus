@@ -1615,7 +1615,7 @@ describe('Schedule trigger', () => {
       title: `${testPrefix}-stored-orphan`,
       metadata: { scheduleId: schedule.id },
     })
-    await db.update(workStreams).set({ status: 'active', assigneeAgentId: null }).where(eq(workStreams.id, orphan.id))
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, orphan.id))
     await db
       .update(schedules)
       .set({ nextTriggerAt: new Date(Date.now() - 60_000) })

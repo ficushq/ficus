@@ -34,7 +34,7 @@ describe('trusted work stream execution provenance', () => {
       .values({
         squadId,
         title: 'Origin',
-        assigneeAgentId: associated ? agentId : null,
+
         agentIds: associated ? [agentId] : [],
       })
       .returning()

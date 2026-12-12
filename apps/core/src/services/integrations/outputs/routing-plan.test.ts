@@ -104,7 +104,6 @@ async function fixture() {
               },
             }
           : {}),
-        assigneeAgentId: managerId,
         metadata: {
           tracked: [
             { integration: 'github', repository: 'acme/project', kind: 'pull_request', number: 3, connectionId },

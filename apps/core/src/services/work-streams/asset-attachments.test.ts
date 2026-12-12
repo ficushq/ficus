@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -253,8 +254,9 @@ test('sources outside the caller’s conversation or squad are refused with one 
 test('a retained primary alone cannot write attachments', async () => {
   const image = await conversationImage(worker.agentId)
   const target = await stream()
+  await ensureLegacyWorkStreamFixtureSchema()
   await db
-    .update(workStreams)
+    .update(legacyWorkStreams)
     .set({ agentIds: [], assigneeAgentId: worker.agentId })
     .where(eq(workStreams.id, target.id))
   expect(

@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkStreamPriority } from '@ficus/shared'
 import { eq, inArray, sql } from 'drizzle-orm'
@@ -219,8 +220,9 @@ test('ranks a current attempt above a stale primary that is not crew', async () 
   const normal = await enqueue('normal')
   const stale = await enqueue()
   const current = await enqueue()
+  await ensureLegacyWorkStreamFixtureSchema()
   const [stream] = await db
-    .insert(workStreams)
+    .insert(legacyWorkStreams)
     .values({
       squadId,
       title: 'Current attempt',

@@ -60,7 +60,7 @@ test('actual bash tool and recovery wrapper preserve a drained restart without c
   const [execution] = await db.insert(executions).values({ agentId: agent!.id, status: 'running' }).returning()
   const [stream] = await db
     .insert(workStreams)
-    .values({ squadId: squad!.id, title: typeId, status: 'active', assigneeAgentId: agent!.id })
+    .values({ squadId: squad!.id, title: typeId, status: 'active', agentIds: [agent!.id] })
     .returning()
   // Real executor process, HTTP, streaming client, SDK Bash, recovery wrapper,
   // cancellation and on-disk registry. No production worker/box is restarted.

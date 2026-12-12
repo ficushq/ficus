@@ -765,7 +765,10 @@ describe('durable host capacity claims', () => {
       const bound = await stream()
       const other = await stream()
       const run = await execution()
-      await db.update(workStreams).set({ assigneeAgentId: run.agentId }).where(eq(workStreams.id, other.id))
+      await db
+        .update(workStreams)
+        .set({ agentIds: [run.agentId] })
+        .where(eq(workStreams.id, other.id))
       await db
         .update(executions)
         .set({ flowContext: { workStreamId: bound.id, stepId: 'execute', attemptId: 7 } })

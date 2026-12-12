@@ -98,7 +98,7 @@ test('a reopened pass cannot inherit the previous completion-ready attribution',
     await db.transaction(async (tx) => {
       const [done] = await tx
         .update(workStreams)
-        .set({ status: 'done', assigneeAgentId: former!.id })
+        .set({ status: 'done' })
         .where(eq(workStreams.id, stream!.id))
         .returning()
       await recordTerminalCompatibilityActor(tx, done!)

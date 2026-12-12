@@ -48,7 +48,7 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
         squadId,
         title: 'Scoped demand',
         status: 'active',
-        assigneeAgentId: owner,
+
         agentIds: [owner],
         createdAt: START,
       })
