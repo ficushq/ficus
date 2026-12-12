@@ -1722,39 +1722,17 @@ describe('workstream CLI commands', () => {
     })
   })
 
-  describe('direct handoff', () => {
-    it('preserves queued status and reports pending admission', async () => {
-      ;(apiPatch as ReturnType<typeof mock>).mockResolvedValue({
-        id: '12345678-0000-4000-8000-000000000000',
-        title: 'Queued',
-        status: 'queued',
-      })
-      await run(['workstream', 'handoff', 'ws-1', '--to', 'agent-2', '-m', 'Review'])
-      const body = (apiPatch as ReturnType<typeof mock>).mock.calls[0][1] as Record<string, unknown>
-      expect(Object.keys(body)).not.toContain('status')
-      expect(body.assigneeAgentId).toBe('agent-2')
-      expect(output).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'queued' }),
-        expect.stringContaining('pending admission')
-      )
-    })
-
-    it('reports an admitted handoff without pending wording', async () => {
-      ;(apiPatch as ReturnType<typeof mock>).mockResolvedValue({
-        id: '12345678-0000-4000-8000-000000000000',
-        title: 'Active',
-        status: 'active',
-      })
-      await run(['workstream', 'handoff', 'ws-1', '--to', 'agent-2', '-m', 'Review'])
-      expect(output).toHaveBeenCalledWith(expect.anything(), 'Work stream 12345678 handed off to agent-2')
-    })
-
-    it('handoff without --to errors and points at request-review (no review wait opened)', async () => {
-      await run(['workstream', 'handoff', 'ws-1', '-m', 'done for now'])
-      expect(apiPost).not.toHaveBeenCalled()
+  describe('retired assignment writes', () => {
+    it.each([
+      ['handoff', 'ws-1', '--to', 'agent-2', '-m', 'Review'],
+      ['update', 'ws-1', '--assign', 'agent-2'],
+      ['update', 'ws-1', '--unassign'],
+    ])('does not send an assignment mutation for %s', async (...args) => {
+      await run(['workstream', ...args])
       expect(apiPatch).not.toHaveBeenCalled()
+      expect(apiPost).not.toHaveBeenCalled()
       expect(outputError).toHaveBeenCalledWith(
-        expect.objectContaining({ message: expect.stringContaining('request-review') })
+        expect.objectContaining({ message: expect.stringContaining('workstream advance') })
       )
     })
   })
@@ -2059,7 +2037,7 @@ describe('workstream CLI commands', () => {
       registerWorkstreamCommands(program)
       const workstream = program.commands.find((command) => command.name() === 'workstream')!
       const describe = (name: string) => workstream.commands.find((command) => command.name() === name)!.description()
-      for (const name of ['approve', 'send-back', 'request-review', 'handoff', 'done', 'add-agent', 'remove-agent'])
+      for (const name of ['approve', 'send-back', 'request-review', 'done', 'add-agent', 'remove-agent'])
         expect(describe(name)).toStartWith('Legacy, streams without a flow:')
       for (const name of ['send-back', 'request-review', 'handoff', 'add-agent', 'remove-agent'])
         expect(describe(name)).toContain('workstream advance')

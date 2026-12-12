@@ -2721,7 +2721,7 @@ describe('work-streams routes', () => {
       const createRes = await legacyFixtureResponse({ squadId: testSquadId, title: `${testPrefix} Active` })
       const created = await createRes.json()
 
-      await patchJson(`/api/workstreams/${created.id}`, { status: 'in_progress', assigneeAgentId: testAgentId })
+      await patchJson(`/api/workstreams/${created.id}`, { status: 'in_progress' })
 
       const res = await apiFetch(`/api/workstreams?squadId=${testSquadId}&status=in_progress`)
       const list = await res.json()
@@ -2817,16 +2817,21 @@ describe('work-streams routes', () => {
       expect((await clearRes.json()).ownerAgentId).toBeNull()
     })
 
-    it('allows clearing the assignee of an active stream (idle is the surfaced alarm)', async () => {
+    it('rejects clearing a legacy assignee and leaves the rest of the patch unapplied', async () => {
       const created = await storedLegacyWorkStream({
         squadId: testSquadId,
-        title: `${testPrefix} active assignee guard`,
+        title: `${testPrefix} read-only`,
         assigneeAgentId: testAgentId,
       })
-
-      const cleared = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: null })
-      expect(cleared.status).toBe(200)
-      expect((await cleared.json()).assigneeAgentId).toBeNull()
+      const cleared = await patchJson(`/api/workstreams/${created.id}`, {
+        assigneeAgentId: null,
+        title: 'Should not apply',
+      })
+      expect(cleared.status).toBe(409)
+      expect((await cleared.json()).error).toContain('workflow transition or revision')
+      await created.reload()
+      expect(created.title).toBe(`${testPrefix} read-only`)
+      expect(created.assigneeAgentId).toBe(testAgentId)
     })
 
     it('maps legacy status writes and rejects removed blocked/review statuses', async () => {
@@ -3450,7 +3455,7 @@ describe('work-streams routes', () => {
         metadata: { github: { pr: { number: '55' }, repo: 'org/repo' } },
       })
       const created = await createRes.json()
-      await patchJson(`/api/workstreams/${created.id}`, { status: 'active', assigneeAgentId: testAgentId })
+      await patchJson(`/api/workstreams/${created.id}`, { status: 'active' })
 
       const doneRes = await legacyFixtureResponse({
         squadId: testSquadId,
@@ -3488,170 +3493,22 @@ describe('work-streams routes', () => {
       expect(ws.agentIds).toContain(testAgentId)
       expect(ws.assigneeAgentId).toBe(testAgentId)
     })
-    let secondAgentId: string
-
-    beforeEach(async () => {
-      const agent = await Agent.create({ agentTypeId: testAgentTypeId })
-      secondAgentId = agent.id
-    })
-
-    describe('PATCH /api/workstreams/:id with agentIds', () => {
-      it('allows updating assignee to agent in existing agentIds', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Update allowed`,
-          agentIds: [testAgentId, secondAgentId],
-        })
-        const created = await createRes.json()
-
-        const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: testAgentId })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBe(testAgentId)
-      })
-
-      it('rejects updating assignee to agent not in existing agentIds', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Update rejected`,
-          agentIds: [testAgentId],
-        })
-        const created = await createRes.json()
-
-        const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: secondAgentId })
-
-        expect(res.status).toBe(400)
-        const body = await res.json()
-        expect(body.error).toContain('not in the agents list')
-      })
-
-      it('uses new agentIds from same request for validation', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} New list`,
-          agentIds: [testAgentId],
-        })
-        const created = await createRes.json()
-
-        // Update both agentIds and assignee in same request
-        const res = await patchJson(`/api/workstreams/${created.id}`, {
-          agentIds: [secondAgentId],
-          assigneeAgentId: secondAgentId,
-        })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBe(secondAgentId)
-        expect(ws.agentIds).toEqual([secondAgentId])
-      })
-
-      it('allows UUID prefix matching in agentIds on update', async () => {
-        const prefix = testAgentId.slice(0, 8)
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Prefix update`,
-          agentIds: [testAgentId],
-        })
-        const created = await createRes.json()
-
-        const res = await patchJson(`/api/workstreams/${created.id}`, {
-          agentIds: [prefix],
-          assigneeAgentId: testAgentId,
-        })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBe(testAgentId)
-      })
-
-      it('allows clearing agentIds to permit any assignment', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Clear list`,
-          agentIds: [testAgentId],
-        })
-        const created = await createRes.json()
-
-        // Clear the list and assign to previously disallowed agent
-        const res = await patchJson(`/api/workstreams/${created.id}`, {
-          agentIds: null,
-          assigneeAgentId: secondAgentId,
-        })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBe(secondAgentId)
-        expect(ws.agentIds).toBeNull()
-      })
-
-      it('allows unassigning regardless of agentIds', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Unassign`,
-          agentIds: [testAgentId],
-          assigneeAgentId: testAgentId,
-        })
-        const created = await createRes.json()
-
-        const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: null })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBeNull()
-      })
-
-      it('allows any assignment when agentIds is empty array', async () => {
-        const createRes = await legacyFixtureResponse({
-          squadId: testSquadId,
-          title: `${testPrefix} Empty list`,
-          agentIds: [],
-        })
-        const created = await createRes.json()
-
-        const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: secondAgentId })
-
-        expect(res.status).toBe(200)
-        const ws = await res.json()
-        expect(ws.assigneeAgentId).toBe(secondAgentId)
-      })
-    })
   })
 
-  describe('PATCH /api/workstreams/:id assignee prefix resolution', () => {
-    it('resolves agent ID prefix for assignee', async () => {
-      const createRes = await legacyFixtureResponse({ squadId: testSquadId, title: `${testPrefix} Assign test` })
-      const created = await createRes.json()
-
-      // Use 8-char prefix
-      const prefix = testAgentId.slice(0, 8)
-      const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: prefix })
-
-      expect(res.status).toBe(200)
-      const ws = await res.json()
-      expect(ws.assigneeAgentId).toBe(testAgentId)
-    })
-
-    it('returns 404 for non-existent agent prefix', async () => {
-      const createRes = await legacyFixtureResponse({ squadId: testSquadId, title: `${testPrefix} Bad assign` })
-      const created = await createRes.json()
-
-      const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: 'zzzzzzzz' })
-
-      expect(res.status).toBe(404)
-      const body = await res.json()
-      expect(body.error).toContain('Agent not found')
-    })
-
-    it('accepts full UUID for assignee', async () => {
-      const createRes = await legacyFixtureResponse({ squadId: testSquadId, title: `${testPrefix} Full UUID` })
-      const created = await createRes.json()
-
-      const res = await patchJson(`/api/workstreams/${created.id}`, { assigneeAgentId: testAgentId })
-
-      expect(res.status).toBe(200)
-      const ws = await res.json()
-      expect(ws.assigneeAgentId).toBe(testAgentId)
+  describe('PATCH /api/workstreams/:id read-only assignment', () => {
+    it('rejects full IDs and prefixes before changing crew, regardless of the old assignment', async () => {
+      const ws = await storedLegacyWorkStream({
+        squadId: testSquadId,
+        title: `${testPrefix} retired assignment`,
+        agentIds: [testAgentId],
+      })
+      for (const value of [testAgentId, testAgentId.slice(0, 8), 'unknown-agent']) {
+        const res = await patchJson(`/api/workstreams/${ws.id}`, { assigneeAgentId: value, agentIds: [] })
+        expect(res.status).toBe(409)
+        expect((await res.json()).error).toContain('workflow transition or revision')
+      }
+      await ws.reload()
+      expect(ws.agentIds).toEqual([testAgentId])
     })
   })
 

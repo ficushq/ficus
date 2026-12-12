@@ -887,6 +887,11 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
       }
     })
 
+  const assignmentRetired = () =>
+    new Error(
+      'Direct assignment is no longer supported. Use ficus workstream advance for a workflow transition or revision.'
+    )
+
   // ficus workstream update <id> [options]
   ws.command('update <id>')
     .alias('edit')
@@ -902,8 +907,8 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     .option('--clear-dependencies|--remove-dependency', 'Clear all dependencies (cannot be combined with --depends-on)')
     .option('--title <title>', 'New title')
     .option('-d, --description <desc>', 'New description')
-    .option('--assign <agentId>', 'Assign to agent (legacy, streams without a flow)')
-    .option('--unassign', 'Remove assignee')
+    .option('--assign <agentId>', 'Retired: use a workflow revision')
+    .option('--unassign', 'Retired: use a workflow revision')
     .option('--owner <agentId>', 'Owner agent for this work stream (receives lifecycle notifications)')
     .option('--clear-owner', 'Clear owner agent and fall back to manager routing')
     .option('--agent-ids <ids>', 'Agent IDs to bind, comma-separated (legacy, streams without a flow)')
@@ -933,6 +938,7 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
     )
     .action(async (id, options) => {
       try {
+        if (options.assign !== undefined || options.unassign) throw assignmentRetired()
         // --clear-dependencies and --remove-dependency are one multi-name
         // flag; commander exposes it under either spelling's camelCase key.
         if (options.clearReviewers && options.reviewer?.length)
@@ -976,8 +982,6 @@ export function registerWorkstreamCommands(program: Command, flowDependencies?: 
           updates.dependsOn = parseDependsOnOptions(options.dependsOn)
         if (options.title) updates.title = options.title
         if (options.description) updates.description = options.description
-        if (options.assign) updates.assigneeAgentId = options.assign
-        if (options.unassign) updates.assigneeAgentId = null
         if (options.owner) updates.ownerAgentId = options.owner
         if (options.clearOwner) updates.ownerAgentId = null
         if (options.agentIds) updates.agentIds = options.agentIds.split(',').map((id: string) => id.trim())
@@ -1269,41 +1273,13 @@ only when a human actually answered elsewhere, never an inferred answer.
       }
     })
 
-  // ficus workstream handoff <id> --to <agentId> --message <msg> [options]
-  // Reassignment only — opening a review wait is `request-review`.
+  // Keep the old spelling parseable so scripts get an actionable refusal without a write.
   ws.command('handoff <id>')
-    .description(
-      'Legacy, streams without a flow: reassign the stream to another agent. In a flow, submit your step outcome with workstream advance'
-    )
-    .option('--to <agentId>', 'Agent to hand off to')
-    .requiredOption('-m, --message <msg>', "Handoff message explaining what was done/what's next")
-    .option('-f, --file <path>', 'File to include for context (can repeat)', collect, [])
-    .action(async (id, options) => {
-      try {
-        if (!options.to) {
-          outputError(
-            new Error(
-              'handoff requires --to <agentId> (message-only handoff no longer opens a review — ' +
-                'use `ficus workstream request-review <id> -m "<msg>"` to ask for review)'
-            )
-          )
-          return
-        }
-        const ws = await apiPatch<WorkStream>(`/api/workstreams/${encodeURIComponent(id)}`, {
-          assigneeAgentId: options.to,
-          handoffMessage: options.message,
-          ...(options.file.length > 0 ? { files: options.file } : {}),
-        })
-        output(
-          ws,
-          ws.status === 'queued'
-            ? `Work stream ${workStreamLabel(ws)} handed off to ${options.to}; pending admission; recipient will be notified on promotion`
-            : `Work stream ${workStreamLabel(ws)} handed off to ${options.to}`
-        )
-      } catch (error) {
-        outputError(error as Error)
-      }
-    })
+    .description('Retired direct assignment. Use ficus workstream advance for workflow transitions or revisions')
+    .option('--to <agentId>', 'Retired recipient option')
+    .option('-m, --message <msg>', 'Retired message option')
+    .option('-f, --file <path>', 'Retired file option', collect, [])
+    .action(() => outputError(assignmentRetired()))
 
   // ficus workstream done <id> [--next-steps <notes>]
   ws.command('done <id>')

@@ -123,6 +123,8 @@ import { Squad } from './Squad'
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 export type WorkStreamRow = InferSelectModel<typeof workStreams>
+export const WORK_STREAM_ASSIGNMENT_READ_ONLY =
+  'The work stream assignee is read-only. Use a workflow transition or revision to change participants.'
 
 export type WorkStreamWaitResolveErrorCode =
   | 'wait_not_found' // no such wait, or it belongs to another stream

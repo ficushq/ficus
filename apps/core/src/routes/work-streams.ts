@@ -87,6 +87,7 @@ import type { WorkStreamStatus, WorkStreamWaitCreatedBy, WorkStreamPriority } fr
 import { localMergeWarnings } from '@ficus/shared'
 import {
   WorkStream,
+  WORK_STREAM_ASSIGNMENT_READ_ONLY,
   SquadArchivedError,
   WorkStreamEventAlreadyHandledError,
   WorkStreamNotReopenableError,
@@ -132,7 +133,7 @@ import { WorkStreamBusyError, WorkStreamNotParkableError, parkWorkStream } from 
 import { computeDerivedStates } from '../services/work-streams/derived-state'
 import { listWaitHistory, toWaitJson } from '../services/work-streams/waits'
 import { db, workStreamFlowRuns } from '../db'
-import { eq, inArray, sql } from 'drizzle-orm'
+import { inArray, sql } from 'drizzle-orm'
 import { userSessionRequired } from '../services/auth/user-session-required'
 import { ciNotificationSchema, settleCiNotification } from '../services/work-streams/ci-notifications'
 import {
@@ -1573,45 +1574,7 @@ export const workStreamsRouter = new Hono()
       return c.json({ error: 'Work stream not found' }, 404)
     }
 
-    if (input.assigneeAgentId !== undefined) {
-      const [run] = await db
-        .select({ activated: workStreamFlowRuns.activated })
-        .from(workStreamFlowRuns)
-        .where(eq(workStreamFlowRuns.workStreamId, existing.id))
-      if (run?.activated)
-        return c.json(
-          {
-            error:
-              'The workflow assigns its participants. Use a workflow transition or revision instead of writing assigneeAgentId.',
-          },
-          409
-        )
-    }
-
-    // Resolve agent ID prefix for assignee
-    if (input.assigneeAgentId) {
-      const agent = await Agent.find(input.assigneeAgentId)
-      if (!agent) {
-        return c.json({ error: `Agent not found: ${input.assigneeAgentId}` }, 404)
-      }
-      input.assigneeAgentId = agent.id
-
-      // Validate assignee is in agent list (if set)
-      // Use input.agentIds if provided, otherwise fall back to existing
-      // Supports both full UUIDs and UUID prefixes in the agent list
-      const agentIdsList = input.agentIds !== undefined ? input.agentIds : existing.agentIds
-      if (agentIdsList && agentIdsList.length > 0) {
-        const isAllowed = agentIdsList.some((allowedId) => agent.id === allowedId || agent.id.startsWith(allowedId))
-        if (!isAllowed) {
-          return c.json(
-            {
-              error: `Agent ${agent.id} is not in the agents list for this work stream. Agents: ${agentIdsList.join(', ')}`,
-            },
-            400
-          )
-        }
-      }
-    }
+    if (input.assigneeAgentId !== undefined) return c.json({ error: WORK_STREAM_ASSIGNMENT_READ_ONLY }, 409)
 
     if (input.ownerAgentId) {
       const owner = await Agent.find(input.ownerAgentId)

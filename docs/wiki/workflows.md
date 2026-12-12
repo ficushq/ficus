@@ -72,7 +72,10 @@ routing: null | {
   underlying run is paused by a workflow limit. For delivery and terminal
   history it preserves the observed primary, including `null`, for that pass;
   it never names a delivery participant by inference from that history. It is
-  read-only and does not grant access or authorize a wake.
+  read-only and does not grant access or authorize a wake. A PATCH containing
+  `assigneeAgentId`, including `null`, returns HTTP 409 without applying any
+  part of the patch. Use a workflow transition or revision instead of the
+  retired CLI `handoff`, `--assign`, and `--unassign` commands.
 
 Needs You wait actions are a separate contract. Their existing `assigneeAgentId`,
 `assigneeName`, and `assigneeAgentTypeId` describe who asked, not who can act.
