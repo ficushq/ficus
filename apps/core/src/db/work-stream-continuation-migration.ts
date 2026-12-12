@@ -1,4 +1,6 @@
 import type postgres from 'postgres'
+import type { WorkStreamExecutionContext } from './schema'
+import { precontractDeliveryPass } from './precontract-delivery-pass'
 import { currentWorkStreamRouting, type RoutingRun } from '../services/workflows/current-routing'
 import {
   continuationImportHeldTargets,
@@ -10,7 +12,12 @@ import {
 
 import { holdAcceptedLegacyWake, resumableLegacyExecutionStatuses } from './legacy-automatic-execution-migration'
 
-async function reconcileAcceptedDelivery(connection: postgres.ReservedSql, old: OldCycle, exact: boolean) {
+async function reconcileAcceptedDelivery(
+  connection: postgres.ReservedSql,
+  old: OldCycle,
+  exact: boolean,
+  adoptedScope?: WorkStreamExecutionContext
+) {
   if (!old.deliveryExecutionId || !old.assigneeAgentId) return
   const [delivery] = await connection<{ id: string; messageIds: string[]; exclusive: boolean }[]>`
     SELECT e.id, receipt.ids AS "messageIds", NOT e.started_by_person_chat AND NOT EXISTS (
@@ -38,9 +45,51 @@ async function reconcileAcceptedDelivery(connection: postgres.ReservedSql, old: 
   if (!exact || !delivery.exclusive) {
     await holdAcceptedLegacyWake(connection, delivery.id, delivery.messageIds)
   } else {
-    await connection`UPDATE executions SET flow_context = flow_context || '{"scopedAutomaticWake":true}'::jsonb
-      WHERE id = ${delivery.id} AND flow_context IS NOT NULL`
+    await connection`UPDATE executions SET flow_context = coalesce(flow_context, ${JSON.stringify(adoptedScope ?? null)}::text::jsonb)
+        || '{"scopedAutomaticWake":true}'::jsonb
+      WHERE id = ${delivery.id} AND (flow_context IS NOT NULL OR ${!!adoptedScope}::boolean)`
   }
+}
+
+/** Match the old delivered row, receipt, and opening before reconstructing null scope. */
+async function adoptedContinuationScope(connection: postgres.ReservedSql, old: OldCycle) {
+  if (
+    old.status !== 'delivered' ||
+    !old.assigneeAgentId ||
+    !old.triggerExecutionId ||
+    !old.deliveryExecutionId ||
+    !old.deliveryMessageId ||
+    !old.clientId
+  )
+    return null
+  const pass = await precontractDeliveryPass(connection, old.workStreamId)
+  if (!pass || pass.agentId !== old.assigneeAgentId) return null
+  const [accepted] = await connection`
+    SELECT e.id FROM executions e
+    JOIN messages m ON m.id = ${old.deliveryMessageId} AND m.agent_id = e.agent_id AND m.role = 'human'
+      AND m.activity_execution_id = e.id::text AND m.metadata->>'source' = 'inbox'
+    JOIN inbox i ON m.metadata->'inboxMessageIds' = jsonb_build_array(i.id)
+    JOIN executions trigger ON trigger.id = ${old.triggerExecutionId} AND trigger.agent_id = e.agent_id
+    LEFT JOIN executions progress ON progress.id = ${old.progressExecutionId}
+    WHERE e.id = ${old.deliveryExecutionId} AND e.agent_id = ${pass.agentId} AND NOT e.started_by_person_chat
+      AND e.flow_context IS NULL AND e.status = ANY(${resumableLegacyExecutionStatuses}::execution_status[])
+      AND e.started_at >= ${pass.since}::timestamp AND i.created_at >= ${pass.since}::timestamp AND i.created_at <= e.started_at
+      AND i.sender_type = 'system' AND i.recipient_type = 'agent' AND i.recipient_id = e.agent_id::text
+      AND i.metadata->>'source' = 'work-stream-continuation' AND i.metadata->>'workStreamId' = ${old.workStreamId}
+      AND i.metadata->>'generation' = ${String(old.generation)} AND i.metadata->>'attemptId' IS NULL
+      AND i.metadata->>'deliveryVersion' IS NULL
+      AND i.idempotency_key = ${old.clientId} AND i.metadata->>'clientId' = i.idempotency_key
+      AND i.idempotency_key = concat('work-stream-continuation:', ${old.workStreamId}::text, ':', ${old.generation}::int,
+        ':', i.metadata->>'kind', ':', i.metadata->>'attempt', ':', trigger.id)
+      AND i.metadata->>'kind' IN ('normal', 'transport') AND i.metadata->>'attempt' ~ '^[1-9][0-9]*$'
+      AND i.delivered_at IS NOT NULL
+      AND trigger.ended_at BETWEEN ${pass.since}::timestamp AND e.started_at
+      AND NOT trigger.started_by_person_chat
+      AND (${old.progressExecutionId}::uuid IS NULL OR (progress.agent_id = e.agent_id AND progress.ended_at <= e.started_at
+        AND (progress.flow_context IS NOT NULL OR (NOT progress.started_by_person_chat AND progress.ended_at >= ${pass.since}::timestamp))))
+      AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.agent_id = e.agent_id AND other.role = 'human'
+        AND other.activity_execution_id = e.id::text AND other.id <> m.id)`
+  return accepted ? pass.scope : null
 }
 
 // Freeze the legacy shape: later runtime edits must not change the data
@@ -111,8 +160,26 @@ export async function backfillWorkflowContinuationLedger(connection: postgres.Re
       // retain microseconds. The classifier only inspects receipt identity and
       // whether the timestamps are present, not their JavaScript representation.
       const old = snapshot as unknown as OldCycle
-      const plan = planContinuationImport(old, routing, source.evidence)
-      await reconcileAcceptedDelivery(connection, old, plan.disposition === 'import')
+      const original = planContinuationImport(old, routing, source.evidence)
+      const scope = original.disposition === 'owner-hold' ? await adoptedContinuationScope(connection, old) : null
+      // Use the exact ledger witness only for import. Do not rewrite a past
+      // trigger or cutoff execution's durable provenance to make it a wake.
+      const matchCompletedPredecessor = (row: ExecutionEvidence) =>
+        row.id === old.triggerExecutionId &&
+        row.flowContext?.workStreamId === scope?.workStreamId &&
+        row.flowContext?.attemptId === scope?.attemptId &&
+        row.flowContext?.stepId === scope?.stepId &&
+        row.flowContext?.deliveryVersion === undefined
+      const plan = scope
+        ? planContinuationImport(
+            old,
+            routing,
+            source.evidence.map((row) =>
+              !row.flowContext || matchCompletedPredecessor(row) ? { ...row, flowContext: scope } : row
+            )
+          )
+        : original
+      await reconcileAcceptedDelivery(connection, old, plan.disposition === 'import', scope ?? undefined)
       if (plan.disposition === 'import') {
         const { assignee_agent_id: _assignee, ...legacy } = source.legacy
         const payload = JSON.stringify({

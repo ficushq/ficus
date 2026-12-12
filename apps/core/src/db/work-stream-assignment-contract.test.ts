@@ -9,7 +9,7 @@ import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
 import { workStreamAssignmentContractMigrations } from './work-stream-contract-marker'
 import { eq } from 'drizzle-orm'
-import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
+import { advanceWorkflowRun, createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import {
   WORK_STREAM_WATCHDOG_SHAPE_SQL,
   workStreamWatchdogMode,
@@ -89,6 +89,63 @@ test('ordinary migration imports legacy obligations atomically and does not need
         (${flowAgent}, 'human', 'Scoped assignment', ${connection.json({ source: 'inbox', executionId: flowExecution, inboxMessageIds: [flowWork] })}, true, ${crypto.randomUUID()}),
         (${actor}, 'human', 'Disputed assignment mixed with a personal note',
           ${connection.json({ source: 'inbox', executionId: batch, inboxMessageIds: [assignment, personal] })}, true, ${batchMessage})`
+      const complete = { action: 'complete', expectedVersion: 0, attemptId: 1, outcome: 'completed', evidence: 'Done' }
+      const ready = advanceWorkflowRun(state, complete)
+      const deliveries: Array<{
+        streamId: string
+        agentId: string
+        executionId: string
+        messageId: string
+        automatic: boolean
+      }> = []
+      for (const automatic of [false, true]) {
+        const streamId = crypto.randomUUID(),
+          agentId = crypto.randomUUID(),
+          executionId = crypto.randomUUID(),
+          messageId = crypto.randomUUID(),
+          inboxId = crypto.randomUUID(),
+          originId = crypto.randomUUID()
+        deliveries.push({ streamId, agentId, executionId, messageId, automatic })
+        await connection`INSERT INTO agents (id, agent_type_id, squad_id) VALUES (${agentId}, 'contract-worker', ${squad})`
+        await connection`INSERT INTO work_streams (id, title, squad_id, assignee_agent_id, status)
+          VALUES (${streamId}, 'In flight delivery', ${squad}, ${agentId}, 'active')`
+        await connection`INSERT INTO work_stream_flow_runs (work_stream_id, activated, attempt_agents, create_request_id,
+          create_request_hash, source, state, version, created_by) VALUES (${streamId}, true,
+          ${connection.json({ 1: agentId })}, ${crypto.randomUUID()}, 'fixture',
+          ${connection.json(resolveWorkflow({ kind: 'inline', definition }))}, ${connection.json(ready)}, ${ready.version}, 'fixture')`
+        await connection`INSERT INTO work_stream_flow_transitions (work_stream_id, request_id, request_hash, command, version, state_status, actor_key, created_at)
+          VALUES (${streamId}, ${crypto.randomUUID()}, 'fixture', ${connection.json(complete)}, ${ready.version}, 'completion-ready', 'legacy', now() - interval '1 minute')`
+        await connection`INSERT INTO executions (id, agent_id, status, message) VALUES
+          (${executionId}, ${agentId}, ${automatic ? 'set-aside' : 'running'}, 'Accepted before upgrade')`
+        const key = automatic
+          ? `work-stream-continuation:${streamId}:4:normal:1:${originId}`
+          : `flow-wait:${originId}:1`
+        const metadata = automatic
+          ? {
+              source: 'work-stream-continuation',
+              workStreamId: streamId,
+              generation: 4,
+              kind: 'normal',
+              attempt: 1,
+              clientId: key,
+            }
+          : { source: 'workflow-wait-resolution', workStreamId: streamId, attemptId: 1, delivery: true }
+        await connection`INSERT INTO inbox (id, recipient_type, recipient_id, sender_type, content, metadata, idempotency_key, created_at, delivered_at)
+          VALUES (${inboxId}, 'agent', ${agentId}, 'system', 'Accepted before upgrade', ${connection.json(metadata)}, ${key},
+            now() - interval '10 seconds', now() - interval '10 seconds')`
+        await connection`INSERT INTO messages (id, agent_id, role, content, metadata, pending) VALUES
+          (${messageId}, ${agentId}, 'human', 'Accepted before upgrade', ${connection.json({ source: 'inbox', executionId, inboxMessageIds: [inboxId] })}, true)`
+        if (automatic) {
+          await connection`INSERT INTO executions (id, agent_id, status, ended_at) VALUES
+            (${originId}, ${agentId}, 'completed', now() - interval '20 seconds')`
+          await connection`INSERT INTO work_stream_continuations (work_stream_id, assignee_agent_id, generation, status,
+            normal_attempt_count, attempt_count, client_id, trigger_execution_id, delivery_execution_id, delivery_message_id, last_delivered_at)
+            VALUES (${streamId}, ${agentId}, 4, 'delivered', 1, 2, ${key}, ${originId}, ${executionId}, ${messageId}, now())`
+        } else {
+          await connection`INSERT INTO work_stream_waits (id, work_stream_id, type, opened_at, closed_at, resolution)
+            VALUES (${originId}, ${streamId}, 'manual', now() - interval '30 seconds', now() - interval '20 seconds', 'cleared')`
+        }
+      }
       const [before] =
         await old`SELECT pg_backend_pid() AS pid, assignee_agent_id FROM work_streams WHERE id = ${stream}`
       expect(before?.assignee_agent_id).toBe(actor)
@@ -115,6 +172,10 @@ test('ordinary migration imports legacy obligations atomically and does not need
       expect(
         (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
       ).toEqual(oldScope)
+      for (const { executionId } of deliveries) {
+        const [row] = await connection`SELECT flow_context FROM executions WHERE id = ${executionId}`
+        expect(row?.flow_context).toBeNull()
+      }
       expect([...(await connection`SELECT id, pending FROM messages WHERE activity_execution_id = ${batch}`)]).toEqual([
         { id: batchMessage, pending: true },
       ])
@@ -124,6 +185,35 @@ test('ordinary migration imports legacy obligations atomically and does not need
       expect(
         (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
       ).toEqual({ ...oldScope, scopedAutomaticWake: true })
+      for (const { streamId, executionId, messageId, automatic } of deliveries) {
+        const [row] = await connection`SELECT status, flow_context FROM executions WHERE id = ${executionId}`
+        expect(row).toMatchObject({
+          status: automatic ? 'set-aside' : 'running',
+          flow_context: {
+            workStreamId: streamId,
+            attemptId: 1,
+            stepId: definition.entry,
+            deliveryVersion: ready.version,
+            ...(automatic ? { scopedAutomaticWake: true } : { scopedControlWake: true }),
+          },
+        })
+        expect((await connection`SELECT pending FROM messages WHERE id = ${messageId}`)[0]?.pending).toBe(true)
+        expect(
+          await connection`SELECT id FROM work_stream_waits WHERE work_stream_id = ${streamId} AND closed_at IS NULL`
+        ).toHaveLength(0)
+        if (automatic) {
+          const [ledger] =
+            await connection`SELECT target_key, generation, attempt_count, delivery_execution_id, delivery_message_id
+            FROM workflow_continuations WHERE work_stream_id = ${streamId}`
+          expect(ledger).toMatchObject({
+            target_key: `delivery:1:${ready.version}`,
+            generation: 4,
+            attempt_count: 2,
+            delivery_execution_id: executionId,
+            delivery_message_id: messageId,
+          })
+        }
+      }
       const prompts =
         await connection`SELECT id, content, metadata, pending FROM messages WHERE activity_execution_id = ${batch}`
       expect(prompts).toHaveLength(2)

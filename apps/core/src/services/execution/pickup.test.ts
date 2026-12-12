@@ -5,7 +5,7 @@ import { acquireMaintenanceTestIsolation } from '../../test-utils/maintenance-te
 // Mirrors concurrency-limits.pickup.test.ts's timeout rationale: real
 // execution-lifecycle transitions with waitFor budgets up to 15s.
 setDefaultTimeout(30000)
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { randomUUID } from 'crypto'
 import { fileURLToPath } from 'node:url'
 import { db } from '../../db'
@@ -25,6 +25,7 @@ import {
   chatSendReceipts,
   workflowBindings,
   workStreamWaits,
+  workStreamFlowTransitions,
   workflowContinuations,
   recoveryEpisodes,
   recoveryDecisions,
@@ -643,6 +644,187 @@ describeSubprocess('attemptPickup result matrix', () => {
       await client.end({ timeout: 1 })
     }
   }
+
+  test.each([
+    'delivery-control',
+    'delivery-continuation',
+    'predecessor-continuation',
+    'prior-pass-control',
+    'prior-pass-continuation',
+    'mixed-control',
+  ])('imports only proven pre-contract delivery openings (%s)', async (mode) => {
+    const { advanceWorkflowRun } = await import('@ficus/shared')
+    const { ensureLegacyWorkStreamFixtureSchema, workStreamContinuations } =
+      await import('../../test-utils/legacy-work-stream-schema')
+    const { agent, stream, execution, receipt, state, definition } = await scopedWakeFixture(false, 'workflow')
+    await ensureLegacyWorkStreamFixtureSchema()
+    const command = {
+      action: 'complete',
+      expectedVersion: 0,
+      attemptId: 1,
+      outcome: 'completed',
+      evidence: 'Done',
+      resume: false,
+    } as const
+    const ready = advanceWorkflowRun(state, command)
+    expect(ready.status).toBe('completion-ready')
+    const boundary = new Date(Date.now() - 120_000)
+    const prior = new Date(boundary.getTime() - 1000)
+    const after = new Date(boundary.getTime() + 1000)
+    const receiptTime = mode.startsWith('prior') ? prior : after
+    await db
+      .update(workStreamFlowRuns)
+      .set({ state: ready, version: ready.version })
+      .where(eq(workStreamFlowRuns.workStreamId, stream.id))
+    await db.insert(workStreamFlowTransitions).values({
+      workStreamId: stream.id,
+      requestId: randomUUID(),
+      requestHash: 'fixture',
+      command,
+      version: ready.version,
+      stateStatus: 'completion-ready',
+      actorKey: `agent:${agent.id}`,
+      createdAt: boundary,
+    })
+    await db
+      .update(executions)
+      .set({ flowContext: null, startedAt: receiptTime })
+      .where(eq(executions.id, execution.id))
+    const [opening] = await db.select().from(messages).where(eq(messages.activityExecutionId, execution.id))
+    if (mode.endsWith('continuation')) {
+      const [trigger] = await db
+        .insert(executions)
+        .values({
+          agentId: agent.id,
+          status: 'completed',
+          startedAt: receiptTime,
+          endedAt: receiptTime,
+          flowContext:
+            mode === 'predecessor-continuation'
+              ? { workStreamId: stream.id, attemptId: 1, stepId: definition.entry }
+              : null,
+        })
+        .returning()
+      createdExecutionIds.push(trigger!.id)
+      const generation = 7
+      const key = `work-stream-continuation:${stream.id}:${generation}:normal:1:${trigger!.id}`
+      await db
+        .update(inbox)
+        .set({
+          idempotencyKey: key,
+          createdAt: receiptTime,
+          deliveredAt: receiptTime,
+          metadata: {
+            source: 'work-stream-continuation',
+            workStreamId: stream.id,
+            generation,
+            kind: 'normal',
+            attempt: 1,
+            clientId: key,
+          },
+        })
+        .where(eq(inbox.id, receipt.id))
+      await db.insert(workStreamContinuations).values({
+        workStreamId: stream.id,
+        assigneeAgentId: agent.id,
+        status: 'delivered',
+        generation,
+        normalAttemptCount: 1,
+        transportAttemptCount: 2,
+        triggerExecutionId: trigger!.id,
+        clientId: key,
+        deliveryMessageId: opening!.id,
+        deliveryExecutionId: execution.id,
+        lastDeliveredAt: receiptTime,
+      })
+    } else {
+      const [wait] = await db
+        .insert(workStreamWaits)
+        .values({ workStreamId: stream.id, type: 'manual', closedAt: receiptTime, resolution: 'cleared' })
+        .returning()
+      await db
+        .update(inbox)
+        .set({
+          idempotencyKey: `flow-wait:${wait!.id}:1`,
+          createdAt: receiptTime,
+          deliveredAt: receiptTime,
+          metadata: { source: 'workflow-wait-resolution', workStreamId: stream.id, attemptId: 1, delivery: true },
+        })
+        .where(eq(inbox.id, receipt.id))
+      if (mode === 'mixed-control') {
+        const [other] = await db
+          .insert(inbox)
+          .values({
+            recipientType: 'agent',
+            recipientId: agent.id,
+            senderType: 'system',
+            content: 'Other work',
+            metadata: { source: 'workflow', workStreamId: stream.id, attemptId: 99 },
+          })
+          .returning()
+        await db
+          .update(messages)
+          .set({ metadata: { source: 'inbox', executionId: execution.id, inboxMessageIds: [receipt.id, other!.id] } })
+          .where(eq(messages.id, opening!.id))
+      }
+    }
+    await applyAssignmentContract()
+    await execution.reload()
+    const waits = await db
+      .select()
+      .from(workStreamWaits)
+      .where(and(eq(workStreamWaits.workStreamId, stream.id), isNull(workStreamWaits.closedAt)))
+    if (mode.startsWith('prior') || mode === 'mixed-control') {
+      expect(execution.status).toBe('stopped')
+      expect(waits).toHaveLength(1)
+      expect(waits[0]?.actor).toBe('owner')
+      const [retained] = await db.select().from(messages).where(eq(messages.id, opening!.id))
+      expect(retained).toMatchObject({ content: opening!.content, pending: false, injectedAt: null })
+      expect(await attemptPickup(execution)).toBe('not-queued')
+      expect(createdSessions).toEqual([])
+      return
+    }
+    expect(execution.flowContext).toMatchObject({
+      workStreamId: stream.id,
+      attemptId: 1,
+      stepId: definition.entry,
+      deliveryVersion: ready.version,
+      ...(mode === 'delivery-control' ? { scopedControlWake: true } : { scopedAutomaticWake: true }),
+    })
+    expect(waits).toEqual([])
+    if (mode.endsWith('continuation')) {
+      const [imported] = await db
+        .select()
+        .from(workflowContinuations)
+        .where(eq(workflowContinuations.workStreamId, stream.id))
+      expect(imported).toMatchObject({
+        targetKey: `delivery:1:${ready.version}`,
+        generation: 7,
+        normalAttemptCount: 1,
+        transportAttemptCount: 2,
+        deliveryMessageId: opening!.id,
+        deliveryExecutionId: execution.id,
+      })
+      const trigger = await Execution.mustFind(imported!.triggerExecutionId!)
+      expect(trigger.flowContext).toEqual(
+        mode === 'predecessor-continuation' ? { workStreamId: stream.id, attemptId: 1, stepId: definition.entry } : null
+      )
+    }
+    expect(await attemptPickup(execution)).toBe('started')
+    await waitFor(async () => createdSessions[0]?.pi.promptCalls.length === 1, {
+      description: 'the old delivery prompt',
+    })
+    const pi = createdSessions[0]!.pi
+    expect(pi.promptCalls[0]?.text).toBe(opening!.content)
+    pi.persistUserPrompt('legacy-delivery-entry')
+    pi.simulateNormalEnd('delivery response')
+    await waitFor(async () => (await Execution.mustFind(execution.id)).status === 'completed', {
+      description: 'old delivery settles',
+    })
+    const [saved] = await db.select().from(messages).where(eq(messages.id, opening!.id))
+    expect(saved).toMatchObject({ pending: false, metadata: { sessionEntryId: 'legacy-delivery-entry' } })
+    expect(await agent.getActiveExecution()).toBeFalsy()
+  })
 
   test.each(['exact', 'disputed', 'interrupted-refusal'])(
     'legacy continuation opening preserves exact receipt authority (%s)',

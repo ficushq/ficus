@@ -20,7 +20,7 @@ export async function backfillWorkStreamAssignmentContract(connection: postgres.
   // committed transaction before this cutoff is visible to the import; another
   // transaction cannot write an old lease between copy and DROP. These locks
   // end at commit and are not a startup fence or a change to runtime roles.
-  await connection`LOCK TABLE agents, agent_types, work_stream_flow_runs, work_stream_waits,
+  await connection`LOCK TABLE agents, agent_types, work_stream_flow_runs, work_stream_flow_transitions, work_stream_waits,
     work_stream_arrivals, executions, inbox, inbox_attachments, messages, chat_send_receipts,
     execution_admission_reservations, recovery_episodes, recovery_attempts, recovery_decisions,
     schedules, schedule_health_events, workflow_continuations, workflow_continuation_import_holds,

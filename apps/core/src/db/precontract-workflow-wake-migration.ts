@@ -4,12 +4,47 @@ import {
   preservePersonalBatchMail,
   resumableLegacyExecutionStatuses,
 } from './legacy-automatic-execution-migration'
+import { precontractDeliveryPass } from './precontract-delivery-pass'
+
+async function adoptVersionlessDeliveryControl(
+  connection: postgres.ReservedSql,
+  turn: { id: string; streamIds: string[]; receiptIds: string[]; control: boolean }
+) {
+  if (!turn.control || turn.streamIds.length !== 1) return false
+  const pass = await precontractDeliveryPass(connection, turn.streamIds[0]!)
+  if (!pass) return false
+  // The old producer did not stamp a version. The actual wait-resolution key
+  // and a receipt created on this pass distinguish it from a prior delivery.
+  const [adopted] = await connection`
+    UPDATE executions e SET flow_context = ${JSON.stringify({ ...pass.scope, scopedControlWake: true })}::text::jsonb
+    WHERE e.id = ${turn.id} AND e.flow_context IS NULL AND e.agent_id = ${pass.agentId}
+      AND e.started_at >= ${pass.since}::timestamp AND NOT EXISTS (
+        SELECT 1 FROM inbox i WHERE i.id = ANY(${turn.receiptIds}::uuid[]) AND NOT EXISTS (
+          SELECT 1 FROM work_stream_waits w
+          WHERE w.work_stream_id = ${pass.scope.workStreamId} AND w.closed_at >= ${pass.since}::timestamp
+            AND w.closed_at <= i.created_at AND (w.flow_attempt_id IS NULL OR w.flow_attempt_id = ${pass.scope.attemptId})
+            AND i.idempotency_key = concat('flow-wait:', w.id, ':', ${pass.scope.attemptId}::int)
+            AND i.metadata->>'attemptId' = ${String(pass.scope.attemptId)} AND i.metadata->>'delivery' = 'true'
+            AND i.metadata->>'deliveryVersion' IS NULL AND i.created_at <= e.started_at
+        )
+      ) RETURNING e.id`
+  return !!adopted
+}
 
 /** Carry forward the opening receipt's purpose, never the recipient's latest binding. */
 export async function backfillAcceptedWorkflowWakes(connection: postgres.ReservedSql) {
-  const disputed = await connection<{ id: string; messageId: string; messageIds: string[]; streamIds: string[] }[]>`
+  const disputed = await connection<
+    {
+      id: string
+      messageId: string
+      messageIds: string[]
+      streamIds: string[]
+      receiptIds: string[]
+      control: boolean
+    }[]
+  >`
     WITH accepted AS (
-      SELECT e.id, opening.id AS "messageId", receipt.message_ids AS "messageIds", receipt.stream_ids AS "streamIds", receipt.recovery_ids, receipt.control, receipt.exact
+      SELECT e.id, opening.id AS "messageId", receipt.message_ids AS "messageIds", receipt.stream_ids AS "streamIds", receipt.recovery_ids, receipt.receipt_ids, receipt.control, receipt.exact
       FROM executions e
       JOIN LATERAL (
         SELECT m.id, m.content, m.metadata, m.from_person_chat FROM messages m
@@ -23,6 +58,7 @@ export async function backfillAcceptedWorkflowWakes(connection: postgres.Reserve
         ))
       JOIN LATERAL (
         SELECT bool_or(m.id = opening.id) AS scoped_opening, array_agg(DISTINCT m.id) AS message_ids,
+          array_agg(DISTINCT i.id) AS receipt_ids,
           array_agg(DISTINCT i.id ORDER BY i.id)
           FILTER (WHERE i.metadata->>'recoveryId' IS NOT NULL) AS recovery_ids,
           bool_and(i.metadata->>'source' = 'workflow-wait-resolution' AND i.metadata->>'recoveryId' IS NULL) AS control,
@@ -59,10 +95,11 @@ export async function backfillAcceptedWorkflowWakes(connection: postgres.Reserve
           ELSE jsonb_build_object('recoveryWakeInboxIds', accepted.recovery_ids) END
       FROM accepted WHERE accepted.exact AND e.id = accepted.id
     )
-    SELECT id, "messageId", "messageIds", "streamIds" FROM accepted WHERE NOT exact`
+    SELECT id, "messageId", "messageIds", "streamIds", receipt_ids AS "receiptIds", control FROM accepted WHERE NOT exact`
   // An old mailbox could accept several assignments at once. Do not let
   // one matching receipt lend its authority to a different attempt's text.
   for (const turn of disputed) {
+    if (await adoptVersionlessDeliveryControl(connection, turn)) continue
     for (const id of turn.messageIds) await preservePersonalBatchMail(connection, turn.id, id)
     await holdAcceptedLegacyWake(connection, turn.id, turn.messageIds)
     const note = `The accepted workflow inbox batch ${turn.messageId} for execution ${turn.id} has conflicting scope. Inspect the original receipts before deciding how to continue. Unblocking does not replay the held batch.`

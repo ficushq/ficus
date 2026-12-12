@@ -311,6 +311,13 @@ persists, PostgreSQL rolls back the cutoff without committing any changes.
 Let the old transaction finish (or stop the old services normally), then
 retry with compatible Core.
 
+Before removing the old stores, Core also adopts in-flight delivery openings
+whose old completion-ready records omitted a delivery version. The current
+pass needs a dated workflow transition and matching accepted wait-resolution
+or continuation evidence. This keeps the existing execution and receipt and
+retains the continuation counters. A receipt from an earlier pass or a mixed
+opening without one provable scope is held for the owner, not replayed.
+
 Once the migration commits, older Core builds can fail when they query the
 removed fields or table. Do not use an earlier binary to recover that database.
 Restart with the same or a compatible newer Core build and let ordinary startup
