@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, open, readFile, readdir, realpath, unlink } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { readRegistryStrict } from './state'
 import { LOCAL_SUPERVISORS, type LocalSupervisor } from './types'
 
@@ -188,7 +188,10 @@ async function syncDirectory(path: string) {
 }
 
 /** Copy and verify the exact migration and serving bundles within an already-claimed controller directory. */
-export async function stageVerifiedSourceRelease(receipt: SourceReleaseReceipt, stage: string) {
+export async function stageVerifiedSourceRelease(
+  receipt: Pick<SourceReleaseReceipt, 'root' | 'digest'>,
+  stage: string
+) {
   const paths = await releaseFiles(receipt.root)
   await mkdir(stage, { mode: 0o700 })
   const directories = new Set([stage])
@@ -339,6 +342,38 @@ export async function stageRegisteredSourceCandidate(input: {
   if (!(await carriesGuardedFloor(root))) return null
   const registration = await registryFor(root, input.home)
   return writeCandidateReceipt(root, { operationId: input.operationId, commit: input.commit }, registration)
+}
+
+/**
+ * Snapshot a built candidate from its own checkout inside the forward lock.
+ * This neither changes the serving checkout nor authorizes any phase transition.
+ */
+export async function stageIsolatedSourceCandidate(input: {
+  root: string
+  home: string
+  operationId: string
+  commit: string
+}) {
+  if (!operationPattern.test(input.operationId) || !shaPattern.test(input.commit))
+    throw new Error('Invalid source update release or operation identity')
+  const root = await realpath(input.root)
+  const registration = await registryFor(root, input.home)
+  const activation = join(registration.cli, 'schema-activation')
+  const scope = join(activation, registration.label)
+  const forward = join(scope, `forward-${input.operationId}.lock`)
+  const fromServing = relative(root, forward)
+  if (fromServing !== '..' && !fromServing.startsWith(`..${sep}`) && !isAbsolute(fromServing))
+    throw new Error('Source candidate staging requires a separate protected forward directory')
+  for (const path of [activation, scope, forward]) await assertOwnedPath(path, 'directory', 0o077)
+  const checkout = join(forward, 'checkout')
+  await assertOwnedPath(checkout, 'directory', 0o022)
+  const digest = await checkoutReleaseDigest(checkout, input.commit)
+  if (!(await carriesGuardedFloor(checkout)))
+    throw new Error('The staged forward candidate does not carry the guarded schema floor')
+  const release = join(forward, 'release')
+  await stageVerifiedSourceRelease({ root: checkout, digest }, release)
+  await syncDirectory(forward)
+  return { operationId: input.operationId, root, commit: input.commit, release, digest }
 }
 
 if (import.meta.main) {

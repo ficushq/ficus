@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   chmodSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,6 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { recordManagedSourceActivation } from './source-activation-owner'
 import {
+  stageIsolatedSourceCandidate,
   stageRegisteredSourceCandidate,
   stageSourceReleaseReceipt,
   verifySourceReleaseReceipt,
@@ -134,6 +136,63 @@ await Bun.write('apps/core/dist/candidate-hook-ran', 'after build');`
     writeFileSync(join(root, 'apps/core/fixture-build.ts'), 'process.exit(2);')
     expect(run().exitCode).not.toBe(0)
     expect(existsSync(hook)).toBe(false)
+  })
+
+  test('stages the exact forward checkout separately without overwriting any serving release or receipt', async () => {
+    const scope = join(home, '.ficus/cli/schema-activation/ficus')
+    const active = join(scope, 'operation.lock')
+    const forward = join(scope, `forward-${operationId}.lock`)
+    mkdirSync(join(active, 'release/apps/core/dist'), { recursive: true, mode: 0o700 })
+    mkdirSync(forward, { mode: 0o700 })
+    const currentBundle = join(active, 'release/apps/core/dist/index.js')
+    const currentReceipt = join(scope, 'core-schema-contract.json')
+    const currentDsn = join(active, 'runtime.dsn')
+    writeFileSync(currentBundle, 'active-stage bytes')
+    writeFileSync(currentReceipt, 'current active record bytes')
+    writeFileSync(currentDsn, 'existing runtime-only credential')
+    const checkout = join(forward, 'checkout')
+    cpSync(root, checkout, { recursive: true })
+    writeFileSync(join(checkout, 'apps/core/dist/index.js'), 'new candidate index')
+    const input = { root, home, operationId, commit }
+    await expect(stageIsolatedSourceCandidate({ ...input, commit: prior })).rejects.toThrow(
+      'exact clean update checkout'
+    )
+    expect(existsSync(join(forward, 'release'))).toBe(false)
+    const staged = await stageIsolatedSourceCandidate(input)
+    expect(staged).toEqual({
+      operationId,
+      root,
+      commit,
+      release: join(forward, 'release'),
+      digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+    })
+    expect(readFileSync(join(staged.release, 'apps/core/dist/index.js'), 'utf8')).toBe('new candidate index')
+    expect(readFileSync(join(root, 'apps/core/dist/index.js'), 'utf8')).toBe('index.js')
+    expect(readFileSync(currentBundle, 'utf8')).toBe('active-stage bytes')
+    expect(readFileSync(currentReceipt, 'utf8')).toBe('current active record bytes')
+    expect(readFileSync(currentDsn, 'utf8')).toBe('existing runtime-only credential')
+    await expect(stageIsolatedSourceCandidate(input)).rejects.toThrow('EEXIST')
+    await expect(stageIsolatedSourceCandidate({ ...input, operationId: '../operation.lock' })).rejects.toThrow(
+      'Invalid source update release or operation identity'
+    )
+  })
+
+  test('refuses a symlink or a writable forward slot before inspecting the candidate', async () => {
+    const scope = join(home, '.ficus/cli/schema-activation/ficus')
+    mkdirSync(scope, { recursive: true, mode: 0o700 })
+    const forward = join(scope, `forward-${operationId}.lock`)
+    symlinkSync(root, forward)
+    await expect(stageIsolatedSourceCandidate({ root, home, operationId, commit })).rejects.toThrow(
+      'private owned directory'
+    )
+    expect(existsSync(join(root, 'release'))).toBe(false)
+    rmSync(forward)
+    mkdirSync(forward)
+    chmodSync(forward, 0o770)
+    await expect(stageIsolatedSourceCandidate({ root, home, operationId, commit })).rejects.toThrow(
+      'private owned directory'
+    )
+    expect(existsSync(join(forward, 'release'))).toBe(false)
   })
 
   test('an explicit fresh setup can pin its registered candidate without fabricating a legacy updater run', async () => {
