@@ -130,11 +130,11 @@ async function conversationImage(agentId: string) {
   return (await Image.find(image!.id))!
 }
 
-/** A work stream in `squadId`, with `worker` bound as its assignee. */
+/** A work stream in `squadId`, with `worker` in its stable crew. */
 async function stream(squadId = squadA) {
   const [row] = await db
     .insert(workStreams)
-    .values({ squadId, title: prefix, status: 'active', assigneeAgentId: squadId === squadA ? worker.agentId : null })
+    .values({ squadId, title: prefix, status: 'active', agentIds: squadId === squadA ? [worker.agentId] : [] })
     .returning()
   streams.push(row!.id)
   return row!
@@ -192,7 +192,7 @@ test('sources outside the caller’s conversation or squad are refused with one 
   // The sibling may write this stream, so only the source decides.
   await db
     .update(workStreams)
-    .set({ agentIds: [sibling.agentId] })
+    .set({ agentIds: [worker.agentId, sibling.agentId] })
     .where(eq(workStreams.id, target.id))
   const answers = [
     // A sibling in the same squad has its own conversation.
@@ -248,6 +248,20 @@ test('sources outside the caller’s conversation or squad are refused with one 
   ).toBe(403)
   expect((await listStreamAssets(target.id)).inputs).toEqual([])
   await Image.deleteMany([staged!.id])
+})
+
+test('a retained primary alone cannot write attachments', async () => {
+  const image = await conversationImage(worker.agentId)
+  const target = await stream()
+  await db
+    .update(workStreams)
+    .set({ agentIds: [], assigneeAgentId: worker.agentId })
+    .where(eq(workStreams.id, target.id))
+  expect(
+    await refusal(
+      attachStreamAsset({ identity: worker, streamId: target.id, source: { kind: 'image', imageId: image.id } })
+    )
+  ).toEqual({ status: 403, message: 'Forbidden' })
 })
 
 test('a private conversation’s image is its owner’s alone to read and to share, even against another administrator', async () => {

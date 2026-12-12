@@ -156,7 +156,7 @@ export async function canReadStreamAssets(identity: Identity, stream: Pick<Strea
  */
 export async function canWriteStreamInputs(
   identity: Identity,
-  stream: Pick<StreamRow, 'id' | 'squadId' | 'assigneeAgentId' | 'ownerAgentId' | 'agentIds'>,
+  stream: Pick<StreamRow, 'id' | 'squadId' | 'ownerAgentId' | 'agentIds'>,
   store: DbHandle = db
 ): Promise<boolean> {
   if (await hasPermission(identity, 'workstreams:update', stream.squadId)) return true
