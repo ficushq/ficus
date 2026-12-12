@@ -291,6 +291,28 @@ describe('route-scoped slot waiting and alternative participant clocks', () => {
     }
   )
 
+  test.each(['unscoped work', 'wrong step', 'prior delivery'] as const)(
+    '%s cannot reset the current pinned attempt progress clock',
+    async (origin) => {
+      await run(owner, 10)
+      const [late] = await run(owner, 44, origin === 'unscoped work' ? null : 1)
+      if (origin !== 'unscoped work') {
+        await db
+          .update(executions)
+          .set({
+            flowContext: {
+              workStreamId: streamId,
+              attemptId: 1,
+              stepId: origin === 'wrong step' ? 'earlier-step' : definition.steps[0]!.id,
+              ...(origin === 'prior delivery' ? { deliveryVersion: 2 } : {}),
+            },
+          })
+          .where(eq(executions.id, late!.id))
+      }
+      expect((await observe()).snapshot.unservedSince).toEqual(at(10))
+    }
+  )
+
   test('a subscription queued for several hours is a capacity wait, not a stall', async () => {
     await db
       .update(workStreams)

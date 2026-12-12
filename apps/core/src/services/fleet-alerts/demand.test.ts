@@ -454,6 +454,7 @@ describe('actionable squad demand', () => {
         status: 'running',
         startedAt: at(90),
         runStartedAt: at(60),
+        flowContext: { workStreamId: id, attemptId: 1, stepId: definition.entry },
       })
       .returning()
     // A fresh generic heartbeat/update and unrelated output cannot cover a stuck turn.

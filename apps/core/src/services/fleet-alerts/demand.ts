@@ -58,6 +58,7 @@ interface StreamDemand {
 interface RunnableStreamRoute {
   agentId?: string
   attemptId?: number
+  stepId?: string
   responseRequestId?: string
 }
 
@@ -101,6 +102,7 @@ function runnableStreamRoutes(stream: StreamDemand): RunnableStreamRoute[] {
     return owners.map((agentId) => ({
       agentId,
       attemptId: attempt.id,
+      stepId: attempt.stepId,
       responseRequestId: attempt.responseAssignment?.requestId,
     }))
   })
