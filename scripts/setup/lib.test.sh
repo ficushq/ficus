@@ -4903,8 +4903,9 @@ PYEOF
     local tree
     tree=$(art_tree "$1" "$2")
     mkdir -p "${tree}/apps/core/dist" "${tree}/apps/cli/dist" "${tree}/config" "${1}/dist"
-    mkdir -p "${tree}/apps/core/drizzle"
+    mkdir -p "${tree}/apps/core/drizzle/meta"
     printf 'SELECT 1;\n' >"${tree}/apps/core/drizzle/ordinary.sql"
+    printf '%s\n' '{"entries":[{"tag":"ordinary"}]}' >"${tree}/apps/core/drizzle/meta/_journal.json"
     cat >"${tree}/apps/core/dist/migrate.js" <<'JSEOF'
 const fs = require('node:fs')
 fs.writeFileSync(
@@ -4984,6 +4985,7 @@ PYREPACK
       # Fail exactly once: the rollback restart that follows must succeed, so
       # the test can tell "rolled back and recovered" from "died twice".
       rm -f "${ART_TMP}/restart-fails"
+      if [[ -n ${ART_REMOVE_ON_FAILED_HEALTH:-} ]]; then rm -- "${ART_REMOVE_ON_FAILED_HEALTH}"; fi
       die 'fake restart_core_services: core API failed to start'
     fi
   }
@@ -5172,8 +5174,11 @@ PYREPACK
     "$(grep -c '^restart 3000$' "${ART_CALLS}" || true)" '2'
 
   # --- a migrated contraction keeps the candidate selected ---
-  mkdir -p "${ART_RELEASE_C}/apps/core/drizzle"
-  printf '%s\n' 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' >"${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
+  # Use the complete shipping journal and SQL, including older hyphenated tags.
+  ART_SOURCE_DRIZZLE="${SCRIPT_DIR}/../../apps/core/drizzle"
+  ART_CONTRACT_SQL=0296_sweet_fantastic_four.sql
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/c-unmarked"
+  cp -R "${ART_SOURCE_DRIZZLE}" "${ART_RELEASE_C}/apps/core/drizzle"
   epr_hook() { echo hook >>"${ART_CALLS}"; }
   : >"${ART_CALLS}"
   touch "${ART_TMP}/restart-fails"
@@ -5186,13 +5191,21 @@ PYREPACK
     "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
   expect_match 'artifact_activate: failed post-contract startup explains compatible forward recovery' \
     "$(cat "${ART_TMP}/forward-error")" 'roll forward with compatible Core'
-  # A previous verified release with the exact contracted migration set is
-  # compatible. It should still get the usual rollback/restart on failure.
-  for compatible_release in "${ART_RELEASE_B}" "${ART_RELEASE_C}"; do
-    mkdir -p "${compatible_release}/apps/core/drizzle/meta"
-    printf '%s\n' '{"entries":[{"tag":"ordinary"},{"tag":"fixture"}]}' >"${compatible_release}/apps/core/drizzle/meta/_journal.json"
-  done
-  cp "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql" "${ART_RELEASE_B}/apps/core/drizzle/fixture.sql"
+  # A single missing registered step is unknown, not evidence of no contraction.
+  ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
+  : >"${ART_CALLS}"
+  touch "${ART_TMP}/restart-fails"
+  ART_RC=0
+  ART_ACT_OUT=$(ART_REMOVE_ON_FAILED_HEALTH="${ART_RELEASE_C}/apps/core/drizzle/${ART_CONTRACT_SQL}" \
+    ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/missing-error") || ART_RC=$?
+  expect_eq 'artifact_activate: missing one registered candidate SQL does not authorize rollback' \
+    "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
+  expect_eq 'artifact_activate: missing registered bytes never restart the previous release' \
+    "$(grep -Ec '^(hook|restart 3000)$' "${ART_CALLS}" || true)" '1'
+  cp "${ART_SOURCE_DRIZZLE}/${ART_CONTRACT_SQL}" "${ART_RELEASE_C}/apps/core/drizzle/"
+  # The exact shipped floor in both verified trees permits normal rollback.
+  mv "${ART_RELEASE_B}/apps/core/drizzle" "${ART_TMP}/b-unmarked"
+  cp -R "${ART_SOURCE_DRIZZLE}" "${ART_RELEASE_B}/apps/core/drizzle"
   ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
   ln -sfn "${ART_RELEASE_A}" "${ART_DEST}/previous"
   : >"${ART_CALLS}"
@@ -5203,9 +5216,8 @@ PYREPACK
     "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current"):$(readlink "${ART_DEST}/previous")" "1:FICUS_RELEASE_ROLLED_BACK=1:${ART_RELEASE_B}:${ART_RELEASE_A}"
   expect_match 'artifact_activate: compatible marked rollback runs the normal hook and restart' \
     "$(tr '\n' '|' <"${ART_CALLS}")" 'restart 3000\|hook\|restart 3000\|'
-  # A matching journal alone is not sufficient if the old SQL is unreadable
-  # or differs. Retain the candidate rather than guessing at compatibility.
-  printf '\n-- changed previous migration bytes\n' >>"${ART_RELEASE_B}/apps/core/drizzle/ordinary.sql"
+  # Matching journals do not authorize rollback if any registered SQL differs.
+  printf '\n-- changed previous migration bytes\n' >>"${ART_RELEASE_B}/apps/core/drizzle/0241_bun-runtime-failure.sql"
   ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
   : >"${ART_CALLS}"
   touch "${ART_TMP}/restart-fails"
@@ -5213,11 +5225,11 @@ PYREPACK
   ART_ACT_OUT=$(ARTIFACT_ROLLBACK_HOOK=epr_hook artifact_activate "${ART_DEST}" "${ART_RELEASE_C}" 3000 2>"${ART_TMP}/different-error") || ART_RC=$?
   expect_eq 'artifact_activate: marked journals with different SQL do not authorize rollback' \
     "${ART_RC}:${ART_ACT_OUT}:$(readlink "${ART_DEST}/current")" "1:FICUS_RELEASE_ROLLED_BACK=0:${ART_RELEASE_C}"
-  cp "${ART_RELEASE_C}/apps/core/drizzle/ordinary.sql" "${ART_RELEASE_B}/apps/core/drizzle/ordinary.sql"
-  rm "${ART_RELEASE_B}/apps/core/drizzle/fixture.sql" "${ART_RELEASE_B}/apps/core/drizzle/meta/_journal.json" \
-    "${ART_RELEASE_C}/apps/core/drizzle/meta/_journal.json"
+  mv "${ART_RELEASE_B}/apps/core/drizzle" "${ART_TMP}/b-marked"
+  mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/c-marked"
+  mv "${ART_TMP}/b-unmarked" "${ART_RELEASE_B}/apps/core/drizzle"
+  mv "${ART_TMP}/c-unmarked" "${ART_RELEASE_C}/apps/core/drizzle"
   unset -f epr_hook
-  rm "${ART_RELEASE_C}/apps/core/drizzle/fixture.sql"
   # Missing migration bytes cannot prove that restarting the old release is safe.
   ln -sfn "${ART_RELEASE_B}" "${ART_DEST}/current"
   mv "${ART_RELEASE_C}/apps/core/drizzle" "${ART_TMP}/unknown-sql"

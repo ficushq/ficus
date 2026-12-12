@@ -211,10 +211,10 @@ See [`AGENTS.md`](../../AGENTS.md) for the full conventions list, including DB m
 - **Agent type** — Template (YAML) defining system prompt, tools, model, skills for an agent role.
 - **Agent** — Persistent instance of an agent type. Owns a Pi SDK session.
 - **Execution** — One wake-up cycle of an agent (one turn of work).
-- **Work stream** — One deliverable assigned to a squad, progressed by its workflow flow or legacy assignment-based orchestration.
+- **Work stream** — One deliverable owned by a squad and progressed through workflow attempts and delivery. On upgrade, supported legacy assignments are imported; ambiguous work stays on an owner hold.
 - **Default agent** — Persistent squad member (e.g. the manager). Protected from unspawn.
 - **Flex agent** — Per-work-stream agent. Auto-cleaned when work stream completes.
-- **Handoff** — Transfer of responsibility for work. Legacy streams use reassignment; flow streams follow their selected workflow's transition rules.
+- **Handoff** — Transfer of responsibility by a workflow transition. A legacy import hold needs an explicit owner decision rather than manual reassignment.
 - **Steer** — Interrupt a running agent with a message (`ficus inbox send ... --steer`).
 - **Follow-up** — Queue a message for after the current turn (`--follow-up`).
 - **Inbox** — Per-agent message queue; also used for system notifications and human messages.

@@ -4746,6 +4746,31 @@ done <"$1"
 export FICUS_ROOT="$2"
 cd "$2/apps/core" && exec bun dist/migrate.js'
 
+# Enumerate registered migrations without skipping malformed tags. Hyphens
+# occur in shipped tags; path separators and traversal never do.
+_artifact_migration_tags() { # SQL_DIR
+  jq -er '
+    .entries | if type == "array" then map(.tag) else error("invalid migration journal") end as $tags
+    | if ($tags | length) == 0 or ($tags | unique | length) != ($tags | length)
+        or any($tags[]; type != "string" or (test("^[a-zA-Z0-9_-]+\\z") | not))
+      then error("invalid migration tags") else $tags[] end
+  ' "$1/meta/_journal.json" 2>/dev/null
+}
+
+# Returns grep's status: marked (0), complete unmarked (1), or unknown (2).
+_artifact_scan_migration_floor() { # RELEASE
+  local sql_dir="$1/apps/core/drizzle" tags tag path
+  local -a files=()
+  tags=$(_artifact_migration_tags "${sql_dir}") || return 2
+  while IFS= read -r tag; do
+    path="${sql_dir}/${tag}.sql"
+    [[ -f ${path} && -r ${path} && -s ${path} ]] || return 2
+    files+=("${path}")
+  done <<<"${tags}"
+  # Do not use grep -q: a matching file must not mask another file's read error.
+  grep -Fx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${files[@]}" >/dev/null 2>&1
+}
+
 # Same staged migration floor: both verified release trees name exactly the
 # same journal and each registered step has identical bytes. Never execute
 # an earlier binary to discover whether it understands a newer CLI option.
@@ -4755,9 +4780,8 @@ _artifact_same_migration_floor() { # CANDIDATE PREVIOUS
   candidate_sql="${candidate}/apps/core/drizzle"
   previous_sql="${previous}/apps/core/drizzle"
   cmp -s "${candidate_sql}/meta/_journal.json" "${previous_sql}/meta/_journal.json" || return 1
-  tags=$(jq -er '.entries[] | .tag | select(type == "string")' "${candidate_sql}/meta/_journal.json") || return 1
+  tags=$(_artifact_migration_tags "${candidate_sql}") || return 1
   while IFS= read -r tag; do
-    [[ ${tag} =~ ^[a-zA-Z0-9_]+$ ]] || return 1
     cmp -s "${candidate_sql}/${tag}.sql" "${previous_sql}/${tag}.sql" || return 1
   done <<<"${tags}"
 }
@@ -4867,7 +4891,7 @@ artifact_activate() { # DEST RELEASE_DIR CORE_PORT
   # These files came from the verified candidate and its migration succeeded.
   # This marker is shared with work-stream-contract-marker.ts. Do not invoke
   # an older migration bundle just to see whether it understands inspection.
-  grep -qFx -- 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";' "${release_dir}"/apps/core/drizzle/*.sql 2>/dev/null || contract_scan=$?
+  _artifact_scan_migration_floor "${release_dir}" || contract_scan=$?
   case ${contract_scan} in
     1) ;; # Readable, unmarked migration set: keep the usual rollback behavior.
     0)
