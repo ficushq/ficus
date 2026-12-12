@@ -351,4 +351,114 @@ test('keeps two legacy obligations on one existing agent without merging or repl
   }
 })
 
+test.each([true, false])(
+  'an already accepted queued legacy turn is bound exactly or held without replay (unique: %s)',
+  async (unique) => {
+    const typeId = `accepted-legacy-${crypto.randomUUID()}`
+    const [squad] = await db.insert(squads).values({ name: typeId, purpose: 'Fixture' }).returning()
+    await db
+      .insert(agentTypes)
+      .values({ id: typeId, name: 'Test worker', model: 'test:model', systemPrompt: 'Fixture' })
+    const [worker] = await db
+      .insert(agents)
+      .values({ squadId: squad!.id, agentTypeId: typeId, status: 'idle' })
+      .returning()
+    const client = createPostgresConnection(getDirectConnectionString(), { max: 1, onnotice: () => {} })
+    const connection = await client.reserve()
+    try {
+      const [stream] = await db
+        .insert(workStreams)
+        .values({
+          squadId: squad!.id,
+          title: 'Already queued',
+          assigneeAgentId: worker!.id,
+          status: 'active',
+          createdAt: cutoff,
+          updatedAt: cutoff,
+          lastAdmittedAt: cutoff,
+        })
+        .returning()
+      await db.insert(workStreamContinuations).values({
+        workStreamId: stream!.id,
+        assigneeAgentId: worker!.id,
+        generation: unique ? 1 : 2,
+        cycleStartedAt: cutoff,
+      })
+      const metadata = {
+        event: 'assigned',
+        workStreamId: stream!.id,
+        squadId: squad!.id,
+        transitionAt: cutoff.toISOString(),
+      }
+      const subject = 'Historical assignment'
+      const [receipt] = await db
+        .insert(inbox)
+        .values({
+          recipientType: 'agent',
+          recipientId: worker!.id,
+          senderType: 'system',
+          subject,
+          content: 'Already accepted',
+          metadata,
+          createdAt: receiptAt,
+          deliveredAt: receiptAt,
+          idempotencyKey: legacyAssignmentReceiptKey({ recipientId: worker!.id, subject, metadata }),
+        })
+        .returning()
+      await db.insert(workStreamArrivals).values({
+        workStreamId: stream!.id,
+        recipientAgentId: worker!.id,
+        kind: 'assignment',
+        origin: 'system',
+        inboxMessageId: receipt!.id,
+        wantsCapacity: false,
+      })
+      const [execution] = await db.insert(executions).values({ agentId: worker!.id, status: 'queued' }).returning()
+      const [origin] = await db
+        .insert(messages)
+        .values({
+          agentId: worker!.id,
+          role: 'human',
+          content: 'Already accepted',
+          pending: true,
+          metadata: { source: 'inbox', inboxMessageIds: [receipt!.id], executionId: execution!.id },
+        })
+        .returning()
+      await connection`BEGIN`
+      await backfillLegacyWorkStreamAssignments(connection)
+      await connection`COMMIT`
+      const [current] = await db.select().from(executions).where(eq(executions.id, execution!.id))
+      if (unique) {
+        expect(current).toMatchObject({
+          status: 'queued',
+          flowContext: {
+            workStreamId: stream!.id,
+            attemptId: 1,
+            stepId: 'execute',
+            borrowedLegacyAssignment: true,
+          },
+        })
+        await db.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, stream!.id))
+        expect(await executionHeldByParkedStream(execution!.id, worker!.id)).toBe(true)
+      } else {
+        expect(current).toMatchObject({ status: 'stopped', flowContext: null })
+        const [held] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, stream!.id))
+        expect(held?.actor).toBe('owner')
+        expect(held?.message).toContain(execution!.id)
+        const [retained] = await db.select().from(messages).where(eq(messages.id, origin!.id))
+        expect(retained).toMatchObject({ content: 'Already accepted', pending: false })
+      }
+      expect(await db.select().from(executions).where(eq(executions.agentId, worker!.id))).toHaveLength(1)
+      expect(await db.select().from(workflowBindings).where(eq(workflowBindings.agentId, worker!.id))).toHaveLength(0)
+    } finally {
+      await connection`ROLLBACK`.catch(() => {})
+      connection.release()
+      await client.end({ timeout: 1 })
+      await db.delete(inbox).where(eq(inbox.recipientId, worker!.id))
+      await db.delete(squads).where(eq(squads.id, squad!.id))
+      await db.delete(agentTypes).where(eq(agentTypes.id, typeId))
+    }
+  }
+)
+
 beforeAll(ensureLegacyWorkStreamFixtureSchema)
