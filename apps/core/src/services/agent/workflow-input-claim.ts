@@ -28,8 +28,10 @@ const receipt = alias(inbox, 'claim_workflow_receipt')
 const authoritativeReceipt = sql`${receipt.recipientType} = 'agent' AND ${receipt.recipientId} = ${messages.agentId}::text
   AND ${receipt.senderType} = 'system' AND ${receipt.metadata}->>'workStreamId' IS NOT NULL
   AND (${receipt.metadata}->>'event' = 'assigned' OR ${receipt.metadata}->>'source' IN (
-    'workflow', 'work-stream-continuation', 'work-stream-stack', 'workflow-legacy-assignment',
+    'workflow', 'work-stream-continuation', 'workflow-legacy-assignment',
     'workflow-legacy-resume', 'recovery-retry', 'recovery-decision')
+    OR (${receipt.metadata}->>'source' = 'work-stream-stack' AND NOT (
+      ${receipt.metadata}->>'event' IS NOT DISTINCT FROM 'dependency_merged' AND ${receipt.metadata}->>'deliveryVersion' IS NOT NULL))
     OR (${receipt.metadata}->>'source' = 'workflow-wait-resolution' AND ${receipt.metadata}->>'recoveryId' IS NOT NULL))`
 const linksReceipt = sql`${messages.metadata}->>'source' = 'inbox'
   AND ${receipt.id} IN (

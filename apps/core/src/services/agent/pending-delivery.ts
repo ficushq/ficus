@@ -67,8 +67,10 @@ const notAssignmentInControlTurn = sql`NOT EXISTS (
       SELECT 1 FROM inbox receipt WHERE ${messages.metadata}->'inboxMessageIds' @> jsonb_build_array(receipt.id)
         AND receipt.recipient_type = 'agent' AND receipt.recipient_id = control.agent_id::text AND receipt.sender_type = 'system'
         AND (receipt.metadata->>'event' = 'assigned'
-          OR receipt.metadata->>'source' IN ('workflow', 'work-stream-continuation', 'work-stream-stack',
+          OR receipt.metadata->>'source' IN ('workflow', 'work-stream-continuation',
             'workflow-legacy-assignment', 'workflow-legacy-resume', 'recovery-retry', 'recovery-decision')
+          OR (receipt.metadata->>'source' = 'work-stream-stack' AND NOT (
+            receipt.metadata->>'event' IS NOT DISTINCT FROM 'dependency_merged' AND receipt.metadata->>'deliveryVersion' IS NOT NULL))
           OR (receipt.metadata->>'source' = 'workflow-wait-resolution' AND receipt.metadata->>'recoveryId' IS NOT NULL))
     ))
 )`

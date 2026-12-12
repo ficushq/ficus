@@ -28,7 +28,12 @@ function isScopedRecoveryWake(row: LegacyAssignmentInboxFact): boolean {
 }
 
 function isScopedWaitControl(row: LegacyAssignmentInboxFact): boolean {
-  return row.metadata?.source === 'workflow-wait-resolution' && !row.metadata.recoveryId
+  return (
+    (row.metadata?.source === 'workflow-wait-resolution' && !row.metadata.recoveryId) ||
+    (row.metadata?.source === 'work-stream-stack' &&
+      row.metadata.event === 'dependency_merged' &&
+      typeof row.metadata.deliveryVersion === 'number')
+  )
 }
 
 export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): string | null {

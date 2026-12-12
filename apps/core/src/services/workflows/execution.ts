@@ -2160,6 +2160,7 @@ export async function isCurrentFlowMessage(
 ) {
   const metadata = message.metadata as {
     source?: string
+    event?: string
     recoveryId?: string
     workStreamId?: string
     attemptId?: number
@@ -2241,7 +2242,10 @@ export async function isCurrentFlowMessage(
         routing.delivery.agentId === message.recipientId &&
         stepMatches(routing.delivery.stepId) &&
         routing.delivery.version === metadata.deliveryVersion &&
-        routing.delivery.state === 'actionable'
+        (routing.delivery.state === 'actionable' ||
+          (metadata.source === 'work-stream-stack' &&
+            metadata.event === 'dependency_merged' &&
+            (routing.delivery.state === 'external' || (ignoreParked && routing.delivery.state === 'queued'))))
       )
     return (
       routing?.attempts.some(

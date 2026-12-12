@@ -337,6 +337,7 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
   for (const row of rows) {
     const metadata = row.metadata as {
       source?: string
+      event?: string
       workStreamId?: string
       attemptId?: number
       stepId?: string
@@ -375,7 +376,11 @@ export async function flowInboxTargets(store: DbHandle, messageIds: string[]) {
                   ? metadata.recoveryId
                     ? { recovery: true as const }
                     : { control: true as const }
-                  : {}),
+                  : metadata.source === 'work-stream-stack' &&
+                      metadata.event === 'dependency_merged' &&
+                      typeof metadata.deliveryVersion === 'number'
+                    ? { control: true as const }
+                    : {}),
               },
             }
           : {}),

@@ -620,7 +620,15 @@ async function notifyStack(
   detail: string,
   notice: { subject: string; content: string; patch: Record<string, unknown>; owner: boolean }
 ): Promise<void> {
-  const targets = runnableWorkStreamTargets(await currentRoutingFor(stream.id))
+  const routing = await currentRoutingFor(stream.id)
+  const targets = runnableWorkStreamTargets(routing)
+  const delivery = routing?.delivery
+  // An exact merge notice is itself the arrival that brings a resting
+  // delivery pass back. Do not grant the same privilege to ordinary work.
+  if (event === 'dependency_merged' && (delivery?.state === 'external' || delivery?.state === 'queued')) {
+    const { attemptId, stepId, version, agentId } = delivery
+    targets.push({ kind: 'delivery', attemptId, stepId, version, agentId })
+  }
   const { resolveWorkStreamRecipient } = await import('../squad/work-stream-notifications')
   const { WorkStream } = await import('../../entities/WorkStream')
   const owner = notice.owner ? await resolveWorkStreamRecipient(new WorkStream(stream)) : null
