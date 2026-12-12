@@ -1335,6 +1335,123 @@ test('completion stays ready with a clear conflict while another blocking wait i
   }
 })
 
+test('a flow manager can retire a disputed import only by explicitly replacing its exact attempt', async () => {
+  const { legacyContinuationOwnerWaitRef } = await import('../../db/work-stream-continuation-import-plan')
+  const { workflowContinuationImportHolds, workflowContinuations } = await import('../../db')
+  const id = await create('active')
+  const admin = await createTestAdmin({ prefix })
+  const owner = { type: 'user', userId: admin.id } as const
+  const initial = await getFlow(id)
+  const oldAgent = initial!.attemptAgents['1']!
+  const referenceId = legacyContinuationOwnerWaitRef(id, null)
+  const snapshot = { generation: 6, transportAttemptCount: 3, clientId: 'retained-original-receipt' }
+  await db
+    .insert(workflowContinuationImportHolds)
+    .values({ workStreamId: id, reason: 'unbound-execution', blockedTargetKeys: null, snapshot })
+  const { wait } = await openWait(db, {
+    workStreamId: id,
+    type: 'manual',
+    actor: 'owner',
+    resolutionHandler: 'workflow',
+    message: 'Inspect the retained legacy budget.',
+    referenceId,
+  })
+  const revise = {
+    action: 'revise',
+    active: 'restart',
+    expectedVersion: 0,
+    attemptId: 1,
+    operations: [
+      { op: 'put-participant', id: 'builder', participant: { ...flow.participants.builder!, tier: overrideTier } },
+    ],
+    reason: 'Keep the old receipt in history and replace the disputed obligation.',
+  }
+  await expect(guardFlowWaitResolution(db, id, wait.id)).rejects.toThrow('retireLegacyImport')
+  await expect(advanceFlow(id, revise, randomUUID(), owner)).rejects.toThrow('retireLegacyImport')
+  await expect(
+    advanceFlow(id, { ...revise, retireLegacyImport: true }, randomUUID(), {
+      type: 'agent',
+      agentId: oldAgent,
+      squadId,
+    })
+  ).rejects.toMatchObject({ status: 403 })
+  const requestId = randomUUID()
+  const authorized = { ...revise, retireLegacyImport: true }
+  const advanced = await advanceFlow(id, authorized, requestId, owner)
+  expect(advanced.activeAttemptId).not.toBe(1)
+  await advanceFlow(id, authorized, requestId, owner)
+  const [closed] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, wait.id))
+  expect(closed).toMatchObject({ resolution: 'cleared', resolutionNote: expect.stringContaining('retired') })
+  const [preserved] = await db
+    .select()
+    .from(workflowContinuationImportHolds)
+    .where(eq(workflowContinuationImportHolds.workStreamId, id))
+  expect(preserved).toMatchObject({ snapshot, blockedTargetKeys: ['attempt:1'] })
+  const recorded = await db
+    .select()
+    .from(workStreamFlowTransitions)
+    .where(eq(workStreamFlowTransitions.requestId, requestId))
+  expect(recorded).toHaveLength(1)
+  expect(recorded[0]?.command).toMatchObject({ retireLegacyImport: true, attemptId: 1 })
+  expect(await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, id))).toHaveLength(
+    0
+  )
+})
+
+test('a disputed whole-stream import cannot be retired by replacing one parallel branch', async () => {
+  const { legacyContinuationOwnerWaitRef } = await import('../../db/work-stream-continuation-import-plan')
+  const { workflowContinuationImportHolds } = await import('../../db')
+  const definition = parallelDefinition()
+  const id = await create('active', definition)
+  await advance(id, 'completed')
+  const run = await getFlow(id)
+  const admin = await createTestAdmin({ prefix })
+  await db
+    .insert(workflowContinuationImportHolds)
+    .values({ workStreamId: id, reason: 'mixed-executions', snapshot: { generation: 4 } })
+  const { wait } = await openWait(db, {
+    workStreamId: id,
+    type: 'manual',
+    actor: 'owner',
+    resolutionHandler: 'workflow',
+    message: 'Inspect both old branches.',
+    referenceId: legacyContinuationOwnerWaitRef(id, null),
+  })
+  const oldAttempt = activeWorkflowAttempts(run!.state)[0]!
+  await expect(
+    advanceFlow(
+      id,
+      {
+        action: 'revise',
+        active: 'restart',
+        expectedVersion: run!.version,
+        attemptId: oldAttempt.id,
+        retireLegacyImport: true,
+        operations: [
+          {
+            op: 'put-participant',
+            id: 'worker',
+            participant: { ...definition.participants.worker!, tier: overrideTier },
+          },
+        ],
+        reason: 'Retire one legacy branch.',
+      },
+      randomUUID(),
+      { type: 'user', userId: admin.id }
+    )
+  ).rejects.toThrow('cannot be isolated')
+  expect((await listOpenWaits(db, id)).map(({ id }) => id)).toContain(wait.id)
+  expect((await getFlow(id))?.version).toBe(run!.version)
+  expect(
+    (
+      await db
+        .select()
+        .from(workflowContinuationImportHolds)
+        .where(eq(workflowContinuationImportHolds.workStreamId, id))
+    )[0]
+  ).toMatchObject({ blockedTargetKeys: null, snapshot: { generation: 4 } })
+})
+
 test('a revised participant reuses its replacement session after agent snapshot timestamps round-trip through JSONB', async () => {
   const id = await create()
   await advanceFlow(
@@ -3946,11 +4063,10 @@ test('recovery accepts older flow attempts without a stored step snapshot and st
   await expect(assertNoPendingRecovery(db, agentId, id)).rejects.toThrow('unresolved recovery')
 })
 
-test('watchdog exhaustion without an owning flow attempt emits one durable diagnostic', async () => {
+test('a stale legacy primary cannot exhaust a current workflow attempt’s budget', async () => {
   const { workStreamContinuations, recoveryEpisodes } = await import('../../db')
   const { blockCurrentContinuation } = await import('../work-streams/continuation')
   const { resetContinuationCycle } = await import('../work-streams/continuation-state')
-  const { publishRecoveryDecision } = await import('../recovery/store')
   const id = await create('active')
   const orphan = await Agent.create({ agentTypeId, squadId })
   await db.update(workStreams).set({ assigneeAgentId: orphan.id }).where(eq(workStreams.id, id))
@@ -3961,17 +4077,12 @@ test('watchdog exhaustion without an owning flow attempt emits one durable diagn
     .where(eq(workStreamContinuations.workStreamId, id))
     .returning()
   expect(await blockCurrentContinuation(id, cycle!.generation, orphan.id, 'delivery', () => true)).toBe(false)
-  const [record] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.workStreamId, id))
-  expect(record!.waitId).toBeNull()
-  expect(record!.state.failures).toBe(3)
-  await publishRecoveryDecision(record!.id)
-  await publishRecoveryDecision(record!.id)
-  const diagnostic = await db
+  expect(await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.workStreamId, id))).toHaveLength(0)
+  const [unchanged] = await db
     .select()
-    .from(inbox)
-    .where(eq(inbox.idempotencyKey, `recovery-unroutable:${record!.id}:attempt`))
-  expect(diagnostic).toHaveLength(1)
-  expect(diagnostic[0]!.recipientType).toBe('system')
+    .from(workStreamContinuations)
+    .where(eq(workStreamContinuations.workStreamId, id))
+  expect(unchanged).toMatchObject({ generation: cycle!.generation, status: 'idle', deliveryAttemptCount: 3 })
 })
 
 test('decision brief rejection leaves run, waits, participants and handoff outbox unchanged', async () => {

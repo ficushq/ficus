@@ -81,6 +81,20 @@ A whole-stream wait names the creator, otherwise the only runnable worker if
 there is exactly one, ignoring the wait being displayed. Unknown requester ID
 and name are `null`; an unknown type is omitted.
 
+## Disputed legacy assignments and retry budgets
+
+If an older assignment or retry could not be attributed safely, the owner
+sees a workflow-owned wait. Clearing the wait or restarting a process does not
+resume the old work. Its retained receipts, counters and history stay intact.
+A flow manager can explicitly retire one disputed running attempt with a
+versioned `revise` command: set `active: restart` and
+`retireLegacyImport: true`, name the attempt, and explain the replacement in
+`reason`. This starts a different attempt, not a replay of the original. The
+accepted command records the decision. A whole-stream hold can be retired
+this way only if there is exactly one active attempt. If the scope cannot be
+isolated, or there is no running attempt to replace, cancel the held stream
+and plan any replacement work explicitly; do not infer a retry target.
+
 ## Visual and conversational editing
 
 Open **Administration → Workflows**, then create, edit, or duplicate a workflow. Describe the flow you want or the changes you need in the conversation. The interactive graph is the main editor, with the assistant alongside it. Manual changes, selection, and preset details are included in the next assistant message. Both editors share Undo/Redo history. The graph represents steps, with the participant shown inside each agent step. Drag step cards to arrange the canvas; drag an outcome handle to a destination card to rewire it, or click both handles. Select a node or connection to open its inspector. The inspector shows only that selection; **Flow settings** opens workflow configuration. Selecting an arrow highlights it, and **Delete** or **Backspace** removes that connection rather than its source step. A selected parallel branch can be removed independently of its siblings. Warnings float inside the canvas. Card positions and zoom stay unchanged through deletion; **Auto arrange** explicitly resets the layout. Canvas positions are local to the editor; connections are saved in the definition. Add an agent step, human approval, or decision step, connect an outcome by selecting its destination on the graph, and configure branches, return paths, participant settings, session reuse, prompts, and results in the inspector. Flow settings contain limits, completion policy, and integration-event subscriptions. The complete JSON definition remains available for advanced editing.

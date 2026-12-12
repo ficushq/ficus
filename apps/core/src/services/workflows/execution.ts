@@ -52,7 +52,7 @@ import {
 } from '../work-streams/wait-scope'
 import { checkWorkflowScope } from './access'
 import { createLogger } from '../../lib/infra/logger'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, isNull, sql } from 'drizzle-orm'
 import {
   activeWorkflowAttempts,
   effectiveWorkflowStep,
@@ -90,6 +90,7 @@ import {
   workStreamFlowRuns,
   workStreamFlowTransitions,
   workflowBindings,
+  workflowContinuationImportHolds,
   workStreamWorktrees,
   executions,
   inbox,
@@ -722,6 +723,80 @@ function reworkRefusal(
   return `Only ${who.join(', ')} can request rework.${reference}`
 }
 
+const LEGACY_IMPORT_DISPOSITION_HINT =
+  'This legacy import needs a workflow decision. A flow manager may revise with active: restart and retireLegacyImport: true to replace the exact disputed attempt. If the scope cannot be isolated, cancel the stream and plan replacement work explicitly.'
+
+function isLegacyImportWait(
+  id: string,
+  wait: { referenceId: string | null; flowAttemptId: number | null; resolutionHandler: string | null }
+) {
+  return (
+    wait.resolutionHandler === 'workflow' &&
+    (wait.referenceId === legacyAssignmentOwnerWaitRef(id) ||
+      wait.referenceId === legacyContinuationOwnerWaitRef(id, wait.flowAttemptId))
+  )
+}
+
+/** A versioned manager revision is an auditable decision, not permission to retry old work. */
+async function retireLegacyImport(
+  tx: DbTx,
+  stream: Stream,
+  run: Run,
+  state: WorkflowRun,
+  command: z.infer<typeof workflowCommandSchema>,
+  canRevise: boolean
+) {
+  if (command.action !== 'revise' && command.action !== 'rework') return
+  if (command.action === 'revise' && command.active !== 'restart' && !command.retireLegacyImport) return
+  const active = activeWorkflowAttempts(run.state)
+  const oldAttempt = active.find((attempt) => attempt.id === command.attemptId)
+  const replaced =
+    oldAttempt && state.attempts.some((attempt) => attempt.id === oldAttempt.id && attempt.status === 'canceled')
+  const holds = (await listOpenWaits(tx, stream.id)).filter((wait) => isLegacyImportWait(stream.id, wait))
+  const relevant = holds.filter(
+    (wait) =>
+      wait.flowAttemptId === null ||
+      wait.flowAttemptId === oldAttempt?.id ||
+      (command.action === 'rework' &&
+        (run.state.status === 'completion-ready' || wait.flowAttemptId === command.attemptId))
+  )
+  if (command.action !== 'revise' || !command.retireLegacyImport) {
+    if (relevant.length) throw new WorkflowError(LEGACY_IMPORT_DISPOSITION_HINT, 409)
+    return
+  }
+  if (!canRevise) throw new WorkflowError('Flow management permission is required to retire a legacy import', 403)
+  if (
+    command.active !== 'restart' ||
+    !oldAttempt ||
+    !replaced ||
+    !activeWorkflowAttempts(state).some(
+      (attempt) => attempt.stepId === oldAttempt.stepId && !active.some((old) => old.id === attempt.id)
+    ) ||
+    !relevant.length ||
+    (relevant.some((wait) => wait.flowAttemptId === null) && active.length !== 1)
+  )
+    throw new WorkflowError(
+      'The legacy import cannot be isolated to the exact replaced attempt. Its wait and retry receipts were retained.',
+      409
+    )
+  for (const wait of relevant)
+    await closeOpenWaits(tx, { waitId: wait.id }, 'cleared', {
+      note: `Legacy import retired with attempt ${oldAttempt.id}; old work was not replayed. ${command.reason}`,
+    })
+  // Keep the original snapshot and continue fencing the retired attempt. A
+  // whole-stream hold may narrow only under the explicit singleton decision.
+  if (relevant.some((wait) => wait.referenceId === legacyContinuationOwnerWaitRef(stream.id, null)))
+    await tx
+      .update(workflowContinuationImportHolds)
+      .set({ blockedTargetKeys: [`attempt:${oldAttempt.id}`] })
+      .where(
+        and(
+          eq(workflowContinuationImportHolds.workStreamId, stream.id),
+          isNull(workflowContinuationImportHolds.blockedTargetKeys)
+        )
+      )
+}
+
 /** Why a completion is not worth reading its branch head for: a replay or a stale version. */
 async function submittedHeadSkip(id: string, requestId: string, command: { expectedVersion: number }) {
   const [prior] = await db
@@ -935,6 +1010,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     } catch (error) {
       throw new WorkflowError((error as Error).message, 409)
     }
+    await retireLegacyImport(tx, stream, run, state, command, canRevise)
     if (state.status === 'completion-ready' && run.state.status !== 'completion-ready') {
       const prior = currentWorkStreamRouting(stream, run, await listOpenWaits(tx, id))
       await recordCompletionReadyCompatibilityActor(
@@ -2262,18 +2338,15 @@ export async function reopenFlow(tx: DbTx, id: string) {
 
 export async function guardFlowWaitResolution(tx: DbTx | typeof db, id: string, waitId?: string) {
   const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
+  const open = (await listOpenWaits(tx, id)).filter((wait) => !waitId || wait.id === waitId)
+  if (open.some((wait) => isLegacyImportWait(id, wait))) throw new WorkflowError(LEGACY_IMPORT_DISPOSITION_HINT, 409)
   if (!run?.activated) return
   const refs = new Set([
-    legacyAssignmentOwnerWaitRef(id),
-    legacyContinuationOwnerWaitRef(id, null),
-    ...run.state.attempts.map((attempt) => legacyContinuationOwnerWaitRef(id, attempt.id)),
     flowWaitReference(id, 'delivery', 0),
     flowWaitReference(id, 'limit', run.version),
     ...activeWorkflowAttempts(run.state).map((attempt) => flowWaitReference(id, 'human', attempt.id)),
   ])
-  const waits = (await listOpenWaits(tx, id)).filter(
-    (wait) => (!waitId || wait.id === waitId) && wait.referenceId && refs.has(wait.referenceId)
-  )
+  const waits = open.filter((wait) => wait.referenceId && refs.has(wait.referenceId))
   if (waits.some((wait) => wait.referenceId === flowWaitReference(id, 'limit', run.version))) {
     const [stream] = await tx.select({ number: workStreams.number }).from(workStreams).where(eq(workStreams.id, id))
     throw new WorkflowError(attemptLimitResolutionHint(stream?.number ?? id), 409)

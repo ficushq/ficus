@@ -197,6 +197,8 @@ export const workflowCommandSchema = z.discriminatedUnion('action', [
     operations: z.array(workflowCustomizationSchema).min(1).max(512),
     reason: z.string().trim().min(1).max(4000),
     active: z.enum(['keep', 'restart']),
+    // Explicitly retire, never adopt or reset, a quarantined imported attempt.
+    retireLegacyImport: z.literal(true).optional(),
   }),
   z.strictObject({
     ...commandFields,
