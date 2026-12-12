@@ -101,7 +101,7 @@ describeSubprocess('migrate bundle build contract', () => {
         const result = inspect(undefined, databaseUrl)
         expect(result.code, result.err).toBe(0)
         expect(result.err).toBe('')
-        expect(JSON.parse(result.out)).toEqual({ schemaContract: null })
+        expect(JSON.parse(result.out)).toEqual({ schemaContract: 'work-stream-assignees-v1' })
       }
       for (const args of [
         ['--schema-contract-build-info', '--live'],
@@ -134,7 +134,7 @@ describeSubprocess('migrate bundle build contract', () => {
       writeFileSync(journalPath, originalJournal)
       const lastSql = join(migrations, `${last.tag}.sql`)
       const originalSql = readFileSync(lastSql, 'utf8')
-      writeFileSync(lastSql, `${originalSql}\n-- changed SQL under the same journal entry`)
+      writeFileSync(lastSql, `-- changed SQL under the same journal entry\n${originalSql}`)
       expectRefusal('[FICUS_MIGRATION_BUILD_MISMATCH]')
       writeFileSync(lastSql, 'SELECT 1 AS "ficus_work_stream_assignment_contract_v1";')
       expectRefusal('The assignment import must share the same migration with both legacy schema removals')

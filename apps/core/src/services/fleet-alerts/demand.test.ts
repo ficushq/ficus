@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema, legacyWorkStreams } from '../../test-utils/legacy-work-stream-schema'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow, type WorkflowStep } from '@ficus/shared'
 import { eq, inArray } from 'drizzle-orm'
@@ -145,7 +146,6 @@ describe('actionable squad demand', () => {
       squadId: targetSquadId,
       title: `demand-work-${id}`,
       status: input.status ?? 'active',
-      assigneeAgentId: input.assigneeAgentId,
       agentIds: [...new Set([...(input.agentIds ?? []), ...(input.assigneeAgentId ? [input.assigneeAgentId] : [])])],
       metadata: input.metadata ?? {},
       createdAt: input.createdAt ?? at(1),
@@ -156,7 +156,11 @@ describe('actionable squad demand', () => {
 
   test('a historical primary outside stable crew neither creates demand nor suppresses unrelated mail', async () => {
     const id = await addWorkStream({ assigneeAgentId: targetAgentId, agentIds: [] })
-    await db.update(workStreams).set({ agentIds: [] }).where(eq(workStreams.id, id))
+    await ensureLegacyWorkStreamFixtureSchema()
+    await db
+      .update(legacyWorkStreams)
+      .set({ assigneeAgentId: targetAgentId, agentIds: [] })
+      .where(eq(legacyWorkStreams.id, id))
     const count = async () => (await getSquadDemandSnapshots({ now: NOW })).get(targetSquadId)?.count
     expect(await count()).toBe(0)
     await db

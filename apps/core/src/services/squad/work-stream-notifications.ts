@@ -149,10 +149,7 @@ export async function resolveWorkStreamRecipient(workStream: WorkStream): Promis
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
-type PersistentIdleStream = { number?: number } & Pick<
-  WorkStream,
-  'id' | 'title' | 'squadId' | 'assigneeAgentId' | 'ownerAgentId'
->
+type PersistentIdleStream = { number?: number } & Pick<WorkStream, 'id' | 'title' | 'squadId' | 'ownerAgentId'>
 
 export async function persistWorkStreamPersistentIdleInTransaction(
   tx: DbTransaction,
@@ -209,9 +206,7 @@ export async function persistWorkStreamPersistentIdleInTransaction(
         normalExecutionId: input.normalExecutionId,
         normalExecutionEndedAt: input.endedAt.toISOString(),
         source: 'work-stream-continuation',
-        ...(input.targetKey
-          ? { targetKey: input.targetKey, actorAgentId: input.actorAgentId }
-          : { assigneeAgentId: workStream.assigneeAgentId }),
+        ...(input.targetKey ? { targetKey: input.targetKey, actorAgentId: input.actorAgentId } : {}),
         ownerAgentId: workStream.ownerAgentId,
       },
       wakeEligible: false,
@@ -478,7 +473,6 @@ async function notifyWorkStreamOwnerAgent(
         squadId: workStream.squadId,
         event,
         ...ownerTransitionMetadata(workStream, event),
-        assigneeAgentId: workStream.assigneeAgentId,
         ownerAgentId: workStream.ownerAgentId,
         ...(target ?? {}),
         ...(nextSteps ? { nextSteps } : {}),
@@ -696,44 +690,13 @@ async function hasActivatedWorkflow(workStreamId: string): Promise<boolean> {
   return run?.activated === true
 }
 
-/**
- * A terminal stream re-entered admission via reopen (spec §6): notify the
- * owner (or manager fallback) + watchers, and the assignee when one is still
- * bound and distinct from that recipient.
- */
+/** Reopen notifies the owner and watchers; workflow dispatch owns any new assignment. */
 export async function notifyWorkStreamReopened(
   workStream: WorkStream,
   actorAgentId?: WorkStreamActorAgentId
 ): Promise<void> {
   const message = `Work stream "${workStreamTitle(workStream)}" has been reopened and re-entered admission (status: queued; it activates when a slot is free).`
   await notifyWorkStreamOwner(workStream, 'reopened', message, undefined, actorAgentId)
-  try {
-    if (await hasActivatedWorkflow(workStream.id)) return
-    const recipient = await resolveWorkStreamRecipient(workStream)
-    if (
-      workStream.assigneeAgentId &&
-      workStream.assigneeAgentId !== recipient?.id &&
-      !isSelfNotification(workStream.assigneeAgentId, actorAgentId)
-    ) {
-      await sendDeduped({
-        recipientType: 'agent',
-        recipientId: workStream.assigneeAgentId,
-        senderType: 'system',
-        wakeEligible: true,
-        subject: `Work stream reopened: ${workStreamTitle(workStream)}`,
-        content: `${message} You are still its assignee; resume work once it is admitted.`,
-        metadata: {
-          workStreamNumber: workStream.number,
-          workStreamId: workStream.id,
-          squadId: workStream.squadId,
-          event: 'reopened',
-          transitionAt: transitionAt(workStream),
-        },
-      })
-    }
-  } catch (error) {
-    log.error('Failed to notify assignee of reopened work stream:', error)
-  }
 }
 
 export async function notifyWorkStreamDependencyCanceled(
@@ -783,14 +746,6 @@ export async function notifyWorkStreamOwnerOfNewStream(
     // Same rule as every other lifecycle event, with the creator as the actor:
     // a manager opening a stream it owns is not announced to itself.
     if (!ownerAgentId || isSelfNotification(ownerAgentId, creatorAgentId)) return
-
-    // Avoid double-notify: if the owner is also the assignee and the assignee was
-    // already notified by notifyWorkStreamAssigned, skip. That assignee notification
-    // is skipped for manager assignees, so only skip here for non-manager assignees.
-    if (workStream.assigneeAgentId === ownerAgentId && !(await hasActivatedWorkflow(workStream.id))) {
-      const squad = await Squad.find(workStream.squadId)
-      if (squad?.managerAgentId !== ownerAgentId) return
-    }
 
     const owner = await Agent.find(ownerAgentId)
     if (!owner) return
@@ -843,7 +798,7 @@ export async function notifyWorkStreamResponded(
   // For review waits: whether this was an approval (a checkpoint gate approving
   // without completing) or a send-back. Wording must not tell an approved
   // assignee their work "needs further work".
-  reviewResolution: 'approved' | 'sent_back' = 'sent_back',
+  _reviewResolution: 'approved' | 'sent_back' = 'sent_back',
   actorAgentId?: WorkStreamActorAgentId
 ): Promise<void> {
   try {
@@ -856,51 +811,15 @@ export async function notifyWorkStreamResponded(
     const responseText = resolutionNote?.trim() ?? ''
     const isUnblocked = resolvedWaitType === 'manual'
     const event: WorkStreamInboxEvent = isUnblocked ? 'unblocked' : 'reviewed'
-    const isApprovedCheckpoint = !isUnblocked && reviewResolution === 'approved'
-    const subject = isUnblocked
-      ? `Work stream unblocked: ${workStreamTitle(workStream)}`
-      : isApprovedCheckpoint
-        ? `Checkpoint approved: ${workStreamTitle(workStream)}`
-        : `Review feedback: ${workStreamTitle(workStream)}`
-    const content = isUnblocked
-      ? `Your work stream "${workStreamTitle(workStream)}" has been unblocked.\n\nResponse: ${responseText}`
-      : isApprovedCheckpoint
-        ? `Your checkpoint review on "${workStreamTitle(workStream)}" was APPROVED — continue the work.\n\nApproval note: ${responseText}`
-        : `Your work stream "${workStreamTitle(workStream)}" received review feedback and needs further work.\n\nFeedback: ${responseText}`
-
-    // An assignee that resolved its OWN wait (an agent unblocking itself, or
-    // approving its own checkpoint) does not need the resolution steered back
-    // at it. A wait resolved by anyone else still reaches the assignee.
-    if (workStream.assigneeAgentId && isSelfNotification(workStream.assigneeAgentId, actorAgentId)) return
-
-    if (workStream.assigneeAgentId) {
-      await sendDeduped({
-        recipientType: 'agent',
-        recipientId: workStream.assigneeAgentId,
-        senderType: 'system',
-        wakeEligible: true,
-        subject,
-        content,
-        metadata: {
-          workStreamNumber: workStream.number,
-          workStreamId: workStream.id,
-          squadId: workStream.squadId,
-          event,
-          transitionAt: transitionAt(workStream),
-        },
-        deliveryMode: isUnblocked ? 'steer' : undefined,
-      })
-    } else {
-      await notifyWorkStreamOwner(
-        workStream,
-        event,
-        isUnblocked
-          ? `Work stream "${workStreamTitle(workStream)}" was unblocked with this response:\n\n${responseText}`
-          : `Work stream "${workStreamTitle(workStream)}" received review feedback:\n\n${responseText}`,
-        undefined,
-        actorAgentId
-      )
-    }
+    await notifyWorkStreamOwner(
+      workStream,
+      event,
+      isUnblocked
+        ? `Work stream "${workStreamTitle(workStream)}" was unblocked with this response:\n\n${responseText}`
+        : `Work stream "${workStreamTitle(workStream)}" received review feedback:\n\n${responseText}`,
+      undefined,
+      actorAgentId
+    )
   } catch (error) {
     log.error('Failed to notify work stream response:', error)
   }

@@ -8,8 +8,10 @@ import {
   type WorkStreamDependencyStackState,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { workStreamFlowRuns, workStreams, type integrationOutputEvents } from '../../db/schema'
+import { workStreams, type integrationOutputEvents } from '../../db/schema'
 import { deliveryPullRequestHead } from './delivery-pull-requests'
+import { currentRoutingFor } from '../workflows/current-routing-store'
+import { runnableWorkStreamTargets } from '../workflows/current-routing'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import {
@@ -412,18 +414,18 @@ async function announceStackDecisions(streamId: string, decisions: Record<string
       .where(and(eq(workStreams.id, streamId), sql`jsonb_typeof(${workStreams.metadata}->'git') = 'object'`))
   }
   eventEmitter.emit('workStream.updated', { workStreamId: streamId, squadId: stream.squadId })
-  // A stream that already has an assignee (an edge added mid-work) hears it directly;
-  // otherwise the first assignment carries the same notice.
-  if (stream.assigneeAgentId && !stream.pause) {
+  const targets = runnableWorkStreamTargets(await currentRoutingFor(stream.id))
+  if (targets.length) {
     const { loadStackedDependencies, stackedDependencyNotice } = await import('./dependency-edges')
     const notice = stackedDependencyNotice(await loadStackedDependencies(db, stream), gitOf(stream.metadata))
     const decidedAt = Object.values(decisions).find(Boolean)!.decidedAt
     if (notice)
-      await sendStackNotice(stream, stream.assigneeAgentId, 'stacked', decidedAt, {
-        subject: `Stacked on a dependency: ${workStreamTitle(stream)}`,
-        content: notice,
-        steer: true,
-      })
+      for (const agentId of new Set(targets.map((target) => target.agentId)))
+        await sendStackNotice(stream, agentId, 'stacked', decidedAt, {
+          subject: `Stacked on a dependency: ${workStreamTitle(stream)}`,
+          content: notice,
+          steer: true,
+        })
   }
   // Anything already owed, e.g. a dependency canceled before the decision landed.
   await deliverStackNotices([streamId])
@@ -590,8 +592,11 @@ async function notifyStack(
   notice: { subject: string; content: string; patch: Record<string, unknown>; owner: boolean }
 ): Promise<void> {
   const recipients = new Map<string, boolean>()
-  const agentId = stream.assigneeAgentId ?? (await deliveryParticipant(stream.id))
-  if (agentId) recipients.set(agentId, true)
+  const routing = await currentRoutingFor(stream.id)
+  for (const target of runnableWorkStreamTargets(routing)) recipients.set(target.agentId, true)
+  // A provider notice can resolve the delivery event that the current pass is waiting on.
+  if (routing?.delivery && ['queued', 'external'].includes(routing.delivery.state))
+    recipients.set(routing.delivery.agentId, true)
   if (notice.owner) {
     const { resolveWorkStreamRecipient } = await import('../squad/work-stream-notifications')
     const { WorkStream } = await import('../../entities/WorkStream')
@@ -604,14 +609,6 @@ async function notifyStack(
     await sendStackNotice(stream, recipientId, event, `${dependencyId}:${detail}`, { ...notice, steer })
   // Recorded only after every send: a crash in between re-sends into the same idempotency keys.
   await patchEdgeStack(db, stream.id, dependencyId, notice.patch)
-}
-
-/** At completion-ready no attempt runs, so the stream may have no assignee: its delivery participant is told. */
-async function deliveryParticipant(workStreamId: string): Promise<string | undefined> {
-  const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
-  if (!run?.activated) return undefined
-  const { completionDeliveryOwner } = await import('../integrations/outputs/routing-audience')
-  return completionDeliveryOwner(run)?.agentId
 }
 
 /**

@@ -1,4 +1,9 @@
-import { expect, test } from 'bun:test'
+import { beforeAll, expect, test } from 'bun:test'
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  legacyWorkStreams as workStreams,
+  workStreamContinuations,
+} from '../test-utils/legacy-work-stream-schema'
 import { eq, inArray } from 'drizzle-orm'
 import { Agent } from '../entities/Agent'
 import { createPostgresConnection, getDirectConnectionString } from './connection'
@@ -14,9 +19,7 @@ import {
   squads,
   workflowBindings,
   workStreamArrivals,
-  workStreamContinuations,
   workStreamFlowRuns,
-  workStreams,
   workStreamWaits,
 } from './index'
 import { legacyAssignmentReceiptKey } from './legacy-work-stream-assignment'
@@ -347,3 +350,5 @@ test('keeps two legacy obligations on one existing agent without merging or repl
     await cleanupTestRbac(typeId)
   }
 })
+
+beforeAll(ensureLegacyWorkStreamFixtureSchema)

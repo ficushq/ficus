@@ -19,7 +19,7 @@ export async function recordTerminalCompatibilityActor(tx: DbTx, stream: typeof 
   if (stream.status !== 'done' && stream.status !== 'canceled') return
   const completion = stream.metadata?.completion as { completedAt?: unknown } | undefined
   const passKey = typeof completion?.completedAt === 'string' ? completion.completedAt : stream.updatedAt.toISOString()
-  let agentId = stream.status === 'canceled' ? null : stream.assigneeAgentId
+  let agentId: string | null = null
   if (stream.status === 'done') {
     const readyVersion = sql`CASE WHEN ${workStreamCompatibilityAttributions.phase} = 'completion-ready'
       THEN ${workStreamCompatibilityAttributions.passKey}::int END`

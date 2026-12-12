@@ -1,3 +1,8 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { advanceWorkflowRun, createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { and, eq, sql } from 'drizzle-orm'
@@ -12,7 +17,6 @@ import {
   workflowBindings,
   workflowContinuations,
   workStreamFlowRuns,
-  workStreamContinuations,
   workStreams,
 } from '../../db'
 import { reconcileWorkflowTargetContinuationsOnce } from './target-continuation'
@@ -374,3 +378,5 @@ test('the reserved-session import rolls back with its migration and resumes the 
     await client.end({ timeout: 1 })
   }
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

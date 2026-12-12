@@ -1,3 +1,8 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import * as permissions from '../rbac/permissions'
@@ -14,7 +19,6 @@ import {
   messages,
   squads,
   users,
-  workStreamContinuations,
   workStreams,
   workStreamWaits,
 } from '../../db/schema'
@@ -1944,3 +1948,5 @@ describe('async agent questions', () => {
     })
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

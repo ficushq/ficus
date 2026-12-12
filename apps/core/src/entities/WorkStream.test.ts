@@ -1,3 +1,5 @@
+import { ensureLegacyWorkStreamFixtureSchema, workStreamContinuations } from '../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import * as schema from '../db/schema'
 import * as repositorySetup from '../services/work-streams/repository-setup'
 import { storedLegacyWorkStream } from '../test-utils/stored-legacy-work-stream'
@@ -21,16 +23,7 @@ import { AgentType } from '../entities/AgentType'
 import { User } from '../entities/User'
 import { db } from '../db'
 import { eventEmitter } from '../lib/infra/event-emitter'
-import {
-  squads,
-  agents,
-  agentTypes,
-  workStreams,
-  workStreamContinuations,
-  executions,
-  inbox,
-  users,
-} from '../db/schema'
+import { squads, agents, agentTypes, workStreams, executions, inbox, users } from '../db/schema'
 
 describe('WorkStream entity', () => {
   let testPrefix: string
@@ -3435,3 +3428,5 @@ describe('WorkStream entity', () => {
     })
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

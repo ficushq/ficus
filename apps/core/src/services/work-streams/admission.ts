@@ -587,22 +587,7 @@ async function emitPromotionEffects(promoted: WorkStream[]): Promise<void> {
     const { releaseHeldExecutions } = await import('./parked-crew')
     await releaseHeldExecutions(ws.id)
     const { ensureFlowDispatch } = await import('../workflows/execution')
-    if (await ensureFlowDispatch(ws.id)) continue
-    if (ws.assigneeAgentId) {
-      // Deferred from creation (assignment notifications are suppressed while
-      // queued so the crew doesn't start work without a slot).
-      try {
-        const { notifyWorkStreamAssigned } = await import('../squad/work-stream-notifications')
-        await notifyWorkStreamAssigned(ws, ws.assigneeAgentId)
-      } catch (err) {
-        log.warn(`Failed to notify assignee of admitted work stream ${ws.id}:`, err)
-      }
-      eventEmitter.emit('workStream.assigned', {
-        workStreamId: ws.id,
-        squadId: ws.squadId,
-        agentId: ws.assigneeAgentId,
-      })
-    }
+    await ensureFlowDispatch(ws.id)
   }
 }
 

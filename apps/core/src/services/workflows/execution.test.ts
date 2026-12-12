@@ -1,3 +1,4 @@
+import { ensureLegacyWorkStreamFixtureSchema } from '../../test-utils/legacy-work-stream-schema'
 import { loadReviewContexts } from './review-context'
 import { brief } from '@ficus/shared/test-fixtures/workflow-review'
 import { getPostgresError } from '../../db/errors'
@@ -274,7 +275,7 @@ describe('lazy flow execution', () => {
   })
   test('reviewer is created only on handoff; return reuses both sessions', async () => {
     const id = await create()
-    const { workStreamContinuations } = await import('../../db')
+    const { workStreamContinuations } = await import('../../test-utils/legacy-work-stream-schema')
     expect((await WorkStream.mustFind(id)).assigneeAgentId).toBeNull()
     expect(
       await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, id))
@@ -4071,7 +4072,7 @@ test('recovery accepts older flow attempts without a stored step snapshot and st
 test('a stale legacy primary cannot exhaust a current workflow attempt’s budget', async () => {
   const { workStreamContinuations, recoveryEpisodes } = await import('../../db')
   const { blockCurrentContinuation } = await import('../work-streams/continuation')
-  const { resetContinuationCycle } = await import('../work-streams/continuation-state')
+  const { resetContinuationCycle } = await import('../../test-utils/legacy-continuation-state')
   const id = await create('active')
   const orphan = await Agent.create({ agentTypeId, squadId })
   await db.update(workStreams).set({ assigneeAgentId: orphan.id }).where(eq(workStreams.id, id))
@@ -4868,3 +4869,5 @@ describe('local merge delivery', () => {
     }
   })
 })
+
+beforeAll(ensureLegacyWorkStreamFixtureSchema)

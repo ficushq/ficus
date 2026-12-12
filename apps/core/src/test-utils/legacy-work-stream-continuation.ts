@@ -1,49 +1,41 @@
-import { workStreamTargetForExecution } from '../workflows/current-routing'
-import { maintenanceStore } from '../maintenance/store'
-import { listActiveSlotWaits } from '../slots/active-waits'
-import { listAgentsWithLiveMonitors } from '../monitors/live-monitors'
-import { acquireAgentQueueLock } from '../execution/agent-admission'
-import { externalDeliveryStreamIds } from '../workflows/delivery-state'
+import { workStreamTargetForExecution } from '../services/workflows/current-routing'
+import { maintenanceStore } from '../services/maintenance/store'
+import { listActiveSlotWaits } from '../services/slots/active-waits'
+import { listAgentsWithLiveMonitors } from '../services/monitors/live-monitors'
+import { acquireAgentQueueLock } from '../services/execution/agent-admission'
+import { externalDeliveryStreamIds } from '../services/workflows/delivery-state'
 import { type WorkStreamRouting } from '@ficus/shared'
-import { currentRoutingFor, loadCurrentWorkStreamRouting } from '../workflows/current-routing-store'
-import { waitsForAgent, waitingAssigneeStreamIds } from './wait-scope'
+import { currentRoutingFor, loadCurrentWorkStreamRouting } from '../services/workflows/current-routing-store'
+import { waitsForAgent, waitingAssigneeStreamIds } from '../services/work-streams/wait-scope'
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm'
-import { db } from '../../db'
-import { readDatabaseClock } from '../../db/clock'
-import {
-  agents,
-  executions,
-  inbox,
-  messages,
-  squads,
-  workStreamContinuations,
-  workStreams,
-  workStreamWaits,
-} from '../../db/schema'
-import { Agent } from '../../entities/Agent'
-import { Execution } from '../../entities/Execution'
-import { InboxMessage } from '../../entities/InboxMessage'
-import { WorkStream } from '../../entities/WorkStream'
-import { createPeriodicRunner, type PeriodicRunner } from '../../lib/infra/PeriodicRunner'
-import { refreshAgentActivity } from '../agents/activity-summary'
-import { jsonbObjectRecovered } from '../../db/jsonb'
-import { eventEmitter } from '../../lib/infra/event-emitter'
-import { prepareInboxDelivery } from '../inbox/inboxDelivery'
+import { db } from '../db'
+import { readDatabaseClock } from '../db/clock'
+import { agents, executions, inbox, messages, squads, workStreamWaits } from '../db/schema'
+import { Agent } from '../entities/Agent'
+import { Execution } from '../entities/Execution'
+import { InboxMessage } from '../entities/InboxMessage'
+import { WorkStream } from '../entities/WorkStream'
+import { createPeriodicRunner, type PeriodicRunner } from '../lib/infra/PeriodicRunner'
+import { refreshAgentActivity } from '../services/agents/activity-summary'
+import { jsonbObjectRecovered } from '../db/jsonb'
+import { eventEmitter } from '../lib/infra/event-emitter'
+import { prepareInboxDelivery } from '../services/inbox/inboxDelivery'
 import {
   notifyWorkStreamBlocked,
   persistWorkStreamPersistentIdleInTransaction,
-} from '../squad/work-stream-notifications'
-import { closeOpenWaits } from './waits'
-import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
-import { isDurableProviderTransportFailure } from '../../lib/error'
-import { executionOutcomeOf } from '../execution/failure-classification'
-import { createLogger } from '../../lib/infra/logger'
+} from '../services/squad/work-stream-notifications'
+import { closeOpenWaits } from '../services/work-streams/waits'
+import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
+import { isDurableProviderTransportFailure } from '../lib/error'
+import { executionOutcomeOf } from '../services/execution/failure-classification'
+import { createLogger } from '../lib/infra/logger'
 import {
   listTrustedContinuationExecutionIds,
   listTrustedWorkStreamOriginsForExecution,
   type DbExecutor,
-} from './execution-provenance'
-import { resetContinuationCycle } from './continuation-state'
+} from '../services/work-streams/execution-provenance'
+import { resetContinuationCycle } from './legacy-continuation-state'
+import { workStreamContinuations, legacyWorkStreams as workStreams } from './legacy-work-stream-schema'
 
 const log = createLogger('work-stream-continuation')
 
@@ -56,8 +48,8 @@ import {
   continuationDelay,
   transportContinuationDelay,
   buildNormalContinuationPrompt,
-} from './continuation-policy'
-export * from './continuation-policy'
+} from '../services/work-streams/continuation-policy'
+export * from '../services/work-streams/continuation-policy'
 
 const NORMAL_CONTINUATION_MAX_ATTEMPTS = 1
 
@@ -236,7 +228,7 @@ export async function blockCurrentContinuation(
     // Status stays `active`: the exhaustion is recorded as an open manual
     // wait (created_by system) — the maintenance pass parks the stream after
     // the squad grace, and clearing the wait makes it schedulable again.
-    const { exhaustContinuationRecovery } = await import('../recovery/store')
+    const { exhaustContinuationRecovery } = await import('../services/recovery/store')
     const recovery = await exhaustContinuationRecovery(tx, cycle, kind, binding.attemptId, triggerExecutionId)
     if (!recovery.waitId) return null
     const [wait] = await tx.select().from(workStreamWaits).where(eq(workStreamWaits.id, recovery.waitId))
@@ -262,7 +254,7 @@ export async function blockCurrentContinuation(
   const payload = { workStreamId: blocked.id, squadId: blocked.squadId, waitId: blockedRow.wait.id }
   eventEmitter.emit('workStream.blocked', payload)
   eventEmitter.emit('workStream.updated', payload)
-  const { ensureFlowDispatch } = await import('../workflows/execution')
+  const { ensureFlowDispatch } = await import('../services/workflows/execution')
   await ensureFlowDispatch(workStreamId)
   return true
 }
@@ -702,7 +694,14 @@ export async function reconcileWorkStreamContinuationsOnce(
   // a host running ahead makes a fresh completion look older than the window and a delivered
   // stream look idle. One round trip per sweep.
   const now = options.now ?? (await readDatabaseClock())
-  const allActive = await WorkStream.list({ status: 'active', squadId: options.squadId })
+  const allActive = (
+    await db
+      .select()
+      .from(workStreams)
+      .where(
+        and(eq(workStreams.status, 'active'), options.squadId ? eq(workStreams.squadId, options.squadId) : undefined)
+      )
+  ).map((row) => Object.assign(new WorkStream(row), { assigneeAgentId: row.assigneeAgentId }))
   // An active stream with an OPEN WAIT is waiting on something recorded
   // (review verdict, answer, dependency, manual hold) — the continuation
   // nudge must not fire for it. Pre-consolidation this exclusion happened via

@@ -37,7 +37,7 @@ export async function prepareWorkStreamFlow(
       if (existing.createRequestId === requestId && existing.createRequestHash === fingerprint) return existing
       throw new WorkflowError('Work stream already has a prepared flow', 409)
     }
-    if (stream.status !== 'queued' || stream.assigneeAgentId || stream.agentIds?.length)
+    if (stream.status !== 'queued' || stream.agentIds?.length)
       throw new WorkflowError('Only an unassigned queued work stream can prepare a flow', 409)
     const resolved = await resolveStoredWorkflow(source, tx)
     const state = createWorkflowRun(resolved.definition)

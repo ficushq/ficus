@@ -4,10 +4,11 @@ import { join } from 'node:path'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import * as schema from './schema'
 import { legacyAssignmentInboxScope } from '../services/workflows/legacy-assignment-receipt'
-import { readMigrationFiles, type MigrationMeta } from 'drizzle-orm/migrator'
+import { readMigrationFiles } from 'drizzle-orm/migrator'
 import { MONOREPO_ROOT } from '../lib/paths'
 import { applyMigrations } from './migrator'
-import { WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER } from './work-stream-contract-marker'
+import { workStreamAssignmentContractMigrations } from './work-stream-contract-marker'
+import { eq } from 'drizzle-orm'
 import {
   WORK_STREAM_WATCHDOG_SHAPE_SQL,
   workStreamWatchdogMode,
@@ -17,7 +18,9 @@ import { createPostgresConnection, getDirectConnectionString } from './connectio
 
 const migrations = readMigrationFiles({ migrationsFolder: join(MONOREPO_ROOT, 'apps/core/drizzle') })
 
-// The synthetic contraction keeps the ordinary transaction tested while the generated migration is pending.
+const contracts = workStreamAssignmentContractMigrations(migrations, ({ sql }) => sql)
+const candidate = [...contracts][0]!
+const previous = migrations.slice(0, migrations.indexOf(candidate))
 test('ordinary migration imports legacy obligations atomically and does not need an admission fence', async () => {
   const dbName = `contract_full_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`
   const adminUrl = new URL(getDirectConnectionString())
@@ -27,21 +30,13 @@ test('ordinary migration imports legacy obligations atomically and does not need
   const admin = createPostgresConnection(adminUrl.toString(), { max: 1, onnotice: () => {} })
   const client = createPostgresConnection(targetUrl.toString(), { max: 1, onnotice: () => {} })
   const old = createPostgresConnection(targetUrl.toString(), { max: 1, onnotice: () => {} })
-  const candidate: MigrationMeta = {
-    folderMillis: migrations.at(-1)!.folderMillis + 1,
-    hash: 'fixture-routing-contract',
-    bps: true,
-    sql: [
-      `SELECT 1 AS "${WORK_STREAM_ASSIGNMENT_CONTRACT_MARKER}"`,
-      'ALTER TABLE "work_streams" DROP COLUMN "assignee_agent_id"',
-      'DROP TABLE "work_stream_continuations"',
-    ],
-  }
   try {
     await admin.unsafe(`CREATE DATABASE "${dbName}" TEMPLATE template0`)
     const connection = await client.reserve()
     try {
-      await applyMigrations(connection, migrations)
+      expect(contracts.size).toBe(1)
+      expect(migrations.at(-1)).toBe(candidate)
+      await applyMigrations(connection, previous)
       const watchdogMode = async () =>
         workStreamWatchdogMode((await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL))[0])
       expect(await watchdogMode()).toBe('legacy')
@@ -62,12 +57,15 @@ test('ordinary migration imports legacy obligations atomically and does not need
       const [before] =
         await old`SELECT pg_backend_pid() AS pid, assignee_agent_id FROM work_streams WHERE id = ${stream}`
       expect(before?.assignee_agent_id).toBe(actor)
-      await expect(applyMigrations(connection, { ...candidate, sql: candidate.sql.slice(1) })).rejects.toThrow(
+      await expect(applyMigrations(connection, { ...candidate, sql: candidate.sql.slice(0, -1) })).rejects.toThrow(
         'requires the guarded assignment import'
       )
-      await expect(applyMigrations(connection, { ...candidate, sql: candidate.sql.slice(0, -1) })).rejects.toThrow(
-        'same migration with both legacy schema removals'
-      )
+      await expect(
+        applyMigrations(connection, {
+          ...candidate,
+          sql: candidate.sql.filter((statement) => !statement.includes('DROP TABLE')),
+        })
+      ).rejects.toThrow('same migration with both legacy schema removals')
       // Even when both stores were dropped, a failure before commit must undo their import and DDL.
       await expect(
         applyMigrations(connection, { ...candidate, sql: [...candidate.sql, 'SELECT 1 / 0'] })
@@ -82,6 +80,17 @@ test('ordinary migration imports legacy obligations atomically and does not need
       await applyMigrations(connection, candidate)
       await applyMigrations(connection, candidate)
       expect(await watchdogMode()).toBe('workflow-targets')
+      const serving = drizzle(old, { schema })
+      const [row] = await serving.select().from(schema.workStreams).where(eq(schema.workStreams.id, stream))
+      expect(row?.title).toBe('In flight')
+      expect(row).not.toHaveProperty('assigneeAgentId')
+      expect(
+        await serving
+          .update(schema.workStreams)
+          .set({ title: 'Updated on the contracted schema' })
+          .where(eq(schema.workStreams.id, stream))
+          .returning()
+      ).toHaveLength(1)
       const [held] = await connection`SELECT actor, message, resolution_handler FROM work_stream_waits
         WHERE work_stream_id = ${disputed} AND type = 'manual'`
       expect(held).toMatchObject({ actor: 'owner', resolution_handler: 'workflow' })
@@ -133,6 +142,35 @@ test('ordinary migration imports legacy obligations atomically and does not need
     await old.end({ timeout: 1 })
     await client.end({ timeout: 1 })
     await admin.unsafe(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+    await admin.end({ timeout: 1 })
+  }
+}, 60_000)
+
+test('the complete journal freshly contracts before the first serving query', async () => {
+  const name = `contract_fresh_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`
+  const adminUrl = new URL(getDirectConnectionString())
+  adminUrl.pathname = '/postgres'
+  const targetUrl = new URL(adminUrl)
+  targetUrl.pathname = `/${name}`
+  const admin = createPostgresConnection(adminUrl.toString(), { max: 1, onnotice: () => {} })
+  const client = createPostgresConnection(targetUrl.toString(), { max: 1, onnotice: () => {} })
+  try {
+    await admin.unsafe(`CREATE DATABASE "${name}" TEMPLATE template0`)
+    const connection = await client.reserve()
+    try {
+      await applyMigrations(connection, migrations)
+      await applyMigrations(connection, migrations)
+      expect(
+        workStreamWatchdogMode((await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL))[0])
+      ).toBe('workflow-targets')
+      expect(await connection`SELECT id FROM drizzle.__drizzle_migrations`).toHaveLength(migrations.length)
+    } finally {
+      connection.release()
+    }
+    expect(await drizzle(client, { schema }).select().from(schema.workStreams)).toEqual([])
+  } finally {
+    await client.end({ timeout: 1 })
+    await admin.unsafe(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`)
     await admin.end({ timeout: 1 })
   }
 }, 60_000)

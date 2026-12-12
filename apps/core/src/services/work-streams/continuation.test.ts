@@ -1,3 +1,8 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { maintenanceStore } from '../maintenance/store'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
@@ -6,7 +11,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { db } from '../../db'
 import * as clockModule from '../../db/clock'
-import { resetContinuationCycle } from './continuation-state'
+import { resetContinuationCycle } from '../../test-utils/legacy-continuation-state'
 import {
   agents,
   agentExtraScopes,
@@ -21,7 +26,6 @@ import {
   slotClaims,
   slotWaiters,
   slotNotifications,
-  workStreamContinuations,
   workStreamFlowRuns,
   workStreams,
   workStreamWaits,
@@ -50,7 +54,7 @@ import {
   startWorkStreamContinuationSweep,
   stopWorkStreamContinuationSweep,
   transportContinuationDelay,
-} from './continuation'
+} from '../../test-utils/legacy-work-stream-continuation'
 import { listPeriodicRunnerNames } from '../../lib/infra/PeriodicRunner'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { Agent } from '../../entities/Agent'
@@ -3195,3 +3199,5 @@ describe('work stream continuation', () => {
     }
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

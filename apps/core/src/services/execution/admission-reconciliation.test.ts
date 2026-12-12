@@ -1,3 +1,8 @@
+import {
+  ensureLegacyWorkStreamFixtureSchema,
+  workStreamContinuations,
+} from '../../test-utils/legacy-work-stream-schema'
+import { beforeAll as prepareLegacyFixture } from 'bun:test'
 import { createBlankWorkflow, createWorkflowRun, resolveWorkflow } from '@ficus/shared'
 import { afterAll, afterEach, describe, expect, test } from 'bun:test'
 import { and, eq, inArray, sql } from 'drizzle-orm'
@@ -8,7 +13,6 @@ import {
   executions,
   messages,
   squads,
-  workStreamContinuations,
   workStreamFlowRuns,
   workflowContinuations,
   workStreams,
@@ -31,7 +35,6 @@ afterEach(async () => {
       await db.select({ id: executions.id }).from(executions).where(inArray(executions.agentId, agentIds))
     ).map(({ id }) => id)
     await db.delete(workStreamContinuations).where(inArray(workStreamContinuations.assigneeAgentId, agentIds))
-    await db.delete(workStreams).where(inArray(workStreams.assigneeAgentId, agentIds))
     await db.delete(messages).where(inArray(messages.agentId, agentIds))
     if (executionIds.length) {
       await db
@@ -326,7 +329,7 @@ describe('startup duplicate admission reconciliation', () => {
     const continuationOwner = rows[1]!
     const [workStream] = await db
       .insert(workStreams)
-      .values({ squadId: squad.id, title: 'Continuation owner', assigneeAgentId: agent.id })
+      .values({ squadId: squad.id, title: 'Continuation owner' })
       .returning()
     await db.insert(workStreamContinuations).values({
       workStreamId: workStream.id,
@@ -429,3 +432,5 @@ describe('startup duplicate admission reconciliation', () => {
     expect((await db.select().from(executions).where(eq(executions.id, execution.id)))[0]?.status).toBe('queued')
   })
 })
+
+prepareLegacyFixture(ensureLegacyWorkStreamFixtureSchema)

@@ -30,8 +30,7 @@ import {
   workStreams,
   workStreamWaits,
   workStreamFlowRuns,
-  workStreamContinuations,
-  workflowBindings,
+  workflowContinuations,
 } from '../../db'
 import { successorRecoveryState, failedRecovery, continueRecovery, recoverySummary } from './policy'
 import { openWait, type DbHandle } from '../work-streams/waits'
@@ -97,27 +96,7 @@ export async function recoveryScopeForAgent(
       .limit(2)
     if (running.length === 1) flowContext = running[0]!.flowContext
   }
-  if (flowContext) return flowContext.workStreamId
-  // An old execution without captured context may belong to a workflow agent.
-  // Its stable membership identifies the diagnostic's stream, never an attempt.
-  const bindings = await tx
-    .selectDistinct({ id: workflowBindings.workStreamId })
-    .from(workflowBindings)
-    .where(eq(workflowBindings.agentId, agentId))
-    .limit(2)
-  if (bindings.length) return bindings.length === 1 ? bindings[0]!.id : null
-  // Only an unconverted installation still has legacy scope evidence. The
-  // contracted runtime must not infer an execution's stream from crew or the
-  // compatibility projection, and must not query a column we have removed.
-  const [shape] = await tx.execute<{ legacy: boolean }>(sql`
-    SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.work_streams')
-      AND NOT attisdropped AND attname = 'assignee_agent_id') AS legacy
-  `)
-  if (!shape?.legacy) return null
-  const assigned = await tx.execute<{ id: string }>(sql`
-    SELECT id FROM work_streams WHERE assignee_agent_id = ${agentId} AND status IN ('active', 'queued') LIMIT 2
-  `)
-  return assigned.length === 1 ? assigned[0]!.id : null
+  return flowContext?.workStreamId ?? null
 }
 
 async function trustedOrigin(tx: DbHandle, origin: RecoveryOrigin, lock = true) {
@@ -652,9 +631,9 @@ export async function publishRecoveryDecision(id: string): Promise<void> {
 export async function exhaustContinuationRecovery(
   tx: Tx,
   cycle: Pick<
-    typeof workStreamContinuations.$inferSelect,
-    'assigneeAgentId' | 'workStreamId' | 'generation' | 'deliveryAttemptCount' | 'transportAttemptCount'
-  > & { targetKey?: string },
+    typeof workflowContinuations.$inferSelect,
+    'workStreamId' | 'generation' | 'deliveryAttemptCount' | 'transportAttemptCount'
+  > & { assigneeAgentId: string | null; targetKey?: string },
   kind: 'transport' | 'delivery',
   flowAttemptId: number | null,
   triggerExecutionId?: string
@@ -1006,12 +985,10 @@ export async function decideRecovery(
     if (parsed.action === 'continue') {
       if (updated!.workStreamId && updated!.operationKey.startsWith('continuation:')) {
         const id = updated!.workStreamId
-        const { resetContinuationCycle, resetWorkflowContinuationCycle } =
-          await import('../work-streams/continuation-state')
+        const { resetWorkflowContinuationCycle } = await import('../work-streams/continuation-state')
         const legacyKey = `continuation:${id}`
         if (updated!.state.importedContinuationTargetKey)
           await resetWorkflowContinuationCycle(tx, id, updated!.state.importedContinuationTargetKey)
-        else if (updated!.operationKey === legacyKey) await resetContinuationCycle(tx, id, updated!.agentId)
         else if (updated!.operationKey.startsWith(`${legacyKey}:`))
           await resetWorkflowContinuationCycle(tx, id, updated!.operationKey.slice(legacyKey.length + 1))
       }
