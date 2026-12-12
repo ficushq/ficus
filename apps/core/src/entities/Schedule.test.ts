@@ -1677,7 +1677,7 @@ describe('Schedule trigger', () => {
     expect(tagged[0].completionMode).toBe('review-approval')
     expect(tagged[0].description).toContain('Do scheduled work')
     expect((await getFlow(tagged[0].id))?.state.definition.completion.mode).toBe('review-approval')
-    const assignedAgent = await Agent.mustFind(tagged[0].assigneeAgentId!)
+    const assignedAgent = await Agent.mustFind((await tagged[0].toWireJson()).assigneeAgentId!)
     expect((await assignedAgent.getActiveExecution())?.message).toContain('Do scheduled work')
 
     await db
@@ -2039,7 +2039,7 @@ describe('Schedule webhook', () => {
       expect(ws.description).toContain('Webhook Context')
       expect(ws.description).toContain('deploy')
       expect((await getFlow(ws.id))?.state.definition.completion.mode).toBe('direct-merge')
-      const agent = await Agent.mustFind(ws.assigneeAgentId!)
+      const agent = await Agent.mustFind((await ws.toWireJson()).assigneeAgentId!)
       expect((await agent.getActiveExecution())?.message).toContain('Inspect the event')
     })
 

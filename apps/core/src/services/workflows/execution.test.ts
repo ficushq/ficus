@@ -274,13 +274,18 @@ describe('lazy flow execution', () => {
   })
   test('reviewer is created only on handoff; return reuses both sessions', async () => {
     const id = await create()
+    const { workStreamContinuations } = await import('../../db')
+    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBeNull()
+    expect(
+      await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, id))
+    ).toHaveLength(0)
     const initial = await bindings(id)
     expect(initial).toHaveLength(1)
     expect(initial[0]!.participantId).toBe('builder')
     await advance(id, 'completed')
     expect(await bindings(id)).toHaveLength(2)
     await advance(id, 'changes-requested')
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(initial[0]!.agentId)
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(initial[0]!.agentId)
     await advance(id, 'completed')
     await advance(id, 'approved')
     expect(await bindings(id)).toHaveLength(2)
@@ -719,7 +724,7 @@ describe('flow lifecycle and authority', () => {
     expect(await bindings(id)).toHaveLength(1)
     await advance(id, 'completed')
     await advance(id, 'changes-requested')
-    const current = (await WorkStream.mustFind(id)).assigneeAgentId!
+    const current = (await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId!
     expect(current).not.toBe(builder!.agentId)
     expect((await flowAgentType(current))!.model).toBe(model)
   })
@@ -743,7 +748,7 @@ describe('flow lifecycle and authority', () => {
     )
     expect(await bindings(id)).toHaveLength(2)
     await advance(id, 'completed')
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(builder!.agentId)
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(builder!.agentId)
     expect((await getFlow(id))!.state.returns[0]!.status).toBe('open')
     await advance(id, 'completed')
     expect((await getFlow(id))!.state.returns[0]!.status).toBe('resolved')
@@ -769,7 +774,7 @@ describe('flow lifecycle and authority', () => {
       expect(reopened.state.status).toBe('running')
       expect(reopened.state.attempts).toHaveLength(3)
       expect(reopened.state.completedStepIds).toEqual([])
-      expect((await WorkStream.mustFind(id)).assigneeAgentId).not.toBe(first)
+      expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).not.toBe(first)
     } finally {
       stop.mockRestore()
     }
@@ -815,7 +820,7 @@ describe('flow lifecycle and authority', () => {
       expect(reopened.state.version).toBe(canceled.version + 1)
       expect(reopened.attemptAgents['3']).toBeDefined()
       expect(reopened.attemptAgents['3']).not.toBe(before.attemptAgents['1'])
-      expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(reopened.attemptAgents['3']!)
+      expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(reopened.attemptAgents['3']!)
     } finally {
       stop.mockRestore()
     }
@@ -1473,10 +1478,10 @@ test('a revised participant reuses its replacement session after agent snapshot 
     randomUUID(),
     actor
   )
-  const replacement = (await WorkStream.mustFind(id)).assigneeAgentId
+  const replacement = (await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId
   await advance(id, 'completed')
   await advance(id, 'changes-requested')
-  expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(replacement)
+  expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(replacement)
   expect(await bindings(id)).toHaveLength(3)
 })
 
@@ -1817,7 +1822,7 @@ describe('parallel dispatch and pause', () => {
   })
   test('pause stops every queued branch, blocks new executions/advances and watchdog nudges, resume retains attempts', async () => {
     const { pauseWorkStream, resumeWorkStream } = await import('../work-streams/pause')
-    const { reconcileWorkStreamContinuationsOnce } = await import('../work-streams/continuation')
+    const { reconcileWorkflowTargetContinuationsOnce } = await import('../work-streams/target-continuation')
     const id = await create('active', parallelDefinition())
     await completeStep(id, 'execute')
     const run = (await getFlow(id))!
@@ -1838,7 +1843,7 @@ describe('parallel dispatch and pause', () => {
     await expect(completeStep(id, 'security')).rejects.toThrow('paused')
     await expect(paused.update({ status: 'done' })).rejects.toThrow('Resume')
     const countBefore = (await db.select().from(inbox).where(inArray(inbox.recipientId, crew))).length
-    await reconcileWorkStreamContinuationsOnce({ squadId, now: new Date(Date.now() + 600000) })
+    await reconcileWorkflowTargetContinuationsOnce({ squadId, now: new Date(Date.now() + 600000) })
     expect((await db.select().from(inbox).where(inArray(inbox.recipientId, crew))).length).toBe(countBefore)
 
     expect(await db.select().from(inbox).where(like(inbox.idempotencyKey, 'pause:%'))).toHaveLength(0)
@@ -2017,7 +2022,7 @@ describe('attempt-scoped waits', () => {
     expect(await waitingAssigneeStreamIds(db, [{ id, assigneeAgentId: qaAgent }])).toEqual(new Set())
     expect(await waitingAssigneeStreamIds(db, [{ id, assigneeAgentId: securityAgent }])).toEqual(new Set([id]))
     expect(await admissionBlockedStreamIds(db, [id])).toEqual(new Set())
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(qaAgent)
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(qaAgent)
     await expect(completeStep(id, 'security')).rejects.toThrow('Resolve the waits')
     await completeStep(id, 'qa')
     expect(activeWorkflowAttempts((await getFlow(id))!.state).map((a) => a.id)).toEqual([security.id])
@@ -2032,7 +2037,7 @@ describe('attempt-scoped waits', () => {
     const current = (await getFlow(id))!
     expect(activeWorkflowAttempts(current.state).map((a) => a.id)).toEqual([security.id])
     expect(current.attemptAgents[String(security.id)]).toBe(securityAgent)
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(securityAgent)
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(securityAgent)
     const [resolution] = await db
       .select()
       .from(inbox)
@@ -4273,7 +4278,7 @@ test('dedicated PR reviews keep the agent until live merge or closure, including
       await advance(id, 'completed')
       await advance(id, 'approved')
       const before = await WorkStream.mustFind(id)
-      const assigned = before.assigneeAgentId
+      const assigned = (await before.toWireJson()).assigneeAgentId
       const crew = before.agentIds
       expect(assigned).toBeTruthy()
       expect(await externalDeliveryStreamIds(db, [{ id, metadata: before.metadata }])).toEqual(new Set([id]))
@@ -4283,7 +4288,7 @@ test('dedicated PR reviews keep the agent until live merge or closure, including
       await expect(finishFlow(id, 2, actor)).rejects.toThrow('Keep this reviewer available')
       await expect(WorkStream.update(id, { status: 'done' })).rejects.toThrow('Use flow completion')
       await ensureFlowDispatch(id)
-      expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(assigned)
+      expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(assigned)
       expect((await WorkStream.mustFind(id)).agentIds).toEqual(crew)
       api.mockResolvedValue({ merged, state: 'closed', head: { ref: 'author-fork' }, base: { ref: 'main' } })
       expect((await finishFlow(id, 2, actor)).status).toBe('done')

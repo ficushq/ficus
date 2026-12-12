@@ -1015,7 +1015,7 @@ test('native review requests create one bound flow and keep code-host delivery i
       expect(routed.length).toBeGreaterThan(0)
       expect(routed.every((row) => row.targets.some((target) => target.agentId === reviewer))).toBe(true)
     }
-    expect((await WorkStream.mustFind(id)).assigneeAgentId).toBe(reviewer)
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(reviewer)
     expect(Object.keys((await getFlow(id))!.attemptAgents)).toHaveLength(1)
     expect(await db.select().from(inbox).where(eq(inbox.recipientId, managerId))).toHaveLength(1)
   })

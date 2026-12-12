@@ -105,7 +105,6 @@ import { WorkStream, WorkStreamOpenWaitsError } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { hasPermission, type Identity } from '../rbac'
 import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
-import { resetContinuationCycle } from '../work-streams/continuation-state'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import type { CodeHostingAdapter } from '../integrations/code-hosting/registry'
@@ -371,7 +370,6 @@ export async function dispatchFlow(
     note: 'Delivery approval no longer applies to this flow.',
   })
   if (run.state.status === 'paused') {
-    await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
     const referenceId = flowWaitReference(stream.id, 'limit', run.version)
     if (!(await listOpenWaits(tx, stream.id)).some((w) => w.referenceId === referenceId))
       await openWait(tx, {
@@ -384,22 +382,11 @@ export async function dispatchFlow(
     return
   }
   if (run.state.status !== 'running' || stream.status !== 'active') return
-  const previousAssignee = stream.assigneeAgentId
   for (const attempt of activeWorkflowAttempts(run.state)) {
     await dispatchFlowAttempt(tx, stream, run, attempt, afterCommit, caller)
     stream = (await tx.select().from(workStreams).where(eq(workStreams.id, stream.id)))[0]!
     run = (await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id)))[0]!
   }
-  let primary: string | null = null
-  for (const attempt of activeWorkflowAttempts(run.state)) {
-    const agentId = run.attemptAgents[String(attempt.id)]
-    if (agentId && (await waitsForAttempt(tx, stream.id, attempt.id)).length === 0) {
-      primary = agentId
-      break
-    }
-  }
-  await tx.update(workStreams).set({ assigneeAgentId: primary }).where(eq(workStreams.id, stream.id))
-  if (primary && primary !== previousAssignee) await resetContinuationCycle(tx, stream.id, primary)
 }
 /** The base branch a local merge goes into, for the merge review's wording. */
 async function mergeBaseBranch(tx: DbTx, stream: Stream): Promise<string> {
@@ -486,7 +473,6 @@ async function dispatchFlowAttempt(
             ? `${step.instructions}\n\n${describeWorkflowDecision(step, attempt.decision!)}`
             : step.instructions,
       })
-    await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, stream.id))
     return
   }
   // Core evaluates decision steps itself (decision-steps.ts); no agent is bound to them.
@@ -573,10 +559,7 @@ async function dispatchFlowAttempt(
     .set({ attemptAgents, state: run.state })
     .where(eq(workStreamFlowRuns.workStreamId, stream.id))
   const crew = [...new Set([...(stream.agentIds ?? []), binding!.agentId])]
-  await tx
-    .update(workStreams)
-    .set({ assigneeAgentId: binding!.agentId, agentIds: crew, updatedAt: new Date() })
-    .where(eq(workStreams.id, stream.id))
+  await tx.update(workStreams).set({ agentIds: crew, updatedAt: new Date() }).where(eq(workStreams.id, stream.id))
   if (caller?.agentId === binding!.agentId) {
     // An inline handoff is an authoritative continuation of the caller's one
     // running execution, not permission to adopt a stale/queued/foreign origin.
@@ -2333,7 +2316,6 @@ export async function reopenFlow(tx: DbTx, id: string) {
     .update(workStreamFlowRuns)
     .set({ state, version: state.version, updatedAt: new Date() })
     .where(eq(workStreamFlowRuns.workStreamId, id))
-  await tx.update(workStreams).set({ assigneeAgentId: null }).where(eq(workStreams.id, id))
 }
 
 export async function guardFlowWaitResolution(tx: DbTx | typeof db, id: string, waitId?: string) {
