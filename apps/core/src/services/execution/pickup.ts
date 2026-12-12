@@ -215,6 +215,7 @@ async function lockScopedPickup(tx: DbTransaction, execution: Execution) {
     )
       return { kind: 'obsolete' } as const
   }
+  if (target.state === 'paused') return { kind: 'paused' } as const
   const kind =
     target.state === 'actionable' && !(await listActiveSlotWaits(tx, [execution.agentId])).length ? 'ready' : 'held'
   return { kind, context: captured } as const
@@ -224,12 +225,20 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
   if (execution.status !== 'queued') return 'not-queued'
   if (pickupStopped) return 'worker-stopping'
   const { pausedWorkStreamForAgent } = await import('../work-streams/pause')
-  if (!automaticScope(execution) && (await pausedWorkStreamForAgent(execution.agentId))) return 'work-stream-paused'
+  const automatic = automaticScope(execution)
+  if (automatic) {
+    // Preserve the explicit refusal even when pause has already stopped the
+    // queued row. Another stream's pause must not affect this captured scope.
+    const [stream] = await db
+      .select({ pause: workStreams.pause })
+      .from(workStreams)
+      .where(eq(workStreams.id, automatic.workStreamId))
+    if (stream?.pause) return 'work-stream-paused'
+  } else if (await pausedWorkStreamForAgent(execution.agentId)) return 'work-stream-paused'
   // Nothing automatic runs the agent of a parked work stream: only a turn a person started by chatting
   // with it. Everything else stays queued until admission releases it (services/work-streams/parked-crew.ts).
   const { executionHeldByParkedStream, markPersonChatTurnIfParked } = await import('../work-streams/parked-crew')
-  if (!automaticScope(execution) && (await executionHeldByParkedStream(execution.id, execution.agentId)))
-    return 'work-stream-parked'
+  if (!automatic && (await executionHeldByParkedStream(execution.id, execution.agentId))) return 'work-stream-parked'
   // The claim CAS also enforces this against the database clock. This fast
   // path avoids sandbox/admission work on every poll during the backoff.
   if (execution.startupRetryAt && execution.startupRetryAt.getTime() > Date.now()) return 'not-queued'
@@ -385,6 +394,10 @@ async function doAttemptPickup(execution: Execution): Promise<PickupResult> {
     if (scope.kind === 'changed') return false
     if (scope.kind === 'obsolete') {
       obsoleteScopedWake = true
+      return false
+    }
+    if (scope.kind === 'paused') {
+      workStreamPaused = true
       return false
     }
     if (scope.kind === 'held') {

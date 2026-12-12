@@ -788,6 +788,7 @@ describeSubprocess('attemptPickup result matrix', () => {
           expect(execution.status).toBe('queued')
         } else {
           expect(execution.flowContext).not.toHaveProperty('scopedAutomaticWake')
+          expect(execution.message).toBeNull()
           expect((await db.select().from(messages).where(eq(messages.id, personal!.id)))[0]).toMatchObject({
             pending: true,
             content: 'Keep this personal message',

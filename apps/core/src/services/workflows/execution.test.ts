@@ -279,14 +279,14 @@ describe('lazy flow execution', () => {
   })
   test('reviewer is created only on handoff; return reuses both sessions', async () => {
     const id = await create()
-    const { workStreamContinuations } = await import('../../test-utils/legacy-work-stream-schema')
-    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBeNull()
-    expect(
-      await db.select().from(workStreamContinuations).where(eq(workStreamContinuations.workStreamId, id))
-    ).toHaveLength(0)
+    const { workflowContinuations } = await import('../../db')
     const initial = await bindings(id)
     expect(initial).toHaveLength(1)
     expect(initial[0]!.participantId).toBe('builder')
+    expect((await (await WorkStream.mustFind(id)).toWireJson()).assigneeAgentId).toBe(initial[0]!.agentId)
+    expect(
+      await db.select().from(workflowContinuations).where(eq(workflowContinuations.workStreamId, id))
+    ).toHaveLength(0)
     await advance(id, 'completed')
     expect(await bindings(id)).toHaveLength(2)
     await advance(id, 'changes-requested')
