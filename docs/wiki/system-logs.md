@@ -22,6 +22,10 @@ existing PostgreSQL 16 Alpine install keeps its `postgres-data` volume and data
 when Compose replaces the database container; no major or distribution change
 is involved. Do not delete the existing volume to add the extension.
 
+The published API port exposes `/health` for liveness and `/ready` for completed
+startup. The worker checks its own `/ready` endpoint inside the container; its
+port is not published on the host.
+
 The current Compose file names those containers `ficus-api` and `ficus-worker`.
 If an existing Compose project still runs `tau-api` and `tau-worker`, stop and
 remove only that project's old API and worker containers before starting the

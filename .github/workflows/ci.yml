@@ -472,8 +472,8 @@ jobs:
         run: bun test ./k8s-core-deploy.test.ts ./k8s-core-deployment.test.ts
         working-directory: .github
 
-      - name: Validate Core Compose PostgreSQL configuration
-        run: bun test ./core-compose-postgres.test.ts
+      - name: Validate the Core Compose configuration
+        run: bun test ./core-compose.test.ts
         working-directory: .github
 
       - name: Validate rootless containment CI guard
