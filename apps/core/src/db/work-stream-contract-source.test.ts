@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   authorizeSourceWorkStreamContract,
   verifySourceContractRelease,
   readSourceContractRuntimeUrl,
+  loadSourceServingContract,
 } from './work-stream-contract-source'
 import { WORK_STREAM_SCHEMA_CONTRACT } from './work-stream-contract-fence'
 
@@ -103,6 +104,75 @@ test('the source schema controller is bound to one registered parent, staged rel
     await rm(runtimePath)
     await writeFile(runtimePath, 'postgres://runtime:fixture@127.0.0.1:4000/fixture', { mode: 0o600 })
     expect((await readSourceContractRuntimeUrl(authorized, runtimePath, migratorUrl)).username).toBe('runtime')
+
+    // Neither an absent phase record nor a committing claim authorizes the new processes.
+    await writeFile(entry, 'dist/migrate.js')
+    await cp(join(stage, 'apps'), join(root, 'apps'), { recursive: true })
+    const api = {
+      ...caller,
+      script: join(root, 'apps/core/dist/index.js'),
+      parentPid: 1,
+      env: {
+        DATABASE_URL: 'postgres://legacy:fixture@127.0.0.1:9999/legacy',
+        FICUS_RUNTIME_INSTANCE_ID: 'ambient-old-instance',
+      },
+    }
+    await expect(loadSourceServingContract(root, api)).rejects.toThrow('reopened or active')
+    const record = {
+      schemaVersion: 1,
+      contract: WORK_STREAM_SCHEMA_CONTRACT,
+      operationId: owner.operationId,
+      artifact: { sha: owner.commit, digest: owner.digest },
+      phase: 'committing',
+      database: authorized.database,
+      fence: { runtimeRole: 'runtime', ownerRole: 'legacy', retiredRoles: ['legacy'] },
+      reservedBackend: { pid: 21, login: 'migrator', startedAt: '2026-12-12T02:59:00Z', nonce: randomUUID() },
+    }
+    const writePhase = () => writeFile(authorized.recordPath, JSON.stringify(record), { mode: 0o600 })
+    await writePhase()
+    await expect(loadSourceServingContract(root, api)).rejects.toThrow('reopened or active')
+    record.phase = 'reopened'
+    await writePhase()
+    const runtime = await loadSourceServingContract(root, api)
+    expect(new URL(runtime.databaseUrl).username).toBe('runtime')
+    const connectionProbe = Bun.spawnSync(
+      [
+        'bun',
+        '--no-env-file',
+        '--eval',
+        `
+        import { configureSourceRuntimeConnection, getConnectionString, getDirectConnectionString, isTransactionPooled } from './connection.ts';
+        const selected = process.env.FIXTURE_RUNTIME_URL;
+        configureSourceRuntimeConnection(selected);
+        if (getConnectionString() !== selected || getDirectConnectionString() !== selected || isTransactionPooled()) process.exit(1);
+        try { configureSourceRuntimeConnection('postgres://wrong:fixture@127.0.0.1:5432/wrong'); process.exit(2); }
+        catch { process.exit(0); }
+      `,
+      ],
+      {
+        cwd: import.meta.dir,
+        env: {
+          ...process.env,
+          FIXTURE_RUNTIME_URL: runtime.databaseUrl,
+          DATABASE_URL: 'postgres://legacy:fixture@127.0.0.1:9999/legacy',
+          DATABASE_DIRECT_URL: 'postgres://legacy-direct:fixture@127.0.0.1:9999/legacy',
+          DATABASE_POOL_MODE: 'transaction',
+        },
+        stdout: 'ignore',
+        stderr: 'pipe',
+      }
+    )
+    expect(connectionProbe.exitCode, connectionProbe.stderr.toString()).toBe(0)
+
+    expect(runtime.record.operationId).toBe(owner.operationId)
+    const worker = { ...api, script: join(root, 'apps/core/dist/worker.js') }
+    expect((await loadSourceServingContract(root, worker)).record.operationId).toBe(owner.operationId)
+    await writeFile(runtimePath, 'postgres://legacy:fixture@127.0.0.1:4000/fixture')
+    await expect(loadSourceServingContract(root, worker)).rejects.toThrow('recorded runtime role')
+    await writeFile(runtimePath, 'postgres://runtime:fixture@127.0.0.1:4000/fixture')
+    await chmod(worker.script, 0o600)
+    await writeFile(worker.script, 'modified executable')
+    await expect(loadSourceServingContract(root, worker)).rejects.toThrow('digest does not match')
   } finally {
     await rm(home, { recursive: true, force: true })
   }

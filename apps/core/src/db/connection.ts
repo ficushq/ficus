@@ -4,6 +4,14 @@ import { resolveDatabaseTls } from './tls'
 
 const log = createLogger('db')
 
+// Set once by the marked source bootstrap after reading its protected activation record.
+let sourceRuntimeUrl: string | undefined
+export function configureSourceRuntimeConnection(url: string): void {
+  if (sourceRuntimeUrl !== undefined && sourceRuntimeUrl !== url)
+    throw new Error('The verified source runtime connection cannot be replaced')
+  sourceRuntimeUrl = url
+}
+
 /**
  * Default pool size. postgres.js's own default is 10 per pool, and a Ficus
  * instance opens a query pool in each of two processes (api + worker) — so the
@@ -53,7 +61,7 @@ const POOLED_DEFAULT_POOL_MAX = 10
 
 /** True when DATABASE_URL points at a transaction-mode pooler (set by setup-host when database.pool.enabled). */
 export function isTransactionPooled(): boolean {
-  return process.env.DATABASE_POOL_MODE === 'transaction'
+  return sourceRuntimeUrl === undefined && process.env.DATABASE_POOL_MODE === 'transaction'
 }
 
 export function getPoolMax(): number {
@@ -639,7 +647,7 @@ export function installPgTeardownRejectionGuard(): void {
 }
 
 export function getConnectionString(): string {
-  const connectionString = process.env.DATABASE_URL
+  const connectionString = sourceRuntimeUrl ?? process.env.DATABASE_URL
   if (!connectionString) {
     throw new Error('DATABASE_URL environment variable is required')
   }
@@ -657,5 +665,5 @@ export function getConnectionString(): string {
  * DATABASE_URL.
  */
 export function getDirectConnectionString(): string {
-  return process.env.DATABASE_DIRECT_URL || getConnectionString()
+  return sourceRuntimeUrl ?? (process.env.DATABASE_DIRECT_URL || getConnectionString())
 }

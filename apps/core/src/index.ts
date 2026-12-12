@@ -133,7 +133,7 @@ import {
   setLinearActionConfig,
 } from './services/webhooks'
 
-import { waitForDbAndMigrate } from './db'
+import { sourceRuntimeInstanceId, waitForDbAndMigrate } from './db'
 import { installPgTeardownRejectionGuard } from './db/connection'
 import { reconcileKeylessAmtpRegistrations } from './services/amtp/registration-reconciliation'
 import { syncAllConfig } from './services/config-sync'
@@ -289,7 +289,7 @@ app.use(
   })
 )
 
-const readiness = new RuntimeReadiness('api', process.env.FICUS_RUNTIME_INSTANCE_ID)
+const readiness = new RuntimeReadiness('api', sourceRuntimeInstanceId ?? process.env.FICUS_RUNTIME_INSTANCE_ID)
 app.get('/ready', () => readiness.response())
 app.get('/health', (c) => c.json({ status: 'ok' }))
 // Lets Settings → Server address check that an address leads back to this server (routes/public-url.ts).

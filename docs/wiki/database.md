@@ -338,7 +338,12 @@ operation and target database to agree with the protected owner receipt under
 scoped session's database name and OID before reserving the migration. The
 receipt does not grant database authority or allow the use of a serving or
 administrator credential for migration. The controller still has to enforce
-and acknowledge the same database fence.
+and acknowledge the same database fence. The marked source API and worker
+resolve the protected runtime connection before creating their pools. They check
+both the staged and live bundle bytes and the `reopened` or `active` phase, then
+verify the runtime login and applied journal before reporting readiness. They do
+not fall back to the checkout's database URL. Their readiness identity is the
+verified activation operation, not an instance ID inherited from the launcher.
 
 The packaged Desktop supervisor uses the same initial reservation phases via
 `--schema-contract-desktop CANONICAL_HOME COMMAND`. Core requires the calling

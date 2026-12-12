@@ -2,9 +2,11 @@ import { ensureTestDatabase } from './test-readiness'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import { join } from 'path'
+import { existsSync } from 'node:fs'
 import * as schema from './schema'
 import { validateDatabaseConnection } from './validate-connection'
 import {
+  configureSourceRuntimeConnection,
   createPostgresConnection,
   getDirectConnectionString,
   DEDICATED_CONNECTION_SESSION,
@@ -18,12 +20,24 @@ import { MONOREPO_ROOT } from '../lib/paths'
 import { migrateDatabase } from './migrator'
 import { inspectMigrationBuild } from './migration-build-manifest'
 import { verifyContractedServingDatabase } from './work-stream-serving-schema'
+import { loadSourceServingContract } from './work-stream-contract-source'
+import { assertReopenedWorkStreamContract } from './work-stream-contract-session'
 
 const log = createLogger('db')
 
 // A test DB is needed only when this database entrypoint is loaded, not when
 // Bun preloads the test environment. Production has no registered initializer.
 await ensureTestDatabase()
+const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
+const sourceCoreEntry = ['dist/index.js', 'dist/worker.js', 'src/index.ts', 'src/worker.ts'].some(
+  (entry) => Bun.main === join(MONOREPO_ROOT, 'apps/core', entry)
+)
+const sourceServing =
+  sourceCoreEntry && existsSync(join(MONOREPO_ROOT, '.git')) && inspectMigrationBuild(migrationsFolder).schemaContract
+    ? await loadSourceServingContract(MONOREPO_ROOT)
+    : undefined
+if (sourceServing) configureSourceRuntimeConnection(sourceServing.databaseUrl)
+export const sourceRuntimeInstanceId = sourceServing?.record.operationId
 const connectionString = getConnectionString()
 validateDatabaseConnection(connectionString, 'db/index')
 
@@ -105,7 +119,6 @@ export async function withDedicatedDbTransaction<T>(
 }
 
 export async function waitForDbAndMigrate(): Promise<void> {
-  const migrationsFolder = join(MONOREPO_ROOT, 'apps/core/drizzle')
   // A bundle older or newer than the migrations folder refuses before connecting,
   // taking the advisory lock, or opening any transaction or DDL.
   const build = inspectMigrationBuild(migrationsFolder)
@@ -121,6 +134,7 @@ export async function waitForDbAndMigrate(): Promise<void> {
       const connection = await direct.reserve()
       try {
         if (build.schemaContract) {
+          if (sourceServing) await assertReopenedWorkStreamContract(connection, sourceServing.record)
           await verifyContractedServingDatabase(connection, build.migrations)
           log.info('Contracted database schema verified')
           return
