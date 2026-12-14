@@ -1,5 +1,4 @@
 import { publicErrorMessage } from '../db/errors'
-import { recordAssistantMessageActivity } from '../services/assistant-conversation-title'
 import { HTTPException } from 'hono/http-exception'
 import { requireConsultantCreationAccess } from '../services/chat/consultant-access'
 import { findOrCreateConsultant } from '../services/chat/consultant'
@@ -179,9 +178,6 @@ export const chatRouter = new Hono().post('/', zValidator('json', chatRequestSch
       if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
       return c.json({ error: `Failed to queue execution: ${publicErrorMessage(error)}` }, 500)
     }
-
-    if (agent.agentTypeId === 'assistant' && sender)
-      await recordAssistantMessageActivity(agent.id, sender.userId, input.message)
 
     // Disable reverse-proxy buffering (nginx & friends) so SSE tokens reach the client
     // in real time instead of arriving in one burst when the stream closes.

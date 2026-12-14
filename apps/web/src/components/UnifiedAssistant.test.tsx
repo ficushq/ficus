@@ -304,14 +304,21 @@ test('assistant links keep parent and recipient drafts through Back, Escape, ref
 test('the command panel opens, searches, and resumes saved Assistant conversations in the shared list', async () => {
   const dom = await acquireDomHarness({
     url: 'http://localhost/',
-    api: { '/api/assistant/:id/activity': apiUnavailable, '/api/search': () => ({ results: [] }) },
+    api: {
+      '/api/assistant/:id/activity': apiUnavailable,
+      '/api/search': () => ({ results: [] }),
+      '/api/workstreams': apiUnavailable,
+      '/api/agents': apiUnavailable,
+      '/api/agent-types': () => [],
+    },
   })
+  Object.defineProperty(dom.window, 'isSecureContext', { configurable: true, value: true })
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   const ownerUserId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
   const active = '6a1c0b4e-8c2d-4f3e-9a7b-1c2d3e4f5a6b'
   const quiet = '7b2d1c5f-9d3e-4a4f-8b8c-2d3e4f5a6b7c'
   for (const [key, value] of [
-    [queries.voice.status().queryKey, { enabled: false }],
+    [queries.voice.status().queryKey, { enabled: true }],
     [queries.inbox.mineCount().queryKey, { count: 0 }],
     [queries.squads.list().queryKey, []],
     [queries.squads.activeWorkStreams().queryKey, []],
@@ -373,11 +380,23 @@ test('the command panel opens, searches, and resumes saved Assistant conversatio
     ],
   ] as const)
     cache.setQueryData(key as readonly unknown[], value)
+  const voiceStarts: string[] = []
   function Conversation({
     id,
     existing,
     visible,
+    realtime,
+    onControls,
   }: Parameters<typeof import('./AssistantConversationView').AssistantConversationView>[0]) {
+    useLayoutEffect(() => {
+      onControls({
+        live: false,
+        connecting: false,
+        startVoice: async () => {
+          if (realtime) voiceStarts.push(id)
+        },
+      })
+    }, [id, onControls, realtime, visible])
     return visible ? <div data-open-conversation={existing ? id : 'draft'} /> : null
   }
   const { root } = dom.createRoot()
@@ -388,8 +407,8 @@ test('the command panel opens, searches, and resumes saved Assistant conversatio
           <MemoryRouter initialEntries={['/']}>
             <PermissionsProvider
               usePermissions={() => ({
-                can: (p) => p === 'chat:send',
-                permissions: ['chat:send'],
+                can: (p) => p === 'chat:send' || p === 'ai:voice',
+                permissions: ['chat:send', 'ai:voice'],
                 identity: { type: 'user', userId: ownerUserId },
                 isLoading: false,
                 isError: false,
@@ -415,7 +434,9 @@ test('the command panel opens, searches, and resumes saved Assistant conversatio
         Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input(), text)
         input().dispatchEvent(new Event('input', { bubbles: true }))
       })
+    const microphone = () => document.querySelector<HTMLButtonElement>('button[aria-label="Start voice chat"]')!
     await key('k', document, true)
+    expect(microphone().disabled).toBe(false)
     const field = input()
     expect(document.activeElement === field).toBe(true)
     expect(selected()).toBe(rows()[0]!)
@@ -433,6 +454,9 @@ test('the command panel opens, searches, and resumes saved Assistant conversatio
     expect(quietRow!.textContent).not.toContain('working')
     await enter()
     expect(document.querySelector('[data-open-conversation]')?.getAttribute('data-open-conversation')).toBe(active)
+    expect(microphone().disabled).toBe(false)
+    await dom.act(async () => microphone().click())
+    expect(voiceStarts).toEqual([active])
     await dom.act(async () => {
       cache.setQueryData(assistantQueries.conversationActivity(ownerUserId, active).queryKey, {
         conversation: { id: active, title: 'Hosting comparison' },
@@ -518,6 +542,14 @@ test('the command panel opens, searches, and resumes saved Assistant conversatio
     await enter()
     expect(rows()).toHaveLength(0)
     expect(document.body.textContent).toContain('No saved Assistant conversations yet')
+    await key('Escape')
+    await dom.act(async () =>
+      rows()
+        .find((row) => row.querySelector('span.text-sm')?.textContent === 'Ficus')!
+        .click()
+    )
+    expect(input().getAttribute('aria-label')).toContain('Search Ficus or start a conversation')
+    expect(microphone().disabled).toBe(true)
   } finally {
     await dom.cleanup()
     cache.clear()

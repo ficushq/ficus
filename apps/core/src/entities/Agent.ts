@@ -18,6 +18,7 @@ import {
   executions,
   messageAgentFileAttachments,
   messages,
+  users,
 } from '../db'
 
 import {
@@ -76,6 +77,7 @@ import { messageEventData } from './message-event'
 import { ACTIVE_EXECUTION_STATUSES } from '../services/execution/status'
 import { refreshAgentActivity } from '../services/agents/activity-summary'
 import { ChatIdempotencyConflictError } from '../services/chat/consultant-idempotency'
+import { publishAssistantTitleChange, recordAssistantMessageActivity } from '../services/assistant-conversation-title'
 import {
   acquireAgentQueueLock,
   createQueuedAdmission,
@@ -1875,6 +1877,36 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     return execution
   }
 
+  /** Only a direct owner send updates the saved Assistant chat, not delegated mail or edits. */
+  private async lockAssistantChatOwner(tx: DbTransaction, personChat?: boolean, metadata?: MessageMetadata) {
+    const ownerId = metadata?.sender?.userId
+    if (
+      this.agentTypeId !== 'assistant' ||
+      this.squadId ||
+      !ownerId ||
+      this.ownerUserId !== ownerId ||
+      !personChat ||
+      metadata?.source !== 'user_chat' ||
+      metadata.editOf
+    )
+      return undefined
+    // Pin the owner before taking the agent lock. Account deletion cascades to the conversation
+    // and agent; it must not enter that cascade while acceptance holds either of their rows.
+    const [owner] = await tx.select({ id: users.id }).from(users).where(eq(users.id, ownerId)).for('key share')
+    return owner?.id
+  }
+
+  private async recordAcceptedAssistantActivity(
+    tx: DbTransaction,
+    ownerId: string | undefined,
+    message: Message,
+    afterCommit: AfterCommitCallback[]
+  ) {
+    if (!ownerId) return
+    const changedId = await recordAssistantMessageActivity(tx, this.id, ownerId, message.content)
+    if (changedId) afterCommit.push(() => publishAssistantTitleChange(changedId))
+  }
+
   /**
    * Queue while holding the per-agent transaction lock used by every execution
    * producer. The lock is `pg_advisory_xact_lock`, so it is held until the
@@ -1887,8 +1919,9 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    *
    * i.e. take every OTHER lock you need BEFORE calling this, never pre-lock an
    * image before the agent lock, and take no row lock on `agents` or
-   * `work_streams` afterwards. Image rows are the sole permitted resource lock
-   * after the agent lock and are always acquired in sorted-ID order.
+   * `work_streams` afterwards. Image rows are always locked in sorted-ID order.
+   * A direct, private Assistant send pins the owner before the agent lock, then
+   * updates only its bound conversation at the end of new message acceptance.
    *
    * Why: work-stream continuation dispatch (services/work-streams/continuation.ts)
    * locks the work_streams row first and then calls this. A caller that inverted
@@ -1920,6 +1953,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
     // Maintenance must be locked before any execution/agent queue lock so pause
     // acquisition and turn acceptance serialize to one durable outcome.
     const { state: maintenance, databaseNow } = await maintenanceStore.readLocked(tx)
+    const assistantOwner = await this.lockAssistantChatOwner(tx, personChat, metadata)
     const scoped = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
 
     // Two-arg form on purpose: it occupies a lock space disjoint from the
@@ -2127,6 +2161,8 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
       })
     }
 
+    if (persistedMessage) await this.recordAcceptedAssistantActivity(tx, assistantOwner, persistedMessage, afterCommit)
+
     afterCommit.push(() => {
       // The squad agent list renders lastMessageAt/lastMessagePreview, so it
       // does need to refresh when a message is queued. This used to emit
@@ -2231,6 +2267,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
 
     const result = await db.transaction(async (tx) => {
       await maintenanceStore.readLocked(tx)
+      const assistantOwner = await this.lockAssistantChatOwner(tx, personChat, metadata)
       const scoped = await lockFlowInboxDelivery(tx, this.id, metadata?.inboxMessageIds, personChat === true)
       await acquireAgentQueueLock(tx, this.id)
       const { assertAgentWorkStreamNotPaused } = await import('../services/work-streams/pause')
@@ -2531,6 +2568,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
         const mergedImageIds = this.mergeImageIds(target.imageIds, imageIds)
         await tx.update(executions).set({ imageIds: mergedImageIds }).where(eq(executions.id, target.id))
       }
+      await this.recordAcceptedAssistantActivity(tx, assistantOwner, persisted, afterCommit)
       afterCommit.push(() => {
         // Same as the send path above: a persisted intervention message leaves
         // the agents row untouched, so this is a roster refresh, not an agent

@@ -48,6 +48,8 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
   const linkedDraft = assistantEntry?.kind === 'assistant' && assistantEntry.draft
   const viewing = destination?.kind === 'assistant'
   const stack = navigation.entries.filter((entry): entry is CommandDestination => entry.kind !== 'assistant')
+  // History is how the user reached their own Assistant, not another conversation or work preview.
+  const inCommandPreview = stack.some((entry) => entry.kind !== 'recent')
   const legacyId = params.get('assistantChat')
   const [id, setId] = useState(linkedId ?? crypto.randomUUID())
   const [existing, setExisting] = useState(Boolean(linkedId && !linkedDraft))
@@ -263,12 +265,12 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
           {positionControl}
           <span
             title={
-              stack.length ? 'Return to search to use live Assistant voice' : (voiceReason ?? 'Turn on live voice')
+              inCommandPreview ? 'Return to search to use live Assistant voice' : (voiceReason ?? 'Turn on live voice')
             }
           >
             <button
               className="ficus-button ficus-button-ghost p-2 rounded-lg hover:bg-selection disabled:opacity-40"
-              disabled={Boolean(voiceReason) || live || controls?.connecting || stack.length > 0}
+              disabled={Boolean(voiceReason) || live || controls?.connecting || inCommandPreview}
               aria-label={controls?.connecting ? 'Starting voice chat' : 'Start voice chat'}
               onClick={() => {
                 if (!viewing) navigation.push({ kind: 'assistant', id, label: 'Assistant', draft: !existing })

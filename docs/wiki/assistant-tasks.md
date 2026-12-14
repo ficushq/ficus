@@ -17,7 +17,8 @@ History and activity detail expose the same persisted `conversation.title`; list
 match the persisted title. A visible title change emits the existing owner-private inbox event
 `assistant.activityChanged` with `titleChanged: true`. Clients may refresh saved list and search
 caches on that flag without doing so on ordinary task activity. A title change is not an unread
-update and does not move an older conversation ahead of newer activity.
+update and does not move an older conversation ahead of newer activity. Accepting a new owner
+message advances history; replaying an already accepted send does not.
 
 ## What a task is
 

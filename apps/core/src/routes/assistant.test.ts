@@ -107,13 +107,17 @@ test('saved histories belong to their user; guessed IDs cannot read, append, or 
   const token = await createTestAgentToken({ agentId: manager.id, squadId: null })
   expect((await request(`/${id}`, undefined, token.token)).status).toBe(200)
 })
-test('native steer sends persist the first-message title once without changing message acceptance', async () => {
+test('native steer retries do not change history order, but new sends do', async () => {
   const { id, owner, other, request } = await fixture()
   const { agentId } = (await (await request(`/${id}/agent`, {})).json()) as { agentId: string }
   agentIds.push(agentId)
-  const path = `/api/agents/${agentId}/message`
-  const send = (content: string, clientId: string, token = owner.token) =>
-    app.request(path, {
+  const newerId = randomUUID()
+  conversationIds.push(newerId)
+  expect((await request('/', { id: newerId, title: 'My release notes' })).status).toBe(200)
+  const { agentId: newerAgent } = (await (await request(`/${newerId}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(newerAgent)
+  const send = (content: string, clientId: string, token = owner.token, target = agentId) =>
+    app.request(`/api/agents/${target}/message`, {
       method: 'POST',
       headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
       body: JSON.stringify({ content, clientId, deliveryMode: 'steer', wake: true }),
@@ -128,10 +132,20 @@ test('native steer sends persist the first-message title once without changing m
   try {
     const sent = await send(fallback, clientId)
     expect(sent.status).toBe(200)
+    // Give the accepted message in this chat an older timestamp without relying on wall-clock sleeps.
+    const olderTime = new Date('2026-01-01T00:00:00.000Z')
+    await db.update(assistantConversations).set({ updatedAt: olderTime }).where(eq(assistantConversations.id, id))
+    expect((await send('Review the release notes', randomUUID(), owner.token, newerAgent)).status).toBe(200)
+    const recentIds = async () =>
+      ((await (await request('/')).json()).conversations as { id: string }[]).map((chat) => chat.id)
+    expect(await recentIds()).toEqual([newerId, id])
     const retry = await send(fallback, clientId)
     expect(retry.status).toBe(200)
     expect(await retry.json()).toEqual(await sent.json())
+    expect((await (await request(`/${id}`)).json()).conversation.updatedAt).toBe(olderTime.toISOString())
+    expect(await recentIds()).toEqual([newerId, id])
     expect((await send('Compare two more options', randomUUID())).status).toBe(200)
+    expect(await recentIds()).toEqual([id, newerId])
     expect((await (await request(`/${id}`)).json()).conversation.title).toBe(fallback)
     expect((await (await request(`/${id}/activity`)).json()).conversation.title).toBe(fallback)
     expect((await (await request('/?q=hosting%20costs')).json()).conversations).toMatchObject([{ id, title: fallback }])

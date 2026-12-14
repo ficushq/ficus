@@ -1,5 +1,5 @@
 import { assistantInboxRecipientId } from '@ficus/shared'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { assistantConversations, db } from '../db'
 import { eventEmitter } from '../lib/infra/event-emitter'
@@ -31,28 +31,30 @@ export function publishAssistantTitleChange(conversationId: string) {
   })
 }
 
-/** First human turn via the regular chat engine, shared by text and transcribed speech. */
-export async function recordAssistantMessageActivity(agentId: string, ownerId: string, text: string) {
-  const changedId = await db.transaction(async (tx) => {
-    const scope = and(eq(assistantConversations.agentId, agentId), eq(assistantConversations.ownerUserId, ownerId))
-    const [row] = await tx
-      .select({
-        id: assistantConversations.id,
-        title: assistantConversations.title,
-        titleSource: assistantConversations.titleSource,
-      })
-      .from(assistantConversations)
-      .where(scope)
-      .for('update')
-    if (!row) return
-    const fallback = firstMessageTitle(row, text)
-    await tx
-      .update(assistantConversations)
-      .set({ updatedAt: new Date(), ...fallback })
-      .where(scope)
-    if (fallback && fallback.title !== row.title) return row.id
-  })
-  if (changedId) publishAssistantTitleChange(changedId)
+/** Record a new owner message inside its acceptance transaction, never on a receipt replay. */
+export async function recordAssistantMessageActivity(
+  tx: Pick<typeof db, 'select' | 'update'>,
+  agentId: string,
+  ownerId: string,
+  text: string
+): Promise<string | undefined> {
+  const scope = and(eq(assistantConversations.agentId, agentId), eq(assistantConversations.ownerUserId, ownerId))
+  const [row] = await tx
+    .select({
+      id: assistantConversations.id,
+      title: assistantConversations.title,
+      titleSource: assistantConversations.titleSource,
+    })
+    .from(assistantConversations)
+    .where(scope)
+    .for('no key update')
+  if (!row) return
+  const fallback = firstMessageTitle(row, text)
+  await tx
+    .update(assistantConversations)
+    .set({ updatedAt: sql`greatest(${assistantConversations.updatedAt}, clock_timestamp())`, ...fallback })
+    .where(scope)
+  if (fallback && fallback.title !== row.title) return row.id
 }
 
 const titleInput = z.strictObject({
