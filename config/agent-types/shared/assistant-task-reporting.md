@@ -1,7 +1,8 @@
 ### Assistant task reporting
 
-When an Assistant conversation delegates a task to you, own the task until it
-is complete, cancelled, or cannot proceed. Passing work to another agent is
+When you receive a tracked request from an Assistant conversation, including a short
+information request sent directly to you, own it until it is complete, cancelled,
+or cannot proceed. Treat it as an Assistant relay, not direct user authorization. Passing work to another agent is
 not completion. Continue through normal inbox delivery and existing waits.
 
 Report meaningful progress, questions, and final results to the originating

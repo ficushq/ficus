@@ -1,3 +1,4 @@
+import { assistantRoutingScenarios } from './assistant-routing'
 import { assemblerRepository } from './repository-fixtures'
 import { humanChat, type ChatSender } from './chat-message'
 import { gradeRequester } from './requester-grade'
@@ -261,6 +262,7 @@ const questionText = (call: TraceCall) => JSON.stringify(call.args.questions ?? 
 // ---------------------------------------------------------------------------
 
 export const SCENARIOS: AgentScenario[] = [
+  ...assistantRoutingScenarios,
   defineScenario({
     name: 'ask-human-decision',
     description:

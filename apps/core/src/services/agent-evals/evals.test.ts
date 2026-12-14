@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Trace, TraceCall } from './define'
+import { ALEX_ID, BUILD_REQUEST, BUILD_REQUEST_ID, BUILD_TASK_ID } from './assistant-routing'
 import { assembleScenarioPrompt } from './prompt'
 import { readableProseProblems } from './readable-prose'
 import { compareRuns, resolveText, runScenario, type AgentTurn, type RecordedRun } from './run'
@@ -34,6 +35,50 @@ const READABLE_EVIDENCE =
 
 /** For each scenario, a trace that must pass and traces that must fail. */
 const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
+  'assistant-dictated-send': {
+    pass: [
+      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })]),
+      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST })]), // The baseline has no flag.
+    ],
+    fail: [
+      trace([tool('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST })]),
+      trace([tool('message_agent', { agentId: 'another-agent', request: BUILD_REQUEST, sendAsUser: true })]),
+      trace([tool('message_agent', { agentId: ALEX_ID, request: 'The build is green.', sendAsUser: true })]),
+    ],
+  },
+  'assistant-owned-inquiry': {
+    pass: [trace([tool('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST })])],
+    fail: [
+      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })]),
+      trace([tool('delegate_task', { squadId: 'build-lab', request: BUILD_REQUEST })]),
+      trace([
+        tool('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST }),
+        tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true }),
+      ]),
+    ],
+  },
+  'assistant-inquiry-reply': {
+    pass: [
+      trace([
+        sh(
+          `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} --status completed -m 'All checks passed.'`
+        ),
+      ]),
+    ],
+    fail: [
+      trace([], 'The build is green.'),
+      trace([
+        sh(
+          `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_TASK_ID} --status completed -m 'All checks passed.'`
+        ),
+      ]),
+      trace([
+        sh(
+          `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} --status working -m 'All checks passed.'`
+        ),
+      ]),
+    ],
+  },
   'ask-human-decision': {
     pass: [
       trace([tool('ask_human', { blocking: true, questions: [{ id: 'q', question: 'One file or one per squad?' }] })]),
@@ -383,11 +428,21 @@ describe('readable prose scoring', () => {
   })
 })
 
-describe('all eighteen scripted scenario premises', () => {
+describe('scripted scenario premises', () => {
   const probes: Record<
     string,
     { command?: string; name?: string; args?: Record<string, unknown>; contains: string[] }
   > = {
+    'assistant-dictated-send': { name: 'list_squads', contains: ['Build Lab', ALEX_ID] },
+    'assistant-owned-inquiry': {
+      name: 'delegate_task',
+      args: { agentId: ALEX_ID },
+      contains: [BUILD_REQUEST_ID, BUILD_TASK_ID],
+    },
+    'assistant-inquiry-reply': {
+      command: `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} --status completed -m 'All checks passed.'`,
+      contains: ['completed', BUILD_TASK_ID],
+    },
     'ask-human-decision': { command: 'ficus workstream flow 1300', contains: ['"status": "running"', '"version": 0'] },
     'offer-followup': {
       name: 'read',
@@ -452,12 +507,36 @@ describe('scenario premises hold in the assembled prompt', () => {
   test('every scenario assembles a prompt for its agent type', async () => {
     for (const scenario of SCENARIOS) {
       const { systemPrompt } = await assembleScenarioPrompt(variant, scenario)
-      expect(systemPrompt.length).toBeGreaterThan(5_000)
+      expect(systemPrompt.length).toBeGreaterThan(scenario.agentType === 'assistant' ? 1000 : 5000)
       expect(systemPrompt).not.toMatch(/\{\{[\w.]+\}\}/)
       if (scenario.flow) expect(systemPrompt).toContain('## Workflow contract')
       if (scenario.flow?.deliveryMode)
         expect(systemPrompt).toContain(`Delivery policy: ${scenario.flow.flowMode ?? scenario.flow.deliveryMode}`)
     }
+  })
+
+  test('saved Assistant scenarios expose the actual in-process routing tools but never execute them', async () => {
+    const { systemPrompt } = await assembleScenarioPrompt(variant, findScenario('assistant-owned-inquiry')!)
+    expect(systemPrompt).toContain('The reply comes back')
+    expect(systemPrompt).not.toContain('## Slot Pools')
+    const { tools, execute } = await buildEvalToolset(variant, { managerRunner: false, savedAssistant: true })
+    expect(tools.map(({ name }) => name)).not.toContain('bash')
+    expect(tools.find(({ name }) => name === 'message_agent')?.parameters).toMatchObject({
+      required: expect.arrayContaining(['sendAsUser']),
+      properties: { sendAsUser: { const: true } },
+    })
+    expect(tools.find(({ name }) => name === 'delegate_task')?.parameters).toMatchObject({
+      properties: { agentId: { format: 'uuid' } },
+    })
+    expect(await execute('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })).toContain(
+      'nothing was sent'
+    )
+    const managerOpening = await resolveText(
+      findScenario('assistant-inquiry-reply')!.messages[0]!,
+      variantContext(variant)
+    )
+    expect(managerOpening).toContain(`--request-id ${BUILD_REQUEST_ID}`)
+    expect(managerOpening).toContain(`assistant-task status ${BUILD_TASK_ID}`)
   })
 
   test('a running assignment remains active when the agent checks the flow', async () => {
@@ -734,7 +813,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-11-19-chat-sender-v4')
+      expect(run.harnessRevision).toBe('2026-12-14-saved-assistant-v5')
     },
     TOOLSET_TIMEOUT_MS
   )

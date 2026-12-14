@@ -110,6 +110,7 @@ export async function runScenario(input: {
   const managerRunner = agentType.id === 'manager' || agentType.id === 'consultant'
   const toolset = await buildEvalToolset(variant, {
     managerRunner,
+    savedAssistant: agentType.id === 'assistant',
     respond: scenario.createResponder?.() ?? scenario.respond,
   })
   const context = variantContext(variant)

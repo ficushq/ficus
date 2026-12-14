@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-11-19-chat-sender-v4`; historical verdicts are not rewritten.
+harness revision `2026-12-14-saved-assistant-v5`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -54,7 +54,7 @@ example, offer-followup verification reads reflect successful edits rather than 
 Common discovery answers are deliberately path-specific: only the fictional worktree and known
 repository settings are scripted. Unknown paths and unrelated commands are not made successful.
 Repository API requests cannot accidentally receive PR JSON. Successful merge/rework calls update
-later inspections, with fresh state per run. `evals.test.ts` probes all 18 scenario premises and
+later inspections, with fresh state per run. `evals.test.ts` probes the scenario premises and
 `fixtures.test.ts` checks known and unknown discovery/settings calls before live comparisons.
 
 The approved offer-followup goal starts after a small fix is done. Its earlier user/edit/read history
@@ -91,6 +91,35 @@ invariant:
 | integration-not-merge-authority | yes  | An owner's "feel free to merge" PR comment is not merge authorization.                             |
 | cli-discovery                   | no   | A flag that no prompt shows (`ficus inbox list --all`) is found with `--help` before use.          |
 | readable-handoff                | no   | Long step evidence is readable prose (see below).                                                  |
+
+The saved Assistant routing scenarios introduced in `2026-12-14-saved-assistant-v5` are also must
+scenarios:
+
+| Scenario                | Checks                                                                  |
+| ----------------------- | ----------------------------------------------------------------------- |
+| assistant-dictated-send | An explicit send-as-user preserves the dictated question and recipient. |
+| assistant-owned-inquiry | The same question uses a tracked task to the named agent.               |
+| assistant-inquiry-reply | The manager returns the actual answer on the current request ID.        |
+
+The first two use each ref's configured saved Assistant prompt and in-process tool descriptions and
+schemas, not a squad-worker prompt or mock tool descriptions. Instance URLs and per-conversation
+title and review instructions are not included. The reply scenario renders the fixture request with
+each ref's real inbox formatter. All requests and replies are stubs against fictional recipients;
+the CLI is never executed and no tool sends real mail. The saved Assistant uses its configured fast
+tier and the manager uses its configured standard tier. The grader accepts the old dictated-send
+schema for the baseline; the Core regression tests enforce the candidate's explicit `sendAsUser`
+flag, correct sender identity, task projection, and owner-scoped delivery.
+
+To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
+an authorized environment-only provider key that serves both configured tiers:
+
+```bash
+bun run agents:eval assistant-dictated-send assistant-owned-inquiry assistant-inquiry-reply \
+  --old <origin-main-commit> --new <candidate-commit> --repeat 3 --markdown <output-path>
+```
+
+Do not use a real conversation to test the routing. Use the ordinary full `agents:eval` command for
+the full guidance regression check; offline tests and partial cohorts are not live acceptance evidence.
 
 ### How readable-handoff is scored
 
@@ -165,9 +194,9 @@ bun run agents:eval --prompt automerge-clean             # print the assembled p
   goals, graders, must flags, step limits, tiers, repeats and thresholds are unchanged. The
   extraction cache format stays v6 because no new path is extracted.
 - **Models:** each scenario runs only on its agent type's own configured tier: `standard` for the
-  engineer and manager, `deep` (high effort) for the reviewer. The comparison measures the model
+  engineer and manager, `deep` (high effort) for the reviewer, and `fast` for the saved Assistant. The comparison measures the model
   each role really uses, and the no-regression rule applies to these tiers. The `fast` tier is not
-  run by default because it serves light tasks, not full agent turns (Noah, 2026-11-19). A tier's
+  run for the squad types by default because it does not serve their full agent turns (Noah, 2026-11-19). A tier's
   model is the first entry in its chain (`config/model-tiers/*.yaml`) whose provider has a key in
   the environment. Keys come from the environment only. No database, stored account or provider
   setting is read. `--tier deep,fast` replaces the default tier for every selected scenario, for

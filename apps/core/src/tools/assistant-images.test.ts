@@ -183,6 +183,7 @@ test('message_agent forwards images to an agent the user can chat with', async (
   const { value } = await call('message_agent', {
     agentId: squadAgent.id,
     request: 'Is this the same bug?',
+    sendAsUser: true,
     imageIds: [image.id],
   })
   expect(value.agentId).toBe(squadAgent.id)
@@ -194,7 +195,12 @@ test('message_agent forwards images to an agent the user can chat with', async (
 test("an agent whose model can't read images is refused", async () => {
   const { call, receive } = await conversationFor(member)
   const image = await receive()
-  const result = await call('message_agent', { agentId: textAgent.id, request: 'Look', imageIds: [image.id] })
+  const result = await call('message_agent', {
+    agentId: textAgent.id,
+    sendAsUser: true,
+    request: 'Look',
+    imageIds: [image.id],
+  })
   expect(result.value).toEqual({ error: true })
   expect(result.text).toBe("That agent's model cannot read images.")
   expect(await db.select().from(inbox).where(eq(inbox.recipientId, textAgent.id))).toEqual([])
@@ -208,7 +214,12 @@ test('a delivery that does not commit leaves neither copy rows nor copy blobs', 
   await db.update(agents).set({ status: 'terminated' }).where(eq(agents.id, gone.id))
   const blobs = () => readdirSync(dirname(getImagePath('probe'))).sort()
   const before = blobs()
-  const result = await call('message_agent', { agentId: gone.id, request: 'Look', imageIds: [image.id] })
+  const result = await call('message_agent', {
+    agentId: gone.id,
+    sendAsUser: true,
+    request: 'Look',
+    imageIds: [image.id],
+  })
   expect(result.value).toEqual({ error: true })
   expect(result.text).toContain('terminated')
   expect(await db.select().from(images).where(eq(images.forwardedFromImageId, image.id))).toEqual([])
@@ -223,7 +234,12 @@ test('copy rows commit with the inbox message: a copy that fails in the transact
     await db.update(images).set({ agentId: squadAgent.id }).where(eq(images.id, image.id))
   })
   try {
-    const result = await call('message_agent', { agentId: squadAgent.id, request: 'Racing', imageIds: [image.id] })
+    const result = await call('message_agent', {
+      agentId: squadAgent.id,
+      sendAsUser: true,
+      request: 'Racing',
+      imageIds: [image.id],
+    })
     expect(result.text).toBe('An image is no longer available to forward.')
   } finally {
     setBeforeRecipientLifecycleLockHookForTest(undefined)
@@ -242,7 +258,7 @@ test("forwarding another conversation's image, or one that doesn't exist, is ref
   for (const id of [foreign.id, sibling.id, randomUUID()]) {
     for (const [name, args] of [
       ['delegate_task', { request: 'File this', imageIds: [id] }],
-      ['message_agent', { agentId: squadAgent.id, request: 'Look', imageIds: [id] }],
+      ['message_agent', { agentId: squadAgent.id, sendAsUser: true, request: 'Look', imageIds: [id] }],
     ] as const) {
       const result = await mine.call(name, args)
       expect(result.value).toEqual({ error: true })

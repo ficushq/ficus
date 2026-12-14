@@ -186,11 +186,16 @@ export function createAssistantTools(
     ),
     tool(
       'delegate_task',
-      'Start an independent task. Omit squadId for your general worker, your main delegate: it uses your current permissions and handles instance-wide work (users, roles, permissions and access, settings, work across squads) even when a squad is named. Pass squadId only when the work needs that squad’s expertise, code, or workspace; squad delegates are squad-scoped and cannot read accounts or roles, and squad consultants require consultant creation access. Give every task a short label. Steer is default; independent scopes may run concurrently.',
+      'Start a tracked task, including a short question you need answered in this conversation. If the user wants you to find out from a specific agent, pass that agent’s full agentId (including for a manager), not squadId. The named agent receives the request from this Assistant and reports back here. Without agentId, omit squadId for the general worker (instance-wide work, accounts, roles, permissions, settings, and cross-squad work); pass squadId only for work needing a squad consultant’s expertise or workspace. Consultant creation requires access. Give every task a short label. Steer is default; independent tasks can run concurrently.',
       Type.Object({
         request,
         squadId: Type.Optional(uuid),
-        agentId: Type.Optional(uuid),
+        agentId: Type.Optional(
+          Type.String({
+            format: 'uuid',
+            description: 'Exact recipient for a request to a named agent; do not also pass squadId.',
+          })
+        ),
         label: Type.String({
           minLength: 1,
           maxLength: 80,
@@ -475,9 +480,18 @@ export function createAssistantTools(
     ),
     tool(
       'message_agent',
-      'Send a message to a known agent the user can chat with. Use delegate_task to track independent work. Requires the full UUID.',
-      Type.Object({ agentId: uuid, request, imageIds }),
+      'Send a message as the user only when they explicitly ask you to send it on their behalf, including a dictated or typed question. This is ordinary agent chat; replies do not come back here. If the user wants you to ask or find out and bring back the answer, use delegate_task with the recipient’s full agentId instead.',
+      Type.Object({
+        agentId: uuid,
+        request,
+        sendAsUser: Type.Literal(true, { description: 'The user explicitly asked to send this as their message.' }),
+        imageIds,
+      }),
       async (input, clientId) => {
+        if (input.sendAsUser !== true)
+          throw new Error(
+            'Use message_agent only for an explicit send as the user. To ask an agent and get a reply here, use delegate_task with agentId.'
+          )
         const { user, conversation } = await access()
         const target = await Agent.find(z.uuid().parse(input.agentId))
         if (!target || !(await hasAgentResourcePermission(user, target, 'chat:send')))

@@ -19,6 +19,8 @@ export interface PromptVariant {
 }
 
 const RESTART_CONTEXT_PATH = 'packages/shared/src/restart-context.ts'
+export const ASSISTANT_TOOLS_PATH = 'apps/core/src/tools/assistant.ts'
+export const INBOX_MESSAGE_PATH = 'apps/core/src/entities/InboxMessage.ts'
 
 /**
  * Production carriers a scenario reads per ref. They never fall back to the working tree: silently
@@ -27,6 +29,8 @@ const RESTART_CONTEXT_PATH = 'packages/shared/src/restart-context.ts'
 const REQUIRED_VARIANT_MODULES: Record<string, string> = {
   [RESTART_CONTEXT_PATH]: "restart scenarios require that ref's own carrier",
   [MESSAGE_CONTEXT_PATH]: "human chat scenarios require that ref's own chat renderer",
+  [ASSISTANT_TOOLS_PATH]: "saved Assistant scenarios require that ref's own in-process tools",
+  [INBOX_MESSAGE_PATH]: "Assistant task recipient scenarios require that ref's own inbox formatter",
 }
 
 /**
@@ -102,7 +106,7 @@ export function resolveVariant(spec: string): PromptVariant {
 /**
  * Imports a module by repository-relative path from the variant, or from the working tree when the
  * variant predates it (for example a ref from before the module was added). The restart carrier
- * and the chat renderer must exist in the variant (see REQUIRED_VARIANT_MODULES).
+ * and other production carriers must exist in the variant (see REQUIRED_VARIANT_MODULES).
  */
 export async function importFromVariant<T>(variant: PromptVariant, relativePath: string): Promise<T> {
   const own = join(variant.root, relativePath)

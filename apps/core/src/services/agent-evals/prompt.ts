@@ -142,6 +142,8 @@ export async function assembleScenarioPrompt(
   const { root } = variant
   const type = readAgentType(root, scenario.agentType)
   const typePrompt = composeStaticPrompt(root, type)
+  // The saved Assistant runs in Core and has no workspace, CLI index, or flow instructions.
+  if (type.id === 'assistant') return { agentType: type, systemPrompt: typePrompt }
   const publicVoice = await defaultPublicVoice(variant, type)
   const assembler = await importFrom<typeof import('../../lib/prompts/squad-agent-prompt')>(
     variant,
