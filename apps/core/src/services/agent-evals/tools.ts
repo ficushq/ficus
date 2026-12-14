@@ -4,6 +4,7 @@ import { permissionMatches } from '@ficus/shared'
 import { CLI_COMMAND_PERMISSIONS } from '../../lib/utils/cli-help'
 import { executedCommands } from './shell-commands'
 import type { Tool } from '@earendil-works/pi-ai'
+import type { TObject } from '@sinclair/typebox'
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -193,7 +194,7 @@ export async function buildEvalToolset(
       askHumanTool,
       ...createAssistantTools(agentId, 'eval-execution', '00000000-0000-4000-8000-000000000101'),
       createReadAttachmentTool({ agentId }),
-    ].map(({ name, description, parameters }) => ({ name, description, parameters: parameters as Tool['parameters'] }))
+    ].map(({ name, description, parameters }) => ({ name, description, parameters: parameters as TObject }))
     return {
       tools,
       // None of the real in-process tool implementations run, even for an unexpected call.

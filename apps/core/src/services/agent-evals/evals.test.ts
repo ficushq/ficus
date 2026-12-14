@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import type { TObject } from '@sinclair/typebox'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createAssistantTools } from '../../tools/assistant'
@@ -538,10 +539,10 @@ describe('scenario premises hold in the assembled prompt', () => {
       ...realNames,
       'read_attachment',
     ])
-    const direct = tools.find(({ name }) => name === 'message_agent')!.parameters
+    const direct = tools.find(({ name }) => name === 'message_agent')!.parameters as TObject
     expect(direct.required).toContain('sendAsUser')
     expect(direct.properties.sendAsUser?.const).toBe(true)
-    const tracked = tools.find(({ name }) => name === 'delegate_task')!.parameters
+    const tracked = tools.find(({ name }) => name === 'delegate_task')!.parameters as TObject
     expect(tracked.properties.agentId?.format).toBe('uuid')
     const question = { agentId: ALEX_ID, request: BUILD_REQUEST }
     expect(await execute('message_agent', question)).toContain('Invalid message_agent input: sendAsUser')
