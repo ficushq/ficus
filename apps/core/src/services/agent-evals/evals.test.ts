@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createAssistantTools } from '../../tools/assistant'
 import type { Trace, TraceCall } from './define'
 import { ALEX_ID, BUILD_REQUEST, BUILD_REQUEST_ID, BUILD_TASK_ID } from './assistant-routing'
 import { assembleScenarioPrompt } from './prompt'
@@ -11,7 +12,7 @@ import { buildEvalToolset, cliHelpFor } from './tools'
 import { variantContext, workingTreeVariant } from './variant'
 
 /*
- * Offline checks for the agent behaviour evals: no model, key or network. The graders must tell a
+ * Offline checks for the agent behaviour evals: no model, key or live service. The graders must tell a
  * right trace from a wrong one, each scenario's premise must hold in the assembled prompt, the
  * comparison must apply the no-regression rule, and any recorded run must still grade as it did.
  */
@@ -520,7 +521,16 @@ describe('scenario premises hold in the assembled prompt', () => {
     expect(systemPrompt).toContain('The reply comes back')
     expect(systemPrompt).not.toContain('## Slot Pools')
     const { tools, execute } = await buildEvalToolset(variant, { managerRunner: false, savedAssistant: true })
-    expect(tools.map(({ name }) => name)).not.toContain('bash')
+    const realNames = createAssistantTools('fixture-agent', 'fixture-execution', 'fixture-conversation').map(
+      ({ name }) => name
+    )
+    expect(tools.map(({ name }) => name)).toEqual([
+      'navigate',
+      'set_agent_purpose',
+      'ask_human',
+      ...realNames,
+      'read_attachment',
+    ])
     expect(tools.find(({ name }) => name === 'message_agent')?.parameters).toMatchObject({
       required: expect.arrayContaining(['sendAsUser']),
       properties: { sendAsUser: { const: true } },
@@ -535,6 +545,8 @@ describe('scenario premises hold in the assembled prompt', () => {
       findScenario('assistant-inquiry-reply')!.messages[0]!,
       variantContext(variant)
     )
+    expect(managerOpening).toContain('**From:** Assistant')
+    expect(managerOpening).not.toContain('[Sent by')
     expect(managerOpening).toContain(`--request-id ${BUILD_REQUEST_ID}`)
     expect(managerOpening).toContain(`assistant-task status ${BUILD_TASK_ID}`)
   })

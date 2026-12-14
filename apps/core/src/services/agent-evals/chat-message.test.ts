@@ -178,10 +178,6 @@ test('the working tree renders chats with the working renderer and leaves other 
     for (const message of scenario.messages)
       if (typeof message === 'function' && scenario.name !== 'assistant-inquiry-reply')
         expect(scenario.name).toStartWith('restart-')
-  // The incoming Assistant request uses the inbox formatter, not the human sender note.
-  const request = await resolveText(findScenario('assistant-inquiry-reply')!.messages[0]!, context)
-  expect(request).toContain('**From:** Assistant')
-  expect(request).not.toContain('[Sent by')
 })
 
 test('a ref without the chat renderer fails explicitly instead of borrowing the working one', async () => {
