@@ -10,7 +10,8 @@ A saved title names the discussion, not an individual task. For a new conversati
 when calling `POST /api/assistant` unless the user chose it. The first non-blank human message
 provides the fallback (up to 120 characters). After the Assistant understands the subject, its
 conversation-bound `set_conversation_title` tool can replace that fallback once with a short
-single-line topic. The tool cannot overwrite an explicit user title or retitle legacy history.
+single-line topic. Explicit user titles and legacy titles without recorded provenance are preserved,
+even when the saved title is literally `New conversation`.
 
 History and activity detail expose the same persisted `conversation.title`; list and entity search
 match the persisted title. A visible title change emits the existing owner-private inbox event

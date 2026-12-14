@@ -143,6 +143,39 @@ test('native steer sends persist the first-message title once without changing m
   }
 })
 
+test('native first send preserves a legacy literal default title of unknown provenance', async () => {
+  const { id, owner, request } = await fixture()
+  // Before provenance was stored, create could persist this exact user-chosen title.
+  await db
+    .update(assistantConversations)
+    .set({ title: 'New conversation', titleSource: null })
+    .where(eq(assistantConversations.id, id))
+  const { agentId } = (await (await request(`/${id}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(agentId)
+  const activityEvents: unknown[] = []
+  const off = eventEmitter.on('assistant.activityChanged', (data) => {
+    activityEvents.push(data)
+  })
+  try {
+    const sent = await app.request(`/api/agents/${agentId}/message`, {
+      method: 'POST',
+      headers: { ...authHeaders(owner.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: 'Compare hosting costs',
+        clientId: randomUUID(),
+        deliveryMode: 'steer',
+        wake: true,
+      }),
+    })
+    expect(sent.status).toBe(200)
+    expect((await (await request(`/${id}`)).json()).conversation.title).toBe('New conversation')
+    expect((await (await request(`/${id}/activity`)).json()).conversation.title).toBe('New conversation')
+    expect(activityEvents).toEqual([])
+  } finally {
+    off()
+  }
+})
+
 test('a bound Assistant sets one recognizable topic; history, search and activity read the same title', async () => {
   const { id, owner, other, request } = await fixture()
   const create = async (title?: string) => {

@@ -15,12 +15,12 @@ export function canSetAssistantTopic(conversation: Pick<Conversation, 'kind' | '
   )
 }
 
-export function firstMessageTitle(row: Pick<Conversation, 'title' | 'titleSource'>, text: string) {
+export function firstMessageTitle(row: Pick<Conversation, 'titleSource'>, text: string) {
+  // The old default string could also have been a user-chosen title. Only recorded provenance can
+  // identify an untitled conversation; keep saved legacy titles, including the literal default.
+  if (row.titleSource !== 'untitled') return undefined
   const title = text.trim().slice(0, 120)
-  if (!title || (row.titleSource !== 'untitled' && !(row.titleSource === null && row.title === 'New conversation')))
-    return undefined
-  // Keep legacy rows ineligible for automatic retitling even if they had no first message yet.
-  return { title, titleSource: row.titleSource === null ? null : ('first-message' as const) }
+  return title ? { title, titleSource: 'first-message' as const } : undefined
 }
 
 export function publishAssistantTitleChange(conversationId: string) {
