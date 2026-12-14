@@ -1,3 +1,4 @@
+import { GHCR_BASH_TIMEOUT_S, GHCR_CLI_TIMEOUT_MS } from '@ficus/shared'
 import {
   inheritedExecutionSelection,
   runIntegrationCommand,
@@ -98,7 +99,12 @@ export function registerIntegrationCommands(
   integration
     .command('pull-image <image>')
     .description('Load an approved private GHCR image by exact digest into the current squad Docker daemon')
-    .action(run(async (image) => output(await apiPost('/api/integrations/ghcr/pull', { image }))))
+    .addHelpText('after', `\nWhen using the bash tool, set its timeout to ${GHCR_BASH_TIMEOUT_S} seconds.`)
+    .action(
+      run(async (image) =>
+        output(await apiPost('/api/integrations/ghcr/pull', { image }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }))
+      )
+    )
 
   integration
     .command('outputs')

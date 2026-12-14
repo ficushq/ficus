@@ -1,5 +1,7 @@
+import { GHCR_MAX_IMAGE_BYTES } from '@ficus/shared'
 import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { pack } from 'tar-stream'
@@ -17,7 +19,6 @@ const LAYER_MEDIA = [
 ] as const
 const BLOB_CDN_ORIGIN = 'https://pkg-containers.githubusercontent.com'
 const MiB = 1024 ** 2
-const MAX_IMAGE_BYTES = 4 * 1024 * MiB
 const MAX_CONFIG_BYTES = 4 * MiB
 const MAX_MANIFEST_BYTES = MiB
 
@@ -50,6 +51,8 @@ export const fetchGhcr: RegistryFetch = (url, init) => fetch(url, { ...init, dec
 
 export type VerifiedImage = {
   archivePath: string
+  archiveBytes: number
+  architecture: 'amd64' | 'arm64'
   localImage: string
   manifestDigest: string
   configDigest: string
@@ -129,7 +132,7 @@ export async function stageGhcrArchive(input: {
     contentType === null ? undefined : manifestType.parse(contentType.split(';', 1)[0]?.trim().toLowerCase())
   const mediaType = manifest.mediaType ?? headerType
   if (!mediaType || (headerType !== undefined && headerType !== mediaType)) rejectRegistry()
-  if (manifest.layers.reduce((bytes, layer) => bytes + layer.size, manifest.config.size) > MAX_IMAGE_BYTES)
+  if (manifest.layers.reduce((bytes, layer) => bytes + layer.size, manifest.config.size) > GHCR_MAX_IMAGE_BYTES)
     rejectRegistry()
 
   async function getBlob(digest: string) {
@@ -149,8 +152,8 @@ export async function stageGhcrArchive(input: {
     manifest.config.digest,
     manifest.config.size
   )
-  if (imageConfig.parse(JSON.parse(config.toString('utf8'))).rootfs.diff_ids.length !== manifest.layers.length)
-    rejectRegistry()
+  const { architecture, rootfs } = imageConfig.parse(JSON.parse(config.toString('utf8')))
+  if (rootfs.diff_ids.length !== manifest.layers.length) rejectRegistry()
 
   const tar = pack()
   const written = pipeline(tar, createWriteStream(archivePath, { flags: 'wx', mode: 0o600 }), { signal })
@@ -211,6 +214,8 @@ export async function stageGhcrArchive(input: {
     await written
     return {
       archivePath,
+      archiveBytes: (await stat(archivePath)).size,
+      architecture,
       localImage: image.localImage,
       manifestDigest: image.digest,
       configDigest: manifest.config.digest,

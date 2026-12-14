@@ -1,3 +1,4 @@
+import { GHCR_DOWNLOAD_TIMEOUT_MS, GHCR_SERVER_TIMEOUT_S } from '@ficus/shared'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +9,6 @@ import { ghcrAssignmentsSchema, parseGhcrReference } from './reference'
 import { stageGhcrArchive, type RegistryFetch, type VerifiedImage } from './registry'
 import type { VmSquadTarget } from './vm-daemon'
 
-export const GHCR_DOWNLOAD_TIMEOUT_MS = 240_000
 const request = z.strictObject({ image: z.string().max(320) })
 const log = createLogger('ghcr-pull')
 const classicPat = /^ghp_[A-Za-z0-9]{20,128}$/
@@ -28,7 +28,7 @@ export interface GhcrPullDependencies {
   resolveTarget(squadId: string): Promise<VmSquadTarget | null>
   readPat(squadId: string): Promise<string | undefined>
   fetchRegistry: RegistryFetch
-  load(target: VmSquadTarget, image: VerifiedImage): Promise<void>
+  load(target: VmSquadTarget, image: VerifiedImage, signal: AbortSignal): Promise<void>
   tempRoot?: string
 }
 
@@ -44,13 +44,14 @@ const errors = {
 export function createGhcrPull(deps: GhcrPullDependencies) {
   // Bound disk use and concurrent credential-bearing transfers per Core API.
   let pulling = false
-  return async (identity: Identity, body: unknown, signal: AbortSignal) => {
+  return async (identity: Identity, body: unknown, requestSignal: AbortSignal) => {
     if (!isGhcrAgent(identity)) return errors.denied
     const caller = identity
     const { squadId } = caller
     const parsed = request.safeParse(body)
     const image = parsed.success ? parseGhcrReference(parsed.data.image) : null
     if (!image) return errors.invalid
+    const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(GHCR_SERVER_TIMEOUT_S * 1000)])
     const { ref } = image
 
     async function authorize() {
@@ -95,7 +96,7 @@ export function createGhcrPull(deps: GhcrPullDependencies) {
         return errors.denied
       failure = errors.load
       signal.throwIfAborted()
-      await deps.load(current.target, verified)
+      await deps.load(current.target, verified, signal)
       return { status: 200 as const, localImage: verified.localImage, configDigest: verified.configDigest }
     } catch {
       // Never log or return external errors, URLs, headers, command output, or causes.

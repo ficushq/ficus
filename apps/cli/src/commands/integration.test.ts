@@ -1,3 +1,4 @@
+import { GHCR_BASH_TIMEOUT_S, GHCR_CLI_TIMEOUT_MS } from '@ficus/shared'
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { Command } from 'commander'
 import { apiDelete, apiGet, apiPost, apiPut } from '../client'
@@ -175,6 +176,20 @@ test('pull-image sends only a digest reference and prints the returned local ima
   ;(apiPost as AnyMock).mockResolvedValue(loaded)
   ;(output as AnyMock).mockClear()
   await run(['integration', 'pull-image', reference])
-  expect((apiPost as AnyMock).mock.calls).toEqual([['/api/integrations/ghcr/pull', { image: reference }]])
+  expect((apiPost as AnyMock).mock.calls).toEqual([
+    ['/api/integrations/ghcr/pull', { image: reference }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }],
+  ])
+  let helpText = ''
+  const program = new Command().configureOutput({
+    writeOut: (text) => {
+      helpText += text
+    },
+  })
+  registerIntegrationCommands(program)
+  const help = program.commands
+    .find((command) => command.name() === 'integration')!
+    .commands.find((command) => command.name() === 'pull-image')!
+  help.outputHelp()
+  expect(helpText).toContain(`${GHCR_BASH_TIMEOUT_S} seconds`)
   expect(output).toHaveBeenCalledWith(loaded)
 })

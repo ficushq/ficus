@@ -1,3 +1,4 @@
+import { ghcrImportBudget } from '@ficus/shared'
 import { withBoxHostLock } from '../../machines/box-host-lock'
 import { boxUnixUser } from '../../machines/box-paths'
 import type { MachineBox } from '../../machines/queries'
@@ -34,6 +35,14 @@ function quote(arg: string): string {
   return `'${arg.replace(/'/g, `'"'"'`)}'`
 }
 
+/** Machine bootstrap records uname -m, while image configs use OCI architecture names. */
+export function ghcrMachineArchitectureMatches(
+  architecture: VerifiedImage['architecture'],
+  machineArch: string
+): boolean {
+  return machineArch === architecture || machineArch === (architecture === 'amd64' ? 'x86_64' : 'aarch64')
+}
+
 export async function loadIntoVmSquad(
   target: VmSquadTarget,
   image: VerifiedImage,
@@ -43,16 +52,19 @@ export async function loadIntoVmSquad(
     throw new Error('Invalid squad target')
   // SSH speaks a shell protocol, not argv. Quote the fixed argv and keep the only
   // expansions (the box UID and derived socket) in the static host script.
+  const { dockerSeconds } = ghcrImportBudget(image.archiveBytes)
+  const hostArch = image.architecture === 'amd64' ? 'x86_64' : 'aarch64'
   const command = withBoxHostLock(
     target.unixUser,
     [
+      `[ "$(/usr/bin/uname -m)" = ${quote(hostArch)} ]`,
       `user=${quote(target.unixUser)}`,
       'uid=$(/usr/bin/id -u -- "$user")',
       '[ "$uid" -gt 0 ]',
       'socket="/run/user/$uid/docker.sock"',
       '[ -S "$socket" ]',
       'docker=(/usr/bin/sudo -n -u "$user" -- /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /usr/bin/docker --config /nonexistent --host "unix://$socket")',
-      '/usr/bin/timeout -k 5 75 "${docker[@]}" image load --quiet >/dev/null 2>&1',
+      `/usr/bin/timeout -k 5 ${dockerSeconds} "\${docker[@]}" image load --quiet >/dev/null 2>&1`,
       `loaded=$(/usr/bin/timeout -k 2 5 "\${docker[@]}" image inspect --format ${quote('{{.Id}}')} -- ${quote(image.localImage)} </dev/null 2>/dev/null)`,
       `[ "$loaded" = ${quote(image.manifestDigest)} ] || [ "$loaded" = ${quote(image.configDigest)} ]`,
     ].join('\n'),

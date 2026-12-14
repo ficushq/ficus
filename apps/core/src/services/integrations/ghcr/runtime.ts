@@ -1,9 +1,10 @@
+import { ghcrImportBudget } from '@ficus/shared'
 import { join } from 'node:path'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import { db, withDedicatedDbTransaction } from '../../../db'
 import { machineBoxes, machines, sshTrustKeys, sshTrustTargets } from '../../../db/schema'
 import { getHomeDir } from '../../../lib/utils/home'
-import { getMachineBox, type Machine } from '../../machines/queries'
+import { getMachineBox, tryLockSquadBoxPlacement, type Machine } from '../../machines/queries'
 import { defaultSshRunner, type SshRunner } from '../../machines/ssh'
 import { hasPermission } from '../../rbac'
 import { isVmRuntime } from '../../sandbox/runtime'
@@ -12,7 +13,7 @@ import { machineTrustSpec } from '../../ssh-trust'
 import { GHCR_ASSIGNMENTS_FILE, readGhcrAssignments } from './assignments'
 import { createGhcrPull, type GhcrPullDependencies } from './pull'
 import { fetchGhcr } from './registry'
-import { loadIntoVmSquad, resolveVmSquad, vmTargetForBox } from './vm-daemon'
+import { ghcrMachineArchitectureMatches, loadIntoVmSquad, resolveVmSquad, vmTargetForBox } from './vm-daemon'
 
 // Check existing trust rather than starting host-key discovery on a pull request.
 async function trustedReadyMachine(
@@ -58,24 +59,31 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
       }),
     readPat: deps.readPat,
     fetchRegistry: deps.fetchRegistry,
-    async load(target, image) {
-      // Hold the authoritative placement through the one bounded import, so a VM
-      // migration cannot repoint the box between the placement check and SSH load.
+    async load(target, image, signal) {
+      const { sshTimeoutMs } = ghcrImportBudget(image.archiveBytes)
       await withDedicatedDbTransaction(async (tx) => {
-        const [box] = await tx
-          .select()
-          .from(machineBoxes)
-          .where(eq(machineBoxes.sandboxId, target.sandboxId))
-          .for('share', { noWait: true })
+        // Keep the box assigned here through the bounded SSH call without holding
+        // a row lock that would block activity, listening stamps or turn pickup.
+        signal.throwIfAborted()
+        if (!(await tryLockSquadBoxPlacement(tx, target.sandboxId, 'import')))
+          throw new Error('Squad placement is busy')
+        const [box] = await tx.select().from(machineBoxes).where(eq(machineBoxes.sandboxId, target.sandboxId))
         const current = vmTargetForBox(target.sandboxId, box ?? null)
         if (!current || current.machineId !== target.machineId || current.unixUser !== target.unixUser)
           throw new Error('Squad Docker target changed')
         const machine = await trustedReadyMachine(target.machineId, tx)
         if (!machine) throw new Error('Squad machine is not ready')
+        if (machine.capabilities.arch && !ghcrMachineArchitectureMatches(image.architecture, machine.capabilities.arch))
+          throw new Error('Squad machine architecture does not match the verified image')
+        // The lock must not time out while the bounded SSH call is still active.
+        await tx.execute(
+          sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(sshTimeoutMs + 15_000)}, true)`
+        )
+        signal.throwIfAborted()
         await loadIntoVmSquad(current, image, (command, path) =>
           deps.ssh.run(machine, command, {
             stdinStream: Bun.file(path).stream(),
-            timeoutMs: 110_000,
+            timeoutMs: sshTimeoutMs,
           })
         )
       })

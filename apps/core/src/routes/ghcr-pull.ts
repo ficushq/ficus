@@ -1,3 +1,4 @@
+import { GHCR_SERVER_TIMEOUT_S } from '@ficus/shared'
 import { readBoundedBody, RequestBodyTooLargeError } from '@ficus/shared/read-bounded-body'
 import { Hono } from 'hono'
 import { extendIdleTimeout } from '../middleware/read-deadline'
@@ -21,7 +22,7 @@ export function createGhcrPullRouter(pull: GhcrPull) {
       return c.json({ error: 'Invalid JSON image request' }, 400)
     }
     // Keep the real request, not a reconstructed body, so Bun extends this socket.
-    extendIdleTimeout(c, 370)
+    extendIdleTimeout(c, GHCR_SERVER_TIMEOUT_S)
     const { status, ...result } = await pull(identity, body, c.req.raw.signal)
     return c.json(result, status, { 'Cache-Control': 'no-store' })
   })

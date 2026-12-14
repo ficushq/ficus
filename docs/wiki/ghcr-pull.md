@@ -50,14 +50,17 @@ not a multi-platform index digest. Tags, foreign layers, and other registries
 are not supported. Layers must use plain or gzip-compressed tar. Core makes a
 pull-only token request scoped to the approved package. It verifies the manifest,
 config, and layers before sending a credential-free archive to the squad daemon.
-Core stages at most one pull at a
-time per API process, with a four-minute registry budget and a 4 GiB compressed
-image limit. The squad daemon independently needs enough free disk for unpacking.
+Core stages at most one pull at a time per API process, with a four-minute
+registry budget and a 4 GiB compressed image limit. The import budget grows
+with the size of the verified archive. The daemon needs enough free disk to
+unpack it, and the VM must match the architecture in the verified image config.
 
 ## Pull and reuse locally
 
 Run `ficus integration pull-image <exact-reference>` as a current squad agent
-with `integrations:use`. The response contains `localImage` and `configDigest`. The
+with `integrations:use`. If you use the bash tool, set its timeout to **960
+seconds** (16 minutes); the default is too short for larger images. The
+response contains `localImage` and `configDigest`. The
 local image tag is derived from the approved manifest digest. Docker's archive
 load is not a registry pull and does not guarantee a registry `RepoDigest`
 across image stores.
@@ -67,6 +70,12 @@ runtime; do not substitute the upstream `@sha256:…` reference or use
 local tag against the approved manifest digest (containerd image store) or the
 returned `configDigest` (classic image store). Like other local Docker tags, a
 squad user with daemon access can replace it later.
+
+A load error or a lost response can occur after Docker has already imported
+the image. Before retrying, inspect the `:ficus-sha256-<manifest-hex>` tag in
+the squad daemon and check its ID against the approved image. With a classic
+image store, compare with the known config digest; the local tag alone is not
+proof if the first request returned no digest. Do not retry blindly.
 
 For the first separately authorized live acceptance check, request the exact
 approved reference, inspect the returned tag in the squad runtime, and verify

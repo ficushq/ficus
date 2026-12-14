@@ -1,3 +1,4 @@
+import { ghcrImportBudget } from '@ficus/shared'
 import { expect, test } from 'bun:test'
 import { createHash, randomUUID } from 'node:crypto'
 import { eq, inArray } from 'drizzle-orm'
@@ -12,6 +13,7 @@ import {
   sshTrustTargets,
 } from '../../../db/schema'
 import { boxUnixUser } from '../../machines/box-paths'
+import { bindMachineBox, deleteMachineBox, fenceBoxForMigration } from '../../machines/queries'
 import { machineTrustSpec } from '../../ssh-trust'
 import { createRuntimeGhcrPull } from './runtime'
 
@@ -41,6 +43,7 @@ async function seedRuntime() {
         sshKeyId: 'unused',
         sshPublicKey: 'unused',
         status: 'ready',
+        capabilities: { arch: 'x86_64' },
       })
       .returning()
     const sandboxId = `squad_${squad.id}`
@@ -83,7 +86,17 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     const identity = { type: 'agent' as const, agentId: agent.id, squadId: squad.id }
     const secretReads: string[] = []
     const registryRequests: string[] = []
-    const imports: { endpoint: string; command: string; includesManifest: boolean; lockCode?: string }[] = []
+    const imports: {
+      endpoint: string
+      command: string
+      includesManifest: boolean
+      archiveBytes: number
+      sshTimeoutMs?: number
+      activityUpdated: boolean
+      migrationFenced?: boolean
+      bindBlocked?: boolean
+      deleteBlocked?: boolean
+    }[] = []
     let revokeOnConfigRead = false
     const trustKey = (status: 'trusted' | 'pending' | 'rejected') =>
       db.update(sshTrustKeys).set({ status }).where(eq(sshTrustKeys.targetId, target.id))
@@ -109,25 +122,48 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       ssh: {
         async run(destination, command, opts) {
           if (!(opts?.stdinStream instanceof ReadableStream)) throw new Error('Expected archive on stdin')
-          let lockCode: string | undefined
+          let activityUpdated = false
           try {
-            // The production import uses a dedicated connection; the main pool
-            // cannot acquire an exclusive lock on the same placement yet.
-            await db
-              .select()
-              .from(machineBoxes)
-              .where(eq(machineBoxes.sandboxId, sandboxId))
-              .for('update', { noWait: true })
-          } catch (error) {
-            const dbError = error as { code?: string; cause?: { code?: string } }
-            lockCode = dbError.cause?.code ?? dbError.code
+            // NOWAIT makes the old long-held row lock fail immediately rather than hang the fixture.
+            await db.transaction(async (tx) => {
+              await tx
+                .select()
+                .from(machineBoxes)
+                .where(eq(machineBoxes.sandboxId, sandboxId))
+                .for('no key update', { noWait: true })
+              await tx
+                .update(machineBoxes)
+                .set({ lastActivityAt: new Date(), lastListeningAt: new Date() })
+                .where(eq(machineBoxes.sandboxId, sandboxId))
+            })
+            activityUpdated = true
+          } catch {
+            // Report the blocked activity in the assertion below.
+          }
+          const migrationFenced = activityUpdated ? await fenceBoxForMigration(sandboxId, async () => false) : undefined
+          let bindBlocked: boolean | undefined
+          let deleteBlocked: boolean | undefined
+          if (activityUpdated && migrationFenced === false) {
+            bindBlocked = await bindMachineBox({ sandboxId, unixUser, machineId: machine.id }).then(
+              () => false,
+              () => true
+            )
+            deleteBlocked = await deleteMachineBox(sandboxId).then(
+              () => false,
+              () => true
+            )
           }
           const stdin = Buffer.from(await new Response(opts.stdinStream).arrayBuffer())
           imports.push({
             endpoint: `${destination.id}:${destination.sshHost}:${destination.sshPort}`,
             command,
             includesManifest: stdin.includes(manifest),
-            lockCode,
+            archiveBytes: stdin.length,
+            sshTimeoutMs: opts.timeoutMs,
+            activityUpdated,
+            migrationFenced,
+            bindBlocked,
+            deleteBlocked,
           })
           return { exitCode: 0, stdout: '', stderr: '' }
         },
@@ -167,15 +203,32 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
 
     revokeOnConfigRead = false
     await trustKey('trusted')
+    await db
+      .update(machines)
+      .set({ capabilities: { arch: 'aarch64' } })
+      .where(eq(machines.id, machine.id))
+    expect(await request()).toMatchObject({ status: 502 })
+    expect(imports).toEqual([])
+    await db
+      .update(machines)
+      .set({ capabilities: { arch: 'x86_64' } })
+      .where(eq(machines.id, machine.id))
     expect(await request()).toEqual({ status: 200, localImage, configDigest })
-    expect(secretReads).toEqual([squad.id, squad.id])
+    expect(secretReads).toEqual([squad.id, squad.id, squad.id])
     expect(imports).toHaveLength(1)
+    const { dockerSeconds, sshTimeoutMs } = ghcrImportBudget(imports[0]!.archiveBytes)
+    expect(imports[0]!.command).toContain(`/usr/bin/timeout -k 5 ${dockerSeconds} `)
+    expect(imports[0]!.sshTimeoutMs).toBe(sshTimeoutMs)
     expect(imports[0]).toMatchObject({
       endpoint: `${machine.id}:${machine.sshHost}:${machine.sshPort}`,
       command: expect.stringContaining(unixUser),
       includesManifest: true,
-      lockCode: '55P03',
+      activityUpdated: true,
+      migrationFenced: false,
+      bindBlocked: true,
+      deleteBlocked: true,
     })
+    expect(await fenceBoxForMigration(sandboxId, async () => false)).toBe(true)
   } finally {
     await db.transaction(async (tx) => {
       await tx.delete(sshTrustTargets).where(inArray(sshTrustTargets.id, [target.id, decoy.id]))

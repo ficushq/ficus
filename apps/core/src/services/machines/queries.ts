@@ -17,6 +17,23 @@ export type { MachineCapabilities }
 export type Machine = typeof machines.$inferSelect
 export type MachineBox = typeof machineBoxes.$inferSelect
 
+const SQUAD_BOX_PLACEMENT_LOCK_NAMESPACE = 421_111
+
+/** An import excludes placement changes. Changes still serialize with each other
+ * using their existing row locks, and activity updates need no advisory lock. */
+export async function tryLockSquadBoxPlacement(
+  tx: Pick<DbTransaction, 'execute'>,
+  sandboxId: string,
+  mode: 'import' | 'change'
+): Promise<boolean> {
+  if (!sandboxId.startsWith('squad_')) return true
+  const key = sql`${SQUAD_BOX_PLACEMENT_LOCK_NAMESPACE}, hashtext(${sandboxId})`
+  const lock =
+    mode === 'import' ? sql`pg_try_advisory_xact_lock(${key})` : sql`pg_try_advisory_xact_lock_shared(${key})`
+  const [result] = await tx.execute<{ acquired: boolean }>(sql`SELECT ${lock} AS acquired`)
+  return result?.acquired === true
+}
+
 /**
  * The lowest port in the box range ({@link FIRST_BOX_PORT}-{@link LAST_BOX_PORT},
  * see box-ports.ts) that no box row on `machineId` holds, or null when the
@@ -322,6 +339,8 @@ export async function bindMachineBox(values: {
 }): Promise<MachineBox> {
   const { sandboxId, machineId, unixUser } = values
   return db.transaction(async (tx) => {
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change')))
+      throw new BoxBindConflictError(`Squad box ${sandboxId} placement is busy; retry after the import`)
     // Serialize concurrent binds for this machine on the parent row lock.
     const [machine] = await tx
       .select({ id: machines.id, status: machines.status })
@@ -770,6 +789,7 @@ export async function externalizeUnverifiedBoxStop(
   | { kind: 'deferred' }
 > {
   return db.transaction(async (tx) => {
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change'))) return { kind: 'deferred' } as const
     const [snapshot] = await tx
       .select({ machineId: machineBoxes.machineId })
       .from(machineBoxes)
@@ -818,6 +838,8 @@ export async function deleteMachineBox(sandboxId: string): Promise<void> {
   const MAX_ATTEMPTS = 5
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const done = await db.transaction(async (tx) => {
+      if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change')))
+        throw new BoxBindConflictError(`Squad box ${sandboxId} placement is busy; retry after the import`)
       const [box] = await tx
         .select({ machineId: machineBoxes.machineId })
         .from(machineBoxes)
@@ -1006,6 +1028,9 @@ export async function fenceBoxForMigration(
   owner?: string
 ): Promise<boolean> {
   return executor.transaction(async (tx) => {
+    // A running import must keep its current placement, but it need not
+    // block execution pickup or the VM's row-level activity updates.
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change'))) return false
     if (owner !== undefined) {
       await tx.insert(instanceMaintenanceState).values({ id: 'global' }).onConflictDoNothing()
       const [maintenance] = await tx
