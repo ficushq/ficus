@@ -96,6 +96,7 @@ describe('SecretStore', () => {
       const initialRows = await db.select().from(secrets).where(eq(secrets.key, envKey))
       expect(initialRows).toHaveLength(0)
       expect(freshStore.get(envKey)).toBe(envValue)
+      expect(await freshStore.readStoredValue(envKey)).toBeUndefined()
       expect(matcherEntries).toContainEqual({ key: envKey, value: envValue })
 
       await freshStore.set(envKey, `CANARY_SECRET_${randomUUID()}`)
@@ -107,6 +108,20 @@ describe('SecretStore', () => {
       freshStore?.stopPeriodicRefresh()
       fixture.revoke()
     }
+  })
+
+  test('stored-only reads observe writes and revocations before cache invalidation', async () => {
+    const key = `__integration-credential:ghcr-pull:${randomUUID()}`
+    const peer = makeStore()
+    await store.set(key, 'synthetic-first-value')
+    expect((await store.list()).some((secret) => secret.key === key)).toBe(false)
+    await peer.initialize()
+    await store.set(key, 'synthetic-rotated-value')
+    expect(peer.get(key)).toBe('synthetic-first-value')
+    expect(await peer.readStoredValue(key)).toBe('synthetic-rotated-value')
+    await store.delete(key)
+    expect(peer.get(key)).toBe('synthetic-first-value')
+    expect(await peer.readStoredValue(key)).toBeUndefined()
   })
 
   test('get returns undefined for unset key', () => {

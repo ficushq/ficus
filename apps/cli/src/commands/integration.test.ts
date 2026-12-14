@@ -164,3 +164,17 @@ test('outputs lists the provider event catalog', async () => {
   await run(['integration', 'outputs'])
   expect(apiGet).toHaveBeenCalledWith('/api/integrations/outputs')
 })
+
+test('pull-image sends only a digest reference and prints the returned local image', async () => {
+  const digest = 'a'.repeat(64)
+  const reference = `ghcr.io/example-org/example-image@sha256:${digest}`
+  const loaded = {
+    localImage: `ghcr.io/example-org/example-image:ficus-sha256-${digest}`,
+    configDigest: `sha256:${digest}`,
+  }
+  ;(apiPost as AnyMock).mockResolvedValue(loaded)
+  ;(output as AnyMock).mockClear()
+  await run(['integration', 'pull-image', reference])
+  expect((apiPost as AnyMock).mock.calls).toEqual([['/api/integrations/ghcr/pull', { image: reference }]])
+  expect(output).toHaveBeenCalledWith(loaded)
+})

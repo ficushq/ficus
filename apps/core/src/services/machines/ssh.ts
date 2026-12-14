@@ -63,7 +63,7 @@ export interface SshRunner {
   run(
     machine: Machine,
     command: string,
-    opts?: { stdin?: string | Uint8Array; timeoutMs?: number; hostKeyPin?: HostKeyPin }
+    opts?: { stdin?: string | Uint8Array | ReadableStream<Uint8Array>; timeoutMs?: number; hostKeyPin?: HostKeyPin }
   ): Promise<SshResult>
 }
 

@@ -96,6 +96,11 @@ export function registerIntegrationCommands(
     )
 
   integration
+    .command('pull-image <image>')
+    .description('Load an approved private GHCR image by exact digest into the current squad Docker daemon')
+    .action(run(async (image) => output(await apiPost('/api/integrations/ghcr/pull', { image }))))
+
+  integration
     .command('outputs')
     .description('List typed integration outputs for flow subscriptions')
     .action(run(async () => output(await apiGet('/api/integrations/outputs'))))

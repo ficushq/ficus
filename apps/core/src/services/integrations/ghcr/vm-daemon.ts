@@ -1,0 +1,63 @@
+import { withBoxHostLock } from '../../machines/box-host-lock'
+import { boxUnixUser } from '../../machines/box-paths'
+import type { MachineBox } from '../../machines/queries'
+import type { SshResult } from '../../machines/ssh'
+import type { VerifiedImage } from './registry'
+
+export type VmSquadTarget = { sandboxId: string; machineId: string; unixUser: string }
+type BoxRecord = Pick<MachineBox, 'sandboxId' | 'machineId' | 'unixUser' | 'status' | 'migrating'>
+
+export function vmTargetForBox(sandboxId: string, box: BoxRecord | null): VmSquadTarget | null {
+  if (
+    !sandboxId.startsWith('squad_') ||
+    box?.sandboxId !== sandboxId ||
+    box.status !== 'ready' ||
+    box.migrating ||
+    box.unixUser !== boxUnixUser(sandboxId)
+  )
+    return null
+  return { sandboxId, machineId: box.machineId, unixUser: box.unixUser }
+}
+
+export async function resolveVmSquad(
+  runtime: string | undefined,
+  squadId: string,
+  getBox: (id: string) => Promise<BoxRecord | null>
+): Promise<VmSquadTarget | null> {
+  if (runtime !== 'vm') return null
+  // Same canonical box id used by Squad.getSandboxId and squad_bash; never the caller's agent box.
+  const sandboxId = `squad_${squadId}`
+  return vmTargetForBox(sandboxId, await getBox(sandboxId))
+}
+
+function quote(arg: string): string {
+  return `'${arg.replace(/'/g, `'"'"'`)}'`
+}
+
+export async function loadIntoVmSquad(
+  target: VmSquadTarget,
+  image: VerifiedImage,
+  ssh: (command: string, archivePath: string) => Promise<SshResult>
+): Promise<void> {
+  if (!target.sandboxId.startsWith('squad_') || target.unixUser !== boxUnixUser(target.sandboxId))
+    throw new Error('Invalid squad target')
+  // SSH speaks a shell protocol, not argv. Quote the fixed argv and keep the only
+  // expansions (the box UID and derived socket) in the static host script.
+  const command = withBoxHostLock(
+    target.unixUser,
+    [
+      `user=${quote(target.unixUser)}`,
+      'uid=$(/usr/bin/id -u -- "$user")',
+      '[ "$uid" -gt 0 ]',
+      'socket="/run/user/$uid/docker.sock"',
+      '[ -S "$socket" ]',
+      'docker=(/usr/bin/sudo -n -u "$user" -- /usr/bin/env -i PATH=/usr/bin:/bin HOME=/ /usr/bin/docker --config /nonexistent --host "unix://$socket")',
+      '/usr/bin/timeout -k 5 75 "${docker[@]}" image load --quiet >/dev/null 2>&1',
+      `loaded=$(/usr/bin/timeout -k 2 5 "\${docker[@]}" image inspect --format ${quote('{{.Id}}')} -- ${quote(image.localImage)} </dev/null 2>/dev/null)`,
+      `[ "$loaded" = ${quote(image.manifestDigest)} ] || [ "$loaded" = ${quote(image.configDigest)} ]`,
+    ].join('\n'),
+    40_000
+  )
+  const { exitCode } = await ssh(command, image.archivePath)
+  if (exitCode !== 0) throw new Error('Squad Docker import failed')
+}

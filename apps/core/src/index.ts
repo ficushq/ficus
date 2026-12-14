@@ -70,6 +70,8 @@ import { squadEnvRouter } from './routes/squad-env'
 import { memoryRouter } from './routes/memory'
 import { grantsRouter } from './routes/grants'
 import { createIntegrationsRouter, createSquadIntegrationsRouter } from './routes/integrations'
+import { createGhcrPullRouter } from './routes/ghcr-pull'
+import { pullGhcrImage } from './services/integrations/ghcr/runtime'
 import { createBigbrainSharedRouter } from './routes/bigbrain-shared'
 import {
   integrationRoutesService,
@@ -367,6 +369,7 @@ app.route('/api/squads', squadVoiceRouter)
 app.route('/api/slots', slotResourcesRouter)
 app.route('/api/activity', activityRouter)
 app.route('/api/integrations/providers/bigbrain/shared-vaults', createBigbrainSharedRouter(managedVaultService))
+app.route('/api/integrations/ghcr', createGhcrPullRouter(pullGhcrImage))
 app.route('/api/integrations', createIntegrationsRouter(integrationRoutesService))
 app.route('/api/squads', createSquadIntegrationsRouter(squadIntegrationRoutesService))
 app.route('/api', deploymentsRouter)
