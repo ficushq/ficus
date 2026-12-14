@@ -168,4 +168,4 @@ export function endsWithChatQuestion(text: string): boolean {
 }
 
 /** Harness fidelity revision; historical recording bytes and verdicts remain unchanged. */
-export const HARNESS_REVISION = '2026-12-14-saved-assistant-v5'
+export const HARNESS_REVISION = '2026-12-14-assistant-reply-v6'

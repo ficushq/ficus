@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-14-saved-assistant-v5`; historical verdicts are not rewritten.
+harness revision `2026-12-14-assistant-reply-v6`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -109,6 +109,14 @@ the CLI is never executed and no tool sends real mail. The saved Assistant uses 
 tier and the manager uses its configured standard tier. The grader accepts the old dictated-send
 schema for the baseline; the Core regression tests enforce the candidate's explicit `sendAsUser`
 flag, correct sender identity, task projection, and owner-scoped delivery.
+
+Revision `2026-12-14-assistant-reply-v6` supplies the manager with a named build receipt it can
+actually read in the fixture and accepts both the documented reply commands and valid CLI options
+such as `--json` and `-s`. The required answer, current request generation, completion status and
+reply route still have to match. Repeat both refs with the corrected fixture; do not interpret the
+older failed turns as a diagnosis of what the model did. The CLI uses a dummy DSN and postpones the
+Core DB pool's background probes for the one-shot run, including when real Core modules are
+imported from a variant. No live database is needed.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

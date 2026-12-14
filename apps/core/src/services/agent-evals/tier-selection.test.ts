@@ -23,18 +23,20 @@ describe('default tier selection', () => {
   test('each role keeps its own configured tier and exact model and effort', () => {
     expect(defaultTierFor(root, 'engineer')).toBe(readAgentType(root, 'engineer').tier!)
     expect(defaultTierFor(root, 'engineer')).toBe('standard')
+    expect(defaultTierFor(root, 'assistant')).toBe('fast')
+    expect(anthropicModel('fast')).toBe('anthropic:claude-sonnet-5-5:medium')
     expect(defaultTierFor(root, 'manager')).toBe('standard')
     expect(defaultTierFor(root, 'reviewer')).toBe('deep')
     expect(anthropicModel('standard')).toBe('anthropic:claude-opus-5-5:medium')
     expect(anthropicModel('deep')).toBe('anthropic:claude-opus-5-5:high')
   })
 
-  test('the default adds no fast cohort and never coerces the reviewer to standard', () => {
+  test('only the saved Assistant runs on fast by default and the reviewer stays deep', () => {
     const selection = selectScenarioTiers(root, SCENARIOS)
     expect(selection).toHaveLength(SCENARIOS.length)
     for (const { scenario, tier } of selection) {
       expect(tier).toBe(readAgentType(root, scenario.agentType).tier!)
-      expect(tier).not.toBe('fast')
+      expect(tier === 'fast').toBe(scenario.agentType === 'assistant')
     }
     const reviewer = selection.filter(({ scenario }) => scenario.agentType === 'reviewer')
     expect(reviewer.length).toBeGreaterThan(0)
@@ -42,8 +44,7 @@ describe('default tier selection', () => {
   })
 
   test('the suite sizes to its runs, models and logical-turn ceiling', () => {
-    // Expectations come from the scenario roles, not pinned totals. Today's 18 scenarios (2 reviewer)
-    // give 108 runs: 96 on Opus medium, 12 on Opus high, at most 1,092 logical turns.
+    // Expectations come from the scenario roles, not pinned totals.
     const selection = selectScenarioTiers(root, SCENARIOS)
     const runsByModel = new Map<string, number>()
     let maxTurns = 0
@@ -53,9 +54,15 @@ describe('default tier selection', () => {
       maxTurns += (scenario.maxSteps ?? DEFAULT_MAX_STEPS) * VARIANTS * REPEATS
     }
     const reviewerScenarios = SCENARIOS.filter(({ agentType }) => agentType === 'reviewer').length
-    expect(SCENARIOS.every(({ agentType }) => ['engineer', 'manager', 'reviewer'].includes(agentType))).toBe(true)
+    const assistantScenarios = SCENARIOS.filter(({ agentType }) => agentType === 'assistant').length
+    expect(assistantScenarios).toBeGreaterThan(0)
+    expect(
+      SCENARIOS.every(({ agentType }) => ['assistant', 'engineer', 'manager', 'reviewer'].includes(agentType))
+    ).toBe(true)
     expect(Object.fromEntries(runsByModel)).toEqual({
-      'anthropic:claude-opus-5-5:medium': (SCENARIOS.length - reviewerScenarios) * VARIANTS * REPEATS,
+      'anthropic:claude-sonnet-5-5:medium': assistantScenarios * VARIANTS * REPEATS,
+      'anthropic:claude-opus-5-5:medium':
+        (SCENARIOS.length - reviewerScenarios - assistantScenarios) * VARIANTS * REPEATS,
       'anthropic:claude-opus-5-5:high': reviewerScenarios * VARIANTS * REPEATS,
     })
     expect(maxTurns).toBe(

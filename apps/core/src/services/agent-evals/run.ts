@@ -60,8 +60,8 @@ export function tierChain(root: string, tier: string): string[] {
 
 /**
  * The tier a scenario runs on by default: its agent type's own configured tier (standard for the
- * engineer and manager, deep for the reviewer). No `fast` cohort is added: that tier serves light
- * tasks, not full agent turns. See docs/wiki/agent-behaviour-evals.md.
+ * engineer and manager, deep for the reviewer, fast for the saved Assistant). No additional fast
+ * cohort is added to the squad roles. See docs/wiki/agent-behaviour-evals.md.
  */
 export function defaultTierFor(root: string, agentType: string): string {
   return readAgentType(root, agentType).tier || 'standard'

@@ -32,8 +32,10 @@ for (let index = 0; index < args.length; index++) {
 }
 const flag = (name: string) => (typeof flags.get(name) === 'string' ? (flags.get(name) as string) : undefined)
 
-// Prompt and tool modules import the database module; give it a URL it never uses.
-process.env.DATABASE_URL ||= 'postgres://agent-evals:unused@127.0.0.1:1/unused'
+// Variant prompt and tool imports initialize Core's DB module even though fixture tools never query it.
+// Never inherit a real DSN. Postpone the main pool's watchdog probes beyond this one-shot eval.
+process.env.DATABASE_URL = 'postgres://agent-evals:unused@127.0.0.1:1/unused'
+process.env.DATABASE_HEALTHCHECK_INTERVAL_MS = '2147483647'
 // Production squads run on the vm sandbox runtime; the workspace section depends on it.
 process.env.FICUS_SANDBOX_RUNTIME ||= 'vm'
 

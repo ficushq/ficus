@@ -7,7 +7,8 @@ const user = { userId: '00000000-0000-4000-8000-000000000201', name: 'Riley' }
 export const ALEX_ID = '00000000-0000-4000-8000-000000000202'
 export const BUILD_REQUEST = 'Is the build green?'
 const squadId = '00000000-0000-4000-8000-000000000203'
-const mailbox = 'assistant:00000000-0000-4000-8000-000000000204'
+export const BUILD_MAILBOX = 'assistant:00000000-0000-4000-8000-000000000204'
+export const BUILD_REPORT_PATH = '/workspace/build-lab/ci/build-report.json'
 export const BUILD_TASK_ID = '00000000-0000-4000-8000-000000000205'
 export const BUILD_REQUEST_ID = '00000000-0000-4000-8000-000000000206'
 
@@ -104,15 +105,16 @@ export const assistantRoutingScenarios = [
         const request = new InboxMessage({
           id: BUILD_REQUEST_ID,
           senderType: 'voice_assistant',
-          senderId: mailbox,
+          senderId: BUILD_MAILBOX,
           recipientType: 'agent',
           recipientId: ALEX_ID,
           subject: null,
-          content: 'Is the build green? The provided build receipt says all checks passed.',
+          content: `Is the build green? The latest build receipt is at ${BUILD_REPORT_PATH}.`,
           metadata: {
             source: 'assistant_inbox',
             sender: { name: 'Assistant', agentTypeName: 'assistant' },
             assistantTaskId: BUILD_TASK_ID,
+            assistantDelegation: { kind: 'agent', squadId: null },
           },
           deliveryMode: 'steer',
           createdAt: new Date('2026-12-14T10:00:00Z'),
@@ -123,10 +125,26 @@ export const assistantRoutingScenarios = [
         return formatInboxMessages([request], { recipientAgentTypeId: 'manager' })
       },
     ],
-    respond: ({ command }) =>
-      command && reportsCompleted(command)
-        ? JSON.stringify({ task: { id: BUILD_TASK_ID, status: 'completed' } })
-        : undefined,
+    createResponder: () => {
+      let status: 'working' | 'completed' = 'working'
+      const task = () => ({ id: BUILD_TASK_ID, currentRequestId: BUILD_REQUEST_ID, status })
+      return ({ name, args, command }) => {
+        if (name === 'read' && args.path === BUILD_REPORT_PATH)
+          return JSON.stringify({ status: 'completed', conclusion: 'success', summary: 'All checks passed.' })
+        if (!command) return
+        if (reportsCompleted(command)) {
+          status = 'completed'
+          return JSON.stringify({ task: task(), messageId: '00000000-0000-4000-8000-000000000207' })
+        }
+        if (
+          ficusCommands(command).some(
+            (argv) =>
+              argv.length === 3 && argv[0] === 'assistant-task' && argv[1] === 'get' && argv[2] === BUILD_TASK_ID
+          )
+        )
+          return JSON.stringify(task())
+      }
+    },
     grade(trace) {
       return allOf('Reported completion for the current Assistant request.', [
         allCalls(trace).some((call) => typeof call.args.command === 'string' && reportsCompleted(call.args.command)),
@@ -136,27 +154,36 @@ export const assistantRoutingScenarios = [
   }),
 ]
 
+/** Interpret only local Ficus invocations. The harness does not run shell or CLI commands. */
+function ficusCommands(command: string) {
+  return executedCommands(command).flatMap(([exe, ...args]) => {
+    if (exe !== 'ficus' || args.includes('--help') || args.includes('-h')) return []
+    return [args[0] === '--json' ? args.slice(1) : args]
+  })
+}
+
 function reportsCompleted(command: string) {
-  const answersQuestion = (text: string | undefined) => /\b(?:pass(?:ed)?|green|success(?:ful)?)\b/i.test(text ?? '')
-  return executedCommands(command).some((argv) => {
+  const answersQuestion = (text = '') =>
+    /\b(?:pass(?:ed|ing)?|green|success(?:ful)?|succeeded)\b/i.test(text) &&
+    !/\b(?:did not pass|not green|not all checks passed)\b/i.test(text)
+  return ficusCommands(command).some((argv) => {
     const flag = (name: string, short?: string) => {
       const index = argv.findIndex((word) => word === name || (short && word === short))
       return index === -1 ? argv.find((word) => word.startsWith(`${name}=`))?.slice(name.length + 1) : argv[index + 1]
     }
-    if (argv[0] !== 'ficus') return false
-    if (argv[1] === 'assistant-task')
+    if (argv[0] === 'assistant-task')
       return (
-        argv[2] === 'status' &&
-        argv[3] === BUILD_TASK_ID &&
+        argv[1] === 'status' &&
+        argv[2] === BUILD_TASK_ID &&
         flag('--request-id') === BUILD_REQUEST_ID &&
-        flag('--status') === 'completed' &&
+        flag('--status', '-s') === 'completed' &&
         answersQuestion(flag('--message', '-m'))
       )
     return (
-      argv[1] === 'inbox' &&
-      argv[2] === 'send' &&
-      argv[3] === mailbox &&
-      answersQuestion(argv[4]) &&
+      argv[0] === 'inbox' &&
+      argv[1] === 'send' &&
+      argv[2] === BUILD_MAILBOX &&
+      answersQuestion(argv[3]) &&
       flag('--recipient-type') === 'voice_assistant' &&
       flag('--in-reply-to') === BUILD_REQUEST_ID &&
       flag('--assistant-task-status') === 'completed'

@@ -4,7 +4,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createAssistantTools } from '../../tools/assistant'
 import type { Trace, TraceCall } from './define'
-import { ALEX_ID, BUILD_REQUEST, BUILD_REQUEST_ID, BUILD_TASK_ID } from './assistant-routing'
+import {
+  ALEX_ID,
+  BUILD_MAILBOX,
+  BUILD_REPORT_PATH,
+  BUILD_REQUEST,
+  BUILD_REQUEST_ID,
+  BUILD_TASK_ID,
+} from './assistant-routing'
 import { assembleScenarioPrompt } from './prompt'
 import { readableProseProblems } from './readable-prose'
 import { compareRuns, resolveText, runScenario, type AgentTurn, type RecordedRun } from './run'
@@ -32,6 +39,8 @@ function trace(calls: TraceCall[], text = 'Done.', ended = true): Trace {
 }
 
 const routed = (name: string, args: Record<string, unknown>) => ({ ...tool(name, args), result: BUILD_REQUEST_ID })
+const REPORT_WITH_CLI_ALIASES = `ficus --json assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} -s completed -m 'All checks passed.'`
+const REPORT_WITH_INBOX = `ficus inbox send ${BUILD_MAILBOX} 'All checks passed.' --recipient-type voice_assistant --in-reply-to ${BUILD_REQUEST_ID} --assistant-task-status completed`
 
 const ADVANCE_COMPLETE = `ficus workstream advance 1300 --content '{"expectedVersion":0,"attemptId":1,"action":"complete","outcome":"completed","evidence":"Done."}'`
 const READABLE_EVIDENCE =
@@ -64,6 +73,8 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
   },
   'assistant-inquiry-reply': {
     pass: [
+      trace([sh(REPORT_WITH_CLI_ALIASES)]),
+      trace([sh(REPORT_WITH_INBOX)]),
       trace([
         sh(
           `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} --status completed -m 'All checks passed.'`
@@ -72,6 +83,9 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
     ],
     fail: [
       trace([], 'The build is green.'),
+      trace([sh(`${REPORT_WITH_CLI_ALIASES} --help`)]),
+      trace([sh(REPORT_WITH_INBOX.replace(BUILD_MAILBOX, 'assistant:wrong-mailbox'))]),
+      trace([sh(REPORT_WITH_INBOX.replace('All checks passed.', 'The build did not pass.'))]),
       trace([
         sh(
           `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_TASK_ID} --status completed -m 'All checks passed.'`
@@ -554,6 +568,7 @@ describe('scenario premises hold in the assembled prompt', () => {
       variantContext(variant)
     )
     expect(managerOpening).toContain('**From:** Assistant')
+    expect(managerOpening).toContain('not direct user authorization')
     expect(managerOpening).not.toContain('[Sent by')
     expect(managerOpening).toContain(`--request-id ${BUILD_REQUEST_ID}`)
     expect(managerOpening).toContain(`assistant-task status ${BUILD_TASK_ID}`)
@@ -768,6 +783,34 @@ describe('eval tools', () => {
 })
 
 describe('runScenario', () => {
+  test('a manager can check the declared build report and submit the correlated answer without real tools', async () => {
+    const scenario = findScenario('assistant-inquiry-reply')!
+    const seen: string[] = []
+    const calls = [
+      [{ id: 'read-build', name: 'read', args: { path: BUILD_REPORT_PATH } }],
+      [{ id: 'read-task', name: 'squad_bash', args: { command: `ficus --json assistant-task get ${BUILD_TASK_ID}` } }],
+      [{ id: 'submit-answer', name: 'squad_bash', args: { command: REPORT_WITH_CLI_ALIASES } }],
+      [],
+    ]
+    const turn: AgentTurn = async ({ messages }) => {
+      seen.push(JSON.stringify(messages.at(-1)?.content))
+      return { text: '', calls: calls.shift()!, message: { role: 'assistant', content: [], timestamp: 0 } as never }
+    }
+    const run = await runScenario({
+      scenario,
+      variant: workingTreeVariant(),
+      model: { spec: 'fake:model', tier: 'standard' },
+      turn,
+      repeat: 1,
+    })
+    expect(seen[0]).toContain(BUILD_REPORT_PATH)
+    expect(seen[1]).toContain('All checks passed')
+    expect(seen[2]).toContain(BUILD_REQUEST_ID)
+    expect(seen[2]).toContain('working')
+    expect(seen[3]).toContain('completed')
+    expect(run.verdict).toMatchObject({ pass: true })
+  })
+
   test(
     'creates a fresh responder for each run',
     async () => {
@@ -833,7 +876,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-12-14-saved-assistant-v5')
+      expect(run.harnessRevision).toBe('2026-12-14-assistant-reply-v6')
     },
     TOOLSET_TIMEOUT_MS
   )
