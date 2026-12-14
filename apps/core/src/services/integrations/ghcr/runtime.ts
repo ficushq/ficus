@@ -74,7 +74,7 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
         if (!machine) throw new Error('Squad machine is not ready')
         await loadIntoVmSquad(current, image, (command, path) =>
           deps.ssh.run(machine, command, {
-            stdin: Bun.file(path).stream(),
+            stdinStream: Bun.file(path).stream(),
             timeoutMs: 110_000,
           })
         )

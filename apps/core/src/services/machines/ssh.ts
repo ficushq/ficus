@@ -59,11 +59,14 @@ export type HostKeyPinResolver = (machine: Machine) => Promise<HostKeyPin>
 export const defaultHostKeyPinResolver: HostKeyPinResolver = async (machine) =>
   (await import('../ssh-trust')).machineHostKeyPin(machine)
 
+type SshInput =
+  { stdin?: string | Uint8Array; stdinStream?: never } | { stdin?: never; stdinStream: ReadableStream<Uint8Array> }
+
 export interface SshRunner {
   run(
     machine: Machine,
     command: string,
-    opts?: { stdin?: string | Uint8Array | ReadableStream<Uint8Array>; timeoutMs?: number; hostKeyPin?: HostKeyPin }
+    opts?: SshInput & { timeoutMs?: number; hostKeyPin?: HostKeyPin }
   ): Promise<SshResult>
 }
 
@@ -183,13 +186,12 @@ export function createSshRunner(deps?: {
 
         const args = ['ssh', ...sshConnectionArgs(machine, identity.path, hostKeyPin), sshTarget(machine), command]
 
-        let stdin: unknown = 'ignore'
-        if (opts?.stdin !== undefined) {
-          stdin = typeof opts.stdin === 'string' ? new TextEncoder().encode(opts.stdin) : opts.stdin
-        }
-
+        const stdin =
+          typeof opts?.stdin === 'string'
+            ? new TextEncoder().encode(opts.stdin)
+            : (opts?.stdin ?? opts?.stdinStream ?? 'ignore')
         const proc = spawn(args, {
-          stdin: stdin as never,
+          stdin,
           stdout: 'pipe',
           stderr: 'pipe',
         })

@@ -108,7 +108,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       },
       ssh: {
         async run(destination, command, opts) {
-          if (!(opts?.stdin instanceof ReadableStream)) throw new Error('Expected archive on stdin')
+          if (!(opts?.stdinStream instanceof ReadableStream)) throw new Error('Expected archive on stdin')
           let lockCode: string | undefined
           try {
             // The production import uses a dedicated connection; the main pool
@@ -122,7 +122,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
             const dbError = error as { code?: string; cause?: { code?: string } }
             lockCode = dbError.cause?.code ?? dbError.code
           }
-          const stdin = Buffer.from(await new Response(opts.stdin).arrayBuffer())
+          const stdin = Buffer.from(await new Response(opts.stdinStream).arrayBuffer())
           imports.push({
             endpoint: `${destination.id}:${destination.sshHost}:${destination.sshPort}`,
             command,
