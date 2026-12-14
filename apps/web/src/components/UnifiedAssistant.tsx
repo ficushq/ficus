@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link, useLocation } from 'react-router'
 import clsx from 'clsx'
-import { useAssistantNavigation, assistantNavigationParams } from '../hooks/useAssistantNavigation'
+import { useAssistantNavigation } from '../hooks/useAssistantNavigation'
 import { useRealtimeEnabled } from '../hooks/useVoiceEnabled'
 import { usePermissions } from '../hooks/usePermissions'
 import { useStableRef } from '../hooks/useStableRef'
 import { useAssistantWindow } from '../hooks/useAssistantWindow'
 import { assistantQueries } from '../queryOptions'
 import { useAssistantActivity } from '../hooks/useAssistantActivity'
-import { formatAssistantUpdateTime, summarizeAssistantTasks } from '../lib/assistantActivityPresentation'
 import { LegacyChatRedirect } from './LegacyChatRedirect'
 import { AgentChat } from './AgentChat'
 import { ChatFullscreenContext } from './ChatFullscreenContext'
 import { AssistantCommandCenter } from './AssistantCommandCenter'
 import type { AssistantConversationLink } from '../lib/assistantConversationLinks'
-import type { CommandDestination } from '../lib/commandCenterSearch'
+import { ASSISTANT_HISTORY, type CommandDestination } from '../lib/commandCenterSearch'
 import { AssistantConversationView, type AssistantViewControls } from './AssistantConversationView'
 import { AssistantSnapMenu } from './AssistantSnapMenu'
 import { SparklesIcon, CloseIcon, MicIcon, MinimizeIcon, PlusIcon } from './icons'
@@ -42,7 +40,6 @@ export function UnifiedAssistant(props: UnifiedAssistantProps = {}) {
 
 function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
   const ConversationComponent = dependencies?.ConversationComponent ?? AssistantConversationView
-  const location = useLocation()
   const navigation = useAssistantNavigation()
   const { params, state, setState } = navigation
   const destination = navigation.entries.at(-1)
@@ -50,18 +47,13 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
   const linkedId = assistantEntry?.id ?? null
   const linkedDraft = assistantEntry?.kind === 'assistant' && assistantEntry.draft
   const viewing = destination?.kind === 'assistant'
-  const browse = destination?.kind === 'recent'
-  const stack = navigation.entries.filter(
-    (entry): entry is CommandDestination => entry.kind !== 'assistant' && entry.kind !== 'recent'
-  )
+  const stack = navigation.entries.filter((entry): entry is CommandDestination => entry.kind !== 'assistant')
   const legacyId = params.get('assistantChat')
   const [id, setId] = useState(linkedId ?? crypto.randomUUID())
   const [existing, setExisting] = useState(Boolean(linkedId && !linkedDraft))
   const [initial, setInitial] = useState<{ id: string; text: string }>()
   const [compact, setCompact] = useState(false)
   const [controls, setControls] = useState<AssistantViewControls>()
-  const [search, setSearch] = useState('')
-  const [offset, setOffset] = useState(0)
   const { can } = usePermissions()
   const configured = useRealtimeEnabled()
   const realtime = configured && can('ai:voice')
@@ -101,10 +93,6 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
       onReset={assistantWindow.reset}
     />
   )
-  const recent = useQuery({ ...assistantQueries.list(search, offset), enabled: open && can('chat:send') })
-  // Activity decorates saved rows with unread state and task summaries; the badge query already runs app-wide.
-  const activity = useAssistantActivity({ enabled: open })
-  const activityById = new Map((activity.activity?.conversations ?? []).map((row) => [row.id, row]))
   const controlsRef = useStableRef(controls)
   const openRef = useStableRef(open)
   const idRef = useStableRef(id)
@@ -267,7 +255,11 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
           className="flex shrink-0 items-center gap-2 px-3 py-2 border-b border-th-border touch-none cursor-grab"
         >
           <SparklesIcon className="h-4 w-4 text-accent-light" />
-          <span className="text-sm font-medium flex-1">Assistant</span>
+          <AssistantPanelTitle
+            conversationId={
+              open && destination?.kind === 'assistant' && !destination.draft ? destination.id : undefined
+            }
+          />
           {positionControl}
           <span
             title={
@@ -308,10 +300,11 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
             disabled={live}
             title={live ? 'End voice before switching conversations' : undefined}
             onClick={() => {
-              navigation.replace({ kind: 'recent', id: 'recent', label: 'Recent chats' })
+              if (navigation.entries.at(-2)?.kind === 'recent') navigation.back()
+              else navigation.replace(ASSISTANT_HISTORY)
             }}
           >
-            Recent chats
+            Assistant conversations
           </button>
           <button className="ficus-button ficus-button-ghost text-accent-light p-1" disabled={live} onClick={newChat}>
             <PlusIcon className="h-4 w-4" />
@@ -337,7 +330,10 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
       )}
       <AssistantCommandCenter
         dependencies={{ ChatComponent: dependencies?.ChatComponent }}
-        active={!small && open && !viewing && !browse}
+        active={!small && open && !viewing}
+        panelOpen={open}
+        currentAssistantId={existing ? id : undefined}
+        canOpenAssistant={!live}
         stack={stack}
         query={navigation.query}
         onQueryChange={navigation.setQuery}
@@ -352,113 +348,7 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
         canAsk={can('chat:send') && !live}
         canSendChat={can('chat:send')}
         onNavigate={navigation.close}
-        onBrowseAssistant={() => navigation.push({ kind: 'recent', id: 'recent', label: 'Recent chats' })}
       />
-      {!small && open && !viewing && browse && (
-        <div className="min-h-0 overflow-y-auto">
-          <section className="px-5 pb-4 space-y-2">
-            <button
-              className="ficus-button ficus-button-ghost -ml-2 rounded px-2 py-2 text-xs text-muted"
-              onClick={navigation.back}
-            >
-              ← Back to search
-            </button>
-            <div className="flex items-center justify-between">
-              <h2 className="text-xs font-medium text-muted">Recent chats</h2>
-              {existing && (
-                <button
-                  className="ficus-button ficus-button-link text-xs"
-                  onClick={() => navigation.push({ kind: 'assistant', id, label: 'Assistant' })}
-                >
-                  Continue current chat
-                </button>
-              )}
-            </div>
-            {browse && (
-              <input
-                aria-label="Search conversations"
-                placeholder="Search conversations…"
-                className="ficus-field w-full px-3 py-2 text-sm"
-                value={search}
-                onChange={(event) => {
-                  setSearch(event.target.value)
-                  setOffset(0)
-                }}
-              />
-            )}
-            {recent.isError && (
-              <p role="alert" className="text-sm text-muted">
-                Recent chats could not be loaded.
-              </p>
-            )}
-            {(recent.data?.conversations ?? []).slice(0, browse ? 30 : 5).map((chat) => (
-              <Link
-                key={chat.id}
-                to={{
-                  pathname: location.pathname,
-                  search: assistantNavigationParams(
-                    params,
-                    [...navigation.entries, { kind: 'assistant', id: chat.id, label: 'Assistant' }],
-                    navigation.query
-                  ).toString(),
-                  hash: location.hash,
-                }}
-                aria-disabled={live}
-                className="ficus-button ficus-button-ghost block px-3 py-2 hover:bg-selection rounded-lg"
-                onClick={(event) => {
-                  if (live) {
-                    event.preventDefault()
-                    return
-                  }
-                  if (!event.metaKey && !event.ctrlKey) select(chat.id)
-                }}
-              >
-                {(() => {
-                  const row = activityById.get(chat.id)
-                  const summary = row ? summarizeAssistantTasks(row) : ''
-                  return (
-                    <>
-                      <span className="flex items-center gap-2">
-                        {row && row.unreadUpdates > 0 && (
-                          <span
-                            aria-label={`${row.unreadUpdates} unread update${row.unreadUpdates === 1 ? '' : 's'}`}
-                            className="inline-block h-2 w-2 shrink-0 rounded-full bg-badge"
-                          />
-                        )}
-                        <span className="text-sm text-primary block min-w-0 flex-1 truncate">{chat.title}</span>
-                        <time
-                          dateTime={row?.latestUpdate?.createdAt ?? chat.updatedAt}
-                          className="shrink-0 text-xs text-muted"
-                        >
-                          {formatAssistantUpdateTime(row?.latestUpdate?.createdAt ?? chat.updatedAt)}
-                        </time>
-                      </span>
-                      {row?.latestUpdate && (
-                        <span className="block truncate text-xs text-muted">{row.latestUpdate.preview}</span>
-                      )}
-                      {summary && <span className="block truncate text-xs text-muted">{summary}</span>}
-                    </>
-                  )
-                })()}
-              </Link>
-            ))}
-            {!browse && ((recent.data?.conversations.length ?? 0) > 5 || recent.data?.hasMore) && (
-              <button
-                className="ficus-button ficus-button-secondary rounded px-2 py-1.5 text-xs font-medium"
-                onClick={() => navigation.push({ kind: 'recent', id: 'recent', label: 'Recent chats' })}
-              >
-                View all chats →
-              </button>
-            )}
-            {browse && (
-              <div className="flex gap-4 text-xs text-muted">
-                {offset > 0 && <button onClick={() => setOffset(Math.max(0, offset - 30))}>Previous</button>}
-                {recent.data?.hasMore && <button onClick={() => setOffset(offset + 30)}>More chats</button>}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
       <div style={{ display: viewing || small ? 'contents' : 'none' }}>
         <ConversationComponent
           key={id}
@@ -481,5 +371,18 @@ function UnifiedAssistantPanel({ dependencies }: UnifiedAssistantProps) {
         />
       </div>
     </FloatingWindowFrame>
+  )
+}
+
+function AssistantPanelTitle({ conversationId }: { conversationId?: string }) {
+  const { can } = usePermissions()
+  const { ownerId } = useAssistantActivity({ enabled: false })
+  const enabled = Boolean(conversationId && ownerId) && can('chat:send')
+  const query = useQuery({ ...assistantQueries.conversationActivity(ownerId ?? '', conversationId ?? ''), enabled })
+  const title = enabled && !query.isError ? query.data?.conversation.title : undefined
+  return (
+    <span className="min-w-0 flex-1 truncate text-sm font-medium" title={title}>
+      {title ?? 'Assistant'}
+    </span>
   )
 }

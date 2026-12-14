@@ -1,11 +1,11 @@
 import { workStreamCurrentAgentIds } from '@ficus/shared'
 import { workStreamRef } from '@ficus/shared'
 import { workStreamTitle } from '@ficus/shared'
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router'
 import clsx from 'clsx'
-import { integrationQueries, queries } from '../queryOptions'
+import { assistantQueries, integrationQueries, queries } from '../queryOptions'
 import { queryKeys } from '../queryKeys'
 import { usePermissions } from '../hooks/usePermissions'
 import { useAssistantActivity } from '../hooks/useAssistantActivity'
@@ -19,6 +19,7 @@ import { LoadingSurface, SkeletonBlock, SkeletonLine } from './loading/Skeleton'
 import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { WorkStreamStatusMarker } from './WorkStreamStatusMarker'
 import {
+  ASSISTANT_HISTORY,
   commandCenterSearch,
   consultantConversations,
   recentlyCompletedWork,
@@ -73,6 +74,9 @@ type ChatDestination = Extract<CommandDestination, { kind: 'chat' }>
 
 export function AssistantCommandCenter({
   active,
+  panelOpen = active,
+  currentAssistantId,
+  canOpenAssistant = true,
   query: externalQuery,
   onQueryChange,
   onChatCreated,
@@ -84,10 +88,12 @@ export function AssistantCommandCenter({
   canAsk,
   canSendChat = canAsk,
   onNavigate,
-  onBrowseAssistant,
   dependencies,
 }: {
   active: boolean
+  panelOpen?: boolean
+  currentAssistantId?: string
+  canOpenAssistant?: boolean
   query?: string
   onChatCreated?: (draftId: string, agentId: string) => void
   onQueryChange?: (query: string) => void
@@ -99,7 +105,6 @@ export function AssistantCommandCenter({
   canAsk: boolean
   canSendChat?: boolean
   onNavigate: () => void
-  onBrowseAssistant: () => void
   dependencies?: { ChatComponent?: typeof AgentChat }
 }) {
   const [localQuery, setLocalQuery] = useState(externalQuery ?? '')
@@ -109,6 +114,12 @@ export function AssistantCommandCenter({
     if (externalQuery !== undefined) setLocalQuery(externalQuery)
   })
   const [rootSelected, setRootSelected] = useState(0)
+  const [historyQuery, setHistoryQuery] = useState('')
+  const [historySelected, setHistorySelected] = useState(0)
+  const [historyOffset, setHistoryOffset] = useState(0)
+  useAdjustOnChange([panelOpen], () => {
+    if (!panelOpen) setRootSelected(0)
+  })
   const [squadSelections, setSquadSelections] = useState<Record<string, number>>({})
   const [createdChats, setCreatedChats] = useState<Record<string, string>>({})
   const { slugFor } = useSquadSlugs()
@@ -117,17 +128,34 @@ export function AssistantCommandCenter({
   const [completedPreferences, setCompletedPreferences] = useState<Record<string, CompletedPreferences>>({})
   const entry = stack.at(-1)
   const squadScope = entry?.kind === 'squad' ? entry.id : undefined
-  const query = squadScope ? (squadDrafts[squadScope] ?? '') : localQuery
-  const setQuery = squadScope
-    ? (value: string) => setSquadDrafts((current) => ({ ...current, [squadScope]: value }))
-    : (value: string) => {
-        setLocalQuery(value)
-        onQueryChange?.(value)
+  const browsingHistory = entry?.kind === 'recent'
+  const root = !entry
+  useAdjustOnChange([root], () => {
+    if (root) {
+      setHistoryQuery('')
+      setHistoryOffset(0)
+      setHistorySelected(0)
+    }
+  })
+  const searchable = root || browsingHistory || Boolean(squadScope)
+  const query = browsingHistory ? historyQuery : squadScope ? (squadDrafts[squadScope] ?? '') : localQuery
+  const setQuery = browsingHistory
+    ? (value: string) => {
+        setHistoryQuery(value)
+        setHistoryOffset(0)
       }
-  const selected = squadScope ? (squadSelections[squadScope] ?? 0) : rootSelected
-  const setSelected = squadScope
-    ? (value: number) => setSquadSelections((current) => ({ ...current, [squadScope]: value }))
-    : setRootSelected
+    : squadScope
+      ? (value: string) => setSquadDrafts((current) => ({ ...current, [squadScope]: value }))
+      : (value: string) => {
+          setLocalQuery(value)
+          onQueryChange?.(value)
+        }
+  const selected = browsingHistory ? historySelected : squadScope ? (squadSelections[squadScope] ?? 0) : rootSelected
+  const setSelected = browsingHistory
+    ? setHistorySelected
+    : squadScope
+      ? (value: number) => setSquadSelections((current) => ({ ...current, [squadScope]: value }))
+      : setRootSelected
   const viewRef = useRef<HTMLDivElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
@@ -162,7 +190,7 @@ export function AssistantCommandCenter({
   const searchText = useDebouncedValue(query.trim(), WORK_SEARCH_DEBOUNCE_MS)
   const olderWork = useQuery({
     ...queries.squads.workStreamSearch(searchText, squadScope),
-    enabled: enabled && searchText.length > 0,
+    enabled: enabled && (root || Boolean(squadScope)) && searchText.length > 0,
     // Keep the last hits while the next query loads, so older-work rows do not blink out as you type.
     placeholderData: keepPreviousData,
   })
@@ -174,41 +202,76 @@ export function AssistantCommandCenter({
     actions: actions.data ?? [],
     allowedSettings,
   }
-  // Assistant chats with new task updates lead the root landing list, as chats: opening one shows its
-  // updates inline and reads them. It never queries while a squad is scoped.
-  const activity = useAssistantActivity({ enabled: enabled && !squadScope })
-  const updateRows: CommandResult[] =
-    !entry && !query.trim()
-      ? (activity.activity?.conversations ?? [])
-          // Only conversations with something unread; unfinished-but-quiet tasks stay off the landing list.
-          .filter((conversation) => conversation.unreadUpdates > 0)
-          .slice(0, 5)
-          .map((conversation) => ({
-            id: `update:${conversation.id}`,
-            kind: 'Conversation' as const,
-            label: conversation.title,
-            detail: [
-              `${conversation.unreadUpdates} new update${conversation.unreadUpdates === 1 ? '' : 's'}`,
-              conversation.latestUpdate?.preview,
-            ]
-              .filter(Boolean)
-              .join(' · '),
-            summary: summarizeAssistantTasks(conversation) || undefined,
-            unread: conversation.unreadUpdates > 0,
-            timestamp: conversation.latestUpdate?.createdAt ?? conversation.updatedAt,
-            destination: { kind: 'assistant' as const, id: conversation.id, label: 'Assistant' },
-          }))
-      : []
+  const activity = useAssistantActivity({ enabled: enabled && (root || browsingHistory) })
+  const canBrowseHistory = can('chat:send')
+  const trimmedQuery = query.trim()
+  const awaitingSearch = Boolean(trimmedQuery) && trimmedQuery !== searchText
+  const saved = useQuery({
+    ...assistantQueries.list(trimmedQuery, browsingHistory ? historyOffset : 0),
+    enabled: enabled && (root || browsingHistory) && canBrowseHistory && !awaitingSearch && trimmedQuery.length <= 120,
+  })
+  const savedRows = canBrowseHistory && !awaitingSearch ? (saved.data?.conversations ?? []) : []
+  const activityById = new Map((activity.activity?.conversations ?? []).map((row) => [row.id, row]))
+  const assistantChatRow = (
+    chat: { id: string; title: string; updatedAt: string },
+    showUpdateCount = false
+  ): CommandResult => {
+    const row = activityById.get(chat.id)
+    return {
+      id: `assistant:${chat.id}`,
+      kind: 'Conversation',
+      label: chat.title,
+      detail: [
+        'Assistant chat',
+        showUpdateCount && row?.unreadUpdates
+          ? `${row.unreadUpdates} new update${row.unreadUpdates === 1 ? '' : 's'}`
+          : undefined,
+        row?.latestUpdate?.preview,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      summary: row ? summarizeAssistantTasks(row) || undefined : undefined,
+      unread: row?.unreadUpdates,
+      timestamp: chat.updatedAt,
+      destination: { kind: 'assistant', id: chat.id, label: chat.title },
+    }
+  }
   const typeNames = useAgentTypeNames()
-  const results = [
-    ...updateRows,
-    ...commandCenterSearch(query, { ...data, squadId: squadScope, typeNames }).filter(
-      (result) => !squadScope || result.kind === 'Conversation' || result.kind === 'Work stream'
-    ),
-  ]
+  const baseResults = browsingHistory
+    ? []
+    : commandCenterSearch(query, {
+        ...data,
+        squadId: squadScope,
+        typeNames,
+        assistantChats: trimmedQuery && canOpenAssistant ? savedRows.map((chat) => assistantChatRow(chat)) : [],
+      }).filter((result) => !squadScope || result.kind === 'Conversation' || result.kind === 'Work stream')
+  const results: CommandResult[] = browsingHistory
+    ? canOpenAssistant
+      ? savedRows.map((chat) => assistantChatRow(chat))
+      : []
+    : root && !trimmedQuery && canBrowseHistory && canOpenAssistant
+      ? [
+          {
+            id: 'assistant-history',
+            kind: 'Conversation',
+            label: ASSISTANT_HISTORY.label,
+            detail: savedRows[0]?.title ?? '',
+            destination: ASSISTANT_HISTORY,
+          },
+          ...baseResults.filter((row) => row.kind === 'Needs you'),
+          ...(activity.activity?.conversations ?? [])
+            .filter((row) => row.unreadUpdates > 0)
+            .slice(0, 5)
+            .map((row) => ({
+              ...assistantChatRow(row, true),
+              timestamp: row.latestUpdate?.createdAt ?? row.updatedAt,
+            })),
+          ...baseResults.filter((row) => row.kind !== 'Needs you'),
+        ]
+      : baseResults
   const visible = results.slice(0, 40)
   const index = visible.length ? Math.min(selected, visible.length - 1) : -1
-  const askSelected = index < 0 && Boolean(query.trim()) && canAsk
+  const askSelected = !browsingHistory && index < 0 && Boolean(trimmedQuery) && canAsk
   const currentAgentId = entry?.kind === 'chat' ? (entry.agentId ?? createdChats[entry.id]) : undefined
   const knownAgent = data.consultants.find((agent) => agent.id === currentAgentId)
   const agentDetail = useQuery({
@@ -232,6 +295,12 @@ export function AssistantCommandCenter({
   const push = (next: CommandDestination | AssistantConversationDestination) => {
     // An agent that already floats comes forward in its window instead of opening here.
     if (next.kind === 'chat' && next.agentId && floating?.focusIfFloating(next.agentId)) return
+    if ((next.kind === 'assistant' || next.kind === 'recent') && !canOpenAssistant) return
+    if (next.kind === 'recent') {
+      setHistoryQuery('')
+      setHistoryOffset(0)
+      setHistorySelected(0)
+    }
     if (next.kind === 'chat')
       setOpenedChats((current) => (current.some((chat) => chat.id === next.id) ? current : [...current, next]))
     onPush(next)
@@ -247,13 +316,13 @@ export function AssistantCommandCenter({
   )
   useEffect(() => {
     if (!active) return
-    if (!entry || entry.kind === 'squad') searchInput.current?.focus()
+    if (searchable) searchInput.current?.focus()
     else if (entry.kind !== 'chat') viewRef.current?.querySelector<HTMLElement>('[data-command-preview]')?.focus()
-  }, [active, entry])
+  }, [active, entry, searchable])
   useEffect(() => {
-    if (active && (!entry || entry.kind === 'squad'))
+    if (active && searchable)
       resultsRef.current?.querySelector(`[data-result-index="${index}"]`)?.scrollIntoView?.({ block: 'nearest' })
-  }, [index, active, entry])
+  }, [index, active, entry, searchable])
   /** The app page a result stands for, for Shift+Enter: the squad itself, a stream on its Work tab, a chat in its squad. */
   const pagePath = (result: CommandResult | undefined): string | undefined => {
     const target = result?.destination
@@ -282,12 +351,21 @@ export function AssistantCommandCenter({
       label: text || 'New conversation',
       initialText: text,
     })
-  const loading = [squads, streams, consultants, actions].some((q) => q.isLoading)
-  const partialError = [squads, streams, consultants, actions].some((q) => q.isError)
+  const resultQueries = browsingHistory
+    ? [saved]
+    : [squads, openStreams, recentDone, consultants, actions, ...(root && canBrowseHistory ? [saved] : [])]
+  const loading = resultQueries.some((q) => q.isLoading) || (browsingHistory && awaitingSearch)
+  const partialError = resultQueries.some((q) => q.isError)
+  const changeHistoryPage = (offset: number) => {
+    setHistorySelected(0)
+    setHistoryOffset(offset)
+    searchInput.current?.focus()
+  }
   return (
     <div
       ref={viewRef}
       className="flex min-h-0 flex-1 flex-col"
+      inert={!active}
       style={{ display: active ? 'flex' : 'none' }}
       onKeyDown={(event) => {
         if (
@@ -314,12 +392,12 @@ export function AssistantCommandCenter({
       }}
     >
       <form
-        style={{ display: !destination || squadScope ? undefined : 'none' }}
+        style={{ display: searchable ? undefined : 'none' }}
         className="shrink-0 flex items-center gap-2 px-4 pt-3 pb-2"
         onSubmit={(event) => {
           event.preventDefault()
           if ((!squadScope || query.trim()) && visible[index]) choose(visible[index])
-          else if (query.trim() && canAsk) {
+          else if (!browsingHistory && query.trim() && canAsk) {
             if (squadScope) start(squadScope, query.trim())
             else onAsk(query.trim())
           }
@@ -329,7 +407,11 @@ export function AssistantCommandCenter({
           ref={searchInput}
           role="combobox"
           aria-label={
-            squadScope ? `Search ${destination?.label} or start a conversation` : 'Search Ficus or ask anything'
+            browsingHistory
+              ? 'Search Assistant conversations'
+              : squadScope
+                ? `Search ${destination?.label} or start a conversation`
+                : 'Search Ficus or ask anything'
           }
           aria-expanded={!squadScope || Boolean(query.trim())}
           aria-controls="command-center-results"
@@ -340,9 +422,12 @@ export function AssistantCommandCenter({
           placeholder={
             squadScope
               ? `Search ${destination?.label} or start a conversation…`
-              : 'Find work, pick up a conversation, or ask anything…'
+              : browsingHistory
+                ? 'Search conversations…'
+                : 'Find work, pick up a conversation, or ask anything…'
           }
           value={query}
+          maxLength={browsingHistory ? 120 : undefined}
           onChange={(event) => {
             setQuery(event.target.value)
             setSelected(0)
@@ -364,26 +449,33 @@ export function AssistantCommandCenter({
             }
             if (['ArrowDown', 'ArrowUp'].includes(event.key) && visible.length) {
               event.preventDefault()
-              setSelected(Math.max(-1, Math.min(visible.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1))))
+              setSelected(
+                Math.max(
+                  browsingHistory ? 0 : -1,
+                  Math.min(visible.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1))
+                )
+              )
             }
           }}
           className="ficus-field ficus-assistant-search h-12 flex-1 min-w-0 rounded-xl px-3 py-2 text-base"
         />
-        <button
-          type="button"
-          aria-label={squadScope ? 'Start conversation in squad' : 'Ask Assistant'}
-          title={squadScope ? `Start conversation in ${destination?.label}` : 'Ask Assistant'}
-          disabled={!canAsk || !query.trim()}
-          onClick={() => (squadScope ? start(squadScope, query.trim()) : onAsk(query.trim()))}
-          data-enter-target={askSelected || undefined}
-          onFocus={() => setSelected(-1)}
-          className={clsx(
-            'ficus-button ficus-button-ghost flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-accent-light hover:text-accent-light hover:bg-selection disabled:opacity-40',
-            askSelected && 'bg-selection hover:bg-selection'
-          )}
-        >
-          <SparklesIcon className="w-5 h-5" />
-        </button>
+        {!browsingHistory && (
+          <button
+            type="button"
+            aria-label={squadScope ? 'Start conversation in squad' : 'Ask Assistant'}
+            title={squadScope ? `Start conversation in ${destination?.label}` : 'Ask Assistant'}
+            disabled={!canAsk || !query.trim()}
+            onClick={() => (squadScope ? start(squadScope, query.trim()) : onAsk(query.trim()))}
+            data-enter-target={askSelected || undefined}
+            onFocus={() => setSelected(-1)}
+            className={clsx(
+              'ficus-button ficus-button-ghost flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-accent-light hover:text-accent-light hover:bg-selection disabled:opacity-40',
+              askSelected && 'bg-selection hover:bg-selection'
+            )}
+          >
+            <SparklesIcon className="w-5 h-5" />
+          </button>
+        )}
       </form>
       {!destination && !query.trim() && (
         <div
@@ -443,20 +535,27 @@ export function AssistantCommandCenter({
         </div>
       )}
       <div
-        style={{ display: !destination || (squadScope && query.trim()) ? undefined : 'none' }}
+        style={{ display: root || browsingHistory || (squadScope && query.trim()) ? undefined : 'none' }}
         className="flex min-h-0 flex-1 flex-col"
       >
         <div ref={resultsRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
           <div id="command-center-results" role="listbox" aria-label="Search results">
-            {visible.map((result, i) => (
-              <Fragment key={result.id}>
+            {visible.map((result, i) => {
+              const currentChat =
+                result.destination?.kind === 'assistant' && result.destination.id === currentAssistantId
+              return (
                 <button
+                  key={result.id}
                   id={`command-result-${i}`}
                   data-result-index={i}
                   {...agentChatTarget(result.destination?.kind === 'chat' ? result.destination.agentId : undefined)}
                   role="option"
                   aria-selected={i === index}
-                  onClick={() => choose(result)}
+                  aria-current={currentChat || undefined}
+                  onClick={() => {
+                    setSelected(i)
+                    choose(result)
+                  }}
                   className={clsx(
                     'ficus-button ficus-button-ghost flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left hover:bg-selection',
                     i === index && 'bg-selection'
@@ -469,9 +568,9 @@ export function AssistantCommandCenter({
                       {result.status && result.status !== 'idle' && (
                         <AgentActivityDot status={result.status} className="shrink-0" />
                       )}
-                      {result.unread && (
+                      {Boolean(result.unread) && (
                         <span
-                          aria-label="Unread updates"
+                          aria-label={`${result.unread} unread update${result.unread === 1 ? '' : 's'}`}
                           className="inline-block h-2 w-2 shrink-0 rounded-full bg-badge"
                         />
                       )}
@@ -483,6 +582,7 @@ export function AssistantCommandCenter({
                           {result.summary && <span className="shrink-0 truncate max-w-[40%]">{result.summary}</span>}
                         </span>
                       </span>
+                      {currentChat && <span className="shrink-0 text-[11px] text-muted">Current chat</span>}
                       {result.timestamp ? (
                         <time dateTime={result.timestamp} className="shrink-0 text-[11px] text-muted">
                           {formatAssistantUpdateTime(result.timestamp)}
@@ -494,15 +594,23 @@ export function AssistantCommandCenter({
                   )}
                   <ChevronRightIcon className="h-3.5 w-3.5 shrink-0 text-muted" />
                 </button>
-              </Fragment>
-            ))}
+              )
+            })}
           </div>
-          {loading && <CommandRowsSkeleton label="Finding your work and conversations" />}
-          {!loading && !visible.length && (
+          {loading && (
+            <CommandRowsSkeleton
+              label={browsingHistory ? 'Loading Assistant conversations' : 'Finding your work and conversations'}
+            />
+          )}
+          {!loading && !partialError && !visible.length && (
             <p className="px-3 py-3 text-sm text-muted">
-              {squadScope
-                ? 'No matches. Press Enter to start a conversation in this squad.'
-                : 'No matches. Ask Assistant to start something.'}
+              {browsingHistory
+                ? trimmedQuery
+                  ? 'No matching Assistant conversations.'
+                  : 'No saved Assistant conversations yet.'
+                : squadScope
+                  ? 'No matches. Press Enter to start a conversation in this squad.'
+                  : 'No matches. Ask Assistant to start something.'}
             </p>
           )}
           {partialError && (
@@ -511,13 +619,34 @@ export function AssistantCommandCenter({
               <button
                 className="text-accent-light"
                 onClick={() => {
-                  for (const q of [squads, openStreams, recentDone, consultants, actions])
-                    if (q.isError) void q.refetch()
+                  for (const q of resultQueries) if (q.isError) void q.refetch()
                 }}
               >
                 Retry
               </button>
             </p>
+          )}
+          {browsingHistory && (historyOffset > 0 || saved.data?.hasMore) && (
+            <div className="flex gap-2 px-3 py-2 text-xs text-muted">
+              {historyOffset > 0 && (
+                <button
+                  type="button"
+                  className="ficus-button ficus-button-ghost"
+                  onClick={() => changeHistoryPage(Math.max(0, historyOffset - 30))}
+                >
+                  Previous chats
+                </button>
+              )}
+              {saved.data?.hasMore && (
+                <button
+                  type="button"
+                  className="ficus-button ficus-button-ghost"
+                  onClick={() => changeHistoryPage(historyOffset + 30)}
+                >
+                  More chats
+                </button>
+              )}
+            </div>
           )}
           {results.length > visible.length && (
             <p className="px-3 py-2 text-xs text-muted">Showing 40 matches. Keep typing to narrow your search.</p>
@@ -588,24 +717,20 @@ export function AssistantCommandCenter({
       {destination?.kind !== 'chat' && (
         <footer className="mt-auto shrink-0 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-th-border px-4 py-2 text-[11px] text-muted">
           <span>
-            {destination && (!squadScope || !query.trim())
-              ? 'Enter to open'
-              : visible[index]
+            {browsingHistory
+              ? visible[index]
                 ? 'Enter to open'
-                : squadScope
-                  ? 'Enter to start'
-                  : 'Enter to ask'}
+                : 'Search saved conversations'
+              : destination && (!squadScope || !query.trim())
+                ? 'Enter to open'
+                : visible[index]
+                  ? 'Enter to open'
+                  : squadScope
+                    ? 'Enter to start'
+                    : 'Enter to ask'}
             {selectedPage && visible[index]?.destination && ' · Shift/⌘+Enter for its page'}
             {' · ↑ ↓ select · Esc back'}
           </span>
-          {!squadScope && (
-            <button
-              onClick={onBrowseAssistant}
-              className="ficus-button ficus-button-ghost -mr-2 ml-auto rounded px-2 py-1 text-xs text-muted"
-            >
-              Assistant conversations →
-            </button>
-          )}
         </footer>
       )}
     </div>

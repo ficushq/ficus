@@ -56,11 +56,6 @@ const NAVIGATING_BUTTONS: Array<{ path: string; contains: string; why: string }>
     why: 'Assistant: goes back to the Assistant view in the panel’s navigation stack.',
   },
   {
-    path: 'components/UnifiedAssistant.tsx',
-    contains: 'ficus-button-link text-xs',
-    why: 'Continue current chat: pushes the current Assistant chat onto the panel’s navigation stack.',
-  },
-  {
     path: 'components/WorkStreamDependencies.tsx',
     contains: 'col-span-2 grid',
     why: 'A dependency title that opens that work stream.',

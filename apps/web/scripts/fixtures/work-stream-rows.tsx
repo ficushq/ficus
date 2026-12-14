@@ -197,7 +197,6 @@ function Surface() {
           onAsk={() => {}}
           canAsk
           onNavigate={() => {}}
-          onBrowseAssistant={() => {}}
         />
       </div>
     )

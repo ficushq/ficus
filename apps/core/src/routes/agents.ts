@@ -1,3 +1,4 @@
+import { recordAssistantMessageActivity } from '../services/assistant-conversation-title'
 import { readSandboxHostCapacity } from '../services/machines/host-admission'
 import { speaksAsPerson } from '../services/assistant-mail-mark'
 import { ReviewConsultationError, resolveReviewConsultation } from '../services/workflows/review-consultation'
@@ -850,6 +851,8 @@ export const agentsRouter = new Hono()
                 }
               : undefined,
         })
+        if (result.success && agent.agentTypeId === 'assistant' && sender)
+          await recordAssistantMessageActivity(agent.id, sender.userId, body.content)
         // The user picked a squad before sending: a correction of the preview, when saving them is on.
         if (assistantRouting?.correction && identity)
           void captureRoutingCorrection({

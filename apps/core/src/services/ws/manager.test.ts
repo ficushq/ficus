@@ -487,7 +487,7 @@ describe('WebSocketManager', () => {
       // The foreign user cannot even subscribe to the owner's instance topic.
       await manager.subscribe(foreign, `inbox:${recipientId}`)
       expect(foreignWs.send.mock.calls.map(([frame]: [string]) => JSON.parse(frame).type)).toContain('error')
-      const data = { conversationId, recipientId }
+      const data = { conversationId, recipientId, titleChanged: true }
       await manager.broadcast('inbox', 'assistant.activityChanged', data)
       await manager.broadcast(`inbox:${recipientId}`, 'assistant.activityChanged', data)
       await manager.broadcast('inbox', 'inbox.messageReceived', {
@@ -503,6 +503,10 @@ describe('WebSocketManager', () => {
           .map((frame) => `${frame.topic}:${frame.event}`)
       expect(events(ownerWs)).toEqual(['inbox:assistant.activityChanged', 'inbox:inbox.messageReceived'])
       expect(events(ownerInstanceWs)).toEqual([`inbox:${recipientId}:assistant.activityChanged`])
+      const ownerActivity = ownerWs.send.mock.calls
+        .map(([frame]: [string]) => JSON.parse(frame))
+        .find((frame) => frame.event === 'assistant.activityChanged')
+      expect(ownerActivity?.data).toEqual(data)
       expect(events(foreignWs)).toEqual([])
       // Full squad access does not widen a private conversation's activity.
       expect(events(adminWs)).toEqual([])

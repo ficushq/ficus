@@ -9,6 +9,7 @@ import { PermissionsProvider } from '../hooks/usePermissions'
 import { AssistantCommandCenter } from './AssistantCommandCenter'
 import type { AssistantConversationDestination, CommandDestination } from '../lib/commandCenterSearch'
 import { assistantQueryKeys } from '../queryKeys'
+import { questionAction } from '@ficus/shared/test-fixtures/pending-actions'
 
 // Reads the command center makes beyond its seeded data (agent lookups, assistant activity
 // refreshes and voice status) stay unavailable.
@@ -16,6 +17,7 @@ const api = {
   '/api/agents/:id': apiUnavailable,
   '/api/agents': apiUnavailable,
   '/api/assistant/activity': apiUnavailable,
+  '/api/assistant': () => ({ conversations: [], hasMore: false }),
   '/api/voice/status': apiUnavailable,
 }
 
@@ -55,7 +57,7 @@ async function fixture(
   pendingWork?: Promise<any>,
   initialStack: CommandDestination[] = [],
   delayedQuery = false,
-  options: { activity?: boolean | 'quiet' } = {}
+  options: { activity?: boolean | 'quiet'; needsYou?: boolean } = {}
 ) {
   // Every work stream list the command center reads, and the finished work and search hits it answers with.
   const workStreamReads: URL[] = []
@@ -127,7 +129,7 @@ async function fixture(
       ],
     ],
     [queries.agents.list({ agentTypeId: 'consultant' }).queryKey, []],
-    [queries.actions.pending().queryKey, []],
+    [queries.actions.pending().queryKey, options.needsYou ? [questionAction('needs-you')] : []],
     [integrationQueries.catalog().queryKey, { integrations: [] }],
   ] as const)
     client.setQueryData(key, value)
@@ -171,7 +173,6 @@ async function fixture(
         onAsk={ask}
         canAsk
         onNavigate={navigated}
-        onBrowseAssistant={() => {}}
         dependencies={{ ChatComponent: chats as any }}
       />
     )
@@ -253,7 +254,7 @@ test('work opens inline, assigned chats stay mounted, and Back restores the quer
     expect(f.container.querySelector('[data-command-preview]')?.textContent).toContain('Fix OAuth implementation')
     const footer = f.container.querySelector('footer')!
     expect(footer.textContent).toContain('Enter to open · Shift/⌘+Enter for its page · ↑ ↓ select · Esc back')
-    expect(footer.textContent).toContain('Assistant conversations')
+    expect(footer.textContent).not.toContain('Assistant conversations')
     expect(footer.parentElement).toBe(f.container.querySelector('[data-command-preview]')!.parentElement)
     expect(footer.closest('[style*="display: none"]')).toBeNull()
     await f.click('[data-command-preview] button')
@@ -786,40 +787,40 @@ test('typing stays synchronous while URL updates are pending and external query 
   }
 })
 
-test('Assistant chats with new updates lead the landing list as chats, take arrow keys and Enter, and disappear while searching', async () => {
-  const f = await fixture(undefined, [], false, { activity: true })
+test('Assistant history leads the root, then Needs you and unread chats; arrows and Enter open the unread chat', async () => {
+  const f = await fixture(undefined, [], false, { activity: true, needsYou: true })
   try {
     const rows = () => [...f.container.querySelectorAll<HTMLButtonElement>('[role="option"]')]
-    // A chat like any other (no separate Updates group), saying how many updates are new.
-    expect(f.container.querySelector('[role="presentation"]')).toBeNull()
-    expect(rows()[0].textContent).toContain('Hosting comparison')
-    expect(rows()[0].textContent).toMatch(/\d+ new updates?/)
-    expect(rows()[0].textContent).toContain('Which region should the deployment use?')
-    expect(rows()[0].textContent).toContain('1 task needs your input')
-    expect(rows()[0].querySelector('[aria-label="Unread updates"]')).not.toBeNull()
-    expect(rows()[0].getAttribute('aria-selected')).toBe('true')
+    expect(
+      rows()
+        .map((row) => row.textContent?.trim())
+        .slice(0, 3)
+    ).toEqual([
+      expect.stringContaining('Assistant conversations'),
+      expect.stringContaining('Retry on 409 as well?'),
+      expect.stringContaining('Hosting comparison'),
+    ])
+    const update = rows()[2]!
+    expect(update.textContent).toContain('2 new updates')
+    expect(update.textContent).toContain('Which region should the deployment use?')
+    expect(update.textContent).toContain('1 task needs your input')
+    expect(update.querySelector('[aria-label="2 unread updates"]')).not.toBeNull()
+    expect(rows()[0]?.getAttribute('aria-selected')).toBe('true')
     const input = f.container.querySelector<HTMLInputElement>('input[role="combobox"]')!
-    // Arrow keys move through update rows and ordinary results alike; Up returns to the update row.
-    await f.dom.act(async () => {
-      input.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
-    })
-    expect(rows()[1].getAttribute('aria-selected')).toBe('true')
-    expect(rows()[1].textContent).not.toContain('Hosting comparison')
-    await f.dom.act(async () => {
-      input.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))
-    })
-    expect(rows()[0].getAttribute('aria-selected')).toBe('true')
-    // Enter opens the existing saved conversation through the Assistant stack; no chat is created.
-    await f.dom.act(async () => {
+    for (const key of ['ArrowDown', 'ArrowDown'])
+      await f.dom.act(async () =>
+        input.dispatchEvent(new f.dom.window.KeyboardEvent('keydown', { key, bubbles: true }))
+      )
+    expect(update.getAttribute('aria-selected')).toBe('true')
+    await f.dom.act(async () =>
       input.form!.dispatchEvent(new f.dom.window.Event('submit', { bubbles: true, cancelable: true }))
-    })
-    expect(f.opened).toEqual([{ kind: 'assistant', id: activityConversationId, label: 'Assistant' }])
+    )
+    expect(f.opened).toEqual([{ kind: 'assistant', id: activityConversationId, label: 'Hosting comparison' }])
     expect(f.chats).not.toHaveBeenCalled()
-    // Searching hides them; clearing the query restores them with the same selection model.
     await f.type(input, 'Fix')
     expect(f.container.textContent).not.toContain('Hosting comparison')
     await f.type(input, '')
-    expect(rows()[0].textContent).toContain('Hosting comparison')
+    expect(rows()[2]!.textContent).toContain('Hosting comparison')
   } finally {
     await f.cleanup()
   }

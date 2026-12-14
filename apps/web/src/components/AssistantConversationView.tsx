@@ -124,11 +124,7 @@ function DurableConversation(props: AssistantConversationViewProps) {
       ensure.current = (async () => {
         await propsRef.current.pageEditor?.prepare()
         if (!propsRef.current.existing)
-          await api.create(
-            props.id,
-            propsRef.current.initialMessage?.text.slice(0, 120),
-            propsRef.current.pageEditor ? 'page-editor' : 'assistant'
-          )
+          await api.create(props.id, undefined, propsRef.current.pageEditor ? 'page-editor' : 'assistant')
         const history = await api.history(props.id)
         const binding = await api.ensureAgent(props.id)
         return { history, agentId: binding.agentId }
