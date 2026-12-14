@@ -43,6 +43,7 @@ SOURCE_FILES=(
   packages/coding-agent/src/core/session-manager.ts
   packages/coding-agent/src/core/extensions/loader.ts
   packages/coding-agent/src/core/index.ts
+  packages/coding-agent/src/core/model-runtime.ts
   packages/coding-agent/src/core/sdk.ts
   packages/coding-agent/src/core/tools/bash.ts
   packages/coding-agent/src/core/tools/output-accumulator.ts
@@ -65,6 +66,10 @@ OUTPUT_FILES=(
   dist/core/index.d.ts.map
   dist/core/index.js
   dist/core/index.js.map
+  dist/core/model-runtime.d.ts
+  dist/core/model-runtime.d.ts.map
+  dist/core/model-runtime.js
+  dist/core/model-runtime.js.map
   dist/core/sdk.d.ts
   dist/core/sdk.d.ts.map
   dist/core/sdk.js
