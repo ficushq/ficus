@@ -14,6 +14,7 @@ const expectedSources = [
   'packages/coding-agent/src/core/session-manager.ts',
   'packages/coding-agent/src/core/extensions/loader.ts',
   'packages/coding-agent/src/core/index.ts',
+  'packages/coding-agent/src/core/model-runtime.ts',
   'packages/coding-agent/src/core/sdk.ts',
   'packages/coding-agent/src/core/tools/bash.ts',
   'packages/coding-agent/src/core/tools/output-accumulator.ts',
@@ -36,6 +37,10 @@ const expectedBuildOutputs = [
   'dist/core/index.d.ts.map',
   'dist/core/index.js',
   'dist/core/index.js.map',
+  'dist/core/model-runtime.d.ts',
+  'dist/core/model-runtime.d.ts.map',
+  'dist/core/model-runtime.js',
+  'dist/core/model-runtime.js.map',
   'dist/core/sdk.d.ts',
   'dist/core/sdk.d.ts.map',
   'dist/core/sdk.js',
@@ -59,7 +64,11 @@ const expectedBuildOutputs = [
 ]
 // The overlays leave these build outputs byte-identical to the published package,
 // so they stay in the regeneration allowlist but never appear in the patch.
-const unchangedBuildOutputs = new Set(['dist/core/sdk.d.ts', 'dist/core/extensions/loader.d.ts.map'])
+const unchangedBuildOutputs = new Set([
+  'dist/core/sdk.d.ts',
+  'dist/core/extensions/loader.d.ts.map',
+  'dist/core/model-runtime.d.ts',
+])
 const expectedPatchOutputs = expectedBuildOutputs.filter((file) => !unchangedBuildOutputs.has(file))
 
 function verifyPatchHeaders(patch: string, expectedPaths: readonly string[]): void {
@@ -144,6 +153,8 @@ describe('Pi patch no-drift CI gate', () => {
       'dist/api/anthropic-messages.js',
       'dist/api/openai-codex-responses.js',
       'dist/env-api-keys.js',
+      'dist/models.generated.d.ts',
+      'dist/models.generated.js',
       'dist/providers/anthropic.js',
       'dist/utils/retry.d.ts',
       'dist/utils/retry.js',

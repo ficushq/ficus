@@ -110,6 +110,13 @@ describe('model-spec', () => {
     it('rejects unknown provider', () => {
       expect(() => validateModelSpec('fake:claude-sonnet-4-6')).toThrow("Unknown provider 'fake'")
     })
+
+    it('does not enable the Google AI Ultra subscription catalog', () => {
+      const spec = 'google-ai-ultra:gemini-4-carbon'
+      expect(() => validateModelSpec(spec)).toThrow("Unknown provider 'google-ai-ultra'")
+      expect(isKnownModelSpec(spec)).toBe(false)
+      expect(isKnownModelSpec('google:gemini-4-carbon')).toBe(true)
+    })
   })
 
   describe('supportsImageInput', () => {

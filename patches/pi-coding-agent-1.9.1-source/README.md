@@ -1,4 +1,18 @@
-# Ficus's Pi 1.8.0 patch sources
+# Ficus's Pi 1.9.1 patch sources
+
+Upstream release: `earendil-works/pi` at `85d8aa1104042064da11f68c1f77cbd931dbb769` (`v1.9.1`).
+
+All ten prior source overlays were three-way merged, and their signed lines match the 1.8.0 deltas. The agent-core artifact is byte-identical. All six prior pi-ai file deltas also match when reapplied to the checksum-verified 1.9.1 tarball. No previous patch behavior was dropped. Core still uses only configured extension entrypoints and its existing tool restrictions.
+
+Pi 1.9.1 adds Google AI Ultra to the static catalog and registers it in the coding-agent SDK with Pi's OAuth client. Ficus has not adopted that provider. The `model-runtime.ts` overlay omits the SDK registration, and the separate pi-ai patch omits the provider from the static catalog values and declarations. Normal Google and all previously supported providers keep their existing setup. The port does not change Radius registration, credentials, or login handling, and keeps Ficus's Anthropic OAuth exclusion.
+
+The bundled catalog no longer lists Gemini 4 Argon for [GitHub Copilot](https://blog.github.com/changelog/2026-11-13-upcoming-deprecation-of-selected-github-copilot-models-in-december/) or [Radius](https://radius.earendil.com/docs/model-catalog). Both list Gemini 4 Carbon at the same post-promotion rates. The offline checks verify Carbon for those providers, Argon where it is still listed, and an unknown list price rather than a substituted price for a missing model. No prices are overridden.
+
+The coordinated upgrade command stopped at the upstream TUI build. `bun pm migrate` put the P4 app's `marked@18.3.0` at the root, even though upstream's npm lock hoists `18.0.11` there for the coding agent and TUI. Their `marked-cjk-friendly` peer then resolved against the newer, incompatible type. The build-only Bun lock restores the upstream placement: one shared `18.0.11` for the coding agent and TUI, P4's `18.3.0` under `p4/marked`, and the P2 app's `18.0.14` unchanged. Package versions and integrity hashes are unchanged from the migration. This does not affect the Ficus workspace lock. The corrected layout reproduces the published outputs and both independent patch builds.
+
+## Previous port evidence
+
+### Pi 1.8.0
 
 Upstream release: `earendil-works/pi` at `867444aa64f64a5dd69efe74a620530fa5fd37ea` (`v1.8.0`).
 
