@@ -36,7 +36,6 @@ test('ordinary migration imports legacy obligations atomically and does not need
     const connection = await client.reserve()
     try {
       expect(contracts.size).toBe(1)
-      expect(migrations.at(-1)).toBe(candidate)
       await applyMigrations(connection, previous)
       const watchdogMode = async () =>
         workStreamWatchdogMode((await connection.unsafe<WorkStreamWatchdogSchema[]>(WORK_STREAM_WATCHDOG_SHAPE_SQL))[0])
@@ -179,9 +178,11 @@ test('ordinary migration imports legacy obligations atomically and does not need
       expect([...(await connection`SELECT id, pending FROM messages WHERE activity_execution_id = ${batch}`)]).toEqual([
         { id: batchMessage, pending: true },
       ])
-      await applyMigrations(connection, candidate)
-      await applyMigrations(connection, candidate)
+      // An existing instance runs the marked assignment import and any later migrations together.
+      await applyMigrations(connection, migrations)
+      await applyMigrations(connection, migrations)
       expect(await watchdogMode()).toBe('workflow-targets')
+      expect(await connection`SELECT id FROM drizzle.__drizzle_migrations`).toHaveLength(migrations.length)
       expect(
         (await connection`SELECT flow_context FROM executions WHERE id = ${flowExecution}`)[0]?.flow_context
       ).toEqual({ ...oldScope, scopedAutomaticWake: true })

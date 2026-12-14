@@ -36,6 +36,9 @@ import {
   createTestAgentToken,
 } from '../test-utils'
 import { assistantRouter } from './assistant'
+import { agentsRouter } from './agents'
+import { searchRouter } from './search'
+import { createAssistantTools } from '../tools/assistant'
 import { flowWaitReference } from '../services/workflows/wait-policy'
 import { reviewGateRun } from '../test-utils/review-gate'
 import { sendAssistantTaskRequest, changeAssistantTask } from '../services/assistant-task-requests'
@@ -51,6 +54,8 @@ const conversationIds: string[] = [],
 const app = new Hono()
   .use('*', identityMiddleware)
   .route('/api/assistant', assistantRouter)
+  .route('/api/agents', agentsRouter)
+  .route('/api/search', searchRouter)
   .route('/api/assistant-tasks', assistantTasksRouter)
   .route('/api/actions', actionsRouter)
   .route('/api/inbox', inboxRouter)
@@ -102,6 +107,170 @@ test('saved histories belong to their user; guessed IDs cannot read, append, or 
   const token = await createTestAgentToken({ agentId: manager.id, squadId: null })
   expect((await request(`/${id}`, undefined, token.token)).status).toBe(200)
 })
+test('native steer retries do not change history order, but new sends do', async () => {
+  const { id, owner, other, request } = await fixture()
+  const { agentId } = (await (await request(`/${id}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(agentId)
+  const newerId = randomUUID()
+  conversationIds.push(newerId)
+  expect((await request('/', { id: newerId, title: 'My release notes' })).status).toBe(200)
+  const { agentId: newerAgent } = (await (await request(`/${newerId}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(newerAgent)
+  const send = (content: string, clientId: string, token = owner.token, target = agentId) =>
+    app.request(`/api/agents/${target}/message`, {
+      method: 'POST',
+      headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, clientId, deliveryMode: 'steer', wake: true }),
+    })
+  const fallback = 'Can we compare hosting costs?'
+  const clientId = randomUUID()
+  expect((await send('Not my conversation', clientId, other.token)).status).toBe(403)
+  const activityEvents: unknown[] = []
+  const off = eventEmitter.on('assistant.activityChanged', (data) => {
+    activityEvents.push(data)
+  })
+  try {
+    const sent = await send(fallback, clientId)
+    expect(sent.status).toBe(200)
+    // Give the accepted message in this chat an older timestamp without relying on wall-clock sleeps.
+    const olderTime = new Date('2026-01-01T00:00:00.000Z')
+    await db.update(assistantConversations).set({ updatedAt: olderTime }).where(eq(assistantConversations.id, id))
+    expect((await send('Review the release notes', randomUUID(), owner.token, newerAgent)).status).toBe(200)
+    const recentIds = async () =>
+      ((await (await request('/')).json()).conversations as { id: string }[]).map((chat) => chat.id)
+    expect(await recentIds()).toEqual([newerId, id])
+    const retry = await send(fallback, clientId)
+    expect(retry.status).toBe(200)
+    expect(await retry.json()).toEqual(await sent.json())
+    expect((await (await request(`/${id}`)).json()).conversation.updatedAt).toBe(olderTime.toISOString())
+    expect(await recentIds()).toEqual([newerId, id])
+    expect((await send('Compare two more options', randomUUID())).status).toBe(200)
+    expect(await recentIds()).toEqual([id, newerId])
+    expect((await (await request(`/${id}`)).json()).conversation.title).toBe(fallback)
+    expect((await (await request(`/${id}/activity`)).json()).conversation.title).toBe(fallback)
+    expect((await (await request('/?q=hosting%20costs')).json()).conversations).toMatchObject([{ id, title: fallback }])
+    expect(activityEvents).toEqual([
+      { conversationId: id, recipientId: assistantInboxRecipientId(id), titleChanged: true },
+    ])
+  } finally {
+    off()
+  }
+})
+
+test('native first send preserves a legacy literal default title of unknown provenance', async () => {
+  const { id, owner, request } = await fixture()
+  // Before provenance was stored, create could persist this exact user-chosen title.
+  await db
+    .update(assistantConversations)
+    .set({ title: 'New conversation', titleSource: null })
+    .where(eq(assistantConversations.id, id))
+  const { agentId } = (await (await request(`/${id}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(agentId)
+  const activityEvents: unknown[] = []
+  const off = eventEmitter.on('assistant.activityChanged', (data) => {
+    activityEvents.push(data)
+  })
+  try {
+    const sent = await app.request(`/api/agents/${agentId}/message`, {
+      method: 'POST',
+      headers: { ...authHeaders(owner.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: 'Compare hosting costs',
+        clientId: randomUUID(),
+        deliveryMode: 'steer',
+        wake: true,
+      }),
+    })
+    expect(sent.status).toBe(200)
+    expect((await (await request(`/${id}`)).json()).conversation.title).toBe('New conversation')
+    expect((await (await request(`/${id}/activity`)).json()).conversation.title).toBe('New conversation')
+    expect(activityEvents).toEqual([])
+  } finally {
+    off()
+  }
+})
+
+test('a bound Assistant sets one recognizable topic; history, search and activity read the same title', async () => {
+  const { id, owner, other, request } = await fixture()
+  const create = async (title?: string) => {
+    const id = randomUUID()
+    conversationIds.push(id)
+    expect((await request('/', { id, title })).status).toBe(200)
+    return id
+  }
+  const custom = await create('New conversation') // Even the literal default can be an explicit user title.
+  const sibling = await create()
+  const legacy = randomUUID()
+  conversationIds.push(legacy)
+  await db.insert(assistantConversations).values({ id: legacy, ownerUserId: owner.id, title: 'Old first message' })
+  const foreign = randomUUID()
+  conversationIds.push(foreign)
+  expect((await request('/', { id: foreign }, other.token)).status).toBe(200)
+  const bind = async (id: string) => {
+    const response = await request(`/${id}/agent`, {})
+    expect(response.status).toBe(200)
+    const { agentId } = (await response.json()) as { agentId: string }
+    agentIds.push(agentId)
+    return agentId
+  }
+  const [agentId, customAgentId, legacyAgentId] = [await bind(id), await bind(custom), await bind(legacy)]
+  const setTitle = (agent: string, conversationId: string, args: object) => {
+    const tool = createAssistantTools(agent, randomUUID(), conversationId).find(
+      (tool) => tool.name === 'set_conversation_title'
+    )
+    expect(tool?.parameters).toMatchObject({ properties: { title: { type: 'string' } }, additionalProperties: false })
+    return tool!.execute('title', args as never, undefined, undefined, {} as never)
+  }
+  const titleOf = async (id: string) => (await (await request(`/${id}`)).json()).conversation.title
+  for (const target of [id, custom])
+    expect(
+      (await request(`/${target}/entries`, { entries: [entry('first', 'Can we compare hosting costs?')] })).status
+    ).toBe(200)
+  expect(await titleOf(id)).toBe('Can we compare hosting costs?')
+  expect(await titleOf(custom)).toBe('New conversation')
+  expect((await setTitle(agentId, sibling, { title: 'Wrong conversation' })).isError).toBe(true)
+  expect((await setTitle(agentId, foreign, { title: 'Another owner' })).isError).toBe(true)
+  expect((await setTitle(agentId, id, { title: '   ' })).isError).toBe(true)
+  expect((await setTitle(agentId, id, { title: 'Oversized'.repeat(30) })).isError).toBe(true)
+  const activityEvents: unknown[] = []
+  const off = eventEmitter.on('assistant.activityChanged', (data) => {
+    activityEvents.push(data)
+  })
+  try {
+    const title = 'Hosting cost comparison'
+    expect((await setTitle(agentId, id, { title: ' Hosting cost\n comparison ' })).details).toEqual({
+      title,
+      changed: true,
+    })
+    expect((await setTitle(agentId, id, { title: 'Task complete' })).details).toEqual({ title, changed: false })
+    expect((await setTitle(customAgentId, custom, { title: 'Ignore explicit title' })).details).toEqual({
+      title: 'New conversation',
+      changed: false,
+    })
+    expect((await setTitle(legacyAgentId, legacy, { title: 'Retitled history' })).details).toEqual({
+      title: 'Old first message',
+      changed: false,
+    })
+    const search = async (token: string) =>
+      (await (await app.request('/api/search?q=cost%20comparison', { headers: authHeaders(token) })).json()).results
+    expect(await search(owner.token)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id, kind: 'assistant_conversation', label: title })])
+    )
+    expect(await search(other.token)).toEqual([])
+    expect((await request(`/${id}/entries`, { entries: [entry('next', 'Run another comparison')] })).status).toBe(200)
+    expect(await titleOf(id)).toBe(title)
+    expect(await titleOf(sibling)).toBe('New conversation')
+    expect((await (await request(`/${id}/activity`)).json()).conversation.title).toBe(title)
+    expect((await (await request('/?q=cost%20comparison')).json()).conversations).toMatchObject([{ id, title }])
+    expect((await (await request('/?q=cost%20comparison', undefined, other.token)).json()).conversations).toEqual([])
+    expect(activityEvents).toEqual([
+      { conversationId: id, recipientId: assistantInboxRecipientId(id), titleChanged: true },
+    ])
+  } finally {
+    off()
+  }
+})
+
 test('late transcription and tool completion retain their order; retries cannot rewrite final entries', async () => {
   const { id, request } = await fixture()
   const tool = {

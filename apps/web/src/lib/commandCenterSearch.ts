@@ -8,10 +8,13 @@ import {
   type WorkStream,
 } from '@ficus/shared'
 import { assistantSearch } from './assistantSearch'
-import { getAgentName, getConversationTitle, type AgentTypeName } from './agentDisplay'
+import { agentTypeDisplayName, getAgentName, getConversationTitle, type AgentTypeName } from './agentDisplay'
 import { matchesSetting, settingMatchRank } from '../components/settings/settingsSearch'
 
+export const ASSISTANT_HISTORY = { kind: 'recent', id: 'recent', label: 'Assistant conversations' } as const
+
 export type CommandDestination =
+  | typeof ASSISTANT_HISTORY
   | { kind: 'squad'; id: string; label: string }
   | { kind: 'work'; id: string; label: string; squadId: string }
   | { kind: 'action'; id: string; label: string }
@@ -25,7 +28,7 @@ export type CommandDestination =
       readOnly?: boolean
     }
 
-/** A saved Assistant conversation reached from an activity row; opened through the Assistant stack. */
+/** A saved Assistant conversation, opened through the Assistant stack. */
 export type AssistantConversationDestination = { kind: 'assistant'; id: string; label: string }
 
 export interface CommandResult {
@@ -43,8 +46,8 @@ export interface CommandResult {
   olderWork?: boolean
   /** A work row's bare title when no loaded stream backs it, so the title ranks like `work.title`. */
   workTitle?: string
-  /** Update rows only: unread marker, task summary, and the latest update time. */
-  unread?: boolean
+  /** Saved chats can carry an unread marker, task summary and activity time. */
+  unread?: number
   summary?: string
   timestamp?: string
 }
@@ -78,6 +81,7 @@ export function commandCenterSearch(
     streams: readonly WorkStream[]
     /** Server search hits for the query; those not already in `streams` become plain work rows. */
     olderWork?: readonly EntitySearchResult[]
+    assistantChats?: readonly CommandResult[]
     consultants: readonly Agent[]
     actions: readonly PendingAction[]
     allowedSettings: ReadonlySet<string>
@@ -134,11 +138,10 @@ export function commandCenterSearch(
         id: `chat:${a.id}`,
         kind: 'Conversation' as const,
         status: a.status,
-        agentTypeId: a.agentTypeId,
         label: getConversationTitle(a, data.typeNames),
         // The agent's name stays searchable even though the title leads with its type or topic.
         keywords: getAgentName(a),
-        detail: `${squadName(a.squadId)} · ${new Date(a.lastHumanMessageAt ?? a.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`,
+        detail: `${agentTypeDisplayName(a.agentTypeId, data.typeNames)} · ${squadName(a.squadId)} · ${new Date(a.lastHumanMessageAt ?? a.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`,
         destination: {
           kind: 'chat' as const,
           id: a.id,
@@ -162,6 +165,7 @@ export function commandCenterSearch(
         keywords: w.derivedState ?? w.status,
         destination: { kind: 'work' as const, id: w.id, squadId: w.squadId, label: workStreamTitle(w) },
       })),
+    ...(!data.squadId && query.trim() ? (data.assistantChats ?? []) : []),
     ...(query.trim() ? olderWorkRows(data.olderWork ?? [], data.streams, scoped) : []),
     ...(!data.squadId ? assistantSearch(query, [], [], data.allowedSettings) : []),
   ]

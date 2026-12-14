@@ -5482,6 +5482,8 @@ export const assistantConversations = pgTable(
       .notNull()
       .default('assistant'),
     title: text('title').notNull().default('New conversation'),
+    // NULL preserves legacy titles without guessing how they were chosen.
+    titleSource: text('title_source').$type<'untitled' | 'first-message' | 'assistant' | 'user'>(),
     editor: jsonb('editor').$type<import('@ficus/shared').AssistantEditorState>(),
     /**
      * The review this conversation is about: a flow's human approval wait and its work stream. Both

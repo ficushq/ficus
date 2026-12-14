@@ -45,6 +45,7 @@ async function setup({ floating = false }: { floating?: boolean } = {}) {
     api: {
       '/api/assistant': apiUnavailable,
       '/api/assistant/activity': apiUnavailable,
+      '/api/assistant/:id/activity': apiUnavailable,
       '/api/updates/settings': apiUnavailable,
     },
   })

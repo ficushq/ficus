@@ -1,3 +1,4 @@
+import { canSetAssistantTopic } from '../../services/assistant-conversation-title'
 import { db, messages } from '../../db'
 import { eq } from 'drizzle-orm'
 import { createAssistantTools } from '../../tools/assistant'
@@ -285,15 +286,16 @@ export class SystemManagerRunner extends AgentRunner {
     const reviewSection = pageEditor
       ? null
       : await assistantReviewPromptSection(stored, (squadId) => hasPermission(owner, 'workstreams:read', squadId))
+    const titleInstruction = canSetAssistantTopic(stored)
+      ? 'Once you understand the main topic, call set_conversation_title with a short, recognizable title. It describes the whole conversation, not a task, update, or result. Do not include secrets.'
+      : 'Keep the saved conversation title unchanged as tasks and statuses change.'
     this.routesAssistantMessages = !pageEditor
     return this.createPiSession(scope, async () =>
       AgentSession.create(
         await this.buildBaseSessionOptions({
           systemPrompt: pageEditor
             ? assistantEditorInstructionsByKind[pageEditorKind]
-            : reviewSection
-              ? `${configured.systemPrompt}\n\n${reviewSection}`
-              : configured.systemPrompt,
+            : [configured.systemPrompt, titleInstruction, reviewSection].filter(Boolean).join('\n\n'),
           model: await this.agent.getEffectiveModelSpec(configured.model),
           skillPaths: [],
           extensionPaths: [],

@@ -344,7 +344,7 @@ export type EventMap = {
   // Durable Assistant task/update state changed for one saved conversation. Carries identifiers
   // only; the owner refetches activity. Routed through the inbox topic family as
   // `inbox:assistant:<conversationId>` and delivered to the conversation owner alone.
-  'assistant.activityChanged': { conversationId: string; recipientId: string }
+  'assistant.activityChanged': { conversationId: string; recipientId: string; titleChanged?: true }
 
   // Farm presence (see farm-presence.ts). Sent by the API process itself on the
   // `presence` topic, per recipient (each sees only the focus they may see);
