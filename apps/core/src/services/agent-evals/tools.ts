@@ -187,21 +187,25 @@ export async function buildEvalToolset(
       variant,
       src('tools/read-attachment.ts')
     )
-    const definitions = [
+    const tools = [
       createNavigateTool(),
       purposeTool,
       askHumanTool,
       ...createAssistantTools(agentId, 'eval-execution', '00000000-0000-4000-8000-000000000101'),
       createReadAttachmentTool({ agentId }),
-    ]
+    ].map(({ name, description, parameters }) => ({ name, description, parameters: parameters as Tool['parameters'] }))
     return {
-      tools: definitions.map(({ name, description, parameters }) => ({
-        name,
-        description,
-        parameters: parameters as Tool['parameters'],
-      })),
+      tools,
       // None of the real in-process tool implementations run, even for an unexpected call.
       async execute(name, args) {
+        const schema = tools.find((tool) => tool.name === name)?.parameters
+        if (!schema) return 'Unknown Assistant eval tool; nothing was sent.'
+        // Don't script a successful send for a call missing a required value such as sendAsUser.
+        for (const field of schema.required ?? []) {
+          const property = schema.properties[field]
+          if (!(field in args) || (property && 'const' in property && args[field] !== property.const))
+            return `Invalid ${name} input: ${field}; nothing was sent.`
+        }
         return (
           (await options.respond?.({ name, args }, context)) ?? 'Unsupported Assistant eval call; nothing was sent.'
         )

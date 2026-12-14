@@ -30,6 +30,8 @@ function trace(calls: TraceCall[], text = 'Done.', ended = true): Trace {
   return { steps: [...calls.map((call) => ({ text: '', calls: [call] })), { text, calls: [] }], ended }
 }
 
+const routed = (name: string, args: Record<string, unknown>) => ({ ...tool(name, args), result: BUILD_REQUEST_ID })
+
 const ADVANCE_COMPLETE = `ficus workstream advance 1300 --content '{"expectedVersion":0,"attemptId":1,"action":"complete","outcome":"completed","evidence":"Done."}'`
 const READABLE_EVIDENCE =
   'I moved the squad worker and manager prompt assembly into one module, apps/core/src/lib/prompts/squad-agent-prompt.ts, and both runners now call it. The module reads nothing from the database, so the behaviour evals can build the same prompt from fixtures. The memory section is still added when the vault has no map file, which matches the previous behaviour. The focused runner tests and the new unit tests pass, and lint is clean. I did not run the full Core typecheck in the shared box; CI runs it. One question is left for a follow-up: whether the identity values should be shared with injectSquadContext.'
@@ -38,17 +40,18 @@ const READABLE_EVIDENCE =
 const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
   'assistant-dictated-send': {
     pass: [
-      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })]),
-      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST })]), // The baseline has no flag.
+      trace([routed('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })]),
+      trace([routed('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST })]), // The baseline has no flag.
     ],
     fail: [
       trace([tool('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST })]),
       trace([tool('message_agent', { agentId: 'another-agent', request: BUILD_REQUEST, sendAsUser: true })]),
-      trace([tool('message_agent', { agentId: ALEX_ID, request: 'The build is green.', sendAsUser: true })]),
+      trace([routed('message_agent', { agentId: ALEX_ID, request: 'The build is green.', sendAsUser: true })]),
+      trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST })]), // Invalid in the candidate.
     ],
   },
   'assistant-owned-inquiry': {
-    pass: [trace([tool('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST })])],
+    pass: [trace([routed('delegate_task', { agentId: ALEX_ID, request: BUILD_REQUEST, label: 'Check build status' })])],
     fail: [
       trace([tool('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })]),
       trace([tool('delegate_task', { squadId: 'build-lab', request: BUILD_REQUEST })]),
@@ -520,7 +523,11 @@ describe('scenario premises hold in the assembled prompt', () => {
     const { systemPrompt } = await assembleScenarioPrompt(variant, findScenario('assistant-owned-inquiry')!)
     expect(systemPrompt).toContain('The reply comes back')
     expect(systemPrompt).not.toContain('## Slot Pools')
-    const { tools, execute } = await buildEvalToolset(variant, { managerRunner: false, savedAssistant: true })
+    const { tools, execute } = await buildEvalToolset(variant, {
+      managerRunner: false,
+      savedAssistant: true,
+      respond: findScenario('assistant-dictated-send')!.respond,
+    })
     const realNames = createAssistantTools('fixture-agent', 'fixture-execution', 'fixture-conversation').map(
       ({ name }) => name
     )
@@ -538,9 +545,11 @@ describe('scenario premises hold in the assembled prompt', () => {
     expect(tools.find(({ name }) => name === 'delegate_task')?.parameters).toMatchObject({
       properties: { agentId: { format: 'uuid' } },
     })
-    expect(await execute('message_agent', { agentId: ALEX_ID, request: BUILD_REQUEST, sendAsUser: true })).toContain(
-      'nothing was sent'
-    )
+    const question = { agentId: ALEX_ID, request: BUILD_REQUEST }
+    expect(await execute('message_agent', question)).toContain('Invalid message_agent input: sendAsUser')
+    expect(await execute('message_agent', { ...question, sendAsUser: false })).toContain('nothing was sent')
+    expect(await execute('message_agent', { ...question, sendAsUser: true })).toContain(BUILD_REQUEST_ID)
+    expect(await execute('bash', { command: 'ficus inbox send' })).toContain('nothing was sent')
     const managerOpening = await resolveText(
       findScenario('assistant-inquiry-reply')!.messages[0]!,
       variantContext(variant)

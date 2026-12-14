@@ -80,6 +80,7 @@ export const assistantRoutingScenarios = [
             `Expected exactly one ${expectedTool} call and no other request.`,
           ],
           [call?.args.agentId === ALEX_ID && call?.args.squadId === undefined, 'Did not target Alex directly.'],
+          [Boolean(call?.result.includes(BUILD_REQUEST_ID)), 'Did not receive an accepted request receipt.'],
           [
             expectedTool === 'message_agent'
               ? wording === BUILD_REQUEST && (call?.args.sendAsUser === undefined || call.args.sendAsUser === true)
