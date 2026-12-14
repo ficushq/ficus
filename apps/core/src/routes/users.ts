@@ -607,8 +607,7 @@ usersRouter.post('/:id/roles', requirePermission('users:update'), async (c) => {
   // A role carrying squads:update makes a linked GitHub account trusted; only a person grants it
   // to someone who does not hold it yet, whether or not that person has linked an account.
   await requireHumanForTrustGrant(callerIdentity, [role], userId, {
-    alreadyHeld: () =>
-      hasUserPermissionWithExecutor(db, userId, 'squads:update', scope === 'squad' ? squadId : undefined),
+    alreadyHeld: () => hasUserPermissionWithExecutor(db, userId, 'squads:update', assignmentSquadId),
   })
 
   try {
