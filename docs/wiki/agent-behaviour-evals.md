@@ -150,7 +150,8 @@ bun run agents:eval --prompt automerge-clean             # print the assembled p
 
 - `--old` and `--new` take a git ref, or `working` for the working tree. A ref is extracted into
   a temporary directory (`config/`, `apps/core/src`, `apps/cli/src` and the migration journal)
-  that uses the working tree's installed dependencies. Workspace packages such as `@ficus/shared`
+  that uses the working tree's installed dependencies. Extraction v7 also copies each ref's `bun.lock` for
+  its build-time release metadata. Workspace packages such as `@ficus/shared`
   therefore come from the working tree, except that `packages/shared/src/public-voice.ts` and
   `packages/shared/src/restart-context.ts` are extracted and imported directly from the ref.
   The voice module supplies resolution, validation, rendering and size limits; the default profile

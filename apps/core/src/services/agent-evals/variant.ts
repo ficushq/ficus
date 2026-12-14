@@ -39,6 +39,8 @@ const REQUIRED_VARIANT_MODULES: Record<string, string> = {
  */
 const VARIANT_PATHS = [
   'config',
+  // The Assistant tool import graph embeds a package release from the ref's lockfile.
+  'bun.lock',
   'packages/shared/src/public-voice.ts',
   RESTART_CONTEXT_PATH,
   'apps/core/src',
@@ -54,7 +56,7 @@ const VARIANT_PATHS = [
   'packages/sandbox-server/src',
 ]
 /** Bump when VARIANT_PATHS changes so cached extractions are refreshed. */
-const EXTRACTION_VERSION = 6
+const EXTRACTION_VERSION = 7
 
 export function workingTreeVariant(): PromptVariant {
   return { label: 'working tree', root: MONOREPO_ROOT }

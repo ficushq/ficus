@@ -111,3 +111,14 @@ test('unrelated missing modules retain the existing working-source fallback', as
   )
   expect(module.HARNESS_REVISION).toBe(HARNESS_REVISION)
 })
+
+test('saved Assistant extraction takes the lockfile from the ref and refreshes older caches', () => {
+  const repo = repository()
+  const lockfile = join(repo.root, 'bun.lock')
+  writeFileSync(lockfile, 'committed lockfile')
+  const ref = repo.commit()
+  writeFileSync(lockfile, 'working lockfile')
+  mkdirSync(join(tmpdir(), 'ficus-agent-evals', ref, '.extracted-v6'), { recursive: true })
+  const variant = gitRefVariant(ref, repo.root)
+  expect(readFileSync(join(variant.root, 'bun.lock'), 'utf8')).toBe('committed lockfile')
+})
