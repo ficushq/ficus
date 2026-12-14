@@ -503,10 +503,10 @@ describe('WebSocketManager', () => {
           .map((frame) => `${frame.topic}:${frame.event}`)
       expect(events(ownerWs)).toEqual(['inbox:assistant.activityChanged', 'inbox:inbox.messageReceived'])
       expect(events(ownerInstanceWs)).toEqual([`inbox:${recipientId}:assistant.activityChanged`])
-      const ownerActivity = ownerWs.send.mock.calls
-        .map(([frame]: [string]) => JSON.parse(frame))
-        .find((frame) => frame.event === 'assistant.activityChanged')
-      expect(ownerActivity?.data).toEqual(data)
+      const ownerFrames = ownerWs.send.mock.calls.map(([frame]: [string]) => JSON.parse(frame))
+      expect(ownerFrames).toContainEqual(
+        expect.objectContaining({ type: 'event', event: 'assistant.activityChanged', data })
+      )
       expect(events(foreignWs)).toEqual([])
       // Full squad access does not widen a private conversation's activity.
       expect(events(adminWs)).toEqual([])
