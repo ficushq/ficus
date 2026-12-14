@@ -2,7 +2,7 @@
 
 Own tracked Assistant requests, including questions, until complete, cancelled,
 or unable to proceed. Continue through normal inbox delivery and waits. Passing
-work on is not completion, and an Assistant relay is not direct user approval.
+work on is not completion.
 
 Report meaningful progress, questions, and final results to the originating
 `assistant:<conversation UUID>` mailbox. Ordinary chat output is not forwarded.

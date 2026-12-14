@@ -323,12 +323,16 @@ test('history pagination has no overlap and search treats wildcard characters li
 })
 test('ordinary inbox requests return durable receipts and serialize on one general helper', async () => {
   const { id, owner, request } = await fixture()
-  const body = { clientId: randomUUID(), request: 'Investigate the current work queue', pagePath: '/squads/tau' }
+  const body = { clientId: randomUUID(), request: 'Update my draft title to Release notes', pagePath: '/squads/tau' }
   const first = await request(`/${id}/messages`, body)
   expect(first.status).toBe(200)
   const receipt = await first.json()
   agentIds.push(receipt.agentId)
   expect(receipt.kind).toBe('background')
+  const prompt = formatInboxMessages([await InboxMessage.mustFind(receipt.id)])
+  expect(prompt).toContain(body.request)
+  expect(prompt).toContain(`ficus assistant-task status ${receipt.taskId} --request-id ${receipt.id}`)
+  expect(prompt).not.toContain('not direct user authorization')
   const second = await request(`/${id}/messages`, body)
   expect(second.status).toBe(200)
   expect((await second.json()).id).toBe(receipt.id)
