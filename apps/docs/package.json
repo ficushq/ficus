@@ -20,7 +20,7 @@
     "@astrojs/starlight": "0.43.2",
     "@astrojs/markdown-remark": "7.3.10",
     "astro": "7.4.14",
-    "js-yaml": "4.3.2"
+    "js-yaml": "5.6.0"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.12",
