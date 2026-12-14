@@ -538,13 +538,11 @@ describe('scenario premises hold in the assembled prompt', () => {
       ...realNames,
       'read_attachment',
     ])
-    expect(tools.find(({ name }) => name === 'message_agent')?.parameters).toMatchObject({
-      required: expect.arrayContaining(['sendAsUser']),
-      properties: { sendAsUser: { const: true } },
-    })
-    expect(tools.find(({ name }) => name === 'delegate_task')?.parameters).toMatchObject({
-      properties: { agentId: { format: 'uuid' } },
-    })
+    const direct = tools.find(({ name }) => name === 'message_agent')!.parameters
+    expect(direct.required).toContain('sendAsUser')
+    expect(direct.properties.sendAsUser?.const).toBe(true)
+    const tracked = tools.find(({ name }) => name === 'delegate_task')!.parameters
+    expect(tracked.properties.agentId?.format).toBe('uuid')
     const question = { agentId: ALEX_ID, request: BUILD_REQUEST }
     expect(await execute('message_agent', question)).toContain('Invalid message_agent input: sendAsUser')
     expect(await execute('message_agent', { ...question, sendAsUser: false })).toContain('nothing was sent')
