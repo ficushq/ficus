@@ -26,6 +26,7 @@ const repository = 'example-org/example-image'
 const sha = (value: string | Buffer) => `sha256:${createHash('sha256').update(value).digest('hex')}`
 const configMedia = 'application/vnd.oci.image.config.v1+json'
 const manifestMedia = 'application/vnd.oci.image.manifest.v1+json'
+const dockerManifestMedia = 'application/vnd.docker.distribution.manifest.v2+json'
 const layerMedia = 'application/vnd.oci.image.layer.v1.tar+gzip'
 const machineId = 'synthetic-machine'
 const warmBoxId = `squad_${squadId}`
@@ -37,6 +38,8 @@ type FixtureOptions = {
   runtime?: string
   migrating?: boolean
   permission?: boolean
+  manifestType?: string | null
+  contentType?: string | null
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -54,9 +57,11 @@ async function fixture(options: FixtureOptions = {}) {
       rootfs: { type: 'layers', diff_ids: [sha(diff)] },
     })
   )
+  const bodyType = options.manifestType === undefined ? manifestMedia : options.manifestType
+  const contentType = options.contentType === undefined ? manifestMedia : options.contentType
   const manifest = JSON.stringify({
     schemaVersion: 2,
-    mediaType: manifestMedia,
+    ...(bodyType === null ? {} : { mediaType: bodyType }),
     config: { mediaType: configMedia, digest: sha(config), size: config.length },
     layers: [{ mediaType: layerMedia, digest: sha(layer), size: layer.length }],
   })
@@ -75,7 +80,9 @@ async function fixture(options: FixtureOptions = {}) {
       return Response.json({ token: bearer })
     }
     if (path.endsWith(`/manifests/${digest}`))
-      return new Response(options.tamper === 'manifest' ? `${manifest} ` : manifest)
+      return new Response(Buffer.from(options.tamper === 'manifest' ? `${manifest} ` : manifest), {
+        headers: contentType === null ? undefined : { 'Content-Type': contentType },
+      })
     if (path.endsWith(`/blobs/${sha(config)}`)) {
       return new Response(options.tamper === 'config' ? Buffer.alloc(config.length) : config)
     }
@@ -147,6 +154,7 @@ async function fixture(options: FixtureOptions = {}) {
     localImage,
     digest,
     config,
+    manifest,
     layer,
     network,
     loads,
@@ -241,6 +249,39 @@ describe('managed GHCR pull', () => {
           .join('')
       for (const material of [pat, bearer, signedUrl]) expect(observed).not.toContain(material)
       expect(await readdir(f.temp)).toEqual([])
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  test('uses the OCI Content-Type when the verified manifest omits mediaType, without changing its bytes', async () => {
+    const f = await fixture({ manifestType: null, contentType: `${manifestMedia.toUpperCase()}; charset=utf-8` })
+    try {
+      expect((await f.request()).status).toBe(200)
+      expect(f.loads).toHaveLength(1)
+      const archive = f.loads[0]!.archive
+      expect(archive[`blobs/sha256/${f.digest.slice(7)}`]).toEqual(Buffer.from(f.manifest))
+      expect(JSON.parse(archive['index.json']!.toString()).manifests[0]).toMatchObject({
+        mediaType: manifestMedia,
+        digest: f.digest,
+      })
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  test.each([
+    { contentType: dockerManifestMedia },
+    { contentType: `${manifestMedia}; charset=utf-8, ${dockerManifestMedia}` },
+    { contentType: 'application/vnd.oci.image.index.v1+json' },
+    { manifestType: 'application/vnd.oci.image.index.v1+json' },
+    { manifestType: null, contentType: null },
+  ])('rejects contradictory, unsupported, or unidentified manifest types: %j', async (options) => {
+    const f = await fixture(options)
+    try {
+      expect((await f.request()).status).toBe(502)
+      expect(f.network).toHaveLength(2)
+      expect(f.loads).toEqual([])
     } finally {
       await f.cleanup()
     }

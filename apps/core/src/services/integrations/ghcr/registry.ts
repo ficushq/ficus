@@ -22,9 +22,10 @@ const MAX_CONFIG_BYTES = 4 * MiB
 const MAX_MANIFEST_BYTES = MiB
 
 const descriptor = z.object({ digest: digestSchema, size: z.int().nonnegative(), urls: z.never().optional() })
+const manifestType = z.enum([OCI_MANIFEST, DOCKER_MANIFEST])
 const imageManifest = z.object({
   schemaVersion: z.literal(2),
-  mediaType: z.enum([OCI_MANIFEST, DOCKER_MANIFEST]),
+  mediaType: manifestType.optional(),
   config: descriptor.extend({
     mediaType: z.enum([OCI_CONFIG, DOCKER_CONFIG]),
     size: z.int().positive().max(MAX_CONFIG_BYTES),
@@ -114,12 +115,20 @@ export async function stageGhcrArchive(input: {
   const { token } = tokenResponse.parse(JSON.parse(tokenBytes.toString('utf8')))
   const auth = { Authorization: `Bearer ${token}` }
   const packageUrl = `${GHCR_ORIGIN}/v2/${image.repository}`
-  const manifestBytes = await bufferBody(
-    await get(`${packageUrl}/manifests/${image.digest}`, { ...auth, Accept: `${OCI_MANIFEST}, ${DOCKER_MANIFEST}` }),
-    MAX_MANIFEST_BYTES,
-    image.digest
-  )
+  const manifestResponse = await get(`${packageUrl}/manifests/${image.digest}`, {
+    ...auth,
+    Accept: `${OCI_MANIFEST}, ${DOCKER_MANIFEST}`,
+  })
+  const manifestBytes = await bufferBody(manifestResponse, MAX_MANIFEST_BYTES, image.digest)
   const manifest = imageManifest.parse(JSON.parse(manifestBytes.toString('utf8')))
+  // OCI makes the in-document mediaType optional. Only use Content-Type to
+  // identify those already-verified bytes; do not rewrite the manifest blob.
+  const contentType = manifestResponse.headers.get('content-type')
+  if (contentType?.includes(',')) rejectRegistry()
+  const headerType =
+    contentType === null ? undefined : manifestType.parse(contentType.split(';', 1)[0]?.trim().toLowerCase())
+  const mediaType = manifest.mediaType ?? headerType
+  if (!mediaType || (headerType !== undefined && headerType !== mediaType)) rejectRegistry()
   if (manifest.layers.reduce((bytes, layer) => bytes + layer.size, manifest.config.size) > MAX_IMAGE_BYTES)
     rejectRegistry()
 
@@ -181,7 +190,7 @@ export async function stageGhcrArchive(input: {
           schemaVersion: 2,
           manifests: [
             {
-              mediaType: manifest.mediaType,
+              mediaType,
               digest: image.digest,
               size: manifestBytes.length,
               annotations: {
