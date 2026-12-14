@@ -1,6 +1,5 @@
 import type { ServerWebSocket, WebSocketHandler } from 'bun'
-import { websocket as honoWebSocketHandler } from 'hono/bun'
-import type { WSEvents } from 'hono/ws'
+import { websocket as honoWebSocketHandler, type BunWebSocketData } from '@hono/bun'
 import { createLogger } from '../../lib/infra/logger'
 import { isAllowedWsOrigin, normalizeOrigin } from '../auth/web-origins'
 import { localDeploymentProxyError } from './local-deployment-proxy-response'
@@ -51,7 +50,8 @@ export const LOCAL_APP_WEBSOCKET_PING_INTERVAL_MS = 30_000
 export const LOCAL_APP_WEBSOCKET_MAX_SOCKETS_PER_DEPLOYMENT = 50
 
 /** Hono's socket events plus `onDrain`, which the relay needs for backpressure and Hono does not forward. */
-export type RelayWebSocketEvents = WSEvents<ServerWebSocket> & { onDrain?(): void }
+type RelayWebSocketEvents = BunWebSocketData['events'] & { onDrain?(): void }
+type CoreWebSocketData = BunWebSocketData & { events: RelayWebSocketEvents }
 
 /**
  * Core's Bun.serve `websocket` option (index.ts): Hono's shared handler, which
@@ -60,8 +60,8 @@ export type RelayWebSocketEvents = WSEvents<ServerWebSocket> & { onDrain?(): voi
  * server; the values are Bun's own defaults except where they are documented
  * otherwise, so Core's other sockets behave as before.
  */
-export const coreWebSocketHandler: WebSocketHandler<{ events: RelayWebSocketEvents }> = {
-  ...(honoWebSocketHandler as unknown as WebSocketHandler<{ events: RelayWebSocketEvents }>),
+export const coreWebSocketHandler: WebSocketHandler<CoreWebSocketData> = {
+  ...honoWebSocketHandler,
   drain(ws) {
     ws.data.events.onDrain?.()
   },
@@ -78,7 +78,7 @@ export const coreWebSocketHandler: WebSocketHandler<{ events: RelayWebSocketEven
  * socket to the `events` in its data.
  */
 export interface WebSocketUpgradeServer {
-  upgrade(request: Request, options: { headers?: HeadersInit; data: { events: WSEvents } }): boolean
+  upgrade(request: Request, options: { headers?: HeadersInit; data: CoreWebSocketData }): boolean
 }
 
 /** Why an upgrade was refused, as logged (never the request's URL, headers or credential). */
@@ -377,7 +377,7 @@ export async function proxyLocalAppWebSocket(input: {
   const pingIntervalMs = input.pingIntervalMs ?? LOCAL_APP_WEBSOCKET_PING_INTERVAL_MS
   const events: RelayWebSocketEvents = {
     onOpen(_event, ws) {
-      const raw = ws.raw!
+      const raw = ws.raw as ServerWebSocket
       browser = raw
       if (closing) {
         raw.close(closing.code, closing.reason)
@@ -422,7 +422,8 @@ export async function proxyLocalAppWebSocket(input: {
   }
   const upgradeHeaders = new Headers()
   if (socket.protocol) upgradeHeaders.set('sec-websocket-protocol', socket.protocol)
-  if (server.upgrade(request, { headers: upgradeHeaders, data: { events: events as WSEvents } })) {
+  const data: CoreWebSocketData = { events, url: new URL(request.url), protocol: socket.protocol }
+  if (server.upgrade(request, { headers: upgradeHeaders, data })) {
     // Bun answers 101 itself; the returned response is discarded (as with Hono's helper).
     return new Response(null)
   }

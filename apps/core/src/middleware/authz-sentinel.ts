@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import { createMiddleware } from 'hono/factory'
+import { matchedRoutes, routePath } from 'hono/route'
 import type { ServerErrorStatusCode } from 'hono/utils/http-status'
 import { createLogger } from '../lib/infra/logger'
 
@@ -8,7 +9,7 @@ const log = createLogger('authz-sentinel')
 function matchedApplicationRoute(c: Context): boolean {
   if (c.res.status === 404) return false
 
-  return c.req.matchedRoutes.some((route) => {
+  return matchedRoutes(c).some((route) => {
     // Middleware-only matches include wildcard paths such as `/api/*` or `*`.
     // A concrete route match has its registered route path here.
     if (route.path === '*' || route.path.endsWith('/*')) return false
@@ -48,7 +49,7 @@ export const authzSentinel = createMiddleware(async (c, next) => {
     log.error('API route returned a server error before an RBAC guard or public-route marker was recorded', {
       method: c.req.method,
       path: c.req.path,
-      routePath: c.req.routePath,
+      routePath: routePath(c),
       status,
     })
     c.res = c.json({ error: PRE_AUTHORIZATION_SERVER_ERROR }, status)
@@ -58,7 +59,7 @@ export const authzSentinel = createMiddleware(async (c, next) => {
   log.error('API route completed without RBAC guard or public-route marker', {
     method: c.req.method,
     path: c.req.path,
-    routePath: c.req.routePath,
+    routePath: routePath(c),
     status: c.res.status,
   })
 

@@ -12,6 +12,7 @@ import {
   jsonBodyErrorHandler,
   jsonBodyErrorMiddleware,
   MalformedJsonBodyError,
+  parseJsonObjectBody,
   parseOptionalJsonObjectBody,
 } from './json-body-errors'
 
@@ -40,6 +41,7 @@ function createApp(onOptionalBody = (_body: unknown) => {}) {
   app.post('/text', async (c) => c.text(await c.req.text()))
   app.post('/form', async (c) => c.json(Object.fromEntries((await c.req.formData()).entries())))
   app.post('/raw', async (c) => c.body(await c.req.raw.arrayBuffer()))
+  app.post('/required-object', async (c) => c.json(await parseJsonObjectBody(c)))
   app.post('/optional', async (c) => {
     const body = await parseOptionalJsonObjectBody(c, { fallback: true })
     onOptionalBody(body)
@@ -73,6 +75,17 @@ const nonObjectRoots = [
 ] as const
 
 describe('JSON body error boundary', () => {
+  test('required object bodies accept an object and reject empty, malformed, and non-object JSON', async () => {
+    const app = createApp()
+    const request = (body: string) => app.request('/required-object', { method: 'POST', body })
+    const valid = await request('{"value":"fixture"}')
+    expect(valid.status).toBe(200)
+    expect(await valid.json()).toEqual({ value: 'fixture' })
+    for (const body of ['', '{', ...nonObjectRoots.map(([, body]) => body)]) {
+      await expectInvalidJson(await request(body))
+    }
+  })
+
   test.each(nonObjectRoots)('optional object bodies reject a %s root before continuation', async (_kind, body) => {
     let continuations = 0
     const response = await createApp(() => continuations++).request('/optional', { method: 'POST', body })

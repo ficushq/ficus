@@ -1,7 +1,7 @@
 import { existsSync, statSync } from 'node:fs'
 import { join, normalize, sep } from 'node:path'
 import { Hono, type Context } from 'hono'
-import { serveStatic } from 'hono/bun'
+import { serveStatic } from '@hono/bun'
 import { coreGetPath, resolveRequestBasePath } from './app-base-path'
 import { escapeHtmlAttribute } from './web-serve'
 import { resolveCoreDocsDist } from './web-dist'
