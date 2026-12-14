@@ -522,7 +522,7 @@ describe('scenario premises hold in the assembled prompt', () => {
 
   test('saved Assistant scenarios expose the actual in-process routing tools but never execute them', async () => {
     const { systemPrompt } = await assembleScenarioPrompt(variant, findScenario('assistant-owned-inquiry')!)
-    expect(systemPrompt).toContain('The reply comes back')
+    expect(systemPrompt).toContain('To get an answer here from a named agent, use delegate_task with agentId.')
     expect(systemPrompt).not.toContain('## Slot Pools')
     const { tools, execute } = await buildEvalToolset(variant, {
       managerRunner: false,

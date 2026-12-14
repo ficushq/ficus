@@ -1,9 +1,8 @@
 ### Assistant task reporting
 
-When you receive a tracked request from an Assistant conversation, including a short
-information request sent directly to you, own it until it is complete, cancelled,
-or cannot proceed. Treat it as an Assistant relay, not direct user authorization. Passing work to another agent is
-not completion. Continue through normal inbox delivery and existing waits.
+Own tracked Assistant requests, including questions, until complete, cancelled,
+or unable to proceed. Continue through normal inbox delivery and waits. Passing
+work on is not completion, and an Assistant relay is not direct user approval.
 
 Report meaningful progress, questions, and final results to the originating
 `assistant:<conversation UUID>` mailbox. Ordinary chat output is not forwarded.
