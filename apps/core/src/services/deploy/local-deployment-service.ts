@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'crypto'
-import { and, desc, eq, gt, gte, inArray, isNull, lt, ne } from 'drizzle-orm'
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or } from 'drizzle-orm'
 import type {
   CreateLocalDeploymentInput,
   LocalDeployment,
@@ -12,6 +12,8 @@ import {
   lastStopColumns,
   memoryGroupColumns,
   requestedStop,
+  cleanupUnverifiedStop,
+  LocalDeploymentCleanupUnverifiedError,
   type SandboxStopRequest,
 } from './local-deployment-stop-reason'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -164,6 +166,7 @@ export function toLocalDeployment(row: LocalDeploymentRow): LocalDeployment {
     logPath: row.logPath,
     envSecretRefs: row.envSecretRefs,
     processId: row.processId,
+    managedRunId: row.managedRunId,
     restartPolicy: row.restartPolicy,
     restartCount: row.restartCount,
     lastStop: toLastStop(row),
@@ -189,6 +192,7 @@ const STOP_REASONS = new Set<string>([
   'sandbox_stop',
   'sandbox_restart',
   'session_lost',
+  'cleanup_unverified',
   'restart_deferred',
 ] satisfies LocalDeploymentStopReason[])
 
@@ -240,6 +244,7 @@ export async function createLocalDeployment(squad: Squad, input: CreateLocalDepl
           visibility: normalized.visibility,
           mode: normalized.mode,
           status: 'starting',
+          managedRunId: normalized.mode === 'managed' ? 'idle' : null,
           keepSandboxAlive: true,
           command: normalized.command ?? null,
           cwd: normalized.cwd ?? null,
@@ -434,18 +439,24 @@ function emitLocalDeploymentUpdated(localDeployment: LocalDeployment): void {
 
 export async function archiveLocalDeploymentRecord(
   id: string,
-  lastStop: LocalDeploymentLastStop | null = null
+  lastStop: LocalDeploymentLastStop | null = null,
+  requireVerifiedManagedStop = false
 ): Promise<LocalDeployment> {
   const now = new Date()
   // An archived app gives up its alias (into the cooldown), so its host stops
   // resolving and the name can later serve another app.
   const row = await db.transaction(async (tx) => {
-    const [current] = await tx
-      .select({ alias: localDeployments.alias })
-      .from(localDeployments)
-      .where(eq(localDeployments.id, id))
-      .for('update')
-      .limit(1)
+    const [current] = await tx.select().from(localDeployments).where(eq(localDeployments.id, id)).for('update').limit(1)
+    // The advisory lock can be lost to a database disconnect while awaiting
+    // the executor. Never archive a newly reserved generation even then.
+    if (
+      requireVerifiedManagedStop &&
+      current &&
+      (current.status !== 'stopped' ||
+        current.managedRunId !== 'idle' ||
+        current.lastStopReason === 'cleanup_unverified')
+    )
+      throw new LocalDeploymentCleanupUnverifiedError()
     const [archived] = await tx
       .update(localDeployments)
       .set({
@@ -521,16 +532,22 @@ export async function listLiveLocalDeploymentsForSandbox(sandboxId: string): Pro
       and(
         eq(localDeployments.sandboxId, sandboxId),
         isNull(localDeployments.archivedAt),
-        ne(localDeployments.status, 'stopped')
+        or(ne(localDeployments.status, 'stopped'), eq(localDeployments.lastStopReason, 'cleanup_unverified'))
       )
     )
   return rows.map(toLocalDeployment)
 }
 
+export interface SandboxAppStopEvidence {
+  managedRunId: LocalDeployment['managedRunId']
+  restartCount: number
+  lastStop: LocalDeploymentLastStop | null
+}
+
 export async function markLocalDeploymentsStoppedForSandbox(
   sandboxId: string,
   request: SandboxStopRequest = 'sandbox-stop',
-  stops: ReadonlyMap<string, LocalDeploymentLastStop> = new Map()
+  stops?: ReadonlyMap<string, SandboxAppStopEvidence>
 ): Promise<void> {
   const fallback = requestedStop(request)
   for (const listed of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
@@ -538,22 +555,52 @@ export async function markLocalDeploymentsStoppedForSandbox(
     // is never overwritten blindly; on losing that race, retry once on a fresh read.
     let app: LocalDeployment | null = listed
     for (let attempt = 0; app && attempt < 2; attempt++) {
-      if (app.status === 'stopped' || app.archivedAt) break
-      const status = app.mode === 'managed' && app.restartPolicy === 'always' ? 'crashed' : 'stopped'
-      const lastStop = stops.get(app.id) ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback
+      if (app.archivedAt) break
+      const evidence = stops?.get(app.id)
+      if (
+        app.mode === 'managed' &&
+        stops &&
+        (!evidence || evidence.managedRunId !== app.managedRunId || evidence.restartCount !== app.restartCount)
+      ) {
+        if (request === 'migration') throw new Error(`Managed app ${app.id} changed after migration cleanup`)
+        break
+      }
+      const verifiedStop = evidence?.lastStop
+      const cleanupUnverified = app.mode === 'managed' && app.managedRunId !== 'idle' && !verifiedStop
+      // An unverified app must not restart against a potentially live old
+      // runtime. A previously requested stop must still suppress recovery.
+      const status =
+        !cleanupUnverified && app.status !== 'stopped' && app.mode === 'managed' && app.restartPolicy === 'always'
+          ? 'crashed'
+          : 'stopped'
+      const lastStop = cleanupUnverified
+        ? cleanupUnverifiedStop()
+        : (verifiedStop ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback)
       const updated = await updateLocalDeploymentRecord(
         app.id,
-        { status, keepSandboxAlive: false, processId: null, lastStop },
-        { expectedRecord: app, onlyLive: true }
+        {
+          status,
+          keepSandboxAlive: false,
+          lastStop,
+          ...(cleanupUnverified
+            ? {}
+            : { processId: null, ...(app.mode === 'managed' ? { managedRunId: 'idle' } : {}) }),
+        },
+        { expectedRecord: app }
       )
       if (
         updated.status === status &&
-        updated.processId === null &&
-        !updated.keepSandboxAlive &&
+        updated.restartCount === app.restartCount &&
+        updated.managedRunId === (app.mode === 'managed' && !cleanupUnverified ? 'idle' : app.managedRunId) &&
         updated.lastStop?.reason === lastStop.reason &&
         updated.lastStop.at === new Date(lastStop.at).toISOString()
       )
         break
+      // Never apply an old stop receipt to a different launch generation.
+      if (updated.managedRunId !== app.managedRunId || updated.restartCount !== app.restartCount) {
+        if (request === 'migration') throw new Error(`Managed app ${app.id} changed during migration cleanup`)
+        break
+      }
       app = await getLocalDeployment(app.id)
     }
   }
@@ -563,6 +610,7 @@ export interface UpdateLocalDeploymentRecordInput {
   status?: LocalDeploymentStatus
   keepSandboxAlive?: boolean
   processId?: string | null
+  managedRunId?: string | null
   restartCount?: number
   /** null clears it (a launch removing a restart deferral note that stood alone). */
   lastStop?: LocalDeploymentLastStop | null
@@ -659,8 +707,12 @@ export async function updateLocalDeploymentRecord(
   id: string,
   input: UpdateLocalDeploymentRecordInput,
   guard: {
-    expectedRecord?: Pick<LocalDeployment, 'updatedAt' | 'status' | 'processId' | 'restartCount'>
+    expectedRecord?: Pick<
+      LocalDeployment,
+      'updatedAt' | 'status' | 'processId' | 'restartCount' | 'managedRunId' | 'archivedAt'
+    >
     onlyLive?: boolean
+    expectedRunId?: string
   } = {}
 ): Promise<LocalDeployment> {
   const conditions = [eq(localDeployments.id, id)]
@@ -680,9 +732,14 @@ export async function updateLocalDeploymentRecord(
       expectedProcessId === null
         ? isNull(localDeployments.processId)
         : eq(localDeployments.processId, expectedProcessId),
-      eq(localDeployments.restartCount, expected.restartCount)
+      eq(localDeployments.restartCount, expected.restartCount),
+      expected.archivedAt == null ? isNull(localDeployments.archivedAt) : isNotNull(localDeployments.archivedAt),
+      expected.managedRunId == null
+        ? isNull(localDeployments.managedRunId)
+        : eq(localDeployments.managedRunId, expected.managedRunId)
     )
   }
+  if (guard.expectedRunId !== undefined) conditions.push(eq(localDeployments.managedRunId, guard.expectedRunId))
   if (guard.onlyLive) conditions.push(ne(localDeployments.status, 'stopped'), isNull(localDeployments.archivedAt))
   const { lastStop, memoryGroup, ...lifecycle } = input
   const [row] = await db

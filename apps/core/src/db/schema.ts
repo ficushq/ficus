@@ -1201,6 +1201,8 @@ export const localDeployments = pgTable(
     logPath: text('log_path'),
     envSecretRefs: text('env_secret_refs').array(),
     processId: varchar('process_id', { length: 255 }),
+    /** Null = legacy ownership unknown; 'idle' = no outstanding generation; otherwise a launch UUID. */
+    managedRunId: text('managed_run_id'),
     restartPolicy: localDeploymentRestartPolicyEnum('restart_policy').notNull().default('always'),
     restartCount: integer('restart_count').notNull().default(0),
     /**

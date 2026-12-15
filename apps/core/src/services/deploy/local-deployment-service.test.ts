@@ -255,6 +255,7 @@ describe('localDeployment service', () => {
         updatedAt: current.updatedAt,
         status: current.status,
         restartCount: current.restartCount,
+        managedRunId: current.managedRunId,
         ...(identity === 'omitted' ? {} : { processId: identity === 'undefined' ? undefined : processId }),
       }
       const updated = await updateLocalDeploymentRecord(
@@ -278,6 +279,7 @@ describe('localDeployment service', () => {
         updatedAt: current.updatedAt,
         status: current.status,
         restartCount: current.restartCount,
+        managedRunId: current.managedRunId,
         ...(identity === 'omitted'
           ? {}
           : { processId: identity === 'null' ? null : identity === 'undefined' ? undefined : 'different-session' }),
@@ -343,6 +345,16 @@ describe('localDeployment service', () => {
     const restartable = await listRestartableManagedLocalDeploymentsForSandbox(squad.sandboxId)
     expect(restartable.map((item) => item.id)).toContain(localDeployment.id)
     expect(restartable[0].status).toBe('crashed')
+  })
+
+  it('does not stamp a newer managed run with an earlier sandbox stop receipt', async () => {
+    const squad = await createTestSquad('stale-sandbox-stop')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const managedRunId = crypto.randomUUID()
+    await updateLocalDeploymentRecord(deployment.id, { managedRunId, status: 'running', restartCount: 2 })
+    const stops = new Map([[deployment.id, { managedRunId: crypto.randomUUID(), restartCount: 1, lastStop: null }]])
+    await expect(markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'migration', stops)).rejects.toThrow('changed')
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({ managedRunId, status: 'running', restartCount: 2 })
   })
 
   it('marks a localDeployment stopped and disables keepSandboxAlive', async () => {

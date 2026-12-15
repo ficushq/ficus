@@ -170,6 +170,24 @@ export function lastStopFromRecord(
 }
 
 /** A stop Ficus requested, before (or without) the launcher's own record. */
+export class LocalDeploymentCleanupUnverifiedError extends Error {
+  constructor() {
+    super(
+      'Managed app cleanup unverified. Reconnect to the original runtime and retry; a replacement runtime is not proof of cleanup.'
+    )
+  }
+}
+
+export function cleanupUnverifiedStop(): LocalDeploymentLastStop {
+  return {
+    reason: 'cleanup_unverified',
+    detail:
+      'Ficus recorded the stop request but could not verify that the owned app exited. Retry cleanup before archiving or restarting.',
+    exitCode: null,
+    at: new Date().toISOString(),
+  }
+}
+
 export function requestedStop(request: LocalDeploymentStopRequest, at: Date = new Date()): LocalDeploymentLastStop {
   return {
     reason: stopReasonForRequest(request),

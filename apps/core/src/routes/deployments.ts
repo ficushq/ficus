@@ -1,7 +1,7 @@
 import { boundedRecord } from '@ficus/shared'
 import { publicErrorMessage } from '../db/errors'
 import { withDeviceStreamRevocation } from '../services/streaming/device-revocation'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { getBunServer } from 'hono/bun'
 import { exemptFromReadDeadline } from '../middleware/read-deadline'
@@ -24,17 +24,20 @@ import {
   setLocalDeploymentAlias,
   getHostedAppsDomain,
   stopLocalDeploymentRecord,
-  recordLocalDeploymentStop,
 } from '../services/deploy/local-deployment-service'
-import { requestedStop } from '../services/deploy/local-deployment-stop-reason'
+import { LocalDeploymentCleanupUnverifiedError, requestedStop } from '../services/deploy/local-deployment-stop-reason'
 import { LocalDeploymentAliasError } from '../services/deploy/local-deployment-alias'
-import { LocalDeploymentProcessSupervisor } from '../services/deploy/local-deployment-process-supervisor'
+import {
+  LocalDeploymentLaunchUnverifiedError,
+  LocalDeploymentProcessSupervisor,
+} from '../services/deploy/local-deployment-process-supervisor'
 import { LocalDeploymentLogPathOutsideWorkspaceError } from '../services/deploy/local-deployment-log-path'
 import {
   LocalDeploymentRestartRejectedError,
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
   startManagedLocalDeployment,
+  stopManagedLocalDeployment,
 } from '../services/deploy/local-deployment-health'
 import { normalizeLocalDeploymentInput } from '../services/deploy/local-deployment-validation'
 import { type LocalAppProxyServer, proxyLocalDeploymentRequest } from '../services/deploy/local-deployment-proxy'
@@ -354,7 +357,7 @@ export const deploymentsRouter = new Hono()
       return c.json({ error: publicErrorMessage(err as Error) }, 400)
     }
 
-    let localDeployment: LocalDeployment
+    let localDeployment: LocalDeployment | undefined
     try {
       await deps.ensureSquadSandbox(squad)
       localDeployment = await createLocalDeployment(squad, input)
@@ -381,12 +384,28 @@ export const deploymentsRouter = new Hono()
       }
       // Launch/refresh own guarded failure bookkeeping. Do not turn an
       // unverified transport outcome into a crash or overwrite stop intent.
+      if (localDeployment && err instanceof LocalDeploymentLaunchUnverifiedError) {
+        return c.json(
+          {
+            error: `${err.message} Deployment ID: ${localDeployment.id}.`,
+            code: 'LAUNCH_UNVERIFIED',
+            localDeploymentId: localDeployment.id,
+          },
+          400
+        )
+      }
       const provisioning = getSandboxProvisionErrorResponse(err)
       if (provisioning) {
         if (provisioning.retryAfter) c.header('Retry-After', provisioning.retryAfter)
         return c.json(provisioning.body, provisioning.status)
       }
-      return c.json({ error: publicErrorMessage(err as Error) }, 400)
+      return c.json(
+        {
+          error: publicErrorMessage(err as Error),
+          ...(localDeployment ? { localDeploymentId: localDeployment.id } : {}),
+        },
+        400
+      )
     }
   })
   .get(
@@ -530,6 +549,8 @@ export const deploymentsRouter = new Hono()
         return c.json(await getDependencies().restartManagedLocalDeployment(localDeployment.id, { explicit: true }))
       } catch (err) {
         if (err instanceof LocalDeploymentRestartRejectedError) return c.json({ error: err.message }, 409)
+        if (err instanceof LocalDeploymentCleanupUnverifiedError)
+          return cleanupUnverifiedResponse(c, localDeployment.id, err)
         const provisioning = getSandboxProvisionErrorResponse(err)
         if (provisioning) {
           if (provisioning.retryAfter) c.header('Retry-After', provisioning.retryAfter)
@@ -546,36 +567,17 @@ export const deploymentsRouter = new Hono()
       const localDeployment = await getLocalDeployment(c.req.param('localDeploymentId'))
       if (!localDeployment) return c.json({ error: 'Local deployment not found' }, 404)
 
-      const live = localDeployment.status !== 'stopped' && !localDeployment.archivedAt
-      const archived = await archiveLocalDeploymentRecord(localDeployment.id, live ? requestedStop('archive') : null)
-      const deps = getDependencies()
-      if (localDeployment.mode === 'managed' && localDeployment.processId) {
-        const stopOptions = { localDeploymentId: localDeployment.id, request: 'archive' as const }
-        const stopSession = async () => {
-          const stop = await deps.supervisor.stopLocalDeployment(
-            localDeployment.sandboxId,
-            localDeployment.processId!,
-            stopOptions
-          )
-          if (stop && live) await recordLocalDeploymentStop(localDeployment.id, { lastStop: stop })
-        }
+      if (localDeployment.mode === 'managed') {
         try {
-          await stopSession()
+          return c.json(await stopManagedLocalDeployment(localDeployment.id, 'archive', getDependencies()))
         } catch (err) {
-          if ((err as Error).message.includes('Sandbox not found')) {
-            try {
-              await deps.ensureSquadSandbox(localDeployment.squadId, { restartManagedLocalDeployments: false })
-              await stopSession()
-            } catch (retryErr) {
-              log.warn(`Failed to stop localDeployment process while archiving ${localDeployment.id}:`, retryErr)
-            }
-          } else {
-            log.warn(`Failed to stop localDeployment process while archiving ${localDeployment.id}:`, err)
-          }
+          if (err instanceof LocalDeploymentCleanupUnverifiedError)
+            return cleanupUnverifiedResponse(c, localDeployment.id, err)
+          throw err
         }
       }
-
-      return c.json(archived)
+      const live = localDeployment.status !== 'stopped' && !localDeployment.archivedAt
+      return c.json(await archiveLocalDeploymentRecord(localDeployment.id, live ? requestedStop('archive') : null))
     }
   )
   .post(
@@ -585,25 +587,27 @@ export const deploymentsRouter = new Hono()
       const localDeployment = await getLocalDeployment(c.req.param('localDeploymentId'))
       if (!localDeployment) return c.json({ error: 'Local deployment not found' }, 404)
 
-      const wasLive = localDeployment.status !== 'stopped'
-      const stopped = await stopLocalDeploymentRecord(localDeployment.id, wasLive ? requestedStop('manual-stop') : null)
-      const deps = getDependencies()
-      await deps.ensureSquadSandbox(localDeployment.squadId, { restartManagedLocalDeployments: false })
-      if (localDeployment.mode === 'managed' && localDeployment.processId) {
-        const stop = await deps.supervisor.stopLocalDeployment(localDeployment.sandboxId, localDeployment.processId, {
-          localDeploymentId: localDeployment.id,
-          request: 'manual-stop',
-        })
-        // The launcher's own account (exited after SIGTERM, or force-killed) replaces the request.
-        if (stop && wasLive) {
-          await recordLocalDeploymentStop(localDeployment.id, { lastStop: stop })
-          return c.json((await getLocalDeployment(localDeployment.id)) ?? stopped)
+      if (localDeployment.mode === 'managed') {
+        try {
+          return c.json(await stopManagedLocalDeployment(localDeployment.id, 'manual-stop', getDependencies()))
+        } catch (err) {
+          if (err instanceof LocalDeploymentCleanupUnverifiedError)
+            return cleanupUnverifiedResponse(c, localDeployment.id, err)
+          throw err
         }
       }
-
-      return c.json(stopped)
+      const wasLive = localDeployment.status !== 'stopped'
+      return c.json(await stopLocalDeploymentRecord(localDeployment.id, wasLive ? requestedStop('manual-stop') : null))
     }
   )
+
+function cleanupUnverifiedResponse(
+  c: Context,
+  localDeploymentId: string,
+  error: LocalDeploymentCleanupUnverifiedError
+) {
+  return c.json({ error: error.message, localDeploymentId, code: 'CLEANUP_UNVERIFIED' }, 409)
+}
 
 type AppDeploymentRow = typeof appDeployments.$inferSelect
 

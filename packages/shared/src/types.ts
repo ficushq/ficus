@@ -1221,6 +1221,7 @@ export type LocalDeploymentRestartPolicy = 'always' | 'never'
  * - `signal`: ended by a signal from outside Ficus, with no memory kill recorded;
  * - `manual_stop`, `restart`, `health_check_restart`, `archived`, `migration`:
  *   Ficus stopped it (SIGTERM, then SIGKILL after a grace period);
+ * - `cleanup_unverified`: stop intent was saved, but the executor did not prove cleanup.
  * - `session_lost`: the app and its launcher ended together, so nothing was recorded;
  * - `restart_deferred`: not a stop. Its automatic restart is being held off
  *   because its box is overloaded, and no earlier stop was recorded to carry
@@ -1239,6 +1240,7 @@ export type LocalDeploymentStopReason =
   | 'sandbox_stop'
   | 'sandbox_restart'
   | 'session_lost'
+  | 'cleanup_unverified'
   | 'restart_deferred'
 
 export interface LocalDeploymentLastStop {
@@ -1286,6 +1288,8 @@ export interface LocalDeployment {
   logPath?: string | null
   envSecretRefs?: string[] | null
   processId?: string | null
+  /** Durable managed launch identity; `idle` when no run is outstanding, null for legacy records. */
+  managedRunId?: string | null
   restartPolicy: LocalDeploymentRestartPolicy
   restartCount: number
   /** How the app last stopped; null when it has not stopped yet (or older servers). */

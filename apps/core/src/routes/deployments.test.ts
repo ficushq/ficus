@@ -12,7 +12,10 @@ import {
   refreshLocalDeploymentHealth,
 } from '../services/deploy/local-deployment-health'
 import { reconcileLocalDeploymentHealth } from '../services/deploy/local-deployment-health-poller'
-import { LocalDeploymentLaunchFailedError } from '../services/deploy/local-deployment-process-supervisor'
+import {
+  LocalDeploymentLaunchFailedError,
+  ownedLocalDeploymentSessionName,
+} from '../services/deploy/local-deployment-process-supervisor'
 import { SandboxProvisionError } from '../services/sandbox/k8s/provision-errors'
 import { identityMiddleware } from '../middleware/identity'
 import { getSquadWorkspacePath } from '../services/squad/workspace'
@@ -45,7 +48,7 @@ describe('deployments routes', () => {
     return {
       startManagedLocalDeployment: async (args: any) => {
         supervisorStarts.push(args)
-        return { processId: `tau-local-deployment-${args.localDeploymentId.slice(0, 8)}` }
+        return { processId: ownedLocalDeploymentSessionName(args) }
       },
       stopLocalDeployment: async (sandboxId: string, processId: string, options?: any) => {
         supervisorStops.push({ sandboxId, processId, ...(options ? { options } : {}) })
@@ -78,17 +81,20 @@ describe('deployments routes', () => {
       refreshLocalDeploymentHealth: async (localDeploymentId) => (await getLocalDeployment(localDeploymentId))!,
       restartManagedLocalDeployment: async (localDeploymentId) => {
         const localDeployment = (await getLocalDeployment(localDeploymentId))!
+        const runId = crypto.randomUUID()
         const { processId } = await (getRouteSupervisor() as any).startManagedLocalDeployment({
           localDeploymentId: localDeployment.id,
           sandboxId: localDeployment.sandboxId,
           command: localDeployment.command ?? '',
           cwd: localDeployment.cwd,
           port: localDeployment.port,
+          runId,
         })
         return updateLocalDeploymentRecord(localDeployment.id, {
           status: 'restarting',
           keepSandboxAlive: true,
           processId,
+          managedRunId: runId,
           restartCount: localDeployment.restartCount + 1,
         })
       },
@@ -419,7 +425,9 @@ describe('deployments routes', () => {
     const localDeployment = await res.json()
     expect(localDeployment.name).toBe('web-app')
     expect(localDeployment.urlPathOrHost).toMatch(new RegExp(`^/api/app/${localDeployment.id}/\\?_ficus_token=.+`))
-    expect(localDeployment.processId).toBe(`tau-local-deployment-${localDeployment.id.slice(0, 8)}`)
+    expect(localDeployment.processId).toBe(
+      ownedLocalDeploymentSessionName({ localDeploymentId: localDeployment.id, runId: localDeployment.managedRunId })
+    )
     expect(supervisorStarts).toHaveLength(1)
     expect(supervisorStarts[0]).toMatchObject({
       localDeploymentId: localDeployment.id,
@@ -640,6 +648,121 @@ describe('deployments routes', () => {
     expect(ensureSquadSandbox).not.toHaveBeenCalled()
   })
 
+  it('does not release an unacknowledged launch on archive until owned cleanup is confirmed', async () => {
+    const squad = await createTestSquad()
+    let launched: { id: string; runId?: string; alive: boolean } | undefined
+    let reachable = false
+    configureDeploymentsRouteDependencies({
+      ensureSquadSandbox,
+      supervisor: {
+        ...getRouteSupervisor(),
+        startManagedLocalDeployment: async (args) => {
+          launched = { id: args.localDeploymentId, runId: args.runId, alive: true }
+          throw new Error('fixture transport dropped')
+        },
+        stopLocalDeployment: async (_sandboxId, _handle, options) => {
+          if (!reachable || !launched?.runId || options?.runId !== launched.runId)
+            throw new Error('fixture unavailable')
+          launched.alive = false
+          return null
+        },
+      },
+    })
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const create = await app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+    })
+    const id = launched!.id
+    expect(create.status).toBe(400)
+    expect((await create.json()).localDeploymentId).toBe(id)
+    expect((await getLocalDeployment(id))?.processId).toBeNull()
+    const archive = () => app.request(`/api/local-deployments/${id}`, { method: 'DELETE', headers })
+    const refused = await archive()
+    expect(refused.status).toBe(409)
+    expect((await refused.json()).code).toBe('CLEANUP_UNVERIFIED')
+    expect(await getLocalDeployment(id)).toMatchObject({
+      status: 'stopped',
+      archivedAt: null,
+      lastStop: { reason: 'cleanup_unverified' },
+    })
+    expect(launched!.alive).toBe(true)
+    reachable = true
+    expect((await archive()).status).toBe(200)
+    expect(launched!.alive).toBe(false)
+    expect((await getLocalDeployment(id))?.archivedAt).not.toBeNull()
+  })
+
+  it('records stop intent during an in-flight launch and reaps only the reserved generation', async () => {
+    const squad = await createTestSquad()
+    const entered = Promise.withResolvers<{ localDeploymentId: string; runId?: string }>()
+    const release = Promise.withResolvers<void>()
+    const base = getRouteSupervisor()
+    configureDeploymentsRouteDependencies({
+      ensureSquadSandbox,
+      supervisor: {
+        ...base,
+        startManagedLocalDeployment: async (args) => {
+          entered.resolve(args)
+          await release.promise
+          throw new Error('fixture lost acknowledgement')
+        },
+      },
+    })
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const create = app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+    })
+    try {
+      const run = await entered.promise
+      const id = run.localDeploymentId
+      const stop = () => app.request(`/api/local-deployments/${id}/stop`, { method: 'POST', headers })
+      expect(run.runId).toBeString()
+      expect((await stop()).status).toBe(409)
+      expect(await getLocalDeployment(id)).toMatchObject({
+        status: 'stopped',
+        lastStop: { reason: 'cleanup_unverified' },
+      })
+      expect(supervisorStops).toHaveLength(0)
+      release.resolve()
+      expect((await create).status).toBe(400)
+      expect(supervisorStops).toEqual([
+        expect.objectContaining({ options: expect.objectContaining({ runId: run.runId }) }),
+      ])
+      expect((await stop()).status).toBe(200)
+      expect(await getLocalDeployment(id)).toMatchObject({
+        status: 'stopped',
+        processId: null,
+        lastStop: { reason: 'manual_stop' },
+      })
+    } finally {
+      release.resolve()
+      await create
+    }
+  })
+
+  it('does not guess ownership for a legacy app with a saved handle', async () => {
+    const squad = await createTestSquad()
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const create = await app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+    })
+    const { id } = await create.json()
+    await updateLocalDeploymentRecord(id, { managedRunId: null, processId: 'legacy-session' })
+    const stop = await app.request(`/api/local-deployments/${id}/stop`, { method: 'POST', headers })
+    expect(stop.status).toBe(409)
+    expect(supervisorStops).toHaveLength(0)
+    expect(await getLocalDeployment(id)).toMatchObject({
+      processId: 'legacy-session',
+      lastStop: { reason: 'cleanup_unverified' },
+    })
+  })
+
   it('marks localDeployment crashed when managed supervisor start fails after row creation', async () => {
     const squad = await createTestSquad()
     configureDeploymentsRouteDependencies({
@@ -814,7 +937,12 @@ describe('deployments routes', () => {
       {
         sandboxId: squad.sandboxId,
         processId: localDeployment.processId,
-        options: { localDeploymentId: localDeployment.id, request: 'archive' },
+        options: {
+          localDeploymentId: localDeployment.id,
+          runId: localDeployment.managedRunId,
+          request: 'archive',
+          signal: expect.any(AbortSignal),
+        },
       },
     ])
     expect(
@@ -868,7 +996,7 @@ describe('deployments routes', () => {
     expect(reconnect.status).toBe(401)
   })
 
-  it('DELETE /api/local-deployments/:localDeploymentId ensures sandbox and retries cleanup when sandbox is unknown', async () => {
+  it('DELETE /api/local-deployments/:localDeploymentId reconnects without app recovery before verifying cleanup', async () => {
     const squad = await createTestSquad()
     const createRes = await app.request(`/api/squads/${squad.id}/local-deployments`, {
       method: 'POST',
@@ -879,7 +1007,8 @@ describe('deployments routes', () => {
     const cleanupAttempts: string[] = []
     const ensureCalls: string[] = []
     configureDeploymentsRouteDependencies({
-      ensureSquadSandbox: async (squadOrId) => {
+      ensureSquadSandbox: async (squadOrId, options) => {
+        expect(options?.restartManagedLocalDeployments).toBe(false)
         ensureCalls.push(typeof squadOrId === 'string' ? squadOrId : squadOrId.id)
         return '/workspace'
       },
@@ -889,7 +1018,6 @@ describe('deployments routes', () => {
         startManagedLocalDeployment: async () => ({ processId: 'unused' }),
         stopLocalDeployment: async () => {
           cleanupAttempts.push('stop')
-          if (cleanupAttempts.length === 1) throw new Error(`Sandbox not found: ${squad.sandboxId}`)
           return null
         },
         tailLogs: async () => [],
@@ -906,11 +1034,11 @@ describe('deployments routes', () => {
     })
 
     expect(res.status).toBe(200)
-    expect(cleanupAttempts).toHaveLength(2)
+    expect(cleanupAttempts).toHaveLength(1)
     expect(ensureCalls).toEqual([squad.id])
   })
 
-  it('DELETE /api/local-deployments/:localDeploymentId archives even when sandbox cleanup still fails after ensure', async () => {
+  it('DELETE /api/local-deployments/:localDeploymentId retains stop intent when sandbox cleanup fails', async () => {
     const squad = await createTestSquad()
     const createRes = await app.request(`/api/squads/${squad.id}/local-deployments`, {
       method: 'POST',
@@ -940,10 +1068,12 @@ describe('deployments routes', () => {
       headers: authHeaders(adminUser.token),
     })
 
-    expect(res.status).toBe(200)
-    const archived = await res.json()
-    expect(archived.archivedAt).toBeTruthy()
-    expect(archived.status).toBe('stopped')
+    expect(res.status).toBe(409)
+    expect(await getLocalDeployment(localDeployment.id)).toMatchObject({
+      status: 'stopped',
+      archivedAt: null,
+      lastStop: { reason: 'cleanup_unverified' },
+    })
   })
 
   it('stale deployment cleanup does not resurrect an archived squad workspace', async () => {
@@ -977,7 +1107,7 @@ describe('deployments routes', () => {
       headers: authHeaders(adminUser.token),
     })
 
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(409)
     expect(existsSync(getSquadWorkspacePath(squad.id))).toBe(false)
   })
 
@@ -1003,7 +1133,12 @@ describe('deployments routes', () => {
       {
         sandboxId: squad.sandboxId,
         processId: localDeployment.processId,
-        options: { localDeploymentId: localDeployment.id, request: 'manual-stop' },
+        options: {
+          localDeploymentId: localDeployment.id,
+          runId: localDeployment.managedRunId,
+          request: 'manual-stop',
+          signal: expect.any(AbortSignal),
+        },
       },
     ])
     expect(stopped.lastStop).toMatchObject({ reason: 'manual_stop', detail: 'Stopped on request.' })
@@ -1179,7 +1314,7 @@ describe('deployments routes', () => {
           .set({ createdAt: new Date(Date.now() - 11_000) })
           .where(eq(localDeployments.id, args.localDeploymentId))
         observedStatus = (await refreshLocalDeploymentHealth(args.localDeploymentId)).status
-        return { processId: `tau-local-deployment-${args.localDeploymentId.slice(0, 8)}` }
+        return { processId: ownedLocalDeploymentSessionName(args) }
       },
     }
     configureLocalDeploymentHealthDependencies({
