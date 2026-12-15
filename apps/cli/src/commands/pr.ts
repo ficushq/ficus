@@ -24,7 +24,9 @@ import {
   checksGreen,
   decideMerge,
   MERGEABLE_NOW,
+  NO_PR_CI_SETTLE_MS,
   readFreshApprovalRequired,
+  readCiStart,
   readRequiredStatusChecks,
   enableAutoMerge,
   hasWriteAccess,
@@ -282,6 +284,8 @@ export interface PrCommandDependencies {
   readBodyFile: (path: string) => Promise<string>
   /** Ficus API reads (work stream, flow, squad); defaults to the CLI client. */
   ficusGet?: <T>(path: string) => Promise<T>
+  /** The clock `ficus pr merge` measures a head's settling window with; defaults to Date.now. */
+  now?: () => number
 }
 
 async function integrationGitHub(options: { squad?: string; connection?: string }): Promise<GitHubRequest> {
@@ -364,7 +368,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
 
   pr.command('merge <number>')
     .description(
-      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head) when CI is green on the head, or when the repository has no PR CI there (no check passed, failed or is pending, and the base branch requires no status check), which the output states as no PR CI, never as CI passed. A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
+      `Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head) when CI is green on the head, or when the repository has no PR CI there (no check passed, failed or is pending, the base branch requires no status check, no check suite or commit status on the head is still starting or running, and the head has been on the pull request for ${NO_PR_CI_SETTLE_MS / 60_000} minutes, so CI that has not started yet is not read as none), which the output states as no PR CI, never as CI passed. A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge.`
     )
     .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
     .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
@@ -430,6 +434,11 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           typeof git.baseBranch === 'string' && MERGEABLE_NOW.has(live.mergeStateStatus) && checksGreen(live).noPrCi
             ? await readRequiredStatusChecks(github, repo, git.baseBranch).catch(() => undefined)
             : undefined
+        // Then whether CI is still starting on that head; unreadable refuses.
+        const ciStart =
+          requiredStatusChecks?.length === 0
+            ? await readCiStart(github, repo, live, dependencies.now).catch(() => undefined)
+            : undefined
         const decision = decideMerge({
           pr: live,
           expectedHead,
@@ -444,6 +453,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           ...(caller ? { callerLogin: caller } : {}),
           ...(freshApprovalRequired !== undefined ? { freshApprovalRequired } : {}),
           ...(requiredStatusChecks !== undefined ? { requiredStatusChecks } : {}),
+          ...(ciStart !== undefined ? { ciStart } : {}),
         })
         const summary = {
           repo,
