@@ -26,6 +26,10 @@ const BRANCH = 'work/stream'
 /** When the head was pushed, and a moment long enough after it for CI to have registered. */
 const PUSHED = '2026-12-15T12:00:00.000Z'
 const SETTLED = Date.parse(PUSHED) + NO_PR_CI_SETTLE_MS + 60_000
+/** When the fixture reviewer approved: after the head was pushed, so it saw that head. */
+const APPROVED_AT = '2026-12-15T12:30:00Z'
+/** A time before the head was pushed: an approval then never saw the head. */
+const BEFORE_PUSH = '2026-12-15T11:50:00Z'
 
 const green = [
   { name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' },
@@ -113,11 +117,18 @@ function facts(overrides: Partial<MergeFacts> = {}): MergeFacts {
     writeAccess: { noahsaso: true },
     callerLogin: 'ficusagent',
     freshApprovalRequired: false,
+    headPushedAt: PUSHED,
     ...overrides,
   }
 }
 
-const noah = (commit: string, state = 'APPROVED') => ({ author: 'noahsaso', isBot: false, state, commit })
+const noah = (commit: string, state = 'APPROVED', submittedAt = APPROVED_AT) => ({
+  author: 'noahsaso',
+  isBot: false,
+  state,
+  commit,
+  submittedAt,
+})
 const blocked = (overrides: Partial<LivePullRequest> = {}) =>
   pullRequest({ mergeStateStatus: 'BLOCKED', checksState: 'PENDING', ...overrides })
 const reasons = (decision: ReturnType<typeof decideMerge>) => decision.reasons.join(' ')
@@ -351,7 +362,7 @@ describe('CLEAN pull requests', () => {
       [pullRequest({ reviews: [noah(HEAD)] }), { callerLogin: 'noahsaso' }],
     ] as const)
       expect(decideMerge(facts({ pr, flow: solo(), ...extra })).action).toBe('refuse')
-    expect(exactHeadApprovers(pullRequest({ reviews: [noah(HEAD)] }), HEAD, 'noahsaso')).toEqual([])
+    expect(exactHeadApprovers(pullRequest({ reviews: [noah(HEAD)] }), HEAD, PUSHED, 'noahsaso')).toEqual([])
   })
 
   test('CLEAN merges when every internal review step approved this exact head, even with an older human approval', () => {
@@ -841,18 +852,101 @@ describe('refusals that do not depend on approvals', () => {
 
   test('a later approval by the same reviewer replaces their change request', () => {
     const pr = pullRequest({ reviews: [noah(OLD, 'CHANGES_REQUESTED'), noah(HEAD)] })
-    expect(exactHeadApprovers(pr, HEAD)).toEqual(['noahsaso'])
+    expect(exactHeadApprovers(pr, HEAD, PUSHED)).toEqual(['noahsaso'])
     expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('merge')
   })
 
   test('a dismissed approval no longer counts', () => {
     const pr = pullRequest({ reviews: [noah(HEAD), noah(HEAD, 'DISMISSED')] })
-    expect(exactHeadApprovers(pr, HEAD)).toEqual([])
+    expect(exactHeadApprovers(pr, HEAD, PUSHED)).toEqual([])
     expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('refuse')
   })
 
   test('nothing to do when already merged', () => {
     expect(decideMerge(facts({ pr: pullRequest({ state: 'MERGED' }) })).action).toBe('none')
+  })
+})
+
+describe('approvals submitted before the head was pushed', () => {
+  // PR 1350: an approval at 57a1af40, then a merge of main that left the diff unchanged. GitHub moved
+  // the approval's commit to the merge commit although the reviewer never saw it.
+  const rebound = () => pullRequest({ reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH)], reviewDecision: 'APPROVED' })
+
+  test('an approval GitHub rebinds to a head merged in from the base does not count, and says to request a re-review', () => {
+    const decision = decideMerge(facts({ pr: rebound(), flow: solo() }))
+    expect(decision.action).toBe('refuse')
+    const text = reasons(decision)
+    expect(text).toContain(`GitHub reports the approval by noahsaso (submitted ${BEFORE_PUSH}) on ${HEAD}`)
+    expect(text).toContain(`that head was pushed at ${PUSHED}, after the approval, so the reviewer never saw it`)
+    expect(text).toContain(`Request a re-review from noahsaso so they approve ${HEAD} itself, then run this again.`)
+    expect(text).not.toContain('approved on GitHub by noahsaso')
+    expect(exactHeadApprovers(rebound(), HEAD, PUSHED)).toEqual([])
+  })
+
+  test('a rebound approval neither queues auto-merge nor keeps a queued one', () => {
+    const fresh = { flow: solo(), freshApprovalRequired: true }
+    const queue = decideMerge(facts({ ...fresh, pr: { ...rebound(), mergeStateStatus: 'BLOCKED' } }))
+    expect(queue.action).toBe('refuse')
+    expect(reasons(queue)).toContain('Request a re-review from noahsaso')
+    expect(reasons(queue)).toContain('GitHub already counts an approval submitted before this head was pushed')
+    const queued = decideMerge(
+      facts({ ...fresh, pr: { ...rebound(), mergeStateStatus: 'BLOCKED', autoMerge: { mergeMethod: 'MERGE' } } })
+    )
+    expect(queued.action).toBe('refuse')
+    expect(reasons(queued)).toContain('Disable it now (gh pr merge 42 --disable-auto)')
+  })
+
+  test('with a review step that did not cover the head, the refusal offers rework or a re-review', () => {
+    const decision = decideMerge(facts({ pr: rebound(), flow: reviewedAt(OLD) }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain(
+      `Request tracked rework so the review step reviews this head, or request a re-review from noahsaso so they approve ${HEAD} itself`
+    )
+  })
+
+  test('an approval submitted after the head was pushed merges', () => {
+    const pr = pullRequest({ reviews: [noah(HEAD, 'APPROVED', '2026-12-15T12:00:01Z')] })
+    expect(decideMerge(facts({ pr, flow: solo() }))).toMatchObject({
+      action: 'merge',
+      basis: 'approved on GitHub by noahsaso on the exact head',
+    })
+  })
+
+  test('a missing or unparseable push time refuses an exact-head approval', () => {
+    for (const headPushedAt of [undefined, 'not a time']) {
+      const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD)] }), flow: solo(), headPushedAt }))
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(
+        `GitHub reports the approval by noahsaso (submitted ${APPROVED_AT}) on ${HEAD}, but Ficus could not read when that head was pushed`
+      )
+      expect(reasons(decision)).toContain('Request a re-review from noahsaso')
+    }
+  })
+
+  test('an approval with no submission time, or submitted the same moment as the push, does not count', () => {
+    const unknown = { author: 'noahsaso', isBot: false, state: 'APPROVED', commit: HEAD }
+    const unknownDecision = decideMerge(facts({ pr: pullRequest({ reviews: [unknown] }), flow: solo() }))
+    expect(unknownDecision.action).toBe('refuse')
+    expect(reasons(unknownDecision)).toContain('noahsaso (submitted at an unknown time)')
+    expect(
+      decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD, 'APPROVED', PUSHED)] }), flow: solo() })).action
+    ).toBe('refuse')
+  })
+
+  test('the internal review still covers the head when a GitHub approval is stale', () => {
+    const decision = decideMerge(facts({ pr: rebound() }))
+    expect(decision).toMatchObject({ action: 'merge' })
+    if (decision.action === 'merge') expect(decision.basis).toContain('every internal review step')
+  })
+
+  test('a fresh approval by another reviewer counts beside a stale one', () => {
+    const pr = pullRequest({
+      reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH), { ...noah(HEAD), author: 'photon' }],
+    })
+    expect(decideMerge(facts({ pr, flow: solo(), writeAccess: { noahsaso: true, photon: true } }))).toMatchObject({
+      action: 'merge',
+      basis: 'approved on GitHub by photon on the exact head',
+    })
   })
 })
 
@@ -922,6 +1016,7 @@ function fakeGitHub(
               latestOpinionatedReviews: {
                 nodes: live.reviews.map((review) => ({
                   state: review.state,
+                  submittedAt: review.submittedAt ?? null,
                   author: { __typename: review.isBot ? 'Bot' : 'User', login: review.author },
                   commit: review.commit ? { oid: review.commit } : null,
                 })),
@@ -1234,6 +1329,35 @@ describe('ficus pr merge', () => {
     expect(lastError()).toContain('--head must be the full 40-character commit SHA')
     expect(gh.calls).toEqual([])
   })
+  test('reads when the head was pushed and refuses an approval GitHub rebound to it after a merge from the base', async () => {
+    run = solo()
+    gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH)], reviewDecision: 'APPROVED' }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD, '--dry-run')
+    expect(lastError()).toContain(`that head was pushed at ${PUSHED}, after the approval`)
+    expect(lastError()).toContain('Request a re-review from noahsaso')
+    expect(gh.calls.map((call) => call.path)).toContain(
+      `/repos/${REPO}/activity?ref=${encodeURIComponent(`refs/heads/${BRANCH}`)}&per_page=100`
+    )
+    expect(gh.mutations()).toEqual([])
+  })
+
+  test('refuses an exact-head approval when the push time cannot be read or found', async () => {
+    run = solo()
+    for (const ci of [{ activityUnreadable: true }, { pushes: [{ after: OLD, timestamp: PUSHED }] }]) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD)] }), undefined, 'ficusagent', 'stale', {}, ci)
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain('Ficus could not read when that head was pushed')
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test('does not read the push time when no human approved the head on GitHub', async () => {
+    gh = fakeGitHub(pullRequest({ reviews: [noah(OLD)] }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.some((call) => call.path.includes('/activity'))).toBe(false)
+  })
 })
 
 describe('ficus pr merge without PR CI', () => {
@@ -1384,13 +1508,18 @@ describe('ficus pr merge without PR CI', () => {
     await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
     expect(lastError()).toBeUndefined()
     expect(gh.calls.map((call) => call.path)).not.toContain(`/repos/${REPO}/branches/main`)
-    expect(gh.calls.some((call) => call.path.includes('/check-suites') || call.path.includes('/activity'))).toBe(false)
+    expect(gh.calls.some((call) => call.path.includes('/check-suites'))).toBe(false)
     expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'passed' })
     expect(lastOutput()?.[1]).toContain('CI passed on this head.')
   })
 })
 
 describe('readPullRequest', () => {
+  test("reads each review's submission time", async () => {
+    const read = await readPullRequest(fakeGitHub(pullRequest({ reviews: [noah(HEAD)] })).github, REPO, 42)
+    expect(read.reviews).toEqual([noah(HEAD)])
+  })
+
   test('ignores a check rollup that belongs to another commit than the head', async () => {
     const live = pullRequest()
     const fake = fakeGitHub(live)

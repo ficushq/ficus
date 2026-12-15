@@ -178,7 +178,9 @@ reads the stream's bound pull request and the flow live. The approval that
 counts is every internal review step approving that exact head (Core records
 the head each result was submitted at; a step run by the agent whose work it
 reviews never counts), or a reviewer with write access approving that exact head
-on GitHub; a flow without a review step always needs the latter. With it, a
+on GitHub after it was pushed (GitHub can move an older approval onto a head
+merged in from the base; that never counts, so request a re-review); a flow
+without a review step always needs the latter. With it, a
 CLEAN pull request is merged when CI is green on that head (skipped checks are
 not passes), or when the repository has no PR CI there: no check passed, failed
 or is pending, every reported check was skipped or neutral, the base branch
