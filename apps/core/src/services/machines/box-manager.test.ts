@@ -3715,13 +3715,27 @@ if [ "$verb" = show ]; then
   elif [ "$READBACK" = error ]; then exit 94
   elif [ "$READBACK" = empty ]; then :
   elif [ "$property" = ActiveState ]; then cat "$FIXTURE/$unit.active"
-  elif [ "$property" = UnitFileState ]; then cat "$FIXTURE/$unit.enabled"
+  # The manager caches a unit's file state until its next reload.
+  elif [ "$property" = UnitFileState ]; then cat "$FIXTURE/$unit.cached" 2>/dev/null || cat "$FIXTURE/$unit.enabled"
   else exit 95; fi
   exit 0
 fi
+# is-enabled reads the links on disk; like systemctl, it fails unless enabled.
+if [ "$verb" = is-enabled ]; then
+  [ "$READBACK" != error ] || exit 94
+  [ "$READBACK" != empty ] || exit 1
+  cat "$FIXTURE/$1.enabled"
+  [ "$(cat "$FIXTURE/$1.enabled")" = enabled ]
+  exit
+fi
 [ "\${1:-}" != --now ] || shift
+reload=true
+if [ "\${1:-}" = --no-reload ]; then reload=false; shift; fi
 for unit in "$@"; do
   [ -f "$FIXTURE/$unit.active" ] || exit 96
+  case "$verb" in
+    disable|enable) [ "$reload" = true ] || [ -f "$FIXTURE/$unit.cached" ] || cp "$FIXTURE/$unit.enabled" "$FIXTURE/$unit.cached" ;;
+  esac
   case "$verb" in
     disable) echo disabled >"$FIXTURE/$unit.enabled" ;;
     enable) echo enabled >"$FIXTURE/$unit.enabled"; echo active >"$FIXTURE/$unit.active" ;;
@@ -3731,6 +3745,10 @@ for unit in "$@"; do
     *) exit 97 ;;
   esac
 done
+# Without --no-reload, enable and disable reload the whole manager.
+case "$verb" in
+  disable|enable) if [ "$reload" = true ]; then echo reload >>"$FIXTURE/calls"; rm -f "$FIXTURE"/*.cached; fi ;;
+esac
 `
     )
     // Socket-failure diagnostics: who holds the port, and what systemd logged.
@@ -3782,6 +3800,9 @@ done
       fail: (verb: string, state = '') => {
         failVerb = verb
         readback = state
+        // A system-mode resume enables only a socket that is not enabled on
+        // disk, so an enable can only fail for a parked box.
+        if (verb === 'enable') writeFileSync(join(dir, `${names.socket}.enabled`), 'disabled')
       },
       diagnostics: (holder: string, journal: string) => {
         writeFileSync(join(dir, 'holder'), holder)
@@ -3880,6 +3901,11 @@ done
         }
         expect(await stopBox(sandboxId, deps)).toEqual({ kind: 'verified' })
         expect(f.value(f.names.socket, 'enabled')).toBe('disabled')
+        // Parking never reloads the manager (PID1 for a system-mode box), and
+        // verifies the link on disk while the manager's cached state is stale.
+        expect(f.calls()).toContain(`disable --no-reload ${f.names.socket}`)
+        expect(f.calls()).not.toMatch(/^reload$/m)
+        expect(f.calls()).toContain(`is-enabled ${f.names.socket}`)
         f.reboot()
         for (const unit of f.names.allUnits.split(' ')) expect(f.value(unit, 'active')).toBe('inactive')
         expect(await stopBox(sandboxId, deps)).toEqual({ kind: 'verified' })

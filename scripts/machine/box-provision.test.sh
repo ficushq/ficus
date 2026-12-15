@@ -282,22 +282,32 @@ if [ "${STUB_RUN:-}" = holder ] && [ ! -e "$STUB_R/holder-entered" ]; then
   done
 fi
 echo "systemctl $*" >>"$STUB_R/calls.log"
-dir="$STUB_R/etc/systemd/system"; verb=""; units=""; manager_args=(); reload_args=()
+dir="$STUB_R/etc/systemd/system"; verb=""; units=""; manager_args=(); reload_args=(); root_args=()
 for a in "$@"; do
   case "$a" in
     --machine=*) u=${a#--machine=}; u=${u%@.host}; manager_args=("$a" --user); dir="$(grep -m1 "^$u:" "$STUB_R/fakedb/passwd" | cut -d: -f6)/.config/systemd/user" ;;
     --no-reload) reload_args=(--no-reload) ;;
+    --root=*) root_args=("$a") ;;
     -*) ;;
     *) if [ -z "$verb" ]; then verb=$a; else units="$units $a"; fi ;;
   esac
 done
+# PID1 answers one D-Bus call at a time, and none while it reloads: every
+# call that reaches it holds pid1.lock until it is answered. --root edits the
+# links client-side, --machine talks to a user manager, and --version asks
+# nobody, so those never wait.
+if [ -n "$verb" ] && [ -z "${manager_args[*]}" ] && [ -z "${root_args[*]}" ] && [ -z "${STUB_IN_PID1:-}" ]; then
+  exec 9>>"$STUB_R/pid1.lock"
+  flock 9
+  export STUB_IN_PID1=1
+fi
 installs() { sed -n "s/^$1=//p" "$dir/$2" 2>/dev/null; }
 case "$verb" in
   daemon-reload)
-    # The first PID1 reload stays in progress while reload-hold exists.
-    if [ -z "${manager_args[*]}" ] && [ -e "$STUB_R/reload-hold" ] && mkdir "$STUB_R/reload-held" 2>/dev/null; then
-      for _ in $(seq 1 1000); do [ -e "$STUB_R/reload-hold" ] || break; sleep .01; done
-    fi
+    # The concurrency test sees every PID1 reload start, and holds each one in
+    # progress until it opens the gate.
+    if [ -z "${manager_args[*]}" ] && [ -p "$STUB_R/events" ]; then echo reload-start >>"$STUB_R/events"; fi
+    if [ -z "${manager_args[*]}" ] && [ -p "$STUB_R/reload-gate" ]; then read -r _ <"$STUB_R/reload-gate"; fi
     # A PID1 reload that does not finish in time: timeout(1) reports 124.
     if [ -z "${manager_args[*]}" ] && [ -f "$STUB_R/fakedb/reload-timeout" ]; then exit 124; fi
     if [ -z "${manager_args[*]}" ] && [ -d "$STUB_R/sys/fs/cgroup/user.slice/user-1001.slice" ]; then
@@ -379,7 +389,7 @@ case "$verb" in
       [ -e "$dir/$u" ] || exit 1
       touch "$STUB_R/fakedb/active-$u"
     done ;;
-  reenable) "$0" "${manager_args[@]}" "${reload_args[@]}" disable $units || exit $?; "$0" "${manager_args[@]}" "${reload_args[@]}" enable $units ;;
+  reenable) "$0" "${root_args[@]}" "${manager_args[@]}" "${reload_args[@]}" disable $units || exit $?; "$0" "${root_args[@]}" "${manager_args[@]}" "${reload_args[@]}" enable $units ;;
   enable) [ ! -f "$STUB_R/fakedb/fail-enable" ] || exit 87
     for u in $units; do [ -e "$dir/$u" ] || exit 1
       for t in $(installs WantedBy "$u"); do mkdir -p "$dir/$t.wants"; ln -sfn "$dir/$u" "$dir/$t.wants/$u"; done
@@ -1235,9 +1245,10 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'host floors: user.slice bounds the user-mode boxes plus root' \
     "$(cat "${R}/etc/systemd/system/user.slice.d/50-ficus-memory-floor.conf")" \
     "$(printf '[Slice]\nMemoryLow=%s' "$(( (256 * 1024 + 8131584 * 10 / 100 / 4) * 1024 ))")"
-  expect_eq 'failed units: dead user managers are reset before the reload' \
+  # After the reload, so the run asks PID1 nothing before its reload ticket.
+  expect_eq 'failed units: dead user managers are reset after the reload' \
     "$(grep -E "^systemctl (reset-failed|daemon-reload)" "${R}/calls.log" | head -n2 | paste -sd'|' -)" \
-    'systemctl reset-failed user@*.service user-runtime-dir@*.service|systemctl daemon-reload'
+    'systemctl daemon-reload|systemctl reset-failed user@*.service user-runtime-dir@*.service'
   rm -rf "${R}"
 
   # A reload that times out while the HOST is under memory pressure is a
@@ -1415,10 +1426,17 @@ exit 0'
     expect_eq "reload count: fresh $mode provision succeeds" "$PROV_RC" 0
     expect_eq "reload count: fresh $mode provision reloads PID1 once" "$(pid1_reloads)" 1
     expect_eq "reload count: fresh $mode provision has no implicit reloads" "$(implicit_reloads)" 0
+    # Concurrent provisions coalesce only if none asks PID1 anything before
+    # its reload ticket: PID1 answers nothing while another reload runs.
+    expect_eq "reload count: fresh $mode provision asks PID1 nothing before its reload" \
+      "$(sed '/^systemctl daemon-reload$/q' "${R}/calls.log" | grep '^systemctl ' |
+        grep -v -e ' --root=' -e ' --machine=' -e '^systemctl --version$' -e '^systemctl daemon-reload$' || true)" ''
     if [ "$mode" = system ]; then
       expect_eq 'reload count: fresh system provision never reloads a user manager' "$(user_reloads)" 0
+      expect_eq 'reload count: system enablement links are written client-side' \
+        "$(grep -E '^systemctl .*(enable|disable)' "${R}/calls.log" | grep -vc -- " --root=${R} " || true)" 0
       expect_eq 'reload count: system enablement links are written before the one reload' \
-        "$(grep -E '^systemctl (reenable|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
+        "$(grep -E "^systemctl (--root=${R} reenable|daemon-reload)" "${R}/calls.log" | sed 's/ --root=[^ ]*//' | cut -d' ' -f2 | paste -sd'|' -)" \
         'reenable|daemon-reload'
     else
       expect_eq 'reload count: fresh user provision reloads its own manager once' "$(user_reloads)" 1
@@ -1437,6 +1455,8 @@ exit 0'
     expect_eq "reload count: $mode removal succeeds" "$PROV_RC" 0
     expect_eq "reload count: $mode removal reloads PID1 once" "$(pid1_reloads)" 1
     expect_eq "reload count: $mode removal has no implicit reloads" "$(implicit_reloads)" 0
+    expect_eq "reload count: $mode removal disables the system units client-side" \
+      "$(grep -c "^systemctl --root=${R} disable --no-reload ficus-box-${BOX}.socket ficus-box-${BOX}.service$" "${R}/calls.log")" 1
     expect_eq "reload count: $mode removal reloads after userdel" \
       "$(grep -E '^(userdel|systemctl daemon-reload)' "${R}/calls.log" | cut -d' ' -f1-2 | paste -sd'|' -)" \
       'userdel -r|systemctl daemon-reload'
@@ -1467,39 +1487,97 @@ exit 0'
   rm -rf "${R}"
 
   # -- concurrent provisions coalesce their reloads ------------------------------
-  # Box A's reload is in progress when B and C finish writing: B's reload covers
-  # C too, so three provisions cost two reloads, not three.
+  # The stub's PID1 answers one call at a time and none while it reloads, as
+  # systemd does. Box A's reload is held in progress while five more provisions
+  # start. None of them may need PID1 before its reload ticket, so all five
+  # ticket during A's reload, and the next reload covers them all: six
+  # provisions cost two reloads. (On systemd 255 they cost six while the
+  # enablement links still went through PID1: each run then took its ticket
+  # only after the reload in progress, and every run reloaded on its own.)
+  #
+  # Every step waits for an event the runs report through a FIFO, never for
+  # time: the flock shim reports each run reaching the host reload lock (its
+  # ticket is taken by then), and the stub reports each PID1 reload starting,
+  # then holds it until the test opens the gate. The reload timeout and the
+  # reload lock bound are lifted for these runs (both are tested on their own),
+  # so no outcome depends on how fast the machine is. The read guard only turns
+  # a deadlock into a failure instead of a hung job.
   make_host
-  touch "${R}/reload-hold"
   # The accounts exist already: the fake account files are not safe for
   # concurrent writers, the provisioning path under test is.
   printf 'root:x:0:\n' >"${R}/fakedb/group"
-  for b in a b c; do
+  conc_boxes=()
+  for b in a b c d e f; do
     u="box_${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}"
+    conc_boxes+=("$u")
     mkdir -p "${R}/home/${u}"
     printf '%s:x:1001:1001::%s:/bin/bash\n' "$u" "${R}/home/${u}" >>"${R}/fakedb/passwd"
   done
+  shim flock "case \" \$* \" in *' 203 '*) echo reload-lock >>\"\$STUB_R/events\" ;; esac; exec $(command -v flock) \"\$@\""
+  # timeout(1) without the deadline: drop its options and duration.
+  shim timeout 'while [ $# -gt 0 ]; do case "$1" in -*) shift ;; *) shift; break ;; esac; done; exec "$@"'
+  mkfifo "${R}/events" "${R}/reload-gate"
+  exec 8<>"${R}/events"
+  conc_pids=()
   conc_run() { # USER SANDBOX
-    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS=20 \
-      bash "${TARGET}" --unix-user "$1" --port 20001 --sandbox-id "$2" --unit-mode system \
-      >"${R}/$1.out" 2>"${R}/$1.err"
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS=3600 \
+      setsid bash "${TARGET}" --unix-user "$1" --port 20001 --sandbox-id "$2" --unit-mode system \
+      >"${R}/$1.out" 2>"${R}/$1.err" &
+    conc_pids+=("$!")
   }
-  conc_run box_aaaaaaaaaaaa agent_a & pid_a=$!
-  for _ in $(seq 1 500); do [ -d "${R}/reload-held" ] && break; sleep .01; done
-  conc_run box_bbbbbbbbbbbb agent_b & pid_b=$!
-  conc_run box_cccccccccccc agent_c & pid_c=$!
-  for _ in $(seq 1 1000); do [ "$(cat "${R}/run/ficus-box-reload/requested" 2>/dev/null)" = 3 ] && break; sleep .01; done
-  expect_eq 'coalesce: B and C finished their writes while A reloads' "$(cat "${R}/run/ficus-box-reload/requested")" 3
-  expect_eq 'coalesce: only A has reloaded so far' "$(pid1_reloads)" 1
-  rm "${R}/reload-hold"
-  rc_a=0; wait "$pid_a" || rc_a=$?
-  rc_b=0; wait "$pid_b" || rc_b=$?
-  rc_c=0; wait "$pid_c" || rc_c=$?
-  expect_eq 'coalesce: all three provisions succeed' "${rc_a}${rc_b}${rc_c}" 000
-  expect_eq 'coalesce: three provisions cost two PID1 reloads' "$(pid1_reloads)" 2
-  expect_eq 'coalesce: exactly one run skipped its reload' \
-    "$(cat "${R}"/box_*.err | grep -c 'coalesced: a reload that started after' || true)" 1
-  expect_eq 'coalesce: the covered tickets are recorded' "$(cat "${R}/run/ficus-box-reload/completed")" 3
+  next_event() { # → conc_event
+    conc_event=''
+    read -r -t 120 -u 8 conc_event || conc_event='nothing (deadlock)'
+  }
+  coalesce_scenario() {
+    local seen i
+    conc_run "${conc_boxes[0]}" agent_a
+    next_event; seen=$conc_event; next_event; seen="${seen} ${conc_event}"
+    expect_eq 'coalesce: A takes its ticket and starts reloading' "$seen" 'reload-lock reload-start'
+    [ "$seen" = 'reload-lock reload-start' ] || return 1
+    for i in 1 2 3 4 5; do conc_run "${conc_boxes[$i]}" "agent_$i"; done
+    seen=''
+    for i in 1 2 3 4 5; do next_event; seen="${seen}${seen:+ }${conc_event}"; done
+    expect_eq 'coalesce: the other five reach the reload lock while PID1 is busy reloading for A' \
+      "$seen" 'reload-lock reload-lock reload-lock reload-lock reload-lock'
+    [ "$seen" = 'reload-lock reload-lock reload-lock reload-lock reload-lock' ] || return 1
+    expect_eq 'coalesce: all six tickets are taken during that reload' "$(cat "${R}/run/ficus-box-reload/requested")" 6
+    expect_eq 'coalesce: only A has reloaded so far' "$(pid1_reloads)" 1
+    # A's reload finishes; one waiting run reloads for all five.
+    echo go >"${R}/reload-gate"
+    next_event
+    expect_eq 'coalesce: one more reload starts' "$conc_event" reload-start
+    [ "$conc_event" = reload-start ] || return 1
+    # The last one held: any further reload would run straight through.
+    exec 7>"${R}/reload-gate"
+    rm "${R}/reload-gate"
+    echo go >&7
+    exec 7>&-
+  }
+  if coalesce_scenario; then
+    conc_rcs=''
+    for pid in "${conc_pids[@]}"; do
+      rc=0; wait "$pid" || rc=$?
+      conc_rcs="${conc_rcs}${rc}"
+    done
+    expect_eq 'coalesce: all six provisions succeed' "$conc_rcs" 000000
+    expect_eq 'coalesce: six provisions cost two PID1 reloads' "$(pid1_reloads)" 2
+    expect_eq 'coalesce: four runs skipped their reload' \
+      "$(cat "${R}"/box_*.err | grep -c 'coalesced: a reload that started after' || true)" 4
+    expect_eq 'coalesce: the covered tickets are recorded' "$(cat "${R}/run/ficus-box-reload/completed")" 6
+    expect_eq 'coalesce: no run reloaded without the lock' \
+      "$(cat "${R}"/box_*.err | grep -c 'reloading for .* without coalescing' || true)" 0
+  else
+    # Show where each run is stuck, then never leave a blocked run behind.
+    for pid in "${conc_pids[@]}"; do
+      echo "coalesce: run ${pid} processes: $(ps -o args= -s "$pid" 2>/dev/null | paste -sd'|' -)"
+    done
+    for f in "${R}"/box_*.err; do echo "coalesce: ${f##*/}: $(tail -n 3 "$f" | paste -sd'|' -)"; done
+    rm -f "${R}/reload-gate"
+    for pid in "${conc_pids[@]}"; do kill -KILL -- "-$pid" 2>/dev/null || true; done
+    for pid in "${conc_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+  fi
+  exec 8<&-
   rm -rf "${R}"
 
   # A lost or truncated ticket counter never makes new writes look covered by
@@ -1537,6 +1615,78 @@ exit 0'
     "$(grep -c 'held the host reload lock for 0.3s; reloading for' "${R}/stderr.log")" 1
   expect_eq 'reload lock held: bounded wait' "$(( $(date +%s%3N) - start_ms < 10000 ))" 1
   exec 7>&-
+  rm -rf "${R}"
+
+  # -- account files locked by another account change -----------------------------
+  # Concurrent account changes make useradd/usermod give up at once ("cannot
+  # lock /etc/passwd; try again later"). ensure_user retries just that, a
+  # bounded number of times (no pauses here: the delays are lifted), then
+  # fails with a specific error. Any other failure is not retried.
+  # The tool fails FAILURES times with ERROR and STATUS, then runs the usual
+  # shim (which logs the call itself).
+  locked_tool() { # TOOL FAILURES ERROR [STATUS]
+    mv "${R}/.shims/$1" "${R}/.shims/$1.real"
+    printf '%s\n' "$2" >"${R}/fakedb/$1-failures"
+    printf '%s\n' "$3" >"${R}/fakedb/$1-error"
+    printf '%s\n' "${4:-1}" >"${R}/fakedb/$1-status"
+    shim "$1" '
+tool=${0##*/}
+left=$(cat "$STUB_R/fakedb/$tool-failures")
+if [ "$left" -gt 0 ]; then
+  echo "$tool $*" >>"$STUB_R/calls.log"
+  echo $((left - 1)) >"$STUB_R/fakedb/$tool-failures"
+  echo "$tool wrote to stdout"
+  echo "$tool: $(cat "$STUB_R/fakedb/$tool-error")" >&2
+  exit "$(cat "$STUB_R/fakedb/$tool-status")"
+fi
+exec "$0.real" "$@"'
+  }
+  lock_provision() {
+    PROV_RC=0
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_ACCOUNT_LOCK_RETRY_DELAYS='0 0 0 0' \
+      bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id agent_x --unit-mode system \
+      >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  }
+  account_calls() { grep -c "^$1 " "${R}/calls.log" || true; }
+
+  make_host
+  locked_tool useradd 2 'cannot lock /etc/passwd; try again later.'
+  lock_provision
+  expect_eq 'account lock: useradd locked out twice still provisions' "$PROV_RC" 0
+  expect_eq 'account lock: useradd ran three times' "$(account_calls useradd)" 3
+  expect_eq 'account lock: each retry is reported' \
+    "$(grep -c 'useradd found the host account files locked for box_aaaaaaaaaaaa; retrying in 0s' "${R}/stderr.log")" 2
+  expect_eq 'account lock: the box is complete' "$(grep -c '^FICUS_BOX_UID=1001$' "${R}/stdout.log")" 1
+  expect_eq 'account lock: the tool'"'"'s stdout stays on stdout' \
+    "$(grep -c '^useradd wrote to stdout$' "${R}/stdout.log")|$(grep -c 'useradd wrote to stdout' "${R}/stderr.log" || true)" '2|0'
+  rm -rf "${R}"
+
+  make_host
+  locked_tool useradd 99 'cannot lock /etc/passwd; try again later.'
+  lock_provision
+  expect_eq 'account lock: a lock that never clears fails the provision' "$PROV_RC" 1
+  expect_eq 'account lock: useradd ran five times, then gave up' "$(account_calls useradd)" 5
+  expect_eq 'account lock: the specific error names the tool and the box' \
+    "$(grep -c 'FICUS_ACCOUNT_FILES_LOCKED useradd could not lock the host account files for box_aaaaaaaaaaaa in 5 attempts' "${R}/stderr.log")" 1
+  expect_eq 'account lock: useradd'"'"'s own error is passed through' \
+    "$(grep -c '^useradd: cannot lock /etc/passwd; try again later.$' "${R}/stderr.log")" 5
+  expect_eq 'account lock: nothing after the account was attempted' "$(grep -c '^systemctl ' "${R}/calls.log" || true)" 0
+  rm -rf "${R}"
+
+  make_host
+  locked_tool useradd 1 "user 'box_aaaaaaaaaaaa' already exists" 9
+  lock_provision
+  expect_eq 'account lock: any other useradd failure is not retried' "$(account_calls useradd)" 1
+  expect_eq 'account lock: and keeps its exit status' "$PROV_RC" 9
+  expect_eq 'account lock: and is not reported as a lock' "$(grep -c 'FICUS_ACCOUNT_FILES_LOCKED\|retrying in' "${R}/stderr.log" || true)" 0
+  rm -rf "${R}"
+
+  make_host
+  locked_tool usermod 1 'cannot lock /etc/group; try again later.'
+  lock_provision
+  expect_eq 'account lock: usermod locked out once still provisions' "$PROV_RC" 0
+  expect_eq 'account lock: usermod ran twice' "$(account_calls usermod)" 2
+  expect_eq 'account lock: the box joined ficus-browser' "$(grep -c '^ficus-browser:x:998:box_aaaaaaaaaaaa$' "${R}/fakedb/group")" 1
   rm -rf "${R}"
 
   # -- removal leaves nothing behind ------------------------------------------------
@@ -1639,8 +1789,13 @@ exit 0'
   expect_eq 'leftovers: not-found units of removed boxes are reset, live ones are not' \
     "$(grep -c '^systemctl reset-failed ficus-box-box_dead00000000.service ficus-box-box_000000000001-proxy.service$' "${R}/calls.log")" 1
   expect_eq 'leftovers: the deletions ride the one reload' "$(pid1_reloads)" 1
+  expect_eq 'leftovers: PID1 is asked about not-found units only after the reload' \
+    "$(grep -E '^systemctl (list-units|reset-failed ficus-box-|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
+    'daemon-reload|list-units|reset-failed'
   expect_eq 'leftovers: the run reports what it cleared' \
-    "$(grep -c 'cleared leftovers of 4 removed boxes, 1 stale user-slice drop-ins and 2 not-found units' "${R}/stderr.log")" 1
+    "$(grep -c 'cleared leftovers of 4 removed boxes and 1 stale user-slice drop-ins' "${R}/stderr.log")" 1
+  expect_eq 'leftovers: and the not-found units it reset' \
+    "$(grep -c 'reset 2 not-found units of removed boxes' "${R}/stderr.log")" 1
   exec 7>&-
   : >"${R}/fakedb/not-found-units"
   before=$(host_snapshot)

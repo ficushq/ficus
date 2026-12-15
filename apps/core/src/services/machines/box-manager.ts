@@ -3323,11 +3323,19 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
   // good, because `systemctl disable` fails on units that do not exist
   // (2026-10-30).
   const userGone = `( getent passwd ${shellQuote(box.unixUser)} >/dev/null; [ "$?" = 2 ] )`
+  // `--no-reload`: a plain `systemctl disable` reloads the whole manager,
+  // which for a system-mode box is PID1, and every new SSH login on the host
+  // waits for it (incident 2026-12-15). Parking needs no reload: removing the
+  // link closes the boot activation path on disk, and the units are stopped
+  // here. Until some later reload, systemd keeps the socket's cached
+  // UnitFileState (`show` would still say enabled), so the readback is
+  // `is-enabled`, which reads the links on disk; it exits non-zero for
+  // `disabled`, so only its output is checked.
   const stopCmd = ctl.onHost(
     (u) =>
-      `${userGone} || ( rc=0; ${ctl.systemctl} disable ${u.socket} || rc=1; ` +
+      `${userGone} || ( rc=0; ${ctl.systemctl} disable --no-reload ${u.socket} || rc=1; ` +
       `${ctl.systemctl} stop ${u.allUnits} || rc=1; [ "$rc" = 0 ] && ` +
-      `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && [ "$enabled" = disabled ] && ` +
+      `enabled=$(${ctl.systemctl} is-enabled ${u.socket} || true) && [ "$enabled" = disabled ] && ` +
       `for unit in ${u.allUnits}; do ` +
       `state=$(${ctl.systemctl} show -p ActiveState --value "$unit") || exit 1; ` +
       `case "$state" in inactive|failed) ;; *) exit 1 ;; esac; done )`
