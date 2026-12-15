@@ -45,7 +45,7 @@ const testHostKeyPin = keyscanPinResolverForTest()
  *
  * WHAT THIS DOES NOT COVER (deferred to the tenant-zero VM smoke, see
  * docs/wiki/machines/runtime.md § "Known limitations"): the full systemd `--user`
- * path (linger, the `ficus-sandbox-server.service` unit, `--machine=<user>@.host`
+ * path (linger, the `ficus-sandbox-server.service` unit, the user-manager
  * restart) only runs on a real VM with systemd as PID 1. This container test
  * validates everything AROUND that seam — the exact same ssh runner, tunnel
  * manager, server bundle, SandboxClient, and file/exec/reverse contracts.

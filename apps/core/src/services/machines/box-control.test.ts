@@ -84,11 +84,13 @@ describe('buildBoxControlCommand', () => {
           120_000
         )
       )
-      // Runtime control uses only the canonical units after finalization.
-      expect(stop).toContain(`${ctl.systemctl} stop ${ctl.allUnits}`)
-      expect(stop).not.toContain(`${ctl.systemctl} stop ${foreignUnits(ctl).allUnits}`)
-      expect(restart).toContain(`${ctl.systemctl} restart ${ctl.unit}`)
-      expect(restart).not.toContain(`${ctl.systemctl} restart ${foreignUnits(ctl).unit}`)
+      // Runtime control uses only the canonical units after finalization. The
+      // command sits inside withBoxHostLock's single-quoted script.
+      const locked = (command: string) => command.replace(/'/g, `'\\''`)
+      expect(stop).toContain(locked(`${ctl.systemctl} stop ${ctl.allUnits}`))
+      expect(stop).not.toContain(locked(`${ctl.systemctl} stop ${foreignUnits(ctl).allUnits}`))
+      expect(restart).toContain(locked(`${ctl.systemctl} restart ${ctl.unit}`))
+      expect(restart).not.toContain(locked(`${ctl.systemctl} restart ${foreignUnits(ctl).unit}`))
     }
   })
 

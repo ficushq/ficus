@@ -33,12 +33,25 @@ if id -u "$BOX" >/dev/null 2>&1; then exit 2; fi
 reserved="$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)"
 uid='' owned=false caller=''
 
+# The box user's own manager, reached as box-provision.sh's sysu reaches it:
+# systemctl --user run AS the box user (runuser's PAM stack has no
+# pam_systemd) against /run/user/<uid>. Never --machine=<user>@.host, which
+# opens a login-class logind session on every call. Answers only while the
+# manager runs; userctl below starts it first.
+manager_ctl() { # SECONDS UID SYSTEMCTL_ARGS...
+  local limit="$1" id="$2"
+  shift 2
+  timeout --kill-after=2s "$limit" runuser -u "$BOX" -- \
+    env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$id" systemctl --user "$@"
+}
+manager_running() { systemctl is-active --quiet "user@$1.service"; }
+
 # CI fixture only: no credentials/config dumps or host-wide journal. Collect
 # evidence before destroying the account, including when provisioning failed.
 diagnose_runtime_failure() {
   local uid="$1"
   echo "Rootless runtime failure diagnostics for $BOX (uid=$uid)"
-  timeout --kill-after=2s 5s systemctl --machine="$BOX@.host" --user \
+  manager_running "$uid" && manager_ctl 5s "$uid" \
     show docker.service -p ActiveState -p SubState -p Result -p ExecMainStatus -p ControlGroup || true
   timeout --kill-after=2s 5s journalctl --no-pager --boot --lines=80 --output=short-monotonic \
     "_UID=$uid" _SYSTEMD_USER_UNIT=docker.service || true
@@ -54,8 +67,11 @@ cleanup() {
     uid="$(id -u "$BOX" 2>/dev/null)" || uid=''
     if [ -n "$uid" ]; then
       if [ "$rc" -ne 0 ]; then diagnose_runtime_failure "$uid"; fi
-      timeout --kill-after=5s 10s systemctl --machine="$BOX@.host" --user stop \
-        ficus-sandbox-server.socket ficus-sandbox-server-proxy.service ficus-sandbox-server.service docker.service || rc=1
+      # A manager that is not running has nothing to stop; do not start one.
+      if manager_running "$uid"; then
+        manager_ctl 10s "$uid" stop \
+          ficus-sandbox-server.socket ficus-sandbox-server-proxy.service ficus-sandbox-server.service docker.service || rc=1
+      fi
       timeout --kill-after=5s 10s loginctl disable-linger "$BOX" || rc=1
       timeout --kill-after=5s 10s systemctl stop "user@$uid.service" || rc=1
       rm -f -- "/etc/systemd/system/user-$uid.slice.d/50-ficus-box.conf" \
@@ -96,7 +112,8 @@ provision() {
     --unit-mode user --with-docker --port 50123 --nproc 2 --memtotal-kb 1048576
   uid="$(id -u "$BOX")"
 }
-userctl() { timeout --kill-after=5s 30s systemctl --machine="$BOX@.host" --user "$@"; }
+# Start (or wait for) the manager through PID1, then call into it.
+userctl() { timeout --kill-after=5s 30s systemctl start "user@$uid.service" && manager_ctl 30s "$uid" "$@"; }
 as_box() {
   timeout --kill-after=5s 40s runuser -u "$BOX" -- \
     env -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
@@ -229,13 +246,16 @@ assert_delegated_workloads() { # MANAGER(system|user)
   marker_dir="$(mktemp -d /tmp/ficus-delegate.XXXXXX)"
   chown "$BOX" "$marker_dir"
   marker="$marker_dir/unit"
-  local -a run=(timeout --kill-after=5s 30s systemd-run --unit "ficus-ci-delegate-$manager" --collect
-    -p Delegate=yes -p DelegateSubgroup=supervisor -p ManagedOOMMemoryPressure=kill -p ManagedOOMMemoryPressureLimit=50%)
+  local -a run=(timeout --kill-after=5s 30s)
   if [ "$manager" = system ]; then
-    run+=(--uid "$BOX" --gid "$BOX")
+    run+=(systemd-run --uid "$BOX" --gid "$BOX")
   else
-    run+=("--machine=$BOX@.host" --user)
+    # The box manager, reached as userctl reaches it (no logind session).
+    timeout --kill-after=5s 30s systemctl start "user@$uid.service"
+    run+=(runuser -u "$BOX" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemd-run --user)
   fi
+  run+=(--unit "ficus-ci-delegate-$manager" --collect
+    -p Delegate=yes -p DelegateSubgroup=supervisor -p ManagedOOMMemoryPressure=kill -p ManagedOOMMemoryPressureLimit=50%)
   "${run[@]}" /usr/bin/python3 -c "$WORKLOAD_PROBE" "$marker"
   for _ in $(seq 1 100); do [ -s "$marker" ] && break; sleep 0.1; done
   unit_cg="$(cat "$marker")"

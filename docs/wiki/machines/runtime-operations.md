@@ -122,8 +122,9 @@ prioritized; nothing in the backend design blocks it.
 - **Diagnosing a box that never goes healthy.** The systemd unit tolerates a
   missing bundle/env and stays failed-and-retrying until they arrive; check the
   unit with `systemctl status ficus-box-<user>.service` (system mode) or
-  `systemctl --machine=<user>@.host --user status ficus-sandbox-server.service`
-  (user mode) and its journal on the machine. Under socket activation an
+  `sudo -u <user> XDG_RUNTIME_DIR=/run/user/$(id -u <user>) systemctl --user status ficus-sandbox-server.service`
+  (user mode; avoid `--machine=<user>@.host`, which opens a logind session for
+  the box user) and its journal on the machine. Under socket activation an
   `inactive (dead)` server unit is NOT a fault — check the `.socket` unit
   first: if it is `active (listening)`, the box is idle and healthy, and
   `curl 127.0.0.1:<boxPort>/healthz` on the machine will wake it.
@@ -131,7 +132,7 @@ prioritized; nothing in the backend design blocks it.
 ## Known limitations
 
 - **The full systemd path is validated only on real VMs.** `box-provision.sh`'s
-  linger + `--user` unit + `--machine=<user>@.host` restart — and, by extension,
+  linger + `--user` unit + user-manager restart — and, by extension,
   per-box **rootless docker** and **devbox** seeding — require systemd as PID 1,
   which a plain container does not have. The tenant-zero VM smoke test covers
   those paths end-to-end. The gated container integration test

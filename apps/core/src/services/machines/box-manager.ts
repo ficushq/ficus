@@ -1394,7 +1394,7 @@ export async function startBoxAndAwaitHealth(
   // is not enabled (a parked one); `is-enabled` reads the links on disk, not a
   // cached state. A user-mode box keeps the single `enable --now`: it reloads
   // only the box's own manager, and every extra call into that manager is one
-  // more connection through `--machine=<user>@.host`.
+  // more round trip (a PID1 start check plus a call as the box user).
   const enableAndStart = (u: { socket: string }) =>
     ctl.mode === 'system'
       ? `{ { [ "$(${ctl.systemctl} is-enabled ${u.socket} 2>/dev/null)" = enabled ] || ${ctl.systemctl} enable ${u.socket}; } && ${ctl.systemctl} start ${u.socket}; }`

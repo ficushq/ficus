@@ -10,7 +10,14 @@ import {
   verifyInstalledCommand,
 } from './box-reprovision-runtime'
 import type { MachineBox } from './queries'
-import { BOX_DOT_DIR, boxDotDir, boxUnitControl, boxUnixUser } from './box-paths'
+import {
+  BOX_DOT_DIR,
+  BOX_USER_SYSTEMCTL_SCRIPT,
+  boxDotDir,
+  boxUnitControl,
+  boxUnixUser,
+  boxUserSystemctl,
+} from './box-paths'
 
 describe('box unit names', () => {
   it('puts an agent_* box on ficus-box-<user> system units', () => {
@@ -67,26 +74,46 @@ describe('box unit commands on the host (executed)', () => {
   })
 
   /** `systemctl show -p LoadState --value <unit>` answers `loaded` for every
-   *  unit in $LOADED (space-separated); every other verb echoes its argv. */
+   *  unit in $LOADED (space-separated); every other verb echoes its argv.
+   *  Every systemctl call is also logged to $CALLS as
+   *  `<user>|<runtime dir>|<session bus>|<argv>`. Each way of opening a logind
+   *  session for the box user (the --machine transport, sudo -i, runuser -l,
+   *  su, systemd-run, machinectl) is logged to $SESSIONS and fails. */
   function stubs(): string {
     const dir = mkdtempSync(join(tmpdir(), 'box-paths-stub-'))
     dirs.push(dir)
-    writeFileSync(join(dir, 'sudo'), '#!/bin/sh\nif [ "$1" = "-u" ]; then shift 2; fi\nexec "$@"\n')
-    writeFileSync(
-      join(dir, 'systemctl'),
-      [
-        '#!/bin/sh',
+    const opensSession = 'echo "$(basename "$0") $*" >>"${SESSIONS:-/dev/null}"; exit 97'
+    const files: Record<string, string[]> = {
+      sudo: [
+        `case " $* " in *" -i "*|*" --login "*) ${opensSession} ;; esac`,
+        'if [ "$1" = "-u" ]; then STUB_AS_USER=$2; export STUB_AS_USER; shift 2; fi',
+        'exec "$@"',
+      ],
+      runuser: [
+        `[ "$1" = -u ] && [ "$3" = -- ] || { ${opensSession}; }`,
+        'STUB_AS_USER=$2; export STUB_AS_USER; shift 3',
+        'exec "$@"',
+      ],
+      su: [opensSession],
+      'systemd-run': [opensSession],
+      machinectl: [opensSession],
+      id: ['[ "$1" = -u ] && [ "$2" = -- ] && [ -n "$3" ] || exit 1', 'echo 1001'],
+      systemctl: [
+        `for a in "$@"; do case "$a" in --machine*|-M) ${opensSession} ;; esac; done`,
+        'printf "%s|%s|%s|%s\\n" "${STUB_AS_USER:-root}" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" "$*" >>"${CALLS:-/dev/null}"',
         'last=""; for a in "$@"; do last="$a"; done',
         'case " $* " in',
+        '  " start user@"*) ;;',
         '  *" show "*) case " $LOADED " in *" $last "*) echo loaded ;; *) echo not-found ;; esac ;;',
         '  *" is-active "*) for a in "$@"; do case " $ACTIVE " in *" $a "*) echo active ;; esac; done; echo inactive ;;',
         '  *) echo "RAN $*" ;;',
         'esac',
-        '',
-      ].join('\n')
-    )
-    chmodSync(join(dir, 'sudo'), 0o755)
-    chmodSync(join(dir, 'systemctl'), 0o755)
+      ],
+    }
+    for (const [name, lines] of Object.entries(files)) {
+      writeFileSync(join(dir, name), ['#!/bin/sh', ...lines, ''].join('\n'))
+      chmodSync(join(dir, name), 0o755)
+    }
     return dir
   }
 
@@ -105,7 +132,7 @@ describe('box unit commands on the host (executed)', () => {
     const ctl = boxUnitControl({ sandboxId, unixUser: boxUnixUser(sandboxId) })
     const stop = ctl.onHost((names) => `${ctl.systemctl} stop ${names.allUnits}`)
     // What the stub prints for a non-probe verb: its own argv.
-    const ran = (units: string) => `RAN ${`${ctl.systemctl} stop ${units}`.replace(/^sudo systemctl /, '')}`
+    const ran = (units: string) => `RAN ${ctl.mode === 'user' ? '--user ' : ''}stop ${units}`
 
     it(`${ctl.mode} mode: drives the Ficus units when they are loaded`, async () => {
       expect(await run(stop, { LOADED: `${ctl.unit} ${foreignUnits(ctl).unit}` })).toBe(ran(ctl.allUnits))
@@ -156,6 +183,66 @@ describe('box unit commands on the host (executed)', () => {
           child.exited,
         ])
         expect({ stdout, stderr, code }).toEqual({ stdout: '', stderr: '', code: 0 })
+      }
+    }
+  })
+
+  it('user mode reaches the box manager as the box user, after starting it, with no logind session', async () => {
+    const unixUser = boxUnixUser('squad_s1')
+    const ctl = boxUnitControl({ sandboxId: 'squad_s1', unixUser })
+    const dir = mkdtempSync(join(tmpdir(), 'box-paths-calls-'))
+    dirs.push(dir)
+    const calls = join(dir, 'calls')
+    const sessions = join(dir, 'sessions')
+    writeFileSync(calls, '')
+    writeFileSync(sessions, '')
+    // Composed the ways callers compose it: captured, chained, stderr redirected.
+    const command =
+      `state=$(${ctl.systemctl} show -p ActiveState --value ${ctl.socket}) && echo "got:$state" && ` +
+      `${ctl.systemctl} restart ${ctl.unit} 2>/dev/null`
+    const out = await run(command, {
+      CALLS: calls,
+      SESSIONS: sessions,
+      LOADED: ctl.socket,
+      // A caller's session bus must never leak into the box user's systemctl.
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/0/bus',
+    })
+    expect(out).toBe(`got:loaded\nRAN --user restart ${ctl.unit}`)
+    expect((await Bun.file(calls).text()).trim().split('\n')).toEqual([
+      'root||unix:path=/run/user/0/bus|start user@1001.service',
+      `${unixUser}|/run/user/1001||--user show -p ActiveState --value ${ctl.socket}`,
+      'root||unix:path=/run/user/0/bus|start user@1001.service',
+      `${unixUser}|/run/user/1001||--user restart ${ctl.unit}`,
+    ])
+    expect(await Bun.file(sessions).text()).toBe('')
+  })
+
+  it('user mode passes the box user to the host as data, never as shell code', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'box-paths-quote-'))
+    dirs.push(dir)
+    const calls = join(dir, 'calls')
+    const unixUser = `box_x'; touch ${dir}/pwned; '`
+    const ctl = boxUnitControl({ sandboxId: 'squad_s1', unixUser })
+    expect(ctl.systemctl).toBe(boxUserSystemctl(unixUser))
+    expect(ctl.systemctl).toContain(BOX_USER_SYSTEMCTL_SCRIPT.replace(/'/g, `'\\''`))
+    await run(`${ctl.systemctl} stop ${ctl.unit}`, { CALLS: calls })
+    expect(await Bun.file(join(dir, 'pwned')).exists()).toBe(false)
+    expect((await Bun.file(calls).text()).trim().split('\n').at(-1)).toBe(
+      `${unixUser}|/run/user/1001||--user stop ${ctl.unit}`
+    )
+  })
+
+  it('no box unit command opens a logind session for the box user', () => {
+    for (const sandboxId of ['agent_x', 'squad_x', 'system_manager_x', 'sb-legacy']) {
+      const ctl = boxUnitControl({ sandboxId, unixUser: boxUnixUser(sandboxId) })
+      for (const command of [
+        ctl.systemctl,
+        ctl.journalctl,
+        ctl.isActiveCommand(),
+        ctl.socketIsActiveCommand(),
+        ctl.isActiveCommandOf(ctl.proxy),
+      ]) {
+        expect(command).not.toMatch(/--machine|@\.host|machinectl|systemd-run|\bsu\b|sudo -i|runuser -l|--login/)
       }
     }
   })

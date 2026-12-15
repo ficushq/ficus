@@ -64,9 +64,12 @@
   minutes" until the pending removal completes, then provisions a fresh box.
   Before, ensure reused the leftover row and account.
   Deleting a user whose sessions were still closing wedged systemd-logind and
-  every new SSH login on a host on 2026-12-15. Removal itself opens no session:
-  it does not use `systemctl --machine=<user>@.host --user`, which opens a
-  logind session (PAM service `login`) for the box user on every call.
+  every new SSH login on a host on 2026-12-15. Removal itself opens no session
+  and does not call into the user manager at all; stopping
+  `user@<uid>.service` stops every unit in it. No host path uses
+  `systemctl --machine=<user>@.host --user`, which opens a logind session (PAM
+  service `login`) for the box user on every call (see
+  [runtime-provisioning](runtime-provisioning.md)).
 - **Stranded squad removal.** A squad removal holds the VM setup lease and marks
   the row `removing` before any host work, so a GHCR import or rebind cannot
   race it. If the host teardown then fails, the row stays `removing`: binds,

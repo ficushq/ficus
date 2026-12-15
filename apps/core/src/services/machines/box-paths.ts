@@ -121,10 +121,14 @@ function unitNames(prefix: string): BoxUnitNames {
  * which unit exists (the script is also passed `--unit-mode` explicitly, derived
  * from {@link boxUnitMode}).
  *
- * The two modes reach their manager in the two shapes systemd offers for
- * another user's manager: `--machine=<user>@.host --user` for control verbs
- * (needs a running per-user manager, which linger guarantees) and a
- * `sudo -u <user> env XDG_RUNTIME_DIR=…` drop for the read-only probes.
+ * A user-mode box's manager is reached without ever opening a logind session
+ * for the box user. `systemctl --machine=<user>@.host --user` is not used: it
+ * runs `systemd-run -pPAMName=login` under the hood, so every call opened a
+ * login-class session, and sessions still closing when the account was
+ * deleted wedged logind on 2026-12-15. Control verbs go through
+ * {@link boxUserSystemctl}; the read-only probes drop to the box user with
+ * `sudo -u <user> env XDG_RUNTIME_DIR=…`. Neither PAM stack (sudo's
+ * common-session-noninteractive, runuser) loads pam_systemd on Ubuntu 24.04.
  *
  * CONTRACT: the user-mode `journalctl` / `isActiveCommand()` strings reference
  * a `$uid` REMOTE shell variable, which the
@@ -136,7 +140,7 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
   const mode = boxUnitMode(input.sandboxId)
   const asBoxUser = `sudo -u ${shellQuoteBoxPath(unixUser)} env XDG_RUNTIME_DIR=/run/user/$uid`
   const names = unitNames(mode === 'system' ? `${BOX_UNIT_PREFIX}-${unixUser}` : USER_UNIT_PREFIX)
-  const systemctl = mode === 'system' ? 'sudo systemctl' : `sudo systemctl --machine=${unixUser}@.host --user`
+  const systemctl = mode === 'system' ? 'sudo systemctl' : boxUserSystemctl(unixUser)
   const isActiveCommandOf =
     mode === 'system'
       ? (unit: string) => `sudo systemctl is-active ${unit}`
@@ -152,6 +156,30 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
     socketIsActiveCommand: () => isActiveCommandOf(names.socket),
     onHost: (fn) => fn(names),
   }
+}
+
+/**
+ * The script behind {@link boxUserSystemctl}, run by root as
+ * `sh -c SCRIPT box-userctl <user> <systemctl args…>`. Starting
+ * user@<uid>.service through PID1 is a no-op while the manager runs, waits for
+ * it while it is still starting, and brings it up when it is not (the
+ * `--machine` transport started it too, through its login session).
+ * `systemctl --user` with XDG_RUNTIME_DIR set connects straight to the
+ * manager's own `$XDG_RUNTIME_DIR/systemd/private` socket, so no session bus
+ * is involved. box-provision.sh's `sysu` reaches the manager the same way.
+ */
+export const BOX_USER_SYSTEMCTL_SCRIPT =
+  'u=$1; shift; uid=$(id -u -- "$u") && systemctl start "user@$uid.service" && ' +
+  'exec runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"'
+
+/**
+ * A complete `systemctl` command prefix for the box user's own `--user`
+ * manager that opens no logind session. It is one simple command, so callers
+ * can append a verb and units, capture it with `$(…)` or chain it with `&&`
+ * and `||` exactly like `sudo systemctl`. It needs no remote `$uid`.
+ */
+export function boxUserSystemctl(unixUser: string): string {
+  return `sudo sh -c ${shellQuoteBoxPath(BOX_USER_SYSTEMCTL_SCRIPT)} box-userctl ${shellQuoteBoxPath(unixUser)}`
 }
 
 /** Single-quote a value for safe interpolation into a remote shell command

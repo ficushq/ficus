@@ -2403,6 +2403,17 @@ case "$*" in *UnitFileState*) echo enabled;; *ActiveState*) echo active;; esac
 `,
       { mode: 0o755 }
     )
+    // A user-mode box's manager is reached as the box user through the
+    // non-login runuser form; any other form (such as -l) would open a session.
+    writeFileSync(
+      join(fixture.shim, 'runuser'),
+      `#!/bin/sh
+[ "$1" = -u ] && [ -n "$2" ] && [ "$3" = -- ] || exit 97
+shift 3
+exec "$@"
+`,
+      { mode: 0o755 }
+    )
     const owner = runHostFixture(
       [
         bash,
@@ -2471,7 +2482,12 @@ case "$*" in *UnitFileState*) echo enabled;; *ActiveState*) echo active;; esac
       // The exited waiter cannot wake and mutate AFTER Core reported failure.
       expect(readFileSync(controls, 'utf8')).toBe(beforeRelease)
       await expect(restart(BOX_USER)).resolves.toBe('http://127.0.0.1:50100')
-      expect(readFileSync(controls, 'utf8')).toContain('--user restart ficus-sandbox-server.service')
+      const finalControls = readFileSync(controls, 'utf8').split('\n')
+      const userRestart = finalControls.lastIndexOf('--user restart ficus-sandbox-server.service')
+      expect(userRestart).toBeGreaterThan(-1)
+      // The box manager is started (or waited for) through PID1 before the call into it.
+      expect(finalControls.slice(0, userRestart).lastIndexOf('start user@1000.service')).toBeGreaterThan(-1)
+      expect(finalControls.join('\n')).not.toContain('--machine')
     } finally {
       writeFileSync(release, '')
       await owner

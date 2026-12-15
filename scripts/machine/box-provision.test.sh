@@ -203,6 +203,9 @@ if ! mv --version 2>/dev/null | grep -q GNU; then
   echo 'SKIP: provisioning harness (needs GNU coreutils)'
 else
   BOX=box_aaaaaaaaaaaa
+  # Every login-class session any harness run tried to open (see make_host).
+  STUB_SESSIONS_LOG=$(mktemp)
+  export STUB_SESSIONS_LOG
 
   shim() { # NAME BODY
     printf '#!/usr/bin/env bash\n%s\n' "$2" >"${R}/.shims/$1"
@@ -229,8 +232,19 @@ else
     # run_as_box pins PATH for the box user; keep the shims first on it so the
     # docker tooling below is stubbed too (never the host's real setuptool).
     local keep_shims='a=(); for x in "$@"; do case "$x" in PATH=*) x="PATH=$STUB_R/.shims:${x#PATH=}" ;; esac; a+=("$x"); done; exec "${a[@]}"'
-    shim sudo "if [ \"\$1\" = -u ]; then shift 2; fi; ${keep_shims}"
-    shim runuser "shift 3; ${keep_shims}"
+    # A login-class logind session for a box user is what wedged logind on
+    # 2026-12-15. Every way of opening one from a host script is recorded in
+    # STUB_SESSIONS_LOG and fails, so no test can pass through one: the
+    # --machine=<user>@.host transport (systemd-run with PAMName=login), sudo
+    # -i/--login, runuser -l and su (PAM stacks with pam_systemd), systemd-run
+    # and machinectl. Plain sudo -u and runuser -u (no pam_systemd on Ubuntu
+    # 24.04) set STUB_AS_USER, the account the fake systemctl --user runs as.
+    local opens_session='echo "$(basename "$0") $*" >>"${STUB_SESSIONS_LOG:-$STUB_R/login-sessions.log}"; echo "$(basename "$0"): would open a logind session" >&2; exit 97'
+    shim sudo "case \" \$* \" in *' -i '*|*' --login '*) ${opens_session} ;; esac; if [ \"\$1\" = -u ]; then export STUB_AS_USER=\"\$2\"; shift 2; fi; ${keep_shims}"
+    shim runuser "[ \"\$1\" = -u ] && [ \"\$3\" = -- ] || { ${opens_session}; }; export STUB_AS_USER=\"\$2\"; shift 3; ${keep_shims}"
+    shim su "${opens_session}"
+    shim systemd-run "${opens_session}"
+    shim machinectl "${opens_session}"
     shim getent 'grep -m1 "^$2:" "$STUB_R/fakedb/$1" || exit 2'
     shim id '
 if [ "$1" = -u ] && [ $# -eq 1 ]; then echo "${STUB_CALLER_UID:-0}"; exit 0; fi
@@ -285,7 +299,17 @@ echo "systemctl $*" >>"$STUB_R/calls.log"
 dir="$STUB_R/etc/systemd/system"; verb=""; units=""; manager_args=(); reload_args=(); root_args=()
 for a in "$@"; do
   case "$a" in
-    --machine=*) u=${a#--machine=}; u=${u%@.host}; manager_args=("$a" --user); dir="$(grep -m1 "^$u:" "$STUB_R/fakedb/passwd" | cut -d: -f6)/.config/systemd/user" ;;
+    --machine=*|-M)
+      echo "systemctl $*" >>"${STUB_SESSIONS_LOG:-$STUB_R/login-sessions.log}"
+      echo "systemctl: --machine would open a logind session" >&2; exit 97 ;;
+    --user)
+      # A real systemctl --user reaches the manager of the account it runs as,
+      # through $XDG_RUNTIME_DIR/systemd/private, and only while it is running.
+      u="${STUB_AS_USER:-}"; manager_args=(--user)
+      line=$(grep -m1 "^$u:" "$STUB_R/fakedb/passwd") || { echo "systemctl --user: not running as a box user" >&2; exit 1; }
+      [ "${XDG_RUNTIME_DIR:-}" = "/run/user/$(echo "$line" | cut -d: -f3)" ] || { echo "systemctl --user: \$XDG_RUNTIME_DIR not the box manager" >&2; exit 1; }
+      [ -f "$STUB_R/fakedb/manager-groups" ] || { echo "Failed to connect to bus: No such file or directory" >&2; exit 1; }
+      dir="$(echo "$line" | cut -d: -f6)/.config/systemd/user" ;;
     --no-reload) reload_args=(--no-reload) ;;
     --root=*) root_args=("$a") ;;
     -*) ;;
@@ -383,6 +407,13 @@ case "$verb" in
       rm -f "$STUB_R/fakedb/manager-groups" ;;
     esac ;;
   start|restart)
+    # Starting the box user manager through PID1 (no logind session): it comes
+    # up with the current supplementary groups of the account.
+    case "$units" in " user@1001.service")
+      [ -n "${manager_args[*]}" ] && exit 1
+      [ -f "$STUB_R/fakedb/manager-groups" ] || id -nG "$(grep -m1 ":x:1001:" "$STUB_R/fakedb/passwd" | cut -d: -f1)" >"$STUB_R/fakedb/manager-groups"
+      exit 0 ;;
+    esac
     case "$units" in *" docker.service"*) [ ! -f "$STUB_R/fakedb/fail-docker-start" ] || exit 93 ;; esac
     [ ! -f "$STUB_R/fakedb/fail-start" ] || exit 86
     for u in $units; do
@@ -688,9 +719,9 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'fresh user box: ficus-sandbox-server.socket is enabled in the user manager' \
     "$(is_link_to "${U}/sockets.target.wants/ficus-sandbox-server.socket" "${U}/ficus-sandbox-server.socket")" 'yes'
   expect_eq 'fresh user box: the enable went to the box user manager' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user reenable --no-reload ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
+    "$(grep -c "^systemctl --user reenable --no-reload ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
   expect_eq 'fresh user box: the socket was explicitly started by the box user manager' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user start ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
+    "$(grep -c "^systemctl --user start ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
   expect_eq 'fresh user box: its first manager inherits browser membership' \
     "$(grep -c -w ficus-browser "${R}/fakedb/manager-groups" || true)" '1'
   expect_eq 'fresh user box: no existing manager needs stopping' \
@@ -744,7 +775,7 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
       --subuid-file "${R}/subuid" --subgid-file "${R}/subgid" --memtotal-kb 8131584 --swaptotal-kb 0 --nproc 8
   }
   docker_verbs() { # VERB → how many times provisioning ran it on docker.service
-    grep -c "^systemctl --machine=${BOX}@.host --user $1 docker.service$" "${R}/calls.log" || true
+    grep -c "^systemctl --user $1 docker.service$" "${R}/calls.log" || true
   }
   # sudo/runuser may preserve the caller's XDG/Docker config. Docker's real
   # setuptool uses XDG_CONFIG_HOME for its unit, independently of HOME:
@@ -841,7 +872,7 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'docker recovery hook added: hook is installed' \
     "$(grep -c '^ExecStartPre=.*--recover-docker-state$' "${DU}/docker.service.d/override.conf")" 1
   expect_eq 'docker recovery hook added: the manager reloads the drop-in' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user daemon-reload$" "${R}/calls.log" || true)" 2
+    "$(grep -c "^systemctl --user daemon-reload$" "${R}/calls.log" || true)" 2
   expect_eq 'docker containment: persistent cap reload precedes linger/autostart' \
     "$(grep -E '^systemctl daemon-reload$|^loginctl enable-linger|^setuptool' "${R}/calls.log" | head -n1)" \
     'systemctl daemon-reload'
@@ -872,9 +903,9 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   # Two manager reloads per run (box unit, containment drop-in) plus the one
   # retry the wrapper makes after the disconnect; the drop-in is verified once.
   expect_eq 'docker reload disconnect: reload was retried' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user daemon-reload$" "${R}/calls.log" || true)" 3
+    "$(grep -c "^systemctl --user daemon-reload$" "${R}/calls.log" || true)" 3
   expect_eq 'docker reload disconnect: drop-in verified through the manager' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user show -p DropInPaths -p NeedDaemonReload docker.service$" "${R}/calls.log" || true)" 1
+    "$(grep -c "^systemctl --user show -p DropInPaths -p NeedDaemonReload docker.service$" "${R}/calls.log" || true)" 1
   expect_eq 'docker reload disconnect: no containment failure' \
     "$(grep -c 'Docker containment failed' "${R}/stderr.log" || true)" 0
   expect_eq 'docker reload disconnect: docker not stopped or disabled' \
@@ -1399,13 +1430,90 @@ exit 0'
   expect_eq 'logind down: the account is kept' "$(user_kept)" yes
   rm -rf "${R}"
 
+  # A session that appears while the home is being archived fails the SECOND
+  # check, right before userdel: the account is kept, but the archive is already
+  # written (prune_box_archives bounds those across retries).
+  logind_host
+  real_tar=$(command -v tar)
+  shim tar "\"${real_tar}\" \"\$@\" || exit \$?
+printf '375600 1001 ${BOX} - - closing\n' >>\"\$STUB_R/fakedb/sessions\"
+touch \"\$STUB_R/fakedb/sticky-sessions\""
+  session_remove_run
+  expect_eq 'session during archive: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'session during archive: checked before the archive and again before userdel' \
+    "$(grep -E '^(loginctl terminate-user 1001|loginctl list-sessions|userdel)' "${R}/calls.log" | cut -d' ' -f1-2 | uniq | paste -sd'|' -)" \
+    'loginctl terminate-user|loginctl list-sessions|loginctl terminate-user|loginctl list-sessions'
+  expect_eq 'session during archive: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'session during archive: the account is kept' "$(user_kept)" yes
+  expect_eq 'session during archive: the archive written before the check stays' "$(archives)" 1
+  expect_eq 'session during archive: names the session that appeared' \
+    "$(grep -c "FICUS_BOX_SESSIONS_REMAIN box=${BOX} uid=1001 sessions=375600 " "${R}/stderr.log")" 1
+  rm -rf "${R}"
+
+  # -- the box user manager is reached without a logind session ----------------
+  # sysu starts user@<uid>.service through PID1 (a no-op when it runs, a wait
+  # while it starts) and then runs `systemctl --user` as the box user with
+  # runuser. The fake systemctl --user answers only for the box account, with
+  # its /run/user/<uid>, while the fake manager runs; every session-opening
+  # path fails into STUB_SESSIONS_LOG.
+  first_user_manager_call() {
+    grep -E '^systemctl (--user |start user@1001\.service$)' "${R}/calls.log" | head -n1
+  }
+  # Provisioning always runs as root (a non-root caller re-enters through sudo
+  # first), so this one run covers every sysu call of a user-mode Docker box.
+  make_host
+  docker_shims
+  : >"${STUB_SESSIONS_LOG}.case"
+  PROV_RC=0
+  PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" STUB_SESSIONS_LOG="${STUB_SESSIONS_LOG}.case" \
+    bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id squad_nosession --unit-mode user --with-docker \
+    --subuid-file "${R}/subuid" --subgid-file "${R}/subgid" --memtotal-kb 8131584 --nproc 8 \
+    >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  expect_eq 'no session: user-mode Docker provision succeeds' "$PROV_RC" 0
+  expect_eq 'no session: no session-opening call' "$(cat "${STUB_SESSIONS_LOG}.case")" ''
+  expect_eq 'no session: the manager is started before the first call into it' \
+    "$(first_user_manager_call)" 'systemctl start user@1001.service'
+  expect_eq 'no session: every call into the box manager follows a start of it' \
+    "$(awk '/^systemctl start user@1001\.service$/ { started = 1; next }
+      /^systemctl --user / {
+        if (nested > 0) { nested--; next }  # the fake reenable runs disable and enable itself
+        if (!started) bad++
+        started = 0
+        if (/ reenable /) nested = 2
+      }
+      END { print bad + 0 }' "${R}/calls.log")" 0
+  expect_eq 'no session: Docker and the socket were started in the box manager' \
+    "$(grep -cE '^systemctl --user (start|restart) (docker\.service|ficus-sandbox-server\.socket)$' "${R}/calls.log")" 2
+  rm -f "${STUB_SESSIONS_LOG}.case"
+  rm -rf "${R}"
+
+  # Converting a user-mode box whose manager is down (or still starting) to the
+  # system unit: sysu brings the manager up to stop and disable the old units,
+  # and the conversion stops it again, since no session or linger owns it.
+  make_host
+  provision --sandbox-id squad_convert --unit-mode user
+  expect_eq 'conversion: user-mode provision succeeds' "$PROV_RC" 0
+  rm -f "${R}/fakedb/manager-groups"
+  : >"${R}/calls.log"
+  provision --sandbox-id squad_convert --unit-mode system
+  expect_eq 'conversion: system-mode provision succeeds' "$PROV_RC" 0
+  expect_eq 'conversion: the stopped manager is started before the old units are stopped' \
+    "$(first_user_manager_call)" 'systemctl start user@1001.service'
+  expect_eq 'conversion: the old socket was disabled in the box manager' \
+    "$([[ -L ${R}/home/${BOX}/.config/systemd/user/sockets.target.wants/ficus-sandbox-server.socket ]] && echo yes || echo no)" no
+  expect_eq 'conversion: the manager is stopped after the last call into it' \
+    "$(grep -E '^systemctl (--user |stop user@1001\.service$)' "${R}/calls.log" | tail -n1)" 'systemctl stop user@1001.service'
+  expect_eq 'conversion: no user manager is left running' \
+    "$([[ -f ${R}/fakedb/manager-groups ]] && echo yes || echo no)" no
+  rm -rf "${R}"
+
   # -- one PID1 reload per provision and per removal ---------------------------
   # `systemctl daemon-reload` stalls every new SSH login on the host while PID1
   # re-reads its units (8-10s on the 2026-12-15 incident host, four per
   # system-mode provision). Count the explicit reloads, and make sure no
   # enable/disable/reenable reloads implicitly (only --no-reload skips that).
   pid1_reloads() { grep -c '^systemctl daemon-reload$' "${R}/calls.log" || true; }
-  user_reloads() { grep -c "^systemctl --machine=${BOX}@.host --user daemon-reload$" "${R}/calls.log" || true; }
+  user_reloads() { grep -c "^systemctl --user daemon-reload$" "${R}/calls.log" || true; }
   implicit_reloads() { # enable/disable/reenable calls that would reload a manager
     grep -E '^systemctl .*(^| )(enable|disable|reenable)( |$)' "${R}/calls.log" | grep -vc -- '--no-reload' || true
   }
@@ -1427,10 +1535,12 @@ exit 0'
     expect_eq "reload count: fresh $mode provision reloads PID1 once" "$(pid1_reloads)" 1
     expect_eq "reload count: fresh $mode provision has no implicit reloads" "$(implicit_reloads)" 0
     # Concurrent provisions coalesce only if none asks PID1 anything before
-    # its reload ticket: PID1 answers nothing while another reload runs.
+    # its reload ticket: PID1 answers nothing while another reload runs. That
+    # includes the start of the box user manager that every call into it makes
+    # first: in user mode none happens before the reload.
     expect_eq "reload count: fresh $mode provision asks PID1 nothing before its reload" \
       "$(sed '/^systemctl daemon-reload$/q' "${R}/calls.log" | grep '^systemctl ' |
-        grep -v -e ' --root=' -e ' --machine=' -e '^systemctl --version$' -e '^systemctl daemon-reload$' || true)" ''
+        grep -v -e ' --root=' -e '^systemctl --version$' -e '^systemctl daemon-reload$' || true)" ''
     if [ "$mode" = system ]; then
       expect_eq 'reload count: fresh system provision never reloads a user manager' "$(user_reloads)" 0
       expect_eq 'reload count: system enablement links are written client-side' \
@@ -1441,7 +1551,7 @@ exit 0'
     else
       expect_eq 'reload count: fresh user provision reloads its own manager once' "$(user_reloads)" 1
       expect_eq 'reload count: user enablement links are written before its manager reload' \
-        "$(grep -E "^systemctl --machine=${BOX}@.host --user (reenable|daemon-reload)" "${R}/calls.log" | cut -d' ' -f4 | paste -sd'|' -)" \
+        "$(grep -E "^systemctl --user (reenable|daemon-reload)" "${R}/calls.log" | cut -d' ' -f3 | paste -sd'|' -)" \
         'reenable|daemon-reload'
     fi
     expect_eq "reload count: fresh $mode box socket readback still passes" \
@@ -1967,6 +2077,10 @@ exec "$0.real" "$@"'
   expect_eq 'other socket failure: no port-busy marker' "$(grep -c FICUS_BOX_PORT_BUSY "${R}/stderr.log" || true)" 0
   rm -rf "${R}"
 
+  # Across every harness run above: no host-script path opened a login-class
+  # logind session for a box user.
+  expect_eq 'no harness run opened a logind session for a box user' "$(cat "${STUB_SESSIONS_LOG}")" ''
+  rm -f "${STUB_SESSIONS_LOG}"
 fi
 
 # Provisioning ONE box never inspects the machine's OTHER boxes. A machine-wide
@@ -1980,6 +2094,13 @@ expect_eq 'provision_box does not run a machine-wide layout scan' \
   "$(grep -c 'require_machine_layout_ready' <<<"${provision_body}" || true)" 0
 expect_eq 'box-provision.sh has no scan over every /home/box_* home' \
   "$(grep -cE 'home/box_\*' "$TARGET" || true)" 0
+
+# The host scripts reach a box user's manager without --machine=<user>@.host,
+# which opens a login-class logind session on every call (2026-12-15).
+for script in box-provision.sh box-cgroup.integration.sh; do
+  expect_eq "${script} never uses the --machine transport into a user manager" \
+    "$(grep -v '^[[:space:]]*#' "${SCRIPT_DIR}/${script}" | grep -cE -- '--machine|machinectl|[[:space:]]-M[[:space:]]' || true)" 0
+done
 
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
 [[ ${FAIL} -eq 0 ]]

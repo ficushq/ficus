@@ -43,10 +43,12 @@ test('the actual host probe shell accepts only inactive units, current Bun and n
     const executable = (name: string, script: string) =>
       writeFileSync(join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
     executable('id', 'echo 1000')
-    executable('sudo', '[ "$1" = -u ] && shift 2; case "$1" in systemctl|bash|env) exec "$@" ;; *) exit 99 ;; esac')
+    executable('sudo', '[ "$1" = -u ] && shift 2; case "$1" in systemctl|bash|env|sh) exec "$@" ;; *) exit 99 ;; esac')
+    // A user-mode box's control verbs run as the box user (runuser -u, no login session).
+    executable('runuser', '[ "$1" = -u ] && [ "$3" = -- ] || exit 96; shift 3; exec "$@"')
     executable(
       'systemctl',
-      'while [ "${1#--}" != "$1" ]; do shift; done; [ "$1" = show ] && { echo 0; exit 0; }; for unit; do :; done; case "$unit" in *.socket) echo "${SOCKET_STATE:-active}" ;; *proxy.service) echo "${PROXY_STATE:-inactive}" ;; *.service) echo "${SERVER_STATE:-inactive}" ;; *) exit 98 ;; esac'
+      'case "$*" in "start user@"*) exit 0 ;; esac; while [ "${1#--}" != "$1" ]; do shift; done; [ "$1" = show ] && { echo 0; exit 0; }; for unit; do :; done; case "$unit" in *.socket) echo "${SOCKET_STATE:-active}" ;; *proxy.service) echo "${PROXY_STATE:-inactive}" ;; *.service) echo "${SERVER_STATE:-inactive}" ;; *) exit 98 ;; esac'
     )
     executable('bun', 'echo "${DISK_BUN:-1.4.2}"')
     const scriptFor = (sandboxId: string) =>
@@ -198,11 +200,14 @@ test('the real claim shell backs off if socket closure overtakes activation or a
     executable('bun', 'echo 1.4.2')
     executable(
       'sudo',
-      '[ "$1" = -n ] && shift; [ "$1" = -u ] && shift 2; case "$1" in systemctl|bash|env) exec "$@" ;; *) exit 99 ;; esac'
+      '[ "$1" = -n ] && shift; [ "$1" = -u ] && shift 2; case "$1" in systemctl|bash|env|sh) exec "$@" ;; *) exit 99 ;; esac'
     )
+    executable('runuser', '[ "$1" = -u ] && [ "$3" = -- ] || exit 96; shift 3; exec "$@"')
     executable(
       'systemctl',
       `
+# Starting the box user manager through PID1 is not a box unit event.
+case "$*" in "start user@"*) exit 0 ;; esac
 while [ "\${1#--}" != "$1" ]; do shift; done
 for unit; do :; done
 case "$1" in
