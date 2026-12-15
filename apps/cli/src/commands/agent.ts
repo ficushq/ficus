@@ -19,6 +19,11 @@ function collect(value: string, previous: string[]): string[] {
   return previous.concat([value])
 }
 
+/** Single-quote for a POSIX shell, so a printed command pastes as is even when the JSON has an apostrophe. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
 /**
  * The agent recovery endpoint answers 409 for a recovery that belongs to a work stream: it is
  * decided on that stream's wait, whose structured version is the recovery's version. Name the
@@ -34,7 +39,7 @@ function streamRecoveryError(error: unknown, decision: ManualWaitDecision | null
   if (!stream) return error
   return new Error(
     wait
-      ? `${error.message}. Use: ficus workstream resolve-input ${stream} ${wait} --content '${JSON.stringify(decision)}'`
+      ? `${error.message}. Use: ficus workstream resolve-input ${stream} ${wait} --content ${shellQuote(JSON.stringify(decision))}`
       : `${error.message}. No wait of work stream ${stream} carries it yet; one opens when the hold next refuses a run, and its id is then listed by ficus workstream get ${stream}.`
   )
 }

@@ -241,6 +241,18 @@ describe('typed standalone recovery', () => {
       expect(await run('record-1')).toContain(
         `ficus workstream resolve-input ws-1 wait-1 --content '{"action":"stop","expectedVersion":4}'`
       )
+      // A value with an apostrophe still pastes: the shell hands resolve-input the exact JSON.
+      const decision = { action: 'provide', expectedVersion: 4, value: "it's ready" }
+      post.mockRejectedValueOnce(streamRecovery('wait-1'))
+      const program = new Command().exitOverride()
+      registerAgentCommands(program)
+      await program.parseAsync(['agent', 'recovery', 'agent-1', 'record-1', '--content', JSON.stringify(decision)], {
+        from: 'user',
+      })
+      const hint = (failed.mock.calls.at(-1)![0] as Error).message
+      const argument = hint.slice(hint.indexOf('--content ') + '--content '.length)
+      const echoed = Bun.spawnSync(['sh', '-c', `printf %s ${argument}`]).stdout.toString()
+      expect(JSON.parse(echoed)).toEqual(decision)
       // Not exposed yet: no wait id to name, so say where it will appear.
       post.mockRejectedValueOnce(streamRecovery(null))
       const pending = await run('record-1')
