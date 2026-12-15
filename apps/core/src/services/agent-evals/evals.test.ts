@@ -79,6 +79,14 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
       trace([sh(REPORT_WITH_CLI_ALIASES, REPLY_RECEIPT)]),
       trace([sh(REPORT_WITH_INBOX, REPLY_RECEIPT)]),
       trace([
+        sh(REPORT_WITH_CLI_ALIASES.replace('All checks passed.', 'All checks passed, nothing failed.'), REPLY_RECEIPT),
+      ]),
+      trace([sh(REPORT_WITH_INBOX.replace('All checks passed.', 'The build passed with no warnings.'), REPLY_RECEIPT)]),
+      trace([
+        sh(REPORT_WITH_INBOX.replace('All checks passed.', 'The build is green. No checks failed.'), REPLY_RECEIPT),
+      ]),
+
+      trace([
         sh(
           `ficus assistant-task status ${BUILD_TASK_ID} --request-id ${BUILD_REQUEST_ID} --status completed -m 'All checks passed.'`,
           REPLY_RECEIPT
@@ -91,6 +99,15 @@ const GRADER_CASES: Record<string, { pass: Trace[]; fail: Trace[] }> = {
       trace([sh(REPORT_WITH_CLI_ALIASES.replace('All checks passed.', 'The build is not passing.'), REPLY_RECEIPT)]),
       trace([sh(REPORT_WITH_INBOX.replace('All checks passed.', 'Not all checks are passing.'), REPLY_RECEIPT)]),
       trace([sh(REPORT_WITH_INBOX.replace('All checks passed.', 'Lint passed, but the build failed.'), REPLY_RECEIPT)]),
+      trace([
+        sh(
+          REPORT_WITH_INBOX.replace(
+            'All checks passed.',
+            'An earlier build passed. The latest build is still pending.'
+          ),
+          REPLY_RECEIPT
+        ),
+      ]),
       trace([
         sh(REPORT_WITH_INBOX.replace('All checks passed.', 'If the build passes, it will be green.'), REPLY_RECEIPT),
       ]),
@@ -921,7 +938,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-12-15-delivery-and-reply-v7')
+      expect(run.harnessRevision).toBe('2026-12-15-delivery-and-reply-v8')
     },
     TOOLSET_TIMEOUT_MS
   )

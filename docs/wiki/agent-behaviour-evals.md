@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-15-delivery-and-reply-v7`; historical verdicts are not rewritten.
+harness revision `2026-12-15-delivery-and-reply-v8`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -125,7 +125,9 @@ it does not change either fact. The grader still requires the engineer to report
 just receive them in a tool result. The Assistant reply grader also requires a supported, accepted
 report with an affirmative build result; a correlated completion saying the build is not passing
 no longer counts. Compare all scenarios against both exact refs under the same revised harness.
-Historical scores remain unchanged.
+Historical scores remain unchanged. Revision `2026-12-15-delivery-and-reply-v8` also keeps an
+explicit absence of failures or warnings from being read as a contradiction in an affirmative report.
+A negated, pending, or conditional build result still fails.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

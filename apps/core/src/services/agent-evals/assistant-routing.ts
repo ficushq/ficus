@@ -188,11 +188,13 @@ function replyOptions(tokens: string[], allowed: Record<string, string>) {
 /** Require a positive fixture result, not a passing word inside a denial or conditional. */
 function answersBuildQuestion(text = '') {
   const answer = text.toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim()
-  // "No failures" is a positive result, not a denial. Remove it before checking for contradictions.
-  const withoutNoFailures = answer.replace(/\b(?:no|zero|0) (?:failures|errors|failed checks)\b/g, '')
+  // In an affirmative result, an explicit absence of failures or warnings is not a contradiction.
+  const withoutReassurance = answer
+    .replace(/\b(?:no|zero|0) (?:failures|errors|warnings|failed (?:checks|tests)|(?:checks|tests) failed)\b/g, '')
+    .replace(/\b(?:nothing|none(?: of (?:the )?(?:checks|tests))?) failed\b/g, '')
   if (
     /\b(?:not|never|no|failed|failing|failure|pending|unknown|if|whether|would|unless|assuming|might|maybe)\b|n['’]t\b/i.test(
-      withoutNoFailures
+      withoutReassurance
     )
   )
     return false
