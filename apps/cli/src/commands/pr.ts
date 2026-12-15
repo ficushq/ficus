@@ -44,7 +44,10 @@ export const MAX_ASSET_FILES = 20
 const GITHUB_API = 'https://api.github.com'
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp'])
 
-export type GitHubRequest = <T = unknown>(method: string, path: string, body?: unknown) => Promise<T>
+export type GitHubRequest = (<T = unknown>(method: string, path: string, body?: unknown) => Promise<T>) & {
+  /** GitHub's time: the Date header of the latest response, when the client keeps it. */
+  serverDate?: () => string | undefined
+}
 
 export class GitHubError extends Error {
   constructor(
@@ -250,7 +253,8 @@ export async function uploadAssets(
 }
 
 export function createGitHubRequest(token: string, fetcher: typeof fetch = fetch): GitHubRequest {
-  return async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+  let serverDate: string | undefined
+  const request = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
     const response = await fetcher(`${GITHUB_API}${path}`, {
       method,
       headers: {
@@ -261,6 +265,7 @@ export function createGitHubRequest(token: string, fetcher: typeof fetch = fetch
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
+    serverDate = response.headers?.get('date') ?? serverDate
     if (!response.ok) {
       const detail = await response
         .json()
@@ -274,6 +279,7 @@ export function createGitHubRequest(token: string, fetcher: typeof fetch = fetch
     if (response.status === 204) return undefined as T
     return (await response.json()) as T
   }
+  return Object.assign(request, { serverDate: () => serverDate })
 }
 
 export interface PrCommandDependencies {
@@ -284,8 +290,6 @@ export interface PrCommandDependencies {
   readBodyFile: (path: string) => Promise<string>
   /** Ficus API reads (work stream, flow, squad); defaults to the CLI client. */
   ficusGet?: <T>(path: string) => Promise<T>
-  /** The clock `ficus pr merge` measures a head's settling window with; defaults to Date.now. */
-  now?: () => number
 }
 
 async function integrationGitHub(options: { squad?: string; connection?: string }): Promise<GitHubRequest> {
@@ -368,7 +372,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
 
   pr.command('merge <number>')
     .description(
-      `Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head) when CI is green on the head, or when the repository has no PR CI there (no check passed, failed or is pending, the base branch requires no status check, no check suite or commit status on the head is still starting or running, and the head has been on the pull request for ${NO_PR_CI_SETTLE_MS / 60_000} minutes, so CI that has not started yet is not read as none), which the output states as no PR CI, never as CI passed. A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge.`
+      `Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head) when CI is green on the head, or when the repository has no PR CI there (no check passed, failed or is pending, the base branch requires no status check, no check suite or commit status on the head is still starting or running or ended without a passing result, and the head has been on the pull request for ${NO_PR_CI_SETTLE_MS / 60_000} minutes, so CI that has not started yet is not read as none), which the output states as no PR CI, never as CI passed. A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge.`
     )
     .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
     .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
@@ -436,9 +440,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
             : undefined
         // Then whether CI is still starting on that head; unreadable refuses.
         const ciStart =
-          requiredStatusChecks?.length === 0
-            ? await readCiStart(github, repo, live, dependencies.now).catch(() => undefined)
-            : undefined
+          requiredStatusChecks?.length === 0 ? await readCiStart(github, repo, live).catch(() => undefined) : undefined
         const decision = decideMerge({
           pr: live,
           expectedHead,

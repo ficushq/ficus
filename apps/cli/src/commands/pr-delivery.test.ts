@@ -560,6 +560,46 @@ describe('CI that has not started yet on a head without checks', () => {
     }
   })
 
+  test('a GitHub Actions run that failed to start or waits for approval refuses: CI exists but did not run', () => {
+    for (const conclusion of ['startup_failure', 'action_required']) {
+      const decision = decide({
+        suites: [idleClaude, { app: 'github-actions', status: 'completed', conclusion, checkRuns: 0 }],
+      })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`CI did not run on ${HEAD}`)
+      expect(reasons(decision)).toContain(`github-actions (${conclusion}, 0 check runs)`)
+      expect(reasons(decision)).toContain('left untouched')
+    }
+  })
+
+  test('any complete suite without a passing conclusion refuses; only an idle app that went stale does not', () => {
+    for (const suite of [
+      { app: 'github-actions', status: 'completed', conclusion: 'failure', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'cancelled', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'timed_out', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'stale', checkRuns: 0 },
+      { app: 'circleci-checks', status: 'completed', conclusion: 'failure', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', checkRuns: 0 },
+    ]) {
+      const decision = decide({ suites: [suite] })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`CI did not run on ${HEAD}`)
+      expect(reasons(decision)).toContain(`${suite.app} (${suite.conclusion ?? 'no conclusion'}, 0 check runs)`)
+    }
+    for (const conclusion of ['success', 'neutral', 'skipped'])
+      expect(
+        decide({ suites: [{ app: 'github-actions', status: 'completed', conclusion, checkRuns: 0 }] })
+      ).toMatchObject({
+        action: 'merge',
+        ci: 'no-pr-ci',
+      })
+    // GitHub closes an idle app's queued suite as stale after 14 days; that is still not CI.
+    expect(decide({ suites: [{ ...idleClaude, status: 'completed', conclusion: 'stale' }] })).toMatchObject({
+      action: 'merge',
+      ci: 'no-pr-ci',
+    })
+  })
+
   test('a pending commit status refuses', () => {
     const decision = decide({ pendingStatuses: ['ci/jenkins'] })
     expect(decision.action).toBe('refuse')
@@ -586,7 +626,9 @@ describe('CI that has not started yet on a head without checks', () => {
     const exact = decide({ readAt: Date.parse(PUSHED) + NO_PR_CI_SETTLE_MS })
     expect(exact).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
     // ficushq/ficus-paper: a skipped blacksmith-sh suite and the claude app's suite, queued forever.
-    const paper = decide({ suites: [{ app: 'blacksmith-sh', status: 'completed', checkRuns: 1 }, idleClaude] })
+    const paper = decide({
+      suites: [{ app: 'blacksmith-sh', status: 'completed', conclusion: 'skipped', checkRuns: 1 }, idleClaude],
+    })
     expect(paper).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
     expect(reasons(paper)).toContain('idle check suites with no check run ignored: claude (queued, 0 check runs)')
     expect(reasons(paper)).not.toContain('blacksmith-sh')
@@ -600,6 +642,9 @@ describe('CI that has not started yet on a head without checks', () => {
     expect(unknown.action).toBe('refuse')
     expect(reasons(unknown)).toContain('could not show when the head was pushed')
     expect(decide({ headSince: 'not a date' }).action).toBe('refuse')
+    const noClock = decide({ readAt: undefined })
+    expect(noClock.action).toBe('refuse')
+    expect(reasons(noClock)).toContain("GitHub's current time could not be read")
   })
 
   test('repositories with checks never depend on it: passing CI merges without it, failing CI refuses', () => {
@@ -836,7 +881,7 @@ function fakeGitHub(
   required: { ruleset?: string[]; classic?: string[]; branchUnreadable?: boolean } = {},
   /** The head's check suites and statuses, its pushes to the branch and the pull request's timeline. */
   ci: {
-    suites?: Array<{ app: string; status: string; runs: number }>
+    suites?: Array<{ app: string; status: string; conclusion?: string; runs: number }>
     pendingStatuses?: string[]
     pushes?: Array<{ after: string; timestamp: string }>
     createdAt?: string
@@ -947,6 +992,7 @@ function fakeGitHub(
         check_suites: path.endsWith('page=1')
           ? suites.map((suite) => ({
               status: suite.status,
+              conclusion: suite.conclusion ?? null,
               latest_check_runs_count: suite.runs,
               app: { slug: suite.app },
             }))
@@ -986,6 +1032,8 @@ function fakeGitHub(
     calls.filter(
       (call) => call.method === 'PUT' || (call.path === '/graphql' && call.body.query.startsWith('mutation'))
     )
+  // GitHub's Date header, at the clock the test sets (whole seconds, as GitHub sends it).
+  github.serverDate = () => new Date(now).toUTCString()
   return { github, calls, mutations, refuseEnable: (message: string) => (enableError = message) }
 }
 
@@ -1003,7 +1051,6 @@ async function cli(...args: string[]) {
     github: githubOptions as never,
     originRepo: async () => 'other/repo',
     readBodyFile: async () => '',
-    now: () => now,
     ficusGet: async <T>(path: string): Promise<T> => {
       if (path === '/api/workstreams/1899')
         return {
@@ -1259,6 +1306,41 @@ describe('ficus pr merge without PR CI', () => {
     }
   })
 
+  test('a GitHub Actions run that failed to start refuses with what to fix, and changes nothing', async () => {
+    for (const conclusion of ['startup_failure', 'action_required']) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(
+        noCi(),
+        undefined,
+        'ficusagent',
+        'stale',
+        {},
+        {
+          suites: [{ app: 'github-actions', status: 'completed', conclusion, runs: 0 }],
+        }
+      )
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain(`CI did not run on ${HEAD}`)
+      expect(lastError()).toContain(`github-actions (${conclusion}, 0 check runs)`)
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test("the settling window runs on GitHub's clock, and a client that cannot report it refuses", async () => {
+    // GitHub says one minute has passed since the push, however far ahead this machine's clock is.
+    gh = fakeGitHub(noCi())
+    gh.github.serverDate = () => new Date(Date.parse(PUSHED) + 60_000).toUTCString()
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain('the head arrived on the pull request 60 seconds ago')
+    expect(gh.mutations()).toEqual([])
+    ;(outputError as AnyMock).mockClear()
+    gh = fakeGitHub(noCi())
+    gh.github.serverDate = undefined
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain("GitHub's current time could not be read")
+    expect(gh.mutations()).toEqual([])
+  })
+
   test("a settled head with only an idle app's queued suite merges and names it", async () => {
     gh = fakeGitHub(
       noCi(),
@@ -1268,7 +1350,7 @@ describe('ficus pr merge without PR CI', () => {
       {},
       {
         suites: [
-          { app: 'blacksmith-sh', status: 'completed', runs: 1 },
+          { app: 'blacksmith-sh', status: 'completed', conclusion: 'skipped', runs: 1 },
           { app: 'claude', status: 'queued', runs: 0 },
         ],
       }
@@ -1406,13 +1488,15 @@ describe('readCiStart', () => {
       }
       return fake.github(method, path, body)
     }
-    const start = await readCiStart(github, REPO, pr, () => 1234)
+    github.serverDate = () => 'Tue, 15 Dec 2026 12:45:00 GMT'
+    const start = await readCiStart(github, REPO, pr)
     expect(start.suites).toHaveLength(150)
     expect(start.suites.at(-1)).toEqual({ app: 'github-actions', status: 'queued', checkRuns: 1 })
     expect(start.pendingStatuses).toEqual(['ci/jenkins'])
     // The latest push of this head, after the pull request opened but before it was marked ready.
     expect(start.headSince).toBe('2026-12-15T12:40:00Z')
-    expect(start.readAt).toBe(1234)
+    // GitHub's time, from the Date header of its responses.
+    expect(start.readAt).toBe(Date.parse('2026-12-15T12:45:00Z'))
   })
 
   test('no push of the head leaves its arrival unknown; an unreadable timeline or suite list throws', async () => {
@@ -1426,5 +1510,16 @@ describe('readCiStart', () => {
         ? ({ data: { repository: { pullRequest: null } } } as T)
         : fake.github(method, path, body)
     await expect(readCiStart(noTimeline, REPO, pr)).rejects.toThrow('Could not read the timeline of pull request 42')
+  })
+
+  test('a response without its suite or status list throws instead of reading as empty', async () => {
+    for (const key of ['check-suites', 'status']) {
+      const fake = fakeGitHub(pullRequest())
+      const github: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> =>
+        path.includes(`/commits/${HEAD}/${key}?`) ? ({ total_count: 0 } as T) : fake.github(method, path, body)
+      await expect(readCiStart(github, REPO, pr)).rejects.toThrow(
+        `/commits/${HEAD}/${key} returned no ${key === 'status' ? 'statuses' : 'check_suites'} list`
+      )
+    }
   })
 })

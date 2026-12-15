@@ -8,8 +8,9 @@
  *
  * - merges a CLEAN pull request only when CI is green on the head, or the repository has no PR CI
  *   there (no check passed, failed or is pending, the base branch requires no status check, no check
- *   suite or commit status on the head is still starting or running, and the head has been on the
- *   pull request for the settling window, so CI that has not registered yet is not read as none), and
+ *   suite or commit status on the head is still starting or running or ended without a passing
+ *   result, and the head has been on the pull request for the settling window by GitHub's clock, so
+ *   CI that has not registered yet, or failed to start, is not read as none), and
  *   the approval policy allows it: every internal review step
  *   (run by an agent other than the one whose work it approves) approved this exact head (Core
  *   records the head a result was submitted at), or a reviewer with write access approved this exact
@@ -38,6 +39,11 @@ export const MERGEABLE_NOW = new Set(['CLEAN', 'HAS_HOOKS'])
 /** Merge states in which native auto-merge waits for GitHub to require what is still missing. */
 const QUEUEABLE = new Set(['BLOCKED', 'BEHIND'])
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
+/**
+ * GitHub marks an idle app's check suite stale once it has stayed incomplete for 14 days; only a
+ * GitHub Actions suite that ended stale counts as CI that did not run.
+ */
+const IDLE_CONCLUSION = 'STALE'
 /** GitHub's review decision when the base requires an approving review the head does not have. */
 const REVIEW_REQUIRED = 'REVIEW_REQUIRED'
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write'])
@@ -130,8 +136,11 @@ export interface MergeFacts {
 
 /** What GitHub shows of CI starting on a head that has no check result yet. */
 export interface CiStart {
-  /** Every check suite on the head, with its app, status and how many check runs it has. */
-  suites: Array<{ app: string; status: string; checkRuns: number }>
+  /**
+   * Every check suite on the head, with its app, status, conclusion (once complete) and how many
+   * check runs it has.
+   */
+  suites: Array<{ app: string; status: string; conclusion?: string; checkRuns: number }>
   /** Commit statuses on the head that are still pending. */
   pendingStatuses: string[]
   /**
@@ -140,8 +149,12 @@ export interface CiStart {
    * when Ficus could not show when the head was pushed.
    */
   headSince?: string
-  /** When these facts were read, in milliseconds since the epoch. */
-  readAt: number
+  /**
+   * When these facts were read, in milliseconds since the epoch, by GitHub's clock (the Date header of
+   * its responses), so a local clock running ahead cannot shorten the settling window. Undefined when
+   * GitHub's time could not be read.
+   */
+  readAt?: number
 }
 
 export type MergeDecision =
@@ -380,7 +393,10 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState' |
  * suites the merge ignores. A suite not yet complete blocks when it is a GitHub Actions run or already
  * has a check run. A suite from another app with no check run blocks only inside the settling window:
  * GitHub creates one for every app with checks permission, and an app that never runs anything leaves
- * it queued forever, so after the window it is an idle app, not CI.
+ * it queued forever, so after the window it is an idle app, not CI. A complete suite that concluded
+ * anything but success, neutral or skipped always blocks: a GitHub Actions run that failed to start
+ * (startup_failure, an invalid workflow file) or waits for approval (action_required) has no check run,
+ * so nothing shows in the rollup, but the repository does have PR CI and it did not run.
  */
 export function ciStartGap(
   start: CiStart | undefined,
@@ -394,7 +410,17 @@ export function ciStartGap(
   const unfinished = start.suites.filter((suite) => suite.status.toLowerCase() !== 'completed')
   const running = unfinished.filter((suite) => suite.app === ACTIONS_APP || suite.checkRuns > 0)
   const describe = (suite: CiStart['suites'][number]) =>
-    `${suite.app} (${suite.status.toLowerCase()}, ${suite.checkRuns} check run${suite.checkRuns === 1 ? '' : 's'})`
+    `${suite.app} (${(suite.status.toLowerCase() === 'completed' ? (suite.conclusion ?? 'no conclusion') : suite.status).toLowerCase()}, ${suite.checkRuns} check run${suite.checkRuns === 1 ? '' : 's'})`
+  const notRun = start.suites.filter((suite) => {
+    if (suite.status.toLowerCase() !== 'completed') return false
+    const conclusion = suite.conclusion?.toUpperCase()
+    if (conclusion && PASSING_CONCLUSIONS.has(conclusion)) return false
+    return !(conclusion === IDLE_CONCLUSION && suite.app !== ACTIONS_APP)
+  })
+  if (notRun.length)
+    return {
+      refusal: `CI did not run on ${head}: check suites on the head finished without a passing result, so the repository has PR CI that produced no check result here: ${notRun.map(describe).join(', ')}. Fix what stopped it (for a GitHub Actions startup_failure, the workflow file; for action_required, approve the run), then run this again.`,
+    }
   if (running.length)
     return {
       refusal: `${prefix}, or it is still running: check suites on the head are not complete: ${running.map(describe).join(', ')}. Wait for them and run this again.`,
@@ -407,6 +433,10 @@ export function ciStartGap(
   if (Number.isNaN(since))
     return {
       refusal: `${prefix}: Ficus could not show when the head was pushed to the pull request's branch, so it cannot tell whether CI has had time to register. Run this again shortly.`,
+    }
+  if (start.readAt === undefined || Number.isNaN(start.readAt))
+    return {
+      refusal: `${prefix}: GitHub's current time could not be read, so Ficus cannot tell how long the head has been on the pull request. Run this again shortly.`,
     }
   const age = start.readAt - since
   if (age < NO_PR_CI_SETTLE_MS) {
@@ -829,20 +859,20 @@ const PULL_REQUEST_ARRIVALS = `query($owner:String!,$name:String!,$number:Int!){
 createdAt timelineItems(last:50,itemTypes:[READY_FOR_REVIEW_EVENT,REOPENED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,BASE_REF_CHANGED_EVENT]){nodes{
 ... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} ... on HeadRefForcePushedEvent{createdAt} ... on BaseRefChangedEvent{createdAt}}}}}}`
 
-/** Every page of a REST list that reports `total_count`, 100 at a time. */
-async function allPages<T>(
-  github: GitHubRequest,
-  path: string,
-  items: (page: Record<string, unknown>) => T[] | undefined
-): Promise<T[]> {
+/**
+ * Every page of a REST list that reports `total_count`, 100 at a time, from the array under `key`. A
+ * page without that array throws, so an unexpected response is never read as an empty list.
+ */
+async function allPages<T>(github: GitHubRequest, path: string, key: string): Promise<T[]> {
   const all: T[] = []
   for (let page = 1; ; page++) {
     const result = await github<Record<string, unknown>>(
       'GET',
       `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`
     )
-    const entries = items(result) ?? []
-    all.push(...entries)
+    const entries = result?.[key]
+    if (!Array.isArray(entries)) throw new Error(`GitHub GET ${path} returned no ${key} list`)
+    all.push(...(entries as T[]))
     const total = typeof result.total_count === 'number' ? result.total_count : all.length
     if (!entries.length || all.length >= total) return all
   }
@@ -869,30 +899,24 @@ async function headPushedAt(
  * What GitHub shows of CI starting on a CLEAN head that has no check result: every check suite on the
  * head, its pending commit statuses, and when the head arrived on the pull request. Throws when the
  * suites, statuses or pull request timeline cannot be read, so the caller refuses; a push time that
- * cannot be read or found leaves `headSince` undefined, which refuses too.
+ * cannot be read or found leaves `headSince` undefined, and a client that cannot report GitHub's time
+ * leaves `readAt` undefined, which refuse too.
  */
 export async function readCiStart(
   github: GitHubRequest,
   repo: string,
-  pr: Pick<LivePullRequest, 'number' | 'headRefName' | 'headRefOid'>,
-  now: () => number = Date.now
+  pr: Pick<LivePullRequest, 'number' | 'headRefName' | 'headRefOid'>
 ): Promise<CiStart> {
   const [owner, name] = repo.split('/')
   const head = pr.headRefOid
   const [suites, statuses, arrivals, pushedAt] = await Promise.all([
-    allPages(
-      github,
-      `/repos/${repo}/commits/${head}/check-suites`,
-      (page) =>
-        page.check_suites as
-          | Array<{ status?: string | null; latest_check_runs_count?: number; app?: { slug?: string } | null }>
-          | undefined
-    ),
-    allPages(
-      github,
-      `/repos/${repo}/commits/${head}/status`,
-      (page) => page.statuses as Array<{ context: string; state: string }> | undefined
-    ),
+    allPages<{
+      status?: string | null
+      conclusion?: string | null
+      latest_check_runs_count?: number
+      app?: { slug?: string } | null
+    }>(github, `/repos/${repo}/commits/${head}/check-suites`, 'check_suites'),
+    allPages<{ context: string; state: string }>(github, `/repos/${repo}/commits/${head}/status`, 'statuses'),
     graphql<{
       repository: {
         pullRequest: { createdAt: string; timelineItems: { nodes: Array<{ createdAt?: string }> } } | null
@@ -900,6 +924,7 @@ export async function readCiStart(
     }>(github, PULL_REQUEST_ARRIVALS, { owner, name, number: pr.number }),
     headPushedAt(github, repo, pr.headRefName, head).catch(() => undefined),
   ])
+  const readAt = Date.parse(github.serverDate?.() ?? '')
   const timeline = arrivals.repository?.pullRequest
   if (!timeline) throw new Error(`Could not read the timeline of pull request ${pr.number} in ${repo}`)
   const moments = [pushedAt, timeline.createdAt, ...timeline.timelineItems.nodes.map((node) => node.createdAt)]
@@ -912,12 +937,14 @@ export async function readCiStart(
       app: suite.app?.slug ?? 'unknown app',
       // A suite without a status is not known to be complete.
       status: suite.status ?? 'unknown',
+      ...(suite.conclusion ? { conclusion: suite.conclusion } : {}),
       checkRuns: suite.latest_check_runs_count ?? 0,
     })),
     pendingStatuses: statuses.filter((status) => status.state === 'pending').map((status) => status.context),
     // Without the push time, the head may have arrived after every other moment, so nothing is known.
     ...(pushedAt && latest ? { headSince: latest } : {}),
-    readAt: now(),
+    // GitHub's time from the reads just made, never the local clock.
+    ...(Number.isNaN(readAt) ? {} : { readAt }),
   }
 }
 
