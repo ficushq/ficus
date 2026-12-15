@@ -40,3 +40,27 @@ test('the rewind asserts it can actually fast-forward to the PR head', () => {
   ).toBe(true)
   expect(has('is not an ancestor of PR head'), 'the guard must explain itself in one line').toBe(true)
 })
+
+test('each rewind installs the rewound commit’s dependencies before the apply', () => {
+  // The job's install step runs on the commit it checked out (the merge commit on
+  // pull_request), and the apply installs only when its own diff touches package.json
+  // or bun.lock. Without a reinstall after the rewind, the PR head is built against
+  // the newer dependencies: PR 1350 failed build:core with Could not resolve
+  // "hono/bun" once main moved to Hono 5. Run 49604502494.
+  const start = workflow.indexOf('- name: Health, status, and API-native updater support')
+  const apply = workflow.indexOf('/api/updates/apply', start)
+  expect(start > -1 && apply > start, 'the updater step and its apply request must exist').toBe(true)
+  const step = workflow.slice(start, apply)
+  const install = 'bun install --frozen-lockfile'
+  for (const rewind of [
+    'git checkout --quiet --detach "$(git merge-base HEAD^1 HEAD^2)"',
+    'git checkout --quiet --detach "$(git merge-base HEAD origin/main)"',
+  ]) {
+    const at = step.indexOf(rewind)
+    expect(at > -1, `missing rewind: ${rewind}`).toBe(true)
+    // The next rewind (or the end of the rewind block) bounds this one's commands.
+    const next = step.indexOf('elif [', at)
+    const block = step.slice(at, next > -1 ? next : undefined)
+    expect(block.includes(install), `${rewind} must be followed by ${install} before the apply`).toBe(true)
+  }
+})
