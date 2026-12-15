@@ -9,6 +9,7 @@ import { workStreamsRouter } from './work-streams'
 import { createTestAdmin, createTestUser, cleanupTestRbac, authHeaders, type TestUser } from '../test-utils'
 import { subscribeToWorkStream } from '../services/work-streams/subscriptions'
 import { subscribeToSquad } from '../services/squad/subscriptions'
+import { pushDismissals } from '../services/push/dismiss'
 
 const app = new Hono().use('*', identityMiddleware).route('/api/workstreams', workStreamsRouter)
 const prefix = `feed-exposure-${Date.now()}`
@@ -70,6 +71,20 @@ test('only exact exposed completions disappear; receipts are idempotent and acco
   expect((await list(other)).totalCount).toBe(2)
   const history = await request(owner, `?statuses=done&limit=20&squadId=${squadId}`)
   expect((await history.json()).totalCount).toBe(2)
+})
+
+test('clearing a completion from the Feed dismisses its lifecycle push for that user only', async () => {
+  const dismiss = spyOn(pushDismissals(), 'dismissKey')
+  try {
+    expect((await request(owner, `/${newest}/feed-seen`, { completedAt: at })).status).toBe(200)
+    expect(dismiss.mock.calls).toEqual([[owner.id, `ws:${newest}`]])
+    // A refused acknowledgement dismisses nothing.
+    expect((await request(owner, `/${older}/feed-seen`, { completedAt: at })).status).toBe(409)
+    expect((await request(denied, `/${older}/feed-seen`, { completedAt: oldAt })).status).toBe(403)
+    expect(dismiss).toHaveBeenCalledTimes(1)
+  } finally {
+    dismiss.mockRestore()
+  }
 })
 
 test('rejects unauthorized, malformed and future/replaced completion acknowledgements', async () => {

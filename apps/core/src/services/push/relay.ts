@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createLogger } from '../../lib/infra/logger'
 import { PUSH_RELAY_BASE_URL, relayInstanceTokenPattern } from '@ficus/shared/push-relay'
 import { sanitizeRelayRouting, type RelayReceiver } from './routing'
+import { relayDismissSendSchema } from '@ficus/shared/push-dismiss'
 
 const log = createLogger('push-relay')
 
@@ -120,6 +121,56 @@ export async function sendRelayAlert(
       reason:
         body.reason === 'device_unregistered' ? 'device_unregistered' : body.accepted ? undefined : 'relay_unavailable',
     }
+  } catch {
+    return { accepted: false, reason: 'relay_unavailable' }
+  }
+}
+
+export type RelayDismissResult =
+  | { accepted: true }
+  | { accepted: false; reason: 'not_configured' | 'invalid_request' | 'unsupported' | 'relay_unavailable' }
+
+/**
+ * Ask the relay to send a silent dismiss push to one bound device. A relay that predates the dismiss
+ * kind rejects it (its send schema is strict); that is reported as `unsupported` for the caller to
+ * drop quietly. Nothing here retries, prunes devices or falls back to direct APNs.
+ */
+export async function sendRelayDismiss(
+  bindingToken: string,
+  keys: string[],
+  deps: {
+    fetch?: (url: string, init: RequestInit) => Promise<Response>
+    config?: ReturnType<typeof pushRelayConfig>
+  } = {}
+): Promise<RelayDismissResult> {
+  const config = deps.config === undefined ? pushRelayConfig() : deps.config
+  if (!config) return { accepted: false, reason: 'not_configured' }
+  const request = relayDismissSendSchema.safeParse({
+    version: 1,
+    kind: 'dismiss',
+    bindingToken,
+    eventId: randomUUID(),
+    keys,
+  })
+  if (!request.success) return { accepted: false, reason: 'invalid_request' }
+  try {
+    const response = await (deps.fetch ?? fetch)(`${config.baseUrl}/api/push-relay/send`, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+      headers: { Authorization: `Bearer ${config.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(request.data),
+    })
+    if (!response.ok) {
+      await response.body?.cancel()
+      // 400/404/422: the relay does not know the dismiss kind (or this endpoint) yet.
+      return {
+        accepted: false,
+        reason: response.status >= 400 && response.status < 500 ? 'unsupported' : 'relay_unavailable',
+      }
+    }
+    const body = (await response.json()) as { accepted?: boolean }
+    return body.accepted === true ? { accepted: true } : { accepted: false, reason: 'unsupported' }
   } catch {
     return { accepted: false, reason: 'relay_unavailable' }
   }

@@ -22,6 +22,14 @@ import { AgentType } from '../entities/AgentType'
 import { User } from '../entities/User'
 import { db } from '../db'
 import { eventEmitter } from '../lib/infra/event-emitter'
+import {
+  PushDismissals,
+  PushDismissQueue,
+  PushKeyRecord,
+  committedClosedWaitIds,
+  pushRef,
+  registerPushDismissTriggers,
+} from '../services/push/dismiss'
 import { squads, agents, agentTypes, workStreams, executions, inbox, users } from '../db/schema'
 
 describe('WorkStream entity', () => {
@@ -602,6 +610,83 @@ describe('WorkStream entity', () => {
       await ws.reload()
       await ws.approveReview()
       expect(ws.status).toBe('done')
+    })
+  })
+
+  describe('push dismissal on wait resolution', () => {
+    function dismissalHarness() {
+      const record = new PushKeyRecord()
+      const queue = new PushDismissQueue(record, {
+        getDevices: async () => [],
+        relayConfigured: () => false,
+        managed: () => false,
+        appleEnabled: () => true,
+        sendRelay: async () => ({ accepted: true }),
+        sendManaged: async () => ({ ok: true }),
+        sendDirect: async () => ({ ok: true, status: 200 }),
+      })
+      const dismissals = new PushDismissals(record, queue)
+      const confirmed: string[][] = []
+      // Production waits a few seconds for the closing transaction; the test releases the check
+      // once the transaction has settled, then reads the real committed state.
+      let settle!: () => void
+      const settled = new Promise<void>((resolve) => (settle = resolve))
+      const off = registerPushDismissTriggers(eventEmitter, () => dismissals, {
+        delayMs: 0,
+        closedWaitIds: async (ids) => {
+          await settled
+          const closed = await committedClosedWaitIds(ids)
+          confirmed.push(closed)
+          return closed
+        },
+      })
+      return { dismissals, queue, confirmed, off, settle }
+    }
+
+    it('approving a review dismisses the pushed review notice for every recipient', async () => {
+      const ws = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} dismiss approve` })
+      await ws.handoffForReview({ message: 'Review' })
+      const wait = (await ws.getOpenWaits()).find((w) => w.type === 'review')!
+      const h = dismissalHarness()
+      try {
+        const refs = [pushRef.wait(wait.id), pushRef.action(`workstream-review:${ws.id}:${wait.id}`)]
+        h.dismissals.recordPush(['user-a', 'user-b'], `ws:${ws.id}`, refs)
+        await ws.approveReview()
+        h.settle()
+        await Bun.sleep(50)
+        expect(h.confirmed).toEqual([[wait.id]])
+        expect(h.queue.pendingUsers().sort()).toEqual(['user-a', 'user-b'])
+        expect(h.dismissals.record.has('user-a', `ws:${ws.id}`)).toBe(false)
+      } finally {
+        h.off()
+        await h.queue.flushAll()
+      }
+    })
+
+    it('a rolled-back approval dismisses nothing', async () => {
+      const ws = await storedLegacyWorkStream({ squadId: testSquad.id, title: `${testPrefix} dismiss rollback` })
+      await ws.handoffForReview({ message: 'Review' })
+      const wait = (await ws.getOpenWaits()).find((w) => w.type === 'review')!
+      const h = dismissalHarness()
+      try {
+        h.dismissals.recordPush(['user-a'], `ws:${ws.id}`, [pushRef.wait(wait.id)])
+        await expect(
+          ws.approveReview({
+            testHooks: {
+              beforeCommit: async () => {
+                throw new Error('simulated crash before commit')
+              },
+            },
+          })
+        ).rejects.toThrow('simulated crash before commit')
+        h.settle()
+        await Bun.sleep(50)
+        expect(h.confirmed).toEqual([[]])
+        expect(h.queue.pendingUsers()).toEqual([])
+        expect(h.dismissals.record.has('user-a', `ws:${ws.id}`)).toBe(true)
+      } finally {
+        h.off()
+      }
     })
   })
 

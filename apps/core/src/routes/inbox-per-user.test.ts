@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, it, spyOn } from 'bun:test'
 import { inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { SYSTEM_RECIPIENT_ID } from '@ficus/shared'
@@ -6,6 +6,7 @@ import { inboxRouter } from './inbox'
 import { identityMiddleware } from '../middleware/identity'
 import { db, inbox } from '../db'
 import { InboxMessage } from '../entities/InboxMessage'
+import { pushDismissals } from '../services/push/dismiss'
 import { authHeaders, cleanupTestRbac, createTestAdmin, createTestUser, type TestUser } from '../test-utils'
 
 const prefix = `inbox-peruser-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -79,5 +80,29 @@ describe('per-user inbox isolation (closes the cross-user leak)', () => {
     expect(await countOf(admin.token)).toBeGreaterThanOrEqual(1)
     await app.request('/api/inbox/system/system/read-all', { method: 'POST', headers: authHeaders(admin.token) })
     expect(await countOf(admin.token)).toBe(0)
+  })
+
+  it("dismisses shared system pushes only on the reading user's phones", async () => {
+    const dismiss = spyOn(pushDismissals(), 'dismissByRef')
+    const message = await InboxMessage.send({
+      recipientType: 'system',
+      recipientId: SYSTEM_RECIPIENT_ID,
+      senderType: 'system',
+      content: 'system dismiss fixture',
+    })
+    try {
+      const read = await app.request(`/api/inbox/${message.id}/read`, {
+        method: 'POST',
+        headers: authHeaders(admin.token),
+      })
+      expect(read.status).toBe(200)
+      await app.request('/api/inbox/system/system/read-all', { method: 'POST', headers: authHeaders(admin.token) })
+      expect(dismiss.mock.calls).toEqual([
+        [`message:${message.id}`, [admin.id]],
+        [`mailbox:system:${SYSTEM_RECIPIENT_ID}`, [admin.id]],
+      ])
+    } finally {
+      dismiss.mockRestore()
+    }
   })
 })

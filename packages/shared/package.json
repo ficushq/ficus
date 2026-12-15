@@ -59,6 +59,7 @@
     "./integration-relay": "./src/integration-relay/protocol.ts",
     "./apns": "./src/apns.ts",
     "./push-relay": "./src/push-relay.ts",
+    "./push-dismiss": "./src/push-dismiss.ts",
     "./platform-usage": "./src/platform-usage.ts",
     "./testDbUp": "./src/testDbUp.ts",
     "./integration-wrapper-path": "./src/integration-wrapper-path.ts",

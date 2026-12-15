@@ -17,6 +17,7 @@ import {
   workflowGateApprover,
 } from '@ficus/shared'
 import { db } from '../../db'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { workStreams, workStreamWaits, workStreamFlowRuns, recoveryEpisodes } from '../../db/schema'
 import { loadReadyDependencyIds, pendingReadyDependencyIds, unlockReadyEdge } from './dependency-edges'
 
@@ -252,7 +253,17 @@ export async function closeOpenWaits(
         updatedAt: new Date(),
       })
       .where(inArray(recoveryEpisodes.id, recoveryIds))
+  announceWaitsClosed(closed.map((wait) => wait.id))
   return closed
+}
+
+/**
+ * Tell listeners these waits closed: resolved waits are handled Action Center items, so phones drop
+ * their pushes (services/push/dismiss.ts). Every code path that sets closed_at on a human-facing wait
+ * calls this; inside a transaction is fine, because the listener confirms the close committed.
+ */
+export function announceWaitsClosed(waitIds: string[]): void {
+  if (waitIds.length) eventEmitter.emit('workStream.waitsClosed', { waitIds })
 }
 
 /** Open waits for one stream, newest first. */
