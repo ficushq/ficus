@@ -1416,15 +1416,23 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'coalesce: the covered tickets are recorded' "$(cat "${R}/run/ficus-box-reload/completed")" 3
   rm -rf "${R}"
 
-  # A reload whose writes another run's reload already covers is skipped.
-  make_host
-  mkdir -p "${R}/run/ficus-box-reload"
-  echo 7 >"${R}/run/ficus-box-reload/completed"
-  echo 0 >"${R}/run/ficus-box-reload/requested"
-  provision --sandbox-id agent_x --unit-mode system
-  expect_eq 'coalesce: covered run succeeds' "$PROV_RC" 0
-  expect_eq 'coalesce: covered run does not reload' "$(pid1_reloads)" 0
-  rm -rf "${R}"
+  # A lost or truncated ticket counter never makes new writes look covered by
+  # an earlier reload: the next ticket starts above what was completed.
+  for requested in missing 0 garbage; do
+    make_host
+    mkdir -p "${R}/run/ficus-box-reload"
+    echo 7 >"${R}/run/ficus-box-reload/completed"
+    case "$requested" in
+      0) echo 0 >"${R}/run/ficus-box-reload/requested" ;;
+      garbage) printf 'x\n' >"${R}/run/ficus-box-reload/requested" ;;
+    esac
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "coalesce: $requested ticket counter, provision succeeds" "$PROV_RC" 0
+    expect_eq "coalesce: $requested ticket counter still reloads" "$(pid1_reloads)" 1
+    expect_eq "coalesce: $requested ticket counter continues above completed" \
+      "$(cat "${R}/run/ficus-box-reload/requested")" 8
+    rm -rf "${R}"
+  done
 
   # A reload lock held past the bound does not hold this box up: it reloads
   # without coalescing instead of waiting longer.

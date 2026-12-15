@@ -828,8 +828,13 @@ reload_counter() {
 reload_ticket() (
   exec 202<>"${BOX_RELOAD_DIR}/requested.lock"
   flock -x -w 5 202 || exit 1
-  local next
-  next=$(($(reload_counter requested) + 1))
+  local next requested completed
+  # Never below what a reload already covered: a lost or truncated counter
+  # must not turn into tickets that look covered.
+  requested="$(reload_counter requested)"
+  completed="$(reload_counter completed)"
+  [ "${completed}" -le "${requested}" ] || requested="${completed}"
+  next=$((requested + 1))
   printf '%s\n' "${next}" >"${BOX_RELOAD_DIR}/requested"
   printf '%s' "${next}"
 )
@@ -2086,6 +2091,9 @@ remove_system_unit_files() {
 # holds its lock, and its account is re-read after the lock is taken.
 # Never fatal, and never reads a box home.
 BOX_LEFTOVER_CLEANUP_LIMIT="${FICUS_BOX_LEFTOVER_CLEANUP_LIMIT:-200}"
+# And at most this long per provision (it holds the box lock meanwhile); the
+# next provisions continue where this one stopped.
+BOX_LEFTOVER_CLEANUP_SECONDS=15
 # A uid-keyed user-mode drop-in is only stale when nobody has rewritten it in
 # this long: a new box with that uid rewrites it on every provision.
 BOX_LEFTOVER_MIN_AGE_MINUTES=10
@@ -2120,8 +2128,9 @@ cleanup_removed_box_leftovers() {
     [ "${#candidates[@]}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
   done
 
-  local removed=0
+  local removed=0 started="${SECONDS}"
   for box in "${candidates[@]}"; do
+    [ $((SECONDS - started)) -lt "${BOX_LEFTOVER_CLEANUP_SECONDS}" ] || break
     cleanup_removed_box "${box}" && removed=$((removed + 1))
   done
 

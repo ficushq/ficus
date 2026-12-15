@@ -4459,7 +4459,7 @@ describe('box unit commands by mode', () => {
     const userCtl = `sudo systemctl --machine=${unixUser}@.host --user`
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
     expect(restart).toContain(
-      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! { { [ "$(${userCtl} is-enabled ficus-sandbox-server.socket 2>/dev/null)" = enabled ] || ${userCtl} enable ficus-sandbox-server.socket; } && ${userCtl} start ficus-sandbox-server.socket; }; then `
+      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! ${userCtl} enable --now ficus-sandbox-server.socket; then `
     )
     expect(restart).toContain(`; fi && ${userCtl} restart ficus-sandbox-server.service && `)
     expect(restart).not.toContain(`${userCtl} restart ${FOREIGN_USER_UNIT_PREFIX}.service`)
