@@ -231,7 +231,19 @@ test('managed iOS dismiss is admitted by Cloud, then sent here as a background p
   expect(await sendManagedCloudDismiss({ ...dismissInput, platform: 'ios' }, f.deps)).toEqual({ ok: true })
   expect(f.requests[0]!.path).toBe('/api/cloud-mobile-pro/notifications/admit')
   expect(f.requests[0]!.body).toMatchObject({ version: 1, kind: 'dismiss', keys: dismissInput.keys })
-  expect(f.sends).toEqual([['a'.repeat(64), dismissInput.keys, 'sandbox']])
+  expect(f.sends).toEqual([['a'.repeat(64), dismissInput.keys, 'sandbox', undefined]])
+})
+
+test('managed iOS dismiss puts this server origin in the push it sends, never in the Cloud request', async () => {
+  const f = dismissFixture({ accepted: true })
+  const origin = 'https://ficus.example.com'
+  expect(await sendManagedCloudDismiss({ ...dismissInput, platform: 'ios', origin }, f.deps)).toEqual({ ok: true })
+  expect(f.requests[0]!.body).not.toHaveProperty('origin')
+  expect(f.sends).toEqual([['a'.repeat(64), dismissInput.keys, 'sandbox', origin]])
+  // Android: Cloud builds the push and adds the origin it stored for this instance.
+  const android = dismissFixture({ accepted: true })
+  await sendManagedCloudDismiss({ ...dismissInput, platform: 'android', origin }, android.deps)
+  expect(android.requests[0]!.body).not.toHaveProperty('origin')
 })
 
 test('managed Android dismiss is sent by Cloud over FCM', async () => {

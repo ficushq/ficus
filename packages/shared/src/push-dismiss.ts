@@ -21,8 +21,9 @@ export const PUSH_KEY_MAX_LENGTH = 64
 
 /**
  * Keys per dismiss push. 32 keys of at most 64 characters plus JSON quoting is about 2.2 KB, which
- * keeps a dismiss payload well under the 4 KB limit APNs and FCM place on a background/data push,
- * with room for the envelope. Senders split longer lists into several pushes.
+ * keeps a dismiss payload under the 4 KB limit APNs and FCM place on a background/data push, with
+ * room for the envelope and a server origin of up to 512 characters. Senders split longer lists
+ * into several pushes.
  */
 export const PUSH_DISMISS_MAX_KEYS = 32
 
@@ -69,11 +70,25 @@ function stableDigest(value: string): string {
   return a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0')
 }
 
-/** The typed dismiss message every transport carries: the keys of notifications to remove. */
+/** Longest server origin a dismiss push carries; the relay stores instance origins to the same bound. */
+export const PUSH_DISMISS_ORIGIN_MAX_LENGTH = 512
+
+/**
+ * The web origin of the server that sent the push (its APP_URL, the same value alert pushes carry as
+ * `origin`), so a phone paired with several servers removes only that server's notifications.
+ */
+export const pushDismissOriginSchema = z.url({ protocol: /^https?$/ }).max(PUSH_DISMISS_ORIGIN_MAX_LENGTH)
+
+/**
+ * The typed dismiss message every transport carries: the keys of notifications to remove and,
+ * optionally, the sending server's origin. The origin is optional so a message without one (from an
+ * older sender) still parses; a client then cannot scope the removal to one server.
+ */
 export const PUSH_DISMISS_TYPE = 'dismiss' as const
 export const pushDismissMessageSchema = z.strictObject({
   type: z.literal(PUSH_DISMISS_TYPE),
   keys: z.array(pushKeySchema).min(1).max(PUSH_DISMISS_MAX_KEYS),
+  origin: pushDismissOriginSchema.optional(),
 })
 export type PushDismissMessage = z.infer<typeof pushDismissMessageSchema>
 
@@ -88,10 +103,11 @@ export function chunkPushDismissKeys(keys: Iterable<string>, size = PUSH_DISMISS
 /**
  * The APNs body for a dismiss push. Deliberately no `alert`, `sound` or `badge`: any of them would
  * make iOS show something, and a background push must carry `content-available: 1` only. Send it
- * with `apns-push-type: background` and `apns-priority: 5` (see buildApnsHeaders).
+ * with `apns-push-type: background` and `apns-priority: 5` (see buildApnsHeaders). `origin` sits at
+ * the root beside `type` and `keys`, where alert pushes carry it too; it is omitted when unknown.
  */
-export function buildApnsDismissPayload(keys: string[]): Record<string, unknown> {
-  const message = pushDismissMessageSchema.parse({ type: PUSH_DISMISS_TYPE, keys })
+export function buildApnsDismissPayload(keys: string[], origin?: string): Record<string, unknown> {
+  const message = pushDismissMessageSchema.parse({ type: PUSH_DISMISS_TYPE, keys, ...(origin ? { origin } : {}) })
   return { aps: { 'content-available': 1 }, ...message }
 }
 
@@ -101,6 +117,11 @@ export function buildApnsDismissPayload(keys: string[]): Record<string, unknown>
  * a relay that predates this schema rejects the request, which senders treat as a quiet no-op.
  * Dismissal carries no content and ignores the device's notification policy: removing a
  * notification the device already shows is never a disclosure.
+ *
+ * The request carries no origin, as alert requests carry none: the relay adds the origin it stored
+ * for the authenticated instance to the payload it builds (see pushDismissData and
+ * buildApnsDismissPayload), so a caller can never choose the server a dismiss is scoped to. That
+ * also keeps the request valid for every relay that accepts the dismiss kind.
  */
 export const relayDismissSendSchema = z.strictObject({
   version: z.literal(PUSH_RELAY_PROTOCOL),
@@ -117,20 +138,30 @@ export type RelaySendRequest = z.infer<typeof relaySendRequestSchema>
 
 /**
  * FCM data messages carry string values only, so on Android the dismiss message travels as
- * `{ type: 'dismiss', keys: '<JSON array>' }`. On iOS the keys stay a JSON array beside `aps`.
+ * `{ type: 'dismiss', keys: '<JSON array>', origin?: '<server origin>' }`. On iOS the keys stay a
+ * JSON array beside `aps`.
  */
-export function pushDismissData(keys: string[]): { type: typeof PUSH_DISMISS_TYPE; keys: string } {
-  const message = pushDismissMessageSchema.parse({ type: PUSH_DISMISS_TYPE, keys })
-  return { type: message.type, keys: JSON.stringify(message.keys) }
+export function pushDismissData(
+  keys: string[],
+  origin?: string
+): { type: typeof PUSH_DISMISS_TYPE; keys: string; origin?: string } {
+  const message = pushDismissMessageSchema.parse({ type: PUSH_DISMISS_TYPE, keys, ...(origin ? { origin } : {}) })
+  return {
+    type: message.type,
+    keys: JSON.stringify(message.keys),
+    ...(message.origin ? { origin: message.origin } : {}),
+  }
 }
 
 /**
  * Read a dismiss message from a received push (APNs userInfo or FCM data). Returns null for any
- * other push or a malformed one, so a client can call it on every background delivery.
+ * other push or a malformed one, so a client can call it on every background delivery. A present
+ * but invalid origin makes the whole message malformed: an unreadable scope must never widen the
+ * removal to every server. Other push fields (such as `aps`) are ignored.
  */
 export function parsePushDismissMessage(data: unknown): PushDismissMessage | null {
   if (!data || typeof data !== 'object') return null
-  const record = data as { type?: unknown; keys?: unknown }
+  const record = data as { type?: unknown; keys?: unknown; origin?: unknown }
   if (record.type !== PUSH_DISMISS_TYPE) return null
   let keys = record.keys
   if (typeof keys === 'string') {
@@ -140,6 +171,10 @@ export function parsePushDismissMessage(data: unknown): PushDismissMessage | nul
       return null
     }
   }
-  const parsed = pushDismissMessageSchema.safeParse({ type: PUSH_DISMISS_TYPE, keys })
+  const parsed = pushDismissMessageSchema.safeParse({
+    type: PUSH_DISMISS_TYPE,
+    keys,
+    ...(record.origin !== undefined ? { origin: record.origin } : {}),
+  })
   return parsed.success ? parsed.data : null
 }

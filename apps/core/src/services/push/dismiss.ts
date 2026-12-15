@@ -2,6 +2,7 @@ import {
   actionPushKey,
   chunkPushDismissKeys,
   inboxPushKey,
+  pushDismissOriginSchema,
   pushKeySchema,
   questionPushKey,
 } from '@ficus/shared/push-dismiss'
@@ -11,6 +12,7 @@ import { and, inArray, isNotNull } from 'drizzle-orm'
 import { db } from '../../db'
 import { workStreamWaits } from '../../db/schema'
 import { getSettingsStore } from '../settings'
+import { getAppOrigin } from '../notifications/event-builders'
 import { isPlatformManaged } from '../secrets/managed'
 import { getApnsDevicesByUser } from './apns-devices'
 import { sendApnsDismiss } from './apns'
@@ -216,6 +218,12 @@ export interface DismissTransport {
   managed(): boolean
   /** Direct APNs is allowed (the Apple push integration is not switched off). */
   appleEnabled(): boolean
+  /**
+   * This server's web origin (APP_URL, as alert pushes carry it), put in every dismiss push this
+   * server sends to APNs itself. Undefined when not configured; the push then names no server.
+   */
+  origin(): string | undefined
+  /** The relay adds the origin it stored for this instance; a relay request never carries one. */
   sendRelay(bindingToken: string, keys: string[]): Promise<{ accepted: boolean; reason?: string }>
   sendManaged(input: {
     bindingToken: string
@@ -223,11 +231,13 @@ export interface DismissTransport {
     environment: 'production' | 'sandbox'
     platform: 'ios' | 'android'
     keys: string[]
+    origin?: string
   }): Promise<{ ok: boolean; reason?: string }>
   sendDirect(
     deviceToken: string,
     keys: string[],
-    environment: 'production' | 'sandbox'
+    environment: 'production' | 'sandbox',
+    origin?: string
   ): Promise<{ ok: boolean; status: number; reason?: string }>
 }
 
@@ -295,17 +305,19 @@ export class PushDismissQueue {
       const result = await this.transport.sendRelay(device.relayBindingToken, keys)
       outcome = { ok: result.accepted, reason: result.reason }
     } else if (this.transport.managed() && device.relayBindingToken) {
+      const origin = this.transport.origin()
       outcome = await this.transport.sendManaged({
         bindingToken: device.relayBindingToken,
         deviceToken: device.apnsToken,
         environment,
         platform,
         keys,
+        ...(origin ? { origin } : {}),
       })
     } else {
       // Android always uses the relay; never send an FCM token to APNs.
       if (platform === 'android' || !this.transport.appleEnabled()) return
-      const result = await this.transport.sendDirect(device.apnsToken, keys, environment)
+      const result = await this.transport.sendDirect(device.apnsToken, keys, environment, this.transport.origin())
       outcome = { ok: result.ok, reason: result.reason }
     }
     if (!outcome.ok) log.debug(`Dismiss push not delivered (${outcome.reason ?? 'unknown'}); dropping it`)
@@ -335,6 +347,15 @@ export class PushDismissals {
   }
 }
 
+/**
+ * The app origin when the dismiss contract accepts it (an http(s) URL within its length bound),
+ * else undefined. An origin the payload would refuse is left out rather than losing the dismiss;
+ * the push is then unscoped, as before origins were added.
+ */
+export function dismissOrigin(origin: string | undefined): string | undefined {
+  return origin && pushDismissOriginSchema.safeParse(origin).success ? origin : undefined
+}
+
 let defaultDismissals: PushDismissals | null = null
 
 /** The process-wide instance, wired to the real device table and transports on first use. */
@@ -353,9 +374,10 @@ export function pushDismissals(): PushDismissals {
     },
     managed: () => isPlatformManaged(),
     appleEnabled: () => getSettingsStore().getStoredValue('__integration-enabled:apple-push') !== 'false',
+    origin: () => dismissOrigin(getAppOrigin()),
     sendRelay: (bindingToken, keys) => sendRelayDismiss(bindingToken, keys),
     sendManaged: (input) => sendManagedCloudDismiss(input),
-    sendDirect: (token, keys, environment) => sendApnsDismiss(token, keys, environment),
+    sendDirect: (token, keys, environment, origin) => sendApnsDismiss(token, keys, environment, origin),
   }
   defaultDismissals = new PushDismissals(record, new PushDismissQueue(record, transport))
   return defaultDismissals

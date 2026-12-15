@@ -63,6 +63,9 @@ const dismissAdmissionSchema = z.object({ accepted: z.boolean(), reason: z.strin
  * Android: Cloud sends it over FCM. iOS: Cloud admits it and this server sends the background push
  * itself, as it does for alerts. A Cloud that predates the dismiss kind rejects the request; any
  * failure resolves to `{ ok: false }` and never throws, retries or prunes the device.
+ *
+ * `origin` (this server's web origin) goes only into the iOS push this server sends: Cloud's
+ * request schema takes no caller-chosen origin, and on Android Cloud adds the origin it stored.
  */
 export async function sendManagedCloudDismiss(
   input: {
@@ -71,6 +74,7 @@ export async function sendManagedCloudDismiss(
     environment: ApnsEnvironment
     platform?: 'ios' | 'android'
     keys: string[]
+    origin?: string
   },
   deps = { request: platformRequest, send: sendApnsDismiss }
 ): Promise<{ ok: boolean; reason?: string }> {
@@ -93,7 +97,7 @@ export async function sendManagedCloudDismiss(
     })
     if (!admitted.accepted) return { ok: false, reason: admitted.reason ?? 'unsupported' }
     if (input.platform === 'android') return { ok: true }
-    const sent = await deps.send(input.deviceToken, body.data.keys, input.environment)
+    const sent = await deps.send(input.deviceToken, body.data.keys, input.environment, input.origin)
     return sent.ok ? { ok: true } : { ok: false, reason: sent.reason }
   } catch {
     return { ok: false, reason: 'unsupported' }

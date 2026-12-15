@@ -8,6 +8,7 @@ import {
   inboxPushKey,
   parsePushDismissMessage,
   PUSH_DISMISS_MAX_KEYS,
+  PUSH_DISMISS_ORIGIN_MAX_LENGTH,
   PUSH_KEY_MAX_LENGTH,
   pushDismissData,
   pushKeySchema,
@@ -67,6 +68,33 @@ describe('APNs dismiss push', () => {
     for (const key of ['alert', 'sound', 'badge', 'interruption-level']) expect(aps[key]).toBeUndefined()
   })
 
+  test('payload carries the server origin at the root, beside type and keys, as alert pushes do', () => {
+    const keys = [inboxPushKey(uuid())]
+    const origin = 'https://ficus.example.com'
+    expect(buildApnsDismissPayload(keys, origin)).toEqual({
+      aps: { 'content-available': 1 },
+      type: 'dismiss',
+      keys,
+      origin,
+    })
+    // The alert payload puts the same value in the same place.
+    expect(buildApnsPayload({ title: 't', body: 'b', data: { origin } }).origin).toBe(origin)
+    // A server with a base path keeps it, and no origin means no field (not an empty one).
+    expect(buildApnsDismissPayload(keys, 'https://example.com/ficus').origin).toBe('https://example.com/ficus')
+    expect('origin' in buildApnsDismissPayload(keys)).toBe(false)
+    expect('origin' in buildApnsDismissPayload(keys, '')).toBe(false)
+  })
+
+  test('payload refuses an origin that is not an http(s) URL or is too long', () => {
+    const keys = [inboxPushKey(uuid())]
+    expect(() => buildApnsDismissPayload(keys, 'not a url')).toThrow()
+    expect(() => buildApnsDismissPayload(keys, 'javascript:alert(1)')).toThrow()
+    expect(() =>
+      buildApnsDismissPayload(keys, `https://example.com/${'a'.repeat(PUSH_DISMISS_ORIGIN_MAX_LENGTH)}`)
+    ).toThrow()
+    expect(buildApnsDismissPayload(keys, 'http://localhost:3000').origin).toBe('http://localhost:3000')
+  })
+
   test('payload refuses an empty, oversized or invalid key list', () => {
     expect(() => buildApnsDismissPayload([])).toThrow()
     expect(() =>
@@ -80,6 +108,14 @@ describe('APNs dismiss push', () => {
     expect(keys.every((key) => key.length === PUSH_KEY_MAX_LENGTH)).toBe(true)
     const bytes = new TextEncoder().encode(JSON.stringify(buildApnsDismissPayload(keys))).byteLength
     expect(bytes).toBeLessThan(3072)
+    // With a typical origin it stays in the same range.
+    const withOrigin = JSON.stringify(buildApnsDismissPayload(keys, 'https://ficus.example.com'))
+    expect(new TextEncoder().encode(withOrigin).byteLength).toBeLessThan(3072)
+    // Even the longest origin the schema allows keeps it under 4 KB.
+    const longest = `https://example.com/${'a'.repeat(PUSH_DISMISS_ORIGIN_MAX_LENGTH - 20)}`
+    expect(longest.length).toBe(PUSH_DISMISS_ORIGIN_MAX_LENGTH)
+    const longestBytes = new TextEncoder().encode(JSON.stringify(buildApnsDismissPayload(keys, longest))).byteLength
+    expect(longestBytes).toBeLessThan(4096)
   })
 
   test('background headers use the background push type at priority 5 and no collapse id', () => {
@@ -114,6 +150,11 @@ describe('relay dismiss schema', () => {
     expect(relayDismissSendSchema.safeParse({ ...dismiss, keys: [] }).success).toBe(false)
     expect(relayDismissSendSchema.safeParse({ ...dismiss, routing: {} }).success).toBe(false)
     expect(relayDismissSendSchema.safeParse({ ...dismiss, preview: { title: 'x', body: 'y' } }).success).toBe(false)
+  })
+
+  test('requests carry no caller-chosen origin; the relay adds the one it stored for the instance', () => {
+    expect(relayDismissSendSchema.safeParse({ ...dismiss, origin: 'https://other.example.com' }).success).toBe(false)
+    expect(relaySendRequestSchema.safeParse({ ...dismiss, origin: 'https://other.example.com' }).success).toBe(false)
   })
 
   test('existing alert sends still validate, alone and through the combined schema', () => {
@@ -155,5 +196,28 @@ describe('dismiss message helpers', () => {
     expect(parsePushDismissMessage({ type: 'open', keys })).toBeNull()
     expect(parsePushDismissMessage({ type: 'dismiss', keys: '{' })).toBeNull()
     expect(parsePushDismissMessage(null)).toBeNull()
+  })
+
+  test('both shapes carry the origin when given and parse it back', () => {
+    const keys = [inboxPushKey(uuid()), workStreamPushKey(uuid())]
+    const origin = 'https://ficus.example.com'
+    const data = pushDismissData(keys, origin)
+    expect(data).toEqual({ type: 'dismiss', keys: JSON.stringify(keys), origin })
+    expect(Object.values(data).every((value) => typeof value === 'string')).toBe(true)
+    expect(parsePushDismissMessage(data)).toEqual({ type: 'dismiss', keys, origin })
+    expect(parsePushDismissMessage(buildApnsDismissPayload(keys, origin))).toEqual({ type: 'dismiss', keys, origin })
+    expect('origin' in pushDismissData(keys)).toBe(false)
+  })
+
+  test('an origin-less message from an older sender still parses; a malformed origin does not', () => {
+    const keys = [inboxPushKey(uuid())]
+    expect(parsePushDismissMessage({ aps: { 'content-available': 1 }, type: 'dismiss', keys })).toEqual({
+      type: 'dismiss',
+      keys,
+    })
+    // A malformed scope never widens to an unscoped dismiss.
+    expect(parsePushDismissMessage({ type: 'dismiss', keys, origin: 'not a url' })).toBeNull()
+    expect(parsePushDismissMessage({ type: 'dismiss', keys, origin: 'ftp://example.com' })).toBeNull()
+    expect(parsePushDismissMessage({ type: 'dismiss', keys, origin: 42 })).toBeNull()
   })
 })

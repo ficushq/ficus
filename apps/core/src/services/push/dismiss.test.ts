@@ -6,6 +6,7 @@ import {
   PushDismissals,
   PushDismissQueue,
   PushKeyRecord,
+  dismissOrigin,
   pushKeyFor,
   pushRef,
   pushRefsFor,
@@ -16,7 +17,7 @@ import {
 
 const uuid = () => randomUUID()
 
-type Sent = { path: 'relay' | 'managed' | 'direct'; token: string; keys: string[]; platform?: string }
+type Sent = { path: 'relay' | 'managed' | 'direct'; token: string; keys: string[]; platform?: string; origin?: string }
 
 function harness(
   options: {
@@ -25,6 +26,7 @@ function harness(
     managed?: boolean
     appleEnabled?: boolean
     fail?: boolean
+    origin?: string
   } = {}
 ) {
   const sent: Sent[] = []
@@ -39,16 +41,23 @@ function harness(
     relayConfigured: () => options.relay === true,
     managed: () => options.managed === true,
     appleEnabled: () => options.appleEnabled !== false,
+    origin: () => options.origin,
     sendRelay: async (token, keys) => {
       sent.push({ path: 'relay', token, keys })
       return options.fail ? { accepted: false, reason: 'unsupported' } : { accepted: true }
     },
     sendManaged: async (input) => {
-      sent.push({ path: 'managed', token: input.deviceToken, keys: input.keys, platform: input.platform })
+      sent.push({
+        path: 'managed',
+        token: input.deviceToken,
+        keys: input.keys,
+        platform: input.platform,
+        ...(input.origin ? { origin: input.origin } : {}),
+      })
       return { ok: !options.fail }
     },
-    sendDirect: async (token, keys) => {
-      sent.push({ path: 'direct', token, keys })
+    sendDirect: async (token, keys, _environment, origin) => {
+      sent.push({ path: 'direct', token, keys, ...(origin ? { origin } : {}) })
       return options.fail ? { ok: false, status: 410, reason: 'Unregistered' } : { ok: true, status: 200 }
     },
   }
@@ -335,6 +344,7 @@ describe('budget discipline', () => {
         relayConfigured: () => false,
         managed: () => false,
         appleEnabled: () => true,
+        origin: () => undefined,
         sendRelay: async () => ({ accepted: true }),
         sendManaged: async () => ({ ok: true }),
         sendDirect: async (_token, keys) => {
@@ -422,6 +432,43 @@ describe('delivery paths', () => {
     expect(await deliver({ appleEnabled: false })).toEqual([])
   })
 
+  test('pushes this server sends to APNs carry its origin; relay requests never do', async () => {
+    const origin = 'https://ficus.example.com'
+    const sentWith = async (options: Parameters<typeof harness>[0]) => {
+      const h = harness({ devices, origin, ...options })
+      h.dismissals.recordPush([alice], 'inbox:x', [])
+      h.dismissals.dismissKey(alice, 'inbox:x')
+      await h.queue.flushAll()
+      return h.sent.map((s) => `${s.path}:${s.token}:${s.origin ?? 'none'}`)
+    }
+    // Direct APNs: the origin goes in the payload.
+    expect(await sentWith({})).toEqual([`direct:ios-token:${origin}`, `direct:unbound:${origin}`])
+    // Managed Cloud: passed along for the iOS push this server sends after admission.
+    expect(await sentWith({ managed: true })).toEqual([
+      `managed:ios-token:${origin}`,
+      `managed:fcm-token:${origin}`,
+      `direct:unbound:${origin}`,
+    ])
+    // Self-hosted relay: the relay adds the origin it stored for this instance.
+    expect(await sentWith({ relay: true })).toEqual(['relay:bind-ios:none', 'relay:bind-android:none'])
+    // No configured origin: nothing to add.
+    const h = harness({ devices })
+    h.dismissals.recordPush([alice], 'inbox:x', [])
+    h.dismissals.dismissKey(alice, 'inbox:x')
+    await h.queue.flushAll()
+    expect(h.sent.every((s) => s.origin === undefined)).toBe(true)
+  })
+
+  test('only an origin the dismiss contract accepts is sent', () => {
+    expect(dismissOrigin('https://ficus.example.com')).toBe('https://ficus.example.com')
+    expect(dismissOrigin('https://example.com/ficus')).toBe('https://example.com/ficus')
+    expect(dismissOrigin('http://localhost:3000')).toBe('http://localhost:3000')
+    expect(dismissOrigin(undefined)).toBeUndefined()
+    expect(dismissOrigin('')).toBeUndefined()
+    expect(dismissOrigin('ftp://example.com')).toBeUndefined()
+    expect(dismissOrigin(`https://example.com/${'a'.repeat(600)}`)).toBeUndefined()
+  })
+
   test('a rejection (an older relay) is quiet: no throw and no retry', async () => {
     const h = harness({ devices, relay: true, fail: true })
     h.dismissals.recordPush([alice], 'inbox:x', [])
@@ -442,6 +489,7 @@ describe('delivery paths', () => {
       relayConfigured: () => false,
       managed: () => false,
       appleEnabled: () => true,
+      origin: () => undefined,
       sendRelay: async () => ({ accepted: true }),
       sendManaged: async () => ({ ok: true }),
       sendDirect: async () => ({ ok: true, status: 200 }),
