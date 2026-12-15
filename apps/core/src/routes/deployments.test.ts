@@ -57,7 +57,7 @@ describe('deployments routes', () => {
       tailLogs: async () => ['line 1', 'line 2'],
       streamLogs: () => ({ cancel: () => {} }),
       resolveAttachedLogPath: async (_sandboxId: string, logPath: string) => ({ resolved: logPath, exists: true }),
-      tailAttachedLogs: async () => ({ kind: 'lines', lines: ['line 1', 'line 2'] }),
+      tailAttachedLogs: async () => ({ kind: 'lines' as const, lines: ['line 1', 'line 2'] }),
       streamAttachedLogs: () => ({ cancel: () => {} }),
     }
   }

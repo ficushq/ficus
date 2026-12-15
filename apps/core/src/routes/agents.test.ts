@@ -12,6 +12,7 @@ import { Hono } from 'hono'
 import { setDatabaseQueryObserverForTest, withDedicatedDbTransaction } from '../db'
 import { createLocalDeployment, getLocalDeployment } from '../services/deploy/local-deployment-service'
 import { configureLocalDeploymentHealthDependencies } from '../services/deploy/local-deployment-health'
+import { ownedLocalDeploymentSessionName } from '../services/deploy/local-deployment-process-supervisor'
 import { agentsRouter } from './agents'
 import * as sandboxFactory from '../services/sandbox/factory'
 import { AgentType } from '../entities/AgentType'
@@ -2157,9 +2158,13 @@ describe('agent sandbox stop/restart', () => {
       name: 'preview',
       command: 'bun start',
     })
+    const oldRunId = crypto.randomUUID()
+    const newRunId = crypto.randomUUID()
+    const oldSession = ownedLocalDeploymentSessionName({ localDeploymentId: deployment.id, runId: oldRunId })
+    const newSession = ownedLocalDeploymentSessionName({ localDeploymentId: deployment.id, runId: newRunId })
     await db
       .update(localDeployments)
-      .set({ sandboxId, status: 'running', processId: 'old-session' })
+      .set({ sandboxId, status: 'running', managedRunId: oldRunId, processId: 'stale-session-handle' })
       .where(eq(localDeployments.id, deployment.id))
 
     const calls: string[] = []
@@ -2190,7 +2195,7 @@ describe('agent sandbox stop/restart', () => {
       // The recreated pod relaunches the app.
       await db
         .update(localDeployments)
-        .set({ status: 'running', processId: 'new-session' })
+        .set({ status: 'running', managedRunId: newRunId, processId: newSession })
         .where(eq(localDeployments.id, deployment.id))
       return 'ensured'
     })
@@ -2201,17 +2206,19 @@ describe('agent sandbox stop/restart', () => {
       })
       expect(res.status).toBe(200)
       expect(calls).toEqual([`recreate:${sandboxId}`, 'ensure'])
-      expect(sessionStops).toEqual(['old-session'])
+      expect(sessionStops).toEqual([oldSession])
       // Marked before the ensure, with the restart as its reason.
       expect(atEnsure).toMatchObject({
         status: 'crashed',
         processId: null,
+        managedRunId: 'idle',
         lastStop: { reason: 'sandbox_restart' },
       })
       // The relaunched app is left running.
       expect(await getLocalDeployment(deployment.id)).toMatchObject({
         status: 'running',
-        processId: 'new-session',
+        processId: newSession,
+        managedRunId: newRunId,
       })
     } finally {
       ensureSpy.mockRestore()
