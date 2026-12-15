@@ -7,5 +7,6 @@
     "sourceMap": false,
     "types": ["bun"]
   },
-  "files": ["scripts/upgrade-pi.ts", ".github/pi-upgrade.test.ts"]
+  "files": ["scripts/upgrade-pi.ts", ".github/pi-upgrade.test.ts"],
+  "include": ["scripts/workspace-eval/*.ts"]
 }

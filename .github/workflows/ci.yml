@@ -186,6 +186,10 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Test workspace eval runner without a provider
+        working-directory: scripts/workspace-eval
+        run: bun ../test-runner.ts .
+
       - name: Verify CLI stdout completion through real pipes
         # CLI-local bunfig avoids Core's DB preload; Python supplies an OS pipe
         # rather than Bun.spawn's stdio capture, which masked the regression.
@@ -677,8 +681,7 @@ jobs:
         run: bun run typecheck
 
       # Root scripts and .github tests belong to no workspace, so the step above
-      # never sees them. tsconfig.scripts.json lists the ones checked here
-      # (the Pi upgrade command and its fixture test).
+      # never sees them. tsconfig.scripts.json selects the scripts checked here.
       - name: Typecheck repository scripts
         run: bun run typecheck:scripts
 
