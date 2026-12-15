@@ -21,6 +21,7 @@ export async function listGitHubPrWorkStreamCandidates(): Promise<WorkStreamCand
       rows.map(({ flow, activated, ...stream }) => ({
         ...stream,
         ...(activated && flow && awaitsCodeHostDelivery(flow, stream.metadata) ? { deliveryPresentation: true } : {}),
+        ...(activated && flow?.status === 'running' ? { pendingPrChecks: true } : {}),
         subscriptions: flow ? codeHostingRegistry.subscriptions(flow.definition, stream.metadata) : undefined,
       }))
     )

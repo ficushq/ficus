@@ -1808,6 +1808,8 @@ export interface WorkStream {
   /** Absent on older servers. Null means there is no activated workflow. */
   routing?: WorkStreamRouting | null
   delivery?: import('./status-presentation').WorkStreamDeliveryPresentation
+  /** Fresh, display-only CI context on the stream's bound PR. Not a wait or delivery fact. */
+  pendingCi?: { pullRequestKey: string; expiresAt: string }
   /** Durable platform cleanup state, when an intent exists. */
   worktreeCleanup?: WorktreeCleanupSummary | null
   /** Effective retention setting. Older servers omit this field (retain). */

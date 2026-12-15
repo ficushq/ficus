@@ -130,5 +130,13 @@ export function createGitHubPlugin(
 export const githubPlugin = createGitHubPlugin(new GitHubOAuthClient(), async (connection) => {
   const { resolveGitHubConnection } = await import('./resolve-connection')
   const resolved = await resolveGitHubConnection(connection.squadId, connection.id)
-  return resolved?.credential.accessToken
+  if (!resolved) return undefined
+  const configuration = connection.configuration
+  if (
+    'kind' in configuration &&
+    configuration.kind === 'pr-checks' &&
+    configuration.connectionRevision !== resolved.connection.materialRevision
+  )
+    return undefined
+  return resolved.credential.accessToken
 })

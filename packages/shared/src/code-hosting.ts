@@ -325,6 +325,16 @@ export function deliveryPullRequests(metadata: unknown): ResolvedTrackedResource
 export function primaryDeliveryPullRequest(metadata: unknown): ResolvedTrackedResource | null {
   return resolveTrackedResources(metadata).find((resource) => resource.source === 'delivery') ?? null
 }
+/** The canonical GitHub PR the row links to, provided the URL names that exact resource. */
+export function workStreamCiPullRequest(metadata: unknown): ResolvedTrackedResource | undefined {
+  // Legacy links, source links and merely tracked resources are not the stream's own PR.
+  if (!metadata || typeof metadata !== 'object' || !(metadata as { codeHost?: unknown }).codeHost) return
+  const pr = primaryDeliveryPullRequest(metadata)
+  if (pr?.integration !== 'github' || !pr.url) return
+  const url = parseTrackedResourceUrl(pr.url)
+  if (url?.kind === 'pull_request' && url.repository === pr.repository.toLowerCase() && url.number === pr.number)
+    return pr
+}
 // A link copied out of a notification usually points at a comment, so a trailing `?query` or
 // `#fragment` is part of the ordinary form. It is never part of the path: it cannot introduce a
 // resource the path itself does not already name.

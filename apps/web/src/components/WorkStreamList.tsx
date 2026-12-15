@@ -5,7 +5,16 @@ import { WorkStreamStatusBadges } from './WorkStreamStatusBadges'
 import { WorkStreamStatusMarker } from './WorkStreamStatusMarker'
 import clsx from 'clsx'
 import { createPortal } from 'react-dom'
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type MouseEvent,
+  type ReactNode,
+} from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useLocation, useSearchParams } from 'react-router'
 import { useURLStringState, useURLStringArrayState, useURLBooleanState } from '../hooks/useURLState'
@@ -518,6 +527,21 @@ function WorkStreamRow({
   // primary delivery PR. Without a PR link it falls back to a colored pill beside the status.
   const deliveryTag = workStreamDeliveryTag(workStream)
   const deliveryTagKey = deliveryTag ? deliveryTagPullRequestKey(workStream.delivery, pullRequests) : null
+  // This is check activity on the link, not a delivery gate or a row status.
+  const ciExpiresAt =
+    !workStream.delivery && workStream.pendingCi && !isDone ? Date.parse(workStream.pendingCi.expiresAt) : NaN
+  const subscribeToCiExpiry = useCallback(
+    (onExpiry: () => void) => {
+      const remaining = ciExpiresAt - Date.now()
+      if (!Number.isFinite(remaining) || remaining <= 0) return () => {}
+      const timer = setTimeout(onExpiry, remaining)
+      return () => clearTimeout(timer)
+    },
+    [ciExpiresAt]
+  )
+  const readCiFreshness = () => ciExpiresAt > Date.now()
+  const ciIsFresh = useSyncExternalStore(subscribeToCiExpiry, readCiFreshness, readCiFreshness)
+  const pendingCiKey = ciIsFresh ? workStream.pendingCi?.pullRequestKey : undefined
   const deliveryLabelMode = deliveryTagKey ? 'none' : 'pill'
   // What the status badges show (the state, and the delivery pill when there is no pull request
   // link to carry it): a change while the list is on screen briefly emphasizes them (LiveListMotion).
@@ -606,7 +630,14 @@ function WorkStreamRow({
     })
   for (const pullRequest of pullRequests) {
     if (!pullRequest.url) continue
-    const tag = pullRequest.key === deliveryTagKey ? deliveryTag : null
+    const isPendingCi = pullRequest.key === pendingCiKey
+    const tag =
+      pullRequest.key === deliveryTagKey
+        ? deliveryTag
+        : isPendingCi
+          ? { label: 'Awaiting CI', textClass: webStatus('externalWait').textClass }
+          : null
+    const description = tag ? (isPendingCi ? tag.label : `delivery: ${tag.label}`) : undefined
     context.push({
       key: `pr:${pullRequest.key}`,
       node: (
@@ -615,14 +646,17 @@ function WorkStreamRow({
           target="_blank"
           rel="noopener noreferrer"
           className={clsx(FEED_METADATA_LINK_CLASS, 'gap-1')}
-          aria-label={tag ? `Open PR #${pullRequest.number}, delivery: ${tag.label}` : `Open PR #${pullRequest.number}`}
-          title={tag ? `Delivery: ${tag.label}` : undefined}
+          aria-label={`Open PR #${pullRequest.number}${description ? `, ${description}` : ''}`}
+          title={tag ? (isPendingCi ? tag.label : `Delivery: ${tag.label}`) : undefined}
         >
           <PullRequestIcon className="h-3.5 w-3.5" /> #{pullRequest.number}
           {tag && (
             <>
               <span aria-hidden="true">·</span>
-              <span className={tag.textClass} data-testid="pull-request-delivery-label">
+              <span
+                className={tag.textClass}
+                data-testid={isPendingCi ? 'pull-request-ci-label' : 'pull-request-delivery-label'}
+              >
                 {tag.label}
               </span>
             </>

@@ -190,6 +190,8 @@ export type EventMap = {
   'workStream.updated': { workStreamId: string; squadId: string }
   /** The stream's one-line summary changed. Content-free: clients refetch the stream. */
   'workStream.summaryUpdated': { workStreamId: string; squadId: string }
+  /** Content-free invalidation of the pending-CI label, not a stream lifecycle event. */
+  'workStream.pendingCiChanged': { squadId: string }
   /**
    * The stream's arrivals ledger changed: something was recorded for its agents, or held items
    * settled. Content-free: the named agents' held-messages lines refetch, and a parked stream's rows.

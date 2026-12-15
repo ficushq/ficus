@@ -26,6 +26,16 @@ describe('WebSocket Event Bridge', () => {
     eventEmitter.removeAllListeners()
   })
 
+  test('pending CI does not send a work-stream lifecycle frame to older clients', () => {
+    const broadcastSpy = mock(async () => {})
+    manager.broadcast = broadcastSpy
+    setupEventBridge(manager)
+    const data = { squadId: 'squad-1' }
+    eventEmitter.emit('workStream.pendingCiChanged', data)
+    expect(broadcastSpy).toHaveBeenCalledTimes(1)
+    expect(broadcastSpy).toHaveBeenCalledWith('workStreamPendingCi', 'workStream.pendingCiChanged', data)
+  })
+
   test('broadcasts message.created to agents topic (wrapped)', () => {
     const broadcastSpy = mock(async () => {})
     manager.broadcast = broadcastSpy

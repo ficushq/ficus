@@ -459,6 +459,12 @@ function QueryInvalidatorEffects({
         }
       }),
 
+      // Check activity only changes the secondary label on work-stream list rows.
+      subscribe('workStreamPendingCi', ({ data }) => {
+        invalidate(queryKeys.squads.activeWorkStreamsPrefix())
+        invalidate(queryKeys.squads.workStreams(data.squadId))
+      }),
+
       // ── Work stream events ────────────────────────────────────────
       subscribe('workstreams', ({ event }) => {
         if (event === 'workStream.summaryUpdated') {
