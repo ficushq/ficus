@@ -136,7 +136,7 @@ it('serializes standalone runtime capture and restore with the provision inode i
   for (const command of [captureRuntimeCommand(box), restoreRuntimeCommand(box, runtime)]) {
     expect(command).toContain('ficus-box-locks')
     expect(command).toContain(`ficus-box-${box.unixUser}.lock`)
-    expect(command).toContain('flock -x -w 30 200')
+    expect(command).toContain('box_lock_wait=30\n')
     expect(command.indexOf('flock -x')).toBeLessThan(command.indexOf('userctl()'))
   }
 })

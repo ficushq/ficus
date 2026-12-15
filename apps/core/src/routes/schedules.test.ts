@@ -270,6 +270,25 @@ describe('schedule completion modes', () => {
 })
 
 describe('schedule reference validation routes', () => {
+  it('treats an explicit null on optional schedule and action text as unset', async () => {
+    const { agent } = await createLiveAgentScope(`${rbacPrefix}-nullable`)
+    const response = await app.request('/api/schedules', {
+      method: 'POST',
+      headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scopeType: 'agent',
+        scopeId: agent.id,
+        name: 'Nullable fields',
+        schedule: { interval: '1h', expiresAt: null },
+        action: { type: 'inbox_message', target: { type: 'agent', agentId: agent.id }, subject: null, content: 'hi' },
+      }),
+    })
+    expect(response.status).toBe(201)
+    const created = await response.json()
+    expect(created.schedule.expiresAt).toBeUndefined()
+    expect(created.action.subject).toBeUndefined()
+  })
+
   it('rejects nonexistent and terminated action targets with controlled 400 responses', async () => {
     const { squad, agent } = await createLiveAgentScope(`${rbacPrefix}-references`)
     const request = async (agentId: string) =>

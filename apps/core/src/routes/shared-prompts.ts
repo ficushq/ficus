@@ -1,3 +1,5 @@
+import { InvalidJsonBodyError, parseJsonObjectBody } from '../middleware/json-body-errors'
+import { parseTemplateFields } from '../lib/validation/template-fields'
 import { publicErrorMessage } from '../db/errors'
 import { Hono } from 'hono'
 import { AgentType } from '../entities/AgentType'
@@ -11,7 +13,7 @@ const sharedPromptsRoutes = new Hono()
 // `fallbackName` is only used when the caller omits `name` entirely — on create that's
 // the id, on update it's the existing record's name, so a content-only PUT can't
 // silently rename an include. An explicitly empty/whitespace `name` is always rejected.
-function validateBody(body: any, id: string, fallbackName: string) {
+function validateBody(body: Record<string, unknown>, id: unknown, fallbackName?: string) {
   assertConfigId(id, 'shared prompt id')
   assertNonEmptyString(body.content, 'content')
   let name: string
@@ -19,8 +21,9 @@ function validateBody(body: any, id: string, fallbackName: string) {
     assertNonEmptyString(body.name, 'name')
     name = body.name.trim()
   } else {
-    name = fallbackName
+    name = fallbackName ?? id
   }
+  if (body.description != null && typeof body.description !== 'string') throw new InvalidJsonBodyError()
   return {
     id,
     name,
@@ -44,8 +47,8 @@ sharedPromptsRoutes.get('/:id', requirePermission('agent-types:read'), async (c)
 
 sharedPromptsRoutes.post('/', requirePermission('agent-types:update'), async (c) => {
   try {
-    const body = await c.req.json()
-    const input = validateBody(body, body.id, body.id)
+    const body = await parseJsonObjectBody(c)
+    const input = validateBody(body, body.id)
     if (await SharedPrompt.find(input.id)) return c.json({ error: `Shared prompt "${input.id}" already exists` }, 409)
     await SharedPrompt.upsert(input)
     return c.json((await SharedPrompt.mustFind(input.id)).toJson(), 201)
@@ -59,7 +62,7 @@ sharedPromptsRoutes.put('/:id', requirePermission('agent-types:update'), async (
     const id = c.req.param('id')
     const existing = await SharedPrompt.find(id)
     if (!existing) return c.json({ error: 'Shared prompt not found' }, 404)
-    const input = validateBody(await c.req.json(), id, existing.name)
+    const input = validateBody(await parseJsonObjectBody(c), id, existing.name)
     await SharedPrompt.upsert(input)
     await sharedPromptSync.recomputeFieldOverrides(id)
     SharedPrompt.invalidateCache()
@@ -101,8 +104,8 @@ sharedPromptsRoutes.post('/:id/revert-to-template', requirePermission('agent-typ
 
 sharedPromptsRoutes.post('/:id/revert-template-fields', requirePermission('agent-types:update'), async (c) => {
   try {
-    const body = await c.req.json()
-    await sharedPromptSync.revertTemplateFields(c.req.param('id'), body.fields ?? [])
+    const fields = await parseTemplateFields(c)
+    await sharedPromptSync.revertTemplateFields(c.req.param('id'), fields)
     SharedPrompt.invalidateCache()
     return c.json({ ok: true })
   } catch (e: any) {
