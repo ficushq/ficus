@@ -788,6 +788,104 @@ reset_failed_user_managers() {
     >/dev/null 2>&1 || true
 }
 
+# --- The one PID1 reload ------------------------------------------------------
+#
+# `systemctl daemon-reload` re-reads every unit on the host, and while PID1
+# reloads, logind cannot start a session scope, so every new SSH login on the
+# host waits for it. On a host with ~2,900 loaded units one reload took 8-10s,
+# a system-mode provision used to trigger four of them back to back (an
+# explicit reload for the limits, another for the units, and the implicit ones
+# inside `systemctl disable` and `reenable`), and a burst of new boxes queued
+# 52 reloads in 10 minutes: provisioning steps then missed Core's 30s SSH limit
+# (incident 2026-12-15). So a provision batches every system unit-file write
+# (limits, port guard, host floors, units and their enablement links, removed
+# leftovers) and then reloads PID1 exactly once; enable/disable run with
+# --no-reload. A removal does the same with its deletions.
+#
+# Concurrent provisions coalesce: each takes a ticket after its writes are
+# done, and a reload that STARTED after a ticket was taken covers that ticket's
+# writes, so a run that finds its ticket already covered skips its own reload.
+# Reloads are serialized under a host-wide lock that is held only for one
+# bounded reload (DAEMON_RELOAD_TIMEOUT plus timeout's kill grace); a run that
+# cannot get it within that bound reloads without it rather than wait longer.
+# Everything lives in tmpfs /run, so a reboot starts both counters at zero.
+BOX_RELOAD_DIR="${FICUS_HOST_ROOT}/run/ficus-box-reload"
+# Overridable only so the tests need not wait 25s; anything else gets 25.
+DAEMON_RELOAD_LOCK_WAIT_SECONDS=25
+if [ -n "${FICUS_HOST_ROOT}" ] && [[ "${FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  DAEMON_RELOAD_LOCK_WAIT_SECONDS="${FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS}"
+fi
+
+# A counter file's value, 0 when absent or unreadable.
+reload_counter() {
+  local value
+  value="$(cat "${BOX_RELOAD_DIR}/$1" 2>/dev/null)" || value=0
+  [[ "${value}" =~ ^[0-9]+$ ]] || value=0
+  printf '%s' "${value}"
+}
+
+# Prints a new ticket: the number of writers whose unit files are complete.
+reload_ticket() (
+  exec 202<>"${BOX_RELOAD_DIR}/requested.lock"
+  flock -x -w 5 202 || exit 1
+  local next
+  next=$(($(reload_counter requested) + 1))
+  printf '%s\n' "${next}" >"${BOX_RELOAD_DIR}/requested"
+  printf '%s' "${next}"
+)
+
+# The highest ticket taken so far, read under the ticket lock.
+reload_tickets_taken() (
+  exec 202<>"${BOX_RELOAD_DIR}/requested.lock"
+  flock -x -w 5 202 || exit 1
+  reload_counter requested
+)
+
+# Reload PID1 once for this run's writes, coalescing with concurrent runs.
+# Returns HOST_MEMORY_PRESSURE_EXIT when a reload timed out under host memory
+# pressure, the reload's status on any other failure. $1 names the work for
+# the error messages.
+reload_system_manager() {
+  local context="$1" ticket="" covers="" locked=false rc=0 pressure
+  if [ ! -L "${BOX_RELOAD_DIR}" ] && install -d -m 0755 "${BOX_RELOAD_DIR}" 2>/dev/null &&
+    ticket="$(reload_ticket)"; then
+    exec 203<>"${BOX_RELOAD_DIR}/reload.lock"
+    if flock -x -w "${DAEMON_RELOAD_LOCK_WAIT_SECONDS}" 203; then
+      locked=true
+      if [ "$(reload_counter completed)" -ge "${ticket}" ]; then
+        exec 203>&-
+        echo "box-provision.sh: NOTE systemd reload for ${UNIX_USER} coalesced: a reload that started after this run's unit writes already covered them" >&2
+        return 0
+      fi
+      # Every ticket up to here belongs to a run whose writes are on disk.
+      covers="$(reload_tickets_taken)" || covers=""
+    else
+      exec 203>&-
+      echo "box-provision.sh: NOTE another systemd reload held the host reload lock for ${DAEMON_RELOAD_LOCK_WAIT_SECONDS}s; reloading for ${UNIX_USER} without coalescing" >&2
+    fi
+  fi
+  "${SUDO[@]}" timeout --kill-after=5s "${DAEMON_RELOAD_TIMEOUT}" systemctl daemon-reload || rc=$?
+  if [ "${rc}" = 0 ] && [ -n "${covers}" ] && [ "${covers}" -gt "$(reload_counter completed)" ]; then
+    printf '%s\n' "${covers}" >"${BOX_RELOAD_DIR}/completed" || true
+  fi
+  [ "${locked}" = true ] && exec 203>&-
+  [ "${rc}" = 0 ] && return 0
+  # timeout(1): 124 when the reload was stopped at the deadline, 137 when it
+  # then had to be killed.
+  if { [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; } && pressure="$(host_memory_pressure)"; then
+    echo "box-provision.sh: FICUS_HOST_MEMORY_PRESSURE box=${UNIX_USER} ${pressure}" >&2
+    echo "box-provision.sh: host memory pressure: systemctl daemon-reload did not finish within ${DAEMON_RELOAD_TIMEOUT} while ${context} for ${UNIX_USER}; this is transient, retry once the host recovers" >&2
+    return "${HOST_MEMORY_PRESSURE_EXIT}"
+  fi
+  echo "box-provision.sh: systemctl daemon-reload failed (exit ${rc}) while ${context} for ${UNIX_USER}" >&2
+  return "${rc}"
+}
+
+# Writes the root-owned limits. A user-mode box reloads PID1 here, because the
+# limits must be loaded before linger can start its manager (and an enabled
+# Docker with it); its units belong to its own manager, so this is its only
+# PID1 reload. A system-mode box defers the reload until its units and their
+# enablement links are written too (provision_box).
 install_slice_limits() {
   local limits
   limits="$(slice_limits)" || return 1
@@ -797,32 +895,23 @@ install_slice_limits() {
   printf '[Slice]\n%s\n' "${limits}" \
     | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${dir}/50-ficus-box.conf" || return 1
   # The port guard, the host floors and the user managers' Docker oomd policy
-  # reach systemd with the same daemon-reload below.
+  # reach systemd with the same daemon-reload.
   install_port_guard || return 1
   install_host_memory_floors || return 1
   if [ "${WITH_DOCKER}" = true ]; then
     install_docker_oomd_dropin || return 1
   fi
   reset_failed_user_managers
-  local rc=0 pressure
-  "${SUDO[@]}" timeout --kill-after=5s "${DAEMON_RELOAD_TIMEOUT}" systemctl daemon-reload || rc=$?
-  [ "${rc}" = 0 ] && return 0
-  # timeout(1): 124 when the reload was stopped at the deadline, 137 when it
-  # then had to be killed.
-  if { [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; } && pressure="$(host_memory_pressure)"; then
-    echo "box-provision.sh: FICUS_HOST_MEMORY_PRESSURE box=${UNIX_USER} ${pressure}" >&2
-    echo "box-provision.sh: host memory pressure: systemctl daemon-reload did not finish within ${DAEMON_RELOAD_TIMEOUT} while installing the limits for ${UNIX_USER}; this is transient, retry once the host recovers" >&2
-    return "${HOST_MEMORY_PRESSURE_EXIT}"
+  if [ "${UNIT_MODE}" = user ]; then
+    reload_system_manager 'installing the limits'
   fi
-  echo "box-provision.sh: systemctl daemon-reload failed (exit ${rc}) while installing the limits for ${UNIX_USER}" >&2
-  return "${rc}"
 }
 
 # Removal drops BOTH modes' drop-ins: the box is going away entirely, and a box
-# that was migrated between modes at some point may carry the other one.
+# that was migrated between modes at some point may carry the other one. The
+# caller's single reload applies the deletion.
 remove_slice_limits() {
   "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)" "$(system_slice_dropin_dir)"
-  "${SUDO[@]}" systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 # --- Box port guard ----------------------------------------------------------
@@ -1868,6 +1957,17 @@ remove_box() {
 
   if ! id -u "${UNIX_USER}" >/dev/null 2>&1; then
     echo "box-provision.sh: user ${UNIX_USER} does not exist; nothing to remove" >&2
+    # A retried or interrupted removal still clears what the box left on the
+    # host, with one reload only when there was something to unload.
+    local prefix="${SYSTEMD_SYSTEM_DIR}/ficus-box-${UNIX_USER}"
+    if [ -e "${prefix}.socket" ] || [ -e "${prefix}.service" ] || [ -e "${prefix}-proxy.service" ] ||
+      [ -e "${prefix}.slice.d" ]; then
+      "${SUDO[@]}" systemctl stop "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
+      remove_system_unit_files "${UNIX_USER}"
+      "${SUDO[@]}" rm -rf "$(system_slice_dropin_dir)"
+      reload_system_manager 'removing the units and limits' >/dev/null 2>&1 || true
+    fi
+    release_box_lock_file
     return 0
   fi
 
@@ -1885,11 +1985,13 @@ remove_box() {
   # carry the other mode's leftovers): tear down BOTH layouts unconditionally.
   # Socket first: it would otherwise re-activate the proxy (and through it the
   # server) between the stops below.
+  # --no-reload everywhere: the deletions below reach PID1 with ONE reload at
+  # the end of the removal (see reload_system_manager).
   sysu stop "${USER_SOCKET_NAME}" "${USER_PROXY_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
-  sysu disable "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
+  sysu disable --no-reload "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
   "${SUDO[@]}" systemctl stop "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
-  "${SUDO[@]}" systemctl disable "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
-  "${SUDO[@]}" rm -f "$(system_unit_path)" "$(system_socket_path)" "$(system_proxy_path)"
+  "${SUDO[@]}" systemctl disable --no-reload "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
+  remove_system_unit_files "${UNIX_USER}"
   "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
   remove_slice_limits
   # Give the per-user manager a moment to exit so its files aren't in the tar.
@@ -1940,12 +2042,147 @@ remove_box() {
   "${SUDO[@]}" userdel -r "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel -rf "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel "${UNIX_USER}"
-  # Whatever state the manager ended in, nothing of this account remains to
-  # run: drop its units from systemd's table.
+  # The one PID1 reload of this removal: it forgets the deleted units, links
+  # and drop-ins. Never fatal: the account is already gone, and the next
+  # provision's reload on this host applies the same deletions.
+  reload_system_manager 'removing the units and limits' >/dev/null 2>&1 || true
+  # Whatever state the managers and units ended in, nothing of this account
+  # remains to run: drop them from systemd's table. A failed unit otherwise
+  # stays loaded, as not-found, until the host reboots.
   "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed \
     "user@${uid}.service" "user-runtime-dir@${uid}.service" >/dev/null 2>&1 || true
+  "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed \
+    "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" "$(system_slice_name)" >/dev/null 2>&1 || true
+  # Last: the box's own lock file (this run still holds it; see acquire_box_lock).
+  release_box_lock_file
   echo "box-provision.sh: removed box user ${UNIX_USER}" >&2
 }
+
+# A system-mode box's unit files and every enablement link to them, including
+# links a failed `systemctl disable` left behind. $1 = box user.
+remove_system_unit_files() {
+  local prefix="${SYSTEMD_SYSTEM_DIR}/ficus-box-$1"
+  "${SUDO[@]}" rm -f "${prefix}.service" "${prefix}.socket" "${prefix}-proxy.service"
+  local link
+  for link in "${SYSTEMD_SYSTEM_DIR}"/*.wants/"ficus-box-$1".service \
+    "${SYSTEMD_SYSTEM_DIR}"/*.wants/"ficus-box-$1".socket; do
+    [ -L "${link}" ] && "${SUDO[@]}" rm -f "${link}"
+  done
+  return 0
+}
+
+# --- Leftovers of removed boxes ------------------------------------------------
+#
+# What a box leaves on the host outside its home: its lock file under
+# /run/ficus-box-locks, its system units, their enablement links and its slice
+# drop-ins (/etc/systemd/system), and failed units PID1 keeps loaded as
+# not-found. Removal deletes its own; older removals did not delete the lock
+# file or reset the box's failed units, and a box user deleted any other way
+# leaves everything. One host carried 1,746 lock files for 93 box users
+# (2026-12-15). Every provision clears up to BOX_LEFTOVER_CLEANUP_LIMIT removed
+# boxes, under each one's own lock taken without waiting, before its single
+# reload, so the deletions cost no reload of their own. A box counts as removed
+# only while its account is absent from the passwd file; a box being created
+# holds its lock, and its account is re-read after the lock is taken.
+# Never fatal, and never reads a box home.
+BOX_LEFTOVER_CLEANUP_LIMIT="${FICUS_BOX_LEFTOVER_CLEANUP_LIMIT:-200}"
+# A uid-keyed user-mode drop-in is only stale when nobody has rewritten it in
+# this long: a new box with that uid rewrites it on every provision.
+BOX_LEFTOVER_MIN_AGE_MINUTES=10
+
+box_account_exists() {
+  awk -F: -v u="$1" '$1 == u { found = 1 } END { exit !found }' "${PASSWD_FILE}" 2>/dev/null
+}
+
+box_uid_exists() {
+  awk -F: -v u="$1" '$3 == u { found = 1 } END { exit !found }' "${PASSWD_FILE}" 2>/dev/null
+}
+
+cleanup_removed_box_leftovers() {
+  # Without a readable account list every box would look removed.
+  box_account_exists "${UNIX_USER}" || return 0
+  local -A live=() seen=()
+  local name
+  while IFS=: read -r name _; do
+    live["${name}"]=1
+  done <"${PASSWD_FILE}"
+
+  local lock_dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path box
+  local -a candidates=()
+  for path in "${lock_dir}"/ficus-box-box_*.lock "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.socket \
+    "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.service "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.slice.d \
+    "${SYSTEMD_SYSTEM_DIR}"/*.wants/ficus-box-box_*; do
+    [[ "${path##*/}" =~ ^ficus-box-(box_[0-9a-f]{12})(\.lock|\.socket|\.service|-proxy\.service|\.slice\.d)$ ]] || continue
+    box="${BASH_REMATCH[1]}"
+    [ -n "${live[${box}]:-}" ] || [ -n "${seen[${box}]:-}" ] && continue
+    seen["${box}"]=1
+    candidates+=("${box}")
+    [ "${#candidates[@]}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+  done
+
+  local removed=0
+  for box in "${candidates[@]}"; do
+    cleanup_removed_box "${box}" && removed=$((removed + 1))
+  done
+
+  # user-<uid>.slice.d drop-ins of user-mode boxes whose uid no longer exists.
+  local dir uid dropins=0
+  for dir in "${SYSTEMD_SYSTEM_DIR}"/user-*.slice.d; do
+    [[ "${dir##*/}" =~ ^user-([0-9]+)\.slice\.d$ ]] || continue
+    uid="${BASH_REMATCH[1]}"
+    [ "${uid}" -ge 1000 ] || continue
+    [ -f "${dir}/50-ficus-box.conf" ] || [ -f "${dir}/60-ficus-box-ports.conf" ] || continue
+    box_uid_exists "${uid}" && continue
+    [ -z "$(find "${dir}" -maxdepth 1 -name '*-ficus-box*.conf' -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
+    "${SUDO[@]}" rm -f "${dir}/50-ficus-box.conf" "${dir}/60-ficus-box-ports.conf"
+    "${SUDO[@]}" rmdir "${dir}" 2>/dev/null || true
+    dropins=$((dropins + 1))
+    [ "${dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+  done
+
+  # Units PID1 still has loaded for removed boxes (failed, or referenced by a
+  # link the coming reload drops): reset them so they can be unloaded.
+  local -a stale=()
+  local unit
+  while read -r unit _; do
+    [[ "${unit}" =~ ^ficus-box-(box_[0-9a-f]{12})(\.socket|\.service|-proxy\.service|\.slice)$ ]] || continue
+    [ -n "${live[${BASH_REMATCH[1]}]:-}" ] && continue
+    stale+=("${unit}")
+    [ "${#stale[@]}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+  done < <("${SUDO[@]}" timeout --kill-after=2s 10s systemctl list-units --all --plain --no-legend \
+    --state=not-found 'ficus-box-box_*' 2>/dev/null || true)
+  if [ "${#stale[@]}" -gt 0 ]; then
+    "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed "${stale[@]}" >/dev/null 2>&1 || true
+  fi
+
+  if [ "${removed}" -gt 0 ] || [ "${dropins}" -gt 0 ] || [ "${#stale[@]}" -gt 0 ]; then
+    echo "box-provision.sh: NOTE cleared leftovers of ${removed} removed boxes, ${dropins} stale user-slice drop-ins and ${#stale[@]} not-found units" >&2
+  fi
+  return 0
+}
+
+# One removed box's leftovers, under its own lock taken without waiting: a
+# provision or removal of that box that is running now keeps everything.
+cleanup_removed_box() (
+  local box="$1" lock_dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path
+  path="${lock_dir}/ficus-box-${box}.lock"
+  [ ! -L "${lock_dir}" ] && [ ! -L "${path}" ] || exit 1
+  install -d -m 0755 "${lock_dir}" || exit 1
+  (umask 022; touch "${path}") || exit 1
+  exec 204<>"${path}"
+  flock -x -n 204 || exit 1
+  same_lock_inode "${path}" 204 || exit 1
+  box_account_exists "${box}" && exit 1
+  local prefix="${SYSTEMD_SYSTEM_DIR}/ficus-box-${box}"
+  if [ -e "${prefix}.socket" ] || [ -e "${prefix}.service" ] || [ -e "${prefix}-proxy.service" ]; then
+    # A socket left listening would hold a port Core may have given another box.
+    "${SUDO[@]}" timeout --kill-after=2s 10s systemctl stop "ficus-box-${box}.socket" \
+      "ficus-box-${box}-proxy.service" "ficus-box-${box}.service" >/dev/null 2>&1 || true
+  fi
+  remove_system_unit_files "${box}"
+  "${SUDO[@]}" rm -rf "${prefix}.slice.d"
+  rm -f "${path}"
+)
 
 # Bound /opt/ficus/archive before writing another tarball into it.
 #
@@ -2516,13 +2753,13 @@ reconcile_unit_mode() {
     if "${SUDO[@]}" test -e "${old_unit}" || "${SUDO[@]}" test -e "${LINGER_DIR}/${UNIX_USER}"; then
       echo "box-provision.sh: converting ${UNIX_USER} from the user unit to the system unit" >&2
       sysu stop "${USER_SOCKET_NAME}" "${USER_PROXY_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
-      sysu disable "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
+      sysu disable --no-reload "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -f "${old_unit}" "$(user_socket_path "${home}")" "$(user_proxy_path "${home}")"
       sysu daemon-reload >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)"
       "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
       "${SUDO[@]}" loginctl terminate-user "${UNIX_USER}" >/dev/null 2>&1 || true
-      "${SUDO[@]}" systemctl daemon-reload >/dev/null 2>&1 || true
+      # PID1 learns about the removed drop-in from the provision's one reload.
     fi
   else
     local old_unit
@@ -2530,10 +2767,10 @@ reconcile_unit_mode() {
     if "${SUDO[@]}" test -e "${old_unit}"; then
       echo "box-provision.sh: converting ${UNIX_USER} from the system unit to the user unit" >&2
       "${SUDO[@]}" systemctl stop "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
-      "${SUDO[@]}" systemctl disable "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
+      "${SUDO[@]}" systemctl disable --no-reload "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -f "${old_unit}" "$(system_socket_path)" "$(system_proxy_path)"
       "${SUDO[@]}" rm -rf "$(system_slice_dropin_dir)"
-      "${SUDO[@]}" systemctl daemon-reload >/dev/null 2>&1 || true
+      # PID1 learns about the removed units from install_slice_limits' reload.
     fi
   fi
 }
@@ -2613,6 +2850,8 @@ provision_box() {
   # Reconcile the other canonical unit mode. Pre-rename layouts were refused
   # before any effects.
   reconcile_unit_mode "${home}"
+  # Removed boxes' host leftovers go with this run's reload. Never fatal.
+  cleanup_removed_box_leftovers || true
 
   # Preserve the canonical home data.
   prepare_box_home "${home}"
@@ -2651,19 +2890,6 @@ provision_box() {
   write_host_env "${home}"
   install_unit "${home}"
 
-  if [ "${UNIT_MODE}" = "user" ]; then
-    # The user manager may take a beat to come up after enable-linger; retry the
-    # first reload before enabling.
-    for _ in 1 2 3 4 5; do
-      if sysu daemon-reload >/dev/null 2>&1; then
-        break
-      fi
-      sleep 1
-    done
-  else
-    "${SUDO[@]}" systemctl daemon-reload
-  fi
-
   # Only the SOCKET is enabled+started. It costs nothing (a listening fd) and
   # is what makes an idle box reachable with no server process at all: the first
   # connection activates the proxy, which `Requires=` the server.
@@ -2675,11 +2901,32 @@ provision_box() {
   # reclaims. Nothing else in the system enables it.
   # Failure here is recoverable by reprovision, but is NOT a provisioned box.
   # Keep command failures and empty/failed readbacks out of the success marker.
-  sysbox disable "$(unit_name)" || return 1
+  #
+  # Both only rewrite links on disk (--no-reload), BEFORE the single reload
+  # below: without it each would reload the whole manager itself. Ordering them
+  # first also keeps the UnitFileState readback honest, because systemd caches
+  # a unit's file state until the next reload.
+  # The user manager may take a beat to come up after enable-linger; retry the
+  # first call into it.
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    sysbox disable --no-reload "$(unit_name)" && break
+    [ "${UNIT_MODE}" = user ] && [ "${attempt}" -lt 5 ] || return 1
+    sleep 1
+  done
   # reenable refreshes the install links but does not reliably start the socket
   # (including with --now on the deployed systemd). Start it explicitly before
   # accepting the active-state readback.
-  sysbox reenable "$(socket_name)" || return 1
+  sysbox reenable --no-reload "$(socket_name)" || return 1
+
+  if [ "${UNIT_MODE}" = "user" ]; then
+    # The box's own manager, not PID1: it holds only this box's units. A
+    # reload that fails leaves the units unloaded, and the start below fails.
+    sysu daemon-reload >/dev/null 2>&1 || true
+  else
+    reload_system_manager 'installing the units and limits' || return $?
+  fi
+
   local expected_socket_state=active
   if [ "${DEFER_SOCKET_START}" = true ]; then
     expected_socket_state=inactive
@@ -2755,10 +3002,30 @@ if [ "${PRINT_HOST_FLOORS}" = true ]; then
   exit $?
 fi
 
-# The root-owned inode is never unlinked: removing a lock file would let a new
-# invocation lock a different inode while an older waiter still owns this one.
+# 0 when the lock FD ($2) still refers to the file at path $1. A removal (or
+# the leftover cleanup) unlinks a lock file while holding it; a waiter that
+# opened the old inode then wins a lock nobody else can see, so it must reopen.
+same_lock_inode() {
+  local on_disk held
+  on_disk="$(stat -c '%d:%i' "$1" 2>/dev/null)" || return 1
+  held="$(stat -L -c '%d:%i' "/dev/fd/$2" 2>/dev/null)" || return 1
+  [ "${on_disk}" = "${held}" ]
+}
+
+# Removal's last step, while it still holds the lock: delete the lock file, so
+# removed boxes leave nothing under /run/ficus-box-locks. Safe because every
+# acquirer re-checks the inode after locking (acquire_box_lock and Core's
+# boxHostLockScript).
+release_box_lock_file() {
+  local path="${FICUS_HOST_ROOT}/run/ficus-box-locks/ficus-box-${UNIX_USER}.lock"
+  same_lock_inode "${path}" 200 && rm -f "${path}"
+  return 0
+}
+
 # Keep this FD through the entire dispatch, including failure containment. The
 # restore extraction/cache locks below are separate and must not replace it.
+# Only removal unlinks the lock file, while holding it; a waiter that then
+# wins the unlinked inode reopens the path within the same overall wait.
 acquire_box_lock() {
   local dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path holder_pid wait_seconds
   path="${dir}/ficus-box-${UNIX_USER}.lock"
@@ -2772,18 +3039,25 @@ acquire_box_lock() {
     return 2
   fi
   install -d -m 0755 "${dir}"
-  # /run/ficus-box-locks is root-owned; never follow an operator-created symlink.
-  if [ -L "${path}" ]; then
-    echo "box-provision.sh: refusing symlink lock ${path}" >&2
-    return 2
-  fi
-  (umask 022; touch "${path}")
-  exec 200<>"${path}"
-  if ! flock -x -w "${wait_seconds}" 200; then
-    holder_pid="$(cat "${path}" 2>/dev/null)"
-    echo "box-provision.sh: FICUS_BOX_LOCK_TIMEOUT box=${UNIX_USER} holder_pid=${holder_pid:-unknown} wait_seconds=${wait_seconds} lock=${path}" >&2
-    return 73
-  fi
+  local deadline_ms remaining
+  deadline_ms=$(( $(date +%s%3N) + $(awk -v s="${wait_seconds}" 'BEGIN { printf "%d", s * 1000 }') ))
+  while :; do
+    # /run/ficus-box-locks is root-owned; never follow an operator-created symlink.
+    if [ -L "${path}" ]; then
+      echo "box-provision.sh: refusing symlink lock ${path}" >&2
+      return 2
+    fi
+    (umask 022; touch "${path}")
+    exec 200<>"${path}"
+    remaining="$(awk -v ms=$(( deadline_ms - $(date +%s%3N) )) 'BEGIN { if (ms < 0) ms = 0; printf "%.3f", ms / 1000 }')"
+    if ! flock -x -w "${remaining}" 200; then
+      holder_pid="$(cat "${path}" 2>/dev/null)"
+      echo "box-provision.sh: FICUS_BOX_LOCK_TIMEOUT box=${UNIX_USER} holder_pid=${holder_pid:-unknown} wait_seconds=${wait_seconds} lock=${path}" >&2
+      return 73
+    fi
+    same_lock_inode "${path}" 200 && break
+    exec 200>&-
+  done
   # flock(1) exits after locking our inherited FD; its kernel PID is not the
   # script holder. Publish the script PID ONLY after acquisition, never truncate
   # from a waiter. Diagnostics may name a just-exited owner at the timeout edge.

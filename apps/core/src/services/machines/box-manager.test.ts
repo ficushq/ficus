@@ -4418,21 +4418,21 @@ describe('box unit commands by mode', () => {
     expect(provCall.command).toContain('--unit-mode system')
     expect(provCall.command).toContain('--lock-wait-seconds 75')
     expect(provCall.command).not.toContain('--with-docker')
-    // Resuming pairs persistent parking with enable --now; failure is not
+    // Resuming pairs persistent parking with enable + start; failure is not
     // hidden by a successful server restart.
     const legacy = `${FOREIGN_BOX_UNIT_PREFIX}-${unixUser}`
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
-    expect(restart).toContain('flock -x -w 7 200')
+    expect(restart).toContain('box_lock_wait=7\n')
     expect(restart).toContain(`ficus-box-${unixUser}.lock`)
     expect(restart).toContain(
-      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; if ! sudo systemctl enable --now ficus-box-${unixUser}.socket; then `
+      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; if ! { { [ "$(sudo systemctl is-enabled ficus-box-${unixUser}.socket 2>/dev/null)" = enabled ] || sudo systemctl enable ficus-box-${unixUser}.socket; } && sudo systemctl start ficus-box-${unixUser}.socket; }; then `
     )
     expect(restart).toContain(`; fi && sudo systemctl restart ${unit} && `)
     // Finalized runtime control never falls back to old names.
     expect(restart).not.toContain(`sudo systemctl restart ${legacy}.service`)
 
     const stop = await stopCommand(sandboxId)
-    expect(stop).toContain('flock -x -w 7 200')
+    expect(stop).toContain('box_lock_wait=7\n')
     expect(stop).toContain(`ficus-box-${unixUser}.lock`)
     expect(stop).toContain(
       `sudo systemctl stop ficus-box-${unixUser}.socket ficus-box-${unixUser}-proxy.service ${unit}`
@@ -4459,7 +4459,7 @@ describe('box unit commands by mode', () => {
     const userCtl = `sudo systemctl --machine=${unixUser}@.host --user`
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
     expect(restart).toContain(
-      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! ${userCtl} enable --now ficus-sandbox-server.socket; then `
+      `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! { { [ "$(${userCtl} is-enabled ficus-sandbox-server.socket 2>/dev/null)" = enabled ] || ${userCtl} enable ficus-sandbox-server.socket; } && ${userCtl} start ficus-sandbox-server.socket; }; then `
     )
     expect(restart).toContain(`; fi && ${userCtl} restart ficus-sandbox-server.service && `)
     expect(restart).not.toContain(`${userCtl} restart ${FOREIGN_USER_UNIT_PREFIX}.service`)
@@ -5452,7 +5452,7 @@ it('starts the replacement server before reopening an idle-adoption activation s
   )
   const command = calls.find((call) => call.command.includes(' restart '))!.command
   expect(command.indexOf('restart ficus-box-box_fixture.service')).toBeLessThan(
-    command.indexOf('enable --now ficus-box-box_fixture.socket')
+    command.indexOf('start ficus-box-box_fixture.socket')
   )
 })
 
