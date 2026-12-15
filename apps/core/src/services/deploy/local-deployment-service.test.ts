@@ -347,6 +347,44 @@ describe('localDeployment service', () => {
     expect(restartable[0].status).toBe('crashed')
   })
 
+  it('keeps an unverified run (restartable) unless the box was removed, and removal clears a stuck row', async () => {
+    const squad = await createTestSquad('removed-box')
+    const live = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const stuck = await createLocalDeployment(squad, { name: 'api', port: 5174, command: 'fixture' })
+    const liveRun = crypto.randomUUID()
+    await updateLocalDeploymentRecord(live.id, { managedRunId: liveRun, status: 'running' })
+    await updateLocalDeploymentRecord(stuck.id, {
+      managedRunId: crypto.randomUUID(),
+      status: 'stopped',
+      lastStop: { reason: 'cleanup_unverified', detail: 'unverified', exitCode: null, at: new Date().toISOString() },
+    })
+    const unverified = (app: { id: string; managedRunId?: string | null }) =>
+      [app.id, { managedRunId: app.managedRunId ?? null, lastStop: null }] as const
+    const evidence = async () =>
+      new Map([unverified((await getLocalDeployment(live.id))!), unverified((await getLocalDeployment(stuck.id))!)])
+
+    await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'sandbox-restart', await evidence())
+    expect(await getLocalDeployment(live.id)).toMatchObject({
+      status: 'crashed',
+      managedRunId: liveRun,
+      lastStop: { reason: 'cleanup_unverified' },
+    })
+
+    await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'sandbox-stop', await evidence(), {
+      runtimeRemoved: true,
+    })
+    expect(await getLocalDeployment(live.id)).toMatchObject({
+      status: 'crashed',
+      managedRunId: 'idle',
+      lastStop: { reason: 'sandbox_stop' },
+    })
+    expect(await getLocalDeployment(stuck.id)).toMatchObject({
+      status: 'stopped',
+      managedRunId: 'idle',
+      lastStop: { reason: 'sandbox_stop' },
+    })
+  })
+
   it('does not stamp a newer managed run with an earlier sandbox stop receipt', async () => {
     const squad = await createTestSquad('stale-sandbox-stop')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })

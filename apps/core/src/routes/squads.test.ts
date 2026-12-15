@@ -1635,7 +1635,7 @@ describe('squads routes', () => {
       }
     })
 
-    it('removes the sandbox when app stops never answer, and retains unverified cleanup for those runs', async () => {
+    it('removes the sandbox when app stops never answer, and treats the removal as the end of those runs', async () => {
       const squad = await Squad.create({ name: `${testPrefix} hung stop`, purpose: 'test' })
       const always = await createLocalDeployment(squad, { name: 'web', command: 'bun start' })
       const never = await createLocalDeployment(squad, { name: 'api', command: 'bun api', restartPolicy: 'never' })
@@ -1668,16 +1668,16 @@ describe('squads routes', () => {
         expect(execs).toBe(2)
         expect(removed).toBe(true)
         expect(await getLocalDeployment(always.id)).toMatchObject({
-          status: 'stopped',
+          status: 'crashed',
           processId: null,
-          managedRunId: alwaysRunId,
+          managedRunId: 'idle',
           keepSandboxAlive: false,
-          lastStop: { reason: 'cleanup_unverified', exitCode: null },
+          lastStop: { reason: 'sandbox_stop', exitCode: null },
         })
         expect(await getLocalDeployment(never.id)).toMatchObject({
           status: 'stopped',
-          managedRunId: neverRunId,
-          lastStop: { reason: 'cleanup_unverified' },
+          managedRunId: 'idle',
+          lastStop: { reason: 'sandbox_stop' },
         })
       } finally {
         manager.mockRestore()

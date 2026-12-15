@@ -167,6 +167,7 @@ export function toLocalDeployment(row: LocalDeploymentRow): LocalDeployment {
     envSecretRefs: row.envSecretRefs,
     processId: row.processId,
     managedRunId: row.managedRunId,
+    managedRunRuntime: row.managedRunRuntime,
     restartPolicy: row.restartPolicy,
     restartCount: row.restartCount,
     lastStop: toLastStop(row),
@@ -193,6 +194,7 @@ const STOP_REASONS = new Set<string>([
   'sandbox_restart',
   'session_lost',
   'cleanup_unverified',
+  'cleanup_released',
   'restart_deferred',
 ] satisfies LocalDeploymentStopReason[])
 
@@ -546,7 +548,14 @@ export interface SandboxAppStopEvidence {
 export async function markLocalDeploymentsStoppedForSandbox(
   sandboxId: string,
   request: SandboxStopRequest = 'sandbox-stop',
-  stops?: ReadonlyMap<string, SandboxAppStopEvidence>
+  stops?: ReadonlyMap<string, SandboxAppStopEvidence>,
+  options: {
+    /**
+     * The caller removed the box (container, pod or VM box) after the stop
+     * phase: its processes ended with it, so an unverified run is proven gone.
+     */
+    runtimeRemoved?: boolean
+  } = {}
 ): Promise<void> {
   const fallback = requestedStop(request)
   for (const listed of await listLiveLocalDeploymentsForSandbox(sandboxId)) {
@@ -561,16 +570,20 @@ export async function markLocalDeploymentsStoppedForSandbox(
         break
       }
       const verifiedStop = evidence?.lastStop
-      const cleanupUnverified = app.mode === 'managed' && app.managedRunId !== 'idle' && !verifiedStop
-      // An unverified app must not restart against a potentially live old
-      // runtime. A previously requested stop must still suppress recovery.
+      const cleanupUnverified =
+        app.mode === 'managed' && app.managedRunId !== 'idle' && !verifiedStop && !options.runtimeRemoved
+      // A managed-always app stays restartable. An unverified one keeps its
+      // run, so its restart first retries that run's verified stop (which a
+      // replaced runtime satisfies) before launching anything. A previously
+      // requested stop still suppresses recovery.
       const status =
-        !cleanupUnverified && app.status !== 'stopped' && app.mode === 'managed' && app.restartPolicy === 'always'
-          ? 'crashed'
-          : 'stopped'
+        app.status !== 'stopped' && app.mode === 'managed' && app.restartPolicy === 'always' ? 'crashed' : 'stopped'
       const lastStop = cleanupUnverified
         ? cleanupUnverifiedStop()
-        : (verifiedStop ?? (app.status === 'crashed' ? app.lastStop : null) ?? fallback)
+        : (verifiedStop ??
+          // A crash keeps the stop it recorded, but never a superseded unverified-cleanup note.
+          (app.status === 'crashed' && app.lastStop?.reason !== 'cleanup_unverified' ? app.lastStop : null) ??
+          fallback)
       const updated = await updateLocalDeploymentRecord(
         app.id,
         {
@@ -581,7 +594,9 @@ export async function markLocalDeploymentsStoppedForSandbox(
             ? {}
             : {
                 processId: null,
-                ...(app.mode === 'managed' ? { managedRunId: 'idle', managedRestartPending: false } : {}),
+                ...(app.mode === 'managed'
+                  ? { managedRunId: 'idle', managedRunRuntime: null, managedRestartPending: false }
+                  : {}),
               }),
         },
         { expectedRecord: app }
@@ -608,6 +623,7 @@ export interface UpdateLocalDeploymentRecordInput {
   keepSandboxAlive?: boolean
   processId?: string | null
   managedRunId?: string | null
+  managedRunRuntime?: string | null
   managedRestartPending?: boolean
   /** Count a successful owned restart, atomically consuming its pending flag. */
   confirmManagedRestart?: boolean
@@ -714,7 +730,7 @@ export async function updateLocalDeploymentRecord(
     onlyLive?: boolean
     expectedRunId?: string
     /** Launch reservation fences lifecycle, not timestamp, readiness or count. */
-    reserveFrom?: Pick<LocalDeployment, 'managedRunId' | 'sandboxId' | 'status'>
+    reserveFrom?: Pick<LocalDeployment, 'managedRunId' | 'sandboxId' | 'status' | 'lastStop'>
   } = {}
 ): Promise<LocalDeployment> {
   const conditions = [eq(localDeployments.id, id)]
@@ -749,7 +765,17 @@ export async function updateLocalDeploymentRecord(
         : eq(localDeployments.managedRunId, previous.managedRunId),
       eq(localDeployments.sandboxId, previous.sandboxId),
       isNull(localDeployments.archivedAt),
-      sql`${localDeployments.lastStopReason} is distinct from 'cleanup_unverified'`,
+      // A stop request made during the reservation wins; one already recorded
+      // when the restart began is the unverified cleanup it has just retried.
+      previous.lastStop?.reason === 'cleanup_unverified'
+        ? or(
+            sql`${localDeployments.lastStopReason} is distinct from 'cleanup_unverified'`,
+            and(
+              gte(localDeployments.lastStoppedAt, new Date(previous.lastStop.at)),
+              lt(localDeployments.lastStoppedAt, new Date(new Date(previous.lastStop.at).getTime() + 1))
+            )
+          )!
+        : sql`${localDeployments.lastStopReason} is distinct from 'cleanup_unverified'`,
       previous.status === 'stopped' ? eq(localDeployments.status, 'stopped') : ne(localDeployments.status, 'stopped')
     )
   }

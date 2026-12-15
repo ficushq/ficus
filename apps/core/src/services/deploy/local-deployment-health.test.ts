@@ -52,7 +52,13 @@ class FakeSupervisor {
     cwd?: string | null
     port: number
     runId?: string
+    runtimeIdentity?: string | null
   }> = []
+  runtimeIdentity: string | null = 'c'.repeat(64)
+
+  async readRuntimeIdentity(): Promise<string | null> {
+    return this.runtimeIdentity
+  }
 
   async hasSession(_sandboxId: string, processId: string): Promise<boolean> {
     return this.sessions.get(processId) ?? false
@@ -538,6 +544,56 @@ describe('localDeployment health', () => {
       }
     })
   }
+
+  it('keeps observing and recovering a legacy app by its recorded session, then moves it onto a generation', async () => {
+    const squad = await createTestSquad('legacy-recovery')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      managedRunId: null,
+      processId: 'tau-local-deployment-legacy',
+      status: 'running',
+    })
+    // Missing legacy session: crashed, as before generations existed.
+    expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('crashed')
+    const restarted = await restartManagedLocalDeployment(deployment.id)
+    expect(supervisor.stops).toEqual(['tau-local-deployment-legacy'])
+    expect(supervisor.starts).toEqual([
+      expect.objectContaining({ runId: restarted.managedRunId, runtimeIdentity: 'c'.repeat(64) }),
+    ])
+    expect(restarted).toMatchObject({ status: 'restarting', managedRunRuntime: 'c'.repeat(64) })
+    expect(restarted.managedRunId).toMatch(/^[0-9a-f-]{36}$/)
+  })
+
+  it('restarts an app left cleanup-unverified only after its retained run is confirmed gone', async () => {
+    const squad = await createTestSquad('unverified-restart')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const previous = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...previous,
+      status: 'crashed',
+      lastStop: { reason: 'cleanup_unverified', detail: 'unverified', exitCode: null, at: new Date().toISOString() },
+    })
+    const stop = supervisor.stopLocalDeployment.bind(supervisor)
+    let reachable = false
+    supervisor.stopLocalDeployment = async (sandboxId, processId, options) => {
+      if (!reachable) throw new Error('fixture box unreachable')
+      return stop(sandboxId, processId, options)
+    }
+    await expect(restartManagedLocalDeployment(deployment.id, { explicit: true })).rejects.toThrow()
+    expect(supervisor.starts).toHaveLength(0)
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({
+      managedRunId: previous.managedRunId,
+      lastStop: { reason: 'cleanup_unverified' },
+    })
+    // For example the box was rebooted, so the stop of that run is now confirmed.
+    reachable = true
+    const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
+    expect(restarted.status).toBe('restarting')
+    expect(restarted.managedRunId).not.toBe(previous.managedRunId)
+    expect(restarted.lastStop?.reason).toBe('restart')
+    expect(supervisor.stops).toEqual([previous.processId])
+    expect(supervisor.starts).toHaveLength(1)
+  })
 
   it('automatic recovery still leaves a restartPolicy never app alone', async () => {
     const squad = await createTestSquad('auto-never')

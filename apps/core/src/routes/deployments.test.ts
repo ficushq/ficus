@@ -744,7 +744,7 @@ describe('deployments routes', () => {
     }
   })
 
-  it('does not guess ownership for a legacy app with a saved handle', async () => {
+  it('stops a legacy app (launched before run generations) through its recorded session', async () => {
     const squad = await createTestSquad()
     const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
     const create = await app.request(`/api/squads/${squad.id}/local-deployments`, {
@@ -753,13 +753,110 @@ describe('deployments routes', () => {
       body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
     })
     const { id } = await create.json()
-    await updateLocalDeploymentRecord(id, { managedRunId: null, processId: 'legacy-session' })
+    await updateLocalDeploymentRecord(id, { managedRunId: null, processId: 'legacy-session', status: 'running' })
+    supervisorStops.length = 0
     const stop = await app.request(`/api/local-deployments/${id}/stop`, { method: 'POST', headers })
-    expect(stop.status).toBe(409)
-    expect(supervisorStops).toHaveLength(0)
+    expect(stop.status).toBe(200)
+    expect(supervisorStops).toEqual([
+      expect.objectContaining({
+        processId: 'legacy-session',
+        options: expect.not.objectContaining({ runId: expect.anything() }),
+      }),
+    ])
     expect(await getLocalDeployment(id)).toMatchObject({
-      processId: 'legacy-session',
-      lastStop: { reason: 'cleanup_unverified' },
+      status: 'stopped',
+      processId: null,
+      managedRunId: 'idle',
+      lastStop: { reason: 'manual_stop' },
+    })
+  })
+
+  it('archives an already stopped legacy app and frees its port', async () => {
+    const squad = await createTestSquad()
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const create = await app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+    })
+    const { id } = await create.json()
+    await updateLocalDeploymentRecord(id, { managedRunId: null, processId: null, status: 'stopped' })
+    supervisorStops.length = 0
+    const archive = await app.request(`/api/local-deployments/${id}`, { method: 'DELETE', headers })
+    expect(archive.status).toBe(200)
+    expect((await archive.json()).archivedAt).toBeTruthy()
+    // Its stable legacy session name: stopping one that does not exist is a no-op.
+    expect(supervisorStops).toEqual([
+      expect.objectContaining({ processId: `ficus-local-deployment-${id.slice(0, 8)}` }),
+    ])
+  })
+
+  it('lets an operator release an app whose cleanup cannot be verified, and records that it was released', async () => {
+    const squad = await createTestSquad()
+    configureDeploymentsRouteDependencies({
+      ensureSquadSandbox,
+      refreshLocalDeploymentHealth: async (id) => (await getLocalDeployment(id))!,
+      supervisor: {
+        ...getRouteSupervisor(),
+        stopLocalDeployment: async () => {
+          throw new Error('fixture receipt lost on a runtime that still answers')
+        },
+      },
+    })
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const create = await app.request(`/api/squads/${squad.id}/local-deployments`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+    })
+    const created = await create.json()
+    expect(create.status).toBe(201)
+    const stop = (query = '') =>
+      app.request(`/api/local-deployments/${created.id}/stop${query}`, { method: 'POST', headers })
+    expect((await stop()).status).toBe(409)
+    expect((await stop('?force=false')).status).toBe(409)
+    const released = await stop('?force=true')
+    expect(released.status).toBe(200)
+    expect(await released.json()).toMatchObject({
+      status: 'stopped',
+      processId: null,
+      managedRunId: 'idle',
+      lastStop: { reason: 'cleanup_released', detail: expect.stringContaining('without proof') },
+    })
+    // Released runs are not stopped again; archive now frees the port and alias.
+    const archived = await app.request(`/api/local-deployments/${created.id}`, { method: 'DELETE', headers })
+    expect(archived.status).toBe(200)
+    expect((await archived.json()).archivedAt).toBeTruthy()
+  })
+
+  it('archive with force releases a stuck app in one request', async () => {
+    const squad = await createTestSquad()
+    configureDeploymentsRouteDependencies({
+      ensureSquadSandbox,
+      refreshLocalDeploymentHealth: async (id) => (await getLocalDeployment(id))!,
+      supervisor: {
+        ...getRouteSupervisor(),
+        stopLocalDeployment: async () => {
+          throw new Error('fixture runtime unreachable')
+        },
+      },
+    })
+    const headers = { 'Content-Type': 'application/json', ...authHeaders(adminUser.token) }
+    const created = await (
+      await app.request(`/api/squads/${squad.id}/local-deployments`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: 'web', port: 5173, command: 'fixture' }),
+      })
+    ).json()
+    const archive = (query = '') =>
+      app.request(`/api/local-deployments/${created.id}${query}`, { method: 'DELETE', headers })
+    expect((await archive()).status).toBe(409)
+    const forced = await archive('?force=true')
+    expect(forced.status).toBe(200)
+    expect(await forced.json()).toMatchObject({
+      archivedAt: expect.any(String),
+      lastStop: { reason: 'cleanup_released' },
     })
   })
 
@@ -940,6 +1037,7 @@ describe('deployments routes', () => {
         options: {
           localDeploymentId: localDeployment.id,
           runId: localDeployment.managedRunId,
+          runtimeIdentity: null,
           request: 'archive',
           signal: expect.any(AbortSignal),
         },
@@ -1136,6 +1234,7 @@ describe('deployments routes', () => {
         options: {
           localDeploymentId: localDeployment.id,
           runId: localDeployment.managedRunId,
+          runtimeIdentity: null,
           request: 'manual-stop',
           signal: expect.any(AbortSignal),
         },

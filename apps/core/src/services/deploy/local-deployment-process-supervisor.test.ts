@@ -939,6 +939,68 @@ exit 1
     expect(logText().split('ready')).toHaveLength(2)
   }, 10_000)
 
+  const IDENTITY_A = 'a'.repeat(64)
+  const IDENTITY_B = 'b'.repeat(64)
+  const identityBox = () => {
+    writeFileSync(join(root, 'identity'), `${IDENTITY_A}\n`)
+    return new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+      runtimeIdentityCommandForTesting: `cat '${join(root, 'identity')}'`,
+    })
+  }
+  const bound = { ...owned, runtimeIdentity: IDENTITY_A }
+
+  it('reads a stable runtime identity from the box', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager())
+    const identity = await supervisor.readRuntimeIdentity(SANDBOX)
+    expect(identity).toMatch(/^[0-9a-f]{64}$/)
+    expect(await supervisor.readRuntimeIdentity(SANDBOX)).toBe(identity)
+  })
+
+  it('treats a rebooted or replaced runtime as proof the run is gone, even with its receipt lost', async () => {
+    const supervisor = identityBox()
+    await supervisor.startManagedLocalDeployment({ ...bound, sandboxId: SANDBOX, command: SERVE, port: 5173 })
+    await waitForLog('ready')
+    const receipt = join(root, ownedLocalDeploymentSessionName(owned))
+    renameSync(receipt, `${receipt}.lost`)
+    try {
+      // Same runtime, receipt gone: not proof of anything.
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, bound)).rejects.toThrow('unverified')
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', bound)).rejects.toThrow('cleanup unverified')
+      // The runtime it was dispatched into no longer exists (host reboot, box re-placed or recreated).
+      writeFileSync(join(root, 'identity'), `${IDENTITY_B}\n`)
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, bound)).resolves.toBe(false)
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', bound)).resolves.toMatchObject({
+        reason: 'session_lost',
+        exitCode: null,
+      })
+      // A run not bound to an identity cannot be proven gone this way.
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', owned)).rejects.toThrow('cleanup unverified')
+    } finally {
+      // The fixture's process did not really reboot away: stop it properly.
+      writeFileSync(join(root, 'identity'), `${IDENTITY_A}\n`)
+      renameSync(`${receipt}.lost`, receipt)
+      await supervisor.stopLocalDeployment(SANDBOX, '', bound)
+    }
+    expect(logText()).toContain('got-term')
+  }, 10_000)
+
+  it('refuses to launch a run bound to another runtime incarnation', async () => {
+    const supervisor = identityBox()
+    await expect(
+      supervisor.startManagedLocalDeployment({
+        ...owned,
+        runtimeIdentity: IDENTITY_B,
+        sandboxId: SANDBOX,
+        command: SERVE,
+        port: 5173,
+      })
+    ).rejects.toBeInstanceOf(LocalDeploymentLaunchFailedError)
+    expect(existsSync(join(root, ownedLocalDeploymentSessionName(owned)))).toBe(false)
+    expect(logText()).not.toContain('ready')
+  })
+
   it('cannot confirm cleanup on a runtime without the exact generation receipt', async () => {
     const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
       stopGraceSeconds: 1,

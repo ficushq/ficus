@@ -12493,6 +12493,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "managed_run_runtime": {
+          "name": "managed_run_runtime",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "managed_restart_pending": {
           "name": "managed_restart_pending",
           "type": "boolean",

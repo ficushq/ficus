@@ -17,6 +17,7 @@ import {
 } from './local-deployment-service'
 import {
   LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS,
+  cleanupReleasedStop,
   cleanupUnverifiedStop,
   LocalDeploymentCleanupUnverifiedError,
   requestedStop,
@@ -33,6 +34,7 @@ import {
   LocalDeploymentLaunchFailedError,
   LocalDeploymentLaunchUnverifiedError,
   LocalDeploymentProcessSupervisor,
+  managedLocalDeploymentSessionName,
   ownedLocalDeploymentSessionName,
 } from './local-deployment-process-supervisor'
 import { observeLocalDeployment, type ScheduleObservationTimeout } from './local-deployment-observation'
@@ -55,7 +57,7 @@ interface LocalDeploymentHealthDependencies {
     LocalDeploymentProcessSupervisor,
     'hasSession' | 'startManagedLocalDeployment' | 'stopLocalDeployment'
   > &
-    Partial<Pick<LocalDeploymentProcessSupervisor, 'readLocalDeploymentState'>>
+    Partial<Pick<LocalDeploymentProcessSupervisor, 'readLocalDeploymentState' | 'readRuntimeIdentity'>>
   resolveLocalDeploymentTarget: typeof resolveLocalDeploymentTarget
   /** Reads the box's migration fence (`machine_boxes.migrating`) — the SAME
    *  fence box-migrate.ts's fenceBoxForMigration sets. Consulted by
@@ -127,12 +129,22 @@ export async function probeLocalDeploymentHttp(
 
 function ownedRun(app: LocalDeployment) {
   return app.managedRunId && app.managedRunId !== 'idle'
-    ? { localDeploymentId: app.id, runId: app.managedRunId }
+    ? { localDeploymentId: app.id, runId: app.managedRunId, runtimeIdentity: app.managedRunRuntime ?? null }
     : undefined
 }
 
-// Cleanup must never infer ownership from the acknowledged (possibly stale or
-// missing) handle. Older rows cannot prove a generation; no signals are sent.
+/** The session a legacy row (launched before run generations) used: its recorded handle, or its stable name. */
+function legacySession(app: LocalDeployment): string {
+  return app.processId ?? managedLocalDeploymentSessionName(app.id)
+}
+
+/**
+ * Stop the app's current run and return how it ended. A generation is stopped
+ * only through its own receipt, never through its (possibly stale or missing)
+ * handle. A legacy row, launched before generations existed, keeps the stop it
+ * was launched under: its recorded session, stopped gracefully and confirmed
+ * gone. Its next launch moves it onto a generation.
+ */
 async function stopOwnedRun(
   app: LocalDeployment,
   supervisor: Pick<LocalDeploymentProcessSupervisor, 'stopLocalDeployment'>,
@@ -141,7 +153,12 @@ async function stopOwnedRun(
 ): Promise<LocalDeploymentLastStop | null> {
   if (app.managedRunId === 'idle') return null
   const run = ownedRun(app)
-  if (!run) throw new LocalDeploymentCleanupUnverifiedError()
+  if (!run)
+    return supervisor.stopLocalDeployment(app.sandboxId, legacySession(app), {
+      localDeploymentId: app.id,
+      request,
+      signal,
+    })
   return supervisor.stopLocalDeployment(app.sandboxId, ownedLocalDeploymentSessionName(run), {
     ...run,
     request,
@@ -161,7 +178,15 @@ export async function stopManagedLocalDeployment(
   deps: {
     ensureSquadSandbox: typeof ensureSquadSandbox
     supervisor: Pick<LocalDeploymentProcessSupervisor, 'stopLocalDeployment'>
-  }
+  },
+  options: {
+    /**
+     * Operator override: when the exit cannot be verified, release the run
+     * anyway and record that it was released without proof. Never while a
+     * launch holds the lifecycle fence.
+     */
+    force?: boolean
+  } = {}
 ): Promise<LocalDeployment> {
   return withDedicatedDbTransaction(async (tx) => {
     const [lock] = await tx.execute<{ acquired: boolean }>(localDeploymentLifecycleLock(id))
@@ -186,17 +211,24 @@ export async function stopManagedLocalDeployment(
       let stop: LocalDeploymentLastStop | null
       try {
         // Connect without allowing ensure to restart apps. A replacement box
-        // cannot acknowledge the old generation: it has no runtime receipt.
-        if (ownedRun(app)) await deps.ensureSquadSandbox(app.squadId, { restartManagedLocalDeployments: false })
+        // proves the old run gone only through a changed runtime identity.
+        await deps.ensureSquadSandbox(app.squadId, { restartManagedLocalDeployments: false })
         stop = await stopOwnedRun(app, deps.supervisor, request, AbortSignal.timeout(sandboxStopDeadlineMs()))
       } catch {
-        log.warn(`Managed local app ${id}: ${request} cleanup unverified`)
-        throw new LocalDeploymentCleanupUnverifiedError()
+        if (!options.force) {
+          log.warn(`Managed local app ${id}: ${request} cleanup unverified`)
+          throw new LocalDeploymentCleanupUnverifiedError()
+        }
+        log.warn(
+          `Managed local app ${id}: ${request} cleanup unverified; released by operator override (run ${app.managedRunId ?? 'legacy'})`
+        )
+        stop = cleanupReleasedStop(request)
       }
       app = await updateLocalDeploymentRecord(
         id,
         {
           managedRunId: 'idle',
+          managedRunRuntime: null,
           managedRestartPending: false,
           processId: null,
           lastStop: stop ?? requestedStop(request),
@@ -253,15 +285,12 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
       ]),
       async (signal) => {
         if (localDeployment.mode === 'managed') {
-          const processId = run ? ownedLocalDeploymentSessionName(run) : localDeployment.processId
           if (localDeployment.managedRunId === 'idle') return { missingSession: true, healthy: false }
-          if (!processId) throw new LocalDeploymentHealthUnavailableError()
+          // A legacy row is observed as it was launched: by its recorded session.
+          const processId = run ? ownedLocalDeploymentSessionName(run) : legacySession(localDeployment)
           const exists = await deps.supervisor.hasSession(localDeployment.sandboxId, processId, signal, run)
           signal.throwIfAborted()
-          if (!exists) {
-            if (!run) throw new LocalDeploymentHealthUnavailableError()
-            return { missingSession: true, healthy: false }
-          }
+          if (!exists) return { missingSession: true, healthy: false }
         }
         const target = await deps.resolveLocalDeploymentTarget(localDeployment.sandboxId, localDeployment.port)
         signal.throwIfAborted()
@@ -416,7 +445,8 @@ export function startManagedLocalDeployment(
   localDeploymentId: string,
   collaborators: {
     ensureSquadSandbox: typeof ensureSquadSandbox
-    supervisor: Pick<LocalDeploymentProcessSupervisor, 'startManagedLocalDeployment' | 'stopLocalDeployment'>
+    supervisor: Pick<LocalDeploymentProcessSupervisor, 'startManagedLocalDeployment' | 'stopLocalDeployment'> &
+      Partial<Pick<LocalDeploymentProcessSupervisor, 'readRuntimeIdentity'>>
   }
 ): Promise<LocalDeployment> {
   const observationSupervisor = getDependencies().supervisor
@@ -429,6 +459,9 @@ export function startManagedLocalDeployment(
         hasSession: (...args) => observationSupervisor.hasSession(...args),
         startManagedLocalDeployment: (args) => collaborators.supervisor.startManagedLocalDeployment(args),
         stopLocalDeployment: (...args) => collaborators.supervisor.stopLocalDeployment(...args),
+        ...(collaborators.supervisor.readRuntimeIdentity
+          ? { readRuntimeIdentity: (...args) => collaborators.supervisor.readRuntimeIdentity!(...args) }
+          : {}),
       },
     }
   )
@@ -472,10 +505,6 @@ async function restartManagedLocalDeploymentOnce(
   const localDeployment = await requireLocalDeployment(localDeploymentId)
   if (localDeployment.archivedAt) {
     if (opts.explicit) throw new LocalDeploymentRestartRejectedError('Archived local apps cannot be restarted.')
-    return localDeployment
-  }
-  if (localDeployment.lastStop?.reason === 'cleanup_unverified') {
-    if (opts.explicit) throw new LocalDeploymentCleanupUnverifiedError()
     return localDeployment
   }
   if (localDeployment.status === 'stopped' && !opts.explicit) return localDeployment
@@ -542,10 +571,6 @@ async function restartManagedLocalDeploymentOnce(
     )
       return current
     if (opts.initial && current.managedRunId !== 'idle') return current
-    if (current.lastStop?.reason === 'cleanup_unverified') {
-      if (opts.explicit) throw new LocalDeploymentCleanupUnverifiedError()
-      return current
-    }
     const explicitlyRestartingStopped = opts.explicit && localDeployment.status === 'stopped'
     if (
       current.archivedAt ||
@@ -568,8 +593,20 @@ async function restartManagedLocalDeploymentOnce(
       current = observed
     }
 
-    // Only a positively stopped generation may be replaced. A lost launch
-    // result is reconciled with this same run, never by replaying the start.
+    // Bind the new generation to the runtime incarnation it is dispatched
+    // into (read before anything changes), so a later reboot or replacement
+    // of that runtime proves the run gone even if its receipt is lost.
+    let runtimeIdentity: string | null = null
+    if (supervisor.readRuntimeIdentity) {
+      try {
+        runtimeIdentity = await supervisor.readRuntimeIdentity(current.sandboxId, AbortSignal.timeout(10_000))
+      } catch {
+        throw new Error('Sandbox unavailable; managed app launch will be retried when the box is available.')
+      }
+    }
+    // Only a positively stopped run may be replaced (an unverified one
+    // included: this is how its cleanup is retried). A lost launch result is
+    // reconciled with this same run, never by replaying the start.
     const stopRequest = opts.explicit ? 'restart' : 'health-check-restart'
     const previousStop = await stopOwnedRun(
       current,
@@ -585,15 +622,18 @@ async function restartManagedLocalDeploymentOnce(
       current.id,
       {
         managedRunId: runId,
+        managedRunRuntime: runtimeIdentity,
         processId: null,
         status: opts.initial ? 'starting' : 'restarting',
         managedRestartPending: !opts.initial,
         memoryGroup: null,
         ...(previousStop
           ? { lastStop: previousStop }
-          : hasRestartDeferral(current.lastStop)
-            ? { lastStop: withoutRestartDeferral(current.lastStop) }
-            : {}),
+          : current.lastStop?.reason === 'cleanup_unverified'
+            ? { lastStop: requestedStop(stopRequest) }
+            : hasRestartDeferral(current.lastStop)
+              ? { lastStop: withoutRestartDeferral(current.lastStop) }
+              : {}),
       },
       { reserveFrom: current }
     )
@@ -626,6 +666,7 @@ async function restartManagedLocalDeploymentOnce(
         cwd: current.cwd,
         port: current.port,
         runId,
+        runtimeIdentity,
       })
     } catch (error) {
       const confirmedFailure = error instanceof LocalDeploymentLaunchFailedError

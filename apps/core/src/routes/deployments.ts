@@ -113,7 +113,8 @@ interface DeploymentsRouteDependencies {
     | 'resolveAttachedLogPath'
     | 'tailAttachedLogs'
     | 'streamAttachedLogs'
-  >
+  > &
+    Partial<Pick<LocalDeploymentProcessSupervisor, 'readRuntimeIdentity'>>
   /** The route only ever refreshes BY ID (the health module also accepts an
    *  already-loaded row, which only the health poller has). */
   refreshLocalDeploymentHealth: (localDeploymentId: string) => Promise<LocalDeployment>
@@ -569,7 +570,11 @@ export const deploymentsRouter = new Hono()
 
       if (localDeployment.mode === 'managed') {
         try {
-          return c.json(await stopManagedLocalDeployment(localDeployment.id, 'archive', getDependencies()))
+          return c.json(
+            await stopManagedLocalDeployment(localDeployment.id, 'archive', getDependencies(), {
+              force: c.req.query('force') === 'true',
+            })
+          )
         } catch (err) {
           if (err instanceof LocalDeploymentCleanupUnverifiedError)
             return cleanupUnverifiedResponse(c, localDeployment.id, err)
@@ -589,7 +594,11 @@ export const deploymentsRouter = new Hono()
 
       if (localDeployment.mode === 'managed') {
         try {
-          return c.json(await stopManagedLocalDeployment(localDeployment.id, 'manual-stop', getDependencies()))
+          return c.json(
+            await stopManagedLocalDeployment(localDeployment.id, 'manual-stop', getDependencies(), {
+              force: c.req.query('force') === 'true',
+            })
+          )
         } catch (err) {
           if (err instanceof LocalDeploymentCleanupUnverifiedError)
             return cleanupUnverifiedResponse(c, localDeployment.id, err)

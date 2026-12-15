@@ -35,6 +35,7 @@ import {
   parseMemoryGroupOutput,
   parseStopRecordOutput,
   requestedStop,
+  runtimeReplacedStop,
   type LocalDeploymentStopRequest,
 } from './local-deployment-stop-reason'
 
@@ -53,6 +54,8 @@ export interface StartManagedLocalDeploymentArgs {
   port: number
   /** Durable generation allocated by Core before invoking the executor. */
   runId?: string
+  /** The runtime incarnation Core bound the generation to; launch refuses any other. */
+  runtimeIdentity?: string | null
   /** Legacy callers only. Owned generations never use a saved tmux handle. */
   processId?: string
   /** Why a still-running session is being replaced; recorded with its stop. Default `restart`. */
@@ -70,6 +73,12 @@ export interface StartManagedLocalDeploymentResult {
 export interface ManagedLocalDeploymentRun {
   localDeploymentId: string
   runId: string
+  /**
+   * Hash of the runtime incarnation (boot and init process) the run was
+   * dispatched into, read before dispatch. A different incarnation proves the
+   * run's processes are gone. Null when the runtime could not report one.
+   */
+  runtimeIdentity?: string | null
 }
 
 export class LocalDeploymentLaunchUnverifiedError extends Error {
@@ -94,13 +103,54 @@ const EXITED_AT_LAUNCH = 'FICUS_MANAGED_EXITED_BEFORE_ACK'
 const RUN_ALIVE = 84
 const RUN_FINISHED = 85
 const RUN_UNKNOWN = 87
+const RUNTIME_REPLACED = 'FICUS_MANAGED_RUNTIME_REPLACED'
+const RUNTIME_CHANGED_AT_LAUNCH = 'FICUS_MANAGED_RUNTIME_CHANGED'
 
-// Runtime-local, not in the migrated workspace. Its absence on another box
-// (or after executor loss) is not evidence the original app exited.
-function ownedRunPrelude(run: ManagedLocalDeploymentRun, runtimeStateRoot: string): string {
+/**
+ * Prints a hash of this runtime's incarnation: the kernel boot ID and the
+ * start time of the box's init process (PID 1 in its PID namespace). A host
+ * reboot, a box placed on another machine or a recreated container changes
+ * it; files under the run directory, which can be lost or aged out, do not.
+ */
+const RUNTIME_IDENTITY_FUNCTION = `ficus_runtime_identity() {
+  local boot='' init='' sum=''
+  if [ -r /proc/sys/kernel/random/boot_id ]; then boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=''
+  else boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null) || boot=''; fi
+  if [ -r /proc/1/stat ]; then init=$(sed 's/^.*) //' /proc/1/stat 2>/dev/null | cut -d' ' -f20) || init=''
+  else init=$(LC_ALL=C TZ=UTC ps -o lstart= -p 1 2>/dev/null | tr -s ' ') || init=''; fi
+  [ -n "$boot" ] && [ -n "$init" ] || return 1
+  sum=$(printf '%s/%s' "$boot" "$init" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null; } | cut -c1-64) || return 1
+  case "$sum" in *[!0-9a-f]*|'') return 1 ;; esac
+  printf '%s\\n' "$sum"
+}`
+
+/** Where run receipts live: the box user's home, not a temp directory a cleaner may age out. */
+function runRootShell(root: string | undefined): string {
+  return root === undefined ? '"${HOME:-/tmp}/.ficus/managed-runs"' : shellQuote(root)
+}
+
+// Runtime-local, not in the migrated workspace. Its absence alone (after
+// executor loss, or on another box) is not evidence the original app exited;
+// a changed runtime incarnation is.
+function ownedRunPrelude(
+  run: ManagedLocalDeploymentRun,
+  runtimeStateRoot: string | undefined,
+  identityFunction: string
+): string {
   const session = ownedLocalDeploymentSessionName(run)
   return `${tmuxShellFunctions()}
-run_dir=${shellQuote(`${runtimeStateRoot}/${session}`)}
+${identityFunction}
+run_root=${runRootShell(runtimeStateRoot)}
+run_dir="$run_root/${session}"
+run_identity=${shellQuote(run.runtimeIdentity ?? '')}
+# True only when both identities are known and differ: the runtime this run
+# was dispatched into no longer exists, and nothing in it can be running.
+ficus_runtime_replaced() {
+  local current=''
+  [ -n "$run_identity" ] || return 1
+  current=$(ficus_runtime_identity) || return 1
+  [ -n "$current" ] && [ "$current" != "$run_identity" ]
+}
 run_session=${shellQuote(`=${session}`)}
 # Exact lookup, on the socket this generation was actually created on. The
 # session carries its own generation, installed atomically by new-session.
@@ -117,8 +167,13 @@ ficus_run_finished() {
 `
 }
 
-function ownedSessionStatusCommand(run: ManagedLocalDeploymentRun, runtimeStateRoot: string): string {
-  return `${ownedRunPrelude(run, runtimeStateRoot)}
+function ownedSessionStatusCommand(
+  run: ManagedLocalDeploymentRun,
+  runtimeStateRoot: string | undefined,
+  identityFunction: string
+): string {
+  return `${ownedRunPrelude(run, runtimeStateRoot, identityFunction)}
+ficus_runtime_replaced && exit ${RUN_FINISHED}
 ficus_run_finished && exit ${RUN_FINISHED}
 [ -f "$run_dir/ready" ] || exit ${RUN_UNKNOWN}
 ficus_owned_session && exit ${RUN_ALIVE}
@@ -439,19 +494,45 @@ function sessionStatus(exitCode: number, owned = false): boolean {
 
 export class LocalDeploymentProcessSupervisor {
   private readonly stopGraceSeconds: number
-  private readonly runtimeStateRoot: string
+  private readonly runtimeStateRoot: string | undefined
+  private readonly identityFunction: string
 
   constructor(
     private manager: ISandboxManager = getSandboxManager(),
-    options: { stopGraceSeconds?: number; runtimeStateRootForTesting?: string } = {}
+    options: {
+      stopGraceSeconds?: number
+      runtimeStateRootForTesting?: string
+      /** Tests only: a shell command printing the runtime identity in place of the real one. */
+      runtimeIdentityCommandForTesting?: string
+    } = {}
   ) {
     this.stopGraceSeconds = options.stopGraceSeconds ?? LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS
-    this.runtimeStateRoot = options.runtimeStateRootForTesting ?? '/tmp'
+    this.runtimeStateRoot = options.runtimeStateRootForTesting
+    this.identityFunction = options.runtimeIdentityCommandForTesting
+      ? `ficus_runtime_identity() {\n  ${options.runtimeIdentityCommandForTesting}\n}`
+      : RUNTIME_IDENTITY_FUNCTION
+  }
+
+  /**
+   * The runtime incarnation a new run is bound to, read before dispatch. Null
+   * when this runtime cannot report one: such a run can still be stopped with
+   * its receipt, but a lost receipt can then only be released by an operator.
+   */
+  async readRuntimeIdentity(sandboxId: string, signal?: AbortSignal): Promise<string | null> {
+    const output = await this.manager.exec(
+      sandboxId,
+      ['bash', '-lc', `${this.identityFunction}\nficus_runtime_identity || true`],
+      signal ? { signal } : undefined
+    )
+    const identity = output.toString().trim()
+    return /^[0-9a-f]{64}$/.test(identity) ? identity : null
   }
 
   async startManagedLocalDeployment(args: StartManagedLocalDeploymentArgs): Promise<StartManagedLocalDeploymentResult> {
     const stopRequest = args.stopRequest ?? 'restart'
-    const run = args.runId ? { localDeploymentId: args.localDeploymentId, runId: args.runId } : undefined
+    const run = args.runId
+      ? { localDeploymentId: args.localDeploymentId, runId: args.runId, runtimeIdentity: args.runtimeIdentity }
+      : undefined
     const processId = run
       ? ownedLocalDeploymentSessionName(run)
       : (args.processId ?? managedLocalDeploymentSessionName(args.localDeploymentId))
@@ -489,7 +570,10 @@ export class LocalDeploymentProcessSupervisor {
       // A replay cannot create a second session, even after the first exits.
       ...(run
         ? [
-            ownedRunPrelude(run, this.runtimeStateRoot),
+            ownedRunPrelude(run, this.runtimeStateRoot, this.identityFunction),
+            // Not the runtime the generation was bound to: launch nothing here.
+            `if [ -n "$run_identity" ] && [ "$(ficus_runtime_identity 2>/dev/null || true)" != "$run_identity" ]; then echo ${RUNTIME_CHANGED_AT_LAUNCH}; echo ${RUNTIME_CHANGED_AT_LAUNCH} >&2; exit 3; fi`,
+            'mkdir -p "$run_root"',
             'mkdir -m 700 "$run_dir"',
             'ln -s launch "$run_dir/decision"',
             // Failures before dispatch cannot have launched a session. Once tmux
@@ -539,7 +623,10 @@ export class LocalDeploymentProcessSupervisor {
         const unreachable = tmuxUnreachableFromOutput(error.message)
         if (unreachable) throw run ? new TmuxServerUnreachableError() : unreachable
       }
-      // A command exit alone says nothing about whether tmux started the app.
+      // Refused before anything was created on this runtime.
+      if (run && error instanceof Error && error.message.includes(RUNTIME_CHANGED_AT_LAUNCH))
+        throw new LocalDeploymentLaunchFailedError()
+      // Otherwise a command exit alone says nothing about whether tmux started the app.
       if (run) throw new LocalDeploymentLaunchUnverifiedError()
       if (error instanceof Error && /^Command failed with exit code \d+:/.test(error.message))
         throw new LocalDeploymentLaunchFailedError()
@@ -568,6 +655,7 @@ export class LocalDeploymentProcessSupervisor {
     options: {
       localDeploymentId?: string
       runId?: string
+      runtimeIdentity?: string | null
       request?: LocalDeploymentStopRequest
       signal?: AbortSignal
     } = {}
@@ -575,8 +663,19 @@ export class LocalDeploymentProcessSupervisor {
     const request = options.request ?? 'manual-stop'
     if (options.runId && !options.localDeploymentId) throw new LocalDeploymentCleanupUnverifiedError()
     if (options.runId && options.localDeploymentId) {
-      const run = { localDeploymentId: options.localDeploymentId, runId: options.runId }
-      const command = `${ownedRunPrelude(run, this.runtimeStateRoot)}
+      const run = {
+        localDeploymentId: options.localDeploymentId,
+        runId: options.runId,
+        runtimeIdentity: options.runtimeIdentity,
+      }
+      const command = `${ownedRunPrelude(run, this.runtimeStateRoot, this.identityFunction)}
+# The runtime was rebooted, recreated or replaced since dispatch: the run's
+# processes ended with it, whatever its (possibly lost) receipt says.
+if ficus_runtime_replaced; then
+  printf '%s\\n' ${RUNTIME_REPLACED}
+  printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(run)}`)}
+  exit 0
+fi
 set -e
 [ -d "$run_dir" ]
 # If dispatch has not claimed this receipt, seal it against a late launch.
@@ -612,6 +711,7 @@ printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(
       }
       if (!output.split('\n').includes(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(run)}`))
         throw new LocalDeploymentCleanupUnverifiedError()
+      if (output.split('\n').includes(RUNTIME_REPLACED)) return runtimeReplacedStop()
       return stopFromOutput(output, request)
     }
     const dir = options.localDeploymentId ? localDeploymentDir(sandboxId, options.localDeploymentId) : ''
@@ -645,12 +745,12 @@ printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(
     run?: ManagedLocalDeploymentRun
   ): Promise<{ lastStop: LocalDeploymentLastStop | null; memoryGroup: LocalDeploymentMemoryGroup | null }> {
     const dir = run
-      ? `${this.runtimeStateRoot}/${ownedLocalDeploymentSessionName(run)}`
-      : localDeploymentDir(sandboxId, localDeploymentId)
+      ? `${runRootShell(this.runtimeStateRoot)}/${shellQuote(ownedLocalDeploymentSessionName(run))}`
+      : shellQuote(localDeploymentDir(sandboxId, localDeploymentId))
     const output = (
       await this.manager.exec(
         sandboxId,
-        ['bash', '-lc', `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${shellQuote(dir)}`],
+        ['bash', '-lc', `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${dir}`],
         signal ? { signal } : undefined
       )
     ).toString()
@@ -669,7 +769,9 @@ printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(
     signal?: AbortSignal,
     owned?: ManagedLocalDeploymentRun
   ): Promise<boolean> {
-    const command = owned ? ownedSessionStatusCommand(owned, this.runtimeStateRoot) : hasSessionCommand(processId)
+    const command = owned
+      ? ownedSessionStatusCommand(owned, this.runtimeStateRoot, this.identityFunction)
+      : hasSessionCommand(processId)
     if (signal) return this.observeSession(sandboxId, command, signal, owned ? undefined : processId)
     const status = await this.manager.execStatus(sandboxId, ['bash', '-lc', command])
     return sessionStatus(status, Boolean(owned))
