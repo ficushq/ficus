@@ -305,7 +305,7 @@ function isMachineDead(machine: Machine | null): boolean {
  * a box on a healthy (`ready`/`parked`) machine is never this reconciler's
  * concern — explicit teardown owns that path — with one exception: a `removing`
  * row on a `ready` host is a removal that explicit teardown already started and
- * could not finish, and it is resumed here once per cooldown (see
+ * could not finish, and it is resumed here at most once per cooldown (see
  * `retryPendingBoxRemoval`).
  */
 export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): Promise<void> {
@@ -342,9 +342,10 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
         // A removal the host refused or that failed midway (for a non-squad box,
         // only after `--remove` kept the account because sessions remained). An
         // ensure resumes it too, but a terminated agent, an archived squad or a
-        // pre-warm box is never ensured again, so this is its only retry. Once per
-        // cooldown; every failure is logged and the row stays `removing`, which
-        // the machine detail shows, until the account and row are gone.
+        // pre-warm box is never ensured again, so this is its only retry. At most
+        // once per cooldown from here (a sweep calling removeBox directly restamps
+        // updatedAt and is not spaced by it); every failure is logged and the row
+        // stays `removing`, which the machine detail shows, until it is gone.
         const retryAt = box.updatedAt.getTime() + BOX_REMOVAL_RESUME_COOLDOWN_MS
         if (now() < retryAt) continue
         try {

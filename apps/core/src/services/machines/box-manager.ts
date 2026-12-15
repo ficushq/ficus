@@ -3068,8 +3068,12 @@ export const BOX_REMOVE_ARCHIVE_TIMEOUT_MS = 5 * 60_000
  * How long ensure, or the orphan reconciler, waits after a removal attempt before
  * it re-runs the host teardown itself. `beginSquadBoxRemoval` (squad boxes) and
  * `markBoxRemovalPending` (other boxes) stamp `updatedAt` at the start of each
- * attempt, so this allows at most one resumed `--remove` per removal budget and
- * never re-tars a home on every ensure of a squad whose host keeps failing.
+ * attempt, so ensure and the reconciler resume at most one `--remove` per removal
+ * budget and never re-tar a home on every ensure of a squad whose host keeps
+ * failing. The cooldown only spaces those two: a sweep that calls `removeBox`
+ * directly (final cleanup, dormant retention, the unverified-stop remnant) runs
+ * its own `--remove` every tick and restamps `updatedAt` each time, so while such
+ * a sweep is retrying a box this cooldown never elapses for it.
  */
 export const BOX_REMOVAL_RESUME_COOLDOWN_MS = BOX_REMOVE_ARCHIVE_TIMEOUT_MS
 
@@ -3094,7 +3098,8 @@ function isDeadHost(machine: Machine | null): boolean {
  * re-publishes the marker under the placement lock before any host work, so the
  * GHCR import and rebind fence is the same one a first attempt gets.
  *
- * - Host `ready`: re-run the teardown, at most once per cooldown. A failure
+ * - Host `ready`: re-run the teardown, at most once per cooldown from this
+ *   path (see BOX_REMOVAL_RESUME_COOLDOWN_MS for sweeps that bypass it). A failure
  *   leaves the marker for the next attempt.
  * - Host dead (missing, `unreachable`, `terminated`): drop the row without SSH.
  *   The ensure then places the box again, as it would for any box whose host died.
@@ -3118,7 +3123,8 @@ async function resumeStrandedRemoval(
     const retryAt = box.updatedAt.getTime() + BOX_REMOVAL_RESUME_COOLDOWN_MS
     if ((deps.now ?? Date.now)() < retryAt) {
       throw new BoxBindConflictError(
-        `Box ${sandboxId} removal failed recently on machine ${host!.name}; retry after ${new Date(retryAt).toISOString()}`
+        `The previous removal of box ${sandboxId} on machine ${host!.name} is still finishing; ` +
+          `try again in a few minutes (after ${new Date(retryAt).toISOString()})`
       )
     }
   }
@@ -3141,7 +3147,8 @@ async function resumeStrandedRemoval(
  * terminated agent's box, an archived squad's consultant box, a devbox pre-warm
  * box, or a box whose stop was never followed by a start. The orphan reconciler
  * calls it for a `removing` row on a ready host once the resume cooldown has
- * passed, so each box gets at most one `--remove` per cooldown.
+ * passed, so ensure and this retry together run at most one `--remove` per box
+ * per cooldown. Sweeps that call `removeBox` directly are not spaced by it.
  *
  * It takes the box's VM setup lease (skipping a box whose lease is busy, which
  * means an ensure or removal is already on it), re-reads the row under it and

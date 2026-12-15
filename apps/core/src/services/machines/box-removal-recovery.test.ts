@@ -121,7 +121,7 @@ test('a stop whose host teardown fails leaves a removal the next ensure resumes,
   expect(await boxStatus(sandboxId)).toBe('failed')
 
   // An immediate ensure does not re-run the teardown it just watched fail.
-  await expect(ensureUnderLease(sandboxId, a.id, deps)).rejects.toThrow('retry after')
+  await expect(ensureUnderLease(sandboxId, a.id, deps)).rejects.toThrow('try again in a few minutes')
   expect(effects).toEqual([`removeForward@${a.id}`, `remove@${a.id}`])
 
   // The host is still failing after the cooldown: the marker stays and nothing is bound.
@@ -329,7 +329,7 @@ for (const { kind, sandboxId: makeId } of nonSquadKinds) {
     effects.length = 0
 
     // Within the cooldown nothing is re-run on the host.
-    await expect(retryPendingBoxRemoval(sandboxId, deps)).rejects.toThrow('retry after')
+    await expect(retryPendingBoxRemoval(sandboxId, deps)).rejects.toThrow('try again in a few minutes')
     expect(effects).toEqual([])
 
     await Bun.sleep(5)
@@ -419,7 +419,7 @@ test('an agent whose box removal is pending gets its box back from the next ensu
   effects.length = 0
 
   // The fence holds: no ensure binds the half-removed box before the removal finishes.
-  await expect(ensureAgent()).rejects.toThrow('retry after')
+  await expect(ensureAgent()).rejects.toThrow('try again in a few minutes')
   expect(effects).toEqual([])
 
   sessionsRemain.on = false
