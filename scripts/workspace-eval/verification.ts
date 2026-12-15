@@ -1,4 +1,4 @@
-import type { Transport } from './comparison'
+import type { Transport } from './provider'
 
 export const VERIFICATION_KEY = 'sk-ant-fake-workspace-eval-verification-only'
 const mailbox = 'assistant:00000000-0000-4000-8000-000000000204'

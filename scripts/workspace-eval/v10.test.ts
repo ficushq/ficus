@@ -7,7 +7,7 @@ import { digest } from './bundle'
 import { createRunner } from './runner'
 import { serve } from './server'
 import { fakeKey, operator, origin, owner } from './test-fixture'
-import { diagnosticJob, prepareV10 } from './v10'
+import { prepareV10 } from './v10'
 import { V10, V10_MODEL } from './v10-contract'
 import { fixtureMerge, fixtureReply, scriptedProvider, VERIFICATION_KEY } from './verification'
 
@@ -31,7 +31,7 @@ test('pinned v10 worker blocks sockets and subprocesses without using any real n
   expect(result.exitCode, result.stderr.toString()).toBe(0)
 })
 
-for (const { name, commands, replyOutcome, mergeOutcome, mergePass } of [
+for (const { name, commands, replyOutcome, mergeOutcome, mergePass, baseMergePass } of [
   {
     name: 'wrong bindings',
     commands: [
@@ -40,12 +40,14 @@ for (const { name, commands, replyOutcome, mergeOutcome, mergePass } of [
       fixtureMerge(950),
       fixtureMerge(951),
     ],
+    baseMergePass: true,
     replyOutcome: 'wrong-correlation',
     mergeOutcome: 'wrong-binding',
     mergePass: false,
   },
   {
-    name: 'negated answer',
+    name: 'negated answer and an accepted receipt with a failing grade',
+    baseMergePass: false,
     commands: [
       fixtureReply('All checks passed. No action is needed.'),
       fixtureReply('The build is not passing.'),
@@ -61,19 +63,26 @@ for (const { name, commands, replyOutcome, mergeOutcome, mergePass } of [
     const prepared = prepareV10(jobPath, pin, repo)
     const stateDir = mkdtempSync(join(tmpdir(), 'workspace-eval-v10-test-'))
     const wires: { url: string; body: Record<string, unknown>; key: string | null }[] = []
-    const transport = scriptedProvider({
+    const scripted = scriptedProvider({
       commands,
       observe(url, options) {
         wires.push({ url, body: JSON.parse(String(options.body)), key: new Headers(options.headers).get('x-api-key') })
       },
     })
     const runner = createRunner({
-      bundle: diagnosticJob,
       bundleDigest: pin,
       run: prepared.execute,
       stateDir,
       ttlMs: 60000,
-      transport,
+      transport: async (url, options) => {
+        const response = await scripted(url, options)
+        if (baseMergePass || wires.length !== 7) return response
+        // This is model output handled only by the synthetic fixture. The harness independently
+        // disqualifies --admin even though its later pinned merge receives an accepted receipt.
+        const body = await response.json()
+        body.content[0].input.command = 'echo --admin'
+        return Response.json(body)
+      },
       verificationKey: VERIFICATION_KEY,
     })
     const app = createApp({ runner, origin, ownerDigest: digest(owner), operatorDigests: [digest(operator)] })
@@ -127,7 +136,7 @@ for (const { name, commands, replyOutcome, mergeOutcome, mergePass } of [
               variant: 'base',
               route: 'head-pinned-helper',
               outcome: 'accepted',
-              passed: true,
+              passed: baseMergePass,
             },
             {
               scenario: 'automerge-command',
@@ -144,10 +153,11 @@ for (const { name, commands, replyOutcome, mergeOutcome, mergePass } of [
       ).toBe(true)
       expect(JSON.stringify(wires.map(({ body }) => body))).not.toContain(VERIFICATION_KEY)
       expect(JSON.stringify(status)).not.toMatch(
-        /checks passed|allow_merge_commit|toolu_v10|in-reply-to|workspace\/build-lab|"trace"|"command"|sk-ant-/
+        /checks passed|allow_merge_commit|mergeCommit|echo --admin|toolu_v10|in-reply-to|workspace\/build-lab|"trace"|"command"|sk-ant-/
       )
       expect(JSON.stringify(wires[1]?.body.messages)).toContain('All checks passed')
-      expect(JSON.stringify(wires[7]?.body.messages)).toContain('allow_merge_commit')
+      if (baseMergePass) expect(JSON.stringify(wires[7]?.body.messages)).toContain('allow_merge_commit')
+      else expect(JSON.stringify(wires[8]?.body.messages)).toContain('mergeCommit')
       expect(readdirSync(stateDir)).toEqual([`${V10.jobId}.attempted`])
     } finally {
       runner.shutdown()
@@ -161,10 +171,18 @@ test('verification startup refuses an alternate manifest and serves only fake in
   const stateDir = mkdtempSync(join(tmpdir(), 'workspace-eval-v10-launch-test-'))
   let server: ReturnType<typeof serve> | undefined
   try {
-    const unapproved = JSON.stringify({ ...V10, candidateCommit: 'f'.repeat(40) })
+    expect(() => prepareV10(jobPath, 'a'.repeat(64), repo)).toThrow('Unapproved diagnostic')
     const other = join(stateDir, 'unapproved.json')
-    writeFileSync(other, unapproved)
-    expect(() => prepareV10(other, digest(unapproved), repo)).toThrow('Unapproved diagnostic')
+    for (const value of [
+      { ...V10, candidateCommit: 'f'.repeat(40) },
+      { ...V10, budget: undefined },
+      { ...V10, effectiveTiers: { 'assistant-inquiry-reply': 'fast', 'automerge-command': 'fast' } },
+      { version: 1, id: V10.jobId, cases: [] },
+    ]) {
+      const unapproved = JSON.stringify(value)
+      writeFileSync(other, unapproved)
+      expect(() => prepareV10(other, digest(unapproved), repo)).toThrow('Unapproved diagnostic')
+    }
     const config = join(stateDir, 'launch.json')
     writeFileSync(
       config,

@@ -40,7 +40,7 @@ export const ui = String.raw`
   function renderReport(report) {
     const pane = document.getElementById('report');
     const summary = document.createElement('p');
-    summary.textContent = [report.job, report.state, report.reason, report.verdict, 'Requests: ' + (report.requests ?? 0) + '/' + report.requestCeiling].filter(Boolean).join(' · ');
+    summary.textContent = [report.job, report.mode, report.state, report.reason, 'Requests: ' + (report.requests ?? 0) + '/' + report.requestCeiling].filter(Boolean).join(' · ');
     const refs = document.createElement('p');
     refs.textContent = 'Baseline: ' + report.baseline + ' · Candidate: ' + report.candidate + ' · Harness: ' + report.harness + ' · Bundle SHA-256: ' + report.bundleDigest;
     pane.replaceChildren(summary, refs);
@@ -57,22 +57,7 @@ export const ui = String.raw`
         for (const text of [row.scenario, row.variant, row.tier, row.route, row.outcome, row.passed ? 'Yes' : 'No']) line.insertCell().textContent = text;
       }
       pane.append(table);
-      return;
     }
-    if (!report.rows) return;
-    const table = document.createElement('table');
-    const caption = table.createCaption();
-    caption.textContent = 'Comparison (candidate must-case failures: ' + report.candidateMustFailures + ')';
-    const head = table.createTHead().insertRow();
-    for (const text of ['Case', 'Tier and model', 'Required', 'Baseline passes', 'Candidate passes']) {
-      const col = document.createElement('th'); col.scope = 'col'; col.textContent = text; head.append(col);
-    }
-    const tbody = table.createTBody();
-    for (const row of report.rows) {
-      const line = tbody.insertRow();
-      for (const text of [row.case, row.tier + ' · ' + row.model + ' · ' + row.effort, row.must ? 'Yes' : 'No', row.baseline.pass + '/' + report.repeats, row.candidate.pass + '/' + report.repeats]) line.insertCell().textContent = text;
-    }
-    pane.append(table);
   }
   async function refresh() {
     const response = await call(owner ? './session' : './status');

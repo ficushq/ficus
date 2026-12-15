@@ -1,4 +1,4 @@
-import { canonical, record, TIERS, variants, type Bundle, type Tier } from './bundle'
+import { record } from './bundle'
 import { contains, readJson } from './http'
 
 const ANTHROPIC_MESSAGES = 'https://api.anthropic.com/v1/messages'
@@ -25,7 +25,7 @@ export class RunFailure extends Error {
 
 type ToolUse = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
 type AssistantContent = ToolUse | { type: 'text' | 'thinking' | 'redacted_thinking'; [key: string]: unknown }
-export type Turn = { content: AssistantContent[]; calls: ToolUse[]; stop: string }
+export type Turn = { content: AssistantContent[]; calls: ToolUse[] }
 export type Transport = (url: string, options: RequestInit) => Promise<Response>
 export type WireRequest = (payload: Record<string, unknown>) => Promise<Turn>
 
@@ -63,7 +63,7 @@ function decodeTurn(raw: unknown): Turn {
   ) {
     throw new RunFailure('provider_protocol')
   }
-  return { content, calls, stop: raw.stop_reason }
+  return { content, calls }
 }
 
 /** The only credential consumer. No SDK discovery, redirects, retries, or network tool definitions. */
@@ -107,72 +107,4 @@ export async function requestTurn(input: {
   } catch {
     throw new RunFailure('provider_protocol')
   }
-}
-
-const counters = () => ({ pass: 0, missing_action: 0, unexpected_action: 0, turn_limit: 0 })
-type Grade = keyof ReturnType<typeof counters>
-export type Row = { case: string; tier: Tier; model: string; effort: string; must: boolean } & Record<
-  (typeof variants)[number],
-  ReturnType<typeof counters>
->
-
-async function runCase(
-  scenario: Bundle['cases'][number],
-  variant: (typeof variants)[number],
-  tier: Tier,
-  maxTokens: number,
-  turn: WireRequest
-): Promise<Grade> {
-  const { system, user, tools } = scenario.prompts[variant]
-  const { model, effort } = TIERS[tier]
-  const messages: { role: 'user' | 'assistant'; content: unknown }[] = [{ role: 'user', content: user }]
-  let matched = 0
-  for (let i = 0; i < scenario.maxTurns; i++) {
-    const reply = await turn({
-      model,
-      system,
-      tools,
-      messages,
-      max_tokens: maxTokens,
-      thinking: { type: 'adaptive' },
-      output_config: { effort },
-    })
-    if (reply.stop === 'max_tokens') return 'turn_limit'
-    if (reply.calls.length === 0) return matched === scenario.expected.length ? 'pass' : 'missing_action'
-    const results = []
-    for (const call of reply.calls) {
-      const fixture =
-        tools.some(({ name }) => name === call.name) &&
-        scenario.fixtures.find(({ tool, input }) => tool === call.name && canonical(input) === canonical(call.input))
-      // Fixed synthetic reply data only. Unknown, wrong-order and unauthorized actions never execute.
-      if (!fixture || fixture.id !== scenario.expected[matched]) return 'unexpected_action'
-      matched++
-      results.push({ type: 'tool_result', tool_use_id: call.id, content: fixture.reply })
-    }
-    messages.push({ role: 'assistant', content: reply.content }, { role: 'user', content: results })
-  }
-  return 'turn_limit'
-}
-
-export async function compare(bundle: Bundle, turn: WireRequest): Promise<Row[]> {
-  const rows: Row[] = []
-  for (const scenario of bundle.cases) {
-    for (const tier of bundle.tiers) {
-      const row = {
-        case: scenario.id,
-        tier,
-        ...TIERS[tier],
-        must: scenario.must,
-        baseline: counters(),
-        candidate: counters(),
-      }
-      for (const variant of variants) {
-        for (let i = 0; i < bundle.repeats; i++) {
-          row[variant][await runCase(scenario, variant, tier, bundle.budget.outputTokensPerRequest, turn)]++
-        }
-      }
-      rows.push(row)
-    }
-  }
-  return rows
 }

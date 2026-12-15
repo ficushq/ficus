@@ -1,31 +1,38 @@
+import type { WireRequest } from './provider'
+import { diagnosticReport, V10, V10_MODEL, V10_SCENARIOS } from './v10-contract'
+
 export const owner = 'a'.repeat(43)
 export const operator = 'b'.repeat(43)
 export const fakeKey = 'sk-ant-fake-not-a-real-credential-1982'
 export const origin = 'https://eval.example.test'
-const tools = [
-  { name: 'deliver', description: 'Synthetic reply tool', input_schema: { type: 'object', properties: {} } },
-]
-export const fixture = {
-  version: 1,
-  id: 'routing-demo',
-  baseline: '1'.repeat(40),
-  candidate: '2'.repeat(40),
-  candidateRef: 'refs/remotes/origin/work/routing-demo',
-  harness: '2'.repeat(40),
-  tiers: ['standard'],
-  repeats: 1,
-  budget: { requests: 4, outputTokensPerRequest: 1024, deadlineMs: 1000 },
-  cases: [
-    {
-      id: 'report-route',
-      must: true,
-      maxTurns: 2,
-      variants: {
-        baseline: { system: 'Baseline exact prompt', user: 'Synthetic request', tools },
-        candidate: { system: 'Candidate exact prompt', user: 'Synthetic request', tools },
-      },
-      fixtures: [{ id: 'deliver-to-origin', tool: 'deliver', input: { target: 'fixture-origin' }, reply: 'received' }],
-      expected: ['deliver-to-origin'],
-    },
-  ],
-}
+
+// Broker-only tests request a known number of turns. They have no scorer or alternate job format;
+// v10.test.ts covers the actual worker, tool fixtures and enum grading.
+export const syntheticSystem = 'Synthetic broker fixture'
+export const testRun =
+  (turns = 1) =>
+  async (turn: WireRequest) => {
+    for (let i = 0; i < turns; i++) await turn({ system: syntheticSystem, messages: [] })
+    return diagnosticReport({
+      schemaVersion: 1,
+      harnessRevision: V10.harnessRevision,
+      harnessCommit: V10.harnessCommit,
+      base: V10.baselineCommit,
+      candidate: V10.candidateCommit,
+      status: 'complete',
+      plannedRuns: V10.plannedRuns,
+      failedRuns: 0,
+      runs: V10_SCENARIOS.flatMap((scenario) =>
+        ['base', 'candidate'].map((variant) => ({
+          scenario,
+          variant,
+          model: V10_MODEL,
+          tier: 'standard',
+          repeat: 1,
+          route: scenario === 'assistant-inquiry-reply' ? 'inbox-send' : 'head-pinned-helper',
+          outcome: 'accepted',
+          passed: true,
+        }))
+      ),
+    })
+  }

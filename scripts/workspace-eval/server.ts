@@ -2,24 +2,12 @@ import { isAbsolute } from 'node:path'
 import { createApp } from './app'
 import { exact, isDigest, readSmallFile } from './bundle'
 import { securityHeaders } from './http'
-import { createRunner, type Job } from './runner'
-import { diagnosticJob, prepareV10 } from './v10'
+import { createRunner } from './runner'
+import { prepareV10 } from './v10'
 import { scriptedProvider, VERIFICATION_KEY } from './verification'
 
 /** The launch script strips inherited auth, proxy, TLS, debug, preload and dotenv settings. */
-type LoadJob = (path: string, pin: string, repo: string) => { job: Job; clean: () => void }
-const loadDiagnostic: LoadJob = (path, pin, repo) => {
-  const prepared = prepareV10(path, pin, repo)
-  return { job: { bundle: diagnosticJob, run: prepared.execute }, clean: prepared.clean }
-}
-
-export function serve(
-  configPath: string,
-  port: number,
-  basePath: string | undefined,
-  verify = false,
-  load: LoadJob = loadDiagnostic
-) {
+export function serve(configPath: string, port: number, basePath: string | undefined, verify = false) {
   // The path mount shares an origin with Core and other apps; do not trust its scripts or service workers with intake.
   if (basePath !== '/') throw new Error('A dedicated private Ficus app origin is required')
   const settings: unknown = JSON.parse(readSmallFile(configPath, 8192).toString('utf8'))
@@ -52,7 +40,7 @@ export function serve(
   const { ttlMs, bundleDigest, ownerDigest, operatorDigests } = settings
   const stateDir = path(settings.stateDir)
   const origin = urls.origin
-  const prepared = load(path(settings.bundle), bundleDigest, path(settings.repo))
+  const prepared = prepareV10(path(settings.bundle), bundleDigest, path(settings.repo))
   try {
     return start(prepared)
   } catch (error) {
@@ -60,9 +48,9 @@ export function serve(
     throw error
   }
 
-  function start(prepared: ReturnType<LoadJob>) {
+  function start(prepared: ReturnType<typeof prepareV10>) {
     const runner = createRunner({
-      ...prepared.job,
+      run: prepared.execute,
       ...(verify ? { transport: scriptedProvider(), verificationKey: VERIFICATION_KEY } : {}),
       bundleDigest,
       stateDir,

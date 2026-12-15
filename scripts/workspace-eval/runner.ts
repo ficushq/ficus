@@ -1,17 +1,9 @@
 import { closeSync, fsyncSync, lstatSync, openSync } from 'node:fs'
 import { join } from 'node:path'
-import { isDigest, type Bundle } from './bundle'
-import {
-  compare,
-  requestTurn,
-  RunFailure,
-  type Failure,
-  type Row,
-  type Transport,
-  type WireRequest,
-} from './comparison'
+import { isDigest } from './bundle'
+import { requestTurn, RunFailure, type Failure, type Transport, type WireRequest } from './provider'
 import { contains } from './http'
-import type { Diagnostic } from './v10-contract'
+import { V10, type Diagnostic } from './v10-contract'
 
 export const MAX_TTL_MS = 24 * 60 * 60 * 1000
 const VALID_KEY = /^sk-ant-[A-Za-z0-9_-]{24,200}$/
@@ -21,33 +13,18 @@ type Status =
   | { state: 'running'; requests: number }
   | { state: 'complete'; requests: number; diagnostic: Diagnostic }
   | { state: 'failed'; reason: Failure; requests: number }
-  | {
-      state: 'complete'
-      requests: number
-      rows: Row[]
-      verdict: 'regressed' | 'no-regression'
-      candidateMustFailures: number
-    }
 
-export type JobMetadata = Omit<Bundle, 'cases' | 'tiers'> & { tiers: readonly Bundle['tiers'][number][] }
-export type Job =
-  | { bundle: Bundle; run?: undefined }
-  | {
-      bundle: JobMetadata
-      run: (turn: WireRequest, signal: AbortSignal) => Promise<Diagnostic>
-    }
-
-export function createRunner(
-  options: Job & {
-    bundleDigest: string
-    stateDir: string
-    ttlMs: number
-    transport?: Transport
-    verificationKey?: string
-    now?: () => number
-  }
-) {
-  const { bundle, bundleDigest, stateDir, ttlMs, transport = fetch, now = Date.now } = options
+export function createRunner(options: {
+  run: (turn: WireRequest, signal: AbortSignal) => Promise<Diagnostic>
+  bundleDigest: string
+  stateDir: string
+  ttlMs: number
+  transport?: Transport
+  verificationKey?: string
+  now?: () => number
+  setRunTimeout?: (expire: () => void, ms: number) => ReturnType<typeof setTimeout>
+}) {
+  const { bundleDigest, stateDir, ttlMs, transport = fetch, now = Date.now, setRunTimeout = setTimeout } = options
   if (!isDigest(bundleDigest)) throw new Error('Missing reviewed bundle digest')
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_TTL_MS) throw new Error('Invalid key lifetime')
   const state = lstatSync(stateDir)
@@ -55,7 +32,7 @@ export function createRunner(
     throw new Error('Invalid attempt directory')
   }
   // Deliberately keyed by job identity, not SHA, to prevent silently changing the bundle and retrying under the same id.
-  const marker = join(stateDir, `${bundle.id}.attempted`)
+  const marker = join(stateDir, `${V10.jobId}.attempted`)
   let status: Status = { state: 'idle' }
   try {
     lstatSync(marker)
@@ -85,7 +62,7 @@ export function createRunner(
     if (
       typeof value !== 'string' ||
       !VALID_KEY.test(value) ||
-      contains(bundle, value) ||
+      contains(V10, value) ||
       (options.verificationKey !== undefined && value !== options.verificationKey)
     )
       return 400
@@ -97,7 +74,7 @@ export function createRunner(
   async function execute(controller: AbortController) {
     const { signal } = controller
     let requests = 0
-    const deadline = setTimeout(() => controller.abort(new RunFailure('deadline')), bundle.budget.deadlineMs)
+    const deadline = setRunTimeout(() => controller.abort(new RunFailure('deadline')), V10.budget.deadlineMs)
     try {
       const turn: WireRequest = (payload) => {
         const credential = currentKey()
@@ -109,32 +86,14 @@ export function createRunner(
           signal,
           transport,
           spend: () => {
-            if (requests >= bundle.budget.requests) throw new RunFailure('budget_exhausted')
+            if (requests >= V10.budget.requests) throw new RunFailure('budget_exhausted')
             status = { state: 'running', requests: ++requests }
           },
         })
       }
-      if (options.run) {
-        const diagnostic = await options.run(turn, signal)
-        signal.throwIfAborted()
-        status = { state: 'complete', requests, diagnostic }
-        return
-      }
-      const rows = await compare(options.bundle, turn)
+      const diagnostic = await options.run(turn, signal)
       signal.throwIfAborted()
-      const totalChange = rows.reduce((sum, row) => sum + row.candidate.pass - row.baseline.pass, 0)
-      const regressed = totalChange < 0 || rows.some((row) => row.must && row.candidate.pass < row.baseline.pass)
-      const candidateMustFailures = rows.reduce(
-        (sum, row) => sum + (row.must ? bundle.repeats - row.candidate.pass : 0),
-        0
-      )
-      status = {
-        state: 'complete',
-        requests,
-        rows,
-        verdict: regressed ? 'regressed' : 'no-regression',
-        candidateMustFailures,
-      }
+      status = { state: 'complete', requests, diagnostic }
     } catch (error) {
       const cause: unknown = signal.aborted ? signal.reason : error
       const reason = cause instanceof RunFailure ? cause.reason : 'provider_protocol'
@@ -149,7 +108,7 @@ export function createRunner(
   }
 
   function admit(job: unknown) {
-    if (job !== bundle.id) return 404
+    if (job !== V10.jobId) return 404
     if (status.state !== 'idle' || !currentKey() || stopped) return 409
     try {
       const fd = openSync(marker, 'wx', 0o600)
@@ -196,13 +155,13 @@ export function createRunner(
       protocol: 1,
       mode: options.verificationKey === undefined ? 'development' : 'fake-only',
       bundleDigest,
-      job: bundle.id,
-      baseline: bundle.baseline,
-      candidate: bundle.candidate,
-      harness: bundle.harness,
-      tiers: bundle.tiers,
-      repeats: bundle.repeats,
-      requestCeiling: bundle.budget.requests,
+      job: V10.jobId,
+      baseline: V10.baselineCommit,
+      candidate: V10.candidateCommit,
+      harness: V10.harnessCommit,
+      tiers: ['standard'],
+      repeats: V10.repeatPerRef,
+      requestCeiling: V10.budget.requests,
       ...status,
     }),
   }

@@ -2,7 +2,9 @@ import { exact } from './bundle'
 import manifest from './v10-job.json'
 
 export const V10 = manifest
-export const V10_MODEL = 'anthropic:claude-opus-5-5:medium'
+export const V10_PROVIDER_MODEL = 'claude-opus-5-5'
+export const V10_EFFORT = 'medium'
+export const V10_MODEL = `anthropic:${V10_PROVIDER_MODEL}:${V10_EFFORT}`
 export const V10_SCENARIOS = ['assistant-inquiry-reply', 'automerge-command'] as const
 const routes = {
   'assistant-inquiry-reply': ['assistant-task-status', 'inbox-send', 'chat-only', 'none'],
@@ -62,6 +64,7 @@ export function diagnosticReport(data: unknown) {
   const runs = data.runs.map((row: unknown) => {
     if (!exact(row, ['scenario', 'variant', 'model', 'tier', 'repeat', 'route', 'outcome', 'passed']))
       throw new Error('Invalid diagnostic row')
+    // The harness can accept a fixture receipt but fail the overall trace (for example, a disallowed flag).
     const { scenario, variant, model, tier, repeat, route, outcome, passed } = row
     if (
       (scenario !== V10_SCENARIOS[0] && scenario !== V10_SCENARIOS[1]) ||
@@ -74,7 +77,6 @@ export function diagnosticReport(data: unknown) {
       !routes[scenario].includes(route) ||
       !outcomes[scenario].includes(outcome) ||
       typeof passed !== 'boolean' ||
-      passed !== (outcome === 'accepted') ||
       cells.has(`${scenario}:${variant}`)
     )
       throw new Error('Invalid diagnostic row')

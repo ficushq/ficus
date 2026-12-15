@@ -2,34 +2,42 @@ import { afterEach, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { digest, parseBundle } from './bundle'
+import { digest } from './bundle'
 import { createRunner } from './runner'
 import { createApp } from './app'
-import type { Transport } from './comparison'
+import type { Transport } from './provider'
 
-import { fakeKey, fixture, operator, origin, owner } from './test-fixture'
+import { fakeKey, operator, origin, owner, syntheticSystem, testRun } from './test-fixture'
+import { V10 } from './v10-contract'
 const toolReply = { type: 'tool_use', id: 'toolu_fake', name: 'deliver', input: { target: 'fixture-origin' } }
 const message = (content: unknown[], stop_reason = 'end_turn') => Response.json({ content, stop_reason })
 const done = () => message([{ type: 'text', text: 'Synthetic final reply' }])
 
-const cleanups: (() => void)[] = []
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0).reverse()) cleanup()
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
-function setup(provider: Transport = async () => done(), data: unknown = fixture) {
+function setup(
+  provider: Transport = async () => done(),
+  { run = testRun(), setRunTimeout }: Pick<Partial<Parameters<typeof createRunner>[0]>, 'run' | 'setRunTimeout'> = {}
+) {
   const stateDir = mkdtempSync(join(tmpdir(), 'workspace-eval-test-'))
   cleanups.push(() => rmSync(stateDir, { recursive: true, force: true }))
   let now = 0
   function boot() {
     const runner = createRunner({
-      bundle: parseBundle(data),
-      bundleDigest: digest(JSON.stringify(data)),
+      run,
+      setRunTimeout,
+      bundleDigest: digest(JSON.stringify(V10)),
       stateDir,
       ttlMs: 1000,
       transport: provider,
       now: () => now,
     })
-    cleanups.push(() => runner.shutdown())
+    cleanups.push(async () => {
+      runner.shutdown()
+      await runner.idle()
+    })
     const app = createApp({ runner, origin, ownerDigest: digest(owner), operatorDigests: [digest(operator)] })
     const call = (route: string, role: string, method = 'GET', payload?: unknown, from = origin) =>
       app(
@@ -43,7 +51,7 @@ function setup(provider: Transport = async () => done(), data: unknown = fixture
       runner,
       call,
       set: (key = fakeKey) => call('owner/key', owner, 'POST', { key }),
-      run: (payload: unknown = { job: fixture.id }) => call('operator/run', operator, 'POST', payload),
+      run: (payload: unknown = { job: V10.jobId }) => call('operator/run', operator, 'POST', payload),
       status: () => call('operator/status', operator).then((r) => r.json()),
     }
   }
@@ -61,7 +69,7 @@ test('admits only the operator and exact reviewed job identity; owner alone can 
   const app = setup()
   expect((await app.call('owner/session', operator)).status).toBe(403)
   expect((await app.call('owner/key', operator, 'POST', { key: fakeKey })).status).toBe(403)
-  expect((await app.call('operator/run', owner, 'POST', { job: fixture.id })).status).toBe(403)
+  expect((await app.call('operator/run', owner, 'POST', { job: V10.jobId })).status).toBe(403)
   expect((await app.call('operator/status', '')).status).toBe(403)
   expect((await app.call('owner/key', owner, 'POST', { key: fakeKey }, 'https://other.example.test')).status).toBe(403)
   expect((await app.set('invalid')).status).toBe(400)
@@ -69,24 +77,27 @@ test('admits only the operator and exact reviewed job identity; owner alone can 
   expect((await app.set()).status).toBe(204)
   expect((await app.run({ job: 'unreviewed' })).status).toBe(404)
   for (const extra of ['command', 'cwd', 'model', 'ref', 'prompt', 'path', 'url', 'remote']) {
-    expect((await app.run({ job: fixture.id, [extra]: 'unapproved' })).status).toBe(400)
+    expect((await app.run({ job: V10.jobId, [extra]: 'unapproved' })).status).toBe(400)
   }
   expect((await app.call('operator/status?ref=other', operator)).status).toBe(404)
   expect(JSON.stringify(await app.status())).not.toContain(fakeKey)
 })
 
-test('routes a fake live comparison through the fixed provider and publishes only finite rows', async () => {
+test('the v10 broker uses only the fixed provider and exposes a diagnostic, never its wire data', async () => {
   const calls: { url: string; payload: Record<string, unknown>; key: string | null; redirect?: RequestRedirect }[] = []
-  const app = setup(async (url, options) => {
-    const payload = JSON.parse(String(options?.body)) as Record<string, unknown>
-    calls.push({
-      url: String(url),
-      payload,
-      key: new Headers(options?.headers).get('x-api-key'),
-      redirect: options?.redirect,
-    })
-    return calls.length === 2 ? message([toolReply], 'tool_use') : done()
-  })
+  const app = setup(
+    async (url, options) => {
+      const payload = JSON.parse(String(options?.body)) as Record<string, unknown>
+      calls.push({
+        url: String(url),
+        payload,
+        key: new Headers(options?.headers).get('x-api-key'),
+        redirect: options?.redirect,
+      })
+      return message([toolReply], 'tool_use')
+    },
+    { run: testRun(3) }
+  )
   expect((await app.set()).status).toBe(204)
   expect((await app.run()).status).toBe(202)
   expect((await app.run()).status).toBe(409)
@@ -96,13 +107,9 @@ test('routes a fake live comparison through the fixed provider and publishes onl
   expect(status).toMatchObject({
     state: 'complete',
     requests: 3,
-    rows: [{ case: 'report-route', baseline: { missing_action: 1 }, candidate: { pass: 1 } }],
+    diagnostic: { schemaVersion: 1, harnessCommit: V10.harnessCommit, plannedRuns: 4 },
   })
-  expect(calls.map((call) => call.payload.system)).toEqual([
-    'Baseline exact prompt',
-    'Candidate exact prompt',
-    'Candidate exact prompt',
-  ])
+  expect(calls.map((call) => call.payload.system)).toEqual(Array(3).fill(syntheticSystem))
   expect(
     calls.every(
       (call) =>
@@ -111,10 +118,10 @@ test('routes a fake live comparison through the fixed provider and publishes onl
   ).toBe(true)
   expect(JSON.stringify(calls.map((call) => call.payload))).not.toContain(fakeKey)
   expect(JSON.stringify(status)).not.toContain(fakeKey)
-  expect(JSON.stringify(status)).not.toContain('Baseline exact prompt')
+  expect(JSON.stringify(status)).not.toContain(syntheticSystem)
   expect(JSON.stringify(status)).not.toContain('toolu_fake')
-  expect(readdirSync(app.stateDir)).toEqual(['routing-demo.attempted'])
-  expect(readFileSync(join(app.stateDir, 'routing-demo.attempted')).byteLength).toBe(0)
+  expect(readdirSync(app.stateDir)).toEqual([`${V10.jobId}.attempted`])
+  expect(readFileSync(join(app.stateDir, `${V10.jobId}.attempted`)).byteLength).toBe(0)
   app.runner.shutdown()
   const restarted = app.boot()
   expect(await restarted.status()).toMatchObject({ state: 'previously-attempted' })
@@ -182,49 +189,49 @@ test('a reflected key, arbitrary provider error and oversized reply never escape
   }
 })
 
-test('enforces the request budget across both refs with no fallback, and refuses substitutions', async () => {
+test('enforces the pinned v10 request budget even if the worker requests another turn', async () => {
   let sends = 0
   const app = setup(
     async () => {
       sends++
-      return message([toolReply], 'tool_use')
+      return done()
     },
-    {
-      ...fixture,
-      budget: { ...fixture.budget, requests: 2 },
-    }
+    { run: testRun(V10.budget.requests + 1) }
   )
   await app.set()
   await app.run()
   await app.runner.idle()
-  expect(sends).toBe(2)
-  expect(await app.status()).toMatchObject({ state: 'failed', reason: 'budget_exhausted', requests: 2 })
-  expect((await app.run()).status).toBe(409)
-  const wrongTarget = setup(async () =>
-    message([{ ...toolReply, input: { target: 'real-sounding-recipient' } }], 'tool_use')
-  )
-  await wrongTarget.set()
-  await wrongTarget.run()
-  await wrongTarget.runner.idle()
-  expect(await wrongTarget.status()).toMatchObject({
-    state: 'complete',
-    requests: 2,
-    candidateMustFailures: 1,
-    rows: [{ candidate: { unexpected_action: 1 } }],
+  expect(sends).toBe(V10.budget.requests)
+  expect(await app.status()).toMatchObject({
+    state: 'failed',
+    reason: 'budget_exhausted',
+    requests: V10.budget.requests,
   })
+  expect((await app.run()).status).toBe(409)
 })
 
 test('clear, deadline and key expiry abort in-flight requests without a second turn', async () => {
   for (const reason of ['cleared', 'deadline', 'expired'] as const) {
+    let expireDeadline: (() => void) | undefined
     const app = setup(
       async (_url, options) =>
         new Promise((_resolve, reject) => {
           options.signal?.addEventListener('abort', () => reject(new Error(fakeKey)), { once: true })
         }),
-      { ...fixture, budget: { ...fixture.budget, deadlineMs: 100 } }
+      {
+        setRunTimeout: (expire, ms) => {
+          expect(ms).toBe(V10.budget.deadlineMs)
+          expireDeadline = expire
+          return setTimeout(expire, ms)
+        },
+      }
     )
     await app.set()
     await app.run()
+    if (reason === 'deadline') {
+      expect(expireDeadline).toBeDefined()
+      expireDeadline!()
+    }
     if (reason === 'cleared') await app.call('owner/key', owner, 'DELETE')
     if (reason === 'expired') {
       app.advance(1000)
@@ -234,20 +241,6 @@ test('clear, deadline and key expiry abort in-flight requests without a second t
     expect(await app.status()).toMatchObject({ state: 'failed', reason, requests: 1 })
     expect((await app.run()).status).toBe(409)
   }
-})
-
-test('refuses missing budget and ambiguous fixture data before accepting a credential', () => {
-  expect(() => parseBundle({ ...fixture, budget: null })).toThrow()
-  expect(() => parseBundle({ ...fixture, tiers: ['unapproved'] })).toThrow()
-  expect(() => parseBundle({ ...fixture, baseline: 'main' })).toThrow()
-  expect(() => parseBundle({ ...fixture, candidateRef: 'refs/heads/local' })).toThrow()
-  const scenario = fixture.cases[0]!
-  expect(() =>
-    parseBundle({
-      ...fixture,
-      cases: [{ ...scenario, fixtures: [...scenario.fixtures, { ...scenario.fixtures[0], id: 'ambiguous' }] }],
-    })
-  ).toThrow()
 })
 
 test('owner and operator page shells do not render a key intake field until role authentication', async () => {

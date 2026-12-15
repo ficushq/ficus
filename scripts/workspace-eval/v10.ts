@@ -2,20 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { canonical, digest, exact, offlineGit, readSmallFile, record, TIERS, verifyGitProvenance } from './bundle'
-import { RunFailure, type WireRequest } from './comparison'
-import { diagnosticReport, V10, type Diagnostic } from './v10-contract'
-
-export const diagnosticJob = {
-  id: V10.jobId,
-  baseline: V10.baselineCommit,
-  candidate: V10.candidateCommit,
-  candidateRef: V10.candidateRef,
-  harness: V10.harnessCommit,
-  tiers: ['standard'] as const,
-  repeats: 1,
-  budget: V10.budget,
-}
+import { canonical, digest, exact, offlineGit, readSmallFile, record, verifyGitProvenance } from './bundle'
+import { RunFailure, type WireRequest } from './provider'
+import { diagnosticReport, V10, V10_EFFORT, V10_PROVIDER_MODEL, type Diagnostic } from './v10-contract'
 
 const paths = [
   'bun.lock',
@@ -39,7 +28,15 @@ export function prepareV10(path: string, pin: string, repo: string) {
   const bytes = readSmallFile(path, 4096)
   if (digest(bytes) !== pin || canonical(JSON.parse(bytes.toString('utf8'))) !== canonical(V10))
     throw new Error('Unapproved diagnostic')
-  verifyGitProvenance(diagnosticJob, repo)
+  verifyGitProvenance(
+    {
+      baseline: V10.baselineCommit,
+      candidate: V10.candidateCommit,
+      candidateRef: V10.candidateRef,
+      harness: V10.harnessCommit,
+    },
+    repo
+  )
   const git = offlineGit(repo)
   // The harness uses installed packages, not dependencies from either variant's unreviewed tree.
   git(
@@ -164,10 +161,10 @@ export function prepareV10(path: string, pin: string, repo: string) {
             const id = ++sequence
             void turn({
               ...message.payload,
-              model: TIERS.standard.model,
+              model: V10_PROVIDER_MODEL,
               max_tokens: V10.budget.outputTokensPerRequest,
               thinking: { type: 'adaptive' },
-              output_config: { effort: TIERS.standard.effort },
+              output_config: { effort: V10_EFFORT },
             })
               .then((result) => {
                 busy = false

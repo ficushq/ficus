@@ -1,6 +1,6 @@
 import { join } from 'node:path'
 import { record } from './bundle'
-import type { Turn } from './comparison'
+import type { Turn } from './provider'
 import { sealWorker } from './isolation'
 import { V10, V10_MODEL, V10_SCENARIOS } from './v10-contract'
 
@@ -104,6 +104,7 @@ try {
   if (!process.send) {
     if (process.argv[2] !== '--check-isolation') process.exitCode = 1
   } else {
+    process.once('disconnect', () => process.exit(1))
     process.once('message', (message: unknown) => {
       if (!record(message) || typeof message.base !== 'string' || typeof message.candidate !== 'string') {
         process.send!({ type: 'failed' })

@@ -6,7 +6,7 @@ This Bun app is for **one reviewed development diagnostic, once**. It is not a C
 
 - Job: `assistant-routing-diagnostic-v10`. Base: `91ddf16f52c0dce894780be18d84a550807ffa35`. Candidate and harness: `4bc9bd4f29315c28a3f3cdf9b49a02a6bdfbf60f`. Revision: `2026-12-15-routing-diagnostic-v10`. Do not substitute current main, or advance a moved branch pin without separate review.
 - Cases: `assistant-inquiry-reply` and `automerge-command`, one repeat per ref, concurrency one, standard tier (Claude Opus 5.5, medium effort). The broker caps the whole job at 40 request attempts, 4,096 output tokens per request, fixed request/response byte limits and a five-minute deadline. These are not guarantees about billable cost or an already-accepted upstream request. There is no SDK fallback or automatic retry.
-- The adapter calls the pinned harness's `runScenario` and `diagnosticSnapshot`, not a replacement scorer. The harness assembles the prompts and tool schemas from each exact ref and runs its own synthetic responder, CLI normalization, factual-answer checks and graders. The broker uses a smaller output cap than the standalone CLI; the adapter preserves the diagnostic classifier and artifact contract, not byte-for-byte SDK requests. It writes no raw artifact. `GET /operator/status` exposes the validated schema-1 `diagnostic` object on success, with exact refs, fixed scenario/tier/model/repeat, route/outcome enums and pass booleans. A job error returns a finite failure reason and request count, not partial traces. A passing four-run diagnostic is not the full behavior comparison and does not clear any delivery gate.
+- The adapter calls the pinned harness's `runScenario` and `diagnosticSnapshot`, not a replacement scorer. The harness assembles the prompts and tool schemas from each exact ref and runs its own synthetic responder, CLI normalization, factual-answer checks and graders. The broker uses a smaller output cap than the standalone CLI; the adapter preserves the diagnostic classifier and artifact contract, not byte-for-byte SDK requests. It writes no raw artifact. `GET /operator/status` exposes the validated schema-1 `diagnostic` object on success, with exact refs, fixed scenario/tier/model/repeat, route/outcome enums and independent pass booleans. An accepted synthetic receipt can still have a failing verdict. A job error returns a finite failure reason and request count, not partial traces. A passing four-run diagnostic is not the full behavior comparison and does not clear any delivery gate.
 
 ## Offline verification before staging
 
@@ -32,7 +32,7 @@ For example, in the reviewed worktree, with `STAGE` an absolute, new app directo
 
 ```bash
 mkdir -m 700 "$STAGE" "$STAGE/source" "$STAGE/verify-attempts"
-git archive "$RUNNER_SHA" -- scripts/workspace-eval/{app.ts,bundle.ts,comparison.ts,http.ts,isolation.ts,launch.sh,runner.ts,server.ts,ui.ts,v10-contract.ts,v10-job.json,v10-worker.ts,v10.ts,verification.ts,README.md} |
+git archive "$RUNNER_SHA" -- scripts/workspace-eval/{app.ts,bundle.ts,http.ts,isolation.ts,launch.sh,provider.ts,runner.ts,server.ts,ui.ts,v10-contract.ts,v10-job.json,v10-worker.ts,v10.ts,verification.ts,README.md} |
   tar -x -C "$STAGE/source"
 app_dir="$STAGE/source/scripts/workspace-eval"
 (cd "$app_dir" && sha256sum -- *) > "$STAGE/source-sha256.txt"

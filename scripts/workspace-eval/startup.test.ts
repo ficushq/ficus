@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { digest, loadReviewedBundle } from './bundle'
-import { fixture, origin, owner, operator, fakeKey } from './test-fixture'
+import { digest, verifyGitProvenance } from './bundle'
+import { origin, owner, operator } from './test-fixture'
+import { V10 } from './v10-contract'
+import { VERIFICATION_KEY } from './verification'
 import { serve } from './server'
 
 const directories: string[] = []
@@ -14,10 +16,7 @@ afterEach(() => {
 function repoFixture() {
   const directory = mkdtempSync(join(tmpdir(), 'workspace-eval-repo-'))
   directories.push(directory)
-  const repo = join(directory, 'repo')
-  const stateDir = join(directory, 'state')
-  mkdirSync(repo)
-  mkdirSync(stateDir, { mode: 0o700 })
+  const repo = directory
   const git = (...args: string[]) =>
     execFileSync('git', ['-C', repo, ...args], {
       env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
@@ -33,53 +32,25 @@ function repoFixture() {
   git('update-ref', 'refs/remotes/origin/main', baseline)
   git('commit', '--allow-empty', '-m', 'candidate')
   const candidate = git('rev-parse', 'HEAD')
-  git('update-ref', fixture.candidateRef, candidate)
-  const bundle = join(directory, 'job.json')
-  const data = { ...fixture, baseline, candidate, harness: candidate }
-  const write = (value: unknown) => {
-    const bytes = JSON.stringify(value)
-    writeFileSync(bundle, bytes)
-    return digest(bytes)
-  }
-  const bundleDigest = write(data)
-  const config = join(directory, 'launch.json')
-  writeFileSync(
-    config,
-    JSON.stringify({
-      origin,
-      ownerDigest: digest(owner),
-      operatorDigests: [digest(operator)],
-      repo,
-      bundle,
-      bundleDigest,
-      stateDir,
-      ttlMs: 60000,
-    })
-  )
-  return { repo, git, config, bundle, bundleDigest, write, data }
+  const candidateRef = 'refs/remotes/origin/work/provenance-fixture'
+  git('update-ref', candidateRef, candidate)
+  return { repo, git, data: { baseline, candidate, candidateRef, harness: candidate } }
 }
 
-test('requires reviewed bytes, remote-tracking candidate pin, baseline ancestry and a pinned harness', () => {
-  const files = repoFixture()
-  const { bundle, bundleDigest, repo, write, data, git } = files
-  expect(loadReviewedBundle(bundle, bundleDigest, repo)).toMatchObject({
-    id: fixture.id,
-    baseline: data.baseline,
-    candidate: data.candidate,
-  })
-  expect(() => loadReviewedBundle(bundle, 'a'.repeat(64), repo)).toThrow('Invalid reviewed bundle')
-  expect(() => loadReviewedBundle(bundle, write({ ...data, harness: '3'.repeat(40) }), repo)).toThrow('provenance')
-  expect(() => loadReviewedBundle(bundle, write({ ...data, baseline: '4'.repeat(40) }), repo)).toThrow('provenance')
-  write(data)
-  git('update-ref', fixture.candidateRef, data.baseline)
-  expect(() => loadReviewedBundle(bundle, bundleDigest, repo)).toThrow('provenance')
-  git('update-ref', fixture.candidateRef, data.candidate)
+test('checks remote-tracking candidate pin, main ancestry, repository and harness objects', () => {
+  const { repo, git, data } = repoFixture()
+  expect(() => verifyGitProvenance(data, repo)).not.toThrow()
+  expect(() => verifyGitProvenance({ ...data, harness: '3'.repeat(40) }, repo)).toThrow('provenance')
+  expect(() => verifyGitProvenance({ ...data, baseline: '4'.repeat(40) }, repo)).toThrow('provenance')
+  git('update-ref', data.candidateRef, data.baseline)
+  expect(() => verifyGitProvenance(data, repo)).toThrow('provenance')
+  git('update-ref', data.candidateRef, data.candidate)
   git('update-ref', '-d', 'refs/remotes/origin/main')
-  expect(() => loadReviewedBundle(bundle, bundleDigest, repo)).toThrow('provenance')
+  expect(() => verifyGitProvenance(data, repo)).toThrow('provenance')
   git('update-ref', 'refs/remotes/origin/main', data.baseline)
   git('config', 'remote.origin.url', 'https://example.test/other/repo')
-  expect(() => loadReviewedBundle(bundle, bundleDigest, repo)).toThrow('provenance')
-  expect(() => serve(files.config, 0, '/api/app/fixture/')).toThrow('dedicated private Ficus app origin')
+  expect(() => verifyGitProvenance(data, repo)).toThrow('provenance')
+  expect(() => serve('unused', 0, '/api/app/fixture/')).toThrow('dedicated private Ficus app origin')
 })
 
 async function child(config: string, inspect: (port: number) => Promise<void>) {
@@ -95,7 +66,7 @@ async function child(config: string, inspect: (port: number) => Promise<void>) {
   const stderr = new Response(subprocess.stderr).text()
   const stdout = subprocess.stdout.getReader()
   // A hard cleanup bound even if readiness, HTTP or graceful shutdown stalls.
-  const killTimer = setTimeout(() => subprocess.kill('SIGKILL'), 1800)
+  const killTimer = setTimeout(() => subprocess.kill('SIGKILL'), 12000)
   try {
     const { value } = await stdout.read()
     const line = new TextDecoder().decode(value)
@@ -113,23 +84,45 @@ async function child(config: string, inspect: (port: number) => Promise<void>) {
   }
 }
 
-test('a fresh server process starts with no key and never logs the fake intake', async () => {
-  const { config } = repoFixture()
-  const host = new URL(origin).host
-  await child(config, async (port) => {
-    const headers = { host, 'x-app-auth': owner, 'content-type': 'application/json' }
-    const accepted = await fetch(`http://127.0.0.1:${port}/owner/key`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ key: fakeKey }),
+test('restarting the actual verification server forgets the fake key but keeps its v10 attempt spent', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'workspace-eval-restart-'))
+  directories.push(stateDir)
+  const config = join(stateDir, 'launch.json')
+  const bundle = join(import.meta.dir, 'v10-job.json')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      origin,
+      ownerDigest: digest(owner),
+      operatorDigests: [digest(operator)],
+      repo: join(import.meta.dir, '../..'),
+      bundle,
+      bundleDigest: digest(readFileSync(bundle)),
+      stateDir,
+      ttlMs: 60000,
     })
+  )
+  const call = (port: number, route: string, role: string, body?: unknown) =>
+    fetch(`http://127.0.0.1:${port}/${route}`, {
+      headers: { host: new URL(origin).host, 'x-app-auth': role, 'content-type': 'application/json' },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(3000),
+    })
+  await child(config, async (port) => {
+    const accepted = await call(port, 'owner/key', owner, { key: VERIFICATION_KEY })
     expect(accepted.status).toBe(204)
     expect(await accepted.text()).toBe('')
-    const session = await fetch(`http://127.0.0.1:${port}/owner/session`, { headers })
-    expect(await session.json()).toEqual({ loaded: true })
+    expect(await (await call(port, 'owner/session', owner)).json()).toEqual({ loaded: true })
+    expect((await call(port, 'operator/run', operator, { job: V10.jobId })).status).toBe(202)
   })
+  expect(readFileSync(join(stateDir, `${V10.jobId}.attempted`)).byteLength).toBe(0)
   await child(config, async (port) => {
-    const status = await fetch(`http://127.0.0.1:${port}/owner/session`, { headers: { host, 'x-app-auth': owner } })
-    expect(await status.json()).toEqual({ loaded: false })
+    expect(await (await call(port, 'owner/session', owner)).json()).toEqual({ loaded: false })
+    expect(await (await call(port, 'operator/status', operator)).json()).toMatchObject({
+      state: 'previously-attempted',
+      mode: 'fake-only',
+    })
+    expect((await call(port, 'owner/key', owner, { key: VERIFICATION_KEY })).status).toBe(409)
+    expect((await call(port, 'operator/run', operator, { job: V10.jobId })).status).toBe(409)
   })
-})
+}, 30000) // Two real runtime launches with fresh exact Git snapshots and no live transport.
