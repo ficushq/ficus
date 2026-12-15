@@ -3,8 +3,24 @@ import { Hono } from 'hono'
 import { upgradeWebSocket } from '@hono/bun'
 import { coreWebSocketHandler } from './services/deploy/local-deployment-websocket'
 
-// Use the real listener and Core's shared WebSocket dispatcher, including the
-// server argument Hono needs even when the HTTP fetch wrapper does extra work.
+/**
+ * Guards the wiring between `Bun.serve`'s fetch handler and Hono's Bun adapter
+ * (`@hono/bun`), through Core's shared WebSocket dispatcher.
+ *
+ * The adapter resolves the Bun server out of `c.env` to perform an upgrade
+ * (`getBunServer`: `"server" in c.env ? c.env.server : c.env`). `Bun.serve`
+ * invokes `fetch(request, server)`, so a handler forwarding only `request`
+ * leaves env undefined and every upgrade throws.
+ *
+ * Not hypothetical: #870 replaced the bare `fetch: app.fetch` — which Bun called
+ * with both arguments — with a wrapper that captures the peer address and passed
+ * only `request`. It produced 1,319 logged failures over ~14 hours and silently
+ * disabled every live update in the product, while HTTP kept working so nothing
+ * else looked broken.
+ *
+ * A real server and a real WebSocket are used deliberately: the defect lives in
+ * the argument handoff, which a mocked `app.fetch` cannot observe.
+ */
 function makeApp() {
   const app = new Hono()
   app.get(
@@ -60,7 +76,7 @@ describe('Bun.serve → Hono websocket upgrade', () => {
     }
   })
 
-  test('forwarding only the request breaks the upgrade', async () => {
+  test('forwarding only the request breaks the upgrade — the #870 regression', async () => {
     const app = makeApp()
     const server = Bun.serve({
       hostname: '127.0.0.1',

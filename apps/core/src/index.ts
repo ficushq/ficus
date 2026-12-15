@@ -1237,8 +1237,12 @@ if (import.meta.main) {
     maxRequestBodySize: Infinity,
     fetch(request, server) {
       attachPeerAddress(request, server.requestIP(request)?.address)
-      // Forward Bun's second fetch argument: @hono/bun reads the server from
-      // c.env for WebSocket upgrades, and the proxy uses it for per-request timeouts.
+      // Bun calls this with (request, server); @hono/bun reads the server out of
+      // `c.env` to perform WebSocket upgrades (`getBunServer`), and the proxy uses
+      // it for per-request timeouts. Passing only `request` leaves env undefined
+      // and every upgrade throws. #870 introduced this when it replaced the bare
+      // `fetch: app.fetch` — which Bun invoked with both arguments — with this
+      // wrapper for peer-address capture.
       return app.fetch(request, server)
     },
     // Hono's handler plus drain and explicit limits (local-deployment-websocket.ts).
