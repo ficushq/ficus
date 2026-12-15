@@ -1,5 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
-import { sendManagedCloudAlert, managedCloudProConfig, enrollManagedCloudPro } from './cloud-pro'
+import {
+  sendManagedCloudAlert,
+  sendManagedCloudDismiss,
+  managedCloudProConfig,
+  enrollManagedCloudPro,
+} from './cloud-pro'
 import { z } from 'zod'
 const oldManaged = process.env.FICUS_MANAGED
 const oldActivities = process.env.FICUS_LIVE_ACTIVITY_RELAY_ENABLED
@@ -193,4 +198,54 @@ test('managed admission keeps the legacy routing shape unless the receiver is ex
     expect(legacy.routing).toEqual({ eventType: 'message', messageId: routing.messageId })
     expect(updated.routing).toEqual(routing)
   }
+})
+
+function dismissFixture(admission: unknown | Error) {
+  const requests: { path: string; body: unknown }[] = []
+  const sends: unknown[][] = []
+  return {
+    requests,
+    sends,
+    deps: {
+      request: async <T>(request: { path: string; body: unknown; schema: z.ZodType<T> }): Promise<T> => {
+        requests.push({ path: request.path, body: request.body })
+        if (admission instanceof Error) throw admission
+        return request.schema.parse(admission)
+      },
+      send: async (...args: Parameters<typeof import('./apns').sendApnsDismiss>) => {
+        sends.push(args)
+        return { ok: true, status: 200 }
+      },
+    },
+  }
+}
+const dismissInput = {
+  bindingToken: `ficus_prd_${'b'.repeat(43)}`,
+  deviceToken: 'a'.repeat(64),
+  environment: 'sandbox' as const,
+  keys: ['inbox:one', 'ws:two'],
+}
+
+test('managed iOS dismiss is admitted by Cloud, then sent here as a background push', async () => {
+  const f = dismissFixture({ accepted: true })
+  expect(await sendManagedCloudDismiss({ ...dismissInput, platform: 'ios' }, f.deps)).toEqual({ ok: true })
+  expect(f.requests[0]!.path).toBe('/api/cloud-mobile-pro/notifications/admit')
+  expect(f.requests[0]!.body).toMatchObject({ version: 1, kind: 'dismiss', keys: dismissInput.keys })
+  expect(f.sends).toEqual([['a'.repeat(64), dismissInput.keys, 'sandbox']])
+})
+
+test('managed Android dismiss is sent by Cloud over FCM', async () => {
+  const f = dismissFixture({ accepted: true })
+  expect(await sendManagedCloudDismiss({ ...dismissInput, platform: 'android' }, f.deps)).toEqual({ ok: true })
+  expect(f.requests[0]!.path).toBe('/api/cloud-mobile-pro/notifications/send')
+  expect(f.sends).toEqual([])
+})
+
+test('a Cloud that rejects or predates the dismiss kind is a quiet no-op', async () => {
+  const denied = dismissFixture({ accepted: false })
+  expect(await sendManagedCloudDismiss(dismissInput, denied.deps)).toEqual({ ok: false, reason: 'unsupported' })
+  expect(denied.sends).toEqual([])
+  const old = dismissFixture(new Error('invalid_request'))
+  expect(await sendManagedCloudDismiss(dismissInput, old.deps)).toEqual({ ok: false, reason: 'unsupported' })
+  expect(old.sends).toEqual([])
 })
