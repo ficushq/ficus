@@ -1535,10 +1535,12 @@ touch \"\$STUB_R/fakedb/sticky-sessions\""
     expect_eq "reload count: fresh $mode provision reloads PID1 once" "$(pid1_reloads)" 1
     expect_eq "reload count: fresh $mode provision has no implicit reloads" "$(implicit_reloads)" 0
     # Concurrent provisions coalesce only if none asks PID1 anything before
-    # its reload ticket: PID1 answers nothing while another reload runs.
+    # its reload ticket: PID1 answers nothing while another reload runs. That
+    # includes the start of the box user manager that every call into it makes
+    # first: in user mode none happens before the reload.
     expect_eq "reload count: fresh $mode provision asks PID1 nothing before its reload" \
       "$(sed '/^systemctl daemon-reload$/q' "${R}/calls.log" | grep '^systemctl ' |
-        grep -v -e ' --root=' -e ' --machine=' -e '^systemctl --version$' -e '^systemctl daemon-reload$' || true)" ''
+        grep -v -e ' --root=' -e '^systemctl --version$' -e '^systemctl daemon-reload$' || true)" ''
     if [ "$mode" = system ]; then
       expect_eq 'reload count: fresh system provision never reloads a user manager' "$(user_reloads)" 0
       expect_eq 'reload count: system enablement links are written client-side' \
