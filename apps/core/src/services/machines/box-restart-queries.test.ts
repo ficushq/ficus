@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { randomUUID } from 'crypto'
+import { db, machineBoxes } from '../../db'
 import * as queries from './queries'
 
 const machines: string[] = []
@@ -18,20 +19,25 @@ async function fixture() {
     status: 'ready',
   })
   machines.push(machine.id)
-  return queries.upsertMachineBox({
-    sandboxId: `squad_${randomUUID()}`,
-    machineId: machine.id,
-    unixUser: 'box_test',
-    port: 50100,
-    status: 'ready',
-    authToken: 'preserve',
-    reconcilableSpecHash: 'spec',
-    lastListeningAt: new Date(),
-  })
+  const [box] = await db
+    .insert(machineBoxes)
+    .values({
+      sandboxId: `squad_${randomUUID()}`,
+      machineId: machine.id,
+      unixUser: 'box_test',
+      port: 50100,
+      status: 'ready',
+      authToken: 'preserve',
+      reconcilableSpecHash: 'spec',
+      lastListeningAt: new Date(),
+    })
+    .returning()
+  return box
 }
 
 test('one restart wins atomically; migration cannot claim a restarting box', async () => {
   const box = await fixture()
+  expect(box.lastListeningAt).toBeInstanceOf(Date)
   expect(await Promise.all([queries.beginBoxRestart(box), queries.beginBoxRestart(box)])).toEqual(
     expect.arrayContaining([true, false])
   )

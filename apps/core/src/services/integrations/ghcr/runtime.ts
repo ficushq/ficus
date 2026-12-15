@@ -2,7 +2,7 @@ import { ghcrImportBudget } from '@ficus/shared'
 import { join } from 'node:path'
 import { and, eq, sql } from 'drizzle-orm'
 import { db, withDedicatedDbTransaction } from '../../../db'
-import { machineBoxes, machines, sshTrustKeys, sshTrustTargets } from '../../../db/schema'
+import { machines, sshTrustKeys, sshTrustTargets } from '../../../db/schema'
 import { getHomeDir } from '../../../lib/utils/home'
 import { getMachineBox, tryLockSquadBoxPlacement, type Machine } from '../../machines/queries'
 import { defaultSshRunner, type SshRunner } from '../../machines/ssh'
@@ -54,8 +54,8 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
     resolveTarget: (squadId) =>
       resolveVmSquad(deps.runtime(), squadId, async (sandboxId) => {
         const box = await getMachineBox(sandboxId)
-        if (!box || !(await trustedReadyMachine(box.machineId, db))) return null
-        return box
+        // A removal commits a non-ready marker before touching the host.
+        return box?.status === 'ready' && (await trustedReadyMachine(box.machineId, db)) ? box : null
       }),
     readPat: deps.readPat,
     fetchRegistry: deps.fetchRegistry,
@@ -65,10 +65,10 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
         // Keep the box assigned here through the bounded SSH call without holding
         // a row lock that would block activity, listening stamps or turn pickup.
         signal.throwIfAborted()
-        if (!(await tryLockSquadBoxPlacement(tx, target.sandboxId, 'import')))
+        if (!(await tryLockSquadBoxPlacement(tx, target.sandboxId, 'exclusive')))
           throw new Error('Squad placement is busy')
-        const [box] = await tx.select().from(machineBoxes).where(eq(machineBoxes.sandboxId, target.sandboxId))
-        const current = vmTargetForBox(target.sandboxId, box ?? null)
+        const box = await getMachineBox(target.sandboxId, tx)
+        const current = vmTargetForBox(target.sandboxId, box)
         if (!current || current.machineId !== target.machineId || current.unixUser !== target.unixUser)
           throw new Error('Squad Docker target changed')
         const machine = await trustedReadyMachine(target.machineId, tx)

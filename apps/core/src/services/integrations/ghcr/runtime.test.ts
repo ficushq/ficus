@@ -12,8 +12,17 @@ import {
   sshTrustKeys,
   sshTrustTargets,
 } from '../../../db/schema'
+import { boxStatus, removeBox } from '../../machines/box-manager'
 import { boxUnixUser } from '../../machines/box-paths'
-import { bindMachineBox, deleteMachineBox, fenceBoxForMigration } from '../../machines/queries'
+import {
+  bindMachineBox,
+  clearBoxMigrating,
+  deleteMachineBox,
+  fenceBoxForMigration,
+  getMachineBox,
+  upsertMachineBox,
+} from '../../machines/queries'
+import { withVmSetupLease } from '../../sandbox/vm/setup-state'
 import { machineTrustSpec } from '../../ssh-trust'
 import { createRuntimeGhcrPull } from './runtime'
 
@@ -46,6 +55,18 @@ async function seedRuntime() {
         capabilities: { arch: 'x86_64' },
       })
       .returning()
+    const [oldMachine] = await tx
+      .insert(machines)
+      .values({
+        name: `ghcr-previous-host-${randomUUID()}`,
+        provider: 'ssh',
+        sshHost: 'previous-vm.example.invalid',
+        sshUser: 'test',
+        sshKeyId: 'unused',
+        sshPublicKey: 'unused',
+        status: 'ready',
+      })
+      .returning()
     const sandboxId = `squad_${squad.id}`
     const unixUser = boxUnixUser(sandboxId)
     await tx.insert(machineBoxes).values({ sandboxId, machineId: machine.id, unixUser, port: 24_021, status: 'ready' })
@@ -64,12 +85,12 @@ async function seedRuntime() {
       { ...keyMaterial, targetId: target.id, status: 'pending' },
       { ...keyMaterial, targetId: decoy.id, status: 'trusted' },
     ])
-    return { squad, agent, machine, sandboxId, unixUser, target, decoy }
+    return { squad, agent, machine, oldMachine, sandboxId, unixUser, target, decoy }
   })
 }
 
 test('only a ready squad VM with a matching trusted machine endpoint reaches the locked import', async () => {
-  const { squad, agent, machine, sandboxId, unixUser, target, decoy } = await seedRuntime()
+  const { squad, agent, machine, oldMachine, sandboxId, unixUser, target, decoy } = await seedRuntime()
   try {
     const config = JSON.stringify({ os: 'linux', architecture: 'amd64', rootfs: { type: 'layers', diff_ids: [] } })
     const configDigest = sha256(config)
@@ -96,8 +117,45 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       migrationFenced?: boolean
       bindBlocked?: boolean
       deleteBlocked?: boolean
+      staleStampBlocked: boolean
+      staleTokenBlocked: boolean
+      removalBlocked: boolean
     }[] = []
     let revokeOnConfigRead = false
+    const removalEffects: string[] = []
+    const statusesBeforeForwardRemoval: (string | undefined)[] = []
+    let loseRemovalResponse = false
+    const removalProbe: { run?: () => Promise<void> } = {}
+    const remove = () =>
+      removeBox(
+        sandboxId,
+        {},
+        {
+          runner: {
+            async run(_, command) {
+              if (!command.includes('--remove')) throw new Error('Unexpected fixture host operation')
+              removalEffects.push('host removal')
+              await removalProbe.run?.()
+              if (loseRemovalResponse) throw new Error('Synthetic SSH disconnect after removal')
+              return { exitCode: 0, stdout: '', stderr: '' }
+            },
+          },
+          tunnels: {
+            async removeForward() {
+              statusesBeforeForwardRemoval.push((await getMachineBox(sandboxId))?.status)
+              removalEffects.push('remove forward')
+            },
+            async addForward() {
+              throw new Error('Unexpected fixture forward')
+            },
+            async ensureMaster() {
+              throw new Error('Unexpected fixture tunnel')
+            },
+            endpointFor: () => null,
+            checkHealth: async () => false,
+          },
+        }
+      )
     const trustKey = (status: 'trusted' | 'pending' | 'rejected') =>
       db.update(sshTrustKeys).set({ status }).where(eq(sshTrustKeys.targetId, target.id))
     const pull = createRuntimeGhcrPull({
@@ -153,6 +211,29 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
               () => true
             )
           }
+          const beforeStamp = (await getMachineBox(sandboxId))!
+          const staleStampBlocked = await upsertMachineBox({
+            ...beforeStamp,
+            machineId: oldMachine.id,
+            unixUser: boxUnixUser(`${sandboxId}-previous`),
+            port: beforeStamp.port + 1,
+            status: 'stopped',
+          }).then(
+            () => false,
+            () => true
+          )
+          const staleTokenBlocked = await upsertMachineBox({
+            ...beforeStamp,
+            authToken: 'old-fixture-token',
+            status: 'stopped',
+          }).then(
+            () => false,
+            () => true
+          )
+          const removalBlocked = await remove().then(
+            () => false,
+            () => true
+          )
           const stdin = Buffer.from(await new Response(opts.stdinStream).arrayBuffer())
           imports.push({
             endpoint: `${destination.id}:${destination.sshHost}:${destination.sshPort}`,
@@ -164,6 +245,9 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
             migrationFenced,
             bindBlocked,
             deleteBlocked,
+            staleStampBlocked,
+            staleTokenBlocked,
+            removalBlocked,
           })
           return { exitCode: 0, stdout: '', stderr: '' }
         },
@@ -227,12 +311,47 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       migrationFenced: false,
       bindBlocked: true,
       deleteBlocked: true,
+      staleStampBlocked: true,
+      staleTokenBlocked: true,
+      removalBlocked: true,
     })
+    expect(removalEffects).toEqual([])
+    const current = (await getMachineBox(sandboxId))!
+    expect(current).toMatchObject({ machineId: machine.id, unixUser, port: 24_021, status: 'ready' })
     expect(await fenceBoxForMigration(sandboxId, async () => false)).toBe(true)
+    await clearBoxMigrating(sandboxId)
+
+    let statusDuringRemoval: number | undefined
+    const requestsBeforeRemoval = registryRequests.length
+    removalProbe.run = async () => {
+      statusDuringRemoval = (await request()).status
+    }
+    loseRemovalResponse = true
+    await expect(remove()).rejects.toThrow('Synthetic SSH disconnect after removal')
+    expect((await getMachineBox(sandboxId))?.status).toBe('removing')
+    expect(await boxStatus(sandboxId)).toBe('failed')
+    await expect(upsertMachineBox({ ...current, status: 'ready' })).rejects.toThrow()
+    await expect(bindMachineBox({ sandboxId, unixUser, machineId: machine.id })).rejects.toThrow()
+    expect(await fenceBoxForMigration(sandboxId, async () => false)).toBe(false)
+    expect((await request()).status).toBe(403)
+
+    loseRemovalResponse = false
+    // Production VM removal may already own the setup lease. The retry must
+    // reuse it, with no reentrant lease wait or second dedicated connection.
+    await withVmSetupLease(sandboxId, () => remove(), { ifAvailable: true })
+    expect(statusDuringRemoval).toBe(403)
+    expect(imports).toHaveLength(1)
+    expect(secretReads).toHaveLength(3)
+    expect(registryRequests).toHaveLength(requestsBeforeRemoval)
+    expect(removalEffects).toEqual(['remove forward', 'host removal', 'remove forward', 'host removal'])
+    expect(statusesBeforeForwardRemoval).toEqual(['removing', 'removing'])
+    expect(await getMachineBox(sandboxId)).toBeNull()
+    await expect(upsertMachineBox({ ...current, status: 'ready' })).rejects.toThrow()
+    expect(await getMachineBox(sandboxId)).toBeNull()
   } finally {
     await db.transaction(async (tx) => {
       await tx.delete(sshTrustTargets).where(inArray(sshTrustTargets.id, [target.id, decoy.id]))
-      await tx.delete(machines).where(eq(machines.id, machine.id))
+      await tx.delete(machines).where(inArray(machines.id, [machine.id, oldMachine.id]))
       await tx.delete(agents).where(eq(agents.id, agent.id))
       await tx.delete(squads).where(eq(squads.id, squad.id))
     })

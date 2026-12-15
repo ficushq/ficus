@@ -685,6 +685,19 @@ describe('reconcileOrphanedBoxes', () => {
     expect(h.removes).toEqual([{ sandboxId: 'squad_s1', archivePrivate: false }])
   })
 
+  it('retries pending squad removal without replacing its durable marker', async () => {
+    const machine = makeMachine({ id: 'm1', status: 'terminated' })
+    const box = makeBox({ sandboxId: 'squad_s1', machineId: 'm1', status: 'removing' })
+    const h = reconcileHarness({
+      boxes: [box],
+      machines: { m1: machine },
+      squads: { s1: { archivedAt: new Date() } },
+    })
+    await reconcileOrphanedBoxes(h.deps)
+    expect(h.upserts).toEqual([])
+    expect(h.removes).toEqual([{ sandboxId: 'squad_s1', archivePrivate: false }])
+  })
+
   it('LEAVES a box on a dead machine whose owner is still active (box-manager re-places on next ensure)', async () => {
     const machine = makeMachine({ id: 'm1', status: 'unreachable' })
     const box = makeBox({ sandboxId: 'agent_a1', machineId: 'm1' })

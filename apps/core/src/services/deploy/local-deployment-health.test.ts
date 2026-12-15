@@ -3,7 +3,7 @@ import { eq, like, sql } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
 import type { LocalDeployment, LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
-import { db, squads, localDeployments, withDedicatedDbTransaction } from '../../db'
+import { db, squads, localDeployments, machineBoxes, withDedicatedDbTransaction } from '../../db'
 import { Squad } from '../../entities/Squad'
 import {
   archiveLocalDeploymentRecord,
@@ -24,13 +24,7 @@ import {
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
 import { LocalDeploymentLaunchFailedError } from './local-deployment-process-supervisor'
 import { TmuxServerUnreachableError } from '../sandbox/tmux'
-import {
-  clearBoxMigrating,
-  deleteMachine,
-  fenceBoxForMigration,
-  insertMachine,
-  upsertMachineBox,
-} from '../machines/queries'
+import { clearBoxMigrating, deleteMachine, fenceBoxForMigration, insertMachine } from '../machines/queries'
 
 class FakeSupervisor {
   sessions = new Map<string, boolean>()
@@ -1084,7 +1078,7 @@ describe('restartManagedLocalDeployment — migration fence guard (DB)', () => {
       sshPublicKey: 'ssh-ed25519 AAAA test',
     })
     createdMachineIds.push(machine.id)
-    await upsertMachineBox({
+    await db.insert(machineBoxes).values({
       sandboxId: squad.sandboxId,
       machineId: machine.id,
       unixUser: 'box_deadbeef0000',

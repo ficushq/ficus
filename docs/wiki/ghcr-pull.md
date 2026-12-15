@@ -11,7 +11,8 @@ This integration is independent of GitHub's `gh` and Git authentication.
 The integration is off until an operator configures an explicit assignment. It
 supports a ready, trusted, VM-backed squad box only. It neither starts a box
 nor falls back to the consultant's private box, to another runtime, or to a
-shared host daemon.
+shared host daemon. A squad box whose removal is still unconfirmed cannot
+receive a managed pull.
 
 After separate approval, the package owner must grant the dedicated account
 read access to the package. The operator must arrange a **dedicated, expiring
