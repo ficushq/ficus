@@ -1,7 +1,7 @@
 // Settings → Integrations → GitHub, Notion, Cloudflare (a deployment provider) and local BigBrain,
 // each with made-up connections in every row state: healthy and used by squads, needing a fix, and
 // disabled. Every query is seeded here, so the checker (check-integration-rows-layout.ts) fails on
-// any API request. `?provider=` picks the card; `?appearance=dark` the dark theme.
+// any API request except the intercepted synthetic GHCR edit. `?provider=` picks the card; `?appearance=dark` the dark theme.
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router'
@@ -120,6 +120,17 @@ const cards: Record<string, () => IntegrationCatalogItem> = {
       ],
     })
     cache.setQueryData(integrationQueryKeys.githubCommitSigning(bot.id), { state: 'off' })
+    cache.setQueryData(integrationQueryKeys.githubGhcr(bot.id), {
+      connectionId: bot.id,
+      connectionAvailable: true,
+      isGlobalDefault: true,
+      assignments: bot.usage.squads?.map(({ id, name }) => ({ squadId: id, name, isDefault: true })) ?? [],
+      revision: null,
+      enabled: false,
+      username: null,
+      images: [],
+      credential: { present: false, expired: false, expiresAt: null },
+    })
     return entry('github', 'GitHub', 'Connect GitHub accounts so agents can open pull requests.', 'oauth2')
   },
   notion: () => {

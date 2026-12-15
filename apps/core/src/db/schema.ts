@@ -4669,6 +4669,37 @@ export const integrationConnections = pgTable(
   ]
 )
 
+// Separate from GitHub App credentials and never projected to a sandbox or generic secrets.
+export const githubGhcrCapabilities = pgTable(
+  'github_ghcr_capabilities',
+  {
+    connectionId: uuid('connection_id')
+      .primaryKey()
+      .references(() => integrationConnections.id, { onDelete: 'cascade' }),
+    revision: uuid('revision').notNull().defaultRandom(),
+    enabled: boolean('enabled').notNull().default(false),
+    username: varchar('username', { length: 39 }),
+    images: text('images')
+      .array()
+      .notNull()
+      .default(sql`ARRAY[]::text[]`),
+    patCiphertext: text('pat_ciphertext'),
+    patIv: text('pat_iv'),
+    patExpiresAt: timestamp('pat_expires_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'github_ghcr_credential_complete',
+      sql`(${table.patCiphertext} is null) = (${table.patIv} is null) AND
+          (${table.patCiphertext} is null) = (${table.patExpiresAt} is null)`
+    ),
+    check(
+      'github_ghcr_enabled_configured',
+      sql`not ${table.enabled} or (${table.username} is not null and cardinality(${table.images}) > 0 and ${table.patExpiresAt} is not null)`
+    ),
+  ]
+)
+
 /**
  * One row per Linear agent session opened for the Ficus app (the Linear session ID is the key). Written
  * by the acknowledger before any rule runs, so every session is acknowledged exactly once, and bound to

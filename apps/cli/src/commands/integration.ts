@@ -6,11 +6,13 @@ import {
 } from './integration-exec'
 import type {
   GitHubCommitSigningSummary,
+  GitHubGhcrSettings,
+  GitHubGhcrUpdate,
   IntegrationAuthorizationStart,
   IntegrationDeviceAuthorizationStatus,
 } from '@ficus/shared'
 import { Command, Option } from 'commander'
-import { apiDelete, apiGet, apiPost, apiPut } from '../client'
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../client'
 import { isJsonMode, output, outputError } from '../output'
 import { registerBigbrainVaultCommands, type BigbrainVaultCommandDependencies } from './integration-bigbrain'
 
@@ -27,6 +29,52 @@ export function registerIntegrationCommands(
 ): void {
   const integration = program.command('integration').description('Manage external integrations')
   registerBigbrainVaultCommands(integration, dependencies.bigbrain)
+  const ghcr = integration.command('ghcr').description('Manage pull-only GHCR on an existing GitHub connection')
+  const ghcrPath = (connection: string) => `/api/integrations/connections/${encodeURIComponent(connection)}/ghcr`
+  ghcr
+    .command('status <connection>')
+    .description('Show GHCR settings, assignments and token status (never the token)')
+    .action(run(async (connection) => output(await apiGet<GitHubGhcrSettings>(ghcrPath(connection)))))
+  ghcr
+    .command('configure <connection>')
+    .description('Update GHCR settings for that account and its assigned squads')
+    .addOption(new Option('--enable', 'Allow approved GHCR pulls').conflicts(['disable', 'clearPat']))
+    .option('--disable', 'Stop new managed pulls without deleting settings')
+    .option('--username <login>', 'Dedicated registry reader login')
+    .addOption(
+      new Option('--image <reference...>', 'Replace the allowlist with exact digests').conflicts('clearImages')
+    )
+    .option('--clear-images', 'Empty the allowlist')
+    .addOption(new Option('--pat-stdin', 'Set or replace the classic PAT from piped stdin').conflicts('clearPat'))
+    .option('--expires-at <utc>', 'PAT expiry in UTC, such as YYYY-MM-DDTHH:MM:SSZ (required with --pat-stdin)')
+    .option('--clear-pat', 'Remove the stored token and disable pulls')
+    .configureOutput({ outputError: (text, write) => write(text.replace(/ghp_[A-Za-z0-9]+/g, '[redacted]')) })
+    .action(
+      run(async (connection, options) => {
+        if (Boolean(options.patStdin) !== Boolean(options.expiresAt))
+          throw new Error('--pat-stdin and --expires-at must be used together')
+        const body: GitHubGhcrUpdate = {
+          ...(options.enable || options.disable ? { enabled: !!options.enable } : {}),
+          ...(options.username !== undefined ? { username: options.username } : {}),
+          ...(options.image ? { images: options.image } : options.clearImages ? { images: [] } : {}),
+          ...(options.clearPat ? { credential: null } : {}),
+        }
+        if (options.patStdin) {
+          if (process.stdin.isTTY)
+            throw new Error('Pipe the PAT from a trusted credential source; do not type it into the terminal')
+          body.credential = { pat: await dependencies.readCredential(), expiresAt: options.expiresAt }
+        }
+        if (!Object.keys(body).length) throw new Error('Specify at least one GHCR setting to change')
+        const result = await apiPatch<GitHubGhcrSettings>(ghcrPath(connection), body).catch((error: unknown) => {
+          // The Core route never reflects the PAT. Guard output even if an intermediary does.
+          const pat = body.credential?.pat
+          if (pat && error instanceof Error) throw new Error(error.message.replaceAll(pat, '[redacted]'))
+          throw error
+        })
+        output(result)
+      })
+    )
+
   integration
     .command('connect <provider>')
     .description('Connect a provider account through its browser or device sign-in')

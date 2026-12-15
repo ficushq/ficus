@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
+import { fireEvent, getByLabelText, getByRole, waitFor } from '@testing-library/dom'
 import { acquireDomHarness } from '../../test/domHarness'
 import { apiUnavailable } from '../../test/apiMock'
 import { integrationQueryKeys, onboardingQueryKeys } from '../../queryKeys'
@@ -12,6 +12,7 @@ import { FICUS_GITHUB_APP_CLIENT_ID } from '@ficus/shared/github-app'
 const api = {
   '/api/integrations/connections/:id/github-repository-access': apiUnavailable,
   '/api/integrations/connections/:id/github-commit-signing': apiUnavailable,
+  '/api/integrations/connections/:id/ghcr': apiUnavailable,
   '/api/squads': apiUnavailable,
   '/api/auth/permissions': apiUnavailable,
 }
@@ -562,4 +563,159 @@ test("Ficus's default app explains that login needs no setup", async () => {
   )
   expect(container.textContent).toContain('no public URL is needed')
   expect(container.textContent).toContain('http://localhost/settings/integrations/oauth/callback/github')
+})
+
+test('GHCR is discoverable on the existing GitHub account outside onboarding', async () => {
+  client.setQueryData(integrationQueryKeys.pool('github'), [
+    {
+      id: 'ghcr-fixture',
+      displayName: 'Example GitHub account',
+      enabled: false,
+      authState: 'authenticated',
+      healthState: 'healthy',
+      configuration: { login: 'example' },
+      usage: { squadCount: 0, squads: [] },
+    },
+  ])
+  const { root, container } = harness.createRoot()
+  const render = async (onboarding: boolean) =>
+    harness.act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <GitHubIntegrationSettings canRead canWrite={false} onboarding={onboarding} />
+        </QueryClientProvider>
+      )
+    )
+  await render(true)
+  expect(container.textContent).not.toContain('GHCR image pulls')
+  await render(false)
+  const row = getByRole(container, 'listitem', { name: 'Example GitHub account' })
+  expect(row.textContent).toContain('GHCR image pulls')
+  expect(row.querySelector('input[type="password"]')).toBeNull()
+})
+
+test('GHCR settings show scope, validate digests, send the password only in the write, and can clear it', async () => {
+  const connectionId = 'ghcr-fixture'
+  const path = `/api/integrations/connections/${connectionId}/ghcr`
+  const exact = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
+  const token = `ghp_${'SYNTHETIC'.repeat(4)}`
+  client.setQueryData(integrationQueryKeys.pool('github'), [
+    {
+      id: connectionId,
+      displayName: 'Example GitHub account',
+      enabled: true,
+      authState: 'authenticated',
+      healthState: 'healthy',
+      configuration: { login: 'example' },
+      usage: { squadCount: 0, squads: [] },
+    },
+  ])
+  let state = {
+    connectionId,
+    connectionAvailable: true,
+    isGlobalDefault: true,
+    assignments: [{ squadId: 'squad-example', name: 'Example squad', isDefault: true }],
+    revision: null as string | null,
+    enabled: false,
+    username: null as string | null,
+    images: [] as string[],
+    credential: { present: false, expiresAt: null as string | null, expired: false },
+  }
+  const writes: Array<{
+    enabled?: boolean
+    images?: string[]
+    username?: string
+    credential?: { pat: string; expiresAt: string } | null
+  }> = []
+  let unavailable = true
+  let failSave = true
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input).endsWith(path)) return oldFetch(input, init)
+    if (init?.method !== 'PATCH') return unavailable ? Response.json({}, { status: 404 }) : Response.json(state)
+    expect(new Headers(init.headers).get('x-ficus-csrf')).toBe('1')
+    const body = JSON.parse(String(init.body)) as (typeof writes)[number]
+    writes.push(body)
+    if (failSave) return Response.json({ error: token }, { status: 503 })
+    state = body.credential
+      ? {
+          ...state,
+          revision: 'configured',
+          enabled: true,
+          username: body.username!,
+          images: body.images!,
+          credential: { present: true, expiresAt: body.credential.expiresAt, expired: false },
+        }
+      : {
+          ...state,
+          revision: 'cleared',
+          enabled: false,
+          credential: { present: false, expiresAt: null, expired: false },
+        }
+    return Response.json(state)
+  }) as typeof fetch
+  const { root, container } = harness.createRoot()
+  await harness.act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <GitHubIntegrationSettings canRead canWrite />
+      </QueryClientProvider>
+    )
+  )
+  const summary = [...container.querySelectorAll('summary')].find((item) => item.textContent === 'GHCR image pulls')!
+  const panel = summary.parentElement!
+  await harness.act(async () => {
+    ;(panel as HTMLDetailsElement).open = true
+    fireEvent(panel, new Event('toggle'))
+  })
+  const ghcrQuery = integrationQueryKeys.githubGhcr(connectionId)
+  const settled = (status: 'error' | 'success') =>
+    harness.act(async () => {
+      await waitFor(() => expect(client.getQueryState(ghcrQuery)?.status).toBe(status))
+      // Flush TanStack's scheduled observer notification while React is in act.
+      await Bun.sleep(0)
+    })
+  await settled('error')
+  expect(panel.textContent).toContain('GHCR settings are unavailable')
+  unavailable = false
+  await harness.act(async () => fireEvent.click(getByRole(panel, 'button', { name: 'Retry' })))
+  await settled('success')
+  expect(panel.textContent).toContain('Example squad (default account)')
+  expect(panel.textContent).toContain('including future squads')
+  const field = (name: string) => getByLabelText(panel, name) as HTMLInputElement
+  const fill = (name: string, value: string) =>
+    harness.act(async () => fireEvent.change(field(name), { target: { value } }))
+  const save = () =>
+    harness.act(async () => fireEvent.click(getByRole(panel, 'button', { name: 'Save GHCR settings' })))
+  await harness.act(async () => fireEvent.click(field('Enable managed GHCR pulls')))
+  await fill('Registry reader login', 'example-reader')
+  await fill('Approved image digests', 'ghcr.io/example-org/example-image:latest')
+  await save()
+  expect(panel.textContent).toContain('Tags are not accepted')
+  expect(writes).toEqual([])
+  await fill('Approved image digests', exact)
+  await fill('Classic PAT', token)
+  await fill('New token expiry (local time)', '2099-01-01T00:00')
+  await save()
+  await waitFor(() => expect(panel.textContent).toContain('Could not save GHCR settings'))
+  expect(panel.textContent).not.toContain(token)
+  expect(field('Classic PAT').value).toBe('')
+  expect(JSON.stringify(client.getQueryData(integrationQueryKeys.githubGhcr(connectionId)))).not.toContain(token)
+  failSave = false
+  await fill('Classic PAT', token)
+  await fill('New token expiry (local time)', '2099-01-01T00:00')
+  await save()
+  await waitFor(() => expect(panel.textContent).toContain('GHCR settings saved.'))
+  expect(writes.at(-1)).toMatchObject({
+    enabled: true,
+    username: 'example-reader',
+    images: [exact],
+    credential: { pat: token },
+  })
+  expect(field('Replacement classic PAT').value).toBe('')
+  await harness.act(async () => fireEvent.click(getByRole(panel, 'button', { name: 'Clear registry token' })))
+  await harness.act(async () =>
+    fireEvent.click(getByRole(panel, 'button', { name: 'Clear token and turn off pulls?' }))
+  )
+  await waitFor(() => expect(panel.textContent).toContain('Registry token cleared.'))
+  expect(writes.at(-1)).toMatchObject({ credential: null })
 })

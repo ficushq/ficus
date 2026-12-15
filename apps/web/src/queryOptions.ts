@@ -1250,6 +1250,7 @@ import {
   getIntegrationOAuthApp,
   getGitHubWebhookSettings,
   getGitHubCommitSigning,
+  getGitHubGhcrSettings,
   getGitHubRepositoryAccess,
   getLinearWebhookSettings,
   getChannelIntegrationSettings,
@@ -1303,6 +1304,12 @@ export const integrationQueries = {
       queryKey: integrationQueryKeys.githubCommitSigning(connectionId),
       queryFn: () => getGitHubCommitSigning(connectionId),
       staleTime: 60_000,
+      retry: false,
+    }),
+  githubGhcr: (connectionId: string) =>
+    queryOptions({
+      queryKey: integrationQueryKeys.githubGhcr(connectionId),
+      queryFn: () => getGitHubGhcrSettings(connectionId),
       retry: false,
     }),
   outputs: () => queryOptions({ queryKey: integrationQueryKeys.outputs(), queryFn: listIntegrationOutputs }),
