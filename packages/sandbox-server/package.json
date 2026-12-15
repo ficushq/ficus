@@ -17,8 +17,8 @@
   },
   "dependencies": {
     "@ficus/shared": "workspace:*",
-    "bun-pty": "^0.6.2",
-    "chokidar": "6.0.0",
+    "bun-pty": "^0.6.3",
+    "chokidar": "6.0.1",
     "micromatch": "^4.0.8"
   },
   "devDependencies": {

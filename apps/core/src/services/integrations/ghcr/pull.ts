@@ -5,13 +5,12 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { createLogger } from '../../../lib/infra/logger'
 import type { AgentIdentity, Identity } from '../../rbac'
-import { ghcrAssignmentsSchema, parseGhcrReference } from './reference'
+import { classicPatSchema, parseGhcrReference } from './reference'
 import { stageGhcrArchive, type RegistryFetch, type VerifiedImage } from './registry'
 import type { VmSquadTarget } from './vm-daemon'
 
 const request = z.strictObject({ image: z.string().max(320) })
 const log = createLogger('ghcr-pull')
-const classicPat = /^ghp_[A-Za-z0-9]{20,128}$/
 
 export function isGhcrAgent(identity: Identity | undefined | null): identity is AgentIdentity & { squadId: string } {
   return (
@@ -24,11 +23,17 @@ export function isGhcrAgent(identity: Identity | undefined | null): identity is 
 
 export interface GhcrPullDependencies {
   hasUsePermission(identity: AgentIdentity, squadId: string): Promise<boolean>
-  readAssignments(): Promise<unknown>
+  resolveGrant(squadId: string, ref: string): Promise<{ username: string; revision: string } | null>
   resolveTarget(squadId: string): Promise<VmSquadTarget | null>
-  readPat(squadId: string): Promise<string | undefined>
+  readPat(squadId: string, ref: string, revision: string): Promise<string | undefined>
   fetchRegistry: RegistryFetch
-  load(target: VmSquadTarget, image: VerifiedImage, signal: AbortSignal): Promise<void>
+  /** Check the grant again immediately before import, after acquiring the placement fence. */
+  load(
+    target: VmSquadTarget,
+    image: VerifiedImage,
+    signal: AbortSignal,
+    stillAuthorized: () => Promise<boolean>
+  ): Promise<boolean>
   tempRoot?: string
 }
 
@@ -54,27 +59,26 @@ export function createGhcrPull(deps: GhcrPullDependencies) {
     const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(GHCR_SERVER_TIMEOUT_S * 1000)])
     const { ref } = image
 
-    async function authorize() {
+    async function resolveGrant() {
       if (signal.aborted || !(await deps.hasUsePermission(caller, squadId))) return null
-      const configured = ghcrAssignmentsSchema.safeParse(await deps.readAssignments())
-      const assignment = configured.success ? configured.data[squadId] : undefined
-      if (!assignment?.images.includes(ref)) return null
-      const target = await deps.resolveTarget(squadId)
-      return target ? { username: assignment.username, target } : null
+      return deps.resolveGrant(squadId, ref)
     }
 
     let dir: string | undefined
     let ownsSlot = false
     let failure: (typeof errors)[keyof typeof errors] = errors.unavailable
     try {
-      const allowed = await authorize()
-      if (!allowed) return errors.denied
+      const allowed = await resolveGrant()
+      const target = allowed && (await deps.resolveTarget(squadId))
+      if (!allowed || !target) return errors.denied
       if (pulling) return errors.busy
       pulling = ownsSlot = true
       signal.throwIfAborted()
-      const pat = await deps.readPat(squadId)
-      if (!pat || !classicPat.test(pat)) return errors.unavailable
       dir = await mkdtemp(join(deps.tempRoot ?? tmpdir(), 'ficus-ghcr-'))
+      if (!(await deps.hasUsePermission(caller, squadId))) return errors.denied
+      const pat = await deps.readPat(squadId, ref, allowed.revision)
+      if (!classicPatSchema.safeParse(pat).success || !pat) return errors.denied
+      signal.throwIfAborted()
       failure = errors.download
       const verified = await stageGhcrArchive({
         image,
@@ -85,18 +89,23 @@ export function createGhcrPull(deps: GhcrPullDependencies) {
         signal: AbortSignal.any([signal, AbortSignal.timeout(GHCR_DOWNLOAD_TIMEOUT_MS)]),
       })
       failure = errors.unavailable
-      const current = await authorize()
+      const current = await deps.resolveTarget(squadId)
       if (
         !current ||
-        current.username !== allowed.username ||
-        current.target.machineId !== allowed.target.machineId ||
-        current.target.sandboxId !== allowed.target.sandboxId ||
-        current.target.unixUser !== allowed.target.unixUser
+        current.machineId !== target.machineId ||
+        current.sandboxId !== target.sandboxId ||
+        current.unixUser !== target.unixUser
       )
         return errors.denied
       failure = errors.load
       signal.throwIfAborted()
-      await deps.load(current.target, verified, signal)
+      const loaded = await deps.load(
+        current,
+        verified,
+        signal,
+        async () => (await resolveGrant())?.revision === allowed.revision
+      )
+      if (!loaded) return errors.denied
       return { status: 200 as const, localImage: verified.localImage, configDigest: verified.configDigest }
     } catch {
       // Never log or return external errors, URLs, headers, command output, or causes.

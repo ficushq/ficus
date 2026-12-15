@@ -40,6 +40,44 @@ describe('authzSentinel', () => {
     expect(await response.json()).toEqual({ ok: true })
   })
 
+  test('classifies mounted API routes after earlier public mounts', async () => {
+    const app = new Hono()
+    const publicRoutes = new Hono().get('/status', (c) => c.json({ public: true }))
+    const protectedRoutes = new Hono()
+      .get('/:id', (c) => {
+        c.set('authzChecked', true)
+        return c.json({ id: c.req.param('id') })
+      })
+      .get('/:id/summary', (c) => c.json({ ok: true }))
+
+    app.route('/api/public', publicRoutes)
+    app.use('/api/*', async (c, next) => {
+      if (!c.req.header('x-test-identity')) return c.json({ error: 'Unauthorized' }, 401)
+      await next()
+    })
+    app.use('/api/*', authzSentinel)
+    app.route('/api/items', protectedRoutes)
+    app.get('*', (c) => c.notFound())
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
+
+    const signedIn = { headers: { 'x-test-identity': 'fixture' } }
+    const publicStatus = await app.request('/api/public/status')
+    expect(publicStatus.status).toBe(200)
+    expect(await publicStatus.json()).toEqual({ public: true })
+    expect((await app.request('/api/items/example')).status).toBe(401)
+    const item = await app.request('/api/items/example', signedIn)
+    expect(item.status).toBe(200)
+    expect(await item.json()).toEqual({ id: 'example' })
+    const summary = await app.request('/api/items/example/summary', signedIn)
+    expect(summary.status).toBe(500)
+    expect(await summary.json()).toEqual({ error: 'Authorization check missing' })
+    // The log names the unguarded handler's route, not the sentinel's own `/api/*` mount.
+    const logged = JSON.stringify(errorSpy.mock.calls)
+    expect(logged).toContain('/api/items/:id/summary')
+    expect(logged).not.toContain('"routePath":"/api/*"')
+    expect((await app.request('/api/missing', signedIn)).status).toBe(404)
+  })
+
   test('fails closed when a matched api route runs without an authz marker', async () => {
     const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
     const app = appWithSentinel()

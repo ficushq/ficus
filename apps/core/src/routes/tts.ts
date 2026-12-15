@@ -1,3 +1,4 @@
+import { isJsonObject } from '../middleware/json-body-errors'
 import {
   GOOGLE_CLOUD_CREDENTIAL,
   parseGoogleServiceAccount,
@@ -104,7 +105,7 @@ export async function reformatForSpeech(text: string, attribution: InferenceAttr
 
 export const ttsRouter = new Hono().post('/', requirePermission('ai:tts'), async (c) => {
   const body = await c.req.json()
-  const { messageId } = body
+  const messageId = isJsonObject(body) ? body.messageId : undefined
 
   if (typeof messageId !== 'string' || messageId.trim().length === 0) {
     return c.json({ error: 'Missing or empty messageId' }, 400)

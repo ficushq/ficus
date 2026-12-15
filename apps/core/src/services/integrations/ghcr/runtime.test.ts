@@ -6,8 +6,10 @@ import { db } from '../../../db'
 import {
   agentExtraScopes,
   agents,
+  integrationAuditEvents,
   machineBoxes,
   machines,
+  settings,
   squads,
   sshTrustKeys,
   sshTrustTargets,
@@ -24,6 +26,9 @@ import {
 } from '../../machines/queries'
 import { withVmSetupLease } from '../../sandbox/vm/setup-state'
 import { machineTrustSpec } from '../../ssh-trust'
+import { createTestGitHubConnection } from '../../../test-utils/github-connection'
+import { INTEGRATION_ENABLED_PREFIX } from '../provider-state'
+import { readGhcrPat, resolveGhcrGrant, updateGitHubGhcrSettings } from './accounts'
 import { createRuntimeGhcrPull } from './runtime'
 
 const manifestType = 'application/vnd.oci.image.manifest.v1+json'
@@ -91,6 +96,13 @@ async function seedRuntime() {
 
 test('only a ready squad VM with a matching trusted machine endpoint reaches the locked import', async () => {
   const { squad, agent, machine, oldMachine, sandboxId, unixUser, target, decoy } = await seedRuntime()
+  const providerKey = INTEGRATION_ENABLED_PREFIX + 'github'
+  const [previousEnabled] = await db.select().from(settings).where(eq(settings.key, providerKey))
+  await db
+    .insert(settings)
+    .values({ key: providerKey, value: 'true' })
+    .onConflictDoUpdate({ target: settings.key, set: { value: 'true' } })
+  const account = await createTestGitHubConnection({ squadId: squad.id, login: 'example-github-bot' })
   try {
     const config = JSON.stringify({ os: 'linux', architecture: 'amd64', rootfs: { type: 'layers', diff_ids: [] } })
     const configDigest = sha256(config)
@@ -104,6 +116,8 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     const repository = 'example-org/example-image'
     const image = `ghcr.io/${repository}@${digest}`
     const localImage = `ghcr.io/${repository}:ficus-sha256-${digest.slice(7)}`
+    const credential = { pat: `ghp_${'SYNTHETIC'.repeat(4)}`, expiresAt: '2099-01-01T00:00:00Z' }
+    let duringDownload: (() => Promise<unknown>) | undefined
     const identity = { type: 'agent' as const, agentId: agent.id, squadId: squad.id }
     const secretReads: string[] = []
     const registryRequests: string[] = []
@@ -160,10 +174,10 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       db.update(sshTrustKeys).set({ status }).where(eq(sshTrustKeys.targetId, target.id))
     const pull = createRuntimeGhcrPull({
       runtime: () => 'vm',
-      readAssignments: async () => ({ [squad.id]: { username: 'example-reader', images: [image] } }),
-      readPat: async (squadId) => {
-        secretReads.push(squadId)
-        return `ghp_${'SYNTHETIC'.repeat(4)}`
+      resolveGrant: resolveGhcrGrant,
+      readPat: async (...args) => {
+        secretReads.push(args[0])
+        return readGhcrPat(...args)
       },
       fetchRegistry: async (url) => {
         const path = new URL(url).pathname
@@ -172,6 +186,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
         if (path === `/v2/${repository}/manifests/${digest}`)
           return new Response(manifest, { headers: { 'Content-Type': manifestType } })
         if (path === `/v2/${repository}/blobs/${configDigest}`) {
+          await duringDownload?.()
           if (revokeOnConfigRead) await trustKey('rejected')
           return new Response(config)
         }
@@ -261,6 +276,13 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       expect(imports).toEqual([])
     }
 
+    await deniedBeforeSecret() // The GitHub assignment alone is not an opt-in.
+    await updateGitHubGhcrSettings(
+      account.id,
+      { enabled: true, username: 'example-reader', images: [image], credential },
+      'fixture'
+    )
+
     // A trusted key for a different machine scope does not make this key trusted.
     await deniedBeforeSecret()
     await trustKey('trusted')
@@ -297,8 +319,17 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
       .update(machines)
       .set({ capabilities: { arch: 'x86_64' } })
       .where(eq(machines.id, machine.id))
+    duringDownload = () =>
+      updateGitHubGhcrSettings(
+        account.id,
+        { credential: { ...credential, pat: `ghp_${'ROTATED'.repeat(5)}` } },
+        'fixture'
+      )
+    expect(await request()).toMatchObject({ status: 403 })
+    expect(imports).toEqual([])
+    duringDownload = undefined
     expect(await request()).toEqual({ status: 200, localImage, configDigest })
-    expect(secretReads).toEqual([squad.id, squad.id, squad.id])
+    expect(secretReads).toEqual([squad.id, squad.id, squad.id, squad.id])
     expect(imports).toHaveLength(1)
     const { dockerSeconds, sshTimeoutMs } = ghcrImportBudget(imports[0]!.archiveBytes)
     expect(imports[0]!.command).toContain(`/usr/bin/timeout -k 5 ${dockerSeconds} `)
@@ -341,7 +372,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     await withVmSetupLease(sandboxId, () => remove(), { ifAvailable: true })
     expect(statusDuringRemoval).toBe(403)
     expect(imports).toHaveLength(1)
-    expect(secretReads).toHaveLength(3)
+    expect(secretReads).toHaveLength(4)
     expect(registryRequests).toHaveLength(requestsBeforeRemoval)
     expect(removalEffects).toEqual(['remove forward', 'host removal', 'remove forward', 'host removal'])
     expect(statusesBeforeForwardRemoval).toEqual(['removing', 'removing'])
@@ -349,6 +380,10 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     await expect(upsertMachineBox({ ...current, status: 'ready' })).rejects.toThrow()
     expect(await getMachineBox(sandboxId)).toBeNull()
   } finally {
+    await db.delete(integrationAuditEvents).where(eq(integrationAuditEvents.connectionId, account.id))
+    await account.dispose()
+    await db.delete(settings).where(eq(settings.key, providerKey))
+    if (previousEnabled) await db.insert(settings).values(previousEnabled)
     await db.transaction(async (tx) => {
       await tx.delete(sshTrustTargets).where(inArray(sshTrustTargets.id, [target.id, decoy.id]))
       await tx.delete(machines).where(inArray(machines.id, [machine.id, oldMachine.id]))

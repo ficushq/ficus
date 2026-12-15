@@ -1088,18 +1088,14 @@ export const agentsRouter = new Hono()
     }),
     async (c) => {
       const body = await c.req.json()
-      if (
-        !body ||
-        typeof body !== 'object' ||
-        Array.isArray(body) ||
-        !['cancel', 'steer', 'follow-up'].includes(body.operation)
-      )
+      const operation = body && typeof body === 'object' && 'operation' in body ? body.operation : undefined
+      if (operation !== 'cancel' && operation !== 'steer' && operation !== 'follow-up')
         return c.json({ error: 'Invalid queue operation' }, 400)
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c.req.param('messageId')))
         return c.json({ error: 'Invalid message ID' }, 400)
       const agent = await Agent.find(c.req.param('id'))
       if (!agent) return c.json({ error: 'Agent not found' }, 404)
-      const result = await updatePendingMessage(agent.id, c.req.param('messageId'), body.operation)
+      const result = await updatePendingMessage(agent.id, c.req.param('messageId'), operation)
       if (result === 'updated') return c.json({ success: true })
       if (result === 'not_pending')
         return c.json({ error: 'This message is no longer waiting in the queue.', code: result }, 409)
@@ -1491,7 +1487,8 @@ export const agentsRouter = new Hono()
         const manager = getSandboxManager()
         const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-stop')
         await manager.removeSandbox(sandboxId)
-        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-stop', stops)
+        // Removed: anything its apps left running ended with it.
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-stop', stops, { runtimeRemoved: true })
         await failActiveSessionForStoppedSandbox(agent, sandboxId)
         return c.json({ ok: true })
       } catch (err) {
@@ -1559,7 +1556,8 @@ export const agentsRouter = new Hono()
       try {
         const manager = getSandboxManager()
         const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-restart')
-        if (isK8sRuntime()) {
+        const k8s = isK8sRuntime()
+        if (k8s) {
           ;(manager as K8sSandboxManager).requestRecreateOnNextEnsure(sandboxId)
         } else {
           await manager.removeSandbox(sandboxId)
@@ -1567,7 +1565,9 @@ export const agentsRouter = new Hono()
         // Before the ensure, never after it: on Kubernetes the old pod lives
         // until the ensure recreates it, and marking after the ensure would
         // stamp an app the fresh box had just relaunched as crashed.
-        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
+        // On Kubernetes the pod is only replaced by the ensure below; a run
+        // left unverified is then proven gone by its changed runtime identity.
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops, { runtimeRemoved: !k8s })
         // Bring a fresh box up now via the single source of truth for "warm this
         // agent's box" — the SAME squad-vs-solo mounts + skills the runners use.
         // A bare ensureWorkspaceSandbox({ sandboxId }) omits squadId, so a squad

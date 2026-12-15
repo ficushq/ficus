@@ -4,6 +4,7 @@ import { getSandboxManager } from '../sandbox'
 import { loadLaunchPathLines, recordLaunchPathCommand, runWithLaunchPath } from '../sandbox/launch-path'
 import type { LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
 import {
+  FICUS_TMUX_SOCKET,
   TMUX_UNREACHABLE_EXIT_CODE,
   TmuxServerUnreachableError,
   tmuxShellFunctions,
@@ -23,6 +24,7 @@ import { getHostedAppsDomain } from './local-deployment-service'
 import { TMUX_SERVER_WORKLOAD_LEAF, WORKLOAD_DIR_ENV, WORKLOAD_LEAF_SHELL_FUNCTIONS } from '../sandbox/workload-leaf'
 import {
   LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS,
+  LocalDeploymentCleanupUnverifiedError,
   MEMORY_BASELINE_FILE,
   MEMORY_GROUP_FILE,
   MEMORY_GROUP_MARKER,
@@ -33,6 +35,7 @@ import {
   parseMemoryGroupOutput,
   parseStopRecordOutput,
   requestedStop,
+  runtimeReplacedStop,
   type LocalDeploymentStopRequest,
 } from './local-deployment-stop-reason'
 
@@ -49,7 +52,11 @@ export interface StartManagedLocalDeploymentArgs {
   command: string
   cwd?: string | null
   port: number
-  /** Preserve the recorded session identity when restarting an existing app. */
+  /** Durable generation allocated by Core before invoking the executor. */
+  runId?: string
+  /** The runtime incarnation Core bound the generation to; launch refuses any other. */
+  runtimeIdentity?: string | null
+  /** Legacy callers only. Owned generations never use a saved tmux handle. */
   processId?: string
   /** Why a still-running session is being replaced; recorded with its stop. Default `restart`. */
   stopRequest?: LocalDeploymentStopRequest
@@ -61,6 +68,118 @@ export interface StartManagedLocalDeploymentResult {
   memoryGroup?: LocalDeploymentMemoryGroup | null
   /** How the previous run ended (stopped by this start, or earlier); null or absent when nothing is known. */
   previousStop?: LocalDeploymentLastStop | null
+}
+
+export interface ManagedLocalDeploymentRun {
+  localDeploymentId: string
+  runId: string
+  /**
+   * Hash of the runtime incarnation (boot and init process) the run was
+   * dispatched into, read before dispatch. A different incarnation proves the
+   * run's processes are gone. Null when the runtime could not report one.
+   */
+  runtimeIdentity?: string | null
+}
+
+export class LocalDeploymentLaunchUnverifiedError extends Error {
+  constructor() {
+    super(
+      'Managed app launch outcome is unverified. Check this deployment before retrying; Ficus will not launch a duplicate.'
+    )
+  }
+}
+
+export function ownedLocalDeploymentSessionName({ localDeploymentId, runId }: ManagedLocalDeploymentRun): string {
+  if (![localDeploymentId, runId].every((id) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)))
+    throw new Error('Invalid managed app identity')
+  return `ficus-app-${localDeploymentId}-${runId}`
+}
+
+const OWNED_ALIVE = 'FICUS_MANAGED_SESSION_OWNED'
+const OWNED_STOPPED = 'FICUS_MANAGED_CLEANUP_CONFIRMED'
+const EXITED_AT_LAUNCH = 'FICUS_MANAGED_EXITED_BEFORE_ACK'
+// Neither generic success nor generic failure proves an owned observation.
+// Some managers use 0/1 for absent or truncated transport results.
+const RUN_ALIVE = 84
+const RUN_FINISHED = 85
+const RUN_UNKNOWN = 87
+const RUNTIME_REPLACED = 'FICUS_MANAGED_RUNTIME_REPLACED'
+const RUNTIME_CHANGED_AT_LAUNCH = 'FICUS_MANAGED_RUNTIME_CHANGED'
+
+/**
+ * Prints a hash of this runtime's incarnation: the kernel boot ID and the
+ * start time of the box's init process (PID 1 in its PID namespace). A host
+ * reboot, a box placed on another machine or a recreated container changes
+ * it; files under the run directory, which can be lost or aged out, do not.
+ */
+const RUNTIME_IDENTITY_FUNCTION = `ficus_runtime_identity() {
+  local boot='' init='' sum=''
+  if [ -r /proc/sys/kernel/random/boot_id ]; then boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || boot=''
+  else boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null) || boot=''; fi
+  if [ -r /proc/1/stat ]; then init=$(sed 's/^.*) //' /proc/1/stat 2>/dev/null | cut -d' ' -f20) || init=''
+  else init=$(LC_ALL=C TZ=UTC ps -o lstart= -p 1 2>/dev/null | tr -s ' ') || init=''; fi
+  [ -n "$boot" ] && [ -n "$init" ] || return 1
+  sum=$(printf '%s/%s' "$boot" "$init" | { sha256sum 2>/dev/null || shasum -a 256 2>/dev/null; } | cut -c1-64) || return 1
+  case "$sum" in *[!0-9a-f]*|'') return 1 ;; esac
+  printf '%s\\n' "$sum"
+}`
+
+/** Where run receipts live: the box user's home, not a temp directory a cleaner may age out. */
+function runRootShell(root: string | undefined): string {
+  return root === undefined ? '"${HOME:-/tmp}/.ficus/managed-runs"' : shellQuote(root)
+}
+
+// Runtime-local, not in the migrated workspace. Its absence alone (after
+// executor loss, or on another box) is not evidence the original app exited;
+// a changed runtime incarnation is.
+function ownedRunPrelude(
+  run: ManagedLocalDeploymentRun,
+  runtimeStateRoot: string | undefined,
+  identityFunction: string
+): string {
+  const session = ownedLocalDeploymentSessionName(run)
+  return `${tmuxShellFunctions()}
+${identityFunction}
+run_root=${runRootShell(runtimeStateRoot)}
+run_dir="$run_root/${session}"
+run_identity=${shellQuote(run.runtimeIdentity ?? '')}
+# True only when both identities are known and differ: the runtime this run
+# was dispatched into no longer exists, and nothing in it can be running.
+ficus_runtime_replaced() {
+  local current=''
+  [ -n "$run_identity" ] || return 1
+  current=$(ficus_runtime_identity) || return 1
+  [ -n "$current" ] && [ "$current" != "$run_identity" ]
+}
+run_session=${shellQuote(`=${session}`)}
+# Exact lookup, on the socket this generation was actually created on. The
+# session carries its own generation, installed atomically by new-session.
+ficus_owned_session() {
+  local status=0
+  ficus_tmux_try -L ${FICUS_TMUX_SOCKET} has-session -t "$run_session" || status=$?
+  [ "$status" = 0 ] || return "$status"
+  ficus_tmux_try -L ${FICUS_TMUX_SOCKET} show-environment -t "$run_session" FICUS_MANAGED_RUN || return 2
+  [ "$ficus_tmux_out" = ${shellQuote(`FICUS_MANAGED_RUN=${run.runId}`)} ] || return 2
+}
+ficus_run_finished() {
+  [ "$(readlink "$run_dir/decision" 2>/dev/null)" = cancelled ] || [ -f "$run_dir/finished" ]
+}
+`
+}
+
+function ownedSessionStatusCommand(
+  run: ManagedLocalDeploymentRun,
+  runtimeStateRoot: string | undefined,
+  identityFunction: string
+): string {
+  return `${ownedRunPrelude(run, runtimeStateRoot, identityFunction)}
+ficus_runtime_replaced && exit ${RUN_FINISHED}
+ficus_run_finished && exit ${RUN_FINISHED}
+[ -f "$run_dir/ready" ] || exit ${RUN_UNKNOWN}
+ficus_owned_session && exit ${RUN_ALIVE}
+# A missing pane or server is not proof the process group has exited.
+ficus_run_finished && exit ${RUN_FINISHED}
+exit ${RUN_UNKNOWN}`
 }
 
 /** Session state markers printed by the start and stop commands. */
@@ -123,9 +242,8 @@ const TIMESTAMP = `date -u '+%Y-%m-%dT%H:%M:%SZ'`
  * Signals go to that group, so they never reach the launcher, the tmux server
  * or other sessions. Without job control only the job's pid is signalled.
  *
- * Graceful stop: on SIGTERM (Ficus's stop and restart, after writing the
- * request to {@link STOP_REQUEST_FILE}), SIGHUP (`tmux kill-session`) or SIGINT
- * the launcher sends SIGTERM to the app's group, allows
+ * Graceful stop: on an owned runtime stop request or a TERM, HUP or INT
+ * signal, the launcher sends SIGTERM to the app's group, allows
  * `FICUS_LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS` (default
  * {@link LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS}), then SIGKILLs what is left.
  * Frameworks that save caches on SIGTERM (Next.js, Turbopack) get to finish.
@@ -144,6 +262,7 @@ export const LAUNCHER_SCRIPT = `#!/usr/bin/env bash
 set -euo pipefail
 ${WORKLOAD_LEAF_SHELL_FUNCTIONS}
 dir="$FICUS_LOCAL_DEPLOYMENT_DIR"
+run="\${FICUS_MANAGED_RUN_DIR:-}"
 # The previous run's outcome, kept until this session exists (see OUTCOME_FILES).
 rm -f ${OUTCOME_FILES.map((file) => `"$dir/${file}"`).join(' ')}
 mkdir -p "$dir/logs"
@@ -195,9 +314,20 @@ request_stop() {
 trap 'request_stop HUP' HUP
 trap 'request_stop INT' INT
 trap 'request_stop TERM' TERM
-set -m
+# The stop request is bound to this launcher, not a PID looked up by Core.
+# If it arrived before startup, acknowledge without starting the command.
+if [ -n "$run" ] && [ -s "$run/${STOP_REQUEST_FILE}" ]; then
+  touch "$run/finished"
+  exit $?
+fi
+if ! set -m && [ -n "$run" ]; then
+  echo '[ficus] Cannot start a managed app without job control.'
+  touch "$run/finished"
+  exit 1
+fi
 (
   set +m
+  unset FICUS_MANAGED_RUN FICUS_MANAGED_RUN_DIR
   if ficus_workload_place "$leaf"; then
     ficus_workload_baseline "$leaf" > "$dir/${MEMORY_BASELINE_FILE}"
     printf 'isolated\\n' > "$dir/${MEMORY_GROUP_FILE}"
@@ -211,8 +341,24 @@ set -m
   cd "$FICUS_LOCAL_DEPLOYMENT_CWD" && exec ${runWithLaunchPath('FICUS_LOCAL_DEPLOYMENT_COMMAND')}
 ) </dev/null &
 job=$!
-kill -0 -- -"$job" 2>/dev/null && job_group=1
+if [ -n "$run" ]; then
+  # Job control assigns the new background job its own process group.
+  job_group=1
+else
+  kill -0 -- -"$job" 2>/dev/null && job_group=1
+fi
 set +m
+if [ -n "$run" ]; then
+  [ "$stopping" = 0 ] || stop_job
+  touch "$run/ready"
+  while kill -0 "$job" 2>/dev/null && [ "$stopping" = 0 ]; do
+    if [ -s "$run/${STOP_REQUEST_FILE}" ]; then
+      request_stop TERM
+      break
+    fi
+    sleep 0.2
+  done
+fi
 wait "$job"
 status=$?
 if [ "$stopping" = 1 ]; then
@@ -220,6 +366,10 @@ if [ "$stopping" = 1 ]; then
   wait "$job" 2>/dev/null
   final=$?
   [ "$final" = 127 ] || status=$final
+elif [ -n "$run" ]; then
+  # A foreground command may exit before its children. The generation is not
+  # complete until its whole managed process group has ended.
+  job_alive && stop_job
 elif [ "$job_group" = 1 ]; then
   # What a closing pane used to do to anything the app left running.
   signal_job HUP
@@ -228,7 +378,7 @@ trap - HUP INT TERM
 kind=$(ficus_workload_kill_kind "$leaf" "$(cat "$dir/${MEMORY_BASELINE_FILE}" 2>/dev/null)" "$status")
 request=''
 if [ "$stopping" = 1 ]; then
-  request=$(head -c 64 "$dir/${STOP_REQUEST_FILE}" 2>/dev/null | tr -cd 'a-z-')
+  request=$(head -c 64 "\${run:-$dir}/${STOP_REQUEST_FILE}" 2>/dev/null | tr -cd 'a-z-')
   if [ -n "$request" ]; then
     reason=stopped
     what="Stopped ($request)"
@@ -258,6 +408,16 @@ rmdir "$(ficus_workload_leaf_dir "$leaf")" 2>/dev/null || true
 set -e
 echo "$status" > "$dir/exitCode"
 ${TIMESTAMP} > "$dir/exitedAt" || true
+if [ -n "$run" ]; then
+  # A signal is not an exit acknowledgement. Leave no completion receipt if
+  # the group survived the signals (or if writing the record failed).
+  for _ in {1..20}; do job_alive || break; sleep 0.1; done
+  if ! job_alive && [ -s "$dir/${STOP_RECORD_FILE}" ]; then
+    cp "$dir/${STOP_RECORD_FILE}" "$run/${STOP_RECORD_FILE}"
+    [ ! -f "$dir/${MEMORY_GROUP_FILE}" ] || cp "$dir/${MEMORY_GROUP_FILE}" "$run/${MEMORY_GROUP_FILE}"
+    touch "$run/finished"
+  fi
+fi
 exit "$status"
 `
 
@@ -321,24 +481,61 @@ function hasSessionCommand(processId: string): string {
   ].join('\n')
 }
 
-function sessionStatus(exitCode: number): boolean {
+function sessionStatus(exitCode: number, owned = false): boolean {
+  if (owned) {
+    if (exitCode === RUN_ALIVE) return true
+    if (exitCode === RUN_FINISHED) return false
+    throw new Error('Managed app session is unverified')
+  }
   if (exitCode === TMUX_UNREACHABLE_EXIT_CODE) throw new TmuxServerUnreachableError()
+  if (exitCode !== 0 && exitCode !== 1) throw new Error('Managed app session is unverified')
   return exitCode === 0
 }
 
 export class LocalDeploymentProcessSupervisor {
   private readonly stopGraceSeconds: number
+  private readonly runtimeStateRoot: string | undefined
+  private readonly identityFunction: string
 
   constructor(
     private manager: ISandboxManager = getSandboxManager(),
-    options: { stopGraceSeconds?: number } = {}
+    options: {
+      stopGraceSeconds?: number
+      runtimeStateRootForTesting?: string
+      /** Tests only: a shell command printing the runtime identity in place of the real one. */
+      runtimeIdentityCommandForTesting?: string
+    } = {}
   ) {
     this.stopGraceSeconds = options.stopGraceSeconds ?? LOCAL_DEPLOYMENT_STOP_GRACE_SECONDS
+    this.runtimeStateRoot = options.runtimeStateRootForTesting
+    this.identityFunction = options.runtimeIdentityCommandForTesting
+      ? `ficus_runtime_identity() {\n  ${options.runtimeIdentityCommandForTesting}\n}`
+      : RUNTIME_IDENTITY_FUNCTION
+  }
+
+  /**
+   * The runtime incarnation a new run is bound to, read before dispatch. Null
+   * when this runtime cannot report one: such a run can still be stopped with
+   * its receipt, but a lost receipt can then only be released by an operator.
+   */
+  async readRuntimeIdentity(sandboxId: string, signal?: AbortSignal): Promise<string | null> {
+    const output = await this.manager.exec(
+      sandboxId,
+      ['bash', '-lc', `${this.identityFunction}\nficus_runtime_identity || true`],
+      signal ? { signal } : undefined
+    )
+    const identity = output.toString().trim()
+    return /^[0-9a-f]{64}$/.test(identity) ? identity : null
   }
 
   async startManagedLocalDeployment(args: StartManagedLocalDeploymentArgs): Promise<StartManagedLocalDeploymentResult> {
     const stopRequest = args.stopRequest ?? 'restart'
-    const processId = args.processId ?? managedLocalDeploymentSessionName(args.localDeploymentId)
+    const run = args.runId
+      ? { localDeploymentId: args.localDeploymentId, runId: args.runId, runtimeIdentity: args.runtimeIdentity }
+      : undefined
+    const processId = run
+      ? ownedLocalDeploymentSessionName(run)
+      : (args.processId ?? managedLocalDeploymentSessionName(args.localDeploymentId))
     const squadId = args.sandboxId.replace(/^squad_/, '')
     const { workspaceMount } = resolveWorkspaceLayout({ squadId })
     const dir = localDeploymentDir(args.sandboxId, args.localDeploymentId)
@@ -364,32 +561,57 @@ export class LocalDeploymentProcessSupervisor {
     }
     const launchCommand = [
       ...Object.entries(appEnv).map(([key, value]) => `${key}=${shellQuote(value)}`),
-      `bash ${shellQuote(script)}`,
+      `${run ? 'exec ' : ''}bash ${shellQuote(script)}`,
     ].join(' ')
 
     const command = [
       'set -e',
+      // Claim admission before touching shared logs or launching anything.
+      // A replay cannot create a second session, even after the first exits.
+      ...(run
+        ? [
+            ownedRunPrelude(run, this.runtimeStateRoot, this.identityFunction),
+            // Not the runtime the generation was bound to: launch nothing here.
+            `if [ -n "$run_identity" ] && [ "$(ficus_runtime_identity 2>/dev/null || true)" != "$run_identity" ]; then echo ${RUNTIME_CHANGED_AT_LAUNCH}; echo ${RUNTIME_CHANGED_AT_LAUNCH} >&2; exit 3; fi`,
+            'mkdir -p "$run_root"',
+            'mkdir -m 700 "$run_dir"',
+            'ln -s launch "$run_dir/decision"',
+            // Failures before dispatch cannot have launched a session. Once tmux
+            // has been invoked, only the launcher's receipt can prove completion.
+            `trap 'touch "$run_dir/finished"' EXIT`,
+          ]
+        : []),
       `mkdir -p ${dir}/logs`,
       `cat > ${script} <<'EOF'\n${LAUNCHER_SCRIPT}EOF`,
       `chmod +x ${script}`,
       recordLaunchPathCommand(dir),
-      // The pinned tmux (see sandbox/tmux.ts). A server no tmux can reach means
-      // the previous session may still be running: stop rather than start a
-      // second copy, and report it as unreachable, not as a failed launch.
-      tmuxShellFunctions(),
-      APP_SHELL_FUNCTIONS,
-      // A running app gets SIGTERM and its grace period; how it ended is printed
-      // for Core. The launch state is cleared so the new launch reports only its
-      // own; the new launcher clears the previous outcome once it runs.
-      `ficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(stopRequest)} ${this.stopGraceSeconds}`,
+      // Legacy callers keep the old session contract. Core stops the previous
+      // owned generation separately before dispatching a replacement.
+      ...(run
+        ? []
+        : [
+            tmuxShellFunctions(),
+            APP_SHELL_FUNCTIONS,
+            `ficus_app_stop_and_report ${shellQuote(processId)} ${shellQuote(dir)} ${shellQuote(stopRequest)} ${this.stopGraceSeconds}`,
+            `for _ in {1..20}; do ficus_tmux_status=0; ficus_tmux_has ${shellQuote(processId)} || ficus_tmux_status=$?; [ "$ficus_tmux_status" = 1 ] && break; [ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable; sleep 0.1; done`,
+          ]),
       `rm -f ${LAUNCH_STATE_FILES.map((file) => shellQuote(`${dir}/${file}`)).join(' ')}`,
-      `for _ in {1..20}; do ficus_tmux_status=0; ficus_tmux_has ${shellQuote(processId)} || ficus_tmux_status=$?; [ "$ficus_tmux_status" = 1 ] && break; [ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable; sleep 0.1; done`,
-      `ficus_tmux_status=0; ficus_tmux_new ${shellQuote(processId)} ${shellQuote(launchCommand)} || ficus_tmux_status=$?`,
+      ...(run ? ['trap - EXIT'] : []),
+      `ficus_tmux_status=0; ficus_tmux_new ${shellQuote(processId)} ${shellQuote(launchCommand)}${
+        run ? ` ${shellQuote(`FICUS_MANAGED_RUN=${run.runId}`)} "FICUS_MANAGED_RUN_DIR=$run_dir"` : ''
+      } || ficus_tmux_status=$?`,
       `[ "$ficus_tmux_status" = 2 ] && ficus_tmux_unreachable`,
       `[ "$ficus_tmux_status" = 0 ] || exit "$ficus_tmux_status"`,
       // The launcher reports its memory group as it starts the app.
-      `for _ in $(seq 1 ${MEMORY_GROUP_WAIT_TENTHS}); do [ -s ${shellQuote(`${dir}/${MEMORY_GROUP_FILE}`)} ] && break; sleep 0.1; done`,
+      `for _ in $(seq 1 ${MEMORY_GROUP_WAIT_TENTHS}); do ${run ? 'ficus_run_finished && break; [ -f "$run_dir/ready" ] && ' : ''}[ -s ${shellQuote(`${dir}/${MEMORY_GROUP_FILE}`)} ] && break; sleep 0.1; done`,
       `sed -n '1s/^/${MEMORY_GROUP_MARKER} /p' ${shellQuote(`${dir}/${MEMORY_GROUP_FILE}`)} 2>/dev/null || true`,
+      ...(run
+        ? [
+            `if ficus_run_finished; then echo ${EXITED_AT_LAUNCH}; exit 0; fi`,
+            `if [ ! -f "$run_dir/ready" ] || ! ficus_owned_session; then exit ${RUN_UNKNOWN}; fi`,
+            `echo ${OWNED_ALIVE} ${shellQuote(processId)}`,
+          ]
+        : []),
       'exit 0',
     ].join('\n')
 
@@ -399,13 +621,21 @@ export class LocalDeploymentProcessSupervisor {
     } catch (error) {
       if (error instanceof Error) {
         const unreachable = tmuxUnreachableFromOutput(error.message)
-        if (unreachable) throw unreachable
+        if (unreachable) throw run ? new TmuxServerUnreachableError() : unreachable
       }
-      // Only a terminal executor exit proves failure. Lost/truncated transport
-      // may have launched the session; never classify that outcome as a crash.
+      // Refused before anything was created on this runtime.
+      if (run && error instanceof Error && error.message.includes(RUNTIME_CHANGED_AT_LAUNCH))
+        throw new LocalDeploymentLaunchFailedError()
+      // Otherwise a command exit alone says nothing about whether tmux started the app.
+      if (run) throw new LocalDeploymentLaunchUnverifiedError()
       if (error instanceof Error && /^Command failed with exit code \d+:/.test(error.message))
         throw new LocalDeploymentLaunchFailedError()
       throw error
+    }
+    if (run) {
+      const lines = output.split('\n')
+      if (lines.includes(EXITED_AT_LAUNCH)) throw new LocalDeploymentLaunchFailedError()
+      if (!lines.includes(`${OWNED_ALIVE} ${processId}`)) throw new LocalDeploymentLaunchUnverifiedError()
     }
     return {
       processId,
@@ -415,19 +645,75 @@ export class LocalDeploymentProcessSupervisor {
   }
 
   /**
-   * Stop the app gracefully (SIGTERM to its launcher, which allows the app its
-   * grace period before SIGKILL), then kill the session on both the Ficus and
-   * the legacy socket. With `localDeploymentId` the request is recorded by the
-   * launcher, and how the app ended is returned. Throws
-   * {@link TmuxServerUnreachableError} when a server cannot be reached, since
-   * the app may then still be running. `signal` cancels the stop command.
+   * Request a graceful stop and require a receipt from the exact owned
+   * generation. `signal` bounds the stop command, not the app's launcher.
+   * The legacy handle-only form is not used by Core lifecycle operations.
    */
   async stopLocalDeployment(
     sandboxId: string,
     processId: string,
-    options: { localDeploymentId?: string; request?: LocalDeploymentStopRequest; signal?: AbortSignal } = {}
+    options: {
+      localDeploymentId?: string
+      runId?: string
+      runtimeIdentity?: string | null
+      request?: LocalDeploymentStopRequest
+      signal?: AbortSignal
+    } = {}
   ): Promise<LocalDeploymentLastStop | null> {
     const request = options.request ?? 'manual-stop'
+    if (options.runId && !options.localDeploymentId) throw new LocalDeploymentCleanupUnverifiedError()
+    if (options.runId && options.localDeploymentId) {
+      const run = {
+        localDeploymentId: options.localDeploymentId,
+        runId: options.runId,
+        runtimeIdentity: options.runtimeIdentity,
+      }
+      const command = `${ownedRunPrelude(run, this.runtimeStateRoot, this.identityFunction)}
+# The runtime was rebooted, recreated or replaced since dispatch: the run's
+# processes ended with it, whatever its (possibly lost) receipt says.
+if ficus_runtime_replaced; then
+  printf '%s\\n' ${RUNTIME_REPLACED}
+  printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(run)}`)}
+  exit 0
+fi
+set -e
+[ -d "$run_dir" ]
+# If dispatch has not claimed this receipt, seal it against a late launch.
+ln -s cancelled "$run_dir/decision" 2>/dev/null || true
+if ! ficus_run_finished; then
+  [ "$(readlink "$run_dir/decision")" = launch ]
+  status=0; ficus_owned_session || status=$?
+  # An unrelated session under the same name is not ours to stop.
+  [ "$status" != 2 ]
+  printf '%s\\n' ${shellQuote(request)} > "$run_dir/${STOP_REQUEST_FILE}.tmp"
+  mv -f "$run_dir/${STOP_REQUEST_FILE}.tmp" "$run_dir/${STOP_REQUEST_FILE}"
+  for _ in $(seq 1 ${(this.stopGraceSeconds + 5) * 10}); do
+    ficus_run_finished && break
+    sleep 0.1
+  done
+fi
+ficus_run_finished
+if [ -f "$run_dir/${STOP_RECORD_FILE}" ]; then
+  sed 's/^/${STOP_RECORD_MARKER} /' "$run_dir/${STOP_RECORD_FILE}"
+fi
+printf '%s\\n' ${shellQuote(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(run)}`)}`
+      let output: string
+      try {
+        output = (
+          await this.manager.exec(
+            sandboxId,
+            ['bash', '-lc', command],
+            options.signal ? { signal: options.signal } : undefined
+          )
+        ).toString()
+      } catch {
+        throw new LocalDeploymentCleanupUnverifiedError()
+      }
+      if (!output.split('\n').includes(`${OWNED_STOPPED} ${ownedLocalDeploymentSessionName(run)}`))
+        throw new LocalDeploymentCleanupUnverifiedError()
+      if (output.split('\n').includes(RUNTIME_REPLACED)) return runtimeReplacedStop()
+      return stopFromOutput(output, request)
+    }
     const dir = options.localDeploymentId ? localDeploymentDir(sandboxId, options.localDeploymentId) : ''
     const command = [
       'bash',
@@ -455,13 +741,16 @@ export class LocalDeploymentProcessSupervisor {
   async readLocalDeploymentState(
     sandboxId: string,
     localDeploymentId: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    run?: ManagedLocalDeploymentRun
   ): Promise<{ lastStop: LocalDeploymentLastStop | null; memoryGroup: LocalDeploymentMemoryGroup | null }> {
-    const dir = localDeploymentDir(sandboxId, localDeploymentId)
+    const dir = run
+      ? `${runRootShell(this.runtimeStateRoot)}/${shellQuote(ownedLocalDeploymentSessionName(run))}`
+      : shellQuote(localDeploymentDir(sandboxId, localDeploymentId))
     const output = (
       await this.manager.exec(
         sandboxId,
-        ['bash', '-lc', `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${shellQuote(dir)}`],
+        ['bash', '-lc', `${APP_SHELL_FUNCTIONS}\nficus_app_print_state ${dir}`],
         signal ? { signal } : undefined
       )
     ).toString()
@@ -474,13 +763,26 @@ export class LocalDeploymentProcessSupervisor {
    * {@link TmuxServerUnreachableError} when that cannot be determined: an
    * unreachable server is never "session gone".
    */
-  async hasSession(sandboxId: string, processId: string, signal?: AbortSignal): Promise<boolean> {
-    if (signal) return this.observeSession(sandboxId, processId, signal)
-    const status = await this.manager.execStatus(sandboxId, ['bash', '-lc', hasSessionCommand(processId)])
-    return sessionStatus(status)
+  async hasSession(
+    sandboxId: string,
+    processId: string,
+    signal?: AbortSignal,
+    owned?: ManagedLocalDeploymentRun
+  ): Promise<boolean> {
+    const command = owned
+      ? ownedSessionStatusCommand(owned, this.runtimeStateRoot, this.identityFunction)
+      : hasSessionCommand(processId)
+    if (signal) return this.observeSession(sandboxId, command, signal, owned ? undefined : processId)
+    const status = await this.manager.execStatus(sandboxId, ['bash', '-lc', command])
+    return sessionStatus(status, Boolean(owned))
   }
 
-  private async observeSession(sandboxId: string, processId: string, signal: AbortSignal): Promise<boolean> {
+  private async observeSession(
+    sandboxId: string,
+    command: string,
+    signal: AbortSignal,
+    legacyProcessId?: string
+  ): Promise<boolean> {
     const manager = this.manager as ISandboxManager & {
       getOrAttachClient?: (id: string) => Promise<SandboxClient | null>
       getClientForSandbox?: (id: string) => SandboxClient | null
@@ -490,7 +792,7 @@ export class LocalDeploymentProcessSupervisor {
       : manager.getClientForSandbox?.(sandboxId)
     signal.throwIfAborted()
     if (client) {
-      const stream = client.bash({ command: hasSessionCommand(processId) })
+      const stream = client.bash({ command })
       return new Promise<boolean>((resolve, reject) => {
         let exitCode: number | undefined
         let failure: unknown
@@ -512,7 +814,7 @@ export class LocalDeploymentProcessSupervisor {
           if (exitCode === undefined) abort()
           else {
             try {
-              resolve(sessionStatus(exitCode))
+              resolve(sessionStatus(exitCode, legacyProcessId === undefined))
             } catch (error) {
               reject(error)
             }
@@ -538,14 +840,20 @@ export class LocalDeploymentProcessSupervisor {
         [
           'bash',
           '-lc',
-          `${tmuxShellFunctions()}\nficus_tmux_status=0; ficus_tmux_has ${shellQuote(processId)} || ficus_tmux_status=$?\n` +
-            'case "$ficus_tmux_status" in 0) echo FICUS_SESSION_ALIVE ;; 1) echo FICUS_SESSION_MISSING ;; ' +
-            '*) echo "FICUS_SESSION_UNREACHABLE $ficus_tmux_error" ;; esac',
+          (legacyProcessId
+            ? `${tmuxShellFunctions()}\nficus_tmux_status=0; ficus_tmux_has ${shellQuote(legacyProcessId)} || ficus_tmux_status=$?\n`
+            : `ficus_tmux_status=0; bash -c ${shellQuote(command)} || ficus_tmux_status=$?\n`) +
+            (legacyProcessId
+              ? 'case "$ficus_tmux_status" in 0) echo FICUS_SESSION_ALIVE ;; 1) echo FICUS_SESSION_MISSING ;; ' +
+                '2) echo "FICUS_SESSION_UNREACHABLE $ficus_tmux_error" ;; *) echo FICUS_SESSION_UNKNOWN ;; esac'
+              : `case "$ficus_tmux_status" in ${RUN_ALIVE}) echo FICUS_SESSION_ALIVE ;; ${RUN_FINISHED}) echo FICUS_SESSION_MISSING ;; *) echo FICUS_SESSION_UNKNOWN ;; esac`),
         ],
         (chunk) => {
           output += chunk.toString()
           const unreachable = /FICUS_SESSION_UNREACHABLE([^\n]*)\n/.exec(output)
           if (unreachable) void stop().then(() => reject(new TmuxServerUnreachableError(unreachable[1])), reject)
+          else if (output.includes('FICUS_SESSION_UNKNOWN\n'))
+            void stop().then(() => reject(new Error('Managed app session is unverified')), reject)
           else if (/FICUS_SESSION_(ALIVE|MISSING)/.test(output))
             void stop().then(() => resolve(output.includes('FICUS_SESSION_ALIVE')), reject)
         },

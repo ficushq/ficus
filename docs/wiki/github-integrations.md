@@ -6,6 +6,10 @@ For Ficus's app, choose **Grant repository access** in the same settings card, o
 
 Standalone instances use device login with Ficus's public app client ID. Enter the displayed code at GitHub; Ficus stores the resulting credential locally, in encrypted feature-owned storage. No private app credential or manual personal access token is needed. Hosted instances use the Platform OAuth broker and return to the tenant after authorization.
 
+For private container images, an operator can turn on [managed GHCR image
+pulls](ghcr-pull.md) on an existing connection. It uses a separate registry
+reader and token and only exact, approved manifest digests.
+
 ## Squad accounts and operation selection
 
 In a squad's **Integrations** settings, attach the accounts it can use and choose a default. Changing the default retains the other attached accounts. Detaching the default does not silently select another identity.

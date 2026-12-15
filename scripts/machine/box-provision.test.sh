@@ -282,10 +282,11 @@ if [ "${STUB_RUN:-}" = holder ] && [ ! -e "$STUB_R/holder-entered" ]; then
   done
 fi
 echo "systemctl $*" >>"$STUB_R/calls.log"
-dir="$STUB_R/etc/systemd/system"; verb=""; units=""; manager_args=()
+dir="$STUB_R/etc/systemd/system"; verb=""; units=""; manager_args=(); reload_args=()
 for a in "$@"; do
   case "$a" in
     --machine=*) u=${a#--machine=}; u=${u%@.host}; manager_args=("$a" --user); dir="$(grep -m1 "^$u:" "$STUB_R/fakedb/passwd" | cut -d: -f6)/.config/systemd/user" ;;
+    --no-reload) reload_args=(--no-reload) ;;
     -*) ;;
     *) if [ -z "$verb" ]; then verb=$a; else units="$units $a"; fi ;;
   esac
@@ -293,6 +294,10 @@ done
 installs() { sed -n "s/^$1=//p" "$dir/$2" 2>/dev/null; }
 case "$verb" in
   daemon-reload)
+    # The first PID1 reload stays in progress while reload-hold exists.
+    if [ -z "${manager_args[*]}" ] && [ -e "$STUB_R/reload-hold" ] && mkdir "$STUB_R/reload-held" 2>/dev/null; then
+      for _ in $(seq 1 1000); do [ -e "$STUB_R/reload-hold" ] || break; sleep .01; done
+    fi
     # A PID1 reload that does not finish in time: timeout(1) reports 124.
     if [ -z "${manager_args[*]}" ] && [ -f "$STUB_R/fakedb/reload-timeout" ]; then exit 124; fi
     if [ -z "${manager_args[*]}" ] && [ -d "$STUB_R/sys/fs/cgroup/user.slice/user-1001.slice" ]; then
@@ -357,6 +362,7 @@ case "$verb" in
       *" ActiveState "*)
         if [ -f "$STUB_R/fakedb/active-$u" ]; then echo active; else echo inactive; fi ;;
     esac ;;
+  list-units) cat "$STUB_R/fakedb/not-found-units" 2>/dev/null ;;
   is-active)
     case "$units" in *" user@1001.service"*) [ -f "$STUB_R/fakedb/manager-groups" ]; exit $? ;; esac ;;
   stop)
@@ -373,7 +379,7 @@ case "$verb" in
       [ -e "$dir/$u" ] || exit 1
       touch "$STUB_R/fakedb/active-$u"
     done ;;
-  reenable) "$0" "${manager_args[@]}" disable $units || exit $?; "$0" "${manager_args[@]}" enable $units ;;
+  reenable) "$0" "${manager_args[@]}" "${reload_args[@]}" disable $units || exit $?; "$0" "${manager_args[@]}" "${reload_args[@]}" enable $units ;;
   enable) [ ! -f "$STUB_R/fakedb/fail-enable" ] || exit 87
     for u in $units; do [ -e "$dir/$u" ] || exit 1
       for t in $(installs WantedBy "$u"); do mkdir -p "$dir/$t.wants"; ln -sfn "$dir/$u" "$dir/$t.wants/$u"; done
@@ -427,8 +433,8 @@ printf "[Service]\nExecStart=%s\n[Install]\nWantedBy=default.target\n" "$(cat "$
   }
 
   host_snapshot() {
-    (cd "${R}" && find . \( -path ./run/ficus-box-locks -o -path ./interleave.log -o -path ./calls.log -o -path ./stderr.log -o -path ./stdout.log -o -path ./.shims \) -prune -o -printf '%p %y %l %m\n' | sort
-      find . \( -path ./run/ficus-box-locks -o -path ./interleave.log -o -path ./calls.log -o -path ./stderr.log -o -path ./stdout.log -o -path ./.shims \) -prune -o -type f -exec sha256sum {} + | sort -k2)
+    (cd "${R}" && find . \( -path ./run/ficus-box-locks -o -path ./run/ficus-box-reload -o -path ./interleave.log -o -path ./calls.log -o -path ./stderr.log -o -path ./stdout.log -o -path ./.shims \) -prune -o -printf '%p %y %l %m\n' | sort
+      find . \( -path ./run/ficus-box-locks -o -path ./run/ficus-box-reload -o -path ./interleave.log -o -path ./calls.log -o -path ./stderr.log -o -path ./stdout.log -o -path ./.shims \) -prune -o -type f -exec sha256sum {} + | sort -k2)
   }
 
   is_link_to() { [[ -L $1 && $(readlink "$1") == "$2" ]] && echo yes || echo no; }
@@ -672,7 +678,7 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'fresh user box: ficus-sandbox-server.socket is enabled in the user manager' \
     "$(is_link_to "${U}/sockets.target.wants/ficus-sandbox-server.socket" "${U}/ficus-sandbox-server.socket")" 'yes'
   expect_eq 'fresh user box: the enable went to the box user manager' \
-    "$(grep -c "^systemctl --machine=${BOX}@.host --user reenable ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
+    "$(grep -c "^systemctl --machine=${BOX}@.host --user reenable --no-reload ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
   expect_eq 'fresh user box: the socket was explicitly started by the box user manager' \
     "$(grep -c "^systemctl --machine=${BOX}@.host --user start ficus-sandbox-server.socket$" "${R}/calls.log")" '1'
   expect_eq 'fresh user box: its first manager inherits browser membership' \
@@ -1294,6 +1300,387 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
   expect_eq 'remove: its units are reset after the account is gone' \
     "$(grep -E '^(userdel|systemctl reset-failed user@1001)' "${R}/calls.log" | cut -d' ' -f1-3 | paste -sd'|' -)" \
     'userdel -r box_aaaaaaaaaaaa|systemctl reset-failed user@1001.service'
+  rm -rf "${R}"
+
+  # Removal ends the box user's logind sessions and waits for them (and its
+  # processes) to be gone before it archives or deletes anything. Deleting the
+  # account under a session that was still closing wedged systemd-logind and
+  # every new SSH login on the host (2026-12-15). A fake logind: list-sessions
+  # prints fakedb/sessions; terminate-user clears that uid's sessions unless
+  # fakedb/sticky-sessions exists; fakedb/logind-down makes list-sessions fail.
+  logind_host() {
+    make_host
+    provision --sandbox-id squad_x --unit-mode user
+    mkdir -p "${R}/run/systemd/system"
+    printf '375496 1001 %s - - closing\n375500 1001 %s - - closing\n7 0 root - pts/0 active\n' "${BOX}" "${BOX}" \
+      >"${R}/fakedb/sessions"
+    shim loginctl '
+echo "loginctl $*" >>"$STUB_R/calls.log"
+case "$1" in
+  list-sessions) [ ! -f "$STUB_R/fakedb/logind-down" ] || exit 1; cat "$STUB_R/fakedb/sessions" ;;
+  terminate-user)
+    [ -f "$STUB_R/fakedb/sticky-sessions" ] && exit 0
+    awk -v uid="$2" "\$2 != uid" "$STUB_R/fakedb/sessions" >"$STUB_R/fakedb/sessions.new"
+    mv "$STUB_R/fakedb/sessions.new" "$STUB_R/fakedb/sessions" ;;
+esac
+exit 0'
+    shim pkill 'echo "pkill $*" >>"$STUB_R/calls.log"'
+    shim pgrep 'echo "pgrep $*" >>"$STUB_R/calls.log"; [ -f "$STUB_R/fakedb/procs" ] && cat "$STUB_R/fakedb/procs"'
+    shim userdel 'echo "userdel $*" >>"$STUB_R/calls.log"; grep -v "^${!#}:" "$STUB_R/fakedb/passwd" >"$STUB_R/fakedb/passwd.new"; mv "$STUB_R/fakedb/passwd.new" "$STUB_R/fakedb/passwd"'
+    : >"${R}/calls.log"
+  }
+  session_remove_run() {
+    PROV_RC=0
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_BOX_SESSION_WAIT_SECONDS=1 \
+      bash "${TARGET}" --unix-user "${BOX}" --remove >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  }
+  user_kept() { grep -q "^${BOX}:" "${R}/fakedb/passwd" && echo yes || echo no; }
+  archives() { find "${R}/opt/ficus/archive" -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' '; }
+
+  logind_host
+  session_remove_run
+  expect_eq 'sessions: removal succeeds once the sessions are gone' "$PROV_RC" 0
+  # Once before the archive, and again right before the account goes.
+  expect_eq 'sessions: terminate-user, then a session check, then userdel' \
+    "$(grep -E '^(loginctl terminate-user 1001|loginctl list-sessions|userdel)' "${R}/calls.log" | cut -d' ' -f1-2 | uniq | paste -sd'|' -)" \
+    'loginctl terminate-user|loginctl list-sessions|loginctl terminate-user|loginctl list-sessions|userdel -r'
+  expect_eq 'sessions: processes are checked before userdel' \
+    "$(grep -E '^(pgrep -u 1001|userdel)' "${R}/calls.log" | cut -d' ' -f1 | uniq | paste -sd'|' -)" 'pgrep|userdel'
+  expect_eq "sessions: another user's session is left alone" "$(cut -d' ' -f1 "${R}/fakedb/sessions")" 7
+  expect_eq 'sessions: removal opens no session of the box user (no --machine=<user>@.host call)' \
+    "$(grep -c -- '--machine=' "${R}/calls.log" || true)" 0
+  rm -rf "${R}"
+
+  # Sessions that outlive the bound: a specific failure, and nothing deleted.
+  logind_host
+  touch "${R}/fakedb/sticky-sessions"
+  session_remove_run
+  expect_eq 'sticky sessions: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'sticky sessions: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'sticky sessions: the account is kept' "$(user_kept)" yes
+  expect_eq 'sticky sessions: nothing is archived' "$(archives)" 0
+  expect_eq 'sticky sessions: names the sessions that remain' \
+    "$(grep -c "^box-provision.sh: FICUS_BOX_SESSIONS_REMAIN box=${BOX} uid=1001 sessions=375496,375500 processes=none wait_seconds=1$" "${R}/stderr.log")" 1
+  # The removal is retryable: once logind lets the sessions go, the next run completes.
+  rm "${R}/fakedb/sticky-sessions"
+  : >"${R}/calls.log"
+  session_remove_run
+  expect_eq 'sticky sessions, retry: succeeds' "$PROV_RC" 0
+  expect_eq 'sticky sessions, retry: the account is deleted' "$(user_kept)" no
+  expect_eq 'sticky sessions, retry: exactly one archive' "$(archives)" 1
+  rm -rf "${R}"
+
+  # A process of the user that will not die blocks userdel the same way.
+  logind_host
+  echo 4242 >"${R}/fakedb/procs"
+  session_remove_run
+  expect_eq 'stuck process: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'stuck process: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'stuck process: names it' "$(grep -c 'FICUS_BOX_SESSIONS_REMAIN .* sessions=none processes=4242 ' "${R}/stderr.log")" 1
+  rm -rf "${R}"
+
+  # logind that does not answer cannot confirm "no sessions": refuse too.
+  logind_host
+  touch "${R}/fakedb/logind-down"
+  session_remove_run
+  expect_eq 'logind down: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'logind down: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'logind down: the account is kept' "$(user_kept)" yes
+  rm -rf "${R}"
+
+  # -- one PID1 reload per provision and per removal ---------------------------
+  # `systemctl daemon-reload` stalls every new SSH login on the host while PID1
+  # re-reads its units (8-10s on the 2026-12-15 incident host, four per
+  # system-mode provision). Count the explicit reloads, and make sure no
+  # enable/disable/reenable reloads implicitly (only --no-reload skips that).
+  pid1_reloads() { grep -c '^systemctl daemon-reload$' "${R}/calls.log" || true; }
+  user_reloads() { grep -c "^systemctl --machine=${BOX}@.host --user daemon-reload$" "${R}/calls.log" || true; }
+  implicit_reloads() { # enable/disable/reenable calls that would reload a manager
+    grep -E '^systemctl .*(^| )(enable|disable|reenable)( |$)' "${R}/calls.log" | grep -vc -- '--no-reload' || true
+  }
+  remove_run() {
+    shim pkill 'echo "pkill $*" >>"$STUB_R/calls.log"'
+    shim pgrep 'exit 1'
+    shim userdel 'echo "userdel $*" >>"$STUB_R/calls.log"; grep -v "^${!#}:" "$STUB_R/fakedb/passwd" >"$STUB_R/fakedb/passwd.new"; mv "$STUB_R/fakedb/passwd.new" "$STUB_R/fakedb/passwd"'
+    PROV_RC=0
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" \
+      bash "${TARGET}" --unix-user "${1:-${BOX}}" --remove >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  }
+
+  for mode in system user; do
+    sandbox_id=agent_reload
+    [ "$mode" = system ] || sandbox_id=squad_reload
+    make_host
+    provision --sandbox-id "$sandbox_id" --unit-mode "$mode"
+    expect_eq "reload count: fresh $mode provision succeeds" "$PROV_RC" 0
+    expect_eq "reload count: fresh $mode provision reloads PID1 once" "$(pid1_reloads)" 1
+    expect_eq "reload count: fresh $mode provision has no implicit reloads" "$(implicit_reloads)" 0
+    if [ "$mode" = system ]; then
+      expect_eq 'reload count: fresh system provision never reloads a user manager' "$(user_reloads)" 0
+      expect_eq 'reload count: system enablement links are written before the one reload' \
+        "$(grep -E '^systemctl (reenable|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
+        'reenable|daemon-reload'
+    else
+      expect_eq 'reload count: fresh user provision reloads its own manager once' "$(user_reloads)" 1
+      expect_eq 'reload count: user enablement links are written before its manager reload' \
+        "$(grep -E "^systemctl --machine=${BOX}@.host --user (reenable|daemon-reload)" "${R}/calls.log" | cut -d' ' -f4 | paste -sd'|' -)" \
+        'reenable|daemon-reload'
+    fi
+    expect_eq "reload count: fresh $mode box socket readback still passes" \
+      "$(grep -c '^FICUS_BOX_UID=1001$' "${R}/stdout.log")" 1
+    : >"${R}/calls.log"
+    provision --sandbox-id "$sandbox_id" --unit-mode "$mode"
+    expect_eq "reload count: $mode reprovision reloads PID1 once" "$(pid1_reloads)" 1
+    expect_eq "reload count: $mode reprovision has no implicit reloads" "$(implicit_reloads)" 0
+    : >"${R}/calls.log"
+    remove_run
+    expect_eq "reload count: $mode removal succeeds" "$PROV_RC" 0
+    expect_eq "reload count: $mode removal reloads PID1 once" "$(pid1_reloads)" 1
+    expect_eq "reload count: $mode removal has no implicit reloads" "$(implicit_reloads)" 0
+    expect_eq "reload count: $mode removal reloads after userdel" \
+      "$(grep -E '^(userdel|systemctl daemon-reload)' "${R}/calls.log" | cut -d' ' -f1-2 | paste -sd'|' -)" \
+      'userdel -r|systemctl daemon-reload'
+    rm -rf "${R}"
+  done
+
+  # Switching modes tears the other layout down with the same single reload.
+  make_host
+  provision --sandbox-id squad_x --unit-mode user
+  : >"${R}/calls.log"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'reload count: user to system switch succeeds' "$PROV_RC" 0
+  expect_eq 'reload count: user to system switch reloads PID1 once' "$(pid1_reloads)" 1
+  : >"${R}/calls.log"
+  provision --sandbox-id squad_x --unit-mode user
+  expect_eq 'reload count: system to user switch reloads PID1 once' "$(pid1_reloads)" 1
+  expect_eq 'reload count: system to user switch has no implicit reloads' "$(implicit_reloads)" 0
+  rm -rf "${R}"
+
+  # A docker box: still one PID1 reload; its manager reloads for the unit and
+  # for the Docker containment drop-in.
+  make_host
+  docker_shims
+  provision --sandbox-id squad_x --unit-mode user --with-docker --subuid-file "${R}/subuid" \
+    --subgid-file "${R}/subgid" --memtotal-kb 8131584 --nproc 8
+  expect_eq 'reload count: docker provision succeeds' "$PROV_RC" 0
+  expect_eq 'reload count: docker provision reloads PID1 once' "$(pid1_reloads)" 1
+  rm -rf "${R}"
+
+  # -- concurrent provisions coalesce their reloads ------------------------------
+  # Box A's reload is in progress when B and C finish writing: B's reload covers
+  # C too, so three provisions cost two reloads, not three.
+  make_host
+  touch "${R}/reload-hold"
+  # The accounts exist already: the fake account files are not safe for
+  # concurrent writers, the provisioning path under test is.
+  printf 'root:x:0:\n' >"${R}/fakedb/group"
+  for b in a b c; do
+    u="box_${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}${b}"
+    mkdir -p "${R}/home/${u}"
+    printf '%s:x:1001:1001::%s:/bin/bash\n' "$u" "${R}/home/${u}" >>"${R}/fakedb/passwd"
+  done
+  conc_run() { # USER SANDBOX
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS=20 \
+      bash "${TARGET}" --unix-user "$1" --port 20001 --sandbox-id "$2" --unit-mode system \
+      >"${R}/$1.out" 2>"${R}/$1.err"
+  }
+  conc_run box_aaaaaaaaaaaa agent_a & pid_a=$!
+  for _ in $(seq 1 500); do [ -d "${R}/reload-held" ] && break; sleep .01; done
+  conc_run box_bbbbbbbbbbbb agent_b & pid_b=$!
+  conc_run box_cccccccccccc agent_c & pid_c=$!
+  for _ in $(seq 1 1000); do [ "$(cat "${R}/run/ficus-box-reload/requested" 2>/dev/null)" = 3 ] && break; sleep .01; done
+  expect_eq 'coalesce: B and C finished their writes while A reloads' "$(cat "${R}/run/ficus-box-reload/requested")" 3
+  expect_eq 'coalesce: only A has reloaded so far' "$(pid1_reloads)" 1
+  rm "${R}/reload-hold"
+  rc_a=0; wait "$pid_a" || rc_a=$?
+  rc_b=0; wait "$pid_b" || rc_b=$?
+  rc_c=0; wait "$pid_c" || rc_c=$?
+  expect_eq 'coalesce: all three provisions succeed' "${rc_a}${rc_b}${rc_c}" 000
+  expect_eq 'coalesce: three provisions cost two PID1 reloads' "$(pid1_reloads)" 2
+  expect_eq 'coalesce: exactly one run skipped its reload' \
+    "$(cat "${R}"/box_*.err | grep -c 'coalesced: a reload that started after' || true)" 1
+  expect_eq 'coalesce: the covered tickets are recorded' "$(cat "${R}/run/ficus-box-reload/completed")" 3
+  rm -rf "${R}"
+
+  # A lost or truncated ticket counter never makes new writes look covered by
+  # an earlier reload: the next ticket starts above what was completed.
+  for requested in missing 0 garbage; do
+    make_host
+    mkdir -p "${R}/run/ficus-box-reload"
+    echo 7 >"${R}/run/ficus-box-reload/completed"
+    case "$requested" in
+      0) echo 0 >"${R}/run/ficus-box-reload/requested" ;;
+      garbage) printf 'x\n' >"${R}/run/ficus-box-reload/requested" ;;
+    esac
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "coalesce: $requested ticket counter, provision succeeds" "$PROV_RC" 0
+    expect_eq "coalesce: $requested ticket counter still reloads" "$(pid1_reloads)" 1
+    expect_eq "coalesce: $requested ticket counter continues above completed" \
+      "$(cat "${R}/run/ficus-box-reload/requested")" 8
+    rm -rf "${R}"
+  done
+
+  # A reload lock held past the bound does not hold this box up: it reloads
+  # without coalescing instead of waiting longer.
+  make_host
+  mkdir -p "${R}/run/ficus-box-reload"
+  exec 7<>"${R}/run/ficus-box-reload/reload.lock"
+  flock -x 7
+  start_ms=$(date +%s%3N)
+  PROV_RC=0
+  PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_DAEMON_RELOAD_LOCK_WAIT_SECONDS=0.3 \
+    bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id agent_x --unit-mode system \
+    >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  expect_eq 'reload lock held: provision still succeeds' "$PROV_RC" 0
+  expect_eq 'reload lock held: reloads once on its own' "$(pid1_reloads)" 1
+  expect_eq 'reload lock held: says it did not coalesce' \
+    "$(grep -c 'held the host reload lock for 0.3s; reloading for' "${R}/stderr.log")" 1
+  expect_eq 'reload lock held: bounded wait' "$(( $(date +%s%3N) - start_ms < 10000 ))" 1
+  exec 7>&-
+  rm -rf "${R}"
+
+  # -- removal leaves nothing behind ------------------------------------------------
+  make_host
+  provision --sandbox-id agent_x --unit-mode system
+  S="${R}/etc/systemd/system"
+  # A link an earlier failed `disable` left behind.
+  mkdir -p "${S}/multi-user.target.wants"
+  ln -s "${S}/ficus-box-${BOX}.service" "${S}/multi-user.target.wants/ficus-box-${BOX}.service"
+  : >"${R}/calls.log"
+  remove_run
+  expect_eq 'removal leftovers: removal succeeds' "$PROV_RC" 0
+  expect_eq 'removal leftovers: no unit file, link or drop-in of the box remains' \
+    "$(find "${S}" -name "*${BOX}*" | wc -l)" 0
+  expect_eq 'removal leftovers: its lock file is deleted' \
+    "$([[ -e ${R}/run/ficus-box-locks/ficus-box-${BOX}.lock ]] && echo present || echo gone)" gone
+  expect_eq 'removal leftovers: its failed units are reset' \
+    "$(grep -c "^systemctl reset-failed ficus-box-${BOX}.socket ficus-box-${BOX}-proxy.service ficus-box-${BOX}.service ficus-box-${BOX}.slice$" "${R}/calls.log")" 1
+  # A retried removal of an already-deleted account clears what is left.
+  provision --sandbox-id agent_x --unit-mode system
+  grep -v "^${BOX}:" "${R}/fakedb/passwd" >"${R}/fakedb/passwd.new"; mv "${R}/fakedb/passwd.new" "${R}/fakedb/passwd"
+  : >"${R}/calls.log"
+  remove_run
+  expect_eq 'retried removal: succeeds' "$PROV_RC" 0
+  expect_eq 'retried removal: clears the units and links' "$(find "${S}" -name "*${BOX}*" | wc -l)" 0
+  expect_eq 'retried removal: deletes the lock file' \
+    "$([[ -e ${R}/run/ficus-box-locks/ficus-box-${BOX}.lock ]] && echo present || echo gone)" gone
+  expect_eq 'retried removal: one reload for what it deleted' "$(pid1_reloads)" 1
+  : >"${R}/calls.log"
+  remove_run
+  expect_eq 'retried removal with nothing left: no reload' "$(pid1_reloads)" 0
+  rm -rf "${R}"
+
+  # A waiter that opened the lock file before a removal unlinked it must not
+  # hold a lock nobody else can see: it reopens the path.
+  make_host
+  docker_shims
+  provision --sandbox-id squad_lock --with-docker --subuid-file "${R}/subuid" --subgid-file "${R}/subgid" --memtotal-kb 8131584 --nproc 8
+  LOCK="${R}/run/ficus-box-locks/ficus-box-${BOX}.lock"
+  # A removal: holds the lock, unlinks the file while holding it, exits. Its own
+  # process, so no waiter inherits its descriptor.
+  touch "${R}/removal-hold"
+  ( exec 7<>"${LOCK}"; flock -x 7; touch "${R}/removal-locked"
+    while [ -e "${R}/removal-hold" ]; do sleep .01; done; rm -f "${LOCK}" ) 7>&- &
+  removal=$!
+  for _ in $(seq 1 500); do [ -e "${R}/removal-locked" ] && break; sleep .01; done
+  touch "${R}/hold"
+  rm -f "${R}/holder-entered"
+  start_locked_provision holder 5
+  holder=$CHILD
+  sleep .3
+  rm "${R}/removal-hold"
+  wait "$removal"
+  wait_holder
+  expect_eq 'unlinked lock: the waiter reopened the path and holds it' \
+    "$(flock -x -n "${LOCK}" true && echo free || echo held)" held
+  rm "${R}/hold"
+  holder_rc=0; wait "$holder" || holder_rc=$?
+  expect_eq 'unlinked lock: the waiter provisions successfully' "$holder_rc" 0
+  rm -rf "${R}"
+
+  # -- leftovers of earlier removals are cleared by provisioning ------------------
+  make_host
+  S="${R}/etc/systemd/system"
+  L="${R}/run/ficus-box-locks"
+  mkdir -p "${L}" "${S}/sockets.target.wants"
+  # A live neighbor: everything it has stays.
+  printf 'box_bbbbbbbbbbbb:x:1002:1002::%s/home/box_bbbbbbbbbbbb:/bin/bash\n' "${R}" >>"${R}/fakedb/passwd"
+  : >"${L}/ficus-box-box_bbbbbbbbbbbb.lock"
+  printf '[Socket]\n' >"${S}/ficus-box-box_bbbbbbbbbbbb.socket"
+  # Removed boxes: lock files only, and one with its whole system layout.
+  for b in 000000000001 000000000002 000000000003; do : >"${L}/ficus-box-box_${b}.lock"; done
+  for f in .service .socket -proxy.service; do printf '[Unit]\n' >"${S}/ficus-box-box_dead00000000${f}"; done
+  ln -s "${S}/ficus-box-box_dead00000000.socket" "${S}/sockets.target.wants/ficus-box-box_dead00000000.socket"
+  mkdir -p "${S}/ficus-box-box_dead00000000.slice.d" "${S}/user-1500.slice.d" "${S}/user-1002.slice.d" "${S}/user-1600.slice.d"
+  printf '[Slice]\n' >"${S}/ficus-box-box_dead00000000.slice.d/50-ficus-box.conf"
+  # uid 1500 is gone and its drop-in is old; 1002 is the live neighbor; 1600 is
+  # gone but was written a moment ago, as a box being created right now would.
+  for u in 1500 1002 1600; do printf '[Slice]\n' >"${S}/user-${u}.slice.d/50-ficus-box.conf"; done
+  touch -d '1 hour ago' "${S}/user-1500.slice.d/50-ficus-box.conf" "${S}/user-1002.slice.d/50-ficus-box.conf"
+  # A removed box whose provision or removal is running right now.
+  : >"${L}/ficus-box-box_bee000000000.lock"
+  exec 7<>"${L}/ficus-box-box_bee000000000.lock"
+  flock -x 7
+  printf '%s\n' 'ficus-box-box_dead00000000.service not-found failed failed x' \
+    'ficus-box-box_000000000001-proxy.service not-found failed failed x' \
+    'ficus-box-box_bbbbbbbbbbbb.service not-found failed failed x' >"${R}/fakedb/not-found-units"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'leftovers: provision succeeds' "$PROV_RC" 0
+  expect_eq 'leftovers: lock files of removed boxes are gone, live and busy ones stay' \
+    "$(cd "${L}" && ls | sort | paste -sd' ' -)" \
+    "ficus-box-${BOX}.lock ficus-box-box_bbbbbbbbbbbb.lock ficus-box-box_bee000000000.lock"
+  expect_eq 'leftovers: a removed box layout is gone, the live neighbor stays' \
+    "$(cd "${S}" && find . -name 'ficus-box-box_*' ! -name "*${BOX}*" | sort | paste -sd' ' -)" \
+    './ficus-box-box_bbbbbbbbbbbb.socket'
+  expect_eq 'leftovers: a still-listening socket of a removed box is stopped first' \
+    "$(grep -c '^systemctl stop ficus-box-box_dead00000000.socket ficus-box-box_dead00000000-proxy.service ficus-box-box_dead00000000.service$' "${R}/calls.log")" 1
+  expect_eq 'leftovers: only stale user-slice drop-ins are removed' \
+    "$(cd "${S}" && ls -d user-*.slice.d | sort | paste -sd' ' -)" 'user-0.slice.d user-1002.slice.d user-1600.slice.d'
+  expect_eq 'leftovers: not-found units of removed boxes are reset, live ones are not' \
+    "$(grep -c '^systemctl reset-failed ficus-box-box_dead00000000.service ficus-box-box_000000000001-proxy.service$' "${R}/calls.log")" 1
+  expect_eq 'leftovers: the deletions ride the one reload' "$(pid1_reloads)" 1
+  expect_eq 'leftovers: the run reports what it cleared' \
+    "$(grep -c 'cleared leftovers of 4 removed boxes, 1 stale user-slice drop-ins and 2 not-found units' "${R}/stderr.log")" 1
+  exec 7>&-
+  : >"${R}/fakedb/not-found-units"
+  before=$(host_snapshot)
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'leftovers: the next run is idempotent' "$PROV_RC" 0
+  expect_eq 'leftovers: the next run clears the no-longer-busy lock only' \
+    "$(cd "${L}" && ls | sort | paste -sd' ' -)" "ficus-box-${BOX}.lock ficus-box-box_bbbbbbbbbbbb.lock"
+  expect_eq 'leftovers: and changes nothing else' "$(host_snapshot)" "${before}"
+  rm -rf "${R}"
+
+  # Bounded: each provision clears at most the limit, and the rest later.
+  make_host
+  mkdir -p "${R}/run/ficus-box-locks"
+  for b in 000000000001 000000000002 000000000003 000000000004 000000000005; do
+    : >"${R}/run/ficus-box-locks/ficus-box-box_${b}.lock"
+  done
+  bounded_run() {
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_BOX_LEFTOVER_CLEANUP_LIMIT=2 \
+      bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id agent_x --unit-mode system \
+      >"${R}/stdout.log" 2>"${R}/stderr.log"
+  }
+  bounded_run
+  expect_eq 'leftover limit: first run clears two' "$(find "${R}/run/ficus-box-locks" -name 'ficus-box-box_0*' | wc -l)" 3
+  bounded_run
+  bounded_run
+  expect_eq 'leftover limit: later runs clear the rest' "$(find "${R}/run/ficus-box-locks" -name 'ficus-box-box_0*' | wc -l)" 0
+  rm -rf "${R}"
+
+  # Without a readable account list every box would look removed: do nothing.
+  make_host
+  provision --sandbox-id agent_x --unit-mode system
+  : >"${R}/run/ficus-box-locks/ficus-box-box_000000000001.lock"
+  printf 'garbage\n' >"${R}/fakedb/passwd.bad"
+  (
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}"
+    rm "${R}/etc/passwd"; ln -s ../fakedb/passwd.bad "${R}/etc/passwd"
+    bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id agent_x --unit-mode system >/dev/null 2>&1 || true
+  )
+  expect_eq 'leftovers: no cleanup when this box is missing from the account list' \
+    "$([[ -e ${R}/run/ficus-box-locks/ficus-box-box_000000000001.lock ]] && echo kept || echo deleted)" kept
   rm -rf "${R}"
 
   # -- reserved box ports ---------------------------------------------------------

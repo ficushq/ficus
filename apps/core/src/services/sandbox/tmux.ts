@@ -90,7 +90,7 @@ const MISMATCH_PATTERNS = ['server exited unexpectedly', 'protocol version misma
  * - `ficus_tmux_pane_pid NAME`: print the pid of the session's pane (its
  *   command) from either socket; 1 when no server that can be reached has it.
  * - `ficus_tmux_kill NAME`: kill on both sockets; 0 unless a server is unreachable.
- * - `ficus_tmux_new NAME CMD`: create on the Ficus socket with the pinned binary,
+ * - `ficus_tmux_new NAME CMD [ENV…]`: create on the Ficus socket with the pinned binary,
  *   handing the session the box's workload directory, then move the tmux server
  *   and the session's command into the tmux server's workload cgroup leaf
  *   (workload-leaf.ts).
@@ -153,15 +153,18 @@ ficus_tmux_new() {
   # Resolved here, in the creating command's own workload leaf: inside the
   # session it cannot be (tmux may move the pane into a systemd scope).
   if workload_dir=$(ficus_workload_dir); then session_env=(-e "${WORKLOAD_DIR_ENV}=$workload_dir"); fi
+  local env
+  for env in "\${@:3}"; do session_env+=(-e "$env"); done
   if out=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} new-session -d \${session_env[@]+"\${session_env[@]}"} -s "$1" "$2" 2>&1); then
     # Out of the creating command's leaf, so an oomd kill of that command
     # cannot end every session. Sessions' commands move to their own leaves.
-    local server_pid pane_pid
+    local server_pid pane_pid pane_target="$1"
+    [ "$#" -le 2 ] || pane_target="=$1"
     server_pid=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p '#{pid}' 2>/dev/null) || server_pid=''
     case "$server_pid" in ''|*[!0-9]*) ;; *) ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$server_pid" ;; esac
     # The session's launcher: back from the creating command's leaf or from the
     # systemd scope tmux moved it into (which new-session has finished by now).
-    pane_pid=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p -t "$1" '#{pane_pid}' 2>/dev/null) || pane_pid=''
+    pane_pid=$("$FICUS_TMUX" -L ${FICUS_TMUX_SOCKET} display-message -p -t "$pane_target" '#{pane_pid}' 2>/dev/null) || pane_pid=''
     case "$pane_pid" in ''|*[!0-9]*) ;; *) ficus_workload_leaf ${TMUX_SERVER_WORKLOAD_LEAF} "$pane_pid" ;; esac
     return 0
   fi

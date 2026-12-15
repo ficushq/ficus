@@ -1201,6 +1201,12 @@ export const localDeployments = pgTable(
     logPath: text('log_path'),
     envSecretRefs: text('env_secret_refs').array(),
     processId: varchar('process_id', { length: 255 }),
+    /** Null = legacy ownership unknown; 'idle' = no outstanding generation; otherwise a launch UUID. */
+    managedRunId: text('managed_run_id'),
+    /** Hash of the runtime incarnation the current run was dispatched into; null when unknown. */
+    managedRunRuntime: text('managed_run_runtime'),
+    /** Consumed exactly once when a reserved restart is acknowledged or reconciled as ready. */
+    managedRestartPending: boolean('managed_restart_pending').notNull().default(false),
     restartPolicy: localDeploymentRestartPolicyEnum('restart_policy').notNull().default('always'),
     restartCount: integer('restart_count').notNull().default(0),
     /**
@@ -4666,6 +4672,37 @@ export const integrationConnections = pgTable(
       sql`${table.clientAuthority} in ('local', 'platform_broker')`
     ),
     check('integration_connections_authorization_kind_check', sql`${table.authorizationKind} in ('manual', 'oauth2')`),
+  ]
+)
+
+// Separate from GitHub App credentials and never projected to a sandbox or generic secrets.
+export const githubGhcrCapabilities = pgTable(
+  'github_ghcr_capabilities',
+  {
+    connectionId: uuid('connection_id')
+      .primaryKey()
+      .references(() => integrationConnections.id, { onDelete: 'cascade' }),
+    revision: uuid('revision').notNull().defaultRandom(),
+    enabled: boolean('enabled').notNull().default(false),
+    username: varchar('username', { length: 39 }),
+    images: text('images')
+      .array()
+      .notNull()
+      .default(sql`ARRAY[]::text[]`),
+    patCiphertext: text('pat_ciphertext'),
+    patIv: text('pat_iv'),
+    patExpiresAt: timestamp('pat_expires_at', { withTimezone: true }),
+  },
+  (table) => [
+    check(
+      'github_ghcr_credential_complete',
+      sql`(${table.patCiphertext} is null) = (${table.patIv} is null) AND
+          (${table.patCiphertext} is null) = (${table.patExpiresAt} is null)`
+    ),
+    check(
+      'github_ghcr_enabled_configured',
+      sql`not ${table.enabled} or (${table.username} is not null and cardinality(${table.images}) > 0 and ${table.patExpiresAt} is not null)`
+    ),
   ]
 )
 

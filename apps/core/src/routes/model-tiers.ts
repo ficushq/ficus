@@ -1,3 +1,5 @@
+import { z } from 'zod'
+import { parseJsonObjectBody } from '../middleware/json-body-errors'
 import { asc, eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { db, agentTypes, modelTiers } from '../db'
@@ -14,6 +16,12 @@ import {
 } from '../services/model-selection'
 
 import { getModelCatalog } from '../services/model-selection/model-catalog'
+
+const tierFields = z.object({
+  label: z.string(),
+  description: z.string().nullish(),
+  sortOrder: z.number().nullish(),
+})
 
 export const modelTiersRoutes = new Hono()
 modelTiersRoutes.get('/catalog', requirePermission('agent-types:read'), async (c) => c.json(await getModelCatalog()))
@@ -34,28 +42,32 @@ modelTiersRoutes.get('/', requirePermission('agent-types:read'), async (c) => {
 })
 modelTiersRoutes.put('/:slug', requirePermission('agent-types:update'), async (c) => {
   const slug = c.req.param('slug')
-  const body = await c.req.json()
+  const body = await parseJsonObjectBody(c)
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return c.json({ error: 'slug must be kebab-case' }, 400)
+  const { chain } = body
+  if (typeof chain !== 'string') return c.json({ error: 'Model must be a non-empty string' }, 400)
   try {
-    validateModelSpecList(body.chain)
+    validateModelSpecList(chain)
   } catch (error) {
     return c.json({ error: String(error) }, 400)
   }
+  const fields = tierFields.safeParse(body)
+  if (!fields.success) return c.json({ error: 'Invalid model tier fields' }, 400)
   const accounts = Object.values(readAccountStore().accounts)
     .flat()
     .filter((account) => account.kind === 'openai-compatible')
-  const policy = inspectTierCapabilities(body.chain, accounts, Number(process.env.MODEL_CONTEXT_WINDOW_FLOOR ?? 16384))
-  const openRouterWarnings = inspectOpenRouterFallbacks(body.chain).invalid.map(
+  const policy = inspectTierCapabilities(chain, accounts, Number(process.env.MODEL_CONTEXT_WINDOW_FLOOR ?? 16384))
+  const openRouterWarnings = inspectOpenRouterFallbacks(chain).invalid.map(
     (entry) => `OpenRouter fallback skipped: ${invalidOpenRouterFallbackWarning(entry)}`
   )
   const warnings = [...policy.warnings, ...openRouterWarnings]
   if (policy.errors.length) return c.json({ error: policy.errors.join('; '), warnings }, 400)
   const values = {
     slug,
-    label: body.label,
-    description: body.description ?? null,
-    chain: body.chain,
-    sortOrder: body.sortOrder ?? 0,
+    label: fields.data.label,
+    description: fields.data.description ?? null,
+    chain,
+    sortOrder: fields.data.sortOrder ?? 0,
     updatedAt: new Date(),
   }
   await db.insert(modelTiers).values(values).onConflictDoUpdate({ target: modelTiers.slug, set: values })

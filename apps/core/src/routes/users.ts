@@ -1,3 +1,4 @@
+import { isJsonObject } from '../middleware/json-body-errors'
 import { getPostgresError } from '../db/errors'
 import { Hono } from 'hono'
 import { eq, and, ne, isNull, sql } from 'drizzle-orm'
@@ -425,8 +426,8 @@ usersRouter.patch('/:id', requirePermission('users:update'), async (c) => {
   // Whitelist only safe profile fields — explicitly exclude disabledAt, id,
   // createdAt, updatedAt. Disable/enable must go through the guarded endpoints.
   const allowed: { displayName?: string | null; email?: string } = {}
-  if (body.displayName !== undefined) allowed.displayName = body.displayName
-  if (body.email !== undefined) allowed.email = body.email
+  if (parsed.data.displayName !== undefined) allowed.displayName = parsed.data.displayName
+  if (parsed.data.email !== undefined) allowed.email = parsed.data.email
   if (allowed.email !== undefined && allowed.email !== user.email)
     await withGitHubTrustMutation(c.get('identity'), user.id, (tx) => user.update(allowed, tx), { credentials: true })
   else await user.update(allowed)
@@ -572,16 +573,17 @@ usersRouter.post('/:id/roles', requirePermission('users:update'), async (c) => {
   if (!targetUser) return c.json({ error: 'User not found' }, 404)
 
   const body = await c.req.json()
-  const { roleId, scope, squadId } = body
+  const { roleId, scope, squadId } = isJsonObject(body) ? body : {}
 
-  if (!roleId || !scope) return c.json({ error: 'roleId and scope are required' }, 400)
+  if (typeof roleId !== 'string' || !roleId || !scope) return c.json({ error: 'roleId and scope are required' }, 400)
 
   const validScopes = ['system', 'squad_default', 'squad'] as const
-  if (!validScopes.includes(scope)) {
+  if (scope !== 'system' && scope !== 'squad_default' && scope !== 'squad') {
     return c.json({ error: `scope must be one of: ${validScopes.join(', ')}` }, 400)
   }
 
-  if (scope === 'squad' && !squadId) return c.json({ error: 'squadId is required for squad scope' }, 400)
+  if (scope === 'squad' && (typeof squadId !== 'string' || !squadId))
+    return c.json({ error: 'squadId is required for squad scope' }, 400)
   if (scope !== 'squad' && squadId)
     return c.json({ error: 'squadId must not be set for system or squad_default scope' }, 400)
 
@@ -596,16 +598,16 @@ usersRouter.post('/:id/roles', requirePermission('users:update'), async (c) => {
 
   // Privilege-escalation guard: the caller may only grant permissions they
   // themselves hold, resolved in the scope the assignment targets.
+  const assignmentSquadId = scope === 'squad' && typeof squadId === 'string' ? squadId : undefined
   const callerIdentity = c.get('identity') as Identity
-  const lacking = await ungrantablePermissions(callerIdentity, role, scope === 'squad' ? squadId : undefined)
+  const lacking = await ungrantablePermissions(callerIdentity, role, assignmentSquadId)
   if (lacking.length > 0) {
     return c.json({ error: `Cannot grant permissions you do not hold: ${lacking.join(', ')}` }, 403)
   }
   // A role carrying squads:update makes a linked GitHub account trusted; only a person grants it
   // to someone who does not hold it yet, whether or not that person has linked an account.
   await requireHumanForTrustGrant(callerIdentity, [role], userId, {
-    alreadyHeld: () =>
-      hasUserPermissionWithExecutor(db, userId, 'squads:update', scope === 'squad' ? squadId : undefined),
+    alreadyHeld: () => hasUserPermissionWithExecutor(db, userId, 'squads:update', assignmentSquadId),
   })
 
   try {
@@ -617,7 +619,7 @@ usersRouter.post('/:id/roles', requirePermission('users:update'), async (c) => {
           subjectId: userId,
           roleId,
           scope,
-          squadId: squadId ?? null,
+          squadId: assignmentSquadId ?? null,
         })
         .returning()
     )

@@ -353,13 +353,13 @@ describe('auto-merge enabling versus delivery', () => {
       '`ficus pr merge <pr-number> --workstream <ws-id> --head <validated-head-sha>`, never raw gh pr merge',
       '`gh pr merge --auto` merges an already-mergeable (CLEAN) pull request at once instead of queueing it',
       'every internal review step approved that exact head, or a reviewer with write access approved it on GitHub, which a flow without a review step always needs',
-      'a CLEAN pull request with green CI is merged. A blocked one is queued only where the base requires approval of the latest push',
+      'a CLEAN pull request is merged when CI is green on that head, or when the repository has no PR CI there (no check passed, failed or is pending, every reported check was skipped or neutral, the base branch requires no status check, no check suite or commit status on the head is still starting or running or ended without a passing result, and the head has been on the pull request for 5 minutes), which the output and delivery evidence state as no PR CI, never as CI passed. A blocked one is queued only where the base requires approval of the latest push',
       'otherwise run it again once CLEAN',
       'If native auto-merge is queued on the delivery pull request, disable it (gh pr merge <pr-number> --disable-auto) when you request rework: it survives pushes.',
       'Otherwise it refuses, names what is missing, and changes nothing',
       'read every review and comment body and route any unresolved request to tracked rework',
       'Never work around a refusal with gh, --admin',
-      'Record its result (head, basis, check state) in delivery evidence',
+      'Record its result (head, basis, check state, or that the repository has no PR CI) in delivery evidence',
     ])
       expect(instructions).toContain(text)
     // The old guidance let the agent run the CLEAN merge itself with gh.

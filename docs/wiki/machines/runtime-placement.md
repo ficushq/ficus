@@ -131,10 +131,16 @@ correctness gap flagged in the slice-5 review). Two guards keep this safe:
   leak applies on a **failed teardown** (a `ready` machine that goes
   unreachable mid-teardown) and on the null-pin dead-machine re-placement path
   in `box-manager.ensureBox`.
-- **Best-effort, never blocking.** The teardown call is wrapped so a
-  mid-teardown failure (network blip, the old machine going away mid-call) is
-  logged and swallowed, not rethrown — the code always falls through to bind
-  on the new machine regardless of whether the old teardown succeeded.
+- **Best-effort for agent and system-manager boxes.** The teardown call is
+  wrapped so a mid-teardown failure (network blip, the old machine going away
+  mid-call) is logged and swallowed, not rethrown — the code falls through to
+  bind on the new machine regardless of whether the old teardown succeeded.
+  A **squad** removal has already fenced its row as `removing`, which bind
+  refuses, so its failure fails the ensure instead. The next ensure resumes the
+  teardown on the old machine or, once that machine is dead, drops the row and
+  binds on the new one (see Stranded squad removal in
+  [runtime-lifecycle.md](runtime-lifecycle.md)). A squad migrate teardown gets
+  the 5-minute removal budget, since `--remove` tars the whole home.
 
 Neither guard changes the null-pin, sticky (same-machine), or dead-machine
 placement paths — migrate-with-teardown only engages on an explicit,

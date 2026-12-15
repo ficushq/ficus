@@ -178,9 +178,15 @@ reads the stream's bound pull request and the flow live. The approval that
 counts is every internal review step approving that exact head (Core records
 the head each result was submitted at; a step run by the agent whose work it
 reviews never counts), or a reviewer with write access approving that exact head
-on GitHub; a flow without a review step always needs the latter. With it, a
+on GitHub after it was pushed (GitHub can move an older approval onto a head
+merged in from the base; that never counts, so request a re-review); a flow
+without a review step always needs the latter. With it, a
 CLEAN pull request is merged when CI is green on that head (skipped checks are
-not passes). A blocked one gets native auto-merge with a merge commit only where
+not passes), or when the repository has no PR CI there: no check passed, failed
+or is pending, every reported check was skipped or neutral, the base branch
+requires no status check, nothing on the head is still starting or ended without a
+passing result, and the head has been on the pull request for 5 minutes (a refusal saying CI may not have started
+yet names when to run it again). Then record it as no PR CI, never as CI passed. A blocked one gets native auto-merge with a merge commit only where
 the base dismisses stale approvals or requires approval of the latest push
 (GitHub checks the head only when queueing); a flow without a review step may
 then also queue before its approval. Elsewhere, run the command again once the

@@ -1,16 +1,13 @@
 import { ghcrImportBudget } from '@ficus/shared'
-import { join } from 'node:path'
 import { and, eq, sql } from 'drizzle-orm'
 import { db, withDedicatedDbTransaction } from '../../../db'
 import { machines, sshTrustKeys, sshTrustTargets } from '../../../db/schema'
-import { getHomeDir } from '../../../lib/utils/home'
 import { getMachineBox, tryLockSquadBoxPlacement, type Machine } from '../../machines/queries'
 import { defaultSshRunner, type SshRunner } from '../../machines/ssh'
 import { hasPermission } from '../../rbac'
 import { isVmRuntime } from '../../sandbox/runtime'
-import { getSecretStore } from '../../secrets'
 import { machineTrustSpec } from '../../ssh-trust'
-import { GHCR_ASSIGNMENTS_FILE, readGhcrAssignments } from './assignments'
+import { readGhcrPat, resolveGhcrGrant } from './accounts'
 import { createGhcrPull, type GhcrPullDependencies } from './pull'
 import { fetchGhcr } from './registry'
 import { ghcrMachineArchitectureMatches, loadIntoVmSquad, resolveVmSquad, vmTargetForBox } from './vm-daemon'
@@ -42,7 +39,7 @@ async function trustedReadyMachine(
   return trusted ? machine : undefined
 }
 
-type RuntimeGhcrDependencies = Pick<GhcrPullDependencies, 'readAssignments' | 'readPat' | 'fetchRegistry'> & {
+type RuntimeGhcrDependencies = Pick<GhcrPullDependencies, 'resolveGrant' | 'readPat' | 'fetchRegistry'> & {
   runtime: () => 'vm' | undefined
   ssh: SshRunner
 }
@@ -50,7 +47,7 @@ type RuntimeGhcrDependencies = Pick<GhcrPullDependencies, 'readAssignments' | 'r
 export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
   return createGhcrPull({
     hasUsePermission: (identity, squadId) => hasPermission(identity, 'integrations:use', squadId),
-    readAssignments: deps.readAssignments,
+    resolveGrant: deps.resolveGrant,
     resolveTarget: (squadId) =>
       resolveVmSquad(deps.runtime(), squadId, async (sandboxId) => {
         const box = await getMachineBox(sandboxId)
@@ -59,9 +56,9 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
       }),
     readPat: deps.readPat,
     fetchRegistry: deps.fetchRegistry,
-    async load(target, image, signal) {
+    async load(target, image, signal, stillAuthorized) {
       const { sshTimeoutMs } = ghcrImportBudget(image.archiveBytes)
-      await withDedicatedDbTransaction(async (tx) => {
+      return withDedicatedDbTransaction(async (tx) => {
         // Keep the box assigned here through the bounded SSH call without holding
         // a row lock that would block activity, listening stamps or turn pickup.
         signal.throwIfAborted()
@@ -79,6 +76,7 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
         await tx.execute(
           sql`SELECT set_config('idle_in_transaction_session_timeout', ${String(sshTimeoutMs + 15_000)}, true)`
         )
+        if (!(await stillAuthorized())) return false
         signal.throwIfAborted()
         await loadIntoVmSquad(current, image, (command, path) =>
           deps.ssh.run(machine, command, {
@@ -86,6 +84,7 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
             timeoutMs: sshTimeoutMs,
           })
         )
+        return true
       })
     },
   })
@@ -93,8 +92,8 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
 
 export const pullGhcrImage = createRuntimeGhcrPull({
   runtime: () => (isVmRuntime() ? 'vm' : undefined),
-  readAssignments: () => readGhcrAssignments(join(getHomeDir(), GHCR_ASSIGNMENTS_FILE)),
-  readPat: (squadId) => getSecretStore().readStoredValue(`__integration-credential:ghcr-pull:${squadId}`),
+  resolveGrant: resolveGhcrGrant,
+  readPat: readGhcrPat,
   fetchRegistry: fetchGhcr,
   ssh: defaultSshRunner,
 })

@@ -44,6 +44,39 @@
   whole home machine-side as belt-and-braces, then `userdel -r`), then delete the
   box row. Agent/system-manager boxes archive their `~/.private`; squad boxes
   (shared workspace, nothing per-remove to keep) do not.
+- **No `userdel` under a live session.** Before it archives the home,
+  `--remove` stops the box user's manager, runs `loginctl terminate-user`, and
+  waits up to 10 seconds until `loginctl list-sessions` shows no session of the
+  uid and no process of it is left. It checks again right before `userdel`.
+  If anything remains, or logind does not answer, it exits 76 without
+  deleting the account, and Core raises `BoxSessionsRemainError`. A failure at
+  the first check archives nothing; a failure at the second leaves the archive
+  already written, and `prune_box_archives` bounds those on retry. Callers
+  retry as for any failed teardown (a squad box stays `removing`, see below).
+  Deleting a user whose sessions were still closing wedged systemd-logind and
+  every new SSH login on a host on 2026-12-15. Removal itself opens no session:
+  it does not use `systemctl --machine=<user>@.host --user`, which opens a
+  logind session (PAM service `login`) for the box user on every call.
+- **Stranded squad removal.** A squad removal holds the VM setup lease and marks
+  the row `removing` before any host work, so a GHCR import or rebind cannot
+  race it. If the host teardown then fails, the row stays `removing`: binds,
+  status stamps, imports and `stopBox` refuse it, and box health reports
+  `failed`. The next ensure (under the same lease) recovers it by host status:
+  - **`ready`:** re-run the teardown, at most once per removal budget
+    (5 minutes, measured from the last attempt's `updatedAt`). Until then the
+    ensure fails with a retry time. A failed retry keeps the marker.
+  - **missing, `unreachable` or `terminated`:** drop the row without SSH and
+    place the box again. If the host returns, the machine remnant sweep reclaims
+    the row-less box user.
+  - **any other status (for example `parked`):** stay fenced.
+
+  Two cases need an operator. A `ready` host whose `--remove` keeps failing:
+  fix the host, then the next ensure or `POST /api/squads/:id/sandbox/stop`
+  resumes the teardown; if the host is really gone, the machine check API
+  persists it as `unreachable` and the next ensure drops the row. A host in any
+  other status (for example `parked`): bring it back to `ready`, or
+  `DELETE /api/machines/:id` if it will not return, whose cascade removes the
+  row. Never edit the row by hand.
 - **Archive sweeping.** Core-side archives are written as
   `<sandboxId>-<epochMillis>/private.tar.gz` — a per-archive directory named for
   its trailing epoch. The existing private-archive janitor

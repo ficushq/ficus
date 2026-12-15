@@ -2,6 +2,7 @@ import { CheckIcon, ClipboardIcon } from '../icons'
 import { GitHubWebhookSettings } from './GitHubWebhookSettings'
 import { GitHubRepositoryAccess } from './GitHubRepositoryAccess'
 import { GitHubCommitSigning } from './GitHubCommitSigning'
+import { GitHubGhcrSettings } from './GitHubGhcrSettings'
 import { ConnectionSquads } from './ConnectionSquads'
 import { ConnectionList, ConnectionRow } from './ConnectionRow'
 import { connectionConfirmQuestion, connectionStatus } from './connectionStatus'
@@ -398,6 +399,7 @@ export function GitHubIntegrationSettings({
                     />
                   </>
                 )}
+                {!onboarding && <GitHubGhcrSettings connectionId={connection.id} canWrite={canWrite} />}
                 <ConnectionSquads
                   provider="github"
                   providerLabel="GitHub"

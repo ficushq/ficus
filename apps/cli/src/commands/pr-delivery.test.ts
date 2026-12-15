@@ -6,11 +6,14 @@ import { GitHubError, type GitHubRequest, registerPrCommands } from './pr'
 import {
   checksGreen,
   decideMerge,
+  NO_PR_CI_SETTLE_MS,
+  readCiStart,
   exactHeadApprovers,
   hasWriteAccess,
   internalReviewCovers,
   readPullRequest,
   reviewStepIds,
+  type CiStart,
   type LivePullRequest,
   type MergeFacts,
 } from './pr-delivery'
@@ -20,6 +23,13 @@ const REPO = 'acme/app'
 const HEAD = 'a'.repeat(40)
 const OLD = 'b'.repeat(40)
 const BRANCH = 'work/stream'
+/** When the head was pushed, and a moment long enough after it for CI to have registered. */
+const PUSHED = '2026-12-15T12:00:00.000Z'
+const SETTLED = Date.parse(PUSHED) + NO_PR_CI_SETTLE_MS + 60_000
+/** When the fixture reviewer approved: after the head was pushed, so it saw that head. */
+const APPROVED_AT = '2026-12-15T12:30:00Z'
+/** A time before the head was pushed: an approval then never saw the head. */
+const BEFORE_PUSH = '2026-12-15T11:50:00Z'
 
 const green = [
   { name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' },
@@ -107,14 +117,22 @@ function facts(overrides: Partial<MergeFacts> = {}): MergeFacts {
     writeAccess: { noahsaso: true },
     callerLogin: 'ficusagent',
     freshApprovalRequired: false,
+    headPushedAt: PUSHED,
     ...overrides,
   }
 }
 
-const noah = (commit: string, state = 'APPROVED') => ({ author: 'noahsaso', isBot: false, state, commit })
+const noah = (commit: string, state = 'APPROVED', submittedAt = APPROVED_AT) => ({
+  author: 'noahsaso',
+  isBot: false,
+  state,
+  commit,
+  submittedAt,
+})
 const blocked = (overrides: Partial<LivePullRequest> = {}) =>
   pullRequest({ mergeStateStatus: 'BLOCKED', checksState: 'PENDING', ...overrides })
 const reasons = (decision: ReturnType<typeof decideMerge>) => decision.reasons.join(' ')
+const UNNAMED = '(a ruleset rule that requires status checks without naming any)'
 
 async function preset(name: string): Promise<WorkflowRun['definition']> {
   const file = Bun.file(new URL(`../../../../config/workflows/${name}.yaml`, import.meta.url))
@@ -344,7 +362,7 @@ describe('CLEAN pull requests', () => {
       [pullRequest({ reviews: [noah(HEAD)] }), { callerLogin: 'noahsaso' }],
     ] as const)
       expect(decideMerge(facts({ pr, flow: solo(), ...extra })).action).toBe('refuse')
-    expect(exactHeadApprovers(pullRequest({ reviews: [noah(HEAD)] }), HEAD, 'noahsaso')).toEqual([])
+    expect(exactHeadApprovers(pullRequest({ reviews: [noah(HEAD)] }), HEAD, PUSHED, 'noahsaso')).toEqual([])
   })
 
   test('CLEAN merges when every internal review step approved this exact head, even with an older human approval', () => {
@@ -393,6 +411,7 @@ describe('CLEAN pull requests', () => {
   test('skipped checks are named and not counted as passes, and all-skipped CI is not green', () => {
     expect(checksGreen(pullRequest())).toEqual({
       green: true,
+      noPrCi: false,
       detail: 'all 2 checks that ran passed; skipped, not counted as passes: Proof',
     })
     const skippedOnly = pullRequest({
@@ -405,6 +424,258 @@ describe('CLEAN pull requests', () => {
     const decision = decideMerge(facts({ pr: { ...skippedOnly, reviews: [noah(HEAD)] } }))
     expect(decision.action).toBe('refuse')
     expect(reasons(decision)).toContain('no check on this head succeeded')
+  })
+})
+
+describe('a repository without PR CI', () => {
+  const none = { checks: [], checksState: undefined }
+  const skippedOnly = {
+    checksState: 'SUCCESS',
+    checks: [
+      { name: 'Proof', status: 'COMPLETED', conclusion: 'SKIPPED' },
+      { name: 'info', status: 'COMPLETED', conclusion: 'NEUTRAL' },
+    ],
+  }
+  /** Approved on GitHub at the head, CLEAN, a base that requires no status check, and a settled head. */
+  const noCi = (checks: Partial<LivePullRequest>, overrides: Partial<MergeFacts> = {}) =>
+    facts({
+      pr: pullRequest({ reviews: [noah(HEAD)], ...checks }),
+      requiredStatusChecks: [],
+      ciStart: { suites: [], pendingStatuses: [], headSince: PUSHED, readAt: SETTLED },
+      ...overrides,
+    })
+
+  test('merges a CLEAN, approved head with no check at all and says there is no PR CI', () => {
+    const decision = decideMerge(noCi(none))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    expect(reasons(decision)).toContain('the repository has no PR CI on this head (no check ran')
+    expect(reasons(decision)).toContain('the base branch requires no status check')
+    expect(reasons(decision)).toContain('nothing started on the head in the 5 minutes after it arrived')
+    expect(reasons(decision)).not.toContain('passed')
+    // The internal review alone is approval enough, as with CI.
+    expect(decideMerge(noCi(none, { pr: pullRequest(none) }))).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+  })
+
+  test('merges when every reported check was skipped or neutral, and names them', () => {
+    const decision = decideMerge(noCi(skippedOnly))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    expect(reasons(decision)).toContain('only skipped or neutral checks reported: Proof (SKIPPED), info (NEUTRAL)')
+  })
+
+  test('refuses when the base requires a status check, or its required checks could not be read', () => {
+    for (const checks of [none, skippedOnly]) {
+      const required = decideMerge(noCi(checks, { requiredStatusChecks: ['build'] }))
+      expect(required.action).toBe('refuse')
+      expect(reasons(required)).toContain('the base branch requires the status checks build')
+      const unread = decideMerge(noCi(checks, { requiredStatusChecks: undefined }))
+      expect(unread.action).toBe('refuse')
+      expect(reasons(unread)).toContain('required status checks could not be read')
+    }
+  })
+
+  test('a ruleset rule that requires status checks without naming any refuses and says so', () => {
+    const unnamed = decideMerge(noCi(none, { requiredStatusChecks: [UNNAMED] }))
+    expect(unnamed.action).toBe('refuse')
+    expect(reasons(unnamed)).toContain(
+      'no CI check has reported on this head yet, and a ruleset rule on the base branch requires status checks without naming any, so Ficus treats the base as running PR CI.'
+    )
+    expect(reasons(unnamed)).not.toContain(UNNAMED)
+    const both = decideMerge(noCi(none, { requiredStatusChecks: ['build', UNNAMED] }))
+    expect(reasons(both)).toContain(
+      'the base branch requires the status checks build, and a ruleset rule on the base branch requires status checks without naming any'
+    )
+  })
+
+  test('a failing or pending check still refuses, however the base is configured', () => {
+    const failing = decideMerge(
+      noCi({
+        checksState: 'FAILURE',
+        checks: [...skippedOnly.checks, { name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }],
+      })
+    )
+    expect(failing.action).toBe('refuse')
+    expect(reasons(failing)).toContain('failing checks: test (FAILURE)')
+    const pending = decideMerge(
+      noCi({ checksState: 'PENDING', checks: [...skippedOnly.checks, { name: 'test', status: 'QUEUED' }] })
+    )
+    expect(pending.action).toBe('refuse')
+    expect(reasons(pending)).toContain('checks still running: test')
+    // A pending rollup with no check listed yet is not "no CI" either.
+    const starting = decideMerge(noCi({ checksState: 'PENDING', checks: [] }))
+    expect(starting.action).toBe('refuse')
+    expect(reasons(starting)).toContain('checks still running')
+  })
+
+  test('passing checks merge as before, reported as CI that passed', () => {
+    const decision = decideMerge(noCi({}))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'passed' })
+    expect(reasons(decision)).toContain('all 2 checks that ran passed')
+    expect(reasons(decision)).not.toContain('no PR CI')
+  })
+
+  test('every other guard still applies: approval, CLEAN, completion-ready and the exact head', () => {
+    const unapproved = decideMerge(noCi(none, { flow: solo(), pr: pullRequest({ ...none, reviews: [noah(OLD)] }) }))
+    expect(unapproved.action).toBe('refuse')
+    expect(reasons(unapproved)).toContain('nobody approved the exact head')
+    for (const mergeStateStatus of ['UNSTABLE', 'DIRTY', 'UNKNOWN']) {
+      const notClean = decideMerge(noCi({ ...none, mergeStateStatus }))
+      expect(notClean.action).toBe('refuse')
+      expect(reasons(notClean)).toContain(`merge state is ${mergeStateStatus}`)
+    }
+    const running = decideMerge(noCi(none, { flow: { ...reviewedAt(HEAD), status: 'running' } }))
+    expect(reasons(running)).toContain('not completion-ready')
+    const moved = decideMerge(noCi({ ...none, headRefOid: OLD }))
+    expect(reasons(moved)).toContain(`not the validated head ${HEAD}`)
+    const unknown = decideMerge(noCi({ ...none, checksUnread: true }))
+    expect(unknown.action).toBe('refuse')
+    expect(reasons(unknown)).toContain("the head's checks could not be read")
+  })
+})
+
+describe('CI that has not started yet on a head without checks', () => {
+  /** A CLEAN head approved on GitHub, no check reported, a base requiring none, and these CI-start facts. */
+  const decide = (ciStart: Partial<CiStart> | undefined) =>
+    decideMerge(
+      facts({
+        pr: pullRequest({ reviews: [noah(HEAD)], checks: [], checksState: undefined }),
+        requiredStatusChecks: [],
+        ...(ciStart
+          ? { ciStart: { suites: [], pendingStatuses: [], headSince: PUSHED, readAt: SETTLED, ...ciStart } }
+          : {}),
+      })
+    )
+  const idleClaude = { app: 'claude', status: 'queued', checkRuns: 0 }
+
+  test('a queued or requested GitHub Actions suite refuses, even with no check run and a settled head', () => {
+    for (const status of ['queued', 'requested', 'waiting']) {
+      const decision = decide({ suites: [{ app: 'github-actions', status, checkRuns: 0 }] })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`CI may not have started yet on ${HEAD}, or it is still running`)
+      expect(reasons(decision)).toContain(
+        `check suites on the head are not complete: github-actions (${status}, 0 check runs)`
+      )
+      expect(reasons(decision)).toContain('left untouched')
+    }
+  })
+
+  test('an in-progress suite refuses, from Actions or from any app that started a check run', () => {
+    for (const suite of [
+      { app: 'github-actions', status: 'in_progress', checkRuns: 3 },
+      { app: 'circleci-checks', status: 'in_progress', checkRuns: 1 },
+      { app: 'buildkite', status: 'queued', checkRuns: 2 },
+    ]) {
+      const decision = decide({ suites: [idleClaude, suite] })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`not complete: ${suite.app} (${suite.status}`)
+      expect(reasons(decision)).not.toContain('claude')
+    }
+  })
+
+  test('a GitHub Actions run that failed to start or waits for approval refuses: CI exists but did not run', () => {
+    for (const conclusion of ['startup_failure', 'action_required']) {
+      const decision = decide({
+        suites: [idleClaude, { app: 'github-actions', status: 'completed', conclusion, checkRuns: 0 }],
+      })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`CI did not run on ${HEAD}`)
+      expect(reasons(decision)).toContain(`github-actions (${conclusion}, 0 check runs)`)
+      expect(reasons(decision)).toContain('left untouched')
+    }
+  })
+
+  test('any complete suite without a passing conclusion refuses; only an idle app that went stale does not', () => {
+    for (const suite of [
+      { app: 'github-actions', status: 'completed', conclusion: 'failure', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'cancelled', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'timed_out', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', conclusion: 'stale', checkRuns: 0 },
+      { app: 'circleci-checks', status: 'completed', conclusion: 'failure', checkRuns: 0 },
+      { app: 'github-actions', status: 'completed', checkRuns: 0 },
+    ]) {
+      const decision = decide({ suites: [suite] })
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(`CI did not run on ${HEAD}`)
+      expect(reasons(decision)).toContain(`${suite.app} (${suite.conclusion ?? 'no conclusion'}, 0 check runs)`)
+    }
+    for (const conclusion of ['success', 'neutral', 'skipped'])
+      expect(
+        decide({ suites: [{ app: 'github-actions', status: 'completed', conclusion, checkRuns: 0 }] })
+      ).toMatchObject({
+        action: 'merge',
+        ci: 'no-pr-ci',
+      })
+    // GitHub closes an idle app's queued suite as stale after 14 days; that is still not CI.
+    expect(decide({ suites: [{ ...idleClaude, status: 'completed', conclusion: 'stale' }] })).toMatchObject({
+      action: 'merge',
+      ci: 'no-pr-ci',
+    })
+  })
+
+  test('a pending commit status refuses', () => {
+    const decision = decide({ pendingStatuses: ['ci/jenkins'] })
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain('commit statuses on the head are pending: ci/jenkins')
+  })
+
+  test('a fresh head inside the settling window refuses and says when to run again', () => {
+    const fresh = decide({ readAt: Date.parse(PUSHED) + 90_000 })
+    expect(fresh.action).toBe('refuse')
+    expect(reasons(fresh)).toContain(
+      `CI may not have started yet on ${HEAD}: the head arrived on the pull request 90 seconds ago`
+    )
+    expect(reasons(fresh)).toContain('Run this again after 2026-12-15T12:05:00.000Z')
+    // Just inside the window still refuses; an idle app's queued suite is named as waiting.
+    const edge = decide({ readAt: Date.parse(PUSHED) + NO_PR_CI_SETTLE_MS - 1, suites: [idleClaude] })
+    expect(edge.action).toBe('refuse')
+    expect(reasons(edge)).toContain('check suites still waiting to start: claude (queued, 0 check runs)')
+    // A clock behind GitHub's never reads as settled.
+    expect(decide({ readAt: Date.parse(PUSHED) - 30_000 }).action).toBe('refuse')
+  })
+
+  test('a settled head with no suite, or only completed or idle ones, merges as no PR CI', () => {
+    expect(decide({ suites: [] })).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    const exact = decide({ readAt: Date.parse(PUSHED) + NO_PR_CI_SETTLE_MS })
+    expect(exact).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    // ficushq/ficus-paper: a skipped blacksmith-sh suite and the claude app's suite, queued forever.
+    const paper = decide({
+      suites: [{ app: 'blacksmith-sh', status: 'completed', conclusion: 'skipped', checkRuns: 1 }, idleClaude],
+    })
+    expect(paper).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    expect(reasons(paper)).toContain('idle check suites with no check run ignored: claude (queued, 0 check runs)')
+    expect(reasons(paper)).not.toContain('blacksmith-sh')
+  })
+
+  test('unread suites or statuses, or an unknown push time, refuse', () => {
+    const unread = decide(undefined)
+    expect(unread.action).toBe('refuse')
+    expect(reasons(unread)).toContain('its check suites or commit statuses could not be read')
+    const unknown = decide({ headSince: undefined })
+    expect(unknown.action).toBe('refuse')
+    expect(reasons(unknown)).toContain('could not show when the head was pushed')
+    expect(decide({ headSince: 'not a date' }).action).toBe('refuse')
+    const noClock = decide({ readAt: undefined })
+    expect(noClock.action).toBe('refuse')
+    expect(reasons(noClock)).toContain("GitHub's current time could not be read")
+  })
+
+  test('repositories with checks never depend on it: passing CI merges without it, failing CI refuses', () => {
+    expect(decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD)] }) }))).toMatchObject({
+      action: 'merge',
+      ci: 'passed',
+    })
+    const failing = decideMerge(
+      facts({
+        pr: pullRequest({
+          reviews: [noah(HEAD)],
+          checksState: 'FAILURE',
+          checks: [{ name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }],
+        }),
+        requiredStatusChecks: [],
+        ciStart: { suites: [], pendingStatuses: [], headSince: PUSHED, readAt: SETTLED },
+      })
+    )
+    expect(failing.action).toBe('refuse')
+    expect(reasons(failing)).toContain('failing checks: test (FAILURE)')
   })
 })
 
@@ -581,18 +852,101 @@ describe('refusals that do not depend on approvals', () => {
 
   test('a later approval by the same reviewer replaces their change request', () => {
     const pr = pullRequest({ reviews: [noah(OLD, 'CHANGES_REQUESTED'), noah(HEAD)] })
-    expect(exactHeadApprovers(pr, HEAD)).toEqual(['noahsaso'])
+    expect(exactHeadApprovers(pr, HEAD, PUSHED)).toEqual(['noahsaso'])
     expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('merge')
   })
 
   test('a dismissed approval no longer counts', () => {
     const pr = pullRequest({ reviews: [noah(HEAD), noah(HEAD, 'DISMISSED')] })
-    expect(exactHeadApprovers(pr, HEAD)).toEqual([])
+    expect(exactHeadApprovers(pr, HEAD, PUSHED)).toEqual([])
     expect(decideMerge(facts({ pr, flow: solo() })).action).toBe('refuse')
   })
 
   test('nothing to do when already merged', () => {
     expect(decideMerge(facts({ pr: pullRequest({ state: 'MERGED' }) })).action).toBe('none')
+  })
+})
+
+describe('approvals submitted before the head was pushed', () => {
+  // PR 1350: an approval at 57a1af40, then a merge of main that left the diff unchanged. GitHub moved
+  // the approval's commit to the merge commit although the reviewer never saw it.
+  const rebound = () => pullRequest({ reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH)], reviewDecision: 'APPROVED' })
+
+  test('an approval GitHub rebinds to a head merged in from the base does not count, and says to request a re-review', () => {
+    const decision = decideMerge(facts({ pr: rebound(), flow: solo() }))
+    expect(decision.action).toBe('refuse')
+    const text = reasons(decision)
+    expect(text).toContain(`GitHub reports the approval by noahsaso (submitted ${BEFORE_PUSH}) on ${HEAD}`)
+    expect(text).toContain(`that head was pushed at ${PUSHED}, after the approval, so the reviewer never saw it`)
+    expect(text).toContain(`Request a re-review from noahsaso so they approve ${HEAD} itself, then run this again.`)
+    expect(text).not.toContain('approved on GitHub by noahsaso')
+    expect(exactHeadApprovers(rebound(), HEAD, PUSHED)).toEqual([])
+  })
+
+  test('a rebound approval neither queues auto-merge nor keeps a queued one', () => {
+    const fresh = { flow: solo(), freshApprovalRequired: true }
+    const queue = decideMerge(facts({ ...fresh, pr: { ...rebound(), mergeStateStatus: 'BLOCKED' } }))
+    expect(queue.action).toBe('refuse')
+    expect(reasons(queue)).toContain('Request a re-review from noahsaso')
+    expect(reasons(queue)).toContain('GitHub already counts an approval submitted before this head was pushed')
+    const queued = decideMerge(
+      facts({ ...fresh, pr: { ...rebound(), mergeStateStatus: 'BLOCKED', autoMerge: { mergeMethod: 'MERGE' } } })
+    )
+    expect(queued.action).toBe('refuse')
+    expect(reasons(queued)).toContain('Disable it now (gh pr merge 42 --disable-auto)')
+  })
+
+  test('with a review step that did not cover the head, the refusal offers rework or a re-review', () => {
+    const decision = decideMerge(facts({ pr: rebound(), flow: reviewedAt(OLD) }))
+    expect(decision.action).toBe('refuse')
+    expect(reasons(decision)).toContain(
+      `Request tracked rework so the review step reviews this head, or request a re-review from noahsaso so they approve ${HEAD} itself`
+    )
+  })
+
+  test('an approval submitted after the head was pushed merges', () => {
+    const pr = pullRequest({ reviews: [noah(HEAD, 'APPROVED', '2026-12-15T12:00:01Z')] })
+    expect(decideMerge(facts({ pr, flow: solo() }))).toMatchObject({
+      action: 'merge',
+      basis: 'approved on GitHub by noahsaso on the exact head',
+    })
+  })
+
+  test('a missing or unparseable push time refuses an exact-head approval', () => {
+    for (const headPushedAt of [undefined, 'not a time']) {
+      const decision = decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD)] }), flow: solo(), headPushedAt }))
+      expect(decision.action).toBe('refuse')
+      expect(reasons(decision)).toContain(
+        `GitHub reports the approval by noahsaso (submitted ${APPROVED_AT}) on ${HEAD}, but Ficus could not read when that head was pushed`
+      )
+      expect(reasons(decision)).toContain('Request a re-review from noahsaso')
+    }
+  })
+
+  test('an approval with no submission time, or submitted the same moment as the push, does not count', () => {
+    const unknown = { author: 'noahsaso', isBot: false, state: 'APPROVED', commit: HEAD }
+    const unknownDecision = decideMerge(facts({ pr: pullRequest({ reviews: [unknown] }), flow: solo() }))
+    expect(unknownDecision.action).toBe('refuse')
+    expect(reasons(unknownDecision)).toContain('noahsaso (submitted at an unknown time)')
+    expect(
+      decideMerge(facts({ pr: pullRequest({ reviews: [noah(HEAD, 'APPROVED', PUSHED)] }), flow: solo() })).action
+    ).toBe('refuse')
+  })
+
+  test('the internal review still covers the head when a GitHub approval is stale', () => {
+    const decision = decideMerge(facts({ pr: rebound() }))
+    expect(decision).toMatchObject({ action: 'merge' })
+    if (decision.action === 'merge') expect(decision.basis).toContain('every internal review step')
+  })
+
+  test('a fresh approval by another reviewer counts beside a stale one', () => {
+    const pr = pullRequest({
+      reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH), { ...noah(HEAD), author: 'photon' }],
+    })
+    expect(decideMerge(facts({ pr, flow: solo(), writeAccess: { noahsaso: true, photon: true } }))).toMatchObject({
+      action: 'merge',
+      basis: 'approved on GitHub by photon on the exact head',
+    })
   })
 })
 
@@ -616,13 +970,36 @@ function fakeGitHub(
   live: LivePullRequest,
   permissions: Record<string, string | number> = { noahsaso: 'admin' },
   viewer: string | number = 'ficusagent',
-  rules: 'fresh' | 'stale' | 'unreadable' = 'stale'
+  rules: 'fresh' | 'stale' | 'unreadable' = 'stale',
+  /** Status checks the base requires through a ruleset and through classic branch protection. */
+  required: { ruleset?: string[]; classic?: string[]; branchUnreadable?: boolean } = {},
+  /** The head's check suites and statuses, its pushes to the branch and the pull request's timeline. */
+  ci: {
+    suites?: Array<{ app: string; status: string; conclusion?: string; runs: number }>
+    pendingStatuses?: string[]
+    pushes?: Array<{ after: string; timestamp: string }>
+    createdAt?: string
+    events?: string[]
+    suitesUnreadable?: boolean
+    activityUnreadable?: boolean
+  } = {}
 ) {
   const calls: Array<{ method: string; path: string; body?: any }> = []
   let enableError: string | undefined
   const github: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> => {
     calls.push({ method, path, body })
     if (method === 'POST' && path === '/graphql') {
+      if (body.query.includes('timelineItems'))
+        return {
+          data: {
+            repository: {
+              pullRequest: {
+                createdAt: ci.createdAt ?? PUSHED,
+                timelineItems: { nodes: (ci.events ?? []).map((createdAt) => ({ createdAt })) },
+              },
+            },
+          },
+        } as T
       if (body.query.includes('enablePullRequestAutoMerge')) {
         if (enableError) return { errors: [{ message: enableError }] } as T
         return {
@@ -639,6 +1016,7 @@ function fakeGitHub(
               latestOpinionatedReviews: {
                 nodes: live.reviews.map((review) => ({
                   state: review.state,
+                  submittedAt: review.submittedAt ?? null,
                   author: { __typename: review.isBot ? 'Bot' : 'User', login: review.author },
                   commit: review.commit ? { oid: review.commit } : null,
                 })),
@@ -677,7 +1055,59 @@ function fakeGitHub(
           type: 'pull_request',
           parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: rules === 'fresh' },
         },
+        ...(required.ruleset
+          ? [
+              {
+                type: 'required_status_checks',
+                parameters: { required_status_checks: required.ruleset.map((context) => ({ context })) },
+              },
+            ]
+          : []),
       ] as T
+    }
+    if (method === 'GET' && path === '/repos/acme/app/branches/main') {
+      if (required.branchUnreadable) throw new GitHubError(502, 'Bad Gateway')
+      return (
+        required.classic
+          ? {
+              protected: true,
+              protection: {
+                enabled: true,
+                required_status_checks: { enforcement_level: 'everyone', contexts: required.classic, checks: [] },
+              },
+            }
+          : { protected: false }
+      ) as T
+    }
+    if (method === 'GET' && path.startsWith(`/repos/acme/app/commits/${live.headRefOid}/check-suites?`)) {
+      if (ci.suitesUnreadable) throw new GitHubError(502, 'Bad Gateway')
+      const suites = ci.suites ?? []
+      return {
+        total_count: suites.length,
+        check_suites: path.endsWith('page=1')
+          ? suites.map((suite) => ({
+              status: suite.status,
+              conclusion: suite.conclusion ?? null,
+              latest_check_runs_count: suite.runs,
+              app: { slug: suite.app },
+            }))
+          : [],
+      } as T
+    }
+    if (method === 'GET' && path.startsWith(`/repos/acme/app/commits/${live.headRefOid}/status?`)) {
+      const statuses = (ci.pendingStatuses ?? []).map((context) => ({ context, state: 'pending' }))
+      return {
+        state: 'pending',
+        total_count: statuses.length + 1,
+        statuses: path.endsWith('page=1') ? [...statuses, { context: 'docs', state: 'success' }] : [],
+      } as T
+    }
+    if (
+      method === 'GET' &&
+      path === `/repos/acme/app/activity?ref=${encodeURIComponent(`refs/heads/${BRANCH}`)}&per_page=100`
+    ) {
+      if (ci.activityUnreadable) throw new GitHubError(403, 'Resource not accessible by integration')
+      return (ci.pushes ?? [{ after: live.headRefOid, timestamp: PUSHED }]) as T
     }
     if (method === 'GET' && path === '/user') {
       if (typeof viewer === 'number') throw new GitHubError(viewer, 'Resource not accessible by integration')
@@ -697,6 +1127,8 @@ function fakeGitHub(
     calls.filter(
       (call) => call.method === 'PUT' || (call.path === '/graphql' && call.body.query.startsWith('mutation'))
     )
+  // GitHub's Date header, at the clock the test sets (whole seconds, as GitHub sends it).
+  github.serverDate = () => new Date(now).toUTCString()
   return { github, calls, mutations, refuseEnable: (message: string) => (enableError = message) }
 }
 
@@ -705,6 +1137,7 @@ let run: MergeFacts['flow']
 let allowAutoMerge: unknown
 let githubOptions: AnyMock
 let codeHostRepository: string | undefined
+let now = SETTLED
 
 async function cli(...args: string[]) {
   const program = new Command().exitOverride()
@@ -896,9 +1329,197 @@ describe('ficus pr merge', () => {
     expect(lastError()).toContain('--head must be the full 40-character commit SHA')
     expect(gh.calls).toEqual([])
   })
+  test('reads when the head was pushed and refuses an approval GitHub rebound to it after a merge from the base', async () => {
+    run = solo()
+    gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD, 'APPROVED', BEFORE_PUSH)], reviewDecision: 'APPROVED' }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD, '--dry-run')
+    expect(lastError()).toContain(`that head was pushed at ${PUSHED}, after the approval`)
+    expect(lastError()).toContain('Request a re-review from noahsaso')
+    expect(gh.calls.map((call) => call.path)).toContain(
+      `/repos/${REPO}/activity?ref=${encodeURIComponent(`refs/heads/${BRANCH}`)}&per_page=100`
+    )
+    expect(gh.mutations()).toEqual([])
+  })
+
+  test('refuses an exact-head approval when the push time cannot be read or found', async () => {
+    run = solo()
+    for (const ci of [{ activityUnreadable: true }, { pushes: [{ after: OLD, timestamp: PUSHED }] }]) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD)] }), undefined, 'ficusagent', 'stale', {}, ci)
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain('Ficus could not read when that head was pushed')
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test('does not read the push time when no human approved the head on GitHub', async () => {
+    gh = fakeGitHub(pullRequest({ reviews: [noah(OLD)] }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.some((call) => call.path.includes('/activity'))).toBe(false)
+  })
+})
+
+describe('ficus pr merge without PR CI', () => {
+  beforeEach(() => {
+    ;(output as AnyMock).mockClear()
+    ;(outputError as AnyMock).mockClear()
+    run = reviewedAt(HEAD)
+    allowAutoMerge = true
+    codeHostRepository = REPO
+    now = SETTLED
+  })
+  const noCi = () =>
+    pullRequest({
+      reviews: [noah(HEAD)],
+      checksState: 'SUCCESS',
+      checks: [{ name: 'Proof', status: 'COMPLETED', conclusion: 'SKIPPED' }],
+    })
+
+  test('reads the base rules and branch protection, merges pinned to the head and says there is no PR CI', async () => {
+    gh = fakeGitHub(noCi())
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.map((call) => call.path)).toContain(`/repos/${REPO}/branches/main`)
+    expect(gh.mutations()).toEqual([
+      { method: 'PUT', path: `/repos/${REPO}/pulls/42/merge`, body: { merge_method: 'merge', sha: HEAD } },
+    ])
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'no-pr-ci', merged: true })
+    expect(lastOutput()?.[1]).toContain('The repository has no PR CI on this head: no CI ran, so none passed.')
+    // It read the head's check suites, statuses and push time before merging.
+    expect(gh.calls.map((call) => call.path)).toEqual(
+      expect.arrayContaining([
+        `/repos/${REPO}/commits/${HEAD}/check-suites?per_page=100&page=1`,
+        `/repos/${REPO}/commits/${HEAD}/status?per_page=100&page=1`,
+        `/repos/${REPO}/activity?ref=${encodeURIComponent(`refs/heads/${BRANCH}`)}&per_page=100`,
+      ])
+    )
+  })
+
+  test('a queued or in-progress suite, a pending status or a fresh head refuses and changes nothing', async () => {
+    for (const [ci, at, expected] of [
+      [
+        { suites: [{ app: 'github-actions', status: 'queued', runs: 0 }] },
+        SETTLED,
+        'github-actions (queued, 0 check runs)',
+      ],
+      [
+        { suites: [{ app: 'github-actions', status: 'in_progress', runs: 2 }] },
+        SETTLED,
+        'github-actions (in_progress, 2 check runs)',
+      ],
+      [{ pendingStatuses: ['ci/jenkins'] }, SETTLED, 'commit statuses on the head are pending: ci/jenkins'],
+      [{}, Date.parse(PUSHED) + 60_000, 'the head arrived on the pull request 60 seconds ago'],
+      // Marked ready for review a minute ago: pull_request CI may only be starting now.
+      [
+        { events: [new Date(SETTLED - 60_000).toISOString()] },
+        SETTLED,
+        'the head arrived on the pull request 60 seconds ago',
+      ],
+      [{ pushes: [{ after: OLD, timestamp: PUSHED }] }, SETTLED, 'could not show when the head was pushed'],
+      [{ activityUnreadable: true }, SETTLED, 'could not show when the head was pushed'],
+      [{ suitesUnreadable: true }, SETTLED, 'its check suites or commit statuses could not be read'],
+    ] as const) {
+      ;(outputError as AnyMock).mockClear()
+      now = at
+      gh = fakeGitHub(noCi(), undefined, 'ficusagent', 'stale', {}, ci)
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain(`CI may not have started yet on ${HEAD}`)
+      expect(lastError()).toContain(expected)
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test('a GitHub Actions run that failed to start refuses with what to fix, and changes nothing', async () => {
+    for (const conclusion of ['startup_failure', 'action_required']) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(
+        noCi(),
+        undefined,
+        'ficusagent',
+        'stale',
+        {},
+        {
+          suites: [{ app: 'github-actions', status: 'completed', conclusion, runs: 0 }],
+        }
+      )
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain(`CI did not run on ${HEAD}`)
+      expect(lastError()).toContain(`github-actions (${conclusion}, 0 check runs)`)
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test("the settling window runs on GitHub's clock, and a client that cannot report it refuses", async () => {
+    // GitHub says one minute has passed since the push, however far ahead this machine's clock is.
+    gh = fakeGitHub(noCi())
+    gh.github.serverDate = () => new Date(Date.parse(PUSHED) + 60_000).toUTCString()
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain('the head arrived on the pull request 60 seconds ago')
+    expect(gh.mutations()).toEqual([])
+    ;(outputError as AnyMock).mockClear()
+    gh = fakeGitHub(noCi())
+    gh.github.serverDate = undefined
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toContain("GitHub's current time could not be read")
+    expect(gh.mutations()).toEqual([])
+  })
+
+  test("a settled head with only an idle app's queued suite merges and names it", async () => {
+    gh = fakeGitHub(
+      noCi(),
+      undefined,
+      'ficusagent',
+      'stale',
+      {},
+      {
+        suites: [
+          { app: 'blacksmith-sh', status: 'completed', conclusion: 'skipped', runs: 1 },
+          { app: 'claude', status: 'queued', runs: 0 },
+        ],
+      }
+    )
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'no-pr-ci', merged: true })
+    expect(lastOutput()?.[0].reasons.join(' ')).toContain(
+      'idle check suites with no check run ignored: claude (queued, 0 check runs)'
+    )
+  })
+
+  test('a ruleset or classic protection requiring a check, or an unreadable branch, refuses and changes nothing', async () => {
+    for (const [required, expected] of [
+      [{ ruleset: ['test'] }, 'requires the status checks test'],
+      [{ classic: ['build'] }, 'requires the status checks build'],
+      [{ branchUnreadable: true }, 'required status checks could not be read'],
+    ] as const) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(noCi(), undefined, 'ficusagent', 'stale', required)
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain(expected)
+      expect(gh.mutations()).toEqual([])
+      // A base that requires checks never needs the suites read.
+      expect(gh.calls.some((call) => call.path.includes('/check-suites'))).toBe(false)
+    }
+  })
+
+  test('a head with passing CI never reads the required checks and says CI passed', async () => {
+    gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD)] }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.map((call) => call.path)).not.toContain(`/repos/${REPO}/branches/main`)
+    expect(gh.calls.some((call) => call.path.includes('/check-suites'))).toBe(false)
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'passed' })
+    expect(lastOutput()?.[1]).toContain('CI passed on this head.')
+  })
 })
 
 describe('readPullRequest', () => {
+  test("reads each review's submission time", async () => {
+    const read = await readPullRequest(fakeGitHub(pullRequest({ reviews: [noah(HEAD)] })).github, REPO, 42)
+    expect(read.reviews).toEqual([noah(HEAD)])
+  })
+
   test('ignores a check rollup that belongs to another commit than the head', async () => {
     const live = pullRequest()
     const fake = fakeGitHub(live)
@@ -910,6 +1531,124 @@ describe('readPullRequest', () => {
     const read = await readPullRequest(github, REPO, 42)
     expect(read.checks).toEqual([])
     expect(read.checksState).toBeUndefined()
-    expect(checksGreen(read).green).toBe(false)
+    expect(read.checksUnread).toBe(true)
+    // Unknown checks are neither green nor proof that the repository has no PR CI.
+    expect(checksGreen(read)).toMatchObject({ green: false, noPrCi: false })
+  })
+
+  test('reads every page of a check rollup with more than 100 checks, and a failed page throws', async () => {
+    const skipped = (index: number) => ({
+      __typename: 'CheckRun',
+      name: `skip-${index}`,
+      status: 'COMPLETED',
+      conclusion: 'SKIPPED',
+    })
+    const pages: string[] = []
+    const paged = (failPage: boolean): GitHubRequest => {
+      const fake = fakeGitHub(pullRequest({ checksState: 'FAILURE', checks: [] }))
+      return async <T>(method: string, path: string, body?: any): Promise<T> => {
+        if (body?.query?.includes('after:$after')) {
+          pages.push(body.variables.after)
+          if (failPage) return { errors: [{ message: 'Something went wrong' }] } as T
+          return {
+            data: {
+              repository: {
+                object: {
+                  statusCheckRollup: {
+                    contexts: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      nodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }],
+                    },
+                  },
+                },
+              },
+            },
+          } as T
+        }
+        const result = (await fake.github(method, path, body)) as any
+        result.data.repository.pullRequest.commits.nodes[0].commit.statusCheckRollup.contexts = {
+          pageInfo: { hasNextPage: true, endCursor: 'cursor-100' },
+          nodes: Array.from({ length: 100 }, (_, index) => skipped(index)),
+        }
+        return result as T
+      }
+    }
+    const read = await readPullRequest(paged(false), REPO, 42)
+    expect(pages).toEqual(['cursor-100'])
+    expect(read.checks).toHaveLength(101)
+    // The failure on page two is seen, so 100 skipped checks are never read as no PR CI.
+    expect(checksGreen(read)).toMatchObject({ green: false, noPrCi: false })
+    expect(checksGreen(read).detail).toContain('failing checks: test (FAILURE)')
+    await expect(readPullRequest(paged(true), REPO, 42)).rejects.toThrow('Something went wrong')
+  })
+})
+
+describe('readCiStart', () => {
+  const pr = { number: 42, headRefName: BRANCH, headRefOid: HEAD }
+
+  test('reads every suite page and the latest moment the head arrived on the pull request', async () => {
+    const suites = Array.from({ length: 150 }, (_, index) => ({
+      status: index === 149 ? 'queued' : 'completed',
+      latest_check_runs_count: 1,
+      app: { slug: index === 149 ? 'github-actions' : `app-${index}` },
+    }))
+    const fake = fakeGitHub(
+      pullRequest(),
+      undefined,
+      'ficusagent',
+      'stale',
+      {},
+      {
+        pushes: [
+          { after: OLD, timestamp: '2026-12-15T13:00:00Z' },
+          { after: HEAD, timestamp: '2026-12-15T12:30:00Z' },
+          { after: HEAD, timestamp: '2026-12-15T11:00:00Z' },
+        ],
+        createdAt: '2026-12-15T10:00:00Z',
+        events: ['2026-12-15T12:40:00Z', '2026-12-15T12:10:00Z'],
+        pendingStatuses: ['ci/jenkins'],
+      }
+    )
+    const github: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> => {
+      const page = /check-suites\?per_page=100&page=(\d+)$/.exec(path)
+      if (page) {
+        const index = Number(page[1]) - 1
+        return { total_count: 150, check_suites: suites.slice(index * 100, index * 100 + 100) } as T
+      }
+      return fake.github(method, path, body)
+    }
+    github.serverDate = () => 'Tue, 15 Dec 2026 12:45:00 GMT'
+    const start = await readCiStart(github, REPO, pr)
+    expect(start.suites).toHaveLength(150)
+    expect(start.suites.at(-1)).toEqual({ app: 'github-actions', status: 'queued', checkRuns: 1 })
+    expect(start.pendingStatuses).toEqual(['ci/jenkins'])
+    // The latest push of this head, after the pull request opened but before it was marked ready.
+    expect(start.headSince).toBe('2026-12-15T12:40:00Z')
+    // GitHub's time, from the Date header of its responses.
+    expect(start.readAt).toBe(Date.parse('2026-12-15T12:45:00Z'))
+  })
+
+  test('no push of the head leaves its arrival unknown; an unreadable timeline or suite list throws', async () => {
+    const unpushed = fakeGitHub(pullRequest(), undefined, 'ficusagent', 'stale', {}, { pushes: [] })
+    expect((await readCiStart(unpushed.github, REPO, pr)).headSince).toBeUndefined()
+    const suites = fakeGitHub(pullRequest(), undefined, 'ficusagent', 'stale', {}, { suitesUnreadable: true })
+    await expect(readCiStart(suites.github, REPO, pr)).rejects.toThrow('Bad Gateway')
+    const fake = fakeGitHub(pullRequest())
+    const noTimeline: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> =>
+      body?.query?.includes('timelineItems')
+        ? ({ data: { repository: { pullRequest: null } } } as T)
+        : fake.github(method, path, body)
+    await expect(readCiStart(noTimeline, REPO, pr)).rejects.toThrow('Could not read the timeline of pull request 42')
+  })
+
+  test('a response without its suite or status list throws instead of reading as empty', async () => {
+    for (const key of ['check-suites', 'status']) {
+      const fake = fakeGitHub(pullRequest())
+      const github: GitHubRequest = async <T>(method: string, path: string, body?: any): Promise<T> =>
+        path.includes(`/commits/${HEAD}/${key}?`) ? ({ total_count: 0 } as T) : fake.github(method, path, body)
+      await expect(readCiStart(github, REPO, pr)).rejects.toThrow(
+        `/commits/${HEAD}/${key} returned no ${key === 'status' ? 'statuses' : 'check_suites'} list`
+      )
+    }
   })
 })

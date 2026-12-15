@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
-import { pushRelayConfig, resolvePushRelayBaseUrl, sendRelayAlert } from './relay'
+import { pushRelayConfig, resolvePushRelayBaseUrl, sendRelayAlert, sendRelayDismiss } from './relay'
 const token = `ficus_pri_${randomUUID()}_${'a'.repeat(43)}`
 const config = pushRelayConfig({ FICUS_PUSH_RELAY_TOKEN: token })!
 
@@ -187,4 +187,52 @@ test('relay sends keep the legacy routing shape unless the receiver is explicitl
   expect(updated.routing).toEqual({ eventType: 'message', messageId, ...destination })
   expect(relaySendSchema.safeParse(updated).success).toBe(true)
   expect(legacySendSchema.safeParse(updated).success).toBe(false)
+})
+
+test('relay dismiss posts the dismiss kind with keys only to the send endpoint', async () => {
+  let url = ''
+  let captured: RequestInit | undefined
+  const fetcher = (async (target, init) => {
+    url = target
+    captured = init
+    return Response.json({ accepted: true })
+  }) as (url: string, init: RequestInit) => Promise<Response>
+  const keys = [`inbox:${randomUUID()}`, `ws:${randomUUID()}`]
+  const result = await sendRelayDismiss(`ficus_prd_${'b'.repeat(43)}`, keys, { config, fetch: fetcher })
+  expect(result).toEqual({ accepted: true })
+  expect(url).toBe(`${config.baseUrl}/api/push-relay/send`)
+  const payload = JSON.parse(String(captured!.body))
+  expect(Object.keys(payload).sort()).toEqual(['bindingToken', 'eventId', 'keys', 'kind', 'version'])
+  expect(payload).toMatchObject({ version: 1, kind: 'dismiss', keys })
+})
+
+test('an older relay rejecting the dismiss kind is reported as unsupported, not thrown', async () => {
+  let calls = 0
+  const rejecting = (status: number) =>
+    (async () => {
+      calls++
+      return new Response('{"error":"invalid"}', { status })
+    }) as (url: string, init: RequestInit) => Promise<Response>
+  const binding = `ficus_prd_${'b'.repeat(43)}`
+  expect(await sendRelayDismiss(binding, ['inbox:a'], { config, fetch: rejecting(400) })).toEqual({
+    accepted: false,
+    reason: 'unsupported',
+  })
+  expect(await sendRelayDismiss(binding, ['inbox:a'], { config, fetch: rejecting(503) })).toEqual({
+    accepted: false,
+    reason: 'relay_unavailable',
+  })
+  expect(calls).toBe(2)
+  const throwing = (async () => {
+    throw new Error('offline')
+  }) as (url: string, init: RequestInit) => Promise<Response>
+  expect(await sendRelayDismiss(binding, ['inbox:a'], { config, fetch: throwing })).toEqual({
+    accepted: false,
+    reason: 'relay_unavailable',
+  })
+  // Invalid keys never leave the server.
+  expect(await sendRelayDismiss(binding, ['not a key'], { config, fetch: throwing })).toEqual({
+    accepted: false,
+    reason: 'invalid_request',
+  })
 })
