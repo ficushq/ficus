@@ -1,8 +1,17 @@
 import { closeSync, fsyncSync, lstatSync, openSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDigest, type Bundle } from './bundle'
-import { compare, requestTurn, RunFailure, type Failure, type Row, type Transport } from './comparison'
+import {
+  compare,
+  requestTurn,
+  RunFailure,
+  type Failure,
+  type Row,
+  type Transport,
+  type WireRequest,
+} from './comparison'
 import { contains } from './http'
+import type { Diagnostic } from './v10-contract'
 
 export const MAX_TTL_MS = 24 * 60 * 60 * 1000
 const VALID_KEY = /^sk-ant-[A-Za-z0-9_-]{24,200}$/
@@ -10,6 +19,7 @@ const VALID_KEY = /^sk-ant-[A-Za-z0-9_-]{24,200}$/
 type Status =
   | { state: 'idle' | 'previously-attempted' }
   | { state: 'running'; requests: number }
+  | { state: 'complete'; requests: number; diagnostic: Diagnostic }
   | { state: 'failed'; reason: Failure; requests: number }
   | {
       state: 'complete'
@@ -19,14 +29,24 @@ type Status =
       candidateMustFailures: number
     }
 
-export function createRunner(options: {
-  bundle: Bundle
-  bundleDigest: string
-  stateDir: string
-  ttlMs: number
-  transport?: Transport
-  now?: () => number
-}) {
+export type JobMetadata = Omit<Bundle, 'cases' | 'tiers'> & { tiers: readonly Bundle['tiers'][number][] }
+export type Job =
+  | { bundle: Bundle; run?: undefined }
+  | {
+      bundle: JobMetadata
+      run: (turn: WireRequest, signal: AbortSignal) => Promise<Diagnostic>
+    }
+
+export function createRunner(
+  options: Job & {
+    bundleDigest: string
+    stateDir: string
+    ttlMs: number
+    transport?: Transport
+    verificationKey?: string
+    now?: () => number
+  }
+) {
   const { bundle, bundleDigest, stateDir, ttlMs, transport = fetch, now = Date.now } = options
   if (!isDigest(bundleDigest)) throw new Error('Missing reviewed bundle digest')
   if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > MAX_TTL_MS) throw new Error('Invalid key lifetime')
@@ -62,7 +82,13 @@ export function createRunner(options: {
   }
   function setKey(value: unknown) {
     if (stopped || status.state !== 'idle') return 409
-    if (typeof value !== 'string' || !VALID_KEY.test(value) || contains(bundle, value)) return 400
+    if (
+      typeof value !== 'string' ||
+      !VALID_KEY.test(value) ||
+      contains(bundle, value) ||
+      (options.verificationKey !== undefined && value !== options.verificationKey)
+    )
+      return 400
     clear('cleared')
     key = { value, expires: now() + ttlMs, timer: setTimeout(() => clear('expired'), ttlMs) }
     return 204
@@ -73,7 +99,7 @@ export function createRunner(options: {
     let requests = 0
     const deadline = setTimeout(() => controller.abort(new RunFailure('deadline')), bundle.budget.deadlineMs)
     try {
-      const rows = await compare(bundle, (payload) => {
+      const turn: WireRequest = (payload) => {
         const credential = currentKey()
         signal.throwIfAborted()
         if (!credential) throw new RunFailure('expired')
@@ -87,7 +113,14 @@ export function createRunner(options: {
             status = { state: 'running', requests: ++requests }
           },
         })
-      })
+      }
+      if (options.run) {
+        const diagnostic = await options.run(turn, signal)
+        signal.throwIfAborted()
+        status = { state: 'complete', requests, diagnostic }
+        return
+      }
+      const rows = await compare(options.bundle, turn)
       signal.throwIfAborted()
       const totalChange = rows.reduce((sum, row) => sum + row.candidate.pass - row.baseline.pass, 0)
       const regressed = totalChange < 0 || rows.some((row) => row.must && row.candidate.pass < row.baseline.pass)
@@ -107,6 +140,7 @@ export function createRunner(options: {
       const reason = cause instanceof RunFailure ? cause.reason : 'provider_protocol'
       status = { state: 'failed', requests, reason }
     } finally {
+      if (status.state === 'failed') controller.abort(new RunFailure(status.reason))
       clearTimeout(deadline)
       active = undefined
       // An admitted job consumes the only attempt; there is no subsequent use for the key.
@@ -143,6 +177,7 @@ export function createRunner(options: {
   return {
     setKey,
     admit,
+    verification: options.verificationKey !== undefined,
     hasKey: () => Boolean(currentKey()),
     clearKey: () => clear('cleared'),
     cancel: () => {
@@ -159,6 +194,7 @@ export function createRunner(options: {
     },
     report: () => ({
       protocol: 1,
+      mode: options.verificationKey === undefined ? 'development' : 'fake-only',
       bundleDigest,
       job: bundle.id,
       baseline: bundle.baseline,

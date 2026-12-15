@@ -15,6 +15,7 @@ export type Failure =
   | 'provider_auth'
   | 'provider_error'
   | 'provider_protocol'
+  | 'harness_error'
 
 export class RunFailure extends Error {
   constructor(readonly reason: Failure) {
@@ -24,9 +25,9 @@ export class RunFailure extends Error {
 
 type ToolUse = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
 type AssistantContent = ToolUse | { type: 'text' | 'thinking' | 'redacted_thinking'; [key: string]: unknown }
-type Turn = { content: AssistantContent[]; calls: ToolUse[]; stop: string }
+export type Turn = { content: AssistantContent[]; calls: ToolUse[]; stop: string }
 export type Transport = (url: string, options: RequestInit) => Promise<Response>
-type WireRequest = (payload: Record<string, unknown>) => Promise<Turn>
+export type WireRequest = (payload: Record<string, unknown>) => Promise<Turn>
 
 function decodeTurn(raw: unknown): Turn {
   if (!record(raw) || typeof raw.stop_reason !== 'string' || !Array.isArray(raw.content) || raw.content.length > 24) {

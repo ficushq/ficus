@@ -163,7 +163,12 @@ export function loadReviewedBundle(path: string, pin: string, repo: string): Bun
   const bytes = readSmallFile(path, MAX_BUNDLE_BYTES)
   check(isDigest(pin) && digest(bytes) === pin)
   const bundle = parseBundle(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)))
-  const git = (...args: string[]) =>
+  verifyGitProvenance(bundle, repo)
+  return bundle
+}
+
+export function offlineGit(repo: string) {
+  return (...args: string[]) =>
     execFileSync('git', ['--no-replace-objects', '-C', repo, ...args], {
       // No inherited Ficus credentials, Git overrides, credential helpers or network commands.
       env: {
@@ -176,9 +181,16 @@ export function loadReviewedBundle(path: string, pin: string, repo: string): Bun
       },
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 3000,
+      timeout: 15000,
       maxBuffer: 4096,
     }).trim()
+}
+
+export function verifyGitProvenance(
+  bundle: Pick<Bundle, 'baseline' | 'candidate' | 'harness' | 'candidateRef'>,
+  repo: string
+) {
+  const git = offlineGit(repo)
   try {
     check(git('config', '--local', '--get-all', 'remote.origin.url') === 'https://github.com/ficushq/ficus.git')
     for (const commit of [bundle.baseline, bundle.candidate, bundle.harness])
@@ -193,5 +205,4 @@ export function loadReviewedBundle(path: string, pin: string, repo: string): Bun
   } catch {
     throw new Error('Reviewed Git provenance check failed')
   }
-  return bundle
 }

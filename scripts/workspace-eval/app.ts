@@ -48,7 +48,7 @@ export function createApp({
           'text/html'
         )
       if (pathname === '/owner/' || pathname === '/operator/')
-        return text(loginPage(pathname === '/owner/'), 'text/html')
+        return text(loginPage(pathname === '/owner/', runner.verification), 'text/html')
       if (pathname === '/ui.js') return text(ui, 'text/javascript')
     }
     const grants = pathname.startsWith('/owner/') ? owners : pathname.startsWith('/operator/') ? operators : undefined

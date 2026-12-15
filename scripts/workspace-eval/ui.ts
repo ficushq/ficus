@@ -1,8 +1,9 @@
-export const loginPage = (owner: boolean) => `<!doctype html>
+export const loginPage = (owner: boolean, verification: boolean) => `<!doctype html>
 <html lang="en"><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workspace evals — ${owner ? 'owner' : 'operator'}</title>
 <main data-role="${owner ? 'owner' : 'operator'}">
 <h1>Workspace evals — ${owner ? 'owner' : 'operator'}</h1>
+${verification ? '<p><strong>Verification mode. Fake key and scripted provider only. Do not enter a real key.</strong></p>' : ''}
 <p>The private app link does not grant a role. Use your separately issued app capability.</p>
 <label>App capability <input id="capability" type="password" autocomplete="off" maxlength="43" spellcheck="false"></label>
 <button id="unlock" type="button">Unlock</button>
@@ -43,6 +44,21 @@ export const ui = String.raw`
     const refs = document.createElement('p');
     refs.textContent = 'Baseline: ' + report.baseline + ' · Candidate: ' + report.candidate + ' · Harness: ' + report.harness + ' · Bundle SHA-256: ' + report.bundleDigest;
     pane.replaceChildren(summary, refs);
+    if (report.diagnostic) {
+      const table = document.createElement('table');
+      table.createCaption().textContent = 'V10 diagnostic (not a full comparison or approval)';
+      const head = table.createTHead().insertRow();
+      for (const text of ['Case', 'Ref', 'Tier', 'Route', 'Outcome', 'Passed']) {
+        const col = document.createElement('th'); col.scope = 'col'; col.textContent = text; head.append(col);
+      }
+      const tbody = table.createTBody();
+      for (const row of report.diagnostic.runs) {
+        const line = tbody.insertRow();
+        for (const text of [row.scenario, row.variant, row.tier, row.route, row.outcome, row.passed ? 'Yes' : 'No']) line.insertCell().textContent = text;
+      }
+      pane.append(table);
+      return;
+    }
     if (!report.rows) return;
     const table = document.createElement('table');
     const caption = table.createCaption();

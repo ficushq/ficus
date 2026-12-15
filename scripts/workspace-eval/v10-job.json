@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "jobId": "assistant-routing-diagnostic-v10",
+  "repository": "ficushq/ficus",
+  "baselineCommit": "91ddf16f52c0dce894780be18d84a550807ffa35",
+  "candidateCommit": "4bc9bd4f29315c28a3f3cdf9b49a02a6bdfbf60f",
+  "candidateRef": "refs/remotes/origin/work/6dc949d2-a317-4124-85d9-2de46c860a04",
+  "harnessCommit": "4bc9bd4f29315c28a3f3cdf9b49a02a6bdfbf60f",
+  "harnessRevision": "2026-12-15-routing-diagnostic-v10",
+  "scenarios": ["assistant-inquiry-reply", "automerge-command"],
+  "effectiveTiers": { "assistant-inquiry-reply": "standard", "automerge-command": "standard" },
+  "repeatPerRef": 1,
+  "concurrency": 1,
+  "plannedRuns": 4,
+  "budget": { "requests": 40, "outputTokensPerRequest": 4096, "deadlineMs": 300000 }
+}
