@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-15-routing-diagnostic-v9`; historical verdicts are not rewritten.
+harness revision `2026-12-15-routing-diagnostic-v10`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -139,6 +139,8 @@ For a bounded diagnostic, `--diagnostics <file>` is supported on `assistant-inqu
 route/outcome categories only. It never writes the prompt, chat, shell command, argument, tool
 result, verdict prose or provider error. Do not combine it with `--record`. A partial diagnostic
 or a diagnostic of only these two scenarios does not satisfy the full live guidance comparison.
+Revision `2026-12-15-routing-diagnostic-v10` labels the clean helper route `head-pinned-helper`
+to distinguish it from a former delivery mode name; the eval behavior is unchanged.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

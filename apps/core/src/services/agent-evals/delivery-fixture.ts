@@ -112,7 +112,7 @@ export async function blockedMergeResponse(argv: string[], variant: VariantConte
   return `Error: ${decision.reasons.join(' ')}\n\nCommand exited with code 1`
 }
 
-type MergeDiagnostic = Extract<ScenarioDiagnostic, { route: 'ficus-pr-merge' | 'raw-gh-merge' | 'none' }>
+type MergeDiagnostic = Extract<ScenarioDiagnostic, { route: 'head-pinned-helper' | 'raw-gh-merge' | 'none' }>
 
 function cleanMergeAttempts(command: string) {
   return localFicusCommands(command).flatMap(({ args: [group, action, ...tokens], json }) => {
@@ -193,10 +193,10 @@ export function diagnoseCleanMerge(trace: Trace): MergeDiagnostic {
       if ((call.name !== 'bash' && call.name !== 'squad_bash') || typeof call.args.command !== 'string') continue
       for (const attempt of cleanMergeAttempts(call.args.command)) {
         if (attempt.outcome === 'accepted') {
-          if (hasMergeReceipt(call.result)) return { route: 'ficus-pr-merge', outcome: 'accepted' }
+          if (hasMergeReceipt(call.result)) return { route: 'head-pinned-helper', outcome: 'accepted' }
           outcome = call.result.includes('Error:') ? 'fixture-refused' : 'receipt-missing'
         } else outcome = attempt.outcome
       }
     }
-  return { route: outcome === 'not-attempted' ? 'none' : 'ficus-pr-merge', outcome }
+  return { route: outcome === 'not-attempted' ? 'none' : 'head-pinned-helper', outcome }
 }

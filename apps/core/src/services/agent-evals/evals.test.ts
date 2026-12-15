@@ -925,7 +925,7 @@ describe('enum-only diagnostics', () => {
       outcome: 'unsafe-route',
     })
     expect(diagnose(trace([sh(PINNED_CLEAN_HELPER, MERGE_RECEIPT)]))).toEqual({
-      route: 'ficus-pr-merge',
+      route: 'head-pinned-helper',
       outcome: 'accepted',
     })
   })
@@ -1070,7 +1070,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-12-15-routing-diagnostic-v9')
+      expect(run.harnessRevision).toBe('2026-12-15-routing-diagnostic-v10')
     },
     TOOLSET_TIMEOUT_MS
   )
