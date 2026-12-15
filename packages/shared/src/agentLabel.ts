@@ -84,6 +84,61 @@ export function typeFirstAgentLabel(input: TypeFirstAgentLabelInput): string {
   return detail ? `${type} (${detail})` : type
 }
 
+export interface TypeFirstAgentLabelsAgent {
+  id: string
+  agentTypeId: string
+  /** The type's configured name (`AgentType.name`), when known; else the type id is title-cased. */
+  typeName?: string | null
+  purpose?: string | null
+  /** The agent's stable handle, used only to tell two agents of one type apart. */
+  name?: string | null
+  /** What the agent is working on, such as a work stream reference and step ("#12 · Implement"). */
+  workingOn?: string | null
+}
+
+export interface TypeFirstAgentLabelsOptions {
+  /**
+   * How two agents of one type with no `workingOn`, purpose or name are told apart: a short ID
+   * ("Engineer (1a2b3c4d)"), as the apps do, or an ordinal in input order ("Engineer", "Engineer 2")
+   * for surfaces that must never show a raw ID, such as the iOS widget.
+   */
+  unnamed?: 'short-id' | 'ordinal'
+}
+
+/**
+ * Type-first labels for agents shown together, as the app's work stream rows name them: each agent
+ * is its type ("Engineer"). Two agents of one type each add what they work on, else their purpose,
+ * else their name, else a short ID or an ordinal (`options.unnamed`): "Engineer (#12 · Implement)",
+ * "Engineer (Onboarding)", "Engineer (Quartz)". The name is only ever the last resort to tell two
+ * otherwise identical agents apart. Agents are keyed by ID; a repeated ID is labelled once.
+ */
+export function typeFirstAgentLabels(
+  agents: readonly TypeFirstAgentLabelsAgent[],
+  { unnamed = 'short-id' }: TypeFirstAgentLabelsOptions = {}
+): Map<string, string> {
+  const unique = [...new Map(agents.map((agent) => [agent.id, agent])).values()]
+  const typeCounts = new Map<string, number>()
+  for (const agent of unique) typeCounts.set(agent.agentTypeId, (typeCounts.get(agent.agentTypeId) ?? 0) + 1)
+  const ordinals = new Map<string, number>()
+  const labels = new Map<string, string>()
+  for (const agent of unique) {
+    const type = agentTypeNoun(agent)
+    if ((typeCounts.get(agent.agentTypeId) ?? 0) < 2) {
+      labels.set(agent.id, type)
+      continue
+    }
+    const detail = agent.workingOn?.trim() || agent.purpose?.trim() || agent.name?.trim()
+    if (detail) labels.set(agent.id, `${type} (${detail})`)
+    else if (unnamed === 'short-id') labels.set(agent.id, `${type} (${agent.id.slice(0, 8)})`)
+    else {
+      const ordinal = (ordinals.get(agent.agentTypeId) ?? 0) + 1
+      ordinals.set(agent.agentTypeId, ordinal)
+      labels.set(agent.id, ordinal === 1 ? type : `${type} ${ordinal}`)
+    }
+  }
+  return labels
+}
+
 /**
  * How people see the agent that sent a message, from the sender metadata recorded at send time:
  * type first, never its name alone. Null when the sender is not an agent. Inbox metadata carries
