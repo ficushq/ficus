@@ -3,7 +3,7 @@
  * local BigBrain integration cards, with the real components and stylesheet and synthetic
  * connections and squads (scripts/fixtures/integration-rows.tsx). Each row must show one status
  * badge, at most one inline fix, and a More actions menu whose Remove… asks for confirmation in the
- * row. Asserts that nothing widens the page at 390px and that nothing calls the API. Optional
+ * row. Asserts that nothing widens the page at 390px and exercises the GHCR account settings against a synthetic response. Optional
  * SCREENSHOT_DIR saves each card at 1280 and 390, light and dark, plus its open menu and confirmation.
  * From apps/web: CHROMIUM_PATH=/path/to/chromium SCREENSHOT_DIR=/tmp/shots bun scripts/check-integration-rows-layout.ts
  */
@@ -82,6 +82,9 @@ const cards: Record<string, Card> = {
 
 let browser: Browser | undefined
 const errors: string[] = []
+const approved = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
+const token = `ghp_${'SYNTHETIC'.repeat(4)}`
+let ghcrWrites = 0
 
 async function open(page: Page, provider: string, width: number, appearance: string) {
   await page.setViewportSize({ width, height: 900 })
@@ -123,6 +126,31 @@ try {
     const path = new URL(route.request().url()).pathname
     // Vite serves source modules under /src/api/; only real API calls are refused.
     if (!path.startsWith('/api/')) return route.continue()
+    if (path === '/api/integrations/connections/gh-bot/ghcr' && route.request().method() === 'PATCH') {
+      ghcrWrites += 1
+      const update = route.request().postDataJSON()
+      assert.equal(route.request().headers()['x-ficus-csrf'], '1')
+      assert.equal(update.expectedRevision, null)
+      assert.equal(update.enabled, true)
+      assert.equal(update.credential.pat === token, true, 'the password is sent only in the update')
+      assert.deepEqual(update.images, [approved])
+      return route.fulfill({
+        json: {
+          connectionId: 'gh-bot',
+          connectionAvailable: true,
+          isGlobalDefault: true,
+          assignments: [
+            { squadId: 'squad-growth', name: 'Growth', isDefault: true },
+            { squadId: 'squad-platform', name: 'Platform', isDefault: true },
+          ],
+          revision: 'synthetic-revision',
+          enabled: true,
+          username: update.username,
+          images: update.images,
+          credential: { present: true, expired: false, expiresAt: update.credential.expiresAt },
+        },
+      })
+    }
     errors.push(`Unexpected API request: ${route.request().method()} ${path}`)
     return route.fulfill({ status: 404, json: { error: 'not in fixture' } })
   })
@@ -146,6 +174,24 @@ try {
         }
         await capture(page, provider, width, appearance)
         const row = page.getByRole('listitem', { name: card.menuRow, exact: true })
+        if (provider === 'github') {
+          await row.getByText('GHCR image pulls', { exact: true }).click()
+          await row.getByText('Affected squads', { exact: true }).waitFor()
+          await row.getByText('Platform (default account)', { exact: true }).waitFor()
+          await row.getByLabel('Enable managed GHCR pulls').check()
+          await row.getByLabel('Registry reader login').fill('example-reader')
+          await row.getByLabel('Approved image digests').fill('ghcr.io/example-org/example-image:latest')
+          await row.getByRole('button', { name: 'Save GHCR settings' }).click()
+          await row.getByText('Tags are not accepted.', { exact: false }).waitFor()
+          await row.getByLabel('Approved image digests').fill(approved)
+          await row.getByLabel('Classic PAT', { exact: true }).fill(token)
+          await row.getByLabel('New token expiry (local time)').fill('2099-01-01T00:00')
+          await row.getByRole('button', { name: 'Save GHCR settings' }).click()
+          await row.getByText('GHCR settings saved.', { exact: true }).waitFor()
+          assert.equal(await row.getByLabel('Replacement classic PAT').inputValue(), '')
+          await capture(page, 'github-ghcr', width, appearance)
+          await row.getByText('GHCR image pulls', { exact: true }).click()
+        }
         await row.getByRole('button', { name: `More actions for ${card.menuRow}` }).click()
         await page.getByRole('menuitem', { name: 'Remove…' }).waitFor()
         const items = await page.getByRole('menuitem').allInnerTexts()
@@ -161,8 +207,11 @@ try {
       }
     }
   }
+  assert.equal(ghcrWrites, 4)
   assert.deepEqual(errors, [])
-  console.log('Integration rows layout: every card fits at 1280 and 390, light and dark, without API requests.')
+  console.log(
+    'Integration rows layout: every card fits at 1280 and 390, light and dark. The GHCR form validates and saves with a write-only token.'
+  )
 } finally {
   await browser?.close()
   await server.close()

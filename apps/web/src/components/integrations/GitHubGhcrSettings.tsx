@@ -1,0 +1,301 @@
+import {
+  GHCR_MAX_APPROVED_IMAGES,
+  parseGhcrReference,
+  type GitHubGhcrSettings as Settings,
+  type GitHubGhcrUpdate,
+} from '@ficus/shared'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useRef, useState, type FormEvent } from 'react'
+import { ApiError } from '../../api/client'
+import { updateGitHubGhcrSettings } from '../../api/integrations'
+import { integrationQueries } from '../../queryOptions'
+import { ConfirmButton } from '../ConfirmButton'
+
+export function GitHubGhcrSettings({ connectionId, canWrite }: { connectionId: string; canWrite: boolean }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-sm text-primary">GHCR image pulls</summary>
+      {open && <GhcrDetails connectionId={connectionId} canWrite={canWrite} />}
+    </details>
+  )
+}
+
+function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrite: boolean }) {
+  const query = integrationQueries.githubGhcr(connectionId)
+  const settings = useQuery(query)
+  const client = useQueryClient()
+  const [notice, setNotice] = useState('')
+  if (settings.isPending)
+    return (
+      <p role="status" className="mt-2 text-xs text-muted">
+        Loading GHCR settings…
+      </p>
+    )
+  if (settings.isError)
+    return (
+      <div className="mt-2 space-y-1">
+        <p role="alert" className="text-xs text-status-danger-600">
+          {settings.error instanceof ApiError && settings.error.status === 404
+            ? 'GHCR settings are unavailable for this account or on this Core version.'
+            : 'Could not load GHCR settings.'}
+        </p>
+        <button
+          type="button"
+          className="ficus-button ficus-button-ghost px-2 py-1 text-xs"
+          onClick={() => void settings.refetch()}
+        >
+          Retry
+        </button>
+      </div>
+    )
+  const value = settings.data
+  return (
+    <div className="ficus-inset mt-2 space-y-2 p-3 text-sm">
+      <p>
+        Approved digests are available only to squads using this GitHub account. This does not change Git or GitHub App
+        access.
+      </p>
+      <p>{!value.enabled ? 'GHCR pulls are off.' : 'GHCR pulls are enabled for this account.'}</p>
+      {!value.connectionAvailable && (
+        <p className="text-muted">GitHub and this account must be enabled and connected before squads can pull.</p>
+      )}
+      <p className="text-muted">
+        {value.credential.present
+          ? `${value.credential.expired ? 'Token expired' : 'Token expires'}: ${new Date(value.credential.expiresAt!).toLocaleString()}`
+          : 'No registry token is stored. Set one before enabling pulls.'}
+      </p>
+      {value.assignments.length > 0 ? (
+        <div>
+          <p className="font-medium">Affected squads</p>
+          <ul className="list-disc pl-5 text-muted">
+            {value.assignments.map((item) => (
+              <li key={item.squadId} className="break-words">
+                {item.name}
+                {item.isDefault ? ' (default account)' : ' (additional account)'}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : (
+        <p className="text-muted">No squad is assigned. Attach this account to a squad before it can pull.</p>
+      )}
+      {value.isGlobalDefault && (
+        <p className="text-muted">
+          This is the global default; squads that inherit it, including future squads, can use these settings.
+        </p>
+      )}
+      {canWrite ? (
+        <GhcrEditor
+          key={value.revision ?? 'unconfigured'}
+          settings={value}
+          onSaved={(result, message) => {
+            client.setQueryData(query.queryKey, result)
+            setNotice(message)
+          }}
+          onReload={() => void settings.refetch()}
+          onStart={() => setNotice('')}
+        />
+      ) : (
+        <>
+          {value.username && <p>Registry login: {value.username}</p>}
+          {value.images.length > 0 && (
+            <ul className="space-y-1" aria-label="Approved image digests">
+              {value.images.map((ref) => (
+                <li className="break-all font-mono text-xs" key={ref}>
+                  {ref}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+      {notice && (
+        <p role="status" className="text-muted">
+          {notice}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function GhcrEditor({
+  settings,
+  onSaved,
+  onReload,
+  onStart,
+}: {
+  settings: Settings
+  onSaved: (value: Settings, message: string) => void
+  onReload: () => void
+  onStart: () => void
+}) {
+  const [enabled, setEnabled] = useState(settings.enabled)
+  const [username, setUsername] = useState(settings.username ?? '')
+  const [allowlist, setAllowlist] = useState(settings.images.join('\n'))
+  const [expiry, setExpiry] = useState('')
+  const patField = useRef<HTMLInputElement>(null)
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState('')
+  const [conflict, setConflict] = useState(false)
+
+  async function save(update: GitHubGhcrUpdate, message: string) {
+    setBusy(true)
+    setFailure('')
+    setConflict(false)
+    onStart()
+    try {
+      const result = await updateGitHubGhcrSettings(settings.connectionId, {
+        ...update,
+        expectedRevision: settings.revision,
+      })
+      onSaved(result, message)
+    } catch (error) {
+      // Server errors are deliberately content-free. Do not render an arbitrary
+      // intermediary's response to a request that may have contained a token.
+      if (error instanceof ApiError && error.status === 409) {
+        setConflict(true)
+        setFailure('The settings changed or could not be applied. Reload settings before trying again.')
+      } else {
+        setFailure('Could not save GHCR settings. Check your access and try again.')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy || conflict) return
+    onStart()
+    const images = allowlist
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    const pat = patField.current?.value ?? ''
+    const registryLogin = username.trim() || null
+    const expires = new Date(expiry)
+    if (
+      images.length > GHCR_MAX_APPROVED_IMAGES ||
+      new Set(images).size !== images.length ||
+      images.some((ref) => !parseGhcrReference(ref))
+    ) {
+      setFailure(
+        `Enter up to ${GHCR_MAX_APPROVED_IMAGES} distinct exact GHCR manifest digests, one per line. Tags are not accepted.`
+      )
+      return
+    }
+    if (registryLogin && !/^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(registryLogin)) {
+      setFailure('Enter a valid GitHub login for the registry reader.')
+      return
+    }
+    if (pat && (!/^ghp_[A-Za-z0-9]{20,128}$/.test(pat) || !registryLogin || !(expires.getTime() > Date.now()))) {
+      setFailure('Enter a registry login, a classic PAT and a future expiry.')
+      return
+    }
+    if (settings.credential.present && !pat && registryLogin !== settings.username) {
+      setFailure('Replace or clear the token before changing the registry login.')
+      return
+    }
+    if (
+      enabled &&
+      (!registryLogin || !images.length || (!pat && (!settings.credential.present || settings.credential.expired)))
+    ) {
+      setFailure('To enable pulls, provide a registry login, approved digests and an unexpired token.')
+      return
+    }
+    if (patField.current) patField.current.value = ''
+    setExpiry('')
+    void save(
+      {
+        enabled,
+        username: registryLogin,
+        images,
+        ...(pat ? { credential: { pat, expiresAt: expires.toISOString() } } : {}),
+      },
+      'GHCR settings saved.'
+    )
+  }
+
+  const field = 'ficus-field mt-1 block w-full min-w-0 px-2 py-1.5'
+  return (
+    <>
+      <form className="space-y-2" onSubmit={submit} autoComplete="off">
+        <fieldset className="min-w-0 space-y-2" disabled={busy || conflict}>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={enabled} onChange={(event) => setEnabled(event.target.checked)} />
+            Enable managed GHCR pulls
+          </label>
+          <label className="block">
+            Registry reader login
+            <input
+              className={field}
+              maxLength={39}
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+            />
+          </label>
+          <label className="block">
+            Approved image digests
+            <textarea
+              className={`${field} font-mono text-xs`}
+              rows={3}
+              maxLength={GHCR_MAX_APPROVED_IMAGES * 321}
+              value={allowlist}
+              onChange={(event) => setAllowlist(event.target.value)}
+            />
+          </label>
+          <p className="text-xs text-muted">
+            One exact <code>ghcr.io/owner/package@sha256:…</code> manifest digest per line. Use an expiring classic PAT
+            with only <code>read:packages</code>.
+          </p>
+          <label className="block">
+            {settings.credential.present ? 'Replacement classic PAT' : 'Classic PAT'}
+            <input className={field} ref={patField} type="password" autoComplete="new-password" maxLength={132} />
+          </label>
+          <label className="block">
+            New token expiry (local time)
+            <input
+              className={field}
+              type="datetime-local"
+              value={expiry}
+              onChange={(event) => setExpiry(event.target.value)}
+            />
+          </label>
+          <button type="submit" className="ficus-button ficus-button-primary px-3 py-1.5" disabled={busy || conflict}>
+            Save GHCR settings
+          </button>
+        </fieldset>
+      </form>
+      {settings.credential.present && (
+        <ConfirmButton
+          label="Clear registry token"
+          confirmLabel="Clear token and turn off pulls?"
+          disabled={busy || conflict}
+          onConfirm={() => {
+            if (patField.current) patField.current.value = ''
+            void save({ credential: null }, 'Registry token cleared. Managed GHCR pulls are off.')
+          }}
+        />
+      )}
+      {failure && (
+        <p role="alert" className="text-status-danger-600">
+          {failure}
+        </p>
+      )}
+      {conflict && (
+        <button
+          type="button"
+          className="ficus-button ficus-button-secondary px-2 py-1"
+          onClick={() => {
+            setConflict(false)
+            setFailure('')
+            onReload()
+          }}
+        >
+          Reload GHCR settings
+        </button>
+      )}
+    </>
+  )
+}

@@ -2,6 +2,8 @@ import type {
   IntegrationAuthorizationStart,
   IntegrationDeviceAuthorizationStatus,
   GitHubCommitSigningStatus,
+  GitHubGhcrSettings,
+  GitHubGhcrUpdate,
   GitHubSquadCommitSigning,
   GitHubRepositoryAccess,
   LinearTeamDirectory,
@@ -22,6 +24,14 @@ export const setGitHubCommitSigning = (connectionId: string, enabled: boolean, f
     method: 'POST',
     body: JSON.stringify({ enabled }),
   })
+
+const githubGhcrPath = (connectionId: string) => `/integrations/connections/${encodeURIComponent(connectionId)}/ghcr`
+
+export const getGitHubGhcrSettings = (connectionId: string) =>
+  apiFetch<GitHubGhcrSettings>(githubGhcrPath(connectionId))
+
+export const updateGitHubGhcrSettings = (connectionId: string, update: GitHubGhcrUpdate) =>
+  apiFetch<GitHubGhcrSettings>(githubGhcrPath(connectionId), { method: 'PATCH', body: JSON.stringify(update) })
 
 export type IntegrationConnectionHealthState = 'unknown' | 'healthy' | 'degraded' | 'unreachable'
 

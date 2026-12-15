@@ -1,12 +1,23 @@
 import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test'
 import { Hono } from 'hono'
 import { eq } from 'drizzle-orm'
-import { agentExtraScopes, agents, db, roleAssignments, roles, squads, users } from '../db'
+import {
+  agentExtraScopes,
+  agents,
+  db,
+  githubGhcrCapabilities,
+  integrationAuditEvents,
+  roleAssignments,
+  roles,
+  squads,
+  users,
+} from '../db'
 import { authzSentinel } from '../middleware/authz-sentinel'
 import { csrfProtection } from '../middleware/csrf'
 import { BigbrainSetupError } from '../services/integrations/bigbrain/local-setup'
 import { managedVaultStore } from '../services/integrations/bigbrain/managed/store'
 import type { Identity } from '../services/rbac'
+import { createTestGitHubConnection } from '../test-utils/github-connection'
 import {
   BIGBRAIN_EXECUTE_ENVIRONMENT_GUIDANCE,
   createIntegrationsRouter,
@@ -1367,7 +1378,7 @@ describe('instance versus squad permission scope', () => {
       .values({
         name: `Picker ${crypto.randomUUID()}`,
         slug: `picker-${crypto.randomUUID()}`,
-        permissions: ['integrations:write'],
+        permissions: ['integrations:read', 'integrations:write'],
       })
       .returning()
     await db.insert(roleAssignments).values({
@@ -1391,6 +1402,9 @@ describe('instance versus squad permission scope', () => {
     })
     expect(assignment.status).toBe(200)
     expect(calls.assign).toHaveBeenCalledWith(squad.id, 'bigbrain', summary.id, { userId: user.id })
+    const ghcr = `/api/integrations/connections/${summary.id}/ghcr`
+    expect((await app.request(ghcr)).status).toBe(403)
+    expect((await app.request(ghcr, { method: 'PATCH' })).status).toBe(403)
     const retry = await app.request(`/api/squads/${squad.id}/integrations/bigbrain/projection/retry`, {
       method: 'POST',
     })
@@ -1985,4 +1999,94 @@ test('manual credential routes pass normalized valid input to create and replace
   })
   expect(replaced.status).toBe(200)
   expect(calls.replaceCredential.mock.calls[0]?.[1]).toBe('synthetic-effective-route-replacement')
+})
+
+test('GHCR account settings are permission-checked before looking up a connection or parsing a PAT', async () => {
+  const path = `/api/integrations/connections/${summary.id}/ghcr`
+  const system = (scopes: string[]): Identity => ({ type: 'system', systemTokenId: 'fixture', name: 'fixture', scopes })
+  const patch = { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: 'malformed' }
+  expect((await createApp().app.request(path)).status).toBe(401)
+  const squadOnly = createApp(system(['integrations:use']), 'github').app
+  expect((await squadOnly.request(path)).status).toBe(403)
+  expect((await squadOnly.request(path, patch)).status).toBe(403)
+  const reader = createApp(system(['integrations:read:github']), 'github').app
+  expect((await reader.request(path)).status).toBe(404)
+  expect((await reader.request(path, patch)).status).toBe(403)
+  const admin = createApp(system(['*']), 'github', { csrf: true }).app
+  expect((await admin.request(path, patch)).status).toBe(400)
+  const cookie = { ...patch, headers: { ...patch.headers, Cookie: 'ficus_session=fixture' } }
+  expect((await admin.request(path, cookie)).status).toBe(403)
+})
+
+test('GHCR account settings persist a write-only encrypted token and return only safe status', async () => {
+  const account = await createTestGitHubConnection({ login: `ghcr-${crypto.randomUUID().slice(0, 8)}` })
+  const path = `/api/integrations/connections/${account.id}/ghcr`
+  const system = (scopes: string[]): Identity => ({
+    type: 'system',
+    systemTokenId: 'ghcr-fixture',
+    name: 'fixture',
+    scopes,
+  })
+  const writer = createApp(system(['integrations:write:github']), 'github').app
+  const reader = createApp(system(['integrations:read:github']), 'github').app
+  const send = (body: unknown) =>
+    writer.request(path, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
+  const expiresAt = '2099-01-01T00:00:00.000Z'
+  const approved = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
+  const valid = { enabled: true, username: 'example-reader', images: [approved], credential: { pat, expiresAt } }
+  try {
+    expect(await (await reader.request(path)).json()).toMatchObject({
+      enabled: false,
+      assignments: [],
+      credential: { present: false },
+    })
+    for (const [input, status] of [
+      [{ ...valid, images: ['ghcr.io/example-org/example-image:latest'] }, 400],
+      [{ ...valid, credential: { pat: 'wrong-kind', expiresAt } }, 400],
+      [{ ...valid, credential: { pat, expiresAt: '2000-01-01T00:00:00Z' } }, 409],
+      [{ ...valid, extra: pat }, 400],
+      [{ ...valid, extra: 'x'.repeat(32 * 1024) }, 413],
+    ] as const) {
+      const response = await send(input)
+      expect(response.status).toBe(status)
+      expect(await response.text()).not.toContain(pat)
+    }
+    const response = await send(valid)
+    expect(response.status).toBe(200)
+    const storedStatus = await response.json()
+    expect(storedStatus).toMatchObject({
+      enabled: true,
+      connectionId: account.id,
+      images: [approved],
+      credential: { present: true, expiresAt },
+    })
+    expect(JSON.stringify(storedStatus)).not.toContain(pat)
+    const read = await reader.request(path)
+    expect(read.headers.get('Cache-Control')).toBe('no-store')
+    expect(await read.json()).toEqual(storedStatus)
+    const [row] = await db
+      .select()
+      .from(githubGhcrCapabilities)
+      .where(eq(githubGhcrCapabilities.connectionId, account.id))
+    expect(row?.patCiphertext).toBeTruthy()
+    expect(JSON.stringify(row)).not.toContain(pat)
+    const audit = await db
+      .select()
+      .from(integrationAuditEvents)
+      .where(eq(integrationAuditEvents.connectionId, account.id))
+    expect(audit).toMatchObject([{ action: 'ghcr_credential_set', actorKey: 'system-token:ghcr-fixture' }])
+    expect(JSON.stringify(audit)).not.toContain(pat)
+    expect(await (await send({ credential: null })).json()).toMatchObject({
+      enabled: false,
+      credential: { present: false },
+    })
+  } finally {
+    await db.delete(integrationAuditEvents).where(eq(integrationAuditEvents.connectionId, account.id))
+    await account.dispose()
+  }
 })

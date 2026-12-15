@@ -93,13 +93,13 @@ async function fixture(options: FixtureOptions = {}) {
     if (url === signedUrl) return new Response(options.tamper === 'layer' ? Buffer.alloc(layer.length) : layer)
     throw new Error('Unexpected registry request')
   }
-  let assignments: unknown = { [squadId]: { username, images: [reference] } }
+  let grant: { username: string; revision: string } | null = { username, revision: 'original' }
   let secret: string | undefined = pat
   let beforeImport: (() => void) | undefined
   let targetMachineId = machineId
   const deps: GhcrPullDependencies = {
     hasUsePermission: async () => options.permission ?? true,
-    readAssignments: async () => assignments,
+    resolveGrant: async (id, ref) => (id === squadId && ref === reference ? grant : null),
     resolveTarget: async (id) =>
       resolveVmSquad(options.runtime ?? 'vm', id, async (sandboxId) => {
         lookups.push(sandboxId)
@@ -117,13 +117,15 @@ async function fixture(options: FixtureOptions = {}) {
     },
     fetchRegistry,
     tempRoot: temp,
-    load: async (target, image) => {
+    load: async (target, image, _signal, stillAuthorized) => {
+      if (!(await stillAuthorized())) return false
       expect(target.machineId).toBe(machineId)
       await loadIntoVmSquad(target, image, async (command, path) => {
         const archive = await extractArchive(path)
         loads.push({ command, archive })
         return { exitCode: options.tamper === 'archive-error' ? 1 : 0, stdout: pat, stderr: `${bearer} ${signedUrl}` }
       })
+      return true
     },
   }
   const rawFetch = deps.fetchRegistry
@@ -160,9 +162,6 @@ async function fixture(options: FixtureOptions = {}) {
     loads,
     lookups,
     temp,
-    setAssignments: (value: unknown) => {
-      assignments = value
-    },
     setSecret: (value: string | undefined) => {
       secret = value
     },
@@ -173,7 +172,12 @@ async function fixture(options: FixtureOptions = {}) {
     },
     revokeBeforeImport: () => {
       beforeImport = () => {
-        assignments = {}
+        grant = null
+      }
+    },
+    rotateBeforeImport: () => {
+      beforeImport = () => {
+        grant = { username, revision: 'rotated' }
       }
     },
     cleanup: () => rm(temp, { recursive: true, force: true }),
@@ -333,21 +337,18 @@ describe('managed GHCR pull', () => {
     }
   )
 
-  test('refuses a removed assignment and missing secret and rechecks assignment before import', async () => {
+  test('refuses a missing credential and rechecks revocation and rotation before import', async () => {
     const f = await fixture()
     try {
-      for (const missing of [null, {}, { [squadId]: { username, images: [f.reference], token: pat } }]) {
-        f.setAssignments(missing)
-        expect((await f.request()).status).toBe(403)
-      }
-      expect(f.lookups).toEqual([])
-      f.setAssignments({ [squadId]: { username, images: [f.reference] } })
       f.setSecret(undefined)
-      expect((await f.request()).status).toBe(503)
+      expect((await f.request()).status).toBe(403)
       f.setSecret('synthetic-installation-token')
-      expect((await f.request()).status).toBe(503)
+      expect((await f.request()).status).toBe(403)
       expect(f.network).toEqual([])
       f.setSecret(pat)
+      f.rotateBeforeImport()
+      expect((await f.request()).status).toBe(403)
+      expect(f.loads).toEqual([])
       f.revokeBeforeImport()
       expect((await f.request()).status).toBe(403)
       expect(f.loads).toEqual([])

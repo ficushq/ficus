@@ -1,3 +1,4 @@
+import { createGhcrSettingsRouter } from './ghcr-settings'
 import { MIN_INTEGRATION_CREDENTIAL_LENGTH } from '../services/security/integration-credential-entries'
 import { boundedRecord, effectiveLinearSettings } from '@ficus/shared'
 import { BigbrainError } from '../services/integrations/bigbrain/errors'
@@ -291,6 +292,7 @@ async function linearSquadSettings(squadId: string) {
 
 export function createIntegrationsRouter(service: IntegrationRoutesService): Hono {
   return new Hono()
+    .route('/connections', createGhcrSettingsRouter())
     .get('/providers/bigbrain/local-bindings', async (c) => {
       const denied = await authorize(c, 'integrations:read:bigbrain')
       if (denied) return denied
