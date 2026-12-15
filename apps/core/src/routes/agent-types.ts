@@ -73,7 +73,10 @@ const agentTypeInputSchema = z.object({
 async function validateAgentTypeInput(body: Record<string, unknown>, id: unknown) {
   const input = { ...body, id }
   await validateAgentTypeConfig(input)
-  return agentTypeInputSchema.parse(input)
+  const parsed = agentTypeInputSchema.safeParse(input)
+  if (!parsed.success)
+    throw new Error('Invalid agent type: ' + (parsed.error.issues[0]?.path.join('.') || 'body') + ' has the wrong type')
+  return parsed.data
 }
 
 // GET /api/agent-types - List all agent types

@@ -19,12 +19,17 @@ import { publicAppUrlForRequest } from '../lib/request-app-url'
 
 const schedulesRouter = new Hono()
 
+// An explicit null on an optional text field means "not set", as it did when the raw body was stored.
+const optionalText = z
+  .string()
+  .nullish()
+  .transform((value) => value ?? undefined)
 const scopeTypeSchema = z.enum(['squad', 'agent'])
 const scheduleConfigSchema = z.looseObject({
-  interval: z.string().optional(),
-  cron: z.string().optional(),
-  runAt: z.string().optional(),
-  expiresAt: z.string().optional(),
+  interval: optionalText,
+  cron: optionalText,
+  runAt: optionalText,
+  expiresAt: optionalText,
   skipIfUnresolved: z.boolean().optional(),
 })
 // Keep extra action fields visible to Schedule.validateAction, which rejects
@@ -36,7 +41,7 @@ const scheduleActionSchema = z.discriminatedUnion('type', [
       z.looseObject({ type: z.literal('agent'), agentId: z.string() }),
       z.looseObject({ type: z.literal('squad_manager') }),
     ]),
-    subject: z.string().optional(),
+    subject: optionalText,
     content: z.string(),
   }),
   z.looseObject({ type: z.literal('spawn_agent'), agentTypeId: z.string(), prompt: z.string() }),
@@ -44,8 +49,8 @@ const scheduleActionSchema = z.discriminatedUnion('type', [
     type: z.literal('create_work_stream'),
     workflow: workflowSourceSchema.optional(),
     title: z.string(),
-    description: z.string().optional(),
-    handoffMessage: z.string().optional(),
+    description: optionalText,
+    handoffMessage: optionalText,
   }),
 ])
 const scheduleInputSchema = z.object({

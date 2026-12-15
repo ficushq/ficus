@@ -18,26 +18,26 @@ const optionalText = z
 const completionMode = z.enum(WORK_STREAM_COMPLETION_MODES).optional()
 const scheduleTemplate = z.looseObject({
   name: z.string(),
-  description: z.string().optional(),
+  description: optionalText,
   enabled: z.boolean().optional(),
   action: z.looseObject({
     type: z.enum(['inbox_message', 'spawn_agent', 'create_work_stream']),
-    target: z.string().optional(),
-    subject: z.string().optional(),
-    content: z.string().optional(),
-    agentType: z.string().optional(),
-    prompt: z.string().optional(),
-    workStream: z.looseObject({ title: z.string(), description: z.string().optional(), completionMode }).optional(),
-    title: z.string().optional(),
-    description: z.string().optional(),
-    assignee: z.string().optional(),
+    target: optionalText,
+    subject: optionalText,
+    content: optionalText,
+    agentType: optionalText,
+    prompt: optionalText,
+    workStream: z.looseObject({ title: z.string(), description: optionalText, completionMode }).optional(),
+    title: optionalText,
+    description: optionalText,
+    assignee: optionalText,
     completionMode,
     workflow: workflowSourceSchema.optional(),
   }),
   schedule: z.looseObject({
-    interval: z.string().optional(),
-    cron: z.string().optional(),
-    runAt: z.string().optional(),
+    interval: optionalText,
+    cron: optionalText,
+    runAt: optionalText,
   }),
 })
 const squadPresetInputSchema = z.object({
@@ -60,7 +60,12 @@ const squadPresetInputSchema = z.object({
 async function validateSquadPresetInput(body: Record<string, unknown>, id: unknown) {
   const input = { ...body, id }
   await validateSquadPresetConfig(input)
-  return squadPresetInputSchema.parse(input)
+  const parsed = squadPresetInputSchema.safeParse(input)
+  if (!parsed.success)
+    throw new Error(
+      'Invalid squad preset: ' + (parsed.error.issues[0]?.path.join('.') || 'body') + ' has the wrong type'
+    )
+  return parsed.data
 }
 
 export const squadPresetsRouter = new Hono()
