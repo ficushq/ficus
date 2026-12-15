@@ -192,27 +192,65 @@ describe('trigger recipients', () => {
     )
   })
 
-  test('a resolved review or blocked wait dismisses its action push, including a work stream notice, for everyone', async () => {
+  test('a closed review or blocked wait dismisses its pushes, including a work stream notice, for everyone', async () => {
     const h = harness()
     const emitter = fakeEmitter()
-    registerPushDismissTriggers(emitter, () => h.dismissals)
-    const [alice, bob, ws, wait] = [uuid(), uuid(), uuid(), uuid()]
+    const checked: string[][] = []
+    registerPushDismissTriggers(emitter, () => h.dismissals, {
+      delayMs: 0,
+      closedWaitIds: async (ids) => {
+        checked.push(ids)
+        return ids
+      },
+    })
+    const [alice, bob, ws, wait, unpushed] = [uuid(), uuid(), uuid(), uuid(), uuid()]
     const actionId = `workstream-review:${ws}:${wait}`
     // The watcher notice keeps its ws: key and carries the wait it is about.
     h.dismissals.recordPush([alice], `ws:${ws}`, pushRefsFor({ messageId: uuid(), actionId, waitId: wait }))
     h.dismissals.recordPush([bob], actionPushKey(actionId), pushRefsFor({ actionId, waitId: wait }))
 
-    emitter.emit('workStream.responded', {
-      workStreamId: ws,
-      squadId: uuid(),
-      resolvedWaitType: 'review',
-      reviewResolution: 'approved',
-      waitId: wait,
-    })
+    emitter.emit('workStream.waitsClosed', { waitIds: [wait, unpushed] })
+    await Bun.sleep(10)
+    // Only waits that were pushed cost a confirmation query.
+    expect(checked).toEqual([[wait]])
     await h.queue.flushAll()
     expect(h.sent.map((s) => `${s.token}=${s.keys.join(',')}`).sort()).toEqual(
       [`${alice}-phone=ws:${ws}`, `${bob}-phone=${actionPushKey(actionId)}`].sort()
     )
+  })
+
+  test('a wait close that did not commit dismisses nothing', async () => {
+    const h = harness()
+    const emitter = fakeEmitter()
+    registerPushDismissTriggers(emitter, () => h.dismissals, { delayMs: 0, closedWaitIds: async () => [] })
+    const [alice, wait] = [uuid(), uuid()]
+    h.dismissals.recordPush([alice], `action:${wait}`, [pushRef.wait(wait)])
+    emitter.emit('workStream.waitsClosed', { waitIds: [wait] })
+    await Bun.sleep(10)
+    await h.queue.flushAll()
+    expect(h.sent).toEqual([])
+    expect(h.record.has(alice, `action:${wait}`)).toBe(true)
+  })
+
+  test('the confirmation waits for the closing transaction before checking', async () => {
+    const h = harness()
+    const emitter = fakeEmitter()
+    const checked: string[][] = []
+    const off = registerPushDismissTriggers(emitter, () => h.dismissals, {
+      delayMs: 40,
+      closedWaitIds: async (ids) => {
+        checked.push(ids)
+        return ids
+      },
+    })
+    const wait = uuid()
+    h.dismissals.recordPush([uuid()], `action:${wait}`, [pushRef.wait(wait)])
+    emitter.emit('workStream.waitsClosed', { waitIds: [wait] })
+    await Bun.sleep(10)
+    expect(checked).toEqual([])
+    await Bun.sleep(60)
+    expect(checked).toEqual([[wait]])
+    off()
   })
 
   test('feed-seen dismisses ws:<id> for that user only', async () => {

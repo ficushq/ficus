@@ -7,6 +7,9 @@ import {
 } from '@ficus/shared/push-dismiss'
 import type { NotificationEvent } from '../../channels/provider'
 import { createLogger } from '../../lib/infra/logger'
+import { and, inArray, isNotNull } from 'drizzle-orm'
+import { db } from '../../db'
+import { workStreamWaits } from '../../db/schema'
 import { getSettingsStore } from '../settings'
 import { isPlatformManaged } from '../secrets/managed'
 import { getApnsDevicesByUser } from './apns-devices'
@@ -122,6 +125,11 @@ export class PushKeyRecord {
       set.add(userId)
     }
     while (keys.size > this.limits.keysPerUser) this.removeEntry(userId, keys, keys.keys().next().value as string)
+  }
+
+  /** True when some user's recorded push still carries `ref`. */
+  hasRef(ref: string): boolean {
+    return (this.byRef.get(ref)?.size ?? 0) > 0
   }
 
   has(userId: string, key: string): boolean {
@@ -355,6 +363,22 @@ export function pushDismissals(): PushDismissals {
 
 type TriggerEmitter = Pick<typeof import('../../lib/infra/event-emitter').eventEmitter, 'on'>
 
+/** Of these wait ids, the ones whose close is committed. */
+export async function committedClosedWaitIds(waitIds: string[]): Promise<string[]> {
+  const rows = await db
+    .select({ id: workStreamWaits.id })
+    .from(workStreamWaits)
+    .where(and(inArray(workStreamWaits.id, waitIds), isNotNull(workStreamWaits.closedAt)))
+  return rows.map((row) => row.id)
+}
+
+export interface WaitCloseConfirmation {
+  /** Returns the ids among `waitIds` whose close is committed. */
+  closedWaitIds(waitIds: string[]): Promise<string[]>
+  /** How long to let the closing transaction commit before checking. */
+  delayMs: number
+}
+
 /**
  * Event-driven triggers. Registered in the API process beside the notification service, which
  * also hears events emitted by the worker. Two triggers need the acting user and are called from
@@ -363,10 +387,12 @@ type TriggerEmitter = Pick<typeof import('../../lib/infra/event-emitter').eventE
  */
 export function registerPushDismissTriggers(
   emitter: TriggerEmitter,
-  dismissals: () => PushDismissals = pushDismissals
+  dismissals: () => PushDismissals = pushDismissals,
+  waitConfirmation: WaitCloseConfirmation = { closedWaitIds: committedClosedWaitIds, delayMs: DISMISS_BATCH_WINDOW_MS }
 ): () => void {
   // Only per-user mailboxes: a user's own inbox or their Assistant mailbox, pushed to its owner.
   const perUserMailbox = (type: string) => type === 'user' || type === 'voice_assistant'
+  const timers = new Set<ReturnType<typeof setTimeout>>()
   const offs = [
     emitter.on('inbox.messageRead', (data) => {
       if (perUserMailbox(data.recipientType)) dismissals().dismissByRef(pushRef.message(data.messageId))
@@ -378,12 +404,30 @@ export function registerPushDismissTriggers(
     // Answered or dismissed: every user it was pushed to.
     emitter.on('agent-question.answered', (data) => dismissals().dismissByRef(pushRef.question(data.questionId))),
     emitter.on('agent-question.dismissed', (data) => dismissals().dismissByRef(pushRef.question(data.questionId))),
-    // A review verdict or an unblock resolves that wait's Action Center item for everyone.
-    emitter.on('workStream.responded', (data) => {
-      if (data.waitId) dismissals().dismissByRef(pushRef.wait(data.waitId))
+    // A closed review or blocked wait (a verdict, an unblock, a flow gate decision) resolves its
+    // Action Center item for everyone. closeOpenWaits emits inside its transaction, so the close
+    // is confirmed against the database before anything is dismissed; a rollback dismisses nothing.
+    emitter.on('workStream.waitsClosed', (data) => {
+      const pushed = data.waitIds.filter((waitId) => dismissals().record.hasRef(pushRef.wait(waitId)))
+      if (pushed.length === 0) return
+      const timer = setTimeout(() => {
+        timers.delete(timer)
+        waitConfirmation
+          .closedWaitIds(pushed)
+          .then((closed) => {
+            for (const waitId of closed) dismissals().dismissByRef(pushRef.wait(waitId))
+          })
+          .catch((error) =>
+            log.debug(`Wait dismissal skipped: ${error instanceof Error ? error.message : String(error)}`)
+          )
+      }, waitConfirmation.delayMs)
+      ;(timer as { unref?: () => void }).unref?.()
+      timers.add(timer)
     }),
   ]
   return () => {
     for (const off of offs) off()
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
   }
 }

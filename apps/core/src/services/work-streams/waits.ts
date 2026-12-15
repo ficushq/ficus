@@ -17,6 +17,7 @@ import {
   workflowGateApprover,
 } from '@ficus/shared'
 import { db } from '../../db'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { workStreams, workStreamWaits, workStreamFlowRuns, recoveryEpisodes } from '../../db/schema'
 import { loadReadyDependencyIds, pendingReadyDependencyIds, unlockReadyEdge } from './dependency-edges'
 
@@ -252,6 +253,8 @@ export async function closeOpenWaits(
         updatedAt: new Date(),
       })
       .where(inArray(recoveryEpisodes.id, recoveryIds))
+  // Resolved waits are handled Action Center items: phones drop their pushes (services/push/dismiss.ts).
+  if (closed.length) eventEmitter.emit('workStream.waitsClosed', { waitIds: closed.map((wait) => wait.id) })
   return closed
 }
 
