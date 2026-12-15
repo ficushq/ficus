@@ -2833,9 +2833,10 @@ assert_socket_proxyd() {
 #
 # Leaving user mode also KILLS the old user manager (disable-linger, a stop of
 # user@<uid>.service, terminate-user) before the new system unit is installed:
-# the outgoing ficus-sandbox-server still holds FICUS_BOX_PORT, and the incoming
-# unit binds the same port. Belt-and-braces — the caller starts the unit only after this
-# returns — but a lingering manager would otherwise survive indefinitely.
+# the outgoing ficus-sandbox-server still holds FICUS_BOX_PORT, and the
+# incoming unit binds the same port. Belt-and-braces — the caller starts the
+# unit only after this returns — but a lingering manager would otherwise
+# survive indefinitely.
 reconcile_unit_mode() {
   local home="$1"
   if [ "${UNIT_MODE}" = "system" ]; then
