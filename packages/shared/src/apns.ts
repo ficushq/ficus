@@ -79,17 +79,25 @@ export function buildApnsPayload(p: ApnsAlertPayload): Record<string, unknown> {
   }
 }
 
+/**
+ * APNs push types Core sends. `background` wakes the app without showing anything (used for
+ * dismiss pushes, see push-dismiss.ts); Apple requires it to go out at priority 5.
+ */
+export type ApnsPushType = 'alert' | 'liveactivity' | 'background'
+
 /** Request headers for one APNs push; the collapse id is optional and omitted rather than sent empty. */
 export function buildApnsHeaders(input: {
   jwt: string
   topic: string
-  pushType: 'alert' | 'liveactivity'
+  pushType: ApnsPushType
   collapseId?: string
 }): Record<string, string> {
   return {
     authorization: `bearer ${input.jwt}`,
     'apns-topic': input.topic,
     'apns-push-type': input.pushType,
+    // Apple rejects a background push sent at the default priority (10).
+    ...(input.pushType === 'background' ? { 'apns-priority': '5' } : {}),
     ...(input.collapseId ? { 'apns-collapse-id': input.collapseId } : {}),
     'content-type': 'application/json',
   }
@@ -233,10 +241,10 @@ export function apnsHttp2Request(
 }
 
 /**
- * Shared HTTP/2 transport for both push types.
+ * Shared HTTP/2 transport for every push type.
  *
- * The only differences between them are the topic and the apns-push-type header: Live Activity
- * pushes go to `<bundleId>.push-type.liveactivity`, and sending them to the plain bundle id is
+ * The differences between them are the topic and the push type headers (see buildApnsHeaders):
+ * Live Activity pushes go to `<bundleId>.push-type.liveactivity`, and sending them to the plain bundle id is
  * rejected. Everything else — host selection, JWT, error decoding, logging — is identical, so it
  * lives here once.
  */
@@ -245,7 +253,7 @@ export async function dispatchApns(input: {
   deviceToken: string
   body: string
   deviceEnvironment?: ApnsEnvironment
-  pushType: 'alert' | 'liveactivity'
+  pushType: ApnsPushType
   collapseId?: string
 }): Promise<ApnsSendResult> {
   const { config, deviceToken, body, pushType } = input

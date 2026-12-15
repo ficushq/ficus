@@ -43,8 +43,9 @@ const manager = new VmSandboxManager({
         run: async (_machine, command) => {
           stopCalls++
           // The production operation must still use the host lock and both kinds
-          // of unit readback. A synthetic exit 1 means no authoritative stop proof.
-          if (!command.includes('flock') || !command.includes('UnitFileState') || !command.includes('ActiveState'))
+          // of unit readback (the enablement links on disk and the active state).
+          // A synthetic exit 1 means no authoritative stop proof.
+          if (!command.includes('flock') || !command.includes(' is-enabled ') || !command.includes('ActiveState'))
             throw new Error('stop lost its authoritative fences')
           emit('stop-proof', { attempt: stopCalls })
           if (role === 'preempt') await release.promise

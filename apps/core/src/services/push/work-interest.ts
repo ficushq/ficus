@@ -96,7 +96,8 @@ export type LoadWidgetAgentLabels = (
  * Type-first labels for one row, as the app rows name a stream's current agents: agents the row
  * shows (bound to an actionable step or delivery) are labelled together, so two of one type add
  * their purpose or name. Agents on held steps are labelled among all the row's agents. The widget
- * never shows a raw ID, so two agents with neither read "Engineer", "Engineer 2" by creation order.
+ * never shows a raw ID, so two agents with neither read "Engineer", "Engineer 2" by creation order,
+ * or "Engineer 1", "Engineer 2" beside one that has a purpose or name ("Engineer (Docs)").
  */
 function widgetAgentLabels(agents: WidgetAgentIdentity[], shownIds: ReadonlySet<string>): Record<string, string> {
   const ordered = [...agents].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))

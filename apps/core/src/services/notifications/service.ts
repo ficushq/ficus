@@ -10,6 +10,7 @@ import { requireAllowedChannel } from '../channel-policy'
 import { getVapidContactSubject } from '../push/vapid'
 import { getSettingsStore } from '../settings'
 import { pushRelayConfig, sendRelayAlert } from '../push/relay'
+import { pushDismissals, pushKeyFor, pushRefsFor, registerPushDismissTriggers } from '../push/dismiss'
 import type { RelayReceiver } from '../push/routing'
 import * as webpush from 'web-push'
 import { parseAssistantInboxConversationId, parseWorkspaceVoiceUserId } from '@ficus/shared'
@@ -56,7 +57,12 @@ export class NotificationService {
   }
 
   register(emitter: typeof eventEmitter): () => void {
-    return emitter.onAny((event, data) => this.notify(event, data))
+    const offNotify = emitter.onAny((event, data) => this.notify(event, data))
+    const offDismiss = registerPushDismissTriggers(emitter)
+    return () => {
+      offNotify()
+      offDismiss()
+    }
   }
 
   getConfig(): NotificationConfig | null {
@@ -268,10 +274,16 @@ export class NotificationService {
       return
     }
 
+    // Phone pushes name their subject (see pushKeyFor) so a phone can be told to remove one later.
+    // Web push keeps the event's own key: the service worker gives every untagged push one shared
+    // tag, so untagged web notifications replace each other, and per-item tags would make them stack.
+    const keyed = { ...event, collapseKey: pushKeyFor(event) }
+    const dismissRefs = pushRefsFor(event, data as { recipientType?: unknown; recipientId?: unknown })
+
     // Shared push audience: web subscriptions, APNs devices, and the desktop feed.
     await Promise.all([
       this.sendWebPush(userIds, event),
-      this.sendApnsPush(userIds, event),
+      this.sendApnsPush(userIds, keyed, dismissRefs),
       enqueueDesktopNotifications(userIds, event, eventType, category),
     ])
   }
@@ -339,7 +351,11 @@ export class NotificationService {
     )
   }
 
-  private async sendApnsPush(userIds: string[], event: ChannelNotificationEvent): Promise<void> {
+  private async sendApnsPush(
+    userIds: string[],
+    event: ChannelNotificationEvent,
+    dismissRefs: string[] = []
+  ): Promise<void> {
     if (getSettingsStore().getStoredValue('__integration-enabled:apple-push') === 'false') return
     const perUser = await Promise.all(userIds.map((id) => getApnsDevicesByUser(id)))
     const devices = perUser.flat()
@@ -347,6 +363,13 @@ export class NotificationService {
       log.info(`No APNs devices for ${userIds.length} recipient(s); skipping APNs`)
       return
     }
+    // Remember which phones got this key, so handling the item elsewhere can dismiss it there and
+    // only there. Recorded before sending: a dismiss that races the alert is harmless.
+    pushDismissals().recordPush(
+      userIds.filter((_, index) => perUser[index]!.length > 0),
+      event.collapseKey,
+      dismissRefs
+    )
     log.info(`Sending APNs to ${devices.length} device(s)`)
     // This instance's web origin lets a mobile app paired with several instances switch to
     // the right one before deep-linking. Omitted when APP_URL isn't configured.

@@ -7,11 +7,15 @@
  * accident. It reads the pull request live and the stream's flow, then:
  *
  * - merges a CLEAN pull request only when CI is green on the head, or the repository has no PR CI
- *   there (no check passed, failed or is pending, and the base branch requires no status check), and
+ *   there (no check passed, failed or is pending, the base branch requires no status check, no check
+ *   suite or commit status on the head is still starting or running or ended without a passing
+ *   result, and the head has been on the pull request for the settling window by GitHub's clock, so
+ *   CI that has not registered yet, or failed to start, is not read as none), and
  *   the approval policy allows it: every internal review step
  *   (run by an agent other than the one whose work it approves) approved this exact head (Core
  *   records the head a result was submitted at), or a reviewer with write access approved this exact
- *   head on GitHub (the only basis for flows without a review step);
+ *   head on GitHub after it was pushed (the only basis for flows without a review step; GitHub moves an
+ *   older approval onto a head merged in from the base, which never counts);
  * - queues native auto-merge (GraphQL `enablePullRequestAutoMerge`, which GitHub refuses on a CLEAN
  *   pull request instead of merging it) while the pull request is not yet mergeable, but only when
  *   that same approval already holds, or, for a flow without a review step, when GitHub still
@@ -36,9 +40,23 @@ export const MERGEABLE_NOW = new Set(['CLEAN', 'HAS_HOOKS'])
 /** Merge states in which native auto-merge waits for GitHub to require what is still missing. */
 const QUEUEABLE = new Set(['BLOCKED', 'BEHIND'])
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
+/**
+ * GitHub marks an idle app's check suite stale once it has stayed incomplete for 14 days; only a
+ * GitHub Actions suite that ended stale counts as CI that did not run.
+ */
+const IDLE_CONCLUSION = 'STALE'
 /** GitHub's review decision when the base requires an approving review the head does not have. */
 const REVIEW_REQUIRED = 'REVIEW_REQUIRED'
 const WRITE_PERMISSIONS = new Set(['admin', 'maintain', 'write'])
+/**
+ * How long a head must have been on the pull request before a head with no checks counts as having no
+ * PR CI: GitHub creates check suites and Actions runs a little after a push, sometimes minutes later.
+ */
+export const NO_PR_CI_SETTLE_MS = 5 * 60_000
+/** The app whose check suites are GitHub Actions workflow runs: one not yet complete is CI starting. */
+const ACTIONS_APP = 'github-actions'
+/** What a required_status_checks ruleset rule that names no check is reported as. */
+const UNNAMED_REQUIRED_CHECK = '(a ruleset rule that requires status checks without naming any)'
 
 export interface LiveReview {
   author: string
@@ -46,6 +64,8 @@ export interface LiveReview {
   isBot: boolean
   state: string
   commit?: string
+  /** When the review was submitted; GitHub can rebind its commit to a head pushed after this. */
+  submittedAt?: string
 }
 
 export interface LiveCheck {
@@ -110,6 +130,40 @@ export interface MergeFacts {
    * PR CI needs it read and empty.
    */
   requiredStatusChecks?: string[]
+  /**
+   * When the head was last pushed to the pull request's branch (the repository activity's push
+   * timestamp), read only when GitHub reports a human approval on the head; undefined when it was not
+   * or could not be read. A GitHub approval of the head counts only when submitted after it.
+   */
+  headPushedAt?: string
+  /**
+   * Whether CI is starting on the head, read only when a CLEAN head has no PR CI and the base requires
+   * no status check; undefined when it was not or could not be read. A merge without PR CI needs it.
+   */
+  ciStart?: CiStart
+}
+
+/** What GitHub shows of CI starting on a head that has no check result yet. */
+export interface CiStart {
+  /**
+   * Every check suite on the head, with its app, status, conclusion (once complete) and how many
+   * check runs it has.
+   */
+  suites: Array<{ app: string; status: string; conclusion?: string; checkRuns: number }>
+  /** Commit statuses on the head that are still pending. */
+  pendingStatuses: string[]
+  /**
+   * When the head last arrived on the pull request: the later of its push to the branch, the pull
+   * request's creation and its latest reopen, ready-for-review, force push or base change. Undefined
+   * when Ficus could not show when the head was pushed.
+   */
+  headSince?: string
+  /**
+   * When these facts were read, in milliseconds since the epoch, by GitHub's clock (the Date header of
+   * its responses), so a local clock running ahead cannot shorten the settling window. Undefined when
+   * GitHub's time could not be read.
+   */
+  readAt?: number
 }
 
 export type MergeDecision =
@@ -275,22 +329,47 @@ export function standingReviews(reviews: LiveReview[]): LiveReview[] {
 }
 
 /**
- * Human approvers whose standing review approves exactly `head`, other than the pull request's
- * author and the account running the command.
+ * Standing human approvals GitHub reports on exactly `head`, other than by the pull request's author
+ * and the account running the command. GitHub can report an approval on a head it never saw: after a
+ * merge from the base that leaves the diff unchanged, it moves the approval's commit to the new head.
+ * Only `approvedAfterPush` shows the reviewer saw the head.
+ */
+export function exactHeadApprovals(
+  pr: Pick<LivePullRequest, 'reviews' | 'author'>,
+  head: string,
+  callerLogin?: string
+): LiveReview[] {
+  return standingReviews(pr.reviews).filter(
+    (review) =>
+      review.state === 'APPROVED' &&
+      review.commit === head &&
+      review.author !== pr.author &&
+      review.author !== callerLogin
+  )
+}
+
+/**
+ * Whether `review` was submitted after the head was pushed (`headPushedAt`), so the reviewer can have
+ * seen it. An unknown push or submission time is never after.
+ */
+export function approvedAfterPush(review: Pick<LiveReview, 'submittedAt'>, headPushedAt: string | undefined): boolean {
+  const pushed = headPushedAt ? Date.parse(headPushedAt) : Number.NaN
+  const submitted = review.submittedAt ? Date.parse(review.submittedAt) : Number.NaN
+  return !Number.isNaN(pushed) && !Number.isNaN(submitted) && submitted > pushed
+}
+
+/**
+ * Human approvers whose standing review approves exactly `head` and was submitted after the head was
+ * pushed, other than the pull request's author and the account running the command.
  */
 export function exactHeadApprovers(
   pr: Pick<LivePullRequest, 'reviews' | 'author'>,
   head: string,
+  headPushedAt: string | undefined,
   callerLogin?: string
 ): string[] {
-  return standingReviews(pr.reviews)
-    .filter(
-      (review) =>
-        review.state === 'APPROVED' &&
-        review.commit === head &&
-        review.author !== pr.author &&
-        review.author !== callerLogin
-    )
+  return exactHeadApprovals(pr, head, callerLogin)
+    .filter((review) => approvedAfterPush(review, headPushedAt))
     .map((review) => review.author)
 }
 
@@ -341,6 +420,68 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState' |
     noPrCi: false,
     detail: `all ${pr.checks.length - skipped.length} checks that ran passed${skipped.length ? `; skipped, not counted as passes: ${skipped.map((check) => check.name).join(', ')}` : ''}`,
   }
+}
+
+/**
+ * Whether CI may still be starting on a head that has no check result: a refusal reason, or the idle
+ * suites the merge ignores. A suite not yet complete blocks when it is a GitHub Actions run or already
+ * has a check run. A suite from another app with no check run blocks only inside the settling window:
+ * GitHub creates one for every app with checks permission, and an app that never runs anything leaves
+ * it queued forever, so after the window it is an idle app, not CI. A complete suite that concluded
+ * anything but success, neutral or skipped always blocks: a GitHub Actions run that failed to start
+ * (startup_failure, an invalid workflow file) or waits for approval (action_required) has no check run,
+ * so nothing shows in the rollup, but the repository does have PR CI and it did not run.
+ */
+export function ciStartGap(
+  start: CiStart | undefined,
+  head: string
+): { refusal: string; idle?: undefined } | { refusal?: undefined; idle: string[] } {
+  const prefix = `CI may not have started yet on ${head}`
+  if (!start)
+    return {
+      refusal: `${prefix}: its check suites or commit statuses could not be read, so Ficus cannot show the repository has no PR CI. Run this again shortly.`,
+    }
+  const unfinished = start.suites.filter((suite) => suite.status.toLowerCase() !== 'completed')
+  const running = unfinished.filter((suite) => suite.app === ACTIONS_APP || suite.checkRuns > 0)
+  const describe = (suite: CiStart['suites'][number]) =>
+    `${suite.app} (${(suite.status.toLowerCase() === 'completed' ? (suite.conclusion ?? 'no conclusion') : suite.status).toLowerCase()}, ${suite.checkRuns} check run${suite.checkRuns === 1 ? '' : 's'})`
+  const notRun = start.suites.filter((suite) => {
+    if (suite.status.toLowerCase() !== 'completed') return false
+    const conclusion = suite.conclusion?.toUpperCase()
+    if (conclusion && PASSING_CONCLUSIONS.has(conclusion)) return false
+    return !(conclusion === IDLE_CONCLUSION && suite.app !== ACTIONS_APP)
+  })
+  if (notRun.length)
+    return {
+      refusal: `CI did not run on ${head}: check suites on the head finished without a passing result, so the repository has PR CI that produced no check result here: ${notRun.map(describe).join(', ')}. Fix what stopped it (for a GitHub Actions startup_failure, the workflow file; for action_required, approve the run), then run this again.`,
+    }
+  if (running.length)
+    return {
+      refusal: `${prefix}, or it is still running: check suites on the head are not complete: ${running.map(describe).join(', ')}. Wait for them and run this again.`,
+    }
+  if (start.pendingStatuses.length)
+    return {
+      refusal: `${prefix}, or it is still running: commit statuses on the head are pending: ${start.pendingStatuses.join(', ')}. Wait for them and run this again.`,
+    }
+  const since = start.headSince ? Date.parse(start.headSince) : Number.NaN
+  if (Number.isNaN(since))
+    return {
+      refusal: `${prefix}: Ficus could not show when the head was pushed to the pull request's branch, so it cannot tell whether CI has had time to register. Run this again shortly.`,
+    }
+  if (start.readAt === undefined || Number.isNaN(start.readAt))
+    return {
+      refusal: `${prefix}: GitHub's current time could not be read, so Ficus cannot tell how long the head has been on the pull request. Run this again shortly.`,
+    }
+  const age = start.readAt - since
+  if (age < NO_PR_CI_SETTLE_MS) {
+    const waiting = unfinished.length
+      ? `; check suites still waiting to start: ${unfinished.map(describe).join(', ')}`
+      : ''
+    return {
+      refusal: `${prefix}: the head arrived on the pull request ${Math.max(0, Math.round(age / 1000))} seconds ago (${start.headSince}), and a head with no checks counts as having no PR CI only ${NO_PR_CI_SETTLE_MS / 60_000} minutes after that${waiting}. Run this again after ${new Date(since + NO_PR_CI_SETTLE_MS).toISOString()}.`,
+    }
+  }
+  return { idle: unfinished.map(describe) }
 }
 
 /** The policy, applied to live facts. Pure, so every branch is testable without GitHub. */
@@ -403,7 +544,14 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     )
 
   const hasReviewSteps = reviewStepIds(flow.definition).length > 0
-  const approvers = exactHeadApprovers(pr, expectedHead, facts.callerLogin).filter((login) => facts.writeAccess[login])
+  const onHead = exactHeadApprovals(pr, expectedHead, facts.callerLogin).filter(
+    (review) => facts.writeAccess[review.author]
+  )
+  const approvers = onHead
+    .filter((review) => approvedAfterPush(review, facts.headPushedAt))
+    .map((review) => review.author)
+  // Approvals GitHub reports on this head that cannot be shown to have seen it.
+  const stale = onHead.filter((review) => !approvedAfterPush(review, facts.headPushedAt))
   const reviewedHere = hasReviewSteps && internalReviewCovers(flow, expectedHead)
   const basis = approvers.length
     ? `approved on GitHub by ${approvers.join(', ')} on the exact head`
@@ -413,17 +561,32 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
           .join(', ')}) approved the exact head`
       : undefined
   const earlier = standingReviews(pr.reviews)
-    .filter((entry) => entry.state === 'APPROVED')
+    .filter((entry) => entry.state === 'APPROVED' && !stale.includes(entry))
     .map((entry) => `${entry.author} on ${short(entry.commit)}`)
-  const github = earlier.length
-    ? `no GitHub approval of this exact head counts (approvals seen: ${earlier.join(', ')}; an approval counts only on this head, by a reviewer with write access other than the author and this credential)`
-    : 'no reviewer with write access approved it on GitHub'
+  const staleText = stale
+    .map((review) => `${review.author} (submitted ${review.submittedAt ?? 'at an unknown time'})`)
+    .join(', ')
+  const staleGap = !stale.length
+    ? undefined
+    : facts.headPushedAt && !Number.isNaN(Date.parse(facts.headPushedAt))
+      ? `GitHub reports the approval by ${staleText} on ${expectedHead}, but that head was pushed at ${facts.headPushedAt}, after the approval, so the reviewer never saw it (GitHub moves an approval to a head merged in from the base when the diff is unchanged)`
+      : `GitHub reports the approval by ${staleText} on ${expectedHead}, but Ficus could not read when that head was pushed to the pull request's branch, so it cannot show the approval came after it`
+  const github = staleGap
+    ? `no GitHub approval of this exact head counts: ${staleGap}${earlier.length ? ` (other approvals seen: ${earlier.join(', ')})` : ''}`
+    : earlier.length
+      ? `no GitHub approval of this exact head counts (approvals seen: ${earlier.join(', ')}; an approval counts only on this head, submitted after it was pushed, by a reviewer with write access other than the author and this credential)`
+      : 'no reviewer with write access approved it on GitHub'
   const missing = hasReviewSteps
     ? `${internalReviewGap(flow, expectedHead) ?? 'the internal review does not cover it'}, and ${github}`
     : `this flow has no internal review step and ${github}`
+  const reReview = stale.length
+    ? `request a re-review from ${stale.map((review) => review.author).join(', ')} so they approve ${expectedHead} itself`
+    : undefined
   const next = hasReviewSteps
-    ? 'Request tracked rework so the review step reviews this head, or ask the required reviewer to approve it, then run this again.'
-    : 'Ask the required reviewer to approve this exact head, then run this again.'
+    ? `Request tracked rework so the review step reviews this head, or ${reReview ?? 'ask the required reviewer to approve it'}, then run this again.`
+    : reReview
+      ? `${reReview.charAt(0).toUpperCase()}${reReview.slice(1)}, then run this again.`
+      : 'Ask the required reviewer to approve this exact head, then run this again.'
 
   /**
    * Whether GitHub may be left to merge this head later. The approval the CLEAN path needs already
@@ -445,7 +608,7 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
       pr.reviewDecision === null
         ? 'the base branch does not require an approving review, so GitHub would merge it once CI passes'
         : pr.reviewDecision === 'APPROVED'
-          ? 'GitHub already counts an approval of another commit, so it would merge this head once CI passes'
+          ? `GitHub already counts ${stale.length ? 'an approval submitted before this head was pushed' : 'an approval of another commit'}, so it would merge this head once CI passes`
           : 'GitHub would merge it on any later approval although the internal review has not covered it'
     return `Nobody approved the exact head ${expectedHead} (${missing}), and ${why}.`
   }
@@ -492,8 +655,9 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
   }
 
   // CLEAN: GitHub would merge now, so the approval policy decides.
-  // Without PR CI (nothing passed, failed or is pending, and the base requires no status check), the
-  // approval and CLEAN alone decide; the result says so instead of calling CI green.
+  // Without PR CI (nothing passed, failed or is pending, the base requires no status check, nothing is
+  // starting on the head and the head has settled), the approval and CLEAN alone decide; the result
+  // says so instead of calling CI green.
   const checks = checksGreen(pr)
   let ci: { kind: 'passed' | 'no-pr-ci'; detail: string } = { kind: 'passed', detail: checks.detail }
   if (!checks.green) {
@@ -504,14 +668,25 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
       return refuse(
         `The pull request is CLEAN but no CI passed on ${expectedHead} (${checks.detail}), and the base branch's required status checks could not be read, so Ficus cannot show the repository has no PR CI.`
       )
-    if (required.length)
+    if (required.length) {
+      const named = required.filter((context) => context !== UNNAMED_REQUIRED_CHECK)
+      const unnamed = required.includes(UNNAMED_REQUIRED_CHECK)
+        ? 'a ruleset rule on the base branch requires status checks without naming any, so Ficus treats the base as running PR CI'
+        : undefined
+      const requirements = [
+        ...(named.length ? [`the base branch requires the status checks ${named.join(', ')}`] : []),
+        ...(unnamed ? [unnamed] : []),
+      ]
       return refuse(
-        `The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}, and the base branch requires the status checks ${required.join(', ')}.`
+        `The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}, and ${requirements.join(', and ')}.`
       )
+    }
+    const start = ciStartGap(facts.ciStart, expectedHead)
+    if (start.refusal !== undefined) return refuse(`The pull request is CLEAN, but ${start.refusal}`)
     const ignored = pr.checks.map((check) => `${check.name} (${check.conclusion})`)
     ci = {
       kind: 'no-pr-ci',
-      detail: `the repository has no PR CI on this head (no check ran${ignored.length ? `; only skipped or neutral checks reported: ${ignored.join(', ')}` : ''}, and the base branch requires no status check), so no CI result was used`,
+      detail: `the repository has no PR CI on this head (no check ran${ignored.length ? `; only skipped or neutral checks reported: ${ignored.join(', ')}` : ''}, the base branch requires no status check, and nothing started on the head in the ${NO_PR_CI_SETTLE_MS / 60_000} minutes after it arrived${start.idle.length ? `; idle check suites with no check run ignored: ${start.idle.join(', ')}` : ''}), so no CI result was used`,
     }
   }
   if (basis)
@@ -530,9 +705,23 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
 const PULL_REQUEST_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
 id number url state isDraft author{login} baseRefName headRefName headRefOid isCrossRepository mergeStateStatus
 reviewDecision autoMergeRequest{mergeMethod}
-latestOpinionatedReviews(first:100){nodes{state author{__typename login} commit{oid}}}
-commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename
+latestOpinionatedReviews(first:100){nodes{state submittedAt author{__typename login} commit{oid}}}
+commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage endCursor} nodes{__typename
 ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}}}}`
+
+/** The next page of a head's check rollup, when it has more than one page of checks. */
+const ROLLUP_PAGE_QUERY = `query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String!){repository(owner:$owner,name:$name){object(oid:$oid){
+... on Commit{statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
+... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}}`
+
+type RollupContext =
+  | { __typename: 'CheckRun'; name: string; status: string; conclusion: string | null }
+  | { __typename: 'StatusContext'; context: string; state: string }
+
+interface RollupContexts {
+  pageInfo?: { hasNextPage: boolean; endCursor: string | null }
+  nodes: RollupContext[]
+}
 
 interface GraphQLPullRequest {
   id: string
@@ -551,6 +740,7 @@ interface GraphQLPullRequest {
   latestOpinionatedReviews: {
     nodes: Array<{
       state: string
+      submittedAt: string | null
       author: { __typename: string; login: string } | null
       commit: { oid: string } | null
     }>
@@ -559,15 +749,7 @@ interface GraphQLPullRequest {
     nodes: Array<{
       commit: {
         oid: string
-        statusCheckRollup: {
-          state: string
-          contexts: {
-            nodes: Array<
-              | { __typename: 'CheckRun'; name: string; status: string; conclusion: string | null }
-              | { __typename: 'StatusContext'; context: string; state: string }
-            >
-          }
-        } | null
+        statusCheckRollup: { state: string; contexts: RollupContexts } | null
       }
     }>
   }
@@ -595,6 +777,19 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
   const head = pr.commits.nodes[0]?.commit
   // The rollup belongs to the last commit; read it only when that commit is the head.
   const rollup = head?.oid === pr.headRefOid ? head.statusCheckRollup : null
+  // Read every check, not the first 100, so a head with more is never judged on part of its CI. A
+  // failed page throws, so the command refuses.
+  const contexts = [...(rollup?.contexts.nodes ?? [])]
+  for (let page = rollup?.contexts.pageInfo; page?.hasNextPage;) {
+    if (!page.endCursor) throw new Error(`GitHub reported more checks on ${pr.headRefOid} without a page cursor`)
+    const next = await graphql<{
+      repository: { object: { statusCheckRollup?: { contexts: RollupContexts } | null } | null } | null
+    }>(github, ROLLUP_PAGE_QUERY, { owner, name, oid: pr.headRefOid, after: page.endCursor })
+    const more = next.repository?.object?.statusCheckRollup?.contexts
+    if (!more) throw new Error(`Could not read the remaining checks on ${pr.headRefOid}`)
+    contexts.push(...more.nodes)
+    page = more.pageInfo
+  }
   return {
     id: pr.id,
     number: pr.number,
@@ -614,10 +809,11 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
       isBot: review.author?.__typename !== 'User',
       state: review.state,
       ...(review.commit ? { commit: review.commit.oid } : {}),
+      ...(review.submittedAt ? { submittedAt: review.submittedAt } : {}),
     })),
     ...(rollup ? { checksState: rollup.state } : {}),
     ...(head?.oid === pr.headRefOid ? {} : { checksUnread: true }),
-    checks: (rollup?.contexts.nodes ?? []).map((node) =>
+    checks: contexts.map((node) =>
       node.__typename === 'CheckRun'
         ? { name: node.name, status: node.status, ...(node.conclusion ? { conclusion: node.conclusion } : {}) }
         : {
@@ -704,7 +900,7 @@ export async function readRequiredStatusChecks(github: GitHubRequest, repo: stri
   for (const rule of rules) {
     if (rule.type !== 'required_status_checks') continue
     const contexts = rule.parameters?.required_status_checks ?? []
-    if (!contexts.length) required.add('(a ruleset requiring status checks)')
+    if (!contexts.length) required.add(UNNAMED_REQUIRED_CHECK)
     for (const entry of contexts) required.add(entry.context)
   }
   if (branch.protected) {
@@ -715,6 +911,100 @@ export async function readRequiredStatusChecks(github: GitHubRequest, repo: stri
         required.add(context)
   }
   return [...required]
+}
+
+const PULL_REQUEST_ARRIVALS = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
+createdAt timelineItems(last:50,itemTypes:[READY_FOR_REVIEW_EVENT,REOPENED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,BASE_REF_CHANGED_EVENT]){nodes{
+... on ReadyForReviewEvent{createdAt} ... on ReopenedEvent{createdAt} ... on HeadRefForcePushedEvent{createdAt} ... on BaseRefChangedEvent{createdAt}}}}}}`
+
+/**
+ * Every page of a REST list that reports `total_count`, 100 at a time, from the array under `key`. A
+ * page without that array throws, so an unexpected response is never read as an empty list.
+ */
+async function allPages<T>(github: GitHubRequest, path: string, key: string): Promise<T[]> {
+  const all: T[] = []
+  for (let page = 1; ; page++) {
+    const result = await github<Record<string, unknown>>(
+      'GET',
+      `${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`
+    )
+    const entries = result?.[key]
+    if (!Array.isArray(entries)) throw new Error(`GitHub GET ${path} returned no ${key} list`)
+    all.push(...(entries as T[]))
+    const total = typeof result.total_count === 'number' ? result.total_count : all.length
+    if (!entries.length || all.length >= total) return all
+  }
+}
+
+/**
+ * When `head` was last pushed to `branch`, from the repository's activity (newest first); undefined
+ * when no push, force push or branch creation there left the branch at `head` in the latest 100.
+ * Throws when the activity cannot be read.
+ */
+export async function headPushedAt(
+  github: GitHubRequest,
+  repo: string,
+  branch: string,
+  head: string
+): Promise<string | undefined> {
+  const activity = await github<Array<{ after?: string; timestamp?: string }>>(
+    'GET',
+    `/repos/${repo}/activity?ref=${encodeURIComponent(`refs/heads/${branch}`)}&per_page=100`
+  )
+  return activity.find((entry) => entry.after === head)?.timestamp
+}
+
+/**
+ * What GitHub shows of CI starting on a CLEAN head that has no check result: every check suite on the
+ * head, its pending commit statuses, and when the head arrived on the pull request. Throws when the
+ * suites, statuses or pull request timeline cannot be read, so the caller refuses; a push time that
+ * cannot be read or found leaves `headSince` undefined, and a client that cannot report GitHub's time
+ * leaves `readAt` undefined, which refuse too.
+ */
+export async function readCiStart(
+  github: GitHubRequest,
+  repo: string,
+  pr: Pick<LivePullRequest, 'number' | 'headRefName' | 'headRefOid'>
+): Promise<CiStart> {
+  const [owner, name] = repo.split('/')
+  const head = pr.headRefOid
+  const [suites, statuses, arrivals, pushedAt] = await Promise.all([
+    allPages<{
+      status?: string | null
+      conclusion?: string | null
+      latest_check_runs_count?: number
+      app?: { slug?: string } | null
+    }>(github, `/repos/${repo}/commits/${head}/check-suites`, 'check_suites'),
+    allPages<{ context: string; state: string }>(github, `/repos/${repo}/commits/${head}/status`, 'statuses'),
+    graphql<{
+      repository: {
+        pullRequest: { createdAt: string; timelineItems: { nodes: Array<{ createdAt?: string }> } } | null
+      } | null
+    }>(github, PULL_REQUEST_ARRIVALS, { owner, name, number: pr.number }),
+    headPushedAt(github, repo, pr.headRefName, head).catch(() => undefined),
+  ])
+  const readAt = Date.parse(github.serverDate?.() ?? '')
+  const timeline = arrivals.repository?.pullRequest
+  if (!timeline) throw new Error(`Could not read the timeline of pull request ${pr.number} in ${repo}`)
+  const moments = [pushedAt, timeline.createdAt, ...timeline.timelineItems.nodes.map((node) => node.createdAt)]
+  const latest = moments
+    .filter((moment): moment is string => !!moment && !Number.isNaN(Date.parse(moment)))
+    .sort((a, b) => Date.parse(a) - Date.parse(b))
+    .at(-1)
+  return {
+    suites: suites.map((suite) => ({
+      app: suite.app?.slug ?? 'unknown app',
+      // A suite without a status is not known to be complete.
+      status: suite.status ?? 'unknown',
+      ...(suite.conclusion ? { conclusion: suite.conclusion } : {}),
+      checkRuns: suite.latest_check_runs_count ?? 0,
+    })),
+    pendingStatuses: statuses.filter((status) => status.state === 'pending').map((status) => status.context),
+    // Without the push time, the head may have arrived after every other moment, so nothing is known.
+    ...(pushedAt && latest ? { headSince: latest } : {}),
+    // GitHub's time from the reads just made, never the local clock.
+    ...(Number.isNaN(readAt) ? {} : { readAt }),
+  }
 }
 
 export async function callerLogin(github: GitHubRequest): Promise<string | undefined> {

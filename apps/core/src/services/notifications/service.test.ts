@@ -1,5 +1,6 @@
 import { getSettingsStore } from '../settings'
 import * as relayModule from '../push/relay'
+import { pushDismissals } from '../push/dismiss'
 import { describe, test, expect, beforeEach, afterEach, beforeAll, afterAll, spyOn } from 'bun:test'
 import { generateKeyPairSync } from 'crypto'
 import * as webpush from 'web-push'
@@ -86,12 +87,18 @@ async function callSendWebPush(service: NotificationService, userIds: string[], 
   await sendWebPush(userIds, event)
 }
 
-async function callSendApnsPush(service: NotificationService, userIds: string[], event: TestEvent) {
+async function callSendApnsPush(
+  service: NotificationService,
+  userIds: string[],
+  event: TestEvent,
+  dismissRefs?: string[]
+) {
   const sendApnsPush = (service as any).sendApnsPush.bind(service) as (
     userIds: string[],
-    event: TestEvent
+    event: TestEvent,
+    dismissRefs?: string[]
   ) => Promise<void>
-  await sendApnsPush(userIds, event)
+  await sendApnsPush(userIds, event, dismissRefs)
 }
 
 describe('NotificationService', () => {
@@ -344,10 +351,16 @@ describe('NotificationService', () => {
 
         await service.notify(eventType, data)
 
+        // On phones, an event with no key of its own is named after the message it announces. Web
+        // push keeps the event as built, so untagged web notifications still share one tag.
+        const keyed = { ...event, collapseKey: `inbox:${event.messageId}` }
         expect(webSpy).toHaveBeenCalledTimes(1)
         expect(webSpy).toHaveBeenCalledWith([user.id], event)
         expect(apnsSpy).toHaveBeenCalledTimes(1)
-        expect(apnsSpy).toHaveBeenCalledWith([user.id], event)
+        expect(apnsSpy).toHaveBeenCalledWith([user.id], keyed, [
+          `message:${event.messageId}`,
+          `mailbox:user:${user.id}`,
+        ])
         const rows = await db.select().from(desktopNotifications).where(eq(desktopNotifications.userId, user.id))
         expect(rows).toHaveLength(1)
         expect(rows[0]).toMatchObject({
@@ -573,8 +586,11 @@ describe('NotificationService', () => {
         await callSendPushNotifications(service, event, { questionId: 'q1' }, 'agent-question.created')
 
         expect(webSpy).toHaveBeenCalledWith(['owner-user'], event)
-        expect(apnsSpy).toHaveBeenCalledWith(['owner-user'], event)
-        expect(webSpy.mock.calls[0][1]).toBe(apnsSpy.mock.calls[0][1])
+        expect(apnsSpy).toHaveBeenCalledWith(['owner-user'], { ...event, collapseKey: 'action:agent-question:q1' }, [
+          'action:agent-question:q1',
+        ])
+        // Same notification content on both legs; only the phone gets the per-item key.
+        expect(webSpy.mock.calls[0][1]).toBe(event)
       } finally {
         configureSpy.mockRestore()
         resolveSpy.mockRestore()
@@ -901,6 +917,34 @@ describe('NotificationService', () => {
 
     afterEach(async () => {
       await db.delete(apnsDevices).where(eq(apnsDevices.userId, user.id))
+    })
+
+    test('records the pushed key only for recipients with a phone, so handling the item dismisses it there', async () => {
+      await registerApnsDevice({ userId: user.id, apnsToken: 'dismiss-record-token', platform: 'ios' })
+      const direct = spyOn(apnsModule, 'sendApnsNotification').mockResolvedValue({ ok: true, status: 200 })
+      const dismiss = spyOn(apnsModule, 'sendApnsDismiss').mockResolvedValue({ ok: true, status: 200 })
+      const questionId = crypto.randomUUID()
+      const phoneless = crypto.randomUUID()
+      const dismissals = pushDismissals()
+      try {
+        await callSendApnsPush(
+          service,
+          [user.id, phoneless],
+          { title: 'Question', body: 'Which release?', questionId, collapseKey: `question:${questionId}` },
+          [`question:${questionId}`]
+        )
+        expect(direct.mock.calls.at(-1)?.[1]).toMatchObject({ collapseId: `question:${questionId}` })
+        expect(dismissals.record.has(user.id, `question:${questionId}`)).toBe(true)
+        expect(dismissals.record.has(phoneless, `question:${questionId}`)).toBe(false)
+
+        dismissals.dismissByRef(`question:${questionId}`)
+        await dismissals.queue.flushAll()
+        expect(dismiss).toHaveBeenCalledTimes(1)
+        expect(dismiss.mock.calls[0]!.slice(0, 2)).toEqual(['dismiss-record-token', [`question:${questionId}`]])
+      } finally {
+        direct.mockRestore()
+        dismiss.mockRestore()
+      }
     })
 
     test('Apple Push disable suppresses both relay and direct delivery and can be re-enabled', async () => {

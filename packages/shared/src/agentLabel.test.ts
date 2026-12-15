@@ -7,6 +7,7 @@ import {
   formatAgentLabel,
   typeFirstAgentLabel,
   typeFirstAgentLabels,
+  type TypeFirstAgentLabelsAgent,
 } from './agentLabel'
 
 describe('agentLabelParts', () => {
@@ -106,14 +107,47 @@ describe('typeFirstAgentLabels', () => {
       'eeeeeeee-5555': 'General Purpose agent (eeeeeeee)',
       'ffffffff-6666': 'General Purpose agent (ffffffff)',
     })
+    // Engineers include one with a purpose, so every unlabelled engineer is numbered; the general
+    // agents have no detail at all, so the first keeps the bare type.
     expect(ids(typeFirstAgentLabels(agents, { unnamed: 'ordinal' }))).toEqual({
-      'aaaaaaaa-1111': 'Engineer',
+      'aaaaaaaa-1111': 'Engineer 1',
       'bbbbbbbb-2222': 'Engineer 2',
       'cccccccc-3333': 'Engineer (Docs)',
       'dddddddd-4444': 'Engineer 3',
       'eeeeeeee-5555': 'General Purpose agent',
       'ffffffff-6666': 'General Purpose agent 2',
     })
+  })
+
+  test('numbers every unlabelled agent once one of its type has a purpose, name or work, in input order', () => {
+    const mixed = (labelled: Partial<TypeFirstAgentLabelsAgent>) =>
+      ids(
+        typeFirstAgentLabels(
+          [
+            { id: 'x', agentTypeId: 'engineer' },
+            { id: 'docs', agentTypeId: 'engineer', ...labelled },
+            { id: 'y', agentTypeId: 'engineer', name: '  ' },
+          ],
+          { unnamed: 'ordinal' }
+        )
+      )
+    expect(mixed({ purpose: 'Docs' })).toEqual({ x: 'Engineer 1', docs: 'Engineer (Docs)', y: 'Engineer 2' })
+    expect(mixed({ name: 'Ada' })).toEqual({ x: 'Engineer 1', docs: 'Engineer (Ada)', y: 'Engineer 2' })
+    expect(mixed({ workingOn: '#12' })).toEqual({ x: 'Engineer 1', docs: 'Engineer (#12)', y: 'Engineer 2' })
+    // One unlabelled agent beside a labelled one is still numbered.
+    expect(
+      ids(
+        typeFirstAgentLabels(
+          [
+            { id: 'docs', agentTypeId: 'engineer', purpose: 'Docs' },
+            { id: 'x', agentTypeId: 'engineer' },
+          ],
+          { unnamed: 'ordinal' }
+        )
+      )
+    ).toEqual({ docs: 'Engineer (Docs)', x: 'Engineer 1' })
+    // A whitespace-only detail is no label, so that group keeps the bare first ordinal.
+    expect(mixed({ purpose: ' ', name: '' })).toEqual({ x: 'Engineer', docs: 'Engineer 2', y: 'Engineer 3' })
   })
 })
 

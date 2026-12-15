@@ -51,8 +51,18 @@
   If anything remains, or logind does not answer, it exits 76 without
   deleting the account, and Core raises `BoxSessionsRemainError`. A failure at
   the first check archives nothing; a failure at the second leaves the archive
-  already written, and `prune_box_archives` bounds those on retry. Callers
-  retry as for any failed teardown (a squad box stays `removing`, see below).
+  already written, and `prune_box_archives` bounds those on retry. A squad box
+  stays `removing` as for any failed teardown (see below). Any other box
+  (agent, system-manager, consultant, devbox pre-warm) is marked `removing`
+  only on this error: its units are gone and its `~/.private` already pulled,
+  so only the account and row are left. Ensure resumes it like a stranded squad
+  removal, and so does the orphan reconcile below, because most of these boxes
+  are never ensured again. A retry skips the archive pull.
+  Starting such a box again therefore waits for the removal: after an exit 76,
+  a start of an agent or system-manager box (for example stop, then start) is
+  refused with "the previous removal ... is still finishing; try again in a few
+  minutes" until the pending removal completes, then provisions a fresh box.
+  Before, ensure reused the leftover row and account.
   Deleting a user whose sessions were still closing wedged systemd-logind and
   every new SSH login on a host on 2026-12-15. Removal itself opens no session
   and does not call into the user manager at all; stopping
@@ -67,7 +77,8 @@
   `failed`. The next ensure (under the same lease) recovers it by host status:
   - **`ready`:** re-run the teardown, at most once per removal budget
     (5 minutes, measured from the last attempt's `updatedAt`). Until then the
-    ensure fails with a retry time. A failed retry keeps the marker.
+    ensure fails, telling the caller to try again in a few minutes and when.
+    A failed retry keeps the marker.
   - **missing, `unreachable` or `terminated`:** drop the row without SSH and
     place the box again. If the host returns, the machine remnant sweep reclaims
     the row-less box user.
@@ -156,6 +167,20 @@ concurrent invocation rather than running two passes at once):
    that so the row is never mistaken for live and is retried next pass), then
    torn down best-effort (private archived for agent/system-manager boxes,
    not squad boxes, mirroring normal removal).
+   It also finishes pending removals: a `removing` row of any kind on a
+   `ready` host is resumed once its 5-minute cooldown has passed
+   (`retryPendingBoxRemoval`), under the box's VM setup lease (a busy lease is
+   skipped) and through the same path as ensure. Each failure logs a warning
+   naming the box and machine, and the row stays `removing`, as the machine
+   detail API shows, until `--remove` succeeds. A box removal that fails for
+   any other reason than remaining sessions is not marked and keeps its
+   caller's retry.
+   The 5-minute spacing holds for ensure and this retry only. The final-cleanup,
+   dormant-retention and unverified-stop remnant sweeps call `removeBox`
+   directly every tick, and each call restamps `updatedAt`. While one of them
+   is retrying a box, ensure and this reconciler never see its cooldown elapse,
+   and that box gets a `--remove` every tick rather than once per 5 minutes
+   (without re-pulling the archive).
 4. **Spec drift + warm.** `reconcileSquadSandboxSpecs` (recreates an
    always-on squad box whose immutable spec drifted) plus the two
    runtime-agnostic warmup passes (`warmupActiveSquadSandboxes`,

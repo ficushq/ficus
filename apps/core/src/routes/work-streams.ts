@@ -1,3 +1,5 @@
+import { pushDismissals } from '../services/push/dismiss'
+import { workStreamPushKey } from '@ficus/shared/push-dismiss'
 import { isBoundWorkStreamWorker } from '../services/work-streams/worker-authority'
 import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 import {
@@ -1064,6 +1066,8 @@ export const workStreamsRouter = new Hono()
       new Date(c.req.valid('json').completedAt)
     )
     if (!saved) return c.json({ error: 'Completion changed; refresh the Feed' }, 409)
+    // Cleared from this user's Feed: drop the stream's lifecycle alert from their phones too.
+    pushDismissals().dismissKey(identity.userId, workStreamPushKey(stream.id))
     return c.json({ seen: true })
   })
   .post('/', zValidator('json', createWorkStreamSchema), logCreateTiming, async (c) => {

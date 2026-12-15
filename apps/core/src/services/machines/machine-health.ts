@@ -5,7 +5,12 @@ import { Squad } from '../../entities/Squad'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { mapWithConcurrency } from '../../lib/infra/mapWithConcurrency'
-import { removeBox as removeBoxReal, removeBoxUserOnMachine as removeBoxUserOnMachineReal } from './box-manager'
+import {
+  BOX_REMOVAL_RESUME_COOLDOWN_MS,
+  removeBox as removeBoxReal,
+  removeBoxUserOnMachine as removeBoxUserOnMachineReal,
+  retryPendingBoxRemoval as retryPendingBoxRemovalReal,
+} from './box-manager'
 import { boxUnixUser } from './box-paths'
 import { capLastError } from './bootstrap'
 import { listAllMachineBoxes as listAllMachineBoxesReal } from './lifecycle-queries'
@@ -228,6 +233,10 @@ export interface ReconcileOrphansDeps {
   upsertMachineBox?: typeof upsertMachineBoxReal
   /** Tear a box down (default: real box-manager `removeBox`). */
   removeBox?: (sandboxId: string, opts?: { archivePrivate?: boolean; archiveOwnerId?: string }) => Promise<void>
+  /** Finish a pending (`removing`) removal on a ready host (default: box-manager `retryPendingBoxRemoval`). */
+  retryPendingRemoval?: (sandboxId: string) => Promise<'removed' | 'skipped'>
+  /** Clock for the pending-removal cooldown (default: `Date.now`). */
+  now?: () => number
   /** Load the owning agent (default: `Agent.find`). */
   loadAgent?: (id: string) => Promise<OwnerAgent | null>
   /** Load the owning squad (default: `Squad.find`). */
@@ -294,7 +303,10 @@ function isMachineDead(machine: Machine | null): boolean {
  * machine the next time the live session runs; removing it here mid-session would
  * archive+destroy an in-use box (data loss) and race that re-placement. Likewise
  * a box on a healthy (`ready`/`parked`) machine is never this reconciler's
- * concern — explicit teardown owns that path.
+ * concern — explicit teardown owns that path — with one exception: a `removing`
+ * row on a `ready` host is a removal that explicit teardown already started and
+ * could not finish, and it is resumed here at most once per cooldown (see
+ * `retryPendingBoxRemoval`).
  */
 export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): Promise<void> {
   const listAllMachineBoxes = deps.listAllMachineBoxes ?? listAllMachineBoxesReal
@@ -305,6 +317,8 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
     deps.removeBox ??
     ((sandboxId: string, opts?: { archivePrivate?: boolean; archiveOwnerId?: string }) =>
       removeBoxReal(sandboxId, opts))
+  const retryPendingRemoval = deps.retryPendingRemoval ?? ((sandboxId: string) => retryPendingBoxRemovalReal(sandboxId))
+  const now = deps.now ?? Date.now
 
   const boxes = await listAllMachineBoxes()
   for (const box of boxes) {
@@ -321,6 +335,30 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
             archivePrivate: !originalSandboxId.startsWith('squad_'),
             archiveOwnerId: originalSandboxId,
           })
+        }
+        continue
+      }
+      if (box.status === 'removing' && machine?.status === 'ready') {
+        // A removal the host refused or that failed midway (for a non-squad box,
+        // only after `--remove` kept the account because sessions remained). An
+        // ensure resumes it too, but a terminated agent, an archived squad or a
+        // pre-warm box is never ensured again, so this is its only retry. At most
+        // once per cooldown from here (a sweep calling removeBox directly restamps
+        // updatedAt and is not spaced by it); every failure is logged and the row
+        // stays `removing`, which the machine detail shows, until it is gone.
+        const retryAt = box.updatedAt.getTime() + BOX_REMOVAL_RESUME_COOLDOWN_MS
+        if (now() < retryAt) continue
+        try {
+          if ((await retryPendingRemoval(box.sandboxId)) === 'removed') {
+            log.info(`pending removal of box ${box.sandboxId} on machine ${machine.name} finished`)
+          }
+        } catch (err) {
+          log.warn(
+            `removal of box ${box.sandboxId} on machine ${machine.name} is still pending ` +
+              `(previous attempt ${box.updatedAt.toISOString()}); retrying in ${
+                BOX_REMOVAL_RESUME_COOLDOWN_MS / 60_000
+              } minutes: ${err instanceof Error ? err.message : err}`
+          )
         }
         continue
       }
