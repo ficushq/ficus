@@ -1635,6 +1635,7 @@ left=$(cat "$STUB_R/fakedb/$tool-failures")
 if [ "$left" -gt 0 ]; then
   echo "$tool $*" >>"$STUB_R/calls.log"
   echo $((left - 1)) >"$STUB_R/fakedb/$tool-failures"
+  echo "$tool wrote to stdout"
   echo "$tool: $(cat "$STUB_R/fakedb/$tool-error")" >&2
   exit "$(cat "$STUB_R/fakedb/$tool-status")"
 fi
@@ -1656,6 +1657,8 @@ exec "$0.real" "$@"'
   expect_eq 'account lock: each retry is reported' \
     "$(grep -c 'useradd found the host account files locked for box_aaaaaaaaaaaa; retrying in 0s' "${R}/stderr.log")" 2
   expect_eq 'account lock: the box is complete' "$(grep -c '^FICUS_BOX_UID=1001$' "${R}/stdout.log")" 1
+  expect_eq 'account lock: the tool'"'"'s stdout stays on stdout' \
+    "$(grep -c '^useradd wrote to stdout$' "${R}/stdout.log")|$(grep -c 'useradd wrote to stdout' "${R}/stderr.log" || true)" '2|0'
   rm -rf "${R}"
 
   make_host

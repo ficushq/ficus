@@ -2507,12 +2507,13 @@ if [ -n "${FICUS_HOST_ROOT}" ] && [[ "${FICUS_ACCOUNT_LOCK_RETRY_DELAYS:-}" =~ ^
 fi
 
 # Runs an account tool ($1, then its arguments) as root, retrying while the
-# account files are locked. Its stderr is passed through.
+# account files are locked. Its stdout goes to stdout; its stderr is captured
+# (fd 3 is this function's stdout, opened outside the capture) and passed on.
 account_tool() {
   local tool="$1" err rc attempt=1 attempts=$((${#ACCOUNT_LOCK_RETRY_DELAYS[@]} + 1))
   while :; do
     rc=0
-    err="$({ "${SUDO[@]}" "$@" 2>&1 >&3 3>&-; } 3>&1)" || rc=$?
+    { err="$("${SUDO[@]}" "$@" 2>&1 >&3 3>&-)" || rc=$?; } 3>&1
     [ -z "${err}" ] || printf '%s\n' "${err}" >&2
     [ "${rc}" = 0 ] && return 0
     [[ "${err}" == *"cannot lock "*"try again later"* ]] || return "${rc}"
