@@ -667,19 +667,18 @@ test('GHCR settings show scope, validate digests, send the password only in the 
     ;(panel as HTMLDetailsElement).open = true
     fireEvent(panel, new Event('toggle'))
   })
-  const ghcrQuery = integrationQueryKeys.githubGhcr(connectionId)
-  const settled = (status: 'error' | 'success') =>
-    harness.act(async () => {
-      await waitFor(() => expect(client.getQueryState(ghcrQuery)?.status).toBe(status))
-      // Flush TanStack's scheduled observer notification while React is in act.
-      await Bun.sleep(0)
+  const expectText = (text: string) =>
+    waitFor(async () => {
+      await harness.act(async () => {
+        // TanStack batches observer notifications in a macrotask after resolving the HTTP fixture.
+        await Bun.sleep(0)
+      })
+      expect(panel.textContent).toContain(text)
     })
-  await settled('error')
-  expect(panel.textContent).toContain('GHCR settings are unavailable')
+  await expectText('GHCR settings are unavailable')
   unavailable = false
   await harness.act(async () => fireEvent.click(getByRole(panel, 'button', { name: 'Retry' })))
-  await settled('success')
-  expect(panel.textContent).toContain('Example squad (default account)')
+  await expectText('Example squad (default account)')
   expect(panel.textContent).toContain('including future squads')
   const field = (name: string) => getByLabelText(panel, name) as HTMLInputElement
   const fill = (name: string, value: string) =>
@@ -696,7 +695,7 @@ test('GHCR settings show scope, validate digests, send the password only in the 
   await fill('Classic PAT', token)
   await fill('New token expiry (local time)', '2099-01-01T00:00')
   await save()
-  await waitFor(() => expect(panel.textContent).toContain('Could not save GHCR settings'))
+  await expectText('Could not save GHCR settings')
   expect(panel.textContent).not.toContain(token)
   expect(field('Classic PAT').value).toBe('')
   expect(JSON.stringify(client.getQueryData(integrationQueryKeys.githubGhcr(connectionId)))).not.toContain(token)
@@ -704,7 +703,7 @@ test('GHCR settings show scope, validate digests, send the password only in the 
   await fill('Classic PAT', token)
   await fill('New token expiry (local time)', '2099-01-01T00:00')
   await save()
-  await waitFor(() => expect(panel.textContent).toContain('GHCR settings saved.'))
+  await expectText('GHCR settings saved.')
   expect(writes.at(-1)).toMatchObject({
     enabled: true,
     username: 'example-reader',
@@ -716,6 +715,6 @@ test('GHCR settings show scope, validate digests, send the password only in the 
   await harness.act(async () =>
     fireEvent.click(getByRole(panel, 'button', { name: 'Clear token and turn off pulls?' }))
   )
-  await waitFor(() => expect(panel.textContent).toContain('Registry token cleared.'))
+  await expectText('Registry token cleared.')
   expect(writes.at(-1)).toMatchObject({ credential: null })
 })
