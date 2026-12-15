@@ -2091,8 +2091,15 @@
     {
       "idx": 298,
       "version": "7",
-      "when": 1797309320181,
-      "tag": "0298_github_ghcr_capability",
+      "when": 1797303943853,
+      "tag": "0298_managed_local_app_run",
+      "breakpoints": true
+    },
+    {
+      "idx": 299,
+      "version": "7",
+      "when": 1797349018010,
+      "tag": "0299_github_ghcr_capability",
       "breakpoints": true
     }
   ]

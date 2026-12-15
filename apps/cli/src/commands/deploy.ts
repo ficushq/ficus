@@ -301,7 +301,11 @@ function registerLocalCommands(deploy: Command): void {
   local
     .command('stop <id>')
     .description('Stop a local app run')
-    .action((id) => mutateLocal(id, 'stop'))
+    .option(
+      '--force',
+      'If Ficus cannot verify that a managed app exited, release it anyway (only once you have confirmed it is gone)'
+    )
+    .action((id, options) => mutateLocal(id, 'stop', options.force === true))
   local
     .command('restart <id>')
     .description(
@@ -311,7 +315,11 @@ function registerLocalCommands(deploy: Command): void {
   local
     .command('archive <id>')
     .description('Archive a local app run')
-    .action((id) => archiveLocal(id))
+    .option(
+      '--force',
+      'If Ficus cannot verify that a managed app exited, archive it anyway and free its port and alias (only once you have confirmed it is gone)'
+    )
+    .action((id, options) => archiveLocal(id, options.force === true))
   local
     .command('logs <id>')
     .description('Tail local app run logs')
@@ -364,9 +372,9 @@ async function setLocalAlias(id: string, name: string | undefined, clear: boolea
   }
 }
 
-async function mutateLocal(id: string, action: 'stop'): Promise<void> {
+async function mutateLocal(id: string, action: 'stop', force = false): Promise<void> {
   try {
-    printLocal(await apiPost<LocalDeployment>(`/api/local-deployments/${id}/${action}`))
+    printLocal(await apiPost<LocalDeployment>(`/api/local-deployments/${id}/${action}${force ? '?force=true' : ''}`))
   } catch (error) {
     outputError(error as Error)
   }
@@ -389,9 +397,9 @@ async function restartLocal(id: string): Promise<void> {
   }
 }
 
-async function archiveLocal(id: string): Promise<void> {
+async function archiveLocal(id: string, force = false): Promise<void> {
   try {
-    printLocal(await apiDelete<LocalDeployment>(`/api/local-deployments/${id}`))
+    printLocal(await apiDelete<LocalDeployment>(`/api/local-deployments/${id}${force ? '?force=true' : ''}`))
   } catch (error) {
     outputError(error as Error)
   }
