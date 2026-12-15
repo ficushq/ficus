@@ -58,6 +58,78 @@ index cf5c45f..a4edeaf 100644
      }
      // Qwen Token Plan: the per-plan variable first, then the region variable both plans used to share.
      const envMap = {
+diff --git a/dist/models.generated.d.ts b/dist/models.generated.d.ts
+index a3c9823..b0a178e 100644
+--- a/dist/models.generated.d.ts
++++ b/dist/models.generated.d.ts
+@@ -10,7 +10,6 @@ import { DEEPSEEK_CLASSIFIER_MODELS, DEEPSEEK_IMAGE_MODELS, DEEPSEEK_MODELS } fr
+ import { FIREWORKS_CLASSIFIER_MODELS, FIREWORKS_IMAGE_MODELS, FIREWORKS_MODELS } from "./providers/fireworks.models.ts";
+ import { GITHUB_COPILOT_CLASSIFIER_MODELS, GITHUB_COPILOT_IMAGE_MODELS, GITHUB_COPILOT_MODELS } from "./providers/github-copilot.models.ts";
+ import { GOOGLE_CLASSIFIER_MODELS, GOOGLE_IMAGE_MODELS, GOOGLE_MODELS } from "./providers/google.models.ts";
+-import { GOOGLE_AI_ULTRA_CLASSIFIER_MODELS, GOOGLE_AI_ULTRA_IMAGE_MODELS, GOOGLE_AI_ULTRA_MODELS } from "./providers/google-ai-ultra.models.ts";
+ import { GOOGLE_VERTEX_CLASSIFIER_MODELS, GOOGLE_VERTEX_IMAGE_MODELS, GOOGLE_VERTEX_MODELS } from "./providers/google-vertex.models.ts";
+ import { GROQ_CLASSIFIER_MODELS, GROQ_IMAGE_MODELS, GROQ_MODELS } from "./providers/groq.models.ts";
+ import { HUGGINGFACE_CLASSIFIER_MODELS, HUGGINGFACE_IMAGE_MODELS, HUGGINGFACE_MODELS } from "./providers/huggingface.models.ts";
+@@ -55,7 +54,6 @@ export declare const MODELS: {
+     readonly "fireworks": typeof FIREWORKS_MODELS;
+     readonly "github-copilot": typeof GITHUB_COPILOT_MODELS;
+     readonly "google": typeof GOOGLE_MODELS;
+-    readonly "google-ai-ultra": typeof GOOGLE_AI_ULTRA_MODELS;
+     readonly "google-vertex": typeof GOOGLE_VERTEX_MODELS;
+     readonly "groq": typeof GROQ_MODELS;
+     readonly "huggingface": typeof HUGGINGFACE_MODELS;
+@@ -101,7 +99,6 @@ export declare const IMAGE_MODELS: {
+     readonly "fireworks": typeof FIREWORKS_IMAGE_MODELS;
+     readonly "github-copilot": typeof GITHUB_COPILOT_IMAGE_MODELS;
+     readonly "google": typeof GOOGLE_IMAGE_MODELS;
+-    readonly "google-ai-ultra": typeof GOOGLE_AI_ULTRA_IMAGE_MODELS;
+     readonly "google-vertex": typeof GOOGLE_VERTEX_IMAGE_MODELS;
+     readonly "groq": typeof GROQ_IMAGE_MODELS;
+     readonly "huggingface": typeof HUGGINGFACE_IMAGE_MODELS;
+@@ -147,7 +144,6 @@ export declare const CLASSIFIER_MODELS: {
+     readonly "fireworks": typeof FIREWORKS_CLASSIFIER_MODELS;
+     readonly "github-copilot": typeof GITHUB_COPILOT_CLASSIFIER_MODELS;
+     readonly "google": typeof GOOGLE_CLASSIFIER_MODELS;
+-    readonly "google-ai-ultra": typeof GOOGLE_AI_ULTRA_CLASSIFIER_MODELS;
+     readonly "google-vertex": typeof GOOGLE_VERTEX_CLASSIFIER_MODELS;
+     readonly "groq": typeof GROQ_CLASSIFIER_MODELS;
+     readonly "huggingface": typeof HUGGINGFACE_CLASSIFIER_MODELS;
+diff --git a/dist/models.generated.js b/dist/models.generated.js
+index 5496405..c52e1b2 100644
+--- a/dist/models.generated.js
++++ b/dist/models.generated.js
+@@ -12,7 +12,6 @@ import { DEEPSEEK_CLASSIFIER_MODELS, DEEPSEEK_IMAGE_MODELS, DEEPSEEK_MODELS } fr
+ import { FIREWORKS_CLASSIFIER_MODELS, FIREWORKS_IMAGE_MODELS, FIREWORKS_MODELS } from "./providers/fireworks.models.js";
+ import { GITHUB_COPILOT_CLASSIFIER_MODELS, GITHUB_COPILOT_IMAGE_MODELS, GITHUB_COPILOT_MODELS } from "./providers/github-copilot.models.js";
+ import { GOOGLE_CLASSIFIER_MODELS, GOOGLE_IMAGE_MODELS, GOOGLE_MODELS } from "./providers/google.models.js";
+-import { GOOGLE_AI_ULTRA_CLASSIFIER_MODELS, GOOGLE_AI_ULTRA_IMAGE_MODELS, GOOGLE_AI_ULTRA_MODELS } from "./providers/google-ai-ultra.models.js";
+ import { GOOGLE_VERTEX_CLASSIFIER_MODELS, GOOGLE_VERTEX_IMAGE_MODELS, GOOGLE_VERTEX_MODELS } from "./providers/google-vertex.models.js";
+ import { GROQ_CLASSIFIER_MODELS, GROQ_IMAGE_MODELS, GROQ_MODELS } from "./providers/groq.models.js";
+ import { HUGGINGFACE_CLASSIFIER_MODELS, HUGGINGFACE_IMAGE_MODELS, HUGGINGFACE_MODELS } from "./providers/huggingface.models.js";
+@@ -57,7 +56,6 @@ export const MODELS = {
+     "fireworks": FIREWORKS_MODELS,
+     "github-copilot": GITHUB_COPILOT_MODELS,
+     "google": GOOGLE_MODELS,
+-    "google-ai-ultra": GOOGLE_AI_ULTRA_MODELS,
+     "google-vertex": GOOGLE_VERTEX_MODELS,
+     "groq": GROQ_MODELS,
+     "huggingface": HUGGINGFACE_MODELS,
+@@ -103,7 +101,6 @@ export const IMAGE_MODELS = {
+     "fireworks": FIREWORKS_IMAGE_MODELS,
+     "github-copilot": GITHUB_COPILOT_IMAGE_MODELS,
+     "google": GOOGLE_IMAGE_MODELS,
+-    "google-ai-ultra": GOOGLE_AI_ULTRA_IMAGE_MODELS,
+     "google-vertex": GOOGLE_VERTEX_IMAGE_MODELS,
+     "groq": GROQ_IMAGE_MODELS,
+     "huggingface": HUGGINGFACE_IMAGE_MODELS,
+@@ -149,7 +146,6 @@ export const CLASSIFIER_MODELS = {
+     "fireworks": FIREWORKS_CLASSIFIER_MODELS,
+     "github-copilot": GITHUB_COPILOT_CLASSIFIER_MODELS,
+     "google": GOOGLE_CLASSIFIER_MODELS,
+-    "google-ai-ultra": GOOGLE_AI_ULTRA_CLASSIFIER_MODELS,
+     "google-vertex": GOOGLE_VERTEX_CLASSIFIER_MODELS,
+     "groq": GROQ_CLASSIFIER_MODELS,
+     "huggingface": HUGGINGFACE_CLASSIFIER_MODELS,
 diff --git a/dist/providers/anthropic.js b/dist/providers/anthropic.js
 index 320e78a..5321cdb 100644
 --- a/dist/providers/anthropic.js
@@ -127,7 +199,7 @@ index f59c2ec..78a6bb0 100644
  /**
   * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
 diff --git a/dist/utils/retry.js b/dist/utils/retry.js
-index 10ac5fe..4a3b38a 100644
+index ddbcc38..80290fe 100644
 --- a/dist/utils/retry.js
 +++ b/dist/utils/retry.js
 @@ -1,3 +1,13 @@
@@ -160,7 +232,7 @@ index 10ac5fe..4a3b38a 100644
      // Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
      // workspace admin. Only the admin can raise it.
      "subscription_sharing_workplace_individual_usage_limit_exceeded",
-@@ -262,7 +281,7 @@ export function isRetryableAssistantError(message) {
+@@ -268,7 +287,7 @@ export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
      const errorMessage = message.errorMessage;

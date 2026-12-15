@@ -118,6 +118,7 @@ const TOOL_METADATA_GROUPS: readonly ToolMetadataGroup[] = [
       // Loads tools into the session; a repeat finds them already loaded
       'tool_search',
       // A repeat is refused or has nothing left to do
+      'set_conversation_title',
       'stop_subagent',
       'mark_read',
       'answer_question',

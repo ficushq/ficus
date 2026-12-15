@@ -6,6 +6,7 @@ import { dirname, join } from 'path'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { machineBoxes } from '../../db'
+import { withVmSetupLeaseForRemoval } from '../sandbox/vm/setup-state'
 import { getPrivateArchiveRoot } from '../sandbox/private-archive'
 import { MACHINE_ROOT, boxDotDir, boxUnixUser, boxHomeForUser, boxUnitControl as boxUnitControlFor } from './box-paths'
 import { BOX_PROVISION_REMOTE_PATH } from './box-provision-artifact'
@@ -27,6 +28,8 @@ import {
   listMachineBoxes as listMachineBoxesReal,
   upsertMachineBox as upsertMachineBoxReal,
   recordBoxBunRuntimeFailure,
+  beginSquadBoxRemoval,
+  BoxBindConflictError,
 } from './queries'
 import type { Machine, MachineBox } from './queries'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
@@ -1549,8 +1552,14 @@ export async function ensureBox(
   // machine's unix user + unit + forward forever. Placement therefore runs only
   // for a brand-new box, an explicit machine pin, or a recorded machine that is
   // gone/not-ready.
-  const existing = await getBox(opts.sandboxId)
+  let existing = await getBox(opts.sandboxId)
   if (existing?.status === 'stop_unverified') throw new BoxStopUnverifiedError(opts.sandboxId)
+  if (existing?.status === 'removing') {
+    // An earlier removal failed after fencing the row. Finish it (or drop the
+    // row of a dead host) under this ensure's setup lease, then place afresh.
+    await resumeStrandedSquadRemoval(existing, opts, deps)
+    existing = null
+  }
 
   let machine: Machine
   if (!opts.machineId && existing) {
@@ -1666,18 +1675,33 @@ export async function ensureBox(
             `tearing down the old box before rebinding on the new machine`
         )
         // Belt-and-suspenders: a `ready` machine can go unreachable between the
-        // check above and the teardown. A teardown failure must NOT block the
-        // rebind — removeBox throws BEFORE it deletes the box row, so bind() below
-        // simply repoints the row onto the new machine. NOTE: on such a failed
-        // teardown the old machine's box-side remnants (box_<hash> user, systemd
-        // --user unit, home dir) are NOT reclaimed — the orphan reconciler is
-        // row-based and the rebind repoints the only row that pointed at them, so
-        // it can no longer see them. A machine-side remnant sweep is a follow-up
-        // (see docs/wiki/machines/runtime.md Backlog).
+        // check above and the teardown. For agent and system-manager boxes a
+        // teardown failure must NOT block the rebind — removeBox throws BEFORE it
+        // deletes the box row, so bind() below simply repoints the row onto the
+        // new machine. NOTE: on such a failed teardown the old machine's box-side
+        // remnants (box_<hash> user, systemd --user unit, home dir) are NOT
+        // reclaimed — the orphan reconciler is row-based and the rebind repoints
+        // the only row that pointed at them, so it can no longer see them. A
+        // machine-side remnant sweep is a follow-up (see
+        // docs/wiki/machines/runtime.md Backlog).
+        //
+        // A squad removal instead commits its `removing` fence before any host
+        // work, and bind refuses that row. Its failure therefore fails this
+        // ensure; the next ensure resumes the teardown or, once the old host is
+        // dead, drops the row and places the box (resumeStrandedSquadRemoval).
         beginPhysicalWork('spec_reconcile')
         try {
-          await removeBox(opts.sandboxId, { archivePrivate: opts.role !== 'squad' }, deps)
+          await removeBox(
+            opts.sandboxId,
+            {
+              archivePrivate: opts.role !== 'squad',
+              // Same budget as a manager removal: `--remove` tars the whole home.
+              ...(opts.sandboxId.startsWith('squad_') ? { timeoutMs: BOX_REMOVE_ARCHIVE_TIMEOUT_MS } : {}),
+            },
+            deps
+          )
         } catch (err) {
+          if ((await getBox(opts.sandboxId))?.status === 'removing') throw err
           log.warn(
             `box ${opts.sandboxId}: migrate teardown of the old box on ${existing.machineId} failed; ` +
               `rebinding on ${machine.id} anyway (old machine's box-side remnants are not reclaimed — see runtime.md Backlog): ${
@@ -2992,6 +3016,97 @@ export async function externalizeUnverifiedStop(
   return true
 }
 
+/**
+ * SSH budget for a box removal, which is dominated by `box-provision --remove`'s
+ * `tar czf` over the WHOLE home before `userdel`.
+ *
+ * The runner's 30s default is not a budget for that work, and removeBoxUserOnMachine
+ * says so: "on the runner's 30s default a stale multi-GB squad ~/workspace cannot
+ * be removed at all. Callers that know the home may be big pass their own budget."
+ * This caller never passed one — and a personal box is exactly the case that
+ * outgrows 30s quietly.
+ *
+ * What that cost: gzipping a 549MB home ran past 30s, the caller recorded a
+ * timeout as a failure, the cleanup sweep retried every 60s, and each retry
+ * re-tarred the same still-live box. Three boxes wrote 240 tarballs and 42GB onto
+ * the machine host and filled its disk — after which tar failed with ENOSPC too,
+ * so the host could not recover on its own.
+ *
+ * Five minutes matches BOX_PROVISION_RUN_TIMEOUT_MS: removal is the same shape of
+ * work as provisioning and deserves the same patience. This is a background sweep,
+ * so waiting is nearly free; the failure it replaces was an unbounded retry loop
+ * that could never succeed.
+ */
+export const BOX_REMOVE_ARCHIVE_TIMEOUT_MS = 5 * 60_000
+
+/**
+ * How long ensure waits after a squad removal attempt before it re-runs the host
+ * teardown itself. `beginSquadBoxRemoval` stamps `updatedAt` at the start of each
+ * attempt, so this allows at most one resumed `--remove` per removal budget and
+ * never re-tars a home on every ensure of a squad whose host keeps failing.
+ */
+export const SQUAD_REMOVAL_RESUME_COOLDOWN_MS = BOX_REMOVE_ARCHIVE_TIMEOUT_MS
+
+/** Same rule as machine-health's reconciler: such a host cannot run a teardown,
+ * and its remnant sweep reclaims a row-less box user if the host ever returns. */
+function isDeadHost(machine: Machine | null): boolean {
+  return !machine || machine.status === 'unreachable' || machine.status === 'terminated'
+}
+
+/**
+ * Finish a squad removal that an earlier caller left behind: `removeBox` commits
+ * the `removing` marker before host work, so a failed teardown (SSH timeout, host
+ * unreachable) strands the row and every bind, status stamp and import refuses it.
+ *
+ * Callers must own the box's VM setup lease (the VM manager's ensure does). That
+ * lease is held through every removal, so a `removing` row seen under it is never
+ * a removal still in progress. The resume goes back through `removeBox`, which
+ * re-publishes the marker under the placement lock before any host work, so the
+ * GHCR import and rebind fence is the same one a first attempt gets.
+ *
+ * - Host `ready`: re-run the teardown, at most once per cooldown. A failure
+ *   leaves the marker for the next attempt.
+ * - Host dead (missing, `unreachable`, `terminated`): drop the row without SSH.
+ *   The ensure then places the box again, as it would for any box whose host died.
+ * - Any other host status (for example `parked`): stay fenced. Nothing safe can
+ *   be proven about the box on that host, so an operator must resolve it.
+ */
+async function resumeStrandedSquadRemoval(
+  box: MachineBox,
+  opts: Pick<EnsureBoxOpts, 'assertOwned'>,
+  deps: BoxManagerDeps
+): Promise<void> {
+  const { sandboxId } = box
+  if (!sandboxId.startsWith('squad_')) throw new BoxBindConflictError(`Box ${sandboxId} is being removed`)
+  const host = await (deps.getMachine ?? getMachineReal)(box.machineId)
+  if (!isDeadHost(host)) {
+    if (host!.status !== 'ready') {
+      throw new BoxBindConflictError(
+        `Squad box ${sandboxId} removal is pending on machine ${host!.name}, which is ${host!.status}; ` +
+          `it resumes once that machine is ready, unreachable or terminated`
+      )
+    }
+    const retryAt = box.updatedAt.getTime() + SQUAD_REMOVAL_RESUME_COOLDOWN_MS
+    if ((deps.now ?? Date.now)() < retryAt) {
+      throw new BoxBindConflictError(
+        `Squad box ${sandboxId} removal failed recently on machine ${host!.name}; retry after ${new Date(retryAt).toISOString()}`
+      )
+    }
+  }
+  log.warn(
+    `box ${sandboxId}: resuming a removal left pending on machine ${box.machineId} (${
+      host ? `status ${host.status}` : 'missing'
+    }) before placing the box again`
+  )
+  opts.assertOwned?.()
+  await removeBox(
+    sandboxId,
+    { archivePrivate: false, timeoutMs: BOX_REMOVE_ARCHIVE_TIMEOUT_MS, skipDeadHostTeardown: true },
+    deps
+  )
+  opts.assertOwned?.()
+}
+
 export async function removeBox(
   sandboxId: string,
   /**
@@ -3001,29 +3116,47 @@ export async function removeBox(
    * budget compiled fine (parameter bivariance) and had it silently dropped.
    * That is how #1403's fix shipped without changing anything.
    */
-  opts: { archivePrivate?: boolean; archiveOwnerId?: string; timeoutMs?: number } = {},
+  opts: {
+    archivePrivate?: boolean
+    archiveOwnerId?: string
+    timeoutMs?: number
+    /** Ensure-only recovery of a stranded squad removal; see resumeStrandedSquadRemoval. */
+    skipDeadHostTeardown?: boolean
+  } = {},
   deps: BoxManagerDeps = {}
 ): Promise<void> {
   const getBox = deps.getMachineBox ?? getMachineBoxReal
   const getMachine = deps.getMachine ?? getMachineReal
-  const del = deps.deleteMachineBox ?? deleteMachineBoxReal
-
-  const box = await getBox(sandboxId)
-  if (!box) return
-
-  const machine = await getMachine(box.machineId)
-  // If the machine record is gone, there is nothing to tear down remotely; just
-  // drop the orphaned box row.
-  if (!machine) {
-    await del(sandboxId)
-    eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
-    return
+  const remove = async (box: MachineBox, assertOwned?: () => void): Promise<MachineBox> => {
+    // A missing machine leaves no remote runtime to tear down. A dead one is
+    // skipped only on request, after the marker above fenced the row again.
+    const machine = await getMachine(box.machineId)
+    assertOwned?.()
+    if (machine && opts.skipDeadHostTeardown && isDeadHost(machine)) {
+      try {
+        await (deps.tunnels ?? machineTunnels).removeForward(machine, box.port)
+      } catch {
+        // best-effort: the host is gone; this only cancels our local forward
+      }
+    } else if (machine) await teardownBoxOnMachine(machine, sandboxId, box.unixUser, box.port, opts, deps)
+    assertOwned?.()
+    if (deps.deleteMachineBox) await deps.deleteMachineBox(sandboxId)
+    else await deleteMachineBoxReal(sandboxId, assertOwned ? box : undefined)
+    return box
   }
 
-  await teardownBoxOnMachine(machine, sandboxId, box.unixUser, box.port, opts, deps)
-
-  await del(sandboxId)
-  eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
+  const box = sandboxId.startsWith('squad_')
+    ? await withVmSetupLeaseForRemoval(sandboxId, async (assertOwned) => {
+        // Commit the non-ready marker before removing even the forward. If SSH
+        // fails ambiguously, leave the marker for a retry under the setup lease.
+        const current = await beginSquadBoxRemoval(sandboxId)
+        return current ? remove(current, assertOwned) : null
+      })
+    : await (async () => {
+        const current = await getBox(sandboxId)
+        return current ? remove(current) : null
+      })()
+  if (box) eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
 }
 
 /**
@@ -3045,6 +3178,8 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
 
   const box = await getBox(sandboxId)
   if (!box) return { kind: 'not-found' }
+
+  if (box.status === 'removing') throw new BoxBindConflictError(`Squad box ${sandboxId} is being removed`)
 
   const machine = await getMachine(box.machineId)
   if (!machine) {
@@ -3068,6 +3203,7 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
         unixUser: box.unixUser,
         port: box.port,
         status: 'stop_unverified',
+        ...(box.sandboxId.startsWith('squad_') ? { authToken: box.authToken } : {}),
       })
       eventEmitter.emit('box.status', {
         sandboxId: box.sandboxId,
@@ -3107,6 +3243,7 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
       unixUser: box.unixUser,
       port: box.port,
       status,
+      ...(box.sandboxId.startsWith('squad_') ? { authToken: box.authToken } : {}),
     })
     if (box.status !== status) {
       eventEmitter.emit('box.status', {
@@ -3248,6 +3385,13 @@ export async function boxChainHealth(sandboxId: string, deps: BoxManagerDeps = {
   const box = await getBox(sandboxId)
   if (!box) {
     return { status: 'absent', chain: { boxProvisioned: false, machine: 'unknown', boxServer: 'unknown' } }
+  }
+  if (box.status === 'removing') {
+    return {
+      status: 'failed',
+      reason: 'box removal is not yet confirmed',
+      chain: { boxProvisioned: true, machine: 'unknown', boxServer: 'unknown' },
+    }
   }
   if (box.status === 'stopped') {
     return { status: 'stopped', chain: { boxProvisioned: true, machine: 'unknown', boxServer: 'down' } }

@@ -3,7 +3,14 @@ import { eq, like, sql } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
 import type { LocalDeployment, LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
-import { db, squads, localDeployments, withDedicatedDbTransaction } from '../../db'
+import {
+  db,
+  squads,
+  localDeployments,
+  machineBoxes,
+  setDatabaseQueryObserverForTest,
+  withDedicatedDbTransaction,
+} from '../../db'
 import { Squad } from '../../entities/Squad'
 import {
   archiveLocalDeploymentRecord,
@@ -17,20 +24,24 @@ import {
   configureLocalDeploymentHealthDependencies,
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
+  startManagedLocalDeployment,
+  stopManagedLocalDeployment,
   stopLocalDeploymentReadinessChecks,
   restartManagedLocalDeploymentsForSandbox,
   stopLocalDeploymentsForSandbox,
 } from './local-deployment-health'
 import { drainLocalDeploymentHealthObservations } from './local-deployment-observation'
-import { LocalDeploymentLaunchFailedError } from './local-deployment-process-supervisor'
-import { TmuxServerUnreachableError } from '../sandbox/tmux'
 import {
-  clearBoxMigrating,
-  deleteMachine,
-  fenceBoxForMigration,
-  insertMachine,
-  upsertMachineBox,
-} from '../machines/queries'
+  LocalDeploymentLaunchFailedError,
+  ownedLocalDeploymentSessionName,
+} from './local-deployment-process-supervisor'
+import { TmuxServerUnreachableError } from '../sandbox/tmux'
+import { clearBoxMigrating, deleteMachine, fenceBoxForMigration, insertMachine } from '../machines/queries'
+
+function runFixture(localDeploymentId: string) {
+  const runId = crypto.randomUUID()
+  return { managedRunId: runId, processId: ownedLocalDeploymentSessionName({ localDeploymentId, runId }) }
+}
 
 class FakeSupervisor {
   sessions = new Map<string, boolean>()
@@ -40,8 +51,14 @@ class FakeSupervisor {
     command: string
     cwd?: string | null
     port: number
-    processId?: string
+    runId?: string
+    runtimeIdentity?: string | null
   }> = []
+  runtimeIdentity: string | null = 'c'.repeat(64)
+
+  async readRuntimeIdentity(): Promise<string | null> {
+    return this.runtimeIdentity
+  }
 
   async hasSession(_sandboxId: string, processId: string): Promise<boolean> {
     return this.sessions.get(processId) ?? false
@@ -50,6 +67,7 @@ class FakeSupervisor {
   failStartsFor = new Set<string>()
 
   stops: string[] = []
+  stopRequests: Array<string | undefined> = []
 
   async stopLocalDeployment(
     _sandboxId: string,
@@ -57,7 +75,8 @@ class FakeSupervisor {
     _options?: { localDeploymentId?: string; request?: string; signal?: AbortSignal }
   ): Promise<LocalDeploymentLastStop | null> {
     this.stops.push(processId)
-    return null
+    this.stopRequests.push(_options?.request)
+    return this.previousStop
   }
 
   async startManagedLocalDeployment(args: {
@@ -66,7 +85,7 @@ class FakeSupervisor {
     command: string
     cwd?: string | null
     port: number
-    processId?: string
+    runId?: string
     stopRequest?: string
   }): Promise<{
     processId: string
@@ -76,7 +95,7 @@ class FakeSupervisor {
     this.starts.push(args)
     if (this.failStartsFor.has(args.localDeploymentId)) throw new LocalDeploymentLaunchFailedError()
     return {
-      processId: args.processId ?? `ficus-local-deployment-${args.localDeploymentId.slice(0, 8)}`,
+      processId: ownedLocalDeploymentSessionName({ localDeploymentId: args.localDeploymentId, runId: args.runId! }),
       memoryGroup: this.memoryGroup,
       previousStop: this.previousStop,
     }
@@ -186,7 +205,11 @@ describe('localDeployment health', () => {
   it('records the kill its launcher wrote down when a crashed app is found', async () => {
     const squad = await createTestSquad('oom')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     supervisor.boxState = {
       lastStop: {
         reason: 'oom_kernel',
@@ -207,7 +230,11 @@ describe('localDeployment health', () => {
   it('says the launcher died with the app when a crashed app left no record', async () => {
     const squad = await createTestSquad('lost')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     const refreshed = await refreshLocalDeploymentHealth(deployment.id)
     expect(refreshed.status).toBe('crashed')
     expect(refreshed.lastStop).toMatchObject({ reason: 'session_lost', exitCode: null })
@@ -216,7 +243,11 @@ describe('localDeployment health', () => {
   it('reads how a crashed app ended once, and never restamps or replaces it on later ticks', async () => {
     const squad = await createTestSquad('read-once')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     const first = await refreshLocalDeploymentHealth(deployment.id)
     expect(first.lastStop?.reason).toBe('session_lost')
     expect(supervisor.stateReads).toHaveLength(1)
@@ -230,7 +261,11 @@ describe('localDeployment health', () => {
   it('bounds the read of a crashed app on a stalled box and still records the crash', async () => {
     const squad = await createTestSquad('stalled')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     supervisor.stallStateRead = true
     const startedAt = Date.now()
     const refreshed = await refreshLocalDeploymentHealth(deployment.id)
@@ -243,7 +278,11 @@ describe('localDeployment health', () => {
   it('still marks the app crashed when its record cannot be read', async () => {
     const squad = await createTestSquad('unreadable')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     supervisor.boxState = undefined
     const refreshed = await refreshLocalDeploymentHealth(deployment.id)
     expect(refreshed.status).toBe('crashed')
@@ -293,7 +332,11 @@ describe('localDeployment health', () => {
     connectResult = true
     const squad = await createTestSquad('false-ready')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'gone' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'gone',
+    })
     const refreshed = await refreshLocalDeploymentHealth(deployment.id)
     expect(refreshed.status).toBe('crashed')
     expect(connectCalls).toHaveLength(0)
@@ -302,7 +345,11 @@ describe('localDeployment health', () => {
   it('corrects stale running on box transport loss without claiming the app crashed', async () => {
     const squad = await createTestSquad('box-lost')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     configureLocalDeploymentHealthDependencies({
       ensureSquadSandbox: async () => {
         throw new Error('secret transport diagnostic')
@@ -361,19 +408,192 @@ describe('localDeployment health', () => {
           command: './run.sh up',
           restartPolicy,
         })
-        const processId = `ficus-local-deployment-${deployment.id.slice(0, 8)}`
-        await updateLocalDeploymentRecord(deployment.id, { status, processId })
+        const previous = runFixture(deployment.id)
+        await updateLocalDeploymentRecord(deployment.id, { status, ...previous })
 
         const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
 
         expect(supervisor.starts).toEqual([
-          expect.objectContaining({ localDeploymentId: deployment.id, command: './run.sh up', processId }),
+          expect.objectContaining({
+            localDeploymentId: deployment.id,
+            command: './run.sh up',
+            runId: restarted.managedRunId,
+          }),
         ])
-        expect(restarted).toMatchObject({ status: 'restarting', restartCount: 1, keepSandboxAlive: true, processId })
+        expect(restarted).toMatchObject({ status: 'restarting', restartCount: 1, keepSandboxAlive: true })
+        expect(supervisor.stops).toEqual([previous.processId])
+        expect(restarted.processId).not.toBe(previous.processId)
         expect((await getLocalDeployment(deployment.id))?.status).toBe('restarting')
       })
     }
   }
+
+  it('reserves a replacement after same-generation health changes during the verified stop', async () => {
+    const squad = await createTestSquad('restart-after-health-write')
+    const deployment = await createLocalDeployment(squad, {
+      name: 'web',
+      port: 5173,
+      command: 'fixture',
+      restartPolicy: 'never',
+    })
+    const previous = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', ...previous })
+    await db
+      .update(localDeployments)
+      .set({ updatedAt: new Date(1) })
+      .where(eq(localDeployments.id, deployment.id))
+    supervisor.sessions.set(previous.processId, true)
+    connectResult = true
+    const entered = Promise.withResolvers<void>()
+    const finishStop = Promise.withResolvers<void>()
+    supervisor.stopLocalDeployment = async (_sandboxId, processId) => {
+      supervisor.stops.push(processId)
+      entered.resolve()
+      await finishStop.promise
+      supervisor.sessions.delete(processId)
+      return null
+    }
+    const restart = restartManagedLocalDeployment(deployment.id, { explicit: true })
+    try {
+      await entered.promise
+      const observed = await refreshLocalDeploymentHealth(deployment.id)
+      expect(observed).toMatchObject({ status: 'running', managedRunId: previous.managedRunId })
+      expect(observed.updatedAt).not.toBe(new Date(1).toISOString())
+      finishStop.resolve()
+      expect(await restart).toMatchObject({ status: 'restarting', restartCount: 1 })
+      expect(supervisor.stops).toEqual([previous.processId])
+      expect(supervisor.starts).toHaveLength(1)
+    } finally {
+      finishStop.resolve()
+      await restart
+    }
+  })
+
+  it('reserves the initial never-policy launch despite a concurrent starting heartbeat', async () => {
+    const squad = await createTestSquad('first-launch-heartbeat')
+    const deployment = await createLocalDeployment(squad, {
+      name: 'web',
+      port: 5173,
+      command: 'fixture',
+      restartPolicy: 'never',
+    })
+    const writeQueued = Promise.withResolvers<void>()
+    let start: Promise<LocalDeployment> | undefined
+    try {
+      await withDedicatedDbTransaction(async (tx) => {
+        // Hold the same write a starting observation makes: only updatedAt
+        // changes. Reservation reads the last committed row, then queues on it.
+        await tx
+          .update(localDeployments)
+          .set({ updatedAt: new Date(1) })
+          .where(eq(localDeployments.id, deployment.id))
+        setDatabaseQueryObserverForTest((query) => {
+          if (query.startsWith('update "local_deployments"')) writeQueued.resolve()
+        })
+        start = startManagedLocalDeployment(deployment.id, { ensureSquadSandbox: async () => '/workspace', supervisor })
+        await Promise.race([writeQueued.promise, start])
+      })
+    } finally {
+      setDatabaseQueryObserverForTest(undefined)
+    }
+    expect(await start).toMatchObject({ status: 'starting', restartPolicy: 'never', restartCount: 0 })
+    expect(supervisor.starts).toHaveLength(1)
+    expect((await getLocalDeployment(deployment.id))?.processId).toBeString()
+  })
+
+  for (const conflict of ['stop', 'archive', 'new-generation'] as const) {
+    it(`does not reserve after ${conflict} wins during the old generation stop`, async () => {
+      const squad = await createTestSquad(`restart-loses-${conflict}`)
+      const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+      const previous = runFixture(deployment.id)
+      await updateLocalDeploymentRecord(deployment.id, { status: 'running', ...previous })
+      const entered = Promise.withResolvers<void>()
+      const finishStop = Promise.withResolvers<void>()
+      supervisor.stopLocalDeployment = async (_sandboxId, processId) => {
+        supervisor.stops.push(processId)
+        entered.resolve()
+        await finishStop.promise
+        return null
+      }
+      const restart = restartManagedLocalDeployment(deployment.id, { explicit: true }).catch((error) => error)
+      try {
+        await entered.promise
+        const newer = runFixture(deployment.id)
+        if (conflict === 'new-generation') {
+          await updateLocalDeploymentRecord(deployment.id, { ...newer, status: 'running' })
+        } else {
+          await expect(
+            stopManagedLocalDeployment(deployment.id, conflict === 'stop' ? 'manual-stop' : 'archive', {
+              ensureSquadSandbox: async () => '/workspace',
+              supervisor,
+            })
+          ).rejects.toThrow('cleanup unverified')
+        }
+        finishStop.resolve()
+        expect(await restart).toBeInstanceOf(Error)
+        expect(supervisor.starts).toHaveLength(0)
+        expect(supervisor.stops).toEqual([previous.processId])
+        expect(await getLocalDeployment(deployment.id)).toMatchObject(
+          conflict === 'new-generation'
+            ? { status: 'running', managedRunId: newer.managedRunId }
+            : { status: 'stopped', managedRunId: previous.managedRunId, lastStop: { reason: 'cleanup_unverified' } }
+        )
+      } finally {
+        finishStop.resolve()
+        await restart
+      }
+    })
+  }
+
+  it('keeps observing and recovering a legacy app by its recorded session, then moves it onto a generation', async () => {
+    const squad = await createTestSquad('legacy-recovery')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      managedRunId: null,
+      processId: 'tau-local-deployment-legacy',
+      status: 'running',
+    })
+    // Missing legacy session: crashed, as before generations existed.
+    expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('crashed')
+    const restarted = await restartManagedLocalDeployment(deployment.id)
+    expect(supervisor.stops).toEqual(['tau-local-deployment-legacy'])
+    expect(supervisor.starts).toEqual([
+      expect.objectContaining({ runId: restarted.managedRunId, runtimeIdentity: 'c'.repeat(64) }),
+    ])
+    expect(restarted).toMatchObject({ status: 'restarting', managedRunRuntime: 'c'.repeat(64) })
+    expect(restarted.managedRunId).toMatch(/^[0-9a-f-]{36}$/)
+  })
+
+  it('restarts an app left cleanup-unverified only after its retained run is confirmed gone', async () => {
+    const squad = await createTestSquad('unverified-restart')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const previous = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...previous,
+      status: 'crashed',
+      lastStop: { reason: 'cleanup_unverified', detail: 'unverified', exitCode: null, at: new Date().toISOString() },
+    })
+    const stop = supervisor.stopLocalDeployment.bind(supervisor)
+    let reachable = false
+    supervisor.stopLocalDeployment = async (sandboxId, processId, options) => {
+      if (!reachable) throw new Error('fixture box unreachable')
+      return stop(sandboxId, processId, options)
+    }
+    await expect(restartManagedLocalDeployment(deployment.id, { explicit: true })).rejects.toThrow()
+    expect(supervisor.starts).toHaveLength(0)
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({
+      managedRunId: previous.managedRunId,
+      lastStop: { reason: 'cleanup_unverified' },
+    })
+    // For example the box was rebooted, so the stop of that run is now confirmed.
+    reachable = true
+    const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
+    expect(restarted.status).toBe('restarting')
+    expect(restarted.managedRunId).not.toBe(previous.managedRunId)
+    expect(restarted.lastStop?.reason).toBe('restart')
+    expect(supervisor.stops).toEqual([previous.processId])
+    expect(supervisor.starts).toHaveLength(1)
+  })
 
   it('automatic recovery still leaves a restartPolicy never app alone', async () => {
     const squad = await createTestSquad('auto-never')
@@ -398,15 +618,14 @@ describe('localDeployment health', () => {
       command: './run.sh up',
       restartPolicy: 'never',
     })
-    const processId = `ficus-local-deployment-${deployment.id.slice(0, 8)}`
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', ...runFixture(deployment.id) })
     await updateLocalDeploymentRecord(deployment.id, { status: 'stopped', keepSandboxAlive: false })
 
     const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
     expect(restarted.status).toBe('restarting')
     expect(supervisor.starts).toHaveLength(1)
 
-    supervisor.sessions.set(processId, true)
+    supervisor.sessions.set(restarted.processId!, true)
     expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('running')
   })
 
@@ -484,7 +703,7 @@ describe('localDeployment health', () => {
     await updateLocalDeploymentRecord(deployment.id, { status: 'running' })
     supervisor.failStartsFor.add(deployment.id)
     await expect(restartManagedLocalDeployment(deployment.id)).rejects.toThrow('Managed app launch failed')
-    expect((await getLocalDeployment(deployment.id))?.status).toBe('crashed')
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({ status: 'crashed', restartCount: 0 })
   })
 
   it('does not write an older probe over a newer restart generation', async () => {
@@ -504,7 +723,11 @@ describe('localDeployment health', () => {
   it('does not classify an executor transport error as a missing session', async () => {
     const squad = await createTestSquad('session-transport-error')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     supervisor.hasSession = async () => {
       throw new Error('transport credentials must not escape')
     }
@@ -515,7 +738,11 @@ describe('localDeployment health', () => {
   it('reports an unreachable tmux server as unhealthy with the specific error, never crashed', async () => {
     const squad = await createTestSquad('tmux-unreachable')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     supervisor.hasSession = async () => {
       throw new TmuxServerUnreachableError('/usr/bin/tmux: server exited unexpectedly')
     }
@@ -529,7 +756,11 @@ describe('localDeployment health', () => {
   it('does not relaunch over a session it cannot see when its box reappears', async () => {
     const squad = await createTestSquad('tmux-unreachable-box')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     supervisor.hasSession = async () => {
       throw new TmuxServerUnreachableError()
     }
@@ -576,10 +807,52 @@ describe('localDeployment health', () => {
     expect((await getLocalDeployment(deployment.id))?.status).toBe('unhealthy')
   })
 
+  it('adopts a ready owned session after a lost launch result without dispatching again', async () => {
+    const squad = await createTestSquad('adopt-run')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const start = supervisor.startManagedLocalDeployment.bind(supervisor)
+    supervisor.startManagedLocalDeployment = async (args) => {
+      const { processId } = await start(args)
+      supervisor.sessions.set(processId, true)
+      throw new Error('fixture dropped the result')
+    }
+    await expect(restartManagedLocalDeployment(deployment.id)).rejects.toThrow('launch outcome is unverified')
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({ processId: null, restartCount: 0 })
+    expect(await refreshLocalDeploymentHealth(deployment.id)).toMatchObject({ status: 'unhealthy', restartCount: 0 })
+    connectResult = true
+    await restartManagedLocalDeploymentsForSandbox(deployment.sandboxId)
+    expect(await refreshLocalDeploymentHealth(deployment.id)).toMatchObject({ status: 'running', restartCount: 1 })
+    expect((await refreshLocalDeploymentHealth(deployment.id)).restartCount).toBe(1)
+    expect(supervisor.starts).toHaveLength(1)
+    expect(supervisor.stops).toHaveLength(0)
+  })
+
+  it('counts a successful restart exactly once if readiness precedes acknowledgement', async () => {
+    const squad = await createTestSquad('ready-before-restart-ack')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const start = supervisor.startManagedLocalDeployment.bind(supervisor)
+    const counts: number[] = []
+    supervisor.startManagedLocalDeployment = async (args) => {
+      counts.push((await getLocalDeployment(deployment.id))!.restartCount)
+      const result = await start(args)
+      supervisor.sessions.set(result.processId, true)
+      counts.push((await refreshLocalDeploymentHealth(deployment.id)).restartCount)
+      return result
+    }
+    connectResult = true
+    expect(await restartManagedLocalDeployment(deployment.id)).toMatchObject({ status: 'running', restartCount: 1 })
+    expect(counts).toEqual([0, 1])
+    expect((await refreshLocalDeploymentHealth(deployment.id)).restartCount).toBe(1)
+  })
+
   it('bounds a hung session observation and rejects expired late results', async () => {
     const squad = await createTestSquad('observation-deadline')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'fixture-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'fixture-session',
+    })
     const entered = Promise.withResolvers<void>()
     const session = Promise.withResolvers<boolean>()
     let signal: AbortSignal | undefined
@@ -653,8 +926,9 @@ describe('localDeployment health', () => {
   it('gives an initial live session a finite readiness grace, not repeated launch churn', async () => {
     const squad = await createTestSquad('initial-readiness-grace')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-    await updateLocalDeploymentRecord(deployment.id, { processId: 'booting' })
-    supervisor.sessions.set('booting', true)
+    const booting = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, booting)
+    supervisor.sessions.set(booting.processId, true)
     expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('starting')
     // Expire this fixture's initial grace without sleeping or replacing clocks.
     await db
@@ -667,7 +941,11 @@ describe('localDeployment health', () => {
   it('does not keep a pre-launch crash observation after an unknown launch outcome', async () => {
     const squad = await createTestSquad('unknown-launch-stale-crash')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     supervisor.startManagedLocalDeployment = async () => {
       // Another Core observed the missing old session before the new launch's
       // transport outcome became unknown. That does not prove the NEW launch died.
@@ -682,7 +960,11 @@ describe('localDeployment health', () => {
     it(`does not share ${oldHealthy ? 'healthy' : 'missing-session'} evidence across restart generations`, async () => {
       const squad = await createTestSquad(`generation-sharing-${oldHealthy}`)
       const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-      const oldRow = await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+      const oldRow = await updateLocalDeploymentRecord(deployment.id, {
+        ...runFixture(deployment.id),
+        status: 'running',
+        processId: 'old-session',
+      })
       const entered = Promise.withResolvers<void>()
       const oldRead = Promise.withResolvers<boolean>()
       let sessionCalls = 0
@@ -749,7 +1031,11 @@ describe('localDeployment health', () => {
   it('does not cancel a newer generation read when a stale snapshot arrives', async () => {
     const squad = await createTestSquad('stale-snapshot-new-read')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-    const stale = await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    const stale = await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     const entered = Promise.withResolvers<void>()
     const readiness = Promise.withResolvers<boolean>()
     let readSignal: AbortSignal | undefined
@@ -798,7 +1084,11 @@ describe('localDeployment health', () => {
   it('captures the lifecycle snapshot before I/O even when its caller mutates the row', async () => {
     const squad = await createTestSquad('caller-mutated-snapshot')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
-    const supplied = await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'old-session' })
+    const supplied = await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'old-session',
+    })
     const entered = Promise.withResolvers<void>()
     const session = Promise.withResolvers<boolean>()
     supervisor.hasSession = async () => {
@@ -838,7 +1128,9 @@ describe('localDeployment health', () => {
     const restarted = await restartManagedLocalDeployment(localDeployment.id)
 
     expect(restarted.status).toBe('restarting')
-    expect(restarted.processId).toBe(`ficus-local-deployment-${localDeployment.id.slice(0, 8)}`)
+    expect(restarted.processId).toBe(
+      ownedLocalDeploymentSessionName({ localDeploymentId: localDeployment.id, runId: restarted.managedRunId! })
+    )
     expect(restarted.restartCount).toBe(1)
     expect(supervisor.starts).toHaveLength(1)
     expect(supervisor.starts[0]).toMatchObject({
@@ -851,7 +1143,7 @@ describe('localDeployment health', () => {
   it('restarts an unhealthy app as a health-check restart and records how it ended and its memory group', async () => {
     const squad = await createTestSquad('health-restart')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'unhealthy', processId: 'live-session' })
+    await updateLocalDeploymentRecord(deployment.id, { status: 'unhealthy', ...runFixture(deployment.id) })
     supervisor.previousStop = {
       reason: 'health_check_restart',
       detail: 'Restarted by Ficus because it stopped answering its health check. It exited after SIGTERM.',
@@ -860,7 +1152,7 @@ describe('localDeployment health', () => {
     }
     supervisor.memoryGroup = { state: 'unavailable', detail: 'could not create the memory group /sys/fs/cgroup/x' }
     const restarted = await restartManagedLocalDeployment(deployment.id)
-    expect(supervisor.starts[0]).toMatchObject({ stopRequest: 'health-check-restart' })
+    expect(supervisor.stopRequests).toEqual(['health-check-restart'])
     expect(restarted.lastStop).toEqual(supervisor.previousStop)
     expect(restarted.memoryGroup).toEqual(supervisor.memoryGroup)
   })
@@ -869,6 +1161,7 @@ describe('localDeployment health', () => {
     const squad = await createTestSquad('explicit-restart')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
     await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
       status: 'crashed',
       lastStop: {
         reason: 'oom_systemd',
@@ -878,7 +1171,7 @@ describe('localDeployment health', () => {
       },
     })
     const restarted = await restartManagedLocalDeployment(deployment.id, { explicit: true })
-    expect(supervisor.starts[0]).toMatchObject({ stopRequest: 'restart' })
+    expect(supervisor.stopRequests).toEqual(['restart'])
     expect(restarted.lastStop?.reason).toBe('oom_systemd')
   })
 
@@ -926,14 +1219,15 @@ describe('localDeployment health', () => {
     expect(restarted.memoryGroup).toBeNull()
   })
 
-  it('preserves the recorded session identity when restarting an existing deployment', async () => {
+  it('stops only the previous generation and never reuses its stale handle', async () => {
     const squad = await createTestSquad('persisted-session')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    const processId = 'tau-local-deployment-existing' // Persisted before the rename.
-    await updateLocalDeploymentRecord(deployment.id, { processId, status: 'unhealthy' })
+    const previous = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, { ...previous, processId: 'stale-handle', status: 'unhealthy' })
     const restarted = await restartManagedLocalDeployment(deployment.id)
-    expect(restarted.processId).toBe(processId)
-    expect(supervisor.starts[0]).toMatchObject({ localDeploymentId: deployment.id, processId })
+    expect(supervisor.stops).toEqual([previous.processId])
+    expect(restarted.managedRunId).not.toBe(previous.managedRunId)
+    expect(restarted.processId).not.toBe(previous.processId)
   })
 
   it('joins a restart already in flight instead of starting the deployment twice', async () => {
@@ -957,9 +1251,10 @@ describe('localDeployment health', () => {
     const squad = await createTestSquad('alive-on-reensure')
     const alive = await createLocalDeployment(squad, { name: 'alive', port: 5173, command: 'bun run dev' })
     const gone = await createLocalDeployment(squad, { name: 'gone', port: 5174, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(alive.id, { status: 'running', processId: 'tau-local-deployment-alive' })
-    await updateLocalDeploymentRecord(gone.id, { status: 'running', processId: 'tau-local-deployment-gone' })
-    supervisor.sessions.set('tau-local-deployment-alive', true)
+    const liveRun = runFixture(alive.id)
+    await updateLocalDeploymentRecord(alive.id, { status: 'running', ...liveRun })
+    await updateLocalDeploymentRecord(gone.id, { status: 'running', ...runFixture(gone.id) })
+    supervisor.sessions.set(liveRun.processId, true)
 
     await restartManagedLocalDeploymentsForSandbox(squad.sandboxId)
 
@@ -1015,7 +1310,11 @@ describe('localDeployment health', () => {
   it('fails a migration whose app stops do not finish by the deadline, instead of hanging it', async () => {
     const squad = await createTestSquad('migration-deadline')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'fixture-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      ...runFixture(deployment.id),
+      status: 'running',
+      processId: 'fixture-session',
+    })
     const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
     process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS = '100'
     let aborted = false
@@ -1084,7 +1383,7 @@ describe('restartManagedLocalDeployment — migration fence guard (DB)', () => {
       sshPublicKey: 'ssh-ed25519 AAAA test',
     })
     createdMachineIds.push(machine.id)
-    await upsertMachineBox({
+    await db.insert(machineBoxes).values({
       sandboxId: squad.sandboxId,
       machineId: machine.id,
       unixUser: 'box_deadbeef0000',

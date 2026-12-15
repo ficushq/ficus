@@ -1360,7 +1360,8 @@ export const squadsRouter = new Hono()
       const manager = getSandboxManager()
       const stops = await stopLocalDeploymentSessions(squad.sandboxId, 'sandbox-stop')
       await manager.removeSandbox(squad.sandboxId)
-      await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'sandbox-stop', stops)
+      // Removed: anything its apps left running ended with it.
+      await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'sandbox-stop', stops, { runtimeRemoved: true })
       return c.json({ ok: true })
     } catch (err) {
       log.error(`Failed to stop sandbox for squad ${squad.id}:`, err)
@@ -1417,7 +1418,10 @@ export const squadsRouter = new Hono()
       if (live) {
         const stops = await stopLocalDeploymentSessions(squad.sandboxId, 'migration')
         await manager.removeSandbox(squad.sandboxId)
-        await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'migration', stops)
+        // A host-runtime "box" is the host itself: removing it ends no process.
+        await markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'migration', stops, {
+          runtimeRemoved: manager.getSandboxRuntime(squad.sandboxId) !== 'host',
+        })
         const { ensureSquadSandbox } = await import('../services/sandbox/ensure')
         await ensureSquadSandbox(squad)
       }

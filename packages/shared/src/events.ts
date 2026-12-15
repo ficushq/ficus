@@ -190,6 +190,8 @@ export type EventMap = {
   'workStream.updated': { workStreamId: string; squadId: string }
   /** The stream's one-line summary changed. Content-free: clients refetch the stream. */
   'workStream.summaryUpdated': { workStreamId: string; squadId: string }
+  /** Content-free invalidation of the pending-CI label, not a stream lifecycle event. */
+  'workStream.pendingCiChanged': { squadId: string }
   /**
    * The stream's arrivals ledger changed: something was recorded for its agents, or held items
    * settled. Content-free: the named agents' held-messages lines refetch, and a parked stream's rows.
@@ -344,7 +346,7 @@ export type EventMap = {
   // Durable Assistant task/update state changed for one saved conversation. Carries identifiers
   // only; the owner refetches activity. Routed through the inbox topic family as
   // `inbox:assistant:<conversationId>` and delivered to the conversation owner alone.
-  'assistant.activityChanged': { conversationId: string; recipientId: string }
+  'assistant.activityChanged': { conversationId: string; recipientId: string; titleChanged?: true }
 
   // Farm presence (see farm-presence.ts). Sent by the API process itself on the
   // `presence` topic, per recipient (each sees only the focus they may see);

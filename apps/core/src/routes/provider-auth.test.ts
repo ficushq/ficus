@@ -593,6 +593,16 @@ describe('provider-auth routes', () => {
     }
   })
 
+  test('does not expose Google AI Ultra in the provider catalog or OAuth login list', async () => {
+    for (const path of ['/catalog', '/oauth/providers']) {
+      const response = await app.request(path, jsonReq())
+      expect(response.status).toBe(200)
+      const providers: { id: string }[] = await response.json()
+      expect(providers.map(({ id }) => id)).toContain('openai-codex')
+      expect(providers.map(({ id }) => id)).not.toContain('google-ai-ultra')
+    }
+  })
+
   test('GET /catalog marks oauth-capable providers, and Anthropic takes an API key only', async () => {
     const res = await app.request('/catalog', jsonReq())
     expect(res.status).toBe(200)

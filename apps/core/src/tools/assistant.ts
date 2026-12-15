@@ -1,3 +1,4 @@
+import { setAssistantConversationTitle } from '../services/assistant-conversation-title'
 import { readSquadFile } from '../services/squad/read-file'
 import { ASSISTANT_FOR_PERSON_KEY, ASSISTANT_MESSAGE_KEY_PREFIX } from '../services/assistant-mail-mark'
 import { toolCallIdempotencyKey } from '@ficus/shared/node'
@@ -131,7 +132,7 @@ export function createAssistantTools(
     name: string,
     description: string,
     parameters: S,
-    run: (input: Static<S>, clientId: string) => Promise<unknown>
+    run: (input: Static<S>, clientId: string, context: Awaited<ReturnType<typeof access>>) => Promise<unknown>
   ): ToolDefinition {
     return {
       name,
@@ -140,8 +141,8 @@ export function createAssistantTools(
       parameters,
       execute: async (callId, input) => {
         try {
-          await access()
-          const result = await run(input as Static<S>, toolCallIdempotencyKey(agentId, executionId, callId))
+          const context = await access()
+          const result = await run(input as Static<S>, toolCallIdempotencyKey(agentId, executionId, callId), context)
           return { content: [{ type: 'text', text: JSON.stringify(result) }], details: result }
         } catch (error) {
           return {
@@ -176,6 +177,13 @@ export function createAssistantTools(
     )
   )
   return [
+    tool(
+      'set_conversation_title',
+      'Set the saved topic of this conversation once you understand what the person is discussing. Use a short, recognizable title, not a delegated task label, status, or secret. Existing topics and user titles stay unchanged.',
+      Type.Object({ title: Type.String({ minLength: 1, maxLength: 80 }) }, { additionalProperties: false }),
+      (input, _clientId, { user }) =>
+        setAssistantConversationTitle({ conversationId, agentId, ownerId: user.userId }, input)
+    ),
     tool(
       'delegate_task',
       'Start an independent task. Omit squadId for your general worker, your main delegate: it uses your current permissions and handles instance-wide work (users, roles, permissions and access, settings, work across squads) even when a squad is named. Pass squadId only when the work needs that squad’s expertise, code, or workspace; squad delegates are squad-scoped and cannot read accounts or roles, and squad consultants require consultant creation access. Give every task a short label. Steer is default; independent scopes may run concurrently.',

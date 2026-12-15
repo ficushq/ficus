@@ -106,6 +106,25 @@ describe('WebSocketManager', () => {
     expect(mockWs.send).toHaveBeenCalledWith(JSON.stringify({ type: 'subscribed', topic: 'squads' }))
   })
 
+  test('only stream and GitHub readers receive pending CI invalidation', async () => {
+    const topic = 'workStreamPendingCi'
+    const sockets = await Promise.all(
+      [['workstreams:read', 'integrations:read:github'], ['workstreams:read'], ['integrations:read:github']].map(
+        async (scopes) => {
+          const ws = openSocket()
+          const id = manager.addClient(ws, await activitySystemIdentity(`pending-ci-${scopes.join('-')}`, scopes))
+          await manager.subscribe(id, topic)
+          ws.send.mockClear()
+          return ws
+        }
+      )
+    )
+    await manager.broadcast(topic, 'workStream.pendingCiChanged', { squadId: squadAId })
+    expect(sockets[0].send).toHaveBeenCalledTimes(1)
+    expect(sockets[1].send).not.toHaveBeenCalled()
+    expect(sockets[2].send).not.toHaveBeenCalled()
+  })
+
   test('does not send to a closing client', async () => {
     const closingWs = { readyState: WebSocket.CLOSING, send: mock(() => {}) } as any
     const client = manager.addClient(closingWs, adminIdentity)
@@ -487,7 +506,7 @@ describe('WebSocketManager', () => {
       // The foreign user cannot even subscribe to the owner's instance topic.
       await manager.subscribe(foreign, `inbox:${recipientId}`)
       expect(foreignWs.send.mock.calls.map(([frame]: [string]) => JSON.parse(frame).type)).toContain('error')
-      const data = { conversationId, recipientId }
+      const data = { conversationId, recipientId, titleChanged: true }
       await manager.broadcast('inbox', 'assistant.activityChanged', data)
       await manager.broadcast(`inbox:${recipientId}`, 'assistant.activityChanged', data)
       await manager.broadcast('inbox', 'inbox.messageReceived', {
@@ -503,6 +522,10 @@ describe('WebSocketManager', () => {
           .map((frame) => `${frame.topic}:${frame.event}`)
       expect(events(ownerWs)).toEqual(['inbox:assistant.activityChanged', 'inbox:inbox.messageReceived'])
       expect(events(ownerInstanceWs)).toEqual([`inbox:${recipientId}:assistant.activityChanged`])
+      const ownerFrames = ownerWs.send.mock.calls.map(([frame]: [string]) => JSON.parse(frame))
+      expect(ownerFrames).toContainEqual(
+        expect.objectContaining({ type: 'event', event: 'assistant.activityChanged', data })
+      )
       expect(events(foreignWs)).toEqual([])
       // Full squad access does not widen a private conversation's activity.
       expect(events(adminWs)).toEqual([])

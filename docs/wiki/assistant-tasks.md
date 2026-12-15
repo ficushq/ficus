@@ -4,6 +4,22 @@ Work delegated from a saved Assistant conversation keeps running after the brows
 the delegate reports back is stored so the user can catch up later. This page describes the tracked
 task lifecycle, the reporting protocol agents use, and how unread and processed state behave.
 
+## Saved conversation titles
+
+A saved title names the discussion, not an individual task. For a new conversation, omit `title`
+when calling `POST /api/assistant` unless the user chose it. The first non-blank human message
+provides the fallback (up to 120 characters). After the Assistant understands the subject, its
+conversation-bound `set_conversation_title` tool can replace that fallback once with a short
+single-line topic. Explicit user titles and legacy titles without recorded provenance are preserved,
+even when the saved title is literally `New conversation`.
+
+History and activity detail expose the same persisted `conversation.title`; list and entity search
+match the persisted title. A visible title change emits the existing owner-private inbox event
+`assistant.activityChanged` with `titleChanged: true`. Clients may refresh saved list and search
+caches on that flag without doing so on ordinary task activity. A title change is not an unread
+update and does not move an older conversation ahead of newer activity. Accepting a new owner
+message advances history; replaying an already accepted send does not.
+
 ## What a task is
 
 A task is one delegated request within an Assistant conversation. It is a tracking record around an
@@ -318,4 +334,3 @@ An Assistant conversation can belong to one review of a flow: `POST /api/assista
 `read_review` reads a review in the Assistant's own turn: the decision brief, the agent results under review (step, revision, agent, evidence cut at 4,000 characters) and their current files. Both ids default to the conversation's own review. `read_attachment` opens those files (`workflow-attachment`) as the Assistant's agent, which holds its owner's access. Neither starts a task. To change a brief the Assistant asks the producing agent with an ordinary tracked task (`delegate_task` with the agent's `agentId`); it never decides, approves or advances a review.
 
 `GET /api/assistant/review-threads?waits=<id>,…` (one to eight wait ids) answers, for the caller's own review conversations among those waits, `{ [waitId]: { conversationId, agentId, working, unread, updatedAt } }`. `working` is true while a turn of the conversation's Assistant is running or waiting to run, or a task it started is still working. `unread` counts the Assistant's replies since the person last read the conversation, to at most 99; `POST /api/assistant/:id/seen` records that they have (404 for any conversation that is not the caller's review conversation). `GET /api/device/home` carries the same answer as its `threads` part, keyed `<workStreamId>:<waitId>` like `briefs`.
-

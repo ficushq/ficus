@@ -145,6 +145,7 @@ for (const realtime of [false, true])
     try {
       await f.dom.act(async () => f.render())
       expect(f.api.create).toHaveBeenCalledTimes(1)
+      expect(f.api.create.mock.calls[0]?.slice(1)).toEqual([undefined, 'assistant'])
       expect(f.api.ensureAgent).toHaveBeenCalledTimes(1)
       expect(f.chat.agentId).toBe('brain')
       expect(f.chat.initialMessage).toEqual({ content: 'What needs my attention?' })

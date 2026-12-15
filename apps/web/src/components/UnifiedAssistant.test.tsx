@@ -8,6 +8,7 @@ import { ASSISTANT_AGENT_ROUTE } from '@ficus/shared'
 import { PermissionsProvider } from '../hooks/usePermissions'
 import { ThemeProvider } from '../providers/ThemeProvider'
 import { acquireDomHarness } from '../test/domHarness'
+import { apiUnavailable } from '../test/apiMock'
 import { integrationQueries, queries } from '../queryOptions'
 import { UnifiedAssistant } from './UnifiedAssistant'
 import { AppHeader } from './AppNav'
@@ -300,14 +301,24 @@ test('assistant links keep parent and recipient drafts through Back, Escape, ref
   }
 })
 
-test('saved conversation rows show unread state, the latest update preview, and a task summary', async () => {
-  const dom = await acquireDomHarness({ url: 'http://localhost/' })
+test('the command panel opens, searches, and resumes saved Assistant conversations in the shared list', async () => {
+  const dom = await acquireDomHarness({
+    url: 'http://localhost/',
+    api: {
+      '/api/assistant/:id/activity': apiUnavailable,
+      '/api/search': () => ({ results: [] }),
+      '/api/workstreams': apiUnavailable,
+      '/api/agents': apiUnavailable,
+      '/api/agent-types': () => [],
+    },
+  })
+  Object.defineProperty(dom.window, 'isSecureContext', { configurable: true, value: true })
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   const ownerUserId = '507a9ac0-164e-4f49-9441-e57522bdc52b'
   const active = '6a1c0b4e-8c2d-4f3e-9a7b-1c2d3e4f5a6b'
   const quiet = '7b2d1c5f-9d3e-4a4f-8b8c-2d3e4f5a6b7c'
   for (const [key, value] of [
-    [queries.voice.status().queryKey, { enabled: false }],
+    [queries.voice.status().queryKey, { enabled: true }],
     [queries.inbox.mineCount().queryKey, { count: 0 }],
     [queries.squads.list().queryKey, []],
     [queries.squads.activeWorkStreams().queryKey, []],
@@ -369,37 +380,176 @@ test('saved conversation rows show unread state, the latest update preview, and 
     ],
   ] as const)
     cache.setQueryData(key as readonly unknown[], value)
+  const voiceStarts: string[] = []
+  function Conversation({
+    id,
+    existing,
+    visible,
+    realtime,
+    onControls,
+  }: Parameters<typeof import('./AssistantConversationView').AssistantConversationView>[0]) {
+    useLayoutEffect(() => {
+      onControls({
+        live: false,
+        connecting: false,
+        startVoice: async () => {
+          if (realtime) voiceStarts.push(id)
+        },
+      })
+    }, [id, onControls, realtime, visible])
+    return visible ? <div data-open-conversation={existing ? id : 'draft'} /> : null
+  }
   const { root } = dom.createRoot()
   try {
     await dom.act(async () =>
       root.render(
         <QueryClientProvider client={cache}>
-          <MemoryRouter initialEntries={['/?chat=open&commandStack=%5B%5B%22recent%22%2C%22recent%22%5D%5D']}>
+          <MemoryRouter initialEntries={['/']}>
             <PermissionsProvider
               usePermissions={() => ({
-                can: (p) => p === 'chat:send',
-                permissions: ['chat:send'],
+                can: (p) => p === 'chat:send' || p === 'ai:voice',
+                permissions: ['chat:send', 'ai:voice'],
                 identity: { type: 'user', userId: ownerUserId },
                 isLoading: false,
                 isError: false,
               })}
             >
-              <UnifiedAssistant dependencies={{ ConversationComponent: () => <div data-conversation /> }} />
+              <UnifiedAssistant dependencies={{ ConversationComponent: Conversation }} />
             </PermissionsProvider>
           </MemoryRouter>
         </QueryClientProvider>
       )
     )
-    const rows = [...document.querySelectorAll('a')].filter(
-      (row) => row.textContent?.includes('Hosting comparison') || row.textContent?.includes('Quiet chat')
+    const input = () => document.querySelector<HTMLInputElement>('[role="combobox"]')!
+    const rows = () => [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')]
+    const selected = () => rows().find((row) => row.getAttribute('aria-selected') === 'true')
+    const key = (key: string, target: EventTarget = input(), ctrlKey = false) =>
+      dom.act(async () =>
+        target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ctrlKey }))
+      )
+    const enter = () =>
+      dom.act(async () => input().form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+    const type = (text: string) =>
+      dom.act(async () => {
+        Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input(), text)
+        input().dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    const microphone = () => document.querySelector<HTMLButtonElement>('button[aria-label="Start voice chat"]')!
+    await key('k', document, true)
+    expect(microphone().disabled).toBe(false)
+    const field = input()
+    expect(document.activeElement === field).toBe(true)
+    expect(selected()).toBe(rows()[0]!)
+    expect(rows()[0]!.textContent).toContain('Assistant conversations')
+    expect(rows()[0]!.textContent).toContain('Hosting comparison')
+    await enter()
+    expect(input() === field).toBe(true)
+    expect(document.activeElement === field).toBe(true)
+    expect(selected()?.textContent).toContain('Hosting comparison')
+    expect(rows()).toHaveLength(2)
+    const [activeRow, quietRow] = rows()
+    expect(activeRow!.querySelector('[aria-label="2 unread updates"]')).not.toBeNull()
+    expect(activeRow!.textContent).toContain('Comparison table attached.')
+    expect(activeRow!.textContent).toContain('1 working')
+    expect(quietRow!.textContent).not.toContain('working')
+    await enter()
+    expect(document.querySelector('[data-open-conversation]')?.getAttribute('data-open-conversation')).toBe(active)
+    expect(microphone().disabled).toBe(false)
+    await dom.act(async () => microphone().click())
+    expect(voiceStarts).toEqual([active])
+    await dom.act(async () => {
+      cache.setQueryData(assistantQueries.conversationActivity(ownerUserId, active).queryKey, {
+        conversation: { id: active, title: 'Hosting comparison' },
+        tasks: [],
+        updates: [],
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(document.querySelector('[role="dialog"] header [title="Hosting comparison"]')?.textContent).toBe(
+      'Hosting comparison'
     )
-    expect(rows).toHaveLength(2)
-    const [activeRow, quietRow] = rows
-    expect(activeRow.querySelector('[aria-label="2 unread updates"]')).not.toBeNull()
-    expect(activeRow.textContent).toContain('Comparison table attached.')
-    expect(activeRow.textContent).toContain('1 working')
-    expect(quietRow.querySelector('[aria-label]')).toBeNull()
-    expect(quietRow.textContent).not.toContain('working')
+    await key('Escape', document)
+    expect(document.activeElement === field).toBe(true)
+    expect(rows()[0]!.getAttribute('aria-current')).toBe('true')
+    expect(rows()[0]!.textContent).toContain('Current chat')
+    await key('ArrowDown')
+    expect(selected()).toBe(rows()[1]!)
+    await dom.act(async () => rows()[1]!.click())
+    expect(document.querySelector('[data-open-conversation]')?.getAttribute('data-open-conversation')).toBe(quiet)
+    await key('Escape', document)
+    expect(selected()).toBe(rows()[1]!)
+    await key('Escape')
+    expect(selected()?.textContent).toContain('Assistant conversations')
+    expect(field.value).toBe('')
+    await dom.act(async () => rows()[0]!.click())
+    await dom.act(async () =>
+      cache.setQueryData(assistantQueries.list('No such chat', 0).queryKey, { conversations: [], hasMore: false })
+    )
+    await type('No such chat')
+    await dom.act(async () => {
+      await Bun.sleep(275)
+    })
+    expect(rows()).toHaveLength(0)
+    expect(document.body.textContent).toContain('No matching Assistant conversations')
+    await enter()
+    expect(document.querySelector('[data-open-conversation]')).toBeNull()
+    await key('Escape')
+    expect(field.value).toBe('')
+    // Root search includes saved Assistant chats with a different label from the squad consultant.
+    await dom.act(async () => {
+      cache.setQueryData(assistantQueries.list('Quiet', 0).queryKey, {
+        conversations: [{ id: quiet, title: 'Quiet chat', updatedAt: '2026-09-14' }],
+        hasMore: false,
+      })
+      cache.setQueryData(queries.squads.list().queryKey, [{ id: 's1', name: 'Ficus' }])
+      cache.setQueryData(queries.agents.list({ agentTypeId: 'consultant' }).queryKey, [
+        {
+          id: 'c1',
+          agentTypeId: 'consultant',
+          squadId: 's1',
+          status: 'idle',
+          metadata: { purpose: 'Quiet rollout' },
+          createdAt: '2026-09-14',
+        },
+      ])
+    })
+    await type('Quiet')
+    await dom.act(async () => {
+      await Bun.sleep(275)
+    })
+    expect(rows().map((row) => row.textContent)).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('Quiet chatAssistant chat'),
+        expect.stringContaining('Quiet rolloutConsultant · Ficus'),
+      ])
+    )
+    await dom.act(async () =>
+      rows()
+        .find((row) => row.textContent?.includes('Quiet chat'))!
+        .click()
+    )
+    expect(document.querySelector('[data-open-conversation]')?.getAttribute('data-open-conversation')).toBe(quiet)
+    await key('Escape', document)
+    expect(field.value).toBe('Quiet')
+    expect(selected()?.textContent).toContain('Quiet chat')
+    await type('')
+    await dom.act(async () => {
+      cache.setQueryData(assistantQueries.list('', 0).queryKey, { conversations: [], hasMore: false })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(rows()[0]?.textContent).toContain('Assistant conversations')
+    expect(rows()[0]?.textContent).not.toContain('Hosting comparison')
+    await enter()
+    expect(rows()).toHaveLength(0)
+    expect(document.body.textContent).toContain('No saved Assistant conversations yet')
+    await key('Escape')
+    await dom.act(async () =>
+      rows()
+        .find((row) => row.querySelector('span.text-sm')?.textContent === 'Ficus')!
+        .click()
+    )
+    expect(input().getAttribute('aria-label')).toContain('Search Ficus or start a conversation')
+    expect(microphone().disabled).toBe(true)
   } finally {
     await dom.cleanup()
     cache.clear()

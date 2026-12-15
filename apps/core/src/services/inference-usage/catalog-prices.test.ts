@@ -5,19 +5,11 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent'
 import { priceUsage, type ModelLookup, type PricedModel } from './pricing'
 
 /**
- * Pi 1.8.0's bundled catalog carries the post-promotion list prices without Ficus overrides.
- * Both Pi's own `usage.cost.total` and Core's model lookup for calls without a provider cost
- * must use those prices.
- *
- * Gemini 4 Carbon: the introductory 2 in / 10 out / 0.10 cached price ended on 2026-11-30.
- * Google lists 4 / 20 / 0.20 from 2026-12-01 on the Gemini API
- * and on Vertex AI (global), and batch at half that. GitHub Copilot, OpenCode Console, OpenRouter
- * and Vercel AI Gateway each publish that same 4 / 20 / 0.20 price for Carbon from 2026-12-01.
- *
- * Gemini 4 Argon: the same introductory 2 / 10 / 0.10 price also ended on 2026-11-30, and Google
- * lists 4 / 20 / 0.20 from 2026-12-01 on both pages, batch at half. OpenCode Console, OpenCode Go,
- * OpenRouter, Radius and Vercel AI Gateway publish that price for Argon too, and GitHub Copilot
- * publishes 4 / 20 / 0.20 for Argon with no promotion note (checked 2026-12-05).
+ * Both Pi's `usage.cost.total` and Core's lookup for calls without a provider cost use
+ * the bundled post-promotion prices. The Gemini API and Vertex AI (global) list
+ * 4 in / 20 out / 0.20 cached for Gemini 4 Carbon and Argon from 2026-12-01.
+ * OpenRouter batch is half those rates. GitHub Copilot and Radius now list Carbon,
+ * not Argon, in the Pi 1.9.1 catalog.
  */
 
 const lookupCatalog: ModelLookup = (provider, model) =>
@@ -45,6 +37,7 @@ const carbonIds = [
   ['openrouter', 'google/gemini-4-carbon:batch', carbonBatch],
   ['github-copilot', 'gemini-4-carbon', carbon],
   ['opencode', 'gemini-4-carbon', carbon],
+  ['radius', 'gemini-4-carbon', carbon],
   ['vercel-ai-gateway', 'google/gemini-4-carbon', carbon],
 ] as const
 
@@ -54,11 +47,9 @@ const argonIds = [
   ['google', 'gemini-4-argon', argon],
   ['google-vertex', 'gemini-4-argon', argon],
   ['openrouter', 'google/gemini-4-argon', argon],
-  ['github-copilot', 'gemini-4-argon', argon],
   ['openrouter', 'google/gemini-4-argon:batch', argonBatch],
   ['opencode', 'gemini-4-argon', argon],
   ['opencode-go', 'gemini-4-argon', argon],
-  ['radius', 'gemini-4-argon', argon],
   ['vercel-ai-gateway', 'google/gemini-4-argon', argon],
 ] as const
 
@@ -137,13 +128,24 @@ describe('Gemini 4 Argon list price', () => {
     expect(lookupCatalog(provider, model)?.cost).toMatchObject(price)
   })
 
-  test('GitHub Copilot uses its published post-promotion price', () => {
-    expect(lookupCatalog('github-copilot', 'gemini-4-argon')?.cost).toMatchObject({
-      input: 4,
-      output: 20,
-      cacheRead: 0.2,
-      cacheWrite: 0,
-    })
+  test('does not substitute a price for Argon where the provider no longer lists it', async () => {
+    const runtime = await createRuntime()
+    for (const provider of ['github-copilot', 'radius']) {
+      expect(lookupCatalog(provider, 'gemini-4-argon')).toBeUndefined()
+      expect(runtime.getModel(provider, 'gemini-4-argon')).toBeUndefined()
+      expect(
+        priceUsage(
+          {
+            feature: 'agent-turn',
+            provider,
+            model: 'gemini-4-argon',
+            billing: 'api',
+            tokens: { input: 1_000_000, output: 1_000_000, cacheRead: 1_000_000 },
+          },
+          { lookupModel: lookupCatalog }
+        )
+      ).toEqual({ listCostNanodollars: null, costNanodollars: 0, costEstimated: true })
+    }
   })
 
   test('the model runtime Core prices with sees the post-promotion price', async () => {
@@ -187,6 +189,10 @@ describe('Gemini 4 Argon list price', () => {
 
 test('cache writes follow the bundled provider rates, separate from the post-promotion list-price changes', async () => {
   const runtime = await createRuntime()
+  for (const provider of ['github-copilot', 'radius']) {
+    expect(lookupCatalog(provider, 'gemini-4-carbon')?.cost.cacheWrite).toBe(0)
+    expect(runtime.getModel(provider, 'gemini-4-carbon')?.cost.cacheWrite).toBe(0)
+  }
   for (const id of ['gemini-4-carbon', 'gemini-4-argon']) {
     expect(lookupCatalog('google', id)?.cost.cacheWrite).toBe(0)
     for (const suffix of ['', ':batch']) {

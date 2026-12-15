@@ -420,7 +420,17 @@ export class WebSocketManager {
         const authorized = privateRecipient
           ? await this.canAccessInboxRecipient(privateRecipient, client)
           : await this.canReceive(client, topic, scope, currentTopicScope)
-        if (!authorized || !this.isActiveSubscriber(client, topic)) return
+        if (!authorized) return
+        // Even timing-only CI invalidation follows the list fact's read permissions.
+        if (
+          topic === 'workStreamPendingCi' &&
+          (!scope ||
+            scope === 'global' ||
+            !(await hasPermission(client.identity, 'workstreams:read', scope)) ||
+            !(await hasPermission(client.identity, 'integrations:read:github', scope)))
+        )
+          return
+        if (!this.isActiveSubscriber(client, topic)) return
 
         client.ws.send(json)
       })

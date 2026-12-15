@@ -6,10 +6,12 @@ import { chatRouter } from './chat'
 import { identityMiddleware } from '../middleware/identity'
 import { Agent } from '../entities/Agent'
 import { AgentType } from '../entities/AgentType'
+import { ensureAssistantConversationAgent } from '../services/assistant-conversation-agent'
 import { Squad } from '../entities/Squad'
 import {
   db,
   agents,
+  assistantConversations,
   agentTypes,
   chatSendReceipts,
   executionAdmissionReservations,
@@ -393,6 +395,41 @@ describe('POST /api/chat clientId idempotency', () => {
         )
         .digest('hex')
     )
+  })
+
+  it('records Assistant title and history activity only on a newly accepted streaming send', async () => {
+    const [conversation] = await db
+      .insert(assistantConversations)
+      .values({ ownerUserId: idemAdmin.id, titleSource: 'untitled' })
+      .returning()
+    const { agentId } = await ensureAssistantConversationAgent({ type: 'user', userId: idemAdmin.id }, conversation!.id)
+    const clientId = crypto.randomUUID()
+    const title = 'Compare hosting prices'
+    const send = async () => {
+      const response = await app.request('/api/chat', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...authHeaders(idemAdmin.token) },
+        body: JSON.stringify({ agentId, message: title, clientId }),
+      })
+      expect(response.status).toBe(200)
+      await response.text()
+    }
+    const saved = async () =>
+      (await db.select().from(assistantConversations).where(eq(assistantConversations.id, conversation!.id)))[0]!
+    try {
+      await send()
+      expect((await saved()).title).toBe(title)
+      const olderTime = new Date('2026-01-01T00:00:00.000Z')
+      await db
+        .update(assistantConversations)
+        .set({ updatedAt: olderTime })
+        .where(eq(assistantConversations.id, conversation!.id))
+      await send()
+      expect((await saved()).updatedAt).toEqual(olderTime)
+    } finally {
+      await db.delete(assistantConversations).where(eq(assistantConversations.id, conversation!.id))
+      await db.delete(agents).where(eq(agents.id, agentId))
+    }
   })
 })
 

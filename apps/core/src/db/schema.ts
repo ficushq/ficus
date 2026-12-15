@@ -1201,6 +1201,12 @@ export const localDeployments = pgTable(
     logPath: text('log_path'),
     envSecretRefs: text('env_secret_refs').array(),
     processId: varchar('process_id', { length: 255 }),
+    /** Null = legacy ownership unknown; 'idle' = no outstanding generation; otherwise a launch UUID. */
+    managedRunId: text('managed_run_id'),
+    /** Hash of the runtime incarnation the current run was dispatched into; null when unknown. */
+    managedRunRuntime: text('managed_run_runtime'),
+    /** Consumed exactly once when a reserved restart is acknowledged or reconciled as ready. */
+    managedRestartPending: boolean('managed_restart_pending').notNull().default(false),
     restartPolicy: localDeploymentRestartPolicyEnum('restart_policy').notNull().default('always'),
     restartCount: integer('restart_count').notNull().default(0),
     /**
@@ -4032,7 +4038,7 @@ export const machineBoxes = pgTable(
       .references(() => machines.id, { onDelete: 'cascade' }),
     unixUser: text('unix_user').notNull(),
     port: integer('port').notNull(),
-    status: text('status').notNull().default('ensuring'), // 'ensuring' | 'ready' | 'stopped' | 'stop_unverified' | 'orphaned'
+    status: text('status').notNull().default('ensuring'), // 'ensuring' | 'ready' | 'stopped' | 'stop_unverified' | 'orphaned' | 'removing'
     // Per-box executor auth token (EXECUTOR_AUTH_TOKEN). Generated once at the
     // box's first (re-)provision and pushed into its 0600 server.env; the
     // server 401s requests without it, closing cross-box takeover between
@@ -5482,6 +5488,8 @@ export const assistantConversations = pgTable(
       .notNull()
       .default('assistant'),
     title: text('title').notNull().default('New conversation'),
+    // NULL preserves legacy titles without guessing how they were chosen.
+    titleSource: text('title_source').$type<'untitled' | 'first-message' | 'assistant' | 'user'>(),
     editor: jsonb('editor').$type<import('@ficus/shared').AssistantEditorState>(),
     /**
      * The review this conversation is about: a flow's human approval wait and its work stream. Both

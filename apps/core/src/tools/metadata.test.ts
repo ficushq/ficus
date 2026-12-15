@@ -142,6 +142,7 @@ describe('tool classification', () => {
       'memory_write',
       'short_term_memory_write',
       'set_agent_purpose',
+      'set_conversation_title',
       'stop_subagent',
       'tool_search',
     ])

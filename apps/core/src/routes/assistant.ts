@@ -1,3 +1,4 @@
+import { firstMessageTitle, publishAssistantTitleChange } from '../services/assistant-conversation-title'
 import { listedAssistantConversation } from '../services/assistant-conversation-query'
 import { ensureAssistantConversationAgent } from '../services/assistant-conversation-agent'
 import {
@@ -175,12 +176,19 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
   )
   .post('/', zValidator('json', createSchema), async (c) => {
     const { review, ...input } = c.req.valid('json')
+    const titleSource = input.title === undefined ? 'untitled' : 'user'
     const ownerUserId = c.get('assistantOwner')
     if (review) {
       if (input.kind !== 'assistant')
         return c.json({ error: 'Only an Assistant conversation can be about a review' }, 400)
       if (!(await isReadableReview(ownerUserId, review))) return c.json({ error: 'Review not found' }, 404)
-      const values = { ...input, ownerUserId, reviewWorkStreamId: review.workStreamId, reviewWaitId: review.waitId }
+      const values = {
+        ...input,
+        ownerUserId,
+        titleSource,
+        reviewWorkStreamId: review.workStreamId,
+        reviewWaitId: review.waitId,
+      } satisfies typeof assistantConversations.$inferInsert
       const mine = () =>
         db
           .select()
@@ -207,7 +215,7 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
     }
     await db
       .insert(assistantConversations)
-      .values({ ...input, ownerUserId })
+      .values({ ...input, ownerUserId, titleSource })
       .onConflictDoNothing()
     const row = await owned(input.id, ownerUserId)
     if (!row) return c.json({ error: 'Conversation not found' }, 404)
@@ -270,12 +278,13 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
     const conversation = await owned(c.req.param('id'), c.get('assistantOwner'))
     if (!conversation) return c.json({ error: 'Conversation not found' }, 404)
     const input = c.req.valid('json')
-    await db.transaction(async (tx) => {
+    const titleChanged = await db.transaction(async (tx) => {
       const [locked] = await tx
         .select()
         .from(assistantConversations)
         .where(eq(assistantConversations.id, conversation.id))
         .for('update')
+      if (!locked) return false
       const [last] = await tx
         .select({ position: assistantEntries.position })
         .from(assistantEntries)
@@ -310,17 +319,16 @@ export const assistantRouter = new Hono<{ Variables: { assistantOwner: string } 
         }
         changed = true
       }
-      if (changed) {
-        const firstUser = input.entries.find((entry) => entry.role === 'user' && entry.final && entry.text.trim())
-        await tx
-          .update(assistantConversations)
-          .set({
-            updatedAt: new Date(),
-            ...(locked.title === 'New conversation' && firstUser ? { title: firstUser.text.trim().slice(0, 120) } : {}),
-          })
-          .where(eq(assistantConversations.id, conversation.id))
-      }
+      if (!changed) return false
+      const firstUser = input.entries.find((entry) => entry.role === 'user' && entry.final && entry.text.trim())
+      const fallback = firstUser && firstMessageTitle(locked, firstUser.text)
+      await tx
+        .update(assistantConversations)
+        .set({ updatedAt: new Date(), ...fallback })
+        .where(eq(assistantConversations.id, locked.id))
+      return !!fallback && fallback.title !== locked.title
     })
+    if (titleChanged) publishAssistantTitleChange(conversation.id)
     return c.json({ success: true })
   })
   // The person has read a review's conversation up to now.

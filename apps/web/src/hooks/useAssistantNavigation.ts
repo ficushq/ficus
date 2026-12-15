@@ -2,12 +2,10 @@ import { useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useStableRef } from './useStableRef'
 import { useKeepAssistantAcrossPages } from './useKeepAssistantAcrossPages'
-import type { CommandDestination } from '../lib/commandCenterSearch'
+import { ASSISTANT_HISTORY, type CommandDestination } from '../lib/commandCenterSearch'
 
 export type AssistantDestination =
-  | CommandDestination
-  | { kind: 'assistant'; id: string; label: string; draft?: boolean }
-  | { kind: 'recent'; id: 'recent'; label: string }
+  CommandDestination | { kind: 'assistant'; id: string; label: string; draft?: boolean }
 
 const labels = {
   squad: 'Squad',
@@ -15,7 +13,6 @@ const labels = {
   action: 'Needs you',
   chat: 'Conversation',
   assistant: 'Assistant',
-  recent: 'Recent chats',
 }
 const navigationKeys = [
   'commandStack',
@@ -73,7 +70,7 @@ export function readAssistantNavigation(params: URLSearchParams): AssistantDesti
           ...(access === 'read-only' ? { readOnly: true } : {}),
         })
       else if (kind === 'assistant') entries.push({ kind, id, draft: extra === 'draft', label: labels.assistant })
-      else if (kind === 'recent') entries.push({ kind, id: 'recent', label: labels.recent })
+      else if (kind === 'recent') entries.push(ASSISTANT_HISTORY)
       else break
     }
     return entries

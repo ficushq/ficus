@@ -1480,7 +1480,8 @@ export const agentsRouter = new Hono()
         const manager = getSandboxManager()
         const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-stop')
         await manager.removeSandbox(sandboxId)
-        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-stop', stops)
+        // Removed: anything its apps left running ended with it.
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-stop', stops, { runtimeRemoved: true })
         await failActiveSessionForStoppedSandbox(agent, sandboxId)
         return c.json({ ok: true })
       } catch (err) {
@@ -1548,7 +1549,8 @@ export const agentsRouter = new Hono()
       try {
         const manager = getSandboxManager()
         const stops = await stopLocalDeploymentSessions(sandboxId, 'sandbox-restart')
-        if (isK8sRuntime()) {
+        const k8s = isK8sRuntime()
+        if (k8s) {
           ;(manager as K8sSandboxManager).requestRecreateOnNextEnsure(sandboxId)
         } else {
           await manager.removeSandbox(sandboxId)
@@ -1556,7 +1558,9 @@ export const agentsRouter = new Hono()
         // Before the ensure, never after it: on Kubernetes the old pod lives
         // until the ensure recreates it, and marking after the ensure would
         // stamp an app the fresh box had just relaunched as crashed.
-        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops)
+        // On Kubernetes the pod is only replaced by the ensure below; a run
+        // left unverified is then proven gone by its changed runtime identity.
+        await markLocalDeploymentsStoppedForSandbox(sandboxId, 'sandbox-restart', stops, { runtimeRemoved: !k8s })
         // Bring a fresh box up now via the single source of truth for "warm this
         // agent's box" — the SAME squad-vs-solo mounts + skills the runners use.
         // A bare ensureWorkspaceSandbox({ sandboxId }) omits squadId, so a squad

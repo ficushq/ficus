@@ -21,6 +21,8 @@ export const COLLECTION_TOPICS = [
   // What is recorded for a stream's agents (held messages). Its own topic so that clients that predate
   // it never subscribe and never refetch per agent message. Collection only, scoped by squadId.
   'workStreamArrivals',
+  // List-only CI context; older clients never subscribe.
+  'workStreamPendingCi',
   // A squad's People cards changed (squad.peopleUpdated); its own topic so other squad views never refetch.
   'squadPeople',
   // The farm's multiplayer (people only): who's where, and chat.
@@ -130,6 +132,7 @@ export type TopicEventMap = {
   onboarding: Extract<keyof EventMap, 'onboarding.updated'>
   squadActivity: Extract<keyof EventMap, 'squadActivity.projected' | 'squadActivity.accessRevoked'>
   workStreamArrivals: Extract<keyof EventMap, 'workStreamArrivals.changed'>
+  workStreamPendingCi: Extract<keyof EventMap, 'workStream.pendingCiChanged'>
   squadPeople: Extract<keyof EventMap, 'squad.peopleUpdated'>
   presence: Extract<keyof EventMap, 'presence.snapshot' | 'presence.updated' | 'presence.left' | 'presence.waved'>
   farmChat: Extract<

@@ -27,6 +27,7 @@ import {
   LAUNCHER_SCRIPT,
   LocalDeploymentLaunchFailedError,
   LocalDeploymentProcessSupervisor,
+  ownedLocalDeploymentSessionName,
 } from './local-deployment-process-supervisor'
 
 class FakeSandboxManager implements ISandboxManager {
@@ -779,6 +780,7 @@ while [ $# -gt 0 ]; do
     *) if [ "$cmd" = display-message ]; then format=$1; else command=$1; fi; shift ;;
   esac
 done
+target="\${target#=}"
 pidfile() { printf '%s/%s@%s.pid' "$state" "$1" "$socket"; }
 alive() { [ -f "$(pidfile "$1")" ] && kill -0 "$(cat "$(pidfile "$1")")" 2>/dev/null; }
 case "$cmd" in
@@ -788,7 +790,11 @@ case "$cmd" in
     env -i HOME="$HOME" PATH=/usr/bin:/bin FICUS_WORKLOAD_SELF_CGROUP="$FICUS_WORKLOAD_SCOPE_CGROUP" FICUS_WORKLOAD_CGROUP_FS="$FICUS_WORKLOAD_CGROUP_FS" "\${session_env[@]}" \\
       bash -c "$command" </dev/null >/dev/null 2>&1 &
     echo $! > "$(pidfile "$name")"
+    printf '%s\\n' "\${session_env[@]}" > "$state/$name@$socket.env"
     exit 0 ;;
+  show-environment)
+    alive "$target" && grep '^FICUS_MANAGED_RUN=' "$state/$target@$socket.env" && exit 0
+    echo 'unknown variable' >&2; exit 1 ;;
   has-session) alive "$target" && exit 0; echo "can't find session: $target" >&2; exit 1 ;;
   kill-session)
     alive "$target" || { echo "can't find session: $target" >&2; exit 1; }
@@ -852,9 +858,9 @@ exit 1
     // Never leave a fake session's app running: SIGTERM each live launcher,
     // which stops its app's process group within the 1-second grace, and
     // SIGKILL a launcher that is somehow still there after that.
-    const launchers = readdirSync(join(root, 'tmux-state')).map((file) =>
-      Number(readFileSync(join(root, 'tmux-state', file), 'utf8'))
-    )
+    const launchers = readdirSync(join(root, 'tmux-state'))
+      .filter((file) => file.endsWith('.pid'))
+      .map((file) => Number(readFileSync(join(root, 'tmux-state', file), 'utf8')))
     const alive = (pid: number) => {
       try {
         process.kill(pid, 0)
@@ -893,6 +899,198 @@ exit 1
   const start = (supervisor: LocalDeploymentProcessSupervisor, command: string) =>
     supervisor.startManagedLocalDeployment({ localDeploymentId: ID, sandboxId: SANDBOX, command, port: 5173 })
   const SERVE = `trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done`
+
+  const runId = '3b7cf171-d925-4101-bbd3-20008ff89922'
+  const owned = { localDeploymentId: ID, runId }
+  const startOwned = (supervisor: LocalDeploymentProcessSupervisor) =>
+    supervisor.startManagedLocalDeployment({ ...owned, sandboxId: SANDBOX, command: SERVE, port: 5173 })
+
+  it('uses the same owned generation to stop a launch whose acknowledgement was lost', async () => {
+    class DroppedAckManager extends BoxManager {
+      dropped = false
+      droppedStop = false
+      override async exec(sandboxId: string, args: string[]) {
+        const output = await super.exec(sandboxId, args)
+        if (!this.dropped) {
+          this.dropped = true
+          throw new Error('fixture dropped the launch result after session creation')
+        }
+        if (!this.droppedStop && args[2].includes('FICUS_MANAGED_CLEANUP_CONFIRMED')) {
+          this.droppedStop = true
+          throw new Error('fixture dropped the stop result after cleanup')
+        }
+        return output
+      }
+    }
+    const supervisor = new LocalDeploymentProcessSupervisor(new DroppedAckManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    await expect(startOwned(supervisor)).rejects.toThrow()
+    await waitForLog('ready')
+    await expect(supervisor.hasSession(SANDBOX, 'stale-handle', undefined, owned)).resolves.toBe(true)
+    await expect(supervisor.stopLocalDeployment(SANDBOX, 'unrelated-handle', owned)).rejects.toThrow(
+      'cleanup unverified'
+    )
+    expect(logText()).toContain('got-term')
+    await expect(supervisor.hasSession(SANDBOX, 'stale-handle', undefined, owned)).resolves.toBe(false)
+    await expect(supervisor.stopLocalDeployment(SANDBOX, '', owned)).resolves.toMatchObject({ reason: 'manual_stop' })
+    await expect(startOwned(supervisor)).rejects.toThrow()
+    expect(logText().split('ready')).toHaveLength(2)
+  }, 10_000)
+
+  const IDENTITY_A = 'a'.repeat(64)
+  const IDENTITY_B = 'b'.repeat(64)
+  const identityBox = () => {
+    writeFileSync(join(root, 'identity'), `${IDENTITY_A}\n`)
+    return new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+      runtimeIdentityCommandForTesting: `cat '${join(root, 'identity')}'`,
+    })
+  }
+  const bound = { ...owned, runtimeIdentity: IDENTITY_A }
+
+  it('reads a stable runtime identity from the box', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager())
+    const identity = await supervisor.readRuntimeIdentity(SANDBOX)
+    expect(identity).toMatch(/^[0-9a-f]{64}$/)
+    expect(await supervisor.readRuntimeIdentity(SANDBOX)).toBe(identity)
+  })
+
+  it('treats a rebooted or replaced runtime as proof the run is gone, even with its receipt lost', async () => {
+    const supervisor = identityBox()
+    await supervisor.startManagedLocalDeployment({ ...bound, sandboxId: SANDBOX, command: SERVE, port: 5173 })
+    await waitForLog('ready')
+    const receipt = join(root, ownedLocalDeploymentSessionName(owned))
+    renameSync(receipt, `${receipt}.lost`)
+    try {
+      // Same runtime, receipt gone: not proof of anything.
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, bound)).rejects.toThrow('unverified')
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', bound)).rejects.toThrow('cleanup unverified')
+      // The runtime it was dispatched into no longer exists (host reboot, box re-placed or recreated).
+      writeFileSync(join(root, 'identity'), `${IDENTITY_B}\n`)
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, bound)).resolves.toBe(false)
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', bound)).resolves.toMatchObject({
+        reason: 'session_lost',
+        exitCode: null,
+      })
+      // A run not bound to an identity cannot be proven gone this way.
+      await expect(supervisor.stopLocalDeployment(SANDBOX, '', owned)).rejects.toThrow('cleanup unverified')
+    } finally {
+      // The fixture's process did not really reboot away: stop it properly.
+      writeFileSync(join(root, 'identity'), `${IDENTITY_A}\n`)
+      renameSync(`${receipt}.lost`, receipt)
+      await supervisor.stopLocalDeployment(SANDBOX, '', bound)
+    }
+    expect(logText()).toContain('got-term')
+  }, 10_000)
+
+  it('refuses to launch a run bound to another runtime incarnation', async () => {
+    const supervisor = identityBox()
+    await expect(
+      supervisor.startManagedLocalDeployment({
+        ...owned,
+        runtimeIdentity: IDENTITY_B,
+        sandboxId: SANDBOX,
+        command: SERVE,
+        port: 5173,
+      })
+    ).rejects.toBeInstanceOf(LocalDeploymentLaunchFailedError)
+    expect(existsSync(join(root, ownedLocalDeploymentSessionName(owned)))).toBe(false)
+    expect(logText()).not.toContain('ready')
+  })
+
+  it('cannot confirm cleanup on a runtime without the exact generation receipt', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    await expect(supervisor.stopLocalDeployment(SANDBOX, '', owned)).rejects.toThrow('cleanup unverified')
+  })
+
+  it('refuses generic executor status codes as evidence of owned presence or absence', async () => {
+    const manager = new FakeSandboxManager()
+    const supervisor = new LocalDeploymentProcessSupervisor(manager)
+    for (const code of [0, 1]) {
+      manager.execStatus = async () => code
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, owned)).rejects.toThrow('unverified')
+    }
+  })
+
+  it('does not stop a same-named session without the generation tag', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    const { processId } = await startOwned(supervisor)
+    const envFile = join(root, 'tmux-state', `${processId}@ficus.env`)
+    const env = readFileSync(envFile)
+    try {
+      writeFileSync(envFile, 'FICUS_MANAGED_RUN=unrelated\n')
+      await expect(supervisor.hasSession(SANDBOX, processId, undefined, owned)).rejects.toThrow('unverified')
+      await expect(supervisor.stopLocalDeployment(SANDBOX, processId, owned)).rejects.toThrow('cleanup unverified')
+      expect(logText()).not.toContain('got-term')
+      expect(existsSync(join(root, processId, 'stopRequest'))).toBe(false)
+    } finally {
+      writeFileSync(envFile, env)
+      await supervisor.stopLocalDeployment(SANDBOX, processId, owned)
+    }
+  })
+
+  it('seals the generation when stop wins before launch admission', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    const session = ownedLocalDeploymentSessionName(owned)
+    // Simulate the executor having made its runtime receipt but not yet claimed dispatch.
+    mkdirSync(join(root, session))
+    await expect(supervisor.stopLocalDeployment(SANDBOX, '', owned)).resolves.toBeNull()
+    await expect(startOwned(supervisor)).rejects.toThrow()
+    await expect(supervisor.hasSession(SANDBOX, '', undefined, owned)).resolves.toBe(false)
+    expect(logText()).not.toContain('ready')
+  })
+
+  it('a repeated stop for an old generation leaves its replacement running', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    const first = await startOwned(supervisor)
+    await supervisor.stopLocalDeployment(SANDBOX, first.processId, owned)
+    const replacement = { ...owned, runId: crypto.randomUUID() }
+    const second = await supervisor.startManagedLocalDeployment({
+      ...replacement,
+      sandboxId: SANDBOX,
+      command: SERVE,
+      port: 5173,
+    })
+    try {
+      await supervisor.stopLocalDeployment(SANDBOX, second.processId, owned)
+      await expect(supervisor.hasSession(SANDBOX, '', undefined, replacement)).resolves.toBe(true)
+    } finally {
+      await supervisor.stopLocalDeployment(SANDBOX, '', replacement)
+    }
+  }, 10_000)
+
+  it('confirms exit after forced cleanup of the owned job', async () => {
+    const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), {
+      stopGraceSeconds: 1,
+      runtimeStateRootForTesting: root,
+    })
+    await supervisor.startManagedLocalDeployment({
+      ...owned,
+      sandboxId: SANDBOX,
+      command: "trap '' TERM; echo ready; exec sleep 100",
+      port: 5173,
+    })
+    await waitForLog('ready')
+    const stop = await supervisor.stopLocalDeployment(SANDBOX, '', owned)
+    expect(stop).toMatchObject({ reason: 'manual_stop', exitCode: 137 })
+    expect(stop?.detail).toContain('force-killed')
+    await expect(supervisor.hasSession(SANDBOX, '', undefined, owned)).resolves.toBe(false)
+  }, 10_000)
 
   it("creates the memory group from inside tmux's systemd scope and reports it at launch", async () => {
     const supervisor = new LocalDeploymentProcessSupervisor(new BoxManager(), { stopGraceSeconds: 1 })

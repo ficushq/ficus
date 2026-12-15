@@ -1365,6 +1365,65 @@ describe('WorkStreamList delivery label on the pull request', () => {
     }
   })
 
+  const ownPr = {
+    codeHost: { integration: 'github', repository: 'example/product', changeRequest: { number: 31 } },
+  }
+  const pendingCi = {
+    pullRequestKey: 'github:example/product:pull_request:31',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }
+
+  test.each([
+    ['Idle', 'idle', []],
+    ['In Progress', 'in_progress', []],
+    ['Waiting on Owner', 'in_progress', [workStreamWait({ type: 'manual', actor: 'owner' })]],
+  ] as const)('shows pending CI on its own PR without replacing %s', (label, derivedState, openWaits) => {
+    const html = renderWorkStreamList(
+      [workStream({ derivedState, openWaits: [...openWaits], metadata: { ...ownPr, ...tracked(32) }, pendingCi })],
+      feedProps
+    )
+    expect(feedStatus(html)).toContain(label)
+    expect(feedStatus(html)).not.toContain('Awaiting CI')
+    expect(prLink(html, 31)).toContain('aria-label="Open PR #31, Awaiting CI"')
+    expect(prLink(html, 31)).toContain('text-status-external-wait-fg')
+    expect(prLink(html, 32)).not.toContain('Awaiting CI')
+  })
+
+  test('omits pending CI for older payloads, expired facts and an identically numbered PR in another repo', () => {
+    for (const fact of [
+      undefined,
+      { ...pendingCi, expiresAt: new Date(Date.now() - 1_000).toISOString() },
+      { ...pendingCi, pullRequestKey: 'github:another/product:pull_request:31' },
+    ]) {
+      const html = renderWorkStreamList(
+        [workStream({ derivedState: 'idle', metadata: ownPr, pendingCi: fact })],
+        feedProps
+      )
+      expect(feedStatus(html)).toContain('Idle')
+      expect(prLink(html, 31)).not.toContain('Awaiting CI')
+    }
+  })
+
+  test.each(['idle', 'in_progress'] as const)(
+    'delivery keeps its existing single CI label while %s',
+    (derivedState) => {
+      const html = renderWorkStreamList(
+        [
+          workStream({
+            derivedState,
+            metadata: ownPr,
+            pendingCi,
+            delivery: { kind: 'external', explanation: { codeHostReason: 'ci-pending' } },
+          }),
+        ],
+        feedProps
+      )
+      expect(feedStatus(html).includes('Awaiting CI')).toBe(derivedState === 'idle')
+      expect(prLink(html, 31).includes('delivery: Awaiting CI')).toBe(derivedState === 'in_progress')
+      expect(prLink(html, 31)).not.toContain('aria-label="Open PR #31, Awaiting CI"')
+    }
+  )
+
   test('without designated pull requests the first delivery pull request carries the label', () => {
     const html = renderWorkStreamList([
       workStream({
