@@ -98,6 +98,7 @@ import {
   classifyBoxConfigurationMarkerDrift,
   ensureBox as ensureBoxReal,
   removeBox as removeBoxReal,
+  BOX_REMOVE_ARCHIVE_TIMEOUT_MS,
   restartBox as restartBoxReal,
   BoxRestartError,
   BunRuntimeMismatchError,
@@ -643,29 +644,6 @@ function lifecycleGenerationFromVmSpecHash(specHash: string | null | undefined):
     return null
   }
 }
-
-/**
- * SSH budget for a box removal, which is dominated by `box-provision --remove`'s
- * `tar czf` over the WHOLE home before `userdel`.
- *
- * The runner's 30s default is not a budget for that work, and removeBoxUserOnMachine
- * says so: "on the runner's 30s default a stale multi-GB squad ~/workspace cannot
- * be removed at all. Callers that know the home may be big pass their own budget."
- * This caller never passed one — and a personal box is exactly the case that
- * outgrows 30s quietly.
- *
- * What that cost: gzipping a 549MB home ran past 30s, the caller recorded a
- * timeout as a failure, the cleanup sweep retried every 60s, and each retry
- * re-tarred the same still-live box. Three boxes wrote 240 tarballs and 42GB onto
- * the machine host and filled its disk — after which tar failed with ENOSPC too,
- * so the host could not recover on its own.
- *
- * Five minutes matches BOX_PROVISION_RUN_TIMEOUT_MS: removal is the same shape of
- * work as provisioning and deserves the same patience. This is a background sweep,
- * so waiting is nearly free; the failure it replaces was an unbounded retry loop
- * that could never succeed.
- */
-const BOX_REMOVE_ARCHIVE_TIMEOUT_MS = 5 * 60_000
 
 /** Preserve machine-specific startup budgets without weakening stop proof. */
 function stopVerificationError(sandboxId: string, machineStatus?: string): Error {
