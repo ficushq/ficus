@@ -51,8 +51,13 @@
   If anything remains, or logind does not answer, it exits 76 without
   deleting the account, and Core raises `BoxSessionsRemainError`. A failure at
   the first check archives nothing; a failure at the second leaves the archive
-  already written, and `prune_box_archives` bounds those on retry. Callers
-  retry as for any failed teardown (a squad box stays `removing`, see below).
+  already written, and `prune_box_archives` bounds those on retry. A squad box
+  stays `removing` as for any failed teardown (see below). Any other box
+  (agent, system-manager, consultant, devbox pre-warm) is marked `removing`
+  only on this error: its units are gone and its `~/.private` already pulled,
+  so only the account and row are left. Ensure resumes it like a stranded squad
+  removal, and so does the orphan reconcile below, because most of these boxes
+  are never ensured again. A retry skips the archive pull.
   Deleting a user whose sessions were still closing wedged systemd-logind and
   every new SSH login on a host on 2026-12-15. Removal itself opens no session:
   it does not use `systemctl --machine=<user>@.host --user`, which opens a
@@ -153,6 +158,14 @@ concurrent invocation rather than running two passes at once):
    that so the row is never mistaken for live and is retried next pass), then
    torn down best-effort (private archived for agent/system-manager boxes,
    not squad boxes, mirroring normal removal).
+   It also finishes pending removals: a `removing` row of any kind on a
+   `ready` host is resumed once its 5-minute cooldown has passed
+   (`retryPendingBoxRemoval`), under the box's VM setup lease (a busy lease is
+   skipped) and through the same path as ensure. Each failure logs a warning
+   naming the box and machine, and the row stays `removing`, as the machine
+   detail API shows, until `--remove` succeeds. A box removal that fails for
+   any other reason than remaining sessions is not marked and keeps its
+   caller's retry.
 4. **Spec drift + warm.** `reconcileSquadSandboxSpecs` (recreates an
    always-on squad box whose immutable spec drifted) plus the two
    runtime-agnostic warmup passes (`warmupActiveSquadSandboxes`,
