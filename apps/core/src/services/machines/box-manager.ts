@@ -34,6 +34,7 @@ import {
 import type { Machine, MachineBox } from './queries'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { BOX_LOCK_TIMEOUT_EXIT_CODE, BoxLockTimeoutError } from './box-lock-timeout'
+import { BOX_SESSIONS_REMAIN_EXIT_CODE, BoxSessionsRemainError } from './box-sessions-remain'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
 import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer } from './ssh'
 import type { SshRunner, SshStreamer } from './ssh'
@@ -2945,6 +2946,12 @@ export async function removeBoxUserOnMachine(
     `sudo rm -f ${shellQuote(tokenPath)}; ` +
     `sudo bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} --remove ${boxProvisionLockArgs(timeoutMs)}`
   const res = await runner.run(machine, removeCmd, { timeoutMs })
+  // The user still had sessions or processes, so the script deleted nothing.
+  // Callers keep their own retry: a squad box stays `removing` for the
+  // stranded-removal recovery, other callers retry the whole removal.
+  if (res.exitCode === BOX_SESSIONS_REMAIN_EXIT_CODE) {
+    throw new BoxSessionsRemainError(unixUser, machine.name, res.stderr)
+  }
   if (res.exitCode !== 0) {
     throw new Error(
       `box-provision --remove failed for user ${unixUser} on machine ${machine.name} (exit ${res.exitCode}): ${res.stderr.trim()}`

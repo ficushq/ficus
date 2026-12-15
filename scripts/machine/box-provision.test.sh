@@ -1302,6 +1302,92 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
     'userdel -r box_aaaaaaaaaaaa|systemctl reset-failed user@1001.service'
   rm -rf "${R}"
 
+  # Removal ends the box user's logind sessions and waits for them (and its
+  # processes) to be gone before it archives or deletes anything. Deleting the
+  # account under a session that was still closing wedged systemd-logind and
+  # every new SSH login on the host (2026-12-15). A fake logind: list-sessions
+  # prints fakedb/sessions; terminate-user clears that uid's sessions unless
+  # fakedb/sticky-sessions exists; fakedb/logind-down makes list-sessions fail.
+  logind_host() {
+    make_host
+    provision --sandbox-id squad_x --unit-mode user
+    mkdir -p "${R}/run/systemd/system"
+    printf '375496 1001 %s - - closing\n375500 1001 %s - - closing\n7 0 root - pts/0 active\n' "${BOX}" "${BOX}" \
+      >"${R}/fakedb/sessions"
+    shim loginctl '
+echo "loginctl $*" >>"$STUB_R/calls.log"
+case "$1" in
+  list-sessions) [ ! -f "$STUB_R/fakedb/logind-down" ] || exit 1; cat "$STUB_R/fakedb/sessions" ;;
+  terminate-user)
+    [ -f "$STUB_R/fakedb/sticky-sessions" ] && exit 0
+    awk -v uid="$2" "\$2 != uid" "$STUB_R/fakedb/sessions" >"$STUB_R/fakedb/sessions.new"
+    mv "$STUB_R/fakedb/sessions.new" "$STUB_R/fakedb/sessions" ;;
+esac
+exit 0'
+    shim pkill 'echo "pkill $*" >>"$STUB_R/calls.log"'
+    shim pgrep 'echo "pgrep $*" >>"$STUB_R/calls.log"; [ -f "$STUB_R/fakedb/procs" ] && cat "$STUB_R/fakedb/procs"'
+    shim userdel 'echo "userdel $*" >>"$STUB_R/calls.log"; grep -v "^${!#}:" "$STUB_R/fakedb/passwd" >"$STUB_R/fakedb/passwd.new"; mv "$STUB_R/fakedb/passwd.new" "$STUB_R/fakedb/passwd"'
+    : >"${R}/calls.log"
+  }
+  session_remove_run() {
+    PROV_RC=0
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_BOX_SESSION_WAIT_SECONDS=1 \
+      bash "${TARGET}" --unix-user "${BOX}" --remove >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  }
+  user_kept() { grep -q "^${BOX}:" "${R}/fakedb/passwd" && echo yes || echo no; }
+  archives() { find "${R}/opt/ficus/archive" -name '*.tar.gz' 2>/dev/null | wc -l | tr -d ' '; }
+
+  logind_host
+  session_remove_run
+  expect_eq 'sessions: removal succeeds once the sessions are gone' "$PROV_RC" 0
+  # Once before the archive, and again right before the account goes.
+  expect_eq 'sessions: terminate-user, then a session check, then userdel' \
+    "$(grep -E '^(loginctl terminate-user 1001|loginctl list-sessions|userdel)' "${R}/calls.log" | cut -d' ' -f1-2 | uniq | paste -sd'|' -)" \
+    'loginctl terminate-user|loginctl list-sessions|loginctl terminate-user|loginctl list-sessions|userdel -r'
+  expect_eq 'sessions: processes are checked before userdel' \
+    "$(grep -E '^(pgrep -u 1001|userdel)' "${R}/calls.log" | cut -d' ' -f1 | uniq | paste -sd'|' -)" 'pgrep|userdel'
+  expect_eq "sessions: another user's session is left alone" "$(cut -d' ' -f1 "${R}/fakedb/sessions")" 7
+  expect_eq 'sessions: removal opens no session of the box user (no --machine=<user>@.host call)' \
+    "$(grep -c -- '--machine=' "${R}/calls.log" || true)" 0
+  rm -rf "${R}"
+
+  # Sessions that outlive the bound: a specific failure, and nothing deleted.
+  logind_host
+  touch "${R}/fakedb/sticky-sessions"
+  session_remove_run
+  expect_eq 'sticky sessions: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'sticky sessions: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'sticky sessions: the account is kept' "$(user_kept)" yes
+  expect_eq 'sticky sessions: nothing is archived' "$(archives)" 0
+  expect_eq 'sticky sessions: names the sessions that remain' \
+    "$(grep -c "^box-provision.sh: FICUS_BOX_SESSIONS_REMAIN box=${BOX} uid=1001 sessions=375496,375500 processes=none wait_seconds=1$" "${R}/stderr.log")" 1
+  # The removal is retryable: once logind lets the sessions go, the next run completes.
+  rm "${R}/fakedb/sticky-sessions"
+  : >"${R}/calls.log"
+  session_remove_run
+  expect_eq 'sticky sessions, retry: succeeds' "$PROV_RC" 0
+  expect_eq 'sticky sessions, retry: the account is deleted' "$(user_kept)" no
+  expect_eq 'sticky sessions, retry: exactly one archive' "$(archives)" 1
+  rm -rf "${R}"
+
+  # A process of the user that will not die blocks userdel the same way.
+  logind_host
+  echo 4242 >"${R}/fakedb/procs"
+  session_remove_run
+  expect_eq 'stuck process: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'stuck process: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'stuck process: names it' "$(grep -c 'FICUS_BOX_SESSIONS_REMAIN .* sessions=none processes=4242 ' "${R}/stderr.log")" 1
+  rm -rf "${R}"
+
+  # logind that does not answer cannot confirm "no sessions": refuse too.
+  logind_host
+  touch "${R}/fakedb/logind-down"
+  session_remove_run
+  expect_eq 'logind down: exits with the sessions-remain status' "$PROV_RC" 76
+  expect_eq 'logind down: no userdel' "$(grep -c '^userdel' "${R}/calls.log" || true)" 0
+  expect_eq 'logind down: the account is kept' "$(user_kept)" yes
+  rm -rf "${R}"
+
   # -- one PID1 reload per provision and per removal ---------------------------
   # `systemctl daemon-reload` stalls every new SSH login on the host while PID1
   # re-reads its units (8-10s on the 2026-12-15 incident host, four per
