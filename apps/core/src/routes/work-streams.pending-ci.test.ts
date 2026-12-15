@@ -40,7 +40,7 @@ test('the Feed list projects only fresh exact-head checks on the running flow’
   const metadata = { codeHost: { integration: 'github', repository, changeRequest: { number: 7 } } }
   const definition = createBlankWorkflow()
   const state = createWorkflowRun(definition)
-  let resourceKey: string | undefined
+  let cleanupResourceKey: string | undefined
   const eventIds: string[] = []
   try {
     const makeStream = async (title: string, streamMetadata: unknown, status = state.status) => {
@@ -88,8 +88,9 @@ test('the Feed list projects only fresh exact-head checks on the running flow’
         ]),
     })
     const watch = (await policy.listWatches()).find((watch) => watch.resourceKey.endsWith(`${repository}#7:pr-checks`))
-    expect(watch).toBeDefined()
-    resourceKey = watch!.resourceKey
+    if (!watch) throw new Error('Expected a checks-only watch for the bound PR')
+    const { resourceKey } = watch
+    cleanupResourceKey = resourceKey
     let head = 'a'.repeat(40)
     let checkState = 'PENDING'
     const provider = new GitHubPollingProvider(
@@ -107,7 +108,10 @@ test('the Feed list projects only fresh exact-head checks on the running flow’
                     {
                       commit: {
                         oid: head,
-                        statusCheckRollup: { state: checkState, contexts: { nodes: [{ status: 'QUEUED' }] } },
+                        statusCheckRollup: {
+                          state: checkState,
+                          contexts: { checkRunCountsByState: [{ state: 'QUEUED', count: 1 }] },
+                        },
                       },
                     },
                   ],
@@ -117,11 +121,15 @@ test('the Feed list projects only fresh exact-head checks on the running flow’
           },
         })
     )
+    const pollingConnection = {
+      ...watch.connection,
+      configuration: provider.parseConfig(watch.connection.configuration),
+    }
     const poll = async () => {
-      const { nextCursor } = await provider.capabilities.event_polling!.poll(watch!.connection, null)
+      const { nextCursor } = await provider.capabilities.event_polling!.poll(pollingConnection, null)
       await db
         .insert(integrationEventPollingCursors)
-        .values({ providerKey: 'github', resourceKey: resourceKey!, cursor: nextCursor })
+        .values({ providerKey: 'github', resourceKey, cursor: nextCursor })
         .onConflictDoUpdate({
           target: [integrationEventPollingCursors.providerKey, integrationEventPollingCursors.resourceKey],
           set: { cursor: nextCursor },
@@ -214,13 +222,13 @@ test('the Feed list projects only fresh exact-head checks on the running flow’
     expect((await list()).get(id)?.pendingCi).toBeUndefined()
   } finally {
     if (eventIds.length) await db.delete(integrationOutputEvents).where(inArray(integrationOutputEvents.id, eventIds))
-    if (resourceKey)
+    if (cleanupResourceKey)
       await db
         .delete(integrationEventPollingCursors)
         .where(
           and(
             eq(integrationEventPollingCursors.providerKey, 'github'),
-            eq(integrationEventPollingCursors.resourceKey, resourceKey)
+            eq(integrationEventPollingCursors.resourceKey, cleanupResourceKey)
           )
         )
     await unassigned.dispose()

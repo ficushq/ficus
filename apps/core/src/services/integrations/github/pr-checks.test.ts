@@ -20,16 +20,21 @@ const pullRequest = (draft: boolean, overrides = {}) => ({
       {
         commit: {
           oid: head,
-          statusCheckRollup: { state: 'PENDING', contexts: { nodes: [{ status: 'IN_PROGRESS' }] } },
+          statusCheckRollup: {
+            state: 'PENDING',
+            contexts: { checkRunCountsByState: [{ state: 'IN_PROGRESS', count: 1 }] },
+          },
         },
       },
     ],
   },
   ...overrides,
 })
-const checks = (state: string, nodes: unknown[], oid = head) => ({
-  commits: { nodes: [{ commit: { oid, statusCheckRollup: { state, contexts: { nodes } } } }] },
+const checks = (state: string, contexts: unknown, oid = head) => ({
+  commits: { nodes: [{ commit: { oid, statusCheckRollup: { state, contexts } } }] },
 })
+const queued = { checkRunCountsByState: [{ state: 'QUEUED', count: 1 }] }
+const skipped = { checkRunCountsByState: [{ state: 'SKIPPED', count: 1 }] }
 
 test.each([true, false])(
   'observes the exact head of an open PR (draft: %s) without emitting any events',
@@ -50,17 +55,59 @@ test.each([true, false])(
   }
 )
 
+test('finds a running check beyond the first 100 contexts in one budgeted request', async () => {
+  const suite = [...Array.from({ length: 100 }, () => ({ status: 'COMPLETED' })), { status: 'IN_PROGRESS' }]
+  const requests: string[] = []
+  const provider = new GitHubPollingProvider(
+    async () => 'fixture',
+    async (url, options) => {
+      requests.push(new URL(url).pathname)
+      const { query } = JSON.parse(String(options?.body)) as { query: string }
+      // GitHub's node page can omit the active check; counts describe the whole rollup.
+      const pageSize = Number(query.match(/contexts\(first:\s*(\d+)\)/)?.[1])
+      const contexts = {
+        ...(query.includes('nodes { ... on CheckRun') ? { nodes: suite.slice(0, pageSize) } : {}),
+        ...(/checkRunCountsByState\s*\{\s*state\s+count\s*\}/.test(query)
+          ? {
+              checkRunCountsByState: [
+                { state: 'COMPLETED', count: suite.filter(({ status }) => status === 'COMPLETED').length },
+                { state: 'IN_PROGRESS', count: suite.filter(({ status }) => status === 'IN_PROGRESS').length },
+              ],
+            }
+          : {}),
+      }
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: pullRequest(true, {
+              commits: { nodes: [{ commit: { oid: head, statusCheckRollup: { state: 'PENDING', contexts } } }] },
+            }),
+          },
+        },
+      })
+    }
+  )
+  const result = await provider.capabilities.event_polling!.poll(connection, null)
+  expect(requests).toEqual(['/graphql'])
+  expect(result.budgetUnitsConsumed).toBe(1)
+  expect(result.events).toEqual([])
+  expect(result.nextCursor).toMatchObject({ pendingPrChecks: { headSha: head } })
+})
+
 test.each([
   ['closed PR', { state: 'CLOSED' }],
   ['merged PR', { state: 'MERGED' }],
   ['unknown lifecycle', { state: undefined }],
   ['missing checks', { commits: undefined }],
-  ['checks on another head', checks('PENDING', [{ status: 'QUEUED' }], 'b'.repeat(40))],
-  ['failed aggregate with another check queued', checks('FAILURE', [{ status: 'QUEUED' }])],
-  ['completed checks and optional skip', checks('SUCCESS', [{ status: 'COMPLETED', conclusion: 'SKIPPED' }])],
-  ['skip alone is not proof of pending CI', checks('PENDING', [{ status: 'COMPLETED', conclusion: 'SKIPPED' }])],
-  ['expected but no queued or running check', checks('EXPECTED', [])],
-  ['unknown checks', checks('UNKNOWN', [{ status: 'QUEUED' }])],
+  ['checks on another head', checks('PENDING', queued, 'b'.repeat(40))],
+  ['failed aggregate with another check queued', checks('FAILURE', queued)],
+  ['completed checks and optional skip', checks('SUCCESS', skipped)],
+  ['skip alone is not proof of pending CI', checks('PENDING', skipped)],
+  ['expected but no queued or running check', checks('EXPECTED', {})],
+  ['unknown checks', checks('UNKNOWN', queued)],
+  ['no rollup counts', checks('PENDING', { checkRunCountsByState: null })],
+  ['zero active checks', checks('PENDING', { checkRunCountsByState: [{ state: 'QUEUED', count: 0 }] })],
+  ['invalid count', checks('PENDING', { statusContextCountsByState: [{ state: 'PENDING', count: '1' }] })],
 ])('clears a previous pending observation for %s', async (_name, overrides) => {
   const provider = new GitHubPollingProvider(
     async () => 'fixture',
@@ -69,6 +116,21 @@ test.each([
   const result = await provider.capabilities.event_polling!.poll(connection, { pendingPrChecks: { headSha: head } })
   expect(result.events).toEqual([])
   expect(result.nextCursor.pendingPrChecks).toBeUndefined()
+})
+
+test('observes pending legacy commit statuses without a queued check run', async () => {
+  const provider = new GitHubPollingProvider(
+    async () => 'fixture',
+    async (_url, options) => {
+      const { query } = JSON.parse(String(options?.body)) as { query: string }
+      const contexts = /statusContextCountsByState\s*\{\s*state\s+count\s*\}/.test(query)
+        ? { statusContextCountsByState: [{ state: 'PENDING', count: 1 }] }
+        : {}
+      return Response.json({ data: { repository: { pullRequest: pullRequest(false, checks('PENDING', contexts)) } } })
+    }
+  )
+  const result = await provider.capabilities.event_polling!.poll(connection, null)
+  expect(result.nextCursor).toMatchObject({ pendingPrChecks: { headSha: head } })
 })
 
 test('watches only the canonical PR for checks despite live webhooks, without restarting ordinary event polling', async () => {

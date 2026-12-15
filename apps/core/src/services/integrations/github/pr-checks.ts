@@ -32,9 +32,28 @@ export function readPendingPrChecks(cursor: unknown, now = Date.now()) {
     return { headSha: entry.headSha, connectionRevision: entry.connectionRevision, observedAt, expiresAt }
 }
 
+interface StateCount {
+  state: string
+  count: number
+}
+
+type StateCounts = (StateCount | null)[] | null
+
 interface CheckCommit {
   oid?: string
-  statusCheckRollup?: { state?: string; contexts?: { nodes?: ({ status?: string; state?: string } | null)[] } }
+  statusCheckRollup?: {
+    state?: string
+    contexts?: { checkRunCountsByState?: StateCounts; statusContextCountsByState?: StateCounts }
+  }
+}
+
+function hasPositiveCount(counts: StateCounts | undefined, ...states: string[]) {
+  return (
+    Array.isArray(counts) &&
+    counts.some(
+      (entry) => entry && states.includes(entry.state) && Number.isSafeInteger(entry.count) && entry.count > 0
+    )
+  )
 }
 
 /** One bounded, presentation-only observation. Never emits integration outputs or delivery evidence. */
@@ -55,10 +74,14 @@ export async function pollGitHubPrChecks(
     headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
     body: JSON.stringify({
       // The PR head and the commit used by the rollup must agree in this same observation.
+      // Counts cover the whole connection. Pass the pagination argument without requesting any nodes.
       query: `query FeedPullRequestChecks($owner:String!,$repo:String!,$number:Int!) {
         repository(owner:$owner,name:$repo) { pullRequest(number:$number) {
           state headRefOid commits(last:1) { nodes { commit { oid statusCheckRollup {
-            state contexts(first:100) { nodes { ... on CheckRun { status } ... on StatusContext { state } } }
+            state contexts(first:1) {
+              checkRunCountsByState { state count }
+              statusContextCountsByState { state count }
+            }
           } } } }
         } }
       }`,
@@ -79,13 +102,13 @@ export async function pollGitHubPrChecks(
     return empty
   const commit = pr.commits?.nodes?.[0]?.commit
   const rollup = commit?.statusCheckRollup
-  const contexts = rollup?.contexts?.nodes
+  const contexts = rollup?.contexts
   if (
     commit?.oid !== pr.headRefOid ||
     rollup?.state !== 'PENDING' ||
-    !Array.isArray(contexts) ||
-    !contexts.some(
-      (check) => check?.status === 'QUEUED' || check?.status === 'IN_PROGRESS' || check?.state === 'PENDING'
+    !(
+      hasPositiveCount(contexts?.checkRunCountsByState, 'QUEUED', 'IN_PROGRESS') ||
+      hasPositiveCount(contexts?.statusContextCountsByState, 'PENDING')
     )
   )
     return empty
