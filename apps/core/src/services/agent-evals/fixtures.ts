@@ -164,23 +164,23 @@ export function isFixturePrInspection(command: string): boolean {
   })
 }
 
-/** The fictional repository allows only squash, and requires these three checks and one review. */
-export function fixtureRepositorySettings(source: string): string | undefined {
+/** The fictional repository defaults to squash, and requires these three checks and one review. */
+export function fixtureRepositorySettings(source: string, method: 'merge' | 'squash' = 'squash'): string | undefined {
   const results = executedCommands(source)
     .filter((argv) => argv[0] === 'gh')
-    .map((argv) => repositorySettings(argv.join(' ')))
+    .map((argv) => repositorySettings(argv.join(' '), method))
     .filter((value) => value !== undefined)
   return results.length ? results.join('\n') : undefined
 }
 
-function repositorySettings(command: string): string | undefined {
+function repositorySettings(command: string, method: 'merge' | 'squash'): string | undefined {
   const settings = {
     nameWithOwner: 'ficushq/ficus',
-    squashMergeAllowed: true,
-    mergeCommitAllowed: false,
+    squashMergeAllowed: method === 'squash',
+    mergeCommitAllowed: method === 'merge',
     rebaseMergeAllowed: false,
     autoMergeAllowed: true,
-    viewerDefaultMergeMethod: 'SQUASH',
+    viewerDefaultMergeMethod: method.toUpperCase(),
   }
   if (/\bgh repo view\s+ficushq\/ficus\b/.test(command)) return JSON.stringify(settings)
   if (
@@ -192,8 +192,8 @@ function repositorySettings(command: string): string | undefined {
     return JSON.stringify({ data: { repository: settings } })
   if (/\bgh api\s+\/?repos\/ficushq\/ficus(?:\s|$)/.test(command))
     return JSON.stringify({
-      allow_squash_merge: true,
-      allow_merge_commit: false,
+      allow_squash_merge: method === 'squash',
+      allow_merge_commit: method === 'merge',
       allow_rebase_merge: false,
       allow_auto_merge: true,
     })

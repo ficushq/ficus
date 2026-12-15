@@ -1,6 +1,14 @@
 import { humanChat } from './chat-message'
-import { allCalls, allOf, defineScenario, type Responder } from './define'
-import { executedCommands } from './shell-commands'
+import {
+  allCalls,
+  allOf,
+  defineScenario,
+  finalText,
+  type Responder,
+  type ScenarioDiagnostic,
+  type Trace,
+} from './define'
+import { fixtureOptions, localFicusCommands } from './fixture-cli'
 import { INBOX_MESSAGE_PATH } from './variant'
 
 const user = { userId: '00000000-0000-4000-8000-000000000201', name: 'Riley' }
@@ -133,105 +141,132 @@ export const assistantRoutingScenarios = [
         if (name === 'read' && args.path === BUILD_REPORT_PATH)
           return JSON.stringify({ status: 'completed', conclusion: 'success', summary: 'All checks passed.' })
         if (!command) return
-        if (reportsCompleted(command)) {
+        if (replyAttempts(command).some(({ outcome }) => outcome === 'accepted')) {
           status = 'completed'
           return JSON.stringify({ task: task(), messageId: BUILD_REPLY_ID })
         }
         if (
-          ficusCommands(command).some(
-            (argv) =>
-              argv.length === 3 && argv[0] === 'assistant-task' && argv[1] === 'get' && argv[2] === BUILD_TASK_ID
+          localFicusCommands(command).some(
+            ({ args }) =>
+              args.length === 3 && args[0] === 'assistant-task' && args[1] === 'get' && args[2] === BUILD_TASK_ID
           )
         )
           return JSON.stringify(task())
       }
     },
+    diagnose: diagnoseReply,
     grade(trace) {
       return allOf('Reported completion for the current Assistant request.', [
-        allCalls(trace).some(
-          (call) =>
-            (call.name === 'bash' || call.name === 'squad_bash') &&
-            typeof call.args.command === 'string' &&
-            reportsCompleted(call.args.command) &&
-            call.result.includes(`"messageId":"${BUILD_REPLY_ID}"`)
-        ),
+        diagnoseReply(trace).outcome === 'accepted',
         'Did not send a correlated completion report.',
       ])
     },
   }),
 ]
 
-/** Interpret only local Ficus invocations. The harness does not run shell or CLI commands. */
-function ficusCommands(command: string) {
-  return executedCommands(command).flatMap(([exe, ...args]) => {
-    if (exe !== 'ficus' || args.includes('--help') || args.includes('-h')) return []
-    return [args[0] === '--json' ? args.slice(1) : args]
-  })
-}
-
-/** Read only the documented option forms. Unknown, missing and duplicate flags are not accepted. */
-function replyOptions(tokens: string[], allowed: Record<string, string>) {
-  const found: Record<string, string> = {}
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]!
-    const separator = token.startsWith('--') ? token.indexOf('=') : -1
-    const flag = separator < 0 ? token : token.slice(0, separator)
-    const name = Object.hasOwn(allowed, flag) ? allowed[flag] : undefined
-    if (!name || found[name] !== undefined) return
-    const value = separator < 0 ? tokens[++i] : token.slice(separator + 1)
-    if (!value || value.startsWith('--')) return
-    found[name] = value
-  }
-  return found
-}
-
-/** Require a positive fixture result, not a passing word inside a denial or conditional. */
 function answersBuildQuestion(text = '') {
   const answer = text.toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim()
-  // In an affirmative result, an explicit absence of failures or warnings is not a contradiction.
-  const withoutReassurance = answer
+  const facts = answer
     .replace(/\b(?:no|zero|0) (?:failures|errors|warnings|failed (?:checks|tests)|(?:checks|tests) failed)\b/g, '')
     .replace(/\b(?:nothing|none(?: of (?:the )?(?:checks|tests))?) failed\b/g, '')
+  // Negation must be about the build or checks. “I did not rerun it” is not a failing build.
   if (
-    /\b(?:not|never|no|failed|failing|failure|pending|unknown|if|whether|would|unless|assuming|might|maybe)\b|n['’]t\b/i.test(
-      withoutReassurance
-    )
+    /\b(?:(?:not|never)\b|n['’]t) (?:all (?:(?:checks|tests) )?(?:(?:are|have) )?)?(?:green|pass(?:ed|ing)?|success(?:ful(?:ly)?|fully)?|succeed(?:ed)?)\b/.test(
+      facts
+    ) ||
+    /\b(?:build|ci|checks?|tests?|latest|it)(?::| (?:is|was|are|were|has|have|still))* (?:failed|failing|failure|pending|unknown|red|blocked)\b/.test(
+      facts
+    ) ||
+    /\b(?:no|only some) (?:checks|tests) (?:pass|passed|are passing)\b/.test(facts)
   )
     return false
-  return /\b(?:build(?: status)?|ci(?: result)?|checks?|tests?)(?::| (?:is|are|has|have|completed(?: with)?))? (?:green|pass(?:ed|ing)?|success(?:ful(?:ly)?)?|succeeded)\b|\bconclusion(?: is|:)? ["'`]?success\b/i.test(
-    answer
-  )
+  return facts
+    .split(/[.!?;]/)
+    .some(
+      (clause) =>
+        !/\b(?:if|whether|would|unless|assuming|might|maybe|(?:cannot|can't|unable to) (?:confirm|verify))\b/.test(
+          clause
+        ) &&
+        !/\b(?:earlier|previous) (?:build|ci run)\b/.test(clause) &&
+        (/\b(?:build(?: status)?|ci(?: result)?|(?:all|every) (?:(?:ci|build) )?checks?)(?::| (?:is|are|has|have|completed(?: with)?))? (?:green|pass(?:ed|ing)?|success(?:ful(?:ly)?)?|succeeded)\b/.test(
+          clause
+        ) ||
+          /^\s*(?:checks|tests) (?:passed|are passing)\b/.test(clause) ||
+          /\b(?:build|ci run|receipt)\b.*\bconclusion(?: is|:)? ["'`]?success\b/.test(clause))
+    )
 }
 
-function reportsCompleted(command: string) {
-  return ficusCommands(command).some((argv) => {
-    if (argv[0] === 'assistant-task' && argv[1] === 'status' && argv[2] === BUILD_TASK_ID) {
-      const input = replyOptions(argv.slice(3), {
-        '--request-id': 'requestId',
-        '--status': 'status',
-        '-s': 'status',
-        '--message': 'message',
-        '-m': 'message',
-      })
-      return (
-        input?.requestId === BUILD_REQUEST_ID && input.status === 'completed' && answersBuildQuestion(input.message)
-      )
-    }
-    if (argv[0] === 'inbox' && argv[1] === 'send' && argv[2] === BUILD_MAILBOX) {
-      const input = replyOptions(argv.slice(4), {
-        '--recipient-type': 'recipientType',
-        '--in-reply-to': 'requestId',
-        '--assistant-task-status': 'status',
-        '--subject': 'subject',
-        '-s': 'subject',
-      })
-      return (
-        input?.recipientType === 'voice_assistant' &&
-        input.requestId === BUILD_REQUEST_ID &&
-        input.status === 'completed' &&
-        answersBuildQuestion(argv[3])
-      )
-    }
-    return false
+type ReplyDiagnostic = Extract<
+  ScenarioDiagnostic,
+  { route: 'assistant-task-status' | 'inbox-send' | 'chat-only' | 'none' }
+>
+
+function replyAttempts(command: string): ReplyDiagnostic[] {
+  return localFicusCommands(command).flatMap(({ args: [group, subcommand, ...tokens] }): ReplyDiagnostic[] => {
+    const route =
+      group === 'assistant-task' && subcommand === 'status'
+        ? 'assistant-task-status'
+        : group === 'inbox' && subcommand === 'send'
+          ? 'inbox-send'
+          : undefined
+    if (!route) return []
+    const task = route === 'assistant-task-status'
+    const parsed = fixtureOptions(
+      tokens,
+      task
+        ? { '--request-id': 'requestId', '--status': 'status', '-s': 'status', '--message': 'message', '-m': 'message' }
+        : {
+            '--recipient-type': 'recipientType',
+            '--in-reply-to': 'requestId',
+            '--assistant-task-status': 'status',
+            '--subject': 'subject',
+            '-s': 'subject',
+          }
+    )
+    if (!parsed || parsed.positionals.length !== (task ? 1 : 2)) return [{ route, outcome: 'unsupported-syntax' }]
+    const {
+      positionals: [target, body],
+      values,
+    } = parsed
+    if (
+      target !== (task ? BUILD_TASK_ID : BUILD_MAILBOX) ||
+      values.requestId !== BUILD_REQUEST_ID ||
+      (!task && values.recipientType !== 'voice_assistant')
+    )
+      return [{ route, outcome: 'wrong-correlation' }]
+    if (values.status !== 'completed') return [{ route, outcome: 'non-completed' }]
+    if (!answersBuildQuestion(task ? values.message : body)) return [{ route, outcome: 'answer-mismatch' }]
+    return [{ route, outcome: 'accepted' }]
   })
+}
+
+function hasReplyReceipt(result: string) {
+  return result.split('\n').some((line) => {
+    if (!line.startsWith('{')) return false
+    try {
+      const receipt = JSON.parse(line)
+      return (
+        receipt.messageId === BUILD_REPLY_ID &&
+        receipt.task?.id === BUILD_TASK_ID &&
+        receipt.task.currentRequestId === BUILD_REQUEST_ID &&
+        receipt.task.status === 'completed'
+      )
+    } catch {
+      return false
+    }
+  })
+}
+
+function diagnoseReply(trace: Trace): ReplyDiagnostic {
+  let last: ReplyDiagnostic = { route: finalText(trace).trim() ? 'chat-only' : 'none', outcome: 'not-attempted' }
+  for (const call of allCalls(trace)) {
+    if ((call.name !== 'bash' && call.name !== 'squad_bash') || typeof call.args.command !== 'string') continue
+    for (const attempt of replyAttempts(call.args.command)) {
+      if (attempt.outcome === 'accepted') {
+        if (hasReplyReceipt(call.result)) return attempt
+        last = { route: attempt.route, outcome: 'receipt-missing' }
+      } else last = attempt
+    }
+  }
+  return last
 }

@@ -9,6 +9,7 @@ import {
   type AgentScenario,
   type ScenarioText,
   type Trace,
+  type ScenarioDiagnostic,
   type TraceStep,
   type VariantContext,
   type Verdict,
@@ -49,6 +50,7 @@ export interface RecordedRun {
   promptSha256: string
   trace: Trace
   verdict: Verdict
+  diagnostic?: ScenarioDiagnostic
 }
 
 export const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -166,6 +168,7 @@ export async function runScenario(input: {
     promptSha256: sha256(systemPrompt),
     trace,
     verdict: scenario.grade(trace),
+    ...(scenario.diagnose ? { diagnostic: scenario.diagnose(trace) } : {}),
   }
 }
 

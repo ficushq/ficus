@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-15-delivery-and-reply-v8`; historical verdicts are not rewritten.
+harness revision `2026-12-15-routing-diagnostic-v9`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -128,6 +128,17 @@ no longer counts. Compare all scenarios against both exact refs under the same r
 Historical scores remain unchanged. Revision `2026-12-15-delivery-and-reply-v8` also keeps an
 explicit absence of failures or warnings from being read as a contradiction in an affirmative report.
 A negated, pending, or conditional build result still fails.
+
+Revision `2026-12-15-routing-diagnostic-v9` distinguishes unrelated reassurance from a negative
+build result, and aligns the CLEAN delivery fixture with the pinned helper's merge-commit method.
+The CLEAN grader now checks the exact PR, stream, head and synthetic receipt. Documented equivalent
+CLI flags remain usable; dry runs, wrong bindings and raw GitHub merges do not count.
+
+For a bounded diagnostic, `--diagnostics <file>` is supported on `assistant-inquiry-reply` and
+`automerge-command` with two distinct committed refs. It writes run provenance, pass/fail and fixed
+route/outcome categories only. It never writes the prompt, chat, shell command, argument, tool
+result, verdict prose or provider error. Do not combine it with `--record`. A partial diagnostic
+or a diagnostic of only these two scenarios does not satisfy the full live guidance comparison.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:
