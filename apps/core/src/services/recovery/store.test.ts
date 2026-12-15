@@ -2486,6 +2486,7 @@ async function waitDismissalHarness(waitId: string) {
     relayConfigured: () => false,
     managed: () => false,
     appleEnabled: () => true,
+    origin: () => undefined,
     sendRelay: async () => ({ accepted: true }),
     sendManaged: async () => ({ ok: true }),
     sendDirect: async () => ({ ok: true, status: 200 }),
