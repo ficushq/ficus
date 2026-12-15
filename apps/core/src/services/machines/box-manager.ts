@@ -34,6 +34,7 @@ import {
 import type { Machine, MachineBox } from './queries'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { BOX_LOCK_TIMEOUT_EXIT_CODE, BoxLockTimeoutError } from './box-lock-timeout'
+import { BOX_SESSIONS_REMAIN_EXIT_CODE, BoxSessionsRemainError } from './box-sessions-remain'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
 import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer } from './ssh'
 import type { SshRunner, SshStreamer } from './ssh'
@@ -1373,20 +1374,33 @@ export async function startBoxAndAwaitHealth(
   // light `agent_*` box, the box user's own manager otherwise) — the same
   // derivation box-provision.sh is handed as --unit-mode.
   const ctl = boxUnitControlFor({ sandboxId, unixUser })
-  // Persistent parking disables the socket. Pair it with enable --now on
-  // BOTH stamped resumes and full provisioning, under the actual unit names.
+  // Persistent parking disables the socket. Pair it with enabling and starting
+  // the socket on BOTH stamped resumes and full provisioning, under the actual unit names.
   // Never let a healthy server hide a disabled/failed activation socket.
   // A pre-socket legacy box cannot take this fast path; ensureBox falls back
   // to provisioning the complete chain instead.
   //
-  // A parked box's socket gives its port back, so the `enable --now` can find
-  // the port held by something else. Report it the way box-provision.sh does
+  // A parked box's socket gives its port back, so starting it can find the
+  // port held by something else. Report it the way box-provision.sh does
   // (systemd's own reason plus the holder) and exit BOX_PORT_BUSY_EXIT_CODE.
+  //
+  // `systemctl enable` reloads the whole manager, which for a system-mode box
+  // is PID1: seconds on a busy host, and every new SSH login waits on it
+  // (incident 2026-12-15). box-provision.sh has already enabled the socket of
+  // a freshly provisioned box, so a system-mode box enables only a socket that
+  // is not enabled (a parked one); `is-enabled` reads the links on disk, not a
+  // cached state. A user-mode box keeps the single `enable --now`: it reloads
+  // only the box's own manager, and every extra call into that manager is one
+  // more connection through `--machine=<user>@.host`.
+  const enableAndStart = (u: { socket: string }) =>
+    ctl.mode === 'system'
+      ? `{ { [ "$(${ctl.systemctl} is-enabled ${u.socket} 2>/dev/null)" = enabled ] || ${ctl.systemctl} enable ${u.socket}; } && ${ctl.systemctl} start ${u.socket}; }`
+      : `${ctl.systemctl} enable --now ${u.socket}`
   const restartCmd = ctl.onHost(
     (u) =>
       `( ${ctl.systemctl} reset-failed ${u.unit} 2>/dev/null || true; ` +
       (opts.activationSocketHeld ? `${ctl.systemctl} restart ${u.unit} && ` : '') +
-      `if ! ${ctl.systemctl} enable --now ${u.socket}; then ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; fi && ` +
+      `if ! ${enableAndStart(u)}; then ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; fi && ` +
       (opts.activationSocketHeld ? '' : `${ctl.systemctl} restart ${u.unit} && `) +
       `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && [ "$enabled" = enabled ] && ` +
       `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && [ "$active" = active ] )`
@@ -2932,6 +2946,12 @@ export async function removeBoxUserOnMachine(
     `sudo rm -f ${shellQuote(tokenPath)}; ` +
     `sudo bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} --remove ${boxProvisionLockArgs(timeoutMs)}`
   const res = await runner.run(machine, removeCmd, { timeoutMs })
+  // The user still had sessions or processes, so the script deleted nothing.
+  // Callers keep their own retry: a squad box stays `removing` for the
+  // stranded-removal recovery, other callers retry the whole removal.
+  if (res.exitCode === BOX_SESSIONS_REMAIN_EXIT_CODE) {
+    throw new BoxSessionsRemainError(unixUser, machine.name, res.stderr)
+  }
   if (res.exitCode !== 0) {
     throw new Error(
       `box-provision --remove failed for user ${unixUser} on machine ${machine.name} (exit ${res.exitCode}): ${res.stderr.trim()}`

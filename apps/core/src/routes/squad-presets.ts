@@ -1,3 +1,7 @@
+import { z } from 'zod'
+import { squadPresetWorkflowsSchema, workflowSourceSchema, WORK_STREAM_COMPLETION_MODES } from '@ficus/shared'
+import { parseJsonObjectBody } from '../middleware/json-body-errors'
+import { parseTemplateFields } from '../lib/validation/template-fields'
 import { publicErrorMessage } from '../db/errors'
 import { Hono } from 'hono'
 import { eq } from 'drizzle-orm'
@@ -6,6 +10,63 @@ import { db, squadPresets } from '../db'
 import { squadPresetSync } from '../services/config-sync'
 import { validateSquadPresetConfig } from '../services/config/validate-config'
 import { requirePermission } from '../middleware/require-permission'
+
+const optionalText = z
+  .string()
+  .nullish()
+  .transform((value) => value ?? undefined)
+const completionMode = z.enum(WORK_STREAM_COMPLETION_MODES).optional()
+const scheduleTemplate = z.looseObject({
+  name: z.string(),
+  description: optionalText,
+  enabled: z.boolean().optional(),
+  action: z.looseObject({
+    type: z.enum(['inbox_message', 'spawn_agent', 'create_work_stream']),
+    target: optionalText,
+    subject: optionalText,
+    content: optionalText,
+    agentType: optionalText,
+    prompt: optionalText,
+    workStream: z.looseObject({ title: z.string(), description: optionalText, completionMode }).optional(),
+    title: optionalText,
+    description: optionalText,
+    assignee: optionalText,
+    completionMode,
+    workflow: workflowSourceSchema.optional(),
+  }),
+  schedule: z.looseObject({
+    interval: optionalText,
+    cron: optionalText,
+    runAt: optionalText,
+  }),
+})
+const squadPresetInputSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: optionalText,
+  purpose: optionalText,
+  managerInstructions: optionalText,
+  workflows: squadPresetWorkflowsSchema.nullish(),
+  defaultAgents: z
+    .array(z.string())
+    .nullish()
+    .transform((value) => value ?? undefined),
+  scheduleTemplates: z
+    .array(scheduleTemplate)
+    .nullish()
+    .transform((value) => value ?? undefined),
+})
+
+async function validateSquadPresetInput(body: Record<string, unknown>, id: unknown) {
+  const input = { ...body, id }
+  await validateSquadPresetConfig(input)
+  const parsed = squadPresetInputSchema.safeParse(input)
+  if (!parsed.success)
+    throw new Error(
+      'Invalid squad preset: ' + (parsed.error.issues[0]?.path.join('.') || 'body') + ' has the wrong type'
+    )
+  return parsed.data
+}
 
 export const squadPresetsRouter = new Hono()
   .get('/', requirePermission('squad-presets:read'), async (c) => {
@@ -20,31 +81,33 @@ export const squadPresetsRouter = new Hono()
     return c.json(type.toJson())
   })
   .post('/', requirePermission('squad-presets:create'), async (c) => {
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     const { id } = body
     if (!id) return c.json({ error: 'id is required' }, 400)
+    let input
     try {
-      await validateSquadPresetConfig({ ...body, id })
+      input = await validateSquadPresetInput(body, id)
     } catch (e: any) {
       return c.json({ error: publicErrorMessage(e) }, 400)
     }
-    const existing = await SquadPreset.find(id)
+    const existing = await SquadPreset.find(input.id)
     if (existing) return c.json({ error: `Squad preset "${id}" already exists` }, 409)
-    await SquadPreset.upsert({ ...body, id })
-    const created = await SquadPreset.mustFind(id)
+    await SquadPreset.upsert(input)
+    const created = await SquadPreset.mustFind(input.id)
     return c.json(created.toJson(), 201)
   })
   .put('/:id', requirePermission('squad-presets:update'), async (c) => {
     const id = c.req.param('id')
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     const existing = await SquadPreset.find(id)
     if (!existing) return c.json({ error: 'Squad preset not found' }, 404)
+    let input
     try {
-      await validateSquadPresetConfig({ ...body, id })
+      input = await validateSquadPresetInput(body, id)
     } catch (e: any) {
       return c.json({ error: publicErrorMessage(e) }, 400)
     }
-    await SquadPreset.upsert({ ...body, id })
+    await SquadPreset.upsert(input)
     await squadPresetSync.recomputeFieldOverrides(id)
     SquadPreset.invalidateCache()
     const updated = await SquadPreset.mustFind(id)
@@ -80,8 +143,8 @@ export const squadPresetsRouter = new Hono()
   })
   .post('/:id/revert-template-fields', requirePermission('squad-presets:update'), async (c) => {
     try {
-      const body = await c.req.json()
-      await squadPresetSync.revertTemplateFields(c.req.param('id'), body.fields ?? [])
+      const fields = await parseTemplateFields(c)
+      await squadPresetSync.revertTemplateFields(c.req.param('id'), fields)
       SquadPreset.invalidateCache()
       return c.json({ ok: true })
     } catch (e: any) {

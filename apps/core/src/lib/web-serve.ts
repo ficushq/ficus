@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { serveStatic } from 'hono/bun'
+import { serveStatic } from '@hono/bun'
 import type { Hono } from 'hono'
 import { resolveFarmDist, resolveWebDist } from './web-dist'
 import { setFarmServedByCore } from './farm-web'

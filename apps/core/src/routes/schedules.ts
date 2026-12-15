@@ -1,3 +1,5 @@
+import { z } from 'zod'
+import { isJsonObject } from '../middleware/json-body-errors'
 import { workflowSourceSchema } from '@ficus/shared'
 import { authorizeWorkflowSource } from '../services/workflows/access'
 import { WorkflowError } from '../services/workflows/catalog'
@@ -16,6 +18,54 @@ import { routeParam } from '../lib/route-param'
 import { publicAppUrlForRequest } from '../lib/request-app-url'
 
 const schedulesRouter = new Hono()
+
+// An explicit null on an optional text field means "not set", as it did when the raw body was stored.
+const optionalText = z
+  .string()
+  .nullish()
+  .transform((value) => value ?? undefined)
+const scopeTypeSchema = z.enum(['squad', 'agent'])
+const scheduleConfigSchema = z.looseObject({
+  interval: optionalText,
+  cron: optionalText,
+  runAt: optionalText,
+  expiresAt: optionalText,
+  skipIfUnresolved: z.boolean().optional(),
+})
+// Keep extra action fields visible to Schedule.validateAction, which rejects
+// legacy work-stream creation settings rather than silently dropping them.
+const scheduleActionSchema = z.discriminatedUnion('type', [
+  z.looseObject({
+    type: z.literal('inbox_message'),
+    target: z.discriminatedUnion('type', [
+      z.looseObject({ type: z.literal('agent'), agentId: z.string() }),
+      z.looseObject({ type: z.literal('squad_manager') }),
+    ]),
+    subject: optionalText,
+    content: z.string(),
+  }),
+  z.looseObject({ type: z.literal('spawn_agent'), agentTypeId: z.string(), prompt: z.string() }),
+  z.looseObject({
+    type: z.literal('create_work_stream'),
+    workflow: workflowSourceSchema.optional(),
+    title: z.string(),
+    description: optionalText,
+    handoffMessage: optionalText,
+  }),
+])
+const scheduleInputSchema = z.object({
+  name: z.string(),
+  enabled: z.boolean().optional(),
+  schedule: scheduleConfigSchema,
+  action: scheduleActionSchema,
+  metadata: z.record(z.string(), z.unknown()).optional(),
+})
+const createScheduleInputSchema = scheduleInputSchema.extend({
+  scopeType: scopeTypeSchema,
+  scopeId: z.string(),
+  webhookOnly: z.boolean().optional(),
+})
+const updateScheduleInputSchema = scheduleInputSchema.partial()
 
 function safeScheduleError(error: unknown, fallback = 'Schedule request failed.'): string {
   return error instanceof ScheduleExecutionError ? error.safeSummary : fallback
@@ -58,22 +108,6 @@ async function canAccessScheduleScope(
     return hasPermission(identity, permission, agent.squadId)
   }
   return hasPermission(identity, permission)
-}
-
-async function requireBodySchedulePermission(c: Context, permission: string, body: Record<string, unknown>) {
-  const identity: Identity | undefined = c.get('identity')
-  if (!identity) return c.json({ error: 'Unauthorized' }, 401)
-
-  const scopeType = body.scopeType as ScheduleScopeType | undefined
-  const scopeId = body.scopeId as string | undefined
-  if (!scopeType || !scopeId) return c.json({ error: 'Forbidden' }, 403)
-
-  if (!(await canAccessScheduleScope(identity, permission, scopeType, scopeId))) {
-    return c.json({ error: 'Forbidden' }, 403)
-  }
-
-  c.set('authzChecked', true)
-  return null
 }
 
 // GET /api/schedules
@@ -136,11 +170,22 @@ schedulesRouter.get('/:id', requireEntityPermission('schedules:read', loadSchedu
 schedulesRouter.post('/', async (c) => {
   try {
     const body = await c.req.json()
-    const denial = await requireBodySchedulePermission(c, 'schedules:create', body)
-    if (denial) return denial
-    if (body.action?.type === 'create_work_stream' && body.action.workflow)
-      await authorizeWorkflowSource(c.get('identity')!, workflowSourceSchema.parse(body.action.workflow), body.scopeId)
-    const schedule = await Schedule.create(body)
+    const identity: Identity | undefined = c.get('identity')
+    if (!identity) return c.json({ error: 'Unauthorized' }, 401)
+    const { scopeType, scopeId, action } = isJsonObject(body) ? body : {}
+    const scope = scopeTypeSchema.safeParse(scopeType)
+    if (
+      !scope.success ||
+      typeof scopeId !== 'string' ||
+      !scopeId ||
+      !(await canAccessScheduleScope(identity, 'schedules:create', scope.data, scopeId))
+    ) {
+      return c.json({ error: 'Forbidden' }, 403)
+    }
+    c.set('authzChecked', true)
+    if (isJsonObject(action) && action.type === 'create_work_stream' && action.workflow)
+      await authorizeWorkflowSource(identity, workflowSourceSchema.parse(action.workflow), scopeId)
+    const schedule = await Schedule.create(createScheduleInputSchema.parse(body))
     return c.json(schedule.toJson(), 201)
   } catch (error) {
     if (error instanceof WorkflowError) return c.json({ error: error.message }, error.status)
@@ -155,22 +200,29 @@ schedulesRouter.patch('/:id', requireEntityPermission('schedules:update', loadSc
 
   try {
     const body = await c.req.json()
+    if (!isJsonObject(body)) return c.json({ error: 'Invalid schedule request.' }, 400)
+    const nextScopeId = body.scopeId ?? schedule.scopeId
     if (body.scopeType !== undefined || body.scopeId !== undefined) {
-      const nextScopeType = (body.scopeType ?? schedule.scopeType) as ScheduleScopeType
-      const nextScopeId = (body.scopeId ?? schedule.scopeId) as string
+      const nextScope = scopeTypeSchema.safeParse(body.scopeType ?? schedule.scopeType)
       const identity: Identity | undefined = c.get('identity')
-      if (!identity || !(await canAccessScheduleScope(identity, 'schedules:update', nextScopeType, nextScopeId))) {
+      if (
+        !identity ||
+        !nextScope.success ||
+        typeof nextScopeId !== 'string' ||
+        !(await canAccessScheduleScope(identity, 'schedules:update', nextScope.data, nextScopeId))
+      ) {
         return c.json({ error: 'Forbidden' }, 403)
       }
     }
     const action = body.action ?? schedule.action
-    if (action.type === 'create_work_stream' && action.workflow)
-      await authorizeWorkflowSource(
-        c.get('identity')!,
-        workflowSourceSchema.parse(action.workflow),
-        body.scopeId ?? schedule.scopeId
-      )
-    await schedule.update(body)
+    if (
+      isJsonObject(action) &&
+      action.type === 'create_work_stream' &&
+      action.workflow &&
+      typeof nextScopeId === 'string'
+    )
+      await authorizeWorkflowSource(c.get('identity')!, workflowSourceSchema.parse(action.workflow), nextScopeId)
+    await schedule.update(updateScheduleInputSchema.parse(body))
     return c.json(schedule.toJson())
   } catch (error) {
     if (error instanceof WorkflowError) return c.json({ error: error.message }, error.status)
