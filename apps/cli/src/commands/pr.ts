@@ -21,8 +21,11 @@ import { apiGet, apiPost } from '../client'
 import { output, outputError } from '../output'
 import {
   callerLogin,
+  checksGreen,
   decideMerge,
+  MERGEABLE_NOW,
   readFreshApprovalRequired,
+  readRequiredStatusChecks,
   enableAutoMerge,
   hasWriteAccess,
   mergePullRequest,
@@ -361,7 +364,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
 
   pr.command('merge <number>')
     .description(
-      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head). A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
+      "Deliver an auto-merge flow's pull request without merging an unapproved head. Reads the stream's bound pull request and flow live. The approval that counts is the flow's internal review of that exact head, or a reviewer with write access approving it on GitHub (the only option for flows without a review step). With it, a CLEAN pull request is merged (pinned to --head) when CI is green on the head, or when the repository has no PR CI there (no check passed, failed or is pending, and the base branch requires no status check), which the output states as no PR CI, never as CI passed. A blocked one gets native auto-merge (merge commit) only where the base requires approval of the latest push, since GitHub checks the head only when queueing; a flow without a review step may then also queue before its approval. Elsewhere it says to run again once the pull request is CLEAN. An auto-merge already queued is checked the same way. Otherwise it refuses, says why, and changes nothing. Never uses administrator powers. Use it instead of gh pr merge."
     )
     .requiredOption('--workstream <id>', 'The work stream delivering this pull request')
     .requiredOption('--head <sha>', 'Full SHA of the head you validated; nothing else is queued or merged')
@@ -422,6 +425,11 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           typeof git.baseBranch === 'string'
             ? await readFreshApprovalRequired(github, repo, git.baseBranch).catch(() => undefined)
             : undefined
+        // Only a CLEAN head with no PR CI needs the base's required status checks; unreadable refuses.
+        const requiredStatusChecks =
+          typeof git.baseBranch === 'string' && MERGEABLE_NOW.has(live.mergeStateStatus) && checksGreen(live).noPrCi
+            ? await readRequiredStatusChecks(github, repo, git.baseBranch).catch(() => undefined)
+            : undefined
         const decision = decideMerge({
           pr: live,
           expectedHead,
@@ -435,6 +443,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           writeAccess,
           ...(caller ? { callerLogin: caller } : {}),
           ...(freshApprovalRequired !== undefined ? { freshApprovalRequired } : {}),
+          ...(requiredStatusChecks !== undefined ? { requiredStatusChecks } : {}),
         })
         const summary = {
           repo,
@@ -474,7 +483,11 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
         })
         output(
           { ...summary, merged: true, mergeCommit: merged.sha },
-          `Merged ${live.url} at ${expectedHead} with merge commit ${merged.sha} (${decision.basis}).`
+          `Merged ${live.url} at ${expectedHead} with merge commit ${merged.sha} (${decision.basis}). ${
+            decision.ci === 'no-pr-ci'
+              ? 'The repository has no PR CI on this head: no CI ran, so none passed.'
+              : 'CI passed on this head.'
+          }`
         )
       })
     )
