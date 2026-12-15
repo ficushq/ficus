@@ -63,6 +63,13 @@ test('preserves structured error payloads and legacy fallbacks across the real c
     const network = new Error('Network disconnected')
     globalThis.fetch = async () => { throw network }
     await assert.rejects(apiPost('/fixture'), error => error === network)
+    // Inspect the exact Bun fetch options without waiting for a real timeout.
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(init.timeout, 900_000)
+      assert(init.signal instanceof AbortSignal)
+      return Response.json({ loaded: true })
+    }
+    assert.deepEqual(await apiPost('/fixture', { image: 'example' }, { timeoutMs: 900_000 }), { loaded: true })
     globalThis.fetch = async () => Response.json({ draft: { base: 'Synthetic draft.' } })
     assert.deepEqual(await apiPost('/fixture'), { draft: { base: 'Synthetic draft.' } })
   `,

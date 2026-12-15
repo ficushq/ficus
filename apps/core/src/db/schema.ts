@@ -4032,7 +4032,7 @@ export const machineBoxes = pgTable(
       .references(() => machines.id, { onDelete: 'cascade' }),
     unixUser: text('unix_user').notNull(),
     port: integer('port').notNull(),
-    status: text('status').notNull().default('ensuring'), // 'ensuring' | 'ready' | 'stopped' | 'stop_unverified' | 'orphaned'
+    status: text('status').notNull().default('ensuring'), // 'ensuring' | 'ready' | 'stopped' | 'stop_unverified' | 'orphaned' | 'removing'
     // Per-box executor auth token (EXECUTOR_AUTH_TOKEN). Generated once at the
     // box's first (re-)provision and pushed into its 0600 server.env; the
     // server 401s requests without it, closing cross-box takeover between

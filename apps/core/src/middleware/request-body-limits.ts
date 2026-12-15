@@ -46,6 +46,8 @@ export function requestBodyPolicy(method: string, pathname: string): RequestBody
     (method === 'PUT' && /^\/api\/skills\/[^/]+(?:\/support-file)?$/.test(pathname))
   )
     return bounded(128 * MiB)
+  if (method === 'POST' && pathname === '/api/integrations/ghcr/pull')
+    return { kind: 'route-owned', reason: 'Bounded agent-only pull request with its own idle timeout' }
   const group = pathname.split('/')[2]
   if (group === 'push' && /^\/api\/push\/server-connection(?:\/|$)/.test(pathname)) return bounded(2048)
   if (group === 'public-url' || group === 'farm-preferences') return bounded(4096)

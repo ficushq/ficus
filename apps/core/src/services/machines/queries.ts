@@ -17,6 +17,23 @@ export type { MachineCapabilities }
 export type Machine = typeof machines.$inferSelect
 export type MachineBox = typeof machineBoxes.$inferSelect
 
+const SQUAD_BOX_PLACEMENT_LOCK_NAMESPACE = 421_111
+
+/** Import holds the exclusive placement fence. Short placement changes share
+ * it, and removal takes it exclusively to publish its durable removal marker. */
+export async function tryLockSquadBoxPlacement(
+  tx: Pick<DbTransaction, 'execute'>,
+  sandboxId: string,
+  mode: 'exclusive' | 'change'
+): Promise<boolean> {
+  if (!sandboxId.startsWith('squad_')) return true
+  const key = sql`${SQUAD_BOX_PLACEMENT_LOCK_NAMESPACE}, hashtext(${sandboxId})`
+  const lock =
+    mode === 'exclusive' ? sql`pg_try_advisory_xact_lock(${key})` : sql`pg_try_advisory_xact_lock_shared(${key})`
+  const [result] = await tx.execute<{ acquired: boolean }>(sql`SELECT ${lock} AS acquired`)
+  return result?.acquired === true
+}
+
 /**
  * The lowest port in the box range ({@link FIRST_BOX_PORT}-{@link LAST_BOX_PORT},
  * see box-ports.ts) that no box row on `machineId` holds, or null when the
@@ -322,6 +339,8 @@ export async function bindMachineBox(values: {
 }): Promise<MachineBox> {
   const { sandboxId, machineId, unixUser } = values
   return db.transaction(async (tx) => {
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change')))
+      throw new BoxBindConflictError(`Squad box ${sandboxId} placement is busy; retry after the current operation`)
     // Serialize concurrent binds for this machine on the parent row lock.
     const [machine] = await tx
       .select({ id: machines.id, status: machines.status })
@@ -406,8 +425,10 @@ export async function bindMachineBox(values: {
           authToken: sql`COALESCE(${machineBoxes.authToken}, excluded.auth_token)`,
           updatedAt: new Date(),
         },
+        setWhere: ne(machineBoxes.status, 'removing'),
       })
       .returning()
+    if (!box) throw new BoxBindConflictError(`Box ${sandboxId} is being removed`)
 
     // CAS postcondition (belt-and-braces; still inside the transaction, so a
     // failure rolls the whole bind back): with the box-row lock held since the
@@ -432,12 +453,48 @@ export async function bindMachineBox(values: {
   })
 }
 
+type BoxPlacement = Pick<MachineBox, 'sandboxId' | 'machineId' | 'unixUser' | 'port' | 'authToken'>
+
+/** Compare the full physical identity: a stale request must not mutate a replacement box. */
+function sameBoxIdentity(box: BoxPlacement) {
+  return and(
+    eq(machineBoxes.sandboxId, box.sandboxId),
+    eq(machineBoxes.machineId, box.machineId),
+    eq(machineBoxes.unixUser, box.unixUser),
+    eq(machineBoxes.port, box.port),
+    box.authToken === null ? isNull(machineBoxes.authToken) : eq(machineBoxes.authToken, box.authToken)
+  )
+}
+
 /**
- * Upsert a box for non-allocating updates (status flips, unix_user refresh).
- * Ports are assigned only via {@link bindMachineBox}; callers here must pass the
- * box's already-bound port.
+ * Persist non-allocating box metadata. Squad placement belongs to bindMachineBox:
+ * a status stamp from an old host must neither repoint nor resurrect a squad box.
  */
 export async function upsertMachineBox(box: typeof machineBoxes.$inferInsert): Promise<MachineBox> {
+  const metadata = {
+    ...(box.status !== undefined ? { status: box.status } : {}),
+    ...(box.provisionedSpecHash !== undefined ? { provisionedSpecHash: box.provisionedSpecHash } : {}),
+    ...(box.reconcilableSpecHash !== undefined ? { reconcilableSpecHash: box.reconcilableSpecHash } : {}),
+    ...(box.bunRuntimeFailureSpecHash !== undefined
+      ? { bunRuntimeFailureSpecHash: box.bunRuntimeFailureSpecHash }
+      : {}),
+    ...(box.bunRuntimeAdoptingSpecHash !== undefined
+      ? { bunRuntimeAdoptingSpecHash: box.bunRuntimeAdoptingSpecHash }
+      : {}),
+    ...(box.lastActivityAt !== undefined ? { lastActivityAt: box.lastActivityAt } : {}),
+    updatedAt: new Date(),
+  }
+  if (box.sandboxId.startsWith('squad_')) {
+    if (box.authToken === undefined)
+      throw new BoxBindConflictError(`Squad box ${box.sandboxId} status update requires its bound identity`)
+    const [row] = await db
+      .update(machineBoxes)
+      .set(metadata)
+      .where(and(sameBoxIdentity({ ...box, authToken: box.authToken }), ne(machineBoxes.status, 'removing')))
+      .returning()
+    if (!row) throw new BoxBindConflictError(`Squad box ${box.sandboxId} changed before its status update`)
+    return row
+  }
   const [row] = await db
     .insert(machineBoxes)
     .values(box)
@@ -447,41 +504,13 @@ export async function upsertMachineBox(box: typeof machineBoxes.$inferInsert): P
         machineId: box.machineId,
         unixUser: box.unixUser,
         port: box.port,
-        ...(box.status !== undefined ? { status: box.status } : {}),
-        // Conditional like status: an upsert that doesn't carry the token
-        // (status flips, activity seeds) must never null out the box's
-        // persisted executor auth token.
+        // Status-only stamps never clear the existing executor token or metadata.
         ...(box.authToken !== undefined ? { authToken: box.authToken } : {}),
-        // Conditional for the same reason: a status-flip/activity-seed upsert
-        // (e.g. the resume fast-path's 'ready' stamp, which never touches this
-        // field) must never null out the box's last-provisioned spec hash.
-        ...(box.provisionedSpecHash !== undefined ? { provisionedSpecHash: box.provisionedSpecHash } : {}),
-        // The durable bare hash is independently optional; status-only upserts
-        // must preserve it so restart-safe drift inspection remains possible.
-        ...(box.reconcilableSpecHash !== undefined ? { reconcilableSpecHash: box.reconcilableSpecHash } : {}),
-        ...(box.bunRuntimeFailureSpecHash !== undefined
-          ? { bunRuntimeFailureSpecHash: box.bunRuntimeFailureSpecHash }
-          : {}),
-        ...(box.bunRuntimeAdoptingSpecHash !== undefined
-          ? { bunRuntimeAdoptingSpecHash: box.bunRuntimeAdoptingSpecHash }
-          : {}),
-        ...(box.lastActivityAt !== undefined ? { lastActivityAt: box.lastActivityAt } : {}),
-        updatedAt: new Date(),
+        ...metadata,
       },
     })
     .returning()
   return row
-}
-
-/** Compare the full physical identity: a stale request must not mutate a replacement box. */
-function sameBoxIdentity(box: MachineBox) {
-  return and(
-    eq(machineBoxes.sandboxId, box.sandboxId),
-    eq(machineBoxes.machineId, box.machineId),
-    eq(machineBoxes.unixUser, box.unixUser),
-    eq(machineBoxes.port, box.port),
-    box.authToken === null ? isNull(machineBoxes.authToken) : eq(machineBoxes.authToken, box.authToken)
-  )
 }
 
 /** Caller owns the setup lease. A stale physical/generation owner cannot poison a replacement. */
@@ -502,6 +531,7 @@ export async function recordBoxBunRuntimeFailure(
     .where(
       and(
         sameBoxIdentity(box),
+        ne(machineBoxes.status, 'removing'),
         eq(machineBoxes.migrating, false),
         box.reconcilableSpecHash == null
           ? isNull(machineBoxes.reconcilableSpecHash)
@@ -615,8 +645,11 @@ export async function peekNextBoxPort(machineId: string): Promise<number> {
   return free
 }
 
-export async function getMachineBox(sandboxId: string): Promise<MachineBox | null> {
-  const [row] = await db.select().from(machineBoxes).where(eq(machineBoxes.sandboxId, sandboxId)).limit(1)
+export async function getMachineBox(
+  sandboxId: string,
+  executor: Pick<typeof db, 'select'> = db
+): Promise<MachineBox | null> {
+  const [row] = await executor.select().from(machineBoxes).where(eq(machineBoxes.sandboxId, sandboxId)).limit(1)
   return row ?? null
 }
 
@@ -770,6 +803,7 @@ export async function externalizeUnverifiedBoxStop(
   | { kind: 'deferred' }
 > {
   return db.transaction(async (tx) => {
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change'))) return { kind: 'deferred' } as const
     const [snapshot] = await tx
       .select({ machineId: machineBoxes.machineId })
       .from(machineBoxes)
@@ -814,10 +848,36 @@ export async function externalizeUnverifiedBoxStop(
   })
 }
 
-export async function deleteMachineBox(sandboxId: string): Promise<void> {
+/** Durably exclude import and rebind before dropping the tunnel or touching the host.
+ * The caller owns the VM setup lease through teardown. An ambiguous failure leaves
+ * this row non-ready; only another leased remove can resume the teardown. */
+export async function beginSquadBoxRemoval(sandboxId: string): Promise<MachineBox | null> {
+  return db.transaction(async (tx) => {
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'exclusive')))
+      throw new BoxBindConflictError(`Squad box ${sandboxId} placement is busy; retry removal later`)
+    const [row] = await tx
+      .update(machineBoxes)
+      .set({ status: 'removing', updatedAt: new Date() })
+      .where(
+        and(
+          eq(machineBoxes.sandboxId, sandboxId),
+          eq(machineBoxes.migrating, false),
+          ne(machineBoxes.status, 'restarting')
+        )
+      )
+      .returning()
+    if (!row && (await getMachineBox(sandboxId, tx)))
+      throw new BoxBindConflictError(`Squad box ${sandboxId} is migrating or restarting`)
+    return row ?? null
+  })
+}
+
+export async function deleteMachineBox(sandboxId: string, expected?: MachineBox): Promise<void> {
   const MAX_ATTEMPTS = 5
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const done = await db.transaction(async (tx) => {
+      if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change')))
+        throw new BoxBindConflictError(`Squad box ${sandboxId} placement is busy; retry after the current operation`)
       const [box] = await tx
         .select({ machineId: machineBoxes.machineId })
         .from(machineBoxes)
@@ -833,11 +893,20 @@ export async function deleteMachineBox(sandboxId: string): Promise<void> {
 
       const deleted = await tx
         .delete(machineBoxes)
-        .where(and(eq(machineBoxes.sandboxId, sandboxId), eq(machineBoxes.machineId, box.machineId)))
+        .where(
+          and(
+            eq(machineBoxes.sandboxId, sandboxId),
+            eq(machineBoxes.machineId, box.machineId),
+            expected ? and(sameBoxIdentity(expected), eq(machineBoxes.status, 'removing')) : undefined
+          )
+        )
         .returning({ sandboxId: machineBoxes.sandboxId })
       // Zero rows → the row was repointed to another machine after our read;
       // retry the read under the new machine's lock (see the doc comment).
-      if (deleted.length === 0) return false
+      if (deleted.length === 0) {
+        if (expected) throw new BoxBindConflictError(`Squad box ${sandboxId} changed before removal cleanup`)
+        return false
+      }
 
       const [remaining] = await tx
         .select({ count: sql<number>`count(*)` })
@@ -1006,6 +1075,9 @@ export async function fenceBoxForMigration(
   owner?: string
 ): Promise<boolean> {
   return executor.transaction(async (tx) => {
+    // A running import must keep its current placement, but it need not
+    // block execution pickup or the VM's row-level activity updates.
+    if (!(await tryLockSquadBoxPlacement(tx, sandboxId, 'change'))) return false
     if (owner !== undefined) {
       await tx.insert(instanceMaintenanceState).values({ id: 'global' }).onConflictDoNothing()
       const [maintenance] = await tx
@@ -1034,7 +1106,7 @@ export async function fenceBoxForMigration(
       .from(machineBoxes)
       .where(eq(machineBoxes.sandboxId, sandboxId))
       .for('update')
-    if (!box || box.status === 'restarting') return false
+    if (!box || box.status === 'restarting' || box.status === 'removing') return false
     if (box.migrating && box.migrationOwner === owner) return owner !== undefined
     if (box.migrating && owner === undefined) return false
 

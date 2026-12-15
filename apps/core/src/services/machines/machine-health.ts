@@ -332,14 +332,18 @@ export async function reconcileOrphanedBoxes(deps: ReconcileOrphansDeps = {}): P
         continue
       }
 
-      // Dead machine + terminated owner → orphan. Durable marker first, then teardown.
-      await upsertMachineBox({
-        sandboxId: box.sandboxId,
-        machineId: box.machineId,
-        unixUser: box.unixUser,
-        port: box.port,
-        status: 'orphaned',
-      })
+      // Dead machine + terminated owner → orphan. A pending removal already
+      // has its own durable marker; leave it in place and retry teardown.
+      if (box.status !== 'removing') {
+        await upsertMachineBox({
+          sandboxId: box.sandboxId,
+          machineId: box.machineId,
+          unixUser: box.unixUser,
+          port: box.port,
+          status: 'orphaned',
+          ...(box.sandboxId.startsWith('squad_') ? { authToken: box.authToken } : {}),
+        })
+      }
 
       // Squad boxes hold no per-agent private tree to preserve; agent /
       // system-manager boxes archive `~/.private` on reclamation.

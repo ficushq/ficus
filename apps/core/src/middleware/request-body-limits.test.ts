@@ -6,6 +6,7 @@ import { attachPeerAddress, getClientAddress, isTrustedProxyPeer } from '../lib/
 
 for (const [path, max] of [
   ['/api/new-router', 1],
+  ['/api/integrations/ghcr/pull-extra', 1],
   ['/api/chat', 4],
   ['/api/workstreams', 4],
   ['/api/squads/x/integrations/github/sign', 4],
@@ -37,6 +38,7 @@ for (const path of [
   '/api/inbox/x/attachments',
   '/api/workflows/runs/x/attempts/2/attachments',
   '/api/transcribe',
+  '/api/integrations/ghcr/pull',
 ])
   test(path + ' keeps domain-owned budget', () => expect(requestBodyPolicy('POST', path).kind).toBe('route-owned'))
 

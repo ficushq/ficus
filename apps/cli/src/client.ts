@@ -95,7 +95,7 @@ export async function apiGetList<T>(path: string): Promise<T[]> {
   return rows
 }
 
-export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
+export async function apiPost<T>(path: string, body?: unknown, options?: { timeoutMs: number }): Promise<T> {
   const response = await fetch(`${config.apiUrl}${path}`, {
     method: 'POST',
     headers: {
@@ -103,6 +103,7 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
       ...getAuthHeaders(),
     },
     body: body ? JSON.stringify(body) : undefined,
+    ...(options && { timeout: options.timeoutMs, signal: AbortSignal.timeout(options.timeoutMs) }),
   })
   if (!response.ok) await throwApiError(response)
   return response.json()

@@ -6,6 +6,7 @@ import { dirname, join } from 'path'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { machineBoxes } from '../../db'
+import { withVmSetupLeaseForRemoval } from '../sandbox/vm/setup-state'
 import { getPrivateArchiveRoot } from '../sandbox/private-archive'
 import { MACHINE_ROOT, boxDotDir, boxUnixUser, boxHomeForUser, boxUnitControl as boxUnitControlFor } from './box-paths'
 import { BOX_PROVISION_REMOTE_PATH } from './box-provision-artifact'
@@ -27,6 +28,8 @@ import {
   listMachineBoxes as listMachineBoxesReal,
   upsertMachineBox as upsertMachineBoxReal,
   recordBoxBunRuntimeFailure,
+  beginSquadBoxRemoval,
+  BoxBindConflictError,
 } from './queries'
 import type { Machine, MachineBox } from './queries'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
@@ -1551,6 +1554,7 @@ export async function ensureBox(
   // gone/not-ready.
   const existing = await getBox(opts.sandboxId)
   if (existing?.status === 'stop_unverified') throw new BoxStopUnverifiedError(opts.sandboxId)
+  if (existing?.status === 'removing') throw new BoxBindConflictError(`Squad box ${opts.sandboxId} is being removed`)
 
   let machine: Machine
   if (!opts.machineId && existing) {
@@ -3006,24 +3010,29 @@ export async function removeBox(
 ): Promise<void> {
   const getBox = deps.getMachineBox ?? getMachineBoxReal
   const getMachine = deps.getMachine ?? getMachineReal
-  const del = deps.deleteMachineBox ?? deleteMachineBoxReal
-
-  const box = await getBox(sandboxId)
-  if (!box) return
-
-  const machine = await getMachine(box.machineId)
-  // If the machine record is gone, there is nothing to tear down remotely; just
-  // drop the orphaned box row.
-  if (!machine) {
-    await del(sandboxId)
-    eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
-    return
+  const remove = async (box: MachineBox, assertOwned?: () => void): Promise<MachineBox> => {
+    // A missing machine leaves no remote runtime to tear down.
+    const machine = await getMachine(box.machineId)
+    assertOwned?.()
+    if (machine) await teardownBoxOnMachine(machine, sandboxId, box.unixUser, box.port, opts, deps)
+    assertOwned?.()
+    if (deps.deleteMachineBox) await deps.deleteMachineBox(sandboxId)
+    else await deleteMachineBoxReal(sandboxId, assertOwned ? box : undefined)
+    return box
   }
 
-  await teardownBoxOnMachine(machine, sandboxId, box.unixUser, box.port, opts, deps)
-
-  await del(sandboxId)
-  eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
+  const box = sandboxId.startsWith('squad_')
+    ? await withVmSetupLeaseForRemoval(sandboxId, async (assertOwned) => {
+        // Commit the non-ready marker before removing even the forward. If SSH
+        // fails ambiguously, leave the marker for a retry under the setup lease.
+        const current = await beginSquadBoxRemoval(sandboxId)
+        return current ? remove(current, assertOwned) : null
+      })
+    : await (async () => {
+        const current = await getBox(sandboxId)
+        return current ? remove(current) : null
+      })()
+  if (box) eventEmitter.emit('box.status', { sandboxId, machineId: box.machineId, status: 'gone', port: box.port })
 }
 
 /**
@@ -3045,6 +3054,8 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
 
   const box = await getBox(sandboxId)
   if (!box) return { kind: 'not-found' }
+
+  if (box.status === 'removing') throw new BoxBindConflictError(`Squad box ${sandboxId} is being removed`)
 
   const machine = await getMachine(box.machineId)
   if (!machine) {
@@ -3068,6 +3079,7 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
         unixUser: box.unixUser,
         port: box.port,
         status: 'stop_unverified',
+        ...(box.sandboxId.startsWith('squad_') ? { authToken: box.authToken } : {}),
       })
       eventEmitter.emit('box.status', {
         sandboxId: box.sandboxId,
@@ -3107,6 +3119,7 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
       unixUser: box.unixUser,
       port: box.port,
       status,
+      ...(box.sandboxId.startsWith('squad_') ? { authToken: box.authToken } : {}),
     })
     if (box.status !== status) {
       eventEmitter.emit('box.status', {
@@ -3248,6 +3261,13 @@ export async function boxChainHealth(sandboxId: string, deps: BoxManagerDeps = {
   const box = await getBox(sandboxId)
   if (!box) {
     return { status: 'absent', chain: { boxProvisioned: false, machine: 'unknown', boxServer: 'unknown' } }
+  }
+  if (box.status === 'removing') {
+    return {
+      status: 'failed',
+      reason: 'box removal is not yet confirmed',
+      chain: { boxProvisioned: true, machine: 'unknown', boxServer: 'unknown' },
+    }
   }
   if (box.status === 'stopped') {
     return { status: 'stopped', chain: { boxProvisioned: true, machine: 'unknown', boxServer: 'down' } }

@@ -410,6 +410,8 @@ export type VmSetupLeaseWait = {
 
 export type HostBunAdoptionResult<T> = { acquired: false } | { acquired: true; value: T }
 interface VmSetupSessionScope {
+  sandboxId: string
+  assertOwned: () => void
   withHostBunAdoption<T>(machineId: string, operation: () => Promise<T>): Promise<HostBunAdoptionResult<T>>
 }
 const setupSessionScope = new AsyncLocalStorage<VmSetupSessionScope>()
@@ -425,6 +427,28 @@ export async function tryWithVmHostBunAdoption<T>(
   const scope = setupSessionScope.getStore()
   if (!scope) throw new Error('Host Bun adoption requires an owned VM setup lease')
   return scope.withHostBunAdoption(machineId, operation)
+}
+
+/** Teardown is also called by ensure/remove while they already own the box lease.
+ * Reuse that lease instead of waiting on a second dedicated connection. */
+export async function withVmSetupLeaseForRemoval<T>(
+  sandboxId: string,
+  remove: (assertOwned: () => void) => Promise<T>
+): Promise<T> {
+  const scope = setupSessionScope.getStore()
+  if (scope) {
+    if (scope.sandboxId !== sandboxId) throw new Error('Removal requires the setup lease for this box')
+    scope.assertOwned()
+    return remove(scope.assertOwned)
+  }
+  return withVmSetupLease(
+    sandboxId,
+    (assertOwned) => {
+      if (!assertOwned) throw new Error('Removal requires an owned VM setup lease')
+      return remove(assertOwned)
+    },
+    { ifAvailable: true }
+  )
 }
 
 /** The optional callback guard lets result publishers fence a lost direct
@@ -480,6 +504,8 @@ export async function withVmSetupLease<T>(
             // acquisition too, so concurrent callbacks cannot bypass the bound.
             const heldHosts = new Set<string>()
             const scope: VmSetupSessionScope = {
+              sandboxId,
+              assertOwned,
               async withHostBunAdoption<T>(
                 machineId: string,
                 operation: () => Promise<T>
