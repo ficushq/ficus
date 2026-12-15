@@ -99,8 +99,11 @@ export interface TypeFirstAgentLabelsAgent {
 export interface TypeFirstAgentLabelsOptions {
   /**
    * How two agents of one type with no `workingOn`, purpose or name are told apart: a short ID
-   * ("Engineer (1a2b3c4d)"), as the apps do, or an ordinal in input order ("Engineer", "Engineer 2")
-   * for surfaces that must never show a raw ID, such as the iOS widget.
+   * ("Engineer (1a2b3c4d)"), as the apps do, or an ordinal in input order for surfaces that must
+   * never show a raw ID, such as the iOS widget. Ordinals read "Engineer", "Engineer 2" when none of
+   * the type's agents has a detail; once one does, every unlabelled agent is numbered ("Engineer
+   * (Docs)", "Engineer 1", "Engineer 2"), so a bare "Engineer" never reads as a different kind of
+   * label from its numbered siblings.
    */
   unnamed?: 'short-id' | 'ordinal'
 }
@@ -117,8 +120,15 @@ export function typeFirstAgentLabels(
   { unnamed = 'short-id' }: TypeFirstAgentLabelsOptions = {}
 ): Map<string, string> {
   const unique = [...new Map(agents.map((agent) => [agent.id, agent])).values()]
+  const detailOf = (agent: TypeFirstAgentLabelsAgent) =>
+    agent.workingOn?.trim() || agent.purpose?.trim() || agent.name?.trim()
   const typeCounts = new Map<string, number>()
-  for (const agent of unique) typeCounts.set(agent.agentTypeId, (typeCounts.get(agent.agentTypeId) ?? 0) + 1)
+  // Types with at least one agent a detail tells apart: their unlabelled agents are all numbered.
+  const typesWithDetail = new Set<string>()
+  for (const agent of unique) {
+    typeCounts.set(agent.agentTypeId, (typeCounts.get(agent.agentTypeId) ?? 0) + 1)
+    if (detailOf(agent)) typesWithDetail.add(agent.agentTypeId)
+  }
   const ordinals = new Map<string, number>()
   const labels = new Map<string, string>()
   for (const agent of unique) {
@@ -127,13 +137,14 @@ export function typeFirstAgentLabels(
       labels.set(agent.id, type)
       continue
     }
-    const detail = agent.workingOn?.trim() || agent.purpose?.trim() || agent.name?.trim()
+    const detail = detailOf(agent)
     if (detail) labels.set(agent.id, `${type} (${detail})`)
     else if (unnamed === 'short-id') labels.set(agent.id, `${type} (${agent.id.slice(0, 8)})`)
     else {
       const ordinal = (ordinals.get(agent.agentTypeId) ?? 0) + 1
       ordinals.set(agent.agentTypeId, ordinal)
-      labels.set(agent.id, ordinal === 1 ? type : `${type} ${ordinal}`)
+      const bare = ordinal === 1 && !typesWithDetail.has(agent.agentTypeId)
+      labels.set(agent.id, bare ? type : `${type} ${ordinal}`)
     }
   }
   return labels
