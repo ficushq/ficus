@@ -296,6 +296,17 @@ describe('credential handling', () => {
     expect(error.message).not.toContain('ghs_secret')
   })
 
+  test("keeps GitHub's time from the Date header of the latest response", async () => {
+    const dates = ['Tue, 15 Dec 2026 12:00:00 GMT', 'Tue, 15 Dec 2026 12:00:07 GMT']
+    const fetcher = mock(async () => new Response('{}', { status: 200, headers: { date: dates.shift() ?? '' } }))
+    const request = createGitHubRequest('ghs_secret', fetcher as unknown as typeof fetch)
+    expect(request.serverDate?.()).toBeUndefined()
+    await request('GET', '/repos/a/b')
+    expect(request.serverDate?.()).toBe('Tue, 15 Dec 2026 12:00:00 GMT')
+    await request('GET', '/repos/a/b')
+    expect(request.serverDate?.()).toBe('Tue, 15 Dec 2026 12:00:07 GMT')
+  })
+
   test('default client resolves the squad credential through the integration endpoint', async () => {
     ;(apiPost as AnyMock).mockResolvedValueOnce({ environment: {} })
     const program = new Command().exitOverride()
