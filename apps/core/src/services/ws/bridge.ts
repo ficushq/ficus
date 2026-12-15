@@ -239,7 +239,8 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
     event === 'sandbox.provision-transition' ||
     event === 'integration.projection-invalidated' ||
     event === 'publicVoices.changed' ||
-    event === 'liveActivity.interestChanged'
+    event === 'liveActivity.interestChanged' ||
+    event === 'workStream.waitsClosed'
   )
     return null
 

@@ -228,9 +228,9 @@ export type EventMap = {
     actorAgentId?: string | null
   }
   /**
-   * Waits were closed by closeOpenWaits, the choke point every review, unblock and flow gate
-   * resolution goes through. Emitted where the close runs, possibly before its transaction
-   * commits, so a consumer that acts on it must confirm the waits are closed. Ids only.
+   * Waits were closed, announced by announceWaitsClosed (from closeOpenWaits, typed input
+   * resolution and a recovery Continue). Emitted where the close runs, possibly before its
+   * transaction commits, so a consumer that acts on it must confirm the waits are closed. Ids only.
    */
   'workStream.waitsClosed': { waitIds: string[] }
   'workStream.done': {
