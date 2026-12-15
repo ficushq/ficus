@@ -3,7 +3,14 @@ import { eq, like, sql } from 'drizzle-orm'
 import net from 'node:net'
 import http from 'node:http'
 import type { LocalDeployment, LocalDeploymentLastStop, LocalDeploymentMemoryGroup } from '@ficus/shared'
-import { db, squads, localDeployments, machineBoxes, withDedicatedDbTransaction } from '../../db'
+import {
+  db,
+  squads,
+  localDeployments,
+  machineBoxes,
+  setDatabaseQueryObserverForTest,
+  withDedicatedDbTransaction,
+} from '../../db'
 import { Squad } from '../../entities/Squad'
 import {
   archiveLocalDeploymentRecord,
@@ -17,6 +24,8 @@ import {
   configureLocalDeploymentHealthDependencies,
   refreshLocalDeploymentHealth,
   restartManagedLocalDeployment,
+  startManagedLocalDeployment,
+  stopManagedLocalDeployment,
   stopLocalDeploymentReadinessChecks,
   restartManagedLocalDeploymentsForSandbox,
   stopLocalDeploymentsForSandbox,
@@ -413,6 +422,123 @@ describe('localDeployment health', () => {
     }
   }
 
+  it('reserves a replacement after same-generation health changes during the verified stop', async () => {
+    const squad = await createTestSquad('restart-after-health-write')
+    const deployment = await createLocalDeployment(squad, {
+      name: 'web',
+      port: 5173,
+      command: 'fixture',
+      restartPolicy: 'never',
+    })
+    const previous = runFixture(deployment.id)
+    await updateLocalDeploymentRecord(deployment.id, { status: 'running', ...previous })
+    await db
+      .update(localDeployments)
+      .set({ updatedAt: new Date(1) })
+      .where(eq(localDeployments.id, deployment.id))
+    supervisor.sessions.set(previous.processId, true)
+    connectResult = true
+    const entered = Promise.withResolvers<void>()
+    const finishStop = Promise.withResolvers<void>()
+    supervisor.stopLocalDeployment = async (_sandboxId, processId) => {
+      supervisor.stops.push(processId)
+      entered.resolve()
+      await finishStop.promise
+      supervisor.sessions.delete(processId)
+      return null
+    }
+    const restart = restartManagedLocalDeployment(deployment.id, { explicit: true })
+    try {
+      await entered.promise
+      const observed = await refreshLocalDeploymentHealth(deployment.id)
+      expect(observed).toMatchObject({ status: 'running', managedRunId: previous.managedRunId })
+      expect(observed.updatedAt).not.toBe(new Date(1).toISOString())
+      finishStop.resolve()
+      expect(await restart).toMatchObject({ status: 'restarting', restartCount: 1 })
+      expect(supervisor.stops).toEqual([previous.processId])
+      expect(supervisor.starts).toHaveLength(1)
+    } finally {
+      finishStop.resolve()
+      await restart
+    }
+  })
+
+  it('reserves the initial never-policy launch despite a concurrent starting heartbeat', async () => {
+    const squad = await createTestSquad('first-launch-heartbeat')
+    const deployment = await createLocalDeployment(squad, {
+      name: 'web',
+      port: 5173,
+      command: 'fixture',
+      restartPolicy: 'never',
+    })
+    const writeQueued = Promise.withResolvers<void>()
+    let start: Promise<LocalDeployment> | undefined
+    try {
+      await withDedicatedDbTransaction(async (tx) => {
+        // Hold the same write a starting observation makes: only updatedAt
+        // changes. Reservation reads the last committed row, then queues on it.
+        await tx
+          .update(localDeployments)
+          .set({ updatedAt: new Date(1) })
+          .where(eq(localDeployments.id, deployment.id))
+        setDatabaseQueryObserverForTest((query) => {
+          if (query.startsWith('update "local_deployments"')) writeQueued.resolve()
+        })
+        start = startManagedLocalDeployment(deployment.id, { ensureSquadSandbox: async () => '/workspace', supervisor })
+        await Promise.race([writeQueued.promise, start])
+      })
+    } finally {
+      setDatabaseQueryObserverForTest(undefined)
+    }
+    expect(await start).toMatchObject({ status: 'starting', restartPolicy: 'never', restartCount: 0 })
+    expect(supervisor.starts).toHaveLength(1)
+    expect((await getLocalDeployment(deployment.id))?.processId).toBeString()
+  })
+
+  for (const conflict of ['stop', 'archive', 'new-generation'] as const) {
+    it(`does not reserve after ${conflict} wins during the old generation stop`, async () => {
+      const squad = await createTestSquad(`restart-loses-${conflict}`)
+      const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+      const previous = runFixture(deployment.id)
+      await updateLocalDeploymentRecord(deployment.id, { status: 'running', ...previous })
+      const entered = Promise.withResolvers<void>()
+      const finishStop = Promise.withResolvers<void>()
+      supervisor.stopLocalDeployment = async (_sandboxId, processId) => {
+        supervisor.stops.push(processId)
+        entered.resolve()
+        await finishStop.promise
+        return null
+      }
+      const restart = restartManagedLocalDeployment(deployment.id, { explicit: true }).catch((error) => error)
+      try {
+        await entered.promise
+        const newer = runFixture(deployment.id)
+        if (conflict === 'new-generation') {
+          await updateLocalDeploymentRecord(deployment.id, { ...newer, status: 'running' })
+        } else {
+          await expect(
+            stopManagedLocalDeployment(deployment.id, conflict === 'stop' ? 'manual-stop' : 'archive', {
+              ensureSquadSandbox: async () => '/workspace',
+              supervisor,
+            })
+          ).rejects.toThrow('cleanup unverified')
+        }
+        finishStop.resolve()
+        expect(await restart).toBeInstanceOf(Error)
+        expect(supervisor.starts).toHaveLength(0)
+        expect(supervisor.stops).toEqual([previous.processId])
+        expect(await getLocalDeployment(deployment.id)).toMatchObject(
+          conflict === 'new-generation'
+            ? { status: 'running', managedRunId: newer.managedRunId }
+            : { status: 'stopped', managedRunId: previous.managedRunId, lastStop: { reason: 'cleanup_unverified' } }
+        )
+      } finally {
+        finishStop.resolve()
+        await restart
+      }
+    })
+  }
+
   it('automatic recovery still leaves a restartPolicy never app alone', async () => {
     const squad = await createTestSquad('auto-never')
     const deployment = await createLocalDeployment(squad, {
@@ -521,7 +647,7 @@ describe('localDeployment health', () => {
     await updateLocalDeploymentRecord(deployment.id, { status: 'running' })
     supervisor.failStartsFor.add(deployment.id)
     await expect(restartManagedLocalDeployment(deployment.id)).rejects.toThrow('Managed app launch failed')
-    expect((await getLocalDeployment(deployment.id))?.status).toBe('crashed')
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({ status: 'crashed', restartCount: 0 })
   })
 
   it('does not write an older probe over a newer restart generation', async () => {
@@ -635,13 +761,32 @@ describe('localDeployment health', () => {
       throw new Error('fixture dropped the result')
     }
     await expect(restartManagedLocalDeployment(deployment.id)).rejects.toThrow('launch outcome is unverified')
-    expect((await getLocalDeployment(deployment.id))?.processId).toBeNull()
-    expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('unhealthy')
+    expect(await getLocalDeployment(deployment.id)).toMatchObject({ processId: null, restartCount: 0 })
+    expect(await refreshLocalDeploymentHealth(deployment.id)).toMatchObject({ status: 'unhealthy', restartCount: 0 })
     connectResult = true
     await restartManagedLocalDeploymentsForSandbox(deployment.sandboxId)
-    expect((await refreshLocalDeploymentHealth(deployment.id)).status).toBe('running')
+    expect(await refreshLocalDeploymentHealth(deployment.id)).toMatchObject({ status: 'running', restartCount: 1 })
+    expect((await refreshLocalDeploymentHealth(deployment.id)).restartCount).toBe(1)
     expect(supervisor.starts).toHaveLength(1)
     expect(supervisor.stops).toHaveLength(0)
+  })
+
+  it('counts a successful restart exactly once if readiness precedes acknowledgement', async () => {
+    const squad = await createTestSquad('ready-before-restart-ack')
+    const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
+    const start = supervisor.startManagedLocalDeployment.bind(supervisor)
+    const counts: number[] = []
+    supervisor.startManagedLocalDeployment = async (args) => {
+      counts.push((await getLocalDeployment(deployment.id))!.restartCount)
+      const result = await start(args)
+      supervisor.sessions.set(result.processId, true)
+      counts.push((await refreshLocalDeploymentHealth(deployment.id)).restartCount)
+      return result
+    }
+    connectResult = true
+    expect(await restartManagedLocalDeployment(deployment.id)).toMatchObject({ status: 'running', restartCount: 1 })
+    expect(counts).toEqual([0, 1])
+    expect((await refreshLocalDeploymentHealth(deployment.id)).restartCount).toBe(1)
   })
 
   it('bounds a hung session observation and rejects expired late results', async () => {

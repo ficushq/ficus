@@ -352,7 +352,7 @@ describe('localDeployment service', () => {
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture' })
     const managedRunId = crypto.randomUUID()
     await updateLocalDeploymentRecord(deployment.id, { managedRunId, status: 'running', restartCount: 2 })
-    const stops = new Map([[deployment.id, { managedRunId: crypto.randomUUID(), restartCount: 1, lastStop: null }]])
+    const stops = new Map([[deployment.id, { managedRunId: crypto.randomUUID(), lastStop: null }]])
     await expect(markLocalDeploymentsStoppedForSandbox(squad.sandboxId, 'migration', stops)).rejects.toThrow('changed')
     expect(await getLocalDeployment(deployment.id)).toMatchObject({ managedRunId, status: 'running', restartCount: 2 })
   })

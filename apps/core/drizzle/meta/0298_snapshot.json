@@ -12493,6 +12493,13 @@
           "primaryKey": false,
           "notNull": false
         },
+        "managed_restart_pending": {
+          "name": "managed_restart_pending",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
         "restart_policy": {
           "name": "restart_policy",
           "type": "local_deployment_restart_policy",

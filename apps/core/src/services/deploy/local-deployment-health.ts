@@ -197,6 +197,7 @@ export async function stopManagedLocalDeployment(
         id,
         {
           managedRunId: 'idle',
+          managedRestartPending: false,
           processId: null,
           lastStop: stop ?? requestedStop(request),
         },
@@ -290,7 +291,7 @@ export async function refreshLocalDeploymentHealth(target: string | LocalDeploym
     return update({
       status: 'running',
       keepSandboxAlive: true,
-      ...(run ? { processId: ownedLocalDeploymentSessionName(run) } : {}),
+      ...(run ? { processId: ownedLocalDeploymentSessionName(run), confirmManagedRestart: true } : {}),
     })
   return update({ status: initialGrace ? 'starting' : 'unhealthy' })
 }
@@ -535,8 +536,8 @@ async function restartManagedLocalDeploymentOnce(
     // A second Core process may have completed recovery while we ensured the
     // box. Its new generation wins; do not immediately kill/restart it again.
     if (
-      current.restartCount !== localDeployment.restartCount ||
       current.managedRunId !== localDeployment.managedRunId ||
+      current.sandboxId !== localDeployment.sandboxId ||
       (!opts.initial && !opts.explicit && current.restartPolicy !== 'always')
     )
       return current
@@ -579,13 +580,14 @@ async function restartManagedLocalDeploymentOnce(
     const runId = crypto.randomUUID()
     // This write commits independently of the advisory lock transaction. A
     // Core crash or lost executor response must not erase the pending identity.
+    // A health-only write during the verified stop does not invalidate it.
     const reserved = await updateLocalDeploymentRecord(
       current.id,
       {
         managedRunId: runId,
         processId: null,
         status: opts.initial ? 'starting' : 'restarting',
-        restartCount: current.restartCount + (opts.initial ? 0 : 1),
+        managedRestartPending: !opts.initial,
         memoryGroup: null,
         ...(previousStop
           ? { lastStop: previousStop }
@@ -593,7 +595,7 @@ async function restartManagedLocalDeploymentOnce(
             ? { lastStop: withoutRestartDeferral(current.lastStop) }
             : {}),
       },
-      { expectedRecord: current, onlyLive: !explicitlyRestartingStopped }
+      { reserveFrom: current }
     )
     if (reserved.managedRunId !== runId) {
       if (opts.explicit)
@@ -633,7 +635,9 @@ async function restartManagedLocalDeploymentOnce(
           ? latest
           : await updateLocalDeploymentRecord(
               current.id,
-              confirmedFailure ? { status: 'crashed', keepSandboxAlive: false } : { status: 'unhealthy' },
+              confirmedFailure
+                ? { status: 'crashed', keepSandboxAlive: false, managedRestartPending: false }
+                : { status: 'unhealthy' },
               { expectedRunId: runId, expectedRecord: latest, onlyLive: true }
             )
       await reapIfStopped(recorded)
@@ -649,6 +653,7 @@ async function restartManagedLocalDeploymentOnce(
         // Only health observation, not an acknowledgement, writes readiness.
         keepSandboxAlive: true,
         processId: launched.processId,
+        confirmManagedRestart: true,
         memoryGroup: launched.memoryGroup ?? null,
       },
       { expectedRunId: runId, onlyLive: true }
@@ -747,7 +752,6 @@ export async function stopLocalDeploymentSessions(
       app.id,
       {
         managedRunId: app.managedRunId,
-        restartCount: app.restartCount,
         lastStop: null,
       },
     ])

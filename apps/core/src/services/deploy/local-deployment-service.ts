@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'crypto'
-import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or } from 'drizzle-orm'
+import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, or, sql } from 'drizzle-orm'
 import type {
   CreateLocalDeploymentInput,
   LocalDeployment,
@@ -540,7 +540,6 @@ export async function listLiveLocalDeploymentsForSandbox(sandboxId: string): Pro
 
 export interface SandboxAppStopEvidence {
   managedRunId: LocalDeployment['managedRunId']
-  restartCount: number
   lastStop: LocalDeploymentLastStop | null
 }
 
@@ -557,11 +556,7 @@ export async function markLocalDeploymentsStoppedForSandbox(
     for (let attempt = 0; app && attempt < 2; attempt++) {
       if (app.archivedAt) break
       const evidence = stops?.get(app.id)
-      if (
-        app.mode === 'managed' &&
-        stops &&
-        (!evidence || evidence.managedRunId !== app.managedRunId || evidence.restartCount !== app.restartCount)
-      ) {
+      if (app.mode === 'managed' && stops && (!evidence || evidence.managedRunId !== app.managedRunId)) {
         if (request === 'migration') throw new Error(`Managed app ${app.id} changed after migration cleanup`)
         break
       }
@@ -584,20 +579,22 @@ export async function markLocalDeploymentsStoppedForSandbox(
           lastStop,
           ...(cleanupUnverified
             ? {}
-            : { processId: null, ...(app.mode === 'managed' ? { managedRunId: 'idle' } : {}) }),
+            : {
+                processId: null,
+                ...(app.mode === 'managed' ? { managedRunId: 'idle', managedRestartPending: false } : {}),
+              }),
         },
         { expectedRecord: app }
       )
       if (
         updated.status === status &&
-        updated.restartCount === app.restartCount &&
         updated.managedRunId === (app.mode === 'managed' && !cleanupUnverified ? 'idle' : app.managedRunId) &&
         updated.lastStop?.reason === lastStop.reason &&
         updated.lastStop.at === new Date(lastStop.at).toISOString()
       )
         break
       // Never apply an old stop receipt to a different launch generation.
-      if (updated.managedRunId !== app.managedRunId || updated.restartCount !== app.restartCount) {
+      if (updated.managedRunId !== app.managedRunId) {
         if (request === 'migration') throw new Error(`Managed app ${app.id} changed during migration cleanup`)
         break
       }
@@ -611,6 +608,9 @@ export interface UpdateLocalDeploymentRecordInput {
   keepSandboxAlive?: boolean
   processId?: string | null
   managedRunId?: string | null
+  managedRestartPending?: boolean
+  /** Count a successful owned restart, atomically consuming its pending flag. */
+  confirmManagedRestart?: boolean
   restartCount?: number
   /** null clears it (a launch removing a restart deferral note that stood alone). */
   lastStop?: LocalDeploymentLastStop | null
@@ -713,6 +713,8 @@ export async function updateLocalDeploymentRecord(
     >
     onlyLive?: boolean
     expectedRunId?: string
+    /** Launch reservation fences lifecycle, not timestamp, readiness or count. */
+    reserveFrom?: Pick<LocalDeployment, 'managedRunId' | 'sandboxId' | 'status'>
   } = {}
 ): Promise<LocalDeployment> {
   const conditions = [eq(localDeployments.id, id)]
@@ -739,13 +741,31 @@ export async function updateLocalDeploymentRecord(
         : eq(localDeployments.managedRunId, expected.managedRunId)
     )
   }
+  if (guard.reserveFrom) {
+    const previous = guard.reserveFrom
+    conditions.push(
+      previous.managedRunId == null
+        ? isNull(localDeployments.managedRunId)
+        : eq(localDeployments.managedRunId, previous.managedRunId),
+      eq(localDeployments.sandboxId, previous.sandboxId),
+      isNull(localDeployments.archivedAt),
+      sql`${localDeployments.lastStopReason} is distinct from 'cleanup_unverified'`,
+      previous.status === 'stopped' ? eq(localDeployments.status, 'stopped') : ne(localDeployments.status, 'stopped')
+    )
+  }
   if (guard.expectedRunId !== undefined) conditions.push(eq(localDeployments.managedRunId, guard.expectedRunId))
   if (guard.onlyLive) conditions.push(ne(localDeployments.status, 'stopped'), isNull(localDeployments.archivedAt))
-  const { lastStop, memoryGroup, ...lifecycle } = input
+  const { lastStop, memoryGroup, confirmManagedRestart, ...lifecycle } = input
   const [row] = await db
     .update(localDeployments)
     .set({
       ...lifecycle,
+      ...(confirmManagedRestart
+        ? {
+            restartCount: sql`${localDeployments.restartCount} + case when ${localDeployments.managedRestartPending} then 1 else 0 end`,
+            managedRestartPending: false,
+          }
+        : {}),
       ...(lastStop ? lastStopColumns(lastStop) : {}),
       ...(lastStop === null ? CLEARED_LAST_STOP : {}),
       ...(memoryGroup ? memoryGroupColumns(memoryGroup) : {}),
