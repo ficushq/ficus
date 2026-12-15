@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { digest, verifyGitProvenance } from './bundle'
@@ -53,6 +54,41 @@ test('checks remote-tracking candidate pin, main ancestry, repository and harnes
   expect(() => serve('unused', 0, '/api/app/fixture/')).toThrow('dedicated private Ficus app origin')
 })
 
+test('launch settings reject a bind-address override', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'workspace-eval-bind-policy-'))
+  directories.push(directory)
+  const config = join(directory, 'launch.json')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      origin,
+      ownerDigest: digest(owner),
+      operatorDigests: [digest(operator)],
+      repo: directory,
+      bundle: join(directory, 'missing-manifest.json'),
+      bundleDigest: 'a'.repeat(64),
+      stateDir: directory,
+      ttlMs: 60000,
+      hostname: '0.0.0.0',
+    })
+  )
+  expect(() => serve(config, 0, '/', true)).toThrow('Invalid launch configuration')
+})
+
+async function expectConnectionRefused(host: string, port: number) {
+  await expect(
+    new Promise<void>((resolve, reject) => {
+      const socket = createConnection({ host, port })
+      socket.once('connect', () => {
+        socket.destroy()
+        resolve()
+      })
+      socket.once('error', reject)
+      socket.setTimeout(2000, () => socket.destroy(new Error('TCP probe timed out')))
+    })
+  ).rejects.toMatchObject({ code: 'ECONNREFUSED' })
+}
+
 async function child(config: string, inspect: (port: number) => Promise<void>) {
   const subprocess = Bun.spawn(
     [process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, 'test-process.ts'), config],
@@ -67,20 +103,26 @@ async function child(config: string, inspect: (port: number) => Promise<void>) {
   const stdout = subprocess.stdout.getReader()
   // A hard cleanup bound even if readiness, HTTP or graceful shutdown stalls.
   const killTimer = setTimeout(() => subprocess.kill('SIGKILL'), 12000)
+  let port: number | undefined
   try {
     const { value } = await stdout.read()
     const line = new TextDecoder().decode(value)
     expect(line).toMatch(/^\d+\n$/)
-    await inspect(Number(line.trim()))
+    port = Number(line.trim())
+    // Another address in 127/8 stays local and must not reach this listener.
+    await expectConnectionRefused('127.0.0.2', port)
+    await inspect(port)
   } finally {
     subprocess.kill('SIGTERM')
     const exit = await subprocess.exited
     const extra = await stdout.read()
     clearTimeout(killTimer)
     stdout.releaseLock()
-    expect(exit).toBe(0)
+    const errors = await stderr
+    expect(exit, errors).toBe(0)
     expect(extra.done).toBe(true)
-    expect(await stderr).toBe('')
+    expect(errors).toBe('')
+    if (port !== undefined) await expectConnectionRefused('127.0.0.1', port)
   }
 }
 

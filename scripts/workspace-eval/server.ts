@@ -63,7 +63,8 @@ export function serve(configPath: string, port: number, basePath: string | undef
       operatorDigests,
     })
     const server = Bun.serve({
-      hostname: '0.0.0.0',
+      // The private proxy reaches loopback. Never bind the assigned port on a shared VM interface.
+      hostname: '127.0.0.1',
       port,
       maxRequestBodySize: 512,
       idleTimeout: 10,
