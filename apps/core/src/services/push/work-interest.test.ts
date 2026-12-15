@@ -520,6 +520,23 @@ describe('widget agent labels', () => {
     for (const label of Object.values(labels ?? {})) expect(label).not.toMatch(/aaaaaaaa|bbbbbbbb|ffffffff/)
   })
 
+  test('once one same-type agent has a purpose or name, every unlabelled one is numbered by creation order', async () => {
+    const newer = agent('aaaaaaaa-newer', { createdAt: new Date('2026-08-03T00:00:00Z') })
+    const docs = agent('cccccccc-docs', { createdAt: new Date('2026-08-01T00:00:00Z'), purpose: 'Docs' })
+    const older = agent('ffffffff-older', { createdAt: new Date('2026-08-02T00:00:00Z') })
+    const routing: Routing = {
+      version: 1,
+      waitIds: [],
+      attempts: [attempt(1, newer.id), attempt(2, docs.id), attempt(3, older.id)],
+      delivery: null,
+    }
+    expect(await widgetLabels([newer, docs, older], routing)).toEqual({
+      'cccccccc-docs': 'Engineer (Docs)',
+      'ffffffff-older': 'Engineer 1',
+      'aaaaaaaa-newer': 'Engineer 2',
+    })
+  })
+
   test('only the agents the row shows are told apart, as the app rows do', async () => {
     const labels = await widgetLabels([agent('working', { name: 'Ada' }), agent('held', { name: 'Quinn' })], {
       version: 1,
