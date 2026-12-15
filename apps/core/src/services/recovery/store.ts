@@ -34,7 +34,7 @@ import {
   workflowBindings,
 } from '../../db'
 import { successorRecoveryState, failedRecovery, continueRecovery, recoverySummary } from './policy'
-import { openWait, type DbHandle } from '../work-streams/waits'
+import { announceWaitsClosed, openWait, type DbHandle } from '../work-streams/waits'
 import { getContentSafetyRegistry } from '../security/content-safety-registry'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { restartContextForCommandError } from '../sandbox/command-drain'
@@ -973,7 +973,7 @@ export async function decideRecovery(
       .returning()
     if (current.waitId) {
       if (parsed.action === 'continue') {
-        await tx
+        const cleared = await tx
           .update(workStreamWaits)
           .set({
             closedAt: new Date(),
@@ -981,6 +981,8 @@ export async function decideRecovery(
             resolutionNote: 'Continue with one bounded recovery cycle.',
           })
           .where(and(eq(workStreamWaits.id, current.waitId), isNull(workStreamWaits.closedAt)))
+          .returning({ id: workStreamWaits.id })
+        announceWaitsClosed(cleared.map((wait) => wait.id))
         ;[updated] = await tx
           .update(recoveryEpisodes)
           .set({ waitId: null })

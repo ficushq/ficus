@@ -15,6 +15,7 @@ import { decideRecovery, openRecoveryWait, type RecoveryActor } from './store'
 import { notifyFlowWaitResolution } from '../work-streams/wait-scope'
 import { validateConfigDeclaration } from './task-declarations'
 import { eventEmitter } from '../../lib/infra/event-emitter'
+import { announceWaitsClosed } from '../work-streams/waits'
 
 export async function requestStructuredInput(
   workStreamId: string,
@@ -120,6 +121,7 @@ export async function resolveStructuredInput(
       .returning()
     return updated!
   })
+  announceWaitsClosed([closed.id])
   const stream = await WorkStream.mustFind(workStreamId)
   if (!(await notifyFlowWaitResolution(workStreamId, [closed], actor.agentId))) {
     const { notifyWorkStreamResponded } = await import('../squad/work-stream-notifications')

@@ -253,9 +253,17 @@ export async function closeOpenWaits(
         updatedAt: new Date(),
       })
       .where(inArray(recoveryEpisodes.id, recoveryIds))
-  // Resolved waits are handled Action Center items: phones drop their pushes (services/push/dismiss.ts).
-  if (closed.length) eventEmitter.emit('workStream.waitsClosed', { waitIds: closed.map((wait) => wait.id) })
+  announceWaitsClosed(closed.map((wait) => wait.id))
   return closed
+}
+
+/**
+ * Tell listeners these waits closed: resolved waits are handled Action Center items, so phones drop
+ * their pushes (services/push/dismiss.ts). Every code path that sets closed_at on a human-facing wait
+ * calls this; inside a transaction is fine, because the listener confirms the close committed.
+ */
+export function announceWaitsClosed(waitIds: string[]): void {
+  if (waitIds.length) eventEmitter.emit('workStream.waitsClosed', { waitIds })
 }
 
 /** Open waits for one stream, newest first. */
