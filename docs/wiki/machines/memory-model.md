@@ -228,6 +228,48 @@ as it was: the limits loaded by the last successful provision still apply. The
 same timeout on a calm host, and any reload that fails rather than times out,
 remain terminal containment failures.
 
+## One PID1 reload per provision and per removal
+
+`systemctl daemon-reload` re-reads every unit on the host, and while PID1
+reloads, logind cannot start a session scope, so every new SSH login on the
+host waits for it. On the host of the December 15, 2026 incident one reload
+took 8 to 10 seconds with about 2,900 loaded units. A system-mode provision
+used to trigger four (an explicit reload for the limits, another for the
+units, and the implicit ones inside `systemctl disable` and `reenable`), and
+Core's post-provision `systemctl enable --now` added a fifth. A burst of new
+boxes queued 52 reloads in 10 minutes, and provisioning steps missed the 30
+second SSH limit.
+
+Now `box-provision.sh` writes every system unit file first (limits, port
+guard, host floors, the box's units and their enablement links, removed boxes'
+leftovers), with `enable`/`disable` run as `--no-reload`, and reloads PID1
+once. A user-mode box reloads PID1 once for its root-owned limits, before
+linger can start its manager, and its own manager once for its units. Removal
+deletes everything first and reloads PID1 once at the end. For a system-mode
+box, Core enables the socket only when `systemctl is-enabled` says it is not
+(a parked box), so a fresh provision adds no reload there; a user-mode box
+keeps one `enable --now`, which reloads only its own manager.
+
+Concurrent provisions coalesce. Each run takes a ticket in
+`/run/ficus-box-reload` once its writes are on disk; a reload that started
+after a ticket was taken covers it, and a run whose ticket is covered skips
+its own reload. Reloads are serialized under a host-wide lock held for at most
+one bounded reload (20 seconds plus `timeout`'s grace); a run that cannot get
+it within 25 seconds reloads without coalescing rather than wait longer.
+
+## Leftovers of removed boxes
+
+Removal deletes the box's lock file, unit files, every enablement link to
+them, its slice drop-ins, and resets its failed units so PID1 can unload them.
+Older removals left the lock file and the failed units behind, and a box user
+deleted any other way left everything. Every provision clears up to 200 removed
+boxes' leftovers, for at most 15 seconds, (lock files, system units and links, `ficus-box-<user>.slice.d`,
+`user-<uid>.slice.d` box drop-ins of deleted uids not rewritten in 10 minutes,
+and not-found `ficus-box-box_*` units). It takes each removed box's own lock
+without waiting, so a box that is being created or removed right now keeps
+everything, and it does nothing when the account list cannot be read. The
+deletions ride the provision's single reload.
+
 ## Failed-unit hygiene
 
 A per-user manager that is SIGKILLed stays loaded as a failed
