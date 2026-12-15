@@ -756,10 +756,13 @@ export async function restartManagedLocalDeploymentsForSandbox(
  * for {@link restartManagedLocalDeploymentsForSandbox} to bring back up on the
  * TARGET box once the move is proven.
  *
- * The session kill is a no-op on an absent session, so this only rejects if
- * the box exec transport fails or the tmux server cannot be reached (the app
- * may still be running) — in which case the migration must abort pre-archive
- * rather than tar a live tree.
+ * Each run is stopped through its own receipt (a legacy row through its
+ * recorded session). A run already finished, or whose runtime incarnation has
+ * changed, counts as stopped. This rejects when any run's exit cannot be
+ * verified (transport failure, an unreachable tmux server, a lost receipt on
+ * the same runtime, the deadline) or a run changed while stopping: the app may
+ * still be running, so the migration must abort before archiving rather than
+ * tar a live tree. Nothing here marks a run stopped without that evidence.
  */
 export async function stopLocalDeploymentsForSandbox(sandboxId: string): Promise<void> {
   const stops = await stopLocalDeploymentSessions(sandboxId, 'migration')
