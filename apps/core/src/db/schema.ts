@@ -1201,6 +1201,12 @@ export const localDeployments = pgTable(
     logPath: text('log_path'),
     envSecretRefs: text('env_secret_refs').array(),
     processId: varchar('process_id', { length: 255 }),
+    /** Null = legacy ownership unknown; 'idle' = no outstanding generation; otherwise a launch UUID. */
+    managedRunId: text('managed_run_id'),
+    /** Hash of the runtime incarnation the current run was dispatched into; null when unknown. */
+    managedRunRuntime: text('managed_run_runtime'),
+    /** Consumed exactly once when a reserved restart is acknowledged or reconciled as ready. */
+    managedRestartPending: boolean('managed_restart_pending').notNull().default(false),
     restartPolicy: localDeploymentRestartPolicyEnum('restart_policy').notNull().default('always'),
     restartCount: integer('restart_count').notNull().default(0),
     /**
