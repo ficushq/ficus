@@ -245,9 +245,10 @@ guard, host floors, the box's units and their enablement links, removed boxes'
 leftovers), with `enable`/`disable` run as `--no-reload`, and reloads PID1
 once. A user-mode box reloads PID1 once for its root-owned limits, before
 linger can start its manager, and its own manager once for its units. Removal
-deletes everything first and reloads PID1 once at the end. Core enables the
-socket only when `systemctl is-enabled` says it is not (a parked box), so a
-fresh provision adds no reload there.
+deletes everything first and reloads PID1 once at the end. For a system-mode
+box, Core enables the socket only when `systemctl is-enabled` says it is not
+(a parked box), so a fresh provision adds no reload there; a user-mode box
+keeps one `enable --now`, which reloads only its own manager.
 
 Concurrent provisions coalesce. Each run takes a ticket in
 `/run/ficus-box-reload` once its writes are on disk; a reload that started
@@ -262,7 +263,7 @@ Removal deletes the box's lock file, unit files, every enablement link to
 them, its slice drop-ins, and resets its failed units so PID1 can unload them.
 Older removals left the lock file and the failed units behind, and a box user
 deleted any other way left everything. Every provision clears up to 200 removed
-boxes' leftovers (lock files, system units and links, `ficus-box-<user>.slice.d`,
+boxes' leftovers, for at most 15 seconds, (lock files, system units and links, `ficus-box-<user>.slice.d`,
 `user-<uid>.slice.d` box drop-ins of deleted uids not rewritten in 10 minutes,
 and not-found `ficus-box-box_*` units). It takes each removed box's own lock
 without waiting, so a box that is being created or removed right now keeps
