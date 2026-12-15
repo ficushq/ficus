@@ -148,6 +148,9 @@ test('rotation, clear, disable and assignment changes fence prior grants without
       .where(eq(githubGhcrCapabilities.connectionId, primary))
     expect(await resolveGhcrGrant(squadId, ref)).toBeNull()
     expect(await readGitHubGhcrSettings(primary)).toMatchObject({ credential: { present: true, expired: true } })
+    await expect(updateGitHubGhcrSettings(primary, { images: [ref, otherRef] }, 'fixture')).rejects.toThrow(
+      'The stored token has expired'
+    )
     const cleared = await updateGitHubGhcrSettings(primary, { credential: null }, 'fixture')
     expect(cleared).toMatchObject({ enabled: false, credential: { present: false, expiresAt: null } })
     await db.delete(integrationConnections).where(eq(integrationConnections.id, primary))

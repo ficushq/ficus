@@ -201,6 +201,7 @@ test('GHCR configuration keeps the stdin credential out of command arguments, st
   const safe = { enabled: true, credential: { present: true, expiresAt } }
   const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
   ;(apiPatch as AnyMock).mockResolvedValue(safe)
+  ;(apiGet as AnyMock).mockResolvedValue({ revision: 'revision-1' })
   ;(output as AnyMock).mockClear()
   await run(
     [
@@ -220,6 +221,7 @@ test('GHCR configuration keeps the stdin credential out of command arguments, st
     pat
   )
   expect(apiPatch).toHaveBeenCalledWith(path, {
+    expectedRevision: 'revision-1',
     enabled: true,
     username: 'example-reader',
     images: [image],
@@ -229,7 +231,7 @@ test('GHCR configuration keeps the stdin credential out of command arguments, st
   await run(['integration', 'ghcr', 'status', 'account-1'])
   expect(apiGet).toHaveBeenCalledWith(path)
   await run(['integration', 'ghcr', 'configure', 'account-1', '--clear-pat'])
-  expect(apiPatch).toHaveBeenLastCalledWith(path, { credential: null })
+  expect(apiPatch).toHaveBeenLastCalledWith(path, { credential: null, expectedRevision: 'revision-1' })
   ;(apiPatch as AnyMock).mockRejectedValueOnce(new Error(`Request rejected: ${pat}`))
   await run(['integration', 'ghcr', 'configure', 'account-1', '--pat-stdin', '--expires-at', expiresAt], pat)
   expect(outputError).toHaveBeenLastCalledWith(new Error('Request rejected: [redacted]'))

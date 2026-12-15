@@ -162,6 +162,10 @@ export async function updateGitHubGhcrSettings(connectionId: string, input: Ghcr
     } else if (patExpiresAt && username !== current?.username) {
       throw new GhcrSettingsConflict('Replace or clear the token when changing the registry login.')
     }
+    if (enabled && !input.credential && patExpiresAt && patExpiresAt.getTime() <= Date.now())
+      throw new GhcrSettingsConflict(
+        'The stored token has expired. Replace the token or turn off pulls to save changes.'
+      )
     if (enabled && (!username || !images.length || !patExpiresAt || patExpiresAt.getTime() <= Date.now()))
       throw new GhcrSettingsConflict(
         'Enabling pulls requires a registry login, approved image digests and an unexpired token.'

@@ -65,6 +65,8 @@ export function registerIntegrationCommands(
           body.credential = { pat: await dependencies.readCredential(), expiresAt: options.expiresAt }
         }
         if (!Object.keys(body).length) throw new Error('Specify at least one GHCR setting to change')
+        // Refuse the write if another operator changed the settings since this read.
+        body.expectedRevision = (await apiGet<GitHubGhcrSettings>(ghcrPath(connection))).revision ?? null
         const result = await apiPatch<GitHubGhcrSettings>(ghcrPath(connection), body).catch((error: unknown) => {
           // The Core route never reflects the PAT. Guard output even if an intermediary does.
           const pat = body.credential?.pat
