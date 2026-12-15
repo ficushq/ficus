@@ -30,6 +30,7 @@ import {
   readRequiredStatusChecks,
   enableAutoMerge,
   hasWriteAccess,
+  headPushedAt,
   mergePullRequest,
   parseHead,
   readPullRequest,
@@ -428,6 +429,14 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
         for (const review of live.reviews)
           if (!review.isBot && review.state === 'APPROVED' && !(review.author in writeAccess))
             writeAccess[review.author] = await withDisableHint(() => hasWriteAccess(github, repo, review.author))
+        // GitHub can rebind an older approval to a head merged in from the base, so an approval of the
+        // head counts only when submitted after the head was pushed; an unreadable push time refuses it.
+        const approvedOnHead = live.reviews.some(
+          (review) => !review.isBot && review.state === 'APPROVED' && review.commit === live.headRefOid
+        )
+        const pushedAt = approvedOnHead
+          ? await headPushedAt(github, repo, live.headRefName, live.headRefOid).catch(() => undefined)
+          : undefined
         // Unreadable rules leave this undefined, which refuses only the queue that would rely on them.
         const freshApprovalRequired =
           typeof git.baseBranch === 'string'
@@ -456,6 +465,7 @@ export function registerPrCommands(program: Command, dependencies: PrCommandDepe
           ...(freshApprovalRequired !== undefined ? { freshApprovalRequired } : {}),
           ...(requiredStatusChecks !== undefined ? { requiredStatusChecks } : {}),
           ...(ciStart !== undefined ? { ciStart } : {}),
+          ...(pushedAt !== undefined ? { headPushedAt: pushedAt } : {}),
         })
         const summary = {
           repo,

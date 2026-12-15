@@ -14,7 +14,8 @@
  *   the approval policy allows it: every internal review step
  *   (run by an agent other than the one whose work it approves) approved this exact head (Core
  *   records the head a result was submitted at), or a reviewer with write access approved this exact
- *   head on GitHub (the only basis for flows without a review step);
+ *   head on GitHub after it was pushed (the only basis for flows without a review step; GitHub moves an
+ *   older approval onto a head merged in from the base, which never counts);
  * - queues native auto-merge (GraphQL `enablePullRequestAutoMerge`, which GitHub refuses on a CLEAN
  *   pull request instead of merging it) while the pull request is not yet mergeable, but only when
  *   that same approval already holds, or, for a flow without a review step, when GitHub still
@@ -63,6 +64,8 @@ export interface LiveReview {
   isBot: boolean
   state: string
   commit?: string
+  /** When the review was submitted; GitHub can rebind its commit to a head pushed after this. */
+  submittedAt?: string
 }
 
 export interface LiveCheck {
@@ -127,6 +130,12 @@ export interface MergeFacts {
    * PR CI needs it read and empty.
    */
   requiredStatusChecks?: string[]
+  /**
+   * When the head was last pushed to the pull request's branch (the repository activity's push
+   * timestamp), read only when GitHub reports a human approval on the head; undefined when it was not
+   * or could not be read. A GitHub approval of the head counts only when submitted after it.
+   */
+  headPushedAt?: string
   /**
    * Whether CI is starting on the head, read only when a CLEAN head has no PR CI and the base requires
    * no status check; undefined when it was not or could not be read. A merge without PR CI needs it.
@@ -320,22 +329,47 @@ export function standingReviews(reviews: LiveReview[]): LiveReview[] {
 }
 
 /**
- * Human approvers whose standing review approves exactly `head`, other than the pull request's
- * author and the account running the command.
+ * Standing human approvals GitHub reports on exactly `head`, other than by the pull request's author
+ * and the account running the command. GitHub can report an approval on a head it never saw: after a
+ * merge from the base that leaves the diff unchanged, it moves the approval's commit to the new head.
+ * Only `approvedAfterPush` shows the reviewer saw the head.
+ */
+export function exactHeadApprovals(
+  pr: Pick<LivePullRequest, 'reviews' | 'author'>,
+  head: string,
+  callerLogin?: string
+): LiveReview[] {
+  return standingReviews(pr.reviews).filter(
+    (review) =>
+      review.state === 'APPROVED' &&
+      review.commit === head &&
+      review.author !== pr.author &&
+      review.author !== callerLogin
+  )
+}
+
+/**
+ * Whether `review` was submitted after the head was pushed (`headPushedAt`), so the reviewer can have
+ * seen it. An unknown push or submission time is never after.
+ */
+export function approvedAfterPush(review: Pick<LiveReview, 'submittedAt'>, headPushedAt: string | undefined): boolean {
+  const pushed = headPushedAt ? Date.parse(headPushedAt) : Number.NaN
+  const submitted = review.submittedAt ? Date.parse(review.submittedAt) : Number.NaN
+  return !Number.isNaN(pushed) && !Number.isNaN(submitted) && submitted > pushed
+}
+
+/**
+ * Human approvers whose standing review approves exactly `head` and was submitted after the head was
+ * pushed, other than the pull request's author and the account running the command.
  */
 export function exactHeadApprovers(
   pr: Pick<LivePullRequest, 'reviews' | 'author'>,
   head: string,
+  headPushedAt: string | undefined,
   callerLogin?: string
 ): string[] {
-  return standingReviews(pr.reviews)
-    .filter(
-      (review) =>
-        review.state === 'APPROVED' &&
-        review.commit === head &&
-        review.author !== pr.author &&
-        review.author !== callerLogin
-    )
+  return exactHeadApprovals(pr, head, callerLogin)
+    .filter((review) => approvedAfterPush(review, headPushedAt))
     .map((review) => review.author)
 }
 
@@ -510,7 +544,14 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
     )
 
   const hasReviewSteps = reviewStepIds(flow.definition).length > 0
-  const approvers = exactHeadApprovers(pr, expectedHead, facts.callerLogin).filter((login) => facts.writeAccess[login])
+  const onHead = exactHeadApprovals(pr, expectedHead, facts.callerLogin).filter(
+    (review) => facts.writeAccess[review.author]
+  )
+  const approvers = onHead
+    .filter((review) => approvedAfterPush(review, facts.headPushedAt))
+    .map((review) => review.author)
+  // Approvals GitHub reports on this head that cannot be shown to have seen it.
+  const stale = onHead.filter((review) => !approvedAfterPush(review, facts.headPushedAt))
   const reviewedHere = hasReviewSteps && internalReviewCovers(flow, expectedHead)
   const basis = approvers.length
     ? `approved on GitHub by ${approvers.join(', ')} on the exact head`
@@ -520,17 +561,32 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
           .join(', ')}) approved the exact head`
       : undefined
   const earlier = standingReviews(pr.reviews)
-    .filter((entry) => entry.state === 'APPROVED')
+    .filter((entry) => entry.state === 'APPROVED' && !stale.includes(entry))
     .map((entry) => `${entry.author} on ${short(entry.commit)}`)
-  const github = earlier.length
-    ? `no GitHub approval of this exact head counts (approvals seen: ${earlier.join(', ')}; an approval counts only on this head, by a reviewer with write access other than the author and this credential)`
-    : 'no reviewer with write access approved it on GitHub'
+  const staleText = stale
+    .map((review) => `${review.author} (submitted ${review.submittedAt ?? 'at an unknown time'})`)
+    .join(', ')
+  const staleGap = !stale.length
+    ? undefined
+    : facts.headPushedAt && !Number.isNaN(Date.parse(facts.headPushedAt))
+      ? `GitHub reports the approval by ${staleText} on ${expectedHead}, but that head was pushed at ${facts.headPushedAt}, after the approval, so the reviewer never saw it (GitHub moves an approval to a head merged in from the base when the diff is unchanged)`
+      : `GitHub reports the approval by ${staleText} on ${expectedHead}, but Ficus could not read when that head was pushed to the pull request's branch, so it cannot show the approval came after it`
+  const github = staleGap
+    ? `no GitHub approval of this exact head counts: ${staleGap}${earlier.length ? ` (other approvals seen: ${earlier.join(', ')})` : ''}`
+    : earlier.length
+      ? `no GitHub approval of this exact head counts (approvals seen: ${earlier.join(', ')}; an approval counts only on this head, submitted after it was pushed, by a reviewer with write access other than the author and this credential)`
+      : 'no reviewer with write access approved it on GitHub'
   const missing = hasReviewSteps
     ? `${internalReviewGap(flow, expectedHead) ?? 'the internal review does not cover it'}, and ${github}`
     : `this flow has no internal review step and ${github}`
+  const reReview = stale.length
+    ? `request a re-review from ${stale.map((review) => review.author).join(', ')} so they approve ${expectedHead} itself`
+    : undefined
   const next = hasReviewSteps
-    ? 'Request tracked rework so the review step reviews this head, or ask the required reviewer to approve it, then run this again.'
-    : 'Ask the required reviewer to approve this exact head, then run this again.'
+    ? `Request tracked rework so the review step reviews this head, or ${reReview ?? 'ask the required reviewer to approve it'}, then run this again.`
+    : reReview
+      ? `${reReview.charAt(0).toUpperCase()}${reReview.slice(1)}, then run this again.`
+      : 'Ask the required reviewer to approve this exact head, then run this again.'
 
   /**
    * Whether GitHub may be left to merge this head later. The approval the CLEAN path needs already
@@ -552,7 +608,7 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
       pr.reviewDecision === null
         ? 'the base branch does not require an approving review, so GitHub would merge it once CI passes'
         : pr.reviewDecision === 'APPROVED'
-          ? 'GitHub already counts an approval of another commit, so it would merge this head once CI passes'
+          ? `GitHub already counts ${stale.length ? 'an approval submitted before this head was pushed' : 'an approval of another commit'}, so it would merge this head once CI passes`
           : 'GitHub would merge it on any later approval although the internal review has not covered it'
     return `Nobody approved the exact head ${expectedHead} (${missing}), and ${why}.`
   }
@@ -649,7 +705,7 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
 const PULL_REQUEST_QUERY = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){
 id number url state isDraft author{login} baseRefName headRefName headRefOid isCrossRepository mergeStateStatus
 reviewDecision autoMergeRequest{mergeMethod}
-latestOpinionatedReviews(first:100){nodes{state author{__typename login} commit{oid}}}
+latestOpinionatedReviews(first:100){nodes{state submittedAt author{__typename login} commit{oid}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){pageInfo{hasNextPage endCursor} nodes{__typename
 ... on CheckRun{name status conclusion} ... on StatusContext{context state}}}}}}}}}}`
 
@@ -684,6 +740,7 @@ interface GraphQLPullRequest {
   latestOpinionatedReviews: {
     nodes: Array<{
       state: string
+      submittedAt: string | null
       author: { __typename: string; login: string } | null
       commit: { oid: string } | null
     }>
@@ -752,6 +809,7 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
       isBot: review.author?.__typename !== 'User',
       state: review.state,
       ...(review.commit ? { commit: review.commit.oid } : {}),
+      ...(review.submittedAt ? { submittedAt: review.submittedAt } : {}),
     })),
     ...(rollup ? { checksState: rollup.state } : {}),
     ...(head?.oid === pr.headRefOid ? {} : { checksUnread: true }),
@@ -881,8 +939,9 @@ async function allPages<T>(github: GitHubRequest, path: string, key: string): Pr
 /**
  * When `head` was last pushed to `branch`, from the repository's activity (newest first); undefined
  * when no push, force push or branch creation there left the branch at `head` in the latest 100.
+ * Throws when the activity cannot be read.
  */
-async function headPushedAt(
+export async function headPushedAt(
   github: GitHubRequest,
   repo: string,
   branch: string,
