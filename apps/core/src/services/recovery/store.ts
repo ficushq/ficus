@@ -275,7 +275,7 @@ export function recoveryHoldGuidance(record: RecoveryRecord): string {
   const resolution = record.workStreamId
     ? record.waitId
       ? `Flow wait ${record.waitId} belongs to work stream ${record.workStreamId}.`
-      : 'No current flow wait could be bound; the runtime retains the hold and reports a diagnostic.'
+      : 'No current flow attempt owns it; the runtime retains the hold, reports a diagnostic and exposes it as a whole-stream wait when it refuses a run.'
     : `This standalone recovery belongs to agent ${record.agentId}.`
   return `Recovery is ${record.state.state === 'stopped' ? 'stopped' : 'held'}; an authorized decision is required before retrying this operation. ${reference}. ${recoverySummary(record.state).text} ${resolution} The squad manager or an eligible owner decides Continue or Stop using this record id and version. End your turn and wait for that authorized decision; do not resolve your own recovery. Do not invent a recovery reference or request technical evidence from a person. Continue grants only a bounded cycle, not permission to repeat unknown external side effects or bypass other gates.`
 }
@@ -314,7 +314,7 @@ export async function recoveryRetryDelay(origin: RecoveryOrigin, operation: stri
       if (!current || current.state.state === 'resolved') return null
       if (current.state.state === 'recovering')
         return Math.max(0, (current.state.nextRetryAt ?? 0) - (await databaseNow(tx)))
-      return ensureRecoveryHold(tx, current)
+      return ensureRecoveryHold(tx, current, { exposeUnbound: true })
     })
     if (held === null) return 0
     if (typeof held === 'number') return held
@@ -445,13 +445,57 @@ async function lockRecord(tx: Tx, recoveryId: string): Promise<RecoveryRecord> {
   return record
 }
 
-export function recoveryWaitSnapshot(record: RecoveryRecord): StructuredManualWait {
+const UNBOUND_HOLD_TEXT =
+  'No current flow attempt owns this recovery, so it holds the work stream until it is decided. Stop retires this stale hold and keeps its counts for later attempts; Continue cannot move it to another attempt.'
+
+/** `unbound`: a whole-stream hold with no owning attempt, whose only decision is a retiring Stop. */
+export function recoveryWaitSnapshot(record: RecoveryRecord, { unbound = false } = {}): StructuredManualWait {
+  const summary = recoverySummary(record.state)
   return {
     request: { schemaVersion: 1, kind: 'continue', recoveryId: record.id, expectedRecoveryVersion: record.version },
-    summary: recoverySummary(record.state),
+    summary: unbound ? { ...summary, text: `${summary.text} ${UNBOUND_HOLD_TEXT}` } : summary,
     version: record.version,
-    ...(record.state.state === 'stopped' ? { stopped: true } : {}),
+    // A stopped unbound hold still awaits the Stop that retires it.
+    ...(record.state.state === 'stopped' && !unbound ? { stopped: true } : {}),
   }
+}
+
+/**
+ * Expose a held stream recovery that no current attempt can adopt as a whole-stream wait. Without
+ * it the hold refuses every run of its agent in the stream while no wait, Needs You card or decision
+ * path exists. It keeps the record's counts and routing; only the authorized decider settles it.
+ */
+async function bindUnboundStreamWait(tx: Tx, record: RecoveryRecord): Promise<RecoveryRecord> {
+  const workStreamId = record.workStreamId!
+  const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId))
+  if (!stream || ['done', 'canceled'].includes(stream.status)) return record
+  const payload = recoveryWaitSnapshot(record, { unbound: true })
+  const actor = record.state.ownerEscalated ? 'human' : 'manager'
+  if (record.waitId) {
+    const [existing] = await tx
+      .update(workStreamWaits)
+      .set({ actor, structured: payload, message: payload.summary.text })
+      .where(and(eq(workStreamWaits.id, record.waitId), isNull(workStreamWaits.closedAt)))
+      .returning({ id: workStreamWaits.id })
+    if (existing) return record
+  }
+  const { wait } = await openWait(tx, {
+    workStreamId,
+    scope: 'stream',
+    type: 'manual',
+    createdBy: 'system',
+    createdByAgentId: record.agentId,
+    actor,
+    message: payload.summary.text,
+    structured: payload,
+    unboundRecoveryHold: true,
+  })
+  const [updated] = await tx
+    .update(recoveryEpisodes)
+    .set({ waitId: wait.id })
+    .where(eq(recoveryEpisodes.id, record.id))
+    .returning()
+  return updated!
 }
 
 /** A known workflow origin can never be inferred from the agent's current session. */
@@ -477,7 +521,12 @@ async function recoveryAttemptIsCurrent(tx: DbHandle, record: RecoveryRecord): P
   )
 }
 
-async function ensureRecoveryHold(tx: Tx, record: RecoveryRecord): Promise<RecoveryRecord> {
+async function ensureRecoveryHold(
+  tx: Tx,
+  record: RecoveryRecord,
+  /** Set where the hold refuses a run, so an unadoptable stream hold becomes a visible wait. */
+  { exposeUnbound = false }: { exposeUnbound?: boolean } = {}
+): Promise<RecoveryRecord> {
   if (!['waiting-manager', 'waiting-owner', 'stopped'].includes(record.state.state))
     throw new Error('Recovery is not awaiting a decision')
   if (!(await recoveryAttemptIsCurrent(tx, record))) {
@@ -501,7 +550,7 @@ async function ensureRecoveryHold(tx: Tx, record: RecoveryRecord): Promise<Recov
       record = held!
     }
     await reportUnroutableRecovery(record, 'attempt', tx)
-    return record
+    return exposeUnbound && record.workStreamId ? bindUnboundStreamWait(tx, record) : record
   }
   const recipients = await recoveryRecipients(record, tx)
   if (recipients.target === 'owner' && !record.state.ownerEscalated) {
@@ -569,12 +618,16 @@ async function publish(record: RecoveryRecord): Promise<void> {
           recipientId,
           senderType: 'system',
           subject: 'Recovery has no current owning attempt',
-          content: `Recovery ${record.id} (version ${record.version}) retained its counters, but no current owning attempt can accept a retry. Inspect the workflow and stop this recovery if its attempt has ended. Do not retry it through another agent.`,
+          content: record.waitId
+            ? `Recovery ${record.id} (version ${record.version}) retained its counters, but no current owning attempt can accept a retry, so it holds the work stream through wait ${record.waitId}. Inspect the workflow and decide Stop on that wait to retire the stale hold. Continue cannot move it to another attempt. Do not retry it through another agent.`
+            : `Recovery ${record.id} (version ${record.version}) retained its counters, but no current owning attempt can accept a retry. Inspect the workflow and stop this recovery if its attempt has ended. Do not retry it through another agent.`,
           metadata: { source: 'recovery-unroutable', recoveryId: record.id, workStreamId: record.workStreamId },
         },
-        `recovery-unroutable:${record.id}:owner:${recipientId}`
+        `recovery-unroutable:${record.id}:owner:${recipientId}${record.waitId ? `:${record.waitId}` : ''}`
       )
     }
+    if (record.waitId && audience.squadId)
+      eventEmitter.emit('workStream.updated', { workStreamId: record.workStreamId, squadId: audience.squadId })
     return
   }
   const audience = await recoveryRecipients(record)
@@ -939,7 +992,10 @@ export async function decideRecovery(
         ? Boolean(actor.agentId && actor.agentId === audience.managerAgentId)
         : Boolean(actor.userId && audience.ownerUserIds.includes(actor.userId))
     if (!authorized) throw new Error(`Only the authorized ${target} may decide this recovery`)
-    if (parsed.action === 'continue' && !(await recoveryAttemptIsCurrent(tx, current)))
+    // A stream hold no current attempt owns can never be continued; Stop is how its decider retires it.
+    const owned = await recoveryAttemptIsCurrent(tx, current)
+    const unbound = !!current.workStreamId && !owned
+    if (parsed.action === 'continue' && !owned)
       throw new Error('Recovery has no current owning attempt; Continue cannot rebind it')
     let state =
       target === 'owner'
@@ -951,9 +1007,16 @@ export async function decideRecovery(
         : current.state
     if (parsed.action === 'continue') state = continueRecovery(state, target, await databaseNow(tx))
     else if (parsed.action === 'stop') {
-      if (!['waiting-manager', 'waiting-owner'].includes(state.state))
-        throw new Error('Recovery is not awaiting a decision')
-      state = { ...state, state: 'stopped' }
+      if (unbound) {
+        if (!['waiting-manager', 'waiting-owner', 'stopped'].includes(state.state))
+          throw new Error('Recovery is not awaiting a decision')
+        // Retire the stale hold. Its counts stay on the record, which successor episodes inherit.
+        state = { ...state, state: 'resolved', nextRetryAt: null, retired: true }
+      } else {
+        if (!['waiting-manager', 'waiting-owner'].includes(state.state))
+          throw new Error('Recovery is not awaiting a decision')
+        state = { ...state, state: 'stopped' }
+      }
     } else if (parsed.action === 'forward') {
       if (target !== 'manager' || state.state !== 'waiting-manager')
         throw new Error('Only the manager may forward an exhausted recovery')
@@ -972,13 +1035,20 @@ export async function decideRecovery(
       .where(eq(recoveryEpisodes.id, recoveryId))
       .returning()
     if (current.waitId) {
-      if (parsed.action === 'continue') {
+      if (parsed.action === 'continue' || state.retired) {
         await tx
           .update(workStreamWaits)
           .set({
             closedAt: new Date(),
             resolution: 'cleared',
-            resolutionNote: 'Continue with one bounded recovery cycle.',
+            resolutionNote: state.retired
+              ? 'Stopped; the stale recovery hold was retired.'
+              : 'Continue with one bounded recovery cycle.',
+            ...(state.retired
+              ? actor.userId
+                ? { resolvedByUserId: actor.userId }
+                : { resolvedByAgentId: actor.agentId ?? null }
+              : {}),
           })
           .where(and(eq(workStreamWaits.id, current.waitId), isNull(workStreamWaits.closedAt)))
         ;[updated] = await tx
@@ -987,7 +1057,7 @@ export async function decideRecovery(
           .where(eq(recoveryEpisodes.id, recoveryId))
           .returning()
       } else {
-        const payload = recoveryWaitSnapshot(updated!)
+        const payload = recoveryWaitSnapshot(updated!, { unbound })
         await tx
           .update(workStreamWaits)
           .set({
@@ -1019,14 +1089,14 @@ export async function decideRecovery(
     const stream = await WorkStream.mustFind(record.workStreamId)
     eventEmitter.emit('workStream.updated', { workStreamId: stream.id, squadId: stream.squadId })
     if (actor.userId) eventEmitter.emit('squadPeople.personActed', { squadId: stream.squadId })
-    if (parsed.action === 'continue') {
+    if (parsed.action === 'continue' || record.state.retired) {
       const { promoteEligibleQueuedStreams } = await import('../work-streams/admission')
       await promoteEligibleQueuedStreams(stream.squadId)
     }
     const { ensureFlowDispatch } = await import('../workflows/execution')
     await ensureFlowDispatch(record.workStreamId)
   }
-  if (parsed.action === 'continue') {
+  if (parsed.action === 'continue' || record.state.retired) {
     const { deliverInboxMessagesToAgent } = await import('../inbox/inboxDelivery')
     await deliverInboxMessagesToAgent(record.agentId)
   }

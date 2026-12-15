@@ -23,6 +23,11 @@ export interface RecoveryState {
   legacyImportUnbound?: boolean
   /** The target ledger for an exact legacy continuation episode; the original operation key is unchanged. */
   importedContinuationTargetKey?: string
+  /**
+   * An authorized Stop retired this stream hold because no current flow attempt owned it. The
+   * record keeps its counts for successor episodes; it no longer holds the agent's later runs.
+   */
+  retired?: boolean
 }
 
 export function initialRecoveryState(attempted: string): RecoveryState {
