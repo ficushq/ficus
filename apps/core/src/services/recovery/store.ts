@@ -457,6 +457,8 @@ export function recoveryWaitSnapshot(record: RecoveryRecord, { unbound = false }
     version: record.version,
     // A stopped unbound hold still awaits the Stop that retires it.
     ...(record.state.state === 'stopped' && !unbound ? { stopped: true } : {}),
+    // Lets every surface offer Stop alone; Continue is refused for a hold no attempt owns.
+    ...(unbound ? { unbound: true } : {}),
   }
 }
 

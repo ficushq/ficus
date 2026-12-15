@@ -144,8 +144,8 @@ async function supersededDeliveryHold() {
   return { record: record!, refused: refused!, origin: { agentId: worker.id, executionId: refused!.id } }
 }
 
-async function openWaits() {
-  return (await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, stream.id))).filter(
+async function openWaits(workStreamId = stream.id) {
+  return (await db.select().from(workStreamWaits).where(eq(workStreamWaits.workStreamId, workStreamId))).filter(
     (wait) => !wait.closedAt
   )
 }
@@ -169,12 +169,18 @@ test('a refused run exposes an unadoptable stream hold as a visible owner wait i
     version: held!.version,
   })
   expect(wait!.structured!.stopped).toBeUndefined()
+  expect(wait!.structured!.unbound).toBe(true)
   expect(wait!.structured!.summary.text).toContain('Stop retires this stale hold')
 
-  // Visible in Needs You for the eligible owner, and the owner is told where to decide it.
+  // Visible in Needs You for the eligible owner, offering Stop alone, and the owner is told where to decide it.
   const { listPendingActions } = await import('../agents/actions')
   const actions = await listPendingActions()
-  expect(actions.some((action) => action.id.includes(stream.id) && action.id.includes(wait!.id))).toBe(true)
+  const action = actions.find((action) => action.id.includes(stream.id) && action.id.includes(wait!.id))
+  expect(action).toBeDefined()
+  expect((action!.data as import('@ficus/shared').WorkStreamActionData).prompt).toMatchObject({
+    type: 'select',
+    options: ['Stop'],
+  })
   const notices = await db
     .select()
     .from(inbox)
@@ -237,6 +243,7 @@ test('a hold stopped before it lost its attempt is shown with Stop and can still
   expect(wait!.id).toBe(held!.waitId!)
   // Shown with its Stop action rather than as an already-final stop.
   expect(wait!.structured!.stopped).toBeUndefined()
+  expect(wait!.structured!.unbound).toBe(true)
   const decided = await decideRecovery(
     record.id,
     { action: 'stop', expectedVersion: held!.version },
@@ -269,15 +276,179 @@ test('HTTP: the stream wait input route settles an unbound hold; the agent route
         body: JSON.stringify(body),
       })
     )
-  const viaAgent = await post(`/api/agents/${worker.id}/recoveries/${record.id}/input`, {
-    action: 'stop',
-    expectedVersion: held!.version,
-  })
-  expect(viaAgent.status).toBe(404)
-  expect(((await viaAgent.json()) as { error: string }).error).toContain('resolve-input')
+  const stop = { action: 'stop', expectedVersion: held!.version }
+  // The record exists and is this agent's, but it is decided on its stream's wait.
+  const viaAgent = await post(`/api/agents/${worker.id}/recoveries/${record.id}/input`, stop)
+  expect(viaAgent.status).toBe(409)
+  const refused = (await viaAgent.json()) as { error: string; code: string; workStreamId: string; waitId: string }
+  expect(refused.error).toContain('resolve-input')
+  expect(refused).toMatchObject({ code: 'stream_recovery', workStreamId: stream.id, waitId: held!.waitId })
+  // A missing record, or one that belongs to another agent, is still not found.
+  const missing = await post(`/api/agents/${worker.id}/recoveries/${crypto.randomUUID()}/input`, stop)
+  expect(missing.status).toBe(404)
+  expect(((await missing.json()) as { error: string }).error).toBe('Standalone recovery not found')
+  const foreign = await post(`/api/agents/${engineer.id}/recoveries/${record.id}/input`, stop)
+  expect(foreign.status).toBe(404)
+  expect(((await foreign.json()) as { error: string }).error).toBe('Standalone recovery not found')
   const path = `/api/work-streams/${stream.id}/waits/${held!.waitId}/input`
   expect((await post(path, { action: 'continue', expectedVersion: held!.version })).status).toBe(400)
   expect((await post(path, { action: 'stop', expectedVersion: held!.version })).status).toBe(200)
   const [retired] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, record.id))
   expect(retired!.state).toMatchObject({ state: 'resolved', retired: true })
+})
+
+/**
+ * The same deadlock reached through the real flow runtime instead of a simulated state change. In a
+ * reviewed flow whose rework returns to the build step, the reviewer is the delivery participant at
+ * completion-ready. Its delivery continuation exhausts and is held on its review attempt; then it
+ * requests tracked rework, which starts a build attempt for the builder and supersedes the review
+ * attempt, closing the hold's attempt wait. The reviewer's next run finds a hold nothing can adopt.
+ */
+test('a real tracked rework leaves an unbound hold that holds the rework attempt until Stop retires it', async () => {
+  const { workflowPresetSchema } = await import('@ficus/shared')
+  const { attachFlow, dispatchFlow, advanceFlow, getFlow } = await import('../workflows/execution')
+  const { currentRoutingFor } = await import('../workflows/current-routing-store')
+  const { workflowContinuationKey } = await import('../workflows/current-routing')
+  const { exhaustContinuationRecovery, recoveryRetryDelay, RecoveryHeldError } = await import('./store')
+  const { resolveStructuredInput } = await import('./structured-input')
+  const { spyOn } = await import('bun:test')
+  // Record dispatch durably without starting a model or sandbox.
+  const send = spyOn(Agent.prototype, 'sendMessage').mockResolvedValue({
+    success: true,
+    status: 'queued',
+    queued: true,
+  })
+  // Flow participants advance their own attempts.
+  await db
+    .update(agentTypes)
+    .set({ extraScopes: ['workstreams:respond'] })
+    .where(eq(agentTypes.id, prefix))
+  try {
+    const definition = workflowPresetSchema.parse(
+      Bun.YAML.parse(
+        await Bun.file(new URL('../../../../../config/workflows/builder-reviewer.yaml', import.meta.url)).text()
+      )
+    ).definition
+    for (const participant of Object.values(definition.participants)) participant.agentTypeId = prefix
+    definition.completion.changeEventsTo = { step: 'build' }
+    const id = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(workStreams)
+        .values({ squadId: squad.id, title: 'Reworked delivery hold', status: 'active', requestingUserId: ownerId })
+        .returning()
+      await dispatchFlow(tx, created!, await attachFlow(tx, created!, { kind: 'inline', definition }), [])
+      return created!.id
+    })
+    const advance = async (outcome: string, agentId: string) => {
+      const run = (await getFlow(id))!
+      return advanceFlow(
+        id,
+        {
+          expectedVersion: run.version,
+          attemptId: run.state.activeAttemptId,
+          action: 'complete',
+          outcome,
+          evidence: 'Verified',
+        },
+        crypto.randomUUID(),
+        { type: 'agent', agentId, squadId: squad.id }
+      )
+    }
+    const started = (await getFlow(id))!
+    const builder = started.attemptAgents['1']!
+    await advance('completed', builder)
+    const reviewer = (await getFlow(id))!.attemptAgents['2']!
+    expect(reviewer).not.toBe(builder)
+    await advance('approved', reviewer)
+    const ready = (await getFlow(id))!
+    expect(ready.state.status).toBe('completion-ready')
+
+    // The reviewer's delivery runs fail before the model runs, exhausting the continuation budget.
+    const delivery = (await currentRoutingFor(id))!.delivery!
+    expect(delivery).toMatchObject({ agentId: reviewer, attemptId: 2, stepId: 'review' })
+    const deliveryContext = {
+      workStreamId: id,
+      attemptId: delivery.attemptId,
+      stepId: delivery.stepId,
+      deliveryVersion: delivery.version,
+    }
+    const [trigger] = await db
+      .insert(executions)
+      .values({ agentId: reviewer, status: 'failed', endedAt: new Date(), flowContext: deliveryContext })
+      .returning()
+    const exhausted = await db.transaction((tx) =>
+      exhaustContinuationRecovery(
+        tx,
+        {
+          workStreamId: id,
+          generation: 1,
+          deliveryAttemptCount: 3,
+          transportAttemptCount: 0,
+          assigneeAgentId: reviewer,
+          targetKey: workflowContinuationKey(delivery),
+        },
+        'delivery',
+        delivery.attemptId,
+        trigger!.id
+      )
+    )
+    // Held on the review attempt while that attempt still owns delivery: both decisions apply.
+    const [bound] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, exhausted.waitId!))
+    expect(bound).toMatchObject({ flowAttemptId: 2, closedAt: null })
+    expect(bound!.structured!.unbound).toBeUndefined()
+
+    // Tracked rework by the delivery participant, as its own agent, through the flow runtime.
+    const reworked = await advanceFlow(
+      id,
+      { action: 'rework', expectedVersion: ready.version, attemptId: 1, feedback: 'CI failed on the current head' },
+      crypto.randomUUID(),
+      { type: 'agent', agentId: reviewer, squadId: squad.id }
+    )
+    expect(reworked.stateStatus).toBe('running')
+    const run = (await getFlow(id))!
+    expect(run.state.attempts[2]).toMatchObject({ id: 3, stepId: 'build', status: 'running' })
+    expect(run.attemptAgents['3']).toBe(builder)
+    // The runtime closed the superseded attempt's wait, retiring the binding but not the hold.
+    const [superseded] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, bound!.id))
+    expect(superseded!.closedAt).not.toBeNull()
+    const [orphaned] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, exhausted.id))
+    expect(orphaned!.waitId).toBeNull()
+    expect(orphaned!.state).toMatchObject({ state: 'waiting-manager', failures: 3 })
+
+    // The reviewer's next run in the stream (its retained delivery retry) is refused, and the hold
+    // nothing can adopt is exposed as a whole-stream wait that offers Stop alone.
+    const [retry] = await db
+      .insert(executions)
+      .values({ agentId: reviewer, status: 'running', flowContext: deliveryContext })
+      .returning()
+    const origin = { agentId: reviewer, executionId: retry!.id }
+    await expect(recoveryRetryDelay(origin, 'execution:run')).rejects.toBeInstanceOf(RecoveryHeldError)
+    const [held] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, exhausted.id))
+    expect(held!.state).toMatchObject({ state: 'waiting-owner', ownerEscalated: true, failures: 3 })
+    const [wait] = (await openWaits(id)).filter((open) => open.structured?.request.kind === 'continue')
+    expect(wait).toMatchObject({ id: held!.waitId, flowAttemptId: null, actor: 'human' })
+    expect(wait!.structured).toMatchObject({ unbound: true, version: held!.version })
+
+    // It holds the whole stream, including the builder's rework attempt, until it is decided.
+    await expect(advance('completed', builder)).rejects.toThrow('Resolve the waits')
+    await expect(
+      resolveStructuredInput(id, wait!.id, { action: 'continue', expectedVersion: held!.version }, { userId: ownerId })
+    ).rejects.toThrow('no current owning attempt')
+    const closed = await resolveStructuredInput(
+      id,
+      wait!.id,
+      { action: 'stop', expectedVersion: held!.version },
+      { userId: ownerId }
+    )
+    expect(closed.closedAt).not.toBeNull()
+    const [retired] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, exhausted.id))
+    expect(retired!.state).toMatchObject({ state: 'resolved', retired: true, failures: 3 })
+
+    // Retired: the rework attempt advances, and the reviewer's later runs are admitted.
+    await advance('completed', builder)
+    expect((await getFlow(id))!.state.attempts.at(-1)).toMatchObject({ id: 4, stepId: 'review', status: 'running' })
+    expect(await recoveryRetryDelay(origin, 'execution:run')).toBe(0)
+  } finally {
+    send.mockRestore()
+  }
 })

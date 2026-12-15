@@ -929,13 +929,17 @@ export const agentsRouter = new Hono()
         return c.json({ error: 'A typed versioned recovery decision is required' }, 400)
       const [record] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, id.data))
       if (!record || record.agentId !== agent.id) return c.json({ error: 'Standalone recovery not found' }, 404)
+      // The record exists and is this agent's, but it is decided on its stream's wait, not here.
       if (record.workStreamId)
         return c.json(
           {
             error:
               "This recovery belongs to a work stream; decide it through that stream's recovery wait with resolve-input",
+            code: 'stream_recovery',
+            workStreamId: record.workStreamId,
+            waitId: record.waitId,
           },
-          404
+          409
         )
       const identity = c.get('identity') as Identity
       try {

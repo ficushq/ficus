@@ -396,7 +396,12 @@ export async function listPendingActions(options: PendingActionListOptions = {})
     const structured = wait.structured
     const prompt: WorkStreamPrompt = structured
       ? structured.request.kind === 'continue'
-        ? { type: 'select', message: structured.summary.text, options: ['Continue', 'Stop'] }
+        ? {
+            type: 'select',
+            message: structured.summary.text,
+            // An unbound hold refuses Continue, so Stop is its only answer.
+            options: structured.unbound ? ['Stop'] : ['Continue', 'Stop'],
+          }
         : structured.request.kind === 'decide'
           ? {
               type: 'select',

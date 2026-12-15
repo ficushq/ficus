@@ -522,6 +522,12 @@ hold is owner-escalated. The stream's waits and Needs You show it, and the owner
 notice names the wait. Late facts recorded by `recordRecoveryFailure` do not
 open this wait on their own; only a refused run does.
 
+Because the wait has no attempt, it holds the whole stream, not only the held
+agent: every other participant waits too, including a rework attempt that
+tracked rework just started for another agent, which cannot advance until the
+hold is decided. Its structured payload carries `unbound: true`, so the Needs You
+card and the Action Center prompt offer Stop alone.
+
 The operator path is the stream's typed input endpoint:
 `POST /api/work-streams/:id/waits/:waitId/input` with
 `{"action":"stop","expectedVersion":N}`, which is what
@@ -534,8 +540,12 @@ or its budget to another attempt. Stop on an unbound hold (including one that
 was already stopped before its attempt ended) retires it: the record becomes
 `resolved` with `retired: true`, keeps its counts for successor episodes, and
 its wait closes, so the agent's later runs are admitted. On an attempt-bound
-hold, Stop still keeps the hold. The agent recovery endpoint remains
-standalone-only and tells callers to use the stream wait instead.
+hold, Stop still keeps the hold. The agent recovery endpoint
+(`POST /api/agents/:id/recoveries/:recoveryId/input`) remains standalone-only:
+for a stream recovery of that agent it answers 409 with code `stream_recovery`,
+the stream and its wait id (null until the wait opens), and `ficus agent
+recovery` prints the matching `resolve-input` command. A missing record, or one
+that belongs to another agent, is still a 404.
 
 Any unresolved unexplained failure in the relevant scope gates worker task input,
 including failures one and two. Restart-only records do not, and a stopped

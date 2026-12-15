@@ -1,7 +1,8 @@
-import { manualWaitDecisionSchema } from '@ficus/shared'
+import { manualWaitDecisionSchema, type ManualWaitDecision } from '@ficus/shared'
 import { addStructuredInputOptions, readStructuredInput, validateStructuredInput } from '../structured-input'
 import { Command } from 'commander'
 import { apiGet, apiPatch, apiPost, apiDelete } from '../client'
+import { ApiRequestError } from '../client-errors'
 import { explainDormantRecipient, WAKE_OPTION_DESCRIPTION } from '../dormant-agent'
 import { output, outputTable, outputError, isJsonMode } from '../output'
 import { readLine, StdinClosedError } from '../local-server/prompt'
@@ -18,6 +19,31 @@ function collect(value: string, previous: string[]): string[] {
   return previous.concat([value])
 }
 
+/** Single-quote for a POSIX shell, so a printed command pastes as is even when the JSON has an apostrophe. */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+/**
+ * The agent recovery endpoint answers 409 for a recovery that belongs to a work stream: it is
+ * decided on that stream's wait, whose structured version is the recovery's version. Name the
+ * command that sends the same decision there. A missing or foreign record is a 404 and keeps the
+ * server's not-found message.
+ */
+function streamRecoveryError(error: unknown, decision: ManualWaitDecision | null): Error {
+  if (!(error instanceof ApiRequestError) || error.status !== 409 || error.code !== 'stream_recovery')
+    return error as Error
+  const payload = (error.payload ?? {}) as { workStreamId?: unknown; waitId?: unknown }
+  const stream = typeof payload.workStreamId === 'string' ? payload.workStreamId : null
+  const wait = typeof payload.waitId === 'string' ? payload.waitId : null
+  if (!stream) return error
+  return new Error(
+    wait
+      ? `${error.message}. Use: ficus workstream resolve-input ${stream} ${wait} --content ${shellQuote(JSON.stringify(decision))}`
+      : `${error.message}. No wait of work stream ${stream} carries it yet; one opens when the hold next refuses a run, and its id is then listed by ficus workstream get ${stream}.`
+  )
+}
+
 export function registerAgentCommands(program: Command) {
   const agent = program.command('agent').description('Manage agents')
 
@@ -26,8 +52,9 @@ export function registerAgentCommands(program: Command) {
       .command('recovery <id> <recoveryId>')
       .description('Resolve a standalone runtime recovery with a typed, versioned decision')
   ).action(async (id: string, recoveryId: string, options) => {
+    let decision: ManualWaitDecision | null = null
     try {
-      const decision = validateStructuredInput(manualWaitDecisionSchema, await readStructuredInput(options))
+      decision = validateStructuredInput(manualWaitDecisionSchema, await readStructuredInput(options))
       output(
         await apiPost(
           `/api/agents/${encodeURIComponent(id)}/recoveries/${encodeURIComponent(recoveryId)}/input`,
@@ -35,7 +62,7 @@ export function registerAgentCommands(program: Command) {
         )
       )
     } catch (error) {
-      outputError(error as Error)
+      outputError(streamRecoveryError(error, decision))
     }
   })
 
