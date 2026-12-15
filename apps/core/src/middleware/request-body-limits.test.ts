@@ -42,6 +42,13 @@ for (const path of [
 ])
   test(path + ' keeps domain-owned budget', () => expect(requestBodyPolicy('POST', path).kind).toBe('route-owned'))
 
+test('only the GHCR settings PATCH uses its authorized route-owned body reader', () => {
+  const path = '/api/integrations/connections/fixture/ghcr'
+  expect(requestBodyPolicy('PATCH', path).kind).toBe('route-owned')
+  expect(requestBodyPolicy('POST', path).kind).toBe('bounded')
+  expect(requestBodyPolicy('PATCH', `${path}-extra`).kind).toBe('bounded')
+})
+
 test('counts actual bytes, returns clear 413, and does not reach handlers', async () => {
   const app = new Hono()
   let calls = 0

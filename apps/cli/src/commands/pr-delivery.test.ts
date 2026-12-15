@@ -393,6 +393,7 @@ describe('CLEAN pull requests', () => {
   test('skipped checks are named and not counted as passes, and all-skipped CI is not green', () => {
     expect(checksGreen(pullRequest())).toEqual({
       green: true,
+      noPrCi: false,
       detail: 'all 2 checks that ran passed; skipped, not counted as passes: Proof',
     })
     const skippedOnly = pullRequest({
@@ -405,6 +406,92 @@ describe('CLEAN pull requests', () => {
     const decision = decideMerge(facts({ pr: { ...skippedOnly, reviews: [noah(HEAD)] } }))
     expect(decision.action).toBe('refuse')
     expect(reasons(decision)).toContain('no check on this head succeeded')
+  })
+})
+
+describe('a repository without PR CI', () => {
+  const none = { checks: [], checksState: undefined }
+  const skippedOnly = {
+    checksState: 'SUCCESS',
+    checks: [
+      { name: 'Proof', status: 'COMPLETED', conclusion: 'SKIPPED' },
+      { name: 'info', status: 'COMPLETED', conclusion: 'NEUTRAL' },
+    ],
+  }
+  /** Approved on GitHub at the head, CLEAN, and a base that requires no status check. */
+  const noCi = (checks: Partial<LivePullRequest>, overrides: Partial<MergeFacts> = {}) =>
+    facts({ pr: pullRequest({ reviews: [noah(HEAD)], ...checks }), requiredStatusChecks: [], ...overrides })
+
+  test('merges a CLEAN, approved head with no check at all and says there is no PR CI', () => {
+    const decision = decideMerge(noCi(none))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    expect(reasons(decision)).toContain('the repository has no PR CI on this head (no check ran')
+    expect(reasons(decision)).toContain('the base branch requires no status check')
+    expect(reasons(decision)).not.toContain('passed')
+    // The internal review alone is approval enough, as with CI.
+    expect(decideMerge(noCi(none, { pr: pullRequest(none) }))).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+  })
+
+  test('merges when every reported check was skipped or neutral, and names them', () => {
+    const decision = decideMerge(noCi(skippedOnly))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'no-pr-ci' })
+    expect(reasons(decision)).toContain('only skipped or neutral checks reported: Proof (SKIPPED), info (NEUTRAL)')
+  })
+
+  test('refuses when the base requires a status check, or its required checks could not be read', () => {
+    for (const checks of [none, skippedOnly]) {
+      const required = decideMerge(noCi(checks, { requiredStatusChecks: ['build'] }))
+      expect(required.action).toBe('refuse')
+      expect(reasons(required)).toContain('the base branch requires the status checks build')
+      const unread = decideMerge(noCi(checks, { requiredStatusChecks: undefined }))
+      expect(unread.action).toBe('refuse')
+      expect(reasons(unread)).toContain('required status checks could not be read')
+    }
+  })
+
+  test('a failing or pending check still refuses, however the base is configured', () => {
+    const failing = decideMerge(
+      noCi({
+        checksState: 'FAILURE',
+        checks: [...skippedOnly.checks, { name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }],
+      })
+    )
+    expect(failing.action).toBe('refuse')
+    expect(reasons(failing)).toContain('failing checks: test (FAILURE)')
+    const pending = decideMerge(
+      noCi({ checksState: 'PENDING', checks: [...skippedOnly.checks, { name: 'test', status: 'QUEUED' }] })
+    )
+    expect(pending.action).toBe('refuse')
+    expect(reasons(pending)).toContain('checks still running: test')
+    // A pending rollup with no check listed yet is not "no CI" either.
+    const starting = decideMerge(noCi({ checksState: 'PENDING', checks: [] }))
+    expect(starting.action).toBe('refuse')
+    expect(reasons(starting)).toContain('checks still running')
+  })
+
+  test('passing checks merge as before, reported as CI that passed', () => {
+    const decision = decideMerge(noCi({}))
+    expect(decision).toMatchObject({ action: 'merge', ci: 'passed' })
+    expect(reasons(decision)).toContain('all 2 checks that ran passed')
+    expect(reasons(decision)).not.toContain('no PR CI')
+  })
+
+  test('every other guard still applies: approval, CLEAN, completion-ready and the exact head', () => {
+    const unapproved = decideMerge(noCi(none, { flow: solo(), pr: pullRequest({ ...none, reviews: [noah(OLD)] }) }))
+    expect(unapproved.action).toBe('refuse')
+    expect(reasons(unapproved)).toContain('nobody approved the exact head')
+    for (const mergeStateStatus of ['UNSTABLE', 'DIRTY', 'UNKNOWN']) {
+      const notClean = decideMerge(noCi({ ...none, mergeStateStatus }))
+      expect(notClean.action).toBe('refuse')
+      expect(reasons(notClean)).toContain(`merge state is ${mergeStateStatus}`)
+    }
+    const running = decideMerge(noCi(none, { flow: { ...reviewedAt(HEAD), status: 'running' } }))
+    expect(reasons(running)).toContain('not completion-ready')
+    const moved = decideMerge(noCi({ ...none, headRefOid: OLD }))
+    expect(reasons(moved)).toContain(`not the validated head ${HEAD}`)
+    const unknown = decideMerge(noCi({ ...none, checksUnread: true }))
+    expect(unknown.action).toBe('refuse')
+    expect(reasons(unknown)).toContain("the head's checks could not be read")
   })
 })
 
@@ -616,7 +703,9 @@ function fakeGitHub(
   live: LivePullRequest,
   permissions: Record<string, string | number> = { noahsaso: 'admin' },
   viewer: string | number = 'ficusagent',
-  rules: 'fresh' | 'stale' | 'unreadable' = 'stale'
+  rules: 'fresh' | 'stale' | 'unreadable' = 'stale',
+  /** Status checks the base requires through a ruleset and through classic branch protection. */
+  required: { ruleset?: string[]; classic?: string[]; branchUnreadable?: boolean } = {}
 ) {
   const calls: Array<{ method: string; path: string; body?: any }> = []
   let enableError: string | undefined
@@ -677,7 +766,29 @@ function fakeGitHub(
           type: 'pull_request',
           parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: rules === 'fresh' },
         },
+        ...(required.ruleset
+          ? [
+              {
+                type: 'required_status_checks',
+                parameters: { required_status_checks: required.ruleset.map((context) => ({ context })) },
+              },
+            ]
+          : []),
       ] as T
+    }
+    if (method === 'GET' && path === '/repos/acme/app/branches/main') {
+      if (required.branchUnreadable) throw new GitHubError(502, 'Bad Gateway')
+      return (
+        required.classic
+          ? {
+              protected: true,
+              protection: {
+                enabled: true,
+                required_status_checks: { enforcement_level: 'everyone', contexts: required.classic, checks: [] },
+              },
+            }
+          : { protected: false }
+      ) as T
     }
     if (method === 'GET' && path === '/user') {
       if (typeof viewer === 'number') throw new GitHubError(viewer, 'Resource not accessible by integration')
@@ -898,6 +1009,57 @@ describe('ficus pr merge', () => {
   })
 })
 
+describe('ficus pr merge without PR CI', () => {
+  beforeEach(() => {
+    ;(output as AnyMock).mockClear()
+    ;(outputError as AnyMock).mockClear()
+    run = reviewedAt(HEAD)
+    allowAutoMerge = true
+    codeHostRepository = REPO
+  })
+  const noCi = () =>
+    pullRequest({
+      reviews: [noah(HEAD)],
+      checksState: 'SUCCESS',
+      checks: [{ name: 'Proof', status: 'COMPLETED', conclusion: 'SKIPPED' }],
+    })
+
+  test('reads the base rules and branch protection, merges pinned to the head and says there is no PR CI', async () => {
+    gh = fakeGitHub(noCi())
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.map((call) => call.path)).toContain(`/repos/${REPO}/branches/main`)
+    expect(gh.mutations()).toEqual([
+      { method: 'PUT', path: `/repos/${REPO}/pulls/42/merge`, body: { merge_method: 'merge', sha: HEAD } },
+    ])
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'no-pr-ci', merged: true })
+    expect(lastOutput()?.[1]).toContain('The repository has no PR CI on this head: no CI ran, so none passed.')
+  })
+
+  test('a ruleset or classic protection requiring a check, or an unreadable branch, refuses and changes nothing', async () => {
+    for (const [required, expected] of [
+      [{ ruleset: ['test'] }, 'requires the status checks test'],
+      [{ classic: ['build'] }, 'requires the status checks build'],
+      [{ branchUnreadable: true }, 'required status checks could not be read'],
+    ] as const) {
+      ;(outputError as AnyMock).mockClear()
+      gh = fakeGitHub(noCi(), undefined, 'ficusagent', 'stale', required)
+      await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+      expect(lastError()).toContain(expected)
+      expect(gh.mutations()).toEqual([])
+    }
+  })
+
+  test('a head with passing CI never reads the required checks and says CI passed', async () => {
+    gh = fakeGitHub(pullRequest({ reviews: [noah(HEAD)] }))
+    await cli('pr', 'merge', '42', '--workstream', '1899', '--head', HEAD)
+    expect(lastError()).toBeUndefined()
+    expect(gh.calls.map((call) => call.path)).not.toContain(`/repos/${REPO}/branches/main`)
+    expect(lastOutput()?.[0]).toMatchObject({ action: 'merge', ci: 'passed' })
+    expect(lastOutput()?.[1]).toContain('CI passed on this head.')
+  })
+})
+
 describe('readPullRequest', () => {
   test('ignores a check rollup that belongs to another commit than the head', async () => {
     const live = pullRequest()
@@ -910,6 +1072,8 @@ describe('readPullRequest', () => {
     const read = await readPullRequest(github, REPO, 42)
     expect(read.checks).toEqual([])
     expect(read.checksState).toBeUndefined()
-    expect(checksGreen(read).green).toBe(false)
+    expect(read.checksUnread).toBe(true)
+    // Unknown checks are neither green nor proof that the repository has no PR CI.
+    expect(checksGreen(read)).toMatchObject({ green: false, noPrCi: false })
   })
 })

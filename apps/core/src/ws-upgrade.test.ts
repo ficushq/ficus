@@ -1,14 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import { Hono } from 'hono'
-import { upgradeWebSocket, websocket } from 'hono/bun'
+import { upgradeWebSocket } from '@hono/bun'
+import { coreWebSocketHandler } from './services/deploy/local-deployment-websocket'
 
 /**
- * Guards the wiring between `Bun.serve`'s fetch handler and Hono's bun adapter.
+ * Guards the wiring between `Bun.serve`'s fetch handler and Hono's Bun adapter
+ * (`@hono/bun`), through Core's shared WebSocket dispatcher.
  *
- * Hono resolves the Bun server out of `c.env` to perform an upgrade
+ * The adapter resolves the Bun server out of `c.env` to perform an upgrade
  * (`getBunServer`: `"server" in c.env ? c.env.server : c.env`). `Bun.serve`
  * invokes `fetch(request, server)`, so a handler forwarding only `request`
- * leaves env undefined and every upgrade throws `c.env is not an Object`.
+ * leaves env undefined and every upgrade throws.
  *
  * Not hypothetical: #870 replaced the bare `fetch: app.fetch` — which Bun called
  * with both arguments — with a wrapper that captures the peer address and passed
@@ -25,6 +27,7 @@ function makeApp() {
     '/ws',
     upgradeWebSocket(() => ({
       onOpen: (_event, ws) => ws.send('open'),
+      onMessage: (event, ws) => ws.send(`echo: ${event.data}`),
     }))
   )
   return app
@@ -34,11 +37,12 @@ function makeApp() {
 function tryUpgrade(port: number | undefined): Promise<'open' | 'failed'> {
   return new Promise((resolve) => {
     if (port === undefined) throw new Error('server did not report a port')
-    const socket = new WebSocket(`ws://localhost:${port}/ws`)
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`)
     let settled = false
     const settle = (outcome: 'open' | 'failed') => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
       try {
         socket.close()
       } catch {
@@ -46,17 +50,25 @@ function tryUpgrade(port: number | undefined): Promise<'open' | 'failed'> {
       }
       resolve(outcome)
     }
-    socket.addEventListener('message', (event) => settle(event.data === 'open' ? 'open' : 'failed'))
+    socket.addEventListener('message', (event) => {
+      if (event.data === 'open') socket.send('fixture')
+      else settle(event.data === 'echo: fixture' ? 'open' : 'failed')
+    })
     socket.addEventListener('error', () => settle('failed'))
     socket.addEventListener('close', () => settle('failed'))
-    setTimeout(() => settle('failed'), 2_000)
+    const timer = setTimeout(() => settle('failed'), 2_000)
   })
 }
 
 describe('Bun.serve → Hono websocket upgrade', () => {
   test('forwarding the server as env upgrades the connection', async () => {
     const app = makeApp()
-    const server = Bun.serve({ port: 0, fetch: (request, bunServer) => app.fetch(request, bunServer), websocket })
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (request, bunServer) => app.fetch(request, bunServer),
+      websocket: coreWebSocketHandler,
+    })
     try {
       expect(await tryUpgrade(server.port)).toBe('open')
     } finally {
@@ -66,7 +78,12 @@ describe('Bun.serve → Hono websocket upgrade', () => {
 
   test('forwarding only the request breaks the upgrade — the #870 regression', async () => {
     const app = makeApp()
-    const server = Bun.serve({ port: 0, fetch: (request) => app.fetch(request), websocket })
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (request) => app.fetch(request),
+      websocket: coreWebSocketHandler,
+    })
     try {
       expect(await tryUpgrade(server.port)).toBe('failed')
     } finally {

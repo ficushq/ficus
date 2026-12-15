@@ -80,6 +80,17 @@ export const jsonBodyErrorHandler: ErrorHandler = (error, c) => {
 
 type JsonObject = Record<string, unknown>
 
+export function isJsonObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Read a required object without bypassing Hono's body cache or the JSON error boundary. */
+export async function parseJsonObjectBody(c: Context): Promise<JsonObject> {
+  const value = await c.req.json()
+  if (!isJsonObject(value)) throw new InvalidJsonBodyError()
+  return value
+}
+
 /**
  * Parse an object body that permits exactly zero bytes as an omitted value.
  * T is caller-supplied compile-time intent; only the root shape is validated here.
@@ -96,7 +107,7 @@ export async function parseOptionalJsonObjectBody<T extends JsonObject>(c: Conte
     throw error
   }
 
-  if (value === null || Array.isArray(value) || typeof value !== 'object') {
+  if (!isJsonObject(value)) {
     throw new InvalidJsonBodyError()
   }
   return value as T

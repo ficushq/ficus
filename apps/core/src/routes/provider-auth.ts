@@ -1,3 +1,4 @@
+import { isJsonObject } from '../middleware/json-body-errors'
 import { publicErrorMessage } from '../db/errors'
 /**
  * Provider Auth API
@@ -544,10 +545,13 @@ app.post('/openai-compatible/detect', requirePermission('provider-auth:read'), a
 )
 app.post('/openai-compatible/probe', requirePermission('provider-auth:write'), async (c) => {
   const body = await c.req.json()
-  if (!body.baseUrl || !body.model) return c.json({ error: 'baseUrl and model are required' }, 400)
+  const { baseUrl, model, apiKey } = isJsonObject(body) ? body : {}
+  if (typeof baseUrl !== 'string' || !baseUrl || typeof model !== 'string' || !model)
+    return c.json({ error: 'baseUrl and model are required' }, 400)
+  if (apiKey != null && typeof apiKey !== 'string') return c.json({ error: 'apiKey must be a string' }, 400)
   try {
     return c.json({
-      ...(await probeOpenAICompatible({ baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey })),
+      ...(await probeOpenAICompatible({ baseUrl, model, apiKey: apiKey ?? undefined })),
       contextWindowFloor: Number(process.env.MODEL_CONTEXT_WINDOW_FLOOR ?? 16384),
     })
   } catch (error) {
@@ -556,30 +560,33 @@ app.post('/openai-compatible/probe', requirePermission('provider-auth:write'), a
 })
 app.post('/openai-compatible/accounts', requirePermission('provider-auth:write'), async (c) => {
   const body = await c.req.json()
-  if (!body.baseUrl || !body.model || !body.providerId)
+  const { baseUrl, model, providerId, apiKey, label } = isJsonObject(body) ? body : {}
+  if (typeof baseUrl !== 'string' || !baseUrl || typeof model !== 'string' || !model || !providerId)
     return c.json({ error: 'baseUrl, model, and providerId are required' }, 400)
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(body.providerId))
+  if (typeof providerId !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(providerId))
     return c.json({ error: 'providerId must be kebab-case' }, 400)
-  if (isClaudeSubscriptionToken(body.apiKey)) return c.json(CLAUDE_SUBSCRIPTION_TOKEN_REFUSED, 400)
+  if (apiKey != null && typeof apiKey !== 'string') return c.json({ error: 'apiKey must be a string' }, 400)
+  if (label != null && typeof label !== 'string') return c.json({ error: 'label must be a string' }, 400)
+  if (isClaudeSubscriptionToken(apiKey)) return c.json(CLAUDE_SUBSCRIPTION_TOKEN_REFUSED, 400)
   try {
-    const result = await probeOpenAICompatible({ baseUrl: body.baseUrl, model: body.model, apiKey: body.apiKey })
+    const result = await probeOpenAICompatible({ baseUrl, model, apiKey: apiKey ?? undefined })
     let created: Account | undefined
     await mutateAccountStore(
       (store) => {
-        if (store.accounts[body.providerId]?.length) throw new Error(`Provider '${body.providerId}' already exists`)
-        created = addAccount(store, body.providerId, apiKeyCredential(body.apiKey ?? ''), body.label)
+        if (store.accounts[providerId]?.length) throw new Error(`Provider '${providerId}' already exists`)
+        created = addAccount(store, providerId, apiKeyCredential(apiKey ?? ''), label ?? undefined)
         Object.assign(created!, {
           kind: 'openai-compatible',
-          providerId: body.providerId,
-          baseUrl: body.baseUrl,
-          model: body.model,
+          providerId,
+          baseUrl,
+          model,
           capabilities: result.capabilities,
         })
       },
       auditActor(c.get('identity') as Identity)
     )
     await refreshModelRuntime()
-    return c.json({ account: accountSummary(body.providerId, created!), models: result.models }, 201)
+    return c.json({ account: accountSummary(providerId, created!), models: result.models }, 201)
   } catch (error) {
     return c.json({ error: publicErrorMessage(error) }, 400)
   }

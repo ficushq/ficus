@@ -1,8 +1,9 @@
 import { UserNotificationPreferences } from '../../entities/UserNotificationPreferences'
 import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
 import {
-  agentTypeLabel,
   buildWorkInterestSnapshot,
+  typeFirstAgentLabels,
+  type TypeFirstAgentLabelsAgent,
   type WorkInterestSnapshot,
   type WorkStream,
   type WorkStreamDerivedState,
@@ -12,7 +13,7 @@ import {
   workStreamNeedsHumanAttention,
 } from '@ficus/shared'
 import { db } from '../../db'
-import { agents, users, workStreams } from '../../db/schema'
+import { agentTypes, agents, users, workStreams } from '../../db/schema'
 import { getAccessibleSquadIds, hasPermission } from '../rbac/permissions'
 import { resolveWorkStreamViewer } from '../rbac/work-stream-viewer'
 import { loadUserAttention, type UserAttention } from '../attention/resolver'
@@ -79,10 +80,33 @@ async function filterAuthorizedSquads(
   return authorized
 }
 
-type LoadWidgetAgentLabels = (
+/** A readable agent a widget row may name: the facts its type-first label is built from. */
+export interface WidgetAgentIdentity extends TypeFirstAgentLabelsAgent {
+  squadId: string
+  /** Orders same-type agents that only an ordinal tells apart ("Engineer", "Engineer 2"). */
+  createdAt: Date
+}
+
+export type LoadWidgetAgentLabels = (
   userId: string,
   actorIdsBySquad: ReadonlyMap<string, Set<string>>
-) => Promise<Map<string, { squadId: string; label: string }>>
+) => Promise<Map<string, WidgetAgentIdentity>>
+
+/**
+ * Type-first labels for one row, as the app rows name a stream's current agents: agents the row
+ * shows (bound to an actionable step or delivery) are labelled together, so two of one type add
+ * their purpose or name. Agents on held steps are labelled among all the row's agents. The widget
+ * never shows a raw ID, so two agents with neither read "Engineer", "Engineer 2" by creation order.
+ */
+function widgetAgentLabels(agents: WidgetAgentIdentity[], shownIds: ReadonlySet<string>): Record<string, string> {
+  const ordered = [...agents].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id))
+  const all = typeFirstAgentLabels(ordered, { unnamed: 'ordinal' })
+  const shown = typeFirstAgentLabels(
+    ordered.filter(({ id }) => shownIds.has(id)),
+    { unnamed: 'ordinal' }
+  )
+  return Object.fromEntries([...all, ...shown])
+}
 
 /** Enrich only the ranked, authorized widget rows. Never pass routing to the Live Activity builder. */
 async function addWidgetRouting(
@@ -100,7 +124,7 @@ async function addWidgetRouting(
     if (routing.delivery) ids.add(routing.delivery.agentId)
     if (ids.size) actorIdsBySquad.set(row.squadId, ids)
   }
-  const labels = await loadLabels(userId, actorIdsBySquad)
+  const identities = await loadLabels(userId, actorIdsBySquad)
   for (const row of snapshot.top) {
     const facts = derived.get(row.id)
     if (!facts?.routing) {
@@ -108,12 +132,12 @@ async function addWidgetRouting(
       continue
     }
     const { routing } = facts
-    const agentLabels = new Map<string, string>()
+    const rowAgents = new Map<string, WidgetAgentIdentity>()
     const visibleAgentId = (id: string | null) => {
       if (!id) return null
-      const identity = labels.get(id)
+      const identity = identities.get(id)
       if (!identity || identity.squadId !== row.squadId) return null
-      agentLabels.set(id, identity.label)
+      rowAgents.set(id, identity)
       return id
     }
     row.routing = {
@@ -122,7 +146,16 @@ async function addWidgetRouting(
       attempts: routing.attempts.map((attempt) => ({ ...attempt, agentId: visibleAgentId(attempt.agentId) })),
       delivery: routing.delivery && { ...routing.delivery, agentId: visibleAgentId(routing.delivery.agentId) },
     }
-    if (agentLabels.size) row.agentLabels = Object.fromEntries(agentLabels)
+    if (rowAgents.size) {
+      // The rows name an agent only on an actionable step or delivery (`WorkStreamsClient.swift`).
+      const shownIds = new Set(
+        [
+          ...row.routing.attempts.filter(({ actor, state }) => actor === 'agent' && state === 'actionable'),
+          ...(row.routing.delivery?.state === 'actionable' ? [row.routing.delivery] : []),
+        ].flatMap(({ agentId }) => (agentId ? [agentId] : []))
+      )
+      row.agentLabels = widgetAgentLabels([...rowAgents.values()], shownIds)
+    }
     const waitIds = new Set([
       ...routing.waitIds,
       ...routing.attempts.flatMap((attempt) => attempt.waitIds),
@@ -252,24 +285,40 @@ const loadWidgetAgentLabels: LoadWidgetAgentLabels = async (userId, actorIdsBySq
   if (!readable.size) return new Map()
 
   const actorIds = [...new Set([...readable].flatMap((squadId) => [...(actorIdsBySquad.get(squadId) ?? [])]))]
+  // Constant keys, inlined: a bound parameter would leave `jsonb -> unknown` ambiguous.
+  const metadataText = (key: 'name' | 'purpose') =>
+    sql<
+      string | null
+    >`case when jsonb_typeof(${agents.metadata}->${sql.raw(`'${key}'`)}) = 'string' then ${agents.metadata}->>${sql.raw(`'${key}'`)} end`
   const rows = await db
     .select({
       id: agents.id,
       squadId: agents.squadId,
       agentTypeId: agents.agentTypeId,
-      name: sql<
-        string | null
-      >`case when jsonb_typeof(${agents.metadata}->'name') = 'string' then ${agents.metadata}->>'name' end`,
+      name: metadataText('name'),
+      purpose: metadataText('purpose'),
+      createdAt: agents.createdAt,
     })
     .from(agents)
     .where(and(inArray(agents.id, actorIds), inArray(agents.squadId, [...readable]), isNull(agents.ownerUserId)))
-  const labels = new Map<string, { squadId: string; label: string }>()
-  for (const { id, squadId, agentTypeId, name } of rows) {
+  // Types read by their configured names, as the apps do for a viewer who may read agent types;
+  // anyone else gets the title-cased id.
+  const typeIds = [...new Set(rows.map(({ agentTypeId }) => agentTypeId))]
+  const typeNames = new Map<string, string>()
+  if (typeIds.length && (await hasPermission({ type: 'user', userId }, 'agent-types:read'))) {
+    const types = await db
+      .select({ id: agentTypes.id, name: agentTypes.name })
+      .from(agentTypes)
+      .where(inArray(agentTypes.id, typeIds))
+    for (const { id, name } of types) typeNames.set(id, name)
+  }
+  const identities = new Map<string, WidgetAgentIdentity>()
+  for (const { id, squadId, agentTypeId, name, purpose, createdAt } of rows) {
     if (squadId && actorIdsBySquad.get(squadId)?.has(id)) {
-      labels.set(id, { squadId, label: name?.trim() || agentTypeLabel(agentTypeId) })
+      identities.set(id, { id, squadId, agentTypeId, typeName: typeNames.get(agentTypeId), name, purpose, createdAt })
     }
   }
-  return labels
+  return identities
 }
 
 /** Only the signed-in widget fetch requests routing. APNs fanout and relay outbox do not load labels. */

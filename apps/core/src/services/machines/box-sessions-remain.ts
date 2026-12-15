@@ -1,7 +1,8 @@
 /**
  * box-provision.sh --remove's exit status when the box user still had logind
  * sessions or processes at the end of its bounded wait (`BOX_SESSIONS_REMAIN_EXIT`).
- * The script then archived nothing and did not run `userdel`: deleting an
+ * The script then did not run `userdel` (it archived nothing unless only the
+ * check after the archive failed): deleting an
  * account under a session that is still closing wedged systemd-logind and every
  * new SSH login on the host (2026-12-15). Running the removal again is safe.
  */

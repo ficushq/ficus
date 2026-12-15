@@ -50,7 +50,7 @@ type IdleTimeoutServer = { timeout(request: Request, seconds: number): void }
 /** The part of a Hono context these helpers use, so any route's context fits. */
 type RequestContext = { env: unknown; req: { raw: Request } }
 
-/** Bun's server, as index.ts hands it to `app.fetch` (hono/bun `getBunServer` reads it the same way). */
+/** Bun's server, as index.ts hands it to `app.fetch` (@hono/bun `getBunServer` reads it the same way). */
 function bunServer(c: RequestContext): IdleTimeoutServer | undefined {
   const env = c.env
   if (!env || typeof env !== 'object') return undefined

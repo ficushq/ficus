@@ -7,7 +7,12 @@ import {
   type WorkStreamViewer,
 } from '@ficus/shared'
 import { buildUserAttention } from '../attention/resolver'
-import { createWorkInterestLoader, type WorkInterestCandidate } from './work-interest'
+import {
+  createWorkInterestLoader,
+  type LoadWidgetAgentLabels,
+  type WidgetAgentIdentity,
+  type WorkInterestCandidate,
+} from './work-interest'
 
 const now = new Date('2026-08-30T00:00:00Z')
 function candidate(id: string, squadId: string, overrides: Partial<WorkInterestCandidate> = {}): WorkInterestCandidate {
@@ -429,4 +434,99 @@ test('authorized widget snapshots carry current slot facts for direct and squad 
   expect(snapshot.top.every((row) => row.hasActiveSlotWait === true)).toBe(true)
   expect(snapshot.bucketCounts.externalWait).toBe(3)
   expect(snapshot.totalCount).toBe(3)
+})
+
+describe('widget agent labels', () => {
+  type Routing = NonNullable<WorkStream['routing']>
+  type Attempt = Routing['attempts'][number]
+  const attempt = (attemptId: number, agentId: string, state: Attempt['state'] = 'actionable'): Attempt => ({
+    attemptId,
+    stepId: `step-${attemptId}`,
+    actor: 'agent',
+    agentId,
+    state,
+    waitIds: [],
+  })
+  const agent = (id: string, overrides: Partial<WidgetAgentIdentity> = {}): WidgetAgentIdentity => ({
+    id,
+    squadId: 'squad',
+    agentTypeId: 'engineer',
+    createdAt: new Date('2026-08-01T00:00:00Z'),
+    ...overrides,
+  })
+
+  async function widgetLabels(identities: WidgetAgentIdentity[], routing: Routing) {
+    const load = createWorkInterestLoader({
+      isActiveUser: async () => true,
+      loadAttention: async () => buildUserAttention(new Map([['squad', WATCH_ATTENTION]]), new Map()),
+      loadCandidates: async () => [candidate('ws-1', 'squad')],
+      canReadSquad: async () => true,
+      loadViewer: async (userId) => ({ can: () => true, identity: { type: 'user', userId } }),
+      derive: async (streams) =>
+        new Map(streams.map(({ id }) => [id, { derivedState: 'in_progress' as const, openWaits: [], routing }])),
+      now: () => now,
+    })
+    const loadLabels: LoadWidgetAgentLabels = async () => new Map(identities.map((identity) => [identity.id, identity]))
+    const snapshot = await load('user-1', loadLabels)
+    expect(snapshot.liveActivity.top[0]).not.toHaveProperty('agentLabels')
+    return snapshot.top[0]!.agentLabels
+  }
+
+  test('names each current agent by its configured type, never its name', async () => {
+    const labels = await widgetLabels(
+      [
+        agent('worker', { typeName: 'Builder', name: 'Ada', purpose: 'Docs' }),
+        agent('lead', { agentTypeId: 'manager', name: 'Cascade' }),
+        agent('helper', { agentTypeId: 'general', name: 'Gus' }),
+      ],
+      {
+        version: 1,
+        waitIds: [],
+        attempts: [attempt(1, 'worker'), attempt(2, 'helper')],
+        delivery: { attemptId: 3, stepId: 'deliver', agentId: 'lead', version: 1, state: 'actionable', waitIds: [] },
+      }
+    )
+    expect(labels).toEqual({ worker: 'Builder', lead: 'Manager', helper: 'General Purpose agent' })
+  })
+
+  test('two current agents of one type add their purpose, else their name', async () => {
+    const labels = await widgetLabels(
+      [agent('docs', { name: 'Ada', purpose: 'Docs' }), agent('quinn', { name: 'Quinn' })],
+      { version: 1, waitIds: [], attempts: [attempt(1, 'docs'), attempt(2, 'quinn')], delivery: null }
+    )
+    expect(labels).toEqual({ docs: 'Engineer (Docs)', quinn: 'Engineer (Quinn)' })
+  })
+
+  test('same-type agents with no purpose or name read as ordinals by creation order, never an ID', async () => {
+    const newer = agent('aaaaaaaa-newer', { createdAt: new Date('2026-08-03T00:00:00Z') })
+    const older = agent('ffffffff-older', { createdAt: new Date('2026-08-02T00:00:00Z') })
+    const twin = agent('bbbbbbbb-twin', { createdAt: new Date('2026-08-02T00:00:00Z'), name: '  ' })
+    const routing: Routing = {
+      version: 1,
+      waitIds: [],
+      attempts: [attempt(1, newer.id), attempt(2, older.id), attempt(3, twin.id)],
+      delivery: null,
+    }
+    const labels = await widgetLabels([newer, older, twin], routing)
+    expect(labels).toEqual({
+      'bbbbbbbb-twin': 'Engineer',
+      'ffffffff-older': 'Engineer 2',
+      'aaaaaaaa-newer': 'Engineer 3',
+    })
+    // The order does not depend on the routing order.
+    expect(await widgetLabels([twin, older, newer], { ...routing, attempts: [...routing.attempts].reverse() })).toEqual(
+      labels
+    )
+    for (const label of Object.values(labels ?? {})) expect(label).not.toMatch(/aaaaaaaa|bbbbbbbb|ffffffff/)
+  })
+
+  test('only the agents the row shows are told apart, as the app rows do', async () => {
+    const labels = await widgetLabels([agent('working', { name: 'Ada' }), agent('held', { name: 'Quinn' })], {
+      version: 1,
+      waitIds: [],
+      attempts: [attempt(1, 'working'), attempt(2, 'held', 'waiting')],
+      delivery: null,
+    })
+    expect(labels).toEqual({ working: 'Engineer', held: 'Engineer (Quinn)' })
+  })
 })
