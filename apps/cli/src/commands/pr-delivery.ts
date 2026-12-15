@@ -6,7 +6,9 @@
  * CLEAN), which repeatedly merged heads nobody had approved. This command never does that by
  * accident. It reads the pull request live and the stream's flow, then:
  *
- * - merges a CLEAN pull request only when the approval policy allows it: every internal review step
+ * - merges a CLEAN pull request only when CI is green on the head, or the repository has no PR CI
+ *   there (no check passed, failed or is pending, and the base branch requires no status check), and
+ *   the approval policy allows it: every internal review step
  *   (run by an agent other than the one whose work it approves) approved this exact head (Core
  *   records the head a result was submitted at), or a reviewer with write access approved this exact
  *   head on GitHub (the only basis for flows without a review step);
@@ -30,7 +32,7 @@ import { GitHubError } from './pr'
 const SHA = /^[0-9a-f]{40}$/
 
 /** Merge states in which GitHub would merge at once instead of queueing auto-merge. */
-const MERGEABLE_NOW = new Set(['CLEAN', 'HAS_HOOKS'])
+export const MERGEABLE_NOW = new Set(['CLEAN', 'HAS_HOOKS'])
 /** Merge states in which native auto-merge waits for GitHub to require what is still missing. */
 const QUEUEABLE = new Set(['BLOCKED', 'BEHIND'])
 const PASSING_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED'])
@@ -77,6 +79,8 @@ export interface LivePullRequest {
   /** Combined state of every check on the head, or undefined when none has reported. */
   checksState?: string
   checks: LiveCheck[]
+  /** The check rollup read belonged to another commit than the head, so the head's checks are unknown. */
+  checksUnread?: boolean
 }
 
 export interface MergeFacts {
@@ -100,11 +104,23 @@ export interface MergeFacts {
    * read. Queueing with no approval of this head relies on it.
    */
   freshApprovalRequired?: boolean
+  /**
+   * The status checks the base branch's rules and classic branch protection require, read only when
+   * the head has no PR CI; undefined when they were not or could not be read. A CLEAN merge without
+   * PR CI needs it read and empty.
+   */
+  requiredStatusChecks?: string[]
 }
 
 export type MergeDecision =
   | { action: 'queue'; reasons: string[] }
-  | { action: 'merge'; basis: string; reasons: string[] }
+  | {
+      action: 'merge'
+      basis: string
+      /** `passed`: CI ran and is green on the head. `no-pr-ci`: the repository runs no PR CI there. */
+      ci: 'passed' | 'no-pr-ci'
+      reasons: string[]
+    }
   | { action: 'none'; reasons: string[] }
   | { action: 'refuse'; reasons: string[] }
 
@@ -282,10 +298,22 @@ function short(sha: string | undefined) {
   return sha ? sha.slice(0, 12) : 'none'
 }
 
-/** Whether every check on the head finished without failing; skips are listed, not counted as passes. */
-export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState'>): { green: boolean; detail: string } {
-  if (pr.checks.length === 0 || !pr.checksState)
-    return { green: false, detail: 'no CI check has reported on this head yet' }
+/**
+ * Whether every check on the head finished without failing; skips are listed, not counted as passes.
+ * `noPrCi` is true when nothing ran as CI: no check passed, failed or is pending, and every reported
+ * check (if any) was skipped or neutral. Then only `decideMerge`, with the base's required status
+ * checks, can decide a merge needs no CI.
+ */
+export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState' | 'checksUnread'>): {
+  green: boolean
+  noPrCi: boolean
+  detail: string
+} {
+  if (pr.checksUnread)
+    return { green: false, noPrCi: false, detail: "the head's checks could not be read; run this again shortly" }
+  if (pr.checks.length === 0 && (!pr.checksState || pr.checksState === 'SUCCESS'))
+    return { green: false, noPrCi: true, detail: 'no CI check has reported on this head yet' }
+  if (!pr.checksState) return { green: false, noPrCi: false, detail: 'no CI check has reported on this head yet' }
   const pending = pr.checks.filter((check) => !check.conclusion)
   const failing = pr.checks.filter((check) => check.conclusion && !PASSING_CONCLUSIONS.has(check.conclusion))
   const skipped = pr.checks.filter((check) => check.conclusion === 'SKIPPED')
@@ -293,20 +321,24 @@ export function checksGreen(pr: Pick<LivePullRequest, 'checks' | 'checksState'>)
   if (failing.length)
     return {
       green: false,
+      noPrCi: false,
       detail: `failing checks: ${failing.map((check) => `${check.name} (${check.conclusion})`).join(', ')}`,
     }
   if (pending.length || pr.checksState !== 'SUCCESS')
     return {
       green: false,
+      noPrCi: false,
       detail: `checks still running: ${pending.map((check) => check.name).join(', ') || `combined state ${pr.checksState}`}`,
     }
   if (!succeeded.length)
     return {
       green: false,
+      noPrCi: true,
       detail: 'no check on this head succeeded (skipped and neutral checks are not passes)',
     }
   return {
     green: true,
+    noPrCi: false,
     detail: `all ${pr.checks.length - skipped.length} checks that ran passed${skipped.length ? `; skipped, not counted as passes: ${skipped.map((check) => check.name).join(', ')}` : ''}`,
   }
 }
@@ -460,14 +492,34 @@ export function decideMerge(facts: MergeFacts): MergeDecision {
   }
 
   // CLEAN: GitHub would merge now, so the approval policy decides.
+  // Without PR CI (nothing passed, failed or is pending, and the base requires no status check), the
+  // approval and CLEAN alone decide; the result says so instead of calling CI green.
   const checks = checksGreen(pr)
-  if (!checks.green)
-    return refuse(`The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}.`)
+  let ci: { kind: 'passed' | 'no-pr-ci'; detail: string } = { kind: 'passed', detail: checks.detail }
+  if (!checks.green) {
+    if (!checks.noPrCi)
+      return refuse(`The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}.`)
+    const required = facts.requiredStatusChecks
+    if (required === undefined)
+      return refuse(
+        `The pull request is CLEAN but no CI passed on ${expectedHead} (${checks.detail}), and the base branch's required status checks could not be read, so Ficus cannot show the repository has no PR CI.`
+      )
+    if (required.length)
+      return refuse(
+        `The pull request is CLEAN but CI is not green on ${expectedHead}: ${checks.detail}, and the base branch requires the status checks ${required.join(', ')}.`
+      )
+    const ignored = pr.checks.map((check) => `${check.name} (${check.conclusion})`)
+    ci = {
+      kind: 'no-pr-ci',
+      detail: `the repository has no PR CI on this head (no check ran${ignored.length ? `; only skipped or neutral checks reported: ${ignored.join(', ')}` : ''}, and the base branch requires no status check), so no CI result was used`,
+    }
+  }
   if (basis)
     return {
       action: 'merge',
       basis,
-      reasons: [`The pull request is CLEAN, ${checks.detail}, and ${basis}.`],
+      ci: ci.kind,
+      reasons: [`The pull request is CLEAN, ${ci.detail}, and ${basis}.`],
     }
   return refuse(
     `The pull request is already CLEAN, so GitHub would merge it at once, but nobody approved the exact head ${expectedHead}: ${missing}.`,
@@ -564,6 +616,7 @@ export async function readPullRequest(github: GitHubRequest, repo: string, numbe
       ...(review.commit ? { commit: review.commit.oid } : {}),
     })),
     ...(rollup ? { checksState: rollup.state } : {}),
+    ...(head?.oid === pr.headRefOid ? {} : { checksUnread: true }),
     checks: (rollup?.contexts.nodes ?? []).map((node) =>
       node.__typename === 'CheckRun'
         ? { name: node.name, status: node.status, ...(node.conclusion ? { conclusion: node.conclusion } : {}) }
@@ -621,6 +674,47 @@ export async function readFreshApprovalRequired(github: GitHubRequest, repo: str
       (rule.parameters?.required_approving_review_count ?? 0) > 0 &&
       (rule.parameters?.dismiss_stale_reviews_on_push === true || rule.parameters?.require_last_push_approval === true)
   )
+}
+
+/**
+ * The status checks the base branch requires, from its rulesets (`required_status_checks` rules)
+ * and classic branch protection. Throws when either cannot be read, so the caller refuses instead of
+ * assuming none.
+ */
+export async function readRequiredStatusChecks(github: GitHubRequest, repo: string, base: string): Promise<string[]> {
+  const ref = encodeURIComponent(base)
+  const [rules, branch] = await Promise.all([
+    github<Array<{ type: string; parameters?: { required_status_checks?: Array<{ context: string }> } | null }>>(
+      'GET',
+      `/repos/${repo}/rules/branches/${ref}`
+    ),
+    github<{
+      protected?: boolean
+      protection?: {
+        enabled?: boolean
+        required_status_checks?: {
+          enforcement_level?: string
+          contexts?: string[]
+          checks?: Array<{ context: string }>
+        } | null
+      }
+    }>('GET', `/repos/${repo}/branches/${ref}`),
+  ])
+  const required = new Set<string>()
+  for (const rule of rules) {
+    if (rule.type !== 'required_status_checks') continue
+    const contexts = rule.parameters?.required_status_checks ?? []
+    if (!contexts.length) required.add('(a ruleset requiring status checks)')
+    for (const entry of contexts) required.add(entry.context)
+  }
+  if (branch.protected) {
+    if (!branch.protection) throw new Error(`The branch protection of ${base} in ${repo} could not be read`)
+    const classic = branch.protection.required_status_checks
+    if (classic && classic.enforcement_level !== 'off')
+      for (const context of [...(classic.contexts ?? []), ...(classic.checks ?? []).map((check) => check.context)])
+        required.add(context)
+  }
+  return [...required]
 }
 
 export async function callerLogin(github: GitHubRequest): Promise<string | undefined> {
