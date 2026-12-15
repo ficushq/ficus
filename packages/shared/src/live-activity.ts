@@ -3,6 +3,7 @@ import {
   selectWorkStreamPresentationState,
   workStreamNeedsHumanAttention,
   type WorkStreamPresentationFacts,
+  type WorkStreamPresentationState,
 } from './status-presentation'
 import type {
   WorkStream,
@@ -75,6 +76,13 @@ export interface WidgetWorkStreamRouting extends Omit<WorkStreamRouting, 'delive
 export interface WidgetWorkStreamSummary {
   /** Authoritative projection, including legacy omitted-wait compatibility. Older servers omit it. */
   bucket?: WorkBucket
+  /**
+   * The app badge's precise state (`selectWorkStreamPresentationState`), for example
+   * `waiting_on_owner` or `waiting_on_manager` where `bucket` reads only `externalWait`.
+   * Viewer-independent, like `bucket`. Older servers omit it; clients then fall back to `bucket`,
+   * and should treat an unknown future value the same way.
+   */
+  presentationState?: WorkStreamPresentationState
   number?: number
   id: string
   squadId: string
@@ -204,6 +212,7 @@ function toStreamLite(stream: SnapshotSource, needsYou: boolean | undefined): St
 function toWidgetSummary(stream: SnapshotSource, needsYou: boolean | undefined): WidgetWorkStreamSummary {
   const row: WidgetWorkStreamSummary = {
     bucket: workBucket(stream),
+    presentationState: selectWorkStreamPresentationState(stream),
     ...viewerRowFacts(stream, needsYou),
     id: stream.id,
     squadId: stream.squadId,

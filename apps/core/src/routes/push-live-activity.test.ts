@@ -274,6 +274,56 @@ describe('GET /api/push/work-interest', () => {
   })
 })
 
+test('widget rows carry the app badge state, telling an owner wait from a manager wait', async () => {
+  const [squad] = await db
+    .insert(squads)
+    .values({ name: `${prefix}-badge`, purpose: 'Widget wait wording' })
+    .returning()
+  try {
+    const [ownerWait, managerWait, running] = await db
+      .insert(workStreams)
+      .values([
+        { squadId: squad!.id, title: 'Owner wait', status: 'active' },
+        { squadId: squad!.id, title: 'Manager wait', status: 'active' },
+        { squadId: squad!.id, title: 'No wait', status: 'queued' },
+      ])
+      .returning()
+    await db.insert(workStreamWaits).values([
+      { workStreamId: ownerWait!.id, type: 'manual', actor: 'owner', message: 'Hidden owner reason' },
+      { workStreamId: managerWait!.id, type: 'manual', actor: 'manager', message: 'Hidden manager reason' },
+    ])
+    const role = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read'] })
+    await assignRole({ userId: user.id, roleId: role.id, scope: 'squad', squadId: squad!.id })
+
+    const response = await app.request('/api/push/work-interest', { headers: authHeaders(user.token) })
+    expect(response.status).toBe(200)
+    const snapshot: WorkInterestSnapshot = await response.json()
+    const row = (id: string) => snapshot.top.find((work) => work.id === id)!
+    // Both keep the coarse bucket and wait types older native clients render.
+    expect(row(ownerWait!.id)).toMatchObject({
+      bucket: 'externalWait',
+      openWaitTypes: ['manual'],
+      presentationState: 'waiting_on_owner',
+    })
+    expect(row(managerWait!.id)).toMatchObject({
+      bucket: 'externalWait',
+      openWaitTypes: ['manual'],
+      presentationState: 'waiting_on_manager',
+    })
+    expect(row(running!.id).presentationState).toBe('queued')
+    for (const item of snapshot.liveActivity.top) expect(item).not.toHaveProperty('presentationState')
+    const wire = JSON.stringify(snapshot)
+    expect(wire).not.toContain('Hidden ')
+
+    // A user who cannot read the squad still gets none of its rows.
+    const hidden = await app.request('/api/push/work-interest', { headers: authHeaders(other.token) })
+    const hiddenSnapshot: WorkInterestSnapshot = await hidden.json()
+    expect(hiddenSnapshot.top.some((work) => work.squadId === squad!.id)).toBe(false)
+  } finally {
+    await db.delete(squads).where(eq(squads.id, squad!.id))
+  }
+})
+
 test('default and explicit Show reach widgets and background Live Activities without alert subscriptions', async () => {
   const [squad] = await db
     .insert(squads)
