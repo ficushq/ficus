@@ -872,6 +872,27 @@ export async function beginSquadBoxRemoval(sandboxId: string): Promise<MachineBo
   })
 }
 
+/**
+ * Mark a non-squad box's removal as pending, or restamp a pending one before its
+ * next attempt. Squad boxes take {@link beginSquadBoxRemoval} instead.
+ *
+ * A non-squad box is marked only after `box-provision --remove` refused the
+ * userdel because sessions remained (BoxSessionsRemainError). By then its units
+ * are gone and its private archive has been pulled, but the row and the host
+ * account remain. The marker fences rebind and status stamps exactly as for a
+ * squad box, and it is what ensure and the orphan reconciler resume from;
+ * `updatedAt` spaces those resumes. A row that changed identity, is migrating or
+ * restarting is left alone (null).
+ */
+export async function markBoxRemovalPending(box: MachineBox): Promise<MachineBox | null> {
+  const [row] = await db
+    .update(machineBoxes)
+    .set({ status: 'removing', updatedAt: new Date() })
+    .where(and(sameBoxIdentity(box), eq(machineBoxes.migrating, false), ne(machineBoxes.status, 'restarting')))
+    .returning()
+  return row ?? null
+}
+
 export async function deleteMachineBox(sandboxId: string, expected?: MachineBox): Promise<void> {
   const MAX_ATTEMPTS = 5
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
