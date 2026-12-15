@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import * as boxes from './box-manager'
-import { boxUnixUser } from './box-paths'
+import { boxUnixUser, boxUserSystemctl } from './box-paths'
 import type { Machine, MachineBox } from './queries'
 
 function fixture() {
@@ -63,7 +63,8 @@ describe('box unit restart', () => {
     await boxes.restartBox(f.box.sandboxId, f.deps)
     expect(f.commands).toHaveLength(1)
     expect(f.commands[0].machineId).toBe(f.box.machineId)
-    expect(f.commands[0].command).toContain(`--machine=${f.box.unixUser}@.host --user`)
+    expect(f.commands[0].command).toContain(boxUserSystemctl(f.box.unixUser).replace(/'/g, `'\\''`))
+    expect(f.commands[0].command).not.toContain('--machine')
     expect(f.commands[0].command).toContain('restart ficus-sandbox-server.service')
     expect(f.commands[0].command).not.toMatch(/box-provision|rm |docker |reboot|kill/)
     expect(f.commands[0].timeoutMs).toBe(30_000)

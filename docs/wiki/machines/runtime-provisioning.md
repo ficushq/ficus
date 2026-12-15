@@ -8,8 +8,25 @@ A machine must be:
   255 / bash 5.2 only. Other distros are out of scope and untested.
 - **Reachable over SSH as root, or as a passwordless sudoer.** Bootstrap and
   per-box provisioning install system packages, write `/opt/ficus`, and manage
-  other users' systemd `--user` managers via
-  `systemctl --machine=<user>@.host --user`, all of which need root.
+  other users' systemd `--user` managers, all of which need root.
+- **Box user managers are reached without a logind session.** Host scripts and
+  Core start `user@<uid>.service` through PID1 (a no-op when it runs, a wait
+  while it starts), then run `systemctl --user` as the box user with
+  `runuser -u <user> -- env XDG_RUNTIME_DIR=/run/user/<uid>`, which connects
+  to the manager's own `$XDG_RUNTIME_DIR/systemd/private` socket. They never
+  use `systemctl --machine=<user>@.host --user`: systemd implements it with
+  `systemd-run -pPAMName=login`, so every call opened a login-class session
+  for the box user, and sessions still closing when an account was deleted
+  wedged logind on 2026-12-15. On Ubuntu 24.04 neither the `runuser` nor the
+  `sudo` PAM stack loads `pam_systemd` (libpam-systemd is
+  `Session-Interactive-Only`, so it is in `common-session` but not
+  `common-session-noninteractive`); `runuser -l`, `su -l`, `sudo -i`, `login`
+  and `sshd` do load it and are not used for box users. The call sites are
+  `sysu` in `scripts/machine/box-provision.sh`, `boxUserSystemctl` (the
+  user-mode `boxUnitControl().systemctl`) in
+  `apps/core/src/services/machines/box-paths.ts`, `userctl` in
+  `box-reprovision-runtime.ts`, and the CI fixture
+  `scripts/machine/box-cgroup.integration.sh`.
 - **A host key a person has trusted.** Core checks every machine connection
   strictly against person-confirmed keys. A new machine's key is fetched on the
   first connection (bootstrap) and that connection is refused until someone

@@ -71,6 +71,10 @@ import type { SshResult, SshRunner, SshStreamer } from './ssh'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { startupRetryCode, startupRetryNotice } from '../execution/startup-retry'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
+import { boxUserSystemctl } from './box-paths'
+
+/** A command as it reaches the host inside withBoxHostLock's single-quoted script. */
+const inLockedScript = (command: string) => command.replace(/'/g, `'\\''`)
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -3537,7 +3541,8 @@ describe('stopBox', () => {
     expect(events).toEqual(['stop', 'removeForward'])
     expect(upserts.at(-1)?.status).toBe('stopped')
     const stopCall = calls.find((c) => c.command.includes('systemctl'))!
-    expect(stopCall.command).toContain(`--machine=${box.unixUser}@.host`)
+    expect(stopCall.command).toContain(inLockedScript(boxUserSystemctl(box.unixUser)))
+    expect(stopCall.command).not.toContain('--machine')
     // ALL THREE units, socket first: a park that left the socket listening
     // would be undone by the next connection re-activating the proxy.
     expect(stopCall.command).toContain(
@@ -3686,7 +3691,7 @@ describe('persistent park/resume (executed remote shell)', () => {
     const names = legacy ? foreignUnits(ctl) : ctl
     const dir = mkdtempSync(join(tmpdir(), 'box-park-'))
     dirs.push(dir)
-    const manager = ctl.systemctl.replace('sudo systemctl', '').trim()
+    const manager = ctl.mode === 'user' ? '--user' : ''
     for (const unit of names.allUnits.split(' ')) {
       writeFileSync(join(dir, `${unit}.active`), 'active')
       writeFileSync(join(dir, `${unit}.enabled`), unit === names.socket ? 'enabled' : 'disabled')
@@ -3696,10 +3701,13 @@ describe('persistent park/resume (executed remote shell)', () => {
       join(dir, 'systemctl'),
       `#!/bin/bash
 set -eu
-# Insist on the correct system/user manager, not only the unit names.
+# A user-mode call starts the box user manager through PID1 first.
+if [ "$*" = "start user@1000.service" ]; then echo start >>"$FIXTURE/manager-starts"; exit 0; fi
+# Insist on the correct system/user manager, not only the unit names: the box
+# manager is reached as the box user (runuser), at its runtime directory.
 if [ -n "$MANAGER" ]; then
-  [ "$1 $2" = "$MANAGER" ] || exit 91
-  shift 2
+  [ "$1" = "$MANAGER" ] && [ "\${STUB_AS_USER:-}" = "$BOX_USER" ] && [ "\${XDG_RUNTIME_DIR:-}" = /run/user/1000 ] || exit 91
+  shift
 else
   case "$1" in --*) exit 92 ;; esac
 fi
@@ -3744,6 +3752,16 @@ done
       join(dir, 'getent'),
       '#!/bin/sh\necho "getent $*" >>"$FIXTURE/calls"\n[ ! -e "$FIXTURE/no-user" ] || exit 2\n[ ! -e "$FIXTURE/getent-error" ] || exit 1\necho "$2:x:1000:1000::/home/$2:/bin/bash"\n'
     )
+    writeFileSync(
+      join(dir, 'runuser'),
+      '#!/bin/sh\n[ "$1" = -u ] && [ "$3" = -- ] || exit 98\nSTUB_AS_USER=$2; export STUB_AS_USER; shift 3\nexec "$@"\n'
+    )
+    writeFileSync(
+      join(dir, 'id'),
+      '#!/bin/sh\n[ "$1 $2" = "-u --" ] && { echo 1000; exit 0; }\nexec /usr/bin/id "$@"\n'
+    )
+    chmodSync(join(dir, 'runuser'), 0o755)
+    chmodSync(join(dir, 'id'), 0o755)
     chmodSync(join(dir, 'getent'), 0o755)
     chmodSync(join(dir, 'ss'), 0o755)
     chmodSync(join(dir, 'journalctl'), 0o755)
@@ -3759,6 +3777,7 @@ done
             FIXTURE: dir,
             FICUS_HOST_ROOT: dir,
             MANAGER: manager,
+            BOX_USER: ctl.mode === 'user' ? boxUnixUser(sandboxId) : '',
             FAIL_VERB: failVerb,
             READBACK: readback,
           },
@@ -4067,13 +4086,14 @@ describe('boxUnitControl', () => {
     expect(ctl.isActiveCommand()).toBe(`sudo systemctl is-active ficus-box-${unixUser}.service`)
   })
 
-  it('keeps docker-bearing and legacy boxes on the user manager, byte-identical to the pre-density commands', () => {
+  it('keeps docker-bearing and legacy boxes on the user manager, reached without a logind session', () => {
     for (const sandboxId of ['squad_s1', 'system_manager_u1', 'sb-legacy']) {
       const unixUser = boxUnixUser(sandboxId)
       const ctl = boxUnitControl({ sandboxId, unixUser })
       expect(ctl.mode).toBe('user')
       expect(ctl.unit).toBe('ficus-sandbox-server.service')
-      expect(ctl.systemctl).toBe(`sudo systemctl --machine=${unixUser}@.host --user`)
+      expect(ctl.systemctl).toBe(boxUserSystemctl(unixUser))
+      expect(ctl.systemctl).not.toContain('--machine')
       // `$uid` is a REMOTE shell variable the caller defines (`uid=$(id -u …)`);
       // these two strings are exactly what the machine snapshot used to inline.
       expect(ctl.journalctl).toBe(
@@ -4456,7 +4476,7 @@ describe('box unit commands by mode', () => {
     const provCall = calls.find((c) => c.command.includes('box-provision.sh'))!
     expect(provCall.command).toContain('--unit-mode user')
     expect(provCall.command).toContain('--with-docker')
-    const userCtl = `sudo systemctl --machine=${unixUser}@.host --user`
+    const userCtl = inLockedScript(boxUserSystemctl(unixUser))
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
     expect(restart).toContain(
       `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! ${userCtl} enable --now ficus-sandbox-server.socket; then `

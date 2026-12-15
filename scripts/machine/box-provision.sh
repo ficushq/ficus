@@ -1308,16 +1308,30 @@ proxy_wait_command() {
     "${sock}" "${sock}"
 }
 
-# Run systemctl against ANOTHER user's --user manager non-interactively.
+# Run systemctl against ANOTHER user's --user manager non-interactively, without
+# opening a logind session for that user.
 #
-# `systemctl --machine=<user>@.host --user` connects directly to that user's
-# systemd manager bus and needs no XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS
-# guessing. It requires systemd >= 248 (Ubuntu 24.04 ships 255) and a running
-# per-user manager, which `loginctl enable-linger` guarantees. systemd itself
-# recommends this form when XDG_RUNTIME_DIR is unset.
-#   Source: Red Hat KB "How to execute systemctl --user as a different user"
-#           https://access.redhat.com/solutions/4661741
-#           and systemd's own "consider using --machine=@.host --user" hint.
+# `systemctl --machine=<user>@.host --user` is NOT used: systemd implements it
+# as `systemd-run -pUser=<user> -pPAMName=login systemd-stdio-bridge`, so every
+# call opens (and then closes) a login-class logind session for the box user.
+# Sessions still closing when the account was deleted wedged logind on
+# 2026-12-15 and hung every new SSH login on the host.
+#
+# Instead: start the manager through PID1, then drop to the box user with
+# `runuser -u` (PAM service "runuser", not "runuser-l") and point systemctl at
+# the manager's runtime directory. `systemctl --user` with XDG_RUNTIME_DIR set
+# connects straight to $XDG_RUNTIME_DIR/systemd/private, the manager's own
+# socket, so no session bus is needed either. On Ubuntu 24.04 neither
+# /etc/pam.d/runuser nor /etc/pam.d/sudo (common-session-noninteractive) loads
+# pam_systemd: libpam-systemd registers itself Session-Interactive-Only, and
+# only runuser-l, su-l, sudo-i, login and sshd pull it in. So no session.
+#
+# `systemctl start user@<uid>.service` is a no-op when the manager is running,
+# waits for it while it is still starting (user@.service is a notify unit, so
+# the start job ends only once the manager is up), and starts it when it is
+# not (the --machine form started it too, through the login session).
+# Everything that calls in here runs while the account exists; removal does
+# not call in at all.
 # Bound client calls too: a wedged user manager must not hang provisioning or
 # containment-failure cleanup indefinitely. This does not kill unrelated work.
 # A box user manager re-executing its D-Bus connection answers the caller with
@@ -1326,11 +1340,16 @@ proxy_wait_command() {
 # failed the whole ensure). That error is about the connection, not the verb:
 # retry it briefly. Every other failure, and stdout, pass through unchanged.
 sysu() {
-  local attempt rc err
+  local attempt rc err uid
+  uid="$(box_uid)" || return 1
   err="$(mktemp)"
   for attempt in 1 2 3; do
     rc=0
-    "${SUDO[@]}" timeout --kill-after=5s 20s systemctl --machine="${UNIX_USER}@.host" --user "$@" 2>"${err}" || rc=$?
+    {
+      "${SUDO[@]}" timeout --kill-after=5s 20s systemctl start "user@${uid}.service" &&
+        "${SUDO[@]}" timeout --kill-after=5s 20s runuser -u "${UNIX_USER}" -- \
+          env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/${uid}" systemctl --user "$@"
+    } 2>"${err}" || rc=$?
     if [ "${rc}" = 0 ] || [ "${attempt}" = 3 ] || ! grep -q 'Transport endpoint is not connected' "${err}"; then
       cat "${err}" >&2
       rm -f "${err}"
@@ -1492,7 +1511,7 @@ docker_dropin_loaded() {
   esac
 }
 
-# `systemctl --machine=<box>@.host --user daemon-reload` can exit non-zero with
+# A `daemon-reload` of the box's user manager (sysu) can exit non-zero with
 # "Reload daemon failed: Transport endpoint is not connected" while the user
 # manager re-executes its bus, even though the reload itself completed (seen on
 # a live host on 2026-10-28; it took every ensure down and disabled Docker on
@@ -1997,13 +2016,13 @@ remove_box() {
   # Socket first: it would otherwise re-activate the proxy (and through it the
   # server) between the stops below.
   #
-  # The user-mode units are NOT stopped through sysu here: every
-  # `systemctl --machine=<user>@.host --user` call opens a logind session for
-  # the box user (systemd runs `systemd-run -pUser=<user> -pPAMName=login
-  # systemd-stdio-bridge` for it). The two such calls removal used to make were
-  # still closing when userdel ran on 2026-12-15, and logind wedged. Stopping
-  # user@<uid>.service below stops every unit of that manager, and their unit
-  # files go with the home, so removal opens no session of its own.
+  # The user-mode units are NOT stopped through sysu here. Removal used to stop
+  # them with `systemctl --machine=<user>@.host --user`, which opens a logind
+  # session for the box user; those sessions were still closing when userdel
+  # ran on 2026-12-15, and logind wedged. sysu no longer opens sessions, but it
+  # would start the manager only to stop it again: stopping user@<uid>.service
+  # below stops every unit of that manager, and their unit files go with the
+  # home, so removal never calls into the user manager at all.
   #
   # --no-reload everywhere: the deletions below reach PID1 with ONE reload at
   # the end of the removal (see reload_system_manager).
@@ -2012,8 +2031,6 @@ remove_box() {
   remove_system_unit_files "${UNIX_USER}"
   "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
   remove_slice_limits
-  # Give the per-user manager a moment to exit so its files aren't in the tar.
-  "${SUDO[@]}" loginctl terminate-user "${UNIX_USER}" >/dev/null 2>&1 || true
   # Stop the manager through systemd BEFORE the pkill below. A manager that is
   # SIGKILLed instead leaves user@<uid>.service failed, and failed units stay
   # loaded until reset: they piled up to 1,107 on one host and slowed every
@@ -2814,10 +2831,10 @@ assert_socket_proxyd() {
 # next (a spec-hash drift re-provision, a migrate, an operator run) must be able
 # to see the stale layout without being told about it.
 #
-# Leaving user mode also KILLS the old user manager (disable-linger +
-# terminate-user) before the new system unit is installed: the outgoing
-# ficus-sandbox-server still holds FICUS_BOX_PORT, and the incoming unit binds the
-# same port. Belt-and-braces — the caller starts the unit only after this
+# Leaving user mode also KILLS the old user manager (disable-linger, a stop of
+# user@<uid>.service, terminate-user) before the new system unit is installed:
+# the outgoing ficus-sandbox-server still holds FICUS_BOX_PORT, and the incoming
+# unit binds the same port. Belt-and-braces — the caller starts the unit only after this
 # returns — but a lingering manager would otherwise survive indefinitely.
 reconcile_unit_mode() {
   local home="$1"
@@ -2832,6 +2849,10 @@ reconcile_unit_mode() {
       sysu daemon-reload >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)"
       "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
+      # sysu starts the manager through PID1 when it is down, and no logind
+      # session owns a manager started that way, so stop it explicitly rather
+      # than relying on terminate-user to take it down.
+      "${SUDO[@]}" timeout --kill-after=5s 20s systemctl stop "user@$(box_uid).service" >/dev/null 2>&1 || true
       "${SUDO[@]}" loginctl terminate-user "${UNIX_USER}" >/dev/null 2>&1 || true
       # PID1 learns about the removed drop-in from the provision's one reload.
     fi
@@ -2950,7 +2971,7 @@ provision_box() {
   # already-enabled Docker unit (including re-created/restored users).
   if [ "${UNIT_MODE}" = "user" ]; then
     # Linger keeps the user's systemd manager running with no login session, which
-    # is what lets `--machine=<user>@.host --user` reach it and the service persist.
+    # is what keeps the service up; sysu reaches that manager without a session.
     # System mode deliberately has NO linger: skipping the per-box
     # `systemd --user` + dbus pair is the entire point (~13 MB each).
     "${SUDO[@]}" loginctl enable-linger "${UNIX_USER}"
