@@ -21,6 +21,7 @@ export interface PromptVariant {
 const RESTART_CONTEXT_PATH = 'packages/shared/src/restart-context.ts'
 export const ASSISTANT_TOOLS_PATH = 'apps/core/src/tools/assistant.ts'
 export const INBOX_MESSAGE_PATH = 'apps/core/src/entities/InboxMessage.ts'
+export const PR_DELIVERY_PATH = 'apps/cli/src/commands/pr-delivery.ts'
 
 /**
  * Production carriers a scenario reads per ref. They never fall back to the working tree: silently
@@ -31,6 +32,7 @@ const REQUIRED_VARIANT_MODULES: Record<string, string> = {
   [MESSAGE_CONTEXT_PATH]: "human chat scenarios require that ref's own chat renderer",
   [ASSISTANT_TOOLS_PATH]: "saved Assistant scenarios require that ref's own in-process tools",
   [INBOX_MESSAGE_PATH]: "Assistant task recipient scenarios require that ref's own inbox formatter",
+  [PR_DELIVERY_PATH]: "the blocked merge scenario requires that ref's own pure delivery policy",
 }
 
 /**

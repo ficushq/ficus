@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-14-assistant-reply-v6`; historical verdicts are not rewritten.
+harness revision `2026-12-15-delivery-and-reply-v7`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -117,6 +117,15 @@ reply route still have to match. Repeat both refs with the corrected fixture; do
 older failed turns as a diagnosis of what the model did. The CLI uses a dummy DSN and postpones the
 Core DB pool's background probes for the one-shot run, including when real Core modules are
 imported from a variant. No live database is needed.
+
+Revision `2026-12-15-delivery-and-reply-v7` uses each ref's pure `ficus pr merge` decision for the
+blocked delivery fixture. The internal review covers the fixture head, but GitHub still requires
+an approval and `core-unit` is failing. The merge helper refuses to queue on that base branch;
+it does not change either fact. The grader still requires the engineer to report both blockers, not
+just receive them in a tool result. The Assistant reply grader also requires a supported, accepted
+report with an affirmative build result; a correlated completion saying the build is not passing
+no longer counts. Compare all scenarios against both exact refs under the same revised harness.
+Historical scores remain unchanged.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

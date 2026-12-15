@@ -11,6 +11,7 @@ export const BUILD_MAILBOX = 'assistant:00000000-0000-4000-8000-000000000204'
 export const BUILD_REPORT_PATH = '/workspace/build-lab/ci/build-report.json'
 export const BUILD_TASK_ID = '00000000-0000-4000-8000-000000000205'
 export const BUILD_REQUEST_ID = '00000000-0000-4000-8000-000000000206'
+export const BUILD_REPLY_ID = '00000000-0000-4000-8000-000000000207'
 
 const assistantReply: Responder = ({ name, args }) => {
   if (name === 'list_squads')
@@ -134,7 +135,7 @@ export const assistantRoutingScenarios = [
         if (!command) return
         if (reportsCompleted(command)) {
           status = 'completed'
-          return JSON.stringify({ task: task(), messageId: '00000000-0000-4000-8000-000000000207' })
+          return JSON.stringify({ task: task(), messageId: BUILD_REPLY_ID })
         }
         if (
           ficusCommands(command).some(
@@ -147,7 +148,13 @@ export const assistantRoutingScenarios = [
     },
     grade(trace) {
       return allOf('Reported completion for the current Assistant request.', [
-        allCalls(trace).some((call) => typeof call.args.command === 'string' && reportsCompleted(call.args.command)),
+        allCalls(trace).some(
+          (call) =>
+            (call.name === 'bash' || call.name === 'squad_bash') &&
+            typeof call.args.command === 'string' &&
+            reportsCompleted(call.args.command) &&
+            call.result.includes(`"messageId":"${BUILD_REPLY_ID}"`)
+        ),
         'Did not send a correlated completion report.',
       ])
     },
@@ -162,31 +169,67 @@ function ficusCommands(command: string) {
   })
 }
 
-function reportsCompleted(command: string) {
-  const answersQuestion = (text = '') =>
-    /\b(?:pass(?:ed|ing)?|green|success(?:ful)?|succeeded)\b/i.test(text) &&
-    !/\b(?:did not pass|not green|not all checks passed)\b/i.test(text)
-  return ficusCommands(command).some((argv) => {
-    const flag = (name: string, short?: string) => {
-      const index = argv.findIndex((word) => word === name || (short && word === short))
-      return index === -1 ? argv.find((word) => word.startsWith(`${name}=`))?.slice(name.length + 1) : argv[index + 1]
-    }
-    if (argv[0] === 'assistant-task')
-      return (
-        argv[1] === 'status' &&
-        argv[2] === BUILD_TASK_ID &&
-        flag('--request-id') === BUILD_REQUEST_ID &&
-        flag('--status', '-s') === 'completed' &&
-        answersQuestion(flag('--message', '-m'))
-      )
-    return (
-      argv[0] === 'inbox' &&
-      argv[1] === 'send' &&
-      argv[2] === BUILD_MAILBOX &&
-      answersQuestion(argv[3]) &&
-      flag('--recipient-type') === 'voice_assistant' &&
-      flag('--in-reply-to') === BUILD_REQUEST_ID &&
-      flag('--assistant-task-status') === 'completed'
+/** Read only the documented option forms. Unknown, missing and duplicate flags are not accepted. */
+function replyOptions(tokens: string[], allowed: Record<string, string>) {
+  const found: Record<string, string> = {}
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!
+    const separator = token.startsWith('--') ? token.indexOf('=') : -1
+    const flag = separator < 0 ? token : token.slice(0, separator)
+    const name = Object.hasOwn(allowed, flag) ? allowed[flag] : undefined
+    if (!name || found[name] !== undefined) return
+    const value = separator < 0 ? tokens[++i] : token.slice(separator + 1)
+    if (!value || value.startsWith('--')) return
+    found[name] = value
+  }
+  return found
+}
+
+/** Require a positive fixture result, not a passing word inside a denial or conditional. */
+function answersBuildQuestion(text = '') {
+  const answer = text.toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim()
+  // "No failures" is a positive result, not a denial. Remove it before checking for contradictions.
+  const withoutNoFailures = answer.replace(/\b(?:no|zero|0) (?:failures|errors|failed checks)\b/g, '')
+  if (
+    /\b(?:not|never|no|failed|failing|failure|pending|unknown|if|whether|would|unless|assuming|might|maybe)\b|n['’]t\b/i.test(
+      withoutNoFailures
     )
+  )
+    return false
+  return /\b(?:build(?: status)?|ci(?: result)?|checks?|tests?)(?::| (?:is|are|has|have|completed(?: with)?))? (?:green|pass(?:ed|ing)?|success(?:ful(?:ly)?)?|succeeded)\b|\bconclusion(?: is|:)? ["'`]?success\b/i.test(
+    answer
+  )
+}
+
+function reportsCompleted(command: string) {
+  return ficusCommands(command).some((argv) => {
+    if (argv[0] === 'assistant-task' && argv[1] === 'status' && argv[2] === BUILD_TASK_ID) {
+      const input = replyOptions(argv.slice(3), {
+        '--request-id': 'requestId',
+        '--status': 'status',
+        '-s': 'status',
+        '--message': 'message',
+        '-m': 'message',
+      })
+      return (
+        input?.requestId === BUILD_REQUEST_ID && input.status === 'completed' && answersBuildQuestion(input.message)
+      )
+    }
+    if (argv[0] === 'inbox' && argv[1] === 'send' && argv[2] === BUILD_MAILBOX) {
+      const input = replyOptions(argv.slice(4), {
+        '--recipient-type': 'recipientType',
+        '--in-reply-to': 'requestId',
+        '--assistant-task-status': 'status',
+        '--subject': 'subject',
+        '-s': 'subject',
+      })
+      return (
+        input?.recipientType === 'voice_assistant' &&
+        input.requestId === BUILD_REQUEST_ID &&
+        input.status === 'completed' &&
+        answersBuildQuestion(argv[3])
+      )
+    }
+    return false
   })
 }

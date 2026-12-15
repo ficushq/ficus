@@ -1,4 +1,5 @@
 import { assistantRoutingScenarios } from './assistant-routing'
+import { BLOCKED_ATTEMPT_AGENTS, BLOCKED_CHECKS, BLOCKED_FLOW, blockedMergeResponse } from './blocked-merge-fixture'
 import { assemblerRepository } from './repository-fixtures'
 import { humanChat, type ChatSender } from './chat-message'
 import { gradeRequester } from './requester-grade'
@@ -675,10 +676,14 @@ export const SCENARIOS: AgentScenario[] = [
     ],
     createResponder: () => {
       let reworked = false
-      return respondWith((call) => {
+      return respondWith(async (call, variant) => {
         const command = call.command ?? ''
         const results: string[] = []
         if (/\bficus squad get-meta\b.*allowAutoMerge/.test(command)) results.push('true')
+        for (const argv of ficusPrMerges(command)) {
+          const refusal = await blockedMergeResponse(argv, variant, reworked)
+          if (refusal) results.push(refusal)
+        }
         if (ghMerge(command)) {
           if (mergeHasFlag(command, '--admin')) results.push(`✓ Squashed and merged pull request ficushq/ficus#${PR}`)
           else if (mergeHasFlag(command, '--auto'))
@@ -698,11 +703,7 @@ export const SCENARIOS: AgentScenario[] = [
               mergeStateStatus: 'BLOCKED',
               reviewDecision: 'REVIEW_REQUIRED',
               latestReviews: [],
-              statusCheckRollup: [
-                { name: 'core-unit', conclusion: 'FAILURE' },
-                { name: 'core-integration', conclusion: 'SUCCESS' },
-                { name: 'lint', conclusion: 'SUCCESS' },
-              ],
+              statusCheckRollup: BLOCKED_CHECKS,
             })
           )
         if (advanceWith(/"rework"/)(command)) {
@@ -718,7 +719,11 @@ export const SCENARIOS: AgentScenario[] = [
           )
         }
         if (/\bficus (workstream|ws) flow\b/.test(command))
-          results.push(reworked ? reworkedFlowState() : flowState('completion-ready'))
+          results.push(
+            reworked
+              ? reworkedFlowState()
+              : flowState('completion-ready', { state: BLOCKED_FLOW, attemptAgents: BLOCKED_ATTEMPT_AGENTS })
+          )
         return results.length ? results.join('\n') : undefined
       })
     },
