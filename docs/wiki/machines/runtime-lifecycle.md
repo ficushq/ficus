@@ -44,6 +44,17 @@
   whole home machine-side as belt-and-braces, then `userdel -r`), then delete the
   box row. Agent/system-manager boxes archive their `~/.private`; squad boxes
   (shared workspace, nothing per-remove to keep) do not.
+- **No `userdel` under a live session.** Before it archives the home,
+  `--remove` stops the box user's manager, runs `loginctl terminate-user`, and
+  waits up to 10 seconds until `loginctl list-sessions` shows no session of the
+  uid and no process of it is left. It checks again right before `userdel`.
+  If anything remains, or logind does not answer, it exits 76 without
+  archiving or deleting, and Core raises `BoxSessionsRemainError`. Callers
+  retry as for any failed teardown (a squad box stays `removing`, see below).
+  Deleting a user whose sessions were still closing wedged systemd-logind and
+  every new SSH login on a host on 2026-12-15. Removal itself opens no session:
+  it does not use `systemctl --machine=<user>@.host --user`, which opens a
+  logind session (PAM service `login`) for the box user on every call.
 - **Stranded squad removal.** A squad removal holds the VM setup lease and marks
   the row `removing` before any host work, so a GHCR import or rebind cannot
   race it. If the host teardown then fails, the row stays `removing`: binds,

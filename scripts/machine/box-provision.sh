@@ -119,9 +119,13 @@
 # can bake DOCKER_HOST. All other output goes to stderr.
 #
 # --remove   Stop all three units (socket first, so it cannot re-activate the
-#            proxy mid-teardown), disable linger, ARCHIVE the whole home to
+#            proxy mid-teardown), disable linger, stop the user manager, end
+#            the user's logind sessions and processes and wait (bounded) until
+#            none remain, ARCHIVE the whole home to
 #            /opt/ficus/archive/<user>-<epoch>.tar.gz (timestamped, never
-#            overwriting), then `userdel -r`. The archive includes the workspace;
+#            overwriting), then `userdel -r`. If a session or process is still
+#            there at the bound, exit 76 (BOX_SESSIONS_REMAIN_EXIT) without
+#            archiving or deleting anything; running --remove again is safe. The archive includes the workspace;
 #            slice 2's manager must pull any archives it cares about BEFORE
 #            calling --remove.
 #
@@ -1885,8 +1889,14 @@ remove_box() {
   # carry the other mode's leftovers): tear down BOTH layouts unconditionally.
   # Socket first: it would otherwise re-activate the proxy (and through it the
   # server) between the stops below.
-  sysu stop "${USER_SOCKET_NAME}" "${USER_PROXY_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
-  sysu disable "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
+  #
+  # The user-mode units are NOT stopped through sysu here: every
+  # `systemctl --machine=<user>@.host --user` call opens a logind session for
+  # the box user (systemd runs `systemd-run -pUser=<user> -pPAMName=login
+  # systemd-stdio-bridge` for it). The two such calls removal used to make were
+  # still closing when userdel ran on 2026-12-15, and logind wedged. Stopping
+  # user@<uid>.service below stops every unit of that manager, and their unit
+  # files go with the home, so removal opens no session of its own.
   "${SUDO[@]}" systemctl stop "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
   "${SUDO[@]}" systemctl disable "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
   "${SUDO[@]}" rm -f "$(system_unit_path)" "$(system_socket_path)" "$(system_proxy_path)"
@@ -1900,19 +1910,10 @@ remove_box() {
   # daemon-reload (2026-11-16).
   "${SUDO[@]}" timeout --kill-after=5s 20s systemctl stop "user@${uid}.service" >/dev/null 2>&1 || true
 
-  # loginctl terminate-user is ASYNC and does not reliably reap a rootless
-  # dockerd (or other detached processes) that isn't tracked in a login session,
-  # so a subsequent `userdel` fails with "user ... is currently used by process
-  # N" (observed against a live exe.dev --with-docker box, 2026-07-13).
-  # Force-kill everything the user owns and wait for it to actually exit.
-  "${SUDO[@]}" pkill -KILL -u "${UNIX_USER}" >/dev/null 2>&1 || true
-  local kill_tries=0
-  while "${SUDO[@]}" pgrep -u "${UNIX_USER}" >/dev/null 2>&1; do
-    kill_tries=$((kill_tries + 1))
-    [ "${kill_tries}" -ge 20 ] && break # ~10s cap, then let userdel try anyway
-    "${SUDO[@]}" pkill -KILL -u "${UNIX_USER}" >/dev/null 2>&1 || true
-    sleep 0.5
-  done
+  # Nothing of the user may remain before its home is archived and the account
+  # deleted: no logind session (not even one still closing) and no process.
+  # Fails, before any archive or userdel, when that cannot be confirmed.
+  end_box_sessions "${uid}" || return $?
 
   local home
   home="$(user_home)"
@@ -1937,6 +1938,8 @@ remove_box() {
     echo "box-provision.sh: archived ${home} -> ${archive}" >&2
   fi
 
+  # The archive can take a while: confirm again, right before the account goes.
+  end_box_sessions "${uid}" || return $?
   "${SUDO[@]}" userdel -r "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel -rf "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel "${UNIX_USER}"
@@ -1945,6 +1948,64 @@ remove_box() {
   "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed \
     "user@${uid}.service" "user-runtime-dir@${uid}.service" >/dev/null 2>&1 || true
   echo "box-provision.sh: removed box user ${UNIX_USER}" >&2
+}
+
+# Exit status for "the box user still has logind sessions or processes, so it
+# was not deleted". Nothing irreversible has happened yet, so removal can simply
+# be run again; Core names it (BOX_SESSIONS_REMAIN_EXIT_CODE in
+# apps/core/src/services/machines/box-sessions-remain.ts).
+BOX_SESSIONS_REMAIN_EXIT=76
+# How long removal waits for the box user's sessions and processes to go.
+BOX_SESSION_WAIT_SECONDS="${FICUS_BOX_SESSION_WAIT_SECONDS:-10}"
+[[ ${BOX_SESSION_WAIT_SECONDS} =~ ^[0-9]{1,3}$ ]] || BOX_SESSION_WAIT_SECONDS=10
+
+# The logind session ids of uid $1, one per line. Fails when logind does not
+# answer in time, so an unanswered query never reads as "no sessions".
+box_session_ids() {
+  local out
+  out="$("${SUDO[@]}" timeout --kill-after=2s 5s loginctl list-sessions --no-legend --no-pager 2>/dev/null)" || return 1
+  awk -v uid="$1" '$2 == uid { print $1 }' <<<"${out}"
+}
+
+# End every logind session and process of the box user (uid $1) and wait,
+# bounded, until logind lists no session of that uid and no process of it is
+# left. Deleting the account under a session that is still closing makes logind
+# reject its ReleaseSession and spin, which hangs every new SSH login on the
+# host until logind is restarted (2026-12-15). So when anything is still there
+# at the bound, fail with BOX_SESSIONS_REMAIN_EXIT and leave the account alone.
+#
+# loginctl terminate-user is asynchronous and does not reliably reap a rootless
+# dockerd (or other detached processes) that is not tracked in a session, so
+# keep force-killing what the user owns while waiting.
+#
+# A host not booted with systemd has no logind and so no sessions: only
+# processes are checked there.
+end_box_sessions() {
+  local uid="$1" deadline ids sessions="" procs="" logind=1
+  if ! command -v loginctl >/dev/null 2>&1 || [ ! -d "${FICUS_HOST_ROOT}/run/systemd/system" ]; then
+    logind=0
+  fi
+  if [ "${logind}" = 1 ]; then
+    "${SUDO[@]}" timeout --kill-after=2s 5s loginctl terminate-user "${uid}" >/dev/null 2>&1 || true
+  fi
+  deadline=$((SECONDS + BOX_SESSION_WAIT_SECONDS))
+  while :; do
+    "${SUDO[@]}" pkill -KILL -u "${uid}" >/dev/null 2>&1 || true
+    procs="$("${SUDO[@]}" pgrep -u "${uid}" 2>/dev/null | paste -sd, -)" || true
+    if [ "${logind}" = 1 ]; then
+      if ids="$(box_session_ids "${uid}")"; then
+        sessions="$(printf '%s' "${ids}" | paste -sd, -)"
+      else
+        sessions='unknown(loginctl-did-not-answer)'
+      fi
+    fi
+    [ -z "${sessions}" ] && [ -z "${procs}" ] && return 0
+    [ "${SECONDS}" -lt "${deadline}" ] || break
+    sleep 0.5
+  done
+  echo "box-provision.sh: FICUS_BOX_SESSIONS_REMAIN box=${UNIX_USER} uid=${uid} sessions=${sessions:-none} processes=${procs:-none} wait_seconds=${BOX_SESSION_WAIT_SECONDS}" >&2
+  echo "box-provision.sh: ${UNIX_USER} still has logind sessions or processes after ${BOX_SESSION_WAIT_SECONDS}s; not deleting the account (run --remove again)" >&2
+  return "${BOX_SESSIONS_REMAIN_EXIT}"
 }
 
 # Bound /opt/ficus/archive before writing another tarball into it.
