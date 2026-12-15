@@ -45,6 +45,11 @@ export interface SlotNotificationClaim {
  * never queue a second warning for the same window, while a renewal (which
  * moves expires_at) opens a new window that is warned again. Released and
  * expired claims are not active, so they are never warned.
+ *
+ * next_attempt_at is the database clock truncated to the millisecond, like
+ * every other slot notice and every `now` the drain is given. A raw
+ * clock_timestamp() carries microseconds, so a drain whose `now` was read in
+ * the same millisecond would see the warning as not yet due.
  */
 export async function queueSlotExpiryWarnings(): Promise<number> {
   const rows = await db.execute<{ id: string }>(sql`
@@ -52,7 +57,7 @@ export async function queueSlotExpiryWarnings(): Promise<number> {
       (pool_id, claim_id, recipient_agent_id, kind, idempotency_key, next_attempt_at, claim_expires_at)
     SELECT claim.pool_id, claim.id, claim.owner_agent_id, 'expiring',
       'slot-expiring:v1:' || claim.id || ':' || floor(extract(epoch FROM claim.expires_at) * 1000)::bigint,
-      clock_timestamp(), claim.expires_at
+      date_trunc('milliseconds', clock_timestamp()), claim.expires_at
     FROM slot_claims claim
     JOIN slot_pools pool ON pool.id = claim.pool_id AND pool.unregistered_at IS NULL
     JOIN squads squad ON squad.id = pool.squad_id AND squad.archived_at IS NULL

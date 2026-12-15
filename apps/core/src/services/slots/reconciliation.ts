@@ -44,10 +44,15 @@ export interface SlotReconciliationSummary {
   expiryWarningsQueued: number
 }
 
-export async function reconcileSlotsOnce(input: { limit?: number } = {}): Promise<SlotReconciliationSummary> {
+/** The database clock, truncated to the millisecond like every slot timestamp the sweep compares. */
+async function readSlotClock(): Promise<Date> {
   const [clock] = await db.execute<{ now: Date }>(sql`SELECT date_trunc('milliseconds', clock_timestamp()) AS now`)
   if (!clock) throw new Error('Unable to read slot database clock')
-  const scanNow = new Date(clock.now)
+  return new Date(clock.now)
+}
+
+export async function reconcileSlotsOnce(input: { limit?: number } = {}): Promise<SlotReconciliationSummary> {
+  const scanNow = await readSlotClock()
   const limit = input.limit ?? 100
   const candidates = await db.execute<{ id: string }>(sql`
     SELECT DISTINCT candidate.id
@@ -231,7 +236,10 @@ export async function reconcileSlotsOnce(input: { limit?: number } = {}): Promis
     ? Math.max(0, scanNow.getTime() - oldestNotification.createdAt.getTime())
     : 0
   summary.expiryWarningsQueued = await queueSlotExpiryWarnings()
-  const delivery = await slotNotificationNotifier.drain({ now: scanNow })
+  // Drain at the database clock read after queueing, not at scanNow: notices
+  // this sweep queued (expiry warnings included) are stamped later than the
+  // sweep's start, so a scanNow drain would leave them for the next sweep.
+  const delivery = await slotNotificationNotifier.drain({ now: await readSlotClock() })
   summary.deliveryRetries = delivery.deliveryRetries
   if (
     summary.poolsProcessed > 0 ||

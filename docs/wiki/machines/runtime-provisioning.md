@@ -230,7 +230,11 @@ Provisioning has two independent fences:
   latter re-exec as root after validation. Different box users have different
   locks. The descriptor stays open through the whole run, including failure
   containment, rather than only around restore extraction. Existing extraction
-  and shared-cache locks remain separate.
+  and shared-cache locks remain separate. Removal deletes its own lock file as
+  its last step, while still holding it, so removed boxes leave nothing in the
+  directory. Every acquirer (`box-provision.sh` and Core's `boxHostLockScript`)
+  therefore re-checks after locking that the path still names the inode it
+  locked, and reopens it within the same overall wait when it does not.
 - **In Core**, API and worker VM managers share complete provisioning/setup results through
   `vm_box_provision_attempts` (migration `0236_vm_box_provision_attempts`). Each
   caller snapshots the current generation **before** waiting for the existing
@@ -388,7 +392,8 @@ Timeout exits **73** with
 is published only by the lock owner; at the timeout boundary it may identify a
 just-exited owner. A waiting/timed-out invocation has not entered provisioning and
 **must not stop or disable the holder's Docker**. Do not unlink a lock file to
-"fix" contention: that can create two independently locked inodes. Investigate
+"fix" contention: only a holder may unlink its own lock file, and an operator
+removing one someone else holds can create two independently locked inodes. Investigate
 the named holder instead. Locks release with the last owning descriptor, including
 on process death. Side-effect-free print modes and unprivileged
 `--prepare-nix-cache` do not acquire this lock: service startup can invoke cache
@@ -547,7 +552,7 @@ port and that box's socket could not bind. Three layers handle this
 - **Busy port.** When the socket cannot start, `box-provision.sh` prints
   systemd's status and journal for the socket plus the port's holders
   (`ss -tanp 'sport = :<port>'`). If the port is held, it exits 75. The
-  resume path's `enable --now` does the same. Core raises `BoxPortBusyError`,
+  resume path's socket start does the same. Core raises `BoxPortBusyError`,
   and the execution startup retry requeues the run on its own schedule (10s
   to 160s, five retries) with a stream notice naming the holder. The final
   failure keeps the full reason and opens a visible recovery hold at once,

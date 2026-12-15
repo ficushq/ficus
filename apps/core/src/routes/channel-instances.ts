@@ -1,3 +1,6 @@
+import { z } from 'zod'
+import { parseJsonObjectBody } from '../middleware/json-body-errors'
+import { parseTemplateFields } from '../lib/validation/template-fields'
 import { publicErrorMessage } from '../db/errors'
 import { parseTrustedChannelIds, parseChannelIds } from '../services/channel-access'
 import { Hono } from 'hono'
@@ -6,6 +9,16 @@ import { ChannelInstance } from '../entities/ChannelInstance'
 import { db, channelInstances } from '../db'
 import { channelSync } from '../services/config-sync'
 import { requirePermission } from '../middleware/require-permission'
+
+const providerConfigSchema = z.record(z.string(), z.unknown())
+const channelSquadMapSchema = z.record(z.string(), z.string())
+const channelUpdateSchema = z.object({
+  name: z.string().optional(),
+  providerConfig: providerConfigSchema.optional(),
+  channelSquadMap: channelSquadMapSchema.optional(),
+  allowPrivateChats: z.boolean().optional(),
+  defaultSquadId: z.string().optional(),
+})
 
 function missingDefaultResponse() {
   return { error: 'Channel instances require a default squad for unmapped channels' }
@@ -60,28 +73,38 @@ export const channelInstancesRouter = new Hono()
     })
   })
   .post('/', requirePermission('channels:create'), async (c) => {
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     if (body.allowPrivateChats !== undefined && typeof body.allowPrivateChats !== 'boolean')
       return c.json({ error: 'allowPrivateChats must be a boolean' }, 400)
     const { id, name, provider, providerConfig, channelSquadMap, defaultSquadId } = body
-    if (!id || !name || !provider) {
+    if (
+      typeof id !== 'string' ||
+      !id ||
+      typeof name !== 'string' ||
+      !name ||
+      typeof provider !== 'string' ||
+      !provider
+    ) {
       return c.json({ error: 'id, name, and provider are required' }, 400)
     }
-    if (!defaultSquadId) {
+    if (typeof defaultSquadId !== 'string' || !defaultSquadId) {
       return c.json(missingDefaultResponse(), 400)
     }
     const existing = await ChannelInstance.find(id)
     if (existing) return c.json({ error: `Channel "${id}" already exists` }, 409)
+    const config = providerConfigSchema.safeParse(providerConfig || {})
+    const squadMap = channelSquadMapSchema.safeParse(channelSquadMap || {})
+    if (!config.success || !squadMap.success) return c.json({ error: 'Invalid channel instance config' }, 400)
     const inst = await ChannelInstance.create({
       id,
       name,
       provider,
-      providerConfig: providerConfig || {},
+      providerConfig: config.data,
       trustedChannelIds: parseTrustedChannelIds(body.trustedChannelIds ?? []),
       allowedChannelIds: parseChannelIds(body.allowedChannelIds ?? []),
       deniedChannelIds: parseChannelIds(body.deniedChannelIds ?? []),
       allowPrivateChats: body.allowPrivateChats ?? true,
-      channelSquadMap: channelSquadMap || {},
+      channelSquadMap: squadMap.data,
       defaultSquadId,
     })
     return c.json(
@@ -98,19 +121,24 @@ export const channelInstancesRouter = new Hono()
   })
   .put('/:id', requirePermission('channels:update'), async (c) => {
     const id = c.req.param('id')
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     if (body.allowPrivateChats !== undefined && typeof body.allowPrivateChats !== 'boolean')
       return c.json({ error: 'allowPrivateChats must be a boolean' }, 400)
     const existing = await ChannelInstance.find(id)
     if (!existing) return c.json({ error: 'Channel instance not found' }, 404)
     const nextDefaultSquadId = body.defaultSquadId !== undefined ? body.defaultSquadId : existing.defaultSquadId
-    if (!nextDefaultSquadId) {
+    if (typeof nextDefaultSquadId !== 'string' || !nextDefaultSquadId) {
       return c.json(missingDefaultResponse(), 400)
     }
-    if (body.trustedChannelIds !== undefined) body.trustedChannelIds = parseTrustedChannelIds(body.trustedChannelIds)
-    if (body.allowedChannelIds !== undefined) body.allowedChannelIds = parseChannelIds(body.allowedChannelIds)
-    if (body.deniedChannelIds !== undefined) body.deniedChannelIds = parseChannelIds(body.deniedChannelIds)
-    await existing.update(body)
+    const parsed = channelUpdateSchema.safeParse(body)
+    if (!parsed.success) return c.json({ error: 'Invalid channel instance config' }, 400)
+    await existing.update({
+      ...parsed.data,
+      trustedChannelIds:
+        body.trustedChannelIds === undefined ? undefined : parseTrustedChannelIds(body.trustedChannelIds),
+      allowedChannelIds: body.allowedChannelIds === undefined ? undefined : parseChannelIds(body.allowedChannelIds),
+      deniedChannelIds: body.deniedChannelIds === undefined ? undefined : parseChannelIds(body.deniedChannelIds),
+    })
     await channelSync.recomputeFieldOverrides(id)
     const updated = await ChannelInstance.find(id)
     return c.json({
@@ -148,8 +176,8 @@ export const channelInstancesRouter = new Hono()
   })
   .post('/:id/revert-template-fields', requirePermission('channels:update'), async (c) => {
     try {
-      const body = await c.req.json()
-      await channelSync.revertTemplateFields(c.req.param('id'), body.fields ?? [])
+      const fields = await parseTemplateFields(c)
+      await channelSync.revertTemplateFields(c.req.param('id'), fields)
       return c.json({ ok: true })
     } catch (e: any) {
       return c.json({ error: publicErrorMessage(e) }, 400)

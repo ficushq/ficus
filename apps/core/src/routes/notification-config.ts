@@ -1,8 +1,10 @@
+import { z } from 'zod'
+import { parseTemplateFields } from '../lib/validation/template-fields'
 import { assertArrayLimit, assertRecordLimit } from '../lib/validation/request-collections'
 import { publicErrorMessage } from '../db/errors'
 import { resolveActingUser } from '../services/rbac'
 import { Hono } from 'hono'
-import { parseOptionalJsonObjectBody } from '../middleware/json-body-errors'
+import { isJsonObject, parseOptionalJsonObjectBody } from '../middleware/json-body-errors'
 import { eq } from 'drizzle-orm'
 import { db, notificationConfig } from '../db'
 import { notificationSync } from '../services/config-sync'
@@ -16,6 +18,20 @@ import { PUSH_CATEGORY_IDS } from '@ficus/shared'
 function pushEventTypes(): string[] {
   return [...PUSH_CATEGORY_IDS]
 }
+
+const notificationFields = z.object({
+  rules: z
+    .array(
+      z.looseObject({
+        id: z.string().optional(),
+        event: z.string().optional(),
+        match: z.record(z.string(), z.unknown()).optional(),
+        channels: z.array(z.string()),
+      })
+    )
+    .optional(),
+  channels: z.record(z.string(), z.looseObject({ enabled: z.boolean() })).optional(),
+})
 
 export const notificationConfigRouter = new Hono()
 
@@ -58,27 +74,33 @@ notificationConfigRouter.get('/', requirePermission('settings:read'), async (c) 
 // PUT /api/notification-config
 notificationConfigRouter.put('/', requirePermission('settings:write'), async (c) => {
   const body = await c.req.json()
+  if (!isJsonObject(body)) return c.json({ error: 'Invalid notification config' }, 400)
   try {
     assertArrayLimit(body.rules, 1000, 'notification rules')
     assertRecordLimit(body.channels, 256, 'notification channels')
     if (Array.isArray(body.rules))
       for (const rule of body.rules) {
-        assertArrayLimit(rule?.channels, 100, 'rule channels')
-        assertRecordLimit(rule?.match, 256, 'rule matches')
+        if (!isJsonObject(rule)) continue
+        assertArrayLimit(rule.channels, 100, 'rule channels')
+        assertRecordLimit(rule.match, 256, 'rule matches')
       }
   } catch (error) {
     return c.json({ error: error instanceof Error ? error.message : 'Invalid notification config' }, 400)
   }
+  const parsed = notificationFields.safeParse(body)
+  if (!parsed.success) return c.json({ error: 'Invalid notification config' }, 400)
+  const { rules, channels } = parsed.data
   await db
     .insert(notificationConfig)
-    .values({ id: 'default', rules: body.rules, channels: body.channels })
+    .values({ id: 'default', rules, channels })
     .onConflictDoUpdate({
       target: notificationConfig.id,
-      set: { rules: body.rules, channels: body.channels, updatedAt: new Date() },
+      set: { rules, channels, updatedAt: new Date() },
     })
   await notificationSync.recomputeFieldOverrides('default')
   // Update in-memory notification service
-  notificationService.setConfig({ rules: body.rules, channels: body.channels })
+  const current = notificationService.getConfig()
+  notificationService.setConfig({ rules: rules ?? current?.rules ?? [], channels: channels ?? current?.channels ?? {} })
   return c.json({ ok: true })
 })
 
@@ -110,8 +132,8 @@ notificationConfigRouter.post('/revert-to-template', requirePermission('settings
 // POST /api/notification-config/revert-template-fields
 notificationConfigRouter.post('/revert-template-fields', requirePermission('settings:write'), async (c) => {
   try {
-    const body = await c.req.json()
-    await notificationSync.revertTemplateFields('default', body.fields ?? [])
+    const fields = await parseTemplateFields(c)
+    await notificationSync.revertTemplateFields('default', fields)
     const rows = await db.select().from(notificationConfig)
     if (rows[0]) {
       notificationService.setConfig({ rules: rows[0].rules as any[], channels: rows[0].channels as any })
