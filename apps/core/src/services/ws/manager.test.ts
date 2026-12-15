@@ -106,6 +106,25 @@ describe('WebSocketManager', () => {
     expect(mockWs.send).toHaveBeenCalledWith(JSON.stringify({ type: 'subscribed', topic: 'squads' }))
   })
 
+  test('only stream and GitHub readers receive pending CI invalidation', async () => {
+    const topic = 'workStreamPendingCi'
+    const sockets = await Promise.all(
+      [['workstreams:read', 'integrations:read:github'], ['workstreams:read'], ['integrations:read:github']].map(
+        async (scopes) => {
+          const ws = openSocket()
+          const id = manager.addClient(ws, await activitySystemIdentity(`pending-ci-${scopes.join('-')}`, scopes))
+          await manager.subscribe(id, topic)
+          ws.send.mockClear()
+          return ws
+        }
+      )
+    )
+    await manager.broadcast(topic, 'workStream.pendingCiChanged', { squadId: squadAId })
+    expect(sockets[0].send).toHaveBeenCalledTimes(1)
+    expect(sockets[1].send).not.toHaveBeenCalled()
+    expect(sockets[2].send).not.toHaveBeenCalled()
+  })
+
   test('does not send to a closing client', async () => {
     const closingWs = { readyState: WebSocket.CLOSING, send: mock(() => {}) } as any
     const client = manager.addClient(closingWs, adminIdentity)

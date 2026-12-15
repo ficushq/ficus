@@ -93,13 +93,39 @@ try {
     const url = (section: string) =>
       `${server.resolvedUrls!.local[0]!}work-stream-rows-fixture?section=${section}&theme=${theme}&appearance=${appearance}`
 
+    await page.clock.install()
     await page.goto(url('feed'))
     await page.locator('[data-testid="work-stream-row"]').first().waitFor()
     assertRows(`${variant} feed`, await listRows(page), 5)
     const feedText = (await page.getByTestId('feed-surface').textContent()) ?? ''
     assertWords(`${variant} feed`, feedText)
     assert.ok(feedText.includes('Engineer (#1)'), `${variant} feed: the question names its agent by type`)
-    if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, `feed-${theme}-${appearance}.png`) })
+    const pendingCiRow = page
+      .getByTestId('work-stream-row')
+      .filter({ hasText: 'Bring instant search to every workspace' })
+    const pr = pendingCiRow.getByRole('link', { name: 'Open PR #1338, Awaiting CI' })
+    assert.ok(
+      await pendingCiRow.getByText('Idle', { exact: true }).isVisible(),
+      `${variant}: the primary badge is Idle`
+    )
+    assert.ok(await pr.isVisible(), `${variant}: pending CI is visible in the PR link's accessible name`)
+    assert.equal(await pr.getAttribute('href'), 'https://github.com/example/product/pull/1338')
+    await pr.focus()
+    assert.ok(await pr.evaluate((link) => link === document.activeElement), `${variant}: PR is independently focusable`)
+    if (screenshotDir) {
+      await page.screenshot({ path: resolve(screenshotDir, `feed-${theme}-${appearance}.png`) })
+      await pendingCiRow.screenshot({ path: resolve(screenshotDir, `feed-ci-${theme}-${appearance}.png`) })
+    }
+    await page.setViewportSize({ width: 390, height: 900 })
+    const prBox = await pr.boundingBox()
+    const rowBox = await pendingCiRow.boundingBox()
+    assert.ok(
+      prBox && rowBox && prBox.x + prBox.width <= rowBox.x + rowBox.width,
+      `${variant}: PR stays inside the narrow row`
+    )
+    await page.clock.fastForward(61_000)
+    await pendingCiRow.getByRole('link', { name: 'Open PR #1338', exact: true }).waitFor()
+    await page.setViewportSize({ width: 1280, height: 900 })
 
     await page.goto(url('squad'))
     await page.locator('[data-testid="work-stream-row"]').first().waitFor()

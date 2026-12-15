@@ -584,6 +584,20 @@ describe('QueryInvalidator', () => {
     }
   })
 
+  test('pending CI refreshes list rows without invalidating Needs you or workflow state', async () => {
+    await dom.act(async () => {
+      root.render(<QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe }} />)
+    })
+    fakeQueryClient.invalidateQueries.mockClear()
+    await dom.act(async () => {
+      captured.get('workStreamPendingCi')!({ event: 'workStream.pendingCiChanged', data: { squadId: 'squad-1' } })
+    })
+    expect(fakeQueryClient.invalidateQueries.mock.calls.map(([options]) => options.queryKey)).toEqual([
+      queryKeys.squads.activeWorkStreamsPrefix(),
+      queryKeys.squads.workStreams('squad-1'),
+    ])
+  })
+
   test('workStream.updated invalidates the squad query prefix used by home and work graphs', async () => {
     await dom.act(async () => {
       root.render(<QueryInvalidator dependencies={{ queryClient: fakeQueryClient, subscribe }} />)
