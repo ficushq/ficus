@@ -58,7 +58,7 @@ describe('authzSentinel', () => {
     app.use('/api/*', authzSentinel)
     app.route('/api/items', protectedRoutes)
     app.get('*', (c) => c.notFound())
-    spyOn(console, 'error').mockImplementation(() => {})
+    const errorSpy = spyOn(console, 'error').mockImplementation(() => {})
 
     const signedIn = { headers: { 'x-test-identity': 'fixture' } }
     const publicStatus = await app.request('/api/public/status')
@@ -71,6 +71,10 @@ describe('authzSentinel', () => {
     const summary = await app.request('/api/items/example/summary', signedIn)
     expect(summary.status).toBe(500)
     expect(await summary.json()).toEqual({ error: 'Authorization check missing' })
+    // The log names the unguarded handler's route, not the sentinel's own `/api/*` mount.
+    const logged = JSON.stringify(errorSpy.mock.calls)
+    expect(logged).toContain('/api/items/:id/summary')
+    expect(logged).not.toContain('"routePath":"/api/*"')
     expect((await app.request('/api/missing', signedIn)).status).toBe(404)
   })
 
