@@ -2790,8 +2790,9 @@ CADDY_RELOAD_TIMEOUT_SECS=60
 # waits behind the stuck reload until systemd's timeout. The CLI reports its
 # own load's result, and a load Caddy accepts sends READY=1, which also ends
 # systemd's stuck state. On Caddy 2.11.3 or later this is still exactly what
-# ExecReload runs. The same command as CADDY_RELOAD in
-# scripts/bigbrain/ingress.ts (the managed BigBrain publish path).
+# ExecReload runs. The managed BigBrain publish path (CADDY_RELOAD in
+# scripts/bigbrain/ingress.ts) runs the same caddy command, inside a sandboxed
+# transient unit because its control worker has no IP sockets.
 caddy_reload() {
   as_root timeout "${CADDY_RELOAD_TIMEOUT_SECS}" \
     setpriv --reuid=caddy --regid=caddy --clear-groups --no-new-privs \

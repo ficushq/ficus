@@ -86,6 +86,82 @@ export function renderVaultSite(origin: string, vaultId: string, cert: string, k
   ].join('\n')
 }
 
+/** The transient unit one Caddy reload runs in. A fixed name: at most one exists at a time (the
+ * control lock already serializes publishes), and a leftover one fails the next publish as retryable
+ * instead of piling up. */
+export const CADDY_RELOAD_UNIT = 'ficus-bigbrain-caddy-reload.service'
+
+/** Reload Caddy with the command its unit's ExecReload runs (the same CLI, as the caddy user,
+ * against the same Caddyfile), but in its own transient unit rather than through
+ * `systemctl reload caddy`.
+ *
+ * Why not `systemctl reload`: Caddy before 2.11.3 (Ubuntu 24.04 ships 2.6.2) sends RELOADING=1 for
+ * every load and, when it rejects one, never sends READY=1 (upstream caddyserver/caddy issue 7385).
+ * systemd keeps caddy.service "reloading" for 90 seconds and every `systemctl reload` in that window
+ * outlasts the 30-second publish bound, so one rejected reload failed every vault change after it.
+ * The CLI answers for its own load, and an accepted load sends READY=1, which also ends that state.
+ *
+ * Why a separate unit: the CLI reaches Caddy's admin API on localhost:2019 over TCP, and the control
+ * worker's own sandbox (ficus-bigbrainctl) allows only AF_UNIX and AF_NETLINK sockets. That stays as
+ * it is. The worker already runs as root and talks to systemd over its AF_UNIX bus for every
+ * `systemctl` call it makes, so asking systemd to start this unit gives it no new reach. This argv
+ * is a constant with no caller input, and the unit is the only place loopback TCP is allowed: it
+ * runs as the caddy user with no capabilities, may reach only loopback addresses, cannot bind,
+ * sees a read-only system, and is bounded in time, memory and tasks. Pinned by ingress.test.ts and
+ * proven against real Caddy by the Linux acceptance lane. */
+export const CADDY_RELOAD: readonly string[] = [
+  '/usr/bin/systemd-run',
+  '--quiet',
+  '--wait',
+  '--collect',
+  '--service-type=exec',
+  `--unit=${CADDY_RELOAD_UNIT}`,
+  '--property=Slice=ficus-bigbrain.slice',
+  '--property=User=caddy',
+  '--property=Group=caddy',
+  '--property=RuntimeMaxSec=20',
+  '--property=TimeoutStopSec=5',
+  '--property=KillMode=control-group',
+  '--property=MemoryMax=134217728',
+  '--property=MemorySwapMax=0',
+  '--property=CPUQuota=50%',
+  '--property=TasksMax=32',
+  '--property=LimitNOFILE=128',
+  '--property=UMask=0077',
+  '--property=NoNewPrivileges=yes',
+  '--property=CapabilityBoundingSet=',
+  '--property=RestrictAddressFamilies=AF_INET AF_INET6',
+  '--property=IPAddressDeny=any',
+  '--property=IPAddressAllow=localhost',
+  '--property=SocketBindDeny=any',
+  '--property=PrivateTmp=yes',
+  '--property=PrivateDevices=yes',
+  '--property=ProtectSystem=strict',
+  '--property=ProtectHome=yes',
+  '--property=ProtectKernelTunables=yes',
+  '--property=ProtectKernelModules=yes',
+  '--property=ProtectKernelLogs=yes',
+  '--property=ProtectControlGroups=yes',
+  '--property=ProtectClock=yes',
+  '--property=ProtectHostname=yes',
+  '--property=ProtectProc=invisible',
+  '--property=ProcSubset=pid',
+  '--property=RestrictNamespaces=yes',
+  '--property=RestrictRealtime=yes',
+  '--property=RestrictSUIDSGID=yes',
+  '--property=LockPersonality=yes',
+  '--property=MemoryDenyWriteExecute=yes',
+  '--property=SystemCallArchitectures=native',
+  '--property=SystemCallFilter=@system-service',
+  '/usr/bin/caddy',
+  'reload',
+  '--config',
+  '/etc/caddy/Caddyfile',
+  '--adapter',
+  'caddyfile',
+  '--force',
+]
+
 /** Derive the credential-free route manifest and per-vault Caddy sites from the CURRENT
  * receipts and host record (never from a request), then validate and reload Caddy. A Caddy
  * rejection restores the previous site files. Idempotent: callers run it after every change.
@@ -153,13 +229,22 @@ export async function publishIngress(options: IngressOptions = {}): Promise<Gate
     await apply(previous)
     throw error
   }
-  const validate = await run(
-    ['/usr/bin/caddy', 'validate', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'],
-    {
-      timeoutMs: 30000,
-    }
-  )
-  if (validate.code !== 0 || (await run(['/usr/bin/systemctl', 'reload', 'caddy'], { timeoutMs: 30000 })).code !== 0) {
+  let loaded: boolean
+  try {
+    const validate = await run(
+      ['/usr/bin/caddy', 'validate', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'],
+      {
+        timeoutMs: 30000,
+      }
+    )
+    loaded = validate.code === 0 && (await run([...CADDY_RELOAD], { timeoutMs: 30000 })).code === 0
+  } catch (error) {
+    // A validate or reload that never answered (a timeout keeps its retryable code) still puts the
+    // previous sites back, so the files never claim a configuration Caddy did not confirm.
+    await apply(previous)
+    throw error
+  }
+  if (!loaded) {
     await apply(previous)
     throw new Error('tls_unavailable')
   }
