@@ -2040,6 +2040,11 @@ remove_box() {
       "${SUDO[@]}" rm -rf "$(system_slice_dropin_dir)"
       reload_system_manager 'removing the units and limits' >/dev/null 2>&1 || true
     fi
+    # An earlier removal may have left the slice active (see stop_box_slice);
+    # with the account gone, only a slice nothing runs in is stopped.
+    if box_slice_empty "${UNIX_USER}"; then
+      stop_box_slice "${UNIX_USER}"
+    fi
     release_box_lock_file
     return 0
   fi
@@ -2110,6 +2115,9 @@ remove_box() {
 
   # The archive can take a while: confirm again, right before the account goes.
   end_box_sessions "${uid}" || return $?
+  # Nothing of the box runs any more, so its slice can go: stopped, it is
+  # unloaded once nothing references it (see stop_box_slice).
+  stop_box_slice "${UNIX_USER}"
   "${SUDO[@]}" userdel -r "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel -rf "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel "${UNIX_USER}"
@@ -2188,6 +2196,32 @@ end_box_sessions() {
   return "${BOX_SESSIONS_REMAIN_EXIT}"
 }
 
+# A system-mode box's units run in ficus-box-<user>.slice, which systemd
+# creates implicitly from their Slice= and keeps ACTIVE after the last of them
+# stops: an active unit is never garbage-collected, and reset-failed does not
+# touch it. Removal used to stop only the units, so every removed system-mode
+# box left its slice loaded and active, with no unit file, no drop-in and an
+# empty cgroup, until the host rebooted: 2,201 of them on one host, all
+# slowing every PID1 reload (2026-12-16). Stopping a slice needs no reload;
+# the stopped slice is unloaded once no loaded unit names it, which the
+# removal's reload (or reset-failed of its not-found units) takes care of.
+# $1 = box user. Never fatal.
+stop_box_slice() {
+  "${SUDO[@]}" timeout --kill-after=2s 10s systemctl stop "ficus-box-$1.slice" >/dev/null 2>&1 || true
+}
+
+# Whether box $1's slice provably runs nothing: its cgroup exists and the
+# kernel reports it unpopulated (cgroup.events covers every cgroup below it
+# too). A cgroup that cannot be read counts as NOT empty.
+box_slice_empty() {
+  local events="${FICUS_HOST_ROOT}/sys/fs/cgroup/ficus.slice/ficus-box.slice/ficus-box-$1.slice/cgroup.events" key value
+  [ -r "${events}" ] || return 1
+  while read -r key value; do
+    [ "${key}" = populated ] && { [ "${value}" = 0 ]; return; }
+  done <"${events}"
+  return 1
+}
+
 # A system-mode box's unit files and every enablement link to them, including
 # links a failed `systemctl disable` left behind. $1 = box user.
 remove_system_unit_files() {
@@ -2253,14 +2287,19 @@ cleanup_removed_box_leftovers() {
     [ "${#candidates[@]}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
   done
 
-  local removed=0 started="${SECONDS}"
+  local started="${SECONDS}" out units dropins locks
   for box in "${candidates[@]}"; do
     [ $((SECONDS - started)) -lt "${BOX_LEFTOVER_CLEANUP_SECONDS}" ] || break
-    cleanup_removed_box "${box}" && removed=$((removed + 1))
+    out="$(cleanup_removed_box "${box}")" || continue
+    read -r units dropins locks <<<"${out}"
+    LEFTOVER_BOXES=$((LEFTOVER_BOXES + 1))
+    LEFTOVER_UNIT_FILES=$((LEFTOVER_UNIT_FILES + units))
+    LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + dropins))
+    LEFTOVER_LOCKS=$((LEFTOVER_LOCKS + locks))
   done
 
   # user-<uid>.slice.d drop-ins of user-mode boxes whose uid no longer exists.
-  local dir uid dropins=0
+  local dir uid user_dropins=0
   for dir in "${SYSTEMD_SYSTEM_DIR}"/user-*.slice.d; do
     [[ "${dir##*/}" =~ ^user-([0-9]+)\.slice\.d$ ]] || continue
     uid="${BASH_REMATCH[1]}"
@@ -2270,13 +2309,10 @@ cleanup_removed_box_leftovers() {
     [ -z "$(find "${dir}" -maxdepth 1 -name '*-ficus-box*.conf' -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
     "${SUDO[@]}" rm -f "${dir}/50-ficus-box.conf" "${dir}/60-ficus-box-ports.conf"
     "${SUDO[@]}" rmdir "${dir}" 2>/dev/null || true
-    dropins=$((dropins + 1))
-    [ "${dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+    user_dropins=$((user_dropins + 1))
+    LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + 1))
+    [ "${user_dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
   done
-
-  if [ "${removed}" -gt 0 ] || [ "${dropins}" -gt 0 ]; then
-    echo "box-provision.sh: NOTE cleared leftovers of ${removed} removed boxes and ${dropins} stale user-slice drop-ins" >&2
-  fi
   return 0
 }
 
@@ -2301,32 +2337,112 @@ reset_removed_box_units() {
     --state=not-found 'ficus-box-box_*' 2>/dev/null || true)
   if [ "${#stale[@]}" -gt 0 ]; then
     "${SUDO[@]}" timeout --kill-after=2s 10s systemctl reset-failed "${stale[@]}" >/dev/null 2>&1 || true
-    echo "box-provision.sh: NOTE reset ${#stale[@]} not-found units of removed boxes" >&2
+    LEFTOVER_UNITS_RESET=$((LEFTOVER_UNITS_RESET + ${#stale[@]}))
+  fi
+  return 0
+}
+
+# Active ficus-box-box_<id>.slice units of removed boxes (see stop_box_slice
+# for how removals left them behind). Each is stopped only while its box's
+# lock is held without waiting, its account is absent from the passwd file
+# and the kernel reports its cgroup unpopulated, so a slice with a live
+# account or any process in it is never touched. At most
+# BOX_LEFTOVER_SLICE_LIMIT per provision, in ONE systemctl stop: stopping an
+# empty slice is a no-op job, so the call costs about one PID1 round trip,
+# and it needs no reload. The next provisions continue with the rest. Asks
+# PID1, so it runs after the provision's reload (see provision_box), and
+# before reset_removed_box_units, whose resets then let PID1 unload the
+# stopped slices.
+BOX_LEFTOVER_SLICE_LIMIT="${FICUS_BOX_LEFTOVER_SLICE_LIMIT:-100}"
+[[ ${BOX_LEFTOVER_SLICE_LIMIT} =~ ^[0-9]{1,4}$ ]] || BOX_LEFTOVER_SLICE_LIMIT=100
+
+stop_removed_box_slices() {
+  box_account_exists "${UNIX_USER}" || return 0
+  [ "${BOX_LEFTOVER_SLICE_LIMIT}" -gt 0 ] || return 0
+  local -A live=()
+  local name
+  while IFS=: read -r name _; do
+    live["${name}"]=1
+  done <"${PASSWD_FILE}"
+  local unit box lock_dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path fd
+  local -a slices=() paths=() fds=()
+  while read -r unit _; do
+    [[ "${unit}" =~ ^ficus-box-(box_[0-9a-f]{12})\.slice$ ]] || continue
+    box="${BASH_REMATCH[1]}"
+    [ -n "${live[${box}]:-}" ] && continue
+    box_slice_empty "${box}" || continue
+    path="${lock_dir}/ficus-box-${box}.lock"
+    [ ! -L "${lock_dir}" ] && [ ! -L "${path}" ] || continue
+    (umask 022; : >>"${path}") 2>/dev/null || continue
+    exec {fd}<>"${path}" || continue
+    if flock -x -n "${fd}" && same_lock_inode "${path}" "${fd}" &&
+      ! box_account_exists "${box}" && box_slice_empty "${box}"; then
+      slices+=("${unit}")
+      paths+=("${path}")
+      fds+=("${fd}")
+    else
+      exec {fd}>&-
+    fi
+    [ "${#slices[@]}" -ge "${BOX_LEFTOVER_SLICE_LIMIT}" ] && break
+  done < <("${SUDO[@]}" timeout --kill-after=2s 10s systemctl list-units --all --plain --no-legend \
+    --type=slice --state=active 'ficus-box-box_*' 2>/dev/null || true)
+  [ "${#slices[@]}" -gt 0 ] || return 0
+  if "${SUDO[@]}" timeout --kill-after=2s 15s systemctl stop "${slices[@]}" >/dev/null 2>&1; then
+    LEFTOVER_SLICES=$((LEFTOVER_SLICES + ${#slices[@]}))
+  fi
+  # The lock files were only taken for this: a removed box keeps none.
+  local i
+  for i in "${!slices[@]}"; do
+    rm -f "${paths[i]}"
+    fd="${fds[i]}"
+    exec {fd}>&-
+  done
+  return 0
+}
+
+# What this run cleared of removed boxes, as ONE line where an operator looks:
+# on stderr, which Core's worker logs for every provision that reports it
+# (box-manager.ts), and in the host journal under the ficus-box-provision tag.
+# Printed on exit, so a provision that fails after cleaning still reports.
+LEFTOVER_BOXES=0 LEFTOVER_SLICES=0 LEFTOVER_UNITS_RESET=0 LEFTOVER_UNIT_FILES=0 LEFTOVER_DROPINS=0 LEFTOVER_LOCKS=0
+report_leftover_cleanup() {
+  [ $((LEFTOVER_BOXES + LEFTOVER_SLICES + LEFTOVER_UNITS_RESET + LEFTOVER_DROPINS + LEFTOVER_LOCKS)) -gt 0 ] || return 0
+  local line="FICUS_BOX_LEFTOVER_CLEANUP box=${UNIX_USER} removed_boxes=${LEFTOVER_BOXES} slices_stopped=${LEFTOVER_SLICES} units_reset=${LEFTOVER_UNITS_RESET} unit_files_removed=${LEFTOVER_UNIT_FILES} dropins_removed=${LEFTOVER_DROPINS} locks_removed=${LEFTOVER_LOCKS}"
+  echo "box-provision.sh: ${line}" >&2
+  if command -v logger >/dev/null 2>&1; then
+    logger -t ficus-box-provision -- "${line}" >/dev/null 2>&1 || true
   fi
   return 0
 }
 
 # One removed box's leftovers, under its own lock taken without waiting: a
 # provision or removal of that box that is running now keeps everything.
+# Prints what it removed: "<unit files> <slice drop-ins> <lock files>".
 cleanup_removed_box() (
-  local box="$1" lock_dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path
+  local box="$1" lock_dir="${FICUS_HOST_ROOT}/run/ficus-box-locks" path had_lock=0
   path="${lock_dir}/ficus-box-${box}.lock"
   [ ! -L "${lock_dir}" ] && [ ! -L "${path}" ] || exit 1
   install -d -m 0755 "${lock_dir}" || exit 1
+  [ -e "${path}" ] && had_lock=1
   (umask 022; touch "${path}") || exit 1
   exec 204<>"${path}"
   flock -x -n 204 || exit 1
   same_lock_inode "${path}" 204 || exit 1
   box_account_exists "${box}" && exit 1
-  local prefix="${SYSTEMD_SYSTEM_DIR}/ficus-box-${box}"
-  if [ -e "${prefix}.socket" ] || [ -e "${prefix}.service" ] || [ -e "${prefix}-proxy.service" ]; then
+  local prefix="${SYSTEMD_SYSTEM_DIR}/ficus-box-${box}" units=0 dropins=0 f
+  for f in "${prefix}.socket" "${prefix}.service" "${prefix}-proxy.service"; do
+    [ -e "${f}" ] && units=$((units + 1))
+  done
+  if [ "${units}" -gt 0 ]; then
     # A socket left listening would hold a port Core may have given another box.
     "${SUDO[@]}" timeout --kill-after=2s 10s systemctl stop "ficus-box-${box}.socket" \
       "ficus-box-${box}-proxy.service" "ficus-box-${box}.service" >/dev/null 2>&1 || true
   fi
   remove_system_unit_files "${box}"
+  [ -e "${prefix}.slice.d" ] && dropins=1
   "${SUDO[@]}" rm -rf "${prefix}.slice.d"
   rm -f "${path}"
+  printf '%s %s %s\n' "${units}" "${dropins}" "${had_lock}"
 )
 
 # Bound /opt/ficus/archive before writing another tarball into it.
@@ -3039,6 +3155,7 @@ provision_box() {
   # before any effects.
   reconcile_unit_mode "${home}"
   # Removed boxes' host leftovers go with this run's reload. Never fatal.
+  trap report_leftover_cleanup EXIT
   cleanup_removed_box_leftovers || true
 
   # Preserve the canonical home data.
@@ -3119,6 +3236,7 @@ provision_box() {
   # reload ticket would wait out any reload in progress and make this run miss
   # the reload that could have covered it. Never fatal.
   reset_failed_user_managers
+  stop_removed_box_slices || true
   reset_removed_box_units || true
 
   local expected_socket_state=active

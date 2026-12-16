@@ -325,6 +325,26 @@ deletions ride the provision's single reload. The `reset-failed` of removed
 boxes' not-found units (`reset_removed_box_units`) asks PID1, so it runs after
 that reload, as does the `reset-failed` at the end of a removal.
 
+A system-mode box's units run in `ficus-box-<user>.slice`, which systemd
+creates from their `Slice=` and keeps active after the last of them stops. An
+active unit is never garbage-collected and `reset-failed` does not touch it,
+so until December 16, 2026 every system-mode removal left its slice loaded
+and active, with no unit file and an empty cgroup, until the next reboot
+(2,201 on one host). User-mode boxes have no such slice. Removal now stops the
+slice after the session drain, before `userdel` and its reload; a retried
+removal of an already-deleted account stops it only while its cgroup is
+unpopulated. After the reload, every provision also stops up to 100
+(`FICUS_BOX_LEFTOVER_SLICE_LIMIT`) active `ficus-box-box_*.slice` units of
+removed boxes in one `systemctl stop`, each only while that box's lock is free,
+its account is absent and its cgroup's `cgroup.events` reports `populated 0`.
+Stopping a slice needs no reload: the stopped slice is unloaded once nothing
+references it.
+
+What a provision cleared is reported as one line, on stderr (which Core's
+worker logs) and in the host journal under the `ficus-box-provision` tag:
+`FICUS_BOX_LEFTOVER_CLEANUP box=<user> removed_boxes=N slices_stopped=N
+units_reset=N unit_files_removed=N dropins_removed=N locks_removed=N`.
+
 ## Failed-unit hygiene
 
 A per-user manager that is SIGKILLed stays loaded as a failed
