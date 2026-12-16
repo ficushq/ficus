@@ -16,6 +16,7 @@ import {
   type WorkStreamPresentationState,
   workStreamSlotWaitLabel,
   workStreamDeliveryLabel,
+  workStreamDeliveryHoldLabel,
   type StatusRole,
   type PendingAction,
   type WorkStreamActionData,
@@ -114,6 +115,9 @@ export function externalDeliveryLabel(explanation?: WorkStreamDeliveryExplanatio
 export function workStreamStatusLabel(workStream: WorkStreamPresentationFacts): string {
   const state = getWsDisplayState(workStream)
   if (state.startsWith('delivery_')) return workStreamDeliveryLabel(workStream.delivery) ?? WS_STATUS_LABELS[state]
+  // A delivery held by a dependency names it, by number ("Waiting on" and the stream reference).
+  if (state === 'waiting_on_dependency')
+    return workStreamDeliveryHoldLabel(workStream.deliveryHeldBy) ?? WS_STATUS_LABELS[state]
   if (state === 'waiting_for_slot') return workStreamSlotWaitLabel(workStream.slotWait)
   return WS_STATUS_LABELS[state]
 }
@@ -219,7 +223,7 @@ export function isWorkStreamParked(workStream: WorkStreamPresentationFacts): boo
     'paused',
   ].includes(
     // Admission state follows retained waits/pause, independently of delivery's primary label.
-    getWsDisplayState({ ...workStream, delivery: undefined })
+    getWsDisplayState({ ...workStream, delivery: undefined, deliveryHeldBy: undefined })
   )
 }
 
@@ -232,8 +236,13 @@ export function workStreamDeliveryTag(
   workStream: WorkStreamPresentationFacts
 ): { label: string; color: StatusRole; textClass: string } | null {
   const label = workStreamSecondaryDeliveryLabel(workStream)
-  if (!label || !workStream.delivery) return null
-  const treatment = webStatus(WORK_STREAM_STATUS_ROLE[`delivery_${workStream.delivery.kind}`] ?? 'neutral')
+  if (!label) return null
+  // Without a delivery fact the label is a dependency hold: it reads in the dependency-wait color.
+  const treatment = webStatus(
+    workStream.delivery
+      ? (WORK_STREAM_STATUS_ROLE[`delivery_${workStream.delivery.kind}`] ?? 'neutral')
+      : WORK_STREAM_STATUS_ROLE.waiting_on_dependency
+  )
   return { label, color: treatment.badgeColor, textClass: treatment.textClass }
 }
 

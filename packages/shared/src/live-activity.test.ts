@@ -524,3 +524,24 @@ describe('the Live Activity "waiting on you" count follows the viewer rule', () 
     expect(JSON.parse(JSON.stringify(snapshot.top[0])).needsYou).toBe(false)
   })
 })
+
+test('a widget row held by a dependency reads waiting_on_dependency and names what holds it', () => {
+  const deliveryHeldBy = [{ workStreamId: 'dependency-2028', number: 2028 }]
+  const snapshot = JSON.parse(
+    JSON.stringify(
+      buildWorkInterestSnapshot([
+        stream({ status: 'queued', derivedState: 'waiting_on_dependency', openWaits: [], deliveryHeldBy }),
+      ])
+    )
+  )
+  expect(snapshot.top[0]).toMatchObject({
+    bucket: 'externalWait',
+    presentationState: 'waiting_on_dependency',
+    deliveryHeldBy,
+  })
+  expect(snapshot.top[0].delivery).toBeUndefined()
+  expect(snapshot.liveActivity.top[0].bucket).toBe('externalWait')
+  expect(snapshot.liveActivity.needsYouCount).toBe(0)
+  const unheld = buildWorkInterestSnapshot([stream({ status: 'queued', openWaits: [] })])
+  expect(unheld.top[0]).not.toHaveProperty('deliveryHeldBy')
+})

@@ -41,6 +41,8 @@ interface DerivedFacts {
   hasActiveSlotWait?: boolean
   hasActiveMonitor?: boolean
   delivery?: WorkStream['delivery']
+  /** A dependency holds delivery: the row reads `waiting_on_dependency`, not a code-host state. */
+  deliveryHeldBy?: WorkStream['deliveryHeldBy']
   inactiveAssignedReviewerIds?: string[]
   derivedState: WorkStreamDerivedState
   openWaits: WorkStreamWait[]

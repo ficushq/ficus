@@ -388,7 +388,50 @@ export function workStreamWaitDisplayType(wait: WorkStreamWaitDisplayFacts): Wor
   return isWorkflowHumanGateWait(wait) ? 'review' : wait.type
 }
 
+/**
+ * One unmerged dependency that holds a completion-ready stream's delivery: the stream builds on that
+ * dependency's branch, so its own pull request must not merge first. Server-owned.
+ */
+export interface WorkStreamDeliveryHold {
+  workStreamId: string
+  /** The dependency's number, for "Waiting on #2028". Absent when the server could not read it. */
+  number?: number
+}
+
+/** "Waiting on #2028", "Waiting on #2028 and #2030"; "Waiting on Dependency" when no number is known. */
+export function workStreamDeliveryHoldLabel(holds?: ReadonlyArray<WorkStreamDeliveryHold>): string | null {
+  if (!holds?.length) return null
+  const numbers = [...new Set(holds.flatMap((hold) => (hold.number ? [`#${hold.number}`] : [])))]
+  if (numbers.length !== holds.length) return 'Waiting on Dependency'
+  const list = numbers.length > 1 ? `${numbers.slice(0, -1).join(', ')} and ${numbers.at(-1)}` : numbers[0]
+  return `Waiting on ${list}`
+}
+
+/** `workStreamDeliveryHoldLabel` in a word, for rows too narrow for it (the Ficus Paper device). */
+export const DELIVERY_HOLD_SHORT_LABEL = 'Dependency'
+
+/**
+ * The delivery context a row shows beside its state (Activity cards' `deliveryLabel` and
+ * `deliveryShortLabel`): the delivery fact's label, else what holds delivery ("Waiting on #2028",
+ * in short "Dependency"). Null for both exactly together.
+ */
+export function workStreamDeliveryContextLabels(facts: {
+  delivery?: WorkStreamDeliveryPresentation
+  deliveryHeldBy?: ReadonlyArray<WorkStreamDeliveryHold>
+}): { label: string | null; shortLabel: string | null } {
+  const label = workStreamDeliveryLabel(facts.delivery)
+  if (label) return { label, shortLabel: workStreamDeliveryShortLabel(facts.delivery) }
+  const hold = workStreamDeliveryHoldLabel(facts.deliveryHeldBy)
+  return { label: hold, shortLabel: hold ? DELIVERY_HOLD_SHORT_LABEL : null }
+}
+
 export interface WorkStreamPresentationFacts {
+  /**
+   * Server-owned: the stream is completion-ready, but delivery waits for these unmerged dependencies
+   * it builds on. The server then omits `delivery`, since no code-host state (changes requested,
+   * awaiting code host) is the stream's real blocker. Absent from older servers.
+   */
+  deliveryHeldBy?: ReadonlyArray<WorkStreamDeliveryHold>
   /** Read-only server projection; absent/false never implies a live resource wait. */
   hasActiveSlotWait?: boolean
   /** Pool and queue detail for `hasActiveSlotWait`; older servers send only the boolean. */
@@ -415,13 +458,19 @@ export function selectWorkStreamPresentationState(
 
   // The typed delivery fact wins. A payload that carries only the derived
   // `awaiting_delivery` value still presents as the code-host wait it names.
-  const deliveryState =
+  const typedDeliveryState =
     workStream.delivery &&
     ['approval', 'review', 'merge', 'external', 'setup', 'failure'].includes(workStream.delivery.kind)
       ? (`delivery_${workStream.delivery.kind}` as WorkStreamPresentationState)
       : workStream.derivedState === 'awaiting_delivery'
         ? 'delivery_external'
         : undefined
+  // A delivery a dependency holds waits on that dependency, whatever its code host says. Only a
+  // delivery approval, a person's gate rather than a code-host state, keeps its own label.
+  const deliveryState: WorkStreamPresentationState | undefined =
+    workStream.deliveryHeldBy?.length && typedDeliveryState !== 'delivery_approval'
+      ? 'waiting_on_dependency'
+      : typedDeliveryState
   if (workStream.openWaits !== undefined) {
     const actionableWaits = workStream.openWaits.filter(
       (wait) => !isWorkflowHumanGateWait(wait) || !workflowReviewBlockingWaits(wait, workStream.openWaits!).length
@@ -509,6 +558,10 @@ export function workStreamSlotWaitLabel(slotWait: WorkStreamSlotWait | undefined
  * Shared by row adapters; never infer provider state from sparse gate facts.
  */
 export function workStreamSecondaryDeliveryLabel(workStream: WorkStreamPresentationFacts): string | null {
+  // A held delivery says what holds it, never a code-host state, beside live work.
+  const hold = workStreamDeliveryHoldLabel(workStream.deliveryHeldBy)
+  if (hold && workStream.delivery?.kind !== 'approval')
+    return selectWorkStreamPresentationState(workStream) === 'in_progress' ? hold : null
   if (!workStream.delivery) return null
   const state = selectWorkStreamPresentationState(workStream)
   // A merged stream held open by a wait shows the wait, and beside it that the merge is done.

@@ -90,6 +90,11 @@ export interface WidgetWorkStreamSummary {
   status: WorkStreamStatus
   pause?: boolean
   delivery?: WorkStream['delivery']
+  /**
+   * The unmerged dependencies holding this completion-ready stream's delivery (`WorkStream.deliveryHeldBy`),
+   * so the row can read "Waiting on #2028" where `presentationState` says `waiting_on_dependency`.
+   */
+  deliveryHeldBy?: WorkStream['deliveryHeldBy']
   /** Detailed row presentation only; never exposes slot pool details. */
   hasActiveSlotWait?: boolean
   /** Detailed row presentation only; never exposes monitor details. */
@@ -134,6 +139,7 @@ type SnapshotSource = Pick<
   WorkStream,
   | 'pause'
   | 'delivery'
+  | 'deliveryHeldBy'
   | 'number'
   | 'id'
   | 'squadId'
@@ -226,6 +232,7 @@ function toWidgetSummary(stream: SnapshotSource, needsYou: boolean | undefined):
   if (stream.hasActiveMonitor !== undefined) row.hasActiveMonitor = stream.hasActiveMonitor
   if (stream.pause) row.pause = true
   if (stream.delivery) row.delivery = stream.delivery
+  if (stream.deliveryHeldBy?.length) row.deliveryHeldBy = stream.deliveryHeldBy
   if (stream.derivedState) row.derivedState = stream.derivedState
   if (stream.assigneeAgentId) row.assigneeAgentId = stream.assigneeAgentId
   return row

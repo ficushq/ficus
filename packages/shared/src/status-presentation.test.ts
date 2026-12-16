@@ -26,6 +26,8 @@ import {
   workStreamDeliveryLabel,
   workStreamDeliveryShortLabel,
   workStreamMergeHoldLabel,
+  workStreamDeliveryHoldLabel,
+  workStreamDeliveryContextLabels,
   workStreamSecondaryDeliveryLabel,
   type WorkStreamMergeHold,
   workStreamSlotWaitLabel,
@@ -719,5 +721,92 @@ describe('already-merged delivery setup label', () => {
     ).toBe('PRs already merged — finish delivery')
     // Without a server-owned merged reason the generic setup label stays.
     expect(codeHostDeliveryLabel({ kind: 'setup', explanation: { setupReason: 'not-following-changes' } })).toBeNull()
+  })
+})
+
+describe('a delivery a dependency holds', () => {
+  const held = [{ workStreamId: 'dependency-2028', number: 2028 }]
+  const changesRequested = { kind: 'failure', explanation: { codeHostReason: 'changes-requested' } } as const
+
+  test('names the dependencies it waits on, once each, and fails soft without numbers', () => {
+    expect(workStreamDeliveryHoldLabel(undefined)).toBeNull()
+    expect(workStreamDeliveryHoldLabel([])).toBeNull()
+    expect(workStreamDeliveryHoldLabel(held)).toBe('Waiting on #2028')
+    expect(
+      workStreamDeliveryHoldLabel([
+        { workStreamId: 'a', number: 1 },
+        { workStreamId: 'b', number: 2 },
+        { workStreamId: 'c', number: 3 },
+      ])
+    ).toBe('Waiting on #1, #2 and #3')
+    expect(workStreamDeliveryHoldLabel([{ workStreamId: 'a', number: 1 }, { workStreamId: 'b' }])).toBe(
+      'Waiting on Dependency'
+    )
+  })
+
+  test('waits on its dependency, not on the code host, as Core sends it (no delivery fact)', () => {
+    expect(selectWorkStreamPresentationState({ status: 'queued', openWaits: [], deliveryHeldBy: held })).toBe(
+      'waiting_on_dependency'
+    )
+    expect(selectWorkStreamPresentationState({ status: 'active', openWaits: [], deliveryHeldBy: held })).toBe(
+      'waiting_on_dependency'
+    )
+    // Older payload shape without waits: the hold still wins over a code-host derived state.
+    expect(
+      selectWorkStreamPresentationState({ status: 'active', derivedState: 'awaiting_delivery', deliveryHeldBy: held })
+    ).toBe('waiting_on_dependency')
+    expect(
+      selectWorkStreamPresentationState({ status: 'active', delivery: changesRequested, deliveryHeldBy: held })
+    ).toBe('waiting_on_dependency')
+  })
+
+  test("changes requested on the stream's own head, with nothing holding it, reads as before", () => {
+    expect(selectWorkStreamPresentationState({ status: 'active', openWaits: [], delivery: changesRequested })).toBe(
+      'delivery_failure'
+    )
+    expect(codeHostDeliveryLabel(changesRequested)).toBe('Changes requested')
+    expect(
+      selectWorkStreamPresentationState({
+        status: 'active',
+        openWaits: [],
+        delivery: changesRequested,
+        deliveryHeldBy: [],
+      })
+    ).toBe('delivery_failure')
+  })
+
+  test('pause, explicit waits, failures and live work keep their precedence', () => {
+    const base = { status: 'active' as const, openWaits: [], deliveryHeldBy: held, delivery: changesRequested }
+    expect(selectWorkStreamPresentationState({ ...base, pause: { id: 'pause' } })).toBe('paused')
+    expect(selectWorkStreamPresentationState({ ...base, openWaits: [{ type: 'question' }] })).toBe('waiting_on_answer')
+    expect(selectWorkStreamPresentationState({ ...base, derivedState: 'execution_failed' })).toBe('execution_failed')
+    expect(selectWorkStreamPresentationState({ ...base, derivedState: 'in_progress' })).toBe('in_progress')
+    expect(workStreamSecondaryDeliveryLabel({ ...base, derivedState: 'in_progress' })).toBe('Waiting on #2028')
+    // Idle and waiting rows already say it in the primary status.
+    expect(workStreamSecondaryDeliveryLabel(base)).toBeNull()
+    expect(workStreamNeedsHumanAttention(base)).toBe(false)
+  })
+
+  test('Activity cards (and the Ficus Paper rows that read them) name the hold, in full and in a word', () => {
+    expect(workStreamDeliveryContextLabels({ deliveryHeldBy: held })).toEqual({
+      label: 'Waiting on #2028',
+      shortLabel: 'Dependency',
+    })
+    expect(workStreamDeliveryContextLabels({ delivery: changesRequested })).toEqual({
+      label: 'Changes requested',
+      shortLabel: 'Changes',
+    })
+    expect(workStreamDeliveryContextLabels({})).toEqual({ label: null, shortLabel: null })
+  })
+
+  test("a delivery approval is a person's gate, not a code-host state, and keeps its label", () => {
+    expect(
+      selectWorkStreamPresentationState({
+        status: 'active',
+        openWaits: [{ id: 'approve', type: 'manual' }],
+        delivery: { kind: 'approval', approvalWaitId: 'approve' },
+        deliveryHeldBy: held,
+      })
+    ).toBe('delivery_approval')
   })
 })

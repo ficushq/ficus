@@ -1816,6 +1816,12 @@ export interface WorkStream {
   /** Absent on older servers. Null means there is no activated workflow. */
   routing?: WorkStreamRouting | null
   delivery?: import('./status-presentation').WorkStreamDeliveryPresentation
+  /**
+   * Server-owned: this completion-ready stream builds on these unmerged dependencies, so its delivery
+   * waits for them (`selectWorkStreamPresentationState` reads `waiting_on_dependency`). `delivery` is
+   * then omitted unless it is a delivery approval. Absent when nothing holds delivery and from older servers.
+   */
+  deliveryHeldBy?: import('./status-presentation').WorkStreamDeliveryHold[]
   /** Fresh, display-only CI context on the stream's bound PR. Not a wait or delivery fact. */
   pendingCi?: { pullRequestKey: string; expiresAt: string }
   /** Durable platform cleanup state, when an intent exists. */

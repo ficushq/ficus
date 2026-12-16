@@ -8,6 +8,7 @@ import {
   workStreamWaitDisplayType,
   selectWorkStreamPresentationState,
   type WorkStreamDeliveryPresentation,
+  type WorkStreamDeliveryHold,
   type WorkStreamDerivedState,
   type WorkStreamSlotWait,
   type WorkStreamStatus,
@@ -20,7 +21,7 @@ import { executions } from '../../db/schema'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { collectWorkStreamAgentIds } from './agent-ids'
 import { listOpenWaitsForStreams, loadWorkflowGateApprovers, toWaitJson } from './waits'
-import { loadDeliveryPresentations } from '../workflows/delivery-state'
+import { loadDeliveryHolds, loadDeliveryPresentations } from '../workflows/delivery-state'
 import { loadStreamSlotWaits } from './slot-waits'
 import { loadAgentsWithActiveMonitors } from './active-monitors'
 import { flowWaitReference } from '../workflows/wait-policy'
@@ -62,6 +63,11 @@ export interface DerivedStreamInfo {
    */
   hasActiveMonitor: boolean
   delivery?: WorkStreamDeliveryPresentation
+  /**
+   * Unmerged dependencies holding this completion-ready stream's delivery. `delivery` is then
+   * omitted (unless it is a delivery approval) and the stream reads `waiting_on_dependency`.
+   */
+  deliveryHeldBy?: WorkStreamDeliveryHold[]
   derivedState: WorkStreamDerivedState
   /** Open waits, display precedence first (then newest first within a type). */
   openWaits: WorkStreamWait[]
@@ -100,6 +106,8 @@ export interface DerivedStateDeps {
   /** Bound agent ids with a live monitor of their own or of a direct subagent. */
   loadMonitoringAgentIds?: (agentIds: string[]) => Promise<Set<string>>
   loadDelivery?: (ids: string[]) => Promise<Map<string, WorkStreamDeliveryPresentation>>
+  /** Unmerged stacked dependencies holding each completion-ready stream's delivery. */
+  loadDeliveryHolds?: (ids: string[]) => Promise<Map<string, WorkStreamDeliveryHold[]>>
   /** Agent ids that currently have a live (active-status) execution. */
   loadBusyAgentIds?: (agentIds: string[]) => Promise<Set<string>>
   /** Newest attention-worthy terminal failure per agent (test seam). */
@@ -177,12 +185,15 @@ export async function computeDerivedStates(
   if (streams.length === 0) return result
 
   const ids = streams.map((s) => s.id)
-  const [waitsByStream, deliveryByStream, slotWaits] = await Promise.all([
+  // Read once, in the same round as the rest: delivery presentation waits on the same read.
+  const holdsRead = (deps.loadDeliveryHolds ?? ((ids) => loadDeliveryHolds(db, ids)))(ids)
+  const [waitsByStream, deliveryByStream, slotWaits, holdsByStream] = await Promise.all([
     listOpenWaitsForStreams(ids),
-    (deps.loadDelivery ?? ((ids) => loadDeliveryPresentations(db, ids)))(ids),
+    (deps.loadDelivery ?? ((ids) => loadDeliveryPresentations(db, ids, holdsRead)))(ids),
     (deps.loadSlotWaits ?? loadStreamSlotWaits)(
       streams.filter((s) => s.status === 'active' && !s.pause).map((s) => s.id)
     ),
+    holdsRead,
   ])
 
   // The persisted actor records the original route. A manager can become
@@ -272,6 +283,9 @@ export async function computeDerivedStates(
     )
 
     let delivery = deliveryByStream.get(stream.id)
+    // Held by a dependency: no code-host state is what this delivery waits on.
+    const deliveryHeldBy = holdsByStream.get(stream.id)
+    if (deliveryHeldBy && delivery?.kind !== 'approval') delivery = undefined
     if (delivery?.kind === 'approval') {
       const approval = openWaits.find(
         (wait) =>
@@ -324,6 +338,7 @@ export async function computeDerivedStates(
       derivedState,
       openWaits,
       delivery,
+      deliveryHeldBy,
     })
     // Keep the existing derived vocabulary for older consumers. New consumers
     // retain the typed delivery fact even with an explicit empty wait list.
@@ -352,6 +367,7 @@ export async function computeDerivedStates(
       derivedState,
       openWaits,
       ...(delivery ? { delivery } : {}),
+      ...(deliveryHeldBy ? { deliveryHeldBy } : {}),
       ...(terminalFailure ? { terminalFailure } : {}),
     })
   }

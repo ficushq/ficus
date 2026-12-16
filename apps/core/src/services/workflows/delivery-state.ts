@@ -27,7 +27,9 @@ import {
   type WorkStreamDeliveryExplanation,
   type WorkStreamDeliveryGateFacts,
   type WorkStreamDeliveryPresentation,
+  type WorkStreamDeliveryHold,
   canonicalCompletionMode,
+  isStackedDependencyEdge,
 } from '@ficus/shared'
 import { deliveryView } from '../work-streams/delivery-pull-requests'
 
@@ -710,12 +712,74 @@ async function loadSourceReviewFacts(store: DbHandle, rows: EvidenceRow[]) {
   return result
 }
 
-/** Batched local reads only: serialization never performs provider requests. */
-export async function loadDeliveryPresentations(store: DbHandle, ids: string[]) {
+/**
+ * The unmerged dependencies holding each activated, completion-ready stream's delivery: the stream
+ * builds on their branches (a stacked `ready` edge), so finish refuses and its pull request must not
+ * merge until each is done (`assertNoStackedDeliveryHold`). Streams nothing holds are absent. Two
+ * batched local reads; none when no candidate has a dependency.
+ */
+export async function loadDeliveryHolds(
+  store: DbHandle,
+  ids: string[]
+): Promise<Map<string, WorkStreamDeliveryHold[]>> {
+  const result = new Map<string, WorkStreamDeliveryHold[]>()
+  if (!ids.length) return result
+  const rows = await store
+    .select({ id: workStreams.id, dependsOn: workStreams.dependsOn, dependencyEdges: workStreams.dependencyEdges })
+    .from(workStreamFlowRuns)
+    .innerJoin(workStreams, eq(workStreams.id, workStreamFlowRuns.workStreamId))
+    .where(
+      and(
+        inArray(workStreamFlowRuns.workStreamId, ids),
+        eq(workStreamFlowRuns.activated, true),
+        sql`${workStreamFlowRuns.state}->>'status' = 'completion-ready'`,
+        sql`cardinality(${workStreams.dependsOn}) > 0`
+      )
+    )
+  const stacked = new Map(
+    rows.map((row) => [
+      row.id,
+      (row.dependsOn ?? []).filter((dependencyId) => isStackedDependencyEdge(row.dependencyEdges?.[dependencyId])),
+    ])
+  )
+  const dependencyIds = [...new Set([...stacked.values()].flat())]
+  if (!dependencyIds.length) return result
+  const dependencies = new Map(
+    (
+      await store
+        .select({ id: workStreams.id, number: workStreams.number, status: workStreams.status })
+        .from(workStreams)
+        .where(inArray(workStreams.id, dependencyIds))
+    ).map((row) => [row.id, row])
+  )
+  for (const [id, held] of stacked) {
+    const holds = held.flatMap((dependencyId): WorkStreamDeliveryHold[] => {
+      const dependency = dependencies.get(dependencyId)
+      // A done dependency has merged; an unreadable one still holds, as finish refuses on it too.
+      if (dependency?.status === 'done') return []
+      return [{ workStreamId: dependencyId, ...(dependency?.number ? { number: dependency.number } : {}) }]
+    })
+    if (holds.length) result.set(id, holds)
+  }
+  return result
+}
+
+/**
+ * Batched local reads only: serialization never performs provider requests. A delivery a dependency
+ * holds (`loadDeliveryHolds`, passed in, or its pending read, when the caller reads it too) has no code-host presentation:
+ * changes requested or a code-host wait are not what it waits on. Only a delivery approval, a person's
+ * gate backed by its own wait, is kept.
+ */
+export async function loadDeliveryPresentations(
+  store: DbHandle,
+  ids: string[],
+  holds?: ReadonlyMap<string, WorkStreamDeliveryHold[]> | Promise<ReadonlyMap<string, WorkStreamDeliveryHold[]>>
+) {
   const result = new Map<string, WorkStreamDeliveryPresentation>()
-  const evidence = await loadDeliveryEvidence(store, ids)
+  const [evidence, held] = await Promise.all([loadDeliveryEvidence(store, ids), holds ?? loadDeliveryHolds(store, ids)])
   for (const run of evidence) {
     const presentation = classifyDeliveryPresentation(run.state, run.metadata, run.events, run.policies)
+    if (held.has(run.id) && presentation?.kind !== 'approval') continue
     if (presentation) result.set(run.id, presentation)
   }
   // A merged stream that a hold from outside its crew keeps open says who holds it.

@@ -504,6 +504,28 @@ describe('workstream CLI commands', () => {
       expect(status()).toBe('blocked (queued)')
     })
 
+    it('names the dependency a stacked stream delivery waits on', async () => {
+      const status = () =>
+        ((outputTable as ReturnType<typeof mock>).mock.lastCall![0] as Array<{ Status: string }>)[0]!.Status.split(
+          String.fromCharCode(27)
+        )
+          .map((part) => part.replace(/^\[[0-9;]*m/, ''))
+          .join('')
+      ;(apiGetList as ReturnType<typeof mock>).mockResolvedValue([
+        {
+          id: '11111111-1111-4111-8111-111111111111',
+          title: 'Stacked',
+          status: 'queued',
+          derivedState: 'waiting_on_dependency',
+          squadId: 'squad-1',
+          dependsOn: ['22222222-2222-4222-8222-222222222222'],
+          deliveryHeldBy: [{ workStreamId: '22222222-2222-4222-8222-222222222222', number: 2028 }],
+        },
+      ])
+      await run(['workstream', 'list'])
+      expect(status()).toBe('waiting_on_dependency (queued) — Waiting on #2028')
+    })
+
     it('preserves full titles in the table when --no-truncate is passed', async () => {
       const title = 'This is an exact long title that scripts can safely search for'
       ;(apiGetList as ReturnType<typeof mock>).mockResolvedValue([

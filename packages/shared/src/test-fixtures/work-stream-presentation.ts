@@ -404,6 +404,54 @@ export const CODE_HOST_DELIVERY_PRESENTATION_CASES: PresentationCase[] = [
     label,
   })),
   {
+    // A stacked stream whose dependency has not merged: changes requested on an older head of its
+    // own pull request is not what it waits on. Core omits that delivery fact; this payload keeps
+    // it to prove the hold wins even when both arrive.
+    name: 'dependency hold beats changes requested',
+    facts: {
+      status: 'queued',
+      openWaits: [],
+      derivedState: 'waiting_on_dependency',
+      deliveryHeldBy: [{ workStreamId: 'dependency-2028', number: 2028 }],
+      delivery: { kind: 'failure', explanation: { codeHostReason: 'changes-requested' } },
+    },
+    state: 'waiting_on_dependency',
+    role: 'externalWait',
+    attention: false,
+    bucket: 'externalWait',
+    label: 'Waiting on #2028',
+  },
+  {
+    name: 'dependency hold beats awaiting code host',
+    facts: {
+      ...active,
+      deliveryHeldBy: [
+        { workStreamId: 'dependency-2028', number: 2028 },
+        { workStreamId: 'dependency-2030', number: 2030 },
+      ],
+      delivery: { kind: 'external', explanation: { codeHostReason: 'ci-pending' } },
+    },
+    state: 'waiting_on_dependency',
+    role: 'externalWait',
+    attention: false,
+    bucket: 'externalWait',
+    label: 'Waiting on #2028 and #2030',
+  },
+  {
+    name: 'running held delivery says what holds it',
+    facts: {
+      ...active,
+      derivedState: 'in_progress',
+      deliveryHeldBy: [{ workStreamId: 'dependency-2028', number: 2028 }],
+    },
+    state: 'in_progress',
+    role: 'progress',
+    attention: false,
+    bucket: 'running',
+    label: 'In Progress',
+    secondaryLabel: 'Waiting on #2028',
+  },
+  {
     // The current Core wire shape for a completion-ready flow waiting on its own
     // delivery pull request: never the dependency vocabulary without dependsOn.
     name: 'awaiting delivery wire shape',
