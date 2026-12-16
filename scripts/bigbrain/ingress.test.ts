@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { MANAGED_BIGBRAIN_DEFAULT_LIMITS, MANAGED_BIGBRAIN_UPSTREAM_COMMIT } from '@ficus/shared/managed-bigbrain'
 import { installedHostSchema } from './control-input'
 import { reservedVaultFixture } from './host-test-fixtures'
-import { caddySitesDirectory, publishIngress, renderVaultSite } from './ingress'
+import { CADDY_RELOAD, CADDY_RELOAD_UNIT, caddySitesDirectory, publishIngress, renderVaultSite } from './ingress'
 import { managedPaths } from './paths'
 import { controlReceiptSchema } from './receipts'
 import { ensureOwnedDirectory, readPrivateJson, writePrivateJson } from './secure-files'
@@ -89,7 +89,7 @@ async function fixture(options: { caddyValid?: boolean } = {}) {
   }
   const calls: string[] = []
   const run: PrivateCommandRunner = async (argv) => {
-    calls.push(argv.slice(0, 2).join(' '))
+    calls.push(argv[0] === '/usr/bin/systemd-run' ? 'systemd-run caddy reload' : argv.slice(0, 2).join(' '))
     return { code: argv[1] === 'validate' && options.caddyValid === false ? 1 : 0, stdout: '' }
   }
   return { outer, root, etc, sites, uid, run, calls, opts: { root, etc, uid, run } }
@@ -110,7 +110,7 @@ test('publishes only ready vaults as credential-free routes and exact-host Caddy
   expect(site).toStartWith(`bb-${hex(A)}.example.com {`)
   expect(site).toContain('reverse_proxy unix//run/ficus-bigbrain/gateway/http.sock')
   expect(site).not.toMatch(/token|sv_|30000/)
-  expect(f.calls).toEqual(['/usr/bin/caddy validate', '/usr/bin/systemctl reload'])
+  expect(f.calls).toEqual(['/usr/bin/caddy validate', 'systemd-run caddy reload'])
   f.calls.length = 0
   await publishIngress(f.opts)
   expect(f.calls).toEqual([])
@@ -133,6 +133,120 @@ test('a Caddy rejection restores the previous sites; foreign files in the includ
   const foreign = await fixture()
   await writeFile(join(foreign.sites, 'evil.caddy'), 'x', { mode: 0o644 })
   await expect(publishIngress(foreign.opts)).rejects.toThrow('identity_mismatch')
+})
+
+// Caddy before 2.11.3 sends RELOADING=1 for every load and no READY=1 after one it rejects, so
+// systemd keeps caddy.service "reloading" for 90 seconds and a `systemctl reload` in that window
+// outlasts the publish bound (caddyserver/caddy issue 7385). This runner models exactly that: a
+// rejected `caddy reload` leaves the unit reloading, an accepted one ends it, and a `systemctl
+// reload` against a reloading unit times out.
+function caddyServiceModel(f: Awaited<ReturnType<typeof fixture>>) {
+  const model = { state: 'active' as 'active' | 'reloading', reject: false, reloads: [] as string[][], blocked: 0 }
+  const run: PrivateCommandRunner = async (argv, options) => {
+    if (argv[0] === '/usr/bin/caddy' && argv[1] === 'validate') return { code: 0, stdout: '' }
+    if (argv.join(' ') === '/usr/bin/systemctl reload caddy') {
+      if (model.state === 'reloading') {
+        model.blocked++
+        throw new Error('operation_failed')
+      }
+    } else if (argv[0] !== '/usr/bin/systemd-run') throw new Error(`unexpected command ${argv[0]}`)
+    expect(options?.timeoutMs).toBe(30000)
+    model.reloads.push(argv)
+    model.state = model.reject ? 'reloading' : 'active'
+    return { code: model.reject ? 1 : 0, stdout: '' }
+  }
+  return { model, opts: { ...f.opts, run } }
+}
+
+test('a rejected reload restores the previous sites, and the next publish reloads without waiting on systemd', async () => {
+  const f = await fixture()
+  const { model, opts } = caddyServiceModel(f)
+  model.reject = true
+  await expect(publishIngress(opts)).rejects.toThrow('tls_unavailable')
+  expect(await readdir(f.sites)).toEqual([])
+  expect(model.state).toBe('reloading')
+  model.reject = false
+  await publishIngress(opts)
+  expect(await readdir(f.sites)).toEqual([`${A}.caddy`])
+  expect(model).toMatchObject({ state: 'active', blocked: 0 })
+  expect(model.reloads).toEqual([[...CADDY_RELOAD], [...CADDY_RELOAD]])
+})
+
+test('a reload that never answers puts the previous sites back and keeps its retryable error', async () => {
+  const f = await fixture()
+  const run: PrivateCommandRunner = async (argv) => {
+    if (argv[0] === '/usr/bin/systemd-run') throw new Error('operation_failed')
+    return { code: 0, stdout: '' }
+  }
+  await expect(publishIngress({ ...f.opts, run })).rejects.toThrow('operation_failed')
+  expect(await readdir(f.sites)).toEqual([])
+})
+
+// The control worker's own sandbox allows only AF_UNIX and AF_NETLINK (units.test.ts pins that), so
+// the one command that needs loopback TCP to Caddy's admin API runs in its own transient unit.
+test('the reload is the fixed ExecReload command in a narrowly scoped transient unit', () => {
+  expect(CADDY_RELOAD.slice(0, 6)).toEqual([
+    '/usr/bin/systemd-run',
+    '--quiet',
+    '--wait',
+    '--collect',
+    '--service-type=exec',
+    `--unit=${CADDY_RELOAD_UNIT}`,
+  ])
+  expect(CADDY_RELOAD_UNIT).toBe('ficus-bigbrain-caddy-reload.service')
+  const properties = CADDY_RELOAD.filter((a) => a.startsWith('--property=')).map((a) => a.slice('--property='.length))
+  expect(properties).toEqual([
+    'Slice=ficus-bigbrain.slice',
+    'User=caddy',
+    'Group=caddy',
+    'RuntimeMaxSec=20',
+    'TimeoutStopSec=5',
+    'KillMode=control-group',
+    'MemoryMax=134217728',
+    'MemorySwapMax=0',
+    'CPUQuota=50%',
+    'TasksMax=32',
+    'LimitNOFILE=128',
+    'UMask=0077',
+    'NoNewPrivileges=yes',
+    'CapabilityBoundingSet=',
+    'RestrictAddressFamilies=AF_INET AF_INET6',
+    'IPAddressDeny=any',
+    'IPAddressAllow=localhost',
+    'SocketBindDeny=any',
+    'PrivateTmp=yes',
+    'PrivateDevices=yes',
+    'ProtectSystem=strict',
+    'ProtectHome=yes',
+    'ProtectKernelTunables=yes',
+    'ProtectKernelModules=yes',
+    'ProtectKernelLogs=yes',
+    'ProtectControlGroups=yes',
+    'ProtectClock=yes',
+    'ProtectHostname=yes',
+    'ProtectProc=invisible',
+    'ProcSubset=pid',
+    'RestrictNamespaces=yes',
+    'RestrictRealtime=yes',
+    'RestrictSUIDSGID=yes',
+    'LockPersonality=yes',
+    'MemoryDenyWriteExecute=yes',
+    'SystemCallArchitectures=native',
+    'SystemCallFilter=@system-service',
+  ])
+  // Every argument is one of the above or the fixed command: nothing passes the caller's
+  // environment, stdin or a writable path into the unit, and the bound fits the publish timeout.
+  expect(CADDY_RELOAD.slice(6 + properties.length)).toEqual([
+    '/usr/bin/caddy',
+    'reload',
+    '--config',
+    '/etc/caddy/Caddyfile',
+    '--adapter',
+    'caddyfile',
+    '--force',
+  ])
+  expect(CADDY_RELOAD).toHaveLength(6 + properties.length + 7)
+  expect(CADDY_RELOAD.some((a) => /^(--pipe|--pty|-E|--setenv|--working-directory|-p$)/.test(a))).toBe(false)
 })
 
 // Regression (owner device link "null is not an object (evaluating 'result.vault')"): the sites

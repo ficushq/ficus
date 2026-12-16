@@ -2776,11 +2776,42 @@ caddy_install_atomically() { # SOURCE
   fi
 }
 
+# Upper bound on one direct reload, so a wedged admin endpoint cannot hang a
+# setup, upgrade or retarget run.
+CADDY_RELOAD_TIMEOUT_SECS=60
+
+# Reload the running Caddy with the command its packaged unit's ExecReload runs
+# (`caddy reload --config /etc/caddy/Caddyfile --force`, as the caddy user),
+# but directly rather than through `systemctl reload caddy`. Caddy before
+# 2.11.3, including Ubuntu 24.04's 2.6.2, tells systemd it is reloading and
+# never says it finished when it rejects the new configuration (upstream
+# caddyserver/caddy issue 7385). systemd then keeps caddy.service "reloading"
+# for 90 seconds, and every `systemctl reload` (or start job) in that window
+# waits behind the stuck reload until systemd's timeout. The CLI reports its
+# own load's result, and a load Caddy accepts sends READY=1, which also ends
+# systemd's stuck state. On Caddy 2.11.3 or later this is still exactly what
+# ExecReload runs. The managed BigBrain publish path (CADDY_RELOAD in
+# scripts/bigbrain/ingress.ts) runs the same caddy command, inside a sandboxed
+# transient unit because its control worker has no IP sockets.
+caddy_reload() {
+  as_root timeout "${CADDY_RELOAD_TIMEOUT_SECS}" \
+    setpriv --reuid=caddy --regid=caddy --clear-groups --no-new-privs \
+    --inh-caps=-all --ambient-caps=-all --bounding-set=-all \
+    caddy reload --config "${CADDYFILE_PATH}" --adapter caddyfile --force
+}
+
 # Idempotent Caddyfile install: validate before an atomic replacement and
 # RELOAD (never restart) an already-running Caddy. A failed reload restores the
 # prior on-disk bytes and reloads that known-good configuration again.
+#
+# Neither the reload nor its rollback goes through `systemctl reload`, and an
+# already-running Caddy gets no start job, so a rejected reload (this run's or
+# an earlier one's) never leaves this function waiting on systemd's stuck
+# "reloading" state; see caddy_reload above. Caddy is managed through its
+# systemd unit only for enabling and starting it.
 caddy_write_and_reload() { # CONTENT
   local rendered=$1 current='' was_active=0 changed=0 staged='' backup='' had_current=0
+  local start_cmd=(systemctl enable --now caddy)
   # The content arrives via a `$(render_…)` command substitution, and a render
   # that died inside one yields an EMPTY string in an -e-suppressed context —
   # never let that become an empty Caddyfile (or "unchanged" against an
@@ -2827,7 +2858,11 @@ caddy_write_and_reload() { # CONTENT
     caddy_install_atomically "${staged}"
     changed=1
   fi
-  if ! as_root systemctl enable --now caddy; then
+  # A running Caddy is only enabled. `enable --now` would queue a start job,
+  # and while an earlier rejected reload holds the unit "reloading" that job
+  # waits behind it until systemd's timeout.
+  if [[ ${was_active} -eq 1 ]]; then start_cmd=(systemctl enable caddy); fi
+  if ! as_root "${start_cmd[@]}"; then
     if [[ ${changed} -eq 1 ]]; then
       if [[ ${had_current} -eq 1 ]]; then caddy_install_atomically "${backup}"; else as_root rm -f "${CADDYFILE_PATH}"; fi
     fi
@@ -2836,9 +2871,18 @@ caddy_write_and_reload() { # CONTENT
   fi
   if [[ ${changed} -eq 1 && ${was_active} -eq 1 ]]; then
     log_info "Caddyfile content changed — reloading caddy"
-    if ! as_root systemctl reload caddy; then
-      if [[ ${had_current} -eq 1 ]]; then caddy_install_atomically "${backup}"; else as_root rm -f "${CADDYFILE_PATH}"; fi
-      as_root systemctl reload caddy >/dev/null 2>&1 || true
+    if ! caddy_reload; then
+      # A rejected load leaves Caddy serving its previous configuration. The
+      # rollback reload brings the running config back in line with the
+      # restored file, and on Caddy before 2.11.3 its READY=1 also ends the
+      # "reloading" state the rejection left systemd in.
+      if [[ ${had_current} -eq 1 ]]; then
+        caddy_install_atomically "${backup}"
+        caddy_reload >/dev/null 2>&1 ||
+          log_warn "Caddy did not reload the restored ${CADDYFILE_PATH} either; it keeps serving the configuration it had before this run"
+      else
+        as_root rm -f "${CADDYFILE_PATH}"
+      fi
       rm -f "${staged}" "${backup}"
       die "Caddy reload failed; restored the prior Caddyfile"
     fi

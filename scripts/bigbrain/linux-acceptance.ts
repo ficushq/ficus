@@ -1168,14 +1168,61 @@ try {
   check('revoked read token rejected (401)', (await gateway(A, '/v1/whoami', handoffA.token)).status === 401)
   check('handoff removed on revoke', !existsSync(`/var/lib/ficus-bigbrain/read-handoff/${A}.json`))
 
+  // ---------------------------------------------------------------- publish after a rejected reload
+  // Caddy before 2.11.3 (this runner's apt Caddy is 2.6.2) sends RELOADING=1 for every load and no
+  // READY=1 after one it rejects (caddyserver/caddy issue 7385), so systemd keeps caddy.service
+  // "reloading" for 90 seconds and a `systemctl reload` in that window outlasts the 30-second
+  // publish bound. Reject one load for real (its extra site's port is already held), then suspend
+  // and resume, which both republish: the control worker's reload runs in its own transient unit
+  // and must neither wait on systemd nor be stopped by that unit's loopback-only sandbox.
+  const caddyVersion = sh(['/usr/bin/caddy', 'version']).stdout.trim().split(' ')[0] ?? 'unknown'
+  const held = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
+  const rejectDir = mkdtempSync('/tmp/ficus-caddy-reject-')
+  writeFileSync(
+    `${rejectDir}/Caddyfile`,
+    `${readFileSync('/etc/caddy/Caddyfile', 'utf8')}\nhttp://127.0.0.1:${held.port} {\n\trespond "held"\n}\n`
+  )
+  const rejected = sh([
+    '/usr/bin/caddy',
+    'reload',
+    '--config',
+    `${rejectDir}/Caddyfile`,
+    '--adapter',
+    'caddyfile',
+    '--force',
+  ])
+  held.stop(true)
+  let caddyState = ''
+  for (let i = 0; i < 20 && caddyState !== 'reloading'; i++) {
+    caddyState = unitProperty('caddy.service', 'ActiveState')
+    if (caddyState !== 'reloading') await Bun.sleep(250)
+  }
+  check(
+    'a rejected Caddy load leaves caddy.service reloading (the stuck state publishing must survive)',
+    rejected.code !== 0 && caddyState === 'reloading',
+    `caddy ${caddyVersion}, reload exit ${rejected.code}, state ${caddyState}`
+  )
+
   // ---------------------------------------------------------------- suspend / resume
+  const suspendStarted = Date.now()
   const suspend = helper({ action: 'suspend-tenant', hostEpoch: 2, previousHostEpoch: 1, effectId: randomUUID() })
+  const suspendMs = Date.now() - suspendStarted
   epoch = 2
   check(
     'suspend closes ingress and stops vaults',
     suspend.ok === true &&
       unitProperty('ficus-bigbrain-gateway.service', 'ActiveState') !== 'active' &&
-      unitProperty(`ficus-bigbrain@${B}.service`, 'ActiveState') !== 'active'
+      unitProperty(`ficus-bigbrain@${B}.service`, 'ActiveState') !== 'active',
+    JSON.stringify([suspend.code, suspend.stderr])
+  )
+  check(
+    "suspend's republish reloads Caddy without waiting on the stuck reload, and that ends it",
+    suspend.ok === true && unitProperty('caddy.service', 'ActiveState') === 'active',
+    `${suspendMs}ms, caddy.service ${unitProperty('caddy.service', 'ActiveState')}`
+  )
+  check(
+    'the transient reload unit is collected after it finishes',
+    unitProperty('ficus-bigbrain-caddy-reload.service', 'LoadState') === 'not-found'
   )
   const resume = helper({ action: 'resume-tenant', hostEpoch: 3, previousHostEpoch: 2, effectId: randomUUID() })
   epoch = 3

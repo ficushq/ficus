@@ -493,6 +493,16 @@ commented there. Ground rules:
   upgrade (validated before Core moves, reloaded only when it changed), so a
   change here, including a new Cloudflare range, reaches hosts through an
   ordinary upgrade.
+- **Caddy is reloaded directly, not through `systemctl reload`.** Setup,
+  upgrade and `retarget-origin.sh` run the command the caddy unit's
+  `ExecReload` runs (`caddy reload --config /etc/caddy/Caddyfile --force`, as
+  the `caddy` user, within 60 seconds). Caddy before 2.11.3, including Ubuntu
+  24.04's 2.6.2, never tells systemd a rejected reload has finished, so
+  systemd keeps `caddy.service` `reloading` for 90 seconds and every
+  `systemctl reload` or start in that window waits it out. A rejected reload
+  restores the previous Caddyfile and reloads it the same way; that accepted
+  reload also ends systemd's `reloading` state. An already-running Caddy is
+  only `enable`d, never sent a start job.
 
 - **An external database is verified, not merely encrypted.**
   `database.ca_path` points at the CA that signed the database server's
