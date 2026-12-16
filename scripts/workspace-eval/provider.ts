@@ -2,8 +2,10 @@ import { record } from './bundle'
 import { contains, readJson } from './http'
 
 const ANTHROPIC_MESSAGES = 'https://api.anthropic.com/v1/messages'
-const MAX_MODEL_REQUEST_BYTES = 192 * 1024
-const MAX_MODEL_RESPONSE_BYTES = 128 * 1024
+// A ten-step scenario resends the system prompt, tools and every earlier reply (up to 16,000 output
+// tokens each), so the caps leave room for that history; Anthropic's own request limit is far higher.
+export const MAX_MODEL_REQUEST_BYTES = 4 * 1024 * 1024
+export const MAX_MODEL_RESPONSE_BYTES = 1024 * 1024
 
 export type Failure =
   | 'cancelled'
@@ -30,7 +32,7 @@ export type Transport = (url: string, options: RequestInit) => Promise<Response>
 export type WireRequest = (payload: Record<string, unknown>) => Promise<Turn>
 
 function decodeTurn(raw: unknown): Turn {
-  if (!record(raw) || typeof raw.stop_reason !== 'string' || !Array.isArray(raw.content) || raw.content.length > 24) {
+  if (!record(raw) || typeof raw.stop_reason !== 'string' || !Array.isArray(raw.content) || raw.content.length > 128) {
     throw new RunFailure('provider_protocol')
   }
   const calls: ToolUse[] = []
@@ -56,10 +58,12 @@ function decodeTurn(raw: unknown): Turn {
     throw new RunFailure('provider_protocol')
   })
   if (
-    calls.length > 8 ||
+    calls.length > 32 ||
     new Set(calls.map(({ id }) => id)).size !== calls.length ||
-    (raw.stop_reason === 'tool_use') !== calls.length > 0 ||
-    !['tool_use', 'end_turn', 'max_tokens'].includes(raw.stop_reason)
+    !['tool_use', 'end_turn', 'max_tokens'].includes(raw.stop_reason) ||
+    // As in the CLI, a reply cut off at the output limit keeps whatever tool calls it made.
+    (raw.stop_reason === 'tool_use' && calls.length === 0) ||
+    (raw.stop_reason === 'end_turn' && calls.length > 0)
   ) {
     throw new RunFailure('provider_protocol')
   }

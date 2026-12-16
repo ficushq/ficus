@@ -44,19 +44,22 @@ export const ui = String.raw`
     const refs = document.createElement('p');
     refs.textContent = 'Baseline: ' + report.baseline + ' · Candidate: ' + report.candidate + ' · Harness: ' + report.harness + ' · Bundle SHA-256: ' + report.bundleDigest;
     pane.replaceChildren(summary, refs);
-    if (report.diagnostic) {
+    if (report.comparison) {
+      const result = report.comparison;
       const table = document.createElement('table');
-      table.createCaption().textContent = 'V10 diagnostic (not a full comparison or approval)';
+      table.createCaption().textContent = 'Full comparison: ' + result.result + ' (exit status ' + result.exitStatus + '). Delivery still needs the pass rule and exact-head CI.';
       const head = table.createTHead().insertRow();
-      for (const text of ['Case', 'Ref', 'Tier', 'Route', 'Outcome', 'Passed']) {
+      for (const text of ['Scenario', 'Tier', 'Model', 'Must', 'Base passes', 'Candidate passes', 'Regressed']) {
         const col = document.createElement('th'); col.scope = 'col'; col.textContent = text; head.append(col);
       }
       const tbody = table.createTBody();
-      for (const row of report.diagnostic.runs) {
+      for (const row of result.rows) {
         const line = tbody.insertRow();
-        for (const text of [row.scenario, row.variant, row.tier, row.route, row.outcome, row.passed ? 'Yes' : 'No']) line.insertCell().textContent = text;
+        for (const text of [row.scenario, row.tier, row.model, row.must ? 'Yes' : 'No', row.base.passed + '/' + row.base.runs, row.candidate.passed + '/' + row.candidate.runs, row.regressed ? 'REGRESSED' : '']) line.insertCell().textContent = text;
       }
-      pane.append(table);
+      const markdown = document.createElement('pre');
+      markdown.textContent = result.markdown;
+      pane.append(table, markdown);
     }
   }
   async function refresh() {

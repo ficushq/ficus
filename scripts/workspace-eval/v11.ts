@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { canonical, digest, exact, offlineGit, readSmallFile, record, verifyGitProvenance } from './bundle'
 import { RunFailure, type WireRequest } from './provider'
-import { diagnosticReport, V10, V10_EFFORT, V10_PROVIDER_MODEL, type Diagnostic } from './v10-contract'
+import { comparisonReport, isTier, V11, V11_TIERS, type Comparison } from './v11-contract'
 
 const paths = [
   'bun.lock',
@@ -22,18 +22,18 @@ const paths = [
   'scripts/bigbrain',
   'scripts/artifact',
 ]
-const worker = [process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, 'v10-worker.ts')]
+const worker = [process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, 'v11-worker.ts')]
 // Local Git and dependency preparation are allowed only before accepting an intake request.
-export function prepareV10(path: string, pin: string, repo: string) {
-  const bytes = readSmallFile(path, 4096)
-  if (digest(bytes) !== pin || canonical(JSON.parse(bytes.toString('utf8'))) !== canonical(V10))
-    throw new Error('Unapproved diagnostic')
+export function prepareV11(path: string, pin: string, repo: string) {
+  const bytes = readSmallFile(path, 8192)
+  if (digest(bytes) !== pin || canonical(JSON.parse(bytes.toString('utf8'))) !== canonical(V11))
+    throw new Error('Unapproved comparison')
   verifyGitProvenance(
     {
-      baseline: V10.baselineCommit,
-      candidate: V10.candidateCommit,
-      candidateRef: V10.candidateRef,
-      harness: V10.harnessCommit,
+      baseline: V11.baselineCommit,
+      candidate: V11.candidateCommit,
+      candidateRef: V11.candidateRef,
+      harness: V11.harnessCommit,
     },
     repo
   )
@@ -44,7 +44,7 @@ export function prepareV10(path: string, pin: string, repo: string) {
     '--quiet',
     '--no-ext-diff',
     '--no-textconv',
-    V10.harnessCommit,
+    V11.harnessCommit,
     '--',
     'bun.lock',
     'package.json',
@@ -55,7 +55,7 @@ export function prepareV10(path: string, pin: string, repo: string) {
   )
   if (!existsSync(join(repo, 'node_modules/@earendil-works/pi-ai')))
     throw new Error('Missing frozen harness dependencies')
-  const sources = mkdtempSync(join(tmpdir(), 'workspace-eval-v10-'))
+  const sources = mkdtempSync(join(tmpdir(), 'workspace-eval-v11-'))
   const base = join(sources, 'base')
   const candidate = join(sources, 'candidate')
   const clean = () => rmSync(sources, { recursive: true, force: true })
@@ -75,8 +75,8 @@ export function prepareV10(path: string, pin: string, repo: string) {
       timeout: 3000,
     })
     for (const [commit, directory] of [
-      [V10.baselineCommit, base],
-      [V10.candidateCommit, candidate],
+      [V11.baselineCommit, base],
+      [V11.candidateCommit, candidate],
     ] as const) {
       mkdirSync(directory, { mode: 0o700 })
       const archive = join(directory, 'tree.tar')
@@ -97,13 +97,13 @@ export function prepareV10(path: string, pin: string, repo: string) {
     throw error
   }
 
-  async function execute(turn: WireRequest, signal: AbortSignal): Promise<Diagnostic> {
+  async function execute(turn: WireRequest, signal: AbortSignal): Promise<Comparison> {
     signal.throwIfAborted()
     let sequence = 0
-    let busy = false
+    let inFlight = 0
     let child: ReturnType<typeof Bun.spawn> | undefined
     try {
-      return await new Promise<Diagnostic>((resolve, reject) => {
+      return await new Promise<Comparison>((resolve, reject) => {
         let closed = false
         const terminate = (cause: unknown) => {
           if (closed) return
@@ -121,26 +121,23 @@ export function prepareV10(path: string, pin: string, repo: string) {
           serialization: 'json',
           ipc(message: unknown) {
             if (closed || signal.aborted) return
-            if (
-              exact(message, ['type', 'result']) &&
-              message.type === 'diagnostic' &&
-              !busy &&
-              sequence >= V10.plannedRuns
-            ) {
+            if (exact(message, ['type', 'result']) && message.type === 'comparison' && inFlight === 0 && sequence > 0) {
               try {
-                const diagnostic = diagnosticReport(message.result)
+                const comparison = comparisonReport(message.result)
                 closed = true
-                resolve(diagnostic)
+                resolve(comparison)
               } catch {
                 fail()
               }
               return
             }
+            // At most the reviewed concurrency in flight, strictly increasing ids, and an allowlisted tier.
             if (
-              busy ||
-              !exact(message, ['type', 'id', 'payload']) ||
+              inFlight >= V11.concurrency ||
+              !exact(message, ['type', 'id', 'tier', 'payload']) ||
               message.type !== 'turn' ||
               message.id !== sequence + 1 ||
+              !isTier(message.tier) ||
               !exact(message.payload, ['system', 'tools', 'messages']) ||
               typeof message.payload.system !== 'string' ||
               !Array.isArray(message.payload.tools) ||
@@ -157,17 +154,18 @@ export function prepareV10(path: string, pin: string, repo: string) {
               fail()
               return
             }
-            busy = true
+            inFlight++
             const id = ++sequence
+            const { model, effort } = V11_TIERS[message.tier]
             void turn({
               ...message.payload,
-              model: V10_PROVIDER_MODEL,
-              max_tokens: V10.budget.outputTokensPerRequest,
+              model,
+              max_tokens: V11.budget.outputTokensPerRequest,
               thinking: { type: 'adaptive' },
-              output_config: { effort: V10_EFFORT },
+              output_config: { effort },
             })
               .then((result) => {
-                busy = false
+                inFlight--
                 if (!closed && !signal.aborted) proc.send({ type: 'turn-result', id, turn: result })
               })
               .catch(terminate)

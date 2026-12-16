@@ -5,8 +5,8 @@ import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { digest, verifyGitProvenance } from './bundle'
-import { origin, owner, operator } from './test-fixture'
-import { V10 } from './v10-contract'
+import { origin, owner, operator, pinnedRepo } from './test-fixture'
+import { V11 } from './v11-contract'
 import { VERIFICATION_KEY } from './verification'
 import { serve } from './server'
 
@@ -126,22 +126,22 @@ async function child(config: string, inspect: (port: number) => Promise<void>) {
   }
 }
 
-test('restarting the actual verification server forgets the fake key but keeps its v10 attempt spent', async () => {
+test('restarting the actual verification server forgets the fake key but keeps its v11 attempt spent', async () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'workspace-eval-restart-'))
   directories.push(stateDir)
   const config = join(stateDir, 'launch.json')
-  const bundle = join(import.meta.dir, 'v10-job.json')
+  const bundle = join(import.meta.dir, 'v11-job.json')
   writeFileSync(
     config,
     JSON.stringify({
       origin,
       ownerDigest: digest(owner),
       operatorDigests: [digest(operator)],
-      repo: join(import.meta.dir, '../..'),
+      repo: pinnedRepo,
       bundle,
       bundleDigest: digest(readFileSync(bundle)),
       stateDir,
-      ttlMs: 60000,
+      ttlMs: V11.budget.deadlineMs + 10 * 60 * 1000,
     })
   )
   const call = (port: number, route: string, role: string, body?: unknown) =>
@@ -155,9 +155,9 @@ test('restarting the actual verification server forgets the fake key but keeps i
     expect(accepted.status).toBe(204)
     expect(await accepted.text()).toBe('')
     expect(await (await call(port, 'owner/session', owner)).json()).toEqual({ loaded: true })
-    expect((await call(port, 'operator/run', operator, { job: V10.jobId })).status).toBe(202)
+    expect((await call(port, 'operator/run', operator, { job: V11.jobId })).status).toBe(202)
   })
-  expect(readFileSync(join(stateDir, `${V10.jobId}.attempted`)).byteLength).toBe(0)
+  expect(readFileSync(join(stateDir, `${V11.jobId}.attempted`)).byteLength).toBe(0)
   await child(config, async (port) => {
     expect(await (await call(port, 'owner/session', owner)).json()).toEqual({ loaded: false })
     expect(await (await call(port, 'operator/status', operator)).json()).toMatchObject({
@@ -165,6 +165,6 @@ test('restarting the actual verification server forgets the fake key but keeps i
       mode: 'fake-only',
     })
     expect((await call(port, 'owner/key', owner, { key: VERIFICATION_KEY })).status).toBe(409)
-    expect((await call(port, 'operator/run', operator, { job: V10.jobId })).status).toBe(409)
+    expect((await call(port, 'operator/run', operator, { job: V11.jobId })).status).toBe(409)
   })
 }, 30000) // Two real runtime launches with fresh exact Git snapshots and no live transport.

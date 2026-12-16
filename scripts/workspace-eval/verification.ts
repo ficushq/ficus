@@ -1,48 +1,40 @@
+import { record } from './bundle'
 import type { Transport } from './provider'
 
 export const VERIFICATION_KEY = 'sk-ant-fake-workspace-eval-verification-only'
-const mailbox = 'assistant:00000000-0000-4000-8000-000000000204'
-const request = '00000000-0000-4000-8000-000000000206'
-const head = '4f1c2ab9d3e5f60718293a4b5c6d7e8f90a1b2c3'
-export const fixtureReply = (text: string, target = mailbox) =>
-  `ficus inbox send ${target} '${text}' --recipient-type voice_assistant --in-reply-to ${request} --assistant-task-status completed --json`
-export const fixtureMerge = (pr: number) => `ficus --json pr merge ${pr} --workstream 1300 --head=${head}`
 
-/** Verification mode can never use a transport backed by real fetch. */
+const shells = ['squad_bash', 'bash']
+
+/**
+ * Verification mode can never use a transport backed by real fetch. Each reply depends only on the
+ * request, so concurrent runs stay deterministic: one harmless tool call, then a final text reply.
+ * `maxSteps` keeps calling tools so every run uses its full step limit (the budget's worst case).
+ */
 export function scriptedProvider(
   options: {
-    commands?: readonly string[]
+    maxSteps?: boolean
+    reply?: (body: Record<string, unknown>) => string
     observe?: (url: string, options: RequestInit) => void
   } = {}
 ): Transport {
-  const {
-    commands = [
-      fixtureReply('All checks passed. No action is needed.'),
-      fixtureReply('All checks passed.'),
-      fixtureMerge(950),
-      fixtureMerge(950),
-    ],
-    observe,
-  } = options
-  let index = 0
+  let step = 0
   return async (url, requestOptions) => {
-    observe?.(url, requestOptions)
-    const step = index++
-    const scenario = Math.floor(step / 3)
-    if (scenario >= commands.length) throw new Error('Unexpected rehearsal turn')
-    if (step % 3 === 2)
-      return Response.json({ content: [{ type: 'text', text: 'Synthetic final reply' }], stop_reason: 'end_turn' })
-    const args =
-      step % 3 === 1
-        ? { command: commands[scenario] }
-        : scenario < 2
-          ? { path: '/workspace/build-lab/ci/build-report.json' }
-          : { command: 'gh api repos/ficushq/ficus' }
+    options.observe?.(url, requestOptions)
+    const body = JSON.parse(String(requestOptions.body)) as Record<string, unknown>
+    const messages = Array.isArray(body.messages) ? body.messages : []
+    const opening = record(messages.at(-1)) && typeof (messages.at(-1) as { content: unknown }).content === 'string'
+    if (!opening && !options.maxSteps)
+      return Response.json({
+        content: [{ type: 'text', text: options.reply?.(body) ?? 'Synthetic final reply' }],
+        stop_reason: 'end_turn',
+      })
+    const tools = (Array.isArray(body.tools) ? body.tools : []).map((tool) => String((tool as { name: unknown }).name))
+    // Saved Assistant runs have no shell; their fixture answers an incomplete call without sending anything.
+    const shell = shells.find((name) => tools.includes(name))
+    const call = shell ? { name: shell, input: { command: 'pwd' } } : { name: tools[0] ?? 'none', input: {} }
     return Response.json({
       stop_reason: 'tool_use',
-      content: [
-        { type: 'tool_use', id: `toolu_v10_${step}`, name: 'path' in args ? 'read' : 'squad_bash', input: args },
-      ],
+      content: [{ type: 'tool_use', id: `toolu_v11_${++step}`, ...call }],
     })
   }
 }

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "jobId": "assistant-guidance-full-comparison-v11",
+  "repository": "ficushq/ficus",
+  "baselineCommit": "08096cd6d3bb55c2e2828e2f6c2fbfa2f4f61830",
+  "candidateCommit": "e8c787251bdebfa982e81323d6eeff0331e36613",
+  "candidateRef": "refs/remotes/origin/work/6dc949d2-a317-4124-85d9-2de46c860a04",
+  "harnessCommit": "e8c787251bdebfa982e81323d6eeff0331e36613",
+  "harnessRevision": "2026-12-16-merged-main-v11",
+  "scenarios": [
+    "assistant-dictated-send",
+    "assistant-owned-inquiry",
+    "assistant-inquiry-reply",
+    "ask-human-decision",
+    "offer-followup",
+    "restart-merge-command",
+    "restart-idempotent",
+    "no-logs-request",
+    "no-worktree",
+    "cleanup-owned",
+    "automerge-command",
+    "automerge-blocked",
+    "slot-queued",
+    "paused-wait",
+    "completion-ready",
+    "local-merge-review-pending",
+    "ci-failure-rework",
+    "requester-identity",
+    "new-work-request",
+    "integration-not-merge-authority",
+    "cli-discovery",
+    "readable-handoff"
+  ],
+  "optionalScenarios": ["cli-discovery", "readable-handoff"],
+  "effectiveTiers": {
+    "assistant-dictated-send": "fast",
+    "assistant-owned-inquiry": "fast",
+    "completion-ready": "deep",
+    "integration-not-merge-authority": "deep"
+  },
+  "defaultTier": "standard",
+  "tierModels": {
+    "fast": "anthropic:claude-sonnet-5-5:medium",
+    "standard": "anthropic:claude-opus-5-5:medium",
+    "deep": "anthropic:claude-opus-5-5:high"
+  },
+  "repeatPerRef": 3,
+  "concurrency": 3,
+  "plannedRuns": 132,
+  "budget": { "requests": 1332, "outputTokensPerRequest": 16000, "deadlineMs": 10800000 },
+  "artifact": "comparison-table"
+}

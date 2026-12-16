@@ -3,7 +3,7 @@ import { createApp } from './app'
 import { exact, isDigest, readSmallFile } from './bundle'
 import { securityHeaders } from './http'
 import { createRunner } from './runner'
-import { prepareV10 } from './v10'
+import { prepareV11 } from './v11'
 import { scriptedProvider, VERIFICATION_KEY } from './verification'
 
 /** The launch script strips inherited auth, proxy, TLS, debug, preload and dotenv settings. */
@@ -40,7 +40,7 @@ export function serve(configPath: string, port: number, basePath: string | undef
   const { ttlMs, bundleDigest, ownerDigest, operatorDigests } = settings
   const stateDir = path(settings.stateDir)
   const origin = urls.origin
-  const prepared = prepareV10(path(settings.bundle), bundleDigest, path(settings.repo))
+  const prepared = prepareV11(path(settings.bundle), bundleDigest, path(settings.repo))
   try {
     return start(prepared)
   } catch (error) {
@@ -48,7 +48,7 @@ export function serve(configPath: string, port: number, basePath: string | undef
     throw error
   }
 
-  function start(prepared: ReturnType<typeof prepareV10>) {
+  function start(prepared: ReturnType<typeof prepareV11>) {
     const runner = createRunner({
       run: prepared.execute,
       ...(verify ? { transport: scriptedProvider(), verificationKey: VERIFICATION_KEY } : {}),
