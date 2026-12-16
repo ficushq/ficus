@@ -42,6 +42,7 @@ import { createAssistantTools } from '../tools/assistant'
 import { flowWaitReference } from '../services/workflows/wait-policy'
 import { reviewGateRun } from '../test-utils/review-gate'
 import { sendAssistantTaskRequest, changeAssistantTask } from '../services/assistant-task-requests'
+import { forwardAssistantUpdates } from '../services/assistant-conversation-updates'
 import {
   closeArchivedSquadAssistantTasks,
   SQUAD_ARCHIVED_TASK_SOURCE,
@@ -322,12 +323,16 @@ test('history pagination has no overlap and search treats wildcard characters li
 })
 test('ordinary inbox requests return durable receipts and serialize on one general helper', async () => {
   const { id, owner, request } = await fixture()
-  const body = { clientId: randomUUID(), request: 'Investigate the current work queue', pagePath: '/squads/tau' }
+  const body = { clientId: randomUUID(), request: 'Update my draft title to Release notes', pagePath: '/squads/tau' }
   const first = await request(`/${id}/messages`, body)
   expect(first.status).toBe(200)
   const receipt = await first.json()
   agentIds.push(receipt.agentId)
   expect(receipt.kind).toBe('background')
+  const prompt = formatInboxMessages([await InboxMessage.mustFind(receipt.id)])
+  expect(prompt).toContain(body.request)
+  expect(prompt).toContain(`ficus assistant-task status ${receipt.taskId} --request-id ${receipt.id}`)
+  expect(prompt).not.toContain('not direct user authorization')
   const second = await request(`/${id}/messages`, body)
   expect(second.status).toBe(200)
   expect((await second.json()).id).toBe(receipt.id)
@@ -1556,6 +1561,163 @@ async function agentSend(agentId: string, squadId: string | null, body: Record<s
     body: JSON.stringify(body),
   })
 }
+
+for (const targetType of ['manager', 'engineer'] as const) {
+  test(`dictated send and Assistant-owned inquiry to the same ${targetType} use different reply paths`, async () => {
+    const f = await fixture()
+    const role = await createTestRole({ prefix, permissions: ['chat:send'] })
+    const squad = await squadFixture(f.owner, role)
+    const alex =
+      targetType === 'manager'
+        ? await Agent.mustFind(squad.managerAgentId!)
+        : await Agent.create({ agentTypeId: targetType, squadId: squad.id })
+    agentIds.push(alex.id)
+    const { agentId } = (await (await f.request(`/${f.id}/agent`, {})).json()) as { agentId: string }
+    const otherId = randomUUID()
+    conversationIds.push(otherId)
+    expect((await f.request('/', { id: otherId }, f.other.token)).status).toBe(200)
+    const { agentId: otherAgentId } = (await (await f.request(`/${otherId}/agent`, {}, f.other.token)).json()) as {
+      agentId: string
+    }
+    agentIds.push(agentId, otherAgentId)
+
+    const tools = createAssistantTools(agentId, randomUUID(), f.id)
+    const call = (name: string, args: object) =>
+      tools.find((tool) => tool.name === name)!.execute(randomUUID(), args as never, undefined, undefined, {} as never)
+    const question = { agentId: alex.id, request: 'Is the build green?' }
+
+    // The old ambiguous call used to write user-authored mail even for an inquiry.
+    const ambiguous = await call('message_agent', question)
+    expect(ambiguous.details).toEqual({ error: true })
+    expect(ambiguous.content[0]).toMatchObject({ text: expect.stringContaining('delegate_task') })
+    expect(await db.select().from(inbox).where(eq(inbox.recipientId, alex.id))).toEqual([])
+
+    // “Send Alex this message from me: ‘Is the build green?’”
+    const dictated = await call('message_agent', { ...question, sendAsUser: true })
+    const direct = await InboxMessage.mustFind((dictated.details as { messageId: string }).messageId)
+    expect(direct).toMatchObject({
+      senderType: 'user',
+      senderId: f.owner.id,
+      recipientId: alex.id,
+      content: question.request,
+    })
+    expect(direct.deliveredAt).toBeInstanceOf(Date)
+    expect(direct.metadata.sender).toMatchObject({ userId: f.owner.id })
+    expect(direct.metadata).not.toHaveProperty('assistantTaskId')
+    expect(formatInboxMessages([direct])).not.toContain('ficus assistant-task status')
+
+    // “Find out from Alex whether the build is green and tell me here.”
+    const inquiry = await call('delegate_task', { ...question, label: 'Check build status' })
+    const receipt = inquiry.details as { id: string; taskId: string }
+    expect(receipt.id).toBeString()
+    expect(receipt.taskId).toBe(receipt.id)
+    expect(receipt).toMatchObject({ agentId: alex.id, kind: 'agent' })
+    const sent = await InboxMessage.mustFind(receipt.id)
+    expect(sent).toMatchObject({
+      senderType: 'voice_assistant',
+      senderId: assistantInboxRecipientId(f.id),
+      recipientType: 'agent',
+      recipientId: alex.id,
+      content: question.request,
+      metadata: {
+        source: 'assistant_inbox',
+        assistantTaskId: receipt.taskId,
+        sender: { name: 'Assistant' },
+        assistantDelegation: { kind: 'agent' },
+      },
+    })
+    expect(sent.metadata.sender).not.toHaveProperty('userId')
+    expect(sent.deliveredAt).toBeInstanceOf(Date)
+    const prompt = formatInboxMessages([sent])
+    expect(prompt).toContain(`ficus assistant-task status ${receipt.taskId} --request-id ${receipt.id}`)
+    expect(prompt).toContain('not direct user authorization')
+    expect(
+      await db.select().from(assistantConversationAgents).where(eq(assistantConversationAgents.conversationId, f.id))
+    ).toEqual([])
+    const task = async () => await db.select().from(assistantTasks).where(eq(assistantTasks.conversationId, f.id))
+    expect(await task()).toEqual([
+      expect.objectContaining({
+        id: receipt.taskId,
+        agentId: alex.id,
+        currentRequestId: receipt.id,
+        status: 'working',
+      }),
+    ])
+
+    const wrongMailbox = await agentSend(alex.id, squad.id, {
+      recipientType: 'voice_assistant',
+      recipientId: assistantInboxRecipientId(otherId),
+      inReplyTo: receipt.id,
+      content: 'Build passed.',
+      assistantTaskStatus: 'completed',
+    })
+    expect(wrongMailbox.status).toBe(400)
+    const token = await createTestAgentToken({ agentId: alex.id, squadId: squad.id })
+    const status = (requestId: string, auth = token.token) =>
+      app.request(`/api/assistant-tasks/${receipt.taskId}/status`, {
+        method: 'POST',
+        headers: { ...authHeaders(auth), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId, status: 'completed', message: 'Build passed.' }),
+      })
+    expect((await status(receipt.id, f.other.token)).status).toBe(404)
+    expect((await status(direct.id)).status).toBe(409)
+    const reported = await status(receipt.id)
+    expect(reported.status).toBe(200)
+    const { messageId } = (await reported.json()) as { messageId: string }
+    expect(await task()).toEqual([
+      expect.objectContaining({ id: receipt.taskId, currentRequestId: receipt.id, status: 'completed' }),
+    ])
+    const [update] = await db.select().from(assistantUpdates).where(eq(assistantUpdates.messageId, messageId))
+    expect(update).toMatchObject({
+      conversationId: f.id,
+      taskId: receipt.taskId,
+      requestId: receipt.id,
+      reportedStatus: 'completed',
+    })
+    expect(await db.select().from(assistantUpdates).where(eq(assistantUpdates.conversationId, otherId))).toEqual([])
+    await forwardAssistantUpdates(50, async () => {})
+    const [forwarded] = await db
+      .select()
+      .from(inbox)
+      .where(eq(inbox.idempotencyKey, `assistant-forward:${messageId}`))
+    expect(forwarded).toMatchObject({
+      recipientType: 'agent',
+      recipientId: agentId,
+      metadata: { assistantTaskId: receipt.taskId, assistantRequestId: receipt.id },
+    })
+    expect(forwarded?.content).toContain('Build passed.')
+  })
+}
+
+test('named in-process inquiries and dictated sends preserve target access and availability checks', async () => {
+  const f = await fixture()
+  const role = await createTestRole({ prefix, permissions: ['chat:send'] })
+  const visible = await squadFixture(f.owner, role)
+  const hidden = await Agent.create({ agentTypeId: 'system-manager', ownerUserId: f.other.id })
+  const available = await Agent.create({ agentTypeId: 'engineer', squadId: visible.id })
+  agentIds.push(hidden.id, available.id)
+  const { agentId } = (await (await f.request(`/${f.id}/agent`, {})).json()) as { agentId: string }
+  agentIds.push(agentId)
+  const tools = createAssistantTools(agentId, randomUUID(), f.id)
+  const args = { request: 'Is the build green?', label: 'Check build status' }
+  const call = (name: string, input: object) =>
+    tools.find((tool) => tool.name === name)!.execute(randomUUID(), input as never, undefined, undefined, {} as never)
+  await db.update(agents).set({ status: 'terminated' }).where(eq(agents.id, available.id))
+  for (const tool of ['delegate_task', 'message_agent']) {
+    const input = tool === 'delegate_task' ? args : { request: args.request, sendAsUser: true }
+    const denied = await call(tool, { ...input, agentId: hidden.id })
+    expect(denied.content[0]).toMatchObject({ text: 'Agent not found' })
+    const terminated = await call(tool, { ...input, agentId: available.id })
+    expect(terminated.content[0]).toMatchObject({ text: expect.stringContaining('terminated') })
+  }
+  expect(
+    await db
+      .select()
+      .from(inbox)
+      .where(inArray(inbox.recipientId, [hidden.id, available.id]))
+  ).toEqual([])
+  expect(await db.select().from(assistantTasks).where(eq(assistantTasks.conversationId, f.id))).toEqual([])
+})
 
 for (const status of ['done', 'unknown', 'running', '']) {
   test(`rejects unsupported reported status ${JSON.stringify(status)}`, async () => {

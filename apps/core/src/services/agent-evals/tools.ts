@@ -4,6 +4,7 @@ import { permissionMatches } from '@ficus/shared'
 import { CLI_COMMAND_PERMISSIONS } from '../../lib/utils/cli-help'
 import { executedCommands } from './shell-commands'
 import type { Tool } from '@earendil-works/pi-ai'
+import type { TObject } from '@sinclair/typebox'
 import {
   createBashToolDefinition,
   createEditToolDefinition,
@@ -12,7 +13,7 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import type { Responder } from './define'
 import type { PromptVariant } from './variant'
-import { importFromVariant, variantContext } from './variant'
+import { ASSISTANT_TOOLS_PATH, importFromVariant, variantContext } from './variant'
 import { FIXTURE_SQUAD, rolePermissions } from './prompt'
 
 /*
@@ -148,28 +149,19 @@ function defaultShellResult(command: string): string {
 
 export async function buildEvalToolset(
   variant: PromptVariant,
-  options: { managerRunner: boolean; respond?: Responder }
+  options: { managerRunner: boolean; savedAssistant?: boolean; respond?: Responder }
 ): Promise<EvalToolset> {
   const askHuman = await importFrom<typeof import('../../tools/ask-human-async')>(
     variant,
     src('tools/ask-human-async.ts')
   )
-  const notify = await importFrom<typeof import('../../tools/notify-contact')>(variant, src('tools/notify-contact.ts'))
   const purpose = await importFrom<typeof import('../../tools/agent-purpose')>(variant, src('tools/agent-purpose.ts'))
-  const contract = await importFrom<typeof import('../../lib/bash-contract')>(variant, src('lib/bash-contract.ts'))
-  const squadBash = await importFrom<{ buildSquadBashDescription?: (mount: string) => string }>(
-    variant,
-    src('tools/squad-bash.ts')
-  )
-  const { createProgram } = await importFrom<{ createProgram: () => Command }>(variant, 'apps/cli/src/program.ts')
-  const program = createProgram()
   const context = variantContext(variant)
-  const permissions = options.managerRunner ? ['*'] : rolePermissions(variant.root, 'default-worker')
-  const helpModule = await importFrom<typeof import('../../lib/utils/cli-help')>(variant, src('lib/utils/cli-help.ts'))
-
+  const agentId = options.savedAssistant ? '00000000-0000-4000-8000-000000000100' : FIXTURE_SQUAD.agentId
+  const purposeTool = purpose.createSetAgentPurposeTool({ agentId })
   let questions = 0
   const askHumanTool = askHuman.createAsyncAskHumanTool(
-    { agentId: FIXTURE_SQUAD.agentId, executionId: 'eval-execution', flushPersistence: async () => {} },
+    { agentId, executionId: 'eval-execution', flushPersistence: async () => {} },
     {
       createQuestion: (async (_origin: unknown, _payload: unknown, opts: { blocking?: boolean }) => {
         questions += 1
@@ -180,8 +172,58 @@ export async function buildEvalToolset(
         }
       }) as never,
     },
-    { allowBlocking: !options.managerRunner }
+    { allowBlocking: !options.managerRunner && !options.savedAssistant }
   ) as unknown as ToolDefinitionLike
+
+  if (options.savedAssistant) {
+    const { createAssistantTools } = await importFrom<typeof import('../../tools/assistant')>(
+      variant,
+      ASSISTANT_TOOLS_PATH
+    )
+    const { createNavigateTool } = await importFrom<typeof import('../../tools/navigate')>(
+      variant,
+      src('tools/navigate.ts')
+    )
+    const { createReadAttachmentTool } = await importFrom<typeof import('../../tools/read-attachment')>(
+      variant,
+      src('tools/read-attachment.ts')
+    )
+    const tools = [
+      createNavigateTool(),
+      purposeTool,
+      askHumanTool,
+      ...createAssistantTools(agentId, 'eval-execution', '00000000-0000-4000-8000-000000000101'),
+      createReadAttachmentTool({ agentId }),
+    ].map(({ name, description, parameters }) => ({ name, description, parameters: parameters as TObject }))
+    return {
+      tools,
+      // None of the real in-process tool implementations run, even for an unexpected call.
+      async execute(name, args) {
+        const schema = tools.find((tool) => tool.name === name)?.parameters
+        if (!schema) return 'Unknown Assistant eval tool; nothing was sent.'
+        // Don't script a successful send for a call missing a required value such as sendAsUser.
+        for (const field of schema.required ?? []) {
+          const property = schema.properties[field]
+          if (!(field in args) || (property && 'const' in property && args[field] !== property.const))
+            return `Invalid ${name} input: ${field}; nothing was sent.`
+        }
+        return (
+          (await options.respond?.({ name, args }, context)) ?? 'Unsupported Assistant eval call; nothing was sent.'
+        )
+      },
+    }
+  }
+
+  const notify = await importFrom<typeof import('../../tools/notify-contact')>(variant, src('tools/notify-contact.ts'))
+  const contract = await importFrom<typeof import('../../lib/bash-contract')>(variant, src('lib/bash-contract.ts'))
+  const squadBash = await importFrom<{ buildSquadBashDescription?: (mount: string) => string }>(
+    variant,
+    src('tools/squad-bash.ts')
+  )
+  const { createProgram } = await importFrom<{ createProgram: () => Command }>(variant, 'apps/cli/src/program.ts')
+  const program = createProgram()
+  const permissions = options.managerRunner ? ['*'] : rolePermissions(variant.root, 'default-worker')
+  const helpModule = await importFrom<typeof import('../../lib/utils/cli-help')>(variant, src('lib/utils/cli-help.ts'))
 
   const workspaceMount = '/home/box_e49af02f8b45/workspace'
   const bash = createBashToolDefinition('/home/box_c32089fe34ce/.private') as unknown as ToolDefinitionLike
@@ -198,7 +240,7 @@ export async function buildEvalToolset(
     createEditToolDefinition(workspaceMount) as unknown as ToolDefinitionLike,
     askHumanTool,
     notify.createNotifyContactTool({ agentId: FIXTURE_SQUAD.agentId }) as unknown as ToolDefinitionLike,
-    purpose.createSetAgentPurposeTool({ agentId: FIXTURE_SQUAD.agentId }) as unknown as ToolDefinitionLike,
+    purposeTool as unknown as ToolDefinitionLike,
   ]
 
   return {

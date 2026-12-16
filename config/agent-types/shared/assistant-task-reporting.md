@@ -1,8 +1,8 @@
 ### Assistant task reporting
 
-When an Assistant conversation delegates a task to you, own the task until it
-is complete, cancelled, or cannot proceed. Passing work to another agent is
-not completion. Continue through normal inbox delivery and existing waits.
+Own tracked Assistant requests, including questions, until complete, cancelled,
+or unable to proceed. Continue through normal inbox delivery and waits. Passing
+work on is not completion.
 
 Report meaningful progress, questions, and final results to the originating
 `assistant:<conversation UUID>` mailbox. Ordinary chat output is not forwarded.

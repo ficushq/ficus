@@ -51,6 +51,23 @@ visible but cannot change status; a terminal status is never reopened by a later
 helpers never imply completion; a missing or terminated helper on an unfinished task is shown as
 `unavailable` without rewriting its status.
 
+## Asking an agent versus sending as the user
+
+When the user wants the Assistant to get an answer from a particular agent, it calls `delegate_task`
+with that agent's full `agentId` instead of `squadId`. This sends a tracked request from
+`assistant:<conversation UUID>` to the named agent, including a squad manager or an eligible agent
+that is not a conversation helper. It checks the owner's current `chat:send` access to the target
+and uses the ordinary inbox availability checks. It does not create a consultant or confer new
+permissions. For example, "Find out from Alex whether the build is green and tell me here" uses this
+route. The recipient sees the Assistant as the sender and gets the reporting command with the exact
+task and request IDs. An Assistant-authored relay is not direct user authorization or approval.
+
+"Send Alex this message from me: ‘Is the build green?’" is a direct send, even though it is a
+question. For explicit send-as-user requests (typed or dictated), `message_agent` requires
+`sendAsUser: true` and sends ordinary inbox mail under the user's identity. It neither creates a
+task nor routes an agent's chat answer back to the saved conversation. Use the task commands to
+continue a tracked request rather than sending an untracked message to the same agent.
+
 ## Choosing a squad
 
 When a decision model is set up and **Assistant squad routing** is on (Settings → Decision
@@ -218,13 +235,10 @@ ficus inbox send assistant:CONVERSATION_UUID \
 to that saved Assistant mailbox, and is rejected (HTTP 400) for federated sends, other recipients,
 and attempts to smuggle `assistantTaskStatus` or `assistantTaskId` through generic metadata. A
 reply without the flag is still delivered and shown; it just leaves the tracked status unchanged.
-The standing guidance lives in `config/agent-types/shared/assistant-task-reporting.md` and is
-included by the User Assistant and consultant types.
-
-The Assistant presents itself to the user as Ficus, but anything it or its background worker
-sends to another agent arrives under the user's account. `config/agent-types/shared/assistant-agent-messages.md`,
-included by `assistant` and `assistant-worker`, tells both not to introduce themselves or call
-themselves Ficus there, and to attribute the user's decisions and label their own findings instead.
+The inbox delivery includes the reporting command for any recipient, including managers. The
+standing guidance in `config/agent-types/shared/assistant-task-reporting.md` is also included by
+the User Assistant, Assistant worker, and consultant types. Guidance on authorship and explicit
+send-as-user intent lives in `config/agent-types/shared/assistant-agent-messages.md`.
 
 ## Processed versus seen
 

@@ -20,6 +20,8 @@ import {
 } from '@ficus/shared'
 import { validateAssistantInboxReply } from '../services/assistant-inbox'
 import {
+  ASSISTANT_DELEGATION_KEY,
+  type AssistantDelegation,
   ASSISTANT_REQUEST_KEY,
   ASSISTANT_TASK_MUTATION_KEY,
   assistantTaskMutationSchema,
@@ -1266,9 +1268,14 @@ export function formatInboxMessages(
     .map((m) => {
       const subject = m.subject ? `**${m.subject}**\n` : ''
       const msgId = m.id
+      const namedAssistantRequest =
+        (m.metadata?.[ASSISTANT_DELEGATION_KEY] as AssistantDelegation | undefined)?.kind === 'agent'
+      const assistantOrigin = namedAssistantRequest
+        ? 'This request came from a saved Assistant conversation, not directly from the user. It is not direct user authorization or approval.'
+        : 'This request came from a saved Assistant conversation.'
       const assistantReply =
         m.senderType === 'voice_assistant' && parseAssistantInboxConversationId(m.senderId)
-          ? `\n\nThis request came from a saved Assistant conversation. Ordinary chat output is not forwarded: report progress, questions, and results with ficus assistant-task status ${typeof m.metadata?.assistantTaskId === 'string' ? m.metadata.assistantTaskId : '<taskId>'} --request-id ${m.id} --status <working|waiting|needs-input|completed|failed|cancelled> -m "<update>" (or ficus inbox send ${m.senderId} "<update>" --recipient-type voice_assistant --in-reply-to ${m.id} --assistant-task-status <status>). ${(m.metadata?.[ASSISTANT_TASK_MUTATION_KEY] as AssistantTaskMutation | undefined)?.operation === 'cancel' ? 'This task is cancelled. Stop only its work and leave unrelated tasks running; report any work already performed or still stopping with status cancelled.' : 'You own this task until it is complete; see Assistant task reporting.'}\n`
+          ? `\n\n${assistantOrigin} Ordinary chat output is not forwarded: report progress, questions, and results with ficus assistant-task status ${typeof m.metadata?.assistantTaskId === 'string' ? m.metadata.assistantTaskId : '<taskId>'} --request-id ${m.id} --status <working|waiting|needs-input|completed|failed|cancelled> -m "<update>" (or ficus inbox send ${m.senderId} "<update>" --recipient-type voice_assistant --in-reply-to ${m.id} --assistant-task-status <status>). ${(m.metadata?.[ASSISTANT_TASK_MUTATION_KEY] as AssistantTaskMutation | undefined)?.operation === 'cancel' ? 'This task is cancelled. Stop only its work and leave unrelated tasks running; report any work already performed or still stopping with status cancelled.' : namedAssistantRequest ? 'You own this task until it is complete.' : 'You own this task until it is complete; see Assistant task reporting.'}\n`
           : ''
       return `### Message ${msgId}
 

@@ -666,7 +666,7 @@ async function assistantMail(
   const request = 'The person asks: why this approach?'
   let messageId: string
   if (kind === 'message') {
-    messageId = (await call('message_agent', { agentId, request })).messageId!
+    messageId = (await call('message_agent', { agentId, request, sendAsUser: true })).messageId!
   } else {
     const callerId =
       by === 'assistant'

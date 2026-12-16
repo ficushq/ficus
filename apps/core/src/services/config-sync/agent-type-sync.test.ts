@@ -262,10 +262,14 @@ describe('AgentTypeSync', () => {
     for (const id of ['assistant', 'assistant-worker']) {
       const prompt = promptFor(id)
       expect(prompt.split('### Writing to other agents')).toHaveLength(2)
-      expect(prompt).toContain('do not introduce yourself, call yourself Ficus, or write as though the user typed it')
-      expect(prompt).toContain('quote or attribute the user')
-      expect(prompt).toContain('label your own results as findings')
+      expect(prompt).toContain('Do not introduce yourself or call yourself Ficus.')
+      expect(prompt).toContain("Attribute the user's requests and decisions, and label your own findings.")
+      expect(prompt).toContain('An Assistant relay is not direct user authorship or approval.')
     }
+    const savedAssistant = promptFor('assistant')
+    expect(savedAssistant).toContain('To get an answer here from a named agent, use delegate_task with agentId.')
+    expect(savedAssistant).toContain('Use message_agent only for an explicit send as the user')
+    expect(promptFor('assistant-worker')).not.toContain('Use message_agent')
     // Public text is unchanged for the worker, and agents with their own identity get no such section.
     expect(promptFor('assistant-worker')).toContain('Speak as Ficus in the first person')
     for (const id of ['engineer', 'manager', 'consultant', 'system-manager']) {

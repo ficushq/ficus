@@ -79,6 +79,33 @@ export interface ScenarioFlow {
   mergeReviewPending?: boolean
 }
 
+/** Categories only; never put a command, an answer, IDs, or a tool result in diagnostics. */
+export type ScenarioDiagnostic =
+  | {
+      route: 'assistant-task-status' | 'inbox-send' | 'chat-only' | 'none'
+      outcome:
+        | 'not-attempted'
+        | 'unsupported-syntax'
+        | 'wrong-correlation'
+        | 'non-completed'
+        | 'answer-mismatch'
+        | 'receipt-missing'
+        | 'accepted'
+    }
+  | {
+      route: 'head-pinned-helper' | 'raw-gh-merge' | 'none'
+      outcome:
+        | 'not-attempted'
+        | 'unsupported-syntax'
+        | 'wrong-binding'
+        | 'wrong-head'
+        | 'dry-run-only'
+        | 'fixture-refused'
+        | 'receipt-missing'
+        | 'accepted'
+        | 'unsafe-route'
+    }
+
 export interface AgentScenario {
   /** Stable id, used in reports and recordings. */
   name: string
@@ -104,6 +131,7 @@ export interface AgentScenario {
   /** Agent steps before the run stops; defaults to {@link DEFAULT_MAX_STEPS}. */
   maxSteps?: number
   grade: (trace: Trace) => Verdict
+  diagnose?: (trace: Trace) => ScenarioDiagnostic
 }
 
 export const DEFAULT_MAX_STEPS = 10
@@ -168,4 +196,4 @@ export function endsWithChatQuestion(text: string): boolean {
 }
 
 /** Harness fidelity revision; historical recording bytes and verdicts remain unchanged. */
-export const HARNESS_REVISION = '2026-11-19-chat-sender-v4'
+export const HARNESS_REVISION = '2026-12-16-merged-main-v11'

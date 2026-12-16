@@ -307,7 +307,7 @@ test('quick tools enforce private resource ownership even from an authorized con
   for (const [name, args] of [
     ['read_thread', { agentId: other.agentId }],
     ['read_thread', { agentId: own.agentId, beforeId: hidden!.id }],
-    ['message_agent', { agentId: other.agentId, request: 'Must not send' }],
+    ['message_agent', { agentId: other.agentId, request: 'Must not send', sendAsUser: true }],
     ['read_task_update', { messageId: other.original.id }],
     ['mark_read', { messageId: other.original.id }],
     ['answer_question', { questionId: question!.id, answer: 'Must not approve' }],

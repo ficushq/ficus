@@ -19,6 +19,9 @@ export interface PromptVariant {
 }
 
 const RESTART_CONTEXT_PATH = 'packages/shared/src/restart-context.ts'
+export const ASSISTANT_TOOLS_PATH = 'apps/core/src/tools/assistant.ts'
+export const INBOX_MESSAGE_PATH = 'apps/core/src/entities/InboxMessage.ts'
+export const PR_DELIVERY_PATH = 'apps/cli/src/commands/pr-delivery.ts'
 
 /**
  * Production carriers a scenario reads per ref. They never fall back to the working tree: silently
@@ -27,6 +30,9 @@ const RESTART_CONTEXT_PATH = 'packages/shared/src/restart-context.ts'
 const REQUIRED_VARIANT_MODULES: Record<string, string> = {
   [RESTART_CONTEXT_PATH]: "restart scenarios require that ref's own carrier",
   [MESSAGE_CONTEXT_PATH]: "human chat scenarios require that ref's own chat renderer",
+  [ASSISTANT_TOOLS_PATH]: "saved Assistant scenarios require that ref's own in-process tools",
+  [INBOX_MESSAGE_PATH]: "Assistant task recipient scenarios require that ref's own inbox formatter",
+  [PR_DELIVERY_PATH]: "the blocked merge scenario requires that ref's own pure delivery policy",
 }
 
 /**
@@ -35,6 +41,8 @@ const REQUIRED_VARIANT_MODULES: Record<string, string> = {
  */
 const VARIANT_PATHS = [
   'config',
+  // The Assistant tool import graph embeds a package release from the ref's lockfile.
+  'bun.lock',
   'packages/shared/src/public-voice.ts',
   RESTART_CONTEXT_PATH,
   'apps/core/src',
@@ -50,7 +58,7 @@ const VARIANT_PATHS = [
   'packages/sandbox-server/src',
 ]
 /** Bump when VARIANT_PATHS changes so cached extractions are refreshed. */
-const EXTRACTION_VERSION = 6
+const EXTRACTION_VERSION = 7
 
 export function workingTreeVariant(): PromptVariant {
   return { label: 'working tree', root: MONOREPO_ROOT }
@@ -102,7 +110,7 @@ export function resolveVariant(spec: string): PromptVariant {
 /**
  * Imports a module by repository-relative path from the variant, or from the working tree when the
  * variant predates it (for example a ref from before the module was added). The restart carrier
- * and the chat renderer must exist in the variant (see REQUIRED_VARIANT_MODULES).
+ * and other production carriers must exist in the variant (see REQUIRED_VARIANT_MODULES).
  */
 export async function importFromVariant<T>(variant: PromptVariant, relativePath: string): Promise<T> {
   const own = join(variant.root, relativePath)

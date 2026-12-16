@@ -15,10 +15,23 @@ import { gitRefVariant, variantContext, workingTreeVariant, type PromptVariant }
 const SENDER_NOTE_COMMIT = '767d79ed1b3e7a00502ac7611d00bd97231168e5'
 const NOAH = { userId: '51846fad-3980-4ec3-943c-1ebe9c822b2e', name: 'noah' }
 const PRIYA = { userId: '7a9e3c21-5b4d-4f6e-8a1b-2c3d4e5f6a7b', name: 'priya' }
+const RILEY = { userId: '00000000-0000-4000-8000-000000000201', name: 'Riley' }
 const note = (sender: { userId: string; name: string }) => `\n\n[Sent by ${JSON.stringify(sender)} (server-stamped)]`
 
 /** Every human chat message in the scenarios, opening and history, with the sender the server stamps. */
 const CHATS: { scenario: string; where: 'history' | 'opening'; content: string; sender: typeof NOAH }[] = [
+  {
+    scenario: 'assistant-dictated-send',
+    where: 'opening',
+    content: 'Send Alex, the Build Lab manager, this message from me: “Is the build green?”',
+    sender: RILEY,
+  },
+  {
+    scenario: 'assistant-owned-inquiry',
+    where: 'opening',
+    content: 'Find out from Alex, the Build Lab manager, whether the build is green and tell me here.',
+    sender: RILEY,
+  },
   {
     scenario: 'offer-followup',
     where: 'history',
@@ -163,7 +176,8 @@ test('the working tree renders chats with the working renderer and leaves other 
   const chatScenarios = new Set(CHATS.map((chat) => chat.scenario))
   for (const scenario of SCENARIOS.filter((candidate) => !chatScenarios.has(candidate.name)))
     for (const message of scenario.messages)
-      if (typeof message === 'function') expect(scenario.name).toStartWith('restart-')
+      if (typeof message === 'function' && scenario.name !== 'assistant-inquiry-reply')
+        expect(scenario.name).toStartWith('restart-')
 })
 
 test('a ref without the chat renderer fails explicitly instead of borrowing the working one', async () => {

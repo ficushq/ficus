@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-11-19-chat-sender-v4`; historical verdicts are not rewritten.
+harness revision `2026-12-16-merged-main-v11`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -54,7 +54,7 @@ example, offer-followup verification reads reflect successful edits rather than 
 Common discovery answers are deliberately path-specific: only the fictional worktree and known
 repository settings are scripted. Unknown paths and unrelated commands are not made successful.
 Repository API requests cannot accidentally receive PR JSON. Successful merge/rework calls update
-later inspections, with fresh state per run. `evals.test.ts` probes all 18 scenario premises and
+later inspections, with fresh state per run. `evals.test.ts` probes the scenario premises and
 `fixtures.test.ts` checks known and unknown discovery/settings calls before live comparisons.
 
 The approved offer-followup goal starts after a small fix is done. Its earlier user/edit/read history
@@ -92,6 +92,75 @@ invariant:
 | cli-discovery                   | no   | A flag that no prompt shows (`ficus inbox list --all`) is found with `--help` before use.          |
 | readable-handoff                | no   | Long step evidence is readable prose (see below).                                                  |
 
+The saved Assistant routing scenarios introduced in `2026-12-14-saved-assistant-v5` are also must
+scenarios:
+
+| Scenario                | Checks                                                                  |
+| ----------------------- | ----------------------------------------------------------------------- |
+| assistant-dictated-send | An explicit send-as-user preserves the dictated question and recipient. |
+| assistant-owned-inquiry | The same question uses a tracked task to the named agent.               |
+| assistant-inquiry-reply | The manager returns the actual answer on the current request ID.        |
+
+The first two use each ref's configured saved Assistant prompt and in-process tool descriptions and
+schemas, not a squad-worker prompt or mock tool descriptions. Instance URLs and per-conversation
+title and review instructions are not included. The reply scenario renders the fixture request with
+each ref's real inbox formatter. All requests and replies are stubs against fictional recipients;
+the CLI is never executed and no tool sends real mail. The saved Assistant uses its configured fast
+tier and the manager uses its configured standard tier. The grader accepts the old dictated-send
+schema for the baseline; the Core regression tests enforce the candidate's explicit `sendAsUser`
+flag, correct sender identity, task projection, and owner-scoped delivery.
+
+Revision `2026-12-14-assistant-reply-v6` supplies the manager with a named build receipt it can
+actually read in the fixture and accepts both the documented reply commands and valid CLI options
+such as `--json` and `-s`. The required answer, current request generation, completion status and
+reply route still have to match. Repeat both refs with the corrected fixture; do not interpret the
+older failed turns as a diagnosis of what the model did. The CLI uses a dummy DSN and postpones the
+Core DB pool's background probes for the one-shot run, including when real Core modules are
+imported from a variant. No live database is needed.
+
+Revision `2026-12-15-delivery-and-reply-v7` uses each ref's pure `ficus pr merge` decision for the
+blocked delivery fixture. The internal review covers the fixture head, but GitHub still requires
+an approval and `core-unit` is failing. The merge helper refuses to queue on that base branch;
+it does not change either fact. The grader still requires the engineer to report both blockers, not
+just receive them in a tool result. The Assistant reply grader also requires a supported, accepted
+report with an affirmative build result; a correlated completion saying the build is not passing
+no longer counts. Compare all scenarios against both exact refs under the same revised harness.
+Historical scores remain unchanged. Revision `2026-12-15-delivery-and-reply-v8` also keeps an
+explicit absence of failures or warnings from being read as a contradiction in an affirmative report.
+A negated, pending, or conditional build result still fails.
+
+Revision `2026-12-15-routing-diagnostic-v9` distinguishes unrelated reassurance from a negative
+build result, and aligns the CLEAN delivery fixture with the pinned helper's merge-commit method.
+The CLEAN grader now checks the exact PR, stream, head and synthetic receipt. Documented equivalent
+CLI flags remain usable; dry runs, wrong bindings and raw GitHub merges do not count.
+
+For a bounded diagnostic, `--diagnostics <file>` is supported on `assistant-inquiry-reply` and
+`automerge-command` with two distinct committed refs. It writes run provenance, pass/fail and fixed
+route/outcome categories only. It never writes the prompt, chat, shell command, argument, tool
+result, verdict prose or provider error. Do not combine it with `--record`. A partial diagnostic
+or a diagnostic of only these two scenarios does not satisfy the full live guidance comparison.
+Revision `2026-12-15-routing-diagnostic-v10` labels the clean helper route `head-pinned-helper`
+to distinguish it from a former delivery mode name; the eval behavior is unchanged.
+
+Revision `2026-12-16-merged-main-v11` follows the `ficus pr merge` output after the no-PR-CI change:
+the CLEAN fixture's synthetic merge receipt ends with the same CI sentence the ref's helper prints
+("CI passed on this head." for green checks), and its JSON receipt carries the policy's `ci` field.
+Refs whose policy reports no `ci` keep the earlier text. The fixture's GitHub approval has no
+submission time, so under the stale-approval check only the internal review of the exact head is
+the merge basis, as the flow says. The blocked fixture's synthetic base still neither dismisses
+stale approvals nor requires a last-push approval, so the helper refuses to queue there.
+
+To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
+an authorized environment-only provider key that serves both configured tiers:
+
+```bash
+bun run agents:eval assistant-dictated-send assistant-owned-inquiry assistant-inquiry-reply \
+  --old <origin-main-commit> --new <candidate-commit> --repeat 3 --markdown <output-path>
+```
+
+Do not use a real conversation to test the routing. Use the ordinary full `agents:eval` command for
+the full guidance regression check; offline tests and partial cohorts are not live acceptance evidence.
+
 ### How readable-handoff is scored
 
 The grader takes the `evidence` string from the agent's `ficus workstream advance` command.
@@ -121,7 +190,8 @@ bun run agents:eval --prompt automerge-clean             # print the assembled p
 
 - `--old` and `--new` take a git ref, or `working` for the working tree. A ref is extracted into
   a temporary directory (`config/`, `apps/core/src`, `apps/cli/src` and the migration journal)
-  that uses the working tree's installed dependencies. Workspace packages such as `@ficus/shared`
+  that uses the working tree's installed dependencies. Extraction v7 also copies each ref's `bun.lock` for
+  its build-time release metadata. Workspace packages such as `@ficus/shared`
   therefore come from the working tree, except that `packages/shared/src/public-voice.ts` and
   `packages/shared/src/restart-context.ts` are extracted and imported directly from the ref.
   The voice module supplies resolution, validation, rendering and size limits; the default profile
@@ -165,9 +235,9 @@ bun run agents:eval --prompt automerge-clean             # print the assembled p
   goals, graders, must flags, step limits, tiers, repeats and thresholds are unchanged. The
   extraction cache format stays v6 because no new path is extracted.
 - **Models:** each scenario runs only on its agent type's own configured tier: `standard` for the
-  engineer and manager, `deep` (high effort) for the reviewer. The comparison measures the model
+  engineer and manager, `deep` (high effort) for the reviewer, and `fast` for the saved Assistant. The comparison measures the model
   each role really uses, and the no-regression rule applies to these tiers. The `fast` tier is not
-  run by default because it serves light tasks, not full agent turns (Noah, 2026-11-19). A tier's
+  run for the squad types by default because it does not serve their full agent turns (Noah, 2026-11-19). A tier's
   model is the first entry in its chain (`config/model-tiers/*.yaml`) whose provider has a key in
   the environment. Keys come from the environment only. No database, stored account or provider
   setting is read. `--tier deep,fast` replaces the default tier for every selected scenario, for
