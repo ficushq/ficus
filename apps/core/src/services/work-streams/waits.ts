@@ -17,6 +17,7 @@ import {
   workflowGateApprover,
 } from '@ficus/shared'
 import { db } from '../../db'
+import { eventEmitter } from '../../lib/infra/event-emitter'
 import { workStreams, workStreamWaits, workStreamFlowRuns, recoveryEpisodes } from '../../db/schema'
 import { loadReadyDependencyIds, pendingReadyDependencyIds, unlockReadyEdge } from './dependency-edges'
 
@@ -79,6 +80,11 @@ export interface OpenWaitInput {
    */
   completesOnApproval?: boolean
   openedAt?: Date
+  /**
+   * Runtime only, never an API field: a held stream recovery that no current flow attempt owns
+   * is exposed as a whole-stream wait so its authorized decider can see and settle it.
+   */
+  unboundRecoveryHold?: true
 }
 
 /**
@@ -132,25 +138,23 @@ export async function openWait(
       throw new Error('Structured input cannot replace a workflow or non-manual wait')
     if (request.kind === 'continue') {
       const [record] = await dbx.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, request.recoveryId))
+      // An unbound hold has no attempt to scope to and may hold a late fact before its cycle exhausted.
+      const unbound = input.unboundRecoveryHold === true && input.createdBy === 'system' && input.scope === 'stream'
       if (
         !record ||
         record.workStreamId !== input.workStreamId ||
-        record.flowAttemptId !== flowAttemptId ||
+        (!unbound && record.flowAttemptId !== flowAttemptId) ||
         record.agentId !== input.createdByAgentId ||
         record.version !== request.expectedRecoveryVersion ||
-        (record.state.cycleFailures !== RECOVERY_ATTEMPT_BUDGET &&
+        (!unbound &&
+          record.state.cycleFailures !== RECOVERY_ATTEMPT_BUDGET &&
           !(record.state.requestValidation === true && record.state.cycleFailures > 0)) ||
         !['waiting-manager', 'waiting-owner', 'stopped'].includes(record.state.state)
       ) {
         throw new Error('Recovery must be held and belong to this exact wait scope')
       }
-      const { recoverySummary } = await import('../recovery/policy')
-      structured = {
-        request,
-        summary: recoverySummary(record.state),
-        version: record.version,
-        ...(record.state.state === 'stopped' ? { stopped: true } : {}),
-      }
+      const { recoveryWaitSnapshot } = await import('../recovery/store')
+      structured = recoveryWaitSnapshot(record, { unbound })
       actor = record.state.ownerEscalated ? 'human' : 'manager'
     } else {
       if (input.createdByAgentId) {
@@ -252,7 +256,17 @@ export async function closeOpenWaits(
         updatedAt: new Date(),
       })
       .where(inArray(recoveryEpisodes.id, recoveryIds))
+  announceWaitsClosed(closed.map((wait) => wait.id))
   return closed
+}
+
+/**
+ * Tell listeners these waits closed: resolved waits are handled Action Center items, so phones drop
+ * their pushes (services/push/dismiss.ts). Every code path that sets closed_at on a human-facing wait
+ * calls this; inside a transaction is fine, because the listener confirms the close committed.
+ */
+export function announceWaitsClosed(waitIds: string[]): void {
+  if (waitIds.length) eventEmitter.emit('workStream.waitsClosed', { waitIds })
 }
 
 /** Open waits for one stream, newest first. */

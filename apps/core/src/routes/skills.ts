@@ -1,3 +1,5 @@
+import { InvalidJsonBodyError, parseJsonObjectBody } from '../middleware/json-body-errors'
+import { parseTemplateFields } from '../lib/validation/template-fields'
 import { publicErrorMessage } from '../db/errors'
 import { Hono } from 'hono'
 import { eq } from 'drizzle-orm'
@@ -20,10 +22,11 @@ function slugify(value: string): string {
   return slug
 }
 
-function validateBody(body: any, id: string) {
+function validateBody(body: Record<string, unknown>, id: unknown) {
   assertConfigId(id, 'skill id')
   assertNonEmptyString(body.name, 'name')
   assertNonEmptyString(body.content, 'content')
+  if (body.description != null && typeof body.description !== 'string') throw new InvalidJsonBodyError()
   return {
     id,
     name: body.name.trim(),
@@ -46,7 +49,7 @@ skillsRoutes.get('/:id', requirePermission('skills:read'), async (c) => {
 
 skillsRoutes.post('/', requirePermission('skills:write'), async (c) => {
   try {
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     const input = validateBody(body, body.id)
     if (await Skill.find(input.id)) return c.json({ error: `Skill "${input.id}" already exists` }, 409)
     await Skill.upsert(input)
@@ -58,14 +61,15 @@ skillsRoutes.post('/', requirePermission('skills:write'), async (c) => {
 
 skillsRoutes.post('/import', requirePermission('skills:write'), async (c) => {
   try {
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     assertNonEmptyString(body.content, 'content')
     const heading = body.content
       .split(/\r?\n/)
       .find((line: string) => line.startsWith('# '))
       ?.replace(/^#\s+/, '')
       .trim()
-    const id = body.id ? body.id : slugify(heading || 'imported-skill')
+    const id = body.id || slugify(heading || 'imported-skill')
+    assertConfigId(id, 'skill id')
     const parsed = parseSkillMarkdown(body.content, id, validateSkillSupportFiles(body.supportFiles))
     if (await Skill.find(parsed.id)) return c.json({ error: `Skill "${parsed.id}" already exists` }, 409)
     await Skill.upsert(parsed)
@@ -79,7 +83,7 @@ skillsRoutes.put('/:id', requirePermission('skills:write'), async (c) => {
   try {
     const id = c.req.param('id')
     if (!(await Skill.find(id))) return c.json({ error: 'Skill not found' }, 404)
-    const input = validateBody(await c.req.json(), id)
+    const input = validateBody(await parseJsonObjectBody(c), id)
     await Skill.upsert(input)
     await skillSync.recomputeFieldOverrides(id)
     Skill.invalidateCache()
@@ -117,8 +121,8 @@ skillsRoutes.post('/:id/revert-to-template', requirePermission('skills:write'), 
 })
 skillsRoutes.post('/:id/revert-template-fields', requirePermission('skills:write'), async (c) => {
   try {
-    const body = await c.req.json()
-    await skillSync.revertTemplateFields(c.req.param('id'), body.fields ?? [])
+    const fields = await parseTemplateFields(c)
+    await skillSync.revertTemplateFields(c.req.param('id'), fields)
     Skill.invalidateCache()
     return c.json({ ok: true })
   } catch (e: any) {
@@ -144,7 +148,7 @@ skillsRoutes.put('/:id/support-file', requirePermission('skills:write'), async (
     const id = c.req.param('id')
     const skill = await Skill.find(id)
     if (!skill) return c.json({ error: 'Skill not found' }, 404)
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     assertNonEmptyString(body.path, 'path')
     assertNonEmptyString(body.content, 'content')
     const supportFiles = validateSkillSupportFiles({ ...skill.supportFiles, [body.path]: body.content })
@@ -168,7 +172,7 @@ skillsRoutes.delete('/:id/support-file', requirePermission('skills:write'), asyn
     const id = c.req.param('id')
     const skill = await Skill.find(id)
     if (!skill) return c.json({ error: 'Skill not found' }, 404)
-    const body = await c.req.json()
+    const body = await parseJsonObjectBody(c)
     assertNonEmptyString(body.path, 'path')
     const supportFiles = validateSkillSupportFiles(skill.supportFiles)
     delete supportFiles[body.path]

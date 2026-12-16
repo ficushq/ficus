@@ -1,3 +1,4 @@
+import { ownedLocalDeploymentSessionName } from './local-deployment-process-supervisor'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { eq, like } from 'drizzle-orm'
 import net from 'node:net'
@@ -190,7 +191,12 @@ describe('local deployment health poller', () => {
   it('automatically recovers after box loss and reconnect without an operator restart', async () => {
     const squad = await createTestSquad('reconnect')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'session', restartCount: 53 })
+    await updateLocalDeploymentRecord(deployment.id, {
+      status: 'running',
+      processId: 'session',
+      managedRunId: crypto.randomUUID(),
+      restartCount: 53,
+    })
     let boxAvailable = false
     let sessionAlive = false
     let starts = 0
@@ -244,7 +250,11 @@ describe('local deployment health poller', () => {
   it('never restarts an app whose tmux server is unreachable, and resumes once it answers', async () => {
     const squad = await createTestSquad('tmux-unreachable')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'bun run dev' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      status: 'running',
+      processId: 'session',
+      managedRunId: crypto.randomUUID(),
+    })
     let tmuxReachable = false
     let starts = 0
     let stops = 0
@@ -291,7 +301,11 @@ describe('local deployment health poller', () => {
   it('recovers a lost app listener despite an accepting forward without an operator restart', async () => {
     const squad = await createTestSquad('lost-listener')
     const deployment = await createLocalDeployment(squad, { name: 'web', port: 5173, command: 'fixture web app' })
-    await updateLocalDeploymentRecord(deployment.id, { status: 'running', processId: 'fixture-session' })
+    await updateLocalDeploymentRecord(deployment.id, {
+      status: 'running',
+      processId: 'fixture-session',
+      managedRunId: crypto.randomUUID(),
+    })
     const sockets = new Set<net.Socket>()
     const forward = net.createServer((socket) => {
       sockets.add(socket)
@@ -360,7 +374,11 @@ describe('local deployment health poller', () => {
     const squad = await createTestSquad('stalled-observation-and-ensure')
     const first = await createLocalDeployment(squad, { name: 'first', port: 5173, command: 'fixture' })
     const second = await createLocalDeployment(squad, { name: 'second', port: 5174, mode: 'attached' })
-    await updateLocalDeploymentRecord(first.id, { status: 'running', processId: 'fixture-session' })
+    await updateLocalDeploymentRecord(first.id, {
+      status: 'running',
+      processId: 'fixture-session',
+      managedRunId: crypto.randomUUID(),
+    })
     await updateLocalDeploymentRecord(second.id, { status: 'running' })
     const sessionEntered = Promise.withResolvers<void>()
     const ensureEntered = Promise.withResolvers<void>()
@@ -456,7 +474,10 @@ describe('local deployment health poller', () => {
         hasSession: async (_id, processId) => sessions.has(processId),
         startManagedLocalDeployment: async (args) => {
           starts.push(args.localDeploymentId)
-          const processId = `tau-local-deployment-${args.localDeploymentId.slice(0, 8)}`
+          const processId = ownedLocalDeploymentSessionName({
+            localDeploymentId: args.localDeploymentId,
+            runId: args.runId!,
+          })
           sessions.add(processId)
           return { processId }
         },

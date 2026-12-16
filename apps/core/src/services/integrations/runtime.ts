@@ -107,6 +107,7 @@ import { EventPollingRunner } from './event-polling-runner'
 import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
+import { notifyPendingPrChecksChanged } from './github/pr-checks-store'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './github/database-watch-source'
 import { expandGitHubRepositories } from './github/repository-enumeration-runtime'
 import { extractGitHubDispatchFact, validateGitHubDispatchFact } from './github/dispatch-facts'
@@ -518,7 +519,10 @@ const observedPollingSquads = new WeakMap<object, string[]>()
 export const integrationEventPollingRuntime = new EventPollingRunner({
   listWatches: () => githubPrWatchPolicy.listWatches(),
   cursorStore: new DbEventPollingCursorStore(),
-  onCursorSaved: notifyDeliverySnapshotChanged,
+  onCursorSaved: async (watch, previous, next) => {
+    notifyPendingPrChecksChanged(watch, previous, next)
+    await notifyDeliverySnapshotChanged(watch, previous, next)
+  },
   dispatchStore: new DbEventPollingDispatchStore(),
   resolveCapability: (watch) =>
     integrationRegistry.capability(watch.providerKey, watch.connection.adapterVersion, 'event_polling'),

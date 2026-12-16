@@ -136,6 +136,9 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
   // in the payload scopes delivery through the normal squad ACL.
   if (event === 'workStreamArrivals.changed') return { topic: 'workStreamArrivals' }
 
+  // Only scoped work-list readers need this invalidation; there is no lifecycle change.
+  if (event === 'workStream.pendingCiChanged') return { topic: 'workStreamPendingCi' }
+
   // --- Work Stream events ---
   if (event === 'workStream.deleted') {
     // Include squadId for squad-scoped subscriptions
@@ -236,7 +239,8 @@ function resolve(entry: EventEntry): ResolvedRoute | null {
     event === 'sandbox.provision-transition' ||
     event === 'integration.projection-invalidated' ||
     event === 'publicVoices.changed' ||
-    event === 'liveActivity.interestChanged'
+    event === 'liveActivity.interestChanged' ||
+    event === 'workStream.waitsClosed'
   )
     return null
 

@@ -13,6 +13,7 @@ import {
   buildLiveActivityPayload,
   getApnsConfig,
   isApnsConfigured,
+  sendApnsDismiss,
   sendApnsLiveActivity,
   sendApnsNotification,
 } from './apns'
@@ -511,6 +512,48 @@ describe('APNs', () => {
         })
         expect(JSON.parse(calls[0].body)).toEqual({
           aps: { alert: { title: 'T', body: 'B' }, sound: 'default' },
+        })
+      } finally {
+        restore()
+      }
+    })
+  })
+
+  describe('dismiss pushes', () => {
+    it('sends a silent background push carrying the keys and this server origin', async () => {
+      installApnsEnv('production')
+      const { calls, restore } = mockApnsHttp2(() => ({ status: 200 }))
+      try {
+        const keys = ['inbox:one', 'ws:two']
+        const result = await sendApnsDismiss('devicetoken', keys, 'sandbox', 'https://ficus.example.com')
+        expect(result).toEqual({ ok: true, status: 200 })
+        expect(calls[0].authority).toBe('https://api.sandbox.push.apple.com')
+        expect(calls[0].headers).toMatchObject({
+          'apns-topic': 'sh.ficus.mobile',
+          'apns-push-type': 'background',
+          'apns-priority': '5',
+        })
+        expect(calls[0].headers['apns-collapse-id']).toBeUndefined()
+        expect(JSON.parse(calls[0].body)).toEqual({
+          aps: { 'content-available': 1 },
+          type: 'dismiss',
+          keys,
+          origin: 'https://ficus.example.com',
+        })
+      } finally {
+        restore()
+      }
+    })
+
+    it('omits the origin when the server has none configured', async () => {
+      installApnsEnv('production')
+      const { calls, restore } = mockApnsHttp2(() => ({ status: 200 }))
+      try {
+        await sendApnsDismiss('devicetoken', ['inbox:one'])
+        expect(JSON.parse(calls[0].body)).toEqual({
+          aps: { 'content-available': 1 },
+          type: 'dismiss',
+          keys: ['inbox:one'],
         })
       } finally {
         restore()

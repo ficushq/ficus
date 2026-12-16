@@ -228,15 +228,134 @@ as it was: the limits loaded by the last successful provision still apply. The
 same timeout on a calm host, and any reload that fails rather than times out,
 remain terminal containment failures.
 
+## One PID1 reload per provision and per removal
+
+`systemctl daemon-reload` re-reads every unit on the host, and while PID1
+reloads, logind cannot start a session scope, so every new SSH login on the
+host waits for it. On the host of the December 15, 2026 incident one reload
+took 8 to 10 seconds with about 2,900 loaded units. A system-mode provision
+used to trigger four (an explicit reload for the limits, another for the
+units, and the implicit ones inside `systemctl disable` and `reenable`), and
+Core's post-provision `systemctl enable --now` added a fifth. A burst of new
+boxes queued 52 reloads in 10 minutes, and provisioning steps missed the 30
+second SSH limit.
+
+Now `box-provision.sh` writes every system unit file first (limits, port
+guard, host floors, the box's units and their enablement links, removed boxes'
+leftovers), and reloads PID1 once (`reload_system_manager`). The enablement
+links of system units are written client-side by `system_links`, which runs
+`systemctl --root=/ <verb> --no-reload`: with `--root`, systemctl edits the
+links on disk itself and sends PID1 no D-Bus request at all, where a plain
+call, even with `--no-reload`, is a request PID1 answers only after any reload
+in progress. A user-mode box reloads PID1 once for its root-owned limits
+(`install_slice_limits`), before linger can start its manager, and its own
+manager once for its units. Removal deletes everything first and reloads PID1
+once at the end. For a system-mode box, Core enables the socket only when
+`systemctl is-enabled` says it is not (a parked box), so a fresh provision adds
+no reload there; a user-mode box keeps one `enable --now`, which reloads only
+its own manager.
+
+Parking makes no reload at all. Core's `stopBox` runs `disable --no-reload` on
+the box's socket, stops the socket, proxy and server, and checks the result
+with `systemctl is-enabled`, which reads the links on disk. `show -p
+UnitFileState` would still report the manager's cached `enabled` until some
+later reload.
+
+Concurrent provisions coalesce. Each run takes a ticket in
+`/run/ficus-box-reload` once its writes are on disk; a reload that started
+after a ticket was taken covers it, and a run whose ticket is covered skips
+its own reload. Reloads are serialized under a host-wide lock held for at most
+one bounded reload (20 seconds plus `timeout`'s grace); a run that cannot get
+it within 25 seconds reloads without coalescing rather than wait longer.
+
+The rule that makes this work: **a provision asks PID1 nothing before its
+reload ticket.** PID1 answers no D-Bus call while it reloads, so a run that
+asked it anything first (even `disable --no-reload`, `list-units` or
+`reset-failed`) took its ticket only after the reload in progress had started
+and could no longer cover it. That is why enablement links go through
+`system_links`, and why the PID1 housekeeping (`reset_failed_user_managers`,
+`reset_removed_box_units`) runs after the reload in `provision_box`. The one
+exception is the rare conversion of a box from one unit mode to the other
+(`reconcile_unit_mode`), which stops the outgoing units through PID1 first.
+Measured on a real systemd 255 host on December 15, 2026, six concurrent
+provisions made six reloads before this rule and two with it: provisions that
+arrive during one reload now all ticket during it, so they cost one more
+reload, not one each.
+
+Two more concurrency failures surfaced in the same test. `useradd` and
+`usermod` fail at once when another account change holds the host account
+files (`cannot lock /etc/passwd`). `account_tool` now retries that error after
+0.5, 1, 2 and 4 seconds, then fails with `FICUS_ACCOUNT_FILES_LOCKED`.
+Concurrent writers of a drop-in every box shares, such as the host memory
+floors, failed with "File exists" from `install`. `install_shared_root_file`
+now writes each to a temporary file and renames it into place, so the rename
+is atomic and the last writer wins.
+
+## Reaching a box user's manager without a session
+
+Host scripts and Core never open a logind session for a box user. The
+`systemctl --machine=<user>@.host --user` form is not used: systemd runs it
+through `systemd-run -pPAMName=login`, so every call opened a login-class
+session, and sessions still closing when an account was deleted wedged logind
+on 2026-12-15. Instead every call into a box user's manager first runs
+`systemctl start user@<uid>.service` through PID1 (a no-op while the manager
+runs, a wait while it starts), then `runuser -u <user> -- env
+XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user …`, which talks to the
+manager's own `systemd/private` socket. Neither the `runuser` nor the `sudo`
+PAM stack loads `pam_systemd` on Ubuntu 24.04. The calls are `sysu` in
+`box-provision.sh`, `boxUserSystemctl` (the user-mode `boxUnitControl`
+prefix) in Core, and `userctl` in the reprovision runtime. In a user-mode
+provision every such call comes after the PID1 reload ticket, so the start of
+the manager does not break coalescing. Removal never calls into the user
+manager: stopping `user@<uid>.service` stops every unit in it. See
+[runtime-provisioning](runtime-provisioning.md) for the PAM details.
+
+## Leftovers of removed boxes
+
+Removal deletes the box's lock file, unit files, every enablement link to
+them, its slice drop-ins, and resets its failed units so PID1 can unload them.
+Older removals left the lock file and the failed units behind, and a box user
+deleted any other way left everything. Every provision clears up to 200 removed
+boxes' leftovers, for at most 15 seconds, (lock files, system units and links, `ficus-box-<user>.slice.d`,
+`user-<uid>.slice.d` box drop-ins of deleted uids not rewritten in 10 minutes,
+and not-found `ficus-box-box_*` units). It takes each removed box's own lock
+without waiting, so a box that is being created or removed right now keeps
+everything, and it does nothing when the account list cannot be read. The
+deletions ride the provision's single reload. The `reset-failed` of removed
+boxes' not-found units (`reset_removed_box_units`) asks PID1, so it runs after
+that reload, as does the `reset-failed` at the end of a removal.
+
+A system-mode box's units run in `ficus-box-<user>.slice`, which systemd
+creates from their `Slice=` and keeps active after the last of them stops. An
+active unit is never garbage-collected and `reset-failed` does not touch it,
+so until December 16, 2026 every system-mode removal left its slice loaded
+and active, with no unit file and an empty cgroup, until the next reboot
+(2,201 on one host). User-mode boxes have no such slice. Removal now stops the
+slice after the session drain, before `userdel` and its reload; a retried
+removal of an already-deleted account stops it only while its cgroup is
+unpopulated. After the reload, every provision also stops up to 100
+(`FICUS_BOX_LEFTOVER_SLICE_LIMIT`) active `ficus-box-box_*.slice` units of
+removed boxes in one `systemctl stop`, each only while that box's lock is free,
+its account is absent and its cgroup's `cgroup.events` reports `populated 0`.
+Stopping a slice needs no reload: the stopped slice is unloaded once nothing
+references it.
+
+What a provision cleared is reported as one line, on stderr (which Core's
+worker logs) and in the host journal under the `ficus-box-provision` tag:
+`FICUS_BOX_LEFTOVER_CLEANUP box=<user> removed_boxes=N slices_stopped=N
+units_reset=N unit_files_removed=N dropins_removed=N locks_removed=N`.
+
 ## Failed-unit hygiene
 
 A per-user manager that is SIGKILLed stays loaded as a failed
 `user@<uid>.service` until reset, and every loaded unit slows `daemon-reload`
 (one host carried 1,107). Box removal now stops the box's manager through
 systemd before killing what is left, and resets its `user@<uid>.service` and
-`user-runtime-dir@<uid>.service`. Every provision and every bootstrap also runs
-`systemctl reset-failed 'user@*.service' 'user-runtime-dir@*.service'`, which
-clears a failed state and never stops anything.
+`user-runtime-dir@<uid>.service` after the removal's reload. Every provision
+and every bootstrap also runs
+`systemctl reset-failed 'user@*.service' 'user-runtime-dir@*.service'`
+(`reset_failed_user_managers`), which clears a failed state and never stops
+anything. In a provision it runs after the reload, because it asks PID1.
 
 ## Rollout: how existing hosts converge
 

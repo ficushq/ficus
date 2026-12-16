@@ -136,7 +136,67 @@ it('serializes standalone runtime capture and restore with the provision inode i
   for (const command of [captureRuntimeCommand(box), restoreRuntimeCommand(box, runtime)]) {
     expect(command).toContain('ficus-box-locks')
     expect(command).toContain(`ficus-box-${box.unixUser}.lock`)
-    expect(command).toContain('flock -x -w 30 200')
+    expect(command).toContain('box_lock_wait=30\n')
     expect(command.indexOf('flock -x')).toBeLessThan(command.indexOf('userctl()'))
+  }
+})
+
+it('reaches the box user manager without opening a logind session', async () => {
+  const squad = { sandboxId: 'squad_fixture', unixUser: boxUnixUser('squad_fixture'), port: 50112 } as MachineBox
+  const runtime = {
+    server: true,
+    socket: true,
+    proxy: false,
+    docker: true,
+    manager: true,
+    linger: true,
+    serverEnabled: false,
+    socketEnabled: true,
+    dockerEnabled: true,
+  }
+  for (const command of [captureRuntimeCommand(squad), restoreRuntimeCommand(squad, runtime)]) {
+    expect(command).not.toMatch(/--machine|@\.host|machinectl|systemd-run|\bsu\b|runuser -l|--login/)
+  }
+  // Run the generated userctl against stubs: PID1 starts (or waits for) the
+  // manager first, then systemctl --user runs as the box user against its
+  // runtime directory, without the caller's session bus.
+  const userctl = captureRuntimeCommand(squad)
+    .split('\n')
+    .find((line) => line.startsWith('userctl() {'))
+  expect(userctl).toBeDefined()
+  const dir = await mkdtemp(join(tmpdir(), 'reprovision-userctl-'))
+  try {
+    const stub = async (name: string, body: string) => {
+      await Bun.write(join(dir, name), `#!/bin/sh\n${body}\n`)
+      await Bun.spawn(['chmod', '755', join(dir, name)]).exited
+    }
+    await stub(
+      'runuser',
+      '[ "$1" = -u ] && [ "$3" = -- ] || exit 97\nSTUB_AS_USER=$2; export STUB_AS_USER; shift 3\nexec "$@"'
+    )
+    await stub(
+      'systemctl',
+      'printf "%s|%s|%s|%s\\n" "${STUB_AS_USER:-root}" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" "$*" >>"$CALLS"'
+    )
+    const calls = join(dir, 'calls')
+    const child = Bun.spawn(
+      [
+        'bash',
+        '-c',
+        `set -eu\nu=${squad.unixUser}\nuid=1001\n${userctl}\nuserctl show -p ActiveState --value docker.service`,
+      ],
+      {
+        env: { PATH: `${dir}:/usr/bin:/bin`, CALLS: calls, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/0/bus' },
+        stdout: 'pipe',
+        stderr: 'pipe',
+      }
+    )
+    expect(await child.exited).toBe(0)
+    expect((await readFile(calls, 'utf8')).trim().split('\n')).toEqual([
+      'root||unix:path=/run/user/0/bus|start user@1001.service',
+      `${squad.unixUser}|/run/user/1001||--user show -p ActiveState --value docker.service`,
+    ])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

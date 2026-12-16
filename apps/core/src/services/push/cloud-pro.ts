@@ -3,8 +3,9 @@ import { relayRoutingSchema, pushAlertText, type RelayRouting } from '@ficus/sha
 import { sanitizeRelayRouting, type RelayReceiver } from './routing'
 import { platformRequest } from '../platform/instance-client'
 import { isPlatformManaged } from '../secrets/managed'
-import { sendApnsNotification, type ApnsEnvironment } from './apns'
+import { sendApnsDismiss, sendApnsNotification, type ApnsEnvironment } from './apns'
 import { randomUUID } from 'node:crypto'
+import { relayDismissSendSchema } from '@ficus/shared/push-dismiss'
 
 const activationChallengeSchema = z.object({
   operationDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -55,6 +56,54 @@ const admissionSchema = z.object({
   reason: z.string().optional(),
   notification: notificationSchema.optional(),
 })
+const dismissAdmissionSchema = z.object({ accepted: z.boolean(), reason: z.string().optional() })
+
+/**
+ * Silent dismiss through managed Cloud, on the same endpoints as an alert with the dismiss kind.
+ * Android: Cloud sends it over FCM. iOS: Cloud admits it and this server sends the background push
+ * itself, as it does for alerts. A Cloud that predates the dismiss kind rejects the request; any
+ * failure resolves to `{ ok: false }` and never throws, retries or prunes the device.
+ *
+ * `origin` (this server's web origin) goes only into the iOS push this server sends: Cloud's
+ * request schema takes no caller-chosen origin, and on Android Cloud adds the origin it stored.
+ */
+export async function sendManagedCloudDismiss(
+  input: {
+    bindingToken: string
+    deviceToken: string
+    environment: ApnsEnvironment
+    platform?: 'ios' | 'android'
+    keys: string[]
+    origin?: string
+  },
+  deps = { request: platformRequest, send: sendApnsDismiss }
+): Promise<{ ok: boolean; reason?: string }> {
+  const body = relayDismissSendSchema.safeParse({
+    version: 1,
+    kind: 'dismiss',
+    bindingToken: input.bindingToken,
+    eventId: randomUUID(),
+    keys: input.keys,
+  })
+  if (!body.success) return { ok: false, reason: 'invalid_request' }
+  try {
+    const admitted = await deps.request({
+      path:
+        input.platform === 'android'
+          ? '/api/cloud-mobile-pro/notifications/send'
+          : '/api/cloud-mobile-pro/notifications/admit',
+      body: body.data,
+      schema: dismissAdmissionSchema,
+    })
+    if (!admitted.accepted) return { ok: false, reason: admitted.reason ?? 'unsupported' }
+    if (input.platform === 'android') return { ok: true }
+    const sent = await deps.send(input.deviceToken, body.data.keys, input.environment, input.origin)
+    return sent.ok ? { ok: true } : { ok: false, reason: sent.reason }
+  } catch {
+    return { ok: false, reason: 'unsupported' }
+  }
+}
+
 /** New policy-bound Cloud devices keep direct APNs transport. Denial never falls back to an unfiltered send. */
 export async function sendManagedCloudAlert(
   input: {

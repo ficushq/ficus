@@ -43,7 +43,9 @@ test('failed runtime acceptance captures bounded exact-account diagnostics befor
   expect(fixture).toContain('timeout --kill-after=2s 5s journalctl')
   expect(fixture).toContain('"_UID=$uid" _SYSTEMD_USER_UNIT=docker.service')
   expect(fixture).toContain('show docker.service -p ActiveState -p SubState -p Result -p ExecMainStatus')
-  expect(fixture.indexOf('diagnose_runtime_failure "$uid"')).toBeLessThan(fixture.indexOf('--user stop'))
+  expect(fixture.indexOf('diagnose_runtime_failure "$uid"')).toBeLessThan(
+    fixture.indexOf('manager_ctl 10s "$uid" stop')
+  )
   expect(fixture).not.toContain('-p Environment')
 })
 

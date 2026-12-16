@@ -170,6 +170,24 @@ export function lastStopFromRecord(
 }
 
 /** A stop Ficus requested, before (or without) the launcher's own record. */
+export class LocalDeploymentCleanupUnverifiedError extends Error {
+  constructor() {
+    super(
+      "Managed app cleanup unverified: Ficus could not confirm that the app's process exited. Retry once its box is reachable. If you have confirmed the process is gone, release the app with force (ficus deploy local stop or archive --force)."
+    )
+  }
+}
+
+export function cleanupUnverifiedStop(): LocalDeploymentLastStop {
+  return {
+    reason: 'cleanup_unverified',
+    detail:
+      'Ficus recorded the stop request but could not verify that the owned app exited. Retry cleanup before archiving or restarting.',
+    exitCode: null,
+    at: new Date().toISOString(),
+  }
+}
+
 export function requestedStop(request: LocalDeploymentStopRequest, at: Date = new Date()): LocalDeploymentLastStop {
   return {
     reason: stopReasonForRequest(request),
@@ -180,6 +198,30 @@ export function requestedStop(request: LocalDeploymentStopRequest, at: Date = ne
 }
 
 /** A session found gone with no record from its launcher. */
+/** A run whose runtime was rebooted, recreated or replaced since it was dispatched. */
+export function runtimeReplacedStop(at: Date = new Date()): LocalDeploymentLastStop {
+  return {
+    reason: 'session_lost',
+    detail:
+      "The app's box was restarted or replaced after the app was launched, so the app ended with it; nothing recorded how.",
+    exitCode: null,
+    at: at.toISOString(),
+  }
+}
+
+/** An operator released a run whose exit Ficus could not verify. */
+export function cleanupReleasedStop(
+  request: 'manual-stop' | 'archive',
+  at: Date = new Date()
+): LocalDeploymentLastStop {
+  return {
+    reason: 'cleanup_released',
+    detail: `An operator released this app (${request === 'archive' ? 'archive' : 'stop'} with force) without proof that its process exited. Ficus no longer tracks that process.`,
+    exitCode: null,
+    at: at.toISOString(),
+  }
+}
+
 export function lostSessionStop(at: Date = new Date()): LocalDeploymentLastStop {
   return {
     reason: 'session_lost',

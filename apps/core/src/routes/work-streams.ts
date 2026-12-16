@@ -1,3 +1,5 @@
+import { pushDismissals } from '../services/push/dismiss'
+import { workStreamPushKey } from '@ficus/shared/push-dismiss'
 import { isBoundWorkStreamWorker } from '../services/work-streams/worker-authority'
 import { loadWorkStreamWireActors } from '../services/workflows/current-routing-store'
 import {
@@ -131,6 +133,7 @@ import { computePriorityAnnotations } from '../services/work-streams/priority-an
 import { computeAutomatedReviewGates } from '../services/work-streams/automated-review-gate'
 import { WorkStreamBusyError, WorkStreamNotParkableError, parkWorkStream } from '../services/work-streams/admission'
 import { computeDerivedStates } from '../services/work-streams/derived-state'
+import { loadPendingPrChecks } from '../services/integrations/github/pr-checks-store'
 import { listWaitHistory, toWaitJson } from '../services/work-streams/waits'
 import { db, workStreamFlowRuns } from '../db'
 import { inArray, sql } from 'drizzle-orm'
@@ -192,7 +195,7 @@ function inactiveReviewerField(inactive: Map<string, string[]>, streamId: string
 
 /** `identity` is the viewer: some annotations (the stream summary) depend on what it may read. */
 async function annotateWorkStreams(streams: WorkStream[], identity: Identity | undefined) {
-  const [runtimes, priorityAnnotations, derived, steps, inactiveReviewers, routing] = await Promise.all([
+  const [runtimes, priorityAnnotations, derived, steps, inactiveReviewers, routing, pendingCi] = await Promise.all([
     WorkStream.computeRuntimes(streams),
     computePriorityAnnotations(streams),
     computeDerivedStates(streams),
@@ -201,6 +204,13 @@ async function annotateWorkStreams(streams: WorkStream[], identity: Identity | u
     loadWorkStreamWireActors(
       db,
       streams.map((stream) => stream.id)
+    ),
+    loadPendingPrChecks(
+      streams,
+      async (squadId) =>
+        !!identity &&
+        (await hasPermission(identity, 'workstreams:read', squadId)) &&
+        (await hasPermission(identity, 'integrations:read:github', squadId))
     ),
   ])
   // Only the integrations a flow subscribes to, not the whole flow state: this runs for every
@@ -232,6 +242,7 @@ async function annotateWorkStreams(streams: WorkStream[], identity: Identity | u
     ...stream.toJson(),
     ...(routing.get(stream.id) ?? { routing: null }),
     integrationEventSources: sources.get(stream.id) ?? [],
+    ...(pendingCi.has(stream.id) ? { pendingCi: pendingCi.get(stream.id) } : {}),
     runtime: runtimes.get(stream.id),
     ...(priorityAnnotations.get(stream.id) ?? {}),
     ...(derived.get(stream.id) ?? {}),
@@ -1055,6 +1066,8 @@ export const workStreamsRouter = new Hono()
       new Date(c.req.valid('json').completedAt)
     )
     if (!saved) return c.json({ error: 'Completion changed; refresh the Feed' }, 409)
+    // Cleared from this user's Feed: drop the stream's lifecycle alert from their phones too.
+    pushDismissals().dismissKey(identity.userId, workStreamPushKey(stream.id))
     return c.json({ seen: true })
   })
   .post('/', zValidator('json', createWorkStreamSchema), logCreateTiming, async (c) => {

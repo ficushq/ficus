@@ -203,6 +203,72 @@ describe('typed standalone recovery', () => {
     expect(apiPost).not.toHaveBeenCalled()
     expect(outputError).toHaveBeenCalled()
   })
+
+  it('names the stream wait command for a stream recovery and keeps not-found for a missing one', async () => {
+    const { ApiRequestError } = await import('../client-errors')
+    const post = apiPost as ReturnType<typeof mock>
+    const failed = outputError as ReturnType<typeof mock>
+    const run = async (recoveryId: string) => {
+      const program = new Command().exitOverride()
+      registerAgentCommands(program)
+      await program.parseAsync(
+        [
+          'agent',
+          'recovery',
+          'agent-1',
+          recoveryId,
+          '--content',
+          JSON.stringify({ action: 'stop', expectedVersion: 4 }),
+        ],
+        { from: 'user' }
+      )
+      return (failed.mock.calls.at(-1)![0] as Error).message
+    }
+    const streamRecovery = (waitId: string | null) =>
+      new ApiRequestError(
+        "This recovery belongs to a work stream; decide it through that stream's recovery wait",
+        409,
+        'stream_recovery',
+        {
+          error: "This recovery belongs to a work stream; decide it through that stream's recovery wait",
+          code: 'stream_recovery',
+          workStreamId: 'ws-1',
+          waitId,
+        }
+      )
+    try {
+      post.mockRejectedValueOnce(streamRecovery('wait-1'))
+      expect(await run('record-1')).toContain(
+        `ficus workstream resolve-input ws-1 wait-1 --content '{"action":"stop","expectedVersion":4}'`
+      )
+      // A value with an apostrophe still pastes: the shell hands resolve-input the exact JSON.
+      const decision = { action: 'provide', expectedVersion: 4, value: "it's ready" }
+      post.mockRejectedValueOnce(streamRecovery('wait-1'))
+      const program = new Command().exitOverride()
+      registerAgentCommands(program)
+      await program.parseAsync(['agent', 'recovery', 'agent-1', 'record-1', '--content', JSON.stringify(decision)], {
+        from: 'user',
+      })
+      const hint = (failed.mock.calls.at(-1)![0] as Error).message
+      const argument = hint.slice(hint.indexOf('--content ') + '--content '.length)
+      const echoed = Bun.spawnSync(['sh', '-c', `printf %s ${argument}`]).stdout.toString()
+      expect(JSON.parse(echoed)).toEqual(decision)
+      // Not exposed yet: no wait id to name, so say where it will appear.
+      post.mockRejectedValueOnce(streamRecovery(null))
+      const pending = await run('record-1')
+      expect(pending).toContain('No wait of work stream ws-1 carries it yet')
+      expect(pending).not.toContain('resolve-input ws-1')
+      // A missing or foreign record stays a plain not-found error.
+      const missing = new ApiRequestError('Standalone recovery not found', 404, 'Standalone recovery not found', {
+        error: 'Standalone recovery not found',
+      })
+      post.mockRejectedValueOnce(missing)
+      await run('record-2')
+      expect(failed.mock.calls.at(-1)![0]).toBe(missing)
+    } finally {
+      post.mockReset().mockResolvedValue({})
+    }
+  })
 })
 
 describe('ficus agent messages help', () => {

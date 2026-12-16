@@ -11,7 +11,15 @@ import {
 import { eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { db } from '../db'
-import { agents, liveActivityTokens, squads, workStreamFlowRuns, workStreams, workStreamWaits } from '../db/schema'
+import {
+  agentTypes,
+  agents,
+  liveActivityTokens,
+  squads,
+  workStreamFlowRuns,
+  workStreams,
+  workStreamWaits,
+} from '../db/schema'
 import { identityMiddleware } from '../middleware/identity'
 import {
   assignRole,
@@ -77,15 +85,18 @@ describe('GET /api/push/work-interest', () => {
         { name: `${prefix}-foreign`, purpose: 'Other squad' },
       ])
       .returning()
+    // A configured type name: widget labels read it, never the title-cased id or an agent's name alone.
+    const builderType = `${prefix}-builder`
+    await db.insert(agentTypes).values({ id: builderType, name: 'Builder', model: 'test:model', systemPrompt: 'test' })
     const [worker, verifier, foreign, privateAgent] = await db
       .insert(agents)
       .values([
         {
           squadId: squad.id,
-          agentTypeId: 'engineer',
-          metadata: { name: 'Example Worker', purpose: 'Not a widget label' },
+          agentTypeId: builderType,
+          metadata: { name: 'Example Worker', purpose: 'Widget docs' },
         },
-        { squadId: squad.id, agentTypeId: 'engineer', metadata: { name: 'Example Verifier' } },
+        { squadId: squad.id, agentTypeId: builderType, metadata: { name: 'Example Verifier' } },
         { squadId: foreignSquad.id, agentTypeId: 'engineer', metadata: { name: 'Hidden foreign agent' } },
         { agentTypeId: 'manager', ownerUserId: other.id, metadata: { name: 'Hidden private agent' } },
       ])
@@ -103,6 +114,8 @@ describe('GET /api/push/work-interest', () => {
         .returning()
       const readable = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read', 'agents:read'] })
       const workOnly = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read'] })
+      const typeReader = await createTestRole({ prefix, permissions: ['agent-types:read'] })
+      await assignRole({ userId: user.id, roleId: typeReader.id, scope: 'system' })
       await assignRole({ userId: user.id, roleId: readable.id, scope: 'squad', squadId: squad.id })
       await assignRole({ userId: other.id, roleId: workOnly.id, scope: 'squad', squadId: squad.id })
 
@@ -200,7 +213,8 @@ describe('GET /api/push/work-interest', () => {
       const parallelRouting = { version: parallelState.version, attempts: actors, waitIds: [], delivery: null }
       expect(row(visible, parallel.id)).toMatchObject({
         assigneeAgentId: worker.id,
-        agentLabels: { [worker.id]: 'Example Worker', [verifier.id]: 'Example Verifier' },
+        // Two current agents of one type add their purpose, else their name.
+        agentLabels: { [worker.id]: 'Builder (Widget docs)', [verifier.id]: 'Builder (Example Verifier)' },
         waitTypesById: { [hold.id]: 'dependency' },
       })
       expect(row(visible, parallel.id).routing).toEqual(parallelRouting)
@@ -227,6 +241,7 @@ describe('GET /api/push/work-interest', () => {
         attempts: [],
         delivery: deliveryRouting,
       })
+      expect(row(visible, delivery.id).agentLabels).toEqual({ [verifier.id]: 'Builder' })
       expect(row(limited, delivery.id).routing?.delivery).toEqual({ ...deliveryRouting, agentId: null })
       expect(row(visible, empty.id).routing).toEqual({
         version: completed.version,
@@ -245,7 +260,7 @@ describe('GET /api/push/work-interest', () => {
           closed.id,
           'Hidden ',
           'Fixture evidence',
-          'Not a widget label',
+          'Example Worker',
         ]) {
           expect(wire).not.toContain(forbiddenValue)
         }
@@ -254,8 +269,59 @@ describe('GET /api/push/work-interest', () => {
       await db.delete(workStreams).where(inArray(workStreams.squadId, [squad.id, foreignSquad.id]))
       await db.delete(agents).where(inArray(agents.id, [worker.id, verifier.id, foreign.id, privateAgent.id]))
       await db.delete(squads).where(inArray(squads.id, [squad.id, foreignSquad.id]))
+      await db.delete(agentTypes).where(eq(agentTypes.id, builderType))
     }
   })
+})
+
+test('widget rows carry the app badge state, telling an owner wait from a manager wait', async () => {
+  const [squad] = await db
+    .insert(squads)
+    .values({ name: `${prefix}-badge`, purpose: 'Widget wait wording' })
+    .returning()
+  try {
+    const [ownerWait, managerWait, running] = await db
+      .insert(workStreams)
+      .values([
+        { squadId: squad!.id, title: 'Owner wait', status: 'active' },
+        { squadId: squad!.id, title: 'Manager wait', status: 'active' },
+        { squadId: squad!.id, title: 'No wait', status: 'queued' },
+      ])
+      .returning()
+    await db.insert(workStreamWaits).values([
+      { workStreamId: ownerWait!.id, type: 'manual', actor: 'owner', message: 'Hidden owner reason' },
+      { workStreamId: managerWait!.id, type: 'manual', actor: 'manager', message: 'Hidden manager reason' },
+    ])
+    const role = await createTestRole({ prefix, permissions: ['squads:read', 'workstreams:read'] })
+    await assignRole({ userId: user.id, roleId: role.id, scope: 'squad', squadId: squad!.id })
+
+    const response = await app.request('/api/push/work-interest', { headers: authHeaders(user.token) })
+    expect(response.status).toBe(200)
+    const snapshot: WorkInterestSnapshot = await response.json()
+    const row = (id: string) => snapshot.top.find((work) => work.id === id)!
+    // Both keep the coarse bucket and wait types older native clients render.
+    expect(row(ownerWait!.id)).toMatchObject({
+      bucket: 'externalWait',
+      openWaitTypes: ['manual'],
+      presentationState: 'waiting_on_owner',
+    })
+    expect(row(managerWait!.id)).toMatchObject({
+      bucket: 'externalWait',
+      openWaitTypes: ['manual'],
+      presentationState: 'waiting_on_manager',
+    })
+    expect(row(running!.id).presentationState).toBe('queued')
+    for (const item of snapshot.liveActivity.top) expect(item).not.toHaveProperty('presentationState')
+    const wire = JSON.stringify(snapshot)
+    expect(wire).not.toContain('Hidden ')
+
+    // A user who cannot read the squad still gets none of its rows.
+    const hidden = await app.request('/api/push/work-interest', { headers: authHeaders(other.token) })
+    const hiddenSnapshot: WorkInterestSnapshot = await hidden.json()
+    expect(hiddenSnapshot.top.some((work) => work.squadId === squad!.id)).toBe(false)
+  } finally {
+    await db.delete(squads).where(eq(squads.id, squad!.id))
+  }
 })
 
 test('default and explicit Show reach widgets and background Live Activities without alert subscriptions', async () => {

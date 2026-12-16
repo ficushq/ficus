@@ -437,8 +437,8 @@ ficus squad spawn [options] <agentType> <squadId>
 
 **Options:**
 
-| Option                            | Description                               |
-| --------------------------------- | ----------------------------------------- |
+| Option            | Description                           |
+| ----------------- | ------------------------------------- |
 | `--model <model>` | Override the standalone agent’s model |
 
 **Examples:**
@@ -453,7 +453,7 @@ ficus squad spawn engineer abc123
 
 ### unspawn
 
-Terminate a flex agent.
+Terminate a flex agent: it becomes dormant, its compute stops, and its history and box are kept until the dormant-retention period removes them. An agent that is already dormant is refused with `AGENT_ALREADY_DORMANT`; to remove it and its box now, use `ficus agent remove-dormant <agentId> --dry-run` to preview and then run it without `--dry-run` (`system:cleanup`).
 
 ```bash
 ficus squad unspawn <agentId>

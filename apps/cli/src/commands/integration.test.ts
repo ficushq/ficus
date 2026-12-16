@@ -1,7 +1,8 @@
+import { GHCR_BASH_TIMEOUT_S, GHCR_CLI_TIMEOUT_MS } from '@ficus/shared'
 import { beforeEach, describe, expect, mock, test } from 'bun:test'
 import { Command } from 'commander'
-import { apiDelete, apiGet, apiPost, apiPut } from '../client'
-import { output, setOutputOptions } from '../output'
+import { apiDelete, apiGet, apiPatch, apiPost, apiPut } from '../client'
+import { output, outputError, setOutputOptions } from '../output'
 import { commitSigningLines, readCredentialFromStdin, registerIntegrationCommands } from './integration'
 
 type AnyMock = ReturnType<typeof mock>
@@ -15,7 +16,7 @@ async function run(args: string[], credential = 'stdin-secret'): Promise<void> {
 }
 
 beforeEach(() => {
-  for (const fn of [apiGet, apiPost, apiPut, apiDelete] as AnyMock[]) {
+  for (const fn of [apiGet, apiPatch, apiPost, apiPut, apiDelete] as AnyMock[]) {
     fn.mockClear()
     fn.mockResolvedValue({})
   }
@@ -163,4 +164,80 @@ test('assign and unassign use explicit squad assignment routes', async () => {
 test('outputs lists the provider event catalog', async () => {
   await run(['integration', 'outputs'])
   expect(apiGet).toHaveBeenCalledWith('/api/integrations/outputs')
+})
+
+test('pull-image sends only a digest reference and prints the returned local image', async () => {
+  const digest = 'a'.repeat(64)
+  const reference = `ghcr.io/example-org/example-image@sha256:${digest}`
+  const loaded = {
+    localImage: `ghcr.io/example-org/example-image:ficus-sha256-${digest}`,
+    configDigest: `sha256:${digest}`,
+  }
+  ;(apiPost as AnyMock).mockResolvedValue(loaded)
+  ;(output as AnyMock).mockClear()
+  await run(['integration', 'pull-image', reference])
+  expect((apiPost as AnyMock).mock.calls).toEqual([
+    ['/api/integrations/ghcr/pull', { image: reference }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }],
+  ])
+  let helpText = ''
+  const program = new Command().configureOutput({
+    writeOut: (text) => {
+      helpText += text
+    },
+  })
+  registerIntegrationCommands(program)
+  const help = program.commands
+    .find((command) => command.name() === 'integration')!
+    .commands.find((command) => command.name() === 'pull-image')!
+  help.outputHelp()
+  expect(helpText).toContain(`${GHCR_BASH_TIMEOUT_S} seconds`)
+  expect(output).toHaveBeenCalledWith(loaded)
+})
+
+test('GHCR configuration keeps the stdin credential out of command arguments, status, and output', async () => {
+  const path = '/api/integrations/connections/account-1/ghcr'
+  const image = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
+  const expiresAt = '2099-01-01T00:00:00Z'
+  const safe = { enabled: true, credential: { present: true, expiresAt } }
+  const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
+  ;(apiPatch as AnyMock).mockResolvedValue(safe)
+  ;(apiGet as AnyMock).mockResolvedValue({ revision: 'revision-1' })
+  ;(output as AnyMock).mockClear()
+  await run(
+    [
+      'integration',
+      'ghcr',
+      'configure',
+      'account-1',
+      '--enable',
+      '--username',
+      'example-reader',
+      '--image',
+      image,
+      '--pat-stdin',
+      '--expires-at',
+      expiresAt,
+    ],
+    pat
+  )
+  expect(apiPatch).toHaveBeenCalledWith(path, {
+    expectedRevision: 'revision-1',
+    enabled: true,
+    username: 'example-reader',
+    images: [image],
+    credential: { pat, expiresAt },
+  })
+  expect((output as AnyMock).mock.calls).toEqual([[safe]])
+  await run(['integration', 'ghcr', 'status', 'account-1'])
+  expect(apiGet).toHaveBeenCalledWith(path)
+  await run(['integration', 'ghcr', 'configure', 'account-1', '--clear-pat'])
+  expect(apiPatch).toHaveBeenLastCalledWith(path, { credential: null, expectedRevision: 'revision-1' })
+  ;(apiPatch as AnyMock).mockRejectedValueOnce(new Error(`Request rejected: ${pat}`))
+  await run(['integration', 'ghcr', 'configure', 'account-1', '--pat-stdin', '--expires-at', expiresAt], pat)
+  expect(outputError).toHaveBeenLastCalledWith(new Error('Request rejected: [redacted]'))
+  const program = new Command().exitOverride().configureOutput({ writeErr: () => {} })
+  registerIntegrationCommands(program)
+  await expect(
+    program.parseAsync(['integration', 'ghcr', 'configure', 'account-1', '--pat', pat], { from: 'user' })
+  ).rejects.toThrow('unknown option')
 })

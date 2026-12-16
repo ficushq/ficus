@@ -9,6 +9,7 @@ import {
   type WorkStreamWaitActor,
   type StructuredManualWait,
 } from '@ficus/shared'
+import { workStreamPushKey } from '@ficus/shared/push-dismiss'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, inbox, squads, workStreamFlowRuns, workStreamWaits } from '../../db/schema'
@@ -320,7 +321,7 @@ function buildWatcherPush(
     title: clip(title, 120),
     body: clip(body, 300),
     ...(title.length > 120 || body.length > 300 ? { source: { title, body } } : {}),
-    collapseKey: `ws:${workStream.id}`,
+    collapseKey: workStreamPushKey(workStream.id),
     threadKey: `squad:${workStream.squadId}`,
     interruptionLevel: copy.interruptionLevel,
   })

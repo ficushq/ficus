@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { agents, db, executions, inbox, slotClaims, slotNotifications, slotPools, slotWaiters, squads } from '../../db'
 import { Squad } from '../../entities/Squad'
 import {
@@ -71,15 +71,12 @@ async function warnings(claimId: string) {
 }
 
 /**
- * Deliver one queued notification. The warning's next_attempt_at is the
- * database's clock_timestamp() (microseconds), and the drain compares it with
- * `now` sent as a millisecond ISO string. A drain within the same millisecond
- * as the queueing sweep would truncate `now` to just before next_attempt_at and
- * find nothing due (seen in CI once the driver made the two round trips fast
- * enough). One millisecond ahead is never earlier than a moment already past.
+ * Deliver one queued notification at the moment it became due, which is the
+ * same millisecond it was queued in: the drain must find it due right away.
  */
 async function drain(notificationId: string) {
-  return new SlotNotificationNotifier().drain({ now: new Date(Date.now() + 1), notificationId })
+  const [row] = await db.select().from(slotNotifications).where(eq(slotNotifications.id, notificationId))
+  return new SlotNotificationNotifier().drain({ now: row!.nextAttemptAt, notificationId })
 }
 
 test('a claim is warned only once it is within ten minutes of expiry', async () => {
@@ -128,8 +125,15 @@ test('the sweep delivers exactly one wake-eligible warning per expiry window', a
   const { holder, claimId } = await createHeldClaim()
   const expiresAt = await expireIn(claimId, 5 * MINUTE)
 
-  await reconcileSlotsOnce()
-  await reconcileSlotsOnce()
+  // The sweep that queues the warning also delivers it, at a clock read after
+  // queueing, instead of leaving it for the next sweep.
+  const first = await reconcileSlotsOnce()
+  expect(first.expiryWarningsQueued).toBe(1)
+  expect(await warnings(claimId)).toMatchObject([{ status: 'delivered', lastErrorCode: null }])
+  expect(await db.select().from(inbox).where(eq(inbox.recipientId, holder.id))).toHaveLength(1)
+
+  // Later sweeps in the same window queue and send nothing more.
+  expect((await reconcileSlotsOnce()).expiryWarningsQueued).toBe(0)
   await queueSlotExpiryWarnings()
 
   const rows = await warnings(claimId)
@@ -143,6 +147,29 @@ test('the sweep delivers exactly one wake-eligible warning per expiry window', a
   expect(messages[0]!.content).toContain(`ficus slot renew ${claimId}`)
   expect(messages[0]!.content).toContain(`ficus slot release ${claimId}`)
   expect(messages[0]!.content).toContain('slot pool "tests"')
+})
+
+test('a warning is due to a drain whose clock reads the same millisecond it was queued', async () => {
+  const { holder, claimId } = await createHeldClaim()
+  await expireIn(claimId, 5 * MINUTE)
+  await queueSlotExpiryWarnings()
+  const [warning] = await warnings(claimId)
+
+  // Stored at millisecond precision, like every other slot notice, so the
+  // millisecond clock the sweep drains with is never just short of it.
+  const [precision] = await db.execute<{ subMillisecond: boolean }>(sql`
+    SELECT next_attempt_at <> date_trunc('milliseconds', next_attempt_at) AS "subMillisecond"
+    FROM slot_notifications WHERE id = ${warning!.id}
+  `)
+  expect(precision!.subMillisecond).toBe(false)
+
+  const summary = await new SlotNotificationNotifier().drain({
+    now: warning!.nextAttemptAt,
+    notificationId: warning!.id,
+  })
+  expect(summary).toMatchObject({ claimed: 1, delivered: 1 })
+  expect(await warnings(claimId)).toMatchObject([{ status: 'delivered', lastErrorCode: null }])
+  expect(await db.select().from(inbox).where(eq(inbox.recipientId, holder.id))).toHaveLength(1)
 })
 
 test('renewing after a warning opens a new window that is warned again', async () => {

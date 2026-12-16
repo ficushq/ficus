@@ -110,7 +110,14 @@ const workStreams = [
   }),
   work(5, 'growth', 'Tell the story of a better first day', 'gp-5', { derivedState: 'in_progress' }),
   work(7, 'growth', 'Turn customer wins into launch stories', 'gp-7', { derivedState: 'in_progress' }),
-  work(3, 'product', 'Bring instant search to every workspace', 'eng-3', { derivedState: 'in_progress' }),
+  work(3, 'product', 'Bring instant search to every workspace', 'eng-3', {
+    derivedState: 'idle',
+    metadata: { codeHost: { integration: 'github', repository: 'example/product', changeRequest: { number: 1338 } } },
+    pendingCi: {
+      pullRequestKey: 'github:example/product:pull_request:1338',
+      expiresAt: new Date(now + 60_000).toISOString(),
+    },
+  }),
 ]
 
 const pendingActions = [

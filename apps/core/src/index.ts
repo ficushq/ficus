@@ -11,7 +11,7 @@ import {
 } from './services/integrations/openai-services/settings'
 import { Hono } from 'hono'
 import { CSRF_HEADER } from '@ficus/shared/http-headers'
-import { upgradeWebSocket } from 'hono/bun'
+import { upgradeWebSocket } from '@hono/bun'
 import { coreWebSocketHandler } from './services/deploy/local-deployment-websocket'
 import { shutdownLocalAppWebSockets } from './services/deploy/local-deployment-websocket-registry'
 import { cors } from 'hono/cors'
@@ -70,6 +70,8 @@ import { squadEnvRouter } from './routes/squad-env'
 import { memoryRouter } from './routes/memory'
 import { grantsRouter } from './routes/grants'
 import { createIntegrationsRouter, createSquadIntegrationsRouter } from './routes/integrations'
+import { createGhcrPullRouter } from './routes/ghcr-pull'
+import { pullGhcrImage } from './services/integrations/ghcr/runtime'
 import { createBigbrainSharedRouter } from './routes/bigbrain-shared'
 import {
   integrationRoutesService,
@@ -367,6 +369,7 @@ app.route('/api/squads', squadVoiceRouter)
 app.route('/api/slots', slotResourcesRouter)
 app.route('/api/activity', activityRouter)
 app.route('/api/integrations/providers/bigbrain/shared-vaults', createBigbrainSharedRouter(managedVaultService))
+app.route('/api/integrations/ghcr', createGhcrPullRouter(pullGhcrImage))
 app.route('/api/integrations', createIntegrationsRouter(integrationRoutesService))
 app.route('/api/squads', createSquadIntegrationsRouter(squadIntegrationRoutesService))
 app.route('/api', deploymentsRouter)
@@ -1237,10 +1240,10 @@ if (import.meta.main) {
     maxRequestBodySize: Infinity,
     fetch(request, server) {
       attachPeerAddress(request, server.requestIP(request)?.address)
-      // Bun calls this with (request, server); Hono's bun adapter reads the server
-      // out of `c.env` to perform WebSocket upgrades (`getBunServer`). Passing only
-      // `request` leaves env undefined and every upgrade throws
-      // `c.env is not an Object`. #870 introduced this when it replaced the bare
+      // Bun calls this with (request, server); @hono/bun reads the server out of
+      // `c.env` to perform WebSocket upgrades (`getBunServer`), and the proxy uses
+      // it for per-request timeouts. Passing only `request` leaves env undefined
+      // and every upgrade throws. #870 introduced this when it replaced the bare
       // `fetch: app.fetch` — which Bun invoked with both arguments — with this
       // wrapper for peer-address capture.
       return app.fetch(request, server)

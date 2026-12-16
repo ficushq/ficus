@@ -22,15 +22,7 @@ async function assignedGitHubConnection(
       and(
         eq(integrationConnectionAssignments.squadId, squadId),
         eq(integrationConnectionAssignments.providerKey, 'github'),
-        eq(integrationConnections.providerKey, 'github'),
-        eq(integrationConnections.adapterVersion, 1),
-        eq(integrationConnections.clientAuthority, resolveOAuthAuthority()),
-        eq(integrationConnections.enabled, true),
-        integrationEnabledPredicate(),
-        eq(integrationConnections.authState, 'authenticated'),
-        eq(integrationConnections.healthState, 'healthy'),
-        eq(integrationConnections.validatedRevision, integrationConnections.materialRevision),
-        requireFreshValidation ? gt(integrationConnections.validationExpiresAt, sql`clock_timestamp()`) : undefined,
+        liveGitHubConnectionPredicate(requireFreshValidation),
         expectedConnectionId
           ? eq(integrationConnections.id, expectedConnectionId)
           : eq(integrationConnectionAssignments.isDefault, true)
@@ -143,8 +135,8 @@ export async function connectedGitHubLogins(): Promise<string[]> {
   ]
 }
 
-/** The same persisted availability floor for selection and authoritative instance resolution. */
-function instanceGitHubAvailability(connectionId?: string) {
+/** Persisted authority only. This predicate never reconciles assignments or touches credentials. */
+export function liveGitHubConnectionPredicate(requireFreshValidation = true) {
   return and(
     eq(integrationConnections.providerKey, 'github'),
     eq(integrationConnections.adapterVersion, 1),
@@ -154,9 +146,12 @@ function instanceGitHubAvailability(connectionId?: string) {
     eq(integrationConnections.authState, 'authenticated'),
     eq(integrationConnections.healthState, 'healthy'),
     eq(integrationConnections.validatedRevision, integrationConnections.materialRevision),
-    gt(integrationConnections.validationExpiresAt, sql`clock_timestamp()`),
-    connectionId ? eq(integrationConnections.id, connectionId) : undefined
+    requireFreshValidation ? gt(integrationConnections.validationExpiresAt, sql`clock_timestamp()`) : undefined
   )
+}
+
+function instanceGitHubAvailability(connectionId?: string) {
+  return and(liveGitHubConnectionPredicate(), connectionId ? eq(integrationConnections.id, connectionId) : undefined)
 }
 
 /** Local credential freshness only; this never probes GitHub or refreshes an OAuth token. */

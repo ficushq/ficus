@@ -102,23 +102,28 @@ pushRouter.get('/vapid-public-key', async (c) => {
   return c.json({ publicKey: keys.publicKey })
 })
 
+const pushSubscriptionSchema = z.object({
+  endpoint: z.string().min(1),
+  keys: z.object({ p256dh: z.string().min(1), auth: z.string().min(1) }),
+  userAgent: z.string().nullish(),
+})
+
 // POST /api/push/subscribe
 pushRouter.post('/subscribe', async (c) => {
   const userId = getPushUserId(c)
   if (!userId) return c.json({ error: 'User identity required' }, 401)
   c.set('authzChecked', true)
-  const body = await c.req.json()
-  const { endpoint, keys, userAgent } = body
-
-  if (!endpoint || !keys?.p256dh || !keys?.auth) {
+  const body = pushSubscriptionSchema.safeParse(await c.req.json())
+  if (!body.success) {
     return c.json({ error: 'Missing required fields' }, 400)
   }
 
+  const { endpoint, keys, userAgent } = body.data
   const subscription = await registerPushSubscription({
     endpoint,
     p256dh: keys.p256dh,
     auth: keys.auth,
-    userAgent,
+    userAgent: userAgent ?? undefined,
     userId,
   })
 

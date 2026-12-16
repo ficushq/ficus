@@ -66,10 +66,12 @@ function makeFakeSpawn(behavior: { stdout?: string; stderr?: string; exitCode?: 
 describe('ssh runner', () => {
   let priorKey: string | undefined
   let priorHome: string | undefined
+  let fixtureHome: string | undefined
 
   beforeAll(async () => {
     priorHome = process.env.HOME_DIR
-    process.env.HOME_DIR = mkdtempSync(join(tmpdir(), 'ficus-ssh-test-'))
+    fixtureHome = mkdtempSync(join(tmpdir(), 'ficus-ssh-test-'))
+    process.env.HOME_DIR = fixtureHome
     priorKey = process.env.FICUS_ENCRYPTION_KEY
     process.env.FICUS_ENCRYPTION_KEY = priorKey ?? '0'.repeat(64)
     resetSecretStore()
@@ -78,12 +80,16 @@ describe('ssh runner', () => {
   })
 
   afterAll(async () => {
-    await getSecretStore().delete(SECRET_KEY)
-    if (priorKey === undefined) delete process.env.FICUS_ENCRYPTION_KEY
-    else process.env.FICUS_ENCRYPTION_KEY = priorKey
-    if (priorHome === undefined) delete process.env.HOME_DIR
-    else process.env.HOME_DIR = priorHome
-    resetSecretStore()
+    try {
+      await getSecretStore().delete(SECRET_KEY)
+    } finally {
+      if (priorKey === undefined) delete process.env.FICUS_ENCRYPTION_KEY
+      else process.env.FICUS_ENCRYPTION_KEY = priorKey
+      if (priorHome === undefined) delete process.env.HOME_DIR
+      else process.env.HOME_DIR = priorHome
+      resetSecretStore()
+      if (fixtureHome) rmSync(fixtureHome, { recursive: true, force: true })
+    }
   })
 
   it('builds the argv with all required options, identity, target, and command', async () => {
@@ -169,6 +175,21 @@ describe('ssh runner', () => {
     const stdin = calls[0].options.stdin as Uint8Array
     expect(stdin).toBeInstanceOf(Uint8Array)
     expect(new TextDecoder().decode(stdin)).toBe('payload')
+  })
+
+  it('streams archive bytes into a real child without changing the buffered stdin option', async () => {
+    // Replace the external SSH process with a local reader, preserving Bun's real stdin pipe.
+    const spawn = ((_args: string[], opts: Record<string, unknown>) =>
+      Bun.spawn(['cat'], opts as never)) as unknown as typeof Bun.spawn
+    const runner = createSshRunner({ spawn, resolveHostKeyPin: testPin })
+    const payload = 'synthetic archive bytes\n'.repeat(12_000)
+
+    const result = await runner.run(makeMachine(), 'cat', { stdinStream: new Blob([payload]).stream() })
+
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout.length).toBe(payload.length)
+    expect(Bun.hash(result.stdout)).toBe(Bun.hash(payload))
   })
 
   it('propagates a non-zero exit code with stdout/stderr', async () => {

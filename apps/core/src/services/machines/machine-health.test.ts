@@ -685,6 +685,19 @@ describe('reconcileOrphanedBoxes', () => {
     expect(h.removes).toEqual([{ sandboxId: 'squad_s1', archivePrivate: false }])
   })
 
+  it('retries pending squad removal without replacing its durable marker', async () => {
+    const machine = makeMachine({ id: 'm1', status: 'terminated' })
+    const box = makeBox({ sandboxId: 'squad_s1', machineId: 'm1', status: 'removing' })
+    const h = reconcileHarness({
+      boxes: [box],
+      machines: { m1: machine },
+      squads: { s1: { archivedAt: new Date() } },
+    })
+    await reconcileOrphanedBoxes(h.deps)
+    expect(h.upserts).toEqual([])
+    expect(h.removes).toEqual([{ sandboxId: 'squad_s1', archivePrivate: false }])
+  })
+
   it('LEAVES a box on a dead machine whose owner is still active (box-manager re-places on next ensure)', async () => {
     const machine = makeMachine({ id: 'm1', status: 'unreachable' })
     const box = makeBox({ sandboxId: 'agent_a1', machineId: 'm1' })
@@ -774,6 +787,90 @@ describe('reconcileOrphanedBoxes', () => {
 
     // Row was still marked 'orphaned' (durable marker survives the failed teardown).
     expect(h.upserts).toEqual([{ sandboxId: 'agent_a1', status: 'orphaned' }])
+  })
+
+  describe('pending removals on a ready host', () => {
+    const now = new Date('2026-12-15T12:00:00Z').getTime()
+    const pendingBox = (sandboxId: string, minutesAgo: number, machineId = 'm1') =>
+      makeBox({ sandboxId, machineId, status: 'removing', updatedAt: new Date(now - minutesAgo * 60_000) })
+
+    function retryHarness(
+      boxes: MachineBox[],
+      machines: Record<string, Machine | null>,
+      fail: Set<string> = new Set()
+    ) {
+      const h = reconcileHarness({ boxes, machines })
+      const retried: string[] = []
+      const deps = {
+        ...h.deps,
+        now: () => now,
+        retryPendingRemoval: async (sandboxId: string) => {
+          retried.push(sandboxId)
+          if (fail.has(sandboxId)) throw new Error('box-provision --remove kept user: sessions remain')
+          return 'removed' as const
+        },
+      }
+      return { ...h, deps, retried }
+    }
+
+    it('retries every kind of box once its cooldown has passed, without the orphan marker or a plain removeBox', async () => {
+      const machine = makeMachine({ id: 'm1', status: 'ready' })
+      const ids = ['agent_a1', 'system_manager_u1', 'consultants_s1', 'devbox-prewarm-agent-m1', 'squad_s2']
+      const h = retryHarness(
+        ids.map((id) => pendingBox(id, 6)),
+        { m1: machine }
+      )
+
+      await reconcileOrphanedBoxes(h.deps)
+
+      expect(h.retried).toEqual(ids)
+      expect(h.upserts).toEqual([])
+      expect(h.removes).toEqual([])
+    })
+
+    it('waits out the cooldown after the last attempt', async () => {
+      const machine = makeMachine({ id: 'm1', status: 'ready' })
+      const h = retryHarness([pendingBox('agent_a1', 2)], { m1: machine })
+
+      await reconcileOrphanedBoxes(h.deps)
+
+      expect(h.retried).toEqual([])
+      expect(h.removes).toEqual([])
+    })
+
+    it('leaves a pending removal on a host that is not ready to ensure or the dead-host path', async () => {
+      const h = retryHarness([pendingBox('system_manager_u1', 60, 'm1'), pendingBox('agent_a1', 60, 'm2')], {
+        m1: makeMachine({ id: 'm1', status: 'parked' }),
+        m2: makeMachine({ id: 'm2', status: 'unreachable' }),
+      })
+
+      await reconcileOrphanedBoxes(h.deps)
+
+      expect(h.retried).toEqual([])
+    })
+
+    it('logs a retry that fails and carries on with the next box', async () => {
+      const machine = makeMachine({ id: 'm1', status: 'ready' })
+      const h = retryHarness(
+        [pendingBox('agent_a1', 6), pendingBox('agent_a2', 6)],
+        { m1: machine },
+        new Set(['agent_a1'])
+      )
+      const warn = spyOn(console, 'warn').mockImplementation(() => {})
+      let logged: string[]
+      try {
+        await reconcileOrphanedBoxes(h.deps)
+        logged = warn.mock.calls.map((args) => args.join(' '))
+      } finally {
+        warn.mockRestore()
+      }
+
+      expect(h.retried).toEqual(['agent_a1', 'agent_a2'])
+      expect(h.removes).toEqual([])
+      expect(logged.some((line) => line.includes('removal of box agent_a1') && line.includes('still pending'))).toBe(
+        true
+      )
+    })
   })
 })
 

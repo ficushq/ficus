@@ -324,6 +324,11 @@ export interface StructuredManualWait {
   summary: RecoverySummary
   version: number
   stopped?: boolean
+  /**
+   * A recovery hold no current flow attempt owns, exposed as a whole-stream wait. Continue is
+   * always refused for it; Stop is the only decision, and it retires the stale hold.
+   */
+  unbound?: boolean
 }
 
 export const manualWaitDecisionSchema = z.discriminatedUnion('action', [

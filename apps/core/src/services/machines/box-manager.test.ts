@@ -43,6 +43,7 @@ import {
   measureBoxStateDirs,
   parseListeningLoopbackPorts,
   parseBoxUid,
+  parseLeftoverCleanup,
   parseMachineSnapshotOutput,
   parseStateDirFacts,
   pullPrivateArchive,
@@ -71,6 +72,10 @@ import type { SshResult, SshRunner, SshStreamer } from './ssh'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { startupRetryCode, startupRetryNotice } from '../execution/startup-retry'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
+import { boxUserSystemctl } from './box-paths'
+
+/** A command as it reaches the host inside withBoxHostLock's single-quoted script. */
+const inLockedScript = (command: string) => command.replace(/'/g, `'\\''`)
 
 // ---------------------------------------------------------------------------
 // Fakes
@@ -298,6 +303,17 @@ describe('output markers', () => {
     expect(parseBoxUid('noise\nFICUS_BOX_UID=1001\n')).toBe(1001)
     expect(parseBoxUid('noise\nOLD_BOX_UID=1001\n')).toBeNull()
     expect(parseBoxUid('BOX_UID=1001\n')).toBeNull()
+  })
+
+  it('parses the leftover cleanup summary from the script stderr', () => {
+    const line =
+      'FICUS_BOX_LEFTOVER_CLEANUP box=box_aaaaaaaaaaaa removed_boxes=4 slices_stopped=1 units_reset=2 ' +
+      'unit_files_removed=3 dropins_removed=2 locks_removed=3'
+    expect(
+      parseLeftoverCleanup(`box-provision.sh: NOTE other\nbox-provision.sh: ${line}\nbox-provision.sh: provisioned\n`)
+    ).toBe(line)
+    expect(parseLeftoverCleanup('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
+    expect(parseLeftoverCleanup(`echo ${line}\n`)).toBeNull()
   })
 
   it('parses machine snapshot liveness and sections from the FICUS_ markers only', () => {
@@ -3537,7 +3553,8 @@ describe('stopBox', () => {
     expect(events).toEqual(['stop', 'removeForward'])
     expect(upserts.at(-1)?.status).toBe('stopped')
     const stopCall = calls.find((c) => c.command.includes('systemctl'))!
-    expect(stopCall.command).toContain(`--machine=${box.unixUser}@.host`)
+    expect(stopCall.command).toContain(inLockedScript(boxUserSystemctl(box.unixUser)))
+    expect(stopCall.command).not.toContain('--machine')
     // ALL THREE units, socket first: a park that left the socket listening
     // would be undone by the next connection re-activating the proxy.
     expect(stopCall.command).toContain(
@@ -3686,7 +3703,7 @@ describe('persistent park/resume (executed remote shell)', () => {
     const names = legacy ? foreignUnits(ctl) : ctl
     const dir = mkdtempSync(join(tmpdir(), 'box-park-'))
     dirs.push(dir)
-    const manager = ctl.systemctl.replace('sudo systemctl', '').trim()
+    const manager = ctl.mode === 'user' ? '--user' : ''
     for (const unit of names.allUnits.split(' ')) {
       writeFileSync(join(dir, `${unit}.active`), 'active')
       writeFileSync(join(dir, `${unit}.enabled`), unit === names.socket ? 'enabled' : 'disabled')
@@ -3696,10 +3713,13 @@ describe('persistent park/resume (executed remote shell)', () => {
       join(dir, 'systemctl'),
       `#!/bin/bash
 set -eu
-# Insist on the correct system/user manager, not only the unit names.
+# A user-mode call starts the box user manager through PID1 first.
+if [ "$*" = "start user@1000.service" ]; then echo start >>"$FIXTURE/manager-starts"; exit 0; fi
+# Insist on the correct system/user manager, not only the unit names: the box
+# manager is reached as the box user (runuser), at its runtime directory.
 if [ -n "$MANAGER" ]; then
-  [ "$1 $2" = "$MANAGER" ] || exit 91
-  shift 2
+  [ "$1" = "$MANAGER" ] && [ "\${STUB_AS_USER:-}" = "$BOX_USER" ] && [ "\${XDG_RUNTIME_DIR:-}" = /run/user/1000 ] || exit 91
+  shift
 else
   case "$1" in --*) exit 92 ;; esac
 fi
@@ -3715,13 +3735,27 @@ if [ "$verb" = show ]; then
   elif [ "$READBACK" = error ]; then exit 94
   elif [ "$READBACK" = empty ]; then :
   elif [ "$property" = ActiveState ]; then cat "$FIXTURE/$unit.active"
-  elif [ "$property" = UnitFileState ]; then cat "$FIXTURE/$unit.enabled"
+  # The manager caches a unit's file state until its next reload.
+  elif [ "$property" = UnitFileState ]; then cat "$FIXTURE/$unit.cached" 2>/dev/null || cat "$FIXTURE/$unit.enabled"
   else exit 95; fi
   exit 0
 fi
+# is-enabled reads the links on disk; like systemctl, it fails unless enabled.
+if [ "$verb" = is-enabled ]; then
+  [ "$READBACK" != error ] || exit 94
+  [ "$READBACK" != empty ] || exit 1
+  cat "$FIXTURE/$1.enabled"
+  [ "$(cat "$FIXTURE/$1.enabled")" = enabled ]
+  exit
+fi
 [ "\${1:-}" != --now ] || shift
+reload=true
+if [ "\${1:-}" = --no-reload ]; then reload=false; shift; fi
 for unit in "$@"; do
   [ -f "$FIXTURE/$unit.active" ] || exit 96
+  case "$verb" in
+    disable|enable) [ "$reload" = true ] || [ -f "$FIXTURE/$unit.cached" ] || cp "$FIXTURE/$unit.enabled" "$FIXTURE/$unit.cached" ;;
+  esac
   case "$verb" in
     disable) echo disabled >"$FIXTURE/$unit.enabled" ;;
     enable) echo enabled >"$FIXTURE/$unit.enabled"; echo active >"$FIXTURE/$unit.active" ;;
@@ -3731,6 +3765,10 @@ for unit in "$@"; do
     *) exit 97 ;;
   esac
 done
+# Without --no-reload, enable and disable reload the whole manager.
+case "$verb" in
+  disable|enable) if [ "$reload" = true ]; then echo reload >>"$FIXTURE/calls"; rm -f "$FIXTURE"/*.cached; fi ;;
+esac
 `
     )
     // Socket-failure diagnostics: who holds the port, and what systemd logged.
@@ -3744,6 +3782,16 @@ done
       join(dir, 'getent'),
       '#!/bin/sh\necho "getent $*" >>"$FIXTURE/calls"\n[ ! -e "$FIXTURE/no-user" ] || exit 2\n[ ! -e "$FIXTURE/getent-error" ] || exit 1\necho "$2:x:1000:1000::/home/$2:/bin/bash"\n'
     )
+    writeFileSync(
+      join(dir, 'runuser'),
+      '#!/bin/sh\n[ "$1" = -u ] && [ "$3" = -- ] || exit 98\nSTUB_AS_USER=$2; export STUB_AS_USER; shift 3\nexec "$@"\n'
+    )
+    writeFileSync(
+      join(dir, 'id'),
+      '#!/bin/sh\n[ "$1 $2" = "-u --" ] && { echo 1000; exit 0; }\nexec /usr/bin/id "$@"\n'
+    )
+    chmodSync(join(dir, 'runuser'), 0o755)
+    chmodSync(join(dir, 'id'), 0o755)
     chmodSync(join(dir, 'getent'), 0o755)
     chmodSync(join(dir, 'ss'), 0o755)
     chmodSync(join(dir, 'journalctl'), 0o755)
@@ -3759,6 +3807,7 @@ done
             FIXTURE: dir,
             FICUS_HOST_ROOT: dir,
             MANAGER: manager,
+            BOX_USER: ctl.mode === 'user' ? boxUnixUser(sandboxId) : '',
             FAIL_VERB: failVerb,
             READBACK: readback,
           },
@@ -3782,6 +3831,9 @@ done
       fail: (verb: string, state = '') => {
         failVerb = verb
         readback = state
+        // A system-mode resume enables only a socket that is not enabled on
+        // disk, so an enable can only fail for a parked box.
+        if (verb === 'enable') writeFileSync(join(dir, `${names.socket}.enabled`), 'disabled')
       },
       diagnostics: (holder: string, journal: string) => {
         writeFileSync(join(dir, 'holder'), holder)
@@ -3880,6 +3932,11 @@ done
         }
         expect(await stopBox(sandboxId, deps)).toEqual({ kind: 'verified' })
         expect(f.value(f.names.socket, 'enabled')).toBe('disabled')
+        // Parking never reloads the manager (PID1 for a system-mode box), and
+        // verifies the link on disk while the manager's cached state is stale.
+        expect(f.calls()).toContain(`disable --no-reload ${f.names.socket}`)
+        expect(f.calls()).not.toMatch(/^reload$/m)
+        expect(f.calls()).toContain(`is-enabled ${f.names.socket}`)
         f.reboot()
         for (const unit of f.names.allUnits.split(' ')) expect(f.value(unit, 'active')).toBe('inactive')
         expect(await stopBox(sandboxId, deps)).toEqual({ kind: 'verified' })
@@ -4067,13 +4124,14 @@ describe('boxUnitControl', () => {
     expect(ctl.isActiveCommand()).toBe(`sudo systemctl is-active ficus-box-${unixUser}.service`)
   })
 
-  it('keeps docker-bearing and legacy boxes on the user manager, byte-identical to the pre-density commands', () => {
+  it('keeps docker-bearing and legacy boxes on the user manager, reached without a logind session', () => {
     for (const sandboxId of ['squad_s1', 'system_manager_u1', 'sb-legacy']) {
       const unixUser = boxUnixUser(sandboxId)
       const ctl = boxUnitControl({ sandboxId, unixUser })
       expect(ctl.mode).toBe('user')
       expect(ctl.unit).toBe('ficus-sandbox-server.service')
-      expect(ctl.systemctl).toBe(`sudo systemctl --machine=${unixUser}@.host --user`)
+      expect(ctl.systemctl).toBe(boxUserSystemctl(unixUser))
+      expect(ctl.systemctl).not.toContain('--machine')
       // `$uid` is a REMOTE shell variable the caller defines (`uid=$(id -u …)`);
       // these two strings are exactly what the machine snapshot used to inline.
       expect(ctl.journalctl).toBe(
@@ -4418,21 +4476,21 @@ describe('box unit commands by mode', () => {
     expect(provCall.command).toContain('--unit-mode system')
     expect(provCall.command).toContain('--lock-wait-seconds 75')
     expect(provCall.command).not.toContain('--with-docker')
-    // Resuming pairs persistent parking with enable --now; failure is not
+    // Resuming pairs persistent parking with enable + start; failure is not
     // hidden by a successful server restart.
     const legacy = `${FOREIGN_BOX_UNIT_PREFIX}-${unixUser}`
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
-    expect(restart).toContain('flock -x -w 7 200')
+    expect(restart).toContain('box_lock_wait=7\n')
     expect(restart).toContain(`ficus-box-${unixUser}.lock`)
     expect(restart).toContain(
-      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; if ! sudo systemctl enable --now ficus-box-${unixUser}.socket; then `
+      `sudo systemctl reset-failed ${unit} 2>/dev/null || true; if ! { { [ "$(sudo systemctl is-enabled ficus-box-${unixUser}.socket 2>/dev/null)" = enabled ] || sudo systemctl enable ficus-box-${unixUser}.socket; } && sudo systemctl start ficus-box-${unixUser}.socket; }; then `
     )
     expect(restart).toContain(`; fi && sudo systemctl restart ${unit} && `)
     // Finalized runtime control never falls back to old names.
     expect(restart).not.toContain(`sudo systemctl restart ${legacy}.service`)
 
     const stop = await stopCommand(sandboxId)
-    expect(stop).toContain('flock -x -w 7 200')
+    expect(stop).toContain('box_lock_wait=7\n')
     expect(stop).toContain(`ficus-box-${unixUser}.lock`)
     expect(stop).toContain(
       `sudo systemctl stop ficus-box-${unixUser}.socket ficus-box-${unixUser}-proxy.service ${unit}`
@@ -4456,7 +4514,7 @@ describe('box unit commands by mode', () => {
     const provCall = calls.find((c) => c.command.includes('box-provision.sh'))!
     expect(provCall.command).toContain('--unit-mode user')
     expect(provCall.command).toContain('--with-docker')
-    const userCtl = `sudo systemctl --machine=${unixUser}@.host --user`
+    const userCtl = inLockedScript(boxUserSystemctl(unixUser))
     const restart = calls.find((c) => c.command.includes('systemctl'))!.command
     expect(restart).toContain(
       `${userCtl} reset-failed ficus-sandbox-server.service 2>/dev/null || true; if ! ${userCtl} enable --now ficus-sandbox-server.socket; then `
@@ -5452,7 +5510,7 @@ it('starts the replacement server before reopening an idle-adoption activation s
   )
   const command = calls.find((call) => call.command.includes(' restart '))!.command
   expect(command.indexOf('restart ficus-box-box_fixture.service')).toBeLessThan(
-    command.indexOf('enable --now ficus-box-box_fixture.socket')
+    command.indexOf('start ficus-box-box_fixture.socket')
   )
 })
 

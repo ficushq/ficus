@@ -1648,6 +1648,15 @@ jobs:
               echo "::error::rewind target $(git rev-parse HEAD) is not an ancestor of PR head ${{ github.event.pull_request.head.sha }} — the apply below cannot fast-forward"
               exit 1
             fi
+            # Install the rewound commit's own dependencies. The install step
+            # above ran on the merge commit, so node_modules still matches
+            # main's tip, and the apply only installs when ITS diff (fork point
+            # to PR head) changes package.json or bun.lock. Skipping this built
+            # the PR head against main's dependencies: once main moved to Hono 5
+            # (@hono/bun), every PR forked before it failed build:core with
+            # Could not resolve "hono/bun". A real install at this commit has
+            # this commit's dependencies, so that is what the apply starts from.
+            bun install --frozen-lockfile
             curl -sS -o /tmp/patch-settings.json -w 'patch-settings HTTP %{http_code}\n' -X PATCH \
               -H "Authorization: Bearer $PW" -H 'Content-Type: application/json' \
               -d '{"branch":"${{ github.event.pull_request.head.sha }}"}' \
@@ -1657,6 +1666,8 @@ jobs:
             # Same idea for manually dispatched runs: rewind to the merge base
             # with main and target the dispatched sha (the pushed branch head).
             git checkout --quiet --detach "$(git merge-base HEAD origin/main)"
+            # Same reason as the pull_request rewind: start from this commit's dependencies.
+            bun install --frozen-lockfile
             curl -sS -o /tmp/patch-settings.json -w 'patch-settings HTTP %{http_code}\n' -X PATCH \
               -H "Authorization: Bearer $PW" -H 'Content-Type: application/json' \
               -d "{\"branch\":\"$GITHUB_SHA\"}" http://localhost:3100/api/updates/settings

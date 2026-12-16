@@ -98,13 +98,16 @@ function StructuredDecisionActions({
         <p className="text-sm text-secondary">Recovery stopped. Authorized replanning is required.</p>
       ) : request.kind === 'continue' ? (
         <div className="flex flex-wrap gap-2">
-          <button
-            className="ficus-button ficus-button-primary min-h-10 px-3 py-2 text-sm disabled:opacity-50"
-            disabled={locked}
-            onClick={() => mutation.mutate({ action: 'continue', expectedVersion: version })}
-          >
-            Continue
-          </button>
+          {/* A hold no current attempt owns always refuses Continue; Stop retires it. */}
+          {!structured.unbound && (
+            <button
+              className="ficus-button ficus-button-primary min-h-10 px-3 py-2 text-sm disabled:opacity-50"
+              disabled={locked}
+              onClick={() => mutation.mutate({ action: 'continue', expectedVersion: version })}
+            >
+              Continue
+            </button>
+          )}
           <button
             className={buttonClass}
             disabled={locked}

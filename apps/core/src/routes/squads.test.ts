@@ -28,6 +28,7 @@ import {
   getLocalDeployment,
   updateLocalDeploymentRecord,
 } from '../services/deploy/local-deployment-service'
+import { ownedLocalDeploymentSessionName } from '../services/deploy/local-deployment-process-supervisor'
 import { identityMiddleware } from '../middleware/identity'
 import { restoreExtendedIdleTimeout } from '../middleware/read-deadline'
 import { jsonBodyErrorHandler, jsonBodyErrorMiddleware } from '../middleware/json-body-errors'
@@ -1599,15 +1600,22 @@ describe('squads routes', () => {
         command: 'bun start',
         restartPolicy: 'never',
       })
+      const runId = crypto.randomUUID()
+      const session = ownedLocalDeploymentSessionName({ localDeploymentId: appRecord.id, runId })
+      await updateLocalDeploymentRecord(appRecord.id, { managedRunId: runId, status: 'running' })
       let removed = false
+      let checked = false
       const manager = spyOn(sandboxFactory, 'getSandboxManager').mockReturnValue({
         removeSandbox: async () => {
+          expect(checked).toBe(true)
           removed = true
         },
-        exec: async () => {
+        exec: async (_sandboxId: string, args: string[]) => {
           if (removed) throw new Error('Box already removed')
+          expect(args[2]).toContain(session)
+          checked = true
           return Buffer.from(
-            'FICUS_STOP_RECORD reason=stopped\nFICUS_STOP_RECORD request=sandbox-stop\nFICUS_STOP_RECORD exitCode=143\n'
+            `FICUS_STOP_RECORD reason=stopped\nFICUS_STOP_RECORD request=sandbox-stop\nFICUS_STOP_RECORD exitCode=143\nFICUS_MANAGED_CLEANUP_CONFIRMED ${session}\n`
           )
         },
       } as never)
@@ -1627,10 +1635,14 @@ describe('squads routes', () => {
       }
     })
 
-    it('removes the sandbox when app stops never answer, and marks the apps with the sandbox reason', async () => {
+    it('removes the sandbox when app stops never answer, and treats the removal as the end of those runs', async () => {
       const squad = await Squad.create({ name: `${testPrefix} hung stop`, purpose: 'test' })
       const always = await createLocalDeployment(squad, { name: 'web', command: 'bun start' })
       const never = await createLocalDeployment(squad, { name: 'api', command: 'bun api', restartPolicy: 'never' })
+      const alwaysRunId = crypto.randomUUID()
+      const neverRunId = crypto.randomUUID()
+      await updateLocalDeploymentRecord(always.id, { managedRunId: alwaysRunId, status: 'running' })
+      await updateLocalDeploymentRecord(never.id, { managedRunId: neverRunId, status: 'running' })
       let removed = false
       let execs = 0
       const deadline = process.env.LOCAL_APP_SANDBOX_STOP_DEADLINE_MS
@@ -1658,11 +1670,13 @@ describe('squads routes', () => {
         expect(await getLocalDeployment(always.id)).toMatchObject({
           status: 'crashed',
           processId: null,
+          managedRunId: 'idle',
           keepSandboxAlive: false,
           lastStop: { reason: 'sandbox_stop', exitCode: null },
         })
         expect(await getLocalDeployment(never.id)).toMatchObject({
           status: 'stopped',
+          managedRunId: 'idle',
           lastStop: { reason: 'sandbox_stop' },
         })
       } finally {

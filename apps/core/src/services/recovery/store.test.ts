@@ -2468,3 +2468,108 @@ test('recovery for an actionable delivery retains its exact completed attempt an
     .where(eq(workStreamFlowRuns.workStreamId, stream.id))
   expect(await recoveryContinuationIsCurrent(db, wake!.id, worker.id)).toBe(false)
 })
+
+/** Records a push for `waitId`, wires the dismiss triggers to the real committed-close check, and reports what was dismissed. */
+async function waitDismissalHarness(waitId: string) {
+  const { eventEmitter } = await import('../../lib/infra/event-emitter')
+  const {
+    PushDismissals,
+    PushDismissQueue,
+    PushKeyRecord,
+    committedClosedWaitIds,
+    pushRef,
+    registerPushDismissTriggers,
+  } = await import('../push/dismiss')
+  const record = new PushKeyRecord()
+  const queue = new PushDismissQueue(record, {
+    getDevices: async () => [],
+    relayConfigured: () => false,
+    managed: () => false,
+    appleEnabled: () => true,
+    origin: () => undefined,
+    sendRelay: async () => ({ accepted: true }),
+    sendManaged: async () => ({ ok: true }),
+    sendDirect: async () => ({ ok: true, status: 200 }),
+  })
+  const dismissals = new PushDismissals(record, queue)
+  dismissals.recordPush(['user-a', 'user-b'], `action:${waitId}`, [pushRef.wait(waitId)])
+  const announced: string[][] = []
+  const offAnnounced = eventEmitter.on('workStream.waitsClosed', (data) => announced.push(data.waitIds))
+  const offTriggers = registerPushDismissTriggers(eventEmitter, () => dismissals, {
+    delayMs: 20,
+    closedWaitIds: committedClosedWaitIds,
+  })
+  return {
+    announced,
+    async dismissedUsers() {
+      await Bun.sleep(150)
+      const users = queue.pendingUsers().sort()
+      await queue.flushAll()
+      return users
+    },
+    off() {
+      offAnnounced()
+      offTriggers()
+    },
+  }
+}
+
+test('resolving a typed input dismisses its pushed Needs you notice for every recipient', async () => {
+  const { requestStructuredInput, resolveStructuredInput } = await import('./structured-input')
+  const wait = await requestStructuredInput(
+    stream.id,
+    {
+      schemaVersion: 1,
+      kind: 'decide',
+      purpose: 'task-decision',
+      subject: 'Choose a layout',
+      options: [
+        { id: 'compact', label: 'Compact' },
+        { id: 'wide', label: 'Wide' },
+      ],
+    },
+    { createdBy: 'agent', createdByAgentId: worker.id }
+  )
+  const h = await waitDismissalHarness(wait.id)
+  try {
+    await resolveStructuredInput(
+      stream.id,
+      wait.id,
+      { action: 'choose', optionId: 'compact', expectedVersion: wait.structured!.version },
+      { userId: ownerId }
+    )
+    expect(h.announced).toEqual([[wait.id]])
+    expect(await h.dismissedUsers()).toEqual(['user-a', 'user-b'])
+  } finally {
+    h.off()
+  }
+})
+
+test('a Continue decision on a work stream recovery hold dismisses the hold push', async () => {
+  await captureFixtureAttempt()
+  const api = await store()
+  const origin = { agentId: worker.id, executionId: execution.id }
+  const input = (id: string) => ({
+    operationKey: 'operation-dismiss',
+    attempted: 'Run project tests',
+    invocationId: id,
+    error: new Error('test process failed'),
+  })
+  await api.recordRecoveryFailure(origin, input('one'))
+  await api.recordRecoveryFailure(origin, input('two'))
+  const record = await api.recordRecoveryFailure(origin, input('three'))
+  const waitId = record.waitId!
+  expect(waitId).toBeTruthy()
+  const h = await waitDismissalHarness(waitId)
+  try {
+    await api.decideRecovery(
+      record.id,
+      { action: 'continue', expectedVersion: record.version },
+      { agentId: squad.managerAgentId! }
+    )
+    expect(h.announced).toEqual([[waitId]])
+    expect(await h.dismissedUsers()).toEqual(['user-a', 'user-b'])
+  } finally {
+    h.off()
+  }
+})

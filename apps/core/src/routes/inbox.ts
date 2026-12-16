@@ -19,6 +19,7 @@ import {
 } from '@ficus/shared'
 import { inboxAttachmentAccess, inboxRecipientDenial, type InboxDenial } from '../services/inbox/access'
 import { InboxMessage } from '../entities/InboxMessage'
+import { pushDismissals, pushRef } from '../services/push/dismiss'
 import { InboxAttachment } from '../entities/InboxAttachment'
 import { stableUuidFromParts } from '@ficus/shared/node'
 import { readAttachmentFile as readAttachmentBytes } from '../services/inbox/attachment-storage'
@@ -280,7 +281,11 @@ export const inboxRouter = new Hono()
 
     if (type === 'system') {
       const uid = await systemReaderUserId(c.get('identity'))
-      if (uid) await InboxMessage.markAllSystemRead(uid)
+      if (uid) {
+        await InboxMessage.markAllSystemRead(uid)
+        // Shared system read state is per reader, so only this reader's phones drop the alerts.
+        pushDismissals().dismissByRef(pushRef.mailbox('system', SYSTEM_RECIPIENT_ID), [uid])
+      }
       return c.json({ success: true })
     }
 
@@ -582,7 +587,10 @@ export const inboxRouter = new Hono()
     // Shared system messages track read state per-reader, not on the shared row.
     if (result.message.recipientType === 'system') {
       const uid = await systemReaderUserId(c.get('identity'))
-      if (uid) await InboxMessage.markSystemMessageRead(result.message.id, uid)
+      if (uid) {
+        await InboxMessage.markSystemMessageRead(result.message.id, uid)
+        pushDismissals().dismissByRef(pushRef.message(result.message.id), [uid])
+      }
       return c.json({ success: true })
     }
     await result.message.markAsRead()

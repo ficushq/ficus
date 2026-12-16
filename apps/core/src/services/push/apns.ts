@@ -13,6 +13,7 @@ import {
   type ApnsSendResult,
   type LiveActivityPushInput,
 } from '@ficus/shared/apns'
+import { buildApnsDismissPayload } from '@ficus/shared/push-dismiss'
 export {
   normalizePemKey,
   buildApnsHeaders,
@@ -142,5 +143,28 @@ export async function sendApnsLiveActivity(
     body: JSON.stringify(buildLiveActivityPayload(payload)),
     deviceEnvironment,
     pushType: 'liveactivity',
+  })
+}
+
+/**
+ * Send a silent dismiss push: a background push (no alert, sound or badge) that wakes the app so it
+ * can remove the delivered notifications named by `keys` (at most PUSH_DISMISS_MAX_KEYS). `origin`
+ * is this server's web origin, so an app paired with several servers removes only this one's
+ * notifications. Best effort: iOS throttles background pushes and drops them for a force-quit app.
+ */
+export async function sendApnsDismiss(
+  deviceToken: string,
+  keys: string[],
+  deviceEnvironment?: ApnsEnvironment,
+  origin?: string
+): Promise<ApnsSendResult> {
+  const config = getApnsConfig()
+  if (!config) return { ok: false, status: 0, reason: 'not-configured' }
+  return dispatchApns({
+    config,
+    deviceToken,
+    body: JSON.stringify(buildApnsDismissPayload(keys, origin)),
+    deviceEnvironment,
+    pushType: 'background',
   })
 }

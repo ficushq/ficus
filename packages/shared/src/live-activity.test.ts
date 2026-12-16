@@ -9,6 +9,7 @@ import {
   shouldShowLiveActivity,
   workBucket,
 } from './live-activity'
+import { selectWorkStreamPresentationState } from './status-presentation'
 import { workStreamWaitsOnViewer, type WorkStreamViewer } from './work-stream-time'
 
 function stream(overrides: Partial<WorkStream> = {}): WorkStream {
@@ -142,6 +143,7 @@ describe('buildWorkInterestSnapshot', () => {
     const snapshot = buildWorkInterestSnapshot([stream({ openWaits: wait('manual') })])
     expect(snapshot.top[0]).toEqual({
       bucket: 'needsYou',
+      presentationState: 'blocked',
       id: 'ws-1',
       squadId: 'sq-1',
       title: 'Ship the widget',
@@ -237,6 +239,33 @@ describe('manual wait actors in native projections', () => {
     ).toEqual(['human', 'legacy', 'unknown'])
     // The widget row keeps its existing shape: wait types only, never the actor's message.
     expect(snapshot.top.find((row) => row.id === 'owner')?.openWaitTypes).toEqual(['manual'])
+  })
+
+  test('widget rows tell an owner wait from a manager wait as the app badge does', () => {
+    const sources = [
+      stream({ id: 'human', openWaits: manual('human'), derivedState: 'blocked' }),
+      stream({ id: 'owner', openWaits: manual('owner'), derivedState: 'blocked' }),
+      stream({ id: 'manager', openWaits: manual('manager'), derivedState: 'blocked' }),
+    ]
+    const snapshot = buildWorkInterestSnapshot(sources, you)
+    const rows = Object.fromEntries(snapshot.top.map((row) => [row.id, row]))
+    for (const [id, presentationState] of [
+      ['human', 'blocked'],
+      ['owner', 'waiting_on_owner'],
+      ['manager', 'waiting_on_manager'],
+    ] as const) {
+      const source = sources.find((candidate) => candidate.id === id)!
+      // The same selector as the app badge, not a second copy of its rules.
+      expect(selectWorkStreamPresentationState(source)).toBe(presentationState)
+      expect(rows[id]!.presentationState).toBe(presentationState)
+    }
+    // Both non-human waits keep the same coarse bucket and wait types older clients render.
+    for (const id of ['owner', 'manager']) {
+      expect(rows[id]).toMatchObject({ bucket: 'externalWait', openWaitTypes: ['manual'] })
+    }
+    // The Live Activity rows (and the relay schema behind them) keep their shape.
+    for (const row of snapshot.liveActivity.top) expect(row).not.toHaveProperty('presentationState')
+    expect(JSON.stringify(snapshot)).not.toContain('secret')
   })
 
   test('an owner-only wait does not keep the Live Activity visible', () => {

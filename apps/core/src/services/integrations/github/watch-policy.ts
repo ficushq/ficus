@@ -2,12 +2,14 @@ import {
   effectiveSquadEventRules,
   deliveryPullRequests,
   resolveCodeHostReference,
+  workStreamCiPullRequest,
   resolveTrackedResources,
   integrationValueAt,
   type IntegrationSubscription,
 } from '@ficus/shared'
 import type { EventPollingWatch } from '../event-polling-runner'
 import type { GitHubPrPollingConfig } from './event-poller'
+import { prChecksResourceKey, type GitHubPrChecksConfig } from './pr-checks'
 import { isRepositoryPattern } from './repository-enumeration'
 
 export interface GitHubPrReference {
@@ -66,6 +68,7 @@ export function findGitHubPrUrl(value: unknown): GitHubPrReference | null {
 
 export interface WorkStreamCandidate {
   deliveryPresentation?: boolean
+  pendingPrChecks?: boolean
   squadId: string
   status: 'active' | 'queued' | 'done' | 'canceled' | string
   metadata: unknown
@@ -73,7 +76,10 @@ export interface WorkStreamCandidate {
 }
 
 export interface GitHubPrWatchPolicyOptions {
-  resolveConnection: (squadId: string, connectionId?: string) => Promise<{ id: string } | undefined>
+  resolveConnection: (
+    squadId: string,
+    connectionId?: string
+  ) => Promise<{ id: string; materialRevision?: string } | undefined>
   listWorkStreams: () => Promise<readonly WorkStreamCandidate[]>
   listSquads?: () => Promise<readonly { id: string; metadata: unknown }[]>
   lastRealDeliveries: (provider: string, repos: readonly string[]) => Promise<Map<string, Date>>
@@ -105,7 +111,7 @@ export class GitHubPrWatchPolicy {
     const cutoff = new Date(now.getTime() - (this.#options.realDeliveryLookbackDays ?? 7) * 86_400_000)
     const drafts = new Map<string, EventPollingWatch>()
 
-    const connections = new Map<string, Promise<{ id: string } | undefined>>()
+    const connections = new Map<string, Promise<{ id: string; materialRevision?: string } | undefined>>()
     const resolve = (squadId: string, connectionId?: string) => {
       const key = JSON.stringify([squadId, connectionId ?? null])
       let pending = connections.get(key)
@@ -115,6 +121,7 @@ export class GitHubPrWatchPolicy {
       }
       return pending
     }
+    const checksWatches = new Map<string, EventPollingWatch>()
     const repositoryWatches = new Map<string, EventPollingWatch>()
     const watchRepositoryEvents = (squadId: string, connectionId: string, repository: string) => {
       const [owner, repo] = repository.toLowerCase().split('/')
@@ -153,6 +160,33 @@ export class GitHubPrWatchPolicy {
 
     for (const stream of candidates) {
       if (stream.status === 'done' || stream.status === 'canceled') continue
+      const ownPr = stream.pendingPrChecks ? workStreamCiPullRequest(stream.metadata) : undefined
+      if (ownPr) {
+        const connection = await resolve(stream.squadId, ownPr.connectionId)
+        if (connection?.materialRevision) {
+          const [owner, repo] = ownPr.repository.toLowerCase().split('/')
+          const key = prChecksResourceKey(stream.squadId, connection.id, `${owner}/${repo}`, ownPr.number)
+          const configuration: GitHubPrChecksConfig = {
+            kind: 'pr-checks',
+            owner,
+            repo,
+            number: ownPr.number,
+            connectionRevision: connection.materialRevision,
+          }
+          checksWatches.set(key, {
+            providerKey: 'github',
+            resourceKey: key,
+            active: true,
+            connection: {
+              id: connection.id,
+              squadId: stream.squadId,
+              providerKey: 'github',
+              adapterVersion: 1,
+              configuration,
+            },
+          })
+        }
+      }
       const refs: (GitHubPrReference & { connectionId?: string })[] = []
       const legacy = findGitHubPrUrl(stream.metadata)
       if (legacy) {
@@ -271,7 +305,7 @@ export class GitHubPrWatchPolicy {
         })
       ),
     ]
-    if (repositories.length === 0) return [...repositoryWatches.values()]
+    if (repositories.length === 0) return [...repositoryWatches.values(), ...checksWatches.values()]
     const deliveries = await this.#options.lastRealDeliveries('github', repositories)
     const relayed =
       (await this.#options.lastRelayDeliveries?.(
@@ -291,6 +325,8 @@ export class GitHubPrWatchPolicy {
         if (deliveredAt) config.lastVerifiedWebhookDeliveryAt = deliveredAt.toISOString()
         return config.deliveryPresentation === true || !deliveredAt || deliveredAt < cutoff
       }),
+      // Presentation is opportunistic; leave existing delivery and feedback watches first.
+      ...checksWatches.values(),
     ]
   }
 }

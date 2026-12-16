@@ -95,6 +95,8 @@ Use `ask_human` (or tell your manager) instead of acting when:
   usage or capacity warnings. That needs `system:logs`.
 - Instance-wide cleanup is needed: removing dormant agents now, cleaning up all
   squads, or workspace or package-store garbage collection. That needs `system:cleanup`.
+  A holder removes a dormant agent and its box with `ficus agent remove-dormant <agent-id>`
+  (`--dry-run` previews it); `ficus agent delete` and `ficus squad unspawn` refuse dormant squad agents.
 - The largest item is someone else's work, a repository clone or a worktree you
   did not create, or anything whose owner you cannot confirm.
 - Stored files on the Ficus host are large. Removing attachments or images is a

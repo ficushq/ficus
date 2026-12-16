@@ -14,7 +14,36 @@ import {
   trackedResourceObjectSchema,
   trackedResourceSchema,
   trackedResourceUrl,
+  workStreamCiPullRequest,
 } from './code-hosting'
+
+describe('the work stream CI link', () => {
+  const codeHost = { integration: 'github', repository: 'Acme/Widgets', changeRequest: { number: 7 } }
+
+  test('matches the explicit binding, with repository and PR number scoped together', () => {
+    expect(workStreamCiPullRequest({ codeHost })).toMatchObject({ key: 'github:acme/widgets:pull_request:7' })
+    for (const url of [
+      'https://github.com/other/widgets/pull/7',
+      'https://github.com/acme/widgets/pull/8',
+      'https://github.com/acme/widgets/issues/7',
+      'https://example.org/acme/widgets/pull/7',
+    ]) {
+      expect(workStreamCiPullRequest({ codeHost: { ...codeHost, changeRequest: { number: 7, url } } })).toBeUndefined()
+    }
+  })
+
+  test('does not treat a source, legacy link, or tracked PR as the bound change request', () => {
+    expect(
+      workStreamCiPullRequest({
+        github: { repo: 'Acme/Widgets', pr: { number: 7 } },
+        sources: [{ url: 'https://github.com/acme/widgets/pull/7' }],
+        tracked: [
+          { integration: 'github', repository: 'acme/widgets', kind: 'pull_request', number: 7, delivery: true },
+        ],
+      })
+    ).toBeUndefined()
+  })
+})
 
 describe('tracked resources', () => {
   test('keys and urls are canonical and case-insensitive on repository', () => {

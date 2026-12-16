@@ -295,7 +295,7 @@ export function deliveryReadinessContent(
   return [
     `The delivery pull request for work stream ${ref} looks actionable: the code host reports it merge-ready, a reviewer with write access approved the current head, and auto-merge is not enabled on that head.`,
     ...lines,
-    `Ficus has not merged or enabled anything. Before acting, re-verify live that the head is unchanged, that the effective required approval is on that exact head, and that all applicable checks passed (skipped checks are not passes), then follow the delivery instructions from \`ficus workstream flow ${ref}\`. The pull request is likely already mergeable, so \`gh pr merge --auto\` would merge it at once: queue or merge only with \`ficus pr merge <pr-number> --workstream ${ref} --head <head-sha>\` as those instructions say, which merges only under the approval policy; never use administrator powers or bypass reviews, checks or branch protections. This notice is sent once per head.`,
+    `Ficus has not merged or enabled anything. Before acting, re-verify live that the head is unchanged, that the effective required approval is on that exact head, and that all applicable checks passed (skipped checks are not passes) or the repository has no PR CI on that head (\`ficus pr merge\` checks both), then follow the delivery instructions from \`ficus workstream flow ${ref}\`. The pull request is likely already mergeable, so \`gh pr merge --auto\` would merge it at once: queue or merge only with \`ficus pr merge <pr-number> --workstream ${ref} --head <head-sha>\` as those instructions say, which merges only under the approval policy; never use administrator powers or bypass reviews, checks or branch protections. This notice is sent once per head.`,
   ].join('\n')
 }
 

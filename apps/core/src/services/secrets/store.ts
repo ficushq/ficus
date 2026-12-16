@@ -664,6 +664,13 @@ export class SecretStore {
     return this.cache.get(key) ?? this.readEnvironmentWithMatcher(key, this.readEnvironmentKey(key))
   }
 
+  /** Read the current encrypted value for a server-side consumer. No cache or environment fallback. */
+  async readStoredValue(key: string): Promise<string | undefined> {
+    if (!this.encryptionKey || isManagedSecretKey(key) || isRetiredDeploymentKey(key)) return undefined
+    const row = await this.selectRow(key)
+    return row ? decrypt(row.encryptedValue, row.iv, this.encryptionKey) : undefined
+  }
+
   /**
    * Set a secret value. Encrypts and writes to DB, updates cache.
    */

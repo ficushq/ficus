@@ -1,5 +1,8 @@
 # Integration command execution
 
+Private container images use [managed GHCR pulls](ghcr-pull.md), not command
+execution or a Docker credential in the agent environment.
+
 Integration execution is an unrestricted, per-command credential path. GitHub, Linear, Notion and the six deployment providers use it. Legacy squad/global/per-agent key delivery is retired; see the [automatic cleanup upgrade notes](../upgrade/secret-exposure-retirement.md) for durable pending/failed runtime cleanup and retry behavior.
 
 ## Plugin contract
