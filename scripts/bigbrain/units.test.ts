@@ -122,6 +122,10 @@ test('fixed root launcher serializes across SSH interruption and bounds every de
   ])
     expect(launcher).toContain(setting)
   expect(launcher).not.toContain('$@')
+  // The worker itself never gets an IP socket: Caddy's admin API is reached only through the
+  // separate reload unit (ingress.ts CADDY_RELOAD).
+  expect(launcher).toContain("--property='RestrictAddressFamilies=AF_UNIX AF_NETLINK' \\\n")
+  expect(launcher).not.toMatch(/AF_INET|IPAddressAllow/)
   const child = Bun.spawn(['/bin/bash', '-n'], { stdin: 'pipe', stdout: 'ignore', stderr: 'pipe' })
   child.stdin.write(launcher)
   child.stdin.end()
