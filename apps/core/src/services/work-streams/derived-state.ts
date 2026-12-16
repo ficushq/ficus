@@ -185,13 +185,15 @@ export async function computeDerivedStates(
   if (streams.length === 0) return result
 
   const ids = streams.map((s) => s.id)
-  const holdsByStream = await (deps.loadDeliveryHolds ?? ((ids) => loadDeliveryHolds(db, ids)))(ids)
-  const [waitsByStream, deliveryByStream, slotWaits] = await Promise.all([
+  // Read once, in the same round as the rest: delivery presentation waits on the same read.
+  const holdsRead = (deps.loadDeliveryHolds ?? ((ids) => loadDeliveryHolds(db, ids)))(ids)
+  const [waitsByStream, deliveryByStream, slotWaits, holdsByStream] = await Promise.all([
     listOpenWaitsForStreams(ids),
-    (deps.loadDelivery ?? ((ids) => loadDeliveryPresentations(db, ids, holdsByStream)))(ids),
+    (deps.loadDelivery ?? ((ids) => loadDeliveryPresentations(db, ids, holdsRead)))(ids),
     (deps.loadSlotWaits ?? loadStreamSlotWaits)(
       streams.filter((s) => s.status === 'active' && !s.pause).map((s) => s.id)
     ),
+    holdsRead,
   ])
 
   // The persisted actor records the original route. A manager can become

@@ -766,14 +766,14 @@ export async function loadDeliveryHolds(
 
 /**
  * Batched local reads only: serialization never performs provider requests. A delivery a dependency
- * holds (`loadDeliveryHolds`, passed in when the caller already read it) has no code-host presentation:
+ * holds (`loadDeliveryHolds`, passed in, or its pending read, when the caller reads it too) has no code-host presentation:
  * changes requested or a code-host wait are not what it waits on. Only a delivery approval, a person's
  * gate backed by its own wait, is kept.
  */
 export async function loadDeliveryPresentations(
   store: DbHandle,
   ids: string[],
-  holds?: ReadonlyMap<string, WorkStreamDeliveryHold[]>
+  holds?: ReadonlyMap<string, WorkStreamDeliveryHold[]> | Promise<ReadonlyMap<string, WorkStreamDeliveryHold[]>>
 ) {
   const result = new Map<string, WorkStreamDeliveryPresentation>()
   const [evidence, held] = await Promise.all([loadDeliveryEvidence(store, ids), holds ?? loadDeliveryHolds(store, ids)])
