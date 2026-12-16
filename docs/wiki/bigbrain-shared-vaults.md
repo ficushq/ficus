@@ -389,6 +389,14 @@ the vault's squad attachments return when it does.
   reports that as `null is not an object (evaluating 'result.vault')`. Publishing the sites, and
   creating an owner device link, fail with `tls_unavailable` instead of leaving a vault
   unreachable. A request that never reached the vault does not use up its device link.
+- After `caddy validate` accepts the sites, the controller reloads Caddy with the command its
+  unit's `ExecReload` runs (`caddy reload --config /etc/caddy/Caddyfile --force`, as the `caddy`
+  user), not through `systemctl reload`. Caddy before 2.11.3, including Ubuntu 24.04's 2.6.2,
+  never tells systemd a rejected reload has finished. systemd then keeps `caddy.service`
+  `reloading` for 90 seconds, and every `systemctl reload` in that window outlasts the
+  controller's 30-second limit. One rejected reload used to fail every vault change for the
+  next 90 seconds. The CLI reports each reload's own result, and the next successful reload
+  also ends systemd's `reloading` state.
 - Installing or upgrading the runtime **restarts** the gateway and succeeds only when the new
   process answers from the published routes and runs the installed release. `systemctl enable
 --now` and `start` leave a running process alone. An earlier installer used them, so after an

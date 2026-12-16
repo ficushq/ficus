@@ -328,6 +328,16 @@ try {
     JSON.stringify(probe.capabilities?.reasonCode ?? [probe.code, probe.stderr])
   )
 
+  // ---------------------------------------------------------------- Caddy holds HTTPS before any vault
+  // As in production, where Core's own site keeps 443 bound for as long as Caddy runs, publishing a
+  // vault reuses Caddy's listener rather than binding the port afresh (loopback only: CI setup).
+  const https = sh(['/usr/bin/ss', '-Htlnp', 'sport = :443']).stdout.trim().split('\n').filter(Boolean)
+  check(
+    'Caddy holds HTTPS on loopback only before any vault exists',
+    https.length > 0 && https.every((line) => line.split(/\s+/)[3] === '127.0.0.1:443' && line.includes('"caddy"')),
+    https.join(' ; ').slice(0, 300)
+  )
+
   // ---------------------------------------------------------------- two vaults
   const a = create(A, 'Alpha')
   check(
@@ -447,6 +457,57 @@ try {
       `real Caddy routes the vault host to the vault (${label}: 401 with the BigBrain protocol, not an empty 200)`,
       edge.status === 401 && edge.protocol === '1' && edge.bytes > 0,
       `${edge.status} protocol=${edge.protocol ?? 'none'} bytes=${edge.bytes}`
+    )
+  }
+
+  // ---------------------------------------------------------------- a reload Caddy rejects
+  // Regression for the flaky "systemctl reload=operation_failed": this runner's Caddy (2.6.2) never
+  // sends READY=1 after a load it rejects, so systemd keeps caddy.service "reloading" for 90s and a
+  // `systemctl reload` in that window outlived the publish bound: one rejected reload failed every
+  // vault create after it. Make the origin key unreadable to Caddy (root still validates), publish a
+  // change Caddy must reject, restore the key and publish again at once.
+  {
+    const { publishIngress } = await import('./ingress')
+    const siteB = `/etc/ficus/bigbrain-caddy/${B}.caddy`
+    const caddyState = async (want: string) => {
+      let state = ''
+      for (let i = 0; i < 30 && (state = unitProperty('caddy.service', 'ActiveState')) !== want; i++)
+        await Bun.sleep(100)
+      return state
+    }
+    const outcome = () =>
+      publishIngress().then(
+        () => 'published',
+        (e) => String(e?.message)
+      )
+    must(['/bin/rm', siteB])
+    must(['/bin/chown', 'root:root', '/etc/caddy/tls/origin.key'])
+    let rejected: string
+    let stuck: string
+    try {
+      rejected = await outcome()
+      stuck = await caddyState('reloading')
+    } finally {
+      must(['/bin/chown', 'caddy:caddy', '/etc/caddy/tls/origin.key'])
+    }
+    check(
+      'a reload Caddy rejects fails the publish, restores the sites and leaves systemd reloading Caddy',
+      rejected === 'tls_unavailable' && !existsSync(siteB) && stuck === 'reloading',
+      `${rejected} ${stuck}`
+    )
+    const started = Date.now()
+    const again = await outcome()
+    const took = Date.now() - started
+    const recovered = await caddyState('active')
+    const edge = viaCaddy(B, '/v1/whoami', 'GET')
+    check(
+      "the next publish reloads Caddy at once and ends systemd's reloading state",
+      again === 'published' &&
+        existsSync(siteB) &&
+        recovered === 'active' &&
+        edge.status === 401 &&
+        edge.protocol === '1',
+      `${again} in ${took}ms; ${recovered}; B via Caddy ${edge.status}`
     )
   }
 

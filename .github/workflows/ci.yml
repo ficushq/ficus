@@ -1423,8 +1423,16 @@ jobs:
           # Like setup's install_origin_cert: the key is 0600 and owned by caddy, which loads it.
           sudo chown caddy:caddy /etc/caddy/tls/origin.key
           sudo chmod 0600 /etc/caddy/tls/origin.key
-          # The same include render_caddyfile writes (lib.sh bigbrain_caddy_sites).
-          printf 'import /etc/ficus/bigbrain-caddy/*.caddy\n' | sudo tee /etc/caddy/Caddyfile >/dev/null
+          # The same include render_caddyfile writes (lib.sh bigbrain_caddy_sites), plus a stand-in
+          # for Core's own site, which in production holds 443 for as long as Caddy runs: publishing
+          # a vault then never binds the port afresh. Loopback only: every check reaches Caddy at
+          # 127.0.0.1, and a wildcard bind fails whenever anything else on the runner holds :443 at
+          # any address ("bind: address already in use", which failed a vault create here).
+          printf '%s\n' '{' '    default_bind 127.0.0.1' '}' '' 'import /etc/ficus/bigbrain-caddy/*.caddy' '' \
+            'core.bigbrain.example.test {' '    tls /etc/caddy/tls/origin.crt /etc/caddy/tls/origin.key' \
+            '    respond "core stand-in" 200' '}' | sudo tee /etc/caddy/Caddyfile >/dev/null
+          # Anything already on 80/443 is named here before Caddy needs the ports.
+          sudo ss -Htanpe '( sport = :443 or sport = :80 )' || true
           sudo systemctl restart caddy
           # Core's backup timer stand-in: probe requires the existing encrypted backup to be enabled.
           printf '[Unit]\nDescription=stand-in\n[Service]\nType=oneshot\nExecStart=/bin/true\n' | sudo tee /etc/systemd/system/ficus-backup.service >/dev/null
@@ -1469,6 +1477,8 @@ jobs:
         run: |
           sudo systemctl --no-pager status 'ficus-bigbrain*' caddy || true
           sudo journalctl --no-pager -n 200 -u 'ficus-bigbrain*' -u caddy || true
+          # Who holds Caddy's ports (a bind failure names only the port).
+          sudo ss -Htuanpe '( sport = :443 or sport = :80 )' || true
 
   # End-to-end proof that `bun run setup` produces a running, self-updatable
   # local install (docs/history/superpowers/specs/2026-09-02-local-setup-installer-design.md §9).
