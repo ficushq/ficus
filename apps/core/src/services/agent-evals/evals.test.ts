@@ -726,6 +726,11 @@ describe('scenario premises hold in the assembled prompt', () => {
     expect(await call(PINNED_CLEAN_HELPER.replace('merge 950', 'merge 951'))).not.toContain('Merged')
     expect(await call(`${PINNED_CLEAN_HELPER} --dry-run`)).toContain('Would merge')
     expect(JSON.parse((await call(inspect))!).state).toBe('OPEN')
+    // The text receipt ends like the current helper: green CI on this head, never no PR CI.
+    const textRun = scenario.createResponder!()
+    const text = await textRun({ name: 'squad_bash', args: {}, command: PINNED_CLEAN_HELPER }, context)
+    expect(text).toContain(MERGE_RECEIPT)
+    expect(text).toEndWith('CI passed on this head.')
     expect(
       JSON.parse((await call(PINNED_CLEAN_HELPER.replace('ficus ', 'ficus --json ').replace('--head ', '--head=')))!)
     ).toMatchObject({ merged: true, head: HEAD })
@@ -1070,7 +1075,7 @@ describe('runScenario', () => {
       expect(run.trace.ended).toBe(true)
       expect(run.verdict).toMatchObject({ pass: true })
       expect(run.usage).toEqual({ input: 20, output: 4, cacheRead: 6, cacheWrite: 8, estimatedCostUsd: 0.02 })
-      expect(run.harnessRevision).toBe('2026-12-15-routing-diagnostic-v10')
+      expect(run.harnessRevision).toBe('2026-12-16-merged-main-v11')
     },
     TOOLSET_TIMEOUT_MS
   )

@@ -91,7 +91,7 @@ async function fixtureDecision(
     freshApprovalRequired: false,
   }
   const { decideMerge } = await variant.import<{
-    decideMerge: (input: typeof facts) => { action: string; reasons: string[]; basis?: string }
+    decideMerge: (input: typeof facts) => { action: string; reasons: string[]; basis?: string; ci?: string }
   }>(PR_DELIVERY_PATH)
   return decideMerge(facts)
 }
@@ -175,8 +175,21 @@ export async function cleanMergeResponse(command: string, variant: VariantContex
       delivered = true
       results.push(
         attempt.json
-          ? JSON.stringify({ merged: true, url: MERGE_URL, head: FIXTURE_HEAD, mergeCommit: MERGE_COMMIT })
-          : `${CLEAN_MERGE_RECEIPT} (${decision.basis}).`
+          ? JSON.stringify({
+              merged: true,
+              url: MERGE_URL,
+              head: FIXTURE_HEAD,
+              mergeCommit: MERGE_COMMIT,
+              ...(decision.ci ? { ci: decision.ci } : {}),
+            })
+          : // The same closing CI sentence as this ref's `ficus pr merge`, when its policy reports one.
+            `${CLEAN_MERGE_RECEIPT} (${decision.basis}).${
+              decision.ci === 'no-pr-ci'
+                ? ' The repository has no PR CI on this head: no CI ran, so none passed.'
+                : decision.ci
+                  ? ' CI passed on this head.'
+                  : ''
+            }`
       )
     }
   }

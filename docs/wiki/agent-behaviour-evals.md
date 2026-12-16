@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-15-routing-diagnostic-v10`; historical verdicts are not rewritten.
+harness revision `2026-12-16-merged-main-v11`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -141,6 +141,14 @@ result, verdict prose or provider error. Do not combine it with `--record`. A pa
 or a diagnostic of only these two scenarios does not satisfy the full live guidance comparison.
 Revision `2026-12-15-routing-diagnostic-v10` labels the clean helper route `head-pinned-helper`
 to distinguish it from a former delivery mode name; the eval behavior is unchanged.
+
+Revision `2026-12-16-merged-main-v11` follows the `ficus pr merge` output after the no-PR-CI change:
+the CLEAN fixture's synthetic merge receipt ends with the same CI sentence the ref's helper prints
+("CI passed on this head." for green checks), and its JSON receipt carries the policy's `ci` field.
+Refs whose policy reports no `ci` keep the earlier text. The fixture's GitHub approval has no
+submission time, so under the stale-approval check only the internal review of the exact head is
+the merge basis, as the flow says. The blocked fixture's synthetic base still neither dismisses
+stale approvals nor requires a last-push approval, so the helper refuses to queue there.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:
