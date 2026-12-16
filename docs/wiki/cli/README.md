@@ -132,6 +132,7 @@ ficus squad storage [squad-id] # One squad's storage breakdown (storage:read; de
 ficus squad voice show <id>   # Public voice: assignment, squad layer, resolved text (see ../public-voice.md)
 ficus squad voice use|set|clear|preview|derive <id> # Change or preview it (squads:update)
 ficus squad idle-consultants [squad-id] [--days <n>] [--agent <id>] [--make-dormant [--yes]] # Preview idle consultants; make them dormant (agents:terminate)
+ficus agent remove-dormant <agent-id...> [--dry-run] [--yes] # Remove dormant agents and their boxes now (system:cleanup)
 ```
 
 ### Slot Coordination Commands

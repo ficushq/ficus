@@ -24,3 +24,41 @@ export async function explainDormantRecipient(error: unknown, agentId: string): 
       'restart its sandbox. Re-run with --wake to send anyway.'
   )
 }
+
+/** Server error code for `squad unspawn` of an agent that is already dormant. */
+export const AGENT_ALREADY_DORMANT_CODE = 'AGENT_ALREADY_DORMANT'
+
+/** The next step for a dormant agent that delete and unspawn refuse: remove it and its box now. */
+export function removeDormantHint(agentId: string): string {
+  return (
+    `To remove it and its box now instead of waiting for dormant retention, preview with ` +
+    `ficus agent remove-dormant ${agentId} --dry-run, then run it without --dry-run (requires system:cleanup).`
+  )
+}
+
+/**
+ * `squad unspawn` of a dormant agent: the server refuses with AGENT_ALREADY_DORMANT. Say what that
+ * means and point at remove-dormant; any other error is returned unchanged.
+ */
+export function explainUnspawnDormant(error: unknown, agentId: string): unknown {
+  if (!(error instanceof ApiRequestError) || error.code !== AGENT_ALREADY_DORMANT_CODE) return error
+  return new Error(
+    `Agent ${agentId.slice(0, 8)} is already dormant: its compute is stopped and its box is kept until dormant ` +
+      `retention removes it. ${removeDormantHint(agentId)}`
+  )
+}
+
+/**
+ * `agent delete` refuses squad agents. When the refused agent is dormant, add the remove-dormant
+ * step to the server's reason; any other error (or an agent that is not dormant) is unchanged.
+ * The status comes from a normal permission-checked read, so nothing new is revealed.
+ */
+export async function explainDeleteDormant(error: unknown, agentId: string): Promise<unknown> {
+  if (!(error instanceof ApiRequestError) || error.status !== 400) return error
+  const agent = await apiGet<{ id?: string; status?: string }>(`/api/agents/${encodeURIComponent(agentId)}`).catch(
+    () => null
+  )
+  if (agent?.status !== 'dormant') return error
+  const id = agent.id ?? agentId
+  return new Error(`${error.message}. Agent ${id.slice(0, 8)} is dormant. ${removeDormantHint(id)}`)
+}

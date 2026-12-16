@@ -144,6 +144,18 @@ Storage scans also run on the worker every 12 hours by default. Configure the in
 
 The API equivalents are `GET /api/system/storage` and `POST /api/system/storage/refresh`, with the same permissions and persisted results. `GET /api/system/storage/files` (also `system:logs`) returns per-squad totals of attachments and images stored by Ficus, compared with the attachment quota, on every runtime. Cleanup actions in **Settings → Storage** use `DELETE /api/squads/:id/agents/:agentId` (make dormant), `GET /api/squads/:id/idle-consultants?days=N` and `POST /api/squads/:id/idle-consultants/dormant` (`agents:terminate`), and `POST /api/system/storage/dormant-agents/remove` (`system:cleanup`; returns 202 and removes the accepted agents in the background). See [disk troubleshooting](/self-host/troubleshooting/#find-what-is-using-disk-space) for measurement limits.
 
+### Remove a dormant agent and its box
+
+`ficus agent delete` refuses squad agents and `ficus squad unspawn` refuses an agent that is already dormant; both errors point here. To remove a dormant agent now instead of waiting for the dormant-retention period, preview the removal and then run it:
+
+```sh
+ficus agent remove-dormant <agent-id> --dry-run
+ficus agent remove-dormant <agent-id>
+ficus --json agent remove-dormant <agent-id> <agent-id> --yes
+```
+
+The command reads each agent (full IDs or prefixes of at least 8 characters, up to 500) and shows what removal does: the agent is terminated and can no longer be woken (its record and message history are kept), its personal box `agent_<id>` is removed if it still exists, and the box's `.private` folder is archived for the private-archive retention period. A channel consultant only has its storage freed and stays dormant so a channel message can wake it. Agents that are not dormant, managers and assistants, and channel consultants whose storage is already freed are listed with the reason and never sent. Without `--dry-run` it asks for confirmation, and needs `--yes` when there is no terminal. It sends the eligible agents to `POST /api/system/storage/dormant-agents/remove` (`system:cleanup`), which re-checks each one and queues it for the dormant-retention sweep, so removal finishes in the background over the next few minutes. `--json` returns `agents` (the preview for each agent) and, after a removal, `accepted` and `skipped`. The command exits non-zero when any requested agent is not eligible or not accepted, including in `--dry-run`.
+
 ### Get help
 
 ```sh
