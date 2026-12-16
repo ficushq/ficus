@@ -8,7 +8,7 @@ import type { Transport } from './provider'
 import { createRunner } from './runner'
 import { serve } from './server'
 import { fakeKey, operator, origin, owner, pinnedRepo as repo, workerResult } from './test-fixture'
-import { prepareV11 } from './v11'
+import { comparisonReady, prepareV11 } from './v11'
 import { comparisonReport, renderTable, V11, V11_SCENARIOS, V11_TIERS } from './v11-contract'
 import { scriptedProvider, VERIFICATION_KEY } from './verification'
 
@@ -95,6 +95,13 @@ test('the comparison table is byte-for-byte the pinned renderComparison and reco
     change(value)
     expect(() => comparisonReport(value)).toThrow()
   }
+})
+
+test('the broker accepts the table only after a request for every planned run and none in flight', () => {
+  for (const sequence of [0, 1, 131]) expect(comparisonReady(sequence, 0)).toBe(false)
+  expect(comparisonReady(V11.plannedRuns, 0)).toBe(true)
+  expect(comparisonReady(V11.budget.requests, 0)).toBe(true)
+  expect(comparisonReady(V11.plannedRuns, 1)).toBe(false)
 })
 
 function harness(options: {

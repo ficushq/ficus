@@ -22,6 +22,8 @@ const paths = [
   'scripts/bigbrain',
   'scripts/artifact',
 ]
+// Every planned run makes at least one model request, so a table before that many requests is refused.
+export const comparisonReady = (sequence: number, inFlight: number) => inFlight === 0 && sequence >= V11.plannedRuns
 const worker = [process.execPath, '--no-env-file', '--no-install', join(import.meta.dir, 'v11-worker.ts')]
 // Local Git and dependency preparation are allowed only before accepting an intake request.
 export function prepareV11(path: string, pin: string, repo: string) {
@@ -121,7 +123,11 @@ export function prepareV11(path: string, pin: string, repo: string) {
           serialization: 'json',
           ipc(message: unknown) {
             if (closed || signal.aborted) return
-            if (exact(message, ['type', 'result']) && message.type === 'comparison' && inFlight === 0 && sequence > 0) {
+            if (
+              exact(message, ['type', 'result']) &&
+              message.type === 'comparison' &&
+              comparisonReady(sequence, inFlight)
+            ) {
               try {
                 const comparison = comparisonReport(message.result)
                 closed = true
