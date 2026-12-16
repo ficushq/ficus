@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { eq, inArray } from 'drizzle-orm'
 import { db } from '../../db'
 import { agents, sandboxRecoveryEpisodes, sandboxRecoverySubscriptions } from '../../db/schema'
-import { SandboxRecoveryStore } from './recovery-store'
+import { RECOVERY_DELIVERY_MAX_BACKOFF_EXPONENT, SandboxRecoveryStore } from './recovery-store'
 
 const agentIds = new Set<string>()
 const sandboxIds = new Set<string>()
@@ -118,6 +118,56 @@ describe('SandboxRecoveryStore', () => {
     const claim = claims.flat()[0]!
     expect(await store.markDelivered(episodeId, agentId, claim.claimToken)).toBe(true)
     expect(await store.markDelivered(episodeId, agentId, crypto.randomUUID())).toBe(false)
+  })
+
+  test('replays a failed delivery with a doubling lease and never replays a dropped one', async () => {
+    const agentId = await createAgent()
+    const sandboxId = `agent_${crypto.randomUUID()}`
+    sandboxIds.add(sandboxId)
+    const store = new SandboxRecoveryStore()
+    const registration = await store.register({ agentId, sandboxIds: [sandboxId] })
+    const episodeId = registration.registrations[0]!.episodeId
+    await store.prepareNotification({
+      episodeId,
+      agentId,
+      kind: 'recovered',
+      content: '[System] recovered',
+      recordOnly: false,
+      now: new Date('2026-08-14T00:00:00Z'),
+    })
+    const at = (seconds: number) => new Date(Date.parse('2026-08-14T00:00:00Z') + seconds * 1000)
+
+    // Attempt 1 fails (no markDelivered); its lease is one minute.
+    expect(await store.claimDue({ agentId, now: at(0) })).toMatchObject([{ attempts: 1 }])
+    expect(await store.claimDue({ agentId, now: at(59) })).toEqual([])
+    expect(await store.claimDue({ agentId, now: at(60) })).toMatchObject([{ attempts: 2 }])
+    // Attempt 2 failed: two minutes, not one.
+    expect(await store.claimDue({ agentId, now: at(60 + 119) })).toEqual([])
+    expect(await store.claimDue({ agentId, now: at(60 + 120) })).toMatchObject([{ attempts: 3 }])
+    // Attempt 3 failed: four minutes.
+    expect(await store.claimDue({ agentId, now: at(180 + 239) })).toEqual([])
+    const [fourth] = await store.claimDue({ agentId, now: at(180 + 240) })
+    expect(fourth).toMatchObject({ attempts: 4 })
+
+    // The backoff stops doubling at 2^RECOVERY_DELIVERY_MAX_BACKOFF_EXPONENT minutes.
+    await db
+      .update(sandboxRecoverySubscriptions)
+      .set({ attempts: 40 })
+      .where(eq(sandboxRecoverySubscriptions.agentId, agentId))
+    const capMinutes = 2 ** RECOVERY_DELIVERY_MAX_BACKOFF_EXPONENT
+    expect(await store.claimDue({ agentId, now: at(420 + capMinutes * 60 - 1) })).toEqual([])
+    const [capped] = await store.claimDue({ agentId, now: at(420 + capMinutes * 60) })
+    expect(capped).toMatchObject({ attempts: 41 })
+
+    expect(await store.markDropped(episodeId, agentId, crypto.randomUUID())).toBe(false)
+    expect(await store.markDropped(episodeId, agentId, capped!.claimToken)).toBe(true)
+    expect(await store.claimDue({ agentId, now: at(365 * 24 * 60 * 60) })).toEqual([])
+    expect(await store.markDelivered(episodeId, agentId, capped!.claimToken)).toBe(false)
+    const [row] = await db
+      .select()
+      .from(sandboxRecoverySubscriptions)
+      .where(eq(sandboxRecoverySubscriptions.agentId, agentId))
+    expect(row).toMatchObject({ status: 'dropped' })
   })
 
   test('stale registration racing recovery preparation cannot create a false next episode', async () => {

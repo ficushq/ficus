@@ -19,6 +19,12 @@ type Database = typeof defaultDb
 export type RecoveryOutcome = 'recovered' | 'gave_up'
 export type RecoveryNotificationKind = 'recovered' | 'still_unavailable'
 export const RECOVERY_DELIVERY_LEASE_MS = 60_000
+/**
+ * A failed delivery stays `delivering` and is replayed once its lease lapses.
+ * The lease doubles with each attempt (1, 2, 4 ... 32 minutes) so a transient
+ * failure backs off instead of being retried every minute indefinitely.
+ */
+export const RECOVERY_DELIVERY_MAX_BACKOFF_EXPONENT = 5
 
 export interface RecoveryRegistration {
   episodeId: string
@@ -260,13 +266,19 @@ export class SandboxRecoveryStore {
   async claimDue(input: { agentId?: string; now?: Date; limit?: number } = {}) {
     if (input.agentId && !isUuid(input.agentId)) return []
     const now = input.now ?? new Date()
-    const staleBefore = new Date(now.getTime() - RECOVERY_DELIVERY_LEASE_MS)
     const rows = (await this.db.execute(sql`
       WITH candidates AS (
         SELECT episode_id, agent_id
         FROM sandbox_recovery_subscriptions
         WHERE (${input.agentId ?? null}::uuid IS NULL OR agent_id = ${input.agentId ?? null}::uuid)
-          AND (status = 'pending' OR (status = 'delivering' AND claimed_at <= ${staleBefore.toISOString()}))
+          AND (
+            status = 'pending'
+            OR (
+              status = 'delivering'
+              AND claimed_at <= ${now.toISOString()}::timestamp - make_interval(secs => ${RECOVERY_DELIVERY_LEASE_MS / 1000}::double precision
+                * power(2, LEAST(GREATEST(attempts - 1, 0), ${RECOVERY_DELIVERY_MAX_BACKOFF_EXPONENT}::integer)))
+            )
+          )
         ORDER BY created_at, episode_id, agent_id
         LIMIT ${input.limit ?? 32}
         FOR UPDATE SKIP LOCKED
@@ -286,6 +298,7 @@ export class SandboxRecoveryStore {
       notificationKind: row.notification_kind as RecoveryNotificationKind,
       content: String(row.content),
       recordOnly: Boolean(row.record_only),
+      attempts: Number(row.attempts ?? 0),
     }))
   }
 
@@ -305,6 +318,28 @@ export class SandboxRecoveryStore {
         deliveredAt: new Date(),
         updatedAt: new Date(),
       })
+      .where(
+        and(
+          eq(sandboxRecoverySubscriptions.episodeId, episodeId),
+          eq(sandboxRecoverySubscriptions.agentId, agentId),
+          eq(sandboxRecoverySubscriptions.status, 'delivering'),
+          eq(sandboxRecoverySubscriptions.claimToken, claimToken)
+        )
+      )
+      .returning({ episodeId: sandboxRecoverySubscriptions.episodeId })
+    return rows.length === 1
+  }
+
+  /**
+   * Close a claimed notification that can never be delivered (the agent is
+   * terminated), so it is not replayed. Like `markDelivered`, it only applies
+   * to the caller's own claim.
+   */
+  async markDropped(episodeId: string, agentId: string, claimToken: string): Promise<boolean> {
+    if (!isUuid(episodeId) || !isUuid(agentId) || !isUuid(claimToken)) return false
+    const rows = await this.db
+      .update(sandboxRecoverySubscriptions)
+      .set({ status: 'dropped', updatedAt: new Date() })
       .where(
         and(
           eq(sandboxRecoverySubscriptions.episodeId, episodeId),
