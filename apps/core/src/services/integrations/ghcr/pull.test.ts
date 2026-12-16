@@ -483,11 +483,11 @@ describe('managed GHCR pull', () => {
     }
   )
 
-  test.each([
-    { architecture: 'arm64' as const, platforms: [{ architecture: 'amd64' }] },
+  test.each<NonNullable<FixtureOptions['index']>>([
+    { architecture: 'arm64', platforms: [{ architecture: 'amd64' }] },
     { platforms: [{ architecture: 'amd64' }, { architecture: 'arm64', variant: 'v8' }] },
-    { architecture: 'amd64' as const, platforms: [{ architecture: 'amd64' }, { architecture: 'amd64' }] },
-    { architecture: 'amd64' as const, platforms: [{ architecture: 'amd64', variant: 'v3' }] },
+    { architecture: 'amd64', platforms: [{ architecture: 'amd64' }, { architecture: 'amd64' }] },
+    { architecture: 'amd64', platforms: [{ architecture: 'amd64', variant: 'v3' }] },
   ])('refuses an index without exactly one image for the squad architecture: %j', async (index) => {
     const f = await fixture({ tag: 'latest', index })
     try {
