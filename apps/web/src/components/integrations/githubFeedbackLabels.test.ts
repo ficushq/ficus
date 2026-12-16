@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { GitHubFeedbackScreening } from '@ficus/shared'
-import { kindLabel, reasonLabel, screeningLabel } from './githubFeedbackLabels'
+import { eventTitle, kindLabel, reasonLabel, screeningLabel } from './githubFeedbackLabels'
 
 test('holds that are not about author trust never claim the author is untrusted', () => {
   for (const reason of [
@@ -18,6 +18,34 @@ test('holds that are not about author trust never claim the author is untrusted'
   // A trusted author's content edited by someone untrusted names the editor, not the author.
   expect(reasonLabel('untrusted_editor')).toMatch(/^Edited by someone who is not trusted/)
   expect(kindLabel({ objectKind: 'action' })).toBe('Issue or pull request action')
+})
+
+test('a review dismissal is titled as a dismissal of whose review, by whom, never as a review', () => {
+  const dismisser = { accountId: '33', login: 'outsider', accountType: 'User' as const }
+  const dismissal = {
+    reviewer: 'noahsaso',
+    previousState: 'approved',
+    commitId: 'c'.repeat(40),
+    byPush: false,
+    hasMessage: true,
+    verified: true,
+  }
+  const row = { objectKind: 'review' as const, author: dismisser, dismissal }
+  expect(eventTitle(row)).toBe('Approval by @noahsaso dismissed by @outsider')
+  expect(kindLabel(row)).toBe('Review dismissal')
+  expect(eventTitle({ ...row, dismissal: { ...dismissal, byPush: true, hasMessage: false } })).toBe(
+    'Approval by @noahsaso dismissed by GitHub after a push'
+  )
+  expect(eventTitle({ ...row, author: null, dismissal: { ...dismissal, previousState: null, verified: false } })).toBe(
+    'Review by @noahsaso dismissed by someone Ficus could not verify'
+  )
+  expect(eventTitle({ ...row, dismissal: { ...dismissal, previousState: 'changes_requested' } })).toBe(
+    'Change request by @noahsaso dismissed by @outsider'
+  )
+  // Every other event keeps its kind-and-author title.
+  expect(eventTitle({ objectKind: 'review', author: dismisser, dismissal: null })).toBe('Review by @outsider')
+  for (const reason of ['dismissal_unverified', 'dismissed_by_push', 'legacy_dismissal'])
+    expect(reasonLabel(reason)).toMatch(/dismiss/i)
 })
 
 test('decision model verdicts read as one line, leading with the strongest signal', () => {

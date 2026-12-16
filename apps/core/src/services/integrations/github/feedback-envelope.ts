@@ -5,6 +5,7 @@ import type {
   GitHubFeedbackContent,
   GitHubFeedbackEnvelope,
   GitHubParentTextVariant,
+  GitHubReviewDismissal,
   IntegrationOutputFact,
 } from '@ficus/shared'
 import { githubPullRequestAuthor, githubWorkflowPullRequestAuthor } from './pull-request-author'
@@ -475,6 +476,8 @@ export function normalizeGitHubFeedback(
   if (isCI) return { content: null, status }
   const actionContent = githubActionContent(event, fact, parent, repo, repositoryId, resourceUrl)
   if (actionContent) return { content: actionContent, status }
+  if (event.type === 'pull_request_review' && payload.action === 'dismissed')
+    return { content: githubDismissalContent(event, fact, parent, repo, repositoryId, resourceUrl), status }
   const objectKind =
     event.type === 'issue_comment'
       ? 'issue_comment'
@@ -593,6 +596,169 @@ export function normalizeGitHubFeedback(
     },
     status,
   }
+}
+
+/** True for a review dismissal's projection (its own category, never a review). */
+export function isGitHubDismissal(delivery: IntegrationOutputFact | null | undefined): boolean {
+  return !!delivery && delivery.data.projection === 'dismissal'
+}
+
+/** The GitHub dismissal record a dismissal delivery carries; null until capture read it. */
+export function githubDeliveryDismissal(
+  delivery: IntegrationOutputFact | null | undefined
+): GitHubReviewDismissal | null {
+  if (!isGitHubDismissal(delivery)) return null
+  const value = record(delivery!.data.dismissal)
+  return typeof value.previousState === 'string' ? (value as unknown as GitHubReviewDismissal) : null
+}
+
+/**
+ * A push-caused stale dismissal: GitHub dismissed the review because a commit was pushed, with no
+ * message. Informational only: it is never held and never delivered to agents as feedback. Any
+ * other dismissal (a person's, which GitHub always gives a message) goes through author trust.
+ */
+export function isGitHubStaleDismissal(dismissal: GitHubReviewDismissal | null): boolean {
+  return !!dismissal && !!dismissal.staleByCommit && dismissal.message.trim() === ''
+}
+
+const stateWords = (state: string) => state.replaceAll('_', ' ')
+const short = (commit: string | null) => (commit ? commit.slice(0, 12) : 'an unknown commit')
+
+/** The agent-facing text of a dismissal: who dismissed whose review, why, and that it is not an approval. */
+function dismissalText(
+  repo: string,
+  number: unknown,
+  reviewer: string,
+  commitId: string | null,
+  dismissal: GitHubReviewDismissal | null
+): string {
+  const target = `@${reviewer || 'unknown'}'s ${dismissal ? `${stateWords(dismissal.previousState)} ` : ''}review of ${repo} pull request ${number} (submitted on ${short(commitId)})`
+  const lead = !dismissal
+    ? `A review was dismissed on GitHub: ${target}. Who dismissed it and why could not be read from GitHub.`
+    : isGitHubStaleDismissal(dismissal)
+      ? `GitHub dismissed ${target} because commit ${short(dismissal.staleByCommit)} was pushed.`
+      : `@${dismissal.actor?.login ?? 'unknown'} dismissed ${target}.`
+  return [
+    lead,
+    dismissal?.message.trim()
+      ? `Dismissal message from @${dismissal.actor?.login ?? 'unknown'}:\n${dismissal.message}`
+      : '',
+    'This dismissal removes that review; it is not an approval.',
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+/**
+ * A `pull_request_review` `dismissed` delivery. GitHub's payload carries the ORIGINAL review (its
+ * author and text) plus the sender, but not the dismissal message or the previous state, so this is
+ * a factual projection that deliberately drops the review's text: delivering a dismissal must never
+ * look like delivering the approval. It is the same object as the review (so it supersedes every
+ * older version of it), with `projection: 'dismissal'`. Capture reads GitHub's record of the
+ * dismissal ({@link withGitHubDismissal}); until then it is unattributed and cannot be delivered.
+ */
+function githubDismissalContent(
+  event: VerifiedIngressEvent,
+  fact: IntegrationOutputFact,
+  parent: Record<string, any>,
+  repo: string,
+  repositoryId: string | null,
+  resourceUrl: string
+): GitHubFeedbackContent {
+  const payload = record(event.payload)
+  const item = record(payload.review)
+  const nativeId = githubNativeId(item.id)
+  const reviewer = githubContentIdentity(item.user)
+  // Only a signed webhook names who dismissed it; a poll's synthetic sender is the review author.
+  const sender = event.githubObservation?.kind === 'webhook' ? githubContentIdentity(payload.sender) : null
+  const number = record(fact.data.pullRequest ?? fact.data.issue).number
+  const commitId = sha(item.commit_id) ?? null
+  const url = resourceUrl + (nativeId ? `#pullrequestreview-${nativeId}` : '')
+  const body = dismissalText(repo, number, reviewer?.login ?? '', commitId, null)
+  const data = {
+    notificationTruncated: false,
+    repository: repo,
+    ...(repositoryId ? { repositoryId: Number(repositoryId) } : {}),
+    pullRequest: { number, ...githubPullRequestAuthor(parent.user) },
+    action: 'dismissed',
+    state: 'dismissed',
+    // The reviewer, as on the raw fact: readers of each reviewer's latest verdict see it removed.
+    actor: reviewer?.login ?? '',
+    actorType: reviewer?.accountType ?? '',
+    reviewer,
+    reviewCommit: commitId,
+    dismissal: null,
+    content: { title: '', body },
+    projection: 'dismissal',
+  }
+  const delivery: IntegrationOutputFact = {
+    output: fact.output,
+    version: fact.version,
+    resourceKey: fact.resourceKey,
+    eventKey: fact.eventKey,
+    occurredAt: fact.occurredAt,
+    data,
+    subject: `GitHub review dismissed: ${repo} ${number}`,
+    body: `${body}\n\n${url}`,
+    url,
+  }
+  const identity = { repositoryId, nativeId, objectKind: 'review' as const, author: null, editor: null }
+  const native = nodeId(item.node_id)
+  return {
+    normalizationVersion: 1,
+    repositoryId,
+    nativeId,
+    objectKind: 'review',
+    author: null,
+    editor: null,
+    attribution: 'unknown',
+    providerVersion: null,
+    ...githubContentReviewed({ ...identity, attribution: 'unknown' }, delivery),
+    reason: null,
+    delivery,
+    ...(native ? { nodeId: native } : {}),
+    ...(sender ? { dismissedBy: sender } : {}),
+  }
+}
+
+/**
+ * The dismissal attributed from GitHub's own record: the dismisser becomes the author (their trust
+ * decides delivery), and the record (previous state, commits, message) becomes part of the reviewed
+ * hash. Null when the content is not an unattributed dismissal, a person's dismissal names no
+ * identifiable account, or the result would be too large to review.
+ */
+export function withGitHubDismissal(
+  content: GitHubFeedbackContent,
+  dismissal: GitHubReviewDismissal
+): GitHubFeedbackContent | null {
+  if (
+    !isGitHubDismissal(content.delivery) ||
+    content.attribution !== 'unknown' ||
+    githubDeliveryDismissal(content.delivery)
+  )
+    return null
+  const stale = isGitHubStaleDismissal(dismissal)
+  if (!stale && !dismissal.actor) return null
+  const data = record(content.delivery!.data)
+  const number = record(data.pullRequest).number
+  const body = dismissalText(
+    text(data.repository),
+    number,
+    text(record(data.reviewer).login),
+    typeof data.reviewCommit === 'string' ? data.reviewCommit : null,
+    dismissal
+  )
+  const delivery: IntegrationOutputFact = {
+    ...content.delivery!,
+    data: { ...data, dismissal, content: { title: '', body }, notificationTruncated: body.length > NOTIFICATION_LIMIT },
+    body: `${body.slice(0, NOTIFICATION_LIMIT)}\n\n${content.delivery!.url}`,
+  }
+  const author = dismissal.actor
+  const attribution: GitHubFeedbackContent['attribution'] = author ? 'creation' : 'unknown'
+  const reviewed = githubContentReviewed({ ...content, author, editor: null, attribution }, delivery)
+  if (reviewed.byteCount > REVIEWED_LIMIT) return null
+  const { dismissedBy: _hint, ...rest } = content
+  return { ...rest, author, editor: null, attribution, ...reviewed, delivery }
 }
 
 /** Hash and size of a content object's COMPLETE reviewed object, independently of transport/timestamp/event key. */

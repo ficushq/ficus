@@ -405,6 +405,28 @@ revision verified again. Final acceptance rechecks every editor's trust.
 Trusting an author never vouches for anyone else who edited their text.
 Content from untrusted authors is held without any history read.
 
+**Review dismissals** (`feedback-dismissal.ts`). A `pull_request_review`
+`dismissed` delivery carries the original review (author, text, commit) and the
+sender, but not the dismissal message or the previous state. Normalization
+turns it into its own projection (`data.projection: 'dismissal'`) on the same
+`review` object, so it supersedes every older version of that review, and drops
+the review's text. `data.actor` stays the reviewer, so readers of each
+reviewer's latest verdict (delivery readiness) see the approval removed. Capture
+reads GitHub's `ReviewDismissedEvent` with one bounded GraphQL query, whatever the
+actor's trust:
+
+| Dismissal record                                                          | Result                                                     |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `pullRequestCommit` set and no message (stale approval dismissed on push) | recorded as `historical` (`dismissed_by_push`); never held |
+| A person's dismissal (message), actor matches the signed sender           | author is the dismisser; trusted is delivered, else held   |
+| No single matching record, unidentifiable actor, sender mismatch, refused | held (`dismissal_unverified`)                              |
+| GitHub unavailable or the pass's provider budget spent                    | capture retried later, nothing written                     |
+
+Migration 0300 recorded dismissals held before this (old review text, action
+`dismissed`, reason `unknown_editor`) as `historical` with reason
+`legacy_dismissal` and one `github.feedback.reclassify` audit event each; they
+carried no dismissal record, so they are never released.
+
 A later observation of text already captured (same object, author, text and
 review state), such as a poll racing a webhook, replays that revision. It never
 creates a new held copy of feedback already delivered or held. A newer provider

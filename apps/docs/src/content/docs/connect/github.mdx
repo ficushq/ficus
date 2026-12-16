@@ -207,6 +207,13 @@ With author filtering on, Ficus checks who wrote or did each event:
   have been edited by someone else is left out. If the author stops being
   trusted before the message is delivered, agents get the short message instead.
 - **New issues and pull requests** are checked against their author.
+- **Review dismissals** are their own kind of event, never a copy of the review
+  they dismiss. When GitHub dismisses an approval because new commits were
+  pushed (a stale approval), Ficus records it and doesn't hold it or send it to
+  agents. A person's dismissal is checked against whoever dismissed it, and
+  arrives as a short message saying who dismissed whose review and why, without
+  the original review's text. If Ficus can't read GitHub's record of who
+  dismissed a review, it holds the dismissal.
 
 Some events are held even when everyone involved is trusted, because Ficus can't
 confirm who wrote or did them:

@@ -24,6 +24,7 @@ import {
   readGitHubResource,
   readGitHubCurrent,
   readGitHubEditHistory,
+  readGitHubDismissal,
   reserveGitHubEvent,
   withGitHubOutputPass,
   inGitHubCandidate,
@@ -146,6 +147,8 @@ export type GitHubOutputPreparation =
 const DEFER: GitHubOutputPreparation = { kind: 'defer' }
 /** Settle code of a raw event its integration's notification policy suppresses. */
 export const GITHUB_OUTPUT_SUPPRESSED = 'github_suppressed'
+/** Settle code of a review dismissal GitHub made because a commit was pushed (informational only). */
+export const GITHUB_DISMISSED_BY_PUSH = 'github_dismissed_by_push'
 
 async function prepareUnfilteredGitHubOutput(
   input: Event,
@@ -326,6 +329,7 @@ async function prepareGitHubOutputInPass(
           ? { holdReason: 'source_unverified' as const }
           : {
               verifyEditors: readGitHubEditHistory,
+              readDismissal: readGitHubDismissal,
               queueScreening: (tx: DbTx, revision: Parameters<typeof enqueueGitHubFeedbackScreening>[0]) =>
                 enqueueGitHubFeedbackScreening(revision, tx),
             }),
@@ -348,6 +352,9 @@ async function prepareGitHubOutputInPass(
       if (captured.obsoleteCount || (captured.revision.decision === 'pending' && captured.disposition !== 'replay'))
         eventEmitter.emit('githubFeedback.updated', { squadId: captured.revision.squadId })
       if (captured.revision.releaseState === 'obsolete') return settle('github_feedback_obsolete')
+      // A push-caused stale review dismissal is recorded, never held or delivered as feedback.
+      if (captured.revision.reason === 'dismissed_by_push' && captured.revision.decision === 'historical')
+        return settle(GITHUB_DISMISSED_BY_PUSH)
       // Squads that screen untrusted feedback: the capture transaction queued a decision-model
       // screen for a new held revision. Run it off this path; the revision stays held meanwhile.
       if (native && captured.disposition !== 'replay' && (await isGitHubFeedbackScreenWaiting(captured.revision.id)))

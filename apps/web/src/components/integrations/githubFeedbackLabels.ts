@@ -27,6 +27,10 @@ const REASON_LABELS: Record<string, string> = {
   stale_observation: 'Observed out of order; a newer version may exist',
   ambiguous_observation: 'Who made this change could not be verified',
   content_unavailable: 'Content could not be read from GitHub',
+  dismissal_unverified: 'Review dismissal: who dismissed it and why could not be read from GitHub',
+  dismissed_by_push: 'Review dismissed by GitHub because a commit was pushed; recorded only, never delivered',
+  legacy_dismissal:
+    'Review dismissal held before dismissals were recognized; it carried only the old review text, so it was recorded and never delivered',
   parent_content_stale: 'Quoted parent text changed or cannot be verified; this event can only be denied',
   trust_revoked: 'Author was trusted when sent, but trust was removed before delivery',
   filter_disabled: 'Released when the squad turned author filtering off',
@@ -55,10 +59,30 @@ export const ACTION_DONE: Record<Action, string> = {
 }
 
 export const reasonLabel = (reason: string | null) => (reason ? (REASON_LABELS[reason] ?? reason) : null)
-export const kindLabel = (row: Pick<GitHubFeedbackListItem, 'objectKind'>) =>
-  row.objectKind ? KIND_LABELS[row.objectKind] : 'Event'
+export const kindLabel = (row: Pick<GitHubFeedbackListItem, 'objectKind'> & { dismissal?: unknown }) =>
+  row.dismissal ? 'Review dismissal' : row.objectKind ? KIND_LABELS[row.objectKind] : 'Event'
 export const authorLabel = (author: GitHubAccountIdentity | null) =>
   author ? `@${author.login}${author.accountType === 'Bot' ? ' (bot)' : ''}` : 'Unknown author'
+
+const REVIEW_STATE_NOUNS: Record<string, string> = {
+  approved: 'Approval',
+  changes_requested: 'Change request',
+  commented: 'Review comment',
+}
+
+/**
+ * One line naming the event and who is behind it, such as "Review by @a" or, for a review
+ * dismissal, "Approval by @a dismissed by @b". A dismissal row's author is who dismissed it.
+ */
+export function eventTitle(row: Pick<GitHubFeedbackListItem, 'objectKind' | 'author' | 'dismissal'>): string {
+  const dismissal = row.dismissal
+  if (!dismissal) return `${kindLabel(row)} by ${authorLabel(row.author)}`
+  const noun = (dismissal.previousState && REVIEW_STATE_NOUNS[dismissal.previousState]) || 'Review'
+  const reviewed = `${noun} by ${dismissal.reviewer ? `@${dismissal.reviewer}` : 'an unknown reviewer'}`
+  if (!dismissal.verified) return `${reviewed} dismissed by someone Ficus could not verify`
+  if (dismissal.byPush) return `${reviewed} dismissed by GitHub after a push`
+  return `${reviewed} dismissed by ${authorLabel(row.author)}`
+}
 export const target = (row: Pick<GitHubFeedbackListItem, 'repository' | 'number' | 'isPullRequest'>) =>
   row.repository ? `${row.repository}${row.number ? ` ${row.isPullRequest ? 'PR' : 'issue'} #${row.number}` : ''}` : ''
 export const formatTime = (value: string) => new Date(value).toLocaleString()

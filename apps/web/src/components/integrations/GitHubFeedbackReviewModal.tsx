@@ -22,8 +22,8 @@ import {
   ACTION_DONE,
   RELEASE_LABELS,
   authorLabel,
+  eventTitle,
   formatTime,
-  kindLabel,
   reasonLabel,
   screeningLabel,
   safeGitHubUrl,
@@ -489,7 +489,7 @@ export function GitHubFeedbackReviewModal({
                         // kind + author alone collide whenever the same person triggers the same
                         // kind of event twice; target + time (always distinct per revision) keep
                         // every row's checkbox label unique.
-                        aria-label={`Select ${kindLabel(row).toLowerCase()} by ${authorLabel(row.author)}, ${target(row)}, ${formatTime(row.firstObservedAt)}`}
+                        aria-label={`Select ${eventTitle(row)}, ${target(row)}, ${formatTime(row.firstObservedAt)}`}
                         checked={!!chosen}
                         disabled={!chosen && selected.size >= MAX_GITHUB_FEEDBACK_SELECTION}
                         onChange={() => toggle(row)}
@@ -502,9 +502,7 @@ export function GitHubFeedbackReviewModal({
                       aria-current={focusedId === row.id ? 'true' : undefined}
                       onClick={() => setFocusedId(row.id)}
                     >
-                      <span className="block truncate text-sm text-primary">
-                        {authorLabel(row.author)} · {kindLabel(row)}
-                      </span>
+                      <span className="block truncate text-sm text-primary">{eventTitle(row)}</span>
                       <span className="block truncate text-xs text-muted">
                         {target(row)} · {formatTime(row.firstObservedAt)}
                       </span>
@@ -625,9 +623,7 @@ function EventDetail({
   return (
     <>
       <div className="space-y-1">
-        <h4 className="text-sm font-semibold text-primary">
-          {kindLabel(detail)} by {authorLabel(detail.author)}
-        </h4>
+        <h4 className="text-sm font-semibold text-primary">{eventTitle(detail)}</h4>
         <p className="text-xs text-muted">
           {target(detail)} · first seen {formatTime(detail.firstObservedAt)}
           {detail.updatedAt !== detail.firstObservedAt && ` · updated ${formatTime(detail.updatedAt)}`}
@@ -651,7 +647,7 @@ function EventDetail({
             </dd>
           </>
         )}
-        <dt className="text-muted">Author trust</dt>
+        <dt className="text-muted">{detail.dismissal ? 'Dismisser trust' : 'Author trust'}</dt>
         <dd className="text-primary">
           {detail.authorTrust.length
             ? detail.authorTrust.map(trustOriginLabel).join('; ')
@@ -672,7 +668,11 @@ function EventDetail({
           <>
             <dt className="text-muted">Attribution</dt>
             <dd className="text-primary">
-              {detail.attribution === 'verified_edit' ? 'Verified edit' : 'Editor could not be verified'}
+              {detail.attribution === 'verified_edit'
+                ? 'Verified edit'
+                : detail.dismissal
+                  ? 'Who dismissed it could not be verified'
+                  : 'Editor could not be verified'}
             </dd>
           </>
         )}

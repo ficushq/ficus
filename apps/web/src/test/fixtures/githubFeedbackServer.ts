@@ -35,6 +35,7 @@ export function item(n: number, patch: Partial<GitHubFeedbackListItem> = {}): Gi
     updatedAt: `2026-10-0${Math.min(n, 9)}T10:00:00.000Z`,
     attempts: 0,
     screening: null,
+    dismissal: null,
     ...patch,
   }
 }
