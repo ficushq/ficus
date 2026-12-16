@@ -10,7 +10,13 @@ import { machineTrustSpec } from '../../ssh-trust'
 import { readGhcrPat, resolveGhcrGrant } from './accounts'
 import { createGhcrPull, type GhcrPullDependencies } from './pull'
 import { fetchGhcr } from './registry'
-import { ghcrMachineArchitectureMatches, loadIntoVmSquad, resolveVmSquad, vmTargetForBox } from './vm-daemon'
+import {
+  ghcrArchitectureForMachine,
+  ghcrMachineArchitectureMatches,
+  loadIntoVmSquad,
+  resolveVmSquad,
+  vmTargetForBox,
+} from './vm-daemon'
 
 // Check existing trust rather than starting host-key discovery on a pull request.
 async function trustedReadyMachine(
@@ -48,12 +54,17 @@ export function createRuntimeGhcrPull(deps: RuntimeGhcrDependencies) {
   return createGhcrPull({
     hasUsePermission: (identity, squadId) => hasPermission(identity, 'integrations:use', squadId),
     resolveGrant: deps.resolveGrant,
-    resolveTarget: (squadId) =>
-      resolveVmSquad(deps.runtime(), squadId, async (sandboxId) => {
+    async resolveTarget(squadId) {
+      let machine = undefined as Machine | undefined
+      const target = await resolveVmSquad(deps.runtime(), squadId, async (sandboxId) => {
         const box = await getMachineBox(sandboxId)
         // A removal commits a non-ready marker before touching the host.
-        return box?.status === 'ready' && (await trustedReadyMachine(box.machineId, db)) ? box : null
-      }),
+        machine = box?.status === 'ready' ? await trustedReadyMachine(box.machineId, db) : undefined
+        return machine ? box : null
+      })
+      const architecture = ghcrArchitectureForMachine(machine?.capabilities?.arch)
+      return target && architecture ? { ...target, architecture } : target
+    },
     readPat: deps.readPat,
     fetchRegistry: deps.fetchRegistry,
     async load(target, image, signal, stillAuthorized) {

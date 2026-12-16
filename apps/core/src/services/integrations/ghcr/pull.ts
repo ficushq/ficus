@@ -38,7 +38,7 @@ export interface GhcrPullDependencies {
 }
 
 const errors = {
-  invalid: { status: 400, error: 'An exact GHCR image digest is required' },
+  invalid: { status: 400, error: 'A ghcr.io image reference with a tag or sha256 digest is required' },
   denied: { status: 403, error: 'Managed GHCR pull not authorized for this squad, image or runtime' },
   busy: { status: 503, error: 'Managed GHCR pull is busy' },
   unavailable: { status: 503, error: 'Managed GHCR pull is unavailable' },
@@ -82,6 +82,7 @@ export function createGhcrPull(deps: GhcrPullDependencies) {
       failure = errors.download
       const verified = await stageGhcrArchive({
         image,
+        architecture: target.architecture,
         pat,
         username: allowed.username,
         archivePath: join(dir, 'image.tar'),
@@ -106,7 +107,14 @@ export function createGhcrPull(deps: GhcrPullDependencies) {
         async () => (await resolveGrant())?.revision === allowed.revision
       )
       if (!loaded) return errors.denied
-      return { status: 200 as const, localImage: verified.localImage, configDigest: verified.configDigest }
+      return {
+        status: 200 as const,
+        localImage: verified.localImage,
+        // What the requested tag or digest resolved to (an image manifest or a multi-platform index).
+        digest: verified.resolvedDigest,
+        manifestDigest: verified.manifestDigest,
+        configDigest: verified.configDigest,
+      }
     } catch {
       // Never log or return external errors, URLs, headers, command output, or causes.
       return failure

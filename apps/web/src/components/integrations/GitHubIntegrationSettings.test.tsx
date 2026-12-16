@@ -617,6 +617,7 @@ test('GHCR settings show scope, validate digests, send the password only in the 
     assignments: [{ squadId: 'squad-example', name: 'Example squad', isDefault: true }],
     revision: null as string | null,
     enabled: false,
+    accountLogin: null as string | null,
     username: null as string | null,
     images: [] as string[],
     credential: { present: false, expiresAt: null as string | null, expired: false },
@@ -687,13 +688,13 @@ test('GHCR settings show scope, validate digests, send the password only in the 
     harness.act(async () => fireEvent.click(getByRole(panel, 'button', { name: 'Save GHCR settings' })))
   await harness.act(async () => fireEvent.click(field('Enable managed GHCR pulls')))
   await fill('Registry reader login', 'example-reader')
-  await fill('Approved image digests', 'ghcr.io/example-org/example-image:latest')
+  await fill('Approved images (optional)', 'ghcr.io/example-org/example-image')
   await save()
-  expect(panel.textContent).toContain('Tags are not accepted')
+  expect(panel.textContent).toContain('tag or digest references')
   expect(writes).toEqual([])
-  await fill('Approved image digests', exact)
+  await fill('Approved images (optional)', exact)
   await fill('Classic PAT', token)
-  await fill('New token expiry (local time)', '2099-01-01T00:00')
+  await fill('New token expiry (optional, local time)', '2099-01-01T00:00')
   await save()
   await expectText('Could not save GHCR settings')
   expect(panel.textContent).not.toContain(token)
@@ -701,7 +702,7 @@ test('GHCR settings show scope, validate digests, send the password only in the 
   expect(JSON.stringify(client.getQueryData(integrationQueryKeys.githubGhcr(connectionId)))).not.toContain(token)
   failSave = false
   await fill('Classic PAT', token)
-  await fill('New token expiry (local time)', '2099-01-01T00:00')
+  await fill('New token expiry (optional, local time)', '2099-01-01T00:00')
   await save()
   await expectText('GHCR settings saved.')
   expect(writes.at(-1)).toMatchObject({

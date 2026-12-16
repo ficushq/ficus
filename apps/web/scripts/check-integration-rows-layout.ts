@@ -84,6 +84,7 @@ const cards: Record<string, Card> = {
 let browser: Browser | undefined
 const errors: string[] = []
 const approved = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
+const tagged = 'ghcr.io/example-org/example-image:latest'
 const token = `ghp_${'SYNTHETIC'.repeat(4)}`
 let ghcrWrites = 0
 
@@ -134,7 +135,8 @@ try {
       assert.equal(update.expectedRevision, null)
       assert.equal(update.enabled, true)
       assert.equal(update.credential.pat === token, true, 'the password is sent only in the update')
-      assert.deepEqual(update.images, [approved])
+      assert.deepEqual(update.images, [approved, tagged])
+      assert.equal(update.username, 'ficus-bot', 'the reader login starts as the connected account')
       return route.fulfill({
         json: {
           connectionId: 'gh-bot',
@@ -146,6 +148,7 @@ try {
           ],
           revision: 'synthetic-revision',
           enabled: true,
+          accountLogin: 'ficus-bot',
           username: update.username,
           images: update.images,
           credential: { present: true, expired: false, expiresAt: update.credential.expiresAt },
@@ -186,13 +189,13 @@ try {
           await row.getByText('Affected squads', { exact: true }).waitFor()
           await row.getByText('Platform (default account)', { exact: true }).waitFor()
           await row.getByLabel('Enable managed GHCR pulls').check()
-          await row.getByLabel('Registry reader login').fill('example-reader')
-          await row.getByLabel('Approved image digests').fill('ghcr.io/example-org/example-image:latest')
+          assert.equal(await row.getByLabel('Registry reader login').inputValue(), 'ficus-bot')
+          await row.getByLabel('Approved images (optional)').fill('ghcr.io/example-org/example-image')
           await row.getByRole('button', { name: 'Save GHCR settings' }).click()
-          await row.getByText('Tags are not accepted.', { exact: false }).waitFor()
-          await row.getByLabel('Approved image digests').fill(approved)
+          await row.getByText('tag or digest references', { exact: false }).waitFor()
+          await row.getByLabel('Approved images (optional)').fill(`${approved}\n${tagged}`)
           await row.getByLabel('Classic PAT', { exact: true }).fill(token)
-          await row.getByLabel('New token expiry (local time)').fill('2099-01-01T00:00')
+          await row.getByLabel('New token expiry (optional, local time)').fill('2099-01-01T00:00')
           await row.getByRole('button', { name: 'Save GHCR settings' }).click()
           await row.getByText('GHCR settings saved.', { exact: true }).waitFor()
           assert.equal(await row.getByLabel('Replacement classic PAT').inputValue(), '')

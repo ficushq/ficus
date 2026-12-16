@@ -38,21 +38,29 @@ export function registerIntegrationCommands(
   ghcr
     .command('configure <connection>')
     .description('Update GHCR settings for that account and its assigned squads')
-    .addOption(new Option('--enable', 'Allow approved GHCR pulls').conflicts(['disable', 'clearPat']))
+    .addOption(new Option('--enable', 'Allow managed GHCR pulls').conflicts(['disable', 'clearPat']))
     .option('--disable', 'Stop new managed pulls without deleting settings')
-    .option('--username <login>', 'Dedicated registry reader login')
-    .addOption(
-      new Option('--image <reference...>', 'Replace the allowlist with exact digests').conflicts('clearImages')
+    .option(
+      '--username <login>',
+      "GitHub login that owns the PAT, used as the ghcr.io login (a new token defaults to the connected account's login)"
     )
-    .option('--clear-images', 'Empty the allowlist')
+    .addOption(
+      new Option(
+        '--image <reference...>',
+        'Replace the approved list with ghcr.io tag or digest references (matched exactly)'
+      ).conflicts('clearImages')
+    )
+    .option('--clear-images', 'Empty the approved list, allowing every image the token can read')
     .addOption(new Option('--pat-stdin', 'Set or replace the classic PAT from piped stdin').conflicts('clearPat'))
-    .option('--expires-at <utc>', 'PAT expiry in UTC, such as YYYY-MM-DDTHH:MM:SSZ (required with --pat-stdin)')
+    .option(
+      '--expires-at <utc>',
+      'PAT expiry in UTC, such as YYYY-MM-DDTHH:MM:SSZ (with --pat-stdin; omit for a token without expiry)'
+    )
     .option('--clear-pat', 'Remove the stored token and disable pulls')
     .configureOutput({ outputError: (text, write) => write(text.replace(/ghp_[A-Za-z0-9]+/g, '[redacted]')) })
     .action(
       run(async (connection, options) => {
-        if (Boolean(options.patStdin) !== Boolean(options.expiresAt))
-          throw new Error('--pat-stdin and --expires-at must be used together')
+        if (options.expiresAt && !options.patStdin) throw new Error('--expires-at requires --pat-stdin')
         const body: GitHubGhcrUpdate = {
           ...(options.enable || options.disable ? { enabled: !!options.enable } : {}),
           ...(options.username !== undefined ? { username: options.username } : {}),
@@ -62,7 +70,8 @@ export function registerIntegrationCommands(
         if (options.patStdin) {
           if (process.stdin.isTTY)
             throw new Error('Pipe the PAT from a trusted credential source; do not type it into the terminal')
-          body.credential = { pat: await dependencies.readCredential(), expiresAt: options.expiresAt }
+          const pat = await dependencies.readCredential()
+          body.credential = options.expiresAt ? { pat, expiresAt: options.expiresAt } : { pat }
         }
         if (!Object.keys(body).length) throw new Error('Specify at least one GHCR setting to change')
         // Refuse the write if another operator changed the settings since this read.
@@ -148,8 +157,16 @@ export function registerIntegrationCommands(
 
   integration
     .command('pull-image <image>')
-    .description('Load an approved private GHCR image by exact digest into the current squad Docker daemon')
-    .addHelpText('after', `\nWhen using the bash tool, set its timeout to ${GHCR_BASH_TIMEOUT_S} seconds.`)
+    .description('Load a private ghcr.io image by tag or digest into the current squad Docker daemon')
+    .addHelpText(
+      'after',
+      [
+        '',
+        'Pass ghcr.io/owner/package:tag or ghcr.io/owner/package@sha256:<digest>. The output names the',
+        'loaded localImage (use it with Compose pull_policy: never) and the resolved digest.',
+        `When using the bash tool, set its timeout to ${GHCR_BASH_TIMEOUT_S} seconds.`,
+      ].join('\n')
+    )
     .action(
       run(async (image) =>
         output(await apiPost('/api/integrations/ghcr/pull', { image }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }))

@@ -166,33 +166,40 @@ test('outputs lists the provider event catalog', async () => {
   expect(apiGet).toHaveBeenCalledWith('/api/integrations/outputs')
 })
 
-test('pull-image sends only a digest reference and prints the returned local image', async () => {
-  const digest = 'a'.repeat(64)
-  const reference = `ghcr.io/example-org/example-image@sha256:${digest}`
-  const loaded = {
-    localImage: `ghcr.io/example-org/example-image:ficus-sha256-${digest}`,
-    configDigest: `sha256:${digest}`,
+test.each(['ghcr.io/example-org/example-image:latest', `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`])(
+  'pull-image sends the tag or digest reference %s as given and prints the returned local image',
+  async (reference) => {
+    const digest = 'a'.repeat(64)
+    const loaded = {
+      localImage: `ghcr.io/example-org/example-image:ficus-sha256-${digest}`,
+      digest: `sha256:${digest}`,
+      manifestDigest: `sha256:${digest}`,
+      configDigest: `sha256:${'c'.repeat(64)}`,
+    }
+    ;(apiPost as AnyMock).mockClear()
+    ;(apiPost as AnyMock).mockResolvedValue(loaded)
+    ;(output as AnyMock).mockClear()
+    await run(['integration', 'pull-image', reference])
+    expect((apiPost as AnyMock).mock.calls).toEqual([
+      ['/api/integrations/ghcr/pull', { image: reference }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }],
+    ])
+    let helpText = ''
+    const program = new Command().configureOutput({
+      writeOut: (text) => {
+        helpText += text
+      },
+    })
+    registerIntegrationCommands(program)
+    const help = program.commands
+      .find((command) => command.name() === 'integration')!
+      .commands.find((command) => command.name() === 'pull-image')!
+    help.outputHelp()
+    expect(helpText).toContain(`${GHCR_BASH_TIMEOUT_S} seconds`)
+    expect(helpText).toContain('by tag or digest')
+    expect(helpText).toContain('pull_policy: never')
+    expect(output).toHaveBeenCalledWith(loaded)
   }
-  ;(apiPost as AnyMock).mockResolvedValue(loaded)
-  ;(output as AnyMock).mockClear()
-  await run(['integration', 'pull-image', reference])
-  expect((apiPost as AnyMock).mock.calls).toEqual([
-    ['/api/integrations/ghcr/pull', { image: reference }, { timeoutMs: GHCR_CLI_TIMEOUT_MS }],
-  ])
-  let helpText = ''
-  const program = new Command().configureOutput({
-    writeOut: (text) => {
-      helpText += text
-    },
-  })
-  registerIntegrationCommands(program)
-  const help = program.commands
-    .find((command) => command.name() === 'integration')!
-    .commands.find((command) => command.name() === 'pull-image')!
-  help.outputHelp()
-  expect(helpText).toContain(`${GHCR_BASH_TIMEOUT_S} seconds`)
-  expect(output).toHaveBeenCalledWith(loaded)
-})
+)
 
 test('GHCR configuration keeps the stdin credential out of command arguments, status, and output', async () => {
   const path = '/api/integrations/connections/account-1/ghcr'
@@ -240,4 +247,27 @@ test('GHCR configuration keeps the stdin credential out of command arguments, st
   await expect(
     program.parseAsync(['integration', 'ghcr', 'configure', 'account-1', '--pat', pat], { from: 'user' })
   ).rejects.toThrow('unknown option')
+})
+
+test('GHCR configuration enables without approved images and sets a token without expiry', async () => {
+  const path = '/api/integrations/connections/account-1/ghcr'
+  const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
+  ;(apiPatch as AnyMock).mockClear().mockResolvedValue({ enabled: true })
+  ;(apiGet as AnyMock).mockResolvedValue({ revision: null })
+  await run(['integration', 'ghcr', 'configure', 'account-1', '--enable', '--clear-images', '--pat-stdin'], pat)
+  expect(apiPatch).toHaveBeenLastCalledWith(path, {
+    expectedRevision: null,
+    enabled: true,
+    images: [],
+    credential: { pat },
+  })
+  await run(['integration', 'ghcr', 'configure', 'account-1', '--image', 'ghcr.io/example-org/example-image:v1'])
+  expect(apiPatch).toHaveBeenLastCalledWith(path, {
+    expectedRevision: null,
+    images: ['ghcr.io/example-org/example-image:v1'],
+  })
+  ;(outputError as AnyMock).mockClear()
+  await run(['integration', 'ghcr', 'configure', 'account-1', '--expires-at', '2099-01-01T00:00:00Z'])
+  expect(outputError).toHaveBeenLastCalledWith(new Error('--expires-at requires --pat-stdin'))
+  expect(apiPatch).toHaveBeenCalledTimes(2)
 })

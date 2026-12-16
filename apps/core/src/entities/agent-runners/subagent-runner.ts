@@ -10,6 +10,7 @@ import { AgentSession } from '../AgentSession'
 import { buildSlotPoolsPrompt, prompt } from '../../lib/prompts'
 import { composeAgentTypePrompt } from '../../services/agent-types/compose-prompt'
 import { buildWorkspacePrompt } from '../../lib/prompts/workspace-prompt'
+import { managedGhcrPullsForPrompt } from '../../services/integrations/ghcr/prompt-hint'
 import { createWebTools } from '../../tools/web-search'
 import { createBrowserTools } from '../../tools/browser'
 import { createSquadTodoTools } from '../../tools/squad-todo'
@@ -227,6 +228,7 @@ export class SubagentRunner extends AgentRunner {
         hasSquadBash,
         sharesParentBox: Boolean(this.agent.parentAgentId),
         toolNames: inheritedToolNames,
+        managedGhcrPulls: squad && hasSquadBash ? await managedGhcrPullsForPrompt(squad.id) : false,
       })
     )
     // Subagents get no squad context, but the shared rules tell them to claim

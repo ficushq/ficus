@@ -56,17 +56,25 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
   return (
     <div className="ficus-inset mt-2 space-y-2 p-3 text-xs">
       <p>
-        Approved digests are available only to squads using this GitHub account. This does not change Git or GitHub App
-        access.
+        Squads using this GitHub account can load private <code>ghcr.io</code> images. This does not change Git or
+        GitHub App access.
       </p>
-      <p>{!value.enabled ? 'GHCR pulls are off.' : 'GHCR pulls are enabled for this account.'}</p>
+      <p>
+        {!value.enabled
+          ? 'GHCR pulls are off.'
+          : value.images.length === 0
+            ? 'GHCR pulls are enabled for every image the registry token can read.'
+            : `GHCR pulls are enabled for ${value.images.length} approved ${value.images.length === 1 ? 'image' : 'images'}.`}
+      </p>
       {!value.connectionAvailable && (
         <p className="text-muted">GitHub and this account must be enabled and connected before squads can pull.</p>
       )}
       <p className="text-muted">
-        {value.credential.present
-          ? `${value.credential.expired ? 'Token expired' : 'Token expires'}: ${new Date(value.credential.expiresAt!).toLocaleString()}`
-          : 'No registry token is stored. Set one before enabling pulls.'}
+        {!value.credential.present
+          ? 'No registry token is stored. Set one before enabling pulls.'
+          : value.credential.expiresAt === null
+            ? 'Token expiry: No expiration'
+            : `${value.credential.expired ? 'Token expired' : 'Token expires'}: ${new Date(value.credential.expiresAt).toLocaleString()}`}
       </p>
       {value.assignments.length > 0 ? (
         <div>
@@ -82,6 +90,12 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
         </div>
       ) : (
         <p className="text-muted">No squad is assigned. Attach this account to a squad before it can pull.</p>
+      )}
+      {value.images.length === 0 && value.assignments.some((item) => item.isDefault) && (
+        <p className="text-muted">
+          With no approved images, this account takes precedence over the other accounts of the squads that use it as
+          their default, so their image lists are not used.
+        </p>
       )}
       {value.isGlobalDefault && (
         <p className="text-muted">
@@ -102,8 +116,10 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
       ) : (
         <>
           {value.username && <p>Registry login: {value.username}</p>}
-          {value.images.length > 0 && (
-            <ul className="space-y-1" aria-label="Approved image digests">
+          {value.images.length === 0 ? (
+            <p>Approved images: all images the registry token can read</p>
+          ) : (
+            <ul className="space-y-1" aria-label="Approved images">
               {value.images.map((ref) => (
                 <li className="break-all font-mono text-xs" key={ref}>
                   {ref}
@@ -134,7 +150,8 @@ function GhcrEditor({
   onStart: () => void
 }) {
   const [enabled, setEnabled] = useState(settings.enabled)
-  const [username, setUsername] = useState(settings.username ?? '')
+  // The connected account is the usual reader; a token owned by another account can replace it.
+  const [username, setUsername] = useState(settings.username ?? settings.accountLogin ?? '')
   const [allowlist, setAllowlist] = useState(settings.images.join('\n'))
   const [expiry, setExpiry] = useState('')
   const patField = useRef<HTMLInputElement>(null)
@@ -184,7 +201,7 @@ function GhcrEditor({
       images.some((ref) => !parseGhcrReference(ref))
     ) {
       setFailure(
-        `Enter up to ${GHCR_MAX_APPROVED_IMAGES} distinct exact GHCR manifest digests, one per line. Tags are not accepted.`
+        `Enter up to ${GHCR_MAX_APPROVED_IMAGES} distinct ghcr.io tag or digest references, one per line, or leave the list empty.`
       )
       return
     }
@@ -192,19 +209,19 @@ function GhcrEditor({
       setFailure('Enter a valid GitHub login for the registry reader.')
       return
     }
-    if (pat && (!/^ghp_[A-Za-z0-9]{20,128}$/.test(pat) || !registryLogin || !(expires.getTime() > Date.now()))) {
-      setFailure('Enter a registry login, a classic PAT and a future expiry.')
+    if (
+      pat &&
+      (!/^ghp_[A-Za-z0-9]{20,128}$/.test(pat) || !registryLogin || (expiry && !(expires.getTime() > Date.now())))
+    ) {
+      setFailure('Enter a registry login, a classic PAT and, if the token expires, a future expiry.')
       return
     }
     if (settings.credential.present && !pat && registryLogin !== settings.username) {
       setFailure('Replace or clear the token before changing the registry login.')
       return
     }
-    if (
-      enabled &&
-      (!registryLogin || !images.length || (!pat && (!settings.credential.present || settings.credential.expired)))
-    ) {
-      setFailure('To enable pulls, provide a registry login, approved digests and an unexpired token.')
+    if (enabled && (!registryLogin || (!pat && (!settings.credential.present || settings.credential.expired)))) {
+      setFailure('To enable pulls, provide a registry login and an unexpired token.')
       return
     }
     if (patField.current) patField.current.value = ''
@@ -214,7 +231,7 @@ function GhcrEditor({
         enabled,
         username: registryLogin,
         images,
-        ...(pat ? { credential: { pat, expiresAt: expires.toISOString() } } : {}),
+        ...(pat ? { credential: expiry ? { pat, expiresAt: expires.toISOString() } : { pat } } : {}),
       },
       'GHCR settings saved.'
     )
@@ -236,11 +253,16 @@ function GhcrEditor({
               className={field}
               maxLength={39}
               value={username}
+              aria-describedby={`ghcr-login-help-${settings.connectionId}`}
               onChange={(event) => setUsername(event.target.value)}
             />
           </label>
+          <p id={`ghcr-login-help-${settings.connectionId}`} className="text-xs text-muted">
+            The GitHub username that owns the PAT below, used as the <code>ghcr.io</code> login. It defaults to this
+            connected account; change it if the token belongs to another GitHub account.
+          </p>
           <label className="block">
-            Approved image digests
+            Approved images (optional)
             <textarea
               className={`${box} font-mono text-xs`}
               rows={3}
@@ -250,15 +272,17 @@ function GhcrEditor({
             />
           </label>
           <p className="text-xs text-muted">
-            One exact <code>ghcr.io/owner/package@sha256:…</code> manifest digest per line. Use an expiring classic PAT
-            with only <code>read:packages</code>.
+            Leave empty to allow every image the token can read. Otherwise list one{' '}
+            <code>ghcr.io/owner/package:tag</code> or <code>ghcr.io/owner/package@sha256:…</code> per line; agents can
+            pull only references that match a line exactly. Use a classic PAT with only <code>read:packages</code>; an
+            expiring token is recommended.
           </p>
           <label className="block">
             {settings.credential.present ? 'Replacement classic PAT' : 'Classic PAT'}
             <input className={field} ref={patField} type="password" autoComplete="new-password" maxLength={132} />
           </label>
           <label className="block">
-            New token expiry (local time)
+            New token expiry (optional, local time)
             <input
               className={field}
               type="datetime-local"

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { userInfo } from 'os'
-import { buildWorkspacePrompt } from './workspace-prompt'
+import { buildWorkspacePrompt, MANAGED_GHCR_PROMPT_HINT } from './workspace-prompt'
 import { boxUnixUser } from '../../services/machines/box-paths'
 
 describe('buildWorkspacePrompt — solo agent', () => {
@@ -15,6 +15,22 @@ describe('buildWorkspacePrompt — solo agent', () => {
 
   it('always includes the devbox guidance', () => {
     expect(buildWorkspacePrompt({})).toContain('devbox add')
+  })
+})
+
+describe('buildWorkspacePrompt — managed GHCR hint', () => {
+  it('adds one line naming the skill only for squads with managed pulls and squad_bash', () => {
+    const squad = { squadId: 'S1', hasSquadBash: true }
+    const shown = buildWorkspacePrompt({ ...squad, managedGhcrPulls: true })
+    expect(shown.split(MANAGED_GHCR_PROMPT_HINT)).toHaveLength(2)
+    expect(MANAGED_GHCR_PROMPT_HINT).toContain('managed-ghcr-images')
+    expect(MANAGED_GHCR_PROMPT_HINT).not.toContain('\n')
+    for (const hidden of [
+      buildWorkspacePrompt(squad),
+      buildWorkspacePrompt({ ...squad, managedGhcrPulls: false }),
+      buildWorkspacePrompt({ squadId: 'S1', hasSquadBash: false, managedGhcrPulls: true }),
+    ])
+      expect(hidden.toLowerCase()).not.toContain('ghcr')
   })
 })
 

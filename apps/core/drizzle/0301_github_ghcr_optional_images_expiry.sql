@@ -1,0 +1,5 @@
+ALTER TABLE "github_ghcr_capabilities" DROP CONSTRAINT "github_ghcr_credential_complete";--> statement-breakpoint
+ALTER TABLE "github_ghcr_capabilities" DROP CONSTRAINT "github_ghcr_enabled_configured";--> statement-breakpoint
+ALTER TABLE "github_ghcr_capabilities" ADD CONSTRAINT "github_ghcr_credential_complete" CHECK (("github_ghcr_capabilities"."pat_ciphertext" is null) = ("github_ghcr_capabilities"."pat_iv" is null) AND
+          ("github_ghcr_capabilities"."pat_expires_at" is null or "github_ghcr_capabilities"."pat_ciphertext" is not null));--> statement-breakpoint
+ALTER TABLE "github_ghcr_capabilities" ADD CONSTRAINT "github_ghcr_enabled_configured" CHECK (not "github_ghcr_capabilities"."enabled" or ("github_ghcr_capabilities"."username" is not null and "github_ghcr_capabilities"."pat_ciphertext" is not null));

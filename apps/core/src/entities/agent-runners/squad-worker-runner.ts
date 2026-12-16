@@ -20,6 +20,7 @@ import { createDispatchTool } from '../../tools/dispatch'
 import { filterToolsByPolicy } from '../../lib/tools'
 import { createSubagentLifecycleTools } from '../../tools/subagents'
 import { buildWorkspacePrompt, workspaceToolNamesForPolicy } from '../../lib/prompts/workspace-prompt'
+import { managedGhcrPullsForPrompt } from '../../services/integrations/ghcr/prompt-hint'
 import { resolveWorkspaceLayout } from '../../services/sandbox/workspace-layout'
 import { Squad } from '../Squad'
 import { ensureSquadSandbox, ensureWorkspaceSandbox } from '../../services/sandbox/ensure'
@@ -91,12 +92,13 @@ export class SquadWorkerRunner extends AgentRunner {
       : ''
 
     const sandboxId = await this.agent.getSandboxId()
-    const [cliHelp, activeSchedules, slotPools, publicVoice, publicTextEnabled] = await Promise.all([
+    const [cliHelp, activeSchedules, slotPools, publicVoice, publicTextEnabled, managedGhcrPulls] = await Promise.all([
       this.buildWorkerCliHelp(),
       buildActiveSchedulesPrompt(this.squad.id, this.agent.id, 'worker'),
       buildSlotPoolsPrompt(this.squad.id),
       buildPublicVoicePrompt(this.squad),
       publicTextIncludeEnabled(),
+      managedGhcrPullsForPrompt(this.squad.id),
     ])
 
     const typePrompt = await composeAgentTypePrompt(this.agentType)
@@ -123,6 +125,7 @@ export class SquadWorkerRunner extends AgentRunner {
         hasSquadBash: true,
         toolNames: workspaceToolNamesForPolicy(this.agentType.toolsAllow, this.agentType.toolsDeny, true),
         mayShareWithSubagents: true,
+        managedGhcrPulls,
       }),
       teammates: managerSection,
       cliHelp,
