@@ -4,7 +4,7 @@ import { GitHubRepositoryAccess } from './GitHubRepositoryAccess'
 import { GitHubCommitSigning } from './GitHubCommitSigning'
 import { GitHubGhcrSettings } from './GitHubGhcrSettings'
 import { ConnectionSquads } from './ConnectionSquads'
-import { ConnectionList, ConnectionRow } from './ConnectionRow'
+import { ConnectionDisclosure, ConnectionList, ConnectionRow } from './ConnectionRow'
 import { connectionConfirmQuestion, connectionStatus } from './connectionStatus'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -250,16 +250,19 @@ export function GitHubIntegrationSettings({
             : "Uses Ficus's GitHub App, so no setup is needed. You'll sign in on github.com."}
         </p>
       )}
-      <p className="mt-2 text-sm text-muted">
-        {onboarding
-          ? 'Connect your GitHub account, then grant repository access.'
-          : 'The first connected account becomes the global default. Squads inherit it automatically and can choose other accounts.'}
-      </p>
-      <p className="mt-2 text-xs text-muted">
-        Connecting an account does not grant repository access. Install{' '}
-        {usesFicusApp ? 'Ficus Integration' : 'your GitHub App'} on your personal account or organization and choose its
-        repositories. Organization access may require an owner's approval.
-      </p>
+      {/* One size for the card's guidance, matching the account rows below. */}
+      <div className="mt-2 space-y-1 text-xs text-muted">
+        <p>
+          {onboarding
+            ? 'Connect your GitHub account, then grant repository access.'
+            : 'The first connected account becomes the global default. Squads inherit it automatically and can choose other accounts.'}
+        </p>
+        <p>
+          Connecting an account does not grant repository access. Install{' '}
+          {usesFicusApp ? 'Ficus Integration' : 'your GitHub App'} on your personal account or organization and choose
+          its repositories. Organization access may require an owner's approval.
+        </p>
+      </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2 text-xs text-accent-light">
         {usesFicusApp && (
           <a href="https://github.com/apps/ficus-integration/installations/new" target="_blank" rel="noreferrer">
@@ -387,26 +390,30 @@ export function GitHubIntegrationSettings({
                     : null
                 }
               >
-                {connection.enabled && connection.authState === 'authenticated' && (
-                  <>
-                    <GitHubRepositoryAccess connectionId={connection.id} login={login} usesFicusApp={usesFicusApp} />
-                    <GitHubCommitSigning
-                      connectionId={connection.id}
-                      login={login}
-                      canWrite={canWrite}
-                      onReconnect={() => authorize.mutate(connection.id)}
-                      reconnectPending={reconnectPending}
-                    />
-                  </>
-                )}
-                {!onboarding && <GitHubGhcrSettings connectionId={connection.id} canWrite={canWrite} />}
-                <ConnectionSquads
-                  provider="github"
-                  providerLabel="GitHub"
-                  connection={connection}
-                  connections={sortedAccounts}
-                  inherited={connection.isGlobalDefault}
-                />
+                {/* Repository access, commit signing, GHCR and squads: one gap between each part. */}
+                <div className="mt-3 flex min-w-0 flex-col gap-4">
+                  {connection.enabled && connection.authState === 'authenticated' && (
+                    <>
+                      <GitHubRepositoryAccess connectionId={connection.id} login={login} usesFicusApp={usesFicusApp} />
+                      <GitHubCommitSigning
+                        connectionId={connection.id}
+                        login={login}
+                        canWrite={canWrite}
+                        onReconnect={() => authorize.mutate(connection.id)}
+                        reconnectPending={reconnectPending}
+                      />
+                    </>
+                  )}
+                  {!onboarding && <GitHubGhcrSettings connectionId={connection.id} canWrite={canWrite} />}
+                  <ConnectionSquads
+                    provider="github"
+                    providerLabel="GitHub"
+                    connection={connection}
+                    connections={sortedAccounts}
+                    inherited={connection.isGlobalDefault}
+                    className=""
+                  />
+                </div>
               </ConnectionRow>
             )
           })}
@@ -441,10 +448,11 @@ export function GitHubIntegrationSettings({
         )}
       </div>
       {app.data?.authority === 'local' && canWrite && (
-        <details className="mt-4">
-          <summary className="cursor-pointer text-xs text-muted">
-            {onboarding ? 'Use your own GitHub App instead' : 'Use your own GitHub App'}
-          </summary>
+        <ConnectionDisclosure
+          quiet
+          className="mt-4"
+          summary={onboarding ? 'Use your own GitHub App instead' : 'Use your own GitHub App'}
+        >
           <form
             className="mt-3 space-y-3"
             onSubmit={(event) => {
@@ -502,7 +510,7 @@ export function GitHubIntegrationSettings({
               </button>
             </div>
           </form>
-        </details>
+        </ConnectionDisclosure>
       )}
       {!onboarding && <GitHubWebhookSettings canWrite={canWrite} managed={app.data?.authority === 'platform_broker'} />}
       {notice && (

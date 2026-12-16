@@ -4,6 +4,7 @@ import { configureGitHubWebhook } from '../../api/integrations'
 import { integrationQueries } from '../../queryOptions'
 import { integrationQueryKeys } from '../../queryKeys'
 import { useAdjustOnChange } from '../../hooks/useAdjustOnChange'
+import { ConnectionDisclosure } from './ConnectionRow'
 
 export function GitHubWebhookSettings({ canWrite, managed }: { canWrite: boolean; managed: boolean }) {
   const client = useQueryClient()
@@ -23,8 +24,7 @@ export function GitHubWebhookSettings({ canWrite, managed }: { canWrite: boolean
     onSettled: () => setSecret(''),
   })
   return (
-    <details className="mt-4">
-      <summary className="cursor-pointer text-xs text-muted">Webhook delivery</summary>
+    <ConnectionDisclosure quiet className="mt-4" summary="Webhook delivery">
       <div className="mt-3 space-y-3 text-xs text-muted">
         <p>
           {managed
@@ -126,6 +126,6 @@ export function GitHubWebhookSettings({ canWrite, managed }: { canWrite: boolean
           <p role="alert">Unable to load or save GitHub webhook settings. Please try again.</p>
         )}
       </div>
-    </details>
+    </ConnectionDisclosure>
   )
 }

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
 import { Badge } from '../Badge'
+import { ChevronDownIcon } from '../icons'
 import { OverflowMenu } from '../OverflowMenu'
 import type { ConnectionStatus } from './connectionStatus'
 
@@ -26,6 +27,74 @@ export interface ConnectionConfirmation {
   onConfirm: () => void
   onCancel: () => void
   disabled?: boolean
+}
+
+/**
+ * One titled part of a connection row, such as repository access or commit signing: a small
+ * heading with an optional action beside it (Check again), then the part's own lines. Parts sit in
+ * a column with one gap between them, so every part of a row is spaced the same way.
+ */
+export function ConnectionSection({
+  title,
+  label,
+  action,
+  children,
+}: {
+  title: string
+  /** The part's accessible name when the heading alone is ambiguous, for example "Commit signing for octo". */
+  label?: string
+  action?: ReactNode
+  children?: ReactNode
+}) {
+  return (
+    <section aria-label={label ?? title} className="min-w-0 space-y-1.5 text-xs">
+      <div className="flex min-h-6 flex-wrap items-center justify-between gap-x-3 gap-y-1">
+        <h4 className="font-medium text-primary">{title}</h4>
+        {action}
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/**
+ * A native disclosure in a connection row, drawn with the same chevron as the card's Settings
+ * toggle instead of the browser's triangle. `heading` reads like a ConnectionSection title; the
+ * quiet form is a line of status text that opens onto detail (the per-installation list).
+ */
+export function ConnectionDisclosure({
+  summary,
+  quiet = false,
+  defaultOpen = false,
+  onToggle,
+  className,
+  children,
+}: {
+  summary: ReactNode
+  quiet?: boolean
+  className?: string
+  defaultOpen?: boolean
+  onToggle?: (open: boolean) => void
+  children: ReactNode
+}) {
+  return (
+    <details
+      open={defaultOpen || undefined}
+      onToggle={onToggle && ((event) => onToggle(event.currentTarget.open))}
+      className={clsx('min-w-0 text-xs [&[open]>summary>svg]:rotate-180', className)}
+    >
+      <summary
+        className={clsx(
+          'inline-flex min-h-6 cursor-pointer list-none items-center gap-1 rounded-sm marker:hidden hover:text-primary [&::-webkit-details-marker]:hidden',
+          quiet ? 'text-muted' : 'font-medium text-primary'
+        )}
+      >
+        {summary}
+        <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-muted transition-transform motion-reduce:transition-none" />
+      </summary>
+      {children}
+    </details>
+  )
 }
 
 /** The list that holds connection rows: one divider between rows and one under the last. */

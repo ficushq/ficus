@@ -25,6 +25,8 @@ const squads = [
   { id: 'squad-platform', name: 'Platform', status: 'active' },
   { id: 'squad-growth', name: 'Growth', status: 'active' },
   { id: 'squad-research', name: 'Research and Insights', status: 'active' },
+  { id: 'squad-design', name: 'Design Systems', status: 'active' },
+  { id: 'squad-support', name: 'Customer Support', status: 'active' },
 ]
 const used = (...ids: string[]) => {
   const list = squads.filter((squad) => ids.includes(squad.id)).map(({ id, name }) => ({ id, name }))
@@ -93,7 +95,10 @@ const cards: Record<string, () => IntegrationCatalogItem> = {
       'gh-bot',
       'Ficus Bot',
       { login: 'ficus-bot' },
-      { isGlobalDefault: true, usage: used('squad-platform', 'squad-growth') }
+      {
+        isGlobalDefault: true,
+        usage: used('squad-platform', 'squad-growth', 'squad-research', 'squad-design'),
+      }
     )
     cache.setQueryData(integrationQueryKeys.pool('github'), [
       bot,
@@ -115,11 +120,28 @@ const cards: Record<string, () => IntegrationCatalogItem> = {
       status: 'verified',
       personalAccountInstalled: true,
       complete: true,
+      // Many installations, like an account that several organizations installed the App on.
       installations: [
-        { account: 'ficushq', repositoryCount: 12, contentsWrite: true, workflowsWrite: true, suspended: false },
-      ],
+        ['ficushq', 12],
+        ['ficus-bot', 180],
+        ['example-labs', 3],
+        ['tiny-tools', 1],
+        ['acme-research', 37],
+        ['open-garden', 26],
+        ['lovelace-engines', 9],
+      ].map(([account, repositoryCount]) => ({
+        account: account as string,
+        repositoryCount: repositoryCount as number,
+        contentsWrite: true,
+        workflowsWrite: true,
+        suspended: false,
+      })),
     })
-    cache.setQueryData(integrationQueryKeys.githubCommitSigning(bot.id), { state: 'off' })
+    cache.setQueryData(integrationQueryKeys.githubCommitSigning(bot.id), {
+      state: 'on',
+      fingerprint: 'SHA256:SyntheticFingerprintForLayoutChecks0123456789ab',
+      registeredOnGitHub: true,
+    })
     cache.setQueryData(integrationQueryKeys.githubGhcr(bot.id), {
       connectionId: bot.id,
       connectionAvailable: true,

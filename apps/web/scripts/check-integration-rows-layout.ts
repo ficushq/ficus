@@ -3,7 +3,8 @@
  * local BigBrain integration cards, with the real components and stylesheet and synthetic
  * connections and squads (scripts/fixtures/integration-rows.tsx). Each row must show one status
  * badge, at most one inline fix, and a More actions menu whose Remove… asks for confirmation in the
- * row. Asserts that nothing widens the page at 390px and exercises the GHCR account settings against a synthetic response. Optional
+ * row. Asserts that nothing widens the page at 390px, opens the GitHub account's per-installation repository counts
+ * and exercises the GHCR account settings against a synthetic response. Optional
  * SCREENSHOT_DIR saves each card at 1280 and 390, light and dark, plus its open menu and confirmation.
  * From apps/web: CHROMIUM_PATH=/path/to/chromium SCREENSHOT_DIR=/tmp/shots bun scripts/check-integration-rows-layout.ts
  */
@@ -45,7 +46,7 @@ const cards: Record<string, Card> = {
     ],
     menuRow: 'Ficus Bot',
     menu: ['Reconnect', 'Disable…', 'Remove…'],
-    removeText: 'Remove the Ficus Bot connection? 2 squads lose GitHub access.',
+    removeText: 'Remove the Ficus Bot connection? 4 squads lose GitHub access.',
   },
   notion: {
     rows: [
@@ -175,6 +176,12 @@ try {
         await capture(page, provider, width, appearance)
         const row = page.getByRole('listitem', { name: card.menuRow, exact: true })
         if (provider === 'github') {
+          // Many installations read as one line; the per-installation counts open from it.
+          const installations = row.getByText('Verified: 7 installations, 268 repositories', { exact: true })
+          await installations.click()
+          await row.getByText('ficus-bot: 180 accessible repositories', { exact: true }).waitFor()
+          await capture(page, 'github-installations', width, appearance)
+          await installations.click()
           await row.getByText('GHCR image pulls', { exact: true }).click()
           await row.getByText('Affected squads', { exact: true }).waitFor()
           await row.getByText('Platform (default account)', { exact: true }).waitFor()

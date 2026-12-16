@@ -10,14 +10,15 @@ import { ApiError } from '../../api/client'
 import { updateGitHubGhcrSettings } from '../../api/integrations'
 import { integrationQueries } from '../../queryOptions'
 import { ConfirmButton } from '../ConfirmButton'
+import { ConnectionDisclosure } from './ConnectionRow'
 
 export function GitHubGhcrSettings({ connectionId, canWrite }: { connectionId: string; canWrite: boolean }) {
   const [open, setOpen] = useState(false)
+  // Settings load only once opened, so a row with many accounts makes no GHCR requests until asked.
   return (
-    <details onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer text-sm text-primary">GHCR image pulls</summary>
+    <ConnectionDisclosure summary="GHCR image pulls" onToggle={setOpen}>
       {open && <GhcrDetails connectionId={connectionId} canWrite={canWrite} />}
-    </details>
+    </ConnectionDisclosure>
   )
 }
 
@@ -32,7 +33,9 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
         Loading GHCR settings…
       </p>
     )
-  if (settings.isError)
+  // Only a failed first load replaces the panel. Once settings are on screen, a failed background
+  // refresh keeps them, so the editor and anything typed into it stay put.
+  if (settings.isError && !settings.data)
     return (
       <div className="mt-2 space-y-1">
         <p role="alert" className="text-xs text-status-danger-600">
@@ -51,7 +54,7 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
     )
   const value = settings.data
   return (
-    <div className="ficus-inset mt-2 space-y-2 p-3 text-sm">
+    <div className="ficus-inset mt-2 space-y-2 p-3 text-xs">
       <p>
         Approved digests are available only to squads using this GitHub account. This does not change Git or GitHub App
         access.
@@ -217,7 +220,8 @@ function GhcrEditor({
     )
   }
 
-  const field = 'ficus-field mt-1 block w-full min-w-0 px-2 py-1.5'
+  const box = 'ficus-field mt-1 block w-full min-w-0 px-2 py-1.5'
+  const field = `${box} text-sm`
   return (
     <>
       <form className="space-y-2" onSubmit={submit} autoComplete="off">
@@ -238,7 +242,7 @@ function GhcrEditor({
           <label className="block">
             Approved image digests
             <textarea
-              className={`${field} font-mono text-xs`}
+              className={`${box} font-mono text-xs`}
               rows={3}
               maxLength={GHCR_MAX_APPROVED_IMAGES * 321}
               value={allowlist}
@@ -262,7 +266,11 @@ function GhcrEditor({
               onChange={(event) => setExpiry(event.target.value)}
             />
           </label>
-          <button type="submit" className="ficus-button ficus-button-primary px-3 py-1.5" disabled={busy || conflict}>
+          <button
+            type="submit"
+            className="ficus-button ficus-button-primary px-3 py-1.5 text-xs"
+            disabled={busy || conflict}
+          >
             Save GHCR settings
           </button>
         </fieldset>
