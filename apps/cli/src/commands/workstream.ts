@@ -38,9 +38,11 @@ import {
   workStreamCapacityLabel,
   workStreamSlotWaitLabel,
   workStreamMergeHoldLabel,
+  workStreamDeliveryHoldLabel,
   type WorkStreamCapacity,
   type WorkStreamSlotWait,
   type WorkStreamDeliveryPresentation,
+  type WorkStreamDeliveryHold,
 } from '@ficus/shared'
 import { buildMetadataDelta, getMetadataValue, parseMetadataPath, parseMetadataValue } from '../metadata'
 import { selectOpenWait } from './workstream-wait-selection'
@@ -116,6 +118,8 @@ export interface WorkStream {
   slotWait?: WorkStreamSlotWait
   /** Server-owned delivery presentation; absent from older servers and streams without a delivery. */
   delivery?: WorkStreamDeliveryPresentation
+  /** Unmerged dependencies holding this completion-ready stream's delivery; absent from older servers. */
+  deliveryHeldBy?: WorkStreamDeliveryHold[]
   openWaits?: WorkStreamWaitSummary[]
   reviewRounds?: number
   reviewHistory?: WorkStreamWaitSummary[]
@@ -184,7 +188,9 @@ function colorStatus(status: string): string {
  * Derived display + stored status when they differ (e.g. `in_review (active)`), and who holds a merged
  * stream open (`blocked (queued) — Merged; held by Noah`).
  */
-function formatState(ws: Pick<WorkStream, 'status' | 'derivedState' | 'slotWait' | 'delivery'>): string {
+function formatState(
+  ws: Pick<WorkStream, 'status' | 'derivedState' | 'slotWait' | 'delivery' | 'deliveryHeldBy'>
+): string {
   // An idle stream whose participant is queued for capacity says what it waits for.
   if (ws.derivedState === 'idle' && ws.slotWait)
     return `\x1b[36m${workStreamSlotWaitLabel(ws.slotWait)}${reset} (${ws.status})`
@@ -192,7 +198,8 @@ function formatState(ws: Pick<WorkStream, 'status' | 'derivedState' | 'slotWait'
     !ws.derivedState || ws.derivedState === ws.status
       ? colorStatus(ws.status)
       : `${colorStatus(ws.derivedState)} (${ws.status})`
-  const held = workStreamMergeHoldLabel(ws.delivery)
+  // A delivery a dependency holds names it: `waiting_on_dependency (queued) — Waiting on #2028`.
+  const held = workStreamMergeHoldLabel(ws.delivery) ?? workStreamDeliveryHoldLabel(ws.deliveryHeldBy)
   return held ? `${state} — ${held}` : state
 }
 

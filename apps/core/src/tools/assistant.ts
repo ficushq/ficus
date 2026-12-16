@@ -11,6 +11,7 @@ import {
   workStreamNeedsHumanAttention,
   workStreamRef,
   workStreamSlotWaitLabel,
+  workStreamDeliveryHoldLabel,
 } from '@ficus/shared'
 import {
   agents,
@@ -82,6 +83,7 @@ function presentStream(stream: Pick<StreamRow, 'status' | 'pause'>, facts: Deriv
     status: stream.status,
     pause: stream.pause,
     delivery: facts?.delivery,
+    deliveryHeldBy: facts?.deliveryHeldBy,
     derivedState: facts?.derivedState,
     openWaits: facts?.openWaits,
     hasActiveSlotWait: facts?.hasActiveSlotWait,
@@ -90,6 +92,7 @@ function presentStream(stream: Pick<StreamRow, 'status' | 'pause'>, facts: Deriv
   return {
     state: selectWorkStreamPresentationState(presentation),
     ...(facts?.slotWait ? { slotWaitLabel: workStreamSlotWaitLabel(facts.slotWait) } : {}),
+    ...(facts?.deliveryHeldBy ? { deliveryHoldLabel: workStreamDeliveryHoldLabel(facts.deliveryHeldBy) } : {}),
     needsHuman: workStreamNeedsHumanAttention(presentation),
   }
 }

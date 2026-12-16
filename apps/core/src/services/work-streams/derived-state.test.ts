@@ -248,6 +248,107 @@ describe('work-stream derived state', () => {
     expect((await derived(ws)).derivedState).toBe('waiting_on_dependency')
   })
 
+  it('a completion-ready stream stacked on an unmerged dependency waits on it, never on its code host', async () => {
+    const { attachFlow } = await import('../workflows/execution')
+    const { loadDeliveryPresentations } = await import('../workflows/delivery-state')
+    const { workflowPresetSchema, selectWorkStreamPresentationState, buildWorkInterestSnapshot } =
+      await import('@ficus/shared')
+    const definition = workflowPresetSchema.parse(
+      Bun.YAML.parse(
+        await Bun.file(new URL('../../../../../config/workflows/builder-reviewer.yaml', import.meta.url)).text()
+      )
+    ).definition
+    for (const participant of Object.values(definition.participants)) participant.agentTypeId = testAgentTypeId
+    definition.completion = { mode: 'auto-merge', followChanges: true }
+    const dependency = await createStream('stacked dependency')
+    const ws = await createStream('stacked dependent', {
+      metadata: { codeHost: { integration: 'github', repository: 'acme/synthetic', changeRequest: { number: 4243 } } },
+    })
+    const stackedEdge = {
+      condition: 'ready' as const,
+      readyUnlockedAt: new Date().toISOString(),
+      stack: { mode: 'stacked' as const, decidedAt: new Date().toISOString(), branch: 'work/dependency' },
+    }
+    await db
+      .update(workStreams)
+      .set({ dependsOn: [dependency.id], dependencyEdges: { [dependency.id]: stackedEdge } })
+      .where(eq(workStreams.id, ws.id))
+    const completionReady = async (id: string) =>
+      db.transaction(async (tx) => {
+        const [stored] = await tx.select().from(workStreams).where(eq(workStreams.id, id))
+        const flow = await attachFlow(tx, stored!, { kind: 'inline', definition })
+        await tx
+          .update(workStreamFlowRuns)
+          .set({ activated: true, state: { ...flow.state, status: 'completion-ready' } })
+          .where(eq(workStreamFlowRuns.workStreamId, id))
+      })
+    await completionReady(ws.id)
+    const hold = [{ workStreamId: dependency.id, number: dependency.number }]
+    const wire = async (info: Awaited<ReturnType<typeof derived>>) =>
+      JSON.parse(JSON.stringify({ ...(await WorkStream.mustFind(ws.id)).toJson(), ...info }))
+
+    // Real evidence (an open bound PR) would read as a code-host wait; the hold replaces it.
+    const info = await derived(ws)
+    expect(info).toMatchObject({ derivedState: 'waiting_on_dependency', deliveryHeldBy: hold, openWaits: [] })
+    expect(info.delivery).toBeUndefined()
+    expect((await loadDeliveryPresentations(db, [ws.id])).has(ws.id)).toBe(false)
+    const json = await wire(info)
+    expect(selectWorkStreamPresentationState(json)).toBe('waiting_on_dependency')
+    expect(buildWorkInterestSnapshot([json]).top[0]).toMatchObject({
+      presentationState: 'waiting_on_dependency',
+      bucket: 'externalWait',
+      deliveryHeldBy: hold,
+    })
+
+    // Changes requested on an older head of its own pull request is not surfaced while held.
+    const changesRequested = { kind: 'failure', explanation: { codeHostReason: 'changes-requested' } } as const
+    const withFailure = (
+      await computeDerivedStates([await WorkStream.mustFind(ws.id)], {
+        loadDelivery: async () => new Map([[ws.id, changesRequested]]),
+      })
+    ).get(ws.id)!
+    expect(withFailure).toMatchObject({ derivedState: 'waiting_on_dependency', deliveryHeldBy: hold })
+    expect(withFailure.delivery).toBeUndefined()
+
+    // A stream not yet at delivery is not held in its status.
+    const implementing = await createStream('stacked, still implementing')
+    await db
+      .update(workStreams)
+      .set({ dependsOn: [dependency.id], dependencyEdges: { [dependency.id]: stackedEdge } })
+      .where(eq(workStreams.id, implementing.id))
+    expect((await derived(implementing)).deliveryHeldBy).toBeUndefined()
+
+    // A ready edge that did not stack (different repository, say) holds nothing.
+    await db
+      .update(workStreams)
+      .set({
+        dependencyEdges: {
+          [dependency.id]: {
+            ...stackedEdge,
+            stack: { mode: 'none', decidedAt: stackedEdge.readyUnlockedAt, reason: 'x' },
+          },
+        },
+      })
+      .where(eq(workStreams.id, ws.id))
+    expect((await derived(ws)).derivedState).toBe('awaiting_delivery')
+    await db
+      .update(workStreams)
+      .set({ dependencyEdges: { [dependency.id]: stackedEdge } })
+      .where(eq(workStreams.id, ws.id))
+
+    // Once the dependency is done, the existing code-host states apply again.
+    await db.update(workStreams).set({ status: 'done' }).where(eq(workStreams.id, dependency.id))
+    const released = await derived(ws)
+    expect(released).toMatchObject({ derivedState: 'awaiting_delivery', delivery: { kind: 'external' } })
+    expect(released.deliveryHeldBy).toBeUndefined()
+    const failureAgain = (
+      await computeDerivedStates([await WorkStream.mustFind(ws.id)], {
+        loadDelivery: async () => new Map([[ws.id, changesRequested]]),
+      })
+    ).get(ws.id)!
+    expect(selectWorkStreamPresentationState(await wire(failureAgain))).toBe('delivery_failure')
+  })
+
   it('shared matrix survives derivation, JSON serialization, attention and both native projections', async () => {
     const { selectWorkStreamPresentationState, workStreamNeedsHumanAttention, buildWorkInterestSnapshot } =
       await import('@ficus/shared')
@@ -274,6 +375,8 @@ describe('work-stream derived state', () => {
             ),
           loadMonitoringAgentIds: async () => new Set(row.facts.hasActiveMonitor ? ['matrix-agent'] : []),
           loadDelivery: async () => new Map(row.facts.delivery ? [[ws.id, row.facts.delivery]] : []),
+          loadDeliveryHolds: async () =>
+            new Map(row.facts.deliveryHeldBy?.length ? [[ws.id, [...row.facts.deliveryHeldBy]]] : []),
           loadBusyAgentIds: async () => new Set(row.facts.derivedState === 'in_progress' ? ['matrix-agent'] : []),
           loadSurfacedFailures: async () =>
             new Map(
@@ -295,8 +398,12 @@ describe('work-stream derived state', () => {
       ).get(ws.id)!
       expect(derived.derivedState).not.toBe('waiting_for_slot') // presentation-only, even with annotated input
       expect(derived.derivedState).not.toBe('monitoring')
-      const json = JSON.parse(JSON.stringify({ ...input, ...derived }))
-      expect(json.delivery).toEqual(row.facts.delivery)
+      // A dependency hold replaces every delivery fact but a person's approval gate.
+      const held = !!row.facts.deliveryHeldBy?.length
+      expect(derived.delivery).toEqual(held && row.facts.delivery?.kind !== 'approval' ? undefined : row.facts.delivery)
+      expect(derived.deliveryHeldBy).toEqual(held ? [...row.facts.deliveryHeldBy!] : undefined)
+      const { delivery: _fixtureDelivery, ...rest } = input
+      const json = JSON.parse(JSON.stringify({ ...rest, ...derived }))
       if (row.state === 'in_progress') expect(json.derivedState).toBe('in_progress')
       expect(selectWorkStreamPresentationState(json)).toBe(row.state)
       expect(workStreamNeedsHumanAttention(json)).toBe(row.attention)

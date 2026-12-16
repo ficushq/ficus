@@ -341,6 +341,8 @@ Every assignment of a stacked stream, and its delivery instructions, name the br
 
 A stream that builds on a dependency's unmerged branch cannot be completed until that dependency is `done`: `ficus workstream finish`, a completing review approval and a direct status write are all refused with the dependency named. Open the pull request as a draft if you like, but do not enable auto-merge until the dependency has merged and the base branch has been merged into the stream's branch. If the dependency was canceled, its commits must not be delivered as they are; the owner releases the hold by dropping the dependency (`--depends-on` without it, or `--clear-dependencies`).
 
+While the hold applies to a completion-ready stream, its status is the hold, not its pull request: it reads **Waiting on #2028** (`waiting_on_dependency`) everywhere, and no code-host state (changes requested on an older head, awaiting the code host, a review or merge request) is presented or listed in Needs you. Once the dependency is done, the code-host states apply again. See [status presentation](work-stream-status-presentation.md#dependency-delivery-holds).
+
 The dependent's assignee (as a steer), or at completion-ready, when no attempt runs, its delivery participant, and its owner are told, once per event:
 
 - the dependency's branch head changed after the dependent was admitted, with the new SHA (learned from the code host's push event for the dependency's bound delivery pull request, whether or not the dependency's own flow follows code-host changes; a squad that receives no events for that repository gets no such notice);

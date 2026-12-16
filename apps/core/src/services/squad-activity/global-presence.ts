@@ -13,8 +13,7 @@ import {
   type WorkStreamViewer,
   type WorkStreamViewerFacts,
   workStreamDeliveryCiState,
-  workStreamDeliveryLabel,
-  workStreamDeliveryShortLabel,
+  workStreamDeliveryContextLabels,
   sortCanonicalWorkStreams,
   type WorkStreamPriority,
   type WorkStreamStatus,
@@ -262,6 +261,7 @@ async function buildWorkStreamCards(
     const facts = factsByStream.get(stream.id)!
     const openWaits = facts.openWaits ?? []
     const delivery = presentation?.delivery
+    const deliveryContext = workStreamDeliveryContextLabels({ delivery, deliveryHeldBy: presentation?.deliveryHeldBy })
     const step = steps.get(stream.id) ?? null
     // The summary paraphrases participants' chat, so it needs agents:read like their Activity rows.
     const summary = agentReadableSquads.has(stream.squadId)
@@ -286,8 +286,9 @@ async function buildWorkStreamCards(
       needsYou: needsYou.has(stream.id),
       pullRequest: primaryPullRequest(stream.metadata, delivery),
       ci: deliveryCiState(delivery),
-      deliveryLabel: workStreamDeliveryLabel(delivery),
-      deliveryShortLabel: workStreamDeliveryShortLabel(delivery),
+      // A delivery a dependency holds names it ("Waiting on #2028"); narrow rows read "Dependency".
+      deliveryLabel: deliveryContext.label,
+      deliveryShortLabel: deliveryContext.shortLabel,
       workingAgentIds: workingByStream.get(stream.id) ?? [],
       lastEventAt: lastEventAt(stream),
       // Already computed for needsYou above: no extra read.

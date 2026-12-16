@@ -16,6 +16,7 @@ import {
   workStreamStatusLabel,
   workStreamActionPresentationState,
   workStreamActionStatusLabel,
+  workStreamDeliveryTag,
   workStreamWaitBadge,
 } from './workStreamStatusPresentation'
 import { BADGE_COLORS } from '../components/Badge'
@@ -264,5 +265,44 @@ describe('slot wait label', () => {
     // An older server sends only the boolean; without either the stream is plainly idle.
     expect(workStreamStatusLabel({ ...idle, hasActiveSlotWait: true })).toBe('Waiting for slot')
     expect(workStreamStatusLabel(idle)).toBe('Idle')
+  })
+})
+
+describe('a delivery held by a dependency', () => {
+  // Stream 2029's wire shape: completion-ready, queued, stacked on unmerged stream 2028.
+  const held = {
+    status: 'queued' as const,
+    derivedState: 'waiting_on_dependency' as const,
+    openWaits: [],
+    deliveryHeldBy: [{ workStreamId: 'dependency-2028', number: 2028 }],
+  }
+
+  test('reads "Waiting on #2028" in the dependency-wait color, never changes requested', () => {
+    expect(getWsDisplayState(held)).toBe('waiting_on_dependency')
+    expect(workStreamStatusLabel(held)).toBe('Waiting on #2028')
+    expect(
+      workStreamStatusLabel({
+        ...held,
+        delivery: { kind: 'failure', explanation: { codeHostReason: 'changes-requested' } },
+      })
+    ).toBe('Waiting on #2028')
+    expect(WS_STATUS_BADGE_COLORS[getWsDisplayState(held)]).toBe(WS_STATUS_BADGE_COLORS.waiting_on_dependency)
+  })
+
+  test('a real dependency wait keeps its generic label', () => {
+    expect(workStreamStatusLabel({ status: 'queued', openWaits: [{ type: 'dependency' }] })).toBe(
+      'Waiting on Dependency'
+    )
+  })
+
+  test('is not a parked stream: holding delivery is not a retained wait', () => {
+    expect(isWorkStreamParked(held)).toBe(false)
+  })
+
+  test('beside live work, the tag names the hold in the dependency-wait color', () => {
+    const running = { ...held, status: 'active' as const, derivedState: 'in_progress' as const }
+    expect(workStreamDeliveryTag(running)).toMatchObject({ label: 'Waiting on #2028' })
+    expect(workStreamDeliveryTag(running)?.color).toBe(WS_STATUS_BADGE_COLORS.waiting_on_dependency)
+    expect(workStreamDeliveryTag(held)).toBeNull()
   })
 })
