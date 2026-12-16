@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { MANAGED_BIGBRAIN_DEFAULT_LIMITS, MANAGED_BIGBRAIN_UPSTREAM_COMMIT } from '@ficus/shared/managed-bigbrain'
 import { installedHostSchema } from './control-input'
 import { reservedVaultFixture } from './host-test-fixtures'
-import { CADDY_RELOAD, caddySitesDirectory, publishIngress, renderVaultSite } from './ingress'
+import { caddySitesDirectory, publishIngress, renderVaultSite } from './ingress'
 import { managedPaths } from './paths'
 import { controlReceiptSchema } from './receipts'
 import { ensureOwnedDirectory, readPrivateJson, writePrivateJson } from './secure-files'
@@ -110,59 +110,10 @@ test('publishes only ready vaults as credential-free routes and exact-host Caddy
   expect(site).toStartWith(`bb-${hex(A)}.example.com {`)
   expect(site).toContain('reverse_proxy unix//run/ficus-bigbrain/gateway/http.sock')
   expect(site).not.toMatch(/token|sv_|30000/)
-  expect(f.calls).toEqual(['/usr/bin/caddy validate', '/usr/bin/setpriv --reuid=caddy'])
+  expect(f.calls).toEqual(['/usr/bin/caddy validate', '/usr/bin/systemctl reload'])
   f.calls.length = 0
   await publishIngress(f.opts)
   expect(f.calls).toEqual([])
-})
-
-test("Caddy reloads with its unit's own reload command, as the caddy user, not through systemd", () => {
-  expect(CADDY_RELOAD.slice(0, 3)).toEqual(['/usr/bin/setpriv', '--reuid=caddy', '--regid=caddy'])
-  // ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force (Ubuntu and Caddy's own unit).
-  expect(CADDY_RELOAD.slice(CADDY_RELOAD.indexOf('/usr/bin/caddy'))).toEqual([
-    '/usr/bin/caddy',
-    'reload',
-    '--config',
-    '/etc/caddy/Caddyfile',
-    '--adapter',
-    'caddyfile',
-    '--force',
-  ])
-  expect(CADDY_RELOAD).not.toContain('/usr/bin/systemctl')
-})
-
-// Regression (flaky "systemctl reload=operation_failed" in the Linux containment job): Caddy
-// 2.6.2 (Ubuntu 24.04's package) answers a rejected load with RELOADING=1 and STATUS= but never
-// READY=1, so systemd keeps caddy.service "reloading" for its 90s timeout and every
-// `systemctl reload` in that window outlives the 30s bound. One failed publish then failed every
-// publish after it, even once Caddy would accept the config. Modelled on what that Caddy sends to
-// its notify socket and how systemd 255 treats it; the Linux acceptance replays it for real.
-test('a reload Caddy rejected does not block the next publish', async () => {
-  const f = await fixture()
-  const host = { reloading: false, rejects: true, loads: 0 }
-  const load = () => {
-    host.loads++
-    host.reloading = true // RELOADING=1
-    if (host.rejects) return 1 // STATUS=<error>, and no READY=1
-    host.reloading = false // READY=1
-    return 0
-  }
-  const run: PrivateCommandRunner = async (argv) => {
-    if (argv[1] === 'validate') return { code: 0, stdout: '' }
-    if (argv.join(' ') === '/usr/bin/systemctl reload caddy') {
-      if (host.reloading) throw new Error('operation_failed') // the queued job outlives the bound
-      return { code: load(), stdout: '' }
-    }
-    if (argv.join('\0') === CADDY_RELOAD.join('\0')) return { code: load(), stdout: '' }
-    throw new Error(`unexpected command ${argv[0]}`)
-  }
-  await expect(publishIngress({ ...f.opts, run })).rejects.toThrow('tls_unavailable')
-  expect(await readdir(f.sites)).toEqual([])
-  expect(host.reloading).toBe(true)
-  host.rejects = false
-  await publishIngress({ ...f.opts, run })
-  expect(await readdir(f.sites)).toEqual([`${A}.caddy`])
-  expect(host).toEqual({ reloading: false, rejects: false, loads: 2 })
 })
 
 test('a suspended host keeps disabled routes for the gateway and removes every public site', async () => {

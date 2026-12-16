@@ -86,30 +86,6 @@ export function renderVaultSite(origin: string, vaultId: string, cert: string, k
   ].join('\n')
 }
 
-/** Reload Caddy the way its unit's ExecReload does (the same CLI, as the caddy user, against the
- * same Caddyfile), but directly rather than through `systemctl reload`. Caddy before 2.11.3 never
- * sends READY=1 after a reload it rejects, so systemd keeps caddy.service "reloading" until its
- * 90s timeout and every `systemctl reload` in that window blocks: one failed publish would fail
- * every publish after it. The CLI answers for its own config, and a successful load sends READY=1,
- * which also ends that state for systemd. */
-export const CADDY_RELOAD = [
-  '/usr/bin/setpriv',
-  '--reuid=caddy',
-  '--regid=caddy',
-  '--clear-groups',
-  '--no-new-privs',
-  '--inh-caps=-all',
-  '--ambient-caps=-all',
-  '--bounding-set=-all',
-  '/usr/bin/caddy',
-  'reload',
-  '--config',
-  '/etc/caddy/Caddyfile',
-  '--adapter',
-  'caddyfile',
-  '--force',
-]
-
 /** Derive the credential-free route manifest and per-vault Caddy sites from the CURRENT
  * receipts and host record (never from a request), then validate and reload Caddy. A Caddy
  * rejection restores the previous site files. Idempotent: callers run it after every change.
@@ -183,7 +159,7 @@ export async function publishIngress(options: IngressOptions = {}): Promise<Gate
       timeoutMs: 30000,
     }
   )
-  if (validate.code !== 0 || (await run(CADDY_RELOAD, { timeoutMs: 30000 })).code !== 0) {
+  if (validate.code !== 0 || (await run(['/usr/bin/systemctl', 'reload', 'caddy'], { timeoutMs: 30000 })).code !== 0) {
     await apply(previous)
     throw new Error('tls_unavailable')
   }

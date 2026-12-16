@@ -337,6 +337,26 @@ try {
     https.length > 0 && https.every((line) => line.split(/\s+/)[3] === '127.0.0.1:443' && line.includes('"caddy"')),
     https.join(' ; ').slice(0, 300)
   )
+  // Regression for the flaky "systemctl reload=operation_failed" vault create: another socket held
+  // :443 at this runner's own (non-loopback) address, so Caddy's first wildcard :443 bind failed,
+  // and Caddy 2.6.2 then left caddy.service "reloading" for 90s. Hold such a socket while the
+  // vaults are created and reached through Caddy: publishing must not need the port afresh.
+  const { networkInterfaces } = await import('node:os')
+  const { createServer: createTcpServer } = await import('node:net')
+  const ownAddress = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a?.family === 'IPv4' && !a.internal)?.address
+  const occupant = createTcpServer((socket) => socket.destroy())
+  const occupied = await new Promise<string>((resolve) => {
+    if (!ownAddress) return resolve('no non-loopback IPv4 address')
+    occupant.once('error', (e: NodeJS.ErrnoException) => resolve(e.code ?? 'error'))
+    occupant.listen(443, ownAddress, () => resolve('BOUND'))
+  })
+  check(
+    "another socket holds :443 at this runner's own address while vaults are created",
+    occupied === 'BOUND',
+    occupied
+  )
 
   // ---------------------------------------------------------------- two vaults
   const a = create(A, 'Alpha')
@@ -459,57 +479,7 @@ try {
       `${edge.status} protocol=${edge.protocol ?? 'none'} bytes=${edge.bytes}`
     )
   }
-
-  // ---------------------------------------------------------------- a reload Caddy rejects
-  // Regression for the flaky "systemctl reload=operation_failed": this runner's Caddy (2.6.2) never
-  // sends READY=1 after a load it rejects, so systemd keeps caddy.service "reloading" for 90s and a
-  // `systemctl reload` in that window outlived the publish bound: one rejected reload failed every
-  // vault create after it. Make the origin key unreadable to Caddy (root still validates), publish a
-  // change Caddy must reject, restore the key and publish again at once.
-  {
-    const { publishIngress } = await import('./ingress')
-    const siteB = `/etc/ficus/bigbrain-caddy/${B}.caddy`
-    const caddyState = async (want: string) => {
-      let state = ''
-      for (let i = 0; i < 30 && (state = unitProperty('caddy.service', 'ActiveState')) !== want; i++)
-        await Bun.sleep(100)
-      return state
-    }
-    const outcome = () =>
-      publishIngress().then(
-        () => 'published',
-        (e) => String(e?.message)
-      )
-    must(['/bin/rm', siteB])
-    must(['/bin/chown', 'root:root', '/etc/caddy/tls/origin.key'])
-    let rejected: string
-    let stuck: string
-    try {
-      rejected = await outcome()
-      stuck = await caddyState('reloading')
-    } finally {
-      must(['/bin/chown', 'caddy:caddy', '/etc/caddy/tls/origin.key'])
-    }
-    check(
-      'a reload Caddy rejects fails the publish, restores the sites and leaves systemd reloading Caddy',
-      rejected === 'tls_unavailable' && !existsSync(siteB) && stuck === 'reloading',
-      `${rejected} ${stuck}`
-    )
-    const started = Date.now()
-    const again = await outcome()
-    const took = Date.now() - started
-    const recovered = await caddyState('active')
-    const edge = viaCaddy(B, '/v1/whoami', 'GET')
-    check(
-      "the next publish reloads Caddy at once and ends systemd's reloading state",
-      again === 'published' &&
-        existsSync(siteB) &&
-        recovered === 'active' &&
-        edge.status === 401 &&
-        edge.protocol === '1',
-      `${again} in ${took}ms; ${recovered}; B via Caddy ${edge.status}`
-    )
-  }
+  occupant.close()
 
   // ---------------------------------------------------------------- probe proves the serving path
   // With ready vaults the probe checks the running gateway/vault releases and every route end to

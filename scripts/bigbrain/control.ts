@@ -465,12 +465,9 @@ export async function controlMain(args: string[]): Promise<void> {
           .replace(/[^\w.-]/g, '')
           .slice(0, 40)
       const script = argv.find((a) => a.endsWith('.js'))
-      // A Caddy CLI run under setpriv (the reload) is named by its subcommand too.
-      const caddy = argv.indexOf('/usr/bin/caddy')
       const label = [
         verb(argv[0]),
         verb(argv[1]?.startsWith('-') ? '' : argv[1]),
-        caddy > 0 ? `caddy ${verb(argv[caddy + 1])}` : '',
         script ? verb(script) : '',
         script ? verb(argv[argv.indexOf(script) + 1]) : '',
       ]
