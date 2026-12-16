@@ -623,6 +623,144 @@ expect_eq 'caddy_write_and_reload failure injection: a failing staged write leav
   "$(cat "${CWR_CADDYFILE}")" "${cwr_before}"
 rm -rf "${cwr_tmp}"
 
+# --- caddy_write_and_reload: systemd's stuck "reloading" state ---------------
+# Caddy before 2.11.3 tells systemd it is reloading and never says it finished
+# when it rejects a new configuration, so systemd keeps caddy.service
+# "reloading" until its 90-second timeout, and a `systemctl reload` or start
+# job in that window waits behind it (caddyserver/caddy issue 7385). The
+# shims model exactly that: a rejected `caddy reload` leaves the unit
+# reloading, an accepted one ends it (Caddy's READY=1), `systemctl reload`
+# runs the unit's ExecReload, and a reload or start against a reloading unit
+# is recorded as BLOCKED instead of waiting 90 seconds. A Caddyfile containing
+# 'reject-me' (or any Caddyfile while CWS_REJECT_ALL is set) is rejected on
+# reload but passes `caddy validate`, like a key the caddy user cannot read.
+cws_tmp=$(mktemp -d)
+cws_log="${cws_tmp}/calls.log"
+cws_state="${cws_tmp}/unit-state"
+cws_run() { # CONTENT — one caddy_write_and_reload in a shimmed subshell; prints its exit code
+  local rc=0
+  (
+    CADDYFILE_PATH="${cws_tmp}/Caddyfile"
+    as_root() { "$@"; }
+    timeout() {
+      printf 'timeout %s\n' "$1" >>"${cws_log}"
+      "${@:2}"
+    }
+    setpriv() {
+      printf 'setpriv' >>"${cws_log}"
+      while [[ $1 == --* ]]; do
+        printf ' %s' "$1" >>"${cws_log}"
+        shift
+      done
+      printf '\n' >>"${cws_log}"
+      "$@"
+    }
+    caddy() {
+      printf 'caddy %s\n' "$*" >>"${cws_log}"
+      case $1 in
+        validate) return 0 ;;
+        reload)
+          if [[ -n ${CWS_REJECT_ALL:-} ]] || grep -q 'reject-me' "${CADDYFILE_PATH}"; then
+            printf 'reloading' >"${cws_state}"
+            return 1
+          fi
+          printf 'active' >"${cws_state}"
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    systemctl() {
+      printf 'systemctl %s\n' "$*" >>"${cws_log}"
+      local state
+      state=$(<"${cws_state}")
+      case "$*" in
+        'is-active --quiet caddy') [[ ${state} == active || ${state} == reloading ]] ;;
+        'enable caddy') return 0 ;;
+        'reload caddy' | 'enable --now caddy' | 'start caddy' | 'restart caddy')
+          if [[ ${state} == reloading ]]; then
+            printf 'BLOCKED systemctl %s\n' "$*" >>"${cws_log}"
+            return 1
+          fi
+          if [[ $1 == reload ]]; then
+            caddy reload --config "${CADDYFILE_PATH}" --force
+          else
+            printf 'active' >"${cws_state}"
+          fi
+          ;;
+        *) return 1 ;;
+      esac
+    }
+    install() {
+      local a=()
+      while [[ $# -gt 0 ]]; do
+        case $1 in
+          -o | -g) shift 2 ;;
+          *)
+            a+=("$1")
+            shift
+            ;;
+        esac
+      done
+      command install "${a[@]}"
+    }
+    caddy_write_and_reload "$1"
+  ) >/dev/null 2>&1 || rc=$?
+  printf '%s' "${rc}"
+}
+cws_blocked() { grep -c '^BLOCKED' "${cws_log}" || true; }
+
+# A rejected reload: the backup is restored and reloaded directly, which ends
+# the stuck state, and the next reload goes straight through.
+printf 'good-old' >"${cws_tmp}/Caddyfile"
+printf 'active' >"${cws_state}"
+: >"${cws_log}"
+expect_eq 'caddy stuck reload: a rejected reload fails the install' "$(cws_run 'reject-me')" '1'
+expect_eq 'caddy stuck reload: ... and restores the previous Caddyfile' "$(cat "${cws_tmp}/Caddyfile")" 'good-old'
+expect_eq 'caddy stuck reload: ... reloads the restored file without blocking' \
+  "$(grep -c '^caddy reload' "${cws_log}")|$(cws_blocked)" '2|0'
+expect_eq 'caddy stuck reload: ... which also ends the reloading state' "$(<"${cws_state}")" 'active'
+expect_eq 'caddy stuck reload: ... and never goes through systemctl reload or a start job' \
+  "$(grep -cE '^systemctl (reload|start|restart|enable --now)' "${cws_log}" || true)" '0'
+expect_eq 'caddy stuck reload: every reload is the ExecReload command, as the caddy user, under a time limit' \
+  "$(grep -E '^(timeout|setpriv|caddy reload)' "${cws_log}" | sort -u)" \
+  "caddy reload --config ${cws_tmp}/Caddyfile --adapter caddyfile --force
+setpriv --reuid=caddy --regid=caddy --clear-groups --no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all
+timeout ${CADDY_RELOAD_TIMEOUT_SECS}"
+: >"${cws_log}"
+expect_eq 'caddy stuck reload: the next install after a rejected one succeeds' "$(cws_run 'good-new')" '0'
+expect_eq 'caddy stuck reload: ... with the new Caddyfile live' "$(cat "${cws_tmp}/Caddyfile")" 'good-new'
+expect_eq 'caddy stuck reload: ... reloaded once, without blocking' \
+  "$(grep -c '^caddy reload' "${cws_log}")|$(cws_blocked)" '1|0'
+
+# The restore reload is rejected too (the same unreadable key breaks both), so
+# the unit is still reloading when the next install starts. That install must
+# neither queue a start job nor go through systemctl reload, and its own
+# accepted reload ends the stuck state.
+printf 'good-old' >"${cws_tmp}/Caddyfile"
+printf 'active' >"${cws_state}"
+: >"${cws_log}"
+expect_eq 'caddy stuck reload: a rejected reload whose rollback is rejected too still fails' \
+  "$(CWS_REJECT_ALL=1 cws_run 'good-new')" '1'
+expect_eq 'caddy stuck reload: ... restores the previous Caddyfile' "$(cat "${cws_tmp}/Caddyfile")" 'good-old'
+expect_eq 'caddy stuck reload: ... leaves the unit reloading, without blocking' \
+  "$(<"${cws_state}")|$(cws_blocked)" 'reloading|0'
+: >"${cws_log}"
+expect_eq 'caddy stuck reload: an install while the unit is still reloading succeeds' "$(cws_run 'good-new')" '0'
+expect_eq 'caddy stuck reload: ... without blocking on the stuck reload' "$(cws_blocked)" '0'
+expect_eq 'caddy stuck reload: ... enabling the running unit without a start job' \
+  "$(grep '^systemctl enable' "${cws_log}")" 'systemctl enable caddy'
+expect_eq 'caddy stuck reload: ... and its accepted reload ends the reloading state' "$(<"${cws_state}")" 'active'
+
+# A Caddy that is not running yet starts with the new file: enable --now, and
+# no reload.
+printf 'good-old' >"${cws_tmp}/Caddyfile"
+printf 'inactive' >"${cws_state}"
+: >"${cws_log}"
+expect_eq 'caddy stuck reload: a stopped Caddy is started with the new file' "$(cws_run 'good-new')" '0'
+expect_eq 'caddy stuck reload: ... by enable --now and no reload' \
+  "$(grep '^systemctl enable' "${cws_log}")|$(grep -c '^caddy reload' "${cws_log}" || true)" 'systemctl enable --now caddy|0'
+rm -rf "${cws_tmp}"
+
 # --- retry_until ------------------------------------------------------------
 expect_eq 'retry_until immediate success' "$(retry_until 5 1 'true' true && echo ok)" 'ok'
 marker=$(mktemp -u)
@@ -762,13 +900,18 @@ if yq_is_mikefarah; then
       CADDY_TLS_CERT_PATH="${uc_tmp}/origin.crt"
       CADDY_TLS_KEY_PATH="${uc_tmp}/origin.key"
       as_root() { "$@"; }
+      timeout() { "${@:2}"; }
+      setpriv() {
+        while [[ $1 == --* ]]; do shift; done
+        "$@"
+      }
       caddy() {
         printf 'caddy %s\n' "$1" >>"${uc_log}"
-        [[ $1 != validate || -z ${CADDY_FAIL_VALIDATE:-} ]]
+        [[ $1 != validate || -z ${CADDY_FAIL_VALIDATE:-} ]] &&
+          [[ $1 != reload || -z ${CADDY_FAIL_RELOAD:-} ]]
       }
       systemctl() {
         printf 'systemctl %s\n' "$*" >>"${uc_log}"
-        [[ $1 != reload || -z ${CADDY_FAIL_RELOAD:-} ]]
       }
       install() {
         local a=()
@@ -801,8 +944,8 @@ if yq_is_mikefarah; then
     "$(cat "${uc_tmp}/Caddyfile")" "${uc_expected}"
   expect_match 'upgrade caddy: the trust is Cloudflare then the bridge' \
     "$(cat "${uc_tmp}/Caddyfile")" 'trusted_proxies static 173\.245\.48\.0/20 .* 2c0f:f248::/32 64\.225\.53\.136[[:space:]]'
-  expect_eq 'upgrade caddy: validated, then reloaded once' \
-    "$(grep -c '^caddy validate' "${uc_log}")|$(grep -c '^systemctl reload caddy' "${uc_log}")" '2|1'
+  expect_eq 'upgrade caddy: validated, then reloaded once, never through systemctl reload' \
+    "$(grep -c '^caddy validate' "${uc_log}")|$(grep -c '^caddy reload' "${uc_log}")|$(grep -c '^systemctl reload' "${uc_log}" || true)" '2|1|0'
 
   # Unchanged: a no-op, no reload.
   : >"${uc_log}"
@@ -838,6 +981,8 @@ if yq_is_mikefarah; then
   : >"${uc_log}"
   expect_eq 'upgrade caddy: a failed reload fails the upgrade' "$(CADDY_FAIL_RELOAD=1 uc_run)" '1'
   expect_eq 'upgrade caddy: a failed reload restores the previous Caddyfile' "$(cat "${uc_tmp}/Caddyfile")" "${uc_old}"
+  expect_eq 'upgrade caddy: a failed reload is followed by one reload of the restored file' \
+    "$(grep -c '^caddy reload' "${uc_log}")" '2'
   expect_eq 'upgrade caddy: no staged file is left next to the live one' \
     "$(compgen -G "${uc_tmp}/Caddyfile.ficus-new.*" >/dev/null && echo left || echo none)" 'none'
 

@@ -82,6 +82,17 @@ printf 'caddy %s\n' "\$*" >>"${SHIM_LOG}"
 exit 0
 SHIM
 
+# lib.sh reloads Caddy through `setpriv --reuid=caddy ... caddy reload`. The
+# real setpriv would drop to the caddy user, which cannot reach the caddy shim
+# in this root-only scratch directory, so record the call and run the command
+# as-is.
+cat >"${SHIM_DIR}/setpriv" <<SHIM
+#!/usr/bin/env bash
+printf 'setpriv %s\n' "\$*" >>"${SHIM_LOG}"
+while [[ \$1 == --* ]]; do shift; done
+exec "\$@"
+SHIM
+
 cat >"${SHIM_DIR}/id" <<'SHIM'
 #!/usr/bin/env bash
 if [[ $1 == -u && $2 == caddy ]]; then
@@ -146,7 +157,7 @@ fi
 exec /bin/cp "$@"
 SHIM
 
-chmod +x "${SHIM_DIR}"/sudo "${SHIM_DIR}"/caddy "${SHIM_DIR}"/id "${SHIM_DIR}"/systemctl "${SHIM_DIR}"/curl "${SHIM_DIR}"/journalctl "${SHIM_DIR}"/install "${SHIM_DIR}"/cp
+chmod +x "${SHIM_DIR}"/sudo "${SHIM_DIR}"/caddy "${SHIM_DIR}"/setpriv "${SHIM_DIR}"/id "${SHIM_DIR}"/systemctl "${SHIM_DIR}"/curl "${SHIM_DIR}"/journalctl "${SHIM_DIR}"/install "${SHIM_DIR}"/cp
 export PATH="${SHIM_DIR}:${PATH}"
 
 # --- scratch Caddy paths (overridable in lib.sh; see its CADDY_TLS_DIR /
@@ -533,6 +544,9 @@ FICUS_PLATFORM_INGEST_URL=https://ficus.sh'
   expect_eq 'mutation run 1: exits zero' "${run1_rc}" '0'
   if [[ ${run1_rc} -ne 0 ]]; then printf '%s\n' "${run1_out}" >&2; fi
   assert_mutation_state 'run 1'
+  expect_match 'run 1: Caddy is reloaded directly as the caddy user' \
+    "$(cat "${SHIM_LOG}")" 'setpriv --reuid=caddy --regid=caddy [^ ]+( --[^ ]+)* caddy reload --config [^ ]+/Caddyfile --adapter caddyfile --force'
+  expect_eq 'run 1: Caddy is never reloaded through systemctl' "$(grep -c '^systemctl reload' "${SHIM_LOG}" || true)" '0'
 
   # Full post-run-1 snapshot, to prove run 2 changes NOTHING further.
   after_run1_config=$(cat "${MUT_CONFIG}")
