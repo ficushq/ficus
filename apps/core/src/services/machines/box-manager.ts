@@ -674,6 +674,17 @@ export function parseBoxUid(stdout: string): number | null {
   return Number.isInteger(uid) ? uid : null
 }
 
+/**
+ * The summary box-provision.sh prints on stderr when a provision cleared
+ * leftovers of removed boxes (slices stopped, units reset, unit files, drop-ins
+ * and lock files removed): the `FICUS_BOX_LEFTOVER_CLEANUP key=value ...` part
+ * of that line, or null when the run cleared nothing.
+ */
+export function parseLeftoverCleanup(stderr: string): string | null {
+  const match = stderr.match(/^box-provision\.sh: FICUS_BOX_LEFTOVER_CLEANUP((?: [a-z_]+=[\w-]+)+)$/m)
+  return match ? `FICUS_BOX_LEFTOVER_CLEANUP${match[1]}` : null
+}
+
 /** Serialize `env` to `KEY=value\n` lines, validating every entry. */
 function buildServerEnvContent(env: BoxEnv): string {
   const lines: string[] = []
@@ -1240,6 +1251,12 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
   // runs dockerd-rootless-setuptool install — the latter pulls/sets up rootless
   // docker and can take a minute+, past the SSH runner's 30s default.
   const provRes = await runner.run(machine, provisionCmd, { timeoutMs: BOX_PROVISION_RUN_TIMEOUT_MS })
+  // What this run cleared of removed boxes on the host, whatever its outcome:
+  // the script cleans before it can fail (incident 2026-12-15 follow-up).
+  const leftoverCleanup = parseLeftoverCleanup(provRes.stderr)
+  if (leftoverCleanup) {
+    log.info(`machine ${machine.name}: provisioning ${sandboxId} cleared removed-box leftovers: ${leftoverCleanup}`)
+  }
   // The script exits BOX_PORT_BUSY_EXIT_CODE only when the box socket could not
   // bind because something else holds its port. It may free up, so the
   // execution retries (startup-retry.ts). Lock contention is also transient;

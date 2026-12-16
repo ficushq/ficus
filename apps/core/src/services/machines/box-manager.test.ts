@@ -43,6 +43,7 @@ import {
   measureBoxStateDirs,
   parseListeningLoopbackPorts,
   parseBoxUid,
+  parseLeftoverCleanup,
   parseMachineSnapshotOutput,
   parseStateDirFacts,
   pullPrivateArchive,
@@ -302,6 +303,17 @@ describe('output markers', () => {
     expect(parseBoxUid('noise\nFICUS_BOX_UID=1001\n')).toBe(1001)
     expect(parseBoxUid('noise\nOLD_BOX_UID=1001\n')).toBeNull()
     expect(parseBoxUid('BOX_UID=1001\n')).toBeNull()
+  })
+
+  it('parses the leftover cleanup summary from the script stderr', () => {
+    const line =
+      'FICUS_BOX_LEFTOVER_CLEANUP box=box_aaaaaaaaaaaa removed_boxes=4 slices_stopped=1 units_reset=2 ' +
+      'unit_files_removed=3 dropins_removed=2 locks_removed=3'
+    expect(
+      parseLeftoverCleanup(`box-provision.sh: NOTE other\nbox-provision.sh: ${line}\nbox-provision.sh: provisioned\n`)
+    ).toBe(line)
+    expect(parseLeftoverCleanup('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
+    expect(parseLeftoverCleanup(`echo ${line}\n`)).toBeNull()
   })
 
   it('parses machine snapshot liveness and sections from the FICUS_ markers only', () => {

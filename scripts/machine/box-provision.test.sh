@@ -270,6 +270,8 @@ while IFS=: read -r group pass gid members; do
 done <"$STUB_R/fakedb/group" >"$STUB_R/fakedb/group.new"
 mv "$STUB_R/fakedb/group.new" "$STUB_R/fakedb/group"'
     shim chown 'echo "chown $*" >>"$STUB_R/calls.log"'
+    # Never the CI host's own journal.
+    shim logger 'echo "logger $*" >>"$STUB_R/calls.log"'
     # Socket-failure diagnostics read these fixtures: who holds the port, and
     # what systemd logged for the socket.
     shim ss 'echo "ss $*" >>"$STUB_R/calls.log"; cat "$STUB_R/fakedb/port-holder" 2>/dev/null; exit 0'
@@ -396,10 +398,26 @@ case "$verb" in
       *" ActiveState "*)
         if [ -f "$STUB_R/fakedb/active-$u" ]; then echo active; else echo inactive; fi ;;
     esac ;;
-  list-units) cat "$STUB_R/fakedb/not-found-units" 2>/dev/null ;;
+  list-units)
+    # Active slices (fakedb/active-slices, one "unit load active sub" per line)
+    # or not-found units, as the --state filter asks.
+    case " $* " in
+      *" --state=active "*) cat "$STUB_R/fakedb/active-slices" 2>/dev/null ;;
+      *) cat "$STUB_R/fakedb/not-found-units" 2>/dev/null ;;
+    esac ;;
   is-active)
     case "$units" in *" user@1001.service"*) [ -f "$STUB_R/fakedb/manager-groups" ]; exit $? ;; esac ;;
   stop)
+    # A stopped box slice is no longer active, and its cgroup goes with it.
+    for u in $units; do
+      case "$u" in ficus-box-box_*.slice)
+        if [ -f "$STUB_R/fakedb/active-slices" ]; then
+          grep -v "^$u " "$STUB_R/fakedb/active-slices" >"$STUB_R/fakedb/active-slices.new" || true
+          mv "$STUB_R/fakedb/active-slices.new" "$STUB_R/fakedb/active-slices"
+        fi
+        rm -rf "$STUB_R/sys/fs/cgroup/ficus.slice/ficus-box.slice/$u" ;;
+      esac
+    done
     case "$units" in *" docker.service"*) [ ! -f "$STUB_R/fakedb/fail-docker-stop" ] || exit 94 ;; esac
     case "$units" in *" docker.service"*) rm -f "$STUB_R/fakedb/active-docker.service" ;; esac
     case "$units" in *" user@1001.service"*)
@@ -1393,6 +1411,33 @@ exit 0'
     "$(grep -c -- '--machine=' "${R}/calls.log" || true)" 0
   rm -rf "${R}"
 
+  # A user-mode box with its user manager running (linger on) and sessions
+  # still closing: the manager is stopped through PID1 first, then the
+  # sessions are drained, then the box slice is stopped, then the account
+  # goes. A user-mode box never has a ficus-box-<user>.slice, so that stop is
+  # a no-op there; it matters for system-mode boxes (tested below).
+  logind_host
+  expect_eq 'live manager: the user manager runs before the removal' \
+    "$([[ -f ${R}/fakedb/manager-groups && -e ${R}/var/lib/systemd/linger/${BOX} ]] && echo yes || echo no)" yes
+  : >"${STUB_SESSIONS_LOG}.case"
+  PROV_RC=0
+  PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_BOX_SESSION_WAIT_SECONDS=1 \
+    STUB_SESSIONS_LOG="${STUB_SESSIONS_LOG}.case" \
+    bash "${TARGET}" --unix-user "${BOX}" --remove >"${R}/stdout.log" 2>"${R}/stderr.log" || PROV_RC=$?
+  expect_eq 'live manager: user-mode removal succeeds' "$PROV_RC" 0
+  expect_eq 'live manager: linger off, manager stopped, sessions drained, slice stopped, account deleted, one reload' \
+    "$(grep -E '^(loginctl disable-linger|systemctl stop user@1001\.service$|loginctl terminate-user 1001|loginctl list-sessions|systemctl stop ficus-box-'"${BOX}"'\.slice$|userdel|systemctl daemon-reload$)' "${R}/calls.log" | cut -d' ' -f1-2 | uniq | paste -sd'|' -)" \
+    'loginctl disable-linger|systemctl stop|loginctl terminate-user|loginctl list-sessions|loginctl terminate-user|loginctl list-sessions|systemctl stop|userdel -r|systemctl daemon-reload'
+  expect_eq 'live manager: the manager no longer runs' \
+    "$([[ -f ${R}/fakedb/manager-groups ]] && echo yes || echo no)" no
+  expect_eq 'live manager: removal never calls into the user manager' \
+    "$(grep -c '^systemctl --user' "${R}/calls.log" || true)" 0
+  expect_eq 'live manager: and opens no session' "$(cat "${STUB_SESSIONS_LOG}.case")" ''
+  expect_eq 'live manager: no user-slice drop-in, unit or lock of the box remains' \
+    "$(find "${R}/etc/systemd/system" "${R}/run/ficus-box-locks" \( -name 'user-1001.slice.d' -o -name "*${BOX}*" \) | wc -l)" 0
+  rm -f "${STUB_SESSIONS_LOG}.case"
+  rm -rf "${R}"
+
   # Sessions that outlive the bound: a specific failure, and nothing deleted.
   logind_host
   touch "${R}/fakedb/sticky-sessions"
@@ -1800,9 +1845,15 @@ exec "$0.real" "$@"'
   rm -rf "${R}"
 
   # -- removal leaves nothing behind ------------------------------------------------
+  # A system-mode box: its units run in ficus-box-<user>.slice, which stays
+  # active after they stop unless removal stops it (2,201 such slices on one
+  # host, 2026-12-16).
   make_host
   provision --sandbox-id agent_x --unit-mode system
   S="${R}/etc/systemd/system"
+  mkdir -p "${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice/ficus-box-${BOX}.slice"
+  printf 'populated 0\n' >"${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice/ficus-box-${BOX}.slice/cgroup.events"
+  echo "ficus-box-${BOX}.slice loaded active active Slice" >"${R}/fakedb/active-slices"
   # A link an earlier failed `disable` left behind.
   mkdir -p "${S}/multi-user.target.wants"
   ln -s "${S}/ficus-box-${BOX}.service" "${S}/multi-user.target.wants/ficus-box-${BOX}.service"
@@ -1815,6 +1866,11 @@ exec "$0.real" "$@"'
     "$([[ -e ${R}/run/ficus-box-locks/ficus-box-${BOX}.lock ]] && echo present || echo gone)" gone
   expect_eq 'removal leftovers: its failed units are reset' \
     "$(grep -c "^systemctl reset-failed ficus-box-${BOX}.socket ficus-box-${BOX}-proxy.service ficus-box-${BOX}.service ficus-box-${BOX}.slice$" "${R}/calls.log")" 1
+  expect_eq 'system-mode removal: its slice is stopped after the session drain, before the account and the reload go' \
+    "$(grep -nE "^(pkill |systemctl stop ficus-box-${BOX}.slice$|userdel |systemctl daemon-reload$)" "${R}/calls.log" | cut -d: -f2- | cut -d' ' -f1-2 | uniq | paste -sd'|' -)" \
+    "pkill -KILL|systemctl stop|userdel -r|systemctl daemon-reload"
+  expect_eq 'system-mode removal: the slice is no longer active' \
+    "$([[ -d ${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice/ficus-box-${BOX}.slice ]] && echo yes || echo no)" no
   # A retried removal of an already-deleted account clears what is left.
   provision --sandbox-id agent_x --unit-mode system
   grep -v "^${BOX}:" "${R}/fakedb/passwd" >"${R}/fakedb/passwd.new"; mv "${R}/fakedb/passwd.new" "${R}/fakedb/passwd"
@@ -1828,6 +1884,22 @@ exec "$0.real" "$@"'
   : >"${R}/calls.log"
   remove_run
   expect_eq 'retried removal with nothing left: no reload' "$(pid1_reloads)" 0
+  expect_eq 'retried removal with nothing left: no slice stop either' \
+    "$(grep -c "^systemctl stop ficus-box-${BOX}.slice$" "${R}/calls.log" || true)" 0
+  # An earlier removal left the slice active: a retry stops it while it is
+  # empty, and leaves it alone while anything runs in it.
+  SLICE_CG="${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice/ficus-box-${BOX}.slice"
+  mkdir -p "${SLICE_CG}"
+  printf 'populated 1\n' >"${SLICE_CG}/cgroup.events"
+  : >"${R}/calls.log"
+  remove_run
+  expect_eq 'retried removal: a populated slice is not stopped' \
+    "$(grep -c "^systemctl stop ficus-box-${BOX}.slice$" "${R}/calls.log" || true)" 0
+  printf 'populated 0\n' >"${SLICE_CG}/cgroup.events"
+  remove_run
+  expect_eq 'retried removal: an empty leftover slice is stopped' \
+    "$(grep -c "^systemctl stop ficus-box-${BOX}.slice$" "${R}/calls.log")" 1
+  expect_eq 'retried removal: without a reload' "$(pid1_reloads)" 0
   rm -rf "${R}"
 
   # A waiter that opened the lock file before a removal unlinked it must not
@@ -1884,8 +1956,29 @@ exec "$0.real" "$@"'
   printf '%s\n' 'ficus-box-box_dead00000000.service not-found failed failed x' \
     'ficus-box-box_000000000001-proxy.service not-found failed failed x' \
     'ficus-box-box_bbbbbbbbbbbb.service not-found failed failed x' >"${R}/fakedb/not-found-units"
+  # Active slices PID1 still has loaded: an orphan of a removed box (no unit
+  # file, no drop-in, empty cgroup), the live neighbor's, a removed box's with
+  # a process in it, a removed box's whose cgroup cannot be read, and the busy
+  # removed box's.
+  CG="${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice"
+  for b in 0fa000000000 bbbbbbbbbbbb 0cc000000000 bee000000000; do
+    mkdir -p "${CG}/ficus-box-box_${b}.slice"
+    printf 'populated 0\nfrozen 0\n' >"${CG}/ficus-box-box_${b}.slice/cgroup.events"
+  done
+  printf 'populated 1\nfrozen 0\n' >"${CG}/ficus-box-box_0cc000000000.slice/cgroup.events"
+  for b in 0fa000000000 bbbbbbbbbbbb 0cc000000000 0ead00000000 bee000000000; do
+    echo "ficus-box-box_${b}.slice loaded active active Slice"
+  done >"${R}/fakedb/active-slices"
   provision --sandbox-id agent_x --unit-mode system
   expect_eq 'leftovers: provision succeeds' "$PROV_RC" 0
+  expect_eq 'leftovers: only the empty orphan slice of a removed box is stopped, in one call' \
+    "$(grep '^systemctl stop ficus-box-box_.*\.slice' "${R}/calls.log" || true)" \
+    'systemctl stop ficus-box-box_0fa000000000.slice'
+  expect_eq 'leftovers: the live, busy, populated and unreadable slices stay active' \
+    "$(cut -d' ' -f1 "${R}/fakedb/active-slices" | paste -sd' ' -)" \
+    'ficus-box-box_bbbbbbbbbbbb.slice ficus-box-box_0cc000000000.slice ficus-box-box_0ead00000000.slice ficus-box-box_bee000000000.slice'
+  expect_eq 'leftovers: the lock taken to stop the orphan slice is not left behind' \
+    "$([[ -e ${L}/ficus-box-box_0fa000000000.lock || -e ${L}/ficus-box-box_0cc000000000.lock ]] && echo present || echo gone)" gone
   expect_eq 'leftovers: lock files of removed boxes are gone, live and busy ones stay' \
     "$(cd "${L}" && ls | sort | paste -sd' ' -)" \
     "ficus-box-${BOX}.lock ficus-box-box_bbbbbbbbbbbb.lock ficus-box-box_bee000000000.lock"
@@ -1899,21 +1992,66 @@ exec "$0.real" "$@"'
   expect_eq 'leftovers: not-found units of removed boxes are reset, live ones are not' \
     "$(grep -c '^systemctl reset-failed ficus-box-box_dead00000000.service ficus-box-box_000000000001-proxy.service$' "${R}/calls.log")" 1
   expect_eq 'leftovers: the deletions ride the one reload' "$(pid1_reloads)" 1
-  expect_eq 'leftovers: PID1 is asked about not-found units only after the reload' \
-    "$(grep -E '^systemctl (list-units|reset-failed ficus-box-|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
-    'daemon-reload|list-units|reset-failed'
-  expect_eq 'leftovers: the run reports what it cleared' \
-    "$(grep -c 'cleared leftovers of 4 removed boxes and 1 stale user-slice drop-ins' "${R}/stderr.log")" 1
-  expect_eq 'leftovers: and the not-found units it reset' \
-    "$(grep -c 'reset 2 not-found units of removed boxes' "${R}/stderr.log")" 1
+  expect_eq 'leftovers: PID1 is asked about slices and not-found units only after the reload' \
+    "$(grep -E '^systemctl (list-units|reset-failed ficus-box-|stop ficus-box-box_0fa0|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
+    'daemon-reload|list-units|stop|list-units|reset-failed'
+  summary='FICUS_BOX_LEFTOVER_CLEANUP box=box_aaaaaaaaaaaa removed_boxes=4 slices_stopped=1 units_reset=2 unit_files_removed=3 dropins_removed=2 locks_removed=3'
+  expect_eq 'leftovers: the run reports what it cleared in one stderr line' \
+    "$(grep -c "^box-provision.sh: ${summary}$" "${R}/stderr.log")" 1
+  expect_eq 'leftovers: and in the host journal' \
+    "$(grep -c "^logger -t ficus-box-provision -- ${summary}$" "${R}/calls.log")" 1
+  expect_eq 'leftovers: no other cleanup notes' "$(grep -c 'NOTE cleared\|NOTE reset' "${R}/stderr.log" || true)" 0
   exec 7>&-
   : >"${R}/fakedb/not-found-units"
-  before=$(host_snapshot)
+  # The slices are checked on their own below.
+  files_snapshot() { host_snapshot | grep -v -e 'sys/fs/cgroup/ficus.slice/ficus-box.slice/' -e 'fakedb/active-slices'; }
+  before=$(files_snapshot)
   provision --sandbox-id agent_x --unit-mode system
   expect_eq 'leftovers: the next run is idempotent' "$PROV_RC" 0
   expect_eq 'leftovers: the next run clears the no-longer-busy lock only' \
     "$(cd "${L}" && ls | sort | paste -sd' ' -)" "ficus-box-${BOX}.lock ficus-box-box_bbbbbbbbbbbb.lock"
-  expect_eq 'leftovers: and changes nothing else' "$(host_snapshot)" "${before}"
+  expect_eq 'leftovers: and changes nothing else' "$(files_snapshot)" "${before}"
+  expect_eq 'leftovers: the next run reports that lock and slice' \
+    "$(grep -c 'FICUS_BOX_LEFTOVER_CLEANUP .* removed_boxes=1 slices_stopped=1 units_reset=0 unit_files_removed=0 dropins_removed=0 locks_removed=1$' "${R}/stderr.log")" 1
+  # The busy box's lock is free now, so its empty slice goes too; nothing else.
+  expect_eq 'leftovers: the next run stops the no-longer-busy slice only' \
+    "$(grep '^systemctl stop ficus-box-box_.*\.slice' "${R}/calls.log" | tail -1)" 'systemctl stop ficus-box-box_bee000000000.slice'
+  : >"${R}/calls.log"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'leftovers: a run with nothing left stops no slice' \
+    "$(grep -c '^systemctl stop ficus-box-box_.*\.slice' "${R}/calls.log" || true)" 0
+  expect_eq 'leftovers: and reports nothing' "$(grep -c FICUS_BOX_LEFTOVER_CLEANUP "${R}/stderr.log" || true)" 0
+  expect_eq 'leftovers: and logs nothing to the journal' "$(grep -c '^logger ' "${R}/calls.log" || true)" 0
+  rm -rf "${R}"
+
+  # Bounded: each provision stops at most FICUS_BOX_LEFTOVER_SLICE_LIMIT
+  # orphan slices, in one call and with no reload of its own.
+  make_host
+  CG="${R}/sys/fs/cgroup/ficus.slice/ficus-box.slice"
+  for b in 000000000001 000000000002 000000000003 000000000004 000000000005; do
+    mkdir -p "${CG}/ficus-box-box_${b}.slice"
+    printf 'populated 0\n' >"${CG}/ficus-box-box_${b}.slice/cgroup.events"
+    echo "ficus-box-box_${b}.slice loaded active active Slice"
+  done >"${R}/fakedb/active-slices"
+  slice_bounded_run() {
+    : >"${R}/calls.log"
+    PATH="${R}/.shims:${PATH}" STUB_R="${R}" FICUS_HOST_ROOT="${R}" FICUS_BOX_LEFTOVER_SLICE_LIMIT=2 \
+      bash "${TARGET}" --unix-user "${BOX}" --port 20001 --sandbox-id agent_x --unit-mode system \
+      >"${R}/stdout.log" 2>"${R}/stderr.log"
+  }
+  slice_bounded_run
+  expect_eq 'slice limit: first run stops two, in one call' \
+    "$(grep '^systemctl stop ficus-box-box_.*\.slice' "${R}/calls.log")" \
+    'systemctl stop ficus-box-box_000000000001.slice ficus-box-box_000000000002.slice'
+  expect_eq 'slice limit: and adds no reload' "$(pid1_reloads)" 1
+  expect_eq 'slice limit: and reports two' \
+    "$(grep -c 'FICUS_BOX_LEFTOVER_CLEANUP .* slices_stopped=2 ' "${R}/stderr.log")" 1
+  expect_eq 'slice limit: three remain active' "$(wc -l <"${R}/fakedb/active-slices")" 3
+  slice_bounded_run
+  slice_bounded_run
+  expect_eq 'slice limit: later runs stop the rest' "$(wc -l <"${R}/fakedb/active-slices")" 0
+  expect_eq 'slice limit: and leave no lock files of removed boxes' \
+    "$(find "${R}/run/ficus-box-locks" -name 'ficus-box-box_0*' | wc -l)" 0
   rm -rf "${R}"
 
   # Bounded: each provision clears at most the limit, and the rest later.
