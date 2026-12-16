@@ -151,7 +151,7 @@ function StructuredDecisionActions({
               request.input.type === 'file' ? 'Workspace-relative file path' : 'Configuration value (not credentials)'
             }
             id={`input-${id}`}
-            className="ficus-input w-full"
+            className="ficus-field block w-full rounded-md border border-th-border p-2 text-sm text-primary"
             rows={3}
             maxLength={2000}
             value={value}
