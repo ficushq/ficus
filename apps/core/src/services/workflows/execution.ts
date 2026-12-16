@@ -529,6 +529,11 @@ async function dispatchFlowAttempt(
         agentSnapshot,
       })
       .returning()
+    // Clients add a new agent to their rosters and summary rows on agent.created (as Agent.create
+    // emits it); without it a fresh worker shows as a bare id until a later refetch. After commit
+    // only, so a rolled-back dispatch never announces an agent that does not exist.
+    const created = { agentId: agent!.id, squadId: stream.squadId }
+    afterCommit.push(() => eventEmitter.emit('agent.created', created))
   }
   const attemptAgents = { ...run.attemptAgents, [attempt.id]: binding!.agentId }
   // Repeat the work brief only when this agent's session has not already received the same one.

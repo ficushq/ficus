@@ -43,6 +43,8 @@ import {
   roleAssignments,
 } from '../../db'
 import { Agent } from '../../entities/Agent'
+import { eventEmitter } from '../../lib/infra/event-emitter'
+import * as questionAnswerRouting from '../agents/question-answer-routing'
 import { AGENT_NAME_POOL_SIZE, generateAgentName } from '../../lib/utils/agent-names'
 import { WorkStream } from '../../entities/WorkStream'
 import { Schedule } from '../../entities/Schedule'
@@ -183,6 +185,56 @@ describe('lazy flow execution', () => {
     expect(await messages(id)).toHaveLength(1)
     expect((await messages(id))[0]!.content).toContain('Delegation: disabled')
     expect((await messages(id))[0]!.content).toContain('Outcomes:')
+  })
+  test('a new worker is announced with agent.created only after the dispatch commits', async () => {
+    const created: Array<{ agentId: string; squadId: string | null }> = []
+    const unsubscribe = eventEmitter.on('agent.created', (data) => created.push(data))
+    try {
+      const callbacks: Array<() => void> = []
+      const id = await db.transaction(async (tx) => {
+        const [stream] = await tx.insert(workStreams).values({ squadId, title: prefix, status: 'active' }).returning()
+        await dispatchFlow(tx, stream!, await attachFlow(tx, stream!, { kind: 'inline', definition: flow }), callbacks)
+        // The worker is inserted, but nothing is announced while the transaction is still open.
+        expect(created).toHaveLength(0)
+        return stream!.id
+      })
+      expect(created).toHaveLength(0)
+      callbacks.forEach((callback) => callback())
+      const [binding] = await bindings(id)
+      expect(created).toEqual([{ agentId: binding!.agentId, squadId }])
+
+      // The same production path end to end: the next step's new worker is announced once, and a
+      // later dispatch that reuses an existing binding announces nothing.
+      created.length = 0
+      await advance(id, 'completed')
+      const reviewer = (await bindings(id)).find((row) => row.participantId === 'reviewer')!
+      expect(created).toEqual([{ agentId: reviewer.agentId, squadId }])
+      await ensureFlowDispatch(id)
+      expect(created).toHaveLength(1)
+    } finally {
+      unsubscribe()
+    }
+  })
+  test('a rolled-back dispatch never announces the worker it inserted', async () => {
+    const id = await create('queued')
+    await db.update(workStreams).set({ status: 'active' }).where(eq(workStreams.id, id))
+    const created: string[] = []
+    const unsubscribe = eventEmitter.on('agent.created', ({ agentId }) => created.push(agentId))
+    // Fails after the worker and its binding are inserted, inside the same transaction.
+    const failing = spyOn(questionAnswerRouting, 'lateAnswersNotice').mockRejectedValue(new Error('boom'))
+    try {
+      await expect(ensureFlowDispatch(id)).rejects.toThrow('boom')
+      expect(created).toHaveLength(0)
+      expect(await bindings(id)).toHaveLength(0)
+      failing.mockRestore()
+      // The retried dispatch commits and announces its worker.
+      await ensureFlowDispatch(id)
+      const [binding] = await bindings(id)
+      expect(created).toEqual([binding!.agentId])
+    } finally {
+      failing.mockRestore()
+      unsubscribe()
+    }
   })
   test('workers get generated squad-unique names, not their participant or the stream title', async () => {
     // A squad of its own, so the name pool is not drained by the other fixtures in this file.
