@@ -1,11 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it, mock } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { Command } from 'commander'
-import { apiGet, apiPost } from './client'
+import { apiDelete, apiGet, apiPost } from './client'
 import { ApiRequestError } from './client-errors'
 import { outputError } from './output'
 import { registerAgentCommands } from './commands/agent'
 import { registerInboxCommands } from './commands/inbox'
-import { explainDormantRecipient } from './dormant-agent'
+import { registerSquadCommands } from './commands/squad'
+import { explainDeleteDormant, explainDormantRecipient, explainUnspawnDormant } from './dormant-agent'
 
 const AGENT_ID = '1da91e9c-0000-4000-8000-000000000001'
 const post = apiPost as ReturnType<typeof mock>
@@ -20,6 +21,7 @@ async function run(args: string[]): Promise<void> {
   program.exitOverride()
   registerAgentCommands(program)
   registerInboxCommands(program)
+  registerSquadCommands(program)
   await program.parseAsync(args, { from: 'user' })
 }
 
@@ -103,5 +105,77 @@ describe('explainDormantRecipient', () => {
     expect(await explainDormantRecipient(terminated, AGENT_ID)).toBe(terminated)
     expect(await explainDormantRecipient(plain, AGENT_ID)).toBe(plain)
     expect(get).not.toHaveBeenCalled()
+  })
+})
+
+describe('delete and unspawn of a dormant agent point at remove-dormant', () => {
+  const del = apiDelete as ReturnType<typeof mock>
+  const hint = `ficus agent remove-dormant ${AGENT_ID} --dry-run`
+
+  beforeEach(() => {
+    get.mockReset()
+    del.mockReset()
+    fail.mockClear()
+  })
+
+  afterEach(() => {
+    get.mockReset().mockImplementation(() => Promise.resolve({}))
+    del.mockReset().mockImplementation(() => Promise.resolve({}))
+  })
+
+  it('agent delete adds the step when the refused squad agent is dormant', async () => {
+    del.mockRejectedValue(new ApiRequestError('Agent is assigned to a squad', 400))
+    get.mockResolvedValue({ id: AGENT_ID, status: 'dormant' })
+
+    await run(['agent', 'delete', AGENT_ID.slice(0, 8)])
+
+    expect(get).toHaveBeenCalledWith(`/api/agents/${AGENT_ID.slice(0, 8)}`)
+    const message = (fail.mock.calls[0]?.[0] as Error).message
+    expect(message).toStartWith('Agent is assigned to a squad. Agent 1da91e9c is dormant.')
+    expect(message).toContain(hint)
+    expect(message).toContain('system:cleanup')
+  })
+
+  it('agent delete keeps the server error for an agent that is not dormant', async () => {
+    const refused = new ApiRequestError('Agent is assigned to a squad', 400)
+    del.mockRejectedValue(refused)
+    get.mockResolvedValue({ id: AGENT_ID, status: 'idle' })
+
+    await run(['agent', 'delete', AGENT_ID])
+
+    expect(fail.mock.calls[0]?.[0]).toBe(refused)
+  })
+
+  it('squad unspawn explains AGENT_ALREADY_DORMANT and points at remove-dormant', async () => {
+    get.mockResolvedValue({ id: AGENT_ID, squadId: 'squad-1', status: 'dormant' })
+    del.mockRejectedValue(new ApiRequestError('Agent is already dormant', 409, 'AGENT_ALREADY_DORMANT'))
+    const exited = new Error('CLI exited')
+    const exit = spyOn(process, 'exit').mockImplementation(() => {
+      throw exited
+    })
+    try {
+      await expect(run(['squad', 'unspawn', AGENT_ID])).rejects.toBe(exited)
+    } finally {
+      exit.mockRestore()
+    }
+
+    expect(del).toHaveBeenCalledWith(`/api/squads/squad-1/agents/${AGENT_ID}`)
+    const message = (fail.mock.calls[0]?.[0] as Error).message
+    expect(message).toStartWith('Agent 1da91e9c is already dormant:')
+    expect(message).toContain(hint)
+  })
+
+  it('passes other errors through unchanged', async () => {
+    const terminated = new ApiRequestError('Agent is terminated', 409, 'AGENT_TERMINATED')
+    const notFound = new ApiRequestError('Agent not found', 404)
+    expect(explainUnspawnDormant(terminated, AGENT_ID)).toBe(terminated)
+    expect(await explainDeleteDormant(notFound, AGENT_ID)).toBe(notFound)
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  it('agent delete keeps the server error when the agent cannot be read', async () => {
+    const refused = new ApiRequestError('Agent is assigned to a squad', 400)
+    get.mockRejectedValue(new ApiRequestError('Forbidden', 403))
+    expect(await explainDeleteDormant(refused, AGENT_ID)).toBe(refused)
   })
 })

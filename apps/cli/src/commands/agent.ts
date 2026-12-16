@@ -3,7 +3,8 @@ import { addStructuredInputOptions, readStructuredInput, validateStructuredInput
 import { Command } from 'commander'
 import { apiGet, apiPatch, apiPost, apiDelete } from '../client'
 import { ApiRequestError } from '../client-errors'
-import { explainDormantRecipient, WAKE_OPTION_DESCRIPTION } from '../dormant-agent'
+import { explainDeleteDormant, explainDormantRecipient, WAKE_OPTION_DESCRIPTION } from '../dormant-agent'
+import { registerAgentRemoveDormantCommand } from './agent-remove-dormant'
 import { output, outputTable, outputError, isJsonMode } from '../output'
 import { readLine, StdinClosedError } from '../local-server/prompt'
 import { registerSandboxProcessCommands } from './sandbox-processes'
@@ -518,15 +519,18 @@ export function registerAgentCommands(program: Command) {
   agent
     .command('delete <id>')
     .alias('rm')
-    .description('Delete an agent')
+    .description('Delete an agent (squad agents are refused; remove a dormant one with ficus agent remove-dormant)')
     .action(async (id) => {
       try {
         await apiDelete(`/api/agents/${id}`)
         output({ id }, `Deleted agent ${id}`)
       } catch (error) {
-        outputError(error as Error)
+        outputError((await explainDeleteDormant(error, id)) as Error)
       }
     })
+
+  // ficus agent remove-dormant <id...>
+  registerAgentRemoveDormantCommand(agent)
 
   // ficus agent clear-queue <id>
   agent

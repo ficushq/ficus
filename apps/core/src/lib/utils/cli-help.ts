@@ -204,6 +204,7 @@ export const CLI_COMMAND_PERMISSIONS: Readonly<Record<string, readonly string[]>
   'agent sandbox-stop-container': ['agents:run'],
   'agent delete': ['agents:delete'],
   'agent prune': ['agents:delete'],
+  'agent remove-dormant': ['system:cleanup'], // POST /api/system/storage/dormant-agents/remove (routes/system.ts)
   'agent scope': ['agents:scopes:read', 'agents:scopes:manage'],
 
   // ficus user — routes/users.ts. `user activity` reads /api/activity/people and needs no users:read,

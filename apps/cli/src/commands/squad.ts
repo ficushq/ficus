@@ -6,6 +6,7 @@ import { output, outputTable, outputError, isJsonMode, isQuietMode } from '../ou
 import { registerSquadGrantCommands } from './squad-grant'
 import { registerSquadStorageCommand } from './squad-storage'
 import { registerSquadIdleConsultantsCommand } from './squad-idle-consultants'
+import { explainUnspawnDormant } from '../dormant-agent'
 import { describeAttention, performAttentionSubscribe, type SubscriptionResponse } from './attention'
 import { buildMetadataDelta, getMetadataValue, parseMetadataPath, parseMetadataValue } from '../metadata'
 import { registerSandboxProcessCommands } from './sandbox-processes'
@@ -814,7 +815,7 @@ Examples:
   // ficus squad unspawn <agentId>
   squad
     .command('unspawn <agentId>')
-    .description('Terminate a flex agent')
+    .description('Make a flex agent dormant (a dormant agent is refused; remove one with ficus agent remove-dormant)')
     .action(async (agentId) => {
       try {
         // First get the agent to find its squad
@@ -824,7 +825,11 @@ Examples:
           process.exit(1)
         }
 
-        await apiDelete(`/api/squads/${agent.squadId}/agents/${agent.id}`)
+        try {
+          await apiDelete(`/api/squads/${agent.squadId}/agents/${agent.id}`)
+        } catch (error) {
+          throw explainUnspawnDormant(error, agent.id)
+        }
 
         if (isJsonMode()) {
           output({ agentId: agent.id, terminated: true })
