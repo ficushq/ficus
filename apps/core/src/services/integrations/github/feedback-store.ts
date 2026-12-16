@@ -7,9 +7,23 @@ import {
   integrationOutputEvents,
   type DbTx,
 } from '../../../db'
-import type { GitHubEditorVerification, GitHubFeedbackContent, IntegrationOutputFact } from '@ficus/shared'
+import type {
+  GitHubEditorVerification,
+  GitHubFeedbackContent,
+  GitHubReviewDismissal,
+  IntegrationOutputFact,
+} from '@ficus/shared'
 import { readOutputEvent, readFeedbackRevision } from './feedback-pass-read'
-import { githubContentHash, githubParentTextContent, withGitHubEditorVerification } from './feedback-envelope'
+import {
+  githubContentHash,
+  githubDeliveryDismissal,
+  githubParentTextContent,
+  isGitHubDismissal,
+  isGitHubStaleDismissal,
+  withGitHubDismissal,
+  withGitHubEditorVerification,
+} from './feedback-envelope'
+import { githubDismissalTarget, type GitHubDismissalTarget } from './feedback-dismissal'
 import { readCurrentGitHubFeedback } from './feedback-provider'
 import { GitHubApiUnavailableError } from '../../github/api-client'
 import { lockGitHubTrustAuthority } from './trust-authority-lock'
@@ -55,6 +69,12 @@ export interface FeedbackCaptureDependencies {
    * (held); a {@link GitHubApiUnavailableError} defers the capture.
    */
   verifyEditors?(event: Event, target: GitHubEditHistoryTarget): Promise<GitHubEditorVerification | null>
+  /**
+   * Authenticated read of GitHub's record of a review dismissal (who, why, whether a push caused it;
+   * see `feedback-dismissal.ts`). Provider I/O before any lock. Null leaves the dismissal unverified
+   * (held); a {@link GitHubApiUnavailableError} defers the capture.
+   */
+  readDismissal?(event: Event, target: GitHubDismissalTarget): Promise<GitHubReviewDismissal | null>
 }
 
 /**
@@ -102,7 +122,12 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
   const unfiltered = deps.unfiltered !== undefined
   if (
     unfiltered &&
-    (deps.readCurrent || deps.verifyEditors || deps.decideFresh || deps.decideParent || deps.queueScreening)
+    (deps.readCurrent ||
+      deps.verifyEditors ||
+      deps.readDismissal ||
+      deps.decideFresh ||
+      deps.decideParent ||
+      deps.queueScreening)
   )
     throw new Error('invalid_unfiltered_capture')
   const observed = deps.unfiltered === 'parent' ? event?.fact.github?.rawParent : event?.fact.github?.content
@@ -159,6 +184,13 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
   if (target && (await trusted(target.author.accountId))) {
     const verification = await readProvider(() => deps.verifyEditors!(event, target))
     content = (verification && withGitHubEditorVerification(content, verification)) ?? content
+  }
+  // A dismissal is read from GitHub's dismissal record whoever made it: a push-caused stale
+  // dismissal is recognized as informational even when the pusher is not trusted.
+  const dismissalTarget = deletion || known || !deps.readDismissal ? null : githubDismissalTarget(content)
+  if (dismissalTarget) {
+    const dismissal = await readProvider(() => deps.readDismissal!(event, dismissalTarget))
+    content = (dismissal && withGitHubDismissal(content, dismissal)) ?? content
   }
   const parentTarget = deps.verifyEditors ? githubParentEditHistoryTarget(content) : null
   if (parentTarget && content.parentText && (await trusted(parentTarget.author.accountId))) {
@@ -266,11 +298,15 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
                 ? 'stale_observation'
                 : ambiguous
                   ? 'ambiguous_observation'
-                  : content.attribution === 'unknown'
-                    ? 'unknown_editor'
-                    : !content.author
-                      ? 'unknown_author'
-                      : 'untrusted_author')
+                  : isGitHubDismissal(content.delivery) && !githubDeliveryDismissal(content.delivery)
+                    ? 'dismissal_unverified'
+                    : isGitHubStaleDismissal(githubDeliveryDismissal(content.delivery))
+                      ? 'dismissed_by_push'
+                      : content.attribution === 'unknown'
+                        ? 'unknown_editor'
+                        : !content.author
+                          ? 'unknown_author'
+                          : 'untrusted_author')
       // Retries of a held ambiguous/stale observation stay pending; never strengthen history.
       const priorIdentity =
         stale || ambiguous
@@ -300,6 +336,7 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
           !unfiltered && withParent && deps.decideParent && (await deps.decideParent(tx, squadId, content))
             ? withParent
             : content
+        const informational = !unfiltered && reason === 'dismissed_by_push'
         // Only the first capture may be automatic. Pending replay or stronger evidence never upgrades history.
         const automatic =
           !unfiltered &&
@@ -337,8 +374,9 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
                 : automatic
                   ? 'trusted_author'
                   : heldReason,
-            decision: deletion || unfiltered ? 'historical' : automatic ? 'automatic' : 'pending',
-            releaseState: deletion || unfiltered ? 'retained' : automatic ? 'ready' : 'held',
+            // A push-caused stale dismissal is a record, not feedback: never held, never delivered.
+            decision: deletion || unfiltered || informational ? 'historical' : automatic ? 'automatic' : 'pending',
+            releaseState: deletion || unfiltered || informational ? 'retained' : automatic ? 'ready' : 'held',
           })
           .returning({ id: githubFeedbackRevisions.id })
         revision = await readFeedbackRevision(tx, created!.id)

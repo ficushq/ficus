@@ -108,6 +108,32 @@ export interface GitHubFeedbackContent {
    * itself; capture adds it to the editors read from GitHub's edit history. Not hashed.
    */
   editedBy?: GitHubAccountIdentity
+  /**
+   * Review dismissals only: the signed webhook sender of a `dismissed` event. A hint only; capture
+   * reads who dismissed the review from GitHub's own record ({@link GitHubReviewDismissal}). Not hashed.
+   */
+  dismissedBy?: GitHubAccountIdentity
+}
+
+/**
+ * A review dismissal as GitHub records it (GraphQL `ReviewDismissedEvent`), read at capture. A
+ * dismissal is its own feedback category, stored as the next version of the dismissed review: it
+ * removes that review's verdict and never carries the review's own text. The dismissal projection
+ * (`delivery.data.projection === 'dismissal'`) keeps `data.actor` as the REVIEWER, so readers keyed
+ * by reviewer (each reviewer's latest verdict) see the approval removed, and names the dismisser in
+ * `data.dismissal.actor` and as the revision author, whose trust decides delivery.
+ */
+export interface GitHubReviewDismissal {
+  /** Who dismissed the review; null when GitHub names no identifiable account. */
+  actor: GitHubAccountIdentity | null
+  /** The review's state before the dismissal, lowercase (`approved`, `changes_requested`, ...). */
+  previousState: string
+  /** The commit the dismissed review was submitted on, when GitHub reports one. */
+  commitId: string | null
+  /** The pushed commit that made the review stale: set when GitHub dismissed it because of a push. */
+  staleByCommit: string | null
+  /** The dismissal message; empty when there is none (a stale dismissal never has one). */
+  message: string
 }
 
 /**
@@ -259,6 +285,23 @@ export interface GitHubFeedbackListItem {
   attempts: number
   /** The decision model's verdict, when the squad screens untrusted feedback. */
   screening: GitHubFeedbackScreening | null
+  /** Set when this event is a review dismissal, not a review: who dismissed whose review. */
+  dismissal: GitHubFeedbackDismissalSummary | null
+}
+
+/** Display facts of a review dismissal; the author of a dismissal row is who dismissed it. */
+export interface GitHubFeedbackDismissalSummary {
+  /** Whose review was dismissed, by login (display only). */
+  reviewer: string | null
+  /** The dismissed review's state before the dismissal; null when it could not be read from GitHub. */
+  previousState: string | null
+  /** The commit the dismissed review was submitted on. */
+  commitId: string | null
+  /** GitHub dismissed it because a commit was pushed (a stale approval), not a person. */
+  byPush: boolean
+  hasMessage: boolean
+  /** False when GitHub's record of the dismissal (who, why) could not be read. */
+  verified: boolean
 }
 
 export interface GitHubFeedbackPage {

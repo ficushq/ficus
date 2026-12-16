@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNull, lte, ne, or, sql } from 'drizzle-orm'
 import type {
   GitHubFeedbackDetail,
+  GitHubFeedbackDismissalSummary,
   GitHubFeedbackListItem,
   GitHubFeedbackPage,
   GitHubFeedbackQueue,
@@ -141,6 +142,18 @@ const listColumns = {
   screeningOutcome: githubFeedbackScreenings.outcome,
   screeningVerdict: githubFeedbackScreenings.verdict,
   screenedAt: githubFeedbackScreenings.screenedAt,
+  // Review dismissals: scalar display facts only, never the dismissal message itself.
+  projection: sql<string | null>`${githubFeedbackRevisions.envelope}->'data'->>'projection'`,
+  action: sql<string | null>`${githubFeedbackRevisions.envelope}->'data'->>'action'`,
+  dismissalReviewer: sql<string | null>`${githubFeedbackRevisions.envelope}->'data'->'reviewer'->>'login'`,
+  dismissalCommit: sql<string | null>`${githubFeedbackRevisions.envelope}->'data'->>'reviewCommit'`,
+  dismissalPreviousState: sql<
+    string | null
+  >`${githubFeedbackRevisions.envelope}->'data'->'dismissal'->>'previousState'`,
+  dismissalStaleBy: sql<string | null>`${githubFeedbackRevisions.envelope}->'data'->'dismissal'->>'staleByCommit'`,
+  dismissalHasMessage: sql<
+    boolean | null
+  >`length(btrim(${githubFeedbackRevisions.envelope}->'data'->'dismissal'->>'message')) > 0`,
 }
 type ListRow = { [K in keyof typeof listColumns]: any }
 
@@ -166,6 +179,29 @@ function toListItem(row: ListRow): GitHubFeedbackListItem {
     updatedAt: new Date(row.updatedAt).toISOString(),
     attempts: row.attempts,
     screening: toScreening(row),
+    dismissal: toDismissal(row),
+  }
+}
+
+const COMMIT = /^[0-9a-f]{40,64}$/
+
+/**
+ * A review dismissal's display facts. Dismissals captured before they were their own category are
+ * stored as the dismissed review's text with action `dismissed`: they are shown as unverified
+ * dismissals of that author's review, never as a review.
+ */
+function toDismissal(row: ListRow): GitHubFeedbackDismissalSummary | null {
+  const legacy = row.objectKind === 'review' && row.projection === 'content' && row.action === 'dismissed'
+  if (row.projection !== 'dismissal' && !legacy) return null
+  const commit = (value: unknown) => (typeof value === 'string' && COMMIT.test(value) ? value : null)
+  const verified = !legacy && typeof row.dismissalPreviousState === 'string'
+  return {
+    reviewer: legacy ? (row.author?.login ?? null) : (row.dismissalReviewer ?? null),
+    previousState: verified ? row.dismissalPreviousState : null,
+    commitId: commit(row.dismissalCommit),
+    byPush: verified && !!commit(row.dismissalStaleBy) && !row.dismissalHasMessage,
+    hasMessage: verified && row.dismissalHasMessage === true,
+    verified,
   }
 }
 

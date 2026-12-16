@@ -1,7 +1,7 @@
 import type { GitHubAccountIdentity, GitHubEditorVerification, GitHubFeedbackContent } from '@ficus/shared'
 import type { IntegrationOutputAuthority } from '../outputs/types'
 import { githubApiGraphql } from '../../github/api-client'
-import { githubContentIdentity, githubNativeId } from './feedback-envelope'
+import { githubContentIdentity, githubNativeId, isGitHubDismissal } from './feedback-envelope'
 
 /**
  * Who wrote a GitHub content version, from GitHub's own edit history.
@@ -25,11 +25,11 @@ import { githubContentIdentity, githubNativeId } from './feedback-envelope'
 /** Bounded history: anything longer is truncated and therefore unverifiable (held). */
 export const GITHUB_EDIT_HISTORY_LIMIT = 50
 
-const ACTOR = '__typename login ... on User { databaseId } ... on Bot { databaseId }'
-const HISTORY = `author { ${ACTOR} } body lastEditedAt editor { ${ACTOR} }
-  userContentEdits(first: ${GITHUB_EDIT_HISTORY_LIMIT}) { totalCount nodes { editor { ${ACTOR} } } }`
+export const GITHUB_ACTOR_FIELDS = '__typename login ... on User { databaseId } ... on Bot { databaseId }'
+const HISTORY = `author { ${GITHUB_ACTOR_FIELDS} } body lastEditedAt editor { ${GITHUB_ACTOR_FIELDS} }
+  userContentEdits(first: ${GITHUB_EDIT_HISTORY_LIMIT}) { totalCount nodes { editor { ${GITHUB_ACTOR_FIELDS} } } }`
 const RENAMES = `title renames: timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: ${GITHUB_EDIT_HISTORY_LIMIT}) {
-  pageInfo { hasNextPage } nodes { ... on RenamedTitleEvent { actor { ${ACTOR} } } } }`
+  pageInfo { hasNextPage } nodes { ... on RenamedTitleEvent { actor { ${GITHUB_ACTOR_FIELDS} } } } }`
 export const GITHUB_EDIT_HISTORY_QUERY = `query FicusEditHistory($id: ID!) {
   node(id: $id) {
     __typename
@@ -70,7 +70,7 @@ const record = (value: unknown): Record<string, any> =>
 const text = (value: unknown) => (typeof value === 'string' ? value : '')
 
 /** A GraphQL actor by numeric ID; null for a deleted (ghost), mannequin or otherwise unidentifiable one. */
-function actorIdentity(value: unknown): GitHubAccountIdentity | null {
+export function githubActorIdentity(value: unknown): GitHubAccountIdentity | null {
   const actor = record(value)
   const type = actor.__typename === 'User' ? 'User' : actor.__typename === 'Bot' ? 'Bot' : null
   if (!type) return null
@@ -108,7 +108,7 @@ export function decideGitHubEditors(
     node.__typename !== TYPENAMES[target.objectKind] ||
     githubNativeId(node.databaseId) !== target.nativeId ||
     githubNativeId(record(node.repository).databaseId) !== target.repositoryId ||
-    actorIdentity(node.author)?.accountId !== target.author.accountId ||
+    githubActorIdentity(node.author)?.accountId !== target.author.accountId ||
     // Full current history conservatively covers earlier text only from authenticated ingress.
     (!sameText && !authentic)
   )
@@ -122,13 +122,13 @@ export function decideGitHubEditors(
     editors.set(identity.accountId, identity)
     return true
   }
-  for (const edit of edits) if (!add(actorIdentity(record(edit).editor))) return null
-  for (const rename of renames) if (!add(actorIdentity(record(rename).actor))) return null
-  const lastEditor = node.lastEditedAt ? actorIdentity(node.editor) : null
+  for (const edit of edits) if (!add(githubActorIdentity(record(edit).editor))) return null
+  for (const rename of renames) if (!add(githubActorIdentity(record(rename).actor))) return null
+  const lastEditor = node.lastEditedAt ? githubActorIdentity(node.editor) : null
   if (node.lastEditedAt && !add(lastEditor)) return null
   if (target.editedBy) add(target.editedBy)
   if (editors.size === 0) return sameText ? { attribution: 'creation', editor: null, editors: [] } : null
-  const renameActors = renames.map((rename) => actorIdentity(record(rename).actor))
+  const renameActors = renames.map((rename) => githubActorIdentity(record(rename).actor))
   const editor = target.editedBy ?? lastEditor ?? renameActors.at(-1) ?? [...editors.values()][0]!
   return {
     attribution: 'verified_edit',
@@ -152,8 +152,10 @@ export function githubEditHistoryTarget(
     !content.repositoryId ||
     !content.author ||
     !content.delivery ||
-    // A dismissal is a state change by someone other than the reviewer; it stays with a person.
-    content.delivery.data.action === 'dismissed'
+    // A dismissal is its own category, attributed from GitHub's dismissal record
+    // (`feedback-dismissal.ts`), never from the dismissed review's edit history.
+    content.delivery.data.action === 'dismissed' ||
+    isGitHubDismissal(content.delivery)
   )
     return null
   const written = record(content.delivery.data.content)

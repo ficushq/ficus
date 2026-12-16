@@ -2101,6 +2101,13 @@
       "when": 1797349018010,
       "tag": "0299_github_ghcr_capability",
       "breakpoints": true
+    },
+    {
+      "idx": 300,
+      "version": "7",
+      "when": 1797399442401,
+      "tag": "0300_github_legacy_review_dismissals",
+      "breakpoints": true
     }
   ]
 }

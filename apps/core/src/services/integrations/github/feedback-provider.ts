@@ -2,7 +2,7 @@ import type { GitHubFeedbackContent, IntegrationOutputFact } from '@ficus/shared
 import type { IntegrationOutputAuthority } from '../outputs/types'
 import type { VerifiedIngressEvent } from '../types'
 import { githubApiGet, GitHubApiUnavailableError } from '../../github/api-client'
-import { githubContentIdentity, githubNativeId } from './feedback-envelope'
+import { githubContentIdentity, githubNativeId, isGitHubDismissal } from './feedback-envelope'
 
 type Get = (path: string, squadId: string, connectionId: string) => Promise<unknown>
 const record = (value: unknown): Record<string, any> =>
@@ -95,6 +95,19 @@ export async function readCurrentGitHubFeedback(
     )
       return null
     const expected = record(content.delivery.data.content)
+    // A dismissal carries no review text: it is current while the review is still the same
+    // reviewer's, on the same commit, and dismissed.
+    if (isGitHubDismissal(content.delivery)) {
+      const data = content.delivery.data
+      const reviewer = record(data.reviewer)
+      return githubNativeId(native.id) === content.nativeId &&
+        typeof reviewer.accountId === 'string' &&
+        githubContentIdentity(native.user)?.accountId === reviewer.accountId &&
+        text(native.state).toLowerCase() === 'dismissed' &&
+        (typeof data.reviewCommit !== 'string' || text(native.commit_id).toLowerCase() === data.reviewCommit)
+        ? { contentHash: content.contentHash }
+        : null
+    }
     if (
       githubNativeId(native.id) !== content.nativeId ||
       !content.author ||
