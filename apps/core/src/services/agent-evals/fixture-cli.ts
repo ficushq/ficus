@@ -1,13 +1,36 @@
 import { executedCommands } from './shell-commands'
 
-/** The fixture never executes argv. Normalize the global JSON switch before, or after, the command. */
+/** Switches defined on the CLI program itself; Commander reads them before or after the subcommand. */
+const GLOBAL_SWITCHES = new Set(['--json', '--quiet'])
+
+/**
+ * A shell redirection or heredoc word (`2>&1`, `>/dev/null`, `2>`, `&>log`, `<<EOF`), which the shell
+ * consumes before the CLI starts. A bare operator also consumes the next word, its target. Words with
+ * whitespace come from quoted text, so they are always arguments.
+ */
+const REDIRECTION = /^(?:\d*|&)(?:>>|>|<<<|<<-|<<|<)(\S*)$/
+
+/** The argv the CLI program receives: shell redirections never reach it. */
+function withoutRedirections(args: string[]): string[] {
+  const kept: string[] = []
+  for (let i = 0; i < args.length; i++) {
+    const match = REDIRECTION.exec(args[i]!)
+    if (!match) kept.push(args[i]!)
+    else if (!match[1]) i++
+  }
+  return kept
+}
+
+/**
+ * The fixture never executes argv. Drop shell redirections, and normalize the global switches the
+ * real program accepts anywhere in the command.
+ */
 export function localFicusCommands(command: string): { args: string[]; json: boolean }[] {
-  return executedCommands(command).flatMap(([exe, ...args]) => {
+  return executedCommands(command).flatMap(([exe, ...rest]) => {
     if (exe !== 'ficus') return []
-    const json = args[0] === '--json' || args.at(-1) === '--json'
-    if (args[0] === '--json') args.shift()
-    else if (args.at(-1) === '--json') args.pop()
-    return [{ args, json }]
+    const words = withoutRedirections(rest)
+    const args = words.filter((word) => !GLOBAL_SWITCHES.has(word))
+    return [{ args, json: words.includes('--json') }]
   })
 }
 

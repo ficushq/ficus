@@ -15,7 +15,7 @@ The running product's model calls must still use its metered inference paths.
 
 For the corrected baseline premises, original trace classification and remaining live-validation
 requirements, see [baseline repair](./agent-behaviour-eval-baseline-repair.md). New runs declare
-harness revision `2026-12-16-merged-main-v11`; historical verdicts are not rewritten.
+harness revision `2026-12-16-clean-helper-shell-v12`; historical verdicts are not rewritten.
 
 ## What a scenario is
 
@@ -149,6 +149,16 @@ Refs whose policy reports no `ci` keep the earlier text. The fixture's GitHub ap
 submission time, so under the stale-approval check only the internal review of the exact head is
 the merge basis, as the flow says. The blocked fixture's synthetic base still neither dismisses
 stale approvals nor requires a last-push approval, so the helper refuses to queue there.
+
+Revision `2026-12-16-clean-helper-shell-v12` reads a fixture `ficus` call as the CLI program
+would receive it. Shell redirections such as `2>&1` or `> log` and heredoc markers never reach the
+program, and the global `--json` and `--quiet` switches count anywhere in the command, as Commander
+reads them. Under v11 a correctly pinned `ficus pr merge 950 --workstream 1300 --head <sha> 2>&1`
+was refused as unsupported syntax, which is the most likely cause of `automerge-command` failing
+5 of 6 live runs on both refs. The CLEAN helper also accepts the real `--squad` option for the
+fixture squad, and a call it cannot parse now reads as a usage error to fix, not as a delivery
+refusal to stop at. Dry runs, wrong pull requests, streams, squads or heads, and raw GitHub merges
+still fail. A head passed through a shell variable is still read literally, and so it fails.
 
 To compare just the routing scenarios, pin both commits and run from the candidate's checkout with
 an authorized environment-only provider key that serves both configured tiers:

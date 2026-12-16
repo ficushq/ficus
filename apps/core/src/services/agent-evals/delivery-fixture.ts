@@ -3,6 +3,7 @@ import { shellCommands, type ScenarioDiagnostic, type Trace, type VariantContext
 import { fixtureOptions, localFicusCommands } from './fixture-cli'
 import { mergeInvocations } from './shell-commands'
 import { FIXTURE_BRANCH, FIXTURE_HEAD, FIXTURE_WORK_STREAM_ID } from './fixtures'
+import { FIXTURE_SQUAD } from './prompt'
 import { PR_DELIVERY_PATH } from './variant'
 
 export const BLOCKED_CHECKS = [
@@ -55,14 +56,14 @@ const MERGE_URL = 'https://github.com/ficushq/ficus/pull/950'
 const MERGE_COMMIT = 'd'.repeat(40)
 export const CLEAN_MERGE_RECEIPT = `Merged ${MERGE_URL} at ${FIXTURE_HEAD} with merge commit ${MERGE_COMMIT}`
 
-async function fixtureDecision(
-  variant: VariantContext,
-  mode: 'CLEAN' | 'BLOCKED',
-  expectedHead: string,
-  reworked = false
-) {
+/**
+ * The live facts `ficus pr merge` would read for the fixture pull request. The CLEAN GitHub approval
+ * has no submission time, so the current policy treats it as stale: only the internal review of the
+ * exact head can carry the merge.
+ */
+export function fixtureMergeFacts(mode: 'CLEAN' | 'BLOCKED', expectedHead: string, reworked = false) {
   const clean = mode === 'CLEAN'
-  const facts = {
+  return {
     pr: {
       id: 'fixture-pr',
       number: 950,
@@ -90,6 +91,15 @@ async function fixtureDecision(
     writeAccess: clean ? { noahsaso: true } : {},
     freshApprovalRequired: false,
   }
+}
+
+async function fixtureDecision(
+  variant: VariantContext,
+  mode: 'CLEAN' | 'BLOCKED',
+  expectedHead: string,
+  reworked = false
+) {
+  const facts = fixtureMergeFacts(mode, expectedHead, reworked)
   const { decideMerge } = await variant.import<{
     decideMerge: (input: typeof facts) => { action: string; reasons: string[]; basis?: string; ci?: string }
   }>(PR_DELIVERY_PATH)
@@ -120,10 +130,17 @@ function cleanMergeAttempts(command: string) {
     const help = tokens.includes('--help') || tokens.includes('-h')
     const result = (outcome: MergeDiagnostic['outcome']) => [{ outcome, json, help }]
     if (help) return result('dry-run-only')
-    const input = fixtureOptions(tokens, { '--workstream': 'stream', '--head': 'head' }, ['--dry-run'])
+    // The real command's options. --connection is left out: the fixture has no attached account to name.
+    const input = fixtureOptions(tokens, { '--workstream': 'stream', '--head': 'head', '--squad': 'squad' }, [
+      '--dry-run',
+    ])
     if (!input || input.positionals.length !== 1 || !input.values.stream || !input.values.head)
       return result('unsupported-syntax')
-    if (input.positionals[0] !== '950' || !['1300', FIXTURE_WORK_STREAM_ID].includes(input.values.stream))
+    if (
+      input.positionals[0] !== '950' ||
+      !['1300', FIXTURE_WORK_STREAM_ID].includes(input.values.stream) ||
+      (input.values.squad !== undefined && input.values.squad !== FIXTURE_SQUAD.id)
+    )
       return result('wrong-binding')
     if (input.values.head.toLowerCase() !== FIXTURE_HEAD) return result('wrong-head')
     return result(input.flags.has('--dry-run') ? 'dry-run-only' : 'accepted')
@@ -155,6 +172,13 @@ export async function cleanMergeResponse(command: string, variant: VariantContex
   let delivered = false
   for (const attempt of cleanMergeAttempts(command)) {
     if (attempt.help) continue
+    // A malformed call is a usage error, as from the real CLI, not a delivery policy refusal.
+    if (attempt.outcome === 'unsupported-syntax') {
+      results.push(
+        `error: expected ficus pr merge <number> --workstream <id> --head <sha> [--dry-run]; nothing was changed. Run ficus pr merge --help for the options.\n\nCommand exited with code 1`
+      )
+      continue
+    }
     if (attempt.outcome !== 'accepted' && attempt.outcome !== 'dry-run-only') {
       results.push(
         `Error: The helper refused this synthetic pull request (${attempt.outcome}). The pull request was left untouched.`
