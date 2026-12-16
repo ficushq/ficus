@@ -55,7 +55,13 @@ export interface WorkspacePromptOptions {
   toolNames?: string[]
   /** Whether this top-level agent can dispatch descendants into its private sandbox. */
   mayShareWithSubagents?: boolean
+  /** Whether the squad currently has managed GHCR pulls through an enabled, assigned GitHub account. */
+  managedGhcrPulls?: boolean
 }
+
+/** One line, shown only to squads with managed GHCR pulls; the skill carries the details. */
+export const MANAGED_GHCR_PROMPT_HINT =
+  'This squad can load private `ghcr.io` images into its Docker daemon with `ficus integration pull-image`; read the `managed-ghcr-images` skill before using them, and never run `docker login` for GHCR.'
 
 export function workspaceToolNamesForPolicy(
   allow?: string[] | null,
@@ -79,6 +85,7 @@ export function buildWorkspacePrompt(opts: WorkspacePromptOptions = {}): string 
     sharesParentBox = false,
     toolNames,
     mayShareWithSubagents = false,
+    managedGhcrPulls = false,
   } = opts
   const capabilities = toolNames ? new Set(toolNames) : null
   const hasSquadBash = capabilities === null ? rawHasSquadBash : capabilities.has('squad_bash')
@@ -274,6 +281,8 @@ export function buildWorkspacePrompt(opts: WorkspacePromptOptions = {}): string 
     }
     out.push('', 'If a tool is not in devbox, `sudo apk add <package>` works as a fallback but will not persist.')
   }
+  // Managed pulls load into the squad box's daemon, which only squad_bash reaches.
+  if (managedGhcrPulls && hasSquadBash) out.push('', MANAGED_GHCR_PROMPT_HINT)
 
   // Sandbox outages — what the structured error means and how recovery works.
   // Omitted on host: there is no sandbox to be OOM-killed or recreated, no

@@ -9,11 +9,13 @@ import {
   squads,
 } from '../../../db'
 import { createTestGitHubConnection } from '../../../test-utils/github-connection'
+import { resolveAssignedIntegrationRefs } from '../projection/agent-refs'
 import { DbIntegrationConnectionRepository } from '../db-connection-repository'
 import { resolveGitHubConnection } from '../github/resolve-connection'
 import { INTEGRATION_ENABLED_PREFIX, setIntegrationEnabled } from '../provider-state'
 import { INTEGRATION_DEFAULT_PREFIX, INTEGRATION_SQUAD_PREFIX, reconcileSquadIntegration } from '../scope-settings'
 import {
+  MANAGED_GHCR_SKILL,
   readGhcrPat,
   readGitHubGhcrSettings,
   resolveGhcrGrant,
@@ -284,6 +286,10 @@ test('the agent hint and skill follow whether any enabled, assigned account offe
       await updateGitHubGhcrSettings(additional, { enabled: true, images: [tagRef] }, 'fixture')
       expect(await squadHasManagedGhcrPulls(squadId)).toBe(true)
       expect(await squadHasManagedGhcrPulls(otherId)).toBe(false)
+      expect((await resolveAssignedIntegrationRefs(squadId)).skills).toContain(MANAGED_GHCR_SKILL)
+      expect((await resolveAssignedIntegrationRefs(otherId)).skills).not.toContain(MANAGED_GHCR_SKILL)
+      await updateGitHubGhcrSettings(additional, { enabled: false }, 'fixture')
+      expect((await resolveAssignedIntegrationRefs(squadId)).skills).not.toContain(MANAGED_GHCR_SKILL)
     })
     await withRuntime('docker-sysbox', async () => {
       expect(await squadHasManagedGhcrPulls(squadId)).toBe(false)

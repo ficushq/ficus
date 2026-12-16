@@ -34,6 +34,7 @@ import {
 import { createSquadBashTool, SQUAD_BASH_TOOL_KEY } from '../../tools/squad-bash'
 import { assembleSquadManagerPrompt } from '../../lib/prompts/squad-agent-prompt'
 import { buildWorkspacePrompt, workspaceToolNamesForPolicy } from '../../lib/prompts/workspace-prompt'
+import { managedGhcrPullsForPrompt } from '../../services/integrations/ghcr/prompt-hint'
 import { resolveWorkspaceLayout } from '../../services/sandbox/workspace-layout'
 import { readSquadMemoryFile } from '../../services/memory/paths'
 import { buildModelOverridePrompt } from '../../lib/prompts/model-overrides-prompt'
@@ -152,12 +153,13 @@ export class SquadManagerRunner extends AgentRunner {
 
   private async buildSquadManagerPrompt(): Promise<string> {
     const sandboxId = await this.agent.getSandboxId()
-    const [cliHelp, squadContext, slotPools, publicVoice, publicTextEnabled] = await Promise.all([
+    const [cliHelp, squadContext, slotPools, publicVoice, publicTextEnabled, managedGhcrPulls] = await Promise.all([
       getCliCommandIndex(undefined, { omitHostGroups: true }),
       this.buildSquadContext(),
       buildSlotPoolsPrompt(this.squad.id),
       buildPublicVoicePrompt(this.squad),
       publicTextIncludeEnabled(),
+      managedGhcrPullsForPrompt(this.squad.id),
     ])
 
     const typePrompt = await composeAgentTypePrompt(this.agentType)
@@ -185,6 +187,7 @@ export class SquadManagerRunner extends AgentRunner {
         hasSquadBash: true,
         toolNames: workspaceToolNamesForPolicy(this.agentType.toolsAllow, this.agentType.toolsDeny, true),
         mayShareWithSubagents: true,
+        managedGhcrPulls,
       }),
       cliHelp,
       modelOverrides: buildModelOverridePrompt(),

@@ -169,6 +169,28 @@ describe('SkillSync', () => {
     }
   })
 
+  test('repo ships the integrations:use-gated managed GHCR skill with the pull contract', async () => {
+    const { SKILLS_DIR } = await import('../../lib/paths')
+    const { readFile } = await import('fs/promises')
+    const { join } = await import('path')
+    const { GHCR_BASH_TIMEOUT_S } = await import('@ficus/shared')
+    const md = await readFile(join(SKILLS_DIR, 'managed-ghcr-images', 'SKILL.md'), 'utf8')
+    expect(parseSkillMarkdown(md, 'managed-ghcr-images').requiredPermission).toBe('integrations:use')
+    for (const fact of [
+      'ficus integration pull-image ghcr.io/owner/package:latest',
+      '@sha256:',
+      `${GHCR_BASH_TIMEOUT_S} seconds`,
+      'pull_policy: never',
+      'docker login',
+      'docker compose pull',
+      "docker image inspect --format '{{.Id}}'",
+      'Managed GHCR pull is busy',
+      'Managed GHCR pull is unavailable',
+      'Settings → Integrations → GitHub',
+    ])
+      expect(md).toContain(fact)
+  })
+
   test('repo ships the system:logs-gated view-system-logs skill', async () => {
     const { SKILLS_DIR } = await import('../../lib/paths')
     const { readFile, stat } = await import('fs/promises')

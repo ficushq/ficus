@@ -40,6 +40,10 @@ type FixtureOptions = {
   permission?: boolean
   manifestType?: string | null
   contentType?: string | null
+  /** Request a tag instead of the manifest digest. */
+  tag?: string
+  /** Serve the image through a multi-platform index (with an attestation entry). */
+  index?: { architecture?: 'amd64' | 'arm64'; platforms?: { architecture: string; variant?: string }[] }
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -66,7 +70,33 @@ async function fixture(options: FixtureOptions = {}) {
     layers: [{ mediaType: layerMedia, digest: sha(layer), size: layer.length }],
   })
   const digest = sha(manifest)
-  const reference = `ghcr.io/${repository}@${digest}`
+  const indexMedia = 'application/vnd.oci.image.index.v1+json'
+  const index = options.index
+    ? JSON.stringify({
+        schemaVersion: 2,
+        mediaType: indexMedia,
+        manifests: [
+          ...(options.index.platforms ?? [{ architecture: 'arm64', variant: 'v8' }, { architecture: 'amd64' }]).map(
+            (platform) => ({
+              mediaType: manifestMedia,
+              // Only the amd64 entry exists in the fixture registry.
+              digest: platform.architecture === 'amd64' && !platform.variant ? digest : sha(JSON.stringify(platform)),
+              size: manifest.length,
+              platform: { os: 'linux', ...platform },
+            })
+          ),
+          {
+            mediaType: manifestMedia,
+            digest: sha('attestation'),
+            size: 10,
+            platform: { os: 'unknown', architecture: 'unknown' },
+          },
+        ],
+      })
+    : null
+  const indexDigest = index ? sha(index) : null
+  const resolvedDigest = indexDigest ?? digest
+  const reference = options.tag ? `ghcr.io/${repository}:${options.tag}` : `ghcr.io/${repository}@${resolvedDigest}`
   const localImage = `ghcr.io/${repository}:ficus-sha256-${digest.slice(7)}`
   const network: { url: string; auth: string | null; redirect?: RequestRedirect }[] = []
   const lookups: string[] = []
@@ -79,7 +109,9 @@ async function fixture(options: FixtureOptions = {}) {
       if (options.tamper === 'auth-error') return new Response(`${pat}:${bearer}:${signedUrl}`, { status: 401 })
       return Response.json({ token: bearer })
     }
-    if (path.endsWith(`/manifests/${digest}`))
+    if (index && (path.endsWith(`/manifests/${indexDigest}`) || path.endsWith(`/manifests/${options.tag}`)))
+      return new Response(index, { headers: { 'Content-Type': indexMedia } })
+    if (path.endsWith(`/manifests/${options.tag ?? digest}`) || (index && path.endsWith(`/manifests/${digest}`)))
       return new Response(Buffer.from(options.tamper === 'manifest' ? `${manifest} ` : manifest), {
         headers: contentType === null ? undefined : { 'Content-Type': contentType },
       })
@@ -100,8 +132,8 @@ async function fixture(options: FixtureOptions = {}) {
   const deps: GhcrPullDependencies = {
     hasUsePermission: async () => options.permission ?? true,
     resolveGrant: async (id, ref) => (id === squadId && ref === reference ? grant : null),
-    resolveTarget: async (id) =>
-      resolveVmSquad(options.runtime ?? 'vm', id, async (sandboxId) => {
+    resolveTarget: async (id) => {
+      const target = await resolveVmSquad(options.runtime ?? 'vm', id, async (sandboxId) => {
         lookups.push(sandboxId)
         return {
           sandboxId: options.boxId ?? warmBoxId,
@@ -110,7 +142,10 @@ async function fixture(options: FixtureOptions = {}) {
           status: 'ready',
           migrating: options.migrating ?? false,
         }
-      }),
+      })
+      const architecture = options.index?.architecture
+      return target && architecture ? { ...target, architecture } : target
+    },
     readPat: async (id) => {
       lookups.push(`secret:${id}`)
       return secret
@@ -155,6 +190,7 @@ async function fixture(options: FixtureOptions = {}) {
     reference,
     localImage,
     digest,
+    resolvedDigest,
     config,
     manifest,
     layer,
@@ -213,7 +249,12 @@ describe('managed GHCR pull', () => {
     try {
       const response = await f.request()
       expect(response.status).toBe(200)
-      expect(await response.json()).toEqual({ localImage: f.localImage, configDigest: sha(f.config) })
+      expect(await response.json()).toEqual({
+        localImage: f.localImage,
+        digest: f.digest,
+        manifestDigest: f.digest,
+        configDigest: sha(f.config),
+      })
       expect(f.lookups).toContain(warmBoxId)
       expect(f.lookups).toContain(`secret:${squadId}`)
       expect(f.network).toEqual([
@@ -309,6 +350,8 @@ describe('managed GHCR pull', () => {
         { image: f.reference, runtime: 'private' },
         { image: f.reference, endpoint: 'https://elsewhere.invalid' },
         { image: `ghcr.io/${repository}:latest` },
+        { image: `ghcr.io/${repository}` },
+        { image: `ghcr.io/${repository}:latest@${f.digest}` },
         { image: `${f.reference}\n` },
         { image: f.reference.replace('ghcr.io', 'example.invalid') },
         { image: f.reference.replace(repository, 'example-org/different-package') },
@@ -388,4 +431,81 @@ describe('managed GHCR pull', () => {
       }
     }
   )
+
+  test('resolves a tag to its manifest digest and loads it under the digest-named local tag', async () => {
+    const f = await fixture({ tag: 'latest' })
+    try {
+      const response = await f.request()
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        localImage: f.localImage,
+        digest: f.digest,
+        manifestDigest: f.digest,
+        configDigest: sha(f.config),
+      })
+      expect(f.network[1]).toEqual({
+        url: `https://ghcr.io/v2/${repository}/manifests/latest`,
+        auth: `Bearer ${bearer}`,
+        redirect: 'manual',
+      })
+      const { command, archive } = f.loads[0]!
+      expect(command).toContain(f.localImage)
+      expect(command).not.toContain(':latest')
+      expect(sha(archive[`blobs/sha256/${f.digest.slice(7)}`]!)).toBe(f.digest)
+      expect(JSON.parse(archive['index.json']!.toString()).manifests[0].digest).toBe(f.digest)
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  test.each([{ tag: 'latest' }, {}])(
+    'selects the squad architecture from a multi-platform index and verifies it by digest: %j',
+    async (options) => {
+      const f = await fixture({ ...options, index: { architecture: 'amd64' } })
+      try {
+        const response = await f.request()
+        expect(response.status).toBe(200)
+        expect(f.resolvedDigest).not.toBe(f.digest)
+        expect(await response.json()).toEqual({
+          localImage: f.localImage,
+          digest: f.resolvedDigest,
+          manifestDigest: f.digest,
+          configDigest: sha(f.config),
+        })
+        expect(f.network.map(({ url }) => new URL(url).pathname).slice(1, 3)).toEqual([
+          `/v2/${repository}/manifests/${options.tag ?? f.resolvedDigest}`,
+          `/v2/${repository}/manifests/${f.digest}`,
+        ])
+        expect(JSON.parse(f.loads[0]!.archive['index.json']!.toString()).manifests[0].digest).toBe(f.digest)
+      } finally {
+        await f.cleanup()
+      }
+    }
+  )
+
+  test.each([
+    { architecture: 'arm64' as const, platforms: [{ architecture: 'amd64' }] },
+    { platforms: [{ architecture: 'amd64' }, { architecture: 'arm64', variant: 'v8' }] },
+    { architecture: 'amd64' as const, platforms: [{ architecture: 'amd64' }, { architecture: 'amd64' }] },
+    { architecture: 'amd64' as const, platforms: [{ architecture: 'amd64', variant: 'v3' }] },
+  ])('refuses an index without exactly one image for the squad architecture: %j', async (index) => {
+    const f = await fixture({ tag: 'latest', index })
+    try {
+      expect((await f.request()).status).toBe(502)
+      expect(f.network).toHaveLength(2)
+      expect(f.loads).toEqual([])
+    } finally {
+      await f.cleanup()
+    }
+  })
+
+  test('takes the only supported image from an index when the machine architecture is unknown', async () => {
+    const f = await fixture({ tag: 'latest', index: { platforms: [{ architecture: 'amd64' }] } })
+    try {
+      expect((await f.request()).status).toBe(200)
+      expect(f.loads).toHaveLength(1)
+    } finally {
+      await f.cleanup()
+    }
+  })
 })

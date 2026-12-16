@@ -4,6 +4,8 @@ import { db, integrationConnectionAssignments, integrationConnections } from '..
 import { resolveOAuthAuthority } from '../authorization/authority'
 import { isFencedOAuthConnection, type OAuthConnectionFacts } from '../oauth-plugin-view'
 import { firstPartyIntegrationPlugin } from '../first-party-plugins'
+import { MANAGED_GHCR_SKILL } from '../ghcr/accounts'
+import { managedGhcrPullsForPrompt } from '../ghcr/prompt-hint'
 
 export interface AgentIntegrationRefs {
   skills: readonly string[]
@@ -44,6 +46,8 @@ export async function resolveAssignedIntegrationRefs(
     for (const skill of plugin.sandbox.skills) skills.add(skill)
     for (const extension of plugin.sandbox.extensions) extensions.add(extension)
   }
+  // Managed GHCR pulls are a GitHub account capability, not a plugin-wide skill.
+  if (await managedGhcrPullsForPrompt(squadId)) skills.add(MANAGED_GHCR_SKILL)
   return { skills: [...skills].sort(), extensions: [...extensions].sort() }
 }
 

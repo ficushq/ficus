@@ -12,7 +12,11 @@ import { createGhcrPull, type GhcrPullDependencies } from './pull'
 import { fetchGhcr } from './registry'
 import {
   ghcrArchitectureForMachine,
-  ghcrMachineArchitectureMatches, loadIntoVmSquad, resolveVmSquad, vmTargetForBox } from './vm-daemon'
+  ghcrMachineArchitectureMatches,
+  loadIntoVmSquad,
+  resolveVmSquad,
+  vmTargetForBox,
+} from './vm-daemon'
 
 // Check existing trust rather than starting host-key discovery on a pull request.
 async function trustedReadyMachine(

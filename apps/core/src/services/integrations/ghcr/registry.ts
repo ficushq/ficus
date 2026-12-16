@@ -182,11 +182,15 @@ export async function stageGhcrArchive(input: {
     const mediaType = declaredType.parse(document).mediaType ?? headerType
     if (!mediaType || (headerType !== undefined && headerType !== mediaType)) rejectRegistry()
     // A tag is mutable: name the bytes actually received by their own digest.
-    return { bytes, document, mediaType, digest: digest ?? `sha256:${createHash('sha256').update(bytes).digest('hex')}` }
+    return {
+      bytes,
+      document,
+      mediaType,
+      digest: digest ?? `sha256:${createHash('sha256').update(bytes).digest('hex')}`,
+    }
   }
 
-  const requested =
-    image.digest === null ? await getManifest(image.tag) : await getManifest(image.digest, image.digest)
+  const requested = image.digest === null ? await getManifest(image.tag) : await getManifest(image.digest, image.digest)
   let selected = requested
   let platform: GhcrArchitecture | undefined
   if (INDEX_TYPES.includes(requested.mediaType)) {

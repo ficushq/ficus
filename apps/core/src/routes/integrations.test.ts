@@ -2019,7 +2019,8 @@ test('GHCR account settings are permission-checked before looking up a connectio
 })
 
 test('GHCR account settings persist a write-only encrypted token and return only safe status', async () => {
-  const account = await createTestGitHubConnection({ login: `ghcr-${crypto.randomUUID().slice(0, 8)}` })
+  const login = `ghcr-${crypto.randomUUID().slice(0, 8)}`
+  const account = await createTestGitHubConnection({ login })
   const path = `/api/integrations/connections/${account.id}/ghcr`
   const system = (scopes: string[]): Identity => ({
     type: 'system',
@@ -2046,7 +2047,8 @@ test('GHCR account settings persist a write-only encrypted token and return only
       credential: { present: false },
     })
     for (const [input, status] of [
-      [{ ...valid, images: ['ghcr.io/example-org/example-image:latest'] }, 400],
+      [{ ...valid, images: ['ghcr.io/example-org/example-image'] }, 400],
+      [{ ...valid, images: ['docker.io/example-org/example-image:latest'] }, 400],
       [{ ...valid, credential: { pat: 'wrong-kind', expiresAt } }, 400],
       [{ ...valid, credential: { pat, expiresAt: '2000-01-01T00:00:00Z' } }, 409],
       [{ ...valid, extra: pat }, 400],
@@ -2084,6 +2086,22 @@ test('GHCR account settings persist a write-only encrypted token and return only
     expect(await (await send({ credential: null })).json()).toMatchObject({
       enabled: false,
       credential: { present: false },
+    })
+    // No approved images, no expiry and no login: the connected account reads every image the token can.
+    const allowAll = await send({ enabled: true, images: [], username: null })
+    expect(allowAll.status).toBe(409)
+    const minimal = await writer.request(path, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, images: [], credential: { pat } }),
+    })
+    expect(minimal.status).toBe(200)
+    expect(await minimal.json()).toMatchObject({
+      enabled: true,
+      accountLogin: login,
+      username: 'example-reader',
+      images: [],
+      credential: { present: true, expiresAt: null, expired: false },
     })
   } finally {
     await db.delete(integrationAuditEvents).where(eq(integrationAuditEvents.connectionId, account.id))

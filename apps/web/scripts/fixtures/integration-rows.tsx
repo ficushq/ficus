@@ -149,6 +149,7 @@ const cards: Record<string, () => IntegrationCatalogItem> = {
       assignments: bot.usage.squads?.map(({ id, name }) => ({ squadId: id, name, isDefault: true })) ?? [],
       revision: null,
       enabled: false,
+      accountLogin: 'ficus-bot',
       username: null,
       images: [],
       credential: { present: false, expired: false, expiresAt: null },

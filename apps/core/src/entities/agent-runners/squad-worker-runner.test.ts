@@ -15,6 +15,8 @@ import * as cliHelp from '../../lib/utils/cli-help'
 import * as rbac from '../../services/rbac'
 import * as memoryPaths from '../../services/memory/paths'
 import * as prompts from '../../lib/prompts'
+import * as ghcrHint from '../../services/integrations/ghcr/prompt-hint'
+import { MANAGED_GHCR_PROMPT_HINT } from '../../lib/prompts/workspace-prompt'
 import { createArtifactInAgentWorkspace } from '../../services/artifacts/artifactWorkspace'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { Subagent } from '../Subagent'
@@ -309,6 +311,24 @@ describe('SquadWorkerRunner artifact tool registration', () => {
       expect(systemPrompt).not.toContain('{{squad.slotPools}}')
     } finally {
       slotPoolsSpy.mockRestore()
+    }
+  })
+
+  it.each([true, false])('shows the managed GHCR hint only when the squad has pulls (%p)', async (available) => {
+    const hintSpy = spyOn(ghcrHint, 'managedGhcrPullsForPrompt').mockResolvedValue(available)
+    try {
+      const agent = makeTestAgent({ agentTypeId: 'worker', squadId: TEST_SQUAD_ID })
+      const agentType = makeAgentType({ id: 'worker', systemPrompt: 'You are a worker.' }) as AgentType
+      const runner = new TestableSquadWorkerRunner(makeExecution(agent.id), agent, agentType)
+
+      await runner.exposeCreateSession()
+
+      const systemPrompt: string = agentSessionCreateSpy.mock.calls[0][0].systemPrompt
+      expect(hintSpy).toHaveBeenCalledWith(TEST_SQUAD_ID)
+      if (available) expect(systemPrompt.split(MANAGED_GHCR_PROMPT_HINT)).toHaveLength(2)
+      else expect(systemPrompt.toLowerCase()).not.toContain('ghcr')
+    } finally {
+      hintSpy.mockRestore()
     }
   })
 

@@ -264,6 +264,9 @@ function eligibleGrant(squadId: string, ref: string | null) {
   return { winner, unambiguous: or(eq(winner.isDefault, true), eq(winner.matches, 1)) }
 }
 
+/** Bundled skill that teaches agents to load private GHCR images into the squad daemon. */
+export const MANAGED_GHCR_SKILL = 'managed-ghcr-images'
+
 /**
  * Whether the squad can currently use managed GHCR pulls through any enabled, assigned
  * account (default or additional). Drives the agent skill and prompt hint only; each

@@ -183,7 +183,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
         const path = new URL(url).pathname
         registryRequests.push(path)
         if (path === '/token') return Response.json({ token: 'synthetic-bearer' })
-        if (path === `/v2/${repository}/manifests/${digest}`)
+        if (path === `/v2/${repository}/manifests/${digest}` || path === `/v2/${repository}/manifests/latest`)
           return new Response(manifest, { headers: { 'Content-Type': manifestType } })
         if (path === `/v2/${repository}/blobs/${configDigest}`) {
           await duringDownload?.()
@@ -328,7 +328,7 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     expect(await request()).toMatchObject({ status: 403 })
     expect(imports).toEqual([])
     duringDownload = undefined
-    expect(await request()).toEqual({ status: 200, localImage, configDigest })
+    expect(await request()).toEqual({ status: 200, localImage, digest, manifestDigest: digest, configDigest })
     expect(secretReads).toEqual([squad.id, squad.id, squad.id, squad.id])
     expect(imports).toHaveLength(1)
     const { dockerSeconds, sshTimeoutMs } = ghcrImportBudget(imports[0]!.archiveBytes)
@@ -352,6 +352,22 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     expect(await fenceBoxForMigration(sandboxId, async () => false)).toBe(true)
     await clearBoxMigrating(sandboxId)
 
+    // Through the real grant, an account with no approved images serves a tag; a list restricts it again.
+    const tagged = { image: `ghcr.io/${repository}:latest` }
+    await updateGitHubGhcrSettings(account.id, { images: [] }, 'fixture')
+    expect(await pull(identity, tagged, new AbortController().signal)).toEqual({
+      status: 200,
+      localImage,
+      digest,
+      manifestDigest: digest,
+      configDigest,
+    })
+    expect(imports).toHaveLength(2)
+    expect(imports[1]!.command).toContain(localImage)
+    await updateGitHubGhcrSettings(account.id, { images: [image] }, 'fixture')
+    expect(await pull(identity, tagged, new AbortController().signal)).toMatchObject({ status: 403 })
+    expect(imports).toHaveLength(2)
+
     let statusDuringRemoval: number | undefined
     const requestsBeforeRemoval = registryRequests.length
     removalProbe.run = async () => {
@@ -371,8 +387,8 @@ test('only a ready squad VM with a matching trusted machine endpoint reaches the
     // reuse it, with no reentrant lease wait or second dedicated connection.
     await withVmSetupLease(sandboxId, () => remove(), { ifAvailable: true })
     expect(statusDuringRemoval).toBe(403)
-    expect(imports).toHaveLength(1)
-    expect(secretReads).toHaveLength(4)
+    expect(imports).toHaveLength(2)
+    expect(secretReads).toHaveLength(5)
     expect(registryRequests).toHaveLength(requestsBeforeRemoval)
     expect(removalEffects).toEqual(['remove forward', 'host removal', 'remove forward', 'host removal'])
     expect(statusesBeforeForwardRemoval).toEqual(['removing', 'removing'])
