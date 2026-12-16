@@ -91,6 +91,12 @@ function GhcrDetails({ connectionId, canWrite }: { connectionId: string; canWrit
       ) : (
         <p className="text-muted">No squad is assigned. Attach this account to a squad before it can pull.</p>
       )}
+      {value.images.length === 0 && value.assignments.some((item) => item.isDefault) && (
+        <p className="text-muted">
+          With no approved images, this account takes precedence over the other accounts of the squads that use it as
+          their default, so their image lists are not used.
+        </p>
+      )}
       {value.isGlobalDefault && (
         <p className="text-muted">
           This is the global default; squads that inherit it, including future squads, can use these settings.

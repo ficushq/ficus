@@ -95,6 +95,7 @@ test('the reader login starts as the connected account and saves an allow-all, n
   expect(login.getAttribute('aria-describedby')).toBeTruthy()
   expect(container.textContent).toContain('The GitHub username that owns the PAT below')
   expect(container.textContent).toContain('Leave empty to allow every image the token can read')
+  expect(container.textContent).toContain('this account takes precedence over the other accounts')
   const requests: { method?: string; body: unknown }[] = []
   const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
   const saved: Settings = {
@@ -153,5 +154,18 @@ test('tag references are accepted, malformed ones are refused, and a past expiry
   })
   await save()
   expect(container.querySelector('[role="alert"]')?.textContent).toContain('a future expiry')
+  expect(container.textContent).toContain('takes precedence')
   expect(requests).toBe(0)
+})
+
+test('the precedence note is only shown for an allow-all default account', async () => {
+  const listed = await openPanel({ ...settings, images: ['ghcr.io/example-org/example-image:latest'] })
+  expect(listed.textContent).not.toContain('takes precedence')
+  await harness.cleanup()
+  harness = await acquireDomHarness({ url: 'http://localhost/settings' })
+  const additional = await openPanel({
+    ...settings,
+    assignments: [{ squadId: 'squad', name: 'Example squad', isDefault: false }],
+  })
+  expect(additional.textContent).not.toContain('takes precedence')
 })
