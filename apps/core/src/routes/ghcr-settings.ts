@@ -38,7 +38,7 @@ export function createGhcrSettingsRouter() {
         return c.json(
           {
             error:
-              'Invalid GHCR settings. Check the registry login, exact image digests, and classic PAT with ISO expiry.',
+              'Invalid GHCR settings. Check the registry login, GHCR tag or digest references, and the classic PAT and its optional ISO expiry.',
           },
           400
         )

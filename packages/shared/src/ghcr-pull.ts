@@ -19,17 +19,30 @@ export const GHCR_SERVER_TIMEOUT_S =
 export const GHCR_CLI_TIMEOUT_MS = (GHCR_SERVER_TIMEOUT_S + 30) * 1000
 export const GHCR_BASH_TIMEOUT_S = Math.ceil((GHCR_CLI_TIMEOUT_MS / 1000 + 30) / 60) * 60
 
-// Canonical lowercase paths, not Docker's more permissive URL/tag grammar.
-const ghcrReferencePattern =
-  /^ghcr\.io\/([a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:\/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+)@(sha256:[0-9a-f]{64})$/
+// Canonical lowercase paths, not Docker's more permissive URL/tag grammar. A reference
+// names either a tag (resolved to a manifest digest at pull time) or an exact digest.
+const pathComponent = '[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*'
+const ghcrReferencePattern = new RegExp(
+  `^ghcr\\.io/(${pathComponent}(?:/${pathComponent})+)(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(sha256:[0-9a-f]{64}))$`
+)
 
-export function parseGhcrReference(ref: string) {
+export type GhcrReference =
+  | { ref: string; repository: string; tag: string; digest: null }
+  | { ref: string; repository: string; tag: null; digest: string }
+
+export function parseGhcrReference(ref: string): GhcrReference | null {
   if (ref.length > 320) return null
   const match = ghcrReferencePattern.exec(ref)
   const repository = match?.[1]
-  const digest = match?.[2]
-  if (match?.[0] !== ref || !repository || !digest) return null
-  return { ref, repository, digest, localImage: `ghcr.io/${repository}:ficus-sha256-${digest.slice(7)}` }
+  if (match?.[0] !== ref || !repository) return null
+  const [, , tag, digest] = match
+  if (digest) return { ref, repository, tag: null, digest }
+  return tag ? { ref, repository, tag, digest: null } : null
+}
+
+/** The squad-local tag for a verified image manifest, whatever reference resolved to it. */
+export function ghcrLocalImage(repository: string, manifestDigest: string) {
+  return `ghcr.io/${repository}:ficus-sha256-${manifestDigest.slice(7)}`
 }
 
 export const GHCR_MAX_APPROVED_IMAGES = 64
@@ -41,8 +54,12 @@ export interface GitHubGhcrSettings {
   assignments: { squadId: string; name: string; isDefault: boolean }[]
   revision: string | null
   enabled: boolean
+  /** The connected GitHub account's login, the default registry reader login. */
+  accountLogin: string | null
   username: string | null
+  /** Approved references (tags or digests). Empty allows every image the token can read. */
   images: string[]
+  /** `expiresAt` is null for a token that does not expire. */
   credential: { present: boolean; expiresAt: string | null; expired: boolean }
 }
 
@@ -51,6 +68,6 @@ export interface GitHubGhcrUpdate {
   enabled?: boolean
   username?: string | null
   images?: string[]
-  /** Write-only. Null removes the PAT and turns the capability off. */
-  credential?: { pat: string; expiresAt: string } | null
+  /** Write-only. Null removes the PAT and turns the capability off. Omit expiresAt for a token without expiry. */
+  credential?: { pat: string; expiresAt?: string | null } | null
 }

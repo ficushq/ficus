@@ -5,7 +5,13 @@ import type { MachineBox } from '../../machines/queries'
 import type { SshResult } from '../../machines/ssh'
 import type { VerifiedImage } from './registry'
 
-export type VmSquadTarget = { sandboxId: string; machineId: string; unixUser: string }
+export type VmSquadTarget = {
+  sandboxId: string
+  machineId: string
+  unixUser: string
+  /** The machine's recorded architecture, when known; selects the platform from a multi-platform index. */
+  architecture?: VerifiedImage['architecture']
+}
 type BoxRecord = Pick<MachineBox, 'sandboxId' | 'machineId' | 'unixUser' | 'status' | 'migrating'>
 
 export function vmTargetForBox(sandboxId: string, box: BoxRecord | null): VmSquadTarget | null {
@@ -33,6 +39,13 @@ export async function resolveVmSquad(
 
 function quote(arg: string): string {
   return `'${arg.replace(/'/g, `'"'"'`)}'`
+}
+
+/** Map the machine's recorded `uname -m` (or OCI name) to an image architecture. */
+export function ghcrArchitectureForMachine(machineArch: string | undefined): VerifiedImage['architecture'] | undefined {
+  if (machineArch === 'x86_64' || machineArch === 'amd64') return 'amd64'
+  if (machineArch === 'aarch64' || machineArch === 'arm64') return 'arm64'
+  return undefined
 }
 
 /** Machine bootstrap records uname -m, while image configs use OCI architecture names. */

@@ -4694,14 +4694,15 @@ export const githubGhcrCapabilities = pgTable(
     patExpiresAt: timestamp('pat_expires_at', { withTimezone: true }),
   },
   (table) => [
+    // A stored token may have no expiry. An empty image list allows every image the token can read.
     check(
       'github_ghcr_credential_complete',
       sql`(${table.patCiphertext} is null) = (${table.patIv} is null) AND
-          (${table.patCiphertext} is null) = (${table.patExpiresAt} is null)`
+          (${table.patExpiresAt} is null or ${table.patCiphertext} is not null)`
     ),
     check(
       'github_ghcr_enabled_configured',
-      sql`not ${table.enabled} or (${table.username} is not null and cardinality(${table.images}) > 0 and ${table.patExpiresAt} is not null)`
+      sql`not ${table.enabled} or (${table.username} is not null and ${table.patCiphertext} is not null)`
     ),
   ]
 )

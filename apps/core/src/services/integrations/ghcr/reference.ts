@@ -1,4 +1,3 @@
-import type { parseGhcrReference } from '@ficus/shared'
 import { z } from 'zod'
 
 export const GHCR_ORIGIN = 'https://ghcr.io'
@@ -10,5 +9,4 @@ export const classicPatSchema = z
   .string()
   .regex(/^ghp_[A-Za-z0-9]{20,128}$/)
   .refine((value) => value === value.trim())
-export { parseGhcrReference } from '@ficus/shared'
-export type GhcrReference = NonNullable<ReturnType<typeof parseGhcrReference>>
+export { ghcrLocalImage, parseGhcrReference, type GhcrReference } from '@ficus/shared'

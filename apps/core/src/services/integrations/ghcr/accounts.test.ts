@@ -13,12 +13,20 @@ import { DbIntegrationConnectionRepository } from '../db-connection-repository'
 import { resolveGitHubConnection } from '../github/resolve-connection'
 import { INTEGRATION_ENABLED_PREFIX, setIntegrationEnabled } from '../provider-state'
 import { INTEGRATION_DEFAULT_PREFIX, INTEGRATION_SQUAD_PREFIX, reconcileSquadIntegration } from '../scope-settings'
-import { readGhcrPat, readGitHubGhcrSettings, resolveGhcrGrant, updateGitHubGhcrSettings } from './accounts'
+import {
+  readGhcrPat,
+  readGitHubGhcrSettings,
+  resolveGhcrGrant,
+  squadHasManagedGhcrPulls,
+  updateGitHubGhcrSettings,
+} from './accounts'
 
 const providerKey = INTEGRATION_ENABLED_PREFIX + 'github'
 const defaultKey = INTEGRATION_DEFAULT_PREFIX + 'github'
 const ref = `ghcr.io/example-org/example-image@sha256:${'a'.repeat(64)}`
 const otherRef = `ghcr.io/example-org/example-image@sha256:${'b'.repeat(64)}`
+const tagRef = 'ghcr.io/example-org/example-image:latest'
+const otherTagRef = 'ghcr.io/example-org/other-image:v1'
 const pat = `ghp_${'SYNTHETIC'.repeat(4)}`
 const replacement = `ghp_${'FIXTURE'.repeat(5)}`
 const credential = { pat, expiresAt: '2099-01-01T00:00:00Z' }
@@ -30,6 +38,7 @@ async function withAccounts(
     primary: string
     additional: string
     third: string
+    login: string
   }) => Promise<void>
 ) {
   const before = await db
@@ -44,7 +53,8 @@ async function withAccounts(
     .returning()
   const squadId = created[0]!.id
   const otherId = created[1]!.id
-  const a = await createTestGitHubConnection({ squadId, login: `fixture-${crypto.randomUUID().slice(0, 8)}` })
+  const login = `fixture-${crypto.randomUUID().slice(0, 8)}`
+  const a = await createTestGitHubConnection({ squadId, login })
   const b = await createTestGitHubConnection({
     squadId,
     isDefault: false,
@@ -56,7 +66,7 @@ async function withAccounts(
     login: `fixture-${crypto.randomUUID().slice(0, 8)}`,
   })
   try {
-    await run({ squadId, otherId, primary: a.id, additional: b.id, third: c.id })
+    await run({ squadId, otherId, primary: a.id, additional: b.id, third: c.id, login })
   } finally {
     await db.delete(integrationAuditEvents).where(inArray(integrationAuditEvents.connectionId, [a.id, b.id, c.id]))
     for (const account of [c, b, a]) await account.dispose()
@@ -171,5 +181,112 @@ test('an inherited assignment cannot authorize in the gap before a global defaul
     expect(await readGhcrPat(squadId, ref, original.revision)).toBeUndefined()
     expect(await resolveGhcrGrant(squadId, ref)).toBeNull()
     expect((await readGitHubGhcrSettings(primary))?.assignments).toEqual([])
+  })
+})
+
+async function withRuntime(runtime: string, run: () => Promise<void>) {
+  const previous = process.env.FICUS_SANDBOX_RUNTIME
+  process.env.FICUS_SANDBOX_RUNTIME = runtime
+  try {
+    await run()
+  } finally {
+    if (previous === undefined) delete process.env.FICUS_SANDBOX_RUNTIME
+    else process.env.FICUS_SANDBOX_RUNTIME = previous
+  }
+}
+
+test('an empty approved list allows every tag and digest; a non-empty list allows only its exact references', async () => {
+  await withAccounts(async ({ squadId, otherId, primary, additional, third }) => {
+    // Enabling needs no approved images.
+    await configure(additional, 'additional-reader', [])
+    expect(await readGitHubGhcrSettings(additional)).toMatchObject({ enabled: true, images: [] })
+    for (const reference of [ref, otherRef, tagRef, otherTagRef])
+      expect(await resolveGhcrGrant(squadId, reference)).toMatchObject({ username: 'additional-reader' })
+    expect(await resolveGhcrGrant(otherId, tagRef)).toBeNull()
+    // Two allow-all additional accounts are ambiguous for every reference.
+    await configure(third, 'third-reader', [])
+    for (const reference of [ref, tagRef]) expect(await resolveGhcrGrant(squadId, reference)).toBeNull()
+    await updateGitHubGhcrSettings(third, { enabled: false }, 'fixture')
+    // An explicit list is a real restriction: tags and digests match only themselves.
+    await updateGitHubGhcrSettings(additional, { images: [ref, tagRef] }, 'fixture')
+    expect(await resolveGhcrGrant(squadId, ref)).toMatchObject({ username: 'additional-reader' })
+    expect(await resolveGhcrGrant(squadId, tagRef)).toMatchObject({ username: 'additional-reader' })
+    for (const reference of [otherRef, otherTagRef, 'ghcr.io/example-org/example-image:v2'])
+      expect(await resolveGhcrGrant(squadId, reference)).toBeNull()
+    // The default account wins, also when it allows everything.
+    await configure(primary, 'default-reader', [])
+    for (const reference of [ref, tagRef, otherTagRef])
+      expect(await resolveGhcrGrant(squadId, reference)).toMatchObject({ username: 'default-reader' })
+    const grant = (await resolveGhcrGrant(squadId, otherTagRef))!
+    expect(await readGhcrPat(squadId, otherTagRef, grant.revision)).toBe(pat)
+  })
+})
+
+test('a token without expiry is present, unexpired and can enable pulls; an expiring token still expires', async () => {
+  await withAccounts(async ({ squadId, primary }) => {
+    await expect(
+      updateGitHubGhcrSettings(primary, { username: 'example-reader', enabled: true }, 'fixture')
+    ).rejects.toThrow('Enabling pulls requires a registry login and an unexpired token.')
+    const saved = await updateGitHubGhcrSettings(
+      primary,
+      { username: 'example-reader', enabled: true, credential: { pat } },
+      'fixture'
+    )
+    expect(saved).toMatchObject({
+      enabled: true,
+      images: [],
+      credential: { present: true, expiresAt: null, expired: false },
+    })
+    const grant = (await resolveGhcrGrant(squadId, tagRef))!
+    expect(await readGhcrPat(squadId, tagRef, grant.revision)).toBe(pat)
+    // Settings-only edits keep a non-expiring token usable.
+    expect(await updateGitHubGhcrSettings(primary, { images: [tagRef] }, 'fixture')).toMatchObject({
+      enabled: true,
+      credential: { present: true, expiresAt: null },
+    })
+    await updateGitHubGhcrSettings(primary, { credential: { pat, expiresAt: null } }, 'fixture')
+    expect(await readGitHubGhcrSettings(primary)).toMatchObject({ credential: { present: true, expiresAt: null } })
+    await expect(
+      updateGitHubGhcrSettings(primary, { credential: { pat, expiresAt: '2001-01-01T00:00:00Z' } }, 'fixture')
+    ).rejects.toThrow('Enter a future token expiry')
+    const expiring = await updateGitHubGhcrSettings(primary, { credential }, 'fixture')
+    expect(expiring?.credential).toEqual({ present: true, expiresAt: '2099-01-01T00:00:00.000Z', expired: false })
+    await db
+      .update(githubGhcrCapabilities)
+      .set({ patExpiresAt: new Date(0) })
+      .where(eq(githubGhcrCapabilities.connectionId, primary))
+    expect(await resolveGhcrGrant(squadId, tagRef)).toBeNull()
+    expect(await readGitHubGhcrSettings(primary)).toMatchObject({ credential: { present: true, expired: true } })
+  })
+})
+
+test('the registry login defaults to the connected account for a new token and stays editable', async () => {
+  await withAccounts(async ({ primary, additional, login }) => {
+    expect(await readGitHubGhcrSettings(primary)).toMatchObject({ accountLogin: login, username: null })
+    const defaulted = await updateGitHubGhcrSettings(primary, { enabled: true, credential: { pat } }, 'fixture')
+    expect(defaulted).toMatchObject({ enabled: true, username: login, accountLogin: login })
+    // An explicit, different reader is kept, also for a later token rotation.
+    await updateGitHubGhcrSettings(additional, { username: 'package-reader', credential }, 'fixture')
+    await updateGitHubGhcrSettings(additional, { credential: { pat: replacement } }, 'fixture')
+    expect(await readGitHubGhcrSettings(additional)).toMatchObject({ username: 'package-reader' })
+    await expect(
+      updateGitHubGhcrSettings(additional, { username: null, credential: { pat } }, 'fixture')
+    ).rejects.toThrow('Enter a registry login')
+  })
+})
+
+test('the agent hint and skill follow whether any enabled, assigned account offers pulls on the VM runtime', async () => {
+  await withAccounts(async ({ squadId, otherId, additional }) => {
+    await withRuntime('vm', async () => {
+      expect(await squadHasManagedGhcrPulls(squadId)).toBe(false)
+      await updateGitHubGhcrSettings(additional, { username: 'reader', credential: { pat } }, 'fixture')
+      expect(await squadHasManagedGhcrPulls(squadId)).toBe(false)
+      await updateGitHubGhcrSettings(additional, { enabled: true, images: [tagRef] }, 'fixture')
+      expect(await squadHasManagedGhcrPulls(squadId)).toBe(true)
+      expect(await squadHasManagedGhcrPulls(otherId)).toBe(false)
+    })
+    await withRuntime('docker-sysbox', async () => {
+      expect(await squadHasManagedGhcrPulls(squadId)).toBe(false)
+    })
   })
 })

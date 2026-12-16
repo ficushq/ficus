@@ -6,10 +6,13 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { pack } from 'tar-stream'
 import { z } from 'zod'
-import { digestSchema, GHCR_ORIGIN, type GhcrReference } from './reference'
+import { digestSchema, ghcrLocalImage, GHCR_ORIGIN, type GhcrReference } from './reference'
 
 const OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
 const DOCKER_MANIFEST = 'application/vnd.docker.distribution.manifest.v2+json'
+const OCI_INDEX = 'application/vnd.oci.image.index.v1+json'
+const DOCKER_MANIFEST_LIST = 'application/vnd.docker.distribution.manifest.list.v2+json'
+const INDEX_TYPES: readonly string[] = [OCI_INDEX, DOCKER_MANIFEST_LIST]
 const OCI_CONFIG = 'application/vnd.oci.image.config.v1+json'
 const DOCKER_CONFIG = 'application/vnd.docker.container.image.v1+json'
 const LAYER_MEDIA = [
@@ -24,6 +27,8 @@ const MAX_MANIFEST_BYTES = MiB
 
 const descriptor = z.object({ digest: digestSchema, size: z.int().nonnegative(), urls: z.never().optional() })
 const manifestType = z.enum([OCI_MANIFEST, DOCKER_MANIFEST])
+const documentType = z.enum([OCI_MANIFEST, DOCKER_MANIFEST, OCI_INDEX, DOCKER_MANIFEST_LIST])
+const declaredType = z.object({ schemaVersion: z.literal(2), mediaType: documentType.optional() })
 const imageManifest = z.object({
   schemaVersion: z.literal(2),
   mediaType: manifestType.optional(),
@@ -32,6 +37,21 @@ const imageManifest = z.object({
     size: z.int().positive().max(MAX_CONFIG_BYTES),
   }),
   layers: z.array(descriptor.extend({ mediaType: z.enum(LAYER_MEDIA) })).max(128),
+})
+const imageIndex = z.object({
+  schemaVersion: z.literal(2),
+  mediaType: z.enum([OCI_INDEX, DOCKER_MANIFEST_LIST]).optional(),
+  manifests: z
+    .array(
+      descriptor.extend({
+        mediaType: z.string().max(255),
+        size: z.int().positive().max(MAX_MANIFEST_BYTES),
+        platform: z
+          .object({ os: z.string().max(64), architecture: z.string().max(64), variant: z.string().max(64).optional() })
+          .optional(),
+      })
+    )
+    .max(256),
 })
 const imageConfig = z.object({
   os: z.literal('linux'),
@@ -49,11 +69,16 @@ const tokenResponse = z.object({
 export type RegistryFetch = (url: string, init: RequestInit) => Promise<Response>
 export const fetchGhcr: RegistryFetch = (url, init) => fetch(url, { ...init, decompress: false, verbose: false })
 
+export type GhcrArchitecture = 'amd64' | 'arm64'
+
 export type VerifiedImage = {
   archivePath: string
   archiveBytes: number
-  architecture: 'amd64' | 'arm64'
+  architecture: GhcrArchitecture
   localImage: string
+  /** What the requested tag or digest resolved to: the image manifest, or a multi-platform index. */
+  resolvedDigest: string
+  /** The single-platform image manifest that was verified and loaded. */
   manifestDigest: string
   configDigest: string
 }
@@ -89,6 +114,25 @@ async function bufferBody(response: Response, maxBytes: number, digest?: string,
   return Buffer.concat(chunks)
 }
 
+type IndexEntry = z.infer<typeof imageIndex>['manifests'][number]
+
+/**
+ * Pick the one Linux image manifest for the squad machine's architecture. Attestation
+ * manifests (platform unknown/unknown) and other platforms are ignored. Without a known
+ * machine architecture, the index must contain exactly one supported Linux image.
+ */
+function selectPlatform(entries: IndexEntry[], architecture: GhcrArchitecture | undefined) {
+  const candidates = entries.filter(
+    ({ mediaType, platform }) =>
+      (mediaType === OCI_MANIFEST || mediaType === DOCKER_MANIFEST) &&
+      platform?.os === 'linux' &&
+      (architecture ? platform.architecture === architecture : ['amd64', 'arm64'].includes(platform.architecture)) &&
+      (platform.variant === undefined || (platform.architecture === 'arm64' && platform.variant === 'v8'))
+  )
+  if (candidates.length !== 1) rejectRegistry()
+  return candidates[0]!
+}
+
 function appendBytes(tar: ReturnType<typeof pack>, name: string, bytes: Buffer): Promise<void> {
   return new Promise((resolve, reject) => {
     tar.entry({ name }, bytes, (error) => (error ? reject(error) : resolve()))
@@ -98,6 +142,8 @@ function appendBytes(tar: ReturnType<typeof pack>, name: string, bytes: Buffer):
 /** All provider credentials and signed redirect URLs remain in this Core process. */
 export async function stageGhcrArchive(input: {
   image: GhcrReference
+  /** The squad machine's architecture, used to choose from a multi-platform index. */
+  architecture?: GhcrArchitecture
   username: string
   pat: string
   archivePath: string
@@ -118,22 +164,44 @@ export async function stageGhcrArchive(input: {
   const { token } = tokenResponse.parse(JSON.parse(tokenBytes.toString('utf8')))
   const auth = { Authorization: `Bearer ${token}` }
   const packageUrl = `${GHCR_ORIGIN}/v2/${image.repository}`
-  const manifestResponse = await get(`${packageUrl}/manifests/${image.digest}`, {
-    ...auth,
-    Accept: `${OCI_MANIFEST}, ${DOCKER_MANIFEST}`,
-  })
-  const manifestBytes = await bufferBody(manifestResponse, MAX_MANIFEST_BYTES, image.digest)
-  const manifest = imageManifest.parse(JSON.parse(manifestBytes.toString('utf8')))
-  // OCI makes the in-document mediaType optional. Only use Content-Type to
-  // identify those already-verified bytes; do not rewrite the manifest blob.
-  const contentType = manifestResponse.headers.get('content-type')
-  if (contentType?.includes(',')) rejectRegistry()
-  const headerType =
-    contentType === null ? undefined : manifestType.parse(contentType.split(';', 1)[0]?.trim().toLowerCase())
-  const mediaType = manifest.mediaType ?? headerType
-  if (!mediaType || (headerType !== undefined && headerType !== mediaType)) rejectRegistry()
+
+  /** Fetch a manifest or index by tag or digest; only a digest request is verified against the request. */
+  async function getManifest(reference: string, digest?: string, size?: number) {
+    const response = await get(`${packageUrl}/manifests/${reference}`, {
+      ...auth,
+      Accept: [OCI_MANIFEST, DOCKER_MANIFEST, OCI_INDEX, DOCKER_MANIFEST_LIST].join(', '),
+    })
+    const bytes = await bufferBody(response, MAX_MANIFEST_BYTES, digest, size)
+    const document: unknown = JSON.parse(bytes.toString('utf8'))
+    // OCI makes the in-document mediaType optional. Only use Content-Type to
+    // identify those already-received bytes; do not rewrite the manifest blob.
+    const contentType = response.headers.get('content-type')
+    if (contentType?.includes(',')) rejectRegistry()
+    const headerType =
+      contentType === null ? undefined : documentType.parse(contentType.split(';', 1)[0]?.trim().toLowerCase())
+    const mediaType = declaredType.parse(document).mediaType ?? headerType
+    if (!mediaType || (headerType !== undefined && headerType !== mediaType)) rejectRegistry()
+    // A tag is mutable: name the bytes actually received by their own digest.
+    return { bytes, document, mediaType, digest: digest ?? `sha256:${createHash('sha256').update(bytes).digest('hex')}` }
+  }
+
+  const requested =
+    image.digest === null ? await getManifest(image.tag) : await getManifest(image.digest, image.digest)
+  let selected = requested
+  let platform: GhcrArchitecture | undefined
+  if (INDEX_TYPES.includes(requested.mediaType)) {
+    const entry = selectPlatform(imageIndex.parse(requested.document).manifests, input.architecture)
+    platform = entry.platform!.architecture as GhcrArchitecture
+    selected = await getManifest(entry.digest, entry.digest, entry.size)
+    if (selected.mediaType !== entry.mediaType) rejectRegistry()
+  }
+  const manifestDigest = selected.digest
+  const manifestBytes = selected.bytes
+  const mediaType = manifestType.parse(selected.mediaType)
+  const manifest = imageManifest.parse(selected.document)
   if (manifest.layers.reduce((bytes, layer) => bytes + layer.size, manifest.config.size) > GHCR_MAX_IMAGE_BYTES)
     rejectRegistry()
+  const localImage = ghcrLocalImage(image.repository, manifestDigest)
 
   async function getBlob(digest: string) {
     const response = await get(`${packageUrl}/blobs/${digest}`, auth)
@@ -154,6 +222,7 @@ export async function stageGhcrArchive(input: {
   )
   const { architecture, rootfs } = imageConfig.parse(JSON.parse(config.toString('utf8')))
   if (rootfs.diff_ids.length !== manifest.layers.length) rejectRegistry()
+  if (platform && architecture !== platform) rejectRegistry()
 
   const tar = pack()
   const written = pipeline(tar, createWriteStream(archivePath, { flags: 'wx', mode: 0o600 }), { signal })
@@ -161,7 +230,7 @@ export async function stageGhcrArchive(input: {
   void written.catch(() => tar.destroy())
   try {
     const configName = blobName(manifest.config.digest)
-    const manifestName = blobName(image.digest)
+    const manifestName = blobName(manifestDigest)
     await appendBytes(tar, configName, config)
     await appendBytes(tar, manifestName, manifestBytes)
     const stagedSizes = new Map([
@@ -194,11 +263,11 @@ export async function stageGhcrArchive(input: {
           manifests: [
             {
               mediaType,
-              digest: image.digest,
+              digest: manifestDigest,
               size: manifestBytes.length,
               annotations: {
-                'io.containerd.image.name': image.localImage,
-                'org.opencontainers.image.ref.name': image.localImage.split(':').at(-1),
+                'io.containerd.image.name': localImage,
+                'org.opencontainers.image.ref.name': localImage.split(':').at(-1),
               },
             },
           ],
@@ -208,7 +277,7 @@ export async function stageGhcrArchive(input: {
     await appendBytes(
       tar,
       'manifest.json',
-      Buffer.from(JSON.stringify([{ Config: configName, RepoTags: [image.localImage], Layers: layers }]))
+      Buffer.from(JSON.stringify([{ Config: configName, RepoTags: [localImage], Layers: layers }]))
     )
     tar.finalize()
     await written
@@ -216,8 +285,9 @@ export async function stageGhcrArchive(input: {
       archivePath,
       archiveBytes: (await stat(archivePath)).size,
       architecture,
-      localImage: image.localImage,
-      manifestDigest: image.digest,
+      localImage,
+      resolvedDigest: requested.digest,
+      manifestDigest,
       configDigest: manifest.config.digest,
     }
   } catch (error) {
