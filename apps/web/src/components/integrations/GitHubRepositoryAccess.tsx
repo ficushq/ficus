@@ -71,12 +71,11 @@ export function GitHubRepositoryAccess({
           aria-busy={access.isFetching}
           onClick={() => void access.refetch()}
         >
-          {/* Both labels share one cell, so the button keeps its width while it checks. */}
+          {/* Both labels share one cell, so the button keeps its width while it checks. The hidden
+              one is invisible, which also leaves it out of the button's accessible name. */}
           <span className="grid">
             <span className={clsx('col-start-1 row-start-1', refreshing && 'invisible')}>Check again</span>
-            <span aria-hidden="true" className={clsx('col-start-1 row-start-1', !refreshing && 'invisible')}>
-              Checking…
-            </span>
+            <span className={clsx('col-start-1 row-start-1', !refreshing && 'invisible')}>Checking…</span>
           </span>
         </button>
       }

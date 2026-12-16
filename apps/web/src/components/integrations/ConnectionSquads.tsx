@@ -180,7 +180,9 @@ export function ConnectionSquads({
                       ariaLabel={`Remove ${label} from ${squad.name}`}
                       title={`Remove from ${squad.name}`}
                       disabled={busy}
-                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full p-0 text-muted hover:text-primary"
+                      // A 20px control with a hit area that reaches above, below and past the chip's end
+                      // (never over the squad name), so it is easier to tap on a phone.
+                      className="relative mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full p-0 text-muted after:absolute after:-inset-y-2 after:-right-1.5 after:left-0 after:content-[''] hover:text-primary"
                       confirmClassName="mr-0.5 inline-flex h-5 shrink-0 items-center rounded-full px-1.5 py-0 text-xs text-status-danger-600 dark:text-status-danger-400"
                       onConfirm={() => detach.mutate(squad)}
                     />
