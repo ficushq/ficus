@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, type ReactNode } from 'react'
 
 /** Each variant with the `ficus-button` base it must ship with (see buttonVariants.guard.test.ts). */
 const VARIANT_CLASS = {
@@ -10,8 +10,9 @@ const VARIANT_CLASS = {
 
 interface ConfirmButtonProps {
   onConfirm: () => void
-  label?: string
-  confirmLabel?: string
+  /** Usually text; an icon needs `ariaLabel`. */
+  label?: ReactNode
+  confirmLabel?: ReactNode
   /** The button's look; destructive by default. Menu rows and header clusters pass `ghost`. */
   variant?: keyof typeof VARIANT_CLASS
   /** Sizing, layout and any tint; the variant supplies the look. */

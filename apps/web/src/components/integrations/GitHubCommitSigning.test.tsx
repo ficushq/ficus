@@ -114,3 +114,16 @@ test('a missing App permission explains the fix and offers Reconnect', async () 
   })
   expect(reconnected).toBe(1)
 })
+
+test('a failed background refresh keeps the key and Turn off on screen', async () => {
+  const container = await render({ state: 'on', fingerprint: 'SHA256:abc', registeredOnGitHub: true })
+  globalThis.fetch = (async () => Response.json({ error: 'Unavailable' }, { status: 503 })) as typeof fetch
+  await harness.act(async () => {
+    await client.invalidateQueries({ queryKey: integrationQueryKeys.githubCommitSigning('account') })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  })
+  expect(client.getQueryState(integrationQueryKeys.githubCommitSigning('account'))?.status).toBe('error')
+  expect(container.textContent).toContain('SHA256:abc')
+  expect(button(container, 'Turn off')).toBeTruthy()
+  expect(container.textContent).not.toContain('Could not check commit signing')
+})

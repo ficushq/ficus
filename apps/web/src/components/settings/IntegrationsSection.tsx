@@ -127,7 +127,11 @@ export function IntegrationDirectoryCard({
             />
           </button>
         </div>
-        <p className="mt-3 min-h-18 text-sm leading-relaxed text-muted">{describe(entry)}</p>
+        {/* Collapsed cards reserve three lines so their Settings toggles line up across the grid. An open
+            card spans the row on its own, so the reserve would only leave a gap above Settings. */}
+        <p className={clsx('mt-3 text-sm leading-relaxed text-muted', !showSettings && 'min-h-18')}>
+          {describe(entry)}
+        </p>
         <div className="mt-auto">
           {entry.key === 'bigbrain' && (
             <ExternalLink href="https://bigbrain.cool" className="mt-2 inline-flex text-sm">

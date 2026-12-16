@@ -134,6 +134,10 @@ test('global enable saves on the server and reveals settings; disable hides them
     expect(container.querySelector('[aria-label="Enabled integrations"] #integration-card-github')).not.toBeNull()
   })
   expect(container.querySelector('#integration-settings-github')).not.toBeNull()
+  // The open card spans the row, so its description keeps no three-line reserve above Settings.
+  const description = () => container.querySelector('#integration-card-github > div > p')!
+  expect(description().textContent).toContain('Connect repositories')
+  expect(description().classList.contains('min-h-18')).toBe(false)
   await harness.act(async () => {
     await waitFor(() => expect((toggle() as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(toggle())
@@ -143,6 +147,7 @@ test('global enable saves on the server and reveals settings; disable hides them
   })
   expect(writes).toEqual([true, false])
   expect(container.querySelector('#integration-settings-github')).toBeNull()
+  expect(description().classList.contains('min-h-18')).toBe(true)
 })
 test('read-only users see states but cannot switch integrations', async () => {
   const container = await render(false)

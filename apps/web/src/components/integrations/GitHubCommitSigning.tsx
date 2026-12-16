@@ -4,6 +4,7 @@ import { setGitHubCommitSigning } from '../../api/integrations'
 import { ApiError } from '../../api/client'
 import { integrationQueries } from '../../queryOptions'
 import { integrationQueryKeys } from '../../queryKeys'
+import { ConnectionSection } from './ConnectionRow'
 
 function failureCode(error: unknown): GitHubCommitSigningErrorCode | undefined {
   if (!(error instanceof ApiError) || !error.payload || typeof error.payload !== 'object') return undefined
@@ -36,18 +37,20 @@ export function GitHubCommitSigning({
     onSuccess: (status) => queryClient.setQueryData(integrationQueryKeys.githubCommitSigning(connectionId), status),
   })
   const status = signing.data
+  // A failed background refresh keeps the last state and controls instead of collapsing the section.
+  const unavailable = signing.isError && !status
   const on = status?.state === 'on'
   const keyMissing = on && status.registeredOnGitHub === false
   const code = change.isError ? failureCode(change.error) : undefined
+  const controls = canWrite && !signing.isPending && !unavailable
 
   return (
-    <div className="mt-3 space-y-2 text-xs" aria-label={`Commit signing for ${login}`}>
-      <h4 className="font-medium text-primary">Commit signing</h4>
+    <ConnectionSection title="Commit signing" label={`Commit signing for ${login}`}>
       {signing.isPending ? (
         <p role="status" className="text-muted">
           Checking commit signing…
         </p>
-      ) : signing.isError ? (
+      ) : unavailable ? (
         <p role="status" className="text-muted">
           Could not check commit signing.
         </p>
@@ -65,7 +68,6 @@ export function GitHubCommitSigning({
           stays on this Ficus server and agents never see it.
         </p>
       )}
-      {on && status.fingerprint && <p className="font-mono text-muted">{status.fingerprint}</p>}
       {on && status.registeredOnGitHub === null && (
         <p className="text-muted">Could not confirm the key on GitHub right now.</p>
       )}
@@ -82,44 +84,54 @@ export function GitHubCommitSigning({
           </p>
         ))}
 
-      {canWrite && !signing.isPending && !signing.isError && (
-        <div className="flex flex-wrap items-center gap-2">
-          {code === 'permission_missing' && (
-            <button
-              type="button"
-              className="ficus-button ficus-button-primary px-3 py-1.5"
-              disabled={reconnectPending}
-              onClick={onReconnect}
-            >
-              Reconnect
-            </button>
-          )}
-          {(!on || keyMissing) && (
-            <button
-              type="button"
-              className={
-                code === 'permission_missing'
-                  ? 'ficus-button ficus-button-secondary px-2.5 py-1 text-xs disabled:opacity-50'
-                  : 'ficus-button ficus-button-primary px-3 py-1.5'
-              }
-              disabled={change.isPending}
-              onClick={() => change.mutate(true)}
-            >
-              {change.isPending && change.variables ? 'Setting up…' : keyMissing ? 'Set up again' : 'Turn on signing'}
-            </button>
-          )}
-          {on && (
-            <button
-              type="button"
-              className="ficus-button ficus-button-secondary px-2.5 py-1 disabled:opacity-50 text-xs"
-              disabled={change.isPending}
-              onClick={() => change.mutate(false)}
-            >
-              {change.isPending && !change.variables ? 'Turning off…' : 'Turn off'}
-            </button>
+      {((on && status.fingerprint) || controls) && (
+        // The fingerprint and its controls share one line where there is room.
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          {on && status.fingerprint && <p className="min-w-0 break-all font-mono text-muted">{status.fingerprint}</p>}
+          {controls && (
+            <div className="flex flex-wrap items-center gap-2">
+              {code === 'permission_missing' && (
+                <button
+                  type="button"
+                  className="ficus-button ficus-button-primary px-3 py-1.5 text-xs"
+                  disabled={reconnectPending}
+                  onClick={onReconnect}
+                >
+                  Reconnect
+                </button>
+              )}
+              {(!on || keyMissing) && (
+                <button
+                  type="button"
+                  className={
+                    code === 'permission_missing'
+                      ? 'ficus-button ficus-button-secondary px-2.5 py-1 text-xs disabled:opacity-50'
+                      : 'ficus-button ficus-button-primary px-3 py-1.5 text-xs'
+                  }
+                  disabled={change.isPending}
+                  onClick={() => change.mutate(true)}
+                >
+                  {change.isPending && change.variables
+                    ? 'Setting up…'
+                    : keyMissing
+                      ? 'Set up again'
+                      : 'Turn on signing'}
+                </button>
+              )}
+              {on && (
+                <button
+                  type="button"
+                  className="ficus-button ficus-button-secondary px-2.5 py-1 text-xs disabled:opacity-50"
+                  disabled={change.isPending}
+                  onClick={() => change.mutate(false)}
+                >
+                  {change.isPending && !change.variables ? 'Turning off…' : 'Turn off'}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
-    </div>
+    </ConnectionSection>
   )
 }

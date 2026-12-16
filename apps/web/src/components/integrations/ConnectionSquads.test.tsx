@@ -117,3 +117,36 @@ test('a long list of squads stays one line with a count of the rest', async () =
   expect(container.textContent).toContain('and 3 more')
   expect(queryByRole(container, 'combobox')).toBeNull()
 })
+
+test('each squad is a chip whose remove control is an icon that asks once before removing', async () => {
+  const used = account('used', [{ id: 'squad-1', name: 'Web' }])
+  await render('vercel', used, [used])
+  const remove = getByRole(container, 'button', { name: 'Remove used from Web' })
+  // The squad name and its remove control are one chip, with no visible Remove text beside the name.
+  expect(remove.parentElement!.querySelector('a')!.textContent).toBe('Web')
+  expect(remove.textContent).toBe('')
+  expect(remove.querySelector('svg')).not.toBeNull()
+  await harness.act(async () => {
+    fireEvent.click(remove)
+  })
+  expect(remove.textContent).toBe('Remove?')
+  expect(requests.filter((request) => request.method === 'DELETE')).toHaveLength(0)
+  await harness.act(async () => {
+    fireEvent.click(remove)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  })
+  expect(requests.filter((request) => request.method === 'DELETE').map((request) => request.url)).toEqual([
+    'http://localhost/api/squads/squad-1/integrations/vercel/assignment?connectionId=used',
+  ])
+})
+
+test('the squad picker and Add to squad share one height', async () => {
+  const unused = account('unused', [])
+  await render('vercel', unused, [unused])
+  const select = getByRole(container, 'combobox')
+  const add = getByRole(container, 'button', { name: 'Add to squad' })
+  for (const control of [select, add]) {
+    expect(control.classList.contains('h-8')).toBe(true)
+    expect(control.classList.contains('py-0')).toBe(true)
+  }
+})

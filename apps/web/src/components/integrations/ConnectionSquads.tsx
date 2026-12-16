@@ -6,6 +6,8 @@ import { attachIntegration, detachIntegration, type IntegrationConnection } from
 import { queries } from '../../queryOptions'
 import { integrationQueryKeys } from '../../queryKeys'
 import { ConfirmButton } from '../ConfirmButton'
+import { CloseIcon } from '../icons'
+import clsx from 'clsx'
 
 /** A squad's Integrations tab, where its own integration settings (Linear team routing, for example) live. */
 const squadIntegrationsPath = (squadId: string) =>
@@ -69,6 +71,7 @@ export function ConnectionSquads({
   noun = 'account',
   nextStep,
   inherited = false,
+  className = 'mt-3',
 }: {
   provider: string
   /** Shown in prose, for example "Linear". */
@@ -82,6 +85,8 @@ export function ConnectionSquads({
   nextStep?: ReactNode
   /** The global default that squads, new ones included, inherit unless they choose their own accounts. */
   inherited?: boolean
+  /** Spacing from what comes before; a card that spaces its row parts itself passes none. */
+  className?: string
 }) {
   const client = useQueryClient()
   const access = useSquadsWithIntegrationWrite()
@@ -130,7 +135,7 @@ export function ConnectionSquads({
   const canAdd = usable && offered.length > 0
   const nobodyCanAdd = !access.pending && access.writable.size === 0
   return (
-    <div className="mt-3 space-y-2 text-sm">
+    <div className={clsx('min-w-0 space-y-2 text-sm', className)}>
       {usedBy.length === 0 && inherited ? (
         <p className="text-xs text-muted">
           Squads use this {noun} as the global default, new squads included, unless they choose their own.
@@ -148,30 +153,41 @@ export function ConnectionSquads({
         </div>
       ) : (
         <div>
-          <p className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="text-muted">Used by</span>
-            {usedBy.slice(0, SHOWN_SQUADS).map((squad) => (
-              <span key={squad.id} className="inline-flex items-center gap-1">
-                <Link
-                  to={squadIntegrationsPath(squad.id)}
-                  className="text-accent-light hover:text-link-hover hover:underline"
+          {/* One size for the label and the squads: each squad is a chip with its own remove control. */}
+          <p className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="mr-0.5 text-muted">Used by</span>
+            {usedBy.slice(0, SHOWN_SQUADS).map((squad) => {
+              const removable = access.writable.has(squad.id)
+              return (
+                <span
+                  key={squad.id}
+                  className="inline-flex min-h-6 max-w-full items-center rounded-full border border-panel-border bg-surface-secondary"
                 >
-                  {squad.name}
-                </Link>
-                {access.writable.has(squad.id) && (
-                  <ConfirmButton
-                    variant="ghost"
-                    label="Remove"
-                    confirmLabel="Confirm remove"
-                    ariaLabel={`Remove ${label} from ${squad.name}`}
-                    disabled={busy}
-                    className="px-1.5 py-0.5 text-xs text-muted"
-                    confirmClassName="px-1.5 py-0.5 text-xs text-status-danger-600 dark:text-status-danger-400"
-                    onConfirm={() => detach.mutate(squad)}
-                  />
-                )}
-              </span>
-            ))}
+                  <Link
+                    to={squadIntegrationsPath(squad.id)}
+                    className={clsx(
+                      'min-w-0 truncate rounded-full py-0.5 pl-2.5 text-primary hover:text-link-hover hover:underline',
+                      removable ? 'pr-1' : 'pr-2.5'
+                    )}
+                  >
+                    {squad.name}
+                  </Link>
+                  {removable && (
+                    <ConfirmButton
+                      variant="ghost"
+                      label={<CloseIcon className="h-3 w-3" />}
+                      confirmLabel="Remove?"
+                      ariaLabel={`Remove ${label} from ${squad.name}`}
+                      title={`Remove from ${squad.name}`}
+                      disabled={busy}
+                      className="mr-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full p-0 text-muted hover:text-primary"
+                      confirmClassName="mr-0.5 inline-flex h-5 shrink-0 items-center rounded-full px-1.5 py-0 text-xs text-status-danger-600 dark:text-status-danger-400"
+                      onConfirm={() => detach.mutate(squad)}
+                    />
+                  )}
+                </span>
+              )
+            })}
             {usedBy.length > SHOWN_SQUADS && (
               <span className="text-muted">and {usedBy.length - SHOWN_SQUADS} more</span>
             )}
@@ -184,7 +200,7 @@ export function ConnectionSquads({
         <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label={`Squad to add ${label} to`}
-            className="ficus-field w-full min-w-0 rounded-md px-2 py-1.5 text-sm sm:w-64"
+            className="ficus-field h-8 min-w-0 flex-1 rounded-md px-2 py-0 text-sm sm:w-64 sm:flex-none"
             value={chosen ? choice : ''}
             disabled={busy}
             onChange={(event) => setChoice(event.target.value)}
@@ -201,7 +217,7 @@ export function ConnectionSquads({
           </select>
           <button
             type="button"
-            className="ficus-button ficus-button-secondary rounded-md px-3 py-1.5 text-sm disabled:opacity-50"
+            className="ficus-button ficus-button-secondary inline-flex h-8 shrink-0 items-center rounded-md px-3 py-0 text-sm disabled:opacity-50"
             disabled={!chosen || busy}
             onClick={() => chosen && attach.mutate([chosen])}
           >
@@ -210,7 +226,7 @@ export function ConnectionSquads({
           {withoutAny.length > 1 && (
             <button
               type="button"
-              className="ficus-button ficus-button-ghost rounded-md px-2 py-1.5 text-sm disabled:opacity-50"
+              className="ficus-button ficus-button-ghost inline-flex h-8 items-center rounded-md px-2 py-0 text-sm disabled:opacity-50"
               disabled={busy}
               onClick={() => attach.mutate(withoutAny)}
             >
