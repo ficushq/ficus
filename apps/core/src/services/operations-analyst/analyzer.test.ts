@@ -10,7 +10,7 @@ import {
   operationsRecommendations,
   squads,
 } from '../../db/schema'
-import { analyzeExecution } from './analyzer'
+import { analyzeExecution, executionTokenCount, storedCount } from './analyzer'
 
 const createdSquads: string[] = []
 afterAll(async () => {
@@ -79,5 +79,67 @@ describe('analyzeExecution', () => {
     const [executionAfter] = await db.select().from(executions).where(eq(executions.id, execution.id))
     expect(agentAfter).toEqual(agent)
     expect(executionAfter).toEqual(execution)
+  })
+
+  test('stores long-lived session usage that exceeds the integer column range', async () => {
+    // Regression: `usage.stats` is the session running total. Past 2^31 the
+    // insert failed with SQLSTATE 22003 on every sweep, forever.
+    const [squad] = await db
+      .insert(squads)
+      .values({ name: `ops-${crypto.randomUUID()}`, purpose: 'test' })
+      .returning()
+    createdSquads.push(squad.id)
+    const [agent] = await db.insert(agents).values({ squadId: squad.id, agentTypeId: 'engineer' }).returning()
+    const [legacy, withDelta] = await db
+      .insert(executions)
+      .values([
+        {
+          agentId: agent.id,
+          status: 'completed' as const,
+          startedAt: new Date(Date.now() - 40 * 24 * 60 * 60_000),
+          endedAt: new Date(),
+          usage: { stats: { tokens: { total: 5_000_000_000 } } },
+        },
+        {
+          agentId: agent.id,
+          status: 'completed' as const,
+          startedAt: new Date(Date.now() - 1000),
+          endedAt: new Date(),
+          usage: { stats: { tokens: { total: 9_000_000_000 } }, delta: { tokens: { total: 1234 } } },
+        },
+      ])
+      .returning()
+
+    expect(await analyzeExecution(legacy.id, { getKnownSecrets: async () => [] })).toBe('analyzed')
+    expect(await analyzeExecution(withDelta.id, { getKnownSecrets: async () => [] })).toBe('analyzed')
+
+    const [legacyAnalysis] = await db
+      .select()
+      .from(operationsExecutionAnalyses)
+      .where(eq(operationsExecutionAnalyses.executionId, legacy.id))
+    const [deltaAnalysis] = await db
+      .select()
+      .from(operationsExecutionAnalyses)
+      .where(eq(operationsExecutionAnalyses.executionId, withDelta.id))
+    expect(legacyAnalysis).toMatchObject({ tokenCount: 2_147_483_647, durationMs: 2_147_483_647 })
+    expect(deltaAnalysis.tokenCount).toBe(1234)
+  })
+})
+
+describe('analysis counters', () => {
+  test('prefers the per-execution delta over the cumulative session total', () => {
+    expect(executionTokenCount({ stats: { tokens: { total: 9e9 } }, delta: { tokens: { total: 77 } } })).toBe(77)
+    expect(executionTokenCount({ stats: { tokens: { total: 42 } } })).toBe(42)
+    expect(executionTokenCount({ stats: { tokens: { total: 9e9 } } })).toBe(2_147_483_647)
+    expect(executionTokenCount(null)).toBe(0)
+  })
+
+  test('fits values into a non-negative integer column', () => {
+    expect(storedCount(12.6)).toBe(13)
+    expect(storedCount(-5)).toBe(0)
+    expect(storedCount(Number.NaN)).toBe(0)
+    expect(storedCount(Number.POSITIVE_INFINITY)).toBe(0)
+    expect(storedCount('7')).toBe(0)
+    expect(storedCount(3e12)).toBe(2_147_483_647)
   })
 })

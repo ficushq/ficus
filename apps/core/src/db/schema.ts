@@ -652,7 +652,7 @@ export const sandboxRecoverySubscriptions = pgTable(
       .notNull()
       .references(() => agents.id, { onDelete: 'cascade' }),
     status: varchar('status', { length: 16 })
-      .$type<'watching' | 'pending' | 'delivering' | 'delivered'>()
+      .$type<'watching' | 'pending' | 'delivering' | 'delivered' | 'dropped'>()
       .notNull()
       .default('watching'),
     notificationKind: varchar('notification_kind', { length: 32 }).$type<'recovered' | 'still_unavailable'>(),

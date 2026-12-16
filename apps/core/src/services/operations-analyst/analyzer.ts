@@ -6,6 +6,34 @@ import { extractSignals } from './heuristics'
 import { persistAnalysis } from './repository'
 import type { TaintedInboxMessage, TaintedToolCall } from './types'
 
+/** Upper bound of the PostgreSQL `integer` columns the analysis counters are stored in. */
+const MAX_STORED_COUNT = 2_147_483_647
+
+/**
+ * Fit a counter into an `integer` column. An out-of-range value made the whole
+ * analysis insert fail with SQLSTATE 22003, and because the failure repeats
+ * deterministically the execution was re-analysed on every sweep.
+ */
+export function storedCount(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return Math.min(MAX_STORED_COUNT, Math.round(value))
+}
+
+/**
+ * Tokens this execution consumed. `usage.stats` is the session's running total
+ * (see `SessionUsage`), which passes 2^31 on long-lived sessions; `usage.delta`
+ * is this execution's own share. Rows written before deltas existed fall back
+ * to the snapshot, as before.
+ */
+export function executionTokenCount(usage: unknown): number {
+  const value = usage as {
+    stats?: { tokens?: { total?: unknown } }
+    delta?: { tokens?: { total?: unknown } }
+  } | null
+  const delta = value?.delta?.tokens?.total
+  return storedCount(typeof delta === 'number' ? delta : value?.stats?.tokens?.total)
+}
+
 async function getKnownSecrets(): Promise<string[]> {
   const store = getSecretStore()
   return (await store.list())
@@ -78,7 +106,6 @@ export async function analyzeExecution(
     inbox: inboxMessages,
     knownSecrets: await (deps.getKnownSecrets ?? getKnownSecrets)(),
   })
-  const usage = execution.usage as { stats?: { tokens?: { total?: number } } } | null
   return persistAnalysis({
     executionId: execution.id,
     squadId: row.squadId,
@@ -86,7 +113,7 @@ export async function analyzeExecution(
     signals,
     toolCallCount: tools.length,
     failedToolCallCount: tools.filter((t) => t.isError).length,
-    durationMs: execution.endedAt ? Math.max(0, execution.endedAt.getTime() - execution.startedAt.getTime()) : 0,
-    tokenCount: usage?.stats?.tokens?.total ?? 0,
+    durationMs: execution.endedAt ? storedCount(execution.endedAt.getTime() - execution.startedAt.getTime()) : 0,
+    tokenCount: executionTokenCount(execution.usage),
   })
 }

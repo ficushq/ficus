@@ -167,6 +167,27 @@ export async function persistAnalysis(
     return 'analyzed'
   })
 }
+/**
+ * Record that the analyst gave up on an execution after repeated failures, so
+ * the backfill anti-join stops returning it. `reason` must be content-free (an
+ * error class or SQLSTATE), never an error message. Returns false when a row
+ * already exists, e.g. a late success won the race.
+ */
+export async function recordAbandonedAnalysis(executionId: string, reason: string): Promise<boolean> {
+  const rows = await db
+    .insert(operationsExecutionAnalyses)
+    .values({
+      executionId,
+      squadId: null,
+      algorithmVersion: ALGORITHM_VERSION,
+      redactionVersion: REDACTION_VERSION,
+      result: 'skipped',
+      skipReason: `analysis-failed:${reason}`.slice(0, 80),
+    })
+    .onConflictDoNothing()
+    .returning({ id: operationsExecutionAnalyses.executionId })
+  return rows.length > 0
+}
 function mapSummary(r: typeof operationsRecommendations.$inferSelect) {
   return {
     id: r.id,

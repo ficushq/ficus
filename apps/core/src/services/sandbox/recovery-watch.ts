@@ -14,6 +14,7 @@ import { consultantSandboxSquadId } from './consultant-sandbox'
  * docs/history/superpowers/specs/2026-07-08-sandbox-outage-recovery-watch-design.md.
  */
 
+import { hasErrorCode } from '../../db/errors'
 import { createLogger } from '../../lib/infra/logger'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createPeriodicRunner, type PeriodicRunner } from '../../lib/infra/PeriodicRunner'
@@ -228,7 +229,23 @@ export class SandboxRecoveryWatch {
           ...(typeof metadata?.executionId === 'string' ? { executionId: metadata.executionId } : {}),
         })
       } catch (err) {
-        log.warn(`Failed to deliver sandbox recovery notification to agent ${claim.agentId} (will replay):`, err)
+        if (isPermanentRecoveryDeliveryError(err)) {
+          const dropped = await this.store
+            .markDropped(claim.episodeId, claim.agentId, claim.claimToken)
+            .catch((dropError) => {
+              log.warn(`Failed to drop sandbox recovery notification for agent ${claim.agentId}:`, dropError)
+              return false
+            })
+          if (dropped) {
+            log.info(`Dropped sandbox recovery notification for agent ${claim.agentId}: the agent is terminated`)
+          }
+          continue
+        }
+        log.warn(
+          `Failed to deliver sandbox recovery notification to agent ${claim.agentId} ` +
+            `(attempt ${claim.attempts}, will replay with backoff):`,
+          err
+        )
       }
     }
   }
@@ -281,6 +298,16 @@ export class SandboxRecoveryWatch {
   async handleSandboxEnsuredEvent(agentId: string): Promise<void> {
     await this.checkAgent(agentId)
   }
+}
+
+/**
+ * Delivery errors that no replay can fix. A terminated agent cannot be woken
+ * again, so its notification used to be replayed every minute forever.
+ */
+const PERMANENT_DELIVERY_ERROR_CODES: ReadonlySet<string> = new Set(['AGENT_TERMINATED'])
+
+export function isPermanentRecoveryDeliveryError(error: unknown): boolean {
+  return hasErrorCode(error, PERMANENT_DELIVERY_ERROR_CODES)
 }
 
 function formatDowntime(ms: number): string {

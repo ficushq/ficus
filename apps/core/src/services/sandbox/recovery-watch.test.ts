@@ -8,6 +8,7 @@ import {
 } from './recovery-watch'
 import { SandboxRecoveryStore } from './recovery-store'
 import { MAX_SANDBOX_RESTARTS } from './restart/types'
+import { AgentTerminatedError } from '../../entities/Agent'
 import { db } from '../../db'
 import { agents, sandboxRecoveryEpisodes, sandboxRecoverySubscriptions } from '../../db/schema'
 import { eq, inArray } from 'drizzle-orm'
@@ -392,6 +393,55 @@ describe('SandboxRecoveryWatch', () => {
     await watch.checkAgent(A1)
     expect(calls).toBe(1)
     expect(watch.has(A1)).toBe(false) // durable delivering claim is retained for lease-based replay
+  })
+
+  it('drops the notification for a terminated agent instead of replaying it forever', async () => {
+    let calls = 0
+    ctx = makeDeps({
+      notifyAgent: async (agentId) => {
+        calls++
+        throw new AgentTerminatedError(agentId)
+      },
+    })
+    watch = new SandboxRecoveryWatch(ctx.deps)
+
+    await watch.register({ agentId: A1, sandboxIds: ['agent_a1'] })
+    ctx.ready.add('agent_a1')
+    await watch.checkAgent(A1)
+    expect(calls).toBe(1)
+
+    const [subscription] = await db
+      .select()
+      .from(sandboxRecoverySubscriptions)
+      .where(eq(sandboxRecoverySubscriptions.agentId, A1))
+    expect(subscription).toMatchObject({ status: 'dropped', attempts: 1 })
+    // Not claimable again, however long the lease has lapsed.
+    expect(
+      await new SandboxRecoveryStore().claimDue({ agentId: A1, now: new Date(Date.now() + 24 * 60 * 60_000) })
+    ).toEqual([])
+    expect(await new SandboxRecoveryStore().isWatched(A1)).toBe(false)
+  })
+
+  it('keeps a transient delivery failure claimable for replay', async () => {
+    ctx = makeDeps({
+      notifyAgent: async () => {
+        throw new Error('delivery failed')
+      },
+    })
+    watch = new SandboxRecoveryWatch(ctx.deps)
+
+    await watch.register({ agentId: A1, sandboxIds: ['agent_a1'] })
+    ctx.ready.add('agent_a1')
+    await watch.checkAgent(A1)
+
+    const [subscription] = await db
+      .select()
+      .from(sandboxRecoverySubscriptions)
+      .where(eq(sandboxRecoverySubscriptions.agentId, A1))
+    expect(subscription).toMatchObject({ status: 'delivering', attempts: 1 })
+    expect(await new SandboxRecoveryStore().claimDue({ agentId: A1, now: new Date(Date.now() + 61_000) })).toHaveLength(
+      1
+    )
   })
 
   it('retains a recovery subscription when its owner became dormant during the outage', async () => {
