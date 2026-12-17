@@ -298,7 +298,8 @@ describe('durable host capacity claims', () => {
           // The loser either evaluated after the winner committed ('starting')
           // or found the winner still holding the capacity try-lock ('busy').
           // Both refuse without a claim, and callers retry both as machine capacity.
-          expect(['starting', 'busy']).toContain(outcomes.find((outcome) => !outcome.allowed)?.reason)
+          const refused = outcomes.find((outcome) => !outcome.allowed)
+          expect(['starting', 'busy']).toContain(refused?.reason ?? 'none')
           const claimed = await db
             .select({ sandboxId: machineCapacityClaims.sandboxId })
             .from(machineCapacityClaims)
