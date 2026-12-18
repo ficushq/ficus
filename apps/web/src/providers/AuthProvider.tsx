@@ -219,11 +219,31 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await loadAuth()
   }, [loadAuth])
 
-  // Global 401 interceptor — force logout when any same-host API call returns 401.
+  // Global 401 interceptor — when a same-host API call returns 401, confirm with
+  // GET /auth/validate and sign out only if the session itself is gone. Some
+  // endpoints answer 401 for a bad request credential rather than a bad session
+  // (POST /auth/device/inspect for an already-approved pairing code), and those
+  // used to drop a signed-in user on the sign-in screen.
   useEffect(() => {
     if (!isAuthenticated) return
 
     const originalFetch = window.fetch
+    let pendingCheck: Promise<void> | null = null
+    const confirmSessionOrLogout = () => {
+      pendingCheck ??= (async () => {
+        try {
+          const res = await originalFetch.call(window, apiUrl('/auth/validate'), { credentials: 'include' })
+          // Only a definite rejection proves the session is gone; a network error or
+          // a 5xx keeps the user signed in.
+          if (res.status === 401 || res.status === 403) forceLogout()
+        } catch {
+          // Unknown: keep the session.
+        } finally {
+          pendingCheck = null
+        }
+      })()
+      return pendingCheck
+    }
     const interceptedFetch = (async (...args: Parameters<typeof fetch>) => {
       const res = await originalFetch.apply(window, args)
       if (res.status === 401) {
@@ -234,7 +254,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // strand someone finishing admin setup with the instance password.
         const registrationCeremony = url.includes('/api/auth/register/')
         if (url.includes('/api/') && !registrationCeremony && (!host || url.includes(host))) {
-          forceLogout()
+          if (url.includes('/api/auth/validate')) forceLogout()
+          else await confirmSessionOrLogout()
         }
       }
       return res

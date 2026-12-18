@@ -26,11 +26,25 @@ export function DevicesSection() {
   const [deviceRequest] = useState(getDeviceRequest)
   const { devicesQuery, pairing, error, start, starting, clear } = usePhonePairing()
   const { data: devices = [], isLoading, isSuccess } = devicesQuery
-  const authorization = useQuery(queries.devices.authorization(deviceRequest))
+  const [approved, setApproved] = useState(false)
+  // Once approved, the code is spent: inspecting it again answers 401, so the
+  // preview is kept as loaded and never refetched.
+  const authorization = useQuery({
+    ...queries.devices.authorization(deviceRequest),
+    enabled: deviceRequest.length > 0 && !approved,
+  })
   const deviceSkeletonCount = useLoadingShapeCount('settings:paired-devices', isSuccess ? devices.length : undefined, {
     fallbackCount: 2,
     maxCount: 8,
   })
+
+  // Refresh the device list and anything derived from it (Stream Ring's Paper
+  // display), but never the approval preview: a spent code answers 401.
+  const refreshDevices = () =>
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.devices.all,
+      predicate: (query) => query.queryKey[1] !== 'authorization',
+    })
 
   const approveMutation = useMutation({
     mutationFn: () =>
@@ -40,12 +54,15 @@ export function DevicesSection() {
         clearFragment: () =>
           window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`),
       }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.devices.all }),
+    onSuccess: () => {
+      setApproved(true)
+      return refreshDevices()
+    },
   })
 
   const revokeMutation = useMutation({
     mutationFn: (id: string) => revokeDevice(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.devices.all }),
+    onSuccess: () => refreshDevices(),
   })
 
   return (
