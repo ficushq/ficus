@@ -6,7 +6,16 @@ import { parseJsonObjectBody } from '../middleware/json-body-errors'
 import { requirePermission } from '../middleware/require-permission'
 import { resolvePublicAppUrl } from '../lib/public-app-url'
 import { addressed, interaction, paperView, signed } from '../services/stream-ring/protocol'
-import { begin, finish, instruction, seal, unseal, type Pending } from '../services/stream-ring/sandbar'
+import {
+  begin,
+  finish,
+  instruction,
+  revoke,
+  seal,
+  unseal,
+  type Grant,
+  type Pending,
+} from '../services/stream-ring/sandbar'
 
 const path = '/api/webhooks/stream/'
 const activePaper = (owner: string, id: string) =>
@@ -94,6 +103,18 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
     c.set('owner', user.userId)
     await next()
   })
+  .get('/paper', async (c) => {
+    const id = c.get('authContext')?.deviceTokenId
+    if (!id) return c.json({ enabled: false })
+    const [selected] = await db
+      .select({ id: links.id })
+      .from(links)
+      .innerJoin(deviceTokens, eq(deviceTokens.id, links.paperId))
+      .where(
+        and(eq(links.userId, c.get('owner')), activePaper(c.get('owner'), id), sql`${links.signingKey} is not null`)
+      )
+    return c.json({ enabled: !!selected })
+  })
   .post('/paper', async (c) => {
     const owner = c.get('owner')
     const id = c.get('authContext')?.deviceTokenId
@@ -165,7 +186,7 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
     const base = publicBase()
     return c.json({
       available: !!base,
-      url: base && link ? base + path + link.id : null,
+      url: base && link?.grant ? base + path + link.id : null,
       connected: !!link?.grant,
       signed: !!link?.signingKey,
       paperId: link?.paperId ?? null,
@@ -261,6 +282,18 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
     return row ? c.json({ ok: true }) : c.json({ error: 'Connect Stream first.' }, 409)
   })
   .delete('/', async (c) => {
-    await db.delete(links).where(eq(links.userId, c.get('owner')))
-    return c.json({ ok: true })
+    const [removed] = await db
+      .delete(links)
+      .where(eq(links.userId, c.get('owner')))
+      .returning({ grant: links.grant })
+    let revoked = !removed?.grant
+    if (removed?.grant) {
+      try {
+        revoked = await revoke(unseal<Grant>(removed.grant))
+      } catch {
+        // The local credentials are gone even if the encryption key changed.
+        revoked = false
+      }
+    }
+    return c.json({ ok: true, revoked })
   })

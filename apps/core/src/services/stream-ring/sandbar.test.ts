@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { begin, deliver, ensureFolder, finish, instruction, note, refresh } from './sandbar'
+import { begin, deliver, ensureFolder, finish, instruction, note, refresh, revoke } from './sandbar'
 import { addressed, signed } from './protocol'
 
 test('only explicit invocations go to Ficus', () => {
@@ -81,5 +81,34 @@ test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply usi
     expect(calls[2].arguments).toMatchObject({ content: 'One thing needs you.', folder_id: 'folder' })
   } finally {
     globalThis.fetch = real
+  }
+})
+
+test('disconnect attempts both revocations even if one fails and does not follow redirects', async () => {
+  const original = globalThis.fetch
+  const revoked: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(input)).toBe('https://api.sandbar.com/revoke')
+    expect(init?.redirect).toBe('error')
+    expect(init?.method).toBe('POST')
+    const form = new URLSearchParams(String(init?.body))
+    expect(form.get('client_id')).toBe('test')
+    revoked.push(form.get('token_type_hint') + '=' + form.get('token'))
+    return new Response(null, { status: revoked.length === 1 ? 503 : 200 })
+  }) as typeof fetch
+  try {
+    const grant = {
+      clientId: 'test',
+      access: 'a',
+      refresh: 'r',
+      folder: 'f',
+      tokenUrl: 'https://api.sandbar.com/token',
+      until: 1234,
+    }
+    expect(await revoke(grant)).toBe(false)
+    expect(revoked.sort()).toEqual(['access_token=a', 'refresh_token=r'])
+    expect(await revoke(grant)).toBe(true)
+  } finally {
+    globalThis.fetch = original
   }
 })

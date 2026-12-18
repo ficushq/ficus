@@ -14,4 +14,4 @@ export const getStreamRing = () => apiFetch<StreamStatus>('/stream-ring')
 export const connectStream = () => apiFetch<{ url: string }>('/stream-ring/connect', { method: 'POST' })
 export const saveStream = (input: { secret?: string; paperId: string | null }) =>
   apiFetch('/stream-ring', { method: 'PUT', body: JSON.stringify(input) })
-export const removeStream = () => apiFetch('/stream-ring', { method: 'DELETE' })
+export const removeStream = () => apiFetch<{ ok: true; revoked: boolean }>('/stream-ring', { method: 'DELETE' })

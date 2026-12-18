@@ -102,8 +102,6 @@ export function DevicesSection() {
         {error && <p className="text-sm text-status-danger-600 dark:text-status-danger-400">{error}</p>}
       </div>
 
-      <StreamRingSection devices={devices} />
-
       {/* List */}
       <div className="space-y-2">
         <h3 className="text-sm font-medium text-primary">Paired devices</h3>
@@ -140,6 +138,8 @@ export function DevicesSection() {
           </div>
         )}
       </div>
+
+      <StreamRingSection devices={devices} />
     </div>
   )
 }

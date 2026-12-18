@@ -107,6 +107,31 @@ export async function refresh(g: Grant): Promise<Grant> {
   if (!g.refresh) throw new Error('Reconnect Stream')
   return { ...g, ...(await tokens(g.clientId, g.tokenUrl, { grant_type: 'refresh_token', refresh_token: g.refresh })) }
 }
+// Sandbar advertises this endpoint in its OAuth discovery metadata. RFC 7009
+// allows an empty 200 response. Revoke both tokens even if one request fails.
+export async function revoke(grant: Grant) {
+  const tokens = [
+    ['refresh_token', grant.refresh],
+    ['access_token', grant.access],
+  ] as const
+  const results = await Promise.all(
+    tokens.map(async ([hint, token]) => {
+      if (!token) return true
+      try {
+        const res = await fetch(origin + '/revoke', {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(5000),
+          body: new URLSearchParams({ client_id: grant.clientId, token, token_type_hint: hint }),
+        })
+        return res.ok
+      } catch {
+        return false
+      }
+    })
+  )
+  return results.every(Boolean)
+}
 export type Call = (name: string, args: Record<string, string>) => Promise<unknown>
 async function withStream<T>(access: string, run: (call: Call) => Promise<T>) {
   const client = new Client({ name: 'Ficus', version: '1.0' })

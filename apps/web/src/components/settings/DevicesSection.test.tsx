@@ -114,6 +114,9 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
         </QueryClientProvider>
       )
     )
+    const ring = getByRole(container, 'region', { name: 'Sandbar Stream Ring' })
+    expect(ring.parentElement?.lastElementChild).toBe(ring)
+    expect(ring.previousElementSibling?.querySelector('h3')?.textContent).toBe('Paired devices')
     await dom.act(async () => fireEvent.click(getByRole(container, 'button', { name: 'Generate pairing QR' })))
     await waitFor(() => expect(container.querySelector('img[alt="Pairing QR code"]')).not.toBeNull())
     expect(requests).toContain('POST /api/auth/pair/start')

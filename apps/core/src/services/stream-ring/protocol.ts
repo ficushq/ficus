@@ -8,7 +8,11 @@ export const paperView = z
     streamId: z.uuid().optional(),
     waitId: z.uuid().optional(),
     item: z.string().min(1).max(256).optional(),
-    viewing: z.string().max(600).optional(),
+    // Older firmware can send a long task title. Keep a bounded, valid Unicode label.
+    viewing: z
+      .string()
+      .transform((value) => value.slice(0, 600).replace(/[\uD800-\uDBFF]$/, ''))
+      .optional(),
     armed: z.boolean().default(false),
   })
   .refine((v) => (!v.armed || (v.screen === 'item' && !!v.item)) && (!v.waitId || !!v.streamId))

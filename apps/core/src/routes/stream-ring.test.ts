@@ -11,6 +11,7 @@ import {
 } from '../services/agent/pending-delivery'
 import { eq, sql } from 'drizzle-orm'
 import { streamWebhook, streamRingRouter } from './stream-ring'
+import { createDeviceHomeRouter } from './device-home'
 import { identityMiddleware } from '../middleware/identity'
 import { insertReview, reviewGateRun } from '../test-utils/review-gate'
 import { db, squads, streamLinks, streamTurns, agents, assistantConversations, messages, executions } from '../db'
@@ -27,6 +28,10 @@ const app = new Hono()
   .use('*', identityMiddleware)
   .use('*', authzSentinel)
   .route('/api/stream-ring', streamRingRouter)
+app.route(
+  '/api/device',
+  createDeviceHomeRouter((url, headers) => app.request(url, { headers }))
+)
 const prefix = 'ring-' + crypto.randomUUID()
 const key = 'swh_' + crypto.randomUUID()
 let user: TestUser, other: TestUser, paper: { token: string; id: string }, link: string
@@ -79,15 +84,31 @@ test('only the selected Paper can sync and no device can change the personal int
   })
   expect(malformed.status).toBe(400)
   const wrong = await createDeviceToken({ userId: other.id, platform: 'paper', name: 'Other' })
+  const home = async (token: string) =>
+    (await app.request('/api/device/home?parts=threads&ring=1', { headers: authHeaders(token) })).json()
+  expect(await home(wrong.token)).toMatchObject({ ringSelected: false })
+  expect(await home(paper.token)).toMatchObject({ ringSelected: true })
   expect(await (await path('/paper', wrong.token, { view: null })).json()).toEqual({ enabled: false })
   expect((await path('', paper.token)).status).toBe(403)
   expect((await path('', user.token, { paperId: wrong.id }, 'PUT')).status).toBe(400)
   expect(JSON.stringify(await (await path('', user.token)).json())).not.toContain(key)
 })
+test('a pending OAuth attempt does not advertise a connection or expose a webhook URL', async () => {
+  const [pending] = await db
+    .insert(streamLinks)
+    .values({ userId: other.id, pendingGrant: seal({}) })
+    .returning()
+  try {
+    expect(await (await path('', other.token)).json()).toMatchObject({ connected: false, signed: false, url: null })
+  } finally {
+    await db.delete(streamLinks).where(eq(streamLinks.id, pending.id))
+  }
+})
 test('a draft is delivered only to that view, until acknowledged, and never runs as a command', async () => {
   const view = { session: crypto.randomUUID(), screen: 'item', armed: true, item: 'q1' }
   const sync = async (ack?: string) => (await path('/paper', paper.token, { view, ack })).json()
   expect(await sync()).toEqual({ enabled: true })
+  expect((await post('Ficus, what changed?')).status).toBe(409)
   await post('Ficus, draft Add a test', 'draft1')
   await post('Ficus, draft Add a test', 'draft1')
   expect(await rows()).toHaveLength(1)
@@ -164,7 +185,13 @@ test('Paper uses the existing review conversation and a changed screen cannot re
       .insert(assistantConversations)
       .values({ ownerUserId: user.id, reviewWorkStreamId: ids.workStreamId, reviewWaitId: ids.waitId })
       .returning()
-    const view = { session: crypto.randomUUID(), screen: 'item', streamId: ids.workStreamId, waitId: ids.waitId }
+    const view = {
+      session: crypto.randomUUID(),
+      screen: 'item',
+      streamId: ids.workStreamId,
+      waitId: ids.waitId,
+      viewing: 'a'.repeat(599) + '🌲' + 'x'.repeat(80),
+    }
     const sync = async (v: unknown) => (await path('/paper', paper.token, { view: v })).json()
     expect(await sync(view)).toEqual({ enabled: true })
     await post('Ficus, what changed?', 'review')
@@ -172,11 +199,24 @@ test('Paper uses the existing review conversation and a changed screen cannot re
     await processNext()
     const t = (await rows()).find((row) => row.interaction === 'review')!
     expect(t.phase).toBe('waiting')
+    expect(t.view?.viewing).toBe('a'.repeat(599))
     const [conversation] = await db.select().from(assistantConversations).where(eq(assistantConversations.id, prior.id))
     expect(conversation.agentId).toBe(t.agentId)
-    await db.update(streamTurns).set({ phase: 'done', answer: 'The index.' }).where(eq(streamTurns.id, t.id))
+    await db
+      .update(streamTurns)
+      .set({ phase: 'ready', answer: 'The index.', due: sql`now()` })
+      .where(eq(streamTurns.id, t.id))
     expect(await sync({ screen: 'home', session: crypto.randomUUID() })).toEqual({ enabled: true })
     expect(await sync(view)).toEqual({ enabled: true, id: t.id, answer: 'The index.' })
+    expect((await path('', user.token, { paperId: null }, 'PUT')).status).toBe(200)
+    expect(await sync(view)).toEqual({ enabled: false })
+    const notes: string[] = []
+    await processNext(async (_, answer) => {
+      notes.push(answer)
+    })
+    expect(notes).toEqual(['The index.'])
+    expect((await path('', user.token, { paperId: paper.id }, 'PUT')).status).toBe(200)
+    await sync(view)
     await db
       .update(streamLinks)
       .set({ viewUntil: new Date(0) })

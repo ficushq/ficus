@@ -27,8 +27,9 @@ async function allowed(link: Link, t: Turn) {
     .from(users)
     .where(and(eq(users.id, identity.userId), isNull(users.disabledAt)))
   if (!owner || !(await hasPermission(identity, 'chat:send'))) throw new Error('Access ended')
+  // Only the selected display can submit a view or collect the result. Once
+  // accepted, changing the selection must not suppress the owner's Stream note.
   if (t.paperId) {
-    if (link.paperId !== t.paperId) throw new Error('Display changed')
     const [device] = await db
       .select({ id: deviceTokens.id })
       .from(deviceTokens)
@@ -158,16 +159,19 @@ export async function processNext(write = deliver) {
   const mine = and(eq(turns.id, t.id), eq(turns.due, t.due))
   const [link] = await db.select().from(links).where(eq(links.id, t.linkId))
   if (!link) return true
+  let operation = 'check expiry'
   try {
     if (t.phase === 'writing' || !link.grant || Date.now() - t.createdAt.getTime() > 15 * 60_000)
       throw new Error('Turn expired')
     if (t.phase === 'queued') {
+      operation = 'submit to Assistant'
       const agentId = await ask(link, t)
       await db
         .update(turns)
         .set({ agentId, phase: 'waiting', due: sql`now() + interval '1 second'` })
         .where(mine)
     } else if (t.phase === 'waiting') {
+      operation = 'read Assistant reply'
       const answer = await replyFor(t)
       if (answer) await allowed(link, t)
       await db
@@ -176,8 +180,10 @@ export async function processNext(write = deliver) {
         .where(mine)
     } else {
       await allowed(link, t)
+      operation = 'load Stream authorization'
       let grant = unseal<Grant>(link.grant)
       if (grant.until <= Date.now()) {
+        operation = 'refresh Stream authorization'
         grant = await refresh(grant)
         const [updated] = await db
           .update(links)
@@ -188,11 +194,30 @@ export async function processNext(write = deliver) {
       }
       const [writing] = await db.update(turns).set({ phase: 'writing' }).where(mine).returning({ id: turns.id })
       if (!writing || !t.answer) return true
+      operation = 'write Stream note'
       await write(grant, t.answer)
       await db.update(turns).set({ phase: 'done' }).where(mine)
       await db.update(links).set({ lastDelivered: new Date(), problem: null }).where(eq(links.id, link.id))
     }
-  } catch {
+  } catch (error) {
+    // Never log provider responses, query text, OAuth secrets, or the spoken request.
+    const safeReasons = [
+      'Turn expired',
+      'Access ended',
+      'Display disconnected',
+      'Unavailable work stream',
+      'Review ended',
+      'Conversation unavailable',
+      'Assistant unavailable',
+      'No answer',
+      'Reconnect Stream',
+      'Connection changed',
+      'Stream refused the tool',
+      'Invalid Stream response',
+      'Stream authorization failed',
+    ]
+    const reason = error instanceof Error && safeReasons.includes(error.message) ? error.message : 'Operation failed'
+    log.warn('Stream turn failed', { turnId: t.id, phase: t.phase, operation, reason })
     await db.update(turns).set({ phase: 'failed' }).where(mine)
     await db
       .update(links)

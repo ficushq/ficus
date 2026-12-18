@@ -19,11 +19,15 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
     mutationFn: async (action: 'connect' | 'save' | 'remove') => {
       if (action === 'connect') {
         const { url } = await connectStream()
+        await client.cancelQueries({ queryKey: queryKeys.devices.streamRing() })
         window.location.assign(url)
-      } else if (action === 'remove') await removeStream()
+      } else if (action === 'remove') return await removeStream()
       else await saveStream({ secret: secret.trim() || undefined, paperId: selected ?? null })
     },
-    onSuccess: async () => {
+    onSuccess: async (_, action) => {
+      // Authorization only finishes on the callback. A refetch during navigation
+      // is canceled by the browser and flashes a spurious connection error.
+      if (action === 'connect') return
       setSecret('')
       setPick(undefined)
       setCopied(false)
@@ -32,7 +36,7 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
   })
   const busy = change.isPending
   return (
-    <section className="border-b border-panel-border p-4 space-y-3 text-sm min-w-0" aria-labelledby="stream-ring-label">
+    <section className="border-t border-panel-border p-4 space-y-3 text-sm min-w-0" aria-labelledby="stream-ring-label">
       <h3 id="stream-ring-label" data-setting-target="sandbar-stream" className="font-medium text-primary">
         Sandbar Stream Ring
       </h3>
@@ -41,7 +45,7 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
         Stream voice.
       </p>
       {status.isLoading && <p role="status">Checking connection…</p>}
-      {status.isError && (
+      {status.isLoadingError && (
         <p role="alert">Could not load Stream settings. Open Paired Devices in your browser to try again.</p>
       )}
       {link && !link.available && <p>Set a public HTTPS address for Ficus to connect Stream.</p>}
@@ -123,7 +127,7 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
                 )}
                 <p className="text-muted">
                   {paper.length
-                    ? 'An awake, unlocked display can share the item you are reading and show replies. To dictate feedback, select a reply action, then say “Ficus, draft…” and your feedback. Review and confirm it on Paper.'
+                    ? 'An awake, unlocked display can share the item you are reading and show replies. To dictate feedback, select a reply action, then say “Ficus, draft…” and your feedback. Review and confirm it on Paper. Cancel the selection before asking a regular question.'
                     : 'Pair Ficus Paper to ask about what you’re reading.'}
                 </p>
               </fieldset>
@@ -155,7 +159,7 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
             >
               {link.connected ? 'Reconnect Stream' : 'Connect Stream'}
             </button>
-            {link.url && (
+            {link.connected && (
               <ConfirmButton
                 label="Disconnect"
                 confirmLabel="Disconnect Stream?"
@@ -165,6 +169,12 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
             )}
           </div>
         </>
+      )}
+      {change.data?.revoked === false && (
+        <p role="alert">
+          Disconnected from Ficus. Open Settings → MCP in Stream and revoke Ficus access there. Automatic revocation
+          could not be confirmed.
+        </p>
       )}
       {change.isError && (
         <p role="alert" className="text-status-danger-600 dark:text-status-danger-400">
