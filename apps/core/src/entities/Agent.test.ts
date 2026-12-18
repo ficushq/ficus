@@ -3539,14 +3539,26 @@ describe('agents service', () => {
       const stop = spyOn(Execution.prototype, 'requestStopWithSignal')
 
       const result = agent.sendQueuedNow({ pollMs: 10 })
-      await new Promise((resolve) => setTimeout(resolve, 30))
-      await running.reload()
-      expect(running.status).toBe('stopping')
-      // The worker withdraws the queued interrupts so they follow the interrupt notice.
-      expect(stop).toHaveBeenCalledWith({ releaseQueuedInterrupts: true })
-      stop.mockRestore()
-      // The worker settles the stop.
-      await running.stop()
+      try {
+        // Wait for the stop request to land rather than for a fixed time: on a loaded runner the
+        // pending-message and active-execution reads before it can take longer than any short sleep.
+        const deadline = Date.now() + 5_000
+        await running.reload()
+        while (running.status === 'running' && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          await running.reload()
+        }
+        expect(running.status).toBe('stopping')
+        // The worker withdraws the queued interrupts so they follow the interrupt notice.
+        expect(stop).toHaveBeenCalledWith({ releaseQueuedInterrupts: true })
+      } finally {
+        stop.mockRestore()
+        // The worker settles the stop. Done in finally too, so a failed assertion above still lets
+        // sendQueuedNow finish inside this test instead of polling rows afterEach deletes.
+        await running.reload()
+        if (!running.isTerminal) await running.stop()
+        await result.catch(() => {})
+      }
 
       expect(await result).toEqual({ ok: true, code: 'started' })
       const next = await agent.getActiveExecution()
