@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   IMAGE_INPUT_ACCEPT,
+  hasEmbeddedMetadata,
   claimedImageFormat,
   isAnimatedImage,
   isImageAttachmentCandidate,
@@ -152,4 +153,39 @@ test('renameForMimeType gives a converted file the extension of its new format',
   expect(renameForMimeType('scan.tiff', 'image/png')).toBe('scan.png')
   expect(renameForMimeType('photo', 'image/webp')).toBe('photo.webp')
   expect(renameForMimeType('', 'image/jpeg')).toBe('image.jpg')
+})
+
+describe('hasEmbeddedMetadata', () => {
+  const signature = bytes([0x89], 'PNG\r\n', [0x1a, 0x0a])
+  const scan = [0xff, 0xda, 0, 2]
+
+  test.each([
+    ['a JPEG with EXIF', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xe1, 0, 8], 'Exif', [0, 0], scan), true],
+    ['a JPEG with only XMP', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xe1, 0, 8], 'http', [0, 0], scan), true],
+    ['a JPEG with IPTC', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xed, 0, 4, 0, 0], scan), true],
+    ['a plain JFIF JPEG', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0], scan), false],
+    [
+      'a PNG with an eXIf chunk after its data',
+      'png',
+      new Uint8Array([...signature, ...pngChunk('IDAT', 2), ...pngChunk('eXIf', 4), ...pngChunk('IEND')]),
+      true,
+    ],
+    [
+      'a PNG with XMP in iTXt',
+      'png',
+      new Uint8Array([...signature, ...pngChunk('iTXt', 4), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a plain PNG',
+      'png',
+      new Uint8Array([...signature, ...pngChunk('IHDR', 13), ...pngChunk('IDAT', 2), ...pngChunk('IEND')]),
+      false,
+    ],
+    ['a WebP flagging EXIF', 'webp', bytes('RIFF', [0, 0, 0, 0], 'WEBP', 'VP8X', [10, 0, 0, 0, 0x08]), true],
+    ['a WebP flagging XMP', 'webp', bytes('RIFF', [0, 0, 0, 0], 'WEBP', 'VP8X', [10, 0, 0, 0, 0x04]), true],
+    ['a simple WebP', 'webp', bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8 '), false],
+  ] as const)('%s: %p', (_name, format, head, expected) => {
+    expect(hasEmbeddedMetadata(format, head)).toBe(expected)
+  })
 })

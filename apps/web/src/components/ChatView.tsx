@@ -25,6 +25,7 @@ import {
   formatImageSize,
   preparedImageDescription,
   splitOversizedImages,
+  unpreparedImagesNotice,
   unreadableImagesNotice,
 } from './chat-image-limits'
 import { IMAGE_INPUT_ACCEPT, isAcceptedImageMimeType } from '../lib/chatImages/format'
@@ -1772,10 +1773,22 @@ export function ChatView({
       try {
         // Convert what the server does not accept, scale to what the model reads, and compress.
         const prepared = await Promise.all(
-          files.map((file) => prepareImageDependency(file).catch(() => ({ ok: false as const, name: file.name })))
+          files.map((file) =>
+            prepareImageDependency(file).catch(() => ({
+              ok: false as const,
+              name: file.name,
+              reason: 'failed' as const,
+            }))
+          )
         )
         const ready = prepared.flatMap((image) => (image.ok ? [image] : []))
-        setImagePreparationError(unreadableImagesNotice(prepared.flatMap((image) => (image.ok ? [] : [image.name]))))
+        const notPrepared = (reason: 'unreadable' | 'failed') =>
+          prepared.flatMap((image) => (!image.ok && image.reason === reason ? [image.name] : []))
+        const preparationNotices = [
+          unreadableImagesNotice(notPrepared('unreadable')),
+          unpreparedImagesNotice(notPrepared('failed')),
+        ].filter(Boolean)
+        setImagePreparationError(preparationNotices.length > 0 ? preparationNotices.join(' ') : null)
         // The size limits apply to what is uploaded: an image over the per-image limit even after
         // compression is refused on upload, so it is never attached.
         const { fitting, oversized } = splitOversizedImages(ready.map((image) => image.file))

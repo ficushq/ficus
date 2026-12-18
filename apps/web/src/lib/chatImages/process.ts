@@ -2,8 +2,8 @@ import { chooseEncoding, targetImageSize, type ImageSurface } from './encoding'
 import {
   ACCEPTED_FORMAT_MIME,
   claimedImageFormat,
+  hasEmbeddedMetadata,
   isAnimatedImage,
-  jpegHasExif,
   sniffImageFormat,
   type AcceptedImageMimeType,
   type ImageFormat,
@@ -79,6 +79,8 @@ async function decodeImage(
     try {
       pixels = await environment.decodeHeic(bytes)
     } catch (error) {
+      // A decoder that did not load says nothing about the file, so it is not reported as unreadable.
+      if (error instanceof Error && error.name === 'HeicDecoderUnavailable') throw error
       throw new ImageDecodeError(error instanceof Error ? error.message : undefined)
     }
     // The decoder has already applied the HEIF rotation and mirroring.
@@ -182,7 +184,7 @@ export async function processImage(
     const { width, height } = targetImageSize(image.width, image.height)
     // The original competes too, even at a larger size: the provider scales it down the same way, and a
     // screenshot's original PNG is often smaller than the browser's PNG of the scaled copy.
-    const originalEligible = Boolean(acceptedMimeType) && !(format === 'jpeg' && jpegHasExif(bytes))
+    const originalEligible = Boolean(acceptedMimeType) && !hasEmbeddedMetadata(format, bytes)
     const { canvas, context } = drawScaled(environment, image, width, height)
     try {
       const chosen = await chooseEncoding(surfaceFor(environment, canvas, context, width, height), {

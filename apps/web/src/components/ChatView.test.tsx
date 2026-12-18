@@ -952,9 +952,13 @@ describe('ChatView image conversion and compression', () => {
     expect(onSend).toHaveBeenCalledWith('four photos', ['image-0', 'image-1', 'image-2', 'image-3'])
   })
 
-  test('names a file that could not be read as an image and attaches the rest', async () => {
+  test('names files that could not be read or prepared and attaches the rest', async () => {
     const prepareImage = mock(async (file: File) =>
-      file.name === 'broken.heic' ? { ok: false as const, name: file.name } : await passThroughImage(file)
+      file.name === 'broken.heic'
+        ? { ok: false as const, name: file.name, reason: 'unreadable' as const }
+        : file.name === 'offline.heic'
+          ? { ok: false as const, name: file.name, reason: 'failed' as const }
+          : await passThroughImage(file)
     )
     const { dom, window } = await renderChatView(
       <ChatView items={[]} agentId="agent-1" onSend={() => undefined} dependencies={{ prepareImage }} />
@@ -963,14 +967,18 @@ describe('ChatView image conversion and compression', () => {
     await attachImages(
       dom,
       window,
-      [sizedImage(window, 'broken.heic', 1 * MB), sizedImage(window, 'fine.png', 1 * MB)],
+      [
+        sizedImage(window, 'broken.heic', 1 * MB),
+        sizedImage(window, 'offline.heic', 1 * MB),
+        sizedImage(window, 'fine.png', 1 * MB),
+      ],
       1
     )
 
     expect(window.document.querySelector('[role="alert"]')?.textContent).toBe(
-      'Image attachment failed: Could not read broken.heic as an image. Try saving it as JPEG or PNG.'
+      'Image attachment failed: Could not read broken.heic as an image. Try saving it as JPEG or PNG. Could not prepare offline.heic for upload. Check your connection and attach it again.'
     )
-    expect(prepareImage).toHaveBeenCalledTimes(2)
+    expect(prepareImage).toHaveBeenCalledTimes(3)
   })
 
   test('shows Preparing... and keeps send disabled while images are processed', async () => {

@@ -21,15 +21,23 @@ interface Libheif {
   HeifDecoder: new () => HeifDecoder
 }
 
+/** The decoder itself could not be loaded (a dropped connection, say): the file may be fine, so try again. */
+export class HeicDecoderUnavailable extends Error {
+  constructor(cause: unknown) {
+    super('The HEIC decoder could not be loaded', { cause })
+    this.name = 'HeicDecoderUnavailable'
+  }
+}
+
 let loading: Promise<HeifDecoder> | null = null
 
 function loadDecoder(): Promise<HeifDecoder> {
   loading ??= import('libheif-js/libheif-wasm/libheif-bundle.mjs')
     .then((module) => new (module.default() as Libheif).HeifDecoder())
     .catch((error: unknown) => {
-      // Let a later attempt retry, for example after a dropped connection.
+      // Let a later attempt retry.
       loading = null
-      throw error
+      throw new HeicDecoderUnavailable(error)
     })
   return loading
 }

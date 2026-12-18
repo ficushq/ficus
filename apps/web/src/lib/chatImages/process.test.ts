@@ -175,6 +175,24 @@ describe('processImage', () => {
     await expect(processImage(file(HEIC_HEAD, 'IMG_0002.HEIC', ''), env)).rejects.toBeInstanceOf(ImageDecodeError)
   })
 
+  test('does not report a HEIC as unreadable when only its decoder failed to load', async () => {
+    decodable = () => null
+    const { env, decodeHeic } = environment()
+    decodeHeic.mockImplementation(async () => {
+      throw Object.assign(new Error('The HEIC decoder could not be loaded'), { name: 'HeicDecoderUnavailable' })
+    })
+    const attempt = processImage(file(HEIC_HEAD, 'IMG_0003.HEIC', ''), env)
+    await expect(attempt).rejects.toThrow('could not be loaded')
+    await expect(attempt).rejects.not.toBeInstanceOf(ImageDecodeError)
+  })
+
+  test('re-encodes a small PNG carrying EXIF instead of sending it as it is', async () => {
+    const { env } = environment({ encodedSizes: { 'image/png': 400 * KB } })
+    const withExif = [...PNG_HEAD, 0, 0, 0, 4, ...ascii('eXIf'), 0, 0, 0, 0, 0, 0, 0, 0]
+    const result = await processImage(file(withExif, 'shot.png', 'image/png', 120 * KB), env)
+    expect(result.untouched).toBe(false)
+  })
+
   test('falls back to element decoding on the page for formats only an image element can read', async () => {
     decodable = () => null
     const { env } = environment()

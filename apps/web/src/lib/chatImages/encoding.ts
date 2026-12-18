@@ -49,7 +49,7 @@ export interface ImageSurface {
 
 export interface EncodingChoice {
   format: ImageFormat
-  /** The untouched file, offered when the server accepts its format and it is not a JPEG carrying EXIF. */
+  /** The untouched file, offered when the server accepts its format and it carries no EXIF or XMP metadata. */
   original: EncodedImage | null
   /** The server does not accept the format, so the upload is converted to JPEG (PNG when it has transparency). */
   mustConvert: boolean

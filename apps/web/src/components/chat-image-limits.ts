@@ -33,6 +33,14 @@ export function unreadableImagesNotice(names: string[]): string | null {
     : `Could not read these files as images: ${names.join(', ')}. Try saving them as JPEG or PNG.`
 }
 
+/** Names the chosen images whose preparation failed for a reason other than the file, which a retry may fix. */
+export function unpreparedImagesNotice(names: string[]): string | null {
+  if (names.length === 0) return null
+  return names.length === 1
+    ? `Could not prepare ${names[0]} for upload. Check your connection and attach it again.`
+    : `Could not prepare these images for upload: ${names.join(', ')}. Check your connection and attach them again.`
+}
+
 /** An attached image's size for its thumbnail: kilobytes under a megabyte, so small images do not read "0 MB". */
 export function formatImageSize(bytes: number): string {
   return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : formatImageAttachmentMegabytes(bytes)

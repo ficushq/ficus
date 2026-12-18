@@ -235,6 +235,50 @@ export function jpegHasExif(bytes: Uint8Array): boolean {
   return false
 }
 
+/** JPEGs carrying an APP1 (EXIF or XMP) or APP13 (IPTC) block, any of which can hold location data. */
+function jpegHasMetadata(bytes: Uint8Array): boolean {
+  let offset = 2
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) return false
+    const marker = bytes[offset + 1]!
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2
+      continue
+    }
+    if (marker === 0xda || marker === 0xd9) return false
+    if (marker === 0xe1 || marker === 0xed) return true
+    offset += 2 + ((bytes[offset + 2]! << 8) | bytes[offset + 3]!)
+  }
+  return false
+}
+
+/** PNGs with an EXIF chunk or an international text chunk (where XMP lives). */
+function pngHasMetadata(bytes: Uint8Array): boolean {
+  let offset = 8
+  while (offset + 8 <= bytes.length) {
+    const length =
+      ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0
+    const type = ascii(bytes, offset + 4, 4)
+    if (type === 'eXIf' || type === 'iTXt') return true
+    if (type === 'IEND') return false
+    offset += 12 + length
+  }
+  return false
+}
+
+/**
+ * Whether a file the server accepts as it is carries EXIF or XMP metadata, which can hold the GPS location
+ * and a rotation flag. Such a file is always re-encoded, which drops the metadata and bakes the rotation
+ * into the pixels, so it never goes up untouched.
+ */
+export function hasEmbeddedMetadata(format: ImageFormat, bytes: Uint8Array): boolean {
+  if (format === 'jpeg') return jpegHasMetadata(bytes)
+  if (format === 'png') return pngHasMetadata(bytes)
+  // WebP's extended header flags its EXIF (0x08) and XMP (0x04) chunks.
+  if (format === 'webp') return ascii(bytes, 12, 4) === 'VP8X' && ((bytes[20] ?? 0) & 0x0c) !== 0
+  return false
+}
+
 /** The name a converted image goes by: the original name with the extension of its new format. */
 export function renameForMimeType(name: string, mimeType: AcceptedImageMimeType): string {
   const extension = mimeType === 'image/jpeg' ? 'jpg' : mimeType.slice('image/'.length)
