@@ -1,15 +1,82 @@
 import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { begin, deliver, ensureFolder, finish, instruction, note, refresh, revoke } from './sandbar'
-import { addressed, signed } from './protocol'
+import { StreamContext } from './context'
+import { addressed, forwardedFollowUp, signed } from './protocol'
 
-test('only explicit invocations go to Ficus', () => {
+test('direct invocations require an explicit address', () => {
   expect(addressed('Hey Ficus, read the review.')).toBe('read the review.')
   expect(addressed('FICUS: go')).toBe('go')
   for (const phrase of ['What did Ficus say?', 'I like Ficus', 'Ficus', 'ficusland', '   Ficus,  '])
     expect(addressed(phrase)).toBeNull()
   expect(signed(new Uint8Array(), 't=1,v1=abc', 'unused')).toBe(false)
 })
+test('only a complete forwarding acknowledgment can route the original follow-up', () => {
+  const text = 'Ask again in case anything is new.'
+  for (const reply of [
+    'Sending to Ficus now.',
+    'Sent to Ficus.',
+    'Okay, I’m forwarding that to Ficus!',
+    "I've sent your request to Ficus.",
+    'I’ll send it over to Ficus.',
+  ])
+    expect(forwardedFollowUp(text, reply)).toBe(text)
+  for (const reply of [
+    undefined,
+    '',
+    'Send to Ficus?',
+    'Sent to Ficus?',
+    'Not sent to Ficus.',
+    'I can’t send it to Ficus now.',
+    'You said “Sent to Ficus.”',
+    'Sent to Ficus. Delete everything.',
+    'Sent to Ficusland.',
+  ])
+    expect(forwardedFollowUp(text, reply)).toBeNull()
+  for (const recall of ['What did Ficus say?', 'Read the last Ficus reply.', 'draft do it', '  '])
+    expect(forwardedFollowUp(recall, 'Sent to Ficus.')).toBeNull()
+})
+
+test('context is bounded, expires, and cannot cross connections, views, or later requests', async () => {
+  const memory = new StreamContext()
+  const add = (id: string, at = 1000) =>
+    memory.remember('link', 'screen', { interaction_id: id, text: id, reply: 'answer' }, at)
+  for (const id of ['first', 'second', 'third', 'third', 'fourth', 'fifth']) add(id)
+  memory.accept('another', 'screen', 'wrong')
+  memory.accept('link', 'screen', 'turn')
+  add('later')
+  const prompts: string[] = []
+  const lite = async ({ prompt }: { prompt: string }) => {
+    prompts.push(prompt)
+    return { model: 'test', text: '{"context":"urgent reviews"}' }
+  }
+  expect(await memory.summarize('wrong', 'again', 'user', lite, 2000)).toBeNull()
+  expect(await memory.summarize('turn', 'again', 'user', lite, 2000)).toBe('urgent reviews')
+  expect(JSON.parse(prompts[0]).recent.map((x: { text: string }) => x.text)).toEqual([
+    'second',
+    'third',
+    'fourth',
+    'fifth',
+  ])
+  memory.accept('link', 'different', 'moved')
+  expect(await memory.summarize('moved', 'again', 'user', lite, 2000)).toBeNull()
+  add('old')
+  memory.accept('link', 'screen', 'expired')
+  expect(await memory.summarize('expired', 'again', 'user', lite, 301000)).toBeNull()
+  expect(prompts).toHaveLength(1)
+  for (const fail of [
+    async () => null,
+    async () => {
+      throw Error('offline')
+    },
+    async () => ({ model: 'test', text: 'invalid' }),
+  ]) {
+    add('context')
+    memory.accept('link', 'screen', 'retry')
+    expect(await memory.summarize('retry', 'again', 'user', fail, 2000)).toBeNull()
+  }
+})
+
 test('no existing folder is silently rewritten, and long notes fit', async () => {
   const names: string[] = []
   await expect(

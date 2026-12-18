@@ -17,11 +17,39 @@ export const paperView = z
   })
   .refine((v) => (!v.armed || (v.screen === 'item' && !!v.item)) && (!v.waitId || !!v.streamId))
 export type PaperView = z.infer<typeof paperView>
-export const interaction = z.object({ interaction_id: z.string().trim().min(1).max(200), text: z.string().max(16000) })
+export const interaction = z.object({
+  interaction_id: z.string().trim().min(1).max(200),
+  text: z.string().max(16000),
+  // Older clients omit reply. Unexpected optional fields must not break direct requests.
+  reply: z.string().max(16000).optional().catch(undefined),
+})
 export function addressed(text: string) {
-  // Only the user's explicit address counts. A model's "Sent to Ficus" is never authorization.
   return /^\s*(?:hey\s+)?ficus(?:[\s,.:;!?–—-]+)([\s\S]+)$/i.exec(text)?.[1]?.trim() || null
 }
+
+// Match a whole acknowledgment, never a mention, question, quote or failure.
+// Stream's generated reply is a routing hint only. It never becomes user input.
+export function forwardedFollowUp(text: string, reply?: string) {
+  const request = text.trim()
+  if (!request || !reply || reply.length > 160 || /^(?:draft|(?:hey\s+)?ficus)\b/i.test(request)) return null
+  if (/^(?:what (?:did|does|has) ficus (?:say|reply|answer)|(?:read|repeat|play)\b.*\bficus\b)/i.test(request))
+    return null
+  const ack = reply
+    .trim()
+    .toLowerCase()
+    .replaceAll('’', "'")
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:ok(?:ay)?|sure|got it)[,.! ]+/, '')
+    .replace(/[.!]+$/, '')
+  if (
+    !/^(?:(?:i'm |i am )?(?:sending|forwarding)|(?:i |i've |i have )?(?:sent|forwarded)|i'll (?:send|forward))(?: (?:it|that|this|your (?:message|request|question)))?(?: (?:over|back))? to ficus(?: (?:right now|now|again))?$/.test(
+      ack
+    )
+  )
+    return null
+  return request
+}
+
 export function signed(body: Uint8Array, header: string, key: string, now = Date.now()) {
   const m = /^t=(\d{1,12}),v1=([0-9a-f]{64})$/i.exec(header)
   if (!m || Math.abs(now / 1000 - Number(m[1])) > 300) return false

@@ -44,8 +44,8 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
         Sandbar Stream Ring
       </h3>
       <p className="text-muted">
-        Say “Ficus, what needs my attention?” Then ask Stream “What did Ficus say?” to hear the latest reply in your
-        Stream voice.
+        Start with “Ficus, what needs my attention?” For 15 minutes, you can follow up without saying “Ficus” if Stream
+        confirms it’s forwarding your request. Ask “What did Ficus say?” to hear the latest reply.
       </p>
       {status.isLoading && <p role="status">Checking connection…</p>}
       {status.isLoadingError && (
@@ -68,9 +68,9 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
       {link?.available && (
         <>
           <p className="text-muted">
-            Requires Stream on iPhone with Upstream. Stream sends every saved interaction to this server. Ficus keeps
-            only requests starting with “Ficus” or “Hey Ficus”. They use your Assistant permissions. Replies are saved
-            as notes in Stream.
+            Requires Stream on iPhone with Upstream. Stream sends every saved interaction to this server. During a Ficus
+            conversation, up to four recent exchanges stay in memory for five minutes. On a follow-up, the Lite model
+            can summarize them for your Assistant. Replies are saved as Stream notes.
           </p>
           {link.connected && link.url && (
             <form

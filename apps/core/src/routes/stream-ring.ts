@@ -1,12 +1,13 @@
 import { Hono } from 'hono'
-import { and, eq, gt, isNull, sql, asc } from 'drizzle-orm'
+import { and, eq, gt, isNull, sql, asc, desc } from 'drizzle-orm'
 import { z } from 'zod'
 import { db, deviceTokens, streamLinks as links, streamTurns as turns, users } from '../db'
 import { parseJsonObjectBody } from '../middleware/json-body-errors'
 import { requirePermission } from '../middleware/require-permission'
 import { createLogger } from '../lib/infra/logger'
 import { resolvePublicAppUrl } from '../lib/public-app-url'
-import { addressed, interaction, paperView, signed } from '../services/stream-ring/protocol'
+import { streamContext, viewKey } from '../services/stream-ring/context'
+import { addressed, forwardedFollowUp, interaction, paperView, signed } from '../services/stream-ring/protocol'
 import {
   StreamSetupError,
   begin,
@@ -42,7 +43,7 @@ function publicBase() {
   return base?.startsWith('https://') ? base : null
 }
 
-// Sandbar sends every interaction. Never log the payload or persist anything before routing.
+// Sandbar sends every interaction. Never log the payload or persist unrouted exchanges.
 export const streamWebhook = new Hono().post('/:id', async (c) => {
   const id = c.req.param('id')
   if (!z.uuid().safeParse(id).success) return c.body(null, 401)
@@ -63,8 +64,9 @@ export const streamWebhook = new Hono().post('/:id', async (c) => {
     } catch {
       return 400
     }
-    const request = addressed(payload.text)
-    if (!request) return 204
+    const direct = addressed(payload.text)
+    const request = direct ?? forwardedFollowUp(payload.text, payload.reply)
+    if (!direct && (!link.lastReceived || Date.now() - link.lastReceived.getTime() >= 15 * 60_000)) return 204
     let view = link.viewUntil && link.viewUntil.getTime() > Date.now() ? link.view : null
     if (
       view &&
@@ -73,6 +75,29 @@ export const streamWebhook = new Hono().post('/:id', async (c) => {
           .length)
     )
       view = null
+    const scope = viewKey(link.paperId, view)
+    if (!direct) {
+      // A generated acknowledgment can continue a recent conversation, never
+      // open one or move it to a different review, display, or dictation mode.
+      const [previous] = await tx
+        .select({ phase: turns.phase, view: turns.view, paperId: turns.paperId })
+        .from(turns)
+        .where(and(eq(turns.linkId, id), gt(turns.createdAt, sql`now() - interval '15 minutes'`)))
+        .orderBy(desc(turns.createdAt), desc(turns.id))
+        .limit(1)
+      if (
+        !previous ||
+        previous.phase === 'draft' ||
+        previous.phase === 'failed' ||
+        view?.armed ||
+        viewKey(previous.paperId, previous.view) !== scope
+      )
+        return 204
+    }
+    if (!request) {
+      streamContext.remember(link.conversationId, scope, payload)
+      return 204
+    }
     // A draft belongs only to the armed screen. Never dispatch a late dictation as a command.
     const words = /^draft[\s,:.-]+([\s\S]+)$/i.exec(request)?.[1]?.trim()
     if (/^draft\b/i.test(request) && (!words || !view?.armed)) return 409
@@ -90,7 +115,10 @@ export const streamWebhook = new Hono().post('/:id', async (c) => {
       })
       .onConflictDoNothing()
       .returning({ id: turns.id })
-    if (inserted.length) await tx.update(links).set({ lastReceived: new Date() }).where(eq(links.id, id))
+    if (inserted.length) {
+      await tx.update(links).set({ lastReceived: new Date() }).where(eq(links.id, id))
+      streamContext.accept(link.conversationId, scope, direct ? undefined : inserted[0].id)
+    }
     return 202
   })
   return c.body(null, status)
@@ -295,7 +323,8 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
     const [removed] = await db
       .delete(links)
       .where(eq(links.userId, c.get('owner')))
-      .returning({ grant: links.grant })
+      .returning({ grant: links.grant, conversationId: links.conversationId })
+    if (removed) streamContext.clear(removed.conversationId)
     let revoked = !removed?.grant
     if (removed?.grant) {
       try {

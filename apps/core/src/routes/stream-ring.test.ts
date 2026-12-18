@@ -41,8 +41,14 @@ const path = (url: string, token: string, body?: unknown, method = body ? 'POST'
     body: body ? JSON.stringify(body) : undefined,
     method,
   })
-const post = (text: string, id = String(crypto.randomUUID()), secret = key, time = Math.floor(Date.now() / 1000)) => {
-  const body = JSON.stringify({ text, reply: 'Sent to Ficus.', interaction_id: id })
+const post = (
+  text: string,
+  id = String(crypto.randomUUID()),
+  secret = key,
+  time = Math.floor(Date.now() / 1000),
+  reply = 'Sent to Ficus.'
+) => {
+  const body = JSON.stringify({ text, reply, interaction_id: id })
   const sig = createHmac('sha256', secret)
     .update(time + '.' + body)
     .digest('hex')
@@ -52,6 +58,8 @@ const post = (text: string, id = String(crypto.randomUUID()), secret = key, time
     headers: { 'X-Stream-Signature': 't=' + time + ',v1=' + sig },
   })
 }
+const exchange = (text: string, reply: string, id = String(crypto.randomUUID())) =>
+  post(text, id, key, undefined, reply)
 const rows = () => db.select().from(streamTurns).where(eq(streamTurns.linkId, link))
 beforeAll(async () => {
   user = await createTestAdmin({ prefix })
@@ -74,6 +82,7 @@ test('rejects wrong signatures, stale timestamps and unrelated notes even with a
   expect((await post('Ficus, hello', undefined, 'wrong')).status).toBe(401)
   expect((await post('Ficus, hello', undefined, key, 1234)).status).toBe(401)
   expect((await post('What did Ficus say?')).status).toBe(204)
+  expect((await exchange('Ask again.', 'Sending to Ficus now.')).status).toBe(204)
   expect(await rows()).toHaveLength(0)
 })
 test('only the selected Paper can sync and no device can change the personal integration', async () => {
@@ -208,6 +217,39 @@ test('standalone requests enter an owned Assistant, then only its matching reply
   expect((await rows()).find((r) => r.id === t.id)?.phase).toBe('done')
 })
 
+test('a signed conversational follow-up uses the existing Assistant and only Lite-selected context', async () => {
+  const prior = (await rows()).find((r) => r.phase === 'done')!
+  const question = 'Ask again in case anything is new.'
+  expect((await exchange('What needs my attention now?', 'You had two reviews.')).status).toBe(204)
+  expect((await exchange('Only urgent ones.', 'Okay.')).status).toBe(204)
+  expect((await exchange('What did Ficus say?', 'Sent to Ficus.')).status).toBe(204)
+  expect((await exchange(question, 'Sending to Ficus now.', 'follow')).status).toBe(202)
+  expect((await exchange(question, 'Sending to Ficus now.', 'follow')).status).toBe(202)
+  const calls: string[] = []
+  await processNext(undefined, async (call) => {
+    calls.push(call.prompt)
+    expect(call.tier).toBe('lite')
+    expect(call.source?.userId).toBe(user.id)
+    return { model: 'fake', text: '{"context":"The user wants an updated count of urgent reviews."}' }
+  })
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toContain('Only urgent ones.')
+  const follow = (await rows()).filter((r) => r.interaction === 'follow')
+  expect(follow).toHaveLength(1)
+  expect(follow[0]).toMatchObject({ request: question, agentId: prior.agentId, phase: 'waiting' })
+  const prompts = await db.select().from(messages).where(eq(messages.agentId, prior.agentId!))
+  const message = prompts.find((m) => m.content.endsWith(question))!
+  expect(message.content).toContain('updated count of urgent reviews')
+  expect(message.content).not.toContain('Only urgent ones.')
+  expect(message.content).not.toContain('Sending to Ficus now.')
+  await db.update(streamTurns).set({ phase: 'done', answer: 'None.' }).where(eq(streamTurns.id, follow[0].id))
+  await db
+    .update(streamLinks)
+    .set({ lastReceived: new Date(0) })
+    .where(eq(streamLinks.id, link))
+  expect((await exchange(question, 'Sending to Ficus now.')).status).toBe(204)
+})
+
 test('Paper uses the existing review conversation and a changed screen cannot receive its reply', async () => {
   const [squad] = await db.insert(squads).values({ name: prefix, purpose: 'Test' }).returning()
   try {
@@ -249,6 +291,7 @@ test('Paper uses the existing review conversation and a changed screen cannot re
       .set({ phase: 'ready', answer: 'The index.', due: sql`now()` })
       .where(eq(streamTurns.id, t.id))
     expect(await sync({ screen: 'home', session: crypto.randomUUID() })).toEqual({ enabled: true })
+    expect((await exchange('Ask again.', 'Sent to Ficus.')).status).toBe(204)
     expect(await sync(view)).toEqual({ enabled: true, id: t.id, answer: 'The index.' })
     expect((await path('', user.token, { paperId: null }, 'PUT')).status).toBe(200)
     expect(await sync(view)).toEqual({ enabled: false })

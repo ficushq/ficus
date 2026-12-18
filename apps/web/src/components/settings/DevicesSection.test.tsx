@@ -164,6 +164,8 @@ describe('Stream Ring', () => {
       </QueryClientProvider>
     )
     expect(html).toContain('What did Ficus say?')
+    expect(html).toContain('four recent exchanges')
+    expect(html).toContain('15 minutes')
     expect(html).toContain('Display 0')
     expect(html).not.toContain('Display 1')
     expect(html).not.toContain('Display 2')
