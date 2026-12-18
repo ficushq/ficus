@@ -257,7 +257,8 @@ describe('durable host capacity claims', () => {
     expect(await db.transaction((tx) => readHostCapacity(tx, machineId))).toMatchObject({ activeBoxes: 1 })
   })
 
-  test('unadmitted generations cannot mutually occupy the last startup slot', async () => {
+  /** Two unadmitted generations on a 2-CPU host whose other startup slot is taken. */
+  async function pendingGenerations() {
     await db
       .update(machines)
       .set({ capabilities: { cpus: 2 } })
@@ -279,23 +280,76 @@ describe('durable host capacity claims', () => {
       .values([{ sandboxId: 'agent_pending_a' }, { sandboxId: 'agent_pending_b' }])
       .returning()
     provisionIds.push(...attempts.map((attempt) => attempt.id))
+    return attempts as [(typeof attempts)[number], (typeof attempts)[number]]
+  }
+  const claimStartup = (attempt: { id: number; sandboxId: string }) =>
+    db.transaction((tx) =>
+      claimHostCapacity(tx, { kind: 'provision', provisionAttemptId: attempt.id }, resources(attempt.sandboxId))
+    )
+
+  test('unadmitted generations cannot mutually occupy the last startup slot', async () => {
+    const attempts = await pendingGenerations()
     // A small host has the floor of two slots; one is already starting.
     await withStartupSlots(1, () =>
       withVmSetupLease(attempts[0].sandboxId, () =>
         withVmSetupLease(attempts[1].sandboxId, async () => {
-          const outcomes = await Promise.all(
-            attempts.map((attempt) =>
-              db.transaction((tx) =>
-                claimHostCapacity(
-                  tx,
-                  { kind: 'provision', provisionAttemptId: attempt.id },
-                  resources(attempt.sandboxId)
-                )
+          const outcomes = await Promise.all(attempts.map(claimStartup))
+          expect(outcomes.filter((outcome) => outcome.allowed)).toHaveLength(1)
+          // The loser either evaluated after the winner committed ('starting')
+          // or found the winner still holding the capacity try-lock ('busy').
+          // Both refuse without a claim, and callers retry both as machine capacity.
+          const refused = outcomes.find((outcome) => !outcome.allowed)
+          expect(['starting', 'busy']).toContain(refused?.reason ?? 'none')
+          const claimed = await db
+            .select({ sandboxId: machineCapacityClaims.sandboxId })
+            .from(machineCapacityClaims)
+            .where(
+              inArray(
+                machineCapacityClaims.provisionAttemptId,
+                attempts.map((attempt) => attempt.id)
               )
             )
-          )
-          expect(outcomes.filter((outcome) => outcome.allowed)).toHaveLength(1)
-          expect(outcomes.find((outcome) => !outcome.allowed)?.reason).toBe('starting')
+          expect(claimed).toHaveLength(1)
+          expect(await db.transaction((tx) => readHostCapacity(tx, machineId))).toMatchObject({ startingBoxes: 2 })
+        })
+      )
+    )
+  })
+
+  // CI 2026-12-17: the loser of the race above was refused 'busy' because the
+  // winner's transaction still held the try-lock after the loser's retries.
+  test('a claim racing an uncommitted winner is refused busy, then starting once it commits', async () => {
+    const [first, second] = await pendingGenerations()
+    await withStartupSlots(1, () =>
+      withVmSetupLease(first.sandboxId, () =>
+        withVmSetupLease(second.sandboxId, async () => {
+          let release!: () => void
+          const held = new Promise<void>((resolve) => (release = resolve))
+          let claimed!: () => void
+          const winnerClaimed = new Promise<void>((resolve) => (claimed = resolve))
+          const winner = db.transaction(async (tx) => {
+            const result = await claimHostCapacity(
+              tx,
+              { kind: 'provision', provisionAttemptId: first.id },
+              resources(first.sandboxId)
+            )
+            claimed()
+            await held
+            return result
+          })
+          try {
+            await winnerClaimed
+            expect(await claimStartup(second)).toEqual({ allowed: false, reason: 'busy' })
+          } finally {
+            release()
+          }
+          expect(await winner).toEqual({ allowed: true })
+          expect(await claimStartup(second)).toMatchObject({ allowed: false, reason: 'starting' })
+          const claims = await db
+            .select({ provisionAttemptId: machineCapacityClaims.provisionAttemptId })
+            .from(machineCapacityClaims)
+            .where(inArray(machineCapacityClaims.provisionAttemptId, [first.id, second.id]))
+          expect(claims).toEqual([{ provisionAttemptId: first.id }])
         })
       )
     )
