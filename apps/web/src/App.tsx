@@ -17,6 +17,7 @@ import { StorageBanner } from './components/StorageBanner'
 import { MaintenanceBanner } from './components/MaintenanceBanner'
 import { AppHeader, MobileBottomNav, DesktopFooter } from './components/AppNav'
 import { LoginPage } from './components/LoginPage'
+import { AuthUnavailablePage } from './components/auth/AuthUnavailablePage'
 import { DemoAccessPage } from './components/auth/DemoAccessPage'
 import { TokenRegisterPage } from './components/auth/TokenRegisterPage'
 import { AddPasskeyPage } from './components/auth/AddPasskeyPage'
@@ -57,6 +58,9 @@ export default function App() {
   const {
     authRequired,
     authStatus,
+    authStatusError,
+    authStatusLoading,
+    retryAuthStatus,
     isAuthenticated,
     needsFirstAdminSetup,
     needsAdminCompletion,
@@ -66,8 +70,21 @@ export default function App() {
   } = useAuth()
   const location = useLocation()
 
+  // The sign-in mode is unknown until /auth/status answers validly. On failure show the
+  // connection error, never a guessed sign-in method; before every other route so a
+  // deep link (invite, setup link, the farm) keeps its address and resumes after Retry.
+  if (authStatus === null && authStatusError) {
+    return (
+      <AuthUnavailablePage
+        error={authStatusError}
+        retrying={authStatusLoading}
+        onRetry={() => void retryAuthStatus()}
+      />
+    )
+  }
+
   // Still checking auth status
-  if (authRequired === null) return null
+  if (authRequired === null || authStatus === null) return null
 
   // Invite / passkey-recovery deep link. Checked BEFORE the auth gate (the /voice
   // precedent) because the whole point is that the visitor has no session yet — the

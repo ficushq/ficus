@@ -13,6 +13,8 @@ import { farmNavigation } from './components/navModel'
 let status: AuthStatus
 let validSession: boolean
 let validation: AuthValidation = { valid: true }
+/** When set, answers /auth/status instead of `status` (an outage, a proxy error page, a bad body). */
+let statusOverride: (() => Response | Promise<Response>) | null = null
 
 const baseStatus: AuthStatus = {
   authEnabled: true,
@@ -47,6 +49,7 @@ describe('App auth gate', () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url.includes('/auth/status')) {
+        if (statusOverride) return statusOverride()
         return Response.json(status)
       }
       if (url.includes('/auth/validate')) {
@@ -101,6 +104,169 @@ describe('App auth gate', () => {
     await dom.cleanup()
     queryClient = null
     validation = { valid: true }
+    statusOverride = null
+  })
+
+  describe('when the sign-in mode cannot be determined', () => {
+    const passkeyStatus = (): AuthStatus => ({ ...baseStatus, mode: 'passkey', hasUsers: true, hasAdminUser: true })
+    const offline = () => {
+      throw new TypeError('Failed to fetch')
+    }
+
+    /** No sign-in method, setup funnel or app content is on screen; only the connection error. */
+    function expectOnlyConnectionError() {
+      expect(container.querySelector('[data-testid="auth-unavailable"]')).not.toBeNull()
+      expect(container.querySelector('input[type="password"]')).toBeNull()
+      expect(container.textContent).not.toContain('Sign in with passkey')
+      expect(container.textContent).not.toContain('Set up Ficus')
+      expect(container.textContent).not.toContain('Login')
+      expect(container.querySelector('[data-testid="app-shell"]')).toBeNull()
+      expect(container.querySelector('button')?.textContent).toBe('Retry')
+    }
+
+    async function clickRetry() {
+      const retry = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Retry')
+      if (!retry) throw new Error('no Retry button')
+      await dom.act(async () => {
+        retry.click()
+      })
+    }
+
+    test('offline shows a connection error, not a password form', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = offline
+      await render('/')
+
+      expectOnlyConnectionError()
+      expect(container.textContent).toContain("Couldn't connect to the Ficus server")
+    })
+
+    test('an HTML 502 from a proxy shows the HTTP status', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = () =>
+        new Response('<html><body><h1>502 Bad Gateway</h1></body></html>', {
+          status: 502,
+          headers: { 'Content-Type': 'text/html' },
+        })
+      await render('/')
+
+      expectOnlyConnectionError()
+      expect(container.textContent).toContain('HTTP 502')
+      expect(container.textContent).not.toContain('Bad Gateway')
+    })
+
+    test('a JSON 5xx shows the HTTP status and the server reason', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = () => Response.json({ error: 'Database unavailable' }, { status: 503 })
+      await render('/')
+
+      expectOnlyConnectionError()
+      expect(container.textContent).toContain('HTTP 503')
+      expect(container.textContent).toContain('Database unavailable')
+    })
+
+    test('a JSON error object with a 200 is not treated as auth disabled', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = () => Response.json({ error: 'Something went wrong' })
+      await render('/')
+
+      expectOnlyConnectionError()
+      expect(container.textContent).toContain('unexpected response')
+    })
+
+    test('a malformed status shows the error instead of guessing a mode', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = () => Response.json({ authEnabled: true, hasUsers: true })
+      await render('/')
+
+      expectOnlyConnectionError()
+    })
+
+    test('a still-valid session cookie does not open the app while the mode is unknown', async () => {
+      status = passkeyStatus()
+      validSession = true
+      statusOverride = offline
+      await render('/settings')
+
+      expectOnlyConnectionError()
+    })
+
+    test('the error covers deep links too, and Retry resumes them at the same address', async () => {
+      status = { ...passkeyStatus(), canSelfRegister: false }
+      validSession = false
+      statusOverride = offline
+      await render('/register?token=some-invite-token')
+
+      expectOnlyConnectionError()
+
+      statusOverride = null
+      await clickRetry()
+
+      expect(container.querySelector('[data-testid="auth-unavailable"]')).toBeNull()
+      // The invite ceremony, not the login page: the address and its token survived.
+      expect(container.textContent).toContain('passkey')
+      expect(container.textContent).not.toContain('Sign in with passkey')
+    })
+
+    test('Retry after the server recovers restores passkey sign-in without a reload', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = () => new Response('Bad Gateway', { status: 502 })
+      await render('/')
+      expectOnlyConnectionError()
+
+      statusOverride = null
+      await clickRetry()
+
+      expect(container.querySelector('[data-testid="auth-unavailable"]')).toBeNull()
+      expect(container.textContent).toContain('Sign in with passkey')
+      expect(container.querySelector('input[type="password"]')).toBeNull()
+    })
+
+    test('Retry also rechecks the session, so a valid cookie opens the app', async () => {
+      status = passkeyStatus()
+      validSession = true
+      statusOverride = offline
+      await render('/')
+      expectOnlyConnectionError()
+
+      statusOverride = null
+      await clickRetry()
+
+      expect(container.querySelector('[data-testid="app-shell"]')).not.toBeNull()
+    })
+
+    test('a Retry that fails again keeps the error with the new reason', async () => {
+      status = passkeyStatus()
+      validSession = false
+      statusOverride = offline
+      await render('/')
+
+      statusOverride = () => Response.json({ error: 'Starting up' }, { status: 503 })
+      await clickRetry()
+
+      expectOnlyConnectionError()
+      expect(container.textContent).toContain('Starting up')
+    })
+
+    test('Retry into a fresh instance shows first-admin setup', async () => {
+      status = { ...baseStatus }
+      validSession = false
+      statusOverride = offline
+      await render('/')
+      expectOnlyConnectionError()
+
+      statusOverride = null
+      await clickRetry()
+
+      expect(container.textContent).toContain('Set up Ficus')
+      expect(container.textContent).toContain('Enter the instance password')
+    })
   })
 
   test('the bootstrap session with an unfinished admin renders the finish screen, not the shell', async () => {
