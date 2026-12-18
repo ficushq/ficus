@@ -25,6 +25,37 @@ export function oversizedImagesNotice(oversized: File[]): string | null {
     : `These images are too large to attach: ${named}. Images can be up to ${PER_IMAGE_LIMIT} each.`
 }
 
+/** Names the chosen files that could not be read as images, so none disappears without a word. */
+export function unreadableImagesNotice(names: string[]): string | null {
+  if (names.length === 0) return null
+  return names.length === 1
+    ? `Could not read ${names[0]} as an image. Try saving it as JPEG or PNG.`
+    : `Could not read these files as images: ${names.join(', ')}. Try saving them as JPEG or PNG.`
+}
+
+/** Names the chosen images whose preparation failed for a reason other than the file, which a retry may fix. */
+export function unpreparedImagesNotice(names: string[]): string | null {
+  if (names.length === 0) return null
+  return names.length === 1
+    ? `Could not prepare ${names[0]} for upload. Check your connection and attach it again.`
+    : `Could not prepare these images for upload: ${names.join(', ')}. Check your connection and attach them again.`
+}
+
+/** An attached image's size for its thumbnail: kilobytes under a megabyte, so small images do not read "0 MB". */
+export function formatImageSize(bytes: number): string {
+  return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : formatImageAttachmentMegabytes(bytes)
+}
+
+/** Describes an attached image as it will upload, and what it was before when preparing it changed it. */
+export function preparedImageDescription(
+  file: { name: string; size: number },
+  original?: { name: string; size: number }
+): string {
+  const uploaded = `${file.name}, ${formatImageSize(file.size)}`
+  if (!original || (original.name === file.name && original.size === file.size)) return uploaded
+  return `${uploaded} to upload (was ${original.name}, ${formatImageSize(original.size)})`
+}
+
 /** Warns, before anything uploads, that the attached images are over the per-message total. */
 export function imagesOverTotalWarning(totalBytes: number): string | null {
   if (totalBytes <= MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES) return null

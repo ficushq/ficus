@@ -14,10 +14,13 @@ export const PRECACHE_MAX_FILE_BYTES = 5 * 1024 * 1024
 // The farm is built into dist/farm but is its own app: never precache it.
 // pdf.js (~0.5 MB) only loads when someone opens a PDF attachment, so installed
 // apps shouldn't download it in the background; PDF preview needs the network.
+// The HEIC decoder (~2 MB, one copy for the image worker and one for the page)
+// only loads when someone attaches a HEIC photo, which needs the network to send.
 export const PRECACHE_GLOB_IGNORES = [
   '**/voice/dtln/dtln.js',
   '**/social-preview.png',
   'farm/**',
   '**/assets/pdf-*.js',
   '**/assets/pdf.worker*',
+  '**/assets/libheif-bundle-*.js',
 ]
