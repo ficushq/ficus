@@ -14,6 +14,7 @@ import { hasPermission, type UserIdentity } from '../rbac'
 import { findReviewGate } from '../workflows/review-reading'
 import { WorkStream } from '../../entities/WorkStream'
 import { completeWithTier } from '../model-tiers/light-completion-runtime'
+import { lateDictationGuardMs } from './protocol'
 import { streamContext, type Complete } from './context'
 import { deliver, refresh, seal, unseal, type Grant } from './sandbar'
 
@@ -248,7 +249,10 @@ async function tick() {
     if (Date.now() >= cleanAt) {
       streamContext.prune()
       await db.delete(turns).where(lt(turns.createdAt, after(-86400000)))
-      await db.update(links).set({ view: null, viewUntil: null }).where(lt(links.viewUntil, new Date()))
+      await db
+        .update(links)
+        .set({ view: null, viewUntil: null })
+        .where(lt(links.viewUntil, after(-lateDictationGuardMs)))
       cleanAt = Date.now() + 60000
     }
     for (let i = 0; i < 8 && timer; i++) if (!(await processNext())) break

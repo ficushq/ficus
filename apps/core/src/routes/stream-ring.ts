@@ -7,7 +7,15 @@ import { requirePermission } from '../middleware/require-permission'
 import { createLogger } from '../lib/infra/logger'
 import { resolvePublicAppUrl } from '../lib/public-app-url'
 import { streamContext, viewKey } from '../services/stream-ring/context'
-import { addressed, forwardedFollowUp, interaction, paperView, signed } from '../services/stream-ring/protocol'
+import {
+  addressed,
+  forwardedFollowUp,
+  interaction,
+  paperView,
+  paperViewLeaseMs,
+  lateDictationGuardMs,
+  signed,
+} from '../services/stream-ring/protocol'
 import {
   StreamSetupError,
   begin,
@@ -98,11 +106,14 @@ export const streamWebhook = new Hono().post('/:id', async (c) => {
       streamContext.remember(link.conversationId, scope, payload)
       return 204
     }
-    // A draft belongs only to the armed screen. Never dispatch a late dictation as a command.
+    // Paper chooses dictation mode. An expired selection must never supply
+    // context, but briefly suppress late speech after a dropped connection.
+    if (!view && link.view?.armed && link.viewUntil && Date.now() < link.viewUntil.getTime() + lateDictationGuardMs)
+      return 409
+    const draft = !!view?.armed
+    // Earlier firmware prompts for a leading "draft". Keep accepting it.
     const words = /^draft[\s,:.-]+([\s\S]+)$/i.exec(request)?.[1]?.trim()
-    if (/^draft\b/i.test(request) && (!words || !view?.armed)) return 409
-    const draft = !!words
-    if (view?.armed && !draft) return 409
+    if (/^draft\b/i.test(request) && (!words || !draft)) return 409
     const inserted = await tx
       .insert(turns)
       .values({
@@ -164,7 +175,7 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
         if (!link?.key) return { enabled: false }
         await tx
           .update(links)
-          .set({ view, viewUntil: view ? new Date(Date.now() + 25000) : null })
+          .set({ view, viewUntil: view ? new Date(Date.now() + paperViewLeaseMs) : null })
           .where(eq(links.id, link.id))
         const mine = and(eq(turns.linkId, link.id), eq(turns.paperId, id))
         if (ack)
@@ -193,7 +204,7 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
           )
           .orderBy(asc(turns.createdAt))
           .limit(1)
-        if (!turn) return { enabled: true }
+        if (!turn) return view.armed ? { enabled: true, dictation: true } : { enabled: true }
         if (turn.phase === 'draft') return { enabled: true, id: turn.id, draft: turn.request }
         if (turn.answer || turn.phase === 'failed')
           return {

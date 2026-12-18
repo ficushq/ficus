@@ -158,16 +158,29 @@ test('callback consumes state once and reports the failed step without provider 
 test('a draft is delivered only to that view, until acknowledged, and never runs as a command', async () => {
   const view = { session: crypto.randomUUID(), screen: 'item', armed: true, item: 'q1' }
   const sync = async (ack?: string) => (await path('/paper', paper.token, { view, ack })).json()
-  expect(await sync()).toEqual({ enabled: true })
-  expect((await post('Ficus, what changed?')).status).toBe(409)
-  await post('Ficus, draft Add a test', 'draft1')
-  await post('Ficus, draft Add a test', 'draft1')
+  const ready = { enabled: true, dictation: true }
+  expect(await sync()).toEqual(ready)
+  expect((await post('Ficus, Add a test', 'draft1')).status).toBe(202)
+  await post('Ficus, Add a test', 'draft1')
   expect(await rows()).toHaveLength(1)
-  expect(await (await path('/paper', paper.token, { view: { ...view, item: 'q2' } })).json()).toEqual({ enabled: true })
+  expect(await (await path('/paper', paper.token, { view: { ...view, item: 'q2' } })).json()).toEqual(ready)
   const reply = (await sync()) as { id: string; draft: string }
   expect(reply.draft).toBe('Add a test')
-  expect(await sync(reply.id)).toEqual({ enabled: true })
+  expect(await sync(reply.id)).toEqual(ready)
+  expect((await exchange('Check again.', 'Sending to Ficus now.')).status).toBe(204)
+  await post('Hey Ficus, draft Keep the old client working.', 'legacy')
+  const old = (await sync()) as { id: string; draft: string }
+  expect(old.draft).toBe('Keep the old client working.')
+  await sync(old.id)
+  await db
+    .update(streamLinks)
+    .set({ viewUntil: new Date(Date.now() - 1000) })
+    .where(eq(streamLinks.id, link))
+  expect((await post('Ficus, Please change this.')).status).toBe(409)
   expect(await processNext()).toBe(false)
+  expect(await sync()).toEqual(ready)
+  const [renewed] = await db.select().from(streamLinks).where(eq(streamLinks.id, link))
+  expect(renewed.viewUntil!.getTime()).toBeGreaterThan(Date.now() + 25_000)
   await path('/paper', paper.token, { view: null })
   expect((await post('Ficus, draft This arrived late')).status).toBe(409)
 })

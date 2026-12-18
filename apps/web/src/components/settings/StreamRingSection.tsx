@@ -131,7 +131,7 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
                 )}
                 <p className="text-muted">
                   {paper.length
-                    ? 'An awake, unlocked display can share the item you are reading and show replies. To dictate feedback, select a reply action, then say “Ficus, draft…” and your feedback. Review and confirm it on Paper. Cancel the selection before asking a regular question.'
+                    ? 'An awake, unlocked display can share the item you are reading and show replies. To dictate feedback, select a reply action and wait for the prompt. Say “Ficus,” followed by your feedback. Review and confirm it on Paper. Cancel the selection before asking a regular question.'
                     : 'Pair Ficus Paper to ask about what you’re reading.'}
                 </p>
               </fieldset>

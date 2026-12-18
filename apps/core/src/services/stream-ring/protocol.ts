@@ -1,6 +1,9 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 
+export const paperViewLeaseMs = 30_000
+export const lateDictationGuardMs = 30_000
+
 export const paperView = z
   .strictObject({
     session: z.uuid(),
