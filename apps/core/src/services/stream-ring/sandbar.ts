@@ -44,7 +44,7 @@ const endpoint = z.url().refine((url) => {
 })
 async function json(url: string, options: RequestInit = {}) {
   const res = await fetch(endpoint.parse(url), { ...options, redirect: 'error', signal: AbortSignal.timeout(8000) })
-  if (!res.ok) throw new Error('Stream authorization failed')
+  if (!res.ok) throw Object.assign(new Error('Stream authorization failed'), { code: res.status })
   return res.json()
 }
 export async function begin(redirect: string) {
@@ -91,10 +91,16 @@ async function tokens(clientId: string, tokenUrl: string, fields: Record<string,
   const token = z
     .object({
       access_token: z.string().min(1),
-      refresh_token: z.string().optional(),
+      refresh_token: z.string().nullish(),
       expires_in: z.number().optional(),
     })
-    .parse(await json(tokenUrl, { method: 'POST', body: new URLSearchParams({ client_id: clientId, ...fields }) }))
+    .parse(
+      await json(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ client_id: clientId, ...fields }),
+      })
+    )
   return {
     clientId,
     tokenUrl,
@@ -160,26 +166,77 @@ async function withStream<T>(access: string, run: (call: Call) => Promise<T>) {
     await client.close()
   }
 }
+const setupProblems = {
+  token: 'Sandbar could not exchange the sign-in code. Try connecting again.',
+  mcp: 'Signed in, but Ficus could not open the Stream MCP connection. Try connecting again.',
+  list: 'Signed in, but Ficus could not read your Stream folders. Try connecting again.',
+  create: 'Signed in, but Ficus could not create the Ficus folder in Stream. Check folder permissions and reconnect.',
+}
+
+// Provider and SDK errors can contain credentials or private notes. Expose only
+// a known operation, numeric protocol status, or an expected schema field.
+export class StreamSetupError extends Error {
+  constructor(
+    readonly stage: keyof typeof setupProblems,
+    readonly reason: string
+  ) {
+    super(setupProblems[stage])
+  }
+}
+async function setupStep<T>(stage: keyof typeof setupProblems, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run()
+  } catch (err) {
+    if (err instanceof StreamSetupError || (err instanceof Error && err.message === 'folder conflict')) throw err
+    let reason = 'request failed'
+    if (err instanceof z.ZodError) {
+      const field = err.issues[0]?.path.at(-1)
+      const safeFields = [
+        'access_token',
+        'refresh_token',
+        'expires_in',
+        'folders',
+        'title',
+        'instruction',
+        'id',
+        'text',
+      ]
+      reason = typeof field === 'string' && safeFields.includes(field) ? 'invalid ' + field : 'invalid response'
+    } else if (err instanceof Error && 'code' in err && Number.isInteger(err.code)) reason = 'status ' + err.code
+    else if (err instanceof SyntaxError) reason = 'invalid JSON'
+    else if (err instanceof Error && ['Stream refused the tool', 'Invalid Stream response'].includes(err.message))
+      reason = err.message
+    throw new StreamSetupError(stage, reason)
+  }
+}
 export async function ensureFolder(call: Call) {
   const folder = z.object({ id: z.string().min(1), title: z.string(), instruction: z.string().nullish() })
-  const { folders } = z.object({ folders: z.array(folder) }).parse(await call('list_folders', {}))
-  const mine = folders.find((f) => f.title.trim().toLowerCase() === 'ficus')
+  const { folders } = await setupStep('list', async () =>
+    z.object({ folders: z.array(folder).nullable() }).parse(await call('list_folders', {}))
+  )
+  const mine = folders?.find((f) => f.title.trim().toLowerCase() === 'ficus')
   if (mine) {
     if (!/^when i talk to ficus, it already hears me\b/i.test(mine.instruction?.trim() ?? ''))
       throw new Error('folder conflict')
     return mine.id
   }
-  return z.object({ id: z.string().min(1) }).parse(await call('create_folder', { title: 'Ficus', instruction })).id
+  return setupStep(
+    'create',
+    async () =>
+      z.object({ id: z.string().min(1) }).parse(await call('create_folder', { title: 'Ficus', instruction })).id
+  )
 }
 export async function finish(p: Pending, code: string): Promise<Grant> {
-  const grant = await tokens(p.clientId, p.tokenUrl, {
-    grant_type: 'authorization_code',
-    code,
-    redirect_uri: p.redirect,
-    code_verifier: p.verifier,
-    resource,
-  })
-  return { ...grant, folder: await withStream(grant.access, ensureFolder) }
+  const grant = await setupStep('token', () =>
+    tokens(p.clientId, p.tokenUrl, {
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: p.redirect,
+      code_verifier: p.verifier,
+      resource,
+    })
+  )
+  return { ...grant, folder: await setupStep('mcp', () => withStream(grant.access, ensureFolder)) }
 }
 export function note(answer: string) {
   const words = answer.trim().split(/\s+/)

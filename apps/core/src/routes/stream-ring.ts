@@ -4,9 +4,11 @@ import { z } from 'zod'
 import { db, deviceTokens, streamLinks as links, streamTurns as turns, users } from '../db'
 import { parseJsonObjectBody } from '../middleware/json-body-errors'
 import { requirePermission } from '../middleware/require-permission'
+import { createLogger } from '../lib/infra/logger'
 import { resolvePublicAppUrl } from '../lib/public-app-url'
 import { addressed, interaction, paperView, signed } from '../services/stream-ring/protocol'
 import {
+  StreamSetupError,
   begin,
   finish,
   instruction,
@@ -17,6 +19,7 @@ import {
   type Pending,
 } from '../services/stream-ring/sandbar'
 
+const log = createLogger('stream-ring')
 const path = '/api/webhooks/stream/'
 const activePaper = (owner: string, id: string) =>
   and(
@@ -256,11 +259,18 @@ export const streamRingRouter = new Hono<{ Variables: { owner: string } }>()
         if (changed) await tx.delete(turns).where(eq(turns.linkId, changed.id))
       })
     } catch (err) {
-      const problem =
-        err instanceof Error && err.message === 'folder conflict'
-          ? 'Set the Ficus folder instruction in Stream, then reconnect. ' + instruction
-          : 'Stream sign-in failed. Try connecting again.'
-      await db.update(links).set({ problem }).where(eq(links.id, link.id))
+      let problem = 'Ficus could not save the Stream connection. Try connecting again.'
+      if (!code) problem = 'Stream sign-in was canceled or declined. Try connecting again.'
+      else if (err instanceof StreamSetupError) {
+        problem = err.message
+        log.warn('Stream setup failed', { stage: err.stage, reason: err.reason })
+      } else if (err instanceof Error && err.message === 'folder conflict')
+        problem = 'Set the Ficus folder instruction in Stream, then reconnect. ' + instruction
+      else log.warn('Stream setup failed', { stage: 'save' })
+      await db
+        .update(links)
+        .set({ problem })
+        .where(and(eq(links.id, link.id), isNull(links.pendingGrant)))
     }
     return c.redirect(base + '/settings?section=devices&setting=sandbar-stream')
   })

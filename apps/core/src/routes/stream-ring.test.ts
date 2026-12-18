@@ -104,6 +104,48 @@ test('a pending OAuth attempt does not advertise a connection or expose a webhoo
     await db.delete(streamLinks).where(eq(streamLinks.id, pending.id))
   }
 })
+test('callback consumes state once and reports the failed step without provider secrets', async () => {
+  const originalUrl = process.env.APP_URL
+  const originalFetch = globalThis.fetch
+  const base = 'https://ficus.example/ficus'
+  const callback = '/api/stream-ring/callback'
+  const pending = {
+    state: crypto.randomUUID(),
+    verifier: 'private-verifier',
+    redirect: base + callback,
+    clientId: 'test',
+    tokenUrl: 'https://api.sandbar.com/token',
+    until: Date.now() + 60000,
+  }
+  const [row] = await db
+    .insert(streamLinks)
+    .values({ userId: other.id, pendingGrant: seal(pending) })
+    .returning()
+  try {
+    process.env.APP_URL = base
+    let attempts = 0
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe(pending.tokenUrl)
+      attempts++
+      return Response.json({ error: 'private-provider-text' }, { status: 400 })
+    }) as typeof fetch
+    const attempt = (state: string) => path('/callback?code=private-code&state=' + state, other.token)
+    expect((await attempt('mismatch')).status).toBe(400)
+    const redirect = await attempt(pending.state)
+    expect(redirect.status).toBe(302)
+    expect(redirect.headers.get('location')).toBe(base + '/settings?section=devices&setting=sandbar-stream')
+    expect((await attempt(pending.state)).status).toBe(400)
+    expect(attempts).toBe(1)
+    const settings = await (await path('', other.token)).json()
+    expect(settings).toMatchObject({ connected: false, url: null, problem: expect.stringContaining('sign-in code') })
+    expect(JSON.stringify(settings)).not.toContain('private-')
+  } finally {
+    globalThis.fetch = originalFetch
+    if (originalUrl === undefined) delete process.env.APP_URL
+    else process.env.APP_URL = originalUrl
+    await db.delete(streamLinks).where(eq(streamLinks.id, row.id))
+  }
+})
 test('a draft is delivered only to that view, until acknowledged, and never runs as a command', async () => {
   const view = { session: crypto.randomUUID(), screen: 'item', armed: true, item: 'q1' }
   const sync = async (ack?: string) => (await path('/paper', paper.token, { view, ack })).json()

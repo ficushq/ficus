@@ -22,6 +22,26 @@ test('no existing folder is silently rewritten, and long notes fit', async () =>
   expect(note('word '.repeat(1100)).split(/\s+/).length).toBeLessThan(998)
 })
 
+test('an empty folder list can be null, but an invalid list never creates a duplicate', async () => {
+  const calls: string[] = []
+  const create = async (name: string) => {
+    calls.push(name)
+    return name === 'list_folders' ? { folders: null } : { id: 'first-folder' }
+  }
+  expect(await ensureFolder(create)).toBe('first-folder')
+  expect(calls).toEqual(['list_folders', 'create_folder'])
+  await expect(ensureFolder(async () => ({ unexpected: true }))).rejects.toMatchObject({
+    stage: 'list',
+    reason: 'invalid folders',
+  })
+  await expect(
+    ensureFolder(async (name) => {
+      if (name === 'list_folders') return { folders: [] }
+      throw Object.assign(new Error('sensitive provider response'), { code: 403 })
+    })
+  ).rejects.toMatchObject({ stage: 'create', reason: 'status 403' })
+})
+
 test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply using MCP', async () => {
   const real = globalThis.fetch
   const origin = 'https://api.sandbar.com'
@@ -37,6 +57,7 @@ test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply usi
       })
     if (url === origin + '/register') return Response.json({ client_id: 'ring-test' })
     if (url === origin + '/token') {
+      expect(new Headers(init?.headers).get('content-type')).toBe('application/x-www-form-urlencoded')
       grants.push(new URLSearchParams(String(init?.body)))
       return Response.json({
         access_token: 'issued-' + grants.length,
