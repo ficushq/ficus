@@ -135,10 +135,78 @@ it('a batch with workflow work that cannot be attributed opens a hold that shows
   expect(wait!.message).toContain(`Cascade [${manager.id}]`)
   expect(wait!.message).toContain(`The held message is ${batch.id} in Cascade [${manager.id}]'s conversation`)
   expect(wait!.message).toContain(`- Continue the implement step from system (inbox ${unattributed!.id})`)
-  expect(wait!.message).toContain(`- Stream approved, waiting on re-review from`)
-  expect(wait!.message).toContain(`(inbox ${note.id})`)
+  // The reviewer note is not linked to the stream, so it is only counted.
+  expect(wait!.message).toContain('- and 1 other item not linked to this stream')
+  expect(wait!.message).not.toContain('Stream approved')
+  expect(wait!.message).not.toContain(note.id)
   expect(wait!.message).toContain('Clearing this hold does not replay the batch.')
   // The referenced message is the stored batch and still holds its full content.
   expect(row!.content).toContain('I approved the PR at the current head.')
   expect(row!.content).toContain('Continue the implement step.')
+})
+
+it("a held batch's wait lists only this stream's items and copies no message content", async () => {
+  const stream = await ownedStream()
+  const other = await ownedStream()
+  const [unattributed, noSubject, otherStream] = await db
+    .insert(inbox)
+    .values([
+      {
+        recipientType: 'agent',
+        recipientId: manager.id,
+        senderType: 'system',
+        subject: 'Continue the implement step',
+        content: 'Continue the implement step.',
+        metadata: { source: 'workflow', workStreamId: stream.id },
+      },
+      {
+        recipientType: 'agent',
+        recipientId: manager.id,
+        senderType: 'system',
+        content: 'Body text for this stream that must stay in the conversation.',
+        metadata: { source: 'workflow', workStreamId: stream.id },
+      },
+      {
+        recipientType: 'agent',
+        recipientId: manager.id,
+        senderType: 'system',
+        subject: 'Other stream subject',
+        content: 'Other stream body.',
+        metadata: { source: 'workflow', workStreamId: other.id },
+      },
+    ])
+    .returning()
+  // A private note in the owner's conversation, unrelated to either stream.
+  const [privateNote] = await db
+    .insert(inbox)
+    .values({
+      recipientType: 'agent',
+      recipientId: manager.id,
+      senderType: 'agent',
+      senderId: worker.id,
+      content: 'Private conversation detail.',
+    })
+    .returning()
+  const batch = await acceptBatch([unattributed!.id, noSubject!.id, otherStream!.id, privateNote!.id])
+
+  await claim()
+
+  const [wait] = await readWaits(stream.id)
+  expect(wait!.message).toContain(`- Continue the implement step from system (inbox ${unattributed!.id})`)
+  expect(wait!.message).toContain(`- (no subject) from system (inbox ${noSubject!.id})`)
+  expect(wait!.message).toContain('- and 2 other items not linked to this stream')
+  for (const hidden of [
+    'Body text for this stream',
+    'Other stream',
+    otherStream!.id,
+    'Private conversation detail',
+    privateNote!.id,
+  ])
+    expect(wait!.message).not.toContain(hidden)
+  // The other stream's wait lists only its own item.
+  const [otherWait] = await readWaits(other.id)
+  expect(otherWait!.message).toContain(`- Other stream subject from system (inbox ${otherStream!.id})`)
+  expect(otherWait!.message).toContain('- and 3 other items not linked to this stream')
+  expect(otherWait!.message).not.toContain(unattributed!.id)
+  expect(otherWait!.referenceId).toBe(batch.id)
 })

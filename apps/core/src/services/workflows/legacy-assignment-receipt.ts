@@ -38,6 +38,9 @@ function isScopedWaitControl(row: LegacyAssignmentInboxFact): boolean {
 
 export function legacyAssignmentInboxStreamId(row: LegacyAssignmentInboxFact): string | null {
   const meta = row.metadata
+  // Idle notices stored by earlier releases carry the continuation source, but
+  // they report on a stream; they are not assignment or continuation mail.
+  if (meta?.event === 'idle') return null
   const possible =
     meta?.event === 'assigned' ||
     isScopedRecoveryWake(row) ||
