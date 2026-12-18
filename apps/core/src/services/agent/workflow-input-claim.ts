@@ -197,7 +197,7 @@ async function isExecutionOpening(tx: DbTx, agentId: string, executionId: string
   return first?.id === messageId
 }
 
-type HeldBatchSummary = { id?: unknown; subject?: unknown; senderDisplay?: unknown; preview?: unknown }
+type HeldBatchSummary = { id?: unknown; subject?: unknown; senderDisplay?: unknown; workStreamId?: unknown }
 
 function oneLine(value: unknown, max: number) {
   const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
@@ -205,11 +205,14 @@ function oneLine(value: unknown, max: number) {
 }
 
 /**
- * The hold text names whose conversation holds the batch and lists what it
- * contained, so the owner can decide from the wait alone. The batch row lives
- * in the receiving agent's conversation, not in the inbox or the stream.
+ * The hold text names whose conversation holds the batch and lists the items
+ * that belong to this stream, so the owner can decide from the wait alone.
+ * Everyone who can read the stream sees the wait, so items from the rest of
+ * that conversation are only counted, and no message content is copied.
+ * The batch row lives in the receiving agent's conversation, not in the inbox
+ * or the stream.
  */
-async function heldBatchMessage(tx: DbTx, agentId: string, messageId: string) {
+async function heldBatchMessage(tx: DbTx, agentId: string, messageId: string, workStreamId: string) {
   const [agent] = await tx
     .select({ name: sql<string | null>`${agents.metadata}->>'name'` })
     .from(agents)
@@ -221,13 +224,16 @@ async function heldBatchMessage(tx: DbTx, agentId: string, messageId: string) {
     : Array.isArray(metadata.inboxMessageIds)
       ? metadata.inboxMessageIds.map((id) => ({ id }))
       : []
-  const lines = summaries.slice(0, 10).map((item) => {
-    const subject = oneLine(item.subject, 120) || oneLine(item.preview, 120) || '(no subject)'
+  const related = summaries.filter((item) => item?.workStreamId === workStreamId)
+  const lines = related.slice(0, 10).map((item) => {
+    const subject = oneLine(item.subject, 120) || '(no subject)'
     const sender = oneLine(item.senderDisplay, 60)
     const id = typeof item.id === 'string' ? ` (inbox ${item.id})` : ''
     return `- ${subject}${sender ? ` from ${sender}` : ''}${id}`
   })
-  if (summaries.length > lines.length) lines.push(`- and ${summaries.length - lines.length} more`)
+  if (related.length > lines.length) lines.push(`- and ${related.length - lines.length} more for this stream`)
+  const others = summaries.length - related.length
+  if (others > 0) lines.push(`- and ${others} other ${others === 1 ? 'item' : 'items'} not linked to this stream`)
   const name = agent?.name || null
   const who = `${name ?? 'an agent'} [${agentId}]`
   return [
@@ -355,7 +361,7 @@ export async function prepareWorkflowInputClaim(
             type: 'manual',
             actor: 'owner',
             referenceId: messageId,
-            message: await heldBatchMessage(tx, agentId, messageId),
+            message: await heldBatchMessage(tx, agentId, messageId, workStreamId),
           })
       }
       continue

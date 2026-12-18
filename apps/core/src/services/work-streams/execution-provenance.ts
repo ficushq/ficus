@@ -73,7 +73,12 @@ export async function listTrustedContinuationExecutionIds(
     const trustedInboxFacts = new Map<string, { recipientId: string; workStreamId: string }>()
     for (const row of inboxRows) {
       const metadata = row.metadata as Record<string, unknown> | null
-      if (metadata?.source === 'work-stream-continuation' && isUuid(metadata.workStreamId)) {
+      // Idle notices stored by earlier releases carry the continuation source but are not continuation mail.
+      if (
+        metadata?.source === 'work-stream-continuation' &&
+        metadata.event !== 'idle' &&
+        isUuid(metadata.workStreamId)
+      ) {
         trustedInboxFacts.set(row.id, { recipientId: row.recipientId, workStreamId: metadata.workStreamId })
       }
     }
@@ -167,6 +172,8 @@ export async function listTrustedWorkStreamOriginsForExecution(
     const trustedInboxOrigins = new Map<string, string>()
     for (const row of inboxRows) {
       const metadata = row.metadata as Record<string, unknown> | null
+      // Idle notices stored by earlier releases carry the continuation source but are not continuation mail.
+      if (metadata?.event === 'idle') continue
       if (
         metadata?.event !== 'assigned' &&
         metadata?.source !== 'work-stream-continuation' &&
