@@ -150,16 +150,17 @@ async function withStream<T>(access: string, run: (call: Call) => Promise<T>) {
     return await run(async (name, args) => {
       const result = await client.callTool({ name, arguments: args })
       if (result.isError) throw new Error('Stream refused the tool')
-      const body =
-        result.structuredContent ??
-        JSON.parse(
-          z
-            .array(z.object({ text: z.string() }))
-            .parse(result.content)
-            .map((p) => p.text)
-            .join('')
-        )
-      if (!body || typeof body !== 'object' || body.error) throw new Error('Invalid Stream response')
+      // Stream's reference client reads the JSON text blocks. An empty
+      // structuredContent envelope must not hide the actual result or an error.
+      const text = z
+        .array(z.object({ text: z.string().optional() }))
+        .parse(result.content)
+        .map((p) => p.text ?? '')
+        .join('')
+        .trim()
+      const body = text.startsWith('{') || !result.structuredContent ? JSON.parse(text) : result.structuredContent
+      if (!body || typeof body !== 'object' || Array.isArray(body) || body.error)
+        throw new Error('Invalid Stream response')
       return body
     })
   } finally {
@@ -211,20 +212,25 @@ async function setupStep<T>(stage: keyof typeof setupProblems, run: () => Promis
 }
 export async function ensureFolder(call: Call) {
   const folder = z.object({ id: z.string().min(1), title: z.string(), instruction: z.string().nullish() })
+  // Stream can omit the repeated field when there are no folders. Keep
+  // rejecting malformed lists so a bad response can't mask a conflict.
   const { folders } = await setupStep('list', async () =>
-    z.object({ folders: z.array(folder).nullable() }).parse(await call('list_folders', {}))
+    z.object({ folders: z.array(folder).nullish() }).parse(await call('list_folders', {}))
   )
   const mine = folders?.find((f) => f.title.trim().toLowerCase() === 'ficus')
-  if (mine) {
-    if (!/^when i talk to ficus, it already hears me\b/i.test(mine.instruction?.trim() ?? ''))
-      throw new Error('folder conflict')
-    return mine.id
-  }
-  return setupStep(
-    'create',
-    async () =>
-      z.object({ id: z.string().min(1) }).parse(await call('create_folder', { title: 'Ficus', instruction })).id
+  // create_folder returns the existing folder when the name is already
+  // taken. Check its instruction too, including races with list_folders.
+  const target =
+    mine ??
+    (await setupStep('create', async () =>
+      folder.pick({ id: true, instruction: true }).parse(await call('create_folder', { title: 'Ficus', instruction }))
+    ))
+  if (
+    (mine || 'instruction' in target) &&
+    !/^when i talk to ficus, it already hears me\b/i.test(target.instruction?.trim() ?? '')
   )
+    throw new Error('folder conflict')
+  return target.id
 }
 export async function finish(p: Pending, code: string): Promise<Grant> {
   const grant = await setupStep('token', () =>

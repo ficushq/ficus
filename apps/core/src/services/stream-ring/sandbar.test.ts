@@ -22,15 +22,27 @@ test('no existing folder is silently rewritten, and long notes fit', async () =>
   expect(note('word '.repeat(1100)).split(/\s+/).length).toBeLessThan(998)
 })
 
-test('an empty folder list can be null, but an invalid list never creates a duplicate', async () => {
-  const calls: string[] = []
-  const create = async (name: string) => {
-    calls.push(name)
-    return name === 'list_folders' ? { folders: null } : { id: 'first-folder' }
+test('Stream can omit an empty folder list, return null, or send an empty array', async () => {
+  for (const empty of [{}, { folders: null }, { folders: [] }]) {
+    const calls: string[] = []
+    expect(
+      await ensureFolder(async (name) => {
+        calls.push(name)
+        return name === 'list_folders' ? empty : { id: 'first-folder' }
+      })
+    ).toBe('first-folder')
+    expect(calls).toEqual(['list_folders', 'create_folder'])
   }
-  expect(await ensureFolder(create)).toBe('first-folder')
-  expect(calls).toEqual(['list_folders', 'create_folder'])
-  await expect(ensureFolder(async () => ({ unexpected: true }))).rejects.toMatchObject({
+})
+
+test('a name collision during creation never adopts a personal folder', async () => {
+  await expect(
+    ensureFolder(async (name) => (name === 'list_folders' ? {} : { id: 'personal', instruction: 'Personal notes' }))
+  ).rejects.toThrow('folder conflict')
+})
+
+test('malformed lists and failed folder writes identify the right operation', async () => {
+  await expect(ensureFolder(async () => ({ folders: 'bad list' }))).rejects.toMatchObject({
     stage: 'list',
     reason: 'invalid folders',
   })
@@ -78,13 +90,16 @@ test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply usi
         serverInfo: { name: 'fixture', version: '1' },
       })
     calls.push(params)
+    const folder = { id: 'folder', title: 'Ficus', instruction }
     const data =
       params.name === 'list_folders'
-        ? { folders: [] }
+        ? calls.some((c) => c.name === 'create_folder')
+          ? { folders: [folder] }
+          : {}
         : params.name === 'create_folder'
-          ? { id: 'folder' }
+          ? folder
           : { id: 'note', searchIndexStatus: 'pending' }
-    return answer({ content: [{ type: 'text', text: JSON.stringify(data) }] })
+    return answer({ structuredContent: {}, content: [{ type: 'text', text: JSON.stringify(data) }] })
   }) as typeof fetch
   try {
     const { pending, url } = await begin('https://ficus.example/api/stream-ring/callback')
@@ -92,6 +107,7 @@ test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply usi
     expect(params.get('code_challenge')).toBe(createHash('sha256').update(pending.verifier).digest('base64url'))
     expect(params.get('state')).toBe(pending.state)
     const initial = await finish(pending, 'example')
+    expect(initial.folder).toBe('folder')
     expect(grants[0].get('code_verifier')).toBe(pending.verifier)
     const fresh = await refresh(initial)
     expect(grants[1].get('refresh_token')).toBe('renew-1')
@@ -100,6 +116,9 @@ test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply usi
     expect(calls.map((c) => c.name)).toEqual(['list_folders', 'create_folder', 'create_note'])
     expect(calls[1].arguments.instruction).toBe(instruction)
     expect(calls[2].arguments).toMatchObject({ content: 'One thing needs you.', folder_id: 'folder' })
+    const retry = await begin(pending.redirect)
+    expect((await finish(retry.pending, 'second-code')).folder).toBe('folder')
+    expect(calls.slice(3).map((c) => c.name)).toEqual(['list_folders'])
   } finally {
     globalThis.fetch = real
   }
