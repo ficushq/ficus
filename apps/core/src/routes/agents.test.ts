@@ -692,7 +692,7 @@ describe('POST /api/agents/:id/message target validation', () => {
     // Four 3.2 MB screenshots: each under the per-image limit, together over the per-message total.
     await db
       .update(imagesTable)
-      .set({ size: 3.2 * 1024 * 1024 })
+      .set({ size: Math.round(3.2 * 1024 * 1024) })
       .where(inArray(imagesTable.id, imageIds))
     try {
       const refused = await app.request(`/api/agents/${agent.id}/message`, {

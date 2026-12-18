@@ -183,7 +183,7 @@ describe('Image target authorization', () => {
     const actor = await createUser()
     const squadId = await createSquad()
     const target = await createAgent({ squadId })
-    const size = 3.2 * 1024 * 1024
+    const size = Math.round(3.2 * 1024 * 1024)
     const staged = await Promise.all(
       Array.from({ length: 4 }, () => createImage({ uploadedByUserId: actor, squadId, size }))
     )
