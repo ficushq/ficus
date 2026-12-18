@@ -574,6 +574,8 @@ export default defineConfig(({ mode, command }) => {
         },
       }),
     ],
+    // Module workers, so the chat image worker can load the HEIC decoder as its own chunk only when needed.
+    worker: { format: 'es' },
     server: {
       port: 5173,
       allowedHosts: env.VITE_ALLOWED_HOSTS?.split(',') || [],

@@ -59,7 +59,18 @@ function TestToolInlineActionModal({ action, onClose }: ToolInlineActionModalPro
   )
 }
 
+// Image conversion and compression need a real canvas, so composer tests pass images through as they are
+// unless a test supplies its own preparation; lib/chatImages tests cover the processing itself.
+const passThroughImage = async (file: File) => ({
+  ok: true as const,
+  file,
+  mimeType: file.type as 'image/png',
+  originalName: file.name,
+  originalSize: file.size,
+})
+
 const chatViewDependencies = {
+  prepareImage: passThroughImage,
   useImageSrcsHook: useImageSrcsFixture,
   usePermissionsHook: usePermissionsMock,
   useVoiceEnabledHook: useVoiceEnabledFixture,
@@ -842,6 +853,199 @@ describe('ChatView image upload targeting and recovery', () => {
     await submitComposer(dom, window)
     expect(upload).toHaveBeenCalledTimes(1)
     expect(onSend).toHaveBeenLastCalledWith('too big together', ['image-1'])
+  })
+})
+
+describe('ChatView image conversion and compression', () => {
+  const HEIC_HEAD = new Uint8Array([
+    0,
+    0,
+    0,
+    24,
+    ...[...'ftypheic'].map((c) => c.charCodeAt(0)),
+    0,
+    0,
+    0,
+    0,
+    ...[...'mif1heic'].map((c) => c.charCodeAt(0)),
+  ])
+
+  /** What a converted photo uploads as: a JPEG of the given size. */
+  function converted(
+    window: Awaited<ReturnType<typeof acquireDomHarness>>['window'],
+    name: string,
+    size: number,
+    contents = 'jpeg bytes'
+  ): File {
+    const file = new window.File([contents], name, { type: 'image/jpeg' }) as unknown as File
+    Object.defineProperty(file, 'size', { value: size })
+    return file
+  }
+
+  test('converts a picked HEIC, shows the size it uploads at, and uploads the JPEG', async () => {
+    const upload = mock(async () => ['image-1'])
+    const made: { jpeg?: File } = {}
+    const prepareImage = mock(async (file: File) => ({
+      ok: true as const,
+      file: made.jpeg!,
+      mimeType: 'image/jpeg' as const,
+      originalName: file.name,
+      originalSize: file.size,
+    }))
+    const { dom, window } = await renderChatView(
+      <ChatView
+        items={[]}
+        agentId="agent-1"
+        onSend={() => undefined}
+        dependencies={{ uploadImages: upload, prepareImage }}
+      />
+    )
+    made.jpeg = converted(window, 'IMG_0001.jpg', 640 * 1024)
+    const heic = sizedImage(window, 'IMG_0001.HEIC', 3.1 * MB)
+    Object.defineProperty(heic, 'type', { value: '' })
+
+    await attachImages(dom, window, [heic], 1)
+
+    expect(prepareImage).toHaveBeenCalledWith(heic)
+    expect(window.document.querySelector('[data-testid="pending-image-size"]')?.textContent).toBe('640 KB')
+    expect(window.document.querySelector('[title^="IMG_0001.jpg"]')?.getAttribute('title')).toBe(
+      'IMG_0001.jpg, 640 KB to upload (was IMG_0001.HEIC, 3.1 MB)'
+    )
+    await submitComposer(dom, window)
+    expect(upload).toHaveBeenCalledWith(
+      [{ type: 'image', data: btoa('jpeg bytes'), mimeType: 'image/jpeg' }],
+      expect.objectContaining({ agentId: 'agent-1' })
+    )
+  })
+
+  test('checks the size limits against the compressed images, so four large phone photos send without a warning', async () => {
+    const upload = mock(async (images: unknown[]) => images.map((_, index) => `image-${index}`))
+    const onSend = mock(async () => undefined)
+    const harness: { window?: Awaited<ReturnType<typeof acquireDomHarness>>['window'] } = {}
+    const prepareImage = mock(async (file: File) => ({
+      ok: true as const,
+      file: converted(harness.window!, file.name.replace(/\.HEIC$/, '.jpg'), 0.8 * MB),
+      mimeType: 'image/jpeg' as const,
+      originalName: file.name,
+      originalSize: file.size,
+    }))
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={onSend} dependencies={{ uploadImages: upload, prepareImage }} />
+    )
+    harness.window = window
+    const textarea = window.document.querySelector('textarea') as HTMLTextAreaElement
+    await dom.act(async () => fireEvent.input(textarea, { target: { value: 'four photos' } }))
+
+    // 12.8 MB as chosen, over the 10 MB per-message limit; 3.2 MB once compressed.
+    await attachImages(
+      dom,
+      window,
+      Array.from({ length: 4 }, (_, index) => sizedImage(window, `IMG_000${index}.HEIC`, 3.2 * MB)),
+      4
+    )
+
+    expect(window.document.querySelector('[data-testid="image-size-warning"]')).toBeNull()
+    const send = window.document.querySelector('button[type="submit"]') as HTMLButtonElement
+    expect(send.disabled).toBe(false)
+    await submitComposer(dom, window)
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith('four photos', ['image-0', 'image-1', 'image-2', 'image-3'])
+  })
+
+  test('names a file that could not be read as an image and attaches the rest', async () => {
+    const prepareImage = mock(async (file: File) =>
+      file.name === 'broken.heic' ? { ok: false as const, name: file.name } : await passThroughImage(file)
+    )
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={() => undefined} dependencies={{ prepareImage }} />
+    )
+
+    await attachImages(
+      dom,
+      window,
+      [sizedImage(window, 'broken.heic', 1 * MB), sizedImage(window, 'fine.png', 1 * MB)],
+      1
+    )
+
+    expect(window.document.querySelector('[role="alert"]')?.textContent).toBe(
+      'Image attachment failed: Could not read broken.heic as an image. Try saving it as JPEG or PNG.'
+    )
+    expect(prepareImage).toHaveBeenCalledTimes(2)
+  })
+
+  test('shows Preparing... and keeps send disabled while images are processed', async () => {
+    const processing = deferred<Awaited<ReturnType<typeof passThroughImage>>>()
+    const prepareImage = mock(() => processing.promise)
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={() => undefined} dependencies={{ prepareImage }} />
+    )
+    const photo = sizedImage(window, 'IMG_0001.HEIC', 3 * MB)
+    const input = window.document.querySelector('input[type="file"][accept^="image/png"]') as HTMLInputElement
+    Object.defineProperty(input, 'files', { configurable: true, value: [photo] })
+    await dom.act(async () => {
+      input.dispatchEvent(new window.Event('change', { bubbles: true }))
+      await flushReact()
+    })
+
+    const send = window.document.querySelector('button[type="submit"]') as HTMLButtonElement
+    expect(send.textContent).toContain('Preparing...')
+    expect(send.disabled).toBe(true)
+
+    await dom.act(async () => {
+      processing.resolve(await passThroughImage(photo))
+      const deadline = Date.now() + 1000
+      while (!window.document.querySelector('img') && Date.now() < deadline) await flushReact()
+    })
+    expect(window.document.querySelector('img')).not.toBeNull()
+    expect(send.textContent).not.toContain('Preparing...')
+  })
+
+  test('a pasted HEIC with no type or name is recognised by its bytes and attached as an image', async () => {
+    uploadAgentFileMock.mockClear()
+    const prepareImage = mock(async (file: File) => ({
+      ...(await passThroughImage(file)),
+      mimeType: 'image/jpeg' as const,
+    }))
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={() => undefined} dependencies={{ prepareImage }} />
+    )
+    const textarea = window.document.querySelector('textarea') as HTMLTextAreaElement
+    const pasted = new window.File([HEIC_HEAD], 'image', { type: '' }) as unknown as File
+
+    await dom.act(async () => {
+      pasteFiles(window, textarea, [pasted])
+      const deadline = Date.now() + 1000
+      while (!window.document.querySelector('img') && Date.now() < deadline) await flushReact()
+    })
+
+    expect(prepareImage).toHaveBeenCalledWith(pasted)
+    expect(window.document.querySelectorAll('[aria-label="Remove image"]')).toHaveLength(1)
+    expect(uploadAgentFileMock).not.toHaveBeenCalled()
+  })
+
+  test('when the model takes no images, a dropped HEIC stays an agent file as before', async () => {
+    uploadAgentFileMock.mockClear()
+    const prepareImage = mock(passThroughImage)
+    const { dom, window } = await renderChatView(
+      <ChatView
+        items={[]}
+        agentId="6f7e72d8-1aa6-4cec-8d24-80c8ca80ef4d"
+        selectedModelSupportsImages={false}
+        onSend={() => undefined}
+        dependencies={{ prepareImage }}
+      />
+    )
+    const messages = window.document.querySelector('[data-testid="chat-messages"]') as HTMLElement
+    await dom.act(async () => {
+      drag(window, 'drop', messages, [new window.File([HEIC_HEAD], 'IMG_0001.HEIC', { type: '' }) as unknown as File])
+      await flushReact()
+    })
+
+    expect(prepareImage).not.toHaveBeenCalled()
+    expect(uploadAgentFileMock).toHaveBeenCalledTimes(1)
+    expect(window.document.querySelector('img')).toBeNull()
+    // Later tests count this shared mock's calls from zero.
+    uploadAgentFileMock.mockClear()
   })
 })
 

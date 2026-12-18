@@ -1,0 +1,155 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  IMAGE_INPUT_ACCEPT,
+  claimedImageFormat,
+  isAnimatedImage,
+  isImageAttachmentCandidate,
+  jpegHasExif,
+  needsImageSignatureCheck,
+  renameForMimeType,
+  sniffImageFormat,
+} from './format'
+
+const bytes = (...parts: (string | number[])[]) =>
+  new Uint8Array(parts.flatMap((part) => (typeof part === 'string' ? [...part].map((c) => c.charCodeAt(0)) : part)))
+
+/** An ISO base media `ftyp` box with a major brand and compatible brands, as HEIC and AVIF files start. */
+function ftyp(major: string, ...compatible: string[]) {
+  const size = 16 + compatible.length * 4
+  return bytes([0, 0, 0, size], 'ftyp', major, [0, 0, 0, 0], ...compatible, [0, 0, 0, 8], 'meta')
+}
+
+/** A GIF with the given number of frames, each a 1x1 image with no colour tables. */
+function gif(frames: number) {
+  const frame = [0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4c, 0x01, 0]
+  const extension = [0x21, 0xf9, 4, 0, 10, 0, 0, 0]
+  return bytes(
+    'GIF89a',
+    [1, 0, 1, 0, 0, 0, 0],
+    ...Array.from({ length: frames }, () => [...extension, ...frame]),
+    [0x3b]
+  )
+}
+
+function pngChunk(type: string, length = 0) {
+  return bytes([0, 0, 0, length], type, new Array(length + 4).fill(0))
+}
+
+describe('sniffImageFormat', () => {
+  test.each([
+    ['PNG', bytes([0x89], 'PNG\r\n', [0x1a, 0x0a]), 'png'],
+    ['JPEG', bytes([0xff, 0xd8, 0xff, 0xe0]), 'jpeg'],
+    ['GIF', bytes('GIF89a'), 'gif'],
+    ['WebP', bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8 '), 'webp'],
+    ['iPhone HEIC (heic major brand)', ftyp('heic', 'mif1', 'heic'), 'heic'],
+    ['HEIC with only mif1 as major brand', ftyp('mif1', 'mif1', 'heic', 'hevc'), 'heic'],
+    ['AVIF with mif1 as major brand', ftyp('mif1', 'mif1', 'avif', 'miaf'), 'avif'],
+    ['AVIF', ftyp('avif', 'avif', 'mif1'), 'avif'],
+    ['BMP', bytes('BM', [0, 0, 0, 0]), 'bmp'],
+    ['little-endian TIFF', bytes('II*', [0]), 'tiff'],
+    ['big-endian TIFF', bytes('MM', [0], '*'), 'tiff'],
+    ['ICO', bytes([0, 0, 1, 0, 1, 0]), 'ico'],
+    ['an MP4 video', ftyp('isom', 'isom', 'mp42'), 'unknown'],
+    ['a PDF', bytes('%PDF-1.7'), 'unknown'],
+    ['an empty file', bytes(), 'unknown'],
+  ])('%s', (_name, head, format) => {
+    expect(sniffImageFormat(head)).toBe(format)
+  })
+})
+
+describe('which files become image attachments', () => {
+  test.each([
+    [{ name: 'shot.png', type: 'image/png' }, true],
+    [{ name: 'IMG_0001.HEIC', type: '' }, true],
+    [{ name: 'IMG_0001.heic', type: 'application/octet-stream' }, true],
+    [{ name: 'IMG_0001.heif', type: 'image/heif' }, true],
+    [{ name: 'photo', type: 'image/heic' }, true],
+    [{ name: 'scan.tiff', type: 'image/tiff' }, true],
+    [{ name: 'photo.avif', type: 'image/avif' }, true],
+    [{ name: 'old.bmp', type: 'image/bmp' }, true],
+    // Formats canvas cannot turn into something useful stay files for the agent, as before.
+    [{ name: 'logo.svg', type: 'image/svg+xml' }, false],
+    [{ name: 'design.psd', type: 'image/vnd.adobe.photoshop' }, false],
+    [{ name: 'report.pdf', type: 'application/pdf' }, false],
+    [{ name: 'notes.heic.txt', type: 'text/plain' }, false],
+    [{ name: 'IMG_0001', type: '' }, false],
+  ])('%o is an image attachment: %p', (file, expected) => {
+    expect(isImageAttachmentCandidate(file)).toBe(expected)
+  })
+
+  test('only files with a generic type and no known extension are read for a signature', () => {
+    expect(needsImageSignatureCheck({ name: 'IMG_0001', type: '' })).toBe(true)
+    expect(needsImageSignatureCheck({ name: 'blob', type: 'application/octet-stream' })).toBe(true)
+    expect(needsImageSignatureCheck({ name: 'IMG_0001.HEIC', type: '' })).toBe(false)
+    expect(needsImageSignatureCheck({ name: 'report.pdf', type: 'application/pdf' })).toBe(false)
+  })
+
+  test('the claimed format comes from the type, else the extension', () => {
+    expect(claimedImageFormat({ name: 'a.png', type: 'image/heic' })).toBe('heic')
+    expect(claimedImageFormat({ name: 'IMG_1.HEIC', type: '' })).toBe('heic')
+    expect(claimedImageFormat({ name: 'scan.TIF', type: '' })).toBe('tiff')
+    expect(claimedImageFormat({ name: 'file', type: '' })).toBe('unknown')
+  })
+
+  test('the image picker offers the accepted types first and the converted formats too', () => {
+    const accepted = IMAGE_INPUT_ACCEPT.split(',')
+    expect(accepted.slice(0, 4)).toEqual(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+    expect(accepted).toEqual(expect.arrayContaining(['image/heic', 'image/heif', '.heic', '.heif', 'image/avif']))
+  })
+})
+
+describe('isAnimatedImage', () => {
+  test('a GIF with one frame is still, with two it is animated', () => {
+    expect(isAnimatedImage('gif', gif(1))).toBe(false)
+    expect(isAnimatedImage('gif', gif(2))).toBe(true)
+  })
+
+  test('a GIF that cannot be walked is treated as animated so it is left alone', () => {
+    expect(isAnimatedImage('gif', bytes('GIF89a', [1, 0, 1, 0, 0, 0, 0], [0x99]))).toBe(true)
+  })
+
+  test('a PNG is animated when an acTL chunk comes before its image data', () => {
+    const signature = bytes([0x89], 'PNG\r\n', [0x1a, 0x0a])
+    const still = new Uint8Array([...signature, ...pngChunk('IHDR', 13), ...pngChunk('IDAT', 2), ...pngChunk('IEND')])
+    const animated = new Uint8Array([
+      ...signature,
+      ...pngChunk('IHDR', 13),
+      ...pngChunk('acTL', 8),
+      ...pngChunk('IDAT', 2),
+    ])
+    expect(isAnimatedImage('png', still)).toBe(false)
+    expect(isAnimatedImage('png', animated)).toBe(true)
+  })
+
+  test('a WebP is animated when its extended header sets the animation flag', () => {
+    const header = (flags: number) => bytes('RIFF', [0, 0, 0, 0], 'WEBP', 'VP8X', [10, 0, 0, 0, flags])
+    expect(isAnimatedImage('webp', header(0x02))).toBe(true)
+    expect(isAnimatedImage('webp', header(0x10))).toBe(false)
+    expect(isAnimatedImage('webp', bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8 '))).toBe(false)
+  })
+
+  test('other formats are never treated as animated', () => {
+    expect(isAnimatedImage('heic', ftyp('heic', 'heic'))).toBe(false)
+  })
+})
+
+describe('jpegHasExif', () => {
+  const jfif = [0xff, 0xe0, 0, 16, ...bytes('JFIF', [0]), ...new Array(9).fill(0)]
+  const exif = [0xff, 0xe1, 0, 14, ...bytes('Exif', [0, 0]), 0, 0, 0, 0, 0, 0]
+  const scan = [0xff, 0xda, 0, 2]
+
+  test('finds an EXIF block after other application segments', () => {
+    expect(jpegHasExif(new Uint8Array([0xff, 0xd8, ...jfif, ...exif, ...scan]))).toBe(true)
+  })
+
+  test('stops at the image data, so a JPEG without EXIF is eligible to stay as it is', () => {
+    expect(jpegHasExif(new Uint8Array([0xff, 0xd8, ...jfif, ...scan, ...exif]))).toBe(false)
+  })
+})
+
+test('renameForMimeType gives a converted file the extension of its new format', () => {
+  expect(renameForMimeType('IMG_0001.HEIC', 'image/jpeg')).toBe('IMG_0001.jpg')
+  expect(renameForMimeType('scan.tiff', 'image/png')).toBe('scan.png')
+  expect(renameForMimeType('photo', 'image/webp')).toBe('photo.webp')
+  expect(renameForMimeType('', 'image/jpeg')).toBe('image.jpg')
+})

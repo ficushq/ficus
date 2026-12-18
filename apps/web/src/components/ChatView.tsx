@@ -22,8 +22,14 @@ import {
   attachmentSizeRefusal,
   imagesOverTotalWarning,
   oversizedImagesNotice,
+  formatImageSize,
+  preparedImageDescription,
   splitOversizedImages,
+  unreadableImagesNotice,
 } from './chat-image-limits'
+import { IMAGE_INPUT_ACCEPT, isAcceptedImageMimeType } from '../lib/chatImages/format'
+import { prepareChatImage, type PrepareChatImage } from '../lib/chatImages/prepare'
+import { splitImageFiles } from '../lib/chatImages/routing'
 import { TypingIndicator } from './TypingIndicator'
 import { ToolSummary, ToolArgsView, ToolResultView, withoutHiddenToolCalls } from '../lib/tool-renderers'
 import { blocksImages, toolCallImages } from '../lib/tool-result-images'
@@ -123,6 +129,8 @@ interface PendingImage {
   preview: string // object URL for display
   data: string // base64 for sending
   mimeType: string
+  /** The file as chosen, before conversion and compression; absent for images restored from the server. */
+  original?: { name: string; size: number }
   status: ImageUploadStatus
   progress: number // 0-100
   uploadedId?: string // ID from server after upload
@@ -173,6 +181,8 @@ interface ChatViewDependencies {
   uploadAgentFile?: typeof import('../api/agentFiles').uploadAgentFile
   deleteAgentFile?: typeof import('../api/agentFiles').deleteAgentFile
   uploadImages?: typeof uploadImages
+  /** Converts and compresses a chosen image before it is attached. */
+  prepareImage?: PrepareChatImage
   ToolInlineActionModalComponent?: React.ComponentType<ToolInlineActionModalProps>
   openExternalUrl?: (url: string) => void
   /** Resolves to whether the app opened. */
@@ -766,6 +776,7 @@ export function ChatView({
   const useVoiceEnabledHook = dependencies?.useVoiceEnabledHook ?? useVoiceEnabled
   const useVoiceRecorderHook = dependencies?.useVoiceRecorderHook ?? useVoiceRecorder
   const uploadImagesDependency = dependencies?.uploadImages ?? uploadImages
+  const prepareImageDependency = dependencies?.prepareImage ?? prepareChatImage
   const ActionModal = dependencies?.ToolInlineActionModalComponent ?? ToolInlineActionModal
   const [selectedToolAction, setSelectedToolAction] = useState<ToolInlineAction | null>(null)
   const openExternal = dependencies?.openExternalUrl ?? openExternalUrl
@@ -1752,20 +1763,28 @@ export function ChatView({
   const addImages = useCallback(
     async (files: File[]) => {
       if (!imageAttachState.allowed) return
-      const imageFiles = files.filter((f) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type))
-      if (imageFiles.length === 0) return
-      // An image over the per-image limit is refused on upload, so it is never attached.
-      const { fitting: validFiles, oversized } = splitOversizedImages(imageFiles)
-      setOversizedImageNotice(oversizedImagesNotice(oversized))
-      if (validFiles.length === 0) return
+      if (files.length === 0) return
 
       imagePreparationCountRef.current += 1
       setIsPreparingImages(true)
       setImagePreparationError(null)
       const createdPreviews: string[] = []
       try {
+        // Convert what the server does not accept, scale to what the model reads, and compress.
+        const prepared = await Promise.all(
+          files.map((file) => prepareImageDependency(file).catch(() => ({ ok: false as const, name: file.name })))
+        )
+        const ready = prepared.flatMap((image) => (image.ok ? [image] : []))
+        setImagePreparationError(unreadableImagesNotice(prepared.flatMap((image) => (image.ok ? [] : [image.name]))))
+        // The size limits apply to what is uploaded: an image over the per-image limit even after
+        // compression is refused on upload, so it is never attached.
+        const { fitting, oversized } = splitOversizedImages(ready.map((image) => image.file))
+        setOversizedImageNotice(oversizedImagesNotice(oversized))
+        const validImages = ready.filter((image) => fitting.includes(image.file))
+        if (validImages.length === 0) return
+
         const newImages: PendingImage[] = await Promise.all(
-          validFiles.map(async (file) => {
+          validImages.map(async ({ file, mimeType, originalName, originalSize }) => {
             const preview = URL.createObjectURL(file)
             createdPreviews.push(preview)
             return {
@@ -1773,7 +1792,8 @@ export function ChatView({
               file,
               preview,
               data: await fileToBase64(file),
-              mimeType: file.type,
+              mimeType,
+              original: { name: originalName, size: originalSize },
               status: 'pending' as const,
               progress: 0,
             }
@@ -1793,7 +1813,7 @@ export function ChatView({
         if (imagePreparationCountRef.current === 0) setIsPreparingImages(false)
       }
     },
-    [fileToBase64, imageAttachState.allowed]
+    [fileToBase64, imageAttachState.allowed, prepareImageDependency]
   )
 
   // Remove a pending image
@@ -1837,6 +1857,24 @@ export function ChatView({
     setOversizedImageNotice(null)
   }, [])
 
+  // Picked, dropped and pasted files: images (including formats converted on attach, such as HEIC)
+  // become image attachments and everything else an agent file. When the model takes no images, the
+  // image types are left out as before and every other file, HEIC included, stays an agent file.
+  const routeFiles = useCallback(
+    (files: File[], attachOthers: (others: File[]) => void) => {
+      if (!imageAttachState.allowed) {
+        attachOthers(files.filter((file) => !isAcceptedImageMimeType(file.type)))
+        return
+      }
+      splitImageFiles(files, ({ images, others }) => {
+        if (isSubmittingRef.current) return
+        void addImages(images)
+        attachOthers(others)
+      })
+    },
+    [addImages, imageAttachState.allowed]
+  )
+
   // File input handler
   const handleFileSelect = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1846,21 +1884,16 @@ export function ChatView({
       }
       const files = Array.from(e.target.files || [])
       if (files.length > 0) {
-        const images = files.filter((file) =>
-          ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)
-        )
-        const ordinary = files.filter((file) => !images.includes(file))
-        addImages(images)
         const selection =
           document.activeElement === textareaRef.current && textareaRef.current
             ? { start: textareaRef.current.selectionStart, end: textareaRef.current.selectionEnd }
             : undefined
-        ordinary.forEach((file) => void agentFiles.addFile(file, selection))
+        routeFiles(files, (ordinary) => ordinary.forEach((file) => void agentFiles.addFile(file, selection)))
       }
       // Reset input so same file can be selected again
       e.target.value = ''
     },
-    [addImages, agentFiles]
+    [agentFiles, routeFiles]
   )
 
   // Drag and drop: the whole chat surface (messages and composer) is the drop target. Only file
@@ -1879,12 +1912,9 @@ export function ChatView({
       setIsDragging(false)
 
       if (composerHidden || inputDisabled || isSubmittingRef.current) return
-      const files = Array.from(e.dataTransfer.files)
-      const images = files.filter((file) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type))
-      if (imageAttachState.allowed) addImages(images)
-      agentFiles.addFiles(files.filter((file) => !images.includes(file)))
+      routeFiles(Array.from(e.dataTransfer.files), (others) => agentFiles.addFiles(others))
     },
-    [addImages, agentFiles, imageAttachState.allowed, inputDisabled, composerHidden]
+    [agentFiles, routeFiles, inputDisabled, composerHidden]
   )
 
   const handleDragOver = useCallback(
@@ -1945,18 +1975,13 @@ export function ChatView({
       const files = fileItems.map((item) => item.getAsFile()).filter((f): f is File => f !== null)
       if (files.length === 0) return
       e.preventDefault()
-      const images = files.filter((file) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type))
-      if (imageAttachState.allowed) addImages(images)
-      const ordinary = files.filter((file) => !images.includes(file))
-      if (ordinary.length > 0) {
-        const selection =
-          document.activeElement === textareaRef.current && textareaRef.current
-            ? { start: textareaRef.current.selectionStart, end: textareaRef.current.selectionEnd }
-            : undefined
-        ordinary.forEach((file) => void agentFiles.addFile(file, selection))
-      }
+      const selection =
+        document.activeElement === textareaRef.current && textareaRef.current
+          ? { start: textareaRef.current.selectionStart, end: textareaRef.current.selectionEnd }
+          : undefined
+      routeFiles(files, (ordinary) => ordinary.forEach((file) => void agentFiles.addFile(file, selection)))
     },
-    [addImages, agentFiles, imageAttachState.allowed, inputDisabled]
+    [agentFiles, routeFiles, inputDisabled]
   )
 
   // Pastes with focus on the chat surface but outside its fields (after clicking the messages, say)
@@ -2803,7 +2828,7 @@ export function ChatView({
             {/* Hidden file input - outside flow so space-y-3 doesn't add gap */}
             <input
               type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
+              accept={IMAGE_INPUT_ACCEPT}
               multiple
               onChange={handleFileSelect}
               className="hidden"
@@ -2957,7 +2982,10 @@ export function ChatView({
                   {pendingImages.map((img) => (
                     <div key={img.id} className="relative group">
                       {/* Image thumbnail */}
-                      <div className="relative h-16 w-16">
+                      <div
+                        className="relative h-16 w-16"
+                        title={img.original ? preparedImageDescription(img.file, img.original) : undefined}
+                      >
                         <img
                           src={img.uploadedId ? (pendingImageSrcs[img.uploadedId] ?? img.preview) : img.preview}
                           alt=""
@@ -2970,6 +2998,16 @@ export function ChatView({
                                 : 'border-th-border'
                           )}
                         />
+
+                        {/* The size that uploads, after conversion and compression */}
+                        {img.original && img.status !== 'uploading' && (
+                          <span
+                            data-testid="pending-image-size"
+                            className="absolute bottom-0 left-0 rounded-bl rounded-tr bg-surface/80 px-1 text-[10px] leading-4 text-secondary"
+                          >
+                            {formatImageSize(img.file.size)}
+                          </span>
+                        )}
 
                         {/* Upload progress overlay */}
                         {img.status === 'uploading' && (

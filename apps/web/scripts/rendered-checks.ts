@@ -29,6 +29,11 @@ export type RenderedCheck = {
 
 export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-activity-work.ts', fixture: 'scripts/fixtures/activity-work.tsx', seconds: 10 },
+  {
+    script: 'check-chat-image-processing.ts',
+    fixture: 'scripts/fixtures/chat-image-processing.tsx',
+    seconds: 30,
+  },
   { script: 'check-composer-narrow.ts', fixture: 'scripts/fixtures/composer-narrow.tsx', seconds: 95 },
   {
     script: 'check-desktop-floating-windows.ts',
