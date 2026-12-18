@@ -75,6 +75,14 @@ try {
             el.previousElementSibling?.querySelector('h3')?.textContent === 'Paired devices'
         )
     )
+    const gap = await page.evaluate(() => {
+      const cli = document.querySelector('[data-setting-target="connect-the-ficus-cli"]')!.parentElement!
+      const mobile = document.querySelector('[data-setting-target="pair-the-ficus-mobile-app"]')!
+      return mobile.getBoundingClientRect().top - cli.getBoundingClientRect().bottom
+    })
+    assert.equal(gap, 16)
+    if (process.env.SCREENSHOT_DIR)
+      await page.screenshot({ path: resolve(process.env.SCREENSHOT_DIR, 'devices-top-' + width + '.png') })
     const save = page.getByRole('button', { name: 'Save Stream settings' })
     assert(await save.isDisabled())
     await page.getByLabel(/Xteink/).check()

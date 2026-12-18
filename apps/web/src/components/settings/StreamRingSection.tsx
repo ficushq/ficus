@@ -36,7 +36,10 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
   })
   const busy = change.isPending
   return (
-    <section className="border-t border-panel-border p-4 space-y-3 text-sm min-w-0" aria-labelledby="stream-ring-label">
+    <section
+      className="border-t border-panel-border py-4 space-y-3 text-sm min-w-0"
+      aria-labelledby="stream-ring-label"
+    >
       <h3 id="stream-ring-label" data-setting-target="sandbar-stream" className="font-medium text-primary">
         Sandbar Stream Ring
       </h3>
