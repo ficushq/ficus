@@ -10,17 +10,31 @@ import { acquireDomHarness } from '../test/domHarness'
  * to drop the visitor into an adminless app shell.
  */
 
-type FetchStub = (url: string) => { status?: number; body?: unknown }
+type FetchStub = (url: string) => {
+  status?: number
+  body?: unknown
+  /** Never answer; like a real fetch, reject only when the request's signal aborts. */
+  hang?: boolean
+  /** Reject the way fetch does when the server is unreachable. */
+  networkError?: boolean
+}
 
 let respond: FetchStub
 let requests: string[] = []
 
 function stubFetch() {
   requests = []
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     requests.push(url)
-    const { status = 200, body = {} } = respond(url)
+    const { status = 200, body = {}, hang = false, networkError = false } = respond(url)
+    if (networkError) throw new TypeError('Failed to fetch')
+    if (hang) {
+      return new Promise<Response>((_, reject) => {
+        const signal = init?.signal
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
     return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
   }) as typeof fetch
 }
@@ -93,7 +107,10 @@ describe('AuthProvider first-admin funnel', () => {
   // `loginWithToken`'s first-registration navigation uses `useNavigate`, so
   // AuthProvider needs a Router ancestor here just like it has in main.tsx
   // (AuthProvider sits inside <BrowserRouter>).
-  async function mount(children: ReactNode = <Probe />) {
+  async function mount(
+    children: ReactNode = <Probe />,
+    { sessionCheckTimeoutMs }: { sessionCheckTimeoutMs?: number } = {}
+  ) {
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const { MemoryRouter, useLocation } = await import('react-router')
     function LocationProbe() {
@@ -106,7 +123,7 @@ describe('AuthProvider first-admin funnel', () => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={['/']}>
-            <AuthProvider>
+            <AuthProvider sessionCheckTimeoutMs={sessionCheckTimeoutMs}>
               {children}
               <LocationProbe />
             </AuthProvider>
@@ -327,7 +344,8 @@ describe('AuthProvider first-admin funnel', () => {
   })
 
   describe('a 401 on one request confirms the session before signing out', () => {
-    let validate: () => { status?: number; body?: unknown }
+    const sessionCheckTimeoutMs = 50
+    let validate: () => ReturnType<FetchStub>
     beforeEach(async () => {
       validate = () => ({ body: { valid: true, identityType: 'user' } })
       respond = (url) => {
@@ -336,7 +354,7 @@ describe('AuthProvider first-admin funnel', () => {
         return { status: 401, body: { error: 'Invalid or expired authorization' } }
       }
       window.fetch = globalThis.fetch
-      await mount()
+      await mount(<Probe />, { sessionCheckTimeoutMs })
       expect(seen.isAuthenticated).toBe(true)
       requests = []
     })
@@ -364,6 +382,35 @@ describe('AuthProvider first-admin funnel', () => {
         await window.fetch('http://localhost/api/squads')
       })
       expect(seen.isAuthenticated).toBe(true)
+    })
+
+    test('stays signed in when the session check cannot reach the server', async () => {
+      validate = () => ({ networkError: true })
+      await act(async () => {
+        await window.fetch('http://localhost/api/squads')
+      })
+      expect(seen.isAuthenticated).toBe(true)
+    })
+
+    test('a hung session check times out, lets the request settle and keeps the session', async () => {
+      validate = () => ({ hang: true })
+      const started = performance.now()
+      let res: Response | undefined
+      await act(async () => {
+        res = await window.fetch('http://localhost/api/squads')
+      })
+      // The request settles with its own 401 once the check gives up, not never.
+      expect(res?.status).toBe(401)
+      expect(performance.now() - started).toBeGreaterThanOrEqual(sessionCheckTimeoutMs - 5)
+      expect(seen.isAuthenticated).toBe(true)
+
+      // The timed-out check is not left in flight: the next 401 checks again.
+      validate = () => ({ status: 401, body: {} })
+      await act(async () => {
+        await window.fetch('http://localhost/api/squads')
+      })
+      expect(requests.filter((url) => url.includes('/auth/validate'))).toHaveLength(2)
+      expect(seen.isAuthenticated).toBe(false)
     })
 
     test('concurrent 401s share one session check', async () => {

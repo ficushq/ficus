@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { fireEvent, getByRole, waitFor } from '@testing-library/dom'
 import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { queryKeys } from '../../queryKeys'
 import type { DeviceSummary } from '../../api/devices'
 import { StreamRingSection } from './StreamRingSection'
@@ -209,21 +210,26 @@ describe('approving a device pairing keeps the user signed in', () => {
           </QueryClientProvider>
         )
       )
-      const approve = await waitFor(() => getByRole(container, 'button', { name: 'Approve' }))
-      await waitFor(() => expect(requests).toContain('GET /api/stream-ring'))
+      // Each wait settles the mocked requests inside act, so no update lands outside it.
+      await untilSettled(dom, () => {
+        getByRole(container, 'button', { name: 'Approve' })
+        expect(requests).toContain('GET /api/stream-ring')
+      })
       const streamRingReads = () => requests.filter((r) => r === 'GET /api/stream-ring').length
       const streamRingBefore = streamRingReads()
-      await dom.act(async () => fireEvent.click(approve))
+      await dom.act(async () => fireEvent.click(getByRole(container, 'button', { name: 'Approve' })))
 
-      await waitFor(() => expect(getByRole(container, 'button', { name: 'Approved' })).toBeTruthy())
-      await waitFor(() => expect(container.textContent).toContain(`atlas(${devicePlatformLabel(platform)})`))
+      await untilSettled(dom, () => {
+        getByRole(container, 'button', { name: 'Approved' })
+        expect(container.textContent).toContain(`atlas(${devicePlatformLabel(platform)})`)
+      })
       expect(auth?.isAuthenticated).toBe(true)
       expect(container.textContent).not.toContain('Sign in with passkey')
       // The spent code is never inspected again, and the fragment is gone.
       expect(requests.filter((r) => r === 'POST /api/auth/device/inspect')).toHaveLength(1)
       expect(window.location.hash).toBe('')
       // Stream Ring's Paper display list is still refreshed with the devices.
-      await waitFor(() => expect(streamRingReads()).toBeGreaterThan(streamRingBefore))
+      await untilSettled(dom, () => expect(streamRingReads()).toBeGreaterThan(streamRingBefore))
     })
   }
 })
