@@ -79,6 +79,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-squad-chat-header-layout.ts', fixture: 'scripts/fixtures/squad-chat-header.tsx', seconds: 15 },
   { script: 'check-squad-home-clarity.ts', fixture: 'scripts/fixtures/squad-home-clarity.tsx', seconds: 35 },
   { script: 'check-storage-banner-layout.ts', fixture: 'scripts/fixtures/storage-banner.tsx', seconds: 20 },
+  { script: 'check-stream-ring.ts', fixture: 'scripts/fixtures/stream-ring.tsx', seconds: 10 },
   { script: 'check-system-logs-layout.ts', fixture: 'scripts/fixtures/system-logs.tsx', seconds: 25 },
   { script: 'check-teammates-typing-layout.ts', fixture: 'scripts/fixtures/teammates-typing.tsx', seconds: 10 },
   { script: 'check-voice-progress.ts', fixture: 'scripts/fixtures/voice-progress.tsx', seconds: 5 },

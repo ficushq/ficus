@@ -47,6 +47,8 @@ const query = z.object({
     .transform((value) => value.split(','))
     .pipe(z.array(z.enum(PARTS)).min(1))
     .optional(),
+  // Optional capability outside parts so older servers can ignore it.
+  ring: z.literal('1').optional(),
   finishedAfter: z.string().datetime().optional(),
   finishedLimit: z.coerce.number().int().min(1).max(20).optional(),
 })
@@ -129,6 +131,11 @@ export function createDeviceHomeRouter(dispatch: RouteDispatch) {
                 byWait[waitId] !== undefined ? [[`${workStreamId}:${waitId}`, byWait[waitId]]] : []
               )
             )
+    }
+    if (c.req.valid('query').ring) {
+      const selection = await dispatch('/api/stream-ring/paper', headers)
+      const enabled = selection.ok && ((await selection.json()) as { enabled?: boolean }).enabled === true
+      return c.json({ ...body, ringSelected: enabled })
     }
     return c.json(body)
   })
