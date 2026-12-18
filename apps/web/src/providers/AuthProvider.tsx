@@ -1,10 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router'
 import type { AuthStatus, AuthValidation } from '../api/auth'
 import { apiUrl, authFetch, clearStoredToken, getApiHost } from '../api/client'
 import { CSRF_HEADER } from '@ficus/shared/http-headers'
 import { takeFirstAdminDestination } from '../lib/firstAdminContinuation'
+import { fetchAuthStatus, type AuthStatusError } from '../lib/authStatusFetch'
 
 interface AuthContextValue {
   /** Changes at every explicit session boundary, even when already signed in. */
@@ -20,6 +21,20 @@ interface AuthContextValue {
    */
   needsFirstAdminSetup: boolean
   authStatus: AuthStatus | null
+  /**
+   * Why the last GET /auth/status gave no usable answer, while the sign-in mode is
+   * still unknown (`authStatus` is null). The app shows a connection error with a
+   * Retry action instead of guessing a sign-in method. Null once a status is known.
+   */
+  authStatusError: AuthStatusError | null
+  /** True while the initial status check (or a Retry of it) is in flight. */
+  authStatusLoading: boolean
+  /**
+   * Re-run the initial status and session check after `authStatusError`. Keeps the
+   * current address, so a pending invite, setup link or sign-in resumes once the
+   * server answers.
+   */
+  retryAuthStatus: () => Promise<void>
   /** What GET /auth/validate said about the current credential; null until known. */
   session: AuthValidation | null
   /**
@@ -95,6 +110,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isAuthenticated, setIsAuthenticated] = useState(false)
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null)
   const [session, setSession] = useState<AuthValidation | null>(null)
+  const [authStatusError, setAuthStatusError] = useState<AuthStatusError | null>(null)
+  const [authStatusLoading, setAuthStatusLoading] = useState(true)
+  // Only the latest status check may apply its result (a Retry can overlap a slow first attempt).
+  const loadSeqRef = useRef(0)
 
   const forceLogout = useCallback(() => {
     setSessionVersion((v) => v + 1)
@@ -109,14 +128,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   /** Re-reads /auth/status. Returns false when the refresh failed (prior status kept). */
   const refreshAuthStatus = useCallback(async () => {
-    try {
-      const res = await fetch(apiUrl('/auth/status'), { credentials: 'include' })
-      if (!res.ok) return false
-      setAuthStatus((await res.json()) as AuthStatus)
-      return true
-    } catch {
-      return false
-    }
+    const result = await fetchAuthStatus(apiUrl('/auth/status'))
+    if (!result.ok) return false
+    setAuthStatus(result.status)
+    return true
   }, [])
 
   /** Validates the current cookie. Returns the session, or null when it is not valid. */
@@ -145,37 +160,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [readSession, refreshAuthStatus])
 
-  useEffect(() => {
-    ;(async () => {
-      try {
-        const res = await fetch(apiUrl('/auth/status'), { credentials: 'include' })
-        const status = (await res.json()) as AuthStatus
-        setAuthStatus(status)
-
-        if (!status.authEnabled) {
-          setAuthRequired(false)
-          setIsAuthenticated(true)
-          return
-        }
-
-        setAuthRequired(true)
-
-        // Purge any pre-cookie token left in localStorage (auth is now an HttpOnly
-        // cookie sent automatically with credentials), then validate via the cookie.
-        clearStoredToken()
-        const validated = await readSession()
-        if (validated) {
-          setSession(validated)
-          setIsAuthenticated(true)
-        }
-      } catch {
-        // Fail closed: if auth status cannot be determined, require login rather
-        // than exposing the authenticated shell + any cached data.
-        setAuthRequired(true)
+  /**
+   * The initial status + session check, also run by Retry. Until /auth/status gives a
+   * valid answer the mode is unknown: stay signed out with `authStatus` null and record
+   * why, so the app shows a connection error rather than a guessed sign-in method.
+   */
+  const loadAuth = useCallback(async () => {
+    const seq = ++loadSeqRef.current
+    const current = () => seq === loadSeqRef.current
+    try {
+      const result = await fetchAuthStatus(apiUrl('/auth/status'))
+      if (!current()) return
+      if (!result.ok) {
+        // Fail closed: no authenticated shell or cached data while the mode is unknown.
+        setAuthStatus(null)
+        setAuthStatusError(result.error)
+        setSession(null)
         setIsAuthenticated(false)
+        setAuthRequired(true)
+        return
       }
-    })()
+      const status = result.status
+      setAuthStatusError(null)
+      setAuthStatus(status)
+
+      if (!status.authEnabled) {
+        setAuthRequired(false)
+        setIsAuthenticated(true)
+        return
+      }
+
+      setAuthRequired(true)
+
+      // Purge any pre-cookie token left in localStorage (auth is now an HttpOnly
+      // cookie sent automatically with credentials), then validate via the cookie.
+      clearStoredToken()
+      let validated: AuthValidation | null = null
+      try {
+        validated = await readSession()
+      } catch {
+        // The mode is known; an unreachable /auth/validate just means signed out.
+      }
+      if (!current()) return
+      setSession(validated)
+      setIsAuthenticated(!!validated)
+    } finally {
+      if (current()) setAuthStatusLoading(false)
+    }
   }, [readSession])
+
+  useEffect(() => {
+    void loadAuth()
+  }, [loadAuth])
+
+  // The first check starts with authStatusLoading already true; a Retry sets it again.
+  const retryAuthStatus = useCallback(async () => {
+    setAuthStatusLoading(true)
+    await loadAuth()
+  }, [loadAuth])
 
   // Global 401 interceptor — when a same-host API call returns 401, confirm with
   // GET /auth/validate and sign out only if the session itself is gone. Some
@@ -316,6 +358,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAuthenticated,
         needsFirstAdminSetup,
         authStatus,
+        authStatusError,
+        authStatusLoading,
+        retryAuthStatus,
         session,
         needsAdminCompletion,
         refreshSession,

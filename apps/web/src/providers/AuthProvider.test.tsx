@@ -77,6 +77,10 @@ describe('AuthProvider first-admin funnel', () => {
     needsAdminCompletion: boolean
     loginWithToken: (isFirstRegistration?: boolean) => Promise<void>
     refreshSession: () => Promise<void>
+    authStatus: AuthStatus | null
+    authStatusError: import('../lib/authStatusFetch').AuthStatusError | null
+    authStatusLoading: boolean
+    retryAuthStatus: () => Promise<void>
   }
   let seenPathname: string
   let seenLocation = ''
@@ -451,7 +455,7 @@ describe('AuthProvider first-admin funnel', () => {
     }
   })
 
-  test('status fetch failure fails closed to the login page', async () => {
+  test('status fetch failure fails closed and reports why, with no status guessed', async () => {
     respond = () => {
       throw new Error('offline')
     }
@@ -459,6 +463,38 @@ describe('AuthProvider first-admin funnel', () => {
 
     expect(seen.authRequired).toBe(true)
     expect(seen.isAuthenticated).toBe(false)
+    expect(seen.authStatus).toBeNull()
+    expect(seen.authStatusError).toEqual({ kind: 'offline' })
+    expect(seen.authStatusLoading).toBe(false)
+    expect(seen.needsFirstAdminSetup).toBe(false)
+  })
+
+  test('a JSON error body on /auth/status is not auth disabled', async () => {
+    respond = (url) => (url.includes('/auth/status') ? { status: 500, body: { error: 'boom' } } : { body: {} })
+    await mount()
+
+    expect(seen.authRequired).toBe(true)
+    expect(seen.isAuthenticated).toBe(false)
+    expect(seen.authStatusError).toEqual({ kind: 'http', status: 500, reason: 'boom' })
+  })
+
+  test('retryAuthStatus recovers to the real mode and session', async () => {
+    let down = true
+    respond = (url) => {
+      if (down && url.includes('/auth/status')) throw new Error('offline')
+      return serve({ ...baseStatus, mode: 'passkey', hasUsers: true, hasAdminUser: true }, { validSession: true })(url)
+    }
+    await mount()
+    expect(seen.authStatusError).toEqual({ kind: 'offline' })
+
+    down = false
+    await act(async () => {
+      await seen.retryAuthStatus()
+    })
+
+    expect(seen.authStatusError).toBeNull()
+    expect(seen.authStatus?.mode).toBe('passkey')
+    expect(seen.isAuthenticated).toBe(true)
   })
 })
 

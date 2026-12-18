@@ -223,6 +223,11 @@ function LoginPageContent({ auth, dependencies }: { auth: LoginPageAuth; depende
       .finally(() => setLoading(false))
   }, [finishesAdminSetup, bootstrapFragment, login])
 
+  // No sign-in method until the server has said which one applies: a password form on
+  // a passkey instance during an outage reads as "setup changed". App shows the
+  // connection error for that state; this only guards against rendering a guess.
+  if (!authStatus) return null
+
   if (authStatus && !authStatus.hasUsers) {
     return (
       <div className="h-full flex items-center justify-center bg-page px-4">
