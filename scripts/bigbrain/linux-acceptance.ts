@@ -328,6 +328,40 @@ try {
     JSON.stringify(probe.capabilities?.reasonCode ?? [probe.code, probe.stderr])
   )
 
+  // ---------------------------------------------------------------- Caddy holds HTTPS before any vault
+  // As in production, where Core's own site keeps 443 bound for as long as Caddy runs, publishing a
+  // vault reuses Caddy's listener rather than binding the port afresh (loopback only: CI setup).
+  const https = sh(['/usr/bin/ss', '-Htlnp', 'sport = :443']).stdout.trim().split('\n').filter(Boolean)
+  check(
+    'Caddy holds HTTPS on loopback only before any vault exists',
+    https.length > 0 && https.every((line) => line.split(/\s+/)[3] === '127.0.0.1:443' && line.includes('"caddy"')),
+    https.join(' ; ').slice(0, 300)
+  )
+  // Regression for the flaky "systemctl reload=operation_failed" vault create: another socket held
+  // :443 at this runner's own (non-loopback) address, so Caddy's first wildcard :443 bind failed,
+  // and Caddy 2.6.2 then left caddy.service "reloading" for 90s. Hold such a socket while the
+  // vaults are created and reached through Caddy: publishing must not need the port afresh. On a
+  // runner where something already holds it (EADDRINUSE), the condition is present as it was in
+  // the flaky runs, so that passes too and names the holder.
+  const { networkInterfaces } = await import('node:os')
+  const { createServer: createTcpServer } = await import('node:net')
+  const ownAddress = Object.values(networkInterfaces())
+    .flat()
+    .find((a) => a?.family === 'IPv4' && !a.internal)?.address
+  const occupant = createTcpServer((socket) => socket.destroy())
+  const occupied = !ownAddress
+    ? null
+    : await new Promise<string>((resolve) => {
+        occupant.once('error', (e: NodeJS.ErrnoException) => resolve(e.code ?? 'error'))
+        occupant.listen(443, ownAddress, () => resolve('BOUND'))
+      })
+  const contention = "another socket holds :443 at this runner's own address while vaults are created"
+  if (occupied === null) console.log(`SKIP ${contention} — no non-loopback IPv4 address`)
+  else if (occupied === 'EADDRINUSE') {
+    const holders = sh(['/usr/bin/ss', '-Htlnp', 'sport = :443']).stdout.trim().split('\n').join(' ; ')
+    check(contention, true, `already held by another process: ${holders.slice(0, 300)}`)
+  } else check(contention, occupied === 'BOUND', occupied)
+
   // ---------------------------------------------------------------- two vaults
   const a = create(A, 'Alpha')
   check(
@@ -447,6 +481,48 @@ try {
       `real Caddy routes the vault host to the vault (${label}: 401 with the BigBrain protocol, not an empty 200)`,
       edge.status === 401 && edge.protocol === '1' && edge.bytes > 0,
       `${edge.status} protocol=${edge.protocol ?? 'none'} bytes=${edge.bytes}`
+    )
+  }
+  if (occupied === 'BOUND') occupant.close()
+
+  // ---------------------------------------------------------------- setup's caddy_reload, for real
+  // The setup toolkit reloads Core's Caddyfile with caddy_reload (lib.sh): Caddy's own reload, run
+  // as the caddy user, not `systemctl reload`. Run it against this real Caddy with a Caddyfile that
+  // adds one loopback site, prove Caddy serves it, then reload the job's own Caddyfile again.
+  {
+    const spare = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } })
+    const port = spare.port
+    spare.stop(true)
+    const extraDir = mkdtempSync('/tmp/ficus-setup-reload-')
+    must(['/bin/chmod', '0755', extraDir])
+    writeFileSync(
+      `${extraDir}/Caddyfile`,
+      `${readFileSync('/etc/caddy/Caddyfile', 'utf8')}\nhttp://127.0.0.1:${port} {\n\trespond "setup reload"\n}\n`,
+      { mode: 0o644 }
+    )
+    const setupReload = (caddyfile: string) =>
+      sh([
+        '/bin/bash',
+        '-c',
+        'set -euo pipefail; source scripts/setup/lib.sh; CADDYFILE_PATH="$1" caddy_reload',
+        'caddy-reload',
+        caddyfile,
+      ])
+    const serves = () =>
+      sh(['/usr/bin/curl', '-s', '--max-time', '5', `http://127.0.0.1:${port}/`]).stdout.trim() === 'setup reload'
+    const added = setupReload(`${extraDir}/Caddyfile`)
+    const servedAdded = serves()
+    const restored = setupReload('/etc/caddy/Caddyfile')
+    const servedAfter = serves()
+    sh(['/bin/rm', '-rf', extraDir])
+    // systemd reads Caddy's READY=1 asynchronously: give it a moment, bounded.
+    let state = ''
+    for (let i = 0; i < 20 && (state = unitProperty('caddy.service', 'ActiveState')) !== 'active'; i++)
+      await Bun.sleep(100)
+    check(
+      "setup's caddy_reload reloads the real Caddy as the caddy user, both ways",
+      added.code === 0 && servedAdded && restored.code === 0 && !servedAfter && state === 'active',
+      `add exit ${added.code} served=${servedAdded}; restore exit ${restored.code} served=${servedAfter}; ${state}; ${added.stderr.trim().slice(-200)}`
     )
   }
 
