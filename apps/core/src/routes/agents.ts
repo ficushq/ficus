@@ -89,7 +89,7 @@ import {
   signalSandboxProcess,
   stopSandboxContainer,
 } from '../services/sandbox/processes'
-import { InvalidAttachmentError } from '../services/attachments/agent-scope'
+import { InvalidAttachmentError, invalidAttachmentResponse } from '../services/attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../services/chat/consultant-idempotency'
 
 import { isGrantablePermission } from '../services/rbac/grantable'
@@ -864,7 +864,7 @@ export const agentsRouter = new Hono()
       } catch (error) {
         if (error instanceof ReviewConsultationError)
           return c.json({ error: error.message, code: error.code }, error.status)
-        if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+        if (error instanceof InvalidAttachmentError) return c.json(invalidAttachmentResponse(error), 400)
         if (error instanceof ImageInputUnsupportedError) return c.json({ error: error.message }, 400)
         if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
         if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
@@ -1155,7 +1155,7 @@ export const agentsRouter = new Hono()
         return c.json({ ...result, message })
       } catch (error) {
         if (error instanceof MessageEditError) return c.json({ error: error.message, code: error.code }, error.status)
-        if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+        if (error instanceof InvalidAttachmentError) return c.json(invalidAttachmentResponse(error), 400)
         if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
         if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
         if (error instanceof WorkStreamPausedError) return c.json({ error: error.message }, 409)
@@ -1315,7 +1315,7 @@ export const agentsRouter = new Hono()
         })
         return c.json(result)
       } catch (error) {
-        if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+        if (error instanceof InvalidAttachmentError) return c.json(invalidAttachmentResponse(error), 400)
         if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
         throw error
       }
@@ -1358,7 +1358,7 @@ export const agentsRouter = new Hono()
         })
         return c.json(result)
       } catch (error) {
-        if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+        if (error instanceof InvalidAttachmentError) return c.json(invalidAttachmentResponse(error), 400)
         if (error instanceof AgentTargetUnavailableError) return c.json({ error: error.message, code: error.code }, 409)
         throw error
       }

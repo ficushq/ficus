@@ -9,11 +9,13 @@ import { getHomeDir } from '../lib/utils/home'
 import type { InferSelectModel } from 'drizzle-orm'
 import type { Agent } from './Agent'
 import {
+  AttachmentsTooLargeError,
   InvalidAttachmentError,
   resolveAttachmentScope,
   type AttachmentScope,
 } from '../services/attachments/agent-scope'
 import {
+  formatImageAttachmentMegabytes,
   MAX_IMAGE_ATTACHMENT_BYTES,
   MAX_IMAGE_ATTACHMENTS_PER_MESSAGE,
   MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES,
@@ -167,7 +169,9 @@ export class Image implements ImageRow {
     const buffer = Buffer.from(input.content.data, 'base64')
 
     if (buffer.length > MAX_IMAGE_ATTACHMENT_BYTES) {
-      throw new Error(`Image exceeds maximum size of ${MAX_IMAGE_ATTACHMENT_BYTES / 1024 / 1024}MB`)
+      throw new Error(
+        `Image is too large: images can be up to ${formatImageAttachmentMegabytes(MAX_IMAGE_ATTACHMENT_BYTES)} each.`
+      )
     }
 
     const id = randomUUID()
@@ -212,12 +216,16 @@ export class Image implements ImageRow {
       const buffer = Buffer.from(img.data, 'base64')
 
       if (buffer.length > MAX_IMAGE_ATTACHMENT_BYTES) {
-        throw new Error(`Image exceeds maximum size of ${MAX_IMAGE_ATTACHMENT_BYTES / 1024 / 1024}MB`)
+        throw new Error(
+          `Image is too large: images can be up to ${formatImageAttachmentMegabytes(MAX_IMAGE_ATTACHMENT_BYTES)} each.`
+        )
       }
 
       totalSize += buffer.length
       if (totalSize > MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES) {
-        throw new Error(`Total images exceed maximum size of ${MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES / 1024 / 1024}MB`)
+        throw new Error(
+          `Images are too large: they can be up to ${formatImageAttachmentMegabytes(MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES)} together.`
+        )
       }
 
       const id = randomUUID()
@@ -280,12 +288,7 @@ export class Image implements ImageRow {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${id}))`)
     }
     const rows = await tx.select().from(images).where(inArray(images.id, imageIds)).for('update')
-    if (
-      rows.length !== imageIds.length ||
-      rows.reduce((total, row) => total + row.size, 0) > MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES
-    ) {
-      throw new InvalidAttachmentError()
-    }
+    if (rows.length !== imageIds.length) throw new InvalidAttachmentError()
 
     for (const row of rows) {
       if (row.agentId === null) {
@@ -302,6 +305,9 @@ export class Image implements ImageRow {
         throw new InvalidAttachmentError()
       }
     }
+    // Checked only once every image may be sent, so the size refusal never describes someone else's images.
+    const totalBytes = rows.reduce((total, row) => total + row.size, 0)
+    if (totalBytes > MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES) throw new AttachmentsTooLargeError(totalBytes)
 
     const unbound = rows.filter((row) => row.agentId === null).map((row) => row.id)
     if (unbound.length) await tx.update(images).set({ agentId: target.id }).where(inArray(images.id, unbound))

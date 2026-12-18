@@ -4,7 +4,11 @@ import { db } from '../db'
 import { agents, images, squads, users } from '../db/schema'
 import { Agent } from './Agent'
 import { Image } from './Image'
-import { InvalidAttachmentError } from '../services/attachments/agent-scope'
+import {
+  AttachmentsTooLargeError,
+  InvalidAttachmentError,
+  invalidAttachmentResponse,
+} from '../services/attachments/agent-scope'
 import { MAX_IMAGE_ATTACHMENTS_PER_MESSAGE, MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES } from '@ficus/shared'
 
 const agentIds: string[] = []
@@ -161,7 +165,7 @@ describe('Image target authorization', () => {
     await expect(Image.claimForTarget([parentCopy], target, '')).rejects.toThrow(InvalidAttachmentError)
   })
 
-  test('rejects duplicates, unknown IDs, excessive count, and excessive total bytes', async () => {
+  test('rejects duplicates, unknown IDs and excessive count', async () => {
     const target = await createAgent()
     const ownedId = await createImage({ agentId: target.id })
     await expect(Image.claimForTarget([ownedId, ownedId], target, 'actor')).rejects.toThrow(InvalidAttachmentError)
@@ -173,9 +177,47 @@ describe('Image target authorization', () => {
         'actor'
       )
     ).rejects.toThrow(InvalidAttachmentError)
+  })
 
-    const tooLarge = await createImage({ agentId: target.id, size: MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES + 1 })
-    await expect(Image.claimForTarget([tooLarge], target, 'actor')).rejects.toThrow(InvalidAttachmentError)
+  test('refuses images too large together with an error that names the limit', async () => {
+    const actor = await createUser()
+    const squadId = await createSquad()
+    const target = await createAgent({ squadId })
+    const size = 3.2 * 1024 * 1024
+    const staged = await Promise.all(
+      Array.from({ length: 4 }, () => createImage({ uploadedByUserId: actor, squadId, size }))
+    )
+
+    const refusal = await Image.claimForTarget(staged, target, actor).catch((error: unknown) => error)
+    expect(refusal).toBeInstanceOf(AttachmentsTooLargeError)
+    expect(refusal).toBeInstanceOf(InvalidAttachmentError)
+    expect((refusal as Error).message).toBe(
+      'The attachments are too large: images can be up to 10 MB per message, and these add up to 12.8 MB. Remove some or send smaller images.'
+    )
+    expect(invalidAttachmentResponse(refusal as InvalidAttachmentError)).toEqual({
+      error: (refusal as Error).message,
+      code: 'attachments_too_large',
+    })
+    for (const id of staged) expect((await Image.find(id))?.agentId).toBeNull()
+
+    await expect(Image.claimForTarget(staged.slice(0, 3), target, actor)).resolves.toHaveLength(3)
+  })
+
+  test('keeps the generic refusal when an oversized set holds an image the sender may not use', async () => {
+    const actor = await createUser()
+    const squadId = await createSquad()
+    const target = await createAgent({ squadId })
+    const own = await createImage({ uploadedByUserId: actor, squadId, size: 1 })
+    const someoneElses = await createImage({
+      uploadedByUserId: await createUser(),
+      squadId,
+      size: MAX_IMAGE_ATTACHMENTS_TOTAL_BYTES,
+    })
+
+    const refusal = await Image.claimForTarget([own, someoneElses], target, actor).catch((error: unknown) => error)
+    expect(refusal).toBeInstanceOf(InvalidAttachmentError)
+    expect(refusal).not.toBeInstanceOf(AttachmentsTooLargeError)
+    expect(invalidAttachmentResponse(refusal as InvalidAttachmentError)).toEqual({ error: 'Invalid attachment' })
   })
 
   test('leaves every staged row unbound when a mixed set is invalid', async () => {

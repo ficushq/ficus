@@ -335,6 +335,43 @@ async function attachImageAndSend(
   })
 }
 
+const MB = 1024 * 1024
+
+function sizedImage(window: Awaited<ReturnType<typeof acquireDomHarness>>['window'], name: string, size: number): File {
+  const file = new window.File(['png bytes'], name, { type: 'image/png' })
+  Object.defineProperty(file, 'size', { value: size })
+  return file
+}
+
+async function attachImages(
+  dom: Awaited<ReturnType<typeof acquireDomHarness>>,
+  window: Awaited<ReturnType<typeof acquireDomHarness>>['window'],
+  files: File[],
+  expectedThumbnails: number
+) {
+  const input = window.document.querySelector('input[type="file"][accept^="image/png"]') as HTMLInputElement
+  Object.defineProperty(input, 'files', { configurable: true, value: files })
+  await dom.act(async () => {
+    input.dispatchEvent(new window.Event('change', { bubbles: true }))
+    const deadline = Date.now() + 1000
+    while (window.document.querySelectorAll('img').length < expectedThumbnails && Date.now() < deadline)
+      await flushReact()
+  })
+  expect(window.document.querySelectorAll('img')).toHaveLength(expectedThumbnails)
+}
+
+async function submitComposer(
+  dom: Awaited<ReturnType<typeof acquireDomHarness>>,
+  window: Awaited<ReturnType<typeof acquireDomHarness>>['window']
+) {
+  await dom.act(async () => {
+    window.document
+      .querySelector('form')
+      ?.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }))
+    await flushReact()
+  })
+}
+
 test('mounted floating content that renders nothing leaves no gap in the transcript', async () => {
   function Chips() {
     const [visible, setVisible] = useState(true)
@@ -713,6 +750,98 @@ describe('ChatView image upload targeting and recovery', () => {
     expect(upload).toHaveBeenCalledTimes(2)
     expect(onSend).toHaveBeenLastCalledWith('analyze this', ['correctly-scoped-image'])
     expect(window.document.querySelector('[role="alert"]')).toBeNull()
+  })
+  test('warns before uploading when attached images are over the per-message total', async () => {
+    const upload = mock(async (images: unknown[]) => images.map((_, index) => `image-${index}`))
+    const onSend = mock(async () => undefined)
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={onSend} dependencies={{ uploadImages: upload }} />
+    )
+    const textarea = window.document.querySelector('textarea') as HTMLTextAreaElement
+    await dom.act(async () => fireEvent.input(textarea, { target: { value: 'four screenshots' } }))
+
+    await attachImages(
+      dom,
+      window,
+      Array.from({ length: 4 }, (_, index) => sizedImage(window, `shot-${index}.png`, 3.2 * MB)),
+      4
+    )
+
+    const warning = window.document.querySelector('[data-testid="image-size-warning"]')
+    expect(warning?.textContent).toBe(
+      'Images can be up to 5 MB each and 10 MB per message; these add up to 12.8 MB. Remove some to send.'
+    )
+    const send = window.document.querySelector('button[type="submit"]') as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+    await submitComposer(dom, window)
+    expect(upload).not.toHaveBeenCalled()
+    expect(onSend).not.toHaveBeenCalled()
+
+    await dom.act(async () => {
+      window.document
+        .querySelector('button[aria-label="Remove image"]')
+        ?.dispatchEvent(new window.MouseEvent('click', { bubbles: true }))
+      await flushReact()
+    })
+    expect(window.document.querySelector('[data-testid="image-size-warning"]')).toBeNull()
+    expect(send.disabled).toBe(false)
+    await submitComposer(dom, window)
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenCalledWith('four screenshots', ['image-0', 'image-1', 'image-2'])
+  })
+
+  test('flags an image over the per-image limit on add and never attaches it', async () => {
+    const upload = mock(async () => ['image-1'])
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={() => undefined} dependencies={{ uploadImages: upload }} />
+    )
+
+    await attachImages(
+      dom,
+      window,
+      [sizedImage(window, 'huge.png', 6.2 * MB), sizedImage(window, 'small.png', 1 * MB)],
+      1
+    )
+
+    expect(window.document.querySelectorAll('img')).toHaveLength(1)
+    expect(window.document.querySelector('[data-testid="image-size-warning"]')?.textContent).toBe(
+      'huge.png (6.2 MB) is too large to attach. Images can be up to 5 MB each.'
+    )
+    const send = window.document.querySelector('button[type="submit"]') as HTMLButtonElement
+    expect(send.disabled).toBe(false)
+  })
+
+  test('shows a size refusal with its limit and keeps the uploaded images', async () => {
+    const upload = mock(async () => ['image-1'])
+    const onSend = mock(async () => undefined)
+    const refusal = Object.assign(
+      new Error(
+        'API error: 400: The attachments are too large: images can be up to 10 MB per message, and these add up to 12.8 MB. Remove some or send smaller images.'
+      ),
+      { code: 'attachments_too_large' }
+    )
+    onSend.mockRejectedValueOnce(refusal)
+    const { dom, window } = await renderChatView(
+      <ChatView items={[]} agentId="agent-1" onSend={onSend} dependencies={{ uploadImages: upload }} />
+    )
+    const textarea = window.document.querySelector('textarea') as HTMLTextAreaElement
+    await dom.act(async () => fireEvent.input(textarea, { target: { value: 'too big together' } }))
+
+    await attachImageAndSend(dom, window)
+
+    const alert = window.document.querySelector('[role="alert"]')?.textContent
+    expect(alert).toBe(
+      'Message was not sent: The attachments are too large: images can be up to 10 MB per message, and these add up to 12.8 MB. Remove some or send smaller images.'
+    )
+    expect(alert).not.toContain('Re-upload')
+    expect(window.document.querySelector('button[aria-label="Retry image upload"]')).toBeNull()
+    expect(textarea.value).toBe('too big together')
+    expect(window.document.querySelector('img')).not.toBeNull()
+
+    // Sending again reuses the stored upload instead of uploading the same image twice.
+    await submitComposer(dom, window)
+    expect(upload).toHaveBeenCalledTimes(1)
+    expect(onSend).toHaveBeenLastCalledWith('too big together', ['image-1'])
   })
 })
 
