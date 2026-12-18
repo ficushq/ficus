@@ -195,6 +195,46 @@ describe('trusted work stream execution provenance', () => {
     ).toEqual(new Set([watchdogExecution.id]))
   })
 
+  test('ignores idle notices stored with the old continuation source', async () => {
+    const workStreamId = await createWorkStream()
+    const [idleExecution] = await db.insert(executions).values({ agentId, status: 'completed' }).returning()
+    // Idle notices persisted by an earlier release carry the continuation delivery source.
+    const [idleNotice] = await db
+      .insert(inbox)
+      .values({
+        recipientType: 'agent',
+        recipientId: agentId,
+        senderType: 'system',
+        content: 'The stream is idle',
+        metadata: { source: 'work-stream-continuation', event: 'idle', workStreamId },
+      })
+      .returning()
+    await db.insert(messages).values({
+      agentId,
+      role: 'human',
+      content: 'The stream is idle',
+      pending: false,
+      metadata: { source: 'inbox', inboxMessageIds: [idleNotice!.id], executionId: idleExecution!.id },
+    })
+
+    expect(await listTrustedContinuationExecutionIds(db, [{ agentId, executionId: idleExecution!.id }])).toEqual(
+      new Set()
+    )
+    expect(await listTrustedWorkStreamOriginsForExecution(db, { agentId, executionId: idleExecution!.id })).toEqual([])
+
+    // The same row without the idle event is continuation mail, so the exclusion is what drops it.
+    await db
+      .update(inbox)
+      .set({ metadata: { source: 'work-stream-continuation', workStreamId } })
+      .where(eq(inbox.id, idleNotice!.id))
+    expect(await listTrustedContinuationExecutionIds(db, [{ agentId, executionId: idleExecution!.id }])).toEqual(
+      new Set([idleExecution!.id])
+    )
+    expect(
+      await listTrustedWorkStreamOriginsForExecution(db, { agentId, executionId: idleExecution!.id })
+    ).toHaveLength(1)
+  })
+
   test('rejects copied, foreign, malformed, and unrelated provenance', async () => {
     const relatedStreamId = await createWorkStream()
     const unrelatedStreamId = await createWorkStream(false)
