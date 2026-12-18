@@ -110,6 +110,17 @@ describe('LoginPage auth modes', () => {
     expect(html).not.toContain('invite-only')
   })
 
+  test('renders no sign-in method while the auth status is unknown', async () => {
+    // A failed /auth/status leaves authStatus null; a password form here would tell a
+    // passkey user that setup changed when the server is just unreachable.
+    authStatus = null
+    const html = renderToStaticMarkup(
+      <LoginPage auth={{ authStatus, isAuthenticated, login: async () => {}, loginWithToken: async () => {} }} />
+    )
+
+    expect(html).toBe('')
+  })
+
   test('renders legacy password form in password mode', async () => {
     authStatus = { authEnabled: true, mode: 'password', hasUsers: true, hasAdminUser: false }
     const html = renderToStaticMarkup(
