@@ -11,6 +11,8 @@ import {
   sniffImageFormat,
 } from './format'
 
+const ascii = (text: string) => [...text].map((c) => c.charCodeAt(0))
+
 const bytes = (...parts: (string | number[])[]) =>
   new Uint8Array(parts.flatMap((part) => (typeof part === 'string' ? [...part].map((c) => c.charCodeAt(0)) : part)))
 
@@ -166,6 +168,43 @@ function itxt(text: string, compressed = false) {
   return bytes([0, 0, (data.length >> 8) & 0xff, data.length & 0xff], 'iTXt', [...data], [0, 0, 0, 0])
 }
 
+type IfdEntry = [tag: number, type: number, count: number, value: number]
+
+/** One 12-byte big-endian IFD entry; a SHORT (type 3) value sits in the first two value bytes. */
+function ifdEntry([tag, type, count, value]: IfdEntry): number[] {
+  const valueBytes = type === 3 ? [value >> 8, value & 0xff, 0, 0] : [0, 0, value >> 8, value & 0xff]
+  return [tag >> 8, tag & 0xff, 0, type, 0, 0, count >> 8, count & 0xff, ...valueBytes]
+}
+
+function ifd(entries: IfdEntry[]): number[] {
+  return [0, entries.length, ...entries.flatMap(ifdEntry), 0, 0, 0, 0]
+}
+
+/** A big-endian TIFF block with the given IFD0 entries, as PNG eXIf chunks and JPEG EXIF hold. */
+function tiff(entries: IfdEntry[]): number[] {
+  return [...ascii('MM'), 0, 0x2a, 0, 0, 0, 8, ...ifd(entries)]
+}
+
+/** What macOS screencapture writes: an Exif IFD pointer whose sub-IFD holds only the pixel size and "Screenshot". */
+const MAC_EXIF = [
+  ...tiff([[0x8769, 4, 1, 26]]),
+  ...ifd([
+    [0xa002, 4, 1, 2880],
+    [0x9286, 7, 18, 68],
+    [0xa003, 4, 1, 1800],
+  ]),
+  ...ascii('ASCII\0\0\0Screenshot'),
+]
+
+function exifChunk(data: number[]) {
+  return bytes([0, 0, (data.length >> 8) & 0xff, data.length & 0xff], 'eXIf', data, [0, 0, 0, 0])
+}
+
+function textChunk(type: 'tEXt' | 'zTXt', keyword: string, text: string) {
+  const data = bytes(keyword, [0], type === 'zTXt' ? [0, 0x78, 0x9c] : [], text)
+  return bytes([0, 0, (data.length >> 8) & 0xff, data.length & 0xff], type, [...data], [0, 0, 0, 0])
+}
+
 describe('hasEmbeddedMetadata', () => {
   const signature = bytes([0x89], 'PNG\r\n', [0x1a, 0x0a])
   const scan = [0xff, 0xda, 0, 2]
@@ -176,7 +215,61 @@ describe('hasEmbeddedMetadata', () => {
     ['a JPEG with IPTC', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xed, 0, 4, 0, 0], scan), true],
     ['a plain JFIF JPEG', 'jpeg', bytes([0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0], scan), false],
     [
-      'a PNG with an eXIf chunk after its data',
+      'a macOS screencapture PNG, whose EXIF holds only its size',
+      'png',
+      new Uint8Array([
+        ...signature,
+        ...pngChunk('IHDR', 13),
+        ...exifChunk(MAC_EXIF),
+        ...pngChunk('IDAT', 2),
+        ...pngChunk('IEND'),
+      ]),
+      false,
+    ],
+    [
+      'a PNG whose EXIF has a GPS block',
+      'png',
+      new Uint8Array([...signature, ...exifChunk(tiff([[0x8825, 4, 1, 26]])), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG whose EXIF rotates it',
+      'png',
+      new Uint8Array([...signature, ...exifChunk(tiff([[0x0112, 3, 1, 6]])), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG whose EXIF says it is upright',
+      'png',
+      new Uint8Array([...signature, ...exifChunk(tiff([[0x0112, 3, 1, 1]])), ...pngChunk('IDAT', 2)]),
+      false,
+    ],
+    [
+      'a PNG with XMP naming a city (IPTC)',
+      'png',
+      new Uint8Array([...signature, ...itxt('<photoshop:City>Pittsburgh</photoshop:City>'), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG with a plain text comment',
+      'png',
+      new Uint8Array([...signature, ...textChunk('tEXt', 'Software', 'Screenshot tool'), ...pngChunk('IDAT', 2)]),
+      false,
+    ],
+    [
+      'a PNG with a text chunk naming a location',
+      'png',
+      new Uint8Array([...signature, ...textChunk('tEXt', 'Comment', 'Location: office'), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG with compressed text',
+      'png',
+      new Uint8Array([...signature, ...textChunk('zTXt', 'Comment', 'xx'), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG with an unreadable eXIf chunk after its data',
       'png',
       new Uint8Array([...signature, ...pngChunk('IDAT', 2), ...pngChunk('eXIf', 4), ...pngChunk('IEND')]),
       true,

@@ -252,28 +252,66 @@ function jpegHasMetadata(bytes: Uint8Array): boolean {
   return false
 }
 
+/** XMP or text naming a place: EXIF GPS fields, or the IPTC location fields (city, country and the like). */
+const PLACE_TEXT = /GPS|Location|City|Country|Province|Sublocation/i
+
 /**
- * Whether an iTXt chunk could hold a location. macOS writes uncompressed XMP into every screenshot
- * (its pixel size and "Screenshot"), which holds none; only XMP naming GPS, or compressed text that
- * cannot be read cheaply, counts.
+ * Whether a PNG text chunk could hold a location. macOS writes plain XMP (pixel size, "Screenshot") into
+ * some screenshots, which holds none; only text naming a place, or compressed text that cannot be read
+ * cheaply, counts.
  */
-function pngTextMayHoldLocation(bytes: Uint8Array, start: number, length: number): boolean {
+function pngTextMayHoldLocation(type: string, bytes: Uint8Array, start: number, length: number): boolean {
+  if (type === 'zTXt') return true
   const end = Math.min(start + length, bytes.length)
   const keywordEnd = bytes.indexOf(0, start)
-  if (keywordEnd === -1 || keywordEnd + 1 >= end) return true
-  if (bytes[keywordEnd + 1] !== 0) return true // compressed
-  return ascii(bytes, keywordEnd + 2, end - keywordEnd - 2).includes('GPS')
+  if (keywordEnd === -1 || keywordEnd >= end) return true
+  // iTXt: keyword, null, compression flag, method, language, translated keyword, text.
+  if (type === 'iTXt' && bytes[keywordEnd + 1] !== 0) return true
+  return PLACE_TEXT.test(ascii(bytes, keywordEnd + 1, end - keywordEnd - 1))
 }
 
-/** PNGs with an EXIF chunk, or XMP text that could hold a location. */
+/**
+ * Whether a raw EXIF (TIFF) block holds a GPS position or a rotation. macOS puts EXIF in every
+ * screenshot, but only its pixel size and "Screenshot"; that holds no location and changes nothing.
+ * A block that cannot be read counts, to be safe.
+ */
+export function exifMayHoldLocationOrRotation(bytes: Uint8Array, start: number, length: number): boolean {
+  const end = Math.min(start + length, bytes.length)
+  if (end - start < 8) return true
+  const order = ascii(bytes, start, 2)
+  if (order !== 'II' && order !== 'MM') return true
+  const little = order === 'II'
+  const u16 = (at: number) => (little ? bytes[at]! | (bytes[at + 1]! << 8) : (bytes[at]! << 8) | bytes[at + 1]!)
+  const u32 = (at: number) =>
+    (little
+      ? bytes[at]! | (bytes[at + 1]! << 8) | (bytes[at + 2]! << 16) | (bytes[at + 3]! << 24)
+      : (bytes[at]! << 24) | (bytes[at + 1]! << 16) | (bytes[at + 2]! << 8) | bytes[at + 3]!) >>> 0
+  const ifd = start + u32(start + 4)
+  if (ifd + 2 > end) return true
+  const count = u16(ifd)
+  if (ifd + 2 + count * 12 > end) return true
+  for (let index = 0; index < count; index++) {
+    const entry = ifd + 2 + index * 12
+    const tag = u16(entry)
+    if (tag === 0x8825) return true // GPS IFD
+    if (tag === 0x0112 && u16(entry + 8) !== 1) return true // orientation other than upright
+  }
+  return false
+}
+
+/** PNGs with EXIF holding a position or rotation, or text that could name a place. */
 function pngHasMetadata(bytes: Uint8Array): boolean {
   let offset = 8
   while (offset + 8 <= bytes.length) {
     const length =
       ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0
     const type = ascii(bytes, offset + 4, 4)
-    if (type === 'eXIf') return true
-    if (type === 'iTXt' && pngTextMayHoldLocation(bytes, offset + 8, length)) return true
+    if (type === 'eXIf' && exifMayHoldLocationOrRotation(bytes, offset + 8, length)) return true
+    if (
+      (type === 'iTXt' || type === 'tEXt' || type === 'zTXt') &&
+      pngTextMayHoldLocation(type, bytes, offset + 8, length)
+    )
+      return true
     if (type === 'IEND') return false
     offset += 12 + length
   }
