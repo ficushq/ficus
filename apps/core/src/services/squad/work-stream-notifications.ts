@@ -206,7 +206,9 @@ export async function persistWorkStreamPersistentIdleInTransaction(
         generation: input.generation,
         normalExecutionId: input.normalExecutionId,
         normalExecutionEndedAt: input.endedAt.toISOString(),
-        source: 'work-stream-continuation',
+        // A notice to the owner, not a continuation delivery: workflow input
+        // claims treat 'work-stream-continuation' receipts as the recipient's work.
+        source: 'work-stream-idle',
         ...(input.targetKey ? { targetKey: input.targetKey, actorAgentId: input.actorAgentId } : {}),
         ownerAgentId: workStream.ownerAgentId,
       },

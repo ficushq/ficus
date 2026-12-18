@@ -590,6 +590,8 @@ describe('work-stream notifications', () => {
     })
     expect(rows[0]?.metadata).toMatchObject({
       event: 'idle',
+      // Not the continuation delivery source: the notice is not the recipient's workflow work.
+      source: 'work-stream-idle',
       workStreamId: workStream.id,
       generation: 4,
       normalExecutionId: input.normalExecutionId,

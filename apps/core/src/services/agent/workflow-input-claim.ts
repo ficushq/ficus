@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { alias } from 'drizzle-orm/pg-core'
 import {
+  agents,
   chatSendReceipts,
   executions,
   inbox,
@@ -25,8 +26,12 @@ export async function createSetAsideWorkflowInput(tx: DbTx, agentId: string, sco
 }
 
 const receipt = alias(inbox, 'claim_workflow_receipt')
+// The persistent idle notice tells the stream's owner about a stream; it is not
+// work for the agent that receives it. Rows written before it had its own
+// source still carry 'work-stream-continuation', so exclude them by event.
 const authoritativeReceipt = sql`${receipt.recipientType} = 'agent' AND ${receipt.recipientId} = ${messages.agentId}::text
   AND ${receipt.senderType} = 'system' AND ${receipt.metadata}->>'workStreamId' IS NOT NULL
+  AND ${receipt.metadata}->>'event' IS DISTINCT FROM 'idle'
   AND (${receipt.metadata}->>'event' = 'assigned' OR ${receipt.metadata}->>'source' IN (
     'workflow', 'work-stream-continuation', 'workflow-legacy-assignment',
     'workflow-legacy-resume', 'recovery-retry', 'recovery-decision')
@@ -192,6 +197,46 @@ async function isExecutionOpening(tx: DbTx, agentId: string, executionId: string
   return first?.id === messageId
 }
 
+type HeldBatchSummary = { id?: unknown; subject?: unknown; senderDisplay?: unknown; preview?: unknown }
+
+function oneLine(value: unknown, max: number) {
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+/**
+ * The hold text names whose conversation holds the batch and lists what it
+ * contained, so the owner can decide from the wait alone. The batch row lives
+ * in the receiving agent's conversation, not in the inbox or the stream.
+ */
+async function heldBatchMessage(tx: DbTx, agentId: string, messageId: string) {
+  const [agent] = await tx
+    .select({ name: sql<string | null>`${agents.metadata}->>'name'` })
+    .from(agents)
+    .where(eq(agents.id, agentId))
+  const [row] = await tx.select({ metadata: messages.metadata }).from(messages).where(eq(messages.id, messageId))
+  const metadata = (row?.metadata ?? {}) as { inboxMessageIds?: unknown; inboxMessageSummaries?: unknown }
+  const summaries: HeldBatchSummary[] = Array.isArray(metadata.inboxMessageSummaries)
+    ? metadata.inboxMessageSummaries
+    : Array.isArray(metadata.inboxMessageIds)
+      ? metadata.inboxMessageIds.map((id) => ({ id }))
+      : []
+  const lines = summaries.slice(0, 10).map((item) => {
+    const subject = oneLine(item.subject, 120) || oneLine(item.preview, 120) || '(no subject)'
+    const sender = oneLine(item.senderDisplay, 60)
+    const id = typeof item.id === 'string' ? ` (inbox ${item.id})` : ''
+    return `- ${subject}${sender ? ` from ${sender}` : ''}${id}`
+  })
+  if (summaries.length > lines.length) lines.push(`- and ${summaries.length - lines.length} more`)
+  const name = agent?.name || null
+  const who = `${name ?? 'an agent'} [${agentId}]`
+  return [
+    `An accepted workflow inbox batch for ${who} has no single proven obligation, so it was held instead of run. Decide what ${name ?? 'that agent'} should continue. Clearing this hold does not replay the batch.`,
+    `The held message is ${messageId} in ${who}'s conversation${lines.length ? ' and contained:' : '.'}`,
+    ...lines,
+  ].join('\n')
+}
+
 function receiptStreamId(metadata: Record<string, unknown>) {
   const id = metadata.workStreamId
   return typeof id === 'string' && z.uuid().safeParse(id).success ? id : null
@@ -310,8 +355,7 @@ export async function prepareWorkflowInputClaim(
             type: 'manual',
             actor: 'owner',
             referenceId: messageId,
-            message:
-              'An accepted workflow inbox batch has no single proven obligation. Inspect the original message before deciding what to continue. Clearing this hold does not replay the batch.',
+            message: await heldBatchMessage(tx, agentId, messageId),
           })
       }
       continue
