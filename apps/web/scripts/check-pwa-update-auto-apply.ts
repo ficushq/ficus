@@ -18,6 +18,15 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 
 const webRoot = resolve(import.meta.dir, '..')
 const timeout = 30_000
+// A complete auth-off status: the app only trusts /auth/status bodies with every field it branches on.
+const authDisabledStatus = {
+  authEnabled: false,
+  mode: 'password',
+  hasUsers: false,
+  hasAdminUser: false,
+  emailConfigured: false,
+  canSelfRegister: false,
+}
 const buildA = 'pwa-update-check-a'
 const buildB = 'pwa-update-check-b'
 /** The window before this change; a check that applies sooner would not show the new behaviour. */
@@ -41,7 +50,7 @@ function startServer(builds: Record<Deploy['build'], Build>, deploy: Deploy, ass
       const base = pathname.startsWith('/ficus/') ? '/ficus/' : '/'
       const path = pathname.slice(base.length)
       const headers = { 'Cache-Control': 'no-store' }
-      if (path === 'api/auth/status') return Response.json({ authEnabled: false }, { headers })
+      if (path === 'api/auth/status') return Response.json(authDisabledStatus, { headers })
       if (path === 'api' || path.startsWith('api/'))
         return Response.json({ error: 'Fixture API' }, { status: 404, headers })
       const { dist, indexHtml } = builds[deploy.build]

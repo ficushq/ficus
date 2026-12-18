@@ -7,6 +7,15 @@ import { chromium, type Browser, type Page } from 'playwright-core'
 
 const webRoot = resolve(import.meta.dir, '..')
 const timeout = 20_000
+// A complete auth-off status: the app only trusts /auth/status bodies with every field it branches on.
+const authDisabledStatus = {
+  authEnabled: false,
+  mode: 'password',
+  hasUsers: false,
+  hasAdminUser: false,
+  emailConfigured: false,
+  canSelfRegister: false,
+}
 
 async function navigate(page: Page, url: string) {
   return page.goto(url, { waitUntil: 'domcontentloaded', timeout })
@@ -23,7 +32,7 @@ async function checkBase(browser: Browser, dist: string, base: string) {
       if (!pathname.startsWith(base)) return new Response('Outside app', { status: 404 })
       const path = pathname.slice(base.length)
       const headers = { 'Cache-Control': 'no-store' }
-      if (path === 'api/auth/status') return Response.json({ authEnabled: false }, { headers })
+      if (path === 'api/auth/status') return Response.json(authDisabledStatus, { headers })
       if (path === 'api' || path.startsWith('api/'))
         return Response.json({ error: 'Fixture API' }, { status: 404, headers })
       if (path === 'online-probe') return new Response('Network response', { status: 418, headers })

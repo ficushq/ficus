@@ -61,6 +61,14 @@ describe('fetchAuthStatus', () => {
     expect(result.error.reason!.length).toBeLessThanOrEqual(160)
   })
 
+  test("the service worker's 503 while the device is offline reads as offline", async () => {
+    const res = Response.json({ error: 'Offline and no cached data available' }, { status: 503 })
+    expect(await fetchAuthStatus('/x', { fetchImpl: answer(res), isOnline: () => false })).toEqual({
+      ok: false,
+      error: { kind: 'offline' },
+    })
+  })
+
   test('a 200 JSON error object is not a status (and never means auth disabled)', async () => {
     const res = Response.json({ error: 'Internal error' })
     expect(await fetchAuthStatus('/x', { fetchImpl: answer(res) })).toEqual({ ok: false, error: { kind: 'invalid' } })

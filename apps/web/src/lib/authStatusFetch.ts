@@ -47,13 +47,21 @@ async function readErrorReason(res: Response): Promise<string | undefined> {
   }
 }
 
+function browserOnline(): boolean {
+  return typeof navigator === 'undefined' || navigator.onLine !== false
+}
+
 /**
  * Reads GET /auth/status and only reports success for a 2xx response whose body
  * is a real auth status. Never throws.
  */
 export async function fetchAuthStatus(
   url: string,
-  { timeoutMs = AUTH_STATUS_TIMEOUT_MS, fetchImpl = fetch }: { timeoutMs?: number; fetchImpl?: typeof fetch } = {}
+  {
+    timeoutMs = AUTH_STATUS_TIMEOUT_MS,
+    fetchImpl = fetch,
+    isOnline = browserOnline,
+  }: { timeoutMs?: number; fetchImpl?: typeof fetch; isOnline?: () => boolean } = {}
 ): Promise<AuthStatusResult> {
   const controller = new AbortController()
   let timedOut = false
@@ -63,7 +71,12 @@ export async function fetchAuthStatus(
   }, timeoutMs)
   try {
     const res = await fetchImpl(url, { credentials: 'include', signal: controller.signal })
-    if (!res.ok) return { ok: false, error: { kind: 'http', status: res.status, reason: await readErrorReason(res) } }
+    if (!res.ok) {
+      // An installed PWA answers from its service worker while the device is offline
+      // (a 503 "no cached data"); that is an offline device, not a server error.
+      if (!isOnline()) return { ok: false, error: { kind: 'offline' } }
+      return { ok: false, error: { kind: 'http', status: res.status, reason: await readErrorReason(res) } }
+    }
     let body: unknown
     try {
       body = await res.json()
