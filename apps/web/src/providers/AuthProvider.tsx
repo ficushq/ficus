@@ -102,7 +102,21 @@ export function selfServiceQueryEnabled(auth: AuthContextValue | null): boolean 
   )
 }
 
-export function AuthProvider({ children }: { children: ReactNode }) {
+/**
+ * How long the 401 interceptor waits for GET /auth/validate. Every request that got
+ * a 401 is held until the check answers, so a hung check must not hang them all; a
+ * timeout is treated like a network error and keeps the session.
+ */
+export const SESSION_CHECK_TIMEOUT_MS = 5_000
+
+export function AuthProvider({
+  children,
+  sessionCheckTimeoutMs = SESSION_CHECK_TIMEOUT_MS,
+}: {
+  children: ReactNode
+  /** Overrides {@link SESSION_CHECK_TIMEOUT_MS}; tests use a short one. */
+  sessionCheckTimeoutMs?: number
+}) {
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const [sessionVersion, setSessionVersion] = useState(0)
@@ -232,12 +246,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const confirmSessionOrLogout = () => {
       pendingCheck ??= (async () => {
         try {
-          const res = await originalFetch.call(window, apiUrl('/auth/validate'), { credentials: 'include' })
-          // Only a definite rejection proves the session is gone; a network error or
-          // a 5xx keeps the user signed in.
+          const res = await originalFetch.call(window, apiUrl('/auth/validate'), {
+            credentials: 'include',
+            signal: AbortSignal.timeout(sessionCheckTimeoutMs),
+          })
+          // Only a definite rejection proves the session is gone; a network error, a
+          // timeout or a 5xx keeps the user signed in.
           if (res.status === 401 || res.status === 403) forceLogout()
         } catch {
-          // Unknown: keep the session.
+          // Unknown (offline, or the check timed out): keep the session.
         } finally {
           pendingCheck = null
         }
@@ -264,7 +281,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => {
       window.fetch = originalFetch
     }
-  }, [forceLogout, isAuthenticated])
+  }, [forceLogout, isAuthenticated, sessionCheckTimeoutMs])
 
   const login = useCallback(
     async (password: string) => {
