@@ -182,7 +182,7 @@ async function inTransaction<T>(connection: postgres.ReservedSql, callback: () =
 
 /** Crash-recovery intents for concurrent index migrations; owned by this migrator. */
 const INTENTS_TABLE = '__ficus_online_migration_intents'
-/** Temp shadow tables that capture a concurrent index's intended definition. */
+/** Prefix used by earlier versions for temporary shadow tables. */
 const SHADOW_PREFIX = '__ficus_index_definition_'
 
 /**
@@ -296,24 +296,25 @@ async function expectedIndexSignature(
   classification: Extract<MigrationClassification, { kind: 'concurrent-index' }>
 ): Promise<IndexSignature> {
   const suffix = crypto.randomUUID().replaceAll('-', '')
-  const shadowTable = `${SHADOW_PREFIX}${suffix}`
+  // Drizzle qualifies predicate columns with the source table name (e.g. 0278).
+  // Preserve that name in pg_temp so PostgreSQL resolves the original expression
+  // without rewriting SQL literals or accidentally targeting the permanent table.
+  const shadowTable = `pg_temp.${quoteIdentifier(classification.tableName)}`
   const shadowIndex = `${SHADOW_PREFIX}idx_${suffix}`
   const sourceTable = `${quoteIdentifier(classification.tableSchema)}.${quoteIdentifier(classification.tableName)}`
   const prefix = statement.match(CREATE_CONCURRENT_INDEX)
   if (!prefix) throw new Error('Unsupported CREATE INDEX CONCURRENTLY statement')
   const unique = /^\s*CREATE\s+UNIQUE\s+/i.test(statement) ? 'UNIQUE ' : ''
-  const shadowStatement = `CREATE ${unique}INDEX ${quoteIdentifier(shadowIndex)} ON ${quoteIdentifier(shadowTable)}${statement.slice(prefix[0].length)}`
-  await connection.unsafe(`CREATE TEMP TABLE ${quoteIdentifier(shadowTable)} (LIKE ${sourceTable})`)
-  try {
+  const shadowStatement = `CREATE ${unique}INDEX ${quoteIdentifier(shadowIndex)} ON ${shadowTable}${statement.slice(prefix[0].length)}`
+  return inTransaction(connection, async () => {
+    await connection.unsafe(`CREATE TEMP TABLE ${shadowTable} (LIKE ${sourceTable}) ON COMMIT DROP`)
     await connection.unsafe(shadowStatement)
     const [temporaryNamespace] = await connection<{ name: string }[]>`SELECT nspname AS name
       FROM pg_namespace WHERE oid = pg_my_temp_schema()`
     const signature = await indexSignature(connection, temporaryNamespace.name, shadowIndex)
     if (!signature) throw new Error('Failed to inspect expected concurrent index definition')
     return signature
-  } finally {
-    await connection.unsafe(`DROP TABLE IF EXISTS ${quoteIdentifier(shadowTable)} CASCADE`)
-  }
+  })
 }
 
 async function applyConcurrentMigration(
