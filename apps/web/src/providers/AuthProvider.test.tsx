@@ -300,15 +300,17 @@ describe('AuthProvider first-admin funnel', () => {
   })
 
   test('a 401 from a passkey-registration ceremony does not sign the session out', async () => {
+    let sessionValid = true
     respond = (url) => {
       if (url.includes('/auth/status')) return { body: { ...baseStatus, hasUsers: true } }
-      if (url.includes('/auth/validate')) return { body: legacyWithPendingAdmin }
+      if (url.includes('/auth/validate')) return sessionValid ? { body: legacyWithPendingAdmin } : { status: 401 }
       return { status: 401, body: { error: 'Verification failed' } }
     }
     // The interceptor wraps window.fetch; route it through this test's stub.
     window.fetch = globalThis.fetch
     await mount()
 
+    sessionValid = false
     await act(async () => {
       await window.fetch('http://localhost/api/auth/register/token/verify', { method: 'POST' })
     })
@@ -318,6 +320,59 @@ describe('AuthProvider first-admin funnel', () => {
       await window.fetch('http://localhost/api/squads')
     })
     expect(seen.isAuthenticated).toBe(false)
+  })
+
+  describe('a 401 on one request confirms the session before signing out', () => {
+    let validate: () => { status?: number; body?: unknown }
+    beforeEach(async () => {
+      validate = () => ({ body: { valid: true, identityType: 'user' } })
+      respond = (url) => {
+        if (url.includes('/auth/status')) return { body: { ...baseStatus, hasUsers: true } }
+        if (url.includes('/auth/validate')) return validate()
+        return { status: 401, body: { error: 'Invalid or expired authorization' } }
+      }
+      window.fetch = globalThis.fetch
+      await mount()
+      expect(seen.isAuthenticated).toBe(true)
+      requests = []
+    })
+
+    test('stays signed in when the session is still valid', async () => {
+      // e.g. POST /auth/device/inspect for a pairing code that was just approved.
+      await act(async () => {
+        await window.fetch('http://localhost/api/auth/device/inspect', { method: 'POST' })
+      })
+      expect(seen.isAuthenticated).toBe(true)
+      expect(requests.filter((url) => url.includes('/auth/validate'))).toHaveLength(1)
+    })
+
+    test('signs out when the session check is rejected', async () => {
+      validate = () => ({ status: 401, body: {} })
+      await act(async () => {
+        await window.fetch('http://localhost/api/squads')
+      })
+      expect(seen.isAuthenticated).toBe(false)
+    })
+
+    test('stays signed in when the session check itself fails', async () => {
+      validate = () => ({ status: 502, body: {} })
+      await act(async () => {
+        await window.fetch('http://localhost/api/squads')
+      })
+      expect(seen.isAuthenticated).toBe(true)
+    })
+
+    test('concurrent 401s share one session check', async () => {
+      await act(async () => {
+        await Promise.all([
+          window.fetch('http://localhost/api/squads'),
+          window.fetch('http://localhost/api/agents'),
+          window.fetch('http://localhost/api/auth/devices'),
+        ])
+      })
+      expect(seen.isAuthenticated).toBe(true)
+      expect(requests.filter((url) => url.includes('/auth/validate'))).toHaveLength(1)
+    })
   })
 
   test('bootstrap admin completion does not sync account preferences or force a valid session out', async () => {

@@ -131,3 +131,96 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
     expect(container.querySelector('img[alt="Pairing QR code"]')).toBeNull()
   })
 })
+
+describe('approving a device pairing keeps the user signed in', () => {
+  let cleanup: (() => Promise<void>) | undefined
+  afterEach(async () => {
+    await cleanup?.()
+    cleanup = undefined
+  })
+
+  // The reported bug: after Approve, invalidating every devices query refetched the
+  // approval preview, POST /auth/device/inspect answered 401 for the now-spent code,
+  // and the global 401 interceptor signed a valid session out to the passkey screen.
+  for (const platform of ['cli', 'desktop', 'paper'] as const) {
+    it(`stays signed in and lists the new ${platform} device after approval`, async () => {
+      const dom = await acquireDomHarness({
+        url: 'https://ficus.example.com/settings?section=devices#device_request=ABCD-EFGH',
+      })
+      const { AuthProvider, useAuth } = await import('../../providers/AuthProvider')
+      const { MemoryRouter } = await import('react-router')
+      let approved = false
+      const requests: string[] = []
+      const stub = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input instanceof Request ? input.url : input))
+        requests.push(`${init?.method ?? 'GET'} ${url.pathname}`)
+        switch (url.pathname) {
+          case '/api/auth/status':
+            return Response.json({ authEnabled: true, mode: 'passkey', hasUsers: true, hasAdminUser: true })
+          case '/api/auth/validate':
+            return Response.json({ valid: true, identityType: 'user' })
+          case '/api/auth/device/inspect':
+            return approved
+              ? Response.json({ error: 'Invalid or expired authorization' }, { status: 401 })
+              : Response.json({ name: 'atlas', platform, expiresAt: '2030-01-01T12:00:00.000Z' })
+          case '/api/auth/device/approve':
+            approved = true
+            return Response.json({ ok: true })
+          case '/api/auth/devices':
+            return Response.json(
+              approved ? [{ ...deviceRow, id: 'new', name: 'atlas', platform }] : ([] as DeviceSummary[])
+            )
+          default:
+            return Response.json({ error: 'Unexpected request' }, { status: 404 })
+        }
+      }) as typeof fetch
+      // The interceptor wraps window.fetch; the API client calls the global fetch.
+      const previousFetch = globalThis.fetch
+      window.fetch = stub
+      globalThis.fetch = ((...args: Parameters<typeof fetch>) => window.fetch(...args)) as typeof fetch
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      let auth: ReturnType<typeof useAuth> | undefined
+      function Gate() {
+        auth = useAuth()
+        return auth.isAuthenticated ? <DevicesSection /> : <p>Sign in with passkey</p>
+      }
+      cleanup = async () => {
+        globalThis.fetch = previousFetch
+        await client.cancelQueries()
+        await dom.cleanup()
+        client.clear()
+      }
+      const { root, container } = dom.createRoot()
+      await act(async () =>
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter>
+              <AuthProvider>
+                <Gate />
+              </AuthProvider>
+            </MemoryRouter>
+          </QueryClientProvider>
+        )
+      )
+      const approve = await waitFor(() => getByRole(container, 'button', { name: 'Approve' }))
+      await dom.act(async () => fireEvent.click(approve))
+
+      await waitFor(() => expect(getByRole(container, 'button', { name: 'Approved' })).toBeTruthy())
+      await waitFor(() => expect(container.textContent).toContain(`atlas(${devicePlatformLabel(platform)})`))
+      expect(auth?.isAuthenticated).toBe(true)
+      expect(container.textContent).not.toContain('Sign in with passkey')
+      // The spent code is never inspected again, and the fragment is gone.
+      expect(requests.filter((r) => r === 'POST /api/auth/device/inspect')).toHaveLength(1)
+      expect(window.location.hash).toBe('')
+    })
+  }
+})
+
+const deviceRow: DeviceSummary = {
+  id: 'row',
+  name: 'row',
+  platform: 'cli',
+  createdAt: '2026-10-01T12:00:00.000Z',
+  lastUsedAt: null,
+  revokedAt: null,
+}
