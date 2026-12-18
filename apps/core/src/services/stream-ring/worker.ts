@@ -142,9 +142,14 @@ async function claim() {
       .limit(1)
       .for('update', { skipLocked: true })
     if (!turn) return
-    const due = after(90000)
-    await tx.update(turns).set({ due }).where(eq(turns.id, turn.id))
-    return { ...turn, due }
+    // The claim compares against PostgreSQL's clock. Keep its fence at JS Date
+    // precision so a round trip through the driver preserves exact equality.
+    const [claimed] = await tx
+      .update(turns)
+      .set({ due: sql`date_trunc('milliseconds', now()) + interval '90 seconds'` })
+      .where(eq(turns.id, turn.id))
+      .returning({ due: turns.due })
+    return { ...turn, due: claimed.due }
   })
 }
 export async function processNext(write = deliver) {
@@ -160,14 +165,14 @@ export async function processNext(write = deliver) {
       const agentId = await ask(link, t)
       await db
         .update(turns)
-        .set({ agentId, phase: 'waiting', due: after(1000) })
+        .set({ agentId, phase: 'waiting', due: sql`now() + interval '1 second'` })
         .where(mine)
     } else if (t.phase === 'waiting') {
       const answer = await replyFor(t)
       if (answer) await allowed(link, t)
       await db
         .update(turns)
-        .set(answer ? { answer, phase: 'ready', due: new Date() } : { due: after(2000) })
+        .set(answer ? { answer, phase: 'ready', due: sql`now()` } : { due: sql`now() + interval '2 seconds'` })
         .where(mine)
     } else {
       await allowed(link, t)
