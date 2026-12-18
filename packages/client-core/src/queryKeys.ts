@@ -398,6 +398,7 @@ export const queryKeys = {
   // Paired clients (self-service, used by web DevicesSection).
   devices: {
     all: ['devices'] as const,
+    streamRing: () => [...queryKeys.devices.all, 'stream-ring'] as const,
     list: () => [...queryKeys.devices.all, 'list'] as const,
     authorization: (code: string) => [...queryKeys.devices.all, 'authorization', code] as const,
   },

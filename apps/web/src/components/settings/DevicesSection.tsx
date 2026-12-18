@@ -1,3 +1,4 @@
+import { StreamRingSection } from './StreamRingSection'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '../../queryKeys'
@@ -100,6 +101,8 @@ export function DevicesSection() {
         )}
         {error && <p className="text-sm text-status-danger-600 dark:text-status-danger-400">{error}</p>}
       </div>
+
+      <StreamRingSection devices={devices} />
 
       {/* List */}
       <div className="space-y-2">

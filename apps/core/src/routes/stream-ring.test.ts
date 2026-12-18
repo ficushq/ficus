@@ -1,0 +1,220 @@
+import { beforeAll, afterAll, expect, test } from 'bun:test'
+import { createHmac } from 'node:crypto'
+import { Hono } from 'hono'
+import { jsonBodyErrorMiddleware, jsonBodyErrorHandler } from '../middleware/json-body-errors'
+import { requestBodyLimits } from '../middleware/request-body-limits'
+import { authzSentinel } from '../middleware/authz-sentinel'
+import {
+  claimInitialPendingMessagesForSessionDelivery,
+  confirmSessionDelivery,
+  sessionDeliveryStreamGroup,
+} from '../services/agent/pending-delivery'
+import { eq, sql } from 'drizzle-orm'
+import { streamWebhook, streamRingRouter } from './stream-ring'
+import { identityMiddleware } from '../middleware/identity'
+import { insertReview, reviewGateRun } from '../test-utils/review-gate'
+import { db, squads, streamLinks, streamTurns, agents, assistantConversations, messages, executions } from '../db'
+import { createDeviceToken } from '../services/auth/device-tokens'
+import { authHeaders, cleanupTestRbac, createTestAdmin, type TestUser } from '../test-utils'
+import { seal } from '../services/stream-ring/sandbar'
+import { processNext } from '../services/stream-ring/worker'
+
+const app = new Hono()
+  .onError(jsonBodyErrorHandler)
+  .use('*', jsonBodyErrorMiddleware)
+  .use('*', requestBodyLimits)
+  .route('/api/webhooks/stream', streamWebhook)
+  .use('*', identityMiddleware)
+  .use('*', authzSentinel)
+  .route('/api/stream-ring', streamRingRouter)
+const prefix = 'ring-' + crypto.randomUUID()
+const key = 'swh_' + crypto.randomUUID()
+let user: TestUser, other: TestUser, paper: { token: string; id: string }, link: string
+const path = (url: string, token: string, body?: unknown, method = body ? 'POST' : 'GET') =>
+  app.request('/api/stream-ring' + url, {
+    headers: authHeaders(token),
+    body: body ? JSON.stringify(body) : undefined,
+    method,
+  })
+const post = (text: string, id = String(crypto.randomUUID()), secret = key, time = Math.floor(Date.now() / 1000)) => {
+  const body = JSON.stringify({ text, reply: 'Sent to Ficus.', interaction_id: id })
+  const sig = createHmac('sha256', secret)
+    .update(time + '.' + body)
+    .digest('hex')
+  return app.request('/api/webhooks/stream/' + link, {
+    method: 'POST',
+    body,
+    headers: { 'X-Stream-Signature': 't=' + time + ',v1=' + sig },
+  })
+}
+const rows = () => db.select().from(streamTurns).where(eq(streamTurns.linkId, link))
+beforeAll(async () => {
+  user = await createTestAdmin({ prefix })
+  other = await createTestAdmin({ prefix: prefix + 'other' })
+  paper = await createDeviceToken({ userId: user.id, platform: 'paper', name: 'Classic' })
+  const [row] = await db
+    .insert(streamLinks)
+    .values({ userId: user.id, grant: seal({ until: Date.now() + 3600000 }), signingKey: seal(key), paperId: paper.id })
+    .returning()
+  link = row.id
+})
+afterAll(async () => {
+  await db.delete(streamLinks).where(eq(streamLinks.id, link))
+  await db.delete(assistantConversations).where(eq(assistantConversations.ownerUserId, user.id))
+  await db.delete(agents).where(eq(agents.ownerUserId, user.id))
+  await cleanupTestRbac(prefix)
+})
+test('rejects wrong signatures, stale timestamps and unrelated notes even with a handoff reply', async () => {
+  expect((await post('Ficus, ' + 'x'.repeat(65536))).status).toBe(413)
+  expect((await post('Ficus, hello', undefined, 'wrong')).status).toBe(401)
+  expect((await post('Ficus, hello', undefined, key, 1234)).status).toBe(401)
+  expect((await post('What did Ficus say?')).status).toBe(204)
+  expect(await rows()).toHaveLength(0)
+})
+test('only the selected Paper can sync and no device can change the personal integration', async () => {
+  const malformed = await app.request('/api/stream-ring', {
+    method: 'PUT',
+    headers: authHeaders(user.token),
+    body: '{',
+  })
+  expect(malformed.status).toBe(400)
+  const wrong = await createDeviceToken({ userId: other.id, platform: 'paper', name: 'Other' })
+  expect(await (await path('/paper', wrong.token, { view: null })).json()).toEqual({ enabled: false })
+  expect((await path('', paper.token)).status).toBe(403)
+  expect((await path('', user.token, { paperId: wrong.id }, 'PUT')).status).toBe(400)
+  expect(JSON.stringify(await (await path('', user.token)).json())).not.toContain(key)
+})
+test('a draft is delivered only to that view, until acknowledged, and never runs as a command', async () => {
+  const view = { session: crypto.randomUUID(), screen: 'item', armed: true, item: 'q1' }
+  const sync = async (ack?: string) => (await path('/paper', paper.token, { view, ack })).json()
+  expect(await sync()).toEqual({ enabled: true })
+  await post('Ficus, draft Add a test', 'draft1')
+  await post('Ficus, draft Add a test', 'draft1')
+  expect(await rows()).toHaveLength(1)
+  expect(await (await path('/paper', paper.token, { view: { ...view, item: 'q2' } })).json()).toEqual({ enabled: true })
+  const reply = (await sync()) as { id: string; draft: string }
+  expect(reply.draft).toBe('Add a test')
+  expect(await sync(reply.id)).toEqual({ enabled: true })
+  expect(await processNext()).toBe(false)
+  await path('/paper', paper.token, { view: null })
+  expect((await post('Ficus, draft This arrived late')).status).toBe(409)
+})
+test('standalone requests enter an owned Assistant, then only its matching reply goes to Stream', async () => {
+  const id = crypto.randomUUID()
+  await Promise.all([post('Hey Ficus, morning briefing', id), post('Hey Ficus, morning briefing', id)])
+  expect(await processNext()).toBe(true)
+  const t = (await rows()).find((r) => r.interaction === id)!
+  expect(t.phase).toBe('waiting')
+  const [prompt] = await db.select().from(messages).where(eq(messages.agentId, t.agentId!))
+  expect(prompt.content).toContain('morning briefing')
+  const executionId = (prompt.metadata as { executionId: string }).executionId
+  const owner = { executionId, generation: crypto.randomUUID() }
+  const entry = crypto.randomUUID()
+  const group = { executionId, streamGroupId: sessionDeliveryStreamGroup(executionId, entry) }
+  const [claimed] = await claimInitialPendingMessagesForSessionDelivery(t.agentId!, owner)
+  expect(claimed.id).toBe(prompt.id)
+  const [confirmed] = await confirmSessionDelivery(
+    t.agentId!,
+    claimed.metadata!.sessionDelivery!.id,
+    owner,
+    entry,
+    group
+  )
+  expect(confirmed.id).toBe(prompt.id)
+  await db.insert(messages).values([
+    { agentId: t.agentId!, role: 'assistant', content: 'Two reviews.', metadata: group },
+    {
+      agentId: t.agentId!,
+      role: 'assistant',
+      content: 'Unrelated',
+      metadata: { executionId, streamGroupId: 'elsewhere' },
+    },
+  ])
+  await db.update(executions).set({ status: 'completed' }).where(eq(executions.id, executionId))
+  await db
+    .update(streamTurns)
+    .set({ due: sql`now()` })
+    .where(eq(streamTurns.id, t.id))
+  const notes: string[] = []
+  const write = async (_: unknown, answer: string) => {
+    notes.push(answer)
+  }
+  await processNext(write)
+  await processNext(write)
+  expect(notes).toEqual(['Two reviews.'])
+  expect((await rows()).find((r) => r.id === t.id)?.phase).toBe('done')
+})
+
+test('Paper uses the existing review conversation and a changed screen cannot receive its reply', async () => {
+  const [squad] = await db.insert(squads).values({ name: prefix, purpose: 'Test' }).returning()
+  try {
+    const state = reviewGateRun('builder', {
+      what: 'Read the diff',
+      why: 'Review the change',
+      risks: 'Rolling back may take a few minutes.',
+      limits: 'One change',
+    })
+    const { ids } = await insertReview({
+      squadId: squad.id,
+      agentId: crypto.randomUUID(),
+      title: 'Check the diff',
+      state,
+    })
+    const [prior] = await db
+      .insert(assistantConversations)
+      .values({ ownerUserId: user.id, reviewWorkStreamId: ids.workStreamId, reviewWaitId: ids.waitId })
+      .returning()
+    const view = { session: crypto.randomUUID(), screen: 'item', streamId: ids.workStreamId, waitId: ids.waitId }
+    const sync = async (v: unknown) => (await path('/paper', paper.token, { view: v })).json()
+    expect(await sync(view)).toEqual({ enabled: true })
+    await post('Ficus, what changed?', 'review')
+    expect(await sync(view)).toEqual({ enabled: true, working: true })
+    await processNext()
+    const t = (await rows()).find((row) => row.interaction === 'review')!
+    expect(t.phase).toBe('waiting')
+    const [conversation] = await db.select().from(assistantConversations).where(eq(assistantConversations.id, prior.id))
+    expect(conversation.agentId).toBe(t.agentId)
+    await db.update(streamTurns).set({ phase: 'done', answer: 'The index.' }).where(eq(streamTurns.id, t.id))
+    expect(await sync({ screen: 'home', session: crypto.randomUUID() })).toEqual({ enabled: true })
+    expect(await sync(view)).toEqual({ enabled: true, id: t.id, answer: 'The index.' })
+    await db
+      .update(streamLinks)
+      .set({ viewUntil: new Date(0) })
+      .where(eq(streamLinks.id, link))
+    await post('Ficus, what needs me?', 'expired')
+    expect((await rows()).find((r) => r.interaction === 'expired')?.view).toBeNull()
+  } finally {
+    await db.delete(squads).where(eq(squads.id, squad.id))
+  }
+})
+
+test('a note with an unknown delivery outcome is never replayed, and disconnect removes its receipts', async () => {
+  const [second] = await db
+    .insert(streamLinks)
+    .values({ userId: other.id, grant: seal({ until: Date.now() + 3600000 }) })
+    .returning()
+  try {
+    const [pending] = await db
+      .insert(streamTurns)
+      .values({
+        linkId: second.id,
+        interaction: 'interrupted',
+        phase: 'writing',
+        request: 'summarize',
+        answer: 'summary',
+        due: new Date(0),
+      })
+      .returning()
+    let writes = 0
+    await processNext(async () => {
+      writes++
+    })
+    expect(writes).toBe(0)
+    const [failed] = await db.select().from(streamTurns).where(eq(streamTurns.id, pending.id))
+    expect(failed.phase).toBe('failed')
+    expect((await path('', other.token, undefined, 'DELETE')).status).toBe(200)
+    expect(await db.select().from(streamTurns).where(eq(streamTurns.id, pending.id))).toHaveLength(0)
+  } finally {
+    await db.delete(streamLinks).where(eq(streamLinks.id, second.id))
+  }
+})

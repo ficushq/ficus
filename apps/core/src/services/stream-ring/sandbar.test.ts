@@ -1,0 +1,85 @@
+import { expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { begin, deliver, ensureFolder, finish, instruction, note, refresh } from './sandbar'
+import { addressed, signed } from './protocol'
+
+test('only explicit invocations go to Ficus', () => {
+  expect(addressed('Hey Ficus, read the review.')).toBe('read the review.')
+  expect(addressed('FICUS: go')).toBe('go')
+  for (const phrase of ['What did Ficus say?', 'I like Ficus', 'Ficus', 'ficusland', '   Ficus,  '])
+    expect(addressed(phrase)).toBeNull()
+  expect(signed(new Uint8Array(), 't=1,v1=abc', 'unused')).toBe(false)
+})
+test('no existing folder is silently rewritten, and long notes fit', async () => {
+  const names: string[] = []
+  await expect(
+    ensureFolder(async (name) => {
+      names.push(name)
+      return { folders: [{ title: 'Ficus', id: 'work', instruction: 'Personal notes' }] }
+    })
+  ).rejects.toThrow('folder conflict')
+  expect(names).toEqual(['list_folders'])
+  expect(note('word '.repeat(1100)).split(/\s+/).length).toBeLessThan(998)
+})
+
+test('Stream OAuth uses PKCE, rotates refresh tokens and saves a plain reply using MCP', async () => {
+  const real = globalThis.fetch
+  const origin = 'https://api.sandbar.com'
+  const calls: { name: string; arguments: Record<string, string> }[] = []
+  const grants: URLSearchParams[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === origin + '/.well-known/oauth-authorization-server')
+      return Response.json({
+        registration_endpoint: origin + '/register',
+        authorization_endpoint: origin + '/authorize',
+        token_endpoint: origin + '/token',
+      })
+    if (url === origin + '/register') return Response.json({ client_id: 'ring-test' })
+    if (url === origin + '/token') {
+      grants.push(new URLSearchParams(String(init?.body)))
+      return Response.json({
+        access_token: 'issued-' + grants.length,
+        refresh_token: 'renew-' + grants.length,
+        expires_in: 3600,
+      })
+    }
+    if (url !== origin + '/mcp') throw new Error('Unexpected destination')
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer issued-' + grants.length)
+    if (init?.method === 'GET') return new Response(null, { status: 405 })
+    const { method, id, params } = JSON.parse(String(init?.body))
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+    const answer = (result: unknown) => Response.json({ jsonrpc: '2.0', id, result })
+    if (method === 'initialize')
+      return answer({
+        protocolVersion: '2025-06-18',
+        capabilities: { tools: {} },
+        serverInfo: { name: 'fixture', version: '1' },
+      })
+    calls.push(params)
+    const data =
+      params.name === 'list_folders'
+        ? { folders: [] }
+        : params.name === 'create_folder'
+          ? { id: 'folder' }
+          : { id: 'note', searchIndexStatus: 'pending' }
+    return answer({ content: [{ type: 'text', text: JSON.stringify(data) }] })
+  }) as typeof fetch
+  try {
+    const { pending, url } = await begin('https://ficus.example/api/stream-ring/callback')
+    const params = new URL(url).searchParams
+    expect(params.get('code_challenge')).toBe(createHash('sha256').update(pending.verifier).digest('base64url'))
+    expect(params.get('state')).toBe(pending.state)
+    const initial = await finish(pending, 'example')
+    expect(grants[0].get('code_verifier')).toBe(pending.verifier)
+    const fresh = await refresh(initial)
+    expect(grants[1].get('refresh_token')).toBe('renew-1')
+    expect(fresh.refresh).toBe('renew-2')
+    await deliver(fresh, 'One thing needs you.')
+    expect(calls.map((c) => c.name)).toEqual(['list_folders', 'create_folder', 'create_note'])
+    expect(calls[1].arguments.instruction).toBe(instruction)
+    expect(calls[2].arguments).toMatchObject({ content: 'One thing needs you.', folder_id: 'folder' })
+  } finally {
+    globalThis.fetch = real
+  }
+})

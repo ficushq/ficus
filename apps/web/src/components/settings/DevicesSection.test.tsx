@@ -6,6 +6,7 @@ import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { acquireDomHarness } from '../../test/domHarness'
 import { queryKeys } from '../../queryKeys'
 import type { DeviceSummary } from '../../api/devices'
+import { StreamRingSection } from './StreamRingSection'
 import { DevicesSection } from './DevicesSection'
 import { deviceApprovalErrorMessage, devicePlatformLabel } from './deviceAuthorizationApprovalLogic'
 import { DeviceAuthorizationApproval } from './DeviceAuthorizationApproval'
@@ -94,6 +95,7 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
           serverUrl: 'https://ficus.example.com',
           expiresAt: new Date(Date.now() + 90_000).toISOString(),
         })
+      if (url.pathname === '/api/stream-ring') return Response.json({ available: true, connected: false })
       if (url.pathname === '/api/auth/devices') return Response.json(devices)
       return Response.json({ error: 'Unexpected request' }, { status: 404 })
     }) as typeof fetch
@@ -129,5 +131,41 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
       await new Promise<void>((resolve) => notifyManager.schedule(resolve))
     })
     expect(container.querySelector('img[alt="Pairing QR code"]')).toBeNull()
+  })
+})
+
+describe('Stream Ring', () => {
+  it('shows the native voice handoff and offers only active Paper displays', () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+    client.setQueryData(queryKeys.devices.streamRing(), {
+      available: true,
+      connected: true,
+      signed: true,
+      url: 'https://example.org/api/webhooks/stream/id',
+      paperId: 'paper1',
+      problem: null,
+      received: null,
+      delivered: null,
+    })
+    const devices = ['paper', 'ios', 'paper'].map((platform, index) => ({
+      id: 'paper' + index,
+      name: 'Display ' + index,
+      platform,
+      createdAt: '2026-01-01',
+      lastUsedAt: null,
+      revokedAt: index === 2 ? '2026-01-02' : null,
+    }))
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <StreamRingSection devices={devices} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('What did Ficus say?')
+    expect(html).toContain('Display 0')
+    expect(html).not.toContain('Display 1')
+    expect(html).not.toContain('Display 2')
+    expect(html).toContain('type="password"')
+    expect(html).toContain('Ring only')
+    client.clear()
   })
 })

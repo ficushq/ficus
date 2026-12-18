@@ -23,6 +23,8 @@ export function requestBodyPolicy(method: string, pathname: string): RequestBody
       pathname === '/api/transcribe')
   )
     return { kind: 'route-owned', reason: 'Authenticated domain multipart reader' }
+  if (pathname.startsWith('/api/webhooks/stream/') || pathname.split('/')[2] === 'stream-ring')
+    return bounded(64 * 1024)
   if (
     pathname.startsWith('/api/webhooks/') ||
     (method === 'POST' && /^\/api\/memory\/[^/]+\/sync\/webhook$/.test(pathname))
