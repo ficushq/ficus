@@ -11,7 +11,7 @@ import { chatRequestSchema } from '@ficus/shared'
 import { getProxyWorkerSSE } from '../services/streaming/sse-proxy'
 import { Agent } from '../entities/Agent'
 import { User } from '../entities/User'
-import { InvalidAttachmentError } from '../services/attachments/agent-scope'
+import { InvalidAttachmentError, invalidAttachmentResponse } from '../services/attachments/agent-scope'
 import { ARTIFACT_BUILDER_RUNNER_TYPE } from '../entities/agent-runners/constants'
 import { hasAgentResourcePermission, hasPermission, identityUserId } from '../services/rbac'
 import { ChatIdempotencyConflictError, consultantAgentId } from '../services/chat/consultant-idempotency'
@@ -173,7 +173,7 @@ export const chatRouter = new Hono().post('/', zValidator('json', chatRequestSch
             : undefined,
       })
     } catch (error) {
-      if (error instanceof InvalidAttachmentError) return c.json({ error: 'Invalid attachment' }, 400)
+      if (error instanceof InvalidAttachmentError) return c.json(invalidAttachmentResponse(error), 400)
       if (error instanceof ImageInputUnsupportedError) return c.json({ error: error.message }, 400)
       if (error instanceof ChatIdempotencyConflictError) return c.json({ error: error.message }, 409)
       return c.json({ error: `Failed to queue execution: ${publicErrorMessage(error)}` }, 500)

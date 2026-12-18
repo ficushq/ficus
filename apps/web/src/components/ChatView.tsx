@@ -18,6 +18,12 @@ import type {
   MessageSearchResult,
 } from '@ficus/shared'
 import { AssistantMessageContent, HumanMessageContent, ThinkingSection, ParsedTextContent } from './MessageContent'
+import {
+  attachmentSizeRefusal,
+  imagesOverTotalWarning,
+  oversizedImagesNotice,
+  splitOversizedImages,
+} from './chat-image-limits'
 import { TypingIndicator } from './TypingIndicator'
 import { ToolSummary, ToolArgsView, ToolResultView, withoutHiddenToolCalls } from '../lib/tool-renderers'
 import { blocksImages, toolCallImages } from '../lib/tool-result-images'
@@ -837,6 +843,8 @@ export function ChatView({
   // Composer errors, declared before the callbacks that clear them.
   const [imagePreparationError, setImagePreparationError] = useState<string | null>(null)
   const [imageError, setImageError] = useState<string | null>(null)
+  // Images left out on attach for being over the per-image limit; cleared by the next change to the images.
+  const [oversizedImageNotice, setOversizedImageNotice] = useState<string | null>(null)
   const [sendError, setSendError] = useState<string | null>(null)
   const [clearQueueError, setClearQueueError] = useState<string | null>(null)
   const onDraftChangeRef = useStableRef(onDraftChange)
@@ -1327,6 +1335,11 @@ export function ChatView({
   const [isPreparingImages, setIsPreparingImages] = useState(false)
   const imagePreparationCountRef = useRef(0)
   const hasImageErrors = pendingImages.some((image) => image.status === 'error')
+  // Images restored from the server have no local bytes; the server still checks those on send.
+  const pendingImageBytes = pendingImages.reduce((total, image) => total + image.file.size, 0)
+  const imagesOverTotal = imagesOverTotalWarning(pendingImageBytes)
+  // Images over the per-message total would upload and then be refused, so they never start a send.
+  const imagesBlockSend = hasImageErrors || imagesOverTotal !== null
   const uploadedPendingImageIds = useMemo(
     () => pendingImages.map((img) => img.uploadedId).filter((id): id is string => Boolean(id)),
     [pendingImages]
@@ -1739,7 +1752,11 @@ export function ChatView({
   const addImages = useCallback(
     async (files: File[]) => {
       if (!imageAttachState.allowed) return
-      const validFiles = files.filter((f) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type))
+      const imageFiles = files.filter((f) => ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(f.type))
+      if (imageFiles.length === 0) return
+      // An image over the per-image limit is refused on upload, so it is never attached.
+      const { fitting: validFiles, oversized } = splitOversizedImages(imageFiles)
+      setOversizedImageNotice(oversizedImagesNotice(oversized))
       if (validFiles.length === 0) return
 
       imagePreparationCountRef.current += 1
@@ -1792,6 +1809,7 @@ export function ChatView({
     })
     setImageError(null)
     setSendError(null)
+    setOversizedImageNotice(null)
   }, [])
 
   const retryImageUpload = useCallback((imageId: string) => {
@@ -1816,6 +1834,7 @@ export function ChatView({
     })
     setImageError(null)
     setSendError(null)
+    setOversizedImageNotice(null)
   }, [])
 
   // File input handler
@@ -1958,7 +1977,7 @@ export function ChatView({
       isUploading ||
       imagePreparationCountRef.current > 0 ||
       isSubmittingRef.current ||
-      hasImageErrors ||
+      imagesBlockSend ||
       agentFiles.blocked
     )
       return
@@ -2050,7 +2069,9 @@ export function ChatView({
         flushDraft()
       } catch (error) {
         // The edit stays in the composer with the reason it was refused.
-        setSendError(error instanceof Error ? error.message : 'Could not edit the message')
+        setSendError(
+          attachmentSizeRefusal(error) ?? (error instanceof Error ? error.message : 'Could not edit the message')
+        )
       } finally {
         isSubmittingRef.current = false
         setIsSubmitting(false)
@@ -2069,11 +2090,16 @@ export function ChatView({
       saveDraft('')
       flushDraft()
       setPendingImages([])
+      setOversizedImageNotice(null)
       agentFiles.clearFiles()
     } catch (error) {
       // On error, keep the message and images in the composer.
       const errorMessage = error instanceof Error ? error.message : 'Failed to send message'
-      if (errorMessage.toLowerCase().includes('invalid attachment')) {
+      const sizeRefusal = attachmentSizeRefusal(error)
+      if (sizeRefusal) {
+        // Uploading the same images again would be refused again: say they are too large, and the limit.
+        setSendError(sizeRefusal)
+      } else if (errorMessage.toLowerCase().includes('invalid attachment')) {
         const rejectedIds = new Set(allImageIds)
         setPendingImages((prev) =>
           prev.map((img) =>
@@ -2823,6 +2849,16 @@ export function ChatView({
                 </div>
               )}
 
+              {(oversizedImageNotice || imagesOverTotal) && (
+                <div
+                  role="alert"
+                  data-testid="image-size-warning"
+                  className="rounded-lg bg-status-attention-50 px-3 py-2 text-sm text-status-attention-800 dark:bg-status-attention-900/30 dark:text-status-attention-300"
+                >
+                  {[oversizedImageNotice, imagesOverTotal].filter(Boolean).join(' ')}
+                </div>
+              )}
+
               {inputPrefix}
 
               {/* Queue controls: deliver queued interrupts now, and clear the user's own queued messages */}
@@ -3123,7 +3159,7 @@ export function ChatView({
                         !isUploading &&
                         !isPreparingImages &&
                         !isSubmitting &&
-                        !hasImageErrors
+                        !imagesBlockSend
                       )
                         handleSubmit(e)
                     }
@@ -3368,7 +3404,7 @@ export function ChatView({
                             isUploading ||
                             isPreparingImages ||
                             isSubmitting ||
-                            hasImageErrors ||
+                            imagesBlockSend ||
                             agentFiles.blocked ||
                             (!hasInput && pendingImages.length === 0)
                           }
@@ -3442,7 +3478,7 @@ export function ChatView({
                           isUploading ||
                           isPreparingImages ||
                           isSubmitting ||
-                          hasImageErrors ||
+                          imagesBlockSend ||
                           agentFiles.blocked ||
                           (!hasInput && pendingImages.length === 0)
                         }

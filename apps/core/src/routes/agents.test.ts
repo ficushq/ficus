@@ -31,6 +31,7 @@ import {
   squads,
   sandboxProvisionRecoveries,
   deviceTokens,
+  images as imagesTable,
 } from '../db'
 import * as modelSelection from '../services/model-selection'
 import { applyAgentModelNow } from '../services/agent/model-apply'
@@ -670,6 +671,44 @@ describe('POST /api/agents/:id/message target validation', () => {
       expect(await canReadImage(memberIdentity, (await Image.find(image.id))!)).toBe(true)
     } finally {
       await Image.deleteMany([image.id])
+      await db.delete(chatSendReceipts).where(eq(chatSendReceipts.agentId, agent.id))
+      await db.delete(messagesTable).where(eq(messagesTable.agentId, agent.id))
+      await db.delete(executions).where(eq(executions.agentId, agent.id))
+      await db.delete(agents).where(eq(agents.id, agent.id))
+    }
+  })
+
+  it('refuses images too large together with a message that names the limit', async () => {
+    const agent = await Agent.create({ agentTypeId: 'consultant', persist: false, squadId })
+    const uploads = await Image.createMany(
+      Array.from({ length: 4 }, () => ({
+        type: 'image' as const,
+        data: Buffer.from('image').toString('base64'),
+        mimeType: 'image/png',
+      })),
+      { agentId: agent.id, squadId, uploadedByUserId: admin.id }
+    )
+    const imageIds = uploads.map((image) => image.id)
+    // Four 3.2 MB screenshots: each under the per-image limit, together over the per-message total.
+    await db
+      .update(imagesTable)
+      .set({ size: Math.round(3.2 * 1024 * 1024) })
+      .where(inArray(imagesTable.id, imageIds))
+    try {
+      const refused = await app.request(`/api/agents/${agent.id}/message`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders(admin.token) },
+        body: JSON.stringify({ content: 'look', imageIds, clientId: crypto.randomUUID() }),
+      })
+      expect(refused.status).toBe(400)
+      expect(await refused.json()).toEqual({
+        error:
+          'The attachments are too large: images can be up to 10 MB per message, and these add up to 12.8 MB. Remove some or send smaller images.',
+        code: 'attachments_too_large',
+      })
+      expect(await db.select().from(messagesTable).where(eq(messagesTable.agentId, agent.id))).toHaveLength(0)
+    } finally {
+      await Image.deleteMany(imageIds)
       await db.delete(chatSendReceipts).where(eq(chatSendReceipts.agentId, agent.id))
       await db.delete(messagesTable).where(eq(messagesTable.agentId, agent.id))
       await db.delete(executions).where(eq(executions.agentId, agent.id))

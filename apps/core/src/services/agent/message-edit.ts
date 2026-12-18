@@ -24,7 +24,12 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 import { ACTIVE_EXECUTION_STATUSES } from '../execution/status'
 import { setAsideCandidateSql } from '../work-streams/parked-crew'
 import { maintenanceStore } from '../maintenance/store'
-import { InvalidAttachmentError, resolveAttachmentScope, type AttachmentScope } from '../attachments/agent-scope'
+import {
+  AttachmentsTooLargeError,
+  InvalidAttachmentError,
+  resolveAttachmentScope,
+  type AttachmentScope,
+} from '../attachments/agent-scope'
 import { ChatIdempotencyConflictError } from '../chat/consultant-idempotency'
 import { chatSendRequestHashes } from '../agents/chat-send-request-hash'
 import { pausedWorkStreamForAgent, WorkStreamPausedError } from '../work-streams/pause'
@@ -756,6 +761,8 @@ const REPLY_STOPPED = 'The reply was stopped, but the edit was not saved.'
 function stoppedEditError(error: unknown): Error {
   if (error instanceof MessageEditError)
     return error.code === 'stop_timeout' ? error : new MessageEditError(error.code, `${REPLY_STOPPED} ${error.message}`)
+  if (error instanceof AttachmentsTooLargeError)
+    return new MessageEditError('not_editable', `${REPLY_STOPPED} ${error.message}`)
   if (error instanceof InvalidAttachmentError)
     return new MessageEditError('not_editable', `${REPLY_STOPPED} An attachment is no longer available.`)
   if (
