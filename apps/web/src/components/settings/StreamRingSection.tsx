@@ -81,8 +81,9 @@ export function StreamRingSection({ devices }: { devices: DeviceSummary[] }) {
               }}
             >
               <p>
-                In Stream, open Settings → Other Tools → Developer (Webhook). Paste this URL and enable Send
-                interactions and Sign requests.
+                In Stream, open Settings → Other Tools → Developer (Webhook). Paste the URL below and enable{' '}
+                <strong>Send interactions</strong>. Enable <strong>Sign requests</strong> to reveal the signing secret,
+                then copy it into the field below.
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <code className="text-xs break-all select-all bg-surface-hover rounded p-2">{link.url}</code>
