@@ -252,14 +252,28 @@ function jpegHasMetadata(bytes: Uint8Array): boolean {
   return false
 }
 
-/** PNGs with an EXIF chunk or an international text chunk (where XMP lives). */
+/**
+ * Whether an iTXt chunk could hold a location. macOS writes uncompressed XMP into every screenshot
+ * (its pixel size and "Screenshot"), which holds none; only XMP naming GPS, or compressed text that
+ * cannot be read cheaply, counts.
+ */
+function pngTextMayHoldLocation(bytes: Uint8Array, start: number, length: number): boolean {
+  const end = Math.min(start + length, bytes.length)
+  const keywordEnd = bytes.indexOf(0, start)
+  if (keywordEnd === -1 || keywordEnd + 1 >= end) return true
+  if (bytes[keywordEnd + 1] !== 0) return true // compressed
+  return ascii(bytes, keywordEnd + 2, end - keywordEnd - 2).includes('GPS')
+}
+
+/** PNGs with an EXIF chunk, or XMP text that could hold a location. */
 function pngHasMetadata(bytes: Uint8Array): boolean {
   let offset = 8
   while (offset + 8 <= bytes.length) {
     const length =
       ((bytes[offset]! << 24) | (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!) >>> 0
     const type = ascii(bytes, offset + 4, 4)
-    if (type === 'eXIf' || type === 'iTXt') return true
+    if (type === 'eXIf') return true
+    if (type === 'iTXt' && pngTextMayHoldLocation(bytes, offset + 8, length)) return true
     if (type === 'IEND') return false
     offset += 12 + length
   }

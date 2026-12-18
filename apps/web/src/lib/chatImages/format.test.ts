@@ -155,6 +155,17 @@ test('renameForMimeType gives a converted file the extension of its new format',
   expect(renameForMimeType('', 'image/jpeg')).toBe('image.jpg')
 })
 
+const MAC_XMP =
+  '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/"><exif:PixelYDimension>2474</exif:PixelYDimension><exif:UserComment>Screenshot</exif:UserComment></rdf:Description></rdf:RDF></x:xmpmeta>'
+const GPS_XMP =
+  '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF><rdf:Description><exif:GPSLatitude>40,26.7N</exif:GPSLatitude></rdf:Description></rdf:RDF></x:xmpmeta>'
+
+/** An iTXt chunk with the XMP keyword, as uncompressed text unless asked otherwise. */
+function itxt(text: string, compressed = false) {
+  const data = bytes('XML:com.adobe.xmp', [0, compressed ? 1 : 0, 0, 0, 0], text)
+  return bytes([0, 0, (data.length >> 8) & 0xff, data.length & 0xff], 'iTXt', [...data], [0, 0, 0, 0])
+}
+
 describe('hasEmbeddedMetadata', () => {
   const signature = bytes([0x89], 'PNG\r\n', [0x1a, 0x0a])
   const scan = [0xff, 0xda, 0, 2]
@@ -171,9 +182,21 @@ describe('hasEmbeddedMetadata', () => {
       true,
     ],
     [
-      'a PNG with XMP in iTXt',
+      'a macOS screenshot, whose XMP holds no location',
       'png',
-      new Uint8Array([...signature, ...pngChunk('iTXt', 4), ...pngChunk('IDAT', 2)]),
+      new Uint8Array([...signature, ...itxt(MAC_XMP), ...pngChunk('IDAT', 2)]),
+      false,
+    ],
+    [
+      'a PNG whose XMP names a GPS position',
+      'png',
+      new Uint8Array([...signature, ...itxt(GPS_XMP), ...pngChunk('IDAT', 2)]),
+      true,
+    ],
+    [
+      'a PNG with compressed XMP',
+      'png',
+      new Uint8Array([...signature, ...itxt(MAC_XMP, true), ...pngChunk('IDAT', 2)]),
       true,
     ],
     [
