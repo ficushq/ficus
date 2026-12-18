@@ -5933,3 +5933,44 @@ export const decisionEvalCandidates = pgTable(
   },
   (table) => [index('idx_decision_eval_candidates_status_created_at').on(table.status, table.createdAt)]
 )
+
+// A personal Stream connection. The random id routes webhooks, the encrypted signing key authenticates them.
+export const streamLinks = pgTable('stream_links', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id')
+    .notNull()
+    .unique()
+    .references(() => users.id, { onDelete: 'cascade' }),
+  signingKey: text('signing_key'),
+  grant: text('grant'),
+  pendingGrant: text('pending_grant'),
+  conversationId: uuid('conversation_id').notNull().defaultRandom(),
+  paperId: uuid('paper_id').references(() => deviceTokens.id, { onDelete: 'set null' }),
+  view: jsonb('view').$type<import('../services/stream-ring/protocol').PaperView>(),
+  viewUntil: timestamp('view_until', { withTimezone: true }),
+  problem: text('problem'),
+  lastReceived: timestamp('last_received', { withTimezone: true }),
+  lastDelivered: timestamp('last_delivered', { withTimezone: true }),
+})
+
+// One receipt per interaction. Retain only addressed requests. A draft is never an Assistant message.
+export const streamTurns = pgTable(
+  'stream_turns',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    linkId: uuid('link_id')
+      .notNull()
+      .references(() => streamLinks.id, { onDelete: 'cascade' }),
+    interaction: text('interaction').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    phase: text('phase').$type<'queued' | 'waiting' | 'ready' | 'writing' | 'done' | 'failed' | 'draft'>().notNull(),
+    request: text('request').notNull(),
+    view: jsonb('view').$type<import('../services/stream-ring/protocol').PaperView>(),
+    paperId: uuid('paper_id'),
+    seen: boolean('seen').notNull().default(false),
+    agentId: uuid('agent_id'),
+    answer: text('answer'),
+    due: timestamp('due', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [unique().on(t.linkId, t.interaction), index('stream_turn_due').on(t.phase, t.due)]
+)

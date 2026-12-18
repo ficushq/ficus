@@ -1,3 +1,4 @@
+import { StreamRingSection } from './StreamRingSection'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { queryKeys } from '../../queryKeys'
@@ -37,6 +38,14 @@ export function DevicesSection() {
     maxCount: 8,
   })
 
+  // Refresh the device list and anything derived from it (Stream Ring's Paper
+  // display), but never the approval preview: a spent code answers 401.
+  const refreshDevices = () =>
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.devices.all,
+      predicate: (query) => query.queryKey[1] !== 'authorization',
+    })
+
   const approveMutation = useMutation({
     mutationFn: () =>
       approveDeviceRequest({
@@ -47,18 +56,18 @@ export function DevicesSection() {
       }),
     onSuccess: () => {
       setApproved(true)
-      return queryClient.invalidateQueries({ queryKey: queryKeys.devices.list() })
+      return refreshDevices()
     },
   })
 
   const revokeMutation = useMutation({
     mutationFn: (id: string) => revokeDevice(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.devices.list() }),
+    onSuccess: () => refreshDevices(),
   })
 
   return (
-    <div className="space-y-6">
-      <div>
+    <div>
+      <div className="pb-2">
         <h2 className="text-lg font-semibold text-primary">Paired Devices</h2>
         <p className="text-sm text-muted mt-1">
           Connect the Ficus CLI or mobile app. Each paired client gets its own access token you can revoke here.
@@ -66,22 +75,24 @@ export function DevicesSection() {
       </div>
 
       {deviceRequest && (
-        <DeviceAuthorizationApproval
-          preview={authorization.data}
-          isLoading={authorization.isLoading}
-          invalid={authorization.isError}
-          isPending={approveMutation.isPending}
-          isSuccess={approveMutation.isSuccess}
-          error={
-            approveMutation.isError
-              ? deviceApprovalErrorMessage(approveMutation.error, authorization.data?.platform)
-              : null
-          }
-          onApprove={() => approveMutation.mutate()}
-        />
+        <div className="py-4">
+          <DeviceAuthorizationApproval
+            preview={authorization.data}
+            isLoading={authorization.isLoading}
+            invalid={authorization.isError}
+            isPending={approveMutation.isPending}
+            isSuccess={approveMutation.isSuccess}
+            error={
+              approveMutation.isError
+                ? deviceApprovalErrorMessage(approveMutation.error, authorization.data?.platform)
+                : null
+            }
+            onApprove={() => approveMutation.mutate()}
+          />
+        </div>
       )}
 
-      <div className="border-b border-panel-border last:border-b-0 p-4 space-y-2">
+      <div className="border-b border-panel-border py-4 space-y-2">
         <h3 data-setting-target="connect-the-ficus-cli" className="text-sm font-medium text-primary">
           Connect the Ficus CLI
         </h3>
@@ -92,7 +103,7 @@ export function DevicesSection() {
       </div>
 
       {/* Pair */}
-      <div className="border-b border-panel-border last:border-b-0 p-4 space-y-3">
+      <div className="border-b border-panel-border py-4 space-y-3">
         <h3 data-setting-target="pair-the-ficus-mobile-app" className="text-sm font-medium text-primary">
           Pair the Ficus mobile app
         </h3>
@@ -111,7 +122,7 @@ export function DevicesSection() {
       </div>
 
       {/* List */}
-      <div className="space-y-2">
+      <div className="py-4 space-y-2">
         <h3 className="text-sm font-medium text-primary">Paired devices</h3>
         {isLoading ? (
           <CollectionSkeleton label="Loading paired devices" count={deviceSkeletonCount} />
@@ -146,6 +157,8 @@ export function DevicesSection() {
           </div>
         )}
       </div>
+
+      <StreamRingSection devices={devices} />
     </div>
   )
 }

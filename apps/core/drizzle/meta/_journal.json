@@ -2115,6 +2115,13 @@
       "when": 1797440799073,
       "tag": "0301_github_ghcr_optional_images_expiry",
       "breakpoints": true
+    },
+    {
+      "idx": 302,
+      "version": "7",
+      "when": 1797614144360,
+      "tag": "0302_overjoyed_mentor",
+      "breakpoints": true
     }
   ]
 }

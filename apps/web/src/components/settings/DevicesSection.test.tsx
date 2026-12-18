@@ -6,6 +6,7 @@ import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react
 import { acquireDomHarness } from '../../test/domHarness'
 import { queryKeys } from '../../queryKeys'
 import type { DeviceSummary } from '../../api/devices'
+import { StreamRingSection } from './StreamRingSection'
 import { DevicesSection } from './DevicesSection'
 import { deviceApprovalErrorMessage, devicePlatformLabel } from './deviceAuthorizationApprovalLogic'
 import { DeviceAuthorizationApproval } from './DeviceAuthorizationApproval'
@@ -94,6 +95,7 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
           serverUrl: 'https://ficus.example.com',
           expiresAt: new Date(Date.now() + 90_000).toISOString(),
         })
+      if (url.pathname === '/api/stream-ring') return Response.json({ available: true, connected: false })
       if (url.pathname === '/api/auth/devices') return Response.json(devices)
       return Response.json({ error: 'Unexpected request' }, { status: 404 })
     }) as typeof fetch
@@ -112,6 +114,9 @@ describe('Paired Devices pairing (shared with Mobile through usePhonePairing)', 
         </QueryClientProvider>
       )
     )
+    const ring = getByRole(container, 'region', { name: 'Sandbar Stream Ring' })
+    expect(ring.parentElement?.lastElementChild).toBe(ring)
+    expect(ring.previousElementSibling?.querySelector('h3')?.textContent).toBe('Paired devices')
     await dom.act(async () => fireEvent.click(getByRole(container, 'button', { name: 'Generate pairing QR' })))
     await waitFor(() => expect(container.querySelector('img[alt="Pairing QR code"]')).not.toBeNull())
     expect(requests).toContain('POST /api/auth/pair/start')
@@ -166,6 +171,8 @@ describe('approving a device pairing keeps the user signed in', () => {
           case '/api/auth/device/approve':
             approved = true
             return Response.json({ ok: true })
+          case '/api/stream-ring':
+            return Response.json({ available: false, connected: false, signed: false, url: null, paperId: null })
           case '/api/auth/devices':
             return Response.json(
               approved ? [{ ...deviceRow, id: 'new', name: 'atlas', platform }] : ([] as DeviceSummary[])
@@ -203,6 +210,9 @@ describe('approving a device pairing keeps the user signed in', () => {
         )
       )
       const approve = await waitFor(() => getByRole(container, 'button', { name: 'Approve' }))
+      await waitFor(() => expect(requests).toContain('GET /api/stream-ring'))
+      const streamRingReads = () => requests.filter((r) => r === 'GET /api/stream-ring').length
+      const streamRingBefore = streamRingReads()
       await dom.act(async () => fireEvent.click(approve))
 
       await waitFor(() => expect(getByRole(container, 'button', { name: 'Approved' })).toBeTruthy())
@@ -212,6 +222,8 @@ describe('approving a device pairing keeps the user signed in', () => {
       // The spent code is never inspected again, and the fragment is gone.
       expect(requests.filter((r) => r === 'POST /api/auth/device/inspect')).toHaveLength(1)
       expect(window.location.hash).toBe('')
+      // Stream Ring's Paper display list is still refreshed with the devices.
+      await waitFor(() => expect(streamRingReads()).toBeGreaterThan(streamRingBefore))
     })
   }
 })
@@ -224,3 +236,41 @@ const deviceRow: DeviceSummary = {
   lastUsedAt: null,
   revokedAt: null,
 }
+
+describe('Stream Ring', () => {
+  it('shows the native voice handoff and offers only active Paper displays', () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } })
+    client.setQueryData(queryKeys.devices.streamRing(), {
+      available: true,
+      connected: true,
+      signed: true,
+      url: 'https://example.org/api/webhooks/stream/id',
+      paperId: 'paper1',
+      problem: null,
+      received: null,
+      delivered: null,
+    })
+    const devices = ['paper', 'ios', 'paper'].map((platform, index) => ({
+      id: 'paper' + index,
+      name: 'Display ' + index,
+      platform,
+      createdAt: '2026-01-01',
+      lastUsedAt: null,
+      revokedAt: index === 2 ? '2026-01-02' : null,
+    }))
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <StreamRingSection devices={devices} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('What did Ficus say?')
+    expect(html).toContain('four recent exchanges')
+    expect(html).toContain('15 minutes')
+    expect(html).toContain('Display 0')
+    expect(html).not.toContain('Display 1')
+    expect(html).not.toContain('Display 2')
+    expect(html).toContain('type="password"')
+    expect(html).toContain('Ring only')
+    client.clear()
+  })
+})

@@ -28,6 +28,8 @@ import { assistantTasksRouter } from './routes/assistant-tasks'
 import { chatRouter } from './routes/chat'
 import { pushRouter } from './routes/push'
 
+import { streamRingRouter, streamWebhook } from './routes/stream-ring'
+import { startStreamRing, stopStreamRing } from './services/stream-ring/worker'
 import { webhooksRouter, webhooksStatusRouter } from './routes/webhooks'
 import { authRouter } from './routes/auth'
 import { sessionsRouter } from './routes/sessions'
@@ -315,6 +317,7 @@ app.use('/api/webhooks/*', requestBodyLimits)
 
 // Unprotected routes (before auth middleware)
 app.route('/api/auth', authRouter)
+app.route('/api/webhooks/stream', streamWebhook)
 app.route('/api/webhooks', webhooksRouter)
 
 // Identity middleware — resolves identity for all remaining /api/* routes
@@ -325,6 +328,7 @@ app.use('/api/*', requestBodyLimits)
 
 // RBAC routers (identity required)
 app.route('/api/webhooks', webhooksStatusRouter)
+app.route('/api/stream-ring', streamRingRouter)
 app.route('/api/sessions', sessionsRouter)
 app.route('/api/users', usersRouter)
 app.route('/api/roles', rolesRouter)
@@ -710,6 +714,7 @@ const subsystems: Subsystem[] = [
     },
     () => stopLocalUpdateScheduler()
   ),
+  subsystem('stream-ring', startStreamRing, stopStreamRing),
   subsystem(
     'auth-cleanup-scheduler',
     () => {

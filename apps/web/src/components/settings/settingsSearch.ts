@@ -360,6 +360,12 @@ export const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   },
   {
     section: 'devices',
+    id: 'sandbar-stream',
+    label: 'Sandbar Stream Ring',
+    keywords: 'voice paper microphone ring xteink',
+  },
+  {
+    section: 'devices',
     id: 'connect-the-ficus-cli',
     label: 'Connect the Ficus CLI',
     keywords: 'pair command line device authorization',

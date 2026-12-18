@@ -1,3 +1,4 @@
+import { getStreamRing } from './api/stream-ring'
 import { getAgentPrivateStatus } from './api/agentPrivate'
 import { productFeedbackQueryKeys, publicUrlQueryKeys, serverConnectionQueryKeys } from './queryKeys'
 import { getRelayAvailability, getServerConnection } from './api/serverConnection'
@@ -1179,6 +1180,13 @@ export const queries = {
       }),
   },
   devices: {
+    streamRing: () =>
+      queryOptions({
+        queryKey: queryKeys.devices.streamRing(),
+        queryFn: getStreamRing,
+        retry: false,
+        refetchInterval: (query) => (query.state.data?.signed ? 10000 : false),
+      }),
     list: () =>
       queryOptions({
         queryKey: queryKeys.devices.list(),

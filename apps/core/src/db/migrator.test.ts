@@ -444,6 +444,30 @@ describe('canonical intents table', () => {
     })
   })
 
+  test('resumes a built 0278-style index with a table-qualified predicate without rebuilding it', async () => {
+    await withSchema(async (connection, schema) => {
+      const target = `"${schema}"."messages"`
+      const index = 'idx_messages_agent_visible'
+      const item = migration([
+        `CREATE INDEX CONCURRENTLY "${index}" ON ${target} USING btree ("agent_id","created_at") WHERE ("messages"."metadata"->>'replacedAt') IS NULL;`,
+      ])
+      await connection.unsafe(`CREATE TABLE ${target} (agent_id uuid, created_at timestamptz, metadata jsonb)`)
+      await createIntents(connection, schema, INTENTS)
+      await connection.unsafe(
+        `INSERT INTO "${schema}"."${INTENTS}" (created_at, hash, table_schema, index_name) VALUES ($1,$2,$3,$4)`,
+        [item.folderMillis, item.hash, schema, index]
+      )
+      await connection.unsafe(item.sql[0]!)
+      const oid = async () => (await connection`SELECT to_regclass(${schema + '.' + index})::oid AS oid`)[0]!.oid
+      const original = await oid()
+      expect(original).not.toBeNull()
+      await applyMigrations(connection, item, { migrationsSchema: schema })
+      expect(await oid()).toBe(original)
+      expect(await intents(connection, schema)).toEqual([])
+      expect((await connection`SELECT to_regclass('pg_temp.messages') AS name`)[0]!.name).toBeNull()
+    })
+  })
+
   test('drops shadow tables a crashed run left behind in this session or outside temp schemas', async () => {
     await withSchema(async (connection, schema) => {
       const suffix = crypto.randomUUID().replaceAll('-', '')
