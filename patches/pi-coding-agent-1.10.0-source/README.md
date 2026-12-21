@@ -1,4 +1,16 @@
-# Ficus's Pi 1.9.1 patch sources
+# Ficus's Pi 1.10.0 patch sources
+
+Upstream release: `earendil-works/pi` at `23b38e60d3506a7fefc2b31db65e680f4d7a8350` (`v1.10.0`).
+
+The upgrade from 1.9.1 (`85d8aa1104042064da11f68c1f77cbd931dbb769`) preserved the signed lines of all 11 source overlay deltas and the published pi-ai patch. No upstream replacement or patch removal was accepted by the command.
+
+The build-only `bun.lock` keeps the root versions from upstream's `package-lock.json` where `bun pm migrate` hoisted another one:
+
+- marked: root 18.3.0 -> 18.0.11, nested p4/marked
+
+## Previous port evidence
+
+### Ficus's Pi 1.9.1 patch sources
 
 Upstream release: `earendil-works/pi` at `85d8aa1104042064da11f68c1f77cbd931dbb769` (`v1.9.1`).
 
@@ -66,7 +78,7 @@ PI_MONO_DIR=/path/to/pristine/pi bun run patch:pi-coding-agent --write
 
 Omit `--write` to verify the committed patch without changing it. Node.js 22.19 or newer and Bun are required. CI uses Node 24. Run `bun install` in this repository first: the sanitizer dataflow gate needs the TypeScript compiler API from the root `node_modules`.
 
-The script installs with the build-only `bun.lock` here and lifecycle scripts disabled. This lock was migrated by Bun (`bun pm migrate`, with `configVersion` kept at 0 as before) from upstream's v1.8.0 `package-lock.json` and pins the isolated build dependencies explicitly, including upstream's compiler pin (TypeScript 7.0.2; 0.99 replaced the TypeScript native preview and `tsx`). Disposable-clone package scripts use Bun in place of upstream's recursive npm calls; application manifests are not changed by regeneration.
+The script installs with the build-only `bun.lock` here and lifecycle scripts disabled. This lock was migrated by Bun (`bun pm migrate`, with `configVersion` kept at 0 as before) from upstream's v1.10.0 `package-lock.json` and pins the isolated build dependencies explicitly, including upstream's compiler pin (TypeScript 7.0.2; 0.99 replaced the TypeScript native preview and `tsx`). Disposable-clone package scripts use Bun in place of upstream's recursive npm calls; application manifests are not changed by regeneration.
 
 The checks require pristine source outputs to match the verified published package, both independent overlay builds and patches to be byte-identical, sanitizer dataflow to pass, and all files outside the output allowlist to remain unchanged. The patch applies to the unbundled SDK used by Ficus, not pi's standalone CLI bundles.
 
