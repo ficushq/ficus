@@ -29,7 +29,12 @@ filesystem, which is why the checkout still needs to be isolated.
 
 The command works on a temporary copy. It three-way merges the reviewed source
 overlays from the pinned baseline, ports the existing pi-ai patch against the
-checksum-verified tarball, and migrates the upstream build lock. The existing
+checksum-verified tarball, and migrates the upstream build lock. `bun pm migrate`
+can hoist a version to the root that upstream's npm lock gives only to an app
+workspace outside `packages/` (Pi 1.10.0 hoisted the p4 app's `marked`). The
+command puts npm's root version back, nests the app's version under that app,
+and lists each correction in the overlay README; any other root difference it
+cannot realign this way stops the upgrade. The existing
 regenerator still checks pristine output against published packages and
 requires two byte-identical overlay builds and generated patches. The candidate
 also has to pass the no-drift gate and a fresh
@@ -75,6 +80,14 @@ a setup issue, but should route these cases to engineering:
 - An overlay conflict, a changed overlay delta or a rejected pi-ai hunk:
   port the still-required Ficus changes against the new upstream behavior.
   A hunk that no longer applies is not evidence that it can be dropped.
+  When only a pi-ai hunk's context moved, apply the patch with fuzz or by hand
+  to the new tarball and regenerate it with the same `git diff` flags as
+  `portAiPatch` in `scripts/upgrade-pi.ts`. Check that its signed lines match
+  the old patch exactly. Then put it in place of the old version's patch in a
+  local commit and rerun the command. Leave that commit out of the pushed
+  history; the copied-back result replaces the old patch anyway. Pi 1.10.0
+  needed this for `dist/api/anthropic-messages.js` and
+  `dist/providers/anthropic.js`.
 - Pristine output mismatch, changed build inputs, or a failing guard:
   investigate the upstream build, API, behavior or catalog. Do not edit a test
   expectation just to get the command to pass.
