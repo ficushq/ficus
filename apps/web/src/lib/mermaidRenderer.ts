@@ -2,11 +2,12 @@
  * The Mermaid runtime. Import this module only through a dynamic `import()` so that Mermaid and its
  * diagram chunks load when a Markdown diagram is first shown, never in the initial bundle.
  *
- * It uses Mermaid's prebundled build rather than the package's main entry. The main entry imports
- * d3 modules that the app's charts also use, and the bundler would then move those shared modules,
- * including the parts only Mermaid needs, into chunks that load at startup.
+ * It uses the package's main entry. Mermaid 13's prebundled `dist/mermaid.esm.min.mjs` is a CDN build
+ * that loads its diagram, theme and layout chunks from URLs next to itself at runtime, which the
+ * bundler cannot see, so those chunks would be missing from the app. The main entry loads each
+ * diagram type with a plain `import()`, so every diagram becomes its own lazy, precached chunk.
  */
-import mermaid from 'mermaid/dist/mermaid.esm.min.mjs'
+import mermaid from 'mermaid'
 import DOMPurify from 'dompurify'
 import { mermaidConfig } from './mermaidConfig'
 
