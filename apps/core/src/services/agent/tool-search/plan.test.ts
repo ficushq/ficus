@@ -115,8 +115,9 @@ describe('supportsMidConversationToolAdditions', () => {
     expect(supports('anthropic', 'claude-sonnet-5-5')).toBe(true)
     expect(supports('openai-codex', 'gpt-6.2-sol')).toBe(true)
     expect(supports('openai-codex', 'gpt-6-luna')).toBe(true)
+    expect(supports('openai-codex', 'gpt-6.3-astra')).toBe(true)
     // Failover only: tool search keeps working there, each load costs a cache miss.
-    expect(supports('zai', 'glm-5.3')).toBe(false)
+    expect(supports('zai', 'glm-5.4')).toBe(false)
     expect(supports('anthropic', 'claude-opus-4-5')).toBe(false)
   })
 

@@ -64,6 +64,26 @@ describe('shipped model tier chain proof', () => {
       expect(`${tier}: ${getSupportedThinkingLevels(model).includes(thinkingLevel!)}`).toBe(`${tier}: true`)
     }
   })
+  test('no shipped candidate asks for a thinking level above off that its model does not support', () => {
+    // `off` is the Lite tier's request for no thinking; lite-tier.test.ts covers it.
+    for (const tier of SHIPPED_TIERS)
+      for (const entry of readChain(tier)) {
+        const { provider, modelId, thinkingLevel } = parseModelSpec(entry)
+        if (!thinkingLevel || thinkingLevel === 'off') continue
+        const model = getModel(provider as never, modelId as never)
+        expect(`${tier} ${entry}: ${getSupportedThinkingLevels(model).includes(thinkingLevel)}`).toBe(
+          `${tier} ${entry}: true`
+        )
+      }
+  })
+  test('every shipped candidate has catalog pricing, so spend tracking can price it', () => {
+    for (const tier of SHIPPED_TIERS)
+      for (const entry of readChain(tier)) {
+        const { provider, modelId } = parseModelSpec(entry)
+        const { cost } = getModel(provider as never, modelId as never) as { cost: { input: number; output: number } }
+        expect(`${tier} ${entry}: ${cost.input > 0 && cost.output > 0}`).toBe(`${tier} ${entry}: true`)
+      }
+  })
   test('a Google-only instance gets the Google candidate on every tier', () => {
     for (const tier of SHIPPED_TIERS)
       expect(selectModelSpec(readChain(tier).join(','), only(['google'])).selected).toBe(googleCandidate[tier])
