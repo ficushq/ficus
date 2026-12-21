@@ -1,9 +1,9 @@
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { piRuntimeGuards, upgradePi, upstreamEnvAllowlist } from '../scripts/upgrade-pi'
+import { alignBuildLockWithNpm, piRuntimeGuards, upgradePi, upstreamEnvAllowlist } from '../scripts/upgrade-pi'
 
 const scope = '@earendil-works/'
 const packages = ['pi-ai', 'pi-agent-core', 'pi-coding-agent', 'pi-tui']
@@ -370,3 +370,58 @@ test.each([
   },
   15_000
 )
+
+describe('alignBuildLockWithNpm', () => {
+  const entry = (key: string, spec: string) => `    "${key}": ["${spec}", "", {}, "sha512-${spec}"],`
+  const lock = (...entries: string[]) => ['{', '  "packages": {', ...entries, '  }', '}'].join('\n')
+  const npm = {
+    packages: {
+      'apps/p4': { name: '@earendil-works/p4' },
+      'packages/tui': { name: '@earendil-works/pi-tui' },
+      'node_modules/marked': { version: '18.0.11' },
+      'apps/p4/node_modules/marked': { version: '18.3.0' },
+      'node_modules/retry': { version: '0.13.1' },
+      'node_modules/proper-lockfile/node_modules/retry': { version: '0.12.0' },
+    },
+  }
+
+  test('puts back the root version when Bun hoists an app-only version', () => {
+    const { text, corrections } = alignBuildLockWithNpm(
+      lock(
+        entry('marked', 'marked@18.3.0'),
+        '',
+        entry('zod', 'zod@4.6.7'),
+        '',
+        entry('@earendil-works/pi-coding-agent/marked', 'marked@18.0.11'),
+        '',
+        entry('@earendil-works/pi-tui/marked', 'marked@18.0.11'),
+        '',
+        entry('p2/marked', 'marked@18.0.14')
+      ),
+      npm
+    )
+    expect(text).toBe(
+      lock(
+        entry('marked', 'marked@18.0.11'),
+        '',
+        entry('zod', 'zod@4.6.7'),
+        '',
+        entry('p2/marked', 'marked@18.0.14'),
+        '',
+        entry('p4/marked', 'marked@18.3.0')
+      )
+    )
+    expect(corrections).toEqual(['marked: root 18.3.0 -> 18.0.11, nested p4/marked'])
+  })
+
+  test('leaves other hoisting differences alone', () => {
+    const original = lock(entry('retry', 'retry@0.12.0'), entry('p-retry/retry', 'retry@0.13.1'))
+    expect(alignBuildLockWithNpm(original, npm)).toEqual({ text: original, corrections: [] })
+  })
+
+  test('stops when no copy of the root version exists', () => {
+    expect(() => alignBuildLockWithNpm(lock(entry('marked', 'marked@18.3.0')), npm)).toThrow(
+      /app-only marked@18\.3\.0 but has no copy of marked@18\.0\.11/
+    )
+  })
+})

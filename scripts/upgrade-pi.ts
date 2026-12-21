@@ -82,6 +82,7 @@ type Release = { version: string; ref: string; tarballSha1: Record<(typeof patch
 type Published = { shasum: string; integrity: string }
 type Pins = Record<string, string>
 type Lockfile = { patchedDependencies: Pins; packages: Record<string, [string, ...unknown[]]> }
+type PackageLock = { packages: Record<string, { name?: string; version?: string; link?: boolean }> }
 const readJson = <T>(root: string, path: string): T => JSON.parse(readFileSync(join(root, path), 'utf8')) as T
 const writeJson = (root: string, path: string, data: object) =>
   writeFileSync(join(root, path), JSON.stringify(data, null, 2) + '\n')
@@ -177,6 +178,85 @@ function repin(pins: Pins, names: readonly string[], from: string, to: string, l
     if (pins?.[pkg] !== from) throw new Error(`package skew: ${label} should pin ${pkg} to ${from}`)
     pins[pkg] = to
   }
+}
+
+// `bun pm migrate` can hoist a version to the root that upstream's npm lock gives only to app
+// workspaces outside `packages/`, which the Pi build never compiles. In Pi 1.10.0 that put the p4
+// app's marked@18.3.0 at the root, so root-resolved types (marked-cjk-friendly) no longer matched the
+// marked@18.0.11 the published packages build against. Put npm's root version back from a nested copy
+// Bun already resolved, drop the nested copies the root now covers, and nest the displaced version
+// under the apps npm gives it to. Other long-standing hoisting differences (for example retry and
+// agent-base, present since before 1.9.1) are left alone, and an app-only version with no nested copy
+// of npm's root version stops the upgrade for review.
+export function alignBuildLockWithNpm(bunLock: string, npmLock: PackageLock) {
+  const entry = /^ {4}"([^"]+)": (\["([^"]+)".*\]),$/
+  const lines = bunLock.split('\n')
+  const parsed = lines.map((line) => {
+    const match = entry.exec(line)
+    return match ? { key: match[1]!, value: match[2]!, spec: match[3]! } : undefined
+  })
+  const specName = (spec: string) => spec.slice(0, spec.lastIndexOf('@'))
+  const specVersion = (spec: string) => spec.slice(spec.lastIndexOf('@') + 1)
+  const corrections: string[] = []
+  const drop = new Set<number>()
+  const insert = new Map<number, string[]>()
+  for (const [index, item] of parsed.entries()) {
+    if (!item || item.key !== specName(item.spec)) continue
+    const name = item.key
+    const npmRoot = npmLock.packages[`node_modules/${name}`]
+    if (!npmRoot?.version || npmRoot.link) continue
+    const hoisted = specVersion(item.spec)
+    const wanted = `${name}@${npmRoot.version}`
+    if (item.spec === wanted) continue
+    const locations = Object.entries(npmLock.packages).flatMap(([path, info]) =>
+      info.version === hoisted && path.endsWith(`/node_modules/${name}`)
+        ? [path.slice(0, -`/node_modules/${name}`.length)]
+        : []
+    )
+    const appOnly =
+      locations.length > 0 &&
+      locations.every(
+        (workspace) =>
+          !workspace.includes('node_modules') &&
+          !workspace.startsWith('packages/') &&
+          npmLock.packages[workspace]?.name !== undefined
+      )
+    if (!appOnly) continue
+    // Bun keys a workspace's nested packages by the workspace folder (`p4/marked` for apps/p4), as
+    // `bun pm migrate` itself wrote for Pi 1.9.1; a package-name key is hoisted to the root instead.
+    const owners = locations.map((workspace) => `${workspace.split('/').at(-1)}/${name}`)
+    const nested = parsed.flatMap((other, at) =>
+      other && other.key.endsWith(`/${name}`) && other.spec === wanted ? [at] : []
+    )
+    if (!nested.length) {
+      throw new Error(
+        `build lock hoists the app-only ${item.spec} but has no copy of ${wanted}, which upstream's npm lock puts at the root; review the build lock migration`
+      )
+    }
+    lines[index] = `    "${name}": ${parsed[nested[0]!]!.value},`
+    // Entries are separated by blank lines; drop each removed entry's separator too.
+    for (const at of nested) {
+      drop.add(at)
+      if (lines[at + 1] === '') drop.add(at + 1)
+      else if (lines[at - 1] === '') drop.add(at - 1)
+    }
+    for (const owner of owners) {
+      if (parsed.some((other) => other?.key === owner)) continue
+      // Bun lists root packages first, then nested ones in key order. Keep that order.
+      const isNested = (other: (typeof parsed)[number]) => other !== undefined && other.key !== specName(other.spec)
+      const smaller = parsed.findLastIndex((other, at) => !drop.has(at) && isNested(other) && other!.key < owner)
+      const after = smaller >= 0 ? smaller : parsed.findIndex(isNested) - 1
+      insert.set(after, [...(insert.get(after) ?? []), `    "${owner}": ${item.value},`])
+    }
+    corrections.push(`${name}: root ${hoisted} -> ${npmRoot.version}, nested ${owners.join(', ')}`)
+  }
+  const text = lines
+    .flatMap((line, index) => [
+      ...(drop.has(index) ? [] : [line]),
+      ...(insert.get(index) ?? []).sort().flatMap((added) => (line === '' ? [added, ''] : ['', added])),
+    ])
+    .join('\n')
+  return { text, corrections }
 }
 
 // Compare the actual signed lines rather than context or offsets. If upstream absorbed even
@@ -360,9 +440,13 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
       'migrate upstream package-lock.json to the build-only Bun lock',
       upstreamEnv(cache)
     )
-    const migrated = readFileSync(lock, 'utf8')
+    const aligned = alignBuildLockWithNpm(
+      readFileSync(lock, 'utf8'),
+      JSON.parse(readFileSync(join(source, 'package-lock.json'), 'utf8')) as PackageLock
+    )
+    for (const correction of aligned.corrections) console.log(`Pi ${version}: build lock ${correction}`)
     // The reviewed regeneration build uses Bun's legacy layout (configVersion 0).
-    const buildLock = migrated.replace(/^ {2}"configVersion": \d+,/m, '  "configVersion": 0,')
+    const buildLock = aligned.text.replace(/^ {2}"configVersion": \d+,/m, '  "configVersion": 0,')
     if ((Bun.JSONC.parse(buildLock) as { configVersion?: number }).configVersion !== 0)
       throw new Error('upstream build lock could not preserve configVersion 0; review the build setup')
     writeFileSync(join(stage, overlay(version), 'bun.lock'), buildLock)
@@ -373,6 +457,11 @@ export async function upgradePi(root: string, version: string, inputs = { upstre
       `# Ficus's Pi ${version} patch sources\n\n` +
         `Upstream release: \`earendil-works/pi\` at \`${ref}\` (\`v${version}\`).\n\n` +
         `The upgrade from ${from.version} (\`${from.ref}\`) preserved the signed lines of all ${overlayCount} source overlay deltas and the published pi-ai patch. No upstream replacement or patch removal was accepted by the command.\n\n` +
+        (aligned.corrections.length
+          ? "The build-only `bun.lock` keeps the root versions from upstream's `package-lock.json` where `bun pm migrate` hoisted another one:\n\n" +
+            aligned.corrections.map((correction) => `- ${correction}\n`).join('') +
+            '\n'
+          : '') +
         '## Previous port evidence\n\n' +
         readFileSync(notes, 'utf8').replace(/^# /, '### ')
     )
