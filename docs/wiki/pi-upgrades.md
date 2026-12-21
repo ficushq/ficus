@@ -33,8 +33,10 @@ checksum-verified tarball, and migrates the upstream build lock. `bun pm migrate
 can hoist a version to the root that upstream's npm lock gives only to an app
 workspace outside `packages/` (Pi 1.10.0 hoisted the p4 app's `marked`). The
 command puts npm's root version back, nests the app's version under that app,
-and lists each correction in the overlay README; any other root difference it
-cannot realign this way stops the upgrade. The existing
+and lists each correction in the overlay README. Other long-standing root
+differences (such as `retry` and `agent-base`) are left as Bun migrated them.
+The upgrade stops only when an app-only hoisted version has no Bun-resolved
+copy of npm's root version to put back. The existing
 regenerator still checks pristine output against published packages and
 requires two byte-identical overlay builds and generated patches. The candidate
 also has to pass the no-drift gate and a fresh
