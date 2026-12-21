@@ -1,4 +1,16 @@
-# Ficus's Pi 1.9.1 patch sources
+# Ficus's Pi 1.10.0 patch sources
+
+Upstream release: `earendil-works/pi` at `23b38e60d3506a7fefc2b31db65e680f4d7a8350` (`v1.10.0`).
+
+The upgrade from 1.9.1 (`85d8aa1104042064da11f68c1f77cbd931dbb769`) preserved the signed lines of all 11 source overlay deltas and the published pi-ai patch. No upstream replacement or patch removal was accepted by the command.
+
+The build-only `bun.lock` keeps the root versions from upstream's `package-lock.json` where `bun pm migrate` hoisted another one:
+
+- marked: root 18.3.0 -> 18.0.11, nested p4/marked
+
+## Previous port evidence
+
+### Ficus's Pi 1.9.1 patch sources
 
 Upstream release: `earendil-works/pi` at `85d8aa1104042064da11f68c1f77cbd931dbb769` (`v1.9.1`).
 

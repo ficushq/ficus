@@ -1,11 +1,11 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index e54a4db..aab2a39 100644
+index d17cd6f..e1f6479 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
-@@ -871,8 +871,10 @@ export const streamSimple = (model, context, options) => {
+@@ -882,8 +882,10 @@ function streamSimpleWith(model, context, settings, options) {
          thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
      });
- };
+ }
 -function isOAuthToken(apiKey) {
 -    return apiKey.includes("sk-ant-oat");
 +// Ficus: never present a request as Claude Code. A subscription token that slips past the
@@ -131,7 +131,7 @@ index 5496405..c52e1b2 100644
      "groq": GROQ_CLASSIFIER_MODELS,
      "huggingface": HUGGINGFACE_CLASSIFIER_MODELS,
 diff --git a/dist/providers/anthropic.js b/dist/providers/anthropic.js
-index 320e78a..5321cdb 100644
+index 7ca934a..b881975 100644
 --- a/dist/providers/anthropic.js
 +++ b/dist/providers/anthropic.js
 @@ -1,9 +1,11 @@
@@ -176,7 +176,7 @@ index 320e78a..5321cdb 100644
                      return { auth: { apiKey }, source: envVar };
              }
              // Workload identity federation: the Anthropic SDK exchanges the identity
-@@ -65,11 +69,6 @@ export function anthropicProvider() {
+@@ -66,11 +70,6 @@ export function anthropicProvider(settings) {
          baseUrl: "https://api.anthropic.com",
          auth: {
              apiKey: anthropicApiKeyAuth(),
@@ -187,7 +187,7 @@ index 320e78a..5321cdb 100644
 -            }),
          },
          models: Object.values(ANTHROPIC_MODELS),
-         api: anthropicMessagesApi(),
+         api: anthropicMessagesApi(settings),
 diff --git a/dist/utils/retry.d.ts b/dist/utils/retry.d.ts
 index f59c2ec..78a6bb0 100644
 --- a/dist/utils/retry.d.ts
