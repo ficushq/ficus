@@ -4,7 +4,11 @@ import { pushPlainText, pushPreview } from './preview'
 describe('push plain text', () => {
   test.each([
     ['', ''],
-    ['  Hello, 世界 👋!\n\nKeep  spaces.\n', '  Hello, 世界 👋!\n\nKeep  spaces.\n'],
+    ['Hello, 世界 👋!\n\nKeep  spaces.', 'Hello, 世界 👋!\n\nKeep  spaces.'],
+    // Outer whitespace is trimmed explicitly, independent of how the Markdown lexer treats indentation.
+    ['  Hello, 世界 👋!\n\nKeep  spaces.\n', 'Hello, 世界 👋!\n\nKeep  spaces.'],
+    ['\n\n   Hello\n  \n', 'Hello'],
+    ['   ', ''],
     ['**bold** *italic* __strong__ _em_ ~~deleted~~', 'bold italic strong em deleted'],
     ['1. First\n2. Second\n   - Nested\n\n> Quote\n> continued', 'First\nSecond\nNested\n\nQuote\ncontinued'],
     ['- [x] Done\n- [ ] Pending', 'Done\nPending'],

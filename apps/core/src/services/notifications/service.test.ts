@@ -688,12 +688,12 @@ describe('NotificationService', () => {
       ],
       [
         '# **Ready**\n\n> *Ship* ~~later~~ now\n\n- [**PR** _1591_](https://example.com)\n- ![build status][image]\n\n[image]: https://example.com/status.png',
-        'Ready\n\nShip later now\n\nPR 1591\nbuild status\n\n',
+        'Ready\n\nShip later now\n\nPR 1591\nbuild status',
       ],
       ['Use `a_b * c`\n\n```ts\nconst x = "**literal**"\n```', 'Use a_b * c\n\nconst x = "**literal**"'],
       [
         '[reference][pr], [shortcut], ![alt](https://example.com/image)\n\n[pr]: https://example.com/pr\n[shortcut]: ficus:ws:454',
-        'reference, shortcut, alt\n\n',
+        'reference, shortcut, alt',
       ],
       [
         'Hello, 世界 👋 — #454; PR #1591! a_b, x*y, 2 < 3 & 4 > 1.\nhttps://example.com/a_b?q=1&x=2',

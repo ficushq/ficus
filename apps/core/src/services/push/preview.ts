@@ -1,7 +1,11 @@
 import { decodeHTML } from 'entities'
 import { marked, type Token, type Tokens } from 'marked'
 
-/** OS alerts have no Markdown renderer. Walk parsed tokens, never strip punctuation from prose. */
+/**
+ * OS alerts have no Markdown renderer. Walk parsed tokens, never strip punctuation from prose.
+ * Outer whitespace carries nothing for the reader and Markdown tokenizers disagree across
+ * versions about leading indentation, so the preview itself is trimmed; inner spacing stays.
+ */
 export function pushPlainText(markdown: string): string {
   const walk = (tokens: Token[]): string => tokens.map(render).join('')
   const render = (token: Token): string => {
@@ -41,7 +45,7 @@ export function pushPlainText(markdown: string): string {
     const existing = text.match(/\n+$/)?.[0] ?? ''
     return text + suffix.slice(existing.length)
   }
-  return walk(marked.lexer(markdown, { gfm: true }))
+  return walk(marked.lexer(markdown, { gfm: true })).trim()
 }
 
 function previewText(markdown: string, max: number): string {
