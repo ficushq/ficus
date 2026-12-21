@@ -11,8 +11,8 @@ class TestSync extends ModelTierSync {
     super()
   }
 }
-const yaml = (label = 'Test') =>
-  `slug: test-tier\nlabel: ${label}\ndescription: test\nchain: openai:gpt-5.2:low\nsortOrder: 10\n`
+const yaml = (label = 'Test', chain = 'openai:gpt-5.2:low') =>
+  `slug: test-tier\nlabel: ${label}\ndescription: test\nchain: ${chain}\nsortOrder: 10\n`
 describe('ModelTierSync', () => {
   let directory: string
   let sync: TestSync
@@ -124,6 +124,23 @@ describe('ModelTierSync', () => {
     const [row] = await db.select().from(modelTiers)
     expect(row.label).toBe('Admin')
     expect((row.yamlTemplate as { label: string }).label).toBe('Changed')
+  })
+  test('moves an existing tier to a changed default chain unless the chain was edited', async () => {
+    writeFileSync(join(directory, 'test.yaml'), yaml())
+    await sync.sync()
+    writeFileSync(join(directory, 'test.yaml'), yaml('Test', 'openai:gpt-5.4:low'))
+    await sync.sync()
+    expect((await db.select().from(modelTiers))[0].chain).toBe('openai:gpt-5.4:low')
+
+    // An edit made the way the model-tiers route saves one marks the chain as overridden.
+    await db.update(modelTiers).set({ chain: 'openai:gpt-5.2:high' }).where(eq(modelTiers.slug, 'test-tier'))
+    await sync.recomputeFieldOverrides('test-tier')
+    writeFileSync(join(directory, 'test.yaml'), yaml('Test', 'openai:gpt-5.5:low'))
+    await sync.sync()
+    const [row] = await db.select().from(modelTiers)
+    expect(row.chain).toBe('openai:gpt-5.2:high')
+    expect(row.yamlFieldOverrides).toEqual(['chain'])
+    expect((row.yamlTemplate as { chain: string }).chain).toBe('openai:gpt-5.5:low')
   })
   test('keeps custom rows absent from YAML', async () => {
     await db.insert(modelTiers).values({ slug: 'custom', label: 'Custom', chain: 'openai:gpt-5.2:low' })
