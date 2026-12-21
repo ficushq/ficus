@@ -2,27 +2,42 @@ import { expect, spyOn, test } from 'bun:test'
 import { acquireDomHarness } from '../test/domHarness'
 import { mermaidConfig } from './mermaidConfig'
 
-// Real Mermaid parses here; drawing needs a browser layout engine, which the test DOM lacks.
+// Real Mermaid resolves config here; drawing needs a browser layout engine, which the test DOM lacks.
 test('diagram directives cannot relax strict mode, enable HTML labels or loosen sanitizing', async () => {
   const harness = await acquireDomHarness({ url: 'https://ficus.test' })
   try {
-    const { default: mermaid } = await import('mermaid/dist/mermaid.esm.min.mjs')
+    const { default: mermaid } = await import('mermaid')
     mermaid.initialize(mermaidConfig(true))
-    const directive = JSON.stringify({
+    const unsafe = {
       securityLevel: 'loose',
       htmlLabels: true,
+      html: { labels: true },
       flowchart: { htmlLabels: true },
       dompurifyConfig: { ADD_TAGS: ['script'] },
       themeCSS: '.node { background: url(https://example.com/track) }',
-    })
-    await mermaid.parse(`%%{init: ${directive}}%%\nflowchart TD\n  A --> B`)
-    const config = mermaid.mermaidAPI.getConfig()
-    expect(config.securityLevel).toBe('strict')
-    expect(config.htmlLabels).toBe(false)
-    expect(config.flowchart?.htmlLabels).not.toBe(true)
-    expect(config.dompurifyConfig).toBeUndefined()
-    expect(config.themeCSS).toBeUndefined()
-    expect(config.theme).toBe('dark')
+      secure: [],
+    }
+    const directive = `%%{init: ${JSON.stringify(unsafe)}}%%\nflowchart TD\n  A --> B`
+    const frontMatter = `---\nconfig: ${JSON.stringify(unsafe)}\n---\nsequenceDiagram\n  A->>B: hi`
+    for (const source of [directive, frontMatter]) {
+      // `prepare` resolves the config the diagram would be drawn with, directives included.
+      const { config, warnings } = await mermaid.prepare(source)
+      const resolved: Record<string, unknown> = config
+      expect(config.securityLevel).toBe('strict')
+      expect(config.theme).toBe('dark')
+      // No HTML labels plugin is registered, so its `html` section does not exist at all.
+      expect(resolved).not.toHaveProperty('html')
+      expect(resolved).not.toHaveProperty('htmlLabels')
+      expect(config.flowchart).not.toHaveProperty('htmlLabels')
+      expect(resolved).not.toHaveProperty('dompurifyConfig')
+      expect(resolved).not.toHaveProperty('themeCSS')
+      expect(config.secure).toEqual(mermaidConfig(true).secure)
+      // Each key is refused by the secure list itself, not only because Mermaid 13 removed it.
+      const refused = warnings.filter((w) => w.code === 'CONFIG_SECURE_KEY').map((w) => w.path)
+      expect(refused).toEqual(
+        expect.arrayContaining(['securityLevel', 'htmlLabels', 'html', 'dompurifyConfig', 'themeCSS', 'secure'])
+      )
+    }
   } finally {
     await harness.cleanup()
   }
@@ -31,7 +46,7 @@ test('diagram directives cannot relax strict mode, enable HTML labels or loosen 
 test('returns the sanitized SVG and rejects when DOMPurify returns no fragment', async () => {
   const harness = await acquireDomHarness({ url: 'https://ficus.test' })
   try {
-    const { default: mermaid } = await import('mermaid/dist/mermaid.esm.min.mjs')
+    const { default: mermaid } = await import('mermaid')
     const { default: DOMPurify } = await import('dompurify')
     const { renderMermaid } = await import('./mermaidRenderer')
     const source = 'flowchart TD\n  A --> B'
@@ -64,7 +79,10 @@ test('invalid source rejects, so the Markdown block keeps its source', async () 
   const harness = await acquireDomHarness({ url: 'https://ficus.test' })
   try {
     const { renderMermaid } = await import('./mermaidRenderer')
-    await expect(renderMermaid('flowchart TD\n  A -->', false)).rejects.toThrow(/Parse error/)
+    await expect(renderMermaid('flowchart TD\n  A -->', false)).rejects.toMatchObject({
+      name: 'MermaidError',
+      code: 'SYNTAX',
+    })
     expect(document.body.querySelector('[id^="ficus-mermaid"], [id^="dficus-mermaid"]')).toBeNull()
   } finally {
     await harness.cleanup()

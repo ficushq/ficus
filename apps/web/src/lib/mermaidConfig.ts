@@ -1,8 +1,8 @@
 import type { MermaidConfig } from 'mermaid'
 
 /**
- * Mermaid's own protected keys. `initialize` replaces the list, so it is restated here and then
- * extended: diagram source cannot change these through `%%{init: ...}%%` directives.
+ * Mermaid's own protected keys, restated so this list does not depend on Mermaid's defaults.
+ * Mermaid 13 always protects these and merges `secure` with them, so the list can only grow.
  */
 const MERMAID_DEFAULT_SECURE_KEYS = [
   'secure',
@@ -14,18 +14,25 @@ const MERMAID_DEFAULT_SECURE_KEYS = [
 ]
 
 /**
+ * Keys that could draw HTML labels, relax sanitizing or pull remote CSS. Mermaid 13 removed
+ * `htmlLabels`, `themeCSS` and `dompurifyConfig` and draws labels as SVG text unless the separate
+ * html-labels plugin is registered, which Ficus does not do. They stay locked anyway, together with
+ * `html`, the key that plugin reads, so registering it later cannot let diagram source turn it on.
+ */
+const UNSAFE_DIRECTIVE_KEYS = ['htmlLabels', 'html', 'dompurifyConfig', 'themeCSS']
+
+/**
  * Diagram source comes from agents and external systems, so it is untrusted. Strict mode encodes
- * tags in labels and disables click handlers. Labels are drawn as SVG text rather than HTML, and the
- * keys that could relax sanitization (HTML labels, DOMPurify options) or pull remote CSS are locked.
+ * tags in labels and disables click handlers, and `secure` keeps `%%{init: ...}%%` directives and
+ * front matter from changing any of the keys above.
  */
 export function mermaidConfig(dark: boolean): MermaidConfig {
   return {
     startOnLoad: false,
     securityLevel: 'strict',
-    htmlLabels: false,
     suppressErrorRendering: true,
     theme: dark ? 'dark' : 'default',
     darkMode: dark,
-    secure: [...MERMAID_DEFAULT_SECURE_KEYS, 'htmlLabels', 'dompurifyConfig', 'themeCSS'],
+    secure: [...MERMAID_DEFAULT_SECURE_KEYS, ...UNSAFE_DIRECTIVE_KEYS],
   }
 }
