@@ -90,6 +90,15 @@ a setup issue, but should route these cases to engineering:
   history; the copied-back result replaces the old patch anyway. Pi 1.10.0
   needed this for `dist/api/anthropic-messages.js` and
   `dist/providers/anthropic.js`.
+- An overlay conflict where the Ficus change only sits next to an upstream
+  change: `git merge-file` reports adjacent hunks as a conflict even when they
+  touch different lines. In a local commit, rewrite the old overlay so its
+  delta no longer touches the line next to upstream's change, rerun the
+  command, then restore the real delta in the new overlay, check that its
+  signed lines match the old overlay's, and regenerate with
+  `PI_MONO_DIR=<clean checkout at the new ref> bun run patch:pi-coding-agent --write`.
+  Leave the temporary commit out of the pushed history. Pi 1.11.0 needed this
+  for `tools/read.ts`.
 - Pristine output mismatch, changed build inputs, or a failing guard:
   investigate the upstream build, API, behavior or catalog. Do not edit a test
   expectation just to get the command to pass.

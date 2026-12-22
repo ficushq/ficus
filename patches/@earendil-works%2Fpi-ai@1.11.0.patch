@@ -1,8 +1,8 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index d17cd6f..e1f6479 100644
+index 0f5d987..6d66dc6 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
-@@ -882,8 +882,10 @@ function streamSimpleWith(model, context, settings, options) {
+@@ -901,8 +901,10 @@ function streamSimpleWith(model, context, settings, options) {
          thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
      });
  }
@@ -45,10 +45,10 @@ index 0f4e1a0..00dccc6 100644
                          const delayMs = BASE_DELAY_MS * 2 ** attempt;
                          await sleep(delayMs, options?.signal);
 diff --git a/dist/env-api-keys.js b/dist/env-api-keys.js
-index cf5c45f..a4edeaf 100644
+index f5707a5..8538a53 100644
 --- a/dist/env-api-keys.js
 +++ b/dist/env-api-keys.js
-@@ -72,7 +72,8 @@ function getApiKeyEnvVars(provider) {
+@@ -81,7 +81,8 @@ function getApiKeyEnvVars(provider) {
      // ANTHROPIC_AUTH_TOKEN participates in env discovery/status, but
      // getEnvApiKey() skips it because requests must pass it as Authorization: Bearer.
      if (provider === "anthropic") {
@@ -199,7 +199,7 @@ index f59c2ec..78a6bb0 100644
  /**
   * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
 diff --git a/dist/utils/retry.js b/dist/utils/retry.js
-index ddbcc38..80290fe 100644
+index a13de06..ab0b144 100644
 --- a/dist/utils/retry.js
 +++ b/dist/utils/retry.js
 @@ -1,3 +1,13 @@
@@ -232,7 +232,7 @@ index ddbcc38..80290fe 100644
      // Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
      // workspace admin. Only the admin can raise it.
      "subscription_sharing_workplace_individual_usage_limit_exceeded",
-@@ -268,7 +287,7 @@ export function isRetryableAssistantError(message) {
+@@ -271,7 +290,7 @@ export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
      const errorMessage = message.errorMessage;
