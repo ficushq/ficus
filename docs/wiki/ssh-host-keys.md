@@ -30,6 +30,15 @@ Code: `apps/core/src/services/ssh-trust/` (tables `ssh_trust_targets`,
   as pending and shows it as a key change. Connections keep using the trusted
   key, so a server that really changed its key is refused until a person
   trusts the new one.
+- **Hybrid post-quantum keys**: a machine's own key is ed25519 unless the
+  registration asks for `sshKeyType: "mldsa44-ed25519"` (BYO-SSH only; Settings >
+  Machines offers it when the server supports it). It needs OpenSSH 10.6 or
+  later on the Ficus server, on the machine and in every box that connects; the
+  server answers `ssh_key_type_unsupported` when its OpenSSH cannot make it, and
+  `GET /api/ssh-host-keys/key-types` lists what it can. A hybrid host key
+  (`ssh-mldsa44-ed25519`) found on an already trusted endpoint shows up as a new
+  pending key and does not interrupt connections. The experimental
+  `ssh-mldsa44-ed25519@openssh.com` type (OpenSSH 10.4-10.5) is refused.
 - **exe.dev**: every exe.dev VM is reached through exe.dev's SSH proxy. A new
   VM whose fetched key is identical to a key already trusted for another exe.dev
   endpoint is trusted as that key (origin `provider-key`); any other key waits

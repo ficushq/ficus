@@ -1091,11 +1091,11 @@ Examples:
       }
     })
 
-  // ficus squad ssh generate-key <squad-id> <key-name> [--type ed25519|rsa]
+  // ficus squad ssh generate-key <squad-id> <key-name> [--type ed25519|rsa|mldsa44-ed25519]
   ssh
     .command('generate-key <squadId> <keyName>')
     .description('Generate a new SSH key pair for a squad')
-    .option('--type <type>', 'Key type (ed25519 or rsa)', 'ed25519')
+    .option('--type <type>', 'Key type (ed25519, rsa, or mldsa44-ed25519 with OpenSSH 10.6+)', 'ed25519')
     .action(async (squadId, keyName, options) => {
       try {
         const fs = await import('fs')

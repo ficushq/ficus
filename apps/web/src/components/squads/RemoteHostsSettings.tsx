@@ -19,6 +19,8 @@ import {
 import { ConfirmButton } from '../ConfirmButton'
 import { PublicKeyBlock } from '../settings/PublicKeyBlock'
 import { RotationCallout } from '../settings/RotationCallout'
+import { SshKeyTypeSelect } from '../settings/SshKeyTypeSelect'
+import { sshKeyTypeField, type SshKeyType } from '../../api/ssh-host-keys'
 import { HostKeyStateBadge, HostKeysPanel } from '../settings/HostKeysPanel'
 import { hostKeyNeedsAttention } from '../settings/hostKeyAttention'
 import { usePermissions } from '../../hooks/usePermissions'
@@ -55,6 +57,7 @@ export function RemoteHostsSettings({ squadId }: Props) {
   const [sshPort, setSshPort] = useState('22')
   const [sshUser, setSshUser] = useState('root')
   const [description, setDescription] = useState('')
+  const [sshKeyType, setSshKeyType] = useState<SshKeyType>('ed25519')
   const [added, setAdded] = useState<RemoteHostWithGrants | null>(null)
   const [rotation, setRotation] = useState<RevokeRotationResult | null>(null)
   const { can, isLoading: permissionsLoading } = usePermissions(squadId)
@@ -83,6 +86,7 @@ export function RemoteHostsSettings({ squadId }: Props) {
     setSshPort('22')
     setSshUser('root')
     setDescription('')
+    setSshKeyType('ed25519')
   }
 
   const addMutation = useMutation({
@@ -93,6 +97,7 @@ export function RemoteHostsSettings({ squadId }: Props) {
         sshPort: sshPort.trim() ? Number(sshPort) : undefined,
         sshUser: sshUser.trim(),
         description: description.trim() || undefined,
+        ...sshKeyTypeField(sshKeyType),
       }),
     onSuccess: (host) => {
       queryClient.invalidateQueries({ queryKey })
@@ -274,6 +279,12 @@ export function RemoteHostsSettings({ squadId }: Props) {
                   className="ficus-field w-full px-3 py-2 text-sm rounded-md border border-th-border bg-surface text-primary placeholder:text-placeholder  focus:ring-2 focus:ring-accent/50 focus:border-accent"
                 />
               </div>
+
+              <SshKeyTypeSelect
+                value={sshKeyType}
+                onChange={setSshKeyType}
+                className="w-full px-3 py-2 text-sm rounded-md border border-th-border bg-surface text-primary"
+              />
             </div>
           )}
 

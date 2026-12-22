@@ -1,4 +1,5 @@
 import { apiFetch } from './client'
+import type { SshKeyType } from './ssh-host-keys'
 
 /**
  * Probed host capabilities, stamped at bootstrap. All fields optional — a
@@ -92,6 +93,8 @@ export interface RegisterSshMachineInput {
   sshHost: string
   sshPort?: number
   sshUser: string
+  /** Defaults to ed25519 when omitted. */
+  sshKeyType?: SshKeyType
   scope?: 'shared' | 'dedicated'
   egressPolicy?: boolean
 }

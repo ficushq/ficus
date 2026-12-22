@@ -130,6 +130,20 @@ interface CheckResult {
   error?: string
 }
 
+/** The wire type of the post-quantum hybrid key (`--key-type mldsa44-ed25519`). */
+const HYBRID_WIRE_TYPE = 'ssh-mldsa44-ed25519'
+
+const KEY_TYPES = ['ed25519', 'mldsa44-ed25519'] as const
+type KeyType = (typeof KEY_TYPES)[number]
+
+/** Validate `--key-type` client-side so a typo fails before any API call. */
+function validateKeyType(keyType: string): KeyType {
+  if (!(KEY_TYPES as readonly string[]).includes(keyType)) {
+    throw new Error(`Invalid --key-type "${keyType}": must be one of ${KEY_TYPES.join(', ')}.`)
+  }
+  return keyType as KeyType
+}
+
 const LIST_COLUMNS = ['name', 'sshUser', 'sshHost', 'sshPort', 'hostKeyState', 'description']
 
 /**
@@ -141,8 +155,12 @@ const LIST_COLUMNS = ['name', 'sshUser', 'sshHost', 'sshPort', 'hostKeyState', '
 export function renderInstallInstructions(
   host: Pick<PublicRemoteHost, 'name' | 'sshHost' | 'sshUser' | 'sshPublicKey'>
 ): string {
+  const publicKey = host.sshPublicKey.trim()
   return [
-    host.sshPublicKey.trim(),
+    publicKey,
+    ...(publicKey.startsWith(HYBRID_WIRE_TYPE + ' ')
+      ? [`This key needs OpenSSH 10.6 or later on ${host.sshHost} and in the box that connects.`]
+      : []),
     `Ask the owner of ${host.sshHost} to append the line above to ~/.ssh/authorized_keys for user ${host.sshUser}.`,
     `Then verify with: ficus remote-hosts check ${host.name}.`,
   ].join('\n')
@@ -292,7 +310,7 @@ export function registerRemoteHostsCommands(program: Command) {
       }
     })
 
-  // ficus remote-hosts add --name <n> --host <h> --user <u> [--port <p>] [--description <d>] [--squad <id>] [--global]
+  // ficus remote-hosts add --name <n> --host <h> --user <u> [--port <p>] [--description <d>] [--key-type <t>] [--squad <id>] [--global]
   remoteHosts
     .command('add')
     .description('Register a new remote host (grants it to your squad unless --global)')
@@ -301,6 +319,10 @@ export function registerRemoteHostsCommands(program: Command) {
     .requiredOption('--user <user>', 'ssh user')
     .option('--port <port>', 'ssh port (default 22)')
     .option('--description <description>', 'free-text description')
+    .option(
+      '--key-type <type>',
+      'key type to create (ed25519, or mldsa44-ed25519 needing OpenSSH 10.6+ on the host and in every box)'
+    )
     .option('--squad <id>', 'grant to this squad instead of FICUS_SQUAD_ID')
     .option('--global', 'register without granting any squad (needs global remote-hosts:write)')
     .action(
@@ -310,6 +332,7 @@ export function registerRemoteHostsCommands(program: Command) {
         user: string
         port?: string
         description?: string
+        keyType?: string
         squad?: string
         global?: boolean
       }) => {
@@ -320,6 +343,7 @@ export function registerRemoteHostsCommands(program: Command) {
             sshUser: opts.user,
             ...(opts.port !== undefined ? { sshPort: validatePort(opts.port) } : {}),
             ...(opts.description !== undefined ? { description: opts.description } : {}),
+            ...(opts.keyType !== undefined ? { sshKeyType: validateKeyType(opts.keyType) } : {}),
           }
           const host = opts.global
             ? await apiPost<PublicRemoteHost>('/api/remote-hosts', body)

@@ -42,6 +42,17 @@ describe('renderInstallInstructions', () => {
     )
     expect(lines).toHaveLength(3)
   })
+
+  it('tells the reader a hybrid key needs OpenSSH 10.6 or later', () => {
+    const text = renderInstallInstructions({ ...HOST, sshPublicKey: 'ssh-mldsa44-ed25519 AAAA... ficus-remote-host' })
+    expect(text.split('\n')).toContain(
+      'This key needs OpenSSH 10.6 or later on build.example.com and in the box that connects.'
+    )
+  })
+
+  it('leaves the output of an ed25519 key without the OpenSSH note', () => {
+    expect(renderInstallInstructions(HOST)).not.toContain('OpenSSH')
+  })
 })
 
 const PENDING_KEY = {
@@ -254,6 +265,54 @@ describe('ficus remote-hosts commands', () => {
       sshUser: 'ci',
       sshPort: 2222,
     })
+  })
+
+  it('add --key-type mldsa44-ed25519 posts sshKeyType', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run([
+      'remote-hosts',
+      'add',
+      '--name',
+      'build-box',
+      '--host',
+      'build.example.com',
+      '--user',
+      'ci',
+      '--key-type',
+      'mldsa44-ed25519',
+    ])
+    expect(apiPost).toHaveBeenCalledWith('/api/remote-hosts/squad/squad-1', {
+      name: 'build-box',
+      sshHost: 'build.example.com',
+      sshUser: 'ci',
+      sshKeyType: 'mldsa44-ed25519',
+    })
+  })
+
+  it('add without --key-type sends no sshKeyType', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run(['remote-hosts', 'add', '--name', 'build-box', '--host', 'build.example.com', '--user', 'ci'])
+    expect(Object.keys((apiPost as ReturnType<typeof mock>).mock.calls[0]![1] as object)).not.toContain('sshKeyType')
+  })
+
+  it('add rejects an unknown --key-type before making any API call', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run([
+      'remote-hosts',
+      'add',
+      '--name',
+      'build-box',
+      '--host',
+      'build.example.com',
+      '--user',
+      'ci',
+      '--key-type',
+      'rsa',
+    ])
+    expect(apiPost).not.toHaveBeenCalled()
+    expect(outputError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('Invalid --key-type "rsa"') })
+    )
   })
 
   it('add --global posts to the global registry without granting a squad', async () => {

@@ -1,4 +1,5 @@
 import { apiFetch } from './client'
+import type { SshKeyType } from './ssh-host-keys'
 
 /**
  * A remote host as returned by the API (`toPublicRemoteHost`): the full row
@@ -103,6 +104,8 @@ export interface CreateRemoteHostInput {
   sshPort?: number
   sshUser: string
   description?: string
+  /** Defaults to ed25519 when omitted. */
+  sshKeyType?: SshKeyType
 }
 
 /** Admin registration additionally accepts initial squad grants. */

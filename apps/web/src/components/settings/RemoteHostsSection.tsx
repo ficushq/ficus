@@ -19,6 +19,8 @@ import {
 } from '../../api/remote-hosts'
 import { usePermissions } from '../../hooks/usePermissions'
 import { PublicKeyBlock } from './PublicKeyBlock'
+import { SshKeyTypeSelect } from './SshKeyTypeSelect'
+import { sshKeyTypeField, type SshKeyType } from '../../api/ssh-host-keys'
 import { RotationCallout } from './RotationCallout'
 import { ConfirmButton } from '../ConfirmButton'
 import { HostKeyStateBadge, HostKeysPanel } from './HostKeysPanel'
@@ -315,6 +317,7 @@ function RegisterRemoteHostForm({ squads }: { squads: Squad[] }) {
   const [sshPort, setSshPort] = useState('22')
   const [sshUser, setSshUser] = useState('root')
   const [description, setDescription] = useState('')
+  const [sshKeyType, setSshKeyType] = useState<SshKeyType>('ed25519')
   const [registered, setRegistered] = useState<RemoteHostWithGrants | null>(null)
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: queryKeys.remoteHosts.all })
@@ -327,6 +330,7 @@ function RegisterRemoteHostForm({ squads }: { squads: Squad[] }) {
         sshPort: sshPort.trim() ? Number(sshPort) : undefined,
         sshUser: sshUser.trim(),
         description: description.trim() || undefined,
+        ...sshKeyTypeField(sshKeyType),
       }),
     onSuccess: (host) => {
       invalidate()
@@ -336,6 +340,7 @@ function RegisterRemoteHostForm({ squads }: { squads: Squad[] }) {
       setSshPort('22')
       setSshUser('root')
       setDescription('')
+      setSshKeyType('ed25519')
     },
   })
 
@@ -398,6 +403,7 @@ function RegisterRemoteHostForm({ squads }: { squads: Squad[] }) {
             placeholder="Description (optional)"
             className={clsx('ficus-field', inputClass, 'flex-1 min-w-48')}
           />
+          <SshKeyTypeSelect value={sshKeyType} onChange={setSshKeyType} className={clsx(inputClass, 'w-auto')} />
           <button
             onClick={() => registerMutation.mutate()}
             disabled={!canSubmit}

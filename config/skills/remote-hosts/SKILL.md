@@ -70,6 +70,9 @@ Other useful flags on `add`:
 
 - `--port <p>` — non-default SSH port (default `22`).
 - `--description <d>` — free-text note shown in `list`/`show`.
+- `--key-type mldsa44-ed25519` — makes a hybrid post-quantum key; it needs
+  OpenSSH 10.6 or later on the host and in every box that uses it; keep the
+  default unless a person asks for it.
 - `--squad <id>` — grant a different squad instead of your own (needs write
   on that squad).
 - `--global` — register without granting any squad (needs global
@@ -152,6 +155,8 @@ A remote host is the **team's** box, not ficus's. Before doing anything on it:
   squad's managed known_hosts. A human resolves it (keep the box key, or use
   the Ficus key).
 
+- **`unknown or unsupported key type`**: this box's ssh is too old for the
+  host's key; ask a person to re-add the host with the default type.
 - **`check` fails / "NOT reachable"**: usually one of —
   - the public key hasn't been installed on the target yet (the most common
     cause right after `add` — confirm with the box owner);
