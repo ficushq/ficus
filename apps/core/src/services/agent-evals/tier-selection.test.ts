@@ -24,11 +24,11 @@ describe('default tier selection', () => {
     expect(defaultTierFor(root, 'engineer')).toBe(readAgentType(root, 'engineer').tier!)
     expect(defaultTierFor(root, 'engineer')).toBe('standard')
     expect(defaultTierFor(root, 'assistant')).toBe('fast')
-    expect(anthropicModel('fast')).toBe('anthropic:claude-sonnet-5-5:medium')
+    expect(anthropicModel('fast')).toBe('anthropic:claude-sonnet-5-6:medium')
     expect(defaultTierFor(root, 'manager')).toBe('standard')
     expect(defaultTierFor(root, 'reviewer')).toBe('deep')
-    expect(anthropicModel('standard')).toBe('anthropic:claude-opus-5-5:medium')
-    expect(anthropicModel('deep')).toBe('anthropic:claude-opus-5-5:high')
+    expect(anthropicModel('standard')).toBe('anthropic:claude-opus-5-6:medium')
+    expect(anthropicModel('deep')).toBe('anthropic:claude-opus-5-6:high')
   })
 
   test('only the saved Assistant runs on fast by default and the reviewer stays deep', () => {
@@ -60,10 +60,10 @@ describe('default tier selection', () => {
       SCENARIOS.every(({ agentType }) => ['assistant', 'engineer', 'manager', 'reviewer'].includes(agentType))
     ).toBe(true)
     expect(Object.fromEntries(runsByModel)).toEqual({
-      'anthropic:claude-sonnet-5-5:medium': assistantScenarios * VARIANTS * REPEATS,
-      'anthropic:claude-opus-5-5:medium':
+      'anthropic:claude-sonnet-5-6:medium': assistantScenarios * VARIANTS * REPEATS,
+      'anthropic:claude-opus-5-6:medium':
         (SCENARIOS.length - reviewerScenarios - assistantScenarios) * VARIANTS * REPEATS,
-      'anthropic:claude-opus-5-5:high': reviewerScenarios * VARIANTS * REPEATS,
+      'anthropic:claude-opus-5-6:high': reviewerScenarios * VARIANTS * REPEATS,
     })
     expect(maxTurns).toBe(
       SCENARIOS.reduce((sum, scenario) => sum + (scenario.maxSteps ?? DEFAULT_MAX_STEPS), 0) * VARIANTS * REPEATS
