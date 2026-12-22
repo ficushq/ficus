@@ -40,6 +40,24 @@ describe.skipIf(!enabled)('hybrid SSH keys against real OpenSSH', () => {
   let sshd: ReturnType<typeof Bun.spawn> | undefined
   const sshdLog = () => join(dir, 'sshd.log')
 
+  /** Wait until sshd accepts TCP connections; fail with its own log if it exits or never listens. */
+  async function waitForSshd(): Promise<void> {
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline) {
+      if (sshd!.exitCode !== null) break
+      try {
+        const socket = await Bun.connect({ hostname: '127.0.0.1', port: PORT, socket: { data() {} } })
+        socket.end()
+        return
+      } catch {
+        await Bun.sleep(100)
+      }
+    }
+    const log = await readFile(sshdLog(), 'utf-8').catch(() => '(no sshd log)')
+    const state = sshd!.exitCode === null ? 'never listened within 10s' : `exited with ${sshd!.exitCode}`
+    throw new Error(`sshd ${state}:\n${log}`)
+  }
+
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), 'ficus-hybrid-ssh-'))
     const hybridHostKey = join(dir, 'host_hybrid')
@@ -75,6 +93,7 @@ describe.skipIf(!enabled)('hybrid SSH keys against real OpenSSH', () => {
       stdout: 'ignore',
       stderr: 'ignore',
     })
+    await waitForSshd()
   })
 
   afterAll(async () => {

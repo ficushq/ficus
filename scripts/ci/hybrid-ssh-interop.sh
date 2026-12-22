@@ -22,6 +22,7 @@ command -v docker >/dev/null || { echo '::error::docker is required' >&2; exit 1
 
 bun_bin="${BUN_BIN:-$(command -v bun || true)}"
 [[ -n "${bun_bin}" && -f "${bun_bin}" ]] || { echo "::error::no bun binary to mount (set BUN_BIN to a Linux bun)" >&2; exit 1; }
+bun_bin="$(cd "$(dirname "${bun_bin}")" && pwd)/$(basename "${bun_bin}")" # docker -v reads a relative path as a volume name
 # ELF magic: a macOS (Mach-O) bun cannot run in the Linux container.
 [[ "$(head -c 4 "${bun_bin}" | od -An -c | tr -d ' ')" == '177ELF' ]] || {
   echo "::error::${bun_bin} is not a Linux binary; set BUN_BIN to a Linux bun" >&2
@@ -45,7 +46,8 @@ for attempt in 1 2 3; do
 done
 [ "${install_ok}" = 1 ] || { echo "::error::could not install OpenSSH from trixie-backports" >&2; exit 1; }
 ssh -V
-ssh -Q key | grep -qx ssh-mldsa44-ed25519 || { echo "::error::installed OpenSSH lacks ssh-mldsa44-ed25519" >&2; exit 1; }
+key_types=$(ssh -Q key)
+grep -qx ssh-mldsa44-ed25519 <<<"${key_types}" || { echo "::error::installed OpenSSH lacks ssh-mldsa44-ed25519" >&2; exit 1; }
 mkdir -p /run/sshd
 cd /repo/apps/core
 out=$(mktemp)
@@ -59,8 +61,18 @@ grep -Eq "^ *0 fail$" "${out}" || { echo "::error::the hybrid test reported fail
 if grep -Eq "^ *[1-9][0-9]* skip$" "${out}"; then echo "::error::the hybrid test was skipped" >&2; exit 1; fi
 '
 
+pulled=0
+for attempt in 1 2 3; do
+  if docker pull -q "${image}" >/dev/null; then
+    pulled=1
+    break
+  fi
+  echo "docker pull attempt ${attempt} failed" >&2
+  sleep $((attempt * 5))
+done
+[[ "${pulled}" == 1 ]] || { echo "::error::could not pull ${image}" >&2; exit 1; }
+
 docker run --rm \
-  --pull=missing \
   -e "TEST_FILE=${test_file}" \
   -v "${repo_root}:/repo:ro" \
   -v "${bun_bin}:/usr/local/bin/bun:ro" \
