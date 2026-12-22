@@ -286,6 +286,7 @@ jobs:
       # hybrid key type needs, so this runs a real 10.6 sshd and client in a
       # container (debian:trixie-backports) and fails if the test is skipped.
       - name: Prove hybrid SSH keys against OpenSSH 10.6
+        timeout-minutes: 15
         run: bash scripts/ci/hybrid-ssh-interop.sh
 
       # The published CLI installer (scripts/install.sh), run for real against

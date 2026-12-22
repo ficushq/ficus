@@ -6,6 +6,7 @@ import {
   registerRemoteHostsCommands,
   renderConflicts,
   renderHostKeys,
+  keyTypeMismatchWarning,
   renderInstallInstructions,
   type PublicRemoteHost,
 } from './remote-hosts'
@@ -56,6 +57,20 @@ describe('renderInstallInstructions', () => {
 
   it('leaves the output of an ed25519 key without the OpenSSH note', () => {
     expect(renderInstallInstructions(HOST)).not.toContain('OpenSSH')
+  })
+})
+
+describe('keyTypeMismatchWarning', () => {
+  it('warns when a hybrid key was asked for and the server made another type', () => {
+    expect(keyTypeMismatchWarning('mldsa44-ed25519', 'ssh-ed25519 AAAA... ficus-remote-host')).toContain(
+      'the server made a different type'
+    )
+  })
+
+  it('is silent when the hybrid key was made, or the default or nothing was asked for', () => {
+    expect(keyTypeMismatchWarning('mldsa44-ed25519', 'ssh-mldsa44-ed25519 AAAA... c\n')).toBeNull()
+    expect(keyTypeMismatchWarning('ed25519', 'ssh-ed25519 AAAA...')).toBeNull()
+    expect(keyTypeMismatchWarning(undefined, 'ssh-ed25519 AAAA...')).toBeNull()
   })
 })
 

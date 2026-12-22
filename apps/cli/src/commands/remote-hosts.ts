@@ -167,6 +167,16 @@ export function renderInstallInstructions(
 }
 
 /**
+ * A warning when a hybrid key was asked for and the server made another type.
+ * A Core older than hybrid support ignores `sshKeyType` and answers with
+ * ed25519, which would otherwise look like it worked. Null when nothing is off.
+ */
+export function keyTypeMismatchWarning(requested: string | undefined, sshPublicKey: string): string | null {
+  if (requested !== 'mldsa44-ed25519' || sshPublicKey.trim().startsWith(HYBRID_WIRE_TYPE + ' ')) return null
+  return 'Warning: you asked for a mldsa44-ed25519 key but the server made a different type; it may need updating.'
+}
+
+/**
  * Result of a revoke call. Revoke now ROTATES the host key server-side
  * (spec §7), so the response carries the new public key + operator guidance
  * (or a warning if rotation failed). Optional-everything so a legacy/no-body
@@ -352,10 +362,12 @@ export function registerRemoteHostsCommands(program: Command) {
                 body
               )
 
+          const warning = keyTypeMismatchWarning(opts.keyType, host.sshPublicKey)
           const lines = [
             `Registered "${host.name}" (${host.sshUser}@${host.sshHost}:${host.sshPort}).`,
             '',
             renderInstallInstructions(host),
+            ...(warning ? ['', warning] : []),
             ...(host.hostKeyState ? ['', renderHostKeys(host)] : []),
           ]
           output(host, lines.join('\n'))

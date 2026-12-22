@@ -37,7 +37,7 @@ export DEBIAN_FRONTEND=noninteractive
 echo "deb http://deb.debian.org/debian trixie-backports main" > /etc/apt/sources.list.d/backports.list
 install_ok=0
 for attempt in 1 2 3; do
-  if apt-get update -qq && apt-get install -y -qq -t trixie-backports openssh-server openssh-client >/dev/null; then
+  if timeout --kill-after=5s 120s apt-get update -qq && timeout --kill-after=5s 240s apt-get install -y -qq -t trixie-backports openssh-server openssh-client >/dev/null; then
     install_ok=1
     break
   fi
@@ -61,9 +61,19 @@ grep -Eq "^ *0 fail$" "${out}" || { echo "::error::the hybrid test reported fail
 if grep -Eq "^ *[1-9][0-9]* skip$" "${out}"; then echo "::error::the hybrid test was skipped" >&2; exit 1; fi
 '
 
+# A stalled pull must reach the retry. macOS has no `timeout`: use coreutils'
+# `gtimeout` if installed, else run unbounded (the CI step has its own limit).
+if command -v timeout >/dev/null; then
+  with_timeout=(timeout --kill-after=5s 120s)
+elif command -v gtimeout >/dev/null; then
+  with_timeout=(gtimeout --kill-after=5s 120s)
+else
+  with_timeout=()
+fi
+
 pulled=0
 for attempt in 1 2 3; do
-  if docker pull -q "${image}" >/dev/null; then
+  if ${with_timeout[@]+"${with_timeout[@]}"} docker pull -q "${image}" >/dev/null; then
     pulled=1
     break
   fi
