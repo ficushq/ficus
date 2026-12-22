@@ -94,7 +94,7 @@ describe.skipIf(!enabled)('hybrid SSH keys against real OpenSSH', () => {
       stderr: 'ignore',
     })
     await waitForSshd()
-  })
+  }, 30_000) // sshd wait (10s) plus key generation, so a slow start reports sshd's log, not a timeout
 
   afterAll(async () => {
     sshd?.kill()
@@ -154,5 +154,5 @@ describe.skipIf(!enabled)('hybrid SSH keys against real OpenSSH', () => {
     const log = await readFile(sshdLog(), 'utf-8')
     // sshd names the algorithm in upper case here, without the `ssh-` prefix.
     expect(log).toMatch(/Accepted publickey for \S+ from 127\.0\.0\.1 .*: MLDSA44-ED25519 SHA256:/)
-  })
+  }, 90_000) // mint, scan (15s) and login (30s) limits, so a slow runner reports what stalled
 })

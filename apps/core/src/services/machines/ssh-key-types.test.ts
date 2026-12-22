@@ -35,6 +35,35 @@ describe('supportedSshKeyTypes', () => {
   })
 })
 
+describe('supportedSshKeyTypes with a stalled ssh', () => {
+  it('gives up within the bound, kills ssh and falls back to ed25519, even if stdout never closes', async () => {
+    const kills: unknown[] = []
+    const spawn = (() => ({
+      stdout: new ReadableStream(),
+      stderr: new ReadableStream(),
+      exited: new Promise<number>(() => {}),
+      kill: (signal: unknown) => kills.push(signal),
+    })) as unknown as typeof Bun.spawn
+    const started = Date.now()
+    expect(await supportedSshKeyTypes({ spawn, timeoutMs: 50 })).toEqual(['ed25519'])
+    expect(Date.now() - started).toBeLessThan(1000)
+    expect(kills).toEqual(['SIGKILL'])
+  })
+
+  it('does not kill ssh after a normal answer, and leaves no timer behind', async () => {
+    const kills: unknown[] = []
+    const spawn = (() => ({
+      stdout: new Response('ssh-mldsa44-ed25519\n').body,
+      stderr: new Response('').body,
+      exited: Promise.resolve(0),
+      kill: (signal: unknown) => kills.push(signal),
+    })) as unknown as typeof Bun.spawn
+    expect(await supportedSshKeyTypes({ spawn, timeoutMs: 50 })).toEqual(['ed25519', 'mldsa44-ed25519'])
+    await Bun.sleep(100)
+    expect(kills).toEqual([])
+  })
+})
+
 describe('sshKeyTypeOf', () => {
   it('names a hybrid key by its type field and everything else ed25519', () => {
     const hybrid = readFileSync(join(import.meta.dir, '../remote-hosts/fixtures/hybrid.pub'), 'utf8')

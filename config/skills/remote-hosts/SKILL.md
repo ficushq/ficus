@@ -149,7 +149,10 @@ A remote host is the **team's** box, not ficus's. Before doing anything on it:
   the host now presents a different key. Stop. Run
   `ficus remote-hosts fetch-key <name>` so the new key is recorded, then ask a
   human: `host-keys` shows the old and new fingerprints. It may be a
-  legitimate reinstall or an attack; only a person decides.
+  legitimate reinstall or an attack; only a person decides. If the only
+  trusted host key is the hybrid `ssh-mldsa44-ed25519` and a box has OpenSSH
+  older than 10.6, that box skips it and fails the same way with nothing
+  changed: keep a classical host key trusted while any box is older than 10.6.
 - **Host key verification fails for a non-Ficus host (github.com, ...)**: run
   `ficus remote-hosts conflicts` — your box may pin a different key than the
   squad's managed known_hosts. A human resolves it (keep the box key, or use

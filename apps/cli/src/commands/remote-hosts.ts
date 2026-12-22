@@ -158,10 +158,10 @@ export function renderInstallInstructions(
   const publicKey = host.sshPublicKey.trim()
   return [
     publicKey,
+    `Ask the owner of ${host.sshHost} to append the line above to ~/.ssh/authorized_keys for user ${host.sshUser}.`,
     ...(publicKey.startsWith(HYBRID_WIRE_TYPE + ' ')
       ? [`This key needs OpenSSH 10.6 or later on ${host.sshHost} and in the box that connects.`]
       : []),
-    `Ask the owner of ${host.sshHost} to append the line above to ~/.ssh/authorized_keys for user ${host.sshUser}.`,
     `Then verify with: ficus remote-hosts check ${host.name}.`,
   ].join('\n')
 }

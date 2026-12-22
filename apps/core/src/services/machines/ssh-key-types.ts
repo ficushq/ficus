@@ -10,17 +10,43 @@ export type SshKeyType = (typeof SSH_KEY_TYPES)[number]
 /** The hybrid's name on the wire. The `@openssh.com` experimental form is a different type and is not supported. */
 const HYBRID_WIRE_TYPE = 'ssh-mldsa44-ed25519'
 
-/** The key types this OpenSSH supports. Always includes ed25519; never throws. */
-export async function supportedSshKeyTypes(deps: { spawn?: typeof Bun.spawn } = {}): Promise<SshKeyType[]> {
+const SSH_QUERY_TIMEOUT_MS = 5_000
+
+/**
+ * The key types this OpenSSH supports. Always includes ed25519; never throws.
+ * A stalled `ssh` is killed after `timeoutMs` and counts as "ed25519 only", so
+ * no caller can hang on it.
+ */
+export async function supportedSshKeyTypes(
+  deps: { spawn?: typeof Bun.spawn; timeoutMs?: number } = {}
+): Promise<SshKeyType[]> {
   const spawn = deps.spawn ?? Bun.spawn
+  const timeoutMs = deps.timeoutMs ?? SSH_QUERY_TIMEOUT_MS
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const proc = spawn(['ssh', '-Q', 'key'], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' })
-    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
-    if (exitCode === 0 && stdout.split('\n').some((line) => line.trim() === HYBRID_WIRE_TYPE)) {
-      return ['ed25519', 'mldsa44-ed25519']
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        try {
+          proc.kill('SIGKILL')
+        } catch {
+          // best-effort
+        }
+        resolve(null)
+      }, timeoutMs)
+    })
+    // The race covers stdout never closing, not just a slow exit.
+    const result = await Promise.race([Promise.all([new Response(proc.stdout).text(), proc.exited]), timeout])
+    if (result) {
+      const [stdout, exitCode] = result
+      if (exitCode === 0 && stdout.split('\n').some((line) => line.trim() === HYBRID_WIRE_TYPE)) {
+        return ['ed25519', 'mldsa44-ed25519']
+      }
     }
   } catch {
     // An ssh that cannot be run or queried supports only the default.
+  } finally {
+    if (timer) clearTimeout(timer)
   }
   return ['ed25519']
 }

@@ -34,7 +34,8 @@ in-agent usage guide this document backs.
    reminder. The server refuses the request with `ssh_key_type_unsupported`
    when its own OpenSSH cannot make the key. The experimental
    `ssh-mldsa44-ed25519@openssh.com` form (OpenSSH 10.4-10.5) is a different
-   type and is refused.
+   type and is refused for keys Ficus fetches or is given; keys adopted from
+   lines a box already has in its known_hosts are not filtered this way.
 
 2. **Install the public key on the target** (human step, always). The
    printed block looks like:
@@ -161,6 +162,9 @@ presents is a `remote_host_keys` row: type, SHA256 fingerprint, status
   it. A key of a new type is recorded as pending without blocking the host:
   a hybrid host key (`ssh-mldsa44-ed25519`) found on an already trusted host
   shows up this way, as a new pending key, and does not interrupt connections.
+  If the hybrid is the only trusted host key, a box with OpenSSH older than 10.6
+  skips that known_hosts line and fails with `Host key verification failed`: keep a
+  classical host key trusted while any box is older than 10.6.
 - **Rejected keys stay rejected** across later fetches.
 - **Propagation.** A decision re-materializes every granted squad's SSH
   directory at once, which docker, k8s and host-runtime sandboxes see

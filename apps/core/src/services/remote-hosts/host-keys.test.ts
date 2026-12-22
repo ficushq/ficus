@@ -121,18 +121,29 @@ describe('createHostKeyScanner', () => {
 
   it('refuses a host name that would be read as an option', async () => {
     const { spawn, calls } = fakeSpawn('')
-    await expect(createHostKeyScanner({ spawn })({ sshHost: '-oProxyCommand=x', sshPort: 22 })).rejects.toThrow()
+    await expect(
+      createHostKeyScanner({ spawn, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: '-oProxyCommand=x',
+        sshPort: 22,
+      })
+    ).rejects.toThrow()
     expect(calls).toEqual([])
   })
 
   it('reports no key and a wall-clock timeout as errors', async () => {
     const empty = fakeSpawn('', 'connect to box.example port 22: Connection refused\n')
-    await expect(createHostKeyScanner({ spawn: empty.spawn })({ sshHost: 'box.example', sshPort: 22 })).rejects.toThrow(
-      'Connection refused'
-    )
+    await expect(
+      createHostKeyScanner({ spawn: empty.spawn, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: 'box.example',
+        sshPort: 22,
+      })
+    ).rejects.toThrow('Connection refused')
     const hang = fakeSpawn('', '', true)
     await expect(
-      createHostKeyScanner({ spawn: hang.spawn, timeoutMs: 20 })({ sshHost: 'box.example', sshPort: 22 })
+      createHostKeyScanner({ spawn: hang.spawn, timeoutMs: 20, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: 'box.example',
+        sshPort: 22,
+      })
     ).rejects.toThrow('timed out')
   })
 })

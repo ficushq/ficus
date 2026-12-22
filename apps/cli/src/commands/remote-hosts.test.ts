@@ -45,9 +45,13 @@ describe('renderInstallInstructions', () => {
 
   it('tells the reader a hybrid key needs OpenSSH 10.6 or later', () => {
     const text = renderInstallInstructions({ ...HOST, sshPublicKey: 'ssh-mldsa44-ed25519 AAAA... ficus-remote-host' })
-    expect(text.split('\n')).toContain(
-      'This key needs OpenSSH 10.6 or later on build.example.com and in the box that connects.'
-    )
+    // The note comes after the instruction, so "the line above" is still the key.
+    expect(text.split('\n')).toEqual([
+      'ssh-mldsa44-ed25519 AAAA... ficus-remote-host',
+      'Ask the owner of build.example.com to append the line above to ~/.ssh/authorized_keys for user ci.',
+      'This key needs OpenSSH 10.6 or later on build.example.com and in the box that connects.',
+      'Then verify with: ficus remote-hosts check build-box.',
+    ])
   })
 
   it('leaves the output of an ed25519 key without the OpenSSH note', () => {
