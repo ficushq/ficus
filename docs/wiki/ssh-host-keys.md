@@ -38,8 +38,9 @@ Code: `apps/core/src/services/ssh-trust/` (tables `ssh_trust_targets`,
   `GET /api/ssh-host-keys/key-types` lists what it can. A hybrid host key
   (`ssh-mldsa44-ed25519`) found on an already trusted endpoint shows up as a new
   pending key and does not interrupt connections. The experimental
-  `ssh-mldsa44-ed25519@openssh.com` type (OpenSSH 10.4-10.5) is refused for keys Ficus fetches or is given, not for
-  lines already in a box's known_hosts that are adopted.
+  `ssh-mldsa44-ed25519@openssh.com` type (OpenSSH 10.4-10.5) is refused for keys
+  Ficus fetches or is given, but not for keys adopted from existing known_hosts
+  files (see Rollout).
 - **exe.dev**: every exe.dev VM is reached through exe.dev's SSH proxy. A new
   VM whose fetched key is identical to a key already trusted for another exe.dev
   endpoint is trusted as that key (origin `provider-key`); any other key waits
