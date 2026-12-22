@@ -51,9 +51,9 @@ describe('OpenRouter tier-chain expansion', () => {
   })
 
   test('appends shadows after every direct candidate in authored vendor order', () => {
-    const chain = 'openai-codex:gpt-5.6-sol:medium,anthropic:claude-sonnet-5:high,zai:glm-5.2:low'
+    const chain = 'openai-codex:gpt-5.6-sol:medium,anthropic:claude-sonnet-5:high,zai:glm-5.3:low'
     expect(expandOpenRouterFallbacks(chain, { enabled: true, routeReady: true })).toBe(
-      `${chain},openrouter:openai/gpt-5.6-sol:medium,openrouter:anthropic/claude-sonnet-5:high,openrouter:z-ai/glm-5.2:low`
+      `${chain},openrouter:openai/gpt-5.6-sol:medium,openrouter:anthropic/claude-sonnet-5:high,openrouter:z-ai/glm-5.3:low`
     )
   })
 

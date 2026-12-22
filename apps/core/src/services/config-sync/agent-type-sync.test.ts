@@ -550,18 +550,18 @@ describe('AgentTypeSync', () => {
     const yaml = [
       'id: fallback-test',
       'name: Fallback Test',
-      'model: "zai:glm-5.2:high,anthropic:claude-sonnet-4-6"',
+      'model: "zai:glm-5.3:high,anthropic:claude-sonnet-4-6"',
       'systemPrompt: You are a test agent.',
     ].join('\n')
     const parsed = sync.parse(yaml, 'fallback-test.yaml')
-    expect(parsed.model).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
+    expect(parsed.model).toBe('zai:glm-5.3:high,anthropic:claude-sonnet-4-6')
   })
 
   test('parse rejects an unknown provider in a priority list', () => {
     const yaml = [
       'id: bad-fallback',
       'name: Bad Fallback',
-      'model: "zai:glm-5.2:high,fake:claude-sonnet-4-6"',
+      'model: "zai:glm-5.3:high,fake:claude-sonnet-4-6"',
       'systemPrompt: You are a test agent.',
     ].join('\n')
     expect(() => sync.parse(yaml, 'bad-fallback.yaml')).toThrow("Unknown provider 'fake'")

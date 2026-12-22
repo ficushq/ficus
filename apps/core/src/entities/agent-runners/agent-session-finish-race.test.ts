@@ -54,7 +54,7 @@ describe('agent-session phase finish vs self-settled lease race', () => {
     testAgentTypeId = `${testPrefix}-type`
     await AgentType.create({
       id: testAgentTypeId,
-      model: 'zai:glm-5.2',
+      model: 'zai:glm-5.3',
       name: 'Finish Race Worker',
       systemPrompt: 'You are a test agent.',
     })

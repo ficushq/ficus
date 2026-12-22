@@ -80,7 +80,7 @@ test('demand routing uses agent overrides, live tiers, and immutable workflow ty
   const tier = `tier-${crypto.randomUUID()}`
   const streamId = crypto.randomUUID()
   const anthropic = 'anthropic:claude-sonnet-4-6'
-  const openai = 'openai:gpt-5'
+  const openai = 'openai:gpt-5.1'
   const snapshot = { count: 1, firstDemandAt: new Date(1), agentIds: [agentId] }
   const adapter = {
     accountStore: store,

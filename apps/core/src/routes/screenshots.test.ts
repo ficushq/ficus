@@ -459,7 +459,7 @@ test('a confirm refused because the Assistant cannot read images leaves no conve
   const agentsBefore = (await db.select().from(agents).where(eq(agents.ownerUserId, user.id))).length
   const request = { imageId, note: 'Checkout button overlaps', kind: 'bug', squadId: chlea.id }
 
-  await withAssistantModel('zai:glm-5.2', async () => {
+  await withAssistantModel('zai:glm-5.3', async () => {
     // Twice: a retry while the model still cannot read images leaves nothing either.
     for (let attempt = 0; attempt < 2; attempt++) {
       const refused = await file(server, request)
@@ -486,7 +486,7 @@ test('a confirm refused because the Assistant cannot read images leaves no conve
   expect(sent[0]!.metadata).toMatchObject({ imageIds: [imageId] })
 
   // A filed conversation is never removed: a retry after the model changed still lands on it.
-  await withAssistantModel('zai:glm-5.2', async () => {
+  await withAssistantModel('zai:glm-5.3', async () => {
     const again = await file(server, request)
     expect(again.status).toBe(200)
     expect(((await again.json()) as FileScreenshotResponse).conversationId).toBe(conversationId)
@@ -503,7 +503,7 @@ test("a screenshot whose conversation already exists is judged by that conversat
   const { conversation } = await filedConversation(conversationId)
   // Put the image back as a staged upload and switch that Assistant to a model that cannot read
   // images: the state of a confirm whose conversation was created before it was refused.
-  await db.update(agents).set({ modelOverride: 'zai:glm-5.2' }).where(eq(agents.id, conversation.agentId!))
+  await db.update(agents).set({ modelOverride: 'zai:glm-5.3' }).where(eq(agents.id, conversation.agentId!))
   await db.update(images).set({ agentId: null }).where(eq(images.id, imageId))
   const before = await conversationCount()
 
@@ -523,7 +523,7 @@ test('a tier-based Assistant is judged by the model its tier would run on: a tex
 
   // The tier's first model reads images, but nobody is signed in to it: a session would run on the
   // text-only one after it.
-  await withAssistantTier('anthropic:claude-sonnet-5, zai:glm-5.2', async () => {
+  await withAssistantTier('anthropic:claude-sonnet-5, zai:glm-5.3', async () => {
     const refused = await file(server, { imageId, kind: 'bug', squadId: chlea.id })
     expect(refused.status).toBe(400)
     expect(await refused.json()).toEqual({
@@ -563,7 +563,7 @@ test('when the model a tier would run on cannot be resolved, filing goes ahead a
 
   // Nobody is signed in to any of the tier's models, so which one a session would run on is unknown.
   await withAssistantTier(
-    'zai:glm-5.2',
+    'zai:glm-5.3',
     async () => {
       const filed = await file(server, { imageId })
       expect(filed.status).toBe(200)

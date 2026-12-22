@@ -249,10 +249,10 @@ describe('createPiCompactionBaker', () => {
         })
       )
     })
-    const selectNextSpec = mock(() => 'zai:glm-5-turbo')
+    const selectNextSpec = mock(() => 'zai:glm-5.3')
     const compactCallsBefore = compact.mock.calls.length
     const bake = createPiCompactionBaker(fakeSession(), {
-      modelFailover: { priorityList: 'anthropic:claude-haiku-4-5,zai:glm-5-turbo', selectNextSpec },
+      modelFailover: { priorityList: 'anthropic:claude-haiku-4-5,zai:glm-5.3', selectNextSpec },
     })
     expect(await bake([], ctrl.signal)).toMatchObject({ miss: 'aborted' })
     expect(providerHealth.getHealth('anthropic')).toMatchObject({ state: 'exhausted', reason: 'plan-credit' })
@@ -310,7 +310,7 @@ describe('createPiCompactionBaker', () => {
       settings: { reserveTokens: 16_384 },
     })
     const codex = resolveAgentModelSpec('openai-codex:gpt-5.6-luna').model
-    const zai = resolveAgentModelSpec('zai:glm-5-turbo').model
+    const zai = resolveAgentModelSpec('zai:glm-5.3').model
     const session = fakeSession({ model: codex }) as {
       model: typeof codex
       setModel: ReturnType<typeof mock>
@@ -336,14 +336,14 @@ describe('createPiCompactionBaker', () => {
 
     const bake = createPiCompactionBaker(session as never, {
       modelFailover: {
-        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5-turbo',
-        selectNextSpec: () => 'zai:glm-5-turbo',
+        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5.3',
+        selectNextSpec: () => 'zai:glm-5.3',
       },
     })
 
     await expect(bake([], signal)).resolves.toEqual({
       compaction: result,
-      modelKey: 'zai/glm-5-turbo/202752',
+      modelKey: 'zai/glm-5.3/1000000',
     })
     expect(compact.mock.calls.length - compactCallsBefore).toBe(2)
     expect(session.setModel).toHaveBeenCalledTimes(1)
@@ -403,7 +403,7 @@ describe('createPiCompactionBaker', () => {
 
     const bake = createPiCompactionBaker(session as never, {
       modelFailover: {
-        priorityList: 'openai-codex:gpt-5.6-luna,anthropic:claude-sonnet-4-6,zai:glm-5-turbo',
+        priorityList: 'openai-codex:gpt-5.6-luna,anthropic:claude-sonnet-4-6,zai:glm-5.3',
         prepareProviderSwitch: (provider) => {
           if (provider === 'anthropic') return { commit: anthropicCommit, rollback: anthropicRollback }
           if (provider === 'zai') return { commit: zaiCommit }
@@ -413,7 +413,7 @@ describe('createPiCompactionBaker', () => {
 
     await expect(bake([], signal)).resolves.toEqual({
       compaction: result,
-      modelKey: 'zai/glm-5-turbo/202752',
+      modelKey: 'zai/glm-5.3/1000000',
     })
     expect(compact.mock.calls.length - compactCallsBefore).toBe(2)
     expect(anthropicCommit).not.toHaveBeenCalled()
@@ -454,8 +454,8 @@ describe('createPiCompactionBaker', () => {
     const onModelSwitched = mock(() => {})
     const bake = createPiCompactionBaker(session as never, {
       modelFailover: {
-        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5-turbo',
-        selectNextSpec: () => 'zai:glm-5-turbo',
+        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5.3',
+        selectNextSpec: () => 'zai:glm-5.3',
         prepareProviderSwitch: () => ({ commit, rollback }),
         onModelSwitched,
       },
@@ -463,7 +463,7 @@ describe('createPiCompactionBaker', () => {
 
     await expect(bake([], signal)).resolves.toMatchObject({
       miss: 'failover-stopped',
-      message: expect.stringMatching(/^zai:glm-5-turbo/),
+      message: expect.stringMatching(/^zai:glm-5.3/),
     })
     expect(session.model.provider).toBe('openai-codex')
     expect(session.thinkingLevel).toBe('high')
@@ -505,8 +505,8 @@ describe('createPiCompactionBaker', () => {
     const onModelSwitched = mock(() => {})
     const bake = createPiCompactionBaker(session as never, {
       modelFailover: {
-        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5-turbo',
-        selectNextSpec: () => 'zai:glm-5-turbo',
+        priorityList: 'openai-codex:gpt-5.6-luna,zai:glm-5.3',
+        selectNextSpec: () => 'zai:glm-5.3',
         prepareProviderSwitch: () => ({ commit, rollback }),
         onModelSwitched,
       },
@@ -514,7 +514,7 @@ describe('createPiCompactionBaker', () => {
 
     await expect(bake([], ctrl.signal)).resolves.toEqual({
       miss: 'failover-stopped',
-      message: 'aborted after switching to zai:glm-5-turbo',
+      message: 'aborted after switching to zai:glm-5.3',
     })
     expect(session.model.provider).toBe('openai-codex')
     expect(session.thinkingLevel).toBe('high')
@@ -585,7 +585,7 @@ describe('createPiCompactionBaker context fit', () => {
     expect(lastCall[0]).toBe(smallPrep)
   })
   it('reads compaction settings for the session model, so the compaction ceiling applies', async () => {
-    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const model = { provider: 'zai', id: 'glm-5.3', contextWindow: 1_000_000, maxTokens: 128_000 }
     const ceilingSettings = { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 }
     const getCompactionSettings = mock((_model?: unknown) => ceilingSettings)
     prepareCompaction.mockReturnValueOnce(undefined)
@@ -611,7 +611,7 @@ describe('createPiCompactionBaker context fit', () => {
     }
     prepareCompaction.mockReturnValueOnce(prep)
     compact.mockResolvedValueOnce(result)
-    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const model = { provider: 'zai', id: 'glm-5.3', contextWindow: 1_000_000, maxTokens: 128_000 }
     const bake = createPiCompactionBaker(
       fakeSession({
         model,
@@ -662,7 +662,7 @@ describe('createFitCompactionFallback', () => {
 
   it('treats a request as fitting under the default-reserve budget even when the ceiling raised reserveTokens', async () => {
     const callsBefore = compact.mock.calls.length
-    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const model = { provider: 'zai', id: 'glm-5.3', contextWindow: 1_000_000, maxTokens: 128_000 }
     const fallback = createFitCompactionFallback(fakeSession({ model }))
     const event = fitEvent({
       messagesToSummarize: [{ role: 'user', content: 'x'.repeat(3_200_000), timestamp: 1 }],
@@ -675,11 +675,11 @@ describe('createFitCompactionFallback', () => {
   it('summarizes with a healthy bigger-window candidate at full fidelity', async () => {
     const callsBefore = compact.mock.calls.length
     compact.mockResolvedValueOnce(result)
-    // Session window 200k; candidate glm-5.2 has 1M. 1.2M chars ≈ 300k tokens:
+    // Session window 200k; candidate glm-5.3 has 1M. 1.2M chars ≈ 300k tokens:
     // over the session budget, under the candidate budget.
     const event = fitEvent({ messagesToSummarize: [{ role: 'user', content: 'x'.repeat(1_200_000), timestamp: 1 }] })
     const fallbackWithList = createFitCompactionFallback(fakeSession(), {
-      modelFailover: { priorityList: 'anthropic:claude-sonnet-4-6,zai:glm-5.2' },
+      modelFailover: { priorityList: 'anthropic:claude-sonnet-4-6,zai:glm-5.3' },
     })
     expect(await fallbackWithList(event)).toEqual(result)
     // Full fidelity: the candidate got the UNCLAMPED preparation.
@@ -687,7 +687,7 @@ describe('createFitCompactionFallback', () => {
     expect((call[0] as { messagesToSummarize: unknown[] }).messagesToSummarize).toHaveLength(1)
     const passedModel = call[1] as { provider: string; id: string }
     expect(passedModel.provider).toBe('zai')
-    expect(passedModel.id).toBe('glm-5.2')
+    expect(passedModel.id).toBe('glm-5.3')
   })
 
   it('skips unhealthy candidates and falls back to the clamped current model', async () => {
@@ -695,7 +695,7 @@ describe('createFitCompactionFallback', () => {
     const callsBefore = compact.mock.calls.length
     compact.mockResolvedValueOnce(result)
     const fallback = createFitCompactionFallback(fakeSession(), {
-      modelFailover: { priorityList: 'anthropic:claude-sonnet-4-6,zai:glm-5.2' },
+      modelFailover: { priorityList: 'anthropic:claude-sonnet-4-6,zai:glm-5.3' },
     })
     const event = fitEvent()
     expect(await fallback(event)).toEqual(result)
@@ -711,7 +711,7 @@ describe('createFitCompactionFallback', () => {
     compact.mockResolvedValueOnce(result)
     const fallback = createFitCompactionFallback(fakeSession(), {
       modelFailover: {
-        priorityList: 'zai:glm-5.2',
+        priorityList: 'zai:glm-5.3',
         prepareProviderSwitch: () => ({ rollback }),
       },
     })
@@ -725,7 +725,7 @@ describe('createFitCompactionFallback', () => {
     compact.mockRejectedValueOnce(new Error('429 usage_limit_reached'))
     compact.mockResolvedValueOnce(result)
     const fallback = createFitCompactionFallback(fakeSession(), {
-      modelFailover: { priorityList: 'zai:glm-5.2' },
+      modelFailover: { priorityList: 'zai:glm-5.3' },
     })
     const event = fitEvent({ messagesToSummarize: [{ role: 'user', content: 'x'.repeat(1_200_000), timestamp: 1 }] })
     expect(await fallback(event)).toEqual(result)
@@ -761,7 +761,7 @@ describe('createPiCompactionPreflight', () => {
   })
 
   it('lets a bake start when there is something to cut, using the session model settings', () => {
-    const model = { provider: 'zai', id: 'glm-5.2', contextWindow: 1_000_000, maxTokens: 128_000 }
+    const model = { provider: 'zai', id: 'glm-5.3', contextWindow: 1_000_000, maxTokens: 128_000 }
     const ceilingSettings = { enabled: true, reserveTokens: 200_000, keepRecentTokens: 20_000 }
     const getCompactionSettings = mock((_model?: unknown) => ceilingSettings)
     prepareCompaction.mockReturnValueOnce({ firstKeptEntryId: 'keep', messagesToSummarize: [], turnPrefixMessages: [] })

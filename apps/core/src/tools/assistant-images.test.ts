@@ -72,7 +72,7 @@ beforeAll(async () => {
     model: 'anthropic:claude-sonnet-4-5',
     systemPrompt: 'test',
   })
-  await AgentType.create({ id: `${prefix}-text`, name: 'Text only', model: 'zai:glm-5.2', systemPrompt: 'test' })
+  await AgentType.create({ id: `${prefix}-text`, name: 'Text only', model: 'zai:glm-5.3', systemPrompt: 'test' })
   squad = await Squad.create({ name: prefix, purpose: 'image forwarding' })
   member = await createTestUser({ prefix: `${prefix}-member` })
   other = await createTestUser({ prefix: `${prefix}-other` })

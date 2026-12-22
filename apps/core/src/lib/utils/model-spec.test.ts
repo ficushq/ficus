@@ -121,7 +121,7 @@ describe('model-spec', () => {
 
   describe('supportsImageInput', () => {
     it('returns false for models whose registry input modalities omit image', () => {
-      expect(supportsImageInput('zai:glm-5.2')).toBe(false)
+      expect(supportsImageInput('zai:glm-5.3')).toBe(false)
     })
 
     it('returns true for models whose registry input modalities include image', () => {
@@ -129,14 +129,14 @@ describe('model-spec', () => {
     })
 
     it('uses the selected single model spec rather than other priority-list fallbacks', () => {
-      expect(supportsImageInput('zai:glm-5.2:high')).toBe(false)
+      expect(supportsImageInput('zai:glm-5.3:high')).toBe(false)
     })
   })
 
   describe('tryImageInputSupport', () => {
     it('reports known models like supportsImageInput', () => {
       expect(tryImageInputSupport('anthropic:claude-sonnet-4-6')).toEqual({ supportsImages: true })
-      expect(tryImageInputSupport('zai:glm-5.2:high')).toEqual({ supportsImages: false })
+      expect(tryImageInputSupport('zai:glm-5.3:high')).toEqual({ supportsImages: false })
     })
 
     it('returns unknown support with the reason instead of throwing for a model the catalog no longer has', () => {
@@ -255,8 +255,8 @@ describe('model priority lists', () => {
 
     it('splits a comma-separated list and trims whitespace', () => {
       expect(
-        splitModelPriorityList(' zai:glm-5.2:high , openai-codex:gpt-5.6-sol:low ,anthropic:claude-sonnet-4-6 ')
-      ).toEqual(['zai:glm-5.2:high', 'openai-codex:gpt-5.6-sol:low', 'anthropic:claude-sonnet-4-6'])
+        splitModelPriorityList(' zai:glm-5.3:high , openai-codex:gpt-5.6-sol:low ,anthropic:claude-sonnet-4-6 ')
+      ).toEqual(['zai:glm-5.3:high', 'openai-codex:gpt-5.6-sol:low', 'anthropic:claude-sonnet-4-6'])
     })
 
     it('drops empty entries', () => {
@@ -272,8 +272,8 @@ describe('model priority lists', () => {
 
   describe('parseModelPriorityList', () => {
     it('parses every candidate in the list', () => {
-      expect(parseModelPriorityList('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')).toEqual([
-        { provider: 'zai', modelId: 'glm-5.2', thinkingLevel: 'high' },
+      expect(parseModelPriorityList('zai:glm-5.3:high,anthropic:claude-sonnet-4-6')).toEqual([
+        { provider: 'zai', modelId: 'glm-5.3', thinkingLevel: 'high' },
         { provider: 'anthropic', modelId: 'claude-sonnet-4-6', thinkingLevel: undefined },
       ])
     })
@@ -291,9 +291,9 @@ describe('model priority lists', () => {
 
   describe('validateModelSpecList', () => {
     it('validates every candidate structurally (provider + model known)', () => {
-      const parsed = validateModelSpecList('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
+      const parsed = validateModelSpecList('zai:glm-5.3:high,anthropic:claude-sonnet-4-6')
       expect(parsed).toEqual([
-        { provider: 'zai', modelId: 'glm-5.2', thinkingLevel: 'high' },
+        { provider: 'zai', modelId: 'glm-5.3', thinkingLevel: 'high' },
         { provider: 'anthropic', modelId: 'claude-sonnet-4-6', thinkingLevel: undefined },
       ])
     })
@@ -328,8 +328,8 @@ describe('model priority lists', () => {
     })
 
     it('returns a fully known chain unchanged with nothing skipped', () => {
-      expect(usableModelSpecList('anthropic:claude-sonnet-4-6, zai:glm-5.2')).toEqual({
-        chain: 'anthropic:claude-sonnet-4-6,zai:glm-5.2',
+      expect(usableModelSpecList('anthropic:claude-sonnet-4-6, zai:glm-5.3')).toEqual({
+        chain: 'anthropic:claude-sonnet-4-6,zai:glm-5.3',
         skipped: [],
       })
     })

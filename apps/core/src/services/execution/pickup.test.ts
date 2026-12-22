@@ -564,7 +564,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     combinedSource?: string
   ) {
     const { createBlankWorkflow, createWorkflowRun, resolveWorkflow } = await import('@ficus/shared')
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const [stream] = await db
       .insert(workStreams)
       .values({ squadId: agent.squadId!, title: 'Scoped wake', status: 'active' })
@@ -2549,7 +2549,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   ]) {
     test(`cleanup claim and actual queued pickup serialize (${concurrent ? 'concurrent' : 'cleanup first'}${dependent ? ', terminal dependent' : ''})`, async () => {
       const { claimWorktreeCleanup } = await import('../work-streams/worktree-cleanup-store')
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const ownership = {
         workspace: '/fixture',
         repository: '/fixture/repo',
@@ -2625,8 +2625,8 @@ describeSubprocess('attemptPickup result matrix', () => {
   test('shared host box ceilings do not prevent another squad pickup', async () => {
     const runtime = process.env.FICUS_SANDBOX_RUNTIME
     try {
-      const candidate = await createSquadAgent('zai:glm-5.2')
-      const blocker = await createSquadAgent('zai:glm-5.2')
+      const candidate = await createSquadAgent('zai:glm-5.3')
+      const blocker = await createSquadAgent('zai:glm-5.3')
       const [machine] = await db
         .insert(machines)
         .values({
@@ -2669,7 +2669,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('an execution whose agent was terminated is settled, not deferred forever', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'queued moments after termination' })
     createdExecutionIds.push(execution.id)
 
@@ -2695,7 +2695,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('an execution whose agent row no longer exists is settled, not deferred forever', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'orphaned by a hard agent delete' })
     createdExecutionIds.push(execution.id)
 
@@ -2718,7 +2718,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     const agentWarmup = await import('../sandbox/agent-warmup')
     const ensure = spyOn(agentWarmup, 'ensureAgentSandbox').mockResolvedValue('ensured')
     try {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({
         message: 'genuine inbound work',
         metadata: { wakeEligible: true },
@@ -2742,7 +2742,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     const { setCompleteWakeBeforeClearHookForTest } = await import('../agent/lifecycle')
     const ensure = spyOn(agentWarmup, 'ensureAgentSandbox').mockResolvedValue('ensured')
     const mint = spyOn(Agent.prototype, 'getOrCreateToken').mockResolvedValue('ficus_agent_test')
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'genuine inbound work', metadata: { wakeEligible: true } })
     createdExecutionIds.push(execution.id)
     await db.update(agents).set({ status: 'dormant', dormantAt: new Date() }).where(eq(agents.id, agent.id))
@@ -2764,7 +2764,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   test('makes only one nonblocking dormancy-completion attempt during pickup', async () => {
     const lifecycle = await import('../agent/lifecycle')
     const completion = spyOn(lifecycle, 'completeDormancyIfPending').mockResolvedValue(false)
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'blocked dormancy completion' })
     createdExecutionIds.push(execution.id)
     await db.update(agents).set({ status: 'dormant', dormantAt: new Date() }).where(eq(agents.id, agent.id))
@@ -2779,7 +2779,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('a non-waking queued execution cannot pick up while its agent is dormant', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'housekeeping', metadata: { wakeEligible: false } })
     createdExecutionIds.push(execution.id)
     await db.update(agents).set({ status: 'dormant', dormantAt: new Date() }).where(eq(agents.id, agent.id))
@@ -2790,7 +2790,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('the locked start guard rejects pickup after dormancy has been requested', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'queued work' })
     createdExecutionIds.push(execution.id)
     await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
@@ -2800,7 +2800,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('the locked start guard rejects an execution when final termination wins the pickup race', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'queued work' })
     createdExecutionIds.push(execution.id)
     const original = Agent.prototype.getExecutionSandboxIds
@@ -2826,7 +2826,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   test('the locked start guard completes wake side effects when eligible work wins a dormancy race', async () => {
     const agentWarmup = await import('../sandbox/agent-warmup')
     const ensure = spyOn(agentWarmup, 'ensureAgentSandbox').mockResolvedValue('ensured')
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'genuine work', metadata: { wakeEligible: true } })
     createdExecutionIds.push(execution.id)
     const original = Agent.prototype.getExecutionSandboxIds
@@ -2857,7 +2857,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     const { setCompleteWakeBeforeClearHookForTest } = await import('../agent/lifecycle')
     const ensure = spyOn(agentWarmup, 'ensureAgentSandbox').mockResolvedValue('ensured')
     const mint = spyOn(Agent.prototype, 'getOrCreateToken').mockResolvedValue('ficus_agent_test')
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'genuine work', metadata: { wakeEligible: true } })
     createdExecutionIds.push(execution.id)
     const original = Agent.prototype.getExecutionSandboxIds
@@ -2888,7 +2888,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('the locked start guard rejects a non-waking execution when dormancy wins the pickup race', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'housekeeping', metadata: { wakeEligible: false } })
     createdExecutionIds.push(execution.id)
     const original = Agent.prototype.getExecutionSandboxIds
@@ -2912,7 +2912,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('runtime reconciliation restores the exact stranded queued admission and pickup starts once', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'stranded queued admission' })
     createdExecutionIds.push(execution.id)
     const ownerIncarnation = randomUUID()
@@ -2943,7 +2943,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('runtime queued-admission recovery never steals from a live owner', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'live stranded admission owner' })
     createdExecutionIds.push(execution.id)
     const ownerIncarnation = randomUUID()
@@ -2973,7 +2973,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('runtime queued-admission recovery preserves a future lease from a dead owner', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'runtime future stranded lease' })
     createdExecutionIds.push(execution.id)
     await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3001,7 +3001,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('startup recovery restores an expired dead-owner admission for an already queued execution', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'startup stranded admission' })
     createdExecutionIds.push(execution.id)
     const ownerIncarnation = randomUUID()
@@ -3035,7 +3035,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     // when pg_try_advisory_xact_lock proves the owner dead. Here the owner process is
     // still alive (holding its lock) but has stopped heartbeating, so that proof fails
     // and the row would sit `running` forever — the agent looks busy and does nothing.
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'abandoned lease' })
     createdExecutionIds.push(execution.id)
     const ownerIncarnation = randomUUID()
@@ -3081,7 +3081,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
     // By default a dead owner: no process holds a random incarnation's liveness lock.
     async function runningExecution(message: string, ownerIncarnation: string = randomUUID()) {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message })
       createdExecutionIds.push(execution.id)
       const lease = await seedStrandedQueuedAdmission(agent, execution, ownerIncarnation)
@@ -3166,7 +3166,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     )
     expect(await findHardInterruption(graceful.execution.id, graceful.agent.id)).toBeUndefined()
     // An execution that was never interrupted has no interruption either.
-    const fresh = await createSquadAgent('zai:glm-5.2')
+    const fresh = await createSquadAgent('zai:glm-5.3')
     const untouched = await fresh.queueExecution({ message: 'never interrupted' })
     createdExecutionIds.push(untouched.id)
     expect(await findHardInterruption(untouched.id, fresh.id)).toBeUndefined()
@@ -3214,7 +3214,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     test('the fifth hard requeue of one execution holds it for a recovery decision instead of running it', async () => {
       const { recoveryEpisodes } = await import('../../db/schema')
       const { findHardInterruption } = await import('./startup-recovery')
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: 'a call that crashes Core' })
       createdExecutionIds.push(execution.id)
       const { openOrCreateSession } = await import('../../lib/infra/session-files')
@@ -3302,7 +3302,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     test('graceful restarts neither count toward the cap nor reset it', async () => {
       const { recoveryEpisodes } = await import('../../db/schema')
       const { findHardInterruption } = await import('./startup-recovery')
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: 'long task across deploys' })
       createdExecutionIds.push(execution.id)
       try {
@@ -3337,7 +3337,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     })
 
     test('a graceful restart after the fourth hard requeue does not keep the fifth from tripping the cap', async () => {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: 'crash, deploy, crash' })
       createdExecutionIds.push(execution.id)
       for (const path of ['startup', 'lease', 'startup', 'lease'] as const) await hardInterrupt(agent, execution, path)
@@ -3353,7 +3353,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     // gracefulShutdown's session sweep only sees executions with a LIVE session.
     // A fence abort kills the session while leaving the row `running`, so without
     // this the row survives into the next boot as permanently running.
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'owned at shutdown' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, admissionProcessIncarnation)
@@ -3408,7 +3408,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('shutdown combines live and sessionless cohorts with one notice per affected agent', async () => {
-    const liveAgent = await createSquadAgent('zai:glm-5.2')
+    const liveAgent = await createSquadAgent('zai:glm-5.3')
     const liveExecution = await liveAgent.queueExecution({ message: 'live at shutdown' })
     createdExecutionIds.push(liveExecution.id)
     const liveLease = await seedStrandedQueuedAdmission(liveAgent, liveExecution, admissionProcessIncarnation)
@@ -3445,7 +3445,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       .set({ runnerClaimToken: staleToken, runnerClaimGeneration: 93 })
       .where(eq(executions.id, staleRow.id))
 
-    const sessionlessAgent = await createSquadAgent('zai:glm-5.2')
+    const sessionlessAgent = await createSquadAgent('zai:glm-5.3')
     const sessionlessExecution = await sessionlessAgent.queueExecution({ message: 'sessionless at shutdown' })
     createdExecutionIds.push(sessionlessExecution.id)
     const sessionlessLease = await seedStrandedQueuedAdmission(
@@ -3493,7 +3493,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('shutdown requeues a live execution after its real runner handles agent_settled during abort', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'settles while shutting down' })
     createdExecutionIds.push(execution.id)
     expect(await attemptPickup(execution)).toBe('started')
@@ -3523,7 +3523,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('shutdown rolls back its notice when the matching execution requeue fails', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'shutdown transaction failure' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, admissionProcessIncarnation)
@@ -3547,7 +3547,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('shutdown never requeues an execution owned by a different process', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'owned elsewhere' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3565,7 +3565,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     // under load looks identical. Requeuing a live execution starts a second
     // copy that collides with the first one's session reservation and dies as
     // "Execution session capacity reservation was refused".
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'live but lease expired' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3588,7 +3588,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('the lease watchdog leaves a running execution with an unexpired lease alone', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'healthy lease' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3607,7 +3607,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   /** Start a pickup whose model turn hangs until the returned gate is released. */
   async function pickupWithHangingTurn(message: string) {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message })
     createdExecutionIds.push(execution.id)
     let releasePrompt!: () => void
@@ -3753,7 +3753,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('a settlement refused with the fence open fails the execution durably instead of leaving it running and unheld', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'settlement lost' })
     createdExecutionIds.push(execution.id)
     expect(await attemptPickup(execution)).toBe('started')
@@ -3789,7 +3789,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('startup queued recovery preserves a future lease from a dead owner', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'startup future stranded lease' })
     createdExecutionIds.push(execution.id)
     await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3816,7 +3816,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('startup queued recovery preserves an expired admission owned by a live worker', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'startup live stranded owner' })
     createdExecutionIds.push(execution.id)
     const ownerIncarnation = randomUUID()
@@ -3842,7 +3842,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('duplicate reconciliation preserves a future lease from a dead owner', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'reconciliation future stranded lease' })
     createdExecutionIds.push(execution.id)
     await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3869,7 +3869,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('duplicate reconciliation restores stranded admission before pickup', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'reconcile stranded admission' })
     createdExecutionIds.push(execution.id)
     const lease = await seedStrandedQueuedAdmission(agent, execution, randomUUID())
@@ -3897,7 +3897,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   async function createExcludedNeighbor(generation: number, holderRevision: bigint) {
-    const neighborAgent = await createSquadAgent('zai:glm-5.2')
+    const neighborAgent = await createSquadAgent('zai:glm-5.3')
     const neighbor = await neighborAgent.queueExecution({ message: 'excluded reservation neighbor' })
     createdExecutionIds.push(neighbor.id)
     const now = new Date()
@@ -3935,7 +3935,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   }
 
   test('not-queued: short-circuits without touching capacity or the DB row', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'already claimed' })
     createdExecutionIds.push(execution.id)
 
@@ -3954,7 +3954,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('started: claims the execution and runs it', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'pick me up' })
     createdExecutionIds.push(execution.id)
 
@@ -3980,7 +3980,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       'session-create',
     ] as const
     for (const phase of phases) {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: `fail during ${phase}` })
       createdExecutionIds.push(execution.id)
       createSessionSpy!.mockImplementationOnce(async function (this: any, scope: any) {
@@ -4012,7 +4012,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   test('revokes admission on durable-phase cancel and graceful post-create abort', async () => {
     for (const stage of ['durable-phase-cancel', 'post-create-graceful-abort'] as const) {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: stage })
       createdExecutionIds.push(execution.id)
       let entered!: () => void
@@ -4052,7 +4052,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   test('revokes admission on post-create setup and agent-session dispatch failures', async () => {
     for (const stage of ['post-create-setup', 'agent-session'] as const) {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: `fail during ${stage}` })
       createdExecutionIds.push(execution.id)
       let stageSpy: { mockRestore(): void }
@@ -4096,7 +4096,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('preserves agent-type startup failure and leaves zero active reservations', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'agent type startup failure' })
     createdExecutionIds.push(execution.id)
     let agentTypeSpy: ReturnType<typeof spyOn> | undefined
@@ -4137,7 +4137,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('revokes provisional admission when runner claim fails', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'claim refusal' })
     createdExecutionIds.push(execution.id)
     const claim = spyOn(AdmissionReservationStore.prototype, 'claimProvisionalLease').mockResolvedValueOnce(null)
@@ -4165,7 +4165,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('revokes provisional admission when session capacity reservation is refused', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'reserve refusal' })
     createdExecutionIds.push(execution.id)
     const reserve = spyOn(sessionState, 'reserveSession').mockReturnValueOnce(false)
@@ -4194,7 +4194,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   for (const terminalPath of ['stop', 'halt'] as const) {
     test(`current runner ${terminalPath} settles its exact lease`, async () => {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: `current ${terminalPath}` })
       createdExecutionIds.push(execution.id)
       expect(await attemptPickup(execution)).toBe('started')
@@ -4242,7 +4242,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // restored before commit.
   for (const terminalPath of ['stop', 'halt'] as const) {
     test(`stale runner ${terminalPath} cannot change an adopted successor`, async () => {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: `stale ${terminalPath}` })
       createdExecutionIds.push(execution.id)
       expect(await attemptPickup(execution)).toBe('started')
@@ -4345,7 +4345,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     ['null', null],
   ] as const) {
     test(`startup ${throwKind} failure cannot terminalize a replacement successor`, async () => {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: 'startup revoke takeover race' })
       createdExecutionIds.push(execution.id)
       createSessionSpy!.mockRejectedValueOnce(thrown as any)
@@ -4409,7 +4409,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     })
   }
   test('releases the exact reservation when session creation fails', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'fail during session create' })
     createdExecutionIds.push(execution.id)
     createSessionSpy!.mockRejectedValueOnce(new Error('deterministic session create failure'))
@@ -4433,7 +4433,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('refuses a queued candidate with a dead lease-bearing admission until startup recovery', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'reclaim dead reservation' })
     createdExecutionIds.push(execution.id)
     const deadIncarnation = randomUUID()
@@ -4474,7 +4474,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('refuses a queued candidate with a same-process nonqueue reservation', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'retry same owner' })
     createdExecutionIds.push(execution.id)
     const [maintenance] = await db
@@ -4510,7 +4510,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('rejects a reservation owned by a provably live different process', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'do not steal live owner' })
     createdExecutionIds.push(execution.id)
     const liveIncarnation = randomUUID()
@@ -4609,7 +4609,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       }
 
       // Pickup holds maintenance, the canonical admission, and execution; pause waits on maintenance.
-      const pickupAgent = await createSquadAgent('zai:glm-5.2')
+      const pickupAgent = await createSquadAgent('zai:glm-5.3')
       const pickupExecution = await pickupAgent.queueExecution({ message: 'pickup hierarchy' })
       createdExecutionIds.push(pickupExecution.id)
       const pickupGate = makeGate()
@@ -4639,7 +4639,7 @@ describeSubprocess('attemptPickup result matrix', () => {
       await Promise.resolve()
 
       for (const owner of ['runner', 'operator'] as const) {
-        const agent = await createSquadAgent('zai:glm-5.2')
+        const agent = await createSquadAgent('zai:glm-5.3')
         const execution = await agent.queueExecution({ message: `${owner} terminal hierarchy` })
         createdExecutionIds.push(execution.id)
         expect(await attemptPickup(execution)).toBe('started')
@@ -4684,7 +4684,7 @@ describeSubprocess('attemptPickup result matrix', () => {
         await maintenanceStore.setAdminHold({ active: false, actor: 'lock-matrix' })
       }
 
-      const parkAgent = await createSquadAgent('zai:glm-5.2')
+      const parkAgent = await createSquadAgent('zai:glm-5.3')
       const parkExecution = await parkAgent.queueExecution({ message: 'park hierarchy' })
       createdExecutionIds.push(parkExecution.id)
       await new AdmissionReservationStore('park-lock-matrix', randomUUID()).createProvisional(parkExecution.id)
@@ -4712,7 +4712,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // Mutation: moving the reservation FOR UPDATE before the execution lock makes
   // the NOWAIT reservation probe fail while recovery holds the wrong lock.
   test('startup recovery locks maintenance then execution before reservation', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'lock hierarchy' })
     createdExecutionIds.push(execution.id)
     expect(await attemptPickup(execution)).toBe('started')
@@ -4765,7 +4765,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // the recovered-id and byte-for-byte snapshot assertions fail.
   test('startup recovery leaves a live foreign admission owner untouched', async () => {
     await maintenanceStore.initialize()
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'live rolling worker' })
     createdExecutionIds.push(execution.id)
     const owner = spawnRestartWorker('owner', execution.id, 'requested')
@@ -4797,7 +4797,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // fails the atomic recovery-message postcondition.
   test('startup recovery leaves a live revoked owner untouched and recovers it only after death', async () => {
     await maintenanceStore.initialize()
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'revoked owner window' })
     createdExecutionIds.push(execution.id)
     const messageEvents: unknown[] = []
@@ -4894,7 +4894,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // completes only after the unlock (GREEN).
   test('close() does not return while the worker liveness lock is still held server-side', async () => {
     await maintenanceStore.initialize()
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'server-side death proof' })
     createdExecutionIds.push(execution.id)
     const owner = spawnRestartWorker('owner', execution.id, 'requested')
@@ -4915,7 +4915,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   for (const invalidClaim of ['missing', 'mismatched'] as const) {
     test(`startup recovery fails closed for ${invalidClaim} reservation identity`, async () => {
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: invalidClaim })
       createdExecutionIds.push(execution.id)
       expect(await attemptPickup(execution)).toBe('started')
@@ -4942,7 +4942,7 @@ describeSubprocess('attemptPickup result matrix', () => {
 
   test('startup recovery CAS loss rolls back notice, timestamp, and events', async () => {
     await maintenanceStore.initialize()
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'recovery CAS rollback' })
     createdExecutionIds.push(execution.id)
     const owner = spawnRestartWorker('owner', execution.id, 'requested')
@@ -5018,7 +5018,7 @@ describeSubprocess('attemptPickup result matrix', () => {
         .where(eq(instanceMaintenanceState.id, 'global'))
       expect(maintenance).toMatchObject({ adminHold: false, platformLeaseId: null })
       const excluded = await createExcludedNeighbor(maintenance!.generation, maintenance!.holderRevision)
-      const agent = await createSquadAgent('zai:glm-5.2')
+      const agent = await createSquadAgent('zai:glm-5.3')
       const execution = await agent.queueExecution({ message: `process restart ${target}` })
       createdExecutionIds.push(execution.id)
       const owner = spawnRestartWorker('owner', execution.id, target)
@@ -5150,7 +5150,7 @@ describeSubprocess('attemptPickup result matrix', () => {
     const soakExecutions: Array<{ agent: Agent; execution: Execution }> = []
     // Admission is per agent/execution. Twenty-five unrelated agent types and
     // squads add expensive setup, not additional coverage of reservation leaks.
-    const firstAgent = await createSquadAgent('zai:glm-5.2')
+    const firstAgent = await createSquadAgent('zai:glm-5.3')
     for (let index = 0; index < 25; index += 1) {
       const agent =
         index === 0
@@ -5212,8 +5212,8 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('no-capacity: releases nothing it never acquired', async () => {
-    const first = await createSquadAgent('zai:glm-5.2')
-    const second = await createSquadAgent('zai:glm-5.2')
+    const first = await createSquadAgent('zai:glm-5.3')
+    const second = await createSquadAgent('zai:glm-5.3')
     const firstExecution = await first.queueExecution({ message: 'first' })
     const secondExecution = await second.queueExecution({ message: 'second' })
     createdExecutionIds.push(firstExecution.id, secondExecution.id)
@@ -5242,7 +5242,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('pre-CAS session guard: a live reservation for the agent blocks pickup without claiming', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'blocked by reservation' })
     createdExecutionIds.push(execution.id)
 
@@ -5271,7 +5271,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('lost-race: releases the slot it acquired when the CAS loses', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'race me' })
     createdExecutionIds.push(execution.id)
 
@@ -5300,7 +5300,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('transition exception removes the never-started provisional lifecycle', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'claim throws' })
     createdExecutionIds.push(execution.id)
     const transition = spyOn(execution, 'transitionTo').mockRejectedValue(new Error('claim failed after transition'))
@@ -5315,7 +5315,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test("sequential stale-handle lost-race does not release the already-running winner's slot", async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'stale sequential race' })
     createdExecutionIds.push(execution.id)
 
@@ -5358,7 +5358,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test("dedupes concurrent attemptPickup calls for the same execution — loser must not release the winner's slot", async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'race concurrently' })
     createdExecutionIds.push(execution.id)
 
@@ -5406,7 +5406,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('refuses a legacy queued execution that has no canonical admission', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const [row] = await db.insert(executions).values({ agentId: agent.id, status: 'queued' }).returning()
     createdExecutionIds.push(row.id)
     const candidate = (await Execution.mustFind(row.id)).setAgent(agent)
@@ -5423,7 +5423,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('refuses every pickup while duplicate active rows await reconciliation', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     ;(concurrencyLimiter as any).limits.zai = 4
     const rows = await db
       .insert(executions)
@@ -5449,7 +5449,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('picks up work after admin hold parks and atomically resumes its admission', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'before hold' })
     createdExecutionIds.push(execution.id)
     const paused = await maintenanceStore.setAdminHold({ active: true, actor: 'pickup-resume-test' })
@@ -5464,7 +5464,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('picks up work queued during maintenance after resume repairs waiting admission', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     await maintenanceStore.setAdminHold({ active: true, actor: 'queue-during-hold' })
     try {
       const execution = await agent.queueExecution({ message: 'during hold' })
@@ -5479,7 +5479,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('repairs a maintenance-queued admission through a fresh store after restart', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     await maintenanceStore.setAdminHold({ active: true, actor: 'restart-resume' })
     try {
       const execution = await agent.queueExecution({ message: 'restart during hold' })
@@ -5493,7 +5493,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('watchdog orphan requeue restores queue admission for the next pickup', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'watchdog retry' })
     createdExecutionIds.push(execution.id)
     const [maintenance] = await db.select().from(instanceMaintenanceState).limit(1)
@@ -5569,7 +5569,7 @@ describeSubprocess('attemptPickup result matrix', () => {
    * the fence commits first, THEN the queued execution tries to claim.
    */
   test('box-migrating: a queued execution does not block the squad fence — and cannot start once it commits', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'wait for squad migration' })
     createdExecutionIds.push(execution.id)
     const sandboxIds = await agent.getExecutionSandboxIds()
@@ -5618,7 +5618,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test("box-migrating: defers pickup while the agent's box is fenced, then starts after the fence clears", async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'wait for the fence' })
     createdExecutionIds.push(execution.id)
 
@@ -5668,7 +5668,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('box-migrating: the claim BLOCKS on the box row lock while a fence transaction is in flight, and refuses once it commits', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'race an in-flight fence transaction' })
     createdExecutionIds.push(execution.id)
     await bindBoxForAgent(agent)
@@ -5743,7 +5743,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('box-migrating: the fence read runs on the OPEN claim transaction, its row lock still held after it returns', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'probe the claim lock' })
     createdExecutionIds.push(execution.id)
     const sandboxId = await bindBoxForAgent(agent) // bound, NOT fenced
@@ -5798,7 +5798,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('box-migrating: pickup first locks private and squad boxes so a racing squad fence backs off', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'pickup wins the squad race' })
     createdExecutionIds.push(execution.id)
     const sandboxIds = await agent.getExecutionSandboxIds()
@@ -5860,7 +5860,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('no-capacity: a sandbox-resolution failure defers the pickup instead of rejecting', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'orphaned subagent' })
     createdExecutionIds.push(execution.id)
 
@@ -5888,7 +5888,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('instance-paused: leaves work queued without creating a session', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'paused work' })
     createdExecutionIds.push(execution.id)
     await maintenanceStore.initialize()
@@ -5912,7 +5912,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   // Writing the row directly leaves the cache stale on purpose, so only the
   // in-transaction fence can refuse this claim.
   test('instance-paused: an out-of-process pause still fences the claim transaction', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'externally paused work' })
     createdExecutionIds.push(execution.id)
     await maintenanceStore.initialize()
@@ -5938,7 +5938,7 @@ describeSubprocess('attemptPickup result matrix', () => {
   })
 
   test('box-migrating: the injected fence check runs inside the claim transaction with every accessible sandboxId', async () => {
-    const agent = await createSquadAgent('zai:glm-5.2')
+    const agent = await createSquadAgent('zai:glm-5.3')
     const execution = await agent.queueExecution({ message: 'stubbed fence' })
     createdExecutionIds.push(execution.id)
 

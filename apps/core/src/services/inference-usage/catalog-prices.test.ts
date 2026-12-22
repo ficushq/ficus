@@ -197,8 +197,9 @@ test('cache writes follow the bundled provider rates, separate from the post-pro
     expect(lookupCatalog('google', id)?.cost.cacheWrite).toBe(0)
     for (const suffix of ['', ':batch']) {
       const model = `google/${id}${suffix}`
-      expect(lookupCatalog('openrouter', model)?.cost.cacheWrite).toBe(0.375)
-      expect(runtime.getModel('openrouter', model)?.cost.cacheWrite).toBe(0.375)
+      // pi-ai 1.11.0 lists no OpenRouter cache-write rate for Gemini 4 (1.10.0 had 0.375), matching Google direct.
+      expect(lookupCatalog('openrouter', model)?.cost.cacheWrite).toBe(0)
+      expect(runtime.getModel('openrouter', model)?.cost.cacheWrite).toBe(0)
     }
   }
 })

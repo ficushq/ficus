@@ -1187,7 +1187,7 @@ describe('AgentRunner (base class)', () => {
       buffer.subscribe((event) => events.push(event))
       createBufferSpy.mockReturnValue(buffer)
       mockSession.switchedBack = {
-        from: 'zai:glm-5-turbo',
+        from: 'zai:glm-5.3',
         to: 'anthropic:claude-haiku-4-5',
         reason: 'higher-priority-recovered',
       }
@@ -3033,7 +3033,7 @@ describe('AgentRunner (base class)', () => {
 
     it('fails over a settled socket-close on the first turn without output', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3050,7 +3050,7 @@ describe('AgentRunner (base class)', () => {
 
     it('fails over to the next candidate on an exhaustion error (settled-run path)', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3126,7 +3126,7 @@ describe('AgentRunner (base class)', () => {
 
     it('fails over when OpenRouter reports that the pinned endpoint has no allowed providers', async () => {
       const OPENROUTER = 'openrouter:anthropic/claude-sonnet-5:high'
-      const ZAI = 'zai:glm-5.2:high'
+      const ZAI = 'zai:glm-5.3:high'
       selectModelSpy.mockRestore()
       selectModelSpy = undefined
       const readAccountStoreSpy = spyOn(accountStore, 'readAccountStore').mockReturnValue({
@@ -3165,7 +3165,7 @@ describe('AgentRunner (base class)', () => {
     ] as const) {
       it(`fails over an active OpenRouter selection on generic ${status}`, async () => {
         const ANTHROPIC = 'anthropic:claude-sonnet-5:high'
-        const ZAI = 'zai:glm-5.2:high'
+        const ZAI = 'zai:glm-5.3:high'
         const OPENROUTER = 'openrouter:anthropic/claude-sonnet-5:high'
         selectModelSpy.mockRestore()
         selectModelSpy = undefined
@@ -3283,7 +3283,7 @@ describe('AgentRunner (base class)', () => {
 
     it('honors an explicit reset timestamp in the error as the provider retryAt (not the default cooldown)', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       // A hard weekly/monthly limit whose reset is ~1.7 days out — far beyond
@@ -3345,7 +3345,7 @@ describe('AgentRunner (base class)', () => {
 
     it('fails over on a thrown prompt transport reset before output', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       let firstPrompt = true
       spyOn(mockSession.pi, 'prompt').mockImplementation(async (text: string, options?: any) => {
@@ -3369,7 +3369,7 @@ describe('AgentRunner (base class)', () => {
 
     it('terminalizes a socket-close after assistant output without replaying', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3391,7 +3391,7 @@ describe('AgentRunner (base class)', () => {
 
     it('terminalizes a socket-close after a tool starts without replaying', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3414,7 +3414,7 @@ describe('AgentRunner (base class)', () => {
 
     it('fails over on a thrown prompt() exhaustion error (sendPrompt catch path)', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       // First prompt throws an exhaustion error; the re-dispatched prompt succeeds.
       let firstPrompt = true
@@ -3438,7 +3438,7 @@ describe('AgentRunner (base class)', () => {
 
     it('re-dispatches a failed-over prompt that reached the session as a continuation, not a second copy', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       execution.message = 'original task text'
       const deliveryId = crypto.randomUUID()
@@ -3492,7 +3492,7 @@ describe('AgentRunner (base class)', () => {
 
     it('re-sends a failed-over prompt that never reached the session', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       execution.message = 'original task text'
       let firstPrompt = true
@@ -3513,7 +3513,7 @@ describe('AgentRunner (base class)', () => {
 
     it('preserves a structured generic 5xx from prompt rejection through real failover classification', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       let firstPrompt = true
       spyOn(mockSession.pi, 'prompt').mockImplementation(async (text: string, options?: any) => {
@@ -3536,9 +3536,9 @@ describe('AgentRunner (base class)', () => {
 
     it('uses the real health-aware selector through direct A, direct B, OpenRouter A, and OpenRouter B', async () => {
       const A = 'anthropic:claude-sonnet-5:high'
-      const B = 'zai:glm-5.2:high'
+      const B = 'zai:glm-5.3:high'
       const OR_A = 'openrouter:anthropic/claude-sonnet-5:high'
-      const OR_B = 'openrouter:z-ai/glm-5.2:high'
+      const OR_B = 'openrouter:z-ai/glm-5.3:high'
       const chain = `${A},${B}`
       selectModelSpy.mockRestore()
       selectModelSpy = undefined
@@ -3587,7 +3587,7 @@ describe('AgentRunner (base class)', () => {
 
     it('keeps an OpenRouter 429 account-scoped instead of advancing to another shadow', async () => {
       const A = 'anthropic:claude-sonnet-5:high'
-      const B = 'zai:glm-5.2:high'
+      const B = 'zai:glm-5.3:high'
       const OR_A = 'openrouter:anthropic/claude-sonnet-5:high'
       selectModelSpy.mockRestore()
       selectModelSpy = undefined
@@ -3618,7 +3618,7 @@ describe('AgentRunner (base class)', () => {
 
     it('respects the per-turn failover cap', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       const OPENAI = 'openai-codex:gpt-5.6-sol'
       // Re-selection returns the next explicitly ordered provider candidate.
       const selectionSequence = explicitProviderFailoverSequence([ANTHROPIC, ZAI, OPENAI])
@@ -3649,7 +3649,7 @@ describe('AgentRunner (base class)', () => {
 
     it('stops failing over at the exact per-turn cap and resets the budget for a new turn', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       const OPENAI = 'openai-codex:gpt-5.6-sol'
       const GEMINI = 'google:gemini-2.5-pro'
       const candidates = [ANTHROPIC, ZAI, OPENAI, GEMINI]
@@ -3710,7 +3710,7 @@ describe('AgentRunner (base class)', () => {
 
     it('shares the cap across overlapping failover attempts in one turn', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3730,7 +3730,7 @@ describe('AgentRunner (base class)', () => {
 
     it('shares the cap with a reentrant error from the replacement prompt', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       await runner.run()
@@ -3749,7 +3749,7 @@ describe('AgentRunner (base class)', () => {
 
     it('falls through to onError when setModel rejects during failover (settled-run path)', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       // setModel rejects — failover should not throw uncaught.
       spyOn(mockSession.pi, 'setModel').mockRejectedValue(new Error('auth removed mid-switch'))
@@ -3770,7 +3770,7 @@ describe('AgentRunner (base class)', () => {
 
     it('falls through to onError when setModel rejects during failover (sendPrompt catch path)', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       spyOn(mockSession.pi, 'setModel').mockRejectedValue(new Error('auth removed mid-switch'))
       // First prompt throws an exhaustion error.
@@ -3794,7 +3794,7 @@ describe('AgentRunner (base class)', () => {
 
     it('emits a system_message announcing the failover', async () => {
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
 
       const buffer = new StreamBuffer()
@@ -3822,7 +3822,7 @@ describe('AgentRunner (base class)', () => {
       // failover announce a bogus "retry in ~1m" no matter how long the real
       // cooldown was.
       const ANTHROPIC = 'anthropic:claude-haiku-4-5'
-      const ZAI = 'zai:glm-5-turbo'
+      const ZAI = 'zai:glm-5.3'
       selectModelSpy.mockReturnValue(explicitProviderFailoverSelection(ANTHROPIC, ZAI))
       const readAccountStoreSpy = spyOn(accountStore, 'readAccountStore').mockReturnValue({
         version: 1,
