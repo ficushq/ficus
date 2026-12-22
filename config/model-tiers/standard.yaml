@@ -1,5 +1,5 @@
 slug: standard
 label: Standard
 description: Balanced engineering work
-chain: anthropic:claude-opus-5-5:medium,openai-codex:gpt-6.2-sol:high,zai:glm-5.4:high,google:gemini-4-neon:high
+chain: anthropic:claude-opus-5-6:medium,openai-codex:gpt-6.2-sol:high,zai:glm-5.4:high,google:gemini-4-neon:high
 sortOrder: 20

@@ -8,7 +8,7 @@ import {
 } from './select-model'
 
 // Known-good provider/model ids from the Pi registry.
-const ZAI = 'zai:glm-5-turbo'
+const ZAI = 'zai:glm-5.3'
 const ANTHROPIC = 'anthropic:claude-haiku-4-5'
 const OPENAI_CODEX = 'openai-codex:gpt-5.6-sol'
 const UNKNOWN_PROVIDER = 'fake:glm-5-turbo'

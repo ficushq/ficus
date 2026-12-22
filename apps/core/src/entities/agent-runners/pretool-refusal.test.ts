@@ -46,7 +46,7 @@ describe('pre-tool admission refusal classification (deterministic)', () => {
     testAgentTypeId = `${testPrefix}-type`
     await AgentType.create({
       id: testAgentTypeId,
-      model: 'zai:glm-5.2',
+      model: 'zai:glm-5.3',
       name: 'Pre-tool Refusal Worker',
       systemPrompt: 'You are a test agent.',
     })

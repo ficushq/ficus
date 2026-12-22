@@ -8,7 +8,7 @@ import { providerHealth, resetProviderHealthForTests } from './registry'
 import { restartExhaustedAgentsOnce } from './auto-restart'
 import * as accountStore from '../agent/account-store'
 
-const PRIORITY_LIST = 'anthropic:claude-haiku-4-5,zai:glm-5-turbo'
+const PRIORITY_LIST = 'anthropic:claude-haiku-4-5,zai:glm-5.3'
 
 function exhaustionQuestionData(id: string) {
   return {

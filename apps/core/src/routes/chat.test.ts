@@ -238,7 +238,7 @@ describe('POST /api/chat', () => {
   it('rejects image IDs before queueing when the target agent model does not support images', async () => {
     const textOnlyAgent = await Agent.create({
       agentTypeId: ARTIFACT_BUILDER_AGENT_TYPE_ID,
-      modelOverride: 'zai:glm-5.2',
+      modelOverride: 'zai:glm-5.3',
     })
     try {
       const res = await app.request('/api/chat', {
@@ -530,7 +530,7 @@ describe('POST /api/chat attachment acceptance atomicity', () => {
       .set({ requestHash: legacyHash })
       .where(and(eq(chatSendReceipts.agentId, atomicAgent.id), eq(chatSendReceipts.clientId, clientId)))
 
-    await atomicAgent.update({ modelOverride: 'zai:glm-5.2' })
+    await atomicAgent.update({ modelOverride: 'zai:glm-5.3' })
     const replay = await request()
     expect(replay.status).toBe(200)
     await replay.text()

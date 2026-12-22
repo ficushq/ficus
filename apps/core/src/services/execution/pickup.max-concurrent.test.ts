@@ -168,7 +168,7 @@ describe('pickup honours the MAX_CONCURRENT_AGENTS setting at decision time', ()
     await AgentType.create({
       id: agentTypeId,
       name: 'Pickup Cap Worker',
-      model: 'zai:glm-5.2',
+      model: 'zai:glm-5.3',
       systemPrompt: 'You are a MAX_CONCURRENT_AGENTS test worker.',
     })
 

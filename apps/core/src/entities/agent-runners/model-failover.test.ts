@@ -33,8 +33,8 @@ describe('ModelFailoverCoordinator', () => {
 
   it('beginTurn captures the list and selected spec', async () => {
     const c = new ModelFailoverCoordinator(makeDeps())
-    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5-turbo', 'anthropic:claude-sonnet-4-5')
-    expect(c.priorityList).toBe('anthropic:claude-sonnet-4-5,zai:glm-5-turbo')
+    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5.3', 'anthropic:claude-sonnet-4-5')
+    expect(c.priorityList).toBe('anthropic:claude-sonnet-4-5,zai:glm-5.3')
     expect(c.currentSelectedSpec).toBe('anthropic:claude-sonnet-4-5')
   })
 
@@ -79,7 +79,7 @@ describe('ModelFailoverCoordinator', () => {
 
   it('fails over a replay-safe transport failure exactly once', async () => {
     const selection = spyOn(modelSelection, 'selectModelSpecForCurrentEnv').mockReturnValue({
-      selected: 'zai:glm-5-turbo',
+      selected: 'zai:glm-5.3',
       candidates: [],
     })
     const setModelCalls: unknown[] = []
@@ -104,7 +104,7 @@ describe('ModelFailoverCoordinator', () => {
         isTransportReplaySafe: () => true,
       })
     )
-    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5-turbo', 'anthropic:claude-sonnet-4-5')
+    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5.3', 'anthropic:claude-sonnet-4-5')
 
     expect(await c.attempt('The socket connection was closed unexpectedly')).toBe(true)
     expect(setModelCalls).toHaveLength(1)
@@ -127,7 +127,7 @@ describe('ModelFailoverCoordinator', () => {
         isTransportReplaySafe: () => false,
       })
     )
-    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5-turbo', 'anthropic:claude-sonnet-4-5')
+    await c.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5.3', 'anthropic:claude-sonnet-4-5')
 
     expect(await c.attempt('The socket connection was closed unexpectedly')).toBe(false)
     expect(sessionRead).toBe(false)
@@ -166,7 +166,7 @@ describe('ModelFailoverCoordinator', () => {
         const { session, calls, pushed, coordinator } = liveSession()
         await coordinator.beginTurn('anthropic:claude-sonnet-4-5', 'anthropic:claude-sonnet-4-5')
 
-        const result = await coordinator.applyConfiguredChain('anthropic:claude-opus-4-5:high,zai:glm-5-turbo')
+        const result = await coordinator.applyConfiguredChain('anthropic:claude-opus-4-5:high,zai:glm-5.3')
 
         expect(result).toEqual({
           switched: true,
@@ -174,7 +174,7 @@ describe('ModelFailoverCoordinator', () => {
           previous: 'anthropic:claude-sonnet-4-5',
         })
         expect(selection).toHaveBeenCalledWith(
-          'anthropic:claude-opus-4-5:high,zai:glm-5-turbo',
+          'anthropic:claude-opus-4-5:high,zai:glm-5.3',
           'anthropic:claude-sonnet-4-5'
         )
         expect(calls.setModel.map((model) => `${model.provider}:${model.id}`)).toEqual(['anthropic:claude-opus-4-5'])
@@ -182,7 +182,7 @@ describe('ModelFailoverCoordinator', () => {
         expect(coordinator.currentSelectedSpec).toBe('anthropic:claude-opus-4-5:high')
         expect(session.selectedSpec).toBe('anthropic:claude-opus-4-5:high')
         // Later failover in this turn follows the new chain.
-        expect(coordinator.priorityList).toBe('anthropic:claude-opus-4-5:high,zai:glm-5-turbo')
+        expect(coordinator.priorityList).toBe('anthropic:claude-opus-4-5:high,zai:glm-5.3')
         expect(pushed).toEqual([
           {
             type: 'system_message',
@@ -203,14 +203,14 @@ describe('ModelFailoverCoordinator', () => {
         const { calls, pushed, coordinator } = liveSession()
         await coordinator.beginTurn('anthropic:claude-sonnet-4-5', 'anthropic:claude-sonnet-4-5')
 
-        expect(await coordinator.applyConfiguredChain('zai:glm-5-turbo,anthropic:claude-sonnet-4-5')).toEqual({
+        expect(await coordinator.applyConfiguredChain('zai:glm-5.3,anthropic:claude-sonnet-4-5')).toEqual({
           switched: false,
           selected: 'anthropic:claude-sonnet-4-5',
           previous: 'anthropic:claude-sonnet-4-5',
         })
         expect(calls.setModel).toEqual([])
         expect(pushed).toEqual([])
-        expect(coordinator.priorityList).toBe('zai:glm-5-turbo,anthropic:claude-sonnet-4-5')
+        expect(coordinator.priorityList).toBe('zai:glm-5.3,anthropic:claude-sonnet-4-5')
       } finally {
         selection.mockRestore()
       }
@@ -222,7 +222,7 @@ describe('ModelFailoverCoordinator', () => {
         candidates: [],
       })
       const failoverSelection = spyOn(modelSelection, 'selectModelSpecForCurrentEnv').mockReturnValue({
-        selected: 'zai:glm-5-turbo',
+        selected: 'zai:glm-5.3',
         candidates: [],
       })
       try {
@@ -255,7 +255,7 @@ describe('ModelFailoverCoordinator', () => {
             classifyError: () => ({ kind: 'capacity' }),
           })
         )
-        await coordinator.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5-turbo', 'anthropic:claude-sonnet-4-5')
+        await coordinator.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5.3', 'anthropic:claude-sonnet-4-5')
 
         const applying = coordinator.applyConfiguredChain('anthropic:claude-opus-4-5')
         const failingOver = coordinator.attempt(new Error('overloaded'))
@@ -281,7 +281,7 @@ describe('ModelFailoverCoordinator', () => {
         candidates: [],
       })
       const failoverSelection = spyOn(modelSelection, 'selectModelSpecForCurrentEnv').mockReturnValue({
-        selected: 'zai:glm-5-turbo',
+        selected: 'zai:glm-5.3',
         candidates: [],
       })
       try {
@@ -319,7 +319,7 @@ describe('ModelFailoverCoordinator', () => {
             classifyError: () => ({ kind: 'capacity' }),
           })
         )
-        await coordinator.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5-turbo', 'anthropic:claude-sonnet-4-5')
+        await coordinator.beginTurn('anthropic:claude-sonnet-4-5,zai:glm-5.3', 'anthropic:claude-sonnet-4-5')
 
         const applying = coordinator.applyConfiguredChain('anthropic:claude-opus-4-5')
         const failingOver = coordinator.attempt(new Error('overloaded'))

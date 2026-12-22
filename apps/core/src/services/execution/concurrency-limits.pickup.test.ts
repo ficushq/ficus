@@ -505,7 +505,7 @@ describe('concurrency-limited pickup', () => {
 
   test('does not delete or settle an owned execution while its runner is live', async () => {
     const gate = fixture.deferSessionPublication()
-    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
 
     await fixture.expectPickup(execution, 'started')
     await gate.entered
@@ -544,7 +544,7 @@ describe('concurrency-limited pickup', () => {
 
   test('retains owned resources when lifecycle visibility is indeterminate', async () => {
     const gate = fixture.deferSessionPublication()
-    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
     await fixture.expectPickup(execution, 'started')
     await gate.entered
     expect(fixture.sessions.has(execution.id)).toBe(false)
@@ -565,7 +565,7 @@ describe('concurrency-limited pickup', () => {
 
   test('keeps quiescence primary when global restoration also fails', async () => {
     const gate = fixture.deferSessionPublication()
-    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
     await fixture.expectPickup(execution, 'started')
     await gate.entered
     fixture.setLifecycleLookup(() => undefined)
@@ -596,8 +596,8 @@ describe('concurrency-limited pickup', () => {
   })
 
   test('keeps execution identities in multiple quiescence failures', async () => {
-    const first = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
-    const second = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const first = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
+    const second = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
     await db.update(executions).set({ status: 'waiting-maintenance' }).where(eq(executions.id, first.id))
     await db.update(executions).set({ status: 'waiting-sandbox' }).where(eq(executions.id, second.id))
 
@@ -623,7 +623,7 @@ describe('concurrency-limited pickup', () => {
   test.each(['waiting-sandbox', 'waiting-maintenance'] as const)(
     'fails closed for missing lifecycle in %s',
     async (status) => {
-      const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+      const execution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
       await db.update(executions).set({ status }).where(eq(executions.id, execution.id))
 
       await expect(fixture.cleanup()).rejects.toThrow('indeterminate runner ownership')
@@ -635,8 +635,8 @@ describe('concurrency-limited pickup', () => {
   )
 
   test('holds the N+1th execution when the provider limit is reached', async () => {
-    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
-    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
+    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
 
     await fixture.expectPickup(firstExecution, 'started')
     await fixture.waitForPrompt(firstExecution.id)
@@ -649,8 +649,8 @@ describe('concurrency-limited pickup', () => {
   })
 
   test('starts the next queued execution after a running execution completes', async () => {
-    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
-    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
+    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
 
     await fixture.expectPickup(firstExecution, 'started')
     await fixture.waitForPrompt(firstExecution.id)
@@ -670,8 +670,8 @@ describe('concurrency-limited pickup', () => {
   })
 
   test('does not let a saturated provider block an unlimited provider', async () => {
-    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
-    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.2'))
+    const firstExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
+    const secondExecution = await fixture.queue(await fixture.createSquadAgent('zai:glm-5.3'))
     const anthropicExecution = await fixture.queue(await fixture.createSquadAgent('anthropic:claude-sonnet-4-6'))
 
     await fixture.expectPickup(firstExecution, 'started')

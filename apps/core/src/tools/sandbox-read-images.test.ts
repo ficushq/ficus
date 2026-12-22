@@ -125,7 +125,8 @@ describe('sandbox read image attachments', () => {
         expect(image.mimeType).toBe('image/png')
         expectPixels(image)
         expect(result.content.filter((part) => part.type === 'text')).toEqual([
-          { type: 'text', text: 'Read image file [image/png]' },
+          // Pi 1.11.0 names the file in an image read's note.
+          { type: 'text', text: `Read image file ${path} [image/png]` },
         ])
         expect(fixture.stats).toEqual([sandboxId])
         expect(fixture.requests.every((request) => request.sandboxId === sandboxId && request.path === path)).toBe(true)

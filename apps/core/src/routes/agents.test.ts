@@ -800,7 +800,7 @@ describe('POST /api/agents/:id/message target validation', () => {
         .set({ requestHash: legacyHash })
         .where(and(eq(chatSendReceipts.agentId, agent.id), eq(chatSendReceipts.clientId, clientId)))
 
-      await agent.update({ modelOverride: 'zai:glm-5.2' })
+      await agent.update({ modelOverride: 'zai:glm-5.3' })
       const replay = await request()
       expect(replay.status).toBe(200)
       expect(await db.select().from(messagesTable).where(eq(messagesTable.agentId, agent.id))).toHaveLength(
@@ -1158,7 +1158,7 @@ describe('agent image input model capability validation', () => {
     squadId = await makeSquad(testPrefix)
     await AgentType.create({
       id: testAgentTypeId,
-      model: 'zai:glm-5.2',
+      model: 'zai:glm-5.3',
       name: 'Text-only Agent',
       systemPrompt: 'Test',
     })
@@ -1205,20 +1205,20 @@ describe('agent image input model capability validation', () => {
     const priorityTypeId = `${testPrefix}-priority-type`
     await AgentType.create({
       id: priorityTypeId,
-      model: 'anthropic:claude-sonnet-4-5,zai:glm-5.2',
+      model: 'anthropic:claude-sonnet-4-5,zai:glm-5.3',
       name: 'Priority Agent',
       systemPrompt: 'Test',
     })
     const agent = await Agent.create({ agentTypeId: priorityTypeId, persist: true, squadId })
     try {
-      await setAgentSelectedModel(agent.id, 'zai:glm-5.2')
+      await setAgentSelectedModel(agent.id, 'zai:glm-5.3')
 
       const res = await app.request(`/api/agents/${agent.id}`, { headers: authHeaders(admin.token) })
 
       expect(res.status).toBe(200)
       const body = await res.json()
-      expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-5,zai:glm-5.2')
-      expect(body.selectedModel).toBe('zai:glm-5.2')
+      expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-5,zai:glm-5.3')
+      expect(body.selectedModel).toBe('zai:glm-5.3')
       expect(body.selectedModelSupportsImages).toBe(false)
     } finally {
       await db.delete(executions).where(eq(executions.agentId, agent.id))
@@ -1316,7 +1316,7 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     await AgentType.create({
       id: testAgentTypeId,
       // priority-list default — override composes onto this
-      model: 'anthropic:claude-sonnet-4-6,zai:glm-5.2',
+      model: 'anthropic:claude-sonnet-4-6,zai:glm-5.3',
       name: 'Model Override Test Agent',
       systemPrompt: 'Test',
     })
@@ -1339,18 +1339,18 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     const res = await app.request(`/api/agents/${agent.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeaders(admin.token) },
-      body: JSON.stringify({ modelOverride: 'zai:glm-5.2:high' }),
+      body: JSON.stringify({ modelOverride: 'zai:glm-5.3:high' }),
     })
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.modelOverride).toBe('zai:glm-5.2:high')
+    expect(body.modelOverride).toBe('zai:glm-5.3:high')
     // override replaces the agent-type default entirely
-    expect(body.configuredModel).toBe('zai:glm-5.2:high')
+    expect(body.configuredModel).toBe('zai:glm-5.3:high')
 
     // persisted across reloads
     const reloaded = await Agent.find(agent.id)
-    expect(reloaded?.modelOverride).toBe('zai:glm-5.2:high')
+    expect(reloaded?.modelOverride).toBe('zai:glm-5.3:high')
   })
 
   it('accepts a comma-separated priority list as the override', async () => {
@@ -1359,13 +1359,13 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     const res = await app.request(`/api/agents/${agent.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', ...authHeaders(admin.token) },
-      body: JSON.stringify({ modelOverride: 'zai:glm-5.2:high,anthropic:claude-sonnet-4-6' }),
+      body: JSON.stringify({ modelOverride: 'zai:glm-5.3:high,anthropic:claude-sonnet-4-6' }),
     })
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.modelOverride).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
-    expect(body.configuredModel).toBe('zai:glm-5.2:high,anthropic:claude-sonnet-4-6')
+    expect(body.modelOverride).toBe('zai:glm-5.3:high,anthropic:claude-sonnet-4-6')
+    expect(body.configuredModel).toBe('zai:glm-5.3:high,anthropic:claude-sonnet-4-6')
   })
 
   it('rejects an invalid model override with 400 and does not persist it', async () => {
@@ -1387,8 +1387,8 @@ describe('PATCH /api/agents/:id modelOverride', () => {
 
   it('clears the override when modelOverride is null and falls back to the agent-type default', async () => {
     const agent = await Agent.create({ agentTypeId: testAgentTypeId, persist: true, squadId })
-    await agent.update({ modelOverride: 'zai:glm-5.2:high' })
-    expect((await Agent.find(agent.id))?.modelOverride).toBe('zai:glm-5.2:high')
+    await agent.update({ modelOverride: 'zai:glm-5.3:high' })
+    expect((await Agent.find(agent.id))?.modelOverride).toBe('zai:glm-5.3:high')
 
     const res = await app.request(`/api/agents/${agent.id}`, {
       method: 'PATCH',
@@ -1400,12 +1400,12 @@ describe('PATCH /api/agents/:id modelOverride', () => {
     const body = await res.json()
     expect(body.modelOverride).toBeNull()
     // falls back to the agent-type default
-    expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-6,zai:glm-5.2')
+    expect(body.configuredModel).toBe('anthropic:claude-sonnet-4-6,zai:glm-5.3')
   })
 
   it('omitting modelOverride leaves it untouched', async () => {
     const agent = await Agent.create({ agentTypeId: testAgentTypeId, persist: true, squadId })
-    await agent.update({ modelOverride: 'zai:glm-5.2:high' })
+    await agent.update({ modelOverride: 'zai:glm-5.3:high' })
 
     const res = await app.request(`/api/agents/${agent.id}`, {
       method: 'PATCH',
@@ -1415,7 +1415,7 @@ describe('PATCH /api/agents/:id modelOverride', () => {
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.modelOverride).toBe('zai:glm-5.2:high')
+    expect(body.modelOverride).toBe('zai:glm-5.3:high')
   })
 })
 

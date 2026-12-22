@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import * as yaml from 'js-yaml'
 import { AgentTypeSync } from './agent-type-sync'
 
-const base = `id: test\nname: Test\nmodel: openai:gpt-5\nsystemPrompt: test\n`
+const base = `id: test\nname: Test\nmodel: openai:gpt-5.1\nsystemPrompt: test\n`
 
 describe('agent type integration policy', () => {
   test('parses, normalizes, persists, and exports version 1 policy', () => {

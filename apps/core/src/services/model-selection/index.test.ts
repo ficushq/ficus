@@ -159,7 +159,7 @@ describe('model-selection account-aware environment wiring', () => {
   test('keeps an explicitly auth-exempt provider route-ready without stored or runtime auth', () => {
     PROVIDERS_WITHOUT_AUTH.add('zai')
 
-    expect(selectModelSpecForCurrentEnv('zai:glm-5.2').selected).toBe('zai:glm-5.2')
+    expect(selectModelSpecForCurrentEnv('zai:glm-5.3').selected).toBe('zai:glm-5.3')
   })
 
   test('keeps a provider usable when at least one account is healthy', async () => {

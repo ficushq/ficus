@@ -1,4 +1,16 @@
-# Ficus's Pi 1.10.0 patch sources
+# Ficus's Pi 1.11.0 patch sources
+
+Upstream release: `earendil-works/pi` at `968e93846beaa5c881d32ed95dd8b7be072e323f` (`v1.11.0`).
+
+The upgrade from 1.10.0 (`23b38e60d3506a7fefc2b31db65e680f4d7a8350`) preserved the signed lines of all 11 source overlay deltas and the published pi-ai patch. No upstream replacement or patch removal was accepted by the command.
+
+`tools/read.ts` needed a manual port. Upstream 1.11.0 replaced the `access` doc comment in `ReadOperations` with one that asks custom operations to reject a missing path with an `ENOENT` error, so the tool can try other spellings of the path. That line sits directly below the Ficus `readFile` signature change, and `git merge-file` reports adjacent changes as a conflict. The Ficus delta (the `ReadRangeHint` interface, the advisory `range` argument on `readFile`, and passing the hint from the whole-file path) is unchanged, and its signed lines match the 1.10.0 overlay exactly. The coding-agent patch was then regenerated from this overlay with `bun run patch:pi-coding-agent --write`.
+
+Pi-ai 1.11.0 catalog changes that touched Core's guards: Z.ai no longer lists `glm-5.2` (Core's model-spec tests now use `glm-5.3`, which is also text-only), and OpenRouter's Gemini 4 Carbon and Argon entries list no cache-write rate (0, matching Google direct; it was 0.375 in 1.10.0). Neither change is patched.
+
+## Previous port evidence
+
+### Ficus's Pi 1.10.0 patch sources
 
 Upstream release: `earendil-works/pi` at `23b38e60d3506a7fefc2b31db65e680f4d7a8350` (`v1.10.0`).
 

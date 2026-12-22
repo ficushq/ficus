@@ -45,7 +45,7 @@ describe('provider concurrency slot release', () => {
   test('terminal execution events release the acquired provider slot', () => {
     const cleanup = registerConcurrencyReleaseListenersForTest()
     try {
-      expect(concurrencyLimiter.tryAcquire('terminal-execution', 'zai', 'glm-5.2')).toBe(true)
+      expect(concurrencyLimiter.tryAcquire('terminal-execution', 'zai', 'glm-5.3')).toBe(true)
       expect(concurrencyLimiter.hasSlot('terminal-execution')).toBe(true)
 
       eventEmitter.emit('execution.completed', {
@@ -66,14 +66,14 @@ describe('provider concurrency slot release', () => {
     await AgentType.create({
       id: agentTypeId,
       name: 'Provider Release Worker',
-      model: 'zai:glm-5.2',
+      model: 'zai:glm-5.3',
       systemPrompt: 'You are a release test worker.',
     })
     const agent = await Agent.create({ agentTypeId })
     createdAgentIds.push(agent.id)
     const execution = await agent.queueExecution({ message: 'release on requeue' })
 
-    expect(concurrencyLimiter.tryAcquire(execution.id, 'zai', 'glm-5.2')).toBe(true)
+    expect(concurrencyLimiter.tryAcquire(execution.id, 'zai', 'glm-5.3')).toBe(true)
     expect(concurrencyLimiter.hasSlot(execution.id)).toBe(true)
 
     await execution.requeue()
