@@ -42,6 +42,8 @@ for attempt in 1 2 3; do
     break
   fi
   echo "apt attempt ${attempt} failed" >&2
+  # A killed install can leave dpkg interrupted, which would fail every later attempt.
+  dpkg --configure -a >&2 || true
   sleep $((attempt * 5))
 done
 [ "${install_ok}" = 1 ] || { echo "::error::could not install OpenSSH from trixie-backports" >&2; exit 1; }

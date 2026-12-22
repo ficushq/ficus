@@ -4295,7 +4295,7 @@ export const knownHostsConflicts = pgTable(
     resolvedByUserId: text('resolved_by_user_id'),
   },
   (t) => [
-    // Fingerprints, not the keys: a hybrid public key is about 1.4 KB, and an
+    // Fingerprints, not the keys: a hybrid public key is about 1.8 KB, and an
     // index row over two of them is past Postgres's btree limit (2704 bytes).
     unique('known_hosts_conflicts_pair_unique').on(t.sandboxId, t.host, t.keyType, t.boxFingerprint, t.coreFingerprint),
     index('known_hosts_conflicts_squad_idx').on(t.squadId),

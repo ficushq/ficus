@@ -160,6 +160,29 @@ describe('known_hosts conflicts', () => {
     expect(rows.filter((r) => r.status === 'open')).toHaveLength(2)
   })
 
+  it('stores one row when a sync reports the same keys with and without base64 padding', async () => {
+    // The same key blob written with and without padding has one fingerprint.
+    const blob = Buffer.concat([Buffer.from('padded'), randomBytes(1000)]).toString('base64')
+    const padded = blob.endsWith('=') ? blob : `${blob}==`
+    const unpadded = padded.replace(/=+$/, '')
+    const conflict = (key: string, line: number) => ({
+      host: 'git.example',
+      keyType: 'ssh-mldsa44-ed25519',
+      line,
+      key: CORE_KEY,
+      boxKey: key,
+      wildcard: false,
+    })
+    const sandboxId = nextBox()
+    const conflicts = [conflict(padded, 1), conflict(unpadded, 2)]
+
+    await recordBoxKnownHostsConflicts(sandboxId, SQUAD, conflicts)
+    expect(await listSquadKnownHostsConflicts(SQUAD)).toHaveLength(1)
+    // A repeat sync neither fails nor lets the cleanup of unseen rows delete it.
+    await recordBoxKnownHostsConflicts(sandboxId, SQUAD, conflicts)
+    expect(await listSquadKnownHostsConflicts(SQUAD)).toHaveLength(1)
+  })
+
   it('use Core key removes only the matching plain and hashed box lines, keeps the rest byte-for-byte, writes 0600', async () => {
     const sandboxId = nextBox()
     const box = new FakeBox()
