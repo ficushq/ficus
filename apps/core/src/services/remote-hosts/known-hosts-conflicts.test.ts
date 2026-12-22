@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test'
-import { createHash, createHmac } from 'crypto'
+import { createHash, createHmac, randomBytes } from 'crypto'
 import { EventEmitter } from 'events'
 import { eq, like } from 'drizzle-orm'
 import { KNOWN_HOSTS_BLOCK_BEGIN, KNOWN_HOSTS_BLOCK_END, mergeManagedKnownHosts } from '@ficus/shared/known-hosts'
@@ -125,6 +125,39 @@ describe('known_hosts conflicts', () => {
     await syncBox(sandboxId, box)
     rows = await listSquadKnownHostsConflicts(SQUAD)
     expect(rows.map((r) => r.status).sort()).toEqual(['kept-box', 'open'])
+  })
+
+  it('records real-size hybrid key pairs next to an ed25519 conflict, and a second sync updates them', async () => {
+    // A hybrid key blob is about 1.4 KB; an index over two of them is past Postgres's btree row limit.
+    // Random bytes: Postgres compresses repetitive index keys under the limit.
+    const hybridBlob = (n: number) =>
+      Buffer.concat([Buffer.from(`hybrid-${n}`), Buffer.from(randomBytes(1400))]).toString('base64')
+    const conflict = (keyType: string, boxKey: string, key: string, line: number) => ({
+      host: 'git.example',
+      keyType,
+      line,
+      key,
+      boxKey,
+      wildcard: false,
+    })
+    const conflicts = [
+      conflict('ssh-mldsa44-ed25519', hybridBlob(1), hybridBlob(2), 1),
+      conflict('ssh-mldsa44-ed25519', hybridBlob(3), hybridBlob(4), 2),
+      conflict('ssh-ed25519', BOX_KEY, CORE_KEY, 3),
+    ]
+    const sandboxId = nextBox()
+
+    await recordBoxKnownHostsConflicts(sandboxId, SQUAD, conflicts)
+    let rows = await listSquadKnownHostsConflicts(SQUAD)
+    expect(rows.map((r) => r.keyType).sort()).toEqual(['ssh-ed25519', 'ssh-mldsa44-ed25519', 'ssh-mldsa44-ed25519'])
+
+    const kept = rows.find((r) => r.boxLine === 1)!
+    await keepBoxKey(SQUAD, kept.id, 'user-1')
+    await recordBoxKnownHostsConflicts(sandboxId, SQUAD, conflicts)
+    rows = await listSquadKnownHostsConflicts(SQUAD)
+    expect(rows).toHaveLength(3)
+    expect(rows.find((r) => r.id === kept.id)?.status).toBe('kept-box')
+    expect(rows.filter((r) => r.status === 'open')).toHaveLength(2)
   })
 
   it('use Core key removes only the matching plain and hashed box lines, keeps the rest byte-for-byte, writes 0600', async () => {

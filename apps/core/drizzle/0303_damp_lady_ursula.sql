@@ -1,0 +1,2 @@
+ALTER TABLE "known_hosts_conflicts" DROP CONSTRAINT "known_hosts_conflicts_sandbox_id_host_key_type_box_key_core_key_unique";--> statement-breakpoint
+ALTER TABLE "known_hosts_conflicts" ADD CONSTRAINT "known_hosts_conflicts_pair_unique" UNIQUE("sandbox_id","host","key_type","box_fingerprint","core_fingerprint");
