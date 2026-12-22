@@ -11,7 +11,8 @@ import { Permissions } from '@ficus/shared'
 import { eventEmitter } from '../lib/infra/event-emitter'
 import { requirePermission } from '../middleware'
 import { bootstrapMachine as bootstrapMachineDefault, capLastError } from '../services/machines/bootstrap'
-import { generateMachineKeypair } from '../services/machines/keys'
+import { generateMachineKeypair, sshKeyTypeUnsupportedBody } from '../services/machines/keys'
+import { SSH_KEY_TYPES, SshKeyTypeUnsupportedError } from '../services/machines/ssh-key-types'
 import { EXE_PROVIDER_SSH_KEY, getExeSshKey as getExeSshKeyDefault } from '../services/machines/provider-credentials'
 import { getMachineProvider as getMachineProviderDefault, type ProvisionedMachine } from '../services/machines/provider'
 import { createLogger } from '../lib/infra/logger'
@@ -89,6 +90,9 @@ const createMachineSchema = z
     // Opt into the machine-level egress lockdown (applied at bootstrap). Default
     // false; the column default backs it when omitted.
     egressPolicy: z.boolean().optional(),
+    // The type of the per-machine key to mint (default ed25519). BYO-SSH only: exe.dev machines share
+    // the account key. An unsupported type is refused with `ssh_key_type_unsupported`.
+    sshKeyType: z.enum(SSH_KEY_TYPES).optional(),
     // The machine host's own SSH host keys, trusted at once with no person's
     // Trust step. ONLY the Ficus platform's credential may send this (checked
     // in the handler, 403 otherwise), and only for a BYO-SSH machine.
@@ -227,6 +231,7 @@ export function createMachinesRouter(
     bootstrap?: typeof bootstrapMachineDefault
     getProvider?: typeof getMachineProviderDefault
     insert?: typeof insertMachine
+    generateKeypair?: typeof generateMachineKeypair
     getSshKey?: typeof getExeSshKeyDefault
     registerProviders?: typeof registerBuiltinMachineProviders
     tunnels?: Pick<MachineTunnelManager, 'closeMachine'>
@@ -245,6 +250,7 @@ export function createMachinesRouter(
   const bootstrap = deps.bootstrap ?? bootstrapMachineDefault
   const getProvider = deps.getProvider ?? getMachineProviderDefault
   const insert = deps.insert ?? insertMachine
+  const generateKeypair = deps.generateKeypair ?? generateMachineKeypair
   const getSshKey = deps.getSshKey ?? getExeSshKeyDefault
   const registerProviders = deps.registerProviders ?? registerBuiltinMachineProviders
   const tunnels = deps.tunnels ?? machineTunnels
@@ -315,6 +321,11 @@ export function createMachinesRouter(
       }
     }
 
+    // exe machines authenticate with the shared account key and mint no per-machine key.
+    if (provider === 'exe' && body.sshKeyType !== undefined) {
+      return c.json({ error: 'sshKeyType does not apply to exe.dev machines, which share the account key' }, 400)
+    }
+
     // exe VMs are Ficus-provisioned, so the tenant's exe.dev account SSH key must be set.
     if (provider === 'exe' && !(await getSshKey())) {
       return c.json({ error: 'configure exe.dev credentials to provision exe machines' }, 400)
@@ -373,7 +384,7 @@ export function createMachinesRouter(
       } else {
         // BYO-SSH: mint a per-machine keypair; Ficus's public key is the operator's
         // to install by hand. Rolled back below if the insert fails.
-        const { publicKey, secretKeyId } = await generateMachineKeypair(machineId)
+        const { publicKey, secretKeyId } = await generateKeypair(machineId, body.sshKeyType ?? 'ed25519')
         mintedSecretKeyId = secretKeyId
         machine = await insert({
           id: machineId,
@@ -424,6 +435,9 @@ export function createMachinesRouter(
       }
       if (err instanceof PlatformHostKeyRefusedError) {
         return c.json({ error: err.message, code: err.code }, 409)
+      }
+      if (err instanceof SshKeyTypeUnsupportedError) {
+        return c.json(sshKeyTypeUnsupportedBody(err), 400)
       }
       throw err
     }

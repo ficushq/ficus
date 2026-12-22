@@ -8,6 +8,7 @@ import { requirePermission, requireSquadPermission } from '../middleware'
 import { userSessionRequired } from '../services/auth/user-session-required'
 import type { MemoryConfig } from '../services/memory/sync/types'
 import { hasPermission, type Identity } from '../services/rbac'
+import { supportedSshKeyTypes } from '../services/machines/ssh-key-types'
 import type { HostKeyScanner } from '../services/remote-hosts/host-keys'
 import {
   ensureTrustTarget,
@@ -52,7 +53,9 @@ async function memoryGitSpecs(squadId: string): Promise<TrustTargetSpec[]> {
   return [...specs.values()]
 }
 
-export function createSshHostKeysRouter(deps: { scanner?: HostKeyScanner } = {}) {
+export function createSshHostKeysRouter(
+  deps: { scanner?: HostKeyScanner; supportedKeyTypes?: typeof supportedSshKeyTypes } = {}
+) {
   const app = new Hono()
 
   async function requirePerson(c: Context, action: string): Promise<{ userId: string } | { response: Response }> {
@@ -85,6 +88,14 @@ export function createSshHostKeysRouter(deps: { scanner?: HostKeyScanner } = {})
     const target = await getTrustTarget(targetId)
     return target ? (await toPublicTrustTargets([target]))[0] : null
   }
+
+  // GET /api/ssh-host-keys/key-types — the key types this server can create for a machine or
+  // remote host (`sshKeyType`). Any signed-in identity may ask.
+  app.get('/key-types', async (c) => {
+    if (!c.get('identity')) return c.json({ error: 'Unauthorized' }, 401)
+    c.set('authzChecked', true)
+    return c.json({ keyTypes: await (deps.supportedKeyTypes ?? supportedSshKeyTypes)() })
+  })
 
   // GET /api/ssh-host-keys — machines (of existing machine rows) and exe.dev.
   app.get('/', requirePermission('machines:read'), async (c) => {

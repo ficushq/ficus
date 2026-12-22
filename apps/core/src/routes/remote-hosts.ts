@@ -11,7 +11,8 @@ import { agentWorkspaceSandboxId } from '../entities/Agent'
 import { Squad } from '../entities/Squad'
 import { createLogger } from '../lib/infra/logger'
 import { requirePermission, requireSquadPermission } from '../middleware'
-import { generateRemoteHostKeypair } from '../services/machines/keys'
+import { generateRemoteHostKeypair, sshKeyTypeUnsupportedBody } from '../services/machines/keys'
+import { SSH_KEY_TYPES, SshKeyTypeUnsupportedError, sshKeyTypeOf } from '../services/machines/ssh-key-types'
 import type { Machine } from '../services/machines/queries'
 import { defaultSshRunner, type SshRunner } from '../services/machines/ssh'
 import { materializeSquadRemoteHosts as materializeSquadRemoteHostsDefault } from '../services/remote-hosts/materialize'
@@ -82,6 +83,8 @@ const createHostSchema = z.object({
   sshPort: z.int().min(1).max(65535).optional(),
   sshUser: z.string().min(1).regex(NO_WHITESPACE_RE, 'sshUser must not contain whitespace/newlines'),
   description: z.string().optional(),
+  // The type of the minted key (default ed25519). An unsupported type is refused with `ssh_key_type_unsupported`.
+  sshKeyType: z.enum(SSH_KEY_TYPES).optional(),
   squadIds: z.array(z.string().min(1)).max(100).optional(),
 })
 
@@ -308,7 +311,7 @@ export function createRemoteHostsRouter(
 
     let publicKey: string
     try {
-      const minted = await generateKeypair(host.id)
+      const minted = await generateKeypair(host.id, sshKeyTypeOf(host.sshPublicKey))
       publicKey = minted.publicKey
       await updateRemoteHostPublicKey(host.id, publicKey)
     } catch (err) {
@@ -388,7 +391,14 @@ export function createRemoteHostsRouter(
     }
 
     const hostId = randomUUID()
-    const { publicKey, secretKeyId } = await generateKeypair(hostId)
+    let minted: { publicKey: string; secretKeyId: string }
+    try {
+      minted = await generateKeypair(hostId, body.sshKeyType ?? 'ed25519')
+    } catch (err) {
+      if (err instanceof SshKeyTypeUnsupportedError) return c.json(sshKeyTypeUnsupportedBody(err), 400)
+      throw err
+    }
+    const { publicKey, secretKeyId } = minted
 
     let host: RemoteHost
     try {
@@ -547,7 +557,14 @@ export function createRemoteHostsRouter(
       }
 
       const hostId = randomUUID()
-      const { publicKey, secretKeyId } = await generateKeypair(hostId)
+      let minted: { publicKey: string; secretKeyId: string }
+      try {
+        minted = await generateKeypair(hostId, body.sshKeyType ?? 'ed25519')
+      } catch (err) {
+        if (err instanceof SshKeyTypeUnsupportedError) return c.json(sshKeyTypeUnsupportedBody(err), 400)
+        throw err
+      }
+      const { publicKey, secretKeyId } = minted
 
       let host: RemoteHost
       try {
