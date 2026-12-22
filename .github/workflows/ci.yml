@@ -282,6 +282,12 @@ jobs:
           }
           if (( status != 0 )); then exit $(( status )); fi
 
+      # No runner or developer machine ships OpenSSH 10.6, which the post-quantum
+      # hybrid key type needs, so this runs a real 10.6 sshd and client in a
+      # container (debian:trixie-backports) and fails if the test is skipped.
+      - name: Prove hybrid SSH keys against OpenSSH 10.6
+        run: bash scripts/ci/hybrid-ssh-interop.sh
+
       # The published CLI installer (scripts/install.sh), run for real against
       # a local ficus-* fixture release: what it installs, which inputs it
       # reads, and that it never touches a file under the pre-rename name.
