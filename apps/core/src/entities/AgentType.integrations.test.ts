@@ -5,7 +5,7 @@ test('serializes the persisted integration policy without granting an absent pol
   const base = {
     id: 'test',
     name: 'Test',
-    model: 'openai:gpt-5',
+    model: 'openai:gpt-5.1',
     description: null,
     systemPrompt: 'test',
     skills: null,
