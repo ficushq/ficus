@@ -1,4 +1,5 @@
-// Settings → Spend with made-up data. The checker (check-spend-layout.ts) answers /api/spend/* requests.
+// Settings → Spend with made-up data. The checker (check-spend-layout.ts) answers /api/spend/* requests and
+// picks the tab with ?tab=.
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -11,7 +12,7 @@ if (new URLSearchParams(location.search).get('appearance') === 'dark') document.
 const cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
 
 createRoot(document.getElementById('root')!).render(
-  <MemoryRouter>
+  <MemoryRouter initialEntries={[`/settings${location.search}`]}>
     <QueryClientProvider client={cache}>
       <PermissionsProvider
         usePermissions={() => ({ permissions: ['*'], can: () => true, isLoading: false, isError: false })}

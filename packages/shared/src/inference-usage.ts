@@ -155,12 +155,21 @@ export type SpendDimension = (typeof SPEND_DIMENSIONS)[number]
 /** The longest range one spend request may cover. */
 export const SPEND_MAX_RANGE_DAYS = 400
 
-export interface SpendTotals {
-  calls: number
+/** What a breakdown is ordered by, largest first, before its row limit applies. */
+export const SPEND_SORTS = ['cost', 'tokens'] as const
+export type SpendSort = (typeof SPEND_SORTS)[number]
+
+/** Tokens by how they are priced. The four never overlap: prompt tokens are input + cache read + cache write. */
+export interface SpendTokenSplit {
+  /** Uncached input. */
   inputTokens: number
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+}
+
+export interface SpendTotals extends SpendTokenSplit {
+  calls: number
   /** The known one-hour part of `cacheWriteTokens` (a subset, already counted in it). */
   cacheWrite1hTokens: number
   /** The part of `cacheWriteTokens` whose retention is unknown. Above 0, `cacheWrite1hTokens` is a lower bound. */
@@ -177,12 +186,13 @@ export interface SpendTotals {
   approximate: boolean
 }
 
-export interface SpendSeriesPoint {
+export interface SpendSeriesPoint extends SpendTokenSplit {
   /** YYYY-MM-DD, UTC. */
   day: string
   billedUsd: number
   listUsd: number
   calls: number
+  /** The four token counts together. */
   tokens: number
 }
 
@@ -223,12 +233,13 @@ export interface SpendSummary {
   }
 }
 
-export interface SpendBreakdownRow {
+export interface SpendBreakdownRow extends SpendTokenSplit {
   key: string | null
   label: string
   key2?: string | null
   label2?: string
   calls: number
+  /** The four token counts together. */
   tokens: number
   billedUsd: number
   listUsd: number

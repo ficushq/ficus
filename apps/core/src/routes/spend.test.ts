@@ -1,8 +1,10 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { eq } from 'drizzle-orm'
 import { Hono } from 'hono'
 import type { SpendBreakdown, SpendSummary } from '@ficus/shared'
+import { db, inferenceUsage } from '../db'
 import { identityMiddleware } from '../middleware/identity'
 import {
   assignRole,
@@ -58,14 +60,42 @@ describe('spend API', () => {
     expect(((await breakdown.json()) as SpendBreakdown).by2).toBe('billing')
   })
 
+  test('the breakdown is ordered by cost, or by tokens when asked, before its limit', async () => {
+    const squadId = crypto.randomUUID()
+    const call = { occurredAt: new Date('2026-09-10T08:00:00Z'), feature: 'agent-turn', squadId }
+    await db.insert(inferenceUsage).values([
+      { ...call, model: 'costly', billing: 'api', inputTokens: 10, costNanodollars: 5_000_000_000 },
+      { ...call, model: 'cached', billing: 'subscription', inputTokens: 5, cacheReadTokens: 900, costNanodollars: 0 },
+    ])
+    try {
+      const path = `/api/spend/breakdown?by=model&squadId=${squadId}&limit=1&from=2026-09-01T00:00:00Z&to=2026-10-01T00:00:00Z`
+      const top = async (query: string) => {
+        const response = await get(`${path}${query}`, spendReader)
+        expect(response.status).toBe(200)
+        const body = (await response.json()) as SpendBreakdown
+        expect(body.truncated).toBe(true)
+        return body.rows
+      }
+      expect(await top('')).toMatchObject([{ key: 'costly' }])
+      expect(await top('&sort=cost')).toMatchObject([{ key: 'costly' }])
+      expect(await top('&sort=tokens')).toMatchObject([
+        { key: 'cached', tokens: 905, inputTokens: 5, cacheReadTokens: 900, cacheWriteTokens: 0, outputTokens: 0 },
+      ])
+    } finally {
+      await db.delete(inferenceUsage).where(eq(inferenceUsage.squadId, squadId))
+    }
+  })
+
   test('provider-auth and settings readers without usage:read are refused', async () => {
     expect((await get('/api/spend/summary', providerReader)).status).toBe(403)
     expect((await get('/api/spend/breakdown?by=model', providerReader)).status).toBe(403)
+    expect((await get('/api/spend/breakdown?by=model&sort=tokens', providerReader)).status).toBe(403)
   })
 
   test('rejects bad dimensions, filters and ranges', async () => {
     expect((await get('/api/spend/breakdown?by=colour', admin)).status).toBe(400)
     expect((await get('/api/spend/breakdown', admin)).status).toBe(400)
+    expect((await get('/api/spend/breakdown?by=model&sort=calls', admin)).status).toBe(400)
     expect((await get('/api/spend/summary?billing=free', admin)).status).toBe(400)
     expect((await get('/api/spend/summary?from=yesterday', admin)).status).toBe(400)
     expect((await get('/api/spend/summary?from=2025-01-01T00:00:00Z&to=2026-10-01T00:00:00Z', admin)).status).toBe(400)

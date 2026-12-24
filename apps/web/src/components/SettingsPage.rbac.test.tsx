@@ -2,7 +2,7 @@ import { fireEvent } from '@testing-library/dom'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useLocation } from 'react-router'
 import { acquireDomHarness } from '../test/domHarness'
 import {
   publicVoiceQueryKeys,
@@ -275,6 +275,44 @@ describe('SettingsPage RBAC tabs', () => {
       expect(activeLabel()).toBe('Agents')
       expect(tabs()).toEqual(['Types', 'Model tiers', 'Shared prompts', 'Config'])
       expect(container.querySelector('[data-voice-profile]')).toBeNull()
+    } finally {
+      await dom.cleanup()
+    }
+  })
+
+  test("leaving Spend drops its tab from the URL, so it can't reach another page", async () => {
+    const { SettingsPage } = await import('./SettingsPage')
+    const client = new QueryClient({
+      defaultOptions: { queries: { enabled: false, retry: false, staleTime: Infinity } },
+    })
+    seedSettingsQueries(client, ['usage:read', 'agent-types:read'])
+    client.setQueryData(queryKeys.squads.list(), [])
+    const dom = await acquireDomHarness({
+      url: 'http://localhost/settings',
+      beforeUnmount: () => client.cancelQueries(),
+      afterUnmount: () => client.clear(),
+    })
+    let search = ''
+    function Location() {
+      search = useLocation().search
+      return null
+    }
+    try {
+      const { root, container } = dom.createRoot()
+      await dom.act(async () =>
+        root.render(
+          <QueryClientProvider client={client}>
+            <MemoryRouter initialEntries={['/settings?section=spend&tab=tokens']}>
+              <SettingsPage dependencies={dependencies} />
+              <Location />
+            </MemoryRouter>
+          </QueryClientProvider>
+        )
+      )
+      expect(container.querySelector('[aria-label="Spend view"] [aria-checked="true"]')?.textContent).toBe('Tokens')
+      const voices = [...container.querySelectorAll('aside button')].find((b) => b.textContent === 'Voices')!
+      await dom.act(async () => (voices as HTMLButtonElement).click())
+      expect(search).toBe('?section=voices')
     } finally {
       await dom.cleanup()
     }

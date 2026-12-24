@@ -1,6 +1,10 @@
-import type { SpendDimension } from '@ficus/shared'
+import type { SpendBreakdown, SpendDimension, SpendTokenSplit } from '@ficus/shared'
+import { formatSpend } from '../decisionUi'
 
 export { formatSpend, formatUsd } from '../decisionUi'
+
+export const SPEND_TABS = ['spend', 'tokens'] as const
+export type SpendTab = (typeof SPEND_TABS)[number]
 
 export const SPEND_PERIODS = ['7d', '30d', 'month', 'last-month', '90d', 'custom'] as const
 export type SpendPeriod = (typeof SPEND_PERIODS)[number]
@@ -68,6 +72,39 @@ export function formatTokens(tokens: number): string {
   return String(tokens)
 }
 
+/** The four kinds of token, in the order they are shown and stacked. Each has its own chart color. */
+export const TOKEN_KINDS = [
+  { key: 'inputTokens', label: 'Uncached input', short: 'uncached', chartColor: '--graph-chart-category-2' },
+  { key: 'cacheReadTokens', label: 'Cache read', short: 'read', chartColor: '--graph-chart-category-1' },
+  { key: 'cacheWriteTokens', label: 'Cache write', short: 'write', chartColor: '--graph-chart-category-4' },
+  { key: 'outputTokens', label: 'Output', short: 'output', chartColor: '--graph-chart-category-7' },
+] as const satisfies ReadonlyArray<{ key: keyof SpendTokenSplit; label: string; short: string; chartColor: string }>
+
+export function totalTokens(split: SpendTokenSplit): number {
+  return TOKEN_KINDS.reduce((sum, kind) => sum + split[kind.key], 0)
+}
+
+/** The share of prompt tokens read from cache, or a dash when there were no prompt tokens. */
+export function formatCacheHitRate(split: SpendTokenSplit): string {
+  const prompt = split.inputTokens + split.cacheReadTokens + split.cacheWriteTokens
+  return prompt > 0 ? `${((split.cacheReadTokens / prompt) * 100).toFixed(1)}%` : '—'
+}
+
+/**
+ * List cost per million tokens of any kind, or a dash when there is nothing to divide: no tokens, or no
+ * call with a known price. Billed cost would mislead here, because subscription calls bill $0.
+ */
+export function formatEffectivePrice(split: SpendTokenSplit & { listUsd: number; approximate: boolean }): string {
+  const tokens = totalTokens(split)
+  if (tokens === 0 || (split.listUsd === 0 && split.approximate)) return '—'
+  return formatSpend((split.listUsd / tokens) * 1e6, split.approximate)
+}
+
+/** Amounts, counts and shares never break inside (a "≈" stays with its amount), with a gap before each. */
+export const FIGURE = 'whitespace-nowrap pl-3 text-right tabular-nums'
+/** Columns shown from `sm` up; on a phone their figures sit under the row's label. */
+export const WIDE_ONLY = 'hidden sm:table-cell'
+
 export const DIMENSION_LABELS: Record<SpendDimension, string> = {
   feature: 'Feature',
   provider: 'Provider',
@@ -78,6 +115,26 @@ export const DIMENSION_LABELS: Record<SpendDimension, string> = {
   workStream: 'Work stream',
   agent: 'Agent',
   user: 'Person',
+}
+
+/** How a breakdown is grouped. Both tabs share one choice. */
+export interface SpendGrouping {
+  by: SpendDimension
+  by2?: SpendDimension
+  onByChange: (dimension: SpendDimension) => void
+  onBy2Change: (dimension: SpendDimension | undefined) => void
+}
+
+export type SpendAddFilter = (dimension: SpendDimension, key: string | null, label?: string) => void
+
+/** A table's filter handler that names the filter after the clicked row. */
+export function filterFrom(source: SpendBreakdown | undefined, addFilter: SpendAddFilter) {
+  return (dimension: SpendDimension, key: string | null) => {
+    if (!source) return addFilter(dimension, key)
+    const first = dimension === source.by
+    const row = source.rows.find((candidate) => (first ? candidate.key : candidate.key2) === key)
+    addFilter(dimension, key, first ? row?.label : row?.label2)
+  }
 }
 
 export const SPEND_APPROXIMATE_NOTE =
