@@ -51,7 +51,7 @@ export const SETTINGS_PAGE_KEYWORDS: Record<string, string> = {
     'runtime status worker maintenance pause resume restart reload max concurrent active agents concurrency limit',
   storage: 'disk space usage pressure squad project repository worktree cache files',
   spend:
-    'cost costs spend usage tokens cached uncached cache hit rate input output money bill billing price subscription claude max pro chatgpt plus codex api key model provider account budget retention',
+    'cost costs spend usage tokens cached uncached cache hit rate input output compare models switch swap custom token prices what if money bill billing price subscription claude max pro chatgpt plus codex api key model provider account budget retention',
   'system-logs': 'logs severity errors diagnostics search',
   'ops-insights': 'recommendations optimization analysis operations',
   updates: 'automatic updates branch remote interval manual rebuild latest run',

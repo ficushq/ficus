@@ -159,18 +159,35 @@ To check or re-run by hand: `bun run --filter core usage:ledger-backfill [--squa
 
 ## Token counts and cache hit rate
 
-Settings → Spend has two tabs over the same calls, sharing the period, filters and grouping. **Spend** is about cost. **Tokens** shows the token counts by how providers price them, so a different model's or provider's prices can be applied to them. `?section=spend&tab=tokens` links to it.
+Settings → Spend has three tabs over the same calls, sharing the period and filters. **Spend** is about cost. [**Compare models**](#compare-models) prices the same usage on other models. **Tokens** shows the token counts by how providers price them, so a different model's or provider's prices can be applied to them. `?section=spend&tab=tokens` links to it.
 
 - **The four counts** never overlap: uncached input (`inputTokens`), cache reads, cache writes and output. Prompt tokens are input + cache read + cache write. The summary's totals, each day of its `series` and every breakdown row carry all four, and `tokens` is their sum.
 - **Cache hit rate** = cache read / (input + cache read + cache write). It shows a dash when there are no prompt tokens.
 - **Effective list price per million tokens** = list cost / all four counts. It uses the list cost because subscription calls bill $0. It is marked "≈" under the same rule as every other amount (`approximate`: a call had an estimated cost or no known list price), and shows a dash when there are no tokens or no call has a known price. Calls priced by something other than tokens (transcription, TTS) add their list cost but no tokens, so filter to a model or feature for its own price.
 - The tab's breakdown asks for `sort=tokens`; the Spend tab keeps the default order by cost.
 
+## Compare models
+
+The third tab (`?section=spend&tab=compare`) reprices the period's recorded calls as if other models had served them. It only reads the ledger: recorded costs never change. The ledger read is `compare.ts`, the arithmetic is `compare-pricing.ts`.
+
+- **Two modes.** "Move everything to one model" (the default) prices every compared call on each chosen target, side by side. It starts with saved custom prices and then the most used models, three in all. "Swap individual models" maps each model in use to its own target or keeps it; kept models count at their recorded list price.
+- **What is compared**: language-model calls billed by token, calls with an unknown model included (they are their own row in swaps). Features marked `notLanguageModel` in `INFERENCE_FEATURES` (transcription, text to speech, embeddings) are left out of every row, and the tab lists them with what they cost. Mark a new feature like that when a language model could not serve it.
+- **Beside the targets**: what was actually paid for the compared calls, plus the period's subscription fees when the view includes them, and the same usage at its recorded list price.
+- **Tokens** stay the same: prompt and output counts never change. At the actual cache hit rate the recorded counts are used as they are. Another rate moves prompt tokens between cache reads and the rest, and the rest keeps the proportion of uncached input to cache writes (and one-hour writes) of all the repriced calls together. The server returns the cost at the actual rate, at 0% and at 100%; the cost is a straight line between them, so the slider needs no request (`spendCompareCostAt`). The low and high figures are 10 points either side of the chosen rate.
+- **Catalog prices** are pi's, computed by its `calculateCost`. A cache-write price of 0 means there is no separate charge, so those tokens cost the input price. A cache-read price of 0 on a paid model is read the same way, and the tab says so. A model with no price at all shows "—" until prices are typed in.
+- **Long-prompt tiers** depend on each call's prompt, so SQL sorts per-call rows between the targets' thresholds before adding them up, and each group is priced at its own tier. Daily rollups and imported executions (`exec:` and `agent-gap:` rows) are several calls in one row: they get base prices, and the result is approximate if their total passes a threshold (below it, no call in them can have).
+- **One-hour cache writes** cost twice the input price on Claude models, whichever provider serves them, and nothing extra elsewhere. Cache writes with an unknown split make a Claude result approximate.
+- **Custom prices**: a name and USD per million tokens for uncached input, cache read, cache write and output, for a model the catalog does not have or instead of a catalog model's prices. A blank cache price costs the input price; a typed 0 is free. They are flat: no tiers and no one-hour rate. They are kept per browser and backend in localStorage (`ficus.spendCustomPrices.v1`), and only sent with a comparison.
+- **Per month** is the daily average over the days with records in the period, times 365/12. The days run from the period's start, or the ledger's first record if later, to its end, or now if earlier, so today counts only up to now. Less than a day is not projected. Subscriptions add their full monthly price.
+- **Limits**: another model would not use the same tokens or turns, and subscription usage limits cannot be worked out from token counts, so the tab compares API prices with current subscription fees.
+
 ## API and permission
 
 - `GET /api/spend/summary`: totals (with the [one-hour cache writes](#one-hour-cache-writes)), daily series, subscription line items, projection and retention metadata.
 - `GET /api/spend/breakdown?by=<dimension>[&by2=<dimension>][&limit=][&sort=cost|tokens]`: grouped spend, largest first. `sort` is `cost` (billed cost) by default; `tokens` orders by all four token counts together. The order applies before `limit`, so a short list by tokens holds the rows with the most tokens, not the costliest rows re-sorted.
+- `GET /api/spend/catalog-prices`: every catalog model with its token prices (null when it has none) and lowest long-prompt threshold.
+- `POST /api/spend/compare`: the range's [comparison](#compare-models). The body holds the range and filters below as JSON, plus `scenarios` (at most 12): `{ id, all: target }` or `{ id, swaps: [{ provider, model, target }] }`, where a target is `{ kind: 'catalog', provider, model }` or `{ kind: 'custom', prices }`. It is a read; it is a POST because typed-in prices do not fit a query string.
 
-Both take `from`/`to` (ISO; the last 30 days by default, at most 400 days) and filters: `squadId`, `workStreamId`, `agentId`, `userId`, `feature`, `provider`, `model`, `accountId` (`provider/id`) and `billing`. An empty filter value matches calls with no value.
+The summary, breakdown and comparison take `from`/`to` (ISO; the last 30 days by default, at most 400 days) and filters: `squadId`, `workStreamId`, `agentId`, `userId`, `feature`, `provider`, `model`, `accountId` (`provider/id`) and `billing`. An empty filter value matches calls with no value.
 
-Both need `usage:read`. No default role has it, so only admins (`*`) see spend until it is granted. Existing per-agent and per-work-stream usage displays keep their own permissions and still read `executions.usage`. `GET /api/decisions/spend` (Decision Providers → Features, `provider-auth:read`) now reads the ledger too, including Lite-tier rows.
+All of them need `usage:read`. No default role has it, so only admins (`*`) see spend until it is granted. Existing per-agent and per-work-stream usage displays keep their own permissions and still read `executions.usage`. `GET /api/decisions/spend` (Decision Providers → Features, `provider-auth:read`) now reads the ledger too, including Lite-tier rows.

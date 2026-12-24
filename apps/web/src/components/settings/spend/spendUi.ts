@@ -3,7 +3,7 @@ import { formatSpend } from '../decisionUi'
 
 export { formatSpend, formatUsd } from '../decisionUi'
 
-export const SPEND_TABS = ['spend', 'tokens'] as const
+export const SPEND_TABS = ['spend', 'tokens', 'compare'] as const
 export type SpendTab = (typeof SPEND_TABS)[number]
 
 export const SPEND_PERIODS = ['7d', '30d', 'month', 'last-month', '90d', 'custom'] as const

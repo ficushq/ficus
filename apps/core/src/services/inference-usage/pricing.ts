@@ -50,7 +50,7 @@ export function fullTokens(tokens: Partial<InferenceTokens> | undefined): Requir
 }
 
 /** The Claude Code bridge reports Claude models under its own provider id; Anthropic's list price applies. */
-function listPriceProvider(provider: string): string {
+export function listPriceProvider(provider: string): string {
   return provider === 'claude-code' ? 'anthropic' : provider
 }
 

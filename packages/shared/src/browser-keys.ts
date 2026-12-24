@@ -49,6 +49,8 @@ export const DEV_BACKEND_SHAPE_SCOPE_STORAGE_KEY = 'ficus.devBackend.shapeScope'
  * `${key}:${apiUrl}`. Labels use them until the next read answers, so a page load does not flip.
  */
 export const AGENT_TYPE_NAMES_STORAGE_KEY = 'ficus.agentTypeNames.v1'
+/** Token prices typed in Settings → Spend → Compare models, per backend: `${key}:${apiUrl}`. */
+export const SPEND_CUSTOM_PRICES_STORAGE_KEY = 'ficus.spendCustomPrices.v1'
 export const ASSISTANT_POSITION_STORAGE_KEY = 'ficus-assistant-position'
 export const SQUAD_CHAT_SIDEBAR_WIDTH_STORAGE_KEY = 'ficus-squad-chat-sidebar-width'
 /** '1' when the squad chat sidebar's Recent chats (consultants) group is collapsed. */

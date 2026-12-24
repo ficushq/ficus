@@ -235,6 +235,40 @@ function SearchableMulti({ values }: { values: string[][] }) {
   )
 }
 
+test('Picker search with a limit renders only that many rows, and searches all of them', async () => {
+  const options = Array.from({ length: 1500 }, (_, index) => ({ value: `m${index}`, label: `Model ${index}` }))
+  function Limited() {
+    const popover = usePopover({ kind: 'dialog' })
+    return (
+      <>
+        <button {...popover.triggerProps} type="button" onClick={popover.toggle}>
+          Models
+        </button>
+        <Picker
+          {...popover.popoverProps}
+          label="Models"
+          search={{ label: 'Search models', limit: 40 }}
+          value=""
+          options={options}
+          onChange={() => {}}
+        />
+      </>
+    )
+  }
+  const { doc, button } = await render(<Limited />)
+  await dom!.act(async () => button('Models').click())
+  const labels = () => [...doc.querySelectorAll('[role="option"]')].map((option) => option.getAttribute('aria-label'))
+  expect(labels()).toHaveLength(40)
+  expect(doc.body.textContent).toContain('1,460 more: type to narrow the list.')
+  await dom!.act(async () => {
+    const field = doc.querySelector<HTMLInputElement>('input[aria-label="Search models"]')!
+    Object.getOwnPropertyDescriptor(dom!.window.HTMLInputElement.prototype, 'value')!.set!.call(field, 'model 1499')
+    field.dispatchEvent(new dom!.window.Event('input', { bubbles: true }))
+  })
+  expect(labels()).toEqual(['Model 1499'])
+  expect(doc.body.textContent).not.toContain('type to narrow')
+})
+
 test('Picker search + multiple: the field takes focus and filters, options toggle and the list stays open', async () => {
   const values: string[][] = []
   const { doc, button, key } = await render(<SearchableMulti values={values} />)

@@ -71,7 +71,13 @@ import {
 } from './queryKeys'
 import { screenshotsApi } from './api/screenshots'
 import { getDecisionSettings, getDecisionSpend, type DecisionSpendDays } from './api/decisions'
-import { getSpendBreakdown, getSpendSummary, type SpendQuery } from './api/spend'
+import {
+  getSpendBreakdown,
+  getSpendCatalogPrices,
+  getSpendComparison,
+  getSpendSummary,
+  type SpendQuery,
+} from './api/spend'
 import { schedulesApi, type ListSchedulesParams } from './api/schedules'
 import { monitorsApi, type ListMonitorsParams } from './api/monitors'
 import { getRecommendation, listRecommendations, type ListRecommendationsParams } from './api/recommendations'
@@ -169,6 +175,7 @@ import { getOnboardingStatus } from './api/onboarding'
 import { listSlotPools } from './api/slots'
 import type {
   NormalizedSquadActivityFilters,
+  SpendCompareScenario,
   SquadPeopleWindow,
   SquadStorageView,
   StorageSnapshot,
@@ -442,6 +449,18 @@ export const queries = {
       queryOptions({
         queryKey: spendQueryKeys.breakdown(query),
         queryFn: () => getSpendBreakdown(query),
+        staleTime: 60_000,
+      }),
+    catalogPrices: () =>
+      queryOptions({
+        queryKey: spendQueryKeys.catalogPrices(),
+        queryFn: getSpendCatalogPrices,
+        staleTime: 60 * 60_000,
+      }),
+    comparison: (query: SpendQuery, scenarios: SpendCompareScenario[]) =>
+      queryOptions({
+        queryKey: spendQueryKeys.comparison(query, scenarios),
+        queryFn: () => getSpendComparison(query, scenarios),
         staleTime: 60_000,
       }),
   },

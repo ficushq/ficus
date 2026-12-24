@@ -5,6 +5,7 @@ import { useTick } from '../../../hooks/useTick'
 import { useURLStringState } from '../../../hooks/useURLState'
 import { queries } from '../../../queryOptions'
 import { SegmentedControl } from '../../SegmentedControl'
+import { SpendCompareTab } from './SpendCompareTab'
 import { SpendCostTab } from './SpendCostTab'
 import { SpendTokensTab } from './SpendTokensTab'
 import {
@@ -19,8 +20,16 @@ import {
   type SpendPeriod,
   type SpendTab,
 } from './spendUi'
+import { useCompareSelection } from './useCompareSelection'
 
-const TAB_LABELS: Record<SpendTab, string> = { spend: 'Spend', tokens: 'Tokens' }
+const TAB_LABELS: Record<SpendTab, string> = { spend: 'Spend', tokens: 'Tokens', compare: 'Compare models' }
+
+const TAB_INTRO: Record<SpendTab, string> = {
+  spend:
+    'What model calls cost across this instance, by squad, work stream, agent, person, feature, model and account. Subscription fees count as their own line.',
+  tokens: 'The tokens model calls used across this instance, split by how providers price them.',
+  compare: 'What the recorded usage would have cost on other models, at API prices from the catalog or your own.',
+}
 
 type ActiveFilters = Partial<Record<SpendDimension, { key: string | null; label: string }>>
 
@@ -34,8 +43,8 @@ function toQueryFilters(active: ActiveFilters): SpendFilters {
 }
 
 /**
- * Settings → Spend: what model usage costs and the tokens behind it, from the inference cost ledger. The
- * period, filters and grouping live here, so switching tabs keeps them. Needs usage:read.
+ * Settings → Spend: what model usage costs, the tokens behind it and what other models would cost, from the
+ * inference cost ledger. The period, filters and choices live here, so switching tabs keeps them. Needs usage:read.
  */
 export function SpendSection() {
   const [tab, setTab] = useURLStringState<SpendTab>('tab', 'spend', SPEND_TABS)
@@ -47,6 +56,7 @@ export function SpendSection() {
   const [by, setBy] = useState<SpendDimension>('feature')
   const [by2, setBy2] = useState<SpendDimension | undefined>(undefined)
   const [preview, setPreview] = useState(false)
+  const compareSelection = useCompareSelection()
 
   const range = useMemo(
     () => periodRange(period, new Date(`${today}T12:00:00Z`), custom),
@@ -78,11 +88,7 @@ export function SpendSection() {
         <h2 id="spend-heading" className="text-lg font-semibold text-primary">
           Spend
         </h2>
-        <p className="text-sm text-secondary">
-          {tab === 'tokens'
-            ? 'The tokens model calls used across this instance, split by how providers price them.'
-            : 'What model calls cost across this instance, by squad, work stream, agent, person, feature, model and account. Subscription fees count as their own line.'}
-        </p>
+        <p className="text-sm text-secondary">{TAB_INTRO[tab]}</p>
       </div>
 
       <SegmentedControl
@@ -173,7 +179,14 @@ export function SpendSection() {
         !summary.data && <p className="text-sm text-muted">Loading spend…</p>
       )}
 
-      {tab === 'tokens' ? (
+      {tab === 'compare' ? (
+        <SpendCompareTab
+          query={query}
+          summary={summary.isError ? undefined : summary.data}
+          periodLabel={periodLabel}
+          selection={compareSelection}
+        />
+      ) : tab === 'tokens' ? (
         <SpendTokensTab
           query={query}
           summary={summary.isError ? undefined : summary.data}

@@ -24,6 +24,8 @@ export interface PickerSearch {
   placeholder?: string
   /** Shown when nothing matches. Default "No matches". */
   empty?: string
+  /** Show only this many matches, with a line saying to keep typing for the rest. For lists of hundreds. */
+  limit?: number
 }
 
 interface PickerBaseProps<T extends string> extends Omit<
@@ -101,7 +103,8 @@ export function Picker<T extends string>(props: PickerProps<T>) {
   }
   const selected = (option: T) => (multiple ? (value as readonly T[]).includes(option) : option === (value as T))
   const needle = query.trim().toLowerCase()
-  const shown = search ? options.filter((option) => matches(option, needle)) : options
+  const matching = search ? options.filter((option) => matches(option, needle)) : options
+  const shown = search?.limit ? matching.slice(0, search.limit) : matching
 
   const select = (option: PickerOption<T>) => {
     if (option.disabled) return
@@ -219,6 +222,11 @@ export function Picker<T extends string>(props: PickerProps<T>) {
           {shown.length === 0 && (
             <p role="status" className="px-2.5 py-2 text-sm text-muted">
               {search.empty ?? 'No matches'}
+            </p>
+          )}
+          {shown.length < matching.length && (
+            <p className="px-2.5 py-2 text-xs text-muted">
+              {(matching.length - shown.length).toLocaleString('en-US')} more: type to narrow the list.
             </p>
           )}
         </>

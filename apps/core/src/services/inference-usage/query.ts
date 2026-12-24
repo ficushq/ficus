@@ -43,7 +43,7 @@ export interface SpendQueryOptions {
 }
 
 /** The read boundary as a SQL date: days before it come from rollups, days from it on from per-call rows. */
-function boundarySql(options: SpendQueryOptions): SQL {
+export function boundarySql(options: SpendQueryOptions): SQL {
   if (options.prunedBefore === undefined) return PRUNED_BEFORE_SQL
   return options.prunedBefore === null ? sql`'-infinity'::date` : sql`${options.prunedBefore}::date`
 }
@@ -111,8 +111,11 @@ function filterSql(filters: SpendFilters): SQL {
   return sql.join(parts, sql` AND `)
 }
 
-/** Every call in the range, one row per call (detail) or per rolled-up group (rollups), same shape. */
-function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL {
+/**
+ * Every call in the range, one row per call (detail) or per rolled-up group (rollups), same shape. `summed`
+ * marks a row whose tokens are several calls' together: a rollup, or an execution imported by the backfill.
+ */
+export function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL {
   const where = filterSql(filters)
   const from = range.from.toISOString()
   const to = range.to.toISOString()
@@ -127,7 +130,8 @@ function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL
       CASE WHEN cache_write_1h_tokens IS NULL THEN 0 ELSE cache_write_tokens END AS cache_write_split_tokens,
       cost_nanodollars,
       coalesce(list_cost_nanodollars, 0) AS list_cost, (list_cost_nanodollars IS NULL)::int AS list_unknown,
-      cost_estimated::int AS estimated
+      cost_estimated::int AS estimated,
+      coalesce(dedupe_key LIKE 'exec:%' OR dedupe_key LIKE 'agent-gap:%', false) AS summed
     FROM inference_usage
     WHERE occurred_at >= ${from}::timestamptz AND occurred_at < ${to}::timestamptz
       AND occurred_at >= (${boundary})::timestamp AT TIME ZONE 'UTC'
@@ -137,13 +141,13 @@ function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL
       squad_id, work_stream_id, agent_id, user_id, calls,
       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
       cache_write_1h_tokens, cache_write_split_tokens, cost_nanodollars,
-      list_cost_nanodollars, list_unknown_calls, estimated_calls
+      list_cost_nanodollars, list_unknown_calls, estimated_calls, true AS summed
     FROM inference_usage_daily
     WHERE day >= ${rollupFrom}::date AND day < ${rollupTo}::date AND day < (${boundary}) AND ${where}
   `
 }
 
-const MEASURES = sql`
+export const MEASURES = sql`
   coalesce(sum(calls), 0)::bigint AS calls,
   coalesce(sum(input_tokens), 0)::bigint AS input_tokens,
   coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
@@ -157,7 +161,7 @@ const MEASURES = sql`
   coalesce(sum(estimated), 0)::bigint AS estimated
 `
 
-type MeasureRow = {
+export type MeasureRow = {
   calls: string | number
   input_tokens: string | number
   output_tokens: string | number
@@ -171,7 +175,7 @@ type MeasureRow = {
   estimated: string | number
 }
 
-function measures(row: MeasureRow | undefined) {
+export function measures(row: MeasureRow | undefined) {
   const n = (value: string | number | undefined) => Number(value ?? 0)
   const input = n(row?.input_tokens)
   const output = n(row?.output_tokens)
