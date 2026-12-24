@@ -615,6 +615,7 @@ describe('checking long repeated text', () => {
     ['logs on a host, repeated logs', 'view ', 'logs ', 'z'],
     ['design question with a second sentence', 'which ', 'should ', '. z'],
     ['sentence starts after line breaks', 'your ', '-\n', 'z'],
+    ['filler words on lines of their own', 'x ', 'then\n', 'z'],
     ['bare commands after line breaks', 'z ', '-\n', 'z'],
     ['instructions after a clause', '', ', check ', 'z'],
   ])(
@@ -630,12 +631,14 @@ describe('checking long repeated text', () => {
   )
 
   // The regex engine gives up on a pattern that takes too many steps and reports no match, so
-  // rescanning "please just" or "systemctl -" also let the request after it through.
+  // rescanning "please just", "then" on its own line or "systemctl -" also let the request after it through.
   test.each([
     ['view ', 'Send me the host logs'],
     ['view logs ', 'on the server'],
     ['view the page. ', 'Check the server logs'],
     ['please just ', 'choose ssh keys. You log in to the box'],
+    ['then\n', 'choose ssh keys. You log in to the box'],
+    ['please\n', 'choose ssh keys. You log in to the box'],
     ['systemctl -', 'a foo. Look: systemctl -q status'],
     ['systemctl -', 'a foo. Look: systemctl -q stop'],
     ['Ready, check it. ', 'If you want ssh keys, restart sshd on your box.'],

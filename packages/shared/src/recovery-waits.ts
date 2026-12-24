@@ -98,8 +98,10 @@ const ASKS_TO_ACT =
 const ASKED_ABOUT_HOST = new RegExp(
   `\\b(?:please|(?:can|could|would|will) you)\\b[^.!?;\\n]*\\b(?:on|in|into)\\s+(?:the|your|that|this)\\s+${HOST_NOUN}\\b`
 )
+/** Filler up to the end of its line; the next line starts a sentence of its own. */
+const LINE_FILLER = '(?:(?:please|just|also|then|first|quickly|now|either|go|and)[^\\S\\n]+)*'
 /** An imperative ("Check ...") or plain "you ..." statement, up to its verb. */
-const TELLS = `(?:${SENTENCE_START}(?:(?:over|via|through|using|from|on)\\s[^,:.!?;\\n]{1,40}[,:]\\s*)?(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${FILLER}`
+const TELLS = `(?:${SENTENCE_START}(?:(?:over|via|through|using|from|on)\\s[^,:.!?;\\n]{1,40}[,:]\\s*)?(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${LINE_FILLER}`
 const PERSON_ASKED = new RegExp(ASKS_TO_ACT)
 const TOLD_TO_LOG_IN = new RegExp(`(?:${ASKS_TO_ACT}${FILLER}|${TELLS})${LOG_IN}\\b`)
 const TOLD_TO_ACT = new RegExp(`${TELLS}${HOST_ACTION}\\b`)
