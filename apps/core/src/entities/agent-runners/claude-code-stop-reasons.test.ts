@@ -224,7 +224,9 @@ describe('how a Claude Code reply ends, recorded on the execution', () => {
       setModel,
       executions: queued.length,
       notes: rows.filter((row) => row.content.startsWith('[System]')).map((row) => row.content),
+      replies: rows.filter((row) => row.content.includes('synthetic reply')).map((row) => row.content),
       stops: ledger.map((entry) => entry.source),
+      output: ledger.reduce((sum, entry) => sum + (entry.tokens?.output ?? 0), 0),
     }
   }
 
@@ -273,6 +275,17 @@ describe('how a Claude Code reply ends, recorded on the execution', () => {
     expect(outcome.execution).toMatchObject({ status: 'completed', error: null })
     expect(outcome.notes).toEqual(['[System] The model ended its turn without a reply (stop reason: end_turn).'])
     expect(outcome.stops.at(-1)).toMatchObject({ stopReason: 'stop', rawStopReason: 'end_turn' })
+  })
+
+  test('the answer Claude Code gets by asking again after an empty reply is kept, and counted once', async () => {
+    const empty = response(thinking, { stop_reason: 'end_turn' })
+    const outcome = await run([...empty, ...response(text, { stop_reason: 'end_turn' })])
+    expect(outcome.execution).toMatchObject({ status: 'completed', error: null })
+    expect(outcome.replies).toEqual(['synthetic reply'])
+    expect(outcome.notes).toEqual([])
+    expect(outcome.stops).toHaveLength(1)
+    expect(outcome.output).toBe(6)
+    expect(outcome.processes).toBe(1)
   })
 
   test('an empty reply cut off at the token limit names that reason', async () => {

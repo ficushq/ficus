@@ -1495,3 +1495,202 @@ test('an abort while a paused reply waits to carry on ends the turn and sends no
   await Bun.sleep(0)
   expect(processes[0]!.prompts).toHaveLength(1)
 })
+
+describe('Claude Code asks the model again after an empty reply', () => {
+  const result = { type: 'result', subtype: 'success', result: '', session_id: 'cc-1', is_error: false }
+  const reAsk = {
+    type: 'user',
+    isSynthetic: true,
+    parent_tool_use_id: null,
+    session_id: 'cc-1',
+    message: { role: 'user', content: [{ type: 'text', text: '[Your previous response had no visible output.]' }] },
+  }
+  const start = (id: string) =>
+    event({ type: 'message_start', message: { id, usage: { input_tokens: 10, cache_read_input_tokens: 100 } } })
+  const thinkingOnly = (id: string, delta: any = { stop_reason: 'end_turn' }) => [
+    start(id),
+    event({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }),
+    event({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: `thought ${id}` } }),
+    event({ type: 'content_block_stop', index: 0 }),
+    event({ type: 'message_delta', delta, usage: { output_tokens: 3 } }),
+    event({ type: 'message_stop' }),
+  ]
+  const thought = (id: string) => ({ type: 'thinking', thinking: `thought ${id}` })
+
+  /** One turn, up to the point where Claude Code has the prompt. */
+  async function begin(sessionId: string, signal?: AbortSignal) {
+    const h = harness()
+    const out = h.stream(model, context([user('hi')]), { sessionId, signal })
+    let settled = false
+    void out.result().then(() => (settled = true))
+    const claude = h.processes[0]!
+    await claude.nextPrompt(1)
+    return { ...h, out, claude, settled: () => settled }
+  }
+
+  /** The next user turn reaches the same process, and ends on its own reply. */
+  async function carriesOn({ stream, processes, claude }: Awaited<ReturnType<typeof begin>>, history: Message[]) {
+    const sent = claude.prompts.length
+    const sessionId = 'empty'
+    const next = stream(model, context([...history, user('next')]), { sessionId })
+    expect((await claude.nextPrompt(sent + 1)).message.content).toEqual([{ type: 'text', text: 'next' }])
+    claude.emit(...textResponse('msg_next', 'still here'))
+    expect((await next.result()).content).toEqual([{ type: 'text', text: 'still here' }])
+    expect(processes).toHaveLength(1)
+  }
+
+  test('its answer is part of the same reply, with the tokens of both responses', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'))
+    await Bun.sleep(0)
+    expect(turn.settled()).toBe(false)
+    turn.claude.emit(reAsk, ...textResponse('msg_2', 'the answer'))
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message.content).toMatchObject([thought('msg_1'), { type: 'text', text: 'the answer' }])
+    expect(message).toMatchObject({ stopReason: 'stop', rawStopReason: 'end_turn', responseId: 'msg_2' })
+    expect(message.usage).toMatchObject({ input: 20, output: 10, cacheRead: 105 })
+    // pi sizes the context by the total: the last response alone, not the prompt counted twice.
+    expect(message.usage.totalTokens).toBe(10 + 7 + 5)
+    await carriesOn(turn, [user('hi'), message])
+  })
+
+  test('a tool call in it reaches pi once, and its result goes back to the same process', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'), reAsk, ...toolResponse('msg_2', 'toolu_1', { command: 'ls' }))
+    const call = (await turn.out.result()) as AssistantMessage
+    expect(call.stopReason).toBe('toolUse')
+    expect(call.content).toMatchObject([thought('msg_1'), { type: 'toolCall', id: 'toolu_1', name: 'bash' }])
+    const pending = turn.claude.callTool('bash', { command: 'ls' }, 'toolu_1')
+    const history = [user('hi'), call, toolResult('toolu_1', 'a.txt')]
+    const second = turn.stream(model, context(history), { sessionId: 'empty' })
+    expect(await pending).toEqual({ content: [{ type: 'text', text: 'a.txt' }], isError: false })
+    turn.claude.emit(...textResponse('msg_3', 'One file'))
+    await carriesOn(turn, [...history, (await second.result()) as AssistantMessage])
+  })
+
+  test('a second empty reply ends the turn as empty once Claude Code sends its result', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'), reAsk, ...thinkingOnly('msg_2'))
+    await Bun.sleep(0)
+    expect(turn.settled()).toBe(false)
+    turn.claude.emit(result)
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message.content).toMatchObject([thought('msg_1'), thought('msg_2')])
+    expect(message).toMatchObject({ stopReason: 'stop', rawStopReason: 'end_turn', usage: { input: 20, output: 6 } })
+    expect(message.errorMessage).toBeUndefined()
+    // That result was this turn's own: the next turn's is not mistaken for it.
+    const next = turn.stream(model, context([user('hi'), message, user('more')]), { sessionId: 'empty' })
+    await turn.claude.nextPrompt(2)
+    turn.claude.emit({ ...result, is_error: true, result: 'synthetic failure' })
+    expect(await next.result()).toMatchObject({ stopReason: 'error', errorMessage: 'synthetic failure' })
+  })
+
+  test('no content at all and blank text count as empty too', async () => {
+    const turn = await begin('empty')
+    const nothing = thinkingOnly('msg_1').filter((item) => !item.event.type.startsWith('content_block'))
+    turn.claude.emit(...nothing, reAsk, ...textResponse('msg_2', ' \n').slice(0, -1))
+    await Bun.sleep(0)
+    expect(turn.settled()).toBe(false)
+    turn.claude.emit(...textResponse('msg_3', 'the answer'))
+    expect((await turn.out.result()).content.at(-1)).toEqual({ type: 'text', text: 'the answer' })
+  })
+
+  test('an agent that ends silently after a tool call is left alone, and the session carries on', async () => {
+    const turn = await begin('empty')
+    // What tells Claude Code not to ask again after a tool call.
+    expect(turn.claude.options.env!.CLAUDE_CODE_TERMINAL_MCP_TOOLS).toBe('mcp__ficus__bash')
+    turn.claude.emit(...toolResponse('msg_1', 'toolu_1', { command: 'hand off' }))
+    const call = (await turn.out.result()) as AssistantMessage
+    const history = [user('hi'), call, toolResult('toolu_1', 'handed off')]
+    const second = turn.stream(model, context(history), { sessionId: 'empty' })
+    turn.claude.emit(...thinkingOnly('msg_2'), result)
+    const silent = (await second.result()) as AssistantMessage
+    expect(silent).toMatchObject({ stopReason: 'stop', rawStopReason: 'end_turn', content: [thought('msg_2')] })
+    expect(turn.claude.prompts).toHaveLength(1)
+    await carriesOn(turn, [...history, silent])
+  })
+
+  test('replies cut off before any text end as cut off when Claude Code gives up', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1', { stop_reason: 'max_tokens' }), {
+      type: 'assistant',
+      error: 'max_output_tokens',
+      parent_tool_use_id: null,
+      message: { content: [{ type: 'text', text: 'API Error: exceeded the output token maximum.' }] },
+    })
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message).toMatchObject({ stopReason: 'length', rawStopReason: 'max_tokens' })
+    expect(message.errorMessage).toBeUndefined()
+    turn.claude.emit({ ...result, is_error: true })
+    await carriesOn(turn, [user('hi'), message])
+  })
+
+  test('a refusal is never held open', async () => {
+    const turn = await begin('refused-empty')
+    turn.claude.emit(...thinkingOnly('msg_1', { stop_reason: 'refusal' }))
+    expect(await turn.out.result()).toMatchObject({ stopReason: 'error', rawStopReason: 'refusal' })
+    expect(turn.claude.closed).toBe(true)
+  })
+
+  test('a refusal of the second request is final', async () => {
+    const turn = await begin('refused-again')
+    turn.claude.emit(...thinkingOnly('msg_1'), reAsk, ...thinkingOnly('msg_2', { stop_reason: 'refusal' }))
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message).toMatchObject({ stopReason: 'error', rawStopReason: 'refusal' })
+    expect(isRetryableAssistantError(message)).toBe(false)
+    expect(turn.claude.closed).toBe(true)
+  })
+
+  test('an abort while held ends the turn', async () => {
+    const controller = new AbortController()
+    const turn = await begin('empty', controller.signal)
+    turn.claude.emit(...thinkingOnly('msg_1'))
+    await Bun.sleep(0)
+    controller.abort()
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message.stopReason).toBe('aborted')
+    expect(turn.claude.interrupted).toBe(1)
+    turn.claude.emit(result)
+    await Bun.sleep(0)
+    await carriesOn(turn, [user('hi'), message])
+  })
+
+  test('a process that exits while held fails the turn retryably', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'))
+    await Bun.sleep(0)
+    turn.claude.end()
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message).toMatchObject({ stopReason: 'error', errorMessage: CLAUDE_CODE_EXITED })
+    expect(isRetryableAssistantError(message)).toBe(true)
+  })
+
+  test('a Claude Code that then stays silent ends the turn as empty, and is closed', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'))
+    await Bun.sleep(0)
+    turn.fireIdleTimers()
+    const message = (await turn.out.result()) as AssistantMessage
+    expect(message).toMatchObject({ stopReason: 'stop', rawStopReason: 'end_turn' })
+    expect(turn.claude.closed).toBe(true)
+    void turn.stream(model, context([user('hi'), message, user('next')]), { sessionId: 'empty' })
+    expect(turn.processes).toHaveLength(2)
+  })
+
+  test('the silence limit is lifted when the next response starts, and idle close still follows the turn', async () => {
+    const turn = await begin('empty')
+    turn.claude.emit(...thinkingOnly('msg_1'), reAsk)
+    await Bun.sleep(0)
+    expect(turn.timers.size).toBe(1)
+    const [first, ...rest] = textResponse('msg_2', 'the answer')
+    turn.claude.emit(first)
+    await Bun.sleep(0)
+    expect(turn.timers.size).toBe(0)
+    turn.claude.emit(...rest)
+    expect((await turn.out.result()).stopReason).toBe('stop')
+    await Bun.sleep(0)
+    expect(turn.timers.size).toBe(1)
+    turn.fireIdleTimers()
+    expect(turn.claude.closed).toBe(true)
+  })
+})
