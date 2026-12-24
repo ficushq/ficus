@@ -20,6 +20,8 @@ export interface InferenceTokens {
   output: number
   cacheRead: number
   cacheWrite: number
+  /** The part of `cacheWrite` written with one-hour retention. Omit it (or null) when not reported: 0 means none. */
+  cacheWrite1h?: number | null
 }
 
 /** One provider call, as a feature reports it to `recordInferenceUsage`. */

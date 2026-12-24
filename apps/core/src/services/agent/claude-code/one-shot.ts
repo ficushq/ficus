@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { query as sdkQuery, type Options, type Query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import { getHomeDir } from '../../../lib/utils/home'
 import { claudeChildEnv, claudeCodeExecutable } from './availability'
+import { cacheWrite1hFrom } from './convert'
 import { safetyStopText } from '../provider-stop'
 import { claudeCodeRefusal, describeClaudeCodeFailure } from './failures'
 
@@ -40,6 +41,8 @@ export interface ClaudeCodeOneShotUsage {
   output: number
   cacheRead: number
   cacheWrite: number
+  /** The part of `cacheWrite` with one-hour retention; absent when not reported. */
+  cacheWrite1h?: number
   /** The provider's own stop reason. */
   rawStopReason?: string
 }
@@ -133,6 +136,7 @@ export async function completeOnceWithClaudeCode(
 function reportUsage(message: SDKMessage, onUsage: ClaudeCodeOneShotRequest['onUsage']): void {
   const { usage: raw, stop_reason: stopReason } = message as { usage?: Record<string, unknown>; stop_reason?: unknown }
   if (!onUsage || !raw) return
+  const cacheWrite1h = cacheWrite1hFrom(raw as Parameters<typeof cacheWrite1hFrom>[0])
   const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
   try {
     onUsage({
@@ -140,6 +144,7 @@ function reportUsage(message: SDKMessage, onUsage: ClaudeCodeOneShotRequest['onU
       output: count(raw.output_tokens),
       cacheRead: count(raw.cache_read_input_tokens),
       cacheWrite: count(raw.cache_creation_input_tokens),
+      ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
       ...(typeof stopReason === 'string' ? { rawStopReason: stopReason } : {}),
     })
   } catch {

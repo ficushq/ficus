@@ -32,13 +32,20 @@ export function nanodollars(usd: number): number {
   return Math.round(usd * 1e9)
 }
 
-export function fullTokens(tokens: Partial<InferenceTokens> | undefined): InferenceTokens {
+export function fullTokens(tokens: Partial<InferenceTokens> | undefined): Required<InferenceTokens> {
   const count = (value: number | undefined) => (Number.isFinite(value) && value! > 0 ? Math.round(value!) : 0)
+  const cacheWrite = count(tokens?.cacheWrite)
+  const cacheWrite1h = tokens?.cacheWrite1h
   return {
     input: count(tokens?.input),
     output: count(tokens?.output),
     cacheRead: count(tokens?.cacheRead),
-    cacheWrite: count(tokens?.cacheWrite),
+    cacheWrite,
+    // Unknown stays null, never 0. A subset, so it cannot exceed the cache writes it is part of.
+    cacheWrite1h:
+      typeof cacheWrite1h === 'number' && Number.isFinite(cacheWrite1h)
+        ? Math.min(count(cacheWrite1h), cacheWrite)
+        : null,
   }
 }
 
@@ -54,6 +61,8 @@ function modelListCostUsd(input: PriceInput, lookupModel: ModelLookup): number |
   const tokens = fullTokens(input.tokens)
   const usage: Usage = {
     ...tokens,
+    // An unknown split is priced at the ordinary cache-write rate.
+    cacheWrite1h: tokens.cacheWrite1h ?? undefined,
     totalTokens: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   }

@@ -33,6 +33,19 @@ describe('priceUsage', () => {
     expect(priced.listCostNanodollars).toBe(15_000_000_000 + 300_000_000 + 3_750_000_000)
   })
 
+  test('one-hour cache writes cost twice the input price; an unknown split keeps the ordinary rate', () => {
+    const listCost = (cacheWrite1h?: number | null) =>
+      priceUsage({ ...sonnetCall, billing: 'subscription', tokens: { cacheWrite: 1_000_000, cacheWrite1h } }, deps)
+        .listCostNanodollars
+    expect(listCost(400_000)).toBe(600_000 * 3_750 + 400_000 * 6_000)
+    expect(listCost(1_000_000)).toBe(6_000_000_000)
+    expect(listCost(0)).toBe(3_750_000_000)
+    expect(listCost(undefined)).toBe(3_750_000_000)
+    expect(listCost(null)).toBe(3_750_000_000)
+    // A subset: more than the whole never prices more than the whole.
+    expect(listCost(5_000_000)).toBe(6_000_000_000)
+  })
+
   test('subscription bills 0 and keeps the list price', () => {
     expect(priceUsage({ ...sonnetCall, billing: 'subscription', tokens: { input: 1_000_000 } }, deps)).toEqual({
       costNanodollars: 0,

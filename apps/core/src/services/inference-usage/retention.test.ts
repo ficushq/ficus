@@ -96,6 +96,57 @@ describe('inference usage rollups and retention', () => {
     expect(after.meta.detailFrom).toBe('2026-09-19T00:00:00.000Z')
   })
 
+  test('rollups, pruning and late rows keep the one-hour cache writes, and which splits are unknown', async () => {
+    const written = (iso: string, cacheWriteTokens: number, cacheWrite1hTokens: number | null) =>
+      row(iso, { cacheWriteTokens, cacheWrite1hTokens })
+    const figures = async () => {
+      const { totals } = await spendSummary(september, { squadId }, { now })
+      return [totals.cacheWriteTokens, totals.cacheWrite1hTokens, totals.cacheWriteUnsplitTokens]
+    }
+    const rolled = async () =>
+      (await dailyRows())
+        .filter((r) => r.day === '2026-09-18')
+        .map((r) => [r.cacheWriteTokens, r.cacheWrite1hTokens, r.cacheWriteSplitTokens])
+    await db.insert(inferenceUsage).values([
+      written('2026-09-18T10:00:00Z', 1000, 700),
+      written('2026-09-18T11:00:00Z', 200, 0), // a known zero
+      written('2026-09-18T12:00:00Z', 30, null), // not reported
+      written('2026-09-20T09:00:00Z', 5, 5),
+    ])
+    expect(await figures()).toEqual([1235, 705, 30])
+    await rollupInferenceUsageDays(['2026-09-18'])
+    expect(await rolled()).toEqual([[1230, 700, 1200]])
+
+    await pruneInferenceUsage({ now, retentionDays: 1 })
+    expect(await detailCount()).toBe(1)
+    expect(await rolled()).toEqual([[1230, 700, 1200]])
+    expect(await figures()).toEqual([1235, 705, 30])
+
+    await db
+      .insert(inferenceUsage)
+      .values([written('2026-09-18T23:00:00Z', 40, 40), written('2026-09-18T23:30:00Z', 2, null)])
+    await pruneInferenceUsage({ now, retentionDays: 1 })
+    expect(await figures()).toEqual([1277, 745, 32])
+  })
+
+  test('a day with only unreported splits rolls up as unknown, and one with only known zeros does not', async () => {
+    await db.insert(inferenceUsage).values([
+      row('2026-09-17T10:00:00Z', { cacheWriteTokens: 50 }), // as inserted before the column existed
+      row('2026-09-18T10:00:00Z', { cacheWriteTokens: 50, cacheWrite1hTokens: 0 }),
+    ])
+    await pruneInferenceUsage({ now, retentionDays: 1 })
+    const day = async (from: string, to: string) =>
+      (await spendSummary({ from: at(from), to: at(to) }, { squadId }, { now })).totals
+    expect(await day('2026-09-17T00:00:00Z', '2026-09-18T00:00:00Z')).toMatchObject({
+      cacheWrite1hTokens: 0,
+      cacheWriteUnsplitTokens: 50,
+    })
+    expect(await day('2026-09-18T00:00:00Z', '2026-09-19T00:00:00Z')).toMatchObject({
+      cacheWrite1hTokens: 0,
+      cacheWriteUnsplitTokens: 0,
+    })
+  })
+
   test('raising retention after pruning changes nothing: pruned days still come from their rollups', async () => {
     await db.insert(inferenceUsage).values([row('2026-09-10T10:00:00Z'), row('2026-09-20T09:00:00Z')])
     await pruneInferenceUsage({ now, retentionDays: 1 })

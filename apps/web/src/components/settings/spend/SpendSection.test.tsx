@@ -32,6 +32,8 @@ const summary: SpendSummary = {
     outputTokens: 50_000,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    cacheWrite1hTokens: 0,
+    cacheWriteUnsplitTokens: 0,
     billedUsd: 41.5,
     subscriptionFeesUsd: 200,
     totalUsd: 241.5,

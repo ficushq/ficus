@@ -161,6 +161,10 @@ export interface SpendTotals {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /** The known one-hour part of `cacheWriteTokens` (a subset, already counted in it). */
+  cacheWrite1hTokens: number
+  /** The part of `cacheWriteTokens` whose retention is unknown. Above 0, `cacheWrite1hTokens` is a lower bound. */
+  cacheWriteUnsplitTokens: number
   /** What calls billed (0 for subscription and self-hosted calls). */
   billedUsd: number
   /** Subscription fees for the range (see the fee rule in docs/wiki/inference-usage.md). */

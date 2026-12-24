@@ -121,7 +121,7 @@ describe('light completions through the model runtime', () => {
     setInferenceUsageSinkForTest((event) => void seen.push(event))
     const fake = fakeRuntime({ anthropic: claudeCodeAuth })
     fake.deps.claudeCode = async (request) => {
-      request.onUsage?.({ input: 40, output: 6, cacheRead: 0, cacheWrite: 0 })
+      request.onUsage?.({ input: 40, output: 6, cacheRead: 0, cacheWrite: 9, cacheWrite1h: 8 })
       return 'ok'
     }
     await completeWithRuntime(HAIKU, { ...call(), tier: 'lite', purpose: 'reply-suggestions' }, fake.deps)
@@ -131,7 +131,7 @@ describe('light completions through the model runtime', () => {
         feature: 'lite:reply-suggestions',
         provider: 'anthropic',
         model: 'claude-haiku-4-5',
-        tokens: { input: 40, output: 6, cacheRead: 0, cacheWrite: 0 },
+        tokens: { input: 40, output: 6, cacheRead: 0, cacheWrite: 9, cacheWrite1h: 8 },
         // Unpriced here: the ledger prices it as Anthropic's model and bills the subscription $0.
         listCostUsd: undefined,
       }),

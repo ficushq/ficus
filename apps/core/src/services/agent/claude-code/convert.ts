@@ -76,6 +76,19 @@ type AnthropicUsage = {
   output_tokens?: number | null
   cache_read_input_tokens?: number | null
   cache_creation_input_tokens?: number | null
+  cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null
+}
+
+/**
+ * The one-hour part of a response's cache writes, or undefined when it is not known. Claude Code's result
+ * message fills a split the API did not report with zeros, so a split that does not cover every cache
+ * write counts as unknown, not as zero.
+ */
+export function cacheWrite1hFrom(raw: AnthropicUsage): number | undefined {
+  const oneHour = raw.cache_creation?.ephemeral_1h_input_tokens
+  if (typeof oneHour !== 'number' || !Number.isFinite(oneHour)) return undefined
+  const fiveMinutes = raw.cache_creation?.ephemeral_5m_input_tokens ?? 0
+  return oneHour + fiveMinutes >= (raw.cache_creation_input_tokens ?? 0) ? oneHour : undefined
 }
 
 function applyUsage(usage: Usage, raw: AnthropicUsage | undefined) {
@@ -83,12 +96,26 @@ function applyUsage(usage: Usage, raw: AnthropicUsage | undefined) {
   if (raw.input_tokens != null) usage.input = raw.input_tokens
   if (raw.output_tokens != null) usage.output = raw.output_tokens
   if (raw.cache_read_input_tokens != null) usage.cacheRead = raw.cache_read_input_tokens
-  if (raw.cache_creation_input_tokens != null) usage.cacheWrite = raw.cache_creation_input_tokens
+  if (raw.cache_creation_input_tokens != null) {
+    // message_delta repeats the count without the split: keep the split unless the count moved.
+    const split = cacheWrite1hFrom(raw)
+    if (split !== undefined || raw.cache_creation_input_tokens !== usage.cacheWrite) usage.cacheWrite1h = split
+    usage.cacheWrite = raw.cache_creation_input_tokens
+  }
   usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite
+}
+
+/** The summed one-hour cache writes; unknown when either side wrote to the cache without reporting them. */
+function sumCacheWrite1h(a: Usage, b: Usage): number | undefined {
+  if (a.cacheWrite1h === undefined && b.cacheWrite1h === undefined) return undefined
+  if ([a, b].some((usage) => usage.cacheWrite1h === undefined && usage.cacheWrite > 0)) return undefined
+  return (a.cacheWrite1h ?? 0) + (b.cacheWrite1h ?? 0)
 }
 
 /** `target = a + b`, token counts only (the subscription pays, so cost stays zero). */
 function sumUsage(target: Usage, a: Usage, b: Usage) {
+  // First: `target` may be `a`.
+  target.cacheWrite1h = sumCacheWrite1h(a, b)
   target.input = a.input + b.input
   target.output = a.output + b.output
   target.cacheRead = a.cacheRead + b.cacheRead
@@ -205,7 +232,7 @@ export class TurnTranslator {
         if (this.responses++ > 0) {
           // Another response of the same pi turn (a tool search, a pause, an empty reply): count all.
           sumUsage(this.earlierUsage, this.earlierUsage, this.responseUsage)
-          Object.assign(this.responseUsage, emptyUsage())
+          Object.assign(this.responseUsage, emptyUsage(), { cacheWrite1h: undefined })
         }
         if (typeof event.message?.id === 'string') partial.responseId = event.message.id
         if (typeof event.message?.model === 'string') partial.responseModel = event.message.model

@@ -120,7 +120,10 @@ function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL
   return sql`
     SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day, feature, provider, model, account_id, billing,
       squad_id, work_stream_id, agent_id, user_id, 1 AS calls,
-      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_nanodollars,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+      coalesce(cache_write_1h_tokens, 0) AS cache_write_1h_tokens,
+      CASE WHEN cache_write_1h_tokens IS NULL THEN 0 ELSE cache_write_tokens END AS cache_write_split_tokens,
+      cost_nanodollars,
       coalesce(list_cost_nanodollars, 0) AS list_cost, (list_cost_nanodollars IS NULL)::int AS list_unknown,
       cost_estimated::int AS estimated
     FROM inference_usage
@@ -130,7 +133,8 @@ function sourceSql(range: SpendRange, filters: SpendFilters, boundary: SQL): SQL
     UNION ALL
     SELECT day, feature, provider, model, account_id, billing,
       squad_id, work_stream_id, agent_id, user_id, calls,
-      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_nanodollars,
+      input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+      cache_write_1h_tokens, cache_write_split_tokens, cost_nanodollars,
       list_cost_nanodollars, list_unknown_calls, estimated_calls
     FROM inference_usage_daily
     WHERE day >= ${rollupFrom}::date AND day < ${rollupTo}::date AND day < (${boundary}) AND ${where}
@@ -143,6 +147,8 @@ const MEASURES = sql`
   coalesce(sum(output_tokens), 0)::bigint AS output_tokens,
   coalesce(sum(cache_read_tokens), 0)::bigint AS cache_read_tokens,
   coalesce(sum(cache_write_tokens), 0)::bigint AS cache_write_tokens,
+  coalesce(sum(cache_write_1h_tokens), 0)::bigint AS cache_write_1h_tokens,
+  coalesce(sum(cache_write_tokens - cache_write_split_tokens), 0)::bigint AS cache_write_unsplit_tokens,
   coalesce(sum(cost_nanodollars), 0)::bigint AS cost,
   coalesce(sum(list_cost), 0)::bigint AS list_cost,
   coalesce(sum(list_unknown), 0)::bigint AS list_unknown,
@@ -155,6 +161,8 @@ type MeasureRow = {
   output_tokens: string | number
   cache_read_tokens: string | number
   cache_write_tokens: string | number
+  cache_write_1h_tokens: string | number
+  cache_write_unsplit_tokens: string | number
   cost: string | number
   list_cost: string | number
   list_unknown: string | number
@@ -173,6 +181,8 @@ function measures(row: MeasureRow | undefined) {
     outputTokens: output,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
+    cacheWrite1hTokens: n(row?.cache_write_1h_tokens),
+    cacheWriteUnsplitTokens: n(row?.cache_write_unsplit_tokens),
     tokens: input + output + cacheRead + cacheWrite,
     billedUsd: n(row?.cost) / 1e9,
     listUsd: n(row?.list_cost) / 1e9,
@@ -320,6 +330,8 @@ export async function spendSummary(
       outputTokens: totals.outputTokens,
       cacheReadTokens: totals.cacheReadTokens,
       cacheWriteTokens: totals.cacheWriteTokens,
+      cacheWrite1hTokens: totals.cacheWrite1hTokens,
+      cacheWriteUnsplitTokens: totals.cacheWriteUnsplitTokens,
       billedUsd: totals.billedUsd,
       subscriptionFeesUsd,
       totalUsd: totals.billedUsd + subscriptionFeesUsd,

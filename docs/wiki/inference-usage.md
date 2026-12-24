@@ -17,7 +17,7 @@ recordInferenceUsage({
   provider: 'openai',
   model: 'gpt-x',
   accountId: 'openai-services', // the provider account, when known
-  tokens: { input, output, cacheRead, cacheWrite },
+  tokens: { input, output, cacheRead, cacheWrite, cacheWrite1h },
   attribution: { squadId, agentId, workStreamId, userId },
 })
 ```
@@ -26,6 +26,7 @@ recordInferenceUsage({
 - Add the feature id to `INFERENCE_FEATURES` in `packages/shared/src/inference-usage.ts` so the viewer can name it. Use `<prefix>:<purpose>` for families (`decision:<purpose>`, `lite:<purpose>`).
 - Pass `listCostUsd` when you already know the list price (pi's `usage.cost.total`). Otherwise the ledger looks it up: pi's model registry, then `SERVICE_PRICES` for transcription, embeddings and TTS.
 - Pass `units: { audioSeconds | characters | images }` for services billed by something other than tokens.
+- `cacheWrite1h` is the part of `cacheWrite` written with one-hour retention. Leave it out when the provider does not report it; 0 means none was. See [One-hour cache writes](#one-hour-cache-writes).
 - Set `tokensEstimated: true` when the provider did not report usage. The row is then marked as an estimate.
 - Tests: `setInferenceUsageSinkForTest(sink)` captures events without a database, and `await flushInferenceUsage()` waits for pending writes.
 
@@ -56,6 +57,20 @@ Realtime voice is not recorded yet: its usage happens in the browser.
 Attribution: agent turns carry the agent, its execution, squad, workflow step (work stream, attempt, step), the dispatching agent and execution for subagents, and the person whose message the agent is working on. Rows have no foreign keys, so spend survives deleting agents, squads and work streams. The viewer shows deleted ones as "Deleted (id)".
 
 Rows for model replies keep pi's `source.stopReason` and, when the provider sent one, its own `source.rawStopReason` (such as `refusal`), never any text.
+
+## One-hour cache writes
+
+Anthropic charges 2x the input price for a prompt-cache write kept for one hour, and 1.25x for the usual five minutes. The ledger keeps the one-hour part, so the two can be priced apart. It is a subset of the cache-write tokens and is never added to a total.
+
+- **Per call**: `inference_usage.cache_write_1h_tokens`. Null means the split is not known: the provider did not report it, or the row predates the column (migration 0304). 0 means it is known that nothing was written for an hour.
+- **Per day**: `inference_usage_daily.cache_write_1h_tokens` sums the known parts, and `cache_write_split_tokens` sums the cache writes of the calls whose split is known. The rest, `cache_write_tokens - cache_write_split_tokens`, is unknown, so days rolled up before the split was recorded read as entirely unknown.
+- **Reads**: `totals.cacheWrite1hTokens` and `totals.cacheWriteUnsplitTokens` (the unknown part). When the second is above 0, the first is a lower bound and anything priced from it is approximate.
+- **Pricing**: when the ledger looks a price up, pi's `calculateCost` prices the one-hour part. An unknown split is priced at the ordinary cache-write rate. Older rows keep the price they were recorded with.
+
+Where the split comes from:
+
+- **pi**: `usage.cacheWrite1h`, from Anthropic-style APIs and Bedrock. Unpatched, pi reports 0 when an Anthropic-style provider sends no split; the pi-ai patch leaves it undefined (`pi-cache-write-split.test.ts`).
+- **Claude Code**: `usage.cache_creation` on `message_start` and on the result message. The result message fills a missing split with zeros, so a split that does not add up to the call's cache writes is stored as unknown (`cacheWrite1hFrom` in `claude-code/convert.ts`). Unless told otherwise, Claude Code writes the main conversation's cache for one hour on a Claude subscription within its limits, and for five minutes on an API key.
 
 ## Billing and pricing
 
@@ -144,7 +159,7 @@ To check or re-run by hand: `bun run --filter core usage:ledger-backfill [--squa
 
 ## API and permission
 
-- `GET /api/spend/summary`: totals, daily series, subscription line items, projection and retention metadata.
+- `GET /api/spend/summary`: totals (with the [one-hour cache writes](#one-hour-cache-writes)), daily series, subscription line items, projection and retention metadata.
 - `GET /api/spend/breakdown?by=<dimension>[&by2=<dimension>][&limit=]`: grouped spend, largest first.
 
 Both take `from`/`to` (ISO; the last 30 days by default, at most 400 days) and filters: `squadId`, `workStreamId`, `agentId`, `userId`, `feature`, `provider`, `model`, `accountId` (`provider/id`) and `billing`. An empty filter value matches calls with no value.

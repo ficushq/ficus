@@ -23,6 +23,8 @@ export interface InferenceUsageRow {
   outputTokens: number
   cacheReadTokens: number
   cacheWriteTokens: number
+  /** Null when the provider did not report the split. */
+  cacheWrite1hTokens: number | null
   units: InferenceUsageEvent['units'] | null
   costNanodollars: number
   listCostNanodollars: number | null
@@ -93,6 +95,7 @@ export function buildInferenceUsageRow(event: InferenceUsageEvent, deps: Inferen
     outputTokens: tokens.output,
     cacheReadTokens: tokens.cacheRead,
     cacheWriteTokens: tokens.cacheWrite,
+    cacheWrite1hTokens: tokens.cacheWrite1h,
     units: event.units ?? null,
     ...priced,
     squadId: uuidOrNull(attribution.squadId),
