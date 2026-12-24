@@ -1,16 +1,26 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { SPEND_DIMENSION_FILTER, type SpendDimension, type SpendFilters } from '@ficus/shared'
-import { usePermissions } from '../../../hooks/usePermissions'
 import { useTick } from '../../../hooks/useTick'
+import { useURLStringState } from '../../../hooks/useURLState'
 import { queries } from '../../../queryOptions'
 import { SegmentedControl } from '../../SegmentedControl'
-import { SpendBreakdownTable } from './SpendBreakdownTable'
-import { SpendDailyChart } from './SpendDailyChart'
-import { SpendRetentionSetting } from './SpendRetentionSetting'
-import { SpendTotals } from './SpendTotals'
-import { SubscriptionAccounts } from './SubscriptionAccounts'
-import { DIMENSION_LABELS, periodRange, SPEND_PERIOD_LABELS, SPEND_PERIODS, utcDay, type SpendPeriod } from './spendUi'
+import { SpendCostTab } from './SpendCostTab'
+import { SpendTokensTab } from './SpendTokensTab'
+import {
+  DIMENSION_LABELS,
+  periodRange,
+  SPEND_PERIOD_LABELS,
+  SPEND_PERIODS,
+  SPEND_TABS,
+  utcDay,
+  type SpendAddFilter,
+  type SpendGrouping,
+  type SpendPeriod,
+  type SpendTab,
+} from './spendUi'
+
+const TAB_LABELS: Record<SpendTab, string> = { spend: 'Spend', tokens: 'Tokens' }
 
 type ActiveFilters = Partial<Record<SpendDimension, { key: string | null; label: string }>>
 
@@ -23,9 +33,12 @@ function toQueryFilters(active: ActiveFilters): SpendFilters {
   return filters
 }
 
-/** Settings → Spend: what model usage costs, from the inference cost ledger. Needs usage:read. */
+/**
+ * Settings → Spend: what model usage costs and the tokens behind it, from the inference cost ledger. The
+ * period, filters and grouping live here, so switching tabs keeps them. Needs usage:read.
+ */
 export function SpendSection() {
-  const { can } = usePermissions()
+  const [tab, setTab] = useURLStringState<SpendTab>('tab', 'spend', SPEND_TABS)
   const [period, setPeriod] = useState<SpendPeriod>('30d')
   // Re-read the clock each minute so the default ranges roll over at UTC midnight.
   const today = utcDay(useTick(60_000))
@@ -42,17 +55,17 @@ export function SpendSection() {
   )
   const query = useMemo(() => ({ ...range, filters: toQueryFilters(active) }), [range, active])
   const summary = useQuery(queries.spend.summary(query))
-  const breakdown = useQuery(queries.spend.breakdown({ ...query, by, by2, limit: 50 }))
-  const topWorkStreams = useQuery(queries.spend.breakdown({ ...query, by: 'workStream', limit: 5 }))
-  const topAgents = useQuery(queries.spend.breakdown({ ...query, by: 'agent', limit: 5 }))
 
-  const addFilter = (dimension: SpendDimension, key: string | null, label?: string) =>
+  const addFilter: SpendAddFilter = (dimension, key, label) =>
     setActive((current) => ({ ...current, [dimension]: { key, label: label ?? key ?? 'none' } }))
-  const filterFrom = (source: typeof breakdown.data) => (dimension: SpendDimension, key: string | null) => {
-    if (!source) return addFilter(dimension, key)
-    const first = dimension === source.by
-    const row = source.rows.find((candidate) => (first ? candidate.key : candidate.key2) === key)
-    addFilter(dimension, key, first ? row?.label : row?.label2)
+  const grouping: SpendGrouping = {
+    by,
+    by2,
+    onByChange: (next) => {
+      setBy(next)
+      if (by2 === next) setBy2(undefined)
+    },
+    onBy2Change: setBy2,
   }
 
   const periodLabel = period === 'custom' ? `${custom.from} – ${custom.to}` : SPEND_PERIOD_LABELS[period].toLowerCase()
@@ -66,10 +79,19 @@ export function SpendSection() {
           Spend
         </h2>
         <p className="text-sm text-secondary">
-          What model calls cost across this instance, by squad, work stream, agent, person, feature, model and account.
-          Subscription fees count as their own line.
+          {tab === 'tokens'
+            ? 'The tokens model calls used across this instance, split by how providers price them.'
+            : 'What model calls cost across this instance, by squad, work stream, agent, person, feature, model and account. Subscription fees count as their own line.'}
         </p>
       </div>
+
+      <SegmentedControl
+        ariaLabel="Spend view"
+        size="compact"
+        options={SPEND_TABS.map((value) => ({ value, label: TAB_LABELS[value] }))}
+        value={tab}
+        onChange={setTab}
+      />
 
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         {/* On a phone the six periods are wider than the screen: they wrap inside their tray. */}
@@ -147,63 +169,29 @@ export function SpendSection() {
         <p role="alert" className="text-sm text-status-danger-400">
           {summary.error.message}
         </p>
-      ) : !summary.data ? (
-        <p className="text-sm text-muted">Loading spend…</p>
       ) : (
-        <>
-          <SpendTotals
-            summary={summary.data}
-            periodLabel={periodLabel}
-            preview={preview}
-            onPreviewChange={setPreview}
-          />
-          <SpendDailyChart series={summary.data.series} from={range.from} to={range.to} showList={preview} />
-        </>
+        !summary.data && <p className="text-sm text-muted">Loading spend…</p>
       )}
 
-      <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
-        <SpendBreakdownTable
-          title="Top work streams"
-          breakdown={topWorkStreams.data}
-          loading={topWorkStreams.isPending}
-          showList={false}
-          onFilter={filterFrom(topWorkStreams.data)}
+      {tab === 'tokens' ? (
+        <SpendTokensTab
+          query={query}
+          summary={summary.isError ? undefined : summary.data}
+          periodLabel={periodLabel}
+          grouping={grouping}
+          onAddFilter={addFilter}
         />
-        <SpendBreakdownTable
-          title="Top agents"
-          breakdown={topAgents.data}
-          loading={topAgents.isPending}
-          showList={false}
-          onFilter={filterFrom(topAgents.data)}
-        />
-      </div>
-
-      <div data-setting-target="spend-breakdown">
-        <SpendBreakdownTable
-          title="Breakdown"
-          breakdown={breakdown.data}
-          loading={breakdown.isPending}
-          showList={preview}
-          by={by}
-          by2={by2}
-          onByChange={(next) => {
-            setBy(next)
-            if (by2 === next) setBy2(undefined)
-          }}
-          onBy2Change={setBy2}
-          onFilter={filterFrom(breakdown.data)}
-        />
-      </div>
-
-      {summary.data && (
-        <SubscriptionAccounts
-          subscriptions={summary.data.subscriptions}
-          feesIncluded={summary.data.meta.feesIncluded}
-          canWrite={can('provider-auth:write')}
+      ) : (
+        <SpendCostTab
+          query={query}
+          summary={summary.isError ? undefined : summary.data}
+          periodLabel={periodLabel}
+          preview={preview}
+          onPreviewChange={setPreview}
+          grouping={grouping}
+          onAddFilter={addFilter}
         />
       )}
-
-      {summary.data && can('settings:write') && <SpendRetentionSetting days={summary.data.meta.retentionDays} />}
     </section>
   )
 }

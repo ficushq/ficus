@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { daysInRange, formatTokens, periodRange } from './spendUi'
+import { daysInRange, formatCacheHitRate, formatEffectivePrice, formatTokens, periodRange } from './spendUi'
 
 const now = new Date('2026-03-15T18:30:00Z')
 
@@ -42,4 +42,25 @@ test('formatTokens is compact', () => {
     '4.6M',
     '2.0B',
   ])
+})
+
+const split = { inputTokens: 100, cacheReadTokens: 250, cacheWriteTokens: 50, outputTokens: 600 }
+const none = { inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+
+test('the cache hit rate is cache reads over prompt tokens, without output', () => {
+  expect(formatCacheHitRate(split)).toBe('62.5%')
+  expect(formatCacheHitRate({ ...none, inputTokens: 10 })).toBe('0.0%')
+  // Output alone (or nothing at all) has no prompt to hit.
+  expect(formatCacheHitRate({ ...none, outputTokens: 10 })).toBe('—')
+  expect(formatCacheHitRate(none)).toBe('—')
+})
+
+test('the effective price divides list cost by every token', () => {
+  expect(formatEffectivePrice({ ...split, listUsd: 0.003, approximate: false })).toBe('$3.00')
+  expect(formatEffectivePrice({ ...split, listUsd: 0.003, approximate: true })).toBe('≈ $3.00')
+  expect(formatEffectivePrice({ ...split, listUsd: 0, approximate: false })).toBe('$0.00')
+  // No call has a known price, so $0 would be wrong.
+  expect(formatEffectivePrice({ ...split, listUsd: 0, approximate: true })).toBe('—')
+  // Audio billed by the second has a cost and no tokens.
+  expect(formatEffectivePrice({ ...none, listUsd: 1, approximate: false })).toBe('—')
 })

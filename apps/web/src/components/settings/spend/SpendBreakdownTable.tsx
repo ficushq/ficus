@@ -1,38 +1,6 @@
-import { SPEND_DIMENSIONS, type SpendBreakdown, type SpendDimension } from '@ficus/shared'
-import { SelectionPopup } from '../../ThemedPopup'
-import { DIMENSION_LABELS, formatSpend, formatTokens, formatUsd } from './spendUi'
-
-const NONE = 'none'
-const dimensionOptions = SPEND_DIMENSIONS.map((dimension) => ({ value: dimension, label: DIMENSION_LABELS[dimension] }))
-
-function DimensionPicker<T extends string>({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string
-  value: T
-  options: readonly { value: T; label: string }[]
-  onChange: (value: T) => void
-}) {
-  return (
-    <SelectionPopup
-      label={label}
-      value={value}
-      options={options}
-      onChange={onChange}
-      className="ficus-field px-2 py-1 text-sm"
-    >
-      {options.find((option) => option.value === value)?.label ?? value}
-    </SelectionPopup>
-  )
-}
-
-/** Amounts, counts and shares never break inside (a "≈" stays with its amount), with a gap before each. */
-const FIGURE = 'whitespace-nowrap pl-3 text-right tabular-nums'
-/** Calls and tokens get their own columns from `sm` up; on a phone they sit under the row's label. */
-const WIDE_ONLY = 'hidden sm:table-cell'
+import type { SpendBreakdown, SpendDimension } from '@ficus/shared'
+import { BreakdownPickers } from './BreakdownPickers'
+import { DIMENSION_LABELS, FIGURE, formatSpend, formatTokens, formatUsd, WIDE_ONLY } from './spendUi'
 
 const countLabel = (count: number, one: string, many: string) =>
   `${count.toLocaleString('en-US')} ${count === 1 ? one : many}`
@@ -75,18 +43,7 @@ export function SpendBreakdownTable({
         <h3 id={headingId} className="text-sm font-medium text-primary">
           {title}
         </h3>
-        {by && onByChange && (
-          <>
-            <DimensionPicker label="Group by" value={by} options={dimensionOptions} onChange={onByChange} />
-            <span className="text-xs text-muted">then</span>
-            <DimensionPicker
-              label="Then by"
-              value={by2 ?? NONE}
-              options={[{ value: NONE, label: 'Nothing' }, ...dimensionOptions.filter((option) => option.value !== by)]}
-              onChange={(value) => onBy2Change?.(value === NONE ? undefined : (value as SpendDimension))}
-            />
-          </>
-        )}
+        {by && onByChange && <BreakdownPickers by={by} by2={by2} onByChange={onByChange} onBy2Change={onBy2Change} />}
       </div>
       {rows.length === 0 ? (
         <p className="text-sm text-muted">{loading ? 'Loading…' : 'No spend in this period.'}</p>

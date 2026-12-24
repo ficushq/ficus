@@ -4,7 +4,13 @@
  */
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
-import { INFERENCE_BILLING, SPEND_DIMENSIONS, SPEND_MAX_RANGE_DAYS, type SpendFilters } from '@ficus/shared'
+import {
+  INFERENCE_BILLING,
+  SPEND_DIMENSIONS,
+  SPEND_MAX_RANGE_DAYS,
+  SPEND_SORTS,
+  type SpendFilters,
+} from '@ficus/shared'
 import { requirePermission } from '../middleware/require-permission'
 import { spendBreakdown, spendSummary } from '../services/inference-usage/query'
 
@@ -32,6 +38,7 @@ const breakdownSchema = rangeSchema.extend({
   by: z.enum(SPEND_DIMENSIONS),
   by2: z.enum(SPEND_DIMENSIONS).optional(),
   limit: z.coerce.number().int().min(1).max(200).optional(),
+  sort: z.enum(SPEND_SORTS).optional(),
 })
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; error: string }
@@ -75,15 +82,14 @@ app.get('/summary', requirePermission('usage:read'), async (c) => {
   return c.json(await spendSummary(range.value, filtersOf(query.value)))
 })
 
-/** Spend grouped by one dimension (`by`), optionally split by a second (`by2`). */
+/** Spend grouped by one dimension (`by`), optionally split by a second (`by2`), largest first by `sort`. */
 app.get('/breakdown', requirePermission('usage:read'), async (c) => {
   const query = parseQuery(c, breakdownSchema)
   if (!query.ok) return c.json({ error: query.error }, 400)
   const range = rangeOf(query.value)
   if (!range.ok) return c.json({ error: range.error }, 400)
-  return c.json(
-    await spendBreakdown(range.value, filtersOf(query.value), query.value.by, query.value.by2, query.value.limit ?? 50)
-  )
+  const { by, by2, limit = 50, sort } = query.value
+  return c.json(await spendBreakdown(range.value, filtersOf(query.value), by, by2, limit, {}, sort))
 })
 
 export default app

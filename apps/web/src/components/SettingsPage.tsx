@@ -182,6 +182,8 @@ export function SettingsPage({ dependencies = {} }: SettingsPageProps) {
       const next = new URLSearchParams(prev)
       if (target) next.set('setting', target)
       else next.delete('setting')
+      // A page's own tab means nothing on another page.
+      next.delete('tab')
       if (section === 'account') {
         next.delete('section')
       } else {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { eq, inArray } from 'drizzle-orm'
+import type { SpendTokenSplit } from '@ficus/shared'
 import { db, inferenceUsage, inferenceUsageDaily } from '../../db'
 import type { Account, AccountStoreV1 } from '../agent/account-store'
 import { detailCutoff, spendBreakdown, spendSummary } from './query'
@@ -9,6 +10,14 @@ const now = new Date('2026-09-20T12:00:00Z')
 const retentionDays = 180
 const squadA = crypto.randomUUID()
 const squadB = crypto.randomUUID()
+/** A token split with the given counts and zeros for the rest. */
+const split = (counts: Partial<SpendTokenSplit> = {}): SpendTokenSplit => ({
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadTokens: 0,
+  cacheWriteTokens: 0,
+  ...counts,
+})
 let marker: string
 
 const store = (): AccountStoreV1 => ({
@@ -122,8 +131,8 @@ describe('spend queries', () => {
     const summary = await spendSummary(september, { squadId: squadA }, options())
     expect(summary.totals).toMatchObject({ calls: 2, billedUsd: 4, listUsd: 4, inputTokens: 1000, outputTokens: 500 })
     expect(summary.series).toEqual([
-      { day: '2026-09-19', billedUsd: 1, listUsd: 1, calls: 1, tokens: 500 },
-      { day: '2026-09-20', billedUsd: 3, listUsd: 3, calls: 1, tokens: 1000 },
+      { day: '2026-09-19', billedUsd: 1, listUsd: 1, calls: 1, tokens: 500, ...split({ outputTokens: 500 }) },
+      { day: '2026-09-20', billedUsd: 3, listUsd: 3, calls: 1, tokens: 1000, ...split({ inputTokens: 1000 }) },
     ])
     // A squad filter is a slice of the calls: subscription fees cannot be split by it.
     expect(summary.subscriptions).toEqual([])
@@ -137,7 +146,14 @@ describe('spend queries', () => {
       options()
     )
     expect(summary.totals).toMatchObject({ calls: 9, billedUsd: 6 })
-    expect(summary.series[0]).toEqual({ day: '2026-02-10', billedUsd: 2, listUsd: 2, calls: 7, tokens: 70 })
+    expect(summary.series[0]).toEqual({
+      day: '2026-02-10',
+      billedUsd: 2,
+      listUsd: 2,
+      calls: 7,
+      tokens: 70,
+      ...split({ inputTokens: 70 }),
+    })
   })
 
   test('subscription calls bill nothing, fees are line items, and the preview prices every call', async () => {
@@ -230,6 +246,72 @@ describe('spend queries', () => {
 
     const bySquad = await spendBreakdown(september, { model: 'gpt-5.5' }, 'squad', undefined, 50, options())
     expect(bySquad.rows.find((row) => row.key === squadB)?.label).toBe(`Deleted (${squadB.slice(0, 8)})`)
+  })
+
+  test('ordering by tokens counts all four kinds, across rollups and per-call rows, before the row limit', async () => {
+    const cached = split({ inputTokens: 100, outputTokens: 20, cacheReadTokens: 9000, cacheWriteTokens: 300 })
+    const rolledUp = split({ inputTokens: 10, cacheReadTokens: 600 })
+    await db.insert(inferenceUsage).values({
+      occurredAt: new Date('2026-09-18T08:00:00Z'),
+      feature: 'agent-turn',
+      provider: 'openai-codex',
+      model: 'cached-model',
+      billing: 'subscription',
+      ...cached,
+      costNanodollars: 0,
+      listCostNanodollars: 500_000_000,
+      squadId: squadA,
+      source: { marker },
+    })
+    await db.insert(inferenceUsageDaily).values({
+      day: '2026-02-11',
+      feature: 'agent-turn',
+      provider: 'openai-codex',
+      model: 'cached-model',
+      billing: 'subscription',
+      squadId: squadA,
+      calls: 2,
+      ...rolledUp,
+    })
+    const range = { from: new Date('2026-02-01T00:00:00Z'), to: september.to }
+    const breakdown = (limit: number, sort?: 'cost' | 'tokens') =>
+      spendBreakdown(range, { squadId: squadA }, 'model', undefined, limit, options(), sort)
+
+    // It bills nothing, so by cost it is last and a short list drops it. By tokens it leads.
+    const byCost = await breakdown(50)
+    expect(byCost.rows.map((row) => row.key)).toEqual(['claude-sonnet-4-5', 'claude-opus-4-5', 'cached-model'])
+    expect((await breakdown(2)).rows.map((row) => row.key)).not.toContain('cached-model')
+    const byTokens = await breakdown(1, 'tokens')
+    expect(byTokens.truncated).toBe(true)
+    expect(byTokens.rows).toEqual([
+      expect.objectContaining({
+        key: 'cached-model',
+        calls: 3,
+        tokens: 10_030,
+        billedUsd: 0,
+        listUsd: 0.5,
+        ...split({ inputTokens: 110, outputTokens: 20, cacheReadTokens: 9600, cacheWriteTokens: 300 }),
+      }),
+    ])
+    const all = await breakdown(50, 'tokens')
+    expect(all.rows.map((row) => [row.key, row.tokens])).toEqual([
+      ['cached-model', 10_030],
+      ['claude-sonnet-4-5', 1070],
+      ['claude-opus-4-5', 500],
+    ])
+
+    const summary = await spendSummary(range, { squadId: squadA }, options())
+    expect(summary.series.find((point) => point.day === '2026-09-18')).toMatchObject({ tokens: 9420, ...cached })
+    expect(summary.series.find((point) => point.day === '2026-02-11')).toMatchObject({ tokens: 610, ...rolledUp })
+  })
+
+  test('a range with no calls has zero tokens, no series and no rows', async () => {
+    const empty = { squadId: crypto.randomUUID() }
+    const summary = await spendSummary(september, empty, options())
+    expect(summary.totals).toMatchObject({ calls: 0, listUsd: 0, approximate: false, ...split() })
+    expect(summary.series).toEqual([])
+    const breakdown = await spendBreakdown(september, empty, 'model', undefined, 50, options(), 'tokens')
+    expect(breakdown).toEqual({ by: 'model', rows: [], truncated: false })
   })
 
   test('backfilled agent turns count at list price only, under a before-tracking label', async () => {

@@ -13,8 +13,10 @@ import {
   type SpendBreakdownRow,
   type SpendDimension,
   type SpendFilters,
+  type SpendSort,
   type SpendSubscriptionLine,
   type SpendSummary,
+  type SpendTokenSplit,
 } from '@ficus/shared'
 import { agents, db, squads, users, workStreams } from '../../db'
 import { readAccountStore, type Account, type AccountStoreV1 } from '../agent/account-store'
@@ -190,6 +192,11 @@ function measures(row: MeasureRow | undefined) {
   }
 }
 
+function tokenSplit(measured: SpendTokenSplit): SpendTokenSplit {
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = measured
+  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens }
+}
+
 /** Subscription fees apply only when the view is not narrowed to a slice of the calls they pay for. */
 function feesApply(filters: SpendFilters): boolean {
   const narrowing: Array<keyof SpendFilters> = ['squadId', 'workStreamId', 'agentId', 'userId', 'feature', 'model']
@@ -346,6 +353,7 @@ export async function spendSummary(
         listUsd: point.listUsd,
         calls: point.calls,
         tokens: point.tokens,
+        ...tokenSplit(point),
       }
     }),
     subscriptions,
@@ -464,14 +472,22 @@ function labelOf(dimension: SpendDimension, key: string | null, labels: Map<stri
   )
 }
 
-/** Spend grouped by one dimension, or two, largest first. */
+const SORT_SQL: Record<SpendSort, SQL> = {
+  cost: sql`coalesce(sum(cost_nanodollars), 0) DESC, coalesce(sum(list_cost), 0) DESC, coalesce(sum(calls), 0) DESC`,
+  tokens: sql`
+    coalesce(sum(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens), 0) DESC,
+    coalesce(sum(list_cost), 0) DESC, coalesce(sum(calls), 0) DESC`,
+}
+
+/** Spend grouped by one dimension, or two, largest first by billed cost or by tokens. */
 export async function spendBreakdown(
   range: SpendRange,
   filters: SpendFilters,
   by: SpendDimension,
   by2?: SpendDimension,
   limit = 50,
-  options: SpendQueryOptions = {}
+  options: SpendQueryOptions = {},
+  sort: SpendSort = 'cost'
 ): Promise<SpendBreakdown> {
   const store = options.store ?? readAccountStore()
   const source = sourceSql(range, filters, boundarySql(options))
@@ -483,7 +499,7 @@ export async function spendBreakdown(
     ...(await db.execute<MeasureRow & { key: string | null; key2: string | null }>(sql`
       SELECT ${keys}, ${MEASURES} FROM (${source}) src
       GROUP BY 1, 2
-      ORDER BY coalesce(sum(cost_nanodollars), 0) DESC, coalesce(sum(list_cost), 0) DESC, coalesce(sum(calls), 0) DESC
+      ORDER BY ${SORT_SQL[sort]}
       LIMIT ${limit + 1}
     `)),
   ]
@@ -505,6 +521,7 @@ export async function spendBreakdown(
         ...(second ? { key2: row.key2, label2: labelOf(second, row.key2, labels2) } : {}),
         calls: measured.calls,
         tokens: measured.tokens,
+        ...tokenSplit(measured),
         billedUsd: measured.billedUsd,
         listUsd: measured.listUsd,
         approximate: measured.approximate,

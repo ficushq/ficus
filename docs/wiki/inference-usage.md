@@ -157,10 +157,19 @@ Backfilled rows have `source.backfilled = true`. Their provider and model are em
 
 To check or re-run by hand: `bun run --filter core usage:ledger-backfill [--squad <uuid> | --agent <uuid>...] [--apply]`. Without `--apply` it is a dry run.
 
+## Token counts and cache hit rate
+
+Settings → Spend has two tabs over the same calls, sharing the period, filters and grouping. **Spend** is about cost. **Tokens** shows the token counts by how providers price them, so a different model's or provider's prices can be applied to them. `?section=spend&tab=tokens` links to it.
+
+- **The four counts** never overlap: uncached input (`inputTokens`), cache reads, cache writes and output. Prompt tokens are input + cache read + cache write. The summary's totals, each day of its `series` and every breakdown row carry all four, and `tokens` is their sum.
+- **Cache hit rate** = cache read / (input + cache read + cache write). It shows a dash when there are no prompt tokens.
+- **Effective list price per million tokens** = list cost / all four counts. It uses the list cost because subscription calls bill $0. It is marked "≈" under the same rule as every other amount (`approximate`: a call had an estimated cost or no known list price), and shows a dash when there are no tokens or no call has a known price. Calls priced by something other than tokens (transcription, TTS) add their list cost but no tokens, so filter to a model or feature for its own price.
+- The tab's breakdown asks for `sort=tokens`; the Spend tab keeps the default order by cost.
+
 ## API and permission
 
 - `GET /api/spend/summary`: totals (with the [one-hour cache writes](#one-hour-cache-writes)), daily series, subscription line items, projection and retention metadata.
-- `GET /api/spend/breakdown?by=<dimension>[&by2=<dimension>][&limit=]`: grouped spend, largest first.
+- `GET /api/spend/breakdown?by=<dimension>[&by2=<dimension>][&limit=][&sort=cost|tokens]`: grouped spend, largest first. `sort` is `cost` (billed cost) by default; `tokens` orders by all four token counts together. The order applies before `limit`, so a short list by tokens holds the rows with the most tokens, not the costliest rows re-sorted.
 
 Both take `from`/`to` (ISO; the last 30 days by default, at most 400 days) and filters: `squadId`, `workStreamId`, `agentId`, `userId`, `feature`, `provider`, `model`, `accountId` (`provider/id`) and `billing`. An empty filter value matches calls with no value.
 

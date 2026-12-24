@@ -78,7 +78,7 @@ export const RENDERED_CHECKS: readonly RenderedCheck[] = [
   { script: 'check-review-changes.ts', fixture: 'scripts/fixtures/review-changes.tsx', seconds: 30 },
   { script: 'check-reply-suggestions-layout.ts', fixture: 'scripts/fixtures/reply-suggestions.tsx', seconds: 15 },
   { script: 'check-sandbox-processes.ts', fixture: 'scripts/fixtures/sandbox-processes.tsx', seconds: 15 },
-  { script: 'check-spend-layout.ts', fixture: 'scripts/fixtures/spend.tsx', seconds: 10 },
+  { script: 'check-spend-layout.ts', fixture: 'scripts/fixtures/spend.tsx', seconds: 20 },
   { script: 'check-squad-cards.ts', fixture: 'scripts/fixtures/squad-cards.tsx', seconds: 120 },
   { script: 'check-squad-people.ts', fixture: 'scripts/fixtures/squad-people.tsx', seconds: 15 },
   { script: 'check-squad-chat-header-layout.ts', fixture: 'scripts/fixtures/squad-chat-header.tsx', seconds: 15 },

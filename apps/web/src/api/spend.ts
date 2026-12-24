@@ -1,4 +1,4 @@
-import type { SpendBreakdown, SpendDimension, SpendFilters, SpendSummary } from '@ficus/shared'
+import type { SpendBreakdown, SpendDimension, SpendFilters, SpendSort, SpendSummary } from '@ficus/shared'
 import { apiFetch } from './client'
 
 export interface SpendQuery {
@@ -20,11 +20,11 @@ export function getSpendSummary(query: SpendQuery): Promise<SpendSummary> {
   return apiFetch<SpendSummary>(`/spend/summary?${params(query)}`)
 }
 
-/** Spend grouped by one dimension, optionally split by a second (needs usage:read). */
+/** Spend grouped by one dimension, optionally split by a second, by cost unless sorted by tokens (needs usage:read). */
 export function getSpendBreakdown(
-  query: SpendQuery & { by: SpendDimension; by2?: SpendDimension; limit?: number }
+  query: SpendQuery & { by: SpendDimension; by2?: SpendDimension; limit?: number; sort?: SpendSort }
 ): Promise<SpendBreakdown> {
   return apiFetch<SpendBreakdown>(
-    `/spend/breakdown?${params(query, { by: query.by, by2: query.by2, limit: query.limit })}`
+    `/spend/breakdown?${params(query, { by: query.by, by2: query.by2, limit: query.limit, sort: query.sort })}`
   )
 }
