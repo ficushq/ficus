@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { normalizeContext } from '@earendil-works/pi-ai'
 import { stream } from '@earendil-works/pi-ai/api/anthropic-messages'
 
 // Pins the pi-ai patch that leaves an unreported cache-write split undefined. Unpatched, pi reports 0, and
@@ -39,11 +40,10 @@ async function usageFor(cacheCreation: unknown) {
     contextWindow: 200_000,
     maxTokens: 100,
   }
-  const message = await stream(
-    model,
-    { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] },
-    { apiKey: 'test', maxRetries: 0 }
-  ).result()
+  const message = await stream(model, normalizeContext({ messages: [{ role: 'user', content: 'hi', timestamp: 0 }] }), {
+    apiKey: 'test',
+    maxRetries: 0,
+  }).result()
   expect(message.errorMessage).toBeUndefined()
   expect(message.usage.cacheWrite).toBe(100)
   return message.usage.cacheWrite1h
