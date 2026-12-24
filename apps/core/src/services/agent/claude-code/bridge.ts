@@ -12,9 +12,10 @@
  * restart mid-tool) starts a fresh session seeded with the transcript. A one-off call (a compaction
  * or branch summary, which pi sends with `cacheRetention: 'none'`) runs in its own session that is
  * closed and forgotten once it settles.
- * After a reply with no text and no tool call, Claude Code asks the model again by itself. Following a
- * successful tool call that is switched off (`CLAUDE_CODE_TERMINAL_MCP_TOOLS`), so an agent may end
- * silently; where it still happens, the pi turn stays open and the new response is part of it.
+ * After a reply with no text and no tool call, Claude Code asks the model again by itself. Once an agent
+ * tool call has succeeded in the user turn, that is off for the rest of it, later failed calls included
+ * (`CLAUDE_CODE_TERMINAL_MCP_TOOLS`), so an agent may end silently; until then, the pi turn stays open
+ * and the new response is part of it.
  * A compaction keeps the latest response, so it is recognised by the changed first message of pi's
  * conversation.
  */
@@ -589,8 +590,9 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
           MCP_TOOL_TIMEOUT: MCP_TOOL_TIMEOUT_MS,
           // On only when the session's plan holds tools back; otherwise every tool is declared.
           ENABLE_TOOL_SEARCH: toolLabels.enableToolSearch,
-          // Claude Code does not ask for a visible reply after a successful call of a tool named here:
-          // an agent may end silently once it has acted, and Ficus decides whether it carries on.
+          // Once a tool named here has succeeded, Claude Code does not ask for a visible reply in the
+          // rest of that user turn, even after a later call fails: an agent may end silently once it
+          // has acted, and Ficus decides whether it carries on.
           // Undocumented; a Claude Code that ignores it asks again, and the turn is held open for that.
           CLAUDE_CODE_TERMINAL_MCP_TOOLS: tools.map((tool) => `${CLAUDE_TOOL_PREFIX}${tool.name}`).join(','),
         }),

@@ -356,12 +356,13 @@ Claude Code has its own answer to an empty reply: it asks the model again in the
 ("Your previous response had no visible output"), up to once in a row, or up to three times
 when the reply hit the token limit. The bridge handles that in two parts:
 
-- After a successful tool call it is switched off, because an agent often ends silently once it
+- Once any agent tool call has succeeded in the current user turn, the question is off for the
+  rest of that turn, even after a later call fails, because an agent often ends silently once it
   has acted. The bridge names every agent tool in `CLAUDE_CODE_TERMINAL_MCP_TOOLS`, and Ficus's
   own continuation decides whether the agent carries on, as on the API path. The variable is
   undocumented (checked with Claude Code 2.1.352); a version that ignores it asks again.
-- Everywhere else (no tool call before it, or a failed one) there is no switch, so the pi turn
-  stays open after an empty reply. The next response joins the same pi message, tool calls and
+- While no agent tool call has succeeded in the user turn, there is no switch, so Claude Code
+  asks again and the pi turn stays open after an empty reply for that. The next response joins the same pi message, tool calls and
   tokens included; if Claude Code sends its result instead, the turn ends as empty. An abort or
   a process exit ends the turn as usual, and five minutes without any message from Claude Code
   end it as empty and close the process. A refusal is never held open.
