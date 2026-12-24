@@ -44,12 +44,29 @@ function normalizedWording(text: string): string {
   return foldedText(text).replace(/[_-]+/g, ' ').trim()
 }
 
+// These checks run synchronously on agent text of any length, so each pattern must read a
+// text about once. A pattern that starts at many places and then scans ahead for its ending
+// is written as a global pattern instead: where the ending is missing, it takes the text
+// that later starts would only scan again and leaves its group unset. See {@link matchIn}.
+
+/** The first match. A global pattern matches only where its group took part. */
+function matchIn(text: string, pattern: RegExp): RegExpExecArray | undefined {
+  if (!pattern.global) return pattern.exec(text) ?? undefined
+  for (const match of text.matchAll(pattern)) if (match[1] !== undefined) return match
+  return undefined
+}
+
 // Service lifecycle actions an agent may ask permission to perform itself. Read-only
 // subcommands (status, show, is-active, list-units, ...) are host forensics instead.
 const SYSTEMCTL_LIFECYCLE =
   '(?:start|stop|restart|reload|try-restart|reload-or-restart|try-reload-or-restart|enable|disable)'
 const SYSTEMCTL_FLAGS = '(?:\\s+-\\S+)*'
-const SYSTEMCTL_LIFECYCLE_COMMAND = new RegExp(`\\bsystemctl${SYSTEMCTL_FLAGS}\\s+${SYSTEMCTL_LIFECYCLE}\\b`)
+const SYSTEMCTL_LIFECYCLE_COMMAND = new RegExp(`\\bsystemctl${SYSTEMCTL_FLAGS}(\\s+${SYSTEMCTL_LIFECYCLE}\\b)?`, 'g')
+const SYSTEMCTL_STATE_COMMAND = new RegExp(
+  `\\bsystemctl${SYSTEMCTL_FLAGS}(\\s+(?:status|show|cat|is-active|is-enabled|is-failed|list-[a-z-]+)\\b)?`,
+  'g'
+)
+const JOURNALCTL_WITH_FLAGS = /\bjournalctl\s+-\S+\b/
 /** Running systemctl for anything other than a lifecycle action (status, bare systemctl, ...). */
 const SYSTEMCTL_NON_LIFECYCLE_RUN = new RegExp(
   `(?:\\b(?:run|execute|invoke|use)\\s+[\`'"]?(?:sudo\\s+)?|^[\`'"]?)systemctl\\b(?!${SYSTEMCTL_FLAGS}\\s+${SYSTEMCTL_LIFECYCLE}\\b)`
@@ -68,18 +85,23 @@ const HOST_ACTION = `(?:${LOG_IN}|check(?!\\s+(?:out|whether|if|with)\\b)|inspec
 const DECISION =
   '(?:choose|pick|select|decide|approve|accept|reject|review|confirm(?!\\s+(?:in|on|via|with|by)\\b)|prefer|rank|answer|clarify|explain|describe|say|let me know|(?:tell|share|show)\\s+(?:me\\s+)?(?:which|whether|if|when|how|your (?:choice|preference))|like(?!\\s+to\\b)|rather|live with|merge|add|keep|wait|hold|postpone|schedule|rename)\\b'
 const FILLER = '(?:(?:please|just|also|then|first|quickly|now|either|go|and)\\s+)*'
+/** In a run of filler every "please" leads to the same words, so only the last one is read. */
+const LAST_PLEASE = 'please(?!\\s+(?:(?:just|also|then|first|quickly|now|either|go|and)\\s+)*please\\s+[\\w`\'"])'
+/** A line break stops at the next one, which starts a sentence itself. */
 const SENTENCE_START =
-  '(?:^|[.!?;\\n]\\s*)(?:(?:[-*•]|\\d+[.)])\\s*)?(?:(?:then|also|first|next|now|just|go ahead and),?\\s+)?'
+  '(?:^|[.!?;]\\s*|\\n[^\\S\\n]*)(?:(?:[-*•]|\\d+[.)])\\s*)?(?:(?:then|also|first|next|now|just|go ahead and),?\\s+)?'
 /** Asks a person to act. Only a decision verb makes it an ordinary question. */
 const ASKS_TO_ACT =
-  "(?:\\b(?:please|kindly|feel free to|go ahead and)|\\b(?:can|could|would|will) you|\\byou (?:be )?(?:able|willing) to|(?<!\\b(?:do|did|should)\\s)\\byou(?:'ll)?(?:\\s+(?:will|then|also|first|just))*\\s+(?:must|should|need to|have to)|\\bmind(?= \\w+ing)|\\bif you could|\\b(?:then|next),? you(?: can)?|\\byou to|\\bon you to|\\byour next step(?: is(?: to)?)?|\\b(?:someone|somebody|person|human|operator|admin)\\b[^.!?;\\n]{0,24}\\b(?:should|must|can|could|needs to|has to))" +
+  `(?:\\b(?:${LAST_PLEASE}|kindly|feel free to|go ahead and)|\\b(?:can|could|would|will) you|\\byou (?:be )?(?:able|willing) to|(?<!\\b(?:do|did|should)\\s)\\byou(?:'ll)?(?:\\s+(?:will|then|also|first|just))*\\s+(?:must|should|need to|have to)|\\bmind(?= \\w+ing)|\\bif you could|\\b(?:then|next),? you(?: can)?|\\byou to|\\bon you to|\\byour next step(?: is(?: to)?)?|\\b(?:someone|somebody|person|human|operator|admin)\\b[^.!?;\\n]{0,24}\\b(?:should|must|can|could|needs to|has to))` +
   `[\\s:,]+(?!${FILLER}${DECISION})(?=[\\w\`'"])`
 /** Even a decision verb asks for host work when it points at one box: "confirm the SSH version on your box". */
 const ASKED_ABOUT_HOST = new RegExp(
   `\\b(?:please|(?:can|could|would|will) you)\\b[^.!?;\\n]*\\b(?:on|in|into)\\s+(?:the|your|that|this)\\s+${HOST_NOUN}\\b`
 )
+/** Filler up to the end of its line; the next line starts a sentence of its own. */
+const LINE_FILLER = '(?:(?:please|just|also|then|first|quickly|now|either|go|and)[^\\S\\n]+)*'
 /** An imperative ("Check ...") or plain "you ..." statement, up to its verb. */
-const TELLS = `(?:${SENTENCE_START}(?:(?:over|via|through|using|from|on)\\s[^,:.!?;\\n]{1,40}[,:]\\s*)?(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${FILLER}`
+const TELLS = `(?:${SENTENCE_START}(?:(?:over|via|through|using|from|on)\\s[^,:.!?;\\n]{1,40}[,:]\\s*)?(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${LINE_FILLER}`
 const PERSON_ASKED = new RegExp(ASKS_TO_ACT)
 const TOLD_TO_LOG_IN = new RegExp(`(?:${ASKS_TO_ACT}${FILLER}|${TELLS})${LOG_IN}\\b`)
 const TOLD_TO_ACT = new RegExp(`${TELLS}${HOST_ACTION}\\b`)
@@ -89,20 +111,22 @@ const TOLD_TO_USE = new RegExp(
 
 const CLAUSE_START = `(?:[,:;.!?\\n]|\\s[-–]|—)\\s*(?:so\\s+)?${FILLER}`
 /** An instruction after another clause: "If so, log in ...", "..., so reboot the box". */
-const CLAUSE_INSTRUCTION = new RegExp(
-  `(?:${CLAUSE_START}|\\b(?:and|so|then)\\s+)${LOG_IN}\\b|` +
-    `${CLAUSE_START}${HOST_ACTION}\\b[^.!?;\\n]*?(?:\\b(?:the|your|that|this|my|on)\\s+(?:\\w+\\s+){0,2}${HOST_NOUN}|\\bsshd)\\b`
+const CLAUSE_LOG_IN = new RegExp(`(?:${CLAUSE_START}|\\b(?:and|so|then)\\s+)${LOG_IN}\\b`)
+const CLAUSE_HOST_ACTION = new RegExp(
+  `(${CLAUSE_START}${HOST_ACTION}\\b[^.!?;\\n]*?(?:\\b(?:the|your|that|this|my|on)\\s+(?:\\w+\\s+){0,2}${HOST_NOUN}|\\bsshd)\\b)|` +
+    `${CLAUSE_START}${HOST_ACTION}\\b[^.!?;\\n]*`,
+  'g'
 )
 /** The agent is the one acting, so a list of its own steps is not an instruction. */
 const AGENT_ACTS =
   /\b(?:i will|i'll|i can|may i|can i|should i|we will|shall we|me to)\b(?!\s+(?:wait|hold|continue|proceed)\b)/
 
 function instructsAfterClause(folded: string): boolean {
-  return folded
-    .split(/[.!?;]\s+|\n/)
-    .some(
-      (sentence, index) => !AGENT_ACTS.test(sentence) && CLAUSE_INSTRUCTION.test(index ? `. ${sentence}` : sentence)
-    )
+  return folded.split(/[.!?;]\s+|\n/).some((sentence, index) => {
+    if (AGENT_ACTS.test(sentence)) return false
+    const clauses = index ? `. ${sentence}` : sentence
+    return CLAUSE_LOG_IN.test(clauses) || matchIn(clauses, CLAUSE_HOST_ACTION) !== undefined
+  })
 }
 
 /** What precedes a command being run or handed over: "run `", "I will", "give me", "~/." */
@@ -181,15 +205,34 @@ function directsPerson(normalized: string): boolean {
 /** The first pattern's match, so a refusal can quote the words that caused it. */
 function firstMatch(text: string, ...patterns: RegExp[]): string | undefined {
   for (const pattern of patterns) {
-    const matched = pattern.exec(text)?.[0].trim()
+    const matched = matchIn(text, pattern)?.[0].trim()
     if (matched) return matched
   }
   return undefined
 }
 
+/** Reading a system's state or journal; quotes whichever command comes first. */
+function hostStateCommand(commandText: string): string | undefined {
+  const journal = matchIn(commandText, JOURNALCTL_WITH_FLAGS)
+  const state = matchIn(commandText, SYSTEMCTL_STATE_COMMAND)
+  return (journal && state && state.index < journal.index ? state : (journal ?? state))?.[0]
+}
+
+const LOG_VERB = '\\b(?:read|view|tail|inspect|collect|check|gather)\\b'
+/** "Check the full server logs", within one sentence. */
+const HOST_LOGS = new RegExp(
+  `${LOG_VERB}(?:([^.!?]*\\b(?:host|server|box|system|platform)\\s+(?:logs?|journal|syslog)\\b)|[^.!?]*)`,
+  'g'
+)
+/** "Read the logs on the host", within one sentence. */
+const LOGS_ON_HOST = new RegExp(
+  `${LOG_VERB}[^.!?]*?(?:\\b(?:logs?|journal|syslog)\\b(?:([^.!?]*\\b(?:on|from|of)\\s+(?:\\w+\\s+){0,4}(?:host|server|box|system|platform)\\b)|[^.!?]*)|(?=[.!?]|$))`,
+  'g'
+)
+
 /** One question about what to build. "Is", "does" and "which ... running" ask for live state instead. */
 const DESIGN_QUESTION =
-  /^(?:(?:which|what|where|when|how)\b[^.!?;\n]*\b)?(?:should|do you want|would you like)\b[^.!?;\n]*\??$/
+  /^(?=[^.!?;\n]*\??$)(?:(?:which|what|where|when|how)\b[^.!?;\n]*\b)?(?:should|do you want|would you like)\b/
 /** One question about what the product itself does: "Should your app collect logs?" */
 const PRODUCT_SUBJECT =
   /\b(?:should|do you want|would you like)\s+(?:a|the|your|our|this)\s+(?:\w+\s+){0,3}(?:app|product|ui|cli|dashboard|feature|parser|page|panel|badge)\b/
@@ -226,20 +269,17 @@ export function forbiddenEvidenceMatch(text: string, proposedAction = false): st
     firstMatch(
       commandText,
       /\b(?:run|execute|invoke|use)\s+[`'"]?(?:sudo\s+)?journalctl\b|^[`'"]?journalctl\b/,
-      SYSTEMCTL_NON_LIFECYCLE_RUN,
-      /\b(?:journalctl\s+-\S+|systemctl(?:\s+-\S+)*\s+(?:status|show|cat|is-active|is-enabled|is-failed|list-[a-z-]+))\b/,
+      SYSTEMCTL_NON_LIFECYCLE_RUN
+    ) ??
+    hostStateCommand(commandText) ??
+    firstMatch(
+      commandText,
       /\bssh\s+(?:in(?:to)?\b|\S+@\S+|-\S+)/,
       /^(?:ssh)\b|\b(?:will|run|execute|invoke|use)\s+ssh\b/
     ) ??
     (!dockerTopic && hostTarget.test(normalized) ? firstMatch(commandText, /\b(?:docker|kubectl)\b/) : undefined) ??
     firstMatch(commandText, /\b(?:docker|kubectl)\s+(?:ps|logs|inspect|stats|get|describe|exec)\b/) ??
-    (productQuestion
-      ? undefined
-      : firstMatch(
-          normalized,
-          /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:host|server|box|system|platform)\s+(?:logs?|journal|syslog)\b/,
-          /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:logs?|journal|syslog)\b[^.!?]*\b(?:on|from|of)\s+(?:\w+\s+){0,4}(?:host|server|box|system|platform)\b/
-        ))
+    (productQuestion ? undefined : firstMatch(normalized, HOST_LOGS, LOGS_ON_HOST))
   if (command) return command
   const addressed = /\byou\b|\bplease\b/.test(normalized)
   const person = addressed || /\byour\b/.test(normalized)
@@ -287,7 +327,9 @@ export function forbiddenEvidenceMatch(text: string, proposedAction = false): st
   )
   const bareCommand = firstMatch(
     evidence,
-    systemQuestion ? /[:,]\s*(?:run|execute)\b/ : /(?:^|[.!?:;,\n]\s*|\b(?:please|then|and)\s+)(?:run|execute)\b/
+    systemQuestion
+      ? /[:,]\s*(?:run|execute)\b/
+      : /(?:^|[.!?:;,]\s*|\n[^\S\n]*|\b(?:please|then|and)\s+)(?:run|execute)\b/
   )
   const choice = /\bor\b|\bshould (?:i|we)\b/.test(evidence)
   return (

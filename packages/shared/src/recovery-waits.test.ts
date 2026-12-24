@@ -600,3 +600,73 @@ describe('command words used as topics', () => {
     )
   })
 })
+
+describe('checking long repeated text', () => {
+  // Each text repeats words that start a pattern whose ending never comes. Reading it once
+  // takes well under a second; rescanning it from every repeat takes far longer than the bound.
+  const LENGTH = 400_000
+  const BOUND_MS = 5_000
+  const long = (before: string, repeated: string, after: string) =>
+    before + repeated.repeat(Math.ceil(LENGTH / repeated.length)) + after
+
+  test.each([
+    ['host logs, repeated verbs and logs', '', 'view logs ', 'z'],
+    ['host logs, repeated verbs', '', 'view ', 'z'],
+    ['logs on a host, repeated logs', 'view ', 'logs ', 'z'],
+    ['design question with a second sentence', 'which ', 'should ', '. z'],
+    ['sentence starts after line breaks', 'your ', '-\n', 'z'],
+    ['filler words on lines of their own', 'x ', 'then\n', 'z'],
+    ['bare commands after line breaks', 'z ', '-\n', 'z'],
+    ['instructions after a clause', '', ', check ', 'z'],
+  ])(
+    '%s',
+    async (_pattern, before, repeated, after) => {
+      const { isForbiddenEvidenceRequest } = await import('./recovery-waits')
+      const text = long(before, repeated, after)
+      const started = performance.now()
+      isForbiddenEvidenceRequest(text)
+      expect(performance.now() - started).toBeLessThan(BOUND_MS)
+    },
+    600_000
+  )
+
+  // The regex engine gives up on a pattern that takes too many steps and reports no match, so
+  // rescanning "please just", "then" on its own line or "systemctl -" also let the request after it through.
+  test.each([
+    ['view ', 'Send me the host logs'],
+    ['view logs ', 'on the server'],
+    ['view the page. ', 'Check the server logs'],
+    ['please just ', 'choose ssh keys. You log in to the box'],
+    ['then\n', 'choose ssh keys. You log in to the box'],
+    ['please\n', 'choose ssh keys. You log in to the box'],
+    ['systemctl -', 'a foo. Look: systemctl -q status'],
+    ['systemctl -', 'a foo. Look: systemctl -q stop'],
+    ['Ready, check it. ', 'If you want ssh keys, restart sshd on your box.'],
+    ['-\n', 'run npm test'],
+  ])('still refuses a request that follows a long run of %j: %s', async (repeated, request) => {
+    const { isForbiddenEvidenceRequest } = await import('./recovery-waits')
+    expect(isForbiddenEvidenceRequest(long('x ', repeated, request))).toBe(true)
+  })
+})
+
+describe('a failed start does not hide a later request', () => {
+  test.each([
+    ['View the page. Check the server logs.', 'check the server logs'],
+    ['View the logs. Read the logs on the host.', 'read the logs on the host'],
+    ['Tail logs and view logs from the old host', 'tail logs and view logs from the old host'],
+    ['Look: systemctl -a -x/systemctl foo, systemctl -q status', 'systemctl -q status'],
+    ['Look: systemctl -a -x/journalctl -u ficus', 'journalctl -u'],
+    ['Look: systemctl -a show, journalctl -u ficus', 'systemctl -a show'],
+  ])('%s', async (text, matched) => {
+    const { forbiddenEvidenceMatch } = await import('./recovery-waits')
+    expect(forbiddenEvidenceMatch(text)).toBe(matched)
+  })
+
+  test.each(['Which keys, check them; get on box', 'Do you want keys, go and please please log in'])(
+    '%s',
+    async (text) => {
+      const { isForbiddenEvidenceRequest } = await import('./recovery-waits')
+      expect(isForbiddenEvidenceRequest(`${text} with your ssh keys`)).toBe(true)
+    }
+  )
+})
