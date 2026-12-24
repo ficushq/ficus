@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent } from '@testing-library/dom'
 import type { GitHubRepositoryAccess as Access } from '@ficus/shared'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { integrationQueryKeys } from '../../queryKeys'
 import { palettes } from '../../theme/test/builtins'
 import { GitHubRepositoryAccess } from './GitHubRepositoryAccess'
@@ -74,11 +75,8 @@ test('checking again replaces missing-access guidance with verified results', as
         { account: 'example', repositoryCount: 1, contentsWrite: true, workflowsWrite: true, suspended: false },
       ],
     })) as typeof fetch
-  await harness.act(async () => {
-    fireEvent.click(container.querySelector('button')!)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  })
-  expect(container.textContent).toContain('Verified: 1 installation, 1 repository')
+  await harness.act(async () => void fireEvent.click(container.querySelector('button')!))
+  await untilSettled(harness, () => expect(container.textContent).toContain('Verified: 1 installation, 1 repository'))
   expect(container.textContent).not.toContain('The App is not installed')
   // With access in place the row no longer repeats the card's Grant repository access link.
   expect(container.querySelector('a')).toBeNull()
@@ -87,11 +85,8 @@ test('checking again replaces missing-access guidance with verified results', as
 test('a failed recheck does not keep presenting stale installation conclusions', async () => {
   const container = await render(missing)
   globalThis.fetch = (async () => Response.json({ error: 'Unavailable' }, { status: 503 })) as typeof fetch
-  await harness.act(async () => {
-    fireEvent.click(container.querySelector('button')!)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  })
-  expect(container.textContent).toContain('Could not fully verify repository access')
+  await harness.act(async () => void fireEvent.click(container.querySelector('button')!))
+  await untilSettled(harness, () => expect(container.textContent).toContain('Could not fully verify repository access'))
   expect(container.textContent).not.toContain('The App is not installed')
   expect(container.textContent).not.toContain('Verified:')
 })
@@ -196,19 +191,18 @@ test('a background refresh keeps the repository list on screen and only marks Ch
   list.open = true
   const check = container.querySelector('button')!
   const width = check.textContent
-  await harness.act(async () => {
-    void client.invalidateQueries({ queryKey: integrationQueryKeys.githubRepositoryAccess('account') })
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
+  await harness.act(
+    async () => void client.invalidateQueries({ queryKey: integrationQueryKeys.githubRepositoryAccess('account') })
+  )
+  await untilSettled(harness, () => expect(check.getAttribute('aria-busy')).toBe('true'))
   expect(container.textContent).not.toContain('Checking repository access…')
   expect(container.querySelector('details')).toBe(list)
   expect(list.open).toBe(true)
   expect(list.textContent).toContain('org: 5 accessible repositories')
   expect(check.disabled).toBe(true)
-  expect(check.getAttribute('aria-busy')).toBe('true')
   // Both labels stay in the button while it checks, so its width does not change.
   expect(check.textContent).toBe(width)
-  await harness.act(async () => {
+  await harness.act(async () =>
     answer(
       Response.json({
         ...many,
@@ -218,10 +212,9 @@ test('a background refresh keeps the repository list on screen and only marks Ch
         ],
       })
     )
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  })
+  )
+  await untilSettled(harness, () => expect(list.textContent).toContain('new: 1 accessible repository'))
   expect(container.querySelector('details')).toBe(list)
   expect(list.open).toBe(true)
-  expect(list.textContent).toContain('new: 1 accessible repository')
   expect(check.disabled).toBe(false)
 })
