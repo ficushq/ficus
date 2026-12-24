@@ -139,6 +139,10 @@ type OpenBlock = { contentIndex: number; kind: 'text' | 'thinking' | 'toolCall' 
  *
  * A `pause_turn` response is unfinished too, but Claude Code ends its turn there. The translator stays
  * open (`paused`) and the bridge asks the model to carry on, a bounded number of times.
+ *
+ * After a response with no text and no tool call Claude Code may ask the model again by itself. The
+ * translator stays open (`held`) until it does, and that response continues the same pi message, or
+ * until the bridge learns that nothing follows and calls `finishHeld`.
  */
 export class TurnTranslator {
   readonly message: AssistantMessage
@@ -151,6 +155,10 @@ export class TurnTranslator {
   /** The model paused mid-reply and has not been asked to carry on yet. */
   paused = false
   private pauses = 0
+  /** How an empty response ended, while it is not known yet whether Claude Code asks the model again. */
+  held: 'stop' | 'length' | undefined
+  /** Where the current response starts in the message's content. */
+  private responseStart = 0
   /** Tool calls in the current model response: Claude Code's own, and the agent's. */
   private internalCalls = 0
   private agentCalls = 0
@@ -191,8 +199,11 @@ export class TurnTranslator {
     switch (event.type) {
       case 'message_start':
         this.paused = false
+        this.held = undefined
+        this.rawStop = undefined
+        this.responseStart = partial.content.length
         if (this.responses++ > 0) {
-          // Claude Code answered its own tool search and asked again: count both responses.
+          // Another response of the same pi turn (a tool search, a pause, an empty reply): count all.
           sumUsage(this.earlierUsage, this.earlierUsage, this.responseUsage)
           Object.assign(this.responseUsage, emptyUsage())
         }
@@ -297,6 +308,12 @@ export class TurnTranslator {
           this.blocks.clear()
           return undefined
         }
+        if ((reason === 'stop' || reason === 'length') && this.agentCalls === 0 && !this.hasResponseText()) {
+          this.held = reason
+          this.internalCalls = 0
+          this.blocks.clear()
+          return undefined
+        }
         if (error) this.message.errorMessage = error
         this.finish(reason)
         return reason
@@ -306,13 +323,29 @@ export class TurnTranslator {
     }
   }
 
+  /** Whether the current response has visible text, judged as Claude Code does: blank text is none. */
+  private hasResponseText() {
+    return this.message.content
+      .slice(this.responseStart)
+      .some((content) => content.type === 'text' && content.text.trim() !== '')
+  }
+
   private applyResponseUsage(raw: AnthropicUsage | undefined) {
     applyUsage(this.responseUsage, raw)
     sumUsage(this.message.usage, this.earlierUsage, this.responseUsage)
+    // pi reads the total as the size of the context, and each response already counts all of it: the
+    // sum of several would compact a half-full conversation. Spend is recorded from the parts.
+    this.message.usage.totalTokens = this.responseUsage.totalTokens
+  }
+
+  /** Nothing follows the empty response: the turn ends the way that response did. */
+  finishHeld() {
+    if (this.held) this.finish(this.held)
   }
 
   finish(reason: StopReason) {
     if (this.finished) return
+    this.held = undefined
     this.finished = true
     const partial = this.message
     partial.stopReason = reason

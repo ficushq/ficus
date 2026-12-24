@@ -12,6 +12,9 @@
  * restart mid-tool) starts a fresh session seeded with the transcript. A one-off call (a compaction
  * or branch summary, which pi sends with `cacheRetention: 'none'`) runs in its own session that is
  * closed and forgotten once it settles.
+ * After a reply with no text and no tool call, Claude Code asks the model again by itself. Following a
+ * successful tool call that is switched off (`CLAUDE_CODE_TERMINAL_MCP_TOOLS`), so an agent may end
+ * silently; where it still happens, the pi turn stays open and the new response is part of it.
  * A compaction keeps the latest response, so it is recognised by the changed first message of pi's
  * conversation.
  */
@@ -61,6 +64,11 @@ const TOOL_USE_ID_META = 'claudecode/toolUseId'
  * continues it, and seeds a fresh one from the transcript when it does not.
  */
 const IDLE_CLOSE_MS = 10 * 60_000
+/**
+ * How long a turn that ended on an empty reply waits while Claude Code says nothing at all. Normally
+ * its result or its next request follows within milliseconds, and API retries are announced.
+ */
+const HELD_SILENCE_MS = 5 * 60_000
 /** The key of a one-off call's session; such a session is never continued or resumed. */
 const ONE_OFF_PREFIX = 'unsessioned-'
 /**
@@ -181,6 +189,7 @@ class Bridge {
   private readonly waiting = new Map<string, (result: CallToolResult) => void>()
   private readonly ready = new Map<string, CallToolResult>()
   private cancelIdle: (() => void) | undefined
+  private cancelHeld: (() => void) | undefined
 
   constructor(
     readonly key: string,
@@ -273,6 +282,7 @@ class Bridge {
     if (this.closed) return
     this.closed = true
     this.clearIdle()
+    this.clearHeld()
     this.turn?.fail('error', CLAUDE_CODE_SESSION_CLOSED)
     this.interrupt()
     this.input.close()
@@ -286,6 +296,28 @@ class Bridge {
   private clearIdle() {
     this.cancelIdle?.()
     this.cancelIdle = undefined
+  }
+
+  private clearHeld() {
+    this.cancelHeld?.()
+    this.cancelHeld = undefined
+  }
+
+  /** While a turn is held on an empty reply, end it if Claude Code then stays silent. Restarted by every message. */
+  private watchHeld() {
+    this.clearHeld()
+    const turn = this.turn
+    if (!turn?.held || turn.done) return
+    this.cancelHeld = this.schedule(() => {
+      this.cancelHeld = undefined
+      if (this.turn !== turn || !turn.held) return
+      log.warn(`Claude Code session ${this.key} went silent after an empty reply; closing it`)
+      turn.finishHeld()
+      // Closed, so a late response cannot run without pi; the next turn is seeded again.
+      this.turn = undefined
+      this.desynced = true
+      this.close()
+    }, HELD_SILENCE_MS)
   }
 
   /**
@@ -310,7 +342,10 @@ class Bridge {
 
   private async pump() {
     try {
-      for await (const message of this.query) this.handle(message)
+      for await (const message of this.query) {
+        this.handle(message)
+        this.watchHeld()
+      }
       this.turn?.fail('error', CLAUDE_CODE_EXITED)
     } catch (error) {
       log.warn(`Claude Code session ${this.key} failed`, error)
@@ -318,6 +353,7 @@ class Bridge {
     } finally {
       this.closed = true
       this.clearIdle()
+      this.clearHeld()
       this.input.close()
     }
   }
@@ -358,6 +394,12 @@ class Bridge {
         .join('')
         .trim()
       const turn = this.turn
+      if (turn.held && message.error === 'max_output_tokens') {
+        // Claude Code gave up asking after replies cut off before any text: still an empty reply.
+        turn.finishHeld()
+        this.completed(turn)
+        return
+      }
       turn.fail(
         'error',
         describeClaudeCodeFailure(text || `Claude Code error: ${message.error}`, message.error, this.executable)
@@ -377,7 +419,10 @@ class Bridge {
         this.send(CONTINUE_PAUSED)
         return
       }
-      if (turn && !turn.done) {
+      if (turn?.held && message.subtype === 'success' && !message.is_error) {
+        turn.finishHeld()
+        this.completed(turn, true)
+      } else if (turn && !turn.done) {
         const aborted = message.subtype !== 'success' && message.terminal_reason?.startsWith('aborted')
         const detail =
           message.subtype === 'success'
@@ -391,13 +436,14 @@ class Bridge {
             this.executable
           )
         )
-        this.completed(turn)
+        this.completed(turn, true)
       }
       this.scheduleIdleClose()
     }
   }
 
-  private completed(turn: TurnTranslator) {
+  /** `resultArrived`: the turn ended on Claude Code's `result`, so no other one follows for it. */
+  private completed(turn: TurnTranslator, resultArrived = false) {
     if (isSafetyStop(turn.message.errorMessage)) {
       // Nothing may follow a refusal in this process: a Claude Code that would ask again is stopped,
       // and the next turn is seeded from pi's conversation without the refused reply.
@@ -407,7 +453,7 @@ class Bridge {
       return
     }
     // A tool call leaves Claude Code's turn running; anything else ends it, and its result follows.
-    if (turn.message.stopReason !== 'toolUse') this.pendingResults++
+    if (turn.message.stopReason !== 'toolUse' && !resultArrived) this.pendingResults++
     this.anchor = {
       responseId: turn.message.responseId ?? (turn.message.responseId = `cc-${randomUUID()}`),
       consumedAfter: 0,
@@ -543,6 +589,10 @@ export function createClaudeCodeStream(deps: ClaudeCodeBridgeDeps = {}) {
           MCP_TOOL_TIMEOUT: MCP_TOOL_TIMEOUT_MS,
           // On only when the session's plan holds tools back; otherwise every tool is declared.
           ENABLE_TOOL_SEARCH: toolLabels.enableToolSearch,
+          // Claude Code does not ask for a visible reply after a successful call of a tool named here:
+          // an agent may end silently once it has acted, and Ficus decides whether it carries on.
+          // Undocumented; a Claude Code that ignores it asks again, and the turn is held open for that.
+          CLAUDE_CODE_TERMINAL_MCP_TOOLS: tools.map((tool) => `${CLAUDE_TOOL_PREFIX}${tool.name}`).join(','),
         }),
         systemPrompt,
         // No Claude Code built-in tools but its tool search, when offered. Those and the agent's own
