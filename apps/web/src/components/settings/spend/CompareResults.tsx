@@ -136,7 +136,10 @@ export function CompareResults({
         </table>
       </div>
       <div className="space-y-1 text-xs text-muted">
-        <p>The smaller figures are the cost with a cache hit rate {HIT_RATE_SPREAD * 100} points higher and lower.</p>
+        <p>
+          The smaller figures are the cost with a cache hit rate {HIT_RATE_SPREAD * 100} points higher and lower, never
+          past 0% or 100%.
+        </p>
         <p>
           {projected
             ? `Per month is the daily average over the ${elapsedDays.toFixed(1)} days with records in this period, times ${SPEND_MONTH_DAYS.toFixed(1)}. Today counts only up to now${monthlyFees > 0 ? ', and subscriptions count their full monthly price' : ''}.`
