@@ -1522,15 +1522,20 @@ test('activity totals stay global under pagination and order deterministically',
     })
   )
   const question = receipts.find((row) => row.id === third)!
-  await InboxMessage.send({
-    recipientType: 'voice_assistant',
-    recipientId: assistantInboxRecipientId(third),
-    senderType: 'agent',
-    senderId: f.agent.id,
-    content: 'Need a decision',
-    metadata: { inReplyTo: question.receipt.id },
-    assistantTaskStatus: 'needs-input',
-  })
+  const needsInput = (content: string) =>
+    InboxMessage.send({
+      recipientType: 'voice_assistant',
+      recipientId: assistantInboxRecipientId(third),
+      senderType: 'agent',
+      senderId: f.agent.id,
+      content,
+      metadata: { inReplyTo: question.receipt.id },
+      assistantTaskStatus: 'needs-input',
+    })
+  await expect(needsInput('Which SSH key do you use? Please ssh into the box and check.')).rejects.toThrow(
+    'Matched words: "'
+  )
+  await needsInput('Start the upgrade now, or wait for your hybrid SSH PRs?')
   // Equal timestamps for the two updated conversations keep the ID tie-breaker meaningful.
   const pinned = new Date('2026-09-15T00:00:00.000Z')
   await db
