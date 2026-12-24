@@ -128,6 +128,15 @@ const runClaude: RunClaude = async (executable, args) => {
 }
 
 /**
+ * On a refusal Claude Code re-asks the model by default, and can move the session to another model.
+ * Ficus treats a refusal as final, so both are off for every `claude` it starts.
+ */
+const NO_REFUSAL_WORKAROUND = {
+  CLAUDE_CODE_DISABLE_REFUSAL_RETRY: '1',
+  CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: '1',
+}
+
+/**
  * The environment `claude` runs with. Never Core's own: that carries Core's secrets, and an
  * ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN there would silently switch Claude
  * Code off the user's subscription.
@@ -146,7 +155,7 @@ export function claudeChildEnv(
     child.USER ??= user
     child.LOGNAME ??= user
   }
-  return { ...child, ...extra }
+  return { ...child, ...NO_REFUSAL_WORKAROUND, ...extra }
 }
 
 let osUser: string | null | undefined

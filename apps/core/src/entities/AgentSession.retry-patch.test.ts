@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { safetyStopText } from '../services/agent/provider-stop'
 
 /**
  * Guards the Ficus patch to the Pi SDK
@@ -205,5 +206,50 @@ for (const [status, message] of [
       }
     ).result()
     expect(calls).toBe(2)
+  })
+}
+
+// The API path's real adapter and classifiers, fed one synthetic stream by an injected fetch.
+for (const [reason, explanation, expected] of [
+  ['refusal', '429 server error, prompt is too long', '429 server error, prompt is too long'],
+  ['refusal', undefined, 'The model refused to complete the request'],
+  ['sensitive', undefined, "The provider's safety filters flagged it"],
+] as const) {
+  it(`Anthropic API path: ${reason} ${explanation ? 'with' : 'without'} an explanation is a final, labelled stop`, async () => {
+    const { stream } = await import(pathToFileURL(piAiDist('api/anthropic-messages.js')).href)
+    const { ANTHROPIC_MODELS } = await import(pathToFileURL(piAiDist('providers/anthropic.models.js')).href)
+    const { isRetryableAssistantError } = await import(pathToFileURL(piAiDist('utils/retry.js')).href)
+    const { isContextOverflow } = await import(pathToFileURL(piAiDist('utils/overflow.js')).href)
+    const events = [
+      { type: 'message_start', message: { id: 'msg_1', usage: { input_tokens: 1, output_tokens: 0 } } },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: reason, ...(explanation ? { stop_details: { type: 'refusal', explanation } } : {}) },
+        usage: { output_tokens: 1 },
+      },
+      { type: 'message_stop' },
+    ]
+    let calls = 0
+    const message = await stream(
+      ANTHROPIC_MODELS['claude-opus-5-5'],
+      { messages: [{ role: 'user', content: 'hi', timestamp: 0 }] },
+      {
+        apiKey: 'fixture-only',
+        maxRetries: 2,
+        fetch: async () => {
+          calls++
+          return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''), {
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        },
+      }
+    ).result()
+    expect(calls).toBe(1)
+    expect(message).toMatchObject({ stopReason: 'error', rawStopReason: reason })
+    // The same text Core writes for a Claude Code account.
+    expect(message.errorMessage).toBe(safetyStopText(reason, explanation)!)
+    expect(message.errorMessage).toBe(`Provider stopped the reply (${reason}): ${expected}`)
+    expect(isRetryableAssistantError(message)).toBe(false)
+    expect(isContextOverflow(message, 200_000)).toBe(false)
   })
 }

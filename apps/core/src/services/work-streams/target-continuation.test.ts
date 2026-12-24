@@ -333,6 +333,21 @@ test('a trusted failed branch uses only its own transport budget while its sibli
   expect(reconciled?.pending).toBe(false)
 })
 
+test('a provider safety stop is never continued, while its sibling still is', async () => {
+  await db
+    .update(executions)
+    .set({
+      status: 'failed',
+      failureClass: 'provider_model',
+      failureReason: 'provider_safety_stop',
+      error: 'Provider stopped the reply (refusal): connection closed',
+    })
+    .where(eq(executions.agentId, firstAgent))
+  await sweep()
+  await sweep()
+  expect((await nudges()).map(({ recipientId }) => recipientId)).toEqual([secondAgent])
+})
+
 test('a quarantined legacy budget suppresses the disputed target without stopping its sibling', async () => {
   const { backfillWorkflowContinuationLedger } = await import('../../db/work-stream-continuation-migration')
   const [old] = await db

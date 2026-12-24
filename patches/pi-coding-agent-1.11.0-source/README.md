@@ -8,6 +8,8 @@ The upgrade from 1.10.0 (`23b38e60d3506a7fefc2b31db65e680f4d7a8350`) preserved t
 
 Pi-ai 1.11.0 catalog changes that touched Core's guards: Z.ai no longer lists `glm-5.2` (Core's model-spec tests now use `glm-5.3`, which is also text-only), and OpenRouter's Gemini 4 Carbon and Argon entries list no cache-write rate (0, matching Google direct; it was 0.375 in 1.10.0). Neither change is patched.
 
+Added on 1.11.0 (not an upstream port): the pi-ai patch labels a refusal or `sensitive` stop from the Anthropic adapter with the fixed prefix `Provider stopped the reply (<reason>): `, and `utils/retry.js` and `utils/overflow.js` treat that prefix as final, so the provider's free-text explanation can never start a retry or a compact-and-resend. `apps/core/src/services/agent/provider-stop.ts` holds the same text; `AgentSession.retry-patch.test.ts` checks both sides against each other.
+
 ## Previous port evidence
 
 ### Ficus's Pi 1.10.0 patch sources

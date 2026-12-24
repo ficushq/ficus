@@ -1,5 +1,5 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index 0f5d987..6d66dc6 100644
+index 0f5d987..6a41ed8 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
 @@ -901,8 +901,10 @@ function streamSimpleWith(model, context, settings, options) {
@@ -15,6 +15,24 @@ index 0f5d987..6d66dc6 100644
  }
  function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity) {
      // Copilot: Bearer auth.
+@@ -1479,14 +1481,15 @@ function mapStopReason(reason, stopDetails) {
+         case "refusal":
+             return {
+                 stopReason: "error",
+-                errorMessage: stopDetails?.explanation || `The model refused to complete the request`,
++                // Ficus: a fixed prefix marks a safety stop, so no retry or failover reads the explanation as another failure.
++                errorMessage: `Provider stopped the reply (refusal): ${stopDetails?.explanation || "The model refused to complete the request"}`,
+             };
+         case "pause_turn": // Stop is good enough -> resubmit
+             return { stopReason: "stop" };
+         case "stop_sequence":
+             return { stopReason: "stop" }; // We don't supply stop sequences, so this should never happen
+         case "sensitive": // Content flagged by safety filters (not yet in SDK types)
+-            return { stopReason: "error", errorMessage: "Provider stopped with: sensitive" };
++            return { stopReason: "error", errorMessage: "Provider stopped the reply (sensitive): The provider's safety filters flagged it" };
+         case SCHEMA_ENFORCEMENT_FAILED:
+             return {
+                 stopReason: "error",
 diff --git a/dist/api/openai-codex-responses.js b/dist/api/openai-codex-responses.js
 index 0f4e1a0..00dccc6 100644
 --- a/dist/api/openai-codex-responses.js
@@ -188,6 +206,18 @@ index 7ca934a..b881975 100644
          },
          models: Object.values(ANTHROPIC_MODELS),
          api: anthropicMessagesApi(settings),
+diff --git a/dist/utils/overflow.js b/dist/utils/overflow.js
+index 505e404..b62b601 100644
+--- a/dist/utils/overflow.js
++++ b/dist/utils/overflow.js
+@@ -78,6 +78,7 @@ const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /^4(?:00|13)\s*(?:status code)?\s*\(n
+  * pattern without this exclusion.
+  */
+ const NON_OVERFLOW_PATTERNS = [
++    /^Provider stopped the reply \((?:refusal|sensitive)\): /, // Ficus: a safety stop is never compacted and resent
+     /^(Throttling error|Service unavailable):/i, // AWS Bedrock non-overflow errors (human-readable prefixes from formatBedrockError)
+     /rate limit/i, // Generic rate limiting
+     /too many requests/i, // Generic HTTP 429 style
 diff --git a/dist/utils/retry.d.ts b/dist/utils/retry.d.ts
 index f59c2ec..78a6bb0 100644
 --- a/dist/utils/retry.d.ts
@@ -199,7 +229,7 @@ index f59c2ec..78a6bb0 100644
  /**
   * Retry policy: bounded attempts with exponential backoff (`baseDelayMs * 2^(attempt-1)`).
 diff --git a/dist/utils/retry.js b/dist/utils/retry.js
-index a13de06..ab0b144 100644
+index a13de06..771a7bf 100644
 --- a/dist/utils/retry.js
 +++ b/dist/utils/retry.js
 @@ -1,3 +1,13 @@
@@ -232,11 +262,14 @@ index a13de06..ab0b144 100644
      // Sign in with ChatGPT on a ChatGPT Business plan: a usage limit set by the
      // workspace admin. Only the admin can raise it.
      "subscription_sharing_workplace_individual_usage_limit_exceeded",
-@@ -271,7 +290,7 @@ export function isRetryableAssistantError(message) {
+@@ -271,7 +290,10 @@ export function isRetryableAssistantError(message) {
      if (message.stopReason !== "error" || !message.errorMessage)
          return false;
      const errorMessage = message.errorMessage;
 -    if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage))
++    // Ficus: a provider safety stop is final, whatever its free-text explanation says.
++    if (/^Provider stopped the reply \((?:refusal|sensitive)\): /.test(errorMessage))
++        return false;
 +    if (isToolSearchNameValidationError(errorMessage) || NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage))
          return false;
      return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);

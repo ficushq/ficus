@@ -55,6 +55,8 @@ Realtime voice is not recorded yet: its usage happens in the browser.
 
 Attribution: agent turns carry the agent, its execution, squad, workflow step (work stream, attempt, step), the dispatching agent and execution for subagents, and the person whose message the agent is working on. Rows have no foreign keys, so spend survives deleting agents, squads and work streams. The viewer shows deleted ones as "Deleted (id)".
 
+Rows for model replies keep pi's `source.stopReason` and, when the provider sent one, its own `source.rawStopReason` (such as `refusal`), never any text.
+
 ## Billing and pricing
 
 `billing` says how a call was paid for. It comes from the account that served the call (`billing.ts`):

@@ -12,6 +12,7 @@ import {
   providerErrorText,
   type CaughtProviderErrorClassification,
 } from '../../../lib/error'
+import { isSafetyStop } from '../provider-stop'
 import { createLogger } from '../../../lib/infra/logger'
 import { parseModelSpec, resolveAgentModelSpec, splitModelPriorityList } from '../../../lib/utils/model-spec'
 import type { PrecompactionBakeOutput } from './controller'
@@ -438,7 +439,8 @@ function modelKeyFor(model: { provider: string; id: string; contextWindow: numbe
  * + keepRecentTokens) fits the current model; only the one summarize call may
  * use another provider. Account projections made via `prepareProviderSwitch`
  * are always rolled back afterward. Resolves `undefined` when the request
- * already fits (pi's normal path proceeds) or on any failure (non-fatal).
+ * already fits (pi's normal path proceeds) or on any failure (non-fatal), except that a provider
+ * safety stop is thrown, so the caller cancels the compaction instead of asking another model.
  */
 export function createFitCompactionFallback(
   session: PiAgentSession,
@@ -489,6 +491,7 @@ export function createFitCompactionFallback(
       log.info(`Fit compaction summarized with clamped input on ${model.provider}:${model.id}.`)
       return compaction
     } catch (err) {
+      if (isSafetyStop(err)) throw err
       log.warn(`Fit compaction failed: ${err instanceof Error ? err.message : String(err)}`)
       return undefined
     }
@@ -532,6 +535,8 @@ async function attemptFitSummarizerCandidate(
     log.info(`Fit compaction summarized with ${candidate.provider}:${candidate.id}.`)
     return compaction
   } catch (err) {
+    // A refused summary goes to no other model.
+    if (isSafetyStop(err)) throw err
     const errorText = providerErrorText(err)
     const classification = errorText && isInternalExecutionError(errorText) ? null : classifyCaughtProviderError(err)
     if (classification) {

@@ -156,6 +156,7 @@ describe('Pi patch no-drift CI gate', () => {
       'dist/models.generated.d.ts',
       'dist/models.generated.js',
       'dist/providers/anthropic.js',
+      'dist/utils/overflow.js',
       'dist/utils/retry.d.ts',
       'dist/utils/retry.js',
     ])

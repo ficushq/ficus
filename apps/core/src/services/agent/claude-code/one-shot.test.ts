@@ -153,6 +153,30 @@ describe('completeOnceWithClaudeCode', () => {
     expect(fake.closed).toBeGreaterThan(0)
   })
 
+  test('a refusal throws the provider’s stop, after its usage is reported', async () => {
+    const seen: unknown[] = []
+    const fake = new FakeQuery([
+      { type: 'system', subtype: 'model_refusal_no_fallback', api_refusal_explanation: 'synthetic reason' },
+      {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        error: 'invalid_request',
+        message: { content: [{ type: 'text', text: 'Try another model.' }], stop_reason: 'refusal' },
+      },
+      {
+        ...success('Try another model.'),
+        is_error: true,
+        stop_reason: 'refusal',
+        usage: { input_tokens: 4, output_tokens: 1 },
+      },
+    ])
+    await expect(
+      completeOnceWithClaudeCode(request({ onUsage: (usage) => seen.push(usage) }), deps(fake))
+    ).rejects.toThrow('Provider stopped the reply (refusal): synthetic reason')
+    expect(seen).toEqual([{ input: 4, output: 1, cacheRead: 0, cacheWrite: 0, rawStopReason: 'refusal' }])
+    expect(fake.options?.env?.CLAUDE_CODE_DISABLE_REFUSAL_RETRY).toBe('1')
+  })
+
   test('a process that exits without a result throws and is closed', async () => {
     const fake = new FakeQuery([{ type: 'system', subtype: 'init', session_id: 's' }])
     await expect(completeOnceWithClaudeCode(request(), deps(fake))).rejects.toThrow('without an answer')

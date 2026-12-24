@@ -326,6 +326,35 @@ error refines that decision only for `machine_capacity`:
 The owner notice for a platform refusal says which of the two happened, and asks for
 park and re-admit only for refusals recovery does not take.
 
+#### How a model reply ended
+
+`apps/core/src/services/agent/provider-stop.ts` reads the end of a run's last reply. The
+Anthropic API path (pi) and a Claude Code account (the bridge's `stopReasonFrom`) give the
+same result for the same raw stop reason:
+
+- **Safety stop** (`refusal`, `sensitive`): the execution fails as `provider_model` with
+  reason `provider_safety_stop` and the error `Provider stopped the reply (refusal): …`,
+  carrying the provider's explanation when there is one. The conversation shows it and the
+  work stream's owner gets a notice. It is final: no provider retry, no overflow
+  compaction, no move to another model or account (agent turns, light completions and
+  fit-compaction summaries alike), no re-queue at shutdown and no continuation prompt. The
+  fixed prefix is what every classifier checks, because the explanation is free text that
+  may mention a "limit" or a "server error"; the pi-ai patch writes and checks the same
+  prefix. Claude Code would by default ask the model again after a refusal, and can switch
+  models, so every `claude` starts with `CLAUDE_CODE_DISABLE_REFUSAL_RETRY` and
+  `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK` set, and the bridge closes the process.
+- **Unknown reason**: the execution fails with `Unhandled stop reason: …`.
+- **`pause_turn`**: Claude Code ends its own turn there, so the bridge asks the model to
+  carry on within the same pi turn, at most three times. A reply that still ends paused
+  completes with a note.
+- **No text and no tool call**, for any other reason: the execution completes and the
+  conversation gets a `[System]` note naming the stop reason. It does not fail, because an
+  agent may end silently after a finishing action or with nothing to say, and a failed
+  execution would also lose its one automatic continuation.
+
+Each settled run logs one line with the normalized and raw stop reasons, and the usage
+ledger keeps `source.rawStopReason`. Neither holds prompt, reply or explanation text.
+
 ### Waiting for Human Input (`ask_human`)
 
 1. Agent calls `ask_human` tool → execution completes, agent goes to `waiting-input`

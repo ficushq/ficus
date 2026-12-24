@@ -22,6 +22,7 @@ import { Image, type ImageContent } from '../Image'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
 import type { StreamBuffer } from '../../services/streaming/buffer'
 import { StreamEventCollector } from '../../services/streaming/events'
+import { finalReplyNote, finalReplyOf, isSafetyStop, type FinalReply } from '../../services/agent/provider-stop'
 import { turnHooks, type TurnContext } from '../../services/turn-hooks'
 import { createLogger } from '../../lib/infra/logger'
 import { uuidOrNull, type InferenceAttribution } from '../../services/inference-usage/types'
@@ -208,6 +209,8 @@ export abstract class AgentRunner {
   private activeHealthAttempt: ProviderHealthAttempt | undefined
   /** Conservative execution-local fence for same-prompt provider failover. */
   private transportReplaySafe = true
+  /** How the newest run's last reply ended. Unlike the collector, a late message save never resets it. */
+  private finalReply: FinalReply | undefined
   _timing?: RunnerTiming
 
   protected readonly failover: ModelFailoverCoordinator
@@ -510,7 +513,7 @@ export abstract class AgentRunner {
 
   /** Runtime failover after an exhaustion error — see ModelFailoverCoordinator.attempt. */
   protected async attemptFailover(error: unknown): Promise<boolean> {
-    if (providerRequestValidationError(error)) return false
+    if (providerRequestValidationError(error) || isSafetyStop(error)) return false
     return this.failover.attempt(error)
   }
 
@@ -1091,6 +1094,7 @@ export abstract class AgentRunner {
         this.persistence.beginAssistantOutput()
       }
 
+      if (event.type === 'agent_end') this.finalReply = finalReplyOf(event.messages)
       this.collector.handleEvent(event)
       // Robot moods for the farm: a no-op unless someone watches this robot. Never throws or waits.
       observeRobotMood(this.agent.id, this.agent.squadId, event)
@@ -1165,10 +1169,18 @@ export abstract class AgentRunner {
     // belongs to the execution row (and the done event), not to the agent.
     this.agent.update({ sessionUsage: withoutDelta(sessionUsage) }).catch((err) => log.error('Error:', err))
 
-    if (this.collector.lastError || this.collector.settledWithAssistantError) {
-      const providerError = this.collector.lastError ?? 'Provider request settled with an assistant error'
+    const finalReply = this.finalReply
+    if (finalReply)
+      log.info(
+        `Execution ${this.execution.id} (agent ${this.agent.id}) settled: stopReason=${finalReply.stopReason} rawStopReason=${finalReply.rawStopReason ?? 'none'} emptyReply=${finalReply.empty}`
+      )
+
+    if (this.collector.lastError || this.collector.settledWithAssistantError || finalReply?.error) {
+      const providerError =
+        this.collector.lastError ?? finalReply?.error ?? 'Provider request settled with an assistant error'
       const errorMsg = providerRequestValidationError(providerError)?.message ?? providerError
-      if (this.leaveForShutdownRequeue(errorMsg)) return
+      // A re-queued run would continue past a safety stop, which a restart did not cause.
+      if (!isSafetyStop(errorMsg) && this.leaveForShutdownRequeue(errorMsg)) return
       log.error(`Execution ${this.execution.id} (agent ${this.agent.id}) ended with SDK error: ${errorMsg}`)
       // Attempt runtime failover before surfacing the error. If failover
       // succeeds (switched to a healthy candidate and re-dispatched), there's
@@ -1422,6 +1434,7 @@ export abstract class AgentRunner {
 
     // Save assistant message and push done event
     const messageId = await this.saveAndPushDone(response, metadata, sessionUsage)
+    await this.recordFinalReplyNote()
 
     if (await this.requeueIfPendingMessagesRemain(sessionUsage)) return messageId
 
@@ -1461,6 +1474,22 @@ export abstract class AgentRunner {
     }
 
     return messageId
+  }
+
+  /**
+   * Say in the conversation that a completed turn ended on an empty or paused reply, and why. The turn
+   * still completes: ending silently is legitimate after a finishing action, or with nothing to say.
+   */
+  private async recordFinalReplyNote(): Promise<void> {
+    const content = finalReplyNote(this.finalReply)
+    if (!content) return
+    await this.agent
+      .recordMessage({
+        role: 'assistant',
+        content,
+        metadata: { isSystem: true, systemMessageKey: `final-reply:${this.execution.id}` },
+      })
+      .catch((error) => log.error(`Failed to note how execution ${this.execution.id} ended:`, error))
   }
 
   private async requeueIfPendingMessagesRemain(sessionUsage: SessionUsage): Promise<boolean> {

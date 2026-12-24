@@ -202,6 +202,24 @@ describe('work-stream platform failure notice', () => {
     }
   })
 
+  test('a provider safety stop reaches the owner with the explanation, and never wakes the stopped agent', async () => {
+    await createStream()
+    const failure = { status: 'failed', failureClass: 'provider_model', failureReason: 'provider_safety_stop' } as const
+    const error = 'Provider stopped the reply (refusal): synthetic reason'
+    const execution = await insertExecution({ ...failure, error })
+    await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: execution.id, agentId: assigneeAgentId })
+    const [notice] = await ownerNotices()
+    expect(notice.content).toContain(error)
+    expect(notice.content).toContain('It was not retried, moved to another model or account, or continued')
+    expect(notice.metadata).toMatchObject({ wakeEligible: true })
+
+    await createStream({ assigneeAgentId: ownerAgentId, agentIds: [ownerAgentId] })
+    const own = await insertExecution({ ...failure, error, agentId: ownerAgentId })
+    await notifyWorkStreamOwnersOfPlatformRefusal({ executionId: own.id, agentId: ownerAgentId })
+    const ownNotice = (await ownerNotices()).find((row) => row.content.includes(own.id))!
+    expect(ownNotice.metadata).toMatchObject({ wakeEligible: false })
+  })
+
   test('non-platform failures and legacy unclassified rows never notify', async () => {
     await createStream()
     for (const failureClass of ['provider_transport', 'provider_model', 'execution_failure', null]) {
