@@ -7,6 +7,11 @@ import type { SpendBreakdown, SpendCatalogPrice, SpendComparison, SpendSummary }
 import { db, inferenceUsage } from '../db'
 import { identityMiddleware } from '../middleware/identity'
 import {
+  INVALID_JSON_BODY_MESSAGE,
+  jsonBodyErrorHandler,
+  jsonBodyErrorMiddleware,
+} from '../middleware/json-body-errors'
+import {
   assignRole,
   authHeaders,
   cleanupTestRbac,
@@ -17,7 +22,10 @@ import {
 } from '../test-utils'
 import spendRouter from './spend'
 
+// Malformed JSON is answered by the app-wide handler, mounted here as in index.ts.
 const app = new Hono()
+app.use('*', jsonBodyErrorMiddleware)
+app.onError(jsonBodyErrorHandler)
 app.use('*', identityMiddleware)
 app.route('/api/spend', spendRouter)
 
@@ -151,6 +159,19 @@ describe('spend API', () => {
     expect(
       (await compare({ scenarios: [], from: '2026-10-01T00:00:00Z', to: '2026-09-01T00:00:00Z' }, admin)).status
     ).toBe(400)
+  })
+
+  test('a comparison body that is not JSON is a 400', async () => {
+    for (const body of ['{"scenarios":', 'scenarios', '']) {
+      const response = await app.request('/api/spend/compare', {
+        method: 'POST',
+        headers: { ...authHeaders(admin.token), 'Content-Type': 'application/json' },
+        body,
+      })
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({ error: INVALID_JSON_BODY_MESSAGE })
+    }
+    expect((await compare(null, admin)).status).toBe(400)
   })
 
   test('provider-auth and settings readers without usage:read are refused', async () => {
