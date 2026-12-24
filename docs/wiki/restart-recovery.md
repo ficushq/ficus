@@ -365,10 +365,14 @@ Read-only host forensics (`systemctl status`, `journalctl`, `ssh`, `docker` or
 lifecycle command (`systemctl start`, `stop`, `restart` or `reload`) is accepted
 only in the agent's own proposal ("I'll run…", "May I…") and is rejected when the
 text directs the person to act ("please run…", "can you…", "you run…"); incidental
-prose such as "the restart you accepted" does not count as direction. `ask_human`
+prose such as "the restart you accepted" or a bare "your" ("your hosts") does not
+count as direction, while "your logs" does. `ssh`, `sudo`, `systemctl` and
+`journalctl` are refused as commands, not as topics: "Which SSH key type should your
+hosts use?" is an ordinary question, but telling the person to run the command or log
+in with it is refused, also when a legitimate question comes first. `ask_human`
 option values and labels are checked as proposed choices, like typed `decide`
-option labels. A rejected question names the question and field that matched and
-suggests describing the agent's own action in plain words.
+option labels. A rejected question names the question, the field and the matched words,
+and suggests describing the agent's own action in plain words.
 Credentials continue through protected credential/integration surfaces, never
 plaintext task responses. Old waits retain their legacy response/history behavior.
 

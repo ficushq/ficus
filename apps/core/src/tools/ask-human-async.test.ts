@@ -563,7 +563,7 @@ describe('async ask_human forensic guard', () => {
     )
     const text = result.content[0]?.type === 'text' ? result.content[0].text : ''
     expect(text).toStartWith('Error: Ask only for a task file')
-    expect(text).toContain("Rejected text: the context of question 'status'.")
+    expect(text).toContain(`Rejected text: the context of question 'status'. Matched words: "run systemctl".`)
     expect(text).toContain('describe that action in plain words')
   })
 })

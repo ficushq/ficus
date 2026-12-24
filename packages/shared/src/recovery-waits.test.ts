@@ -441,3 +441,133 @@ describe('ask_human question checks', () => {
     ).toThrow(`Rejected text: ${location}.`)
   })
 })
+
+describe('command words used as topics', () => {
+  const accepted = [
+    // The refused fleet upgrade question and its rephrasing.
+    'Start the fleet upgrade now, or wait for your hybrid SSH PRs?',
+    'May I start the fleet upgrade now, without your hybrid SSH PRs?',
+    'Should I use your existing SSH key type or the hybrid one?',
+    'Do you want SSH support in the first release?',
+    'Which SSH key type should your new hosts use?',
+    'Do you want SSH in the first release?',
+    'Do you prefer SSH or HTTPS for git remotes?',
+    'Should your remotes move from SSH to HTTPS?',
+    'Should we use SSH keys or deploy tokens?',
+    'SSH keys',
+    'Use SSH for your git remotes',
+    'Merge your SSH PRs first',
+    'What should your SSH banner say?',
+    'Can you review the hybrid SSH PRs before the upgrade?',
+    'Please choose the SSH key type for your new hosts.',
+    'Which sudo rules should your new hosts get?',
+    'Does your team need sudo?',
+    'Should your CLI ship a systemctl wrapper or a plain script?',
+    'Do you want the journalctl viewer in the first release?',
+    'You approved the SSH work yesterday. Should it ship with the upgrade?',
+    // "your" alone does not direct the person to act.
+    'May I run systemctl restart xion on your node once?',
+    'Should I share the release logs with your team?',
+    // The same false positive in the other word lists.
+    'Should your app collect logs?',
+    'Should we collect logs for 30 days?',
+    'Do you want a system status page?',
+    'Should I add a system status page to your dashboard?',
+    'Should the dashboard read the server logs?',
+    'Do you run Postgres or MySQL in production?',
+    'Should your scheduler queue and run jobs in parallel?',
+    'Should I deploy your app with Docker on the production server?',
+  ]
+  const refused = [
+    'Can you ssh into the box and send me the logs?',
+    'Please run sudo systemctl status ficus',
+    'Please ssh prod-1 and check the disk',
+    'SSH to your box and look at the disk',
+    'You should sudo reboot your box',
+    'Can you use your SSH key to log in and check the disk?',
+    'Use your SSH key to log in to the box and check the disk.',
+    'Please check the disk over ssh',
+    'Can you hop on the box with ssh?',
+    'Can you confirm the SSH version on your box?',
+    'What does your journalctl say?',
+    'Share your ssh config',
+    'Send me your logs',
+    'Please send a screenshot of the system status page',
+    'Should your dashboard show me the host logs?',
+    'Please restart docker on the server',
+    // A legitimate question that also tells the person to run something.
+    'Do you want SSH support? If so, ssh into the box and check the version.',
+    'Which SSH key type should your hosts use? Run sudo sshd -T on your box.',
+    'Which SSH key type should your hosts use? Please run ssh-keygen and paste the output.',
+    'Should I wait for your SSH PRs, or can you check the disk over ssh?',
+    'Merge your SSH PRs, then ssh into the host',
+    'SSH keys are ready on your box. Log in and check the disk.',
+    'May I start the upgrade without your SSH PRs? You can use sudo to restart it.',
+    'May I start the upgrade now? Paste the logs from your server.',
+    'Should your app collect logs? Send me the logs.',
+    'Do you want a system status page? Please send the system status.',
+    'Do you run Postgres? Please run psql and paste the output.',
+  ]
+  const questionFields = (text: string) => [
+    { id: 'q', question: text },
+    { id: 'q', question: 'Proceed?', context: text },
+    { id: 'q', question: 'Proceed?', options: [{ value: 'a', label: text }] },
+    { id: 'q', question: 'Proceed?', options: [{ value: 'a', recommended: true, reason: text }] },
+  ]
+  const decide = (subject: string, label: string, consequence: string) => ({
+    schemaVersion: 1,
+    kind: 'decide',
+    purpose: 'task-decision',
+    subject,
+    options: [
+      { id: 'a', label, consequence },
+      { id: 'b', label: 'Stop' },
+    ],
+  })
+  const decisions = (text: string) => [
+    decide(text, 'Go', 'Ships today'),
+    decide('Next step', text, 'Ships today'),
+    decide('Next step', 'Go', text),
+  ]
+
+  test.each(accepted)('accepts in every field: %s', async (text) => {
+    const { assertHumanAnswerableQuestions } = await import('./recovery-waits')
+    for (const question of questionFields(text)) expect(() => assertHumanAnswerableQuestions([question])).not.toThrow()
+    for (const request of decisions(text)) expect(requestInputWorkStreamSchema.safeParse(request).success).toBe(true)
+  })
+
+  test.each(refused)('refuses in every field: %s', async (text) => {
+    const { assertHumanAnswerableQuestions } = await import('./recovery-waits')
+    for (const question of questionFields(text))
+      expect(() => assertHumanAnswerableQuestions([question])).toThrow('Matched words: "')
+    for (const request of decisions(text)) expect(requestInputWorkStreamSchema.safeParse(request).success).toBe(false)
+  })
+
+  test('an agent proposal does not cover a later instruction to run something on "your" box', async () => {
+    const { isForbiddenEvidenceRequest } = await import('./recovery-waits')
+    const proposal = 'May I start the upgrade without your SSH PRs?'
+    expect(isForbiddenEvidenceRequest(proposal)).toBe(false)
+    expect(isForbiddenEvidenceRequest(`${proposal} Run npm test on your box first.`)).toBe(true)
+  })
+
+  test('a refusal quotes the matched words next to the field and keeps its leading text', async () => {
+    const { assertHumanAnswerableQuestions, FORENSIC_ASK_REFUSAL } = await import('./recovery-waits')
+    const text = 'Do you want SSH keys? Please run sudo systemctl status ficus'
+    expect(() => assertHumanAnswerableQuestions([{ id: 'q', question: 'Proceed?', context: text }])).toThrow(
+      `${FORENSIC_ASK_REFUSAL} Rejected text: the context of question 'q'. Matched words: "run sudo systemctl".`
+    )
+    const parsed = requestInputWorkStreamSchema.safeParse(decide(text, 'Go', 'Ships today'))
+    expect(parsed.error?.issues[0]).toMatchObject({
+      path: ['subject'],
+      message: `${FORENSIC_ASK_REFUSAL} Matched words: "run sudo systemctl".`,
+    })
+  })
+
+  test('long matches are shortened', async () => {
+    const { assertHumanAnswerableRequest } = await import('./recovery-waits')
+    const filler = 'very '.repeat(60)
+    expect(() => assertHumanAnswerableRequest([`Check the ${filler}full server logs`])).toThrow(
+      /Matched words: "check the very [^"]{100,110}…"\./
+    )
+  })
+})

@@ -30,13 +30,18 @@ function isPlaintextCredentialRequest(text: string): boolean {
   return /\b(?:paste|send|provide|enter|share|upload)\b/i.test(request) && isCredentialInputName(request)
 }
 
-function normalizedWording(text: string): string {
+/** Lowercased text with compatibility forms and whitespace runs folded and zero-width characters removed. */
+function foldedText(text: string): string {
   return text
     .normalize('NFKC')
     .replace(/[\u200b-\u200d\ufeff]/g, '')
     .toLowerCase()
-    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, (space) => (space.includes('\n') ? '\n' : ' '))
     .trim()
+}
+
+function normalizedWording(text: string): string {
+  return foldedText(text).replace(/[_-]+/g, ' ').trim()
 }
 
 // Service lifecycle actions an agent may ask permission to perform itself. Read-only
@@ -50,93 +55,228 @@ const SYSTEMCTL_NON_LIFECYCLE_RUN = new RegExp(
   `(?:\\b(?:run|execute|invoke|use)\\s+[\`'"]?(?:sudo\\s+)?|^[\`'"]?)systemctl\\b(?!${SYSTEMCTL_FLAGS}\\s+${SYSTEMCTL_LIFECYCLE}\\b)`
 )
 
+// ssh, sudo, systemctl and journalctl name both a command and a topic ("SSH keys",
+// "a systemctl wrapper"). Each mention is read from the words around it, and topics are
+// masked before the rules below run, so those rules only ever see commands.
+const COMMAND_WORD = /\b(?:ssh|sudo|systemctl|journalctl)\b/g
+
+const HOST_NOUN = '(?:box|host|server|machine|node|vm|prod|production|staging)'
+const LOG_IN =
+  '(?:log\\s?(?:in|on)(?:to)?|sign in|connect to|remote in|hop (?:in|on)(?:to)?|get (?:in|on)(?:to)?|ssh in(?:to)?)'
+const HOST_ACTION = `(?:${LOG_IN}|check(?!\\s+(?:out|whether|if|with)\\b)|inspect|look|read|cat|grep|tail|view|see|verify|confirm (?:in|on|via|with)|tell me what|debug|query|test|restart|reboot|reload|start|stop|fetch|grab|collect|gather|get|find|run|execute|invoke|type|enter|issue|try|open|access|visit|become|tunnel|do (?:an? )?(?:ssh|sudo))`
+/** Verbs that ask for a decision or ordinary task work rather than an action on a host. */
+const DECISION =
+  '(?:choose|pick|select|decide|approve|accept|reject|review|confirm(?!\\s+(?:in|on|via|with|by)\\b)|prefer|rank|answer|clarify|explain|describe|say|let me know|(?:tell|share|show)\\s+(?:me\\s+)?(?:which|whether|if|when|how|your (?:choice|preference))|like(?!\\s+to\\b)|rather|live with|merge|add|keep|wait|hold|postpone|schedule|rename)\\b'
+const FILLER = '(?:(?:please|just|also|then|first|quickly|now|either|go|and)\\s+)*'
+const SENTENCE_START =
+  '(?:^|[.!?;\\n]\\s*)(?:(?:[-*•]|\\d+[.)])\\s*)?(?:(?:then|also|first|next|now|just|go ahead and),?\\s+)?'
+/** Asks a person to act. Only a decision verb makes it an ordinary question. */
+const ASKS_TO_ACT =
+  "(?:\\b(?:please|kindly|feel free to|go ahead and)|\\b(?:can|could|would|will) you|\\byou (?:be )?(?:able|willing) to|(?<!\\b(?:do|did|should)\\s)\\byou(?:'ll)?(?:\\s+(?:will|then|also|first|just))*\\s+(?:must|should|need to|have to)|\\bmind(?= \\w+ing)|\\bif you could|\\b(?:then|next),? you(?: can)?|\\byou to|\\bon you to|\\byour next step(?: is(?: to)?)?|\\b(?:someone|somebody|person|human|operator|admin)\\b[^.!?;\\n]{0,24}\\b(?:should|must|can|could|needs to|has to))" +
+  `[\\s:,]+(?!${FILLER}${DECISION})(?=[\\w\`'"])`
+/** Even a decision verb asks for host work when it points at one box: "confirm the SSH version on your box". */
+const ASKED_ABOUT_HOST = new RegExp(
+  `\\b(?:please|(?:can|could|would|will) you)\\b[^.!?;\\n]*\\b(?:on|in|into)\\s+(?:the|your|that|this)\\s+${HOST_NOUN}\\b`
+)
+/** An imperative ("Check ...") or plain "you ..." statement, up to its verb. */
+const TELLS = `(?:${SENTENCE_START}(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${FILLER}`
+const PERSON_ASKED = new RegExp(ASKS_TO_ACT)
+const TOLD_TO_LOG_IN = new RegExp(`(?:${ASKS_TO_ACT}${FILLER}|${TELLS})${LOG_IN}\\b`)
+const TOLD_TO_ACT = new RegExp(`${TELLS}${HOST_ACTION}\\b`)
+const TOLD_TO_USE = new RegExp(
+  `${TELLS}use\\b[^.!?;\\n]*\\b(?:(?:to|and|then)\\s+${HOST_ACTION}|(?:on|against)\\s+(?:\\w+\\s+){0,3}${HOST_NOUN})\\b|${TELLS}use\\s+(?:sudo|systemctl|journalctl)\\b(?!\\s*(?:or|vs|,|/))`
+)
+
+/** What precedes a command being run or handed over: "run `", "I will", "give me", "~/." */
+const COMMAND_BEFORE =
+  /(?:\b(?:run|execute|invoke|type|enter|try|send|share|paste|upload|check|inspect|query|review|(?:give|send|show) (?:me|us))\s+(?:(?:an?|the|your|quick)\s+)*[`'"]?|(?:\byou|\b(?:i|we|you|they|agent|team|user)(?:'ll|\s+(?:will|can|could|should|must|may|need to|have to)))\s+(?:(?:just|then|now|also|first)\s+)?[`'"]?|[/~]\.?)$/
+/** Flags, targets, subcommands and output, which a topic does not have. */
+const COMMAND_AFTER = new RegExp(
+  `^(?:\\s+-\\S|\\s+\\S+@\\S|-(?:keygen|keyscan|copy-id|add)\\b|\\s+(?:into|onto)\\b|\\s+in\\s*(?:$|[^\\w\\s]|(?:and|to|then|with|via|from|there|yourself)\\b)|` +
+    `\\s+to\\s+\\S+\\s+(?:and|then)\\s+${HOST_ACTION}\\b|\\s+to\\s+(?:(?:the|your|my|our|that|this|each)\\s+(?:[\\w.-]+\\s+){0,2})?(?:${HOST_NOUN}\\b|[a-z][\\w-]*[\\d.-]+\\w)|,?\\s+(?:and|then)\\s+${HOST_ACTION}\\b|\\s+to\\s+(?:restart|reboot|check|inspect|read)\\b|` +
+    `\\s+(?:start|stop|restart|reload|enable|disable|status|show|cat|edit|is-\\w+|list-\\w+|daemon-\\w+)\\b|[\`'"]?(?:(?:\\s+[\\w.-]+){0,3}\\s+(?:output|results?)|\\s+(?:says?|shows?|reports?|prints?|returns?))\\b)`
+)
+/** A noun the command word modifies ("SSH keys"), or grammar around a noun ("SSH or HTTPS"). */
+const TOPIC_NOUN =
+  /^[\s-]+(?:(?:host|public|private|deploy|login)[\s-]+)?(?:keys?|certificates?|certs?|prs?|pull requests?|branch(?:es)?|changes?|fix(?:es)?|work|steps?|support|access|wrappers?|rules?|polic(?:y|ies)|permissions?|privileges?|rights|prompts?|passwords?|settings?|config(?:uration|s)?|options?|features?|integrations?|tests?|commands?|units?|hardening|cleanup|migrations?|rotation|rollout|upgrades?|releases?|signing|signatures?|algorithms?|types?|formats?|protocols?|transports?|tunnels?|connections?|connectivity|remotes?|urls?|ports?|hosts?|clients?|servers?|daemons?|agents?|forwarding|auth|authentication|logins?|users?|sessions?|docs?|pages?|parsers?|viewers?|calls?|usage|setup|free|less|only|based)\b/
+const TOPIC_GRAMMAR =
+  /^(?:\s*(?:$|[`'")\]/.,:;!?])|\s+(?:[(&+/]|(?:or|and|vs|versus|for|over|via|with|without|only|is|are|was|be|by|as|at|from|if|instead|rather|than|first|later|now|today|next|on|in|to|should|would|will|can|could|does|has|needs?|works?|ships?|stays?|enabled|disabled|required|needed|allowed|optional|the (?:right|best|default))\b))/
+const NOUN_BEFORE = /\b(?:the|your|our|a|an|this|that|these|those|any|no|new|existing|hybrid|want|need|about)\s+$/
+
+/**
+ * Whether a mention is a command rather than a topic. It is a command when its sentence tells
+ * a person to act on a host, when it is written like one, or when nothing marks it as a noun.
+ */
+function isCommandUse(word: string, before: string, after: string): boolean {
+  const sentence =
+    before.slice(before.search(/[^.!?;\n]*$/)).trimStart() + word + after.replace(/(?:[.!?;](?=\s|$)|\n)[^]*$/, '')
+  if ([PERSON_ASKED, ASKED_ABOUT_HOST, TOLD_TO_USE].some((pattern) => pattern.test(sentence))) return true
+  if (COMMAND_AFTER.test(after)) return true
+  const session = /^\s+(?:config\w*|sessions?|shell|connection|version|access)\b/.test(after)
+  if (TOPIC_NOUN.test(after) && !session) return false
+  if (TOLD_TO_ACT.test(sentence) || COMMAND_BEFORE.test(before)) return true
+  return !session && !TOPIC_GRAMMAR.test(after) && !NOUN_BEFORE.test(before)
+}
+
+/** Characters around a mention that decide its meaning; bounded so long messages stay cheap. */
+const CONTEXT = 300
+
+function maskCommandTopics(folded: string): string {
+  // "Log in to the box first" gives every mention in the text its meaning.
+  if (TOLD_TO_LOG_IN.test(folded)) return folded
+  return folded.replace(COMMAND_WORD, (word, index: number) => {
+    const end = index + word.length
+    return isCommandUse(word, folded.slice(Math.max(0, index - CONTEXT), index), folded.slice(end, end + CONTEXT))
+      ? word
+      : 'topic'
+  })
+}
+
+const HANDOVER = '(?:send|share|paste|upload|provide|supply|collect|gather|give|show me)'
+const YOUR_EVIDENCE =
+  /\byour\s+(?:(?!(?:collect|gather|share|send|provide|keep|store|show|hide|read|write|export|rotate)\b)\w+\s+){0,3}(?:logs?|log\s*files?|syslogs?|journal|stderr|stdout|dmesg|output|diagnostics)\b(?!\s+(?:pages?|panels?|viewers?|formats?|levels?|retention|rotation)\b)/
+/** A sentence of its own that tells the reader to run, log in or hand something over. */
+const IMPERATIVE = new RegExp(
+  `${SENTENCE_START}(?:use|ssh|sudo|${HOST_ACTION})\\b|(?:${SENTENCE_START}|[,:]\\s*)${HANDOVER}\\b`
+)
+const PERSON_DIRECTION = [
+  /\bplease\b/,
+  YOUR_EVIDENCE,
+  new RegExp(`${SENTENCE_START}you (?:can|could|may)\\s+${FILLER}(?:use|sudo|give me|${HOST_ACTION})\\b`),
+  /\b(?:can|could|will)\s+you\b|\bwould\s+you\b(?!\s+(?:like|prefer|rather)\b(?!\s+to\b))|\b(?:need|want|ask|like)\s+you\s+to\b/,
+  /\byou\s+(?:to\s+)?(?:(?:must|should|can|could|may|might|will|would|need to|have to)\s+)?(?:run|execute|invoke|ssh|log in|restart|start|stop|reload|check|inspect|look|read|tail|open|send|share|paste|upload|provide|supply|collect|gather|give|grab|copy)\b/,
+]
+
 /**
  * Second-person direction to act or hand something over ("can you run", "you check",
  * "please ...", "your logs"), as opposed to incidental prose such as "the restart you
- * accepted" in an agent's own proposal.
+ * accepted" or "your hosts" in an agent's own proposal.
  */
 function directsPerson(normalized: string): boolean {
-  return (
-    /\bplease\b|\byour\b/.test(normalized) ||
-    /\b(?:can|could|would|will)\s+you\b|\b(?:need|want|ask|like)\s+you\s+to\b/.test(normalized) ||
-    /\byou\s+(?:to\s+)?(?:(?:must|should|can|could|may|might|will|would|need to|have to)\s+)?(?:run|execute|invoke|ssh|log in|restart|start|stop|reload|check|inspect|look|read|tail|open|send|share|paste|upload|provide|supply|collect|gather|give|grab|copy)\b/.test(
-      normalized
-    )
-  )
+  if (PERSON_DIRECTION.some((pattern) => pattern.test(normalized))) return true
+  return /\byour\b/.test(normalized) && (IMPERATIVE.test(normalized) || PERSON_ASKED.test(normalized))
 }
 
-/** Wording is a narrow secondary guard; paths and declared keys carry structure. */
-export function isForbiddenEvidenceRequest(text: string, proposedAction = false): boolean {
-  const normalized = normalizedWording(text)
-  const agentProposal = /\b(?:i will|i'll|i can|may i|can i|should i|we will|shall we)\b/.test(normalized)
-  const personDirected = directsPerson(normalized)
+/** The first pattern's match, so a refusal can quote the words that caused it. */
+function firstMatch(text: string, ...patterns: RegExp[]): string | undefined {
+  for (const pattern of patterns) {
+    const matched = pattern.exec(text)?.[0].trim()
+    if (matched) return matched
+  }
+  return undefined
+}
+
+const ONE_QUESTION = /^(?:which|what|where|when|how|should|can|does|do|is|are|would)\b[^.!?;\n]*\??$/
+/** One question about what the product itself does: "Should your app collect logs?" */
+const PRODUCT_SUBJECT =
+  /\b(?:should|can|does|do you want|would you like|do you need)\s+(?:a|the|your|our|this)\s+(?:\w+\s+){0,3}(?:app|product|ui|cli|dashboard|feature|parser|page|panel|badge)\b/
+/** Any subject that is not a person: "Should we ...", "Should your scheduler ...". */
+const SYSTEM_SUBJECT =
+  /\bshould we\b|\b(?:should|does|do you want|would you like)\s+(?:the|your|our|this)\s+(?!(?:\w+\s+)?(?:teams?|admins?|operators?|users?|persons?|people|colleagues?|engineers?|owners?)\b)\w+/
+
+/**
+ * The words that make a text a forbidden evidence request, or undefined when it is allowed.
+ * Wording is a narrow secondary guard; paths and declared keys carry structure.
+ */
+export function forbiddenEvidenceMatch(text: string, proposedAction = false): string | undefined {
   // A choice can itself ask the person to perform host forensics. Addressing it
   // as an agent proposal does not make a host action an ordinary task decision.
-  const commandText = text
-    .normalize('NFKC')
-    .replace(/[\u200b-\u200d\ufeff]/g, '')
-    .toLowerCase()
-    .trim()
+  const commandText = maskCommandTopics(foldedText(text))
+  const normalized = normalizedWording(commandText)
+  const agentProposal = /\b(?:i will|i'll|i can|may i|can i|should i|we will|shall we)\b/.test(normalized)
+  const personDirected = directsPerson(normalized)
+  const undirectedQuestion = !personDirected && ONE_QUESTION.test(normalized)
+  // "Should your app show me the host logs?" still wants the logs for the asking agent.
+  const forAgent = /\b(?:me|us|you to)\b/.test(normalized)
+  const productQuestion = undirectedQuestion && !forAgent && PRODUCT_SUBJECT.test(normalized)
   const hostTarget =
-    /\b(?:on|from|against|into)\s+(?:\w+\s+){0,4}(?:host|server|box|platform|system|production|cluster)\b/.test(
-      normalized
-    )
-  const hostLogAction =
-    /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:host|server|box|system|platform)\s+(?:logs?|journal|syslog)\b/.test(
-      normalized
-    ) ||
-    /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:logs?|journal|syslog)\b[^.!?]*\b(?:on|from|of)\s+(?:\w+\s+){0,4}(?:host|server|box|system|platform)\b/.test(
-      normalized
-    )
+    /\b(?:on|from|against|into)\s+(?:\w+\s+){0,4}(?:host|server|box|platform|system|production|cluster)\b/
+  // Docker is also something to deploy with; kubectl and operating Docker itself are not choices.
+  const dockerTopic =
+    undirectedQuestion &&
+    !/\bkubectl\b|\b(?:run|execute|invoke|restart|start|stop|reload|check|inspect)\s+docker\b/.test(normalized)
   // A service lifecycle command (systemctl restart, ...) is valid only as the
   // agent's own proposal: the field must say the agent will do it and must not
   // direct the person to act. Read-only systemctl and journalctl stay forbidden.
-  if (SYSTEMCTL_LIFECYCLE_COMMAND.test(commandText) && (!agentProposal || personDirected)) return true
-  if (
-    /\b(?:run|execute|invoke|use)\s+[`'"]?(?:sudo\s+)?journalctl\b|^[`'"]?journalctl\b/.test(commandText) ||
-    SYSTEMCTL_NON_LIFECYCLE_RUN.test(commandText) ||
-    /\b(?:journalctl\s+-\S+|systemctl(?:\s+-\S+)*\s+(?:status|show|cat|is-active|is-enabled|is-failed|list-[a-z-]+))\b/.test(
-      commandText
-    ) ||
-    /\bssh\s+(?:in(?:to)?\b|\S+@\S+|-\S+)/.test(commandText) ||
-    /^(?:ssh)\b|\b(?:will|run|execute|invoke|use)\s+ssh\b/.test(commandText) ||
-    (/\b(?:docker|kubectl)\b/.test(commandText) && hostTarget) ||
-    /\b(?:docker|kubectl)\s+(?:ps|logs|inspect|stats|get|describe|exec)\b/.test(commandText) ||
-    hostLogAction
-  )
-    return true
-  const person = /\byou(?:r)?\b|\bplease\b/.test(normalized)
+  const command =
+    (!agentProposal || personDirected ? firstMatch(commandText, SYSTEMCTL_LIFECYCLE_COMMAND) : undefined) ??
+    firstMatch(
+      commandText,
+      /\b(?:run|execute|invoke|use)\s+[`'"]?(?:sudo\s+)?journalctl\b|^[`'"]?journalctl\b/,
+      SYSTEMCTL_NON_LIFECYCLE_RUN,
+      /\b(?:journalctl\s+-\S+|systemctl(?:\s+-\S+)*\s+(?:status|show|cat|is-active|is-enabled|is-failed|list-[a-z-]+))\b/,
+      /\bssh\s+(?:in(?:to)?\b|\S+@\S+|-\S+)/,
+      /^(?:ssh)\b|\b(?:will|run|execute|invoke|use)\s+ssh\b/
+    ) ??
+    (!dockerTopic && hostTarget.test(normalized) ? firstMatch(commandText, /\b(?:docker|kubectl)\b/) : undefined) ??
+    firstMatch(commandText, /\b(?:docker|kubectl)\s+(?:ps|logs|inspect|stats|get|describe|exec)\b/) ??
+    (productQuestion
+      ? undefined
+      : firstMatch(
+          normalized,
+          /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:host|server|box|system|platform)\s+(?:logs?|journal|syslog)\b/,
+          /\b(?:read|view|tail|inspect|collect|check|gather)\b[^.!?]*\b(?:logs?|journal|syslog)\b[^.!?]*\b(?:on|from|of)\s+(?:\w+\s+){0,4}(?:host|server|box|system|platform)\b/
+        ))
+  if (command) return command
+  const addressed = /\byou\b|\bplease\b/.test(normalized)
+  const person = addressed || /\byour\b/.test(normalized)
   // Product behavior is not a request for the person to gather diagnostics.
   if (
-    !person &&
-    /^(?:which|what|where|how|should|can|does)\b.*\b(?:app|product|ui|dashboard|feature|parser)\b/.test(normalized)
+    productQuestion ||
+    (!person &&
+      /^(?:which|what|where|how|should|can|does)\b.*\b(?:app|product|ui|dashboard|feature|parser)\b/.test(normalized))
   )
-    return false
-  const evidence = normalized.replace(/\blog in\b|\blog (?:format|level)s?\b/g, 'product setting')
-  const explicitEvidence =
-    /\b(?:(?:host|platform|executor|server|box|system|sandbox)\s+(?:state|status|identity|evidence|diagnostics|forensics|logs?)|(?:invocation\s+)?registry\s+(?:records?|dump|state)|journal(?:ctl)?\s+output)\b/.test(
-      evidence
+    return undefined
+  let evidence = normalized.replace(/\blog in\b|\blog (?:format|level)s?\b/g, 'product setting')
+  // "a system status page" is something to build, unless the person is asked for it.
+  if (undirectedQuestion)
+    evidence = evidence.replace(
+      /\b(?:(?:host|platform|server|system|sandbox)\s+)?(?:status|state|logs?)\s+(?:pages?|panels?|views?|viewers?|badges?|tabs?|endpoints?|retention|rotation)\b/g,
+      'product setting'
     )
-  const requested = /\b(?:send|share|paste|upload|provide|supply|collect|gather|give)\b|\bshow me\b/.test(evidence)
-  const diagnostics = /\b(?:log\s*files?|logs?|syslogs?|stderr|stdout|dmesg|journald|journalctl|forensics)\b/.test(
-    evidence
+  const explicitEvidence = firstMatch(
+    evidence,
+    /\b(?:(?:host|platform|executor|server|box|system|sandbox)\s+(?:state|status|identity|evidence|diagnostics|forensics|logs?)|(?:invocation\s+)?registry\s+(?:records?|dump|state)|journal(?:ctl)?\s+output)\b/
   )
-  const hostCommand =
-    /\b(?:ssh|sudo|systemctl|journalctl)\b|\b(?:docker|kubectl)\s+(?:ps|logs|inspect|stats|get|describe|exec)\b|(?:^|\s)(?:cat|tail|grep)\s+\//.test(
-      evidence
-    )
-  const asksForEvidence = explicitEvidence || (requested && (diagnostics || hostCommand))
+  // "Should we collect logs for 30 days?" asks what the system does, not for the logs.
+  const systemQuestion = undirectedQuestion && !forAgent && SYSTEM_SUBJECT.test(normalized)
+  const requested = systemQuestion
+    ? undefined
+    : firstMatch(evidence, /\b(?:send|share|paste|upload|provide|supply|collect|gather|give)\b|\bshow me\b/)
+  const diagnostics = firstMatch(
+    evidence,
+    /\b(?:log\s*files?|logs?|syslogs?|stderr|stdout|dmesg|journald|journalctl|forensics)\b/
+  )
+  const hostCommand = firstMatch(
+    evidence,
+    /\b(?:ssh|sudo|systemctl|journalctl)\b|\b(?:docker|kubectl)\s+(?:ps|logs|inspect|stats|get|describe|exec)\b|(?:^|\s)(?:cat|tail|grep)\s+\//
+  )
+  const requestedEvidence = requested && (diagnostics ?? hostCommand)
+  const asksForEvidence = explicitEvidence ?? (requestedEvidence && `${requested} ... ${requestedEvidence}`)
   // An agent asking to perform an action itself is not a request for the person
   // to act, even when unrelated prose mentions "you" ("the restart you accepted").
   // Prose that addresses the person and also asks for evidence stays forbidden.
-  if (agentProposal && (!person || (!personDirected && !asksForEvidence))) return false
-  const personCommand =
-    /\b(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|you\s+(?:(?:must|should|can|may|need to|have to)\s+)?)(?:run|execute|ssh)\b/.test(
-      evidence
-    )
-  const bareCommand = /(?:^|[.!?:;,\n]\s*|\b(?:please|then|and)\s+)(?:run|execute)\b/.test(evidence)
+  if (agentProposal && (!person || (!personDirected && !(addressed ? asksForEvidence : explicitEvidence))))
+    return undefined
+  const personCommand = firstMatch(
+    evidence,
+    /\b(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+|(?<!\b(?:do|did)\s)you\s+(?:(?:must|should|can|may|need to|have to)\s+)?)(?:run|execute|ssh)\b/
+  )
+  const bareCommand = firstMatch(
+    evidence,
+    systemQuestion ? /[:,]\s*(?:run|execute)\b/ : /(?:^|[.!?:;,\n]\s*|\b(?:please|then|and)\s+)(?:run|execute)\b/
+  )
   const choice = /\bor\b|\bshould (?:i|we)\b/.test(evidence)
-  return asksForEvidence || personCommand || (person && hostCommand) || (!proposedAction && !choice && bareCommand)
+  return (
+    asksForEvidence ??
+    personCommand ??
+    (person ? hostCommand : undefined) ??
+    (!proposedAction && !choice ? bareCommand : undefined)
+  )
+}
+
+export function isForbiddenEvidenceRequest(text: string, proposedAction = false): boolean {
+  return forbiddenEvidenceMatch(text, proposedAction) !== undefined
 }
 
 function isDiagnosticTarget(text: string): boolean {
@@ -192,19 +332,27 @@ export interface HumanRequestField {
   proposedAction?: boolean
 }
 
+/** Quotes what matched, kept short because one pattern can span a long sentence. */
+function matchedWords(matched: string): string {
+  const words = matched.replace(/\s+/g, ' ')
+  return `Matched words: "${words.length > 120 ? `${words.slice(0, 119)}…` : words}".`
+}
+
 /**
  * Refusal of a forensic or plaintext-credential ask. The message starts with the
  * stable FORENSIC_ASK_REFUSAL or CREDENTIAL_INPUT_REFUSAL text, then names the
- * offending field and, for forensic asks, how to rephrase.
+ * offending field and, for forensic asks, the matched words and how to rephrase.
  */
 export class HumanRequestRefusalError extends Error {
   readonly reason: 'forensic' | 'credential'
   readonly location: string | undefined
 
-  constructor(reason: 'forensic' | 'credential', location?: string) {
+  constructor(reason: 'forensic' | 'credential', location?: string, matched?: string) {
     const base = reason === 'forensic' ? FORENSIC_ASK_REFUSAL : CREDENTIAL_INPUT_REFUSAL
     const located = location ? ` Rejected text: ${location}.` : ''
-    super(`${base}${located}${reason === 'forensic' ? ` ${FORENSIC_ASK_HINT}` : ''}`)
+    super(
+      `${base}${located}${matched ? ` ${matchedWords(matched)}` : ''}${reason === 'forensic' ? ` ${FORENSIC_ASK_HINT}` : ''}`
+    )
     this.name = 'HumanRequestRefusalError'
     this.reason = reason
     this.location = location
@@ -213,8 +361,10 @@ export class HumanRequestRefusalError extends Error {
 
 export function assertHumanAnswerableRequest(texts: readonly (string | HumanRequestField)[]): void {
   const fields = texts.map((entry) => (typeof entry === 'string' ? { text: entry } : entry))
-  const forensic = fields.find((field) => isForbiddenEvidenceRequest(field.text, field.proposedAction))
-  if (forensic) throw new HumanRequestRefusalError('forensic', forensic.location)
+  for (const field of fields) {
+    const matched = forbiddenEvidenceMatch(field.text, field.proposedAction)
+    if (matched !== undefined) throw new HumanRequestRefusalError('forensic', field.location, matched)
+  }
   const credential = fields.find((field) => isPlaintextCredentialRequest(field.text))
   if (credential) throw new HumanRequestRefusalError('credential', credential.location)
 }
@@ -253,7 +403,11 @@ const plain = (max: number, proposedAction = false) =>
     .max(max)
     // eslint-disable-next-line no-control-regex -- Reject control characters in one-line input labels.
     .refine((text) => !/[\r\n\u0000-\u001f]/.test(text), 'Use a single plain-language line')
-    .refine((text) => !isForbiddenEvidenceRequest(text, proposedAction), FORENSIC_ASK_REFUSAL)
+    .superRefine((text, ctx) => {
+      const matched = forbiddenEvidenceMatch(text, proposedAction)
+      if (matched !== undefined)
+        ctx.addIssue({ code: 'custom', message: `${FORENSIC_ASK_REFUSAL} ${matchedWords(matched)}` })
+    })
     .refine((text) => !isPlaintextCredentialRequest(text), CREDENTIAL_INPUT_REFUSAL)
 const scope = {
   schemaVersion: z.literal(1),
