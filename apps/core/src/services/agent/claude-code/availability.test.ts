@@ -131,7 +131,14 @@ test("claude never inherits Core's secrets or an Anthropic API key", () => {
     ANTHROPIC_BASE_URL: 'https://proxy',
   })
   expect(env.HOME).toBe('/Users/me')
-  expect(Object.keys(env).sort()).toEqual(['HOME', 'LOGNAME', 'PATH', 'USER'])
+  expect(Object.keys(env).sort()).toEqual([
+    'CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK',
+    'CLAUDE_CODE_DISABLE_REFUSAL_RETRY',
+    'HOME',
+    'LOGNAME',
+    'PATH',
+    'USER',
+  ])
 })
 
 test('claude gets USER even when Core was started without it, so it finds its Keychain sign-in', () => {

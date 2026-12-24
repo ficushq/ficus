@@ -4,6 +4,7 @@ import {
   type Extension,
   type SessionBeforeCompactEvent,
 } from '@earendil-works/pi-coding-agent'
+import { isSafetyStop } from '../provider-stop'
 import type { PrecompactionController } from './controller'
 
 /**
@@ -34,14 +35,15 @@ export function createPrecompactionExtension(
     // pi compacts synchronously with the possibly-too-small current model.
     const fitFallback = getFitFallback?.()
     if (!fitFallback) return undefined
+    // A summary the provider refused is not sent again: cancel this compaction.
     // Defense in depth: fitFallback is documented as resolving `undefined` on
-    // any failure, but a hook that throws instead of resolving must not take
+    // any other failure, but a hook that throws instead of resolving must not take
     // down pi's compaction path — fall through to pi's synchronous compaction.
     let compaction: CompactionResult | undefined
     try {
       compaction = await fitFallback(event)
-    } catch {
-      return undefined
+    } catch (error) {
+      return isSafetyStop(error) ? { cancel: true } : undefined
     }
     return compaction ? { compaction } : undefined
   }

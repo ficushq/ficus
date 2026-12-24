@@ -1,6 +1,7 @@
 import { restartResumeFailedChatNotice, type RestartContext } from '@ficus/shared/restart-context'
 import { QuestionData } from '@ficus/shared'
 import { getErrorSystemMessage, isSandboxInfrastructureError } from '../../lib/error'
+import { isSafetyStop } from '../agent/provider-stop'
 
 /**
  * The outcome of classifying an execution failure: the system message to
@@ -25,7 +26,8 @@ export interface FailureRoute {
  * - "provider exhausted" errors (ModelSelectionError from selectModelSpec) →
  *   waiting-input with an `all_providers_exhausted` question.
  * - Everything else → idle, with a generic `[System] Execution failed: …`
- *   message.
+ *   message. A provider safety stop always lands here, whatever its explanation says: the questions
+ *   above offer to continue, and provider recovery answers them by itself.
  *
  * `cause` is the original thrown error when the failure site still has it. A
  * sandbox or provisioning failure (by type, or by message shape when only the
@@ -53,7 +55,7 @@ export function routeFailure(error: string, restart?: RestartContext, cause?: un
         },
       },
     }
-  } else if (!sandboxFailure && error.includes('provider exhausted')) {
+  } else if (!sandboxFailure && !isSafetyStop(error) && error.includes('provider exhausted')) {
     // All providers exhausted (ModelSelectionError from selectModelSpec). Route
     // to waiting-input with a clear message so the user can retry after
     // cooldowns expire, rather than a generic idle error.

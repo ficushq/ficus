@@ -13,6 +13,7 @@ import type {
   UserMessage,
 } from '@earendil-works/pi-ai'
 import { parseStreamingJson } from '@earendil-works/pi-ai'
+import { isSafetyStop, safetyStopText } from '../provider-stop'
 
 /** The in-process MCP server name Claude Code sees the agent's tools under. */
 export const TOOL_SERVER = 'ficus'
@@ -95,11 +96,33 @@ function sumUsage(target: Usage, a: Usage, b: Usage) {
   target.totalTokens = target.input + target.output + target.cacheRead + target.cacheWrite
 }
 
-function stopReasonFrom(raw: string | null | undefined): StopReason {
-  if (raw === 'tool_use') return 'toolUse'
-  if (raw === 'max_tokens' || raw === 'model_context_window_exceeded') return 'length'
-  return 'stop'
+/**
+ * pi's stop reason for Anthropic's, and the error text when it is one. The same mapping as pi's own
+ * Anthropic API path, so an account that runs through Claude Code fails where an API key would.
+ */
+function stopReasonFrom(
+  raw: string | null | undefined,
+  explanation?: string | null
+): { reason: StopReason; error?: string } {
+  switch (raw) {
+    case 'tool_use':
+      return { reason: 'toolUse' }
+    case 'max_tokens':
+    case 'model_context_window_exceeded':
+      return { reason: 'length' }
+    case undefined:
+    case null:
+    case 'end_turn':
+    case 'stop_sequence':
+    case 'pause_turn':
+      return { reason: 'stop' }
+    default:
+      return { reason: 'error', error: safetyStopText(raw, explanation) ?? `Unhandled stop reason: ${raw}` }
+  }
 }
+
+/** How often one pi turn lets the model carry on after `pause_turn` before it ends paused. */
+const MAX_PAUSES = 3
 
 /** One streamed Anthropic event, as Claude Code forwards it with `includePartialMessages`. */
 export type StreamEvent = { type: string; [key: string]: any }
@@ -113,6 +136,9 @@ type OpenBlock = { contentIndex: number; kind: 'text' | 'thinking' | 'toolCall' 
  * A response whose only tool calls are Claude Code's own (`internalTools`, its tool search) does not
  * end the pi turn: Claude Code runs them itself and asks the model again, and that next response
  * continues the same pi message. pi never sees those calls or their results.
+ *
+ * A `pause_turn` response is unfinished too, but Claude Code ends its turn there. The translator stays
+ * open (`paused`) and the bridge asks the model to carry on, a bounded number of times.
  */
 export class TurnTranslator {
   readonly message: AssistantMessage
@@ -121,6 +147,10 @@ export class TurnTranslator {
   private readonly blocks = new Map<number, OpenBlock>()
   private finished = false
   private rawStop: string | null | undefined
+  private explanation: string | null | undefined
+  /** The model paused mid-reply and has not been asked to carry on yet. */
+  paused = false
+  private pauses = 0
   /** Tool calls in the current model response: Claude Code's own, and the agent's. */
   private internalCalls = 0
   private agentCalls = 0
@@ -160,6 +190,7 @@ export class TurnTranslator {
     const partial = this.message
     switch (event.type) {
       case 'message_start':
+        this.paused = false
         if (this.responses++ > 0) {
           // Claude Code answered its own tool search and asked again: count both responses.
           sumUsage(this.earlierUsage, this.earlierUsage, this.responseUsage)
@@ -244,13 +275,20 @@ export class TurnTranslator {
       }
       case 'message_delta':
         this.rawStop = event.delta?.stop_reason ?? this.rawStop
+        this.explanation = event.delta?.stop_details?.explanation
         this.applyResponseUsage({
           ...event.usage,
           input_tokens: event.usage?.input_tokens ?? this.responseUsage.input,
         })
         return undefined
       case 'message_stop': {
-        const reason = stopReasonFrom(this.rawStop)
+        const { reason, error } = stopReasonFrom(this.rawStop, this.explanation)
+        if (this.rawStop === 'pause_turn' && this.agentCalls === 0 && this.pauses < MAX_PAUSES) {
+          this.pauses++
+          this.paused = true
+          this.blocks.clear()
+          return undefined
+        }
         if (reason === 'toolUse' && this.internalCalls > 0 && this.agentCalls === 0) {
           // Only Claude Code's own tools were called: it runs them and the model's next response
           // continues this pi turn.
@@ -259,6 +297,7 @@ export class TurnTranslator {
           this.blocks.clear()
           return undefined
         }
+        if (error) this.message.errorMessage = error
         this.finish(reason)
         return reason
       }
@@ -281,6 +320,12 @@ export class TurnTranslator {
     if (reason === 'error' || reason === 'aborted') this.stream.push({ type: 'error', reason, error: partial })
     else this.stream.push({ type: 'done', reason: reason as 'stop' | 'length' | 'toolUse', message: partial })
     this.stream.end(partial)
+  }
+
+  /** Ends the turn as a refusal Claude Code reported outside the response stream. */
+  refuse(explanation?: string | null) {
+    this.rawStop = 'refusal'
+    this.fail('error', safetyStopText('refusal', explanation)!)
   }
 
   fail(reason: 'error' | 'aborted', errorMessage: string) {
@@ -339,6 +384,8 @@ export function renderHistoryPrompt(messages: Message[]): string {
   for (const message of messages) {
     if (message.role === 'user') lines.push(`<user>\n${textOf(message.content)}\n</user>`)
     else if (message.role === 'assistant') {
+      // What a safety stop cut off is not part of the conversation: pi's API path leaves it out as well.
+      if (isSafetyStop(message.errorMessage)) continue
       for (const part of message.content) {
         if (part.type === 'text' && part.text) lines.push(`<assistant>\n${part.text}\n</assistant>`)
         else if (part.type === 'toolCall')

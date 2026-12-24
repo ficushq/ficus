@@ -17,6 +17,9 @@ import { lazyTestDatabase } from './test-utils/lazy-test-database'
 const tmpBase = process.platform === 'darwin' ? '/tmp' : tmpdir()
 const testHomeDir = mkdtempSync(join(tmpBase, 'ficus-core-test-'))
 process.env.HOME_DIR = testHomeDir
+// Likewise pi's own directory (~/.pi/agent by default): Core starts its shared model runtime on import,
+// before a test file could redirect it, and pi writes its model store there.
+process.env.PI_CODING_AGENT_DIR = join(testHomeDir, 'pi-agent')
 
 // Tear down on process exit — deliberately NOT afterAll. A preload-registered
 // afterAll fires once per TEST FILE, not once per run (verified on bun 1.2.23:

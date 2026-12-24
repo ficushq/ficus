@@ -11,6 +11,7 @@ import { accountForProvider } from '../inference-usage/billing'
 import { attributionFromSource } from '../inference-usage/types'
 import { CLAUDE_CODE_FLAG } from '../agent/claude-code/account'
 import { completeOnceWithClaudeCode } from '../agent/claude-code/one-shot'
+import { boundedStopReason } from '../agent/provider-stop'
 import { usableModelCandidatesForCurrentEnv } from '../model-selection'
 import {
   completeLight,
@@ -77,7 +78,7 @@ export async function completeWithRuntime(
       signal: call.signal,
       thinking: reasoning !== undefined,
       // Billed to the Claude plan; recorded under the account's provider so it counts as a subscription.
-      onUsage: (tokens) =>
+      onUsage: ({ rawStopReason, ...tokens }) =>
         recordLightCompletionUsage(
           model.provider,
           model.id,
@@ -87,7 +88,8 @@ export async function completeWithRuntime(
               totalTokens: tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite,
               cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
             },
-            stopReason: 'stop',
+            stopReason: rawStopReason === 'refusal' ? 'error' : 'stop',
+            rawStopReason,
           },
           call
         ),
@@ -116,7 +118,7 @@ export async function completeWithRuntime(
 export function recordLightCompletionUsage(
   provider: string,
   modelId: string,
-  message: { usage?: Usage; stopReason?: string; model?: string },
+  message: { usage?: Usage; stopReason?: string; rawStopReason?: string; model?: string },
   call: Pick<LightCompletionCall, 'tier' | 'purpose' | 'source'>
 ): void {
   if (!message.usage) return
@@ -144,6 +146,7 @@ export function recordLightCompletionUsage(
       tier: call.tier ?? 'lite',
       ...(call.purpose ? { purpose: call.purpose } : {}),
       stopReason: message.stopReason,
+      ...(message.rawStopReason ? { rawStopReason: boundedStopReason(message.rawStopReason) } : {}),
     },
   })
 }

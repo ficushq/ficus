@@ -105,6 +105,16 @@ describe('fit fallback chaining', () => {
     expect(await invokeExt(ext)).toBeUndefined()
   })
 
+  it('cancels the compaction when the provider refused its summary', async () => {
+    const ext = createPrecompactionExtension(
+      () => undefined,
+      () => async () => {
+        throw new Error('Summarization failed: Provider stopped the reply (refusal): synthetic reason')
+      }
+    )
+    expect(await invokeExt(ext)).toEqual({ cancel: true })
+  })
+
   it('returns undefined instead of throwing when the fallback rejects', async () => {
     const ext = createPrecompactionExtension(
       () => ({ awaitReadyResult: async () => undefined }) as never,

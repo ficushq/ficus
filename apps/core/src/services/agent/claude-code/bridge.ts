@@ -37,7 +37,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { createLogger } from '../../../lib/infra/logger'
 import { getHomeDir } from '../../../lib/utils/home'
 import { claudeChildEnv, claudeCodeExecutable } from './availability'
-import { describeClaudeCodeFailure } from './failures'
+import { isSafetyStop } from '../provider-stop'
+import { claudeCodeRefusal, describeClaudeCodeFailure } from './failures'
 import { claudeCodeToolLabels, claudeCodeToolMeta, type ClaudeCodeToolLabels } from '../tool-search/claude-code'
 import {
   CLAUDE_CODE_TOOL_SEARCH,
@@ -96,6 +97,9 @@ export const CLAUDE_CODE_EXITED = 'Claude Code exited mid-response (connection l
  * still streaming. Claude Code keeps its own cache. The warmer treats an error as best effort.
  */
 export const CLAUDE_CODE_SIDE_REQUEST = 'Claude Code keeps its own prompt cache; nothing new to send'
+
+/** Asks the model to carry on after `pause_turn`, which Claude Code itself ends the turn on. */
+const CONTINUE_PAUSED = 'Continue.'
 
 type CallToolResult = ReturnType<typeof mcpToolResult>
 
@@ -339,6 +343,14 @@ class Bridge {
       if (stop) this.completed(turn)
       return
     }
+    // The `result` of a turn pi has already moved on from says nothing about the one in flight.
+    const refusal = message.type === 'result' && this.pendingResults > 0 ? undefined : claudeCodeRefusal(message)
+    if (refusal && this.turn && !this.turn.done) {
+      const turn = this.turn
+      turn.refuse(refusal.explanation)
+      this.completed(turn)
+      return
+    }
     if (message.type === 'assistant' && !message.parent_tool_use_id && message.error && this.turn && !this.turn.done) {
       // An API error (rate limit, billing, auth) arrives as a synthetic assistant message.
       const text = message.message.content
@@ -360,6 +372,11 @@ class Bridge {
         return
       }
       const turn = this.turn
+      if (turn?.paused && message.subtype === 'success' && !message.is_error) {
+        turn.paused = false
+        this.send(CONTINUE_PAUSED)
+        return
+      }
       if (turn && !turn.done) {
         const aborted = message.subtype !== 'success' && message.terminal_reason?.startsWith('aborted')
         const detail =
@@ -381,6 +398,14 @@ class Bridge {
   }
 
   private completed(turn: TurnTranslator) {
+    if (isSafetyStop(turn.message.errorMessage)) {
+      // Nothing may follow a refusal in this process: a Claude Code that would ask again is stopped,
+      // and the next turn is seeded from pi's conversation without the refused reply.
+      this.turn = undefined
+      this.desynced = true
+      this.close()
+      return
+    }
     // A tool call leaves Claude Code's turn running; anything else ends it, and its result follows.
     if (turn.message.stopReason !== 'toolUse') this.pendingResults++
     this.anchor = {

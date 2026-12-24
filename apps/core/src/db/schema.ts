@@ -5846,7 +5846,7 @@ export const inferenceUsage = pgTable(
     parentExecutionId: uuid('parent_execution_id'),
     /** The human whose action caused the call, when known. */
     userId: uuid('user_id'),
-    /** Context such as `{ backfilled, from, purpose, tier, stopReason, responseId }`. Never prompt text. */
+    /** Context such as `{ backfilled, from, purpose, tier, stopReason, rawStopReason, responseId }`. Never prompt text. */
     source: jsonb('source').$type<Record<string, unknown>>(),
     /** Natural key for at-most-once writes (backfill): `exec:<id>`, `decision_log:<id>`, `agent-gap:<id>`. */
     dedupeKey: varchar('dedupe_key', { length: 160 }),

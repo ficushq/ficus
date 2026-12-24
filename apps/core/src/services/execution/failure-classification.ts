@@ -9,6 +9,7 @@ import {
   admissionEffectPhaseFromError,
 } from '../maintenance/admission-reservation'
 import { isDurableProviderTransportFailure, isInternalExecutionError } from '../../lib/error'
+import { isSafetyStop } from '../agent/provider-stop'
 
 /** Stored failure-class values (schema enum `execution_failure_class`). */
 export type ExecutionFailureClassValue = (typeof executionFailureClassEnum.enumValues)[number]
@@ -66,6 +67,12 @@ export function classifySetupFailure(err: unknown): ExecutionFailure {
   return { failureClass: 'execution_failure', failureReason: 'setup_unclassified' }
 }
 
+/** The provider refused or safety-stopped the reply. Final: no retry, failover or continuation follows it. */
+export const SAFETY_STOP_FAILURE: ExecutionFailure = {
+  failureClass: 'provider_model',
+  failureReason: 'provider_safety_stop',
+}
+
 /**
  * Classify a failure at the model-call boundary (prompt dispatch or settled
  * run). `hasAssistantOutput` distinguishes a lease lost before any output
@@ -80,6 +87,7 @@ export function classifyTurnFailure(err: unknown, hasAssistantOutput: boolean): 
       failureReason: 'admission_lease_lost',
     }
   }
+  if (isSafetyStop(err)) return SAFETY_STOP_FAILURE
   if (providerRequestValidationError(err)) {
     return { failureClass: 'provider_model', failureReason: REQUEST_VALIDATION_REASON }
   }

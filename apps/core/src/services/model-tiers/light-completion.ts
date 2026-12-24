@@ -8,9 +8,13 @@
  *   (disabled, unauthenticated or unhealthy providers);
  * - never throws: every failure, timeout or empty answer resolves to `null`.
  *
+ * A provider's refusal ends the call: it resolves null without asking the chain's other models.
+ *
  * This file is pure (no database or provider imports); `light-completion-runtime.ts` wires the
  * real tier table, provider auth and model runtime.
  */
+
+import { isSafetyStop } from '../agent/provider-stop'
 
 /** Per-candidate wait before moving on to the next model. */
 export const LIGHT_COMPLETION_TIMEOUT_MS = 8_000
@@ -133,6 +137,7 @@ export async function completeLight(
         if (text) return { text, model: spec }
       } catch (error) {
         deps.onCandidateError?.(spec, error)
+        if (isSafetyStop(error)) return null
       }
     }
     return null

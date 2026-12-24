@@ -4,6 +4,7 @@
  */
 import type { Usage } from '@earendil-works/pi-ai'
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent'
+import { boundedStopReason } from '../agent/provider-stop'
 import { recordInferenceUsage } from './record'
 import type { InferenceAttribution } from './types'
 
@@ -71,6 +72,7 @@ export function handleSessionUsageEvent(event: AgentSessionEvent, context: Sessi
       model: string
       usage: Usage
       stopReason: string
+      rawStopReason: string
       responseId: string
       responseModel: string
     }>
@@ -87,6 +89,7 @@ export function handleSessionUsageEvent(event: AgentSessionEvent, context: Sessi
       source: {
         ...context.source,
         stopReason: message.stopReason,
+        ...(message.rawStopReason ? { rawStopReason: boundedStopReason(message.rawStopReason) } : {}),
         ...(message.responseId ? { responseId: message.responseId } : {}),
         ...(message.responseModel && message.responseModel !== message.model
           ? { responseModel: message.responseModel }

@@ -62,6 +62,18 @@ describe('completeLight', () => {
     expect(calls[0].call).toMatchObject({ system: 'sys', prompt: 'hello', maxTokens: LIGHT_COMPLETION_MAX_TOKENS })
   })
 
+  test('a refusal is final: no other model in the chain is asked', async () => {
+    const { deps, calls, errors } = fakeDeps({
+      'anthropic:claude-haiku-4-5:off': async () => {
+        throw new Error('Provider stopped the reply (refusal): synthetic reason')
+      },
+      'openai-codex:gpt-6-luna:off': async () => 'ok',
+    })
+    expect(await completeLight(request, deps)).toBeNull()
+    expect(calls).toHaveLength(1)
+    expect(errors).toHaveLength(1)
+  })
+
   test('passes the tier, purpose and source to every candidate for cost accounting', async () => {
     const { deps, calls } = fakeDeps({
       'anthropic:claude-haiku-4-5:off': async () => {

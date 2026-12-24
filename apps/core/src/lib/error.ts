@@ -1,5 +1,6 @@
 import type { ProviderHealthKind } from '@ficus/shared/provider-health'
 import type { ExhaustionReason } from '../services/provider-health/registry'
+import { isSafetyStop } from '../services/agent/provider-stop'
 import {
   CLAUDE_CODE_SIGN_IN_FAILED,
   CLAUDE_CODE_TOO_OLD,
@@ -308,7 +309,7 @@ export function classifyCaughtProviderError(
   // Sandbox and provisioning failures are classified first, by type.
   if (isSandboxInfrastructureError(error)) return null
   const text = providerErrorText(error)
-  if (text && isInternalExecutionError(text)) return null
+  if (text && (isInternalExecutionError(text) || isSafetyStop(text))) return null
   // Claude Code failures the user must fix on their machine: park that account and fail over.
   if (text?.includes(CLAUDE_CODE_SIGN_IN_FAILED)) return { kind: 'expired-oauth' }
   if (text?.includes(CLAUDE_CODE_TOO_OLD)) return { kind: 'invalid-credential' }
@@ -588,7 +589,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function classifyProviderError(error: string, opts: { now?: number } = {}): ProviderErrorClassification | null {
   // A Ficus-internal failure is never provider exhaustion, whatever words it shares.
-  if (isInternalExecutionError(error)) return null
+  // Nor is a safety stop: the reply was refused, not the account or the route.
+  if (isInternalExecutionError(error) || isSafetyStop(error)) return null
   const lower = error.toLowerCase()
   // Claude Code's subscription-window refusal contains neither "rate limit"
   // nor "usage limit". It is account exhaustion even without an HTTP status.
@@ -794,7 +796,7 @@ function parseUnixRelativeResetTimestamp(error: string): number | undefined {
 export function getErrorSystemMessage(error: string): string | null {
   // Never tell an operator their plan is exhausted because Ficus refused its own
   // capacity reservation.
-  if (isInternalExecutionError(error)) return null
+  if (isInternalExecutionError(error) || isSafetyStop(error)) return null
   const lower = error.toLowerCase()
   for (const { patterns, message } of ERROR_CONFIG) {
     if (patterns.some((pattern) => matchesErrorPattern(lower, pattern))) return message

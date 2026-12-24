@@ -12,7 +12,8 @@ import { join } from 'node:path'
 import { query as sdkQuery, type Options, type Query, type SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import { getHomeDir } from '../../../lib/utils/home'
 import { claudeChildEnv, claudeCodeExecutable } from './availability'
-import { describeClaudeCodeFailure } from './failures'
+import { safetyStopText } from '../provider-stop'
+import { claudeCodeRefusal, describeClaudeCodeFailure } from './failures'
 
 /** Rough characters per output token, for the cap enforced on our side. */
 const CHARS_PER_TOKEN = 4
@@ -39,6 +40,8 @@ export interface ClaudeCodeOneShotUsage {
   output: number
   cacheRead: number
   cacheWrite: number
+  /** The provider's own stop reason. */
+  rawStopReason?: string
 }
 
 export interface ClaudeCodeOneShotDeps {
@@ -100,16 +103,25 @@ export async function completeOnceWithClaudeCode(
     close()
   }
   request.signal.addEventListener('abort', onAbort, { once: true })
+  let refused: Error | undefined
   try {
     for await (const message of query) {
       if (aborted) break
       if (message.type === 'result') reportUsage(message, request.onUsage)
+      const refusal = claudeCodeRefusal(message)
+      if (refusal) refused ??= new Error(safetyStopText('refusal', refusal.explanation))
+      if (refused) {
+        // The result still follows with the call's usage.
+        if (message.type === 'result') throw refused
+        continue
+      }
       const answer = settle(message, executable)
       if (answer === undefined) continue
       return capText(answer, maxTokens)
     }
     throw new Error(aborted ? 'Claude Code one-shot call aborted' : 'Claude Code exited without an answer')
   } catch (error) {
+    if (refused) throw refused
     if (aborted) throw new Error('Claude Code one-shot call aborted', { cause: error })
     throw error
   } finally {
@@ -119,7 +131,7 @@ export async function completeOnceWithClaudeCode(
 }
 
 function reportUsage(message: SDKMessage, onUsage: ClaudeCodeOneShotRequest['onUsage']): void {
-  const raw = (message as { usage?: Record<string, unknown> }).usage
+  const { usage: raw, stop_reason: stopReason } = message as { usage?: Record<string, unknown>; stop_reason?: unknown }
   if (!onUsage || !raw) return
   const count = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) ? value : 0)
   try {
@@ -128,6 +140,7 @@ function reportUsage(message: SDKMessage, onUsage: ClaudeCodeOneShotRequest['onU
       output: count(raw.output_tokens),
       cacheRead: count(raw.cache_read_input_tokens),
       cacheWrite: count(raw.cache_creation_input_tokens),
+      ...(typeof stopReason === 'string' ? { rawStopReason: stopReason } : {}),
     })
   } catch {
     // Accounting must never fail the call.

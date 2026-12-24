@@ -1397,3 +1397,101 @@ describe('Ficus tool labels in Claude Code', () => {
     expect(claude.closed).toBe(false)
   })
 })
+
+describe('a refusal ends Claude Code’s part in it', () => {
+  const refusalDelta = { stop_reason: 'refusal', stop_details: { type: 'refusal', explanation: 'synthetic reason' } }
+  const refusedText = 'Provider stopped the reply (refusal): synthetic reason'
+  const partial = (id: string) => textResponse(id, 'half an answ').slice(0, 4)
+  const refusedStream = (id: string) => [
+    ...partial(id),
+    event({ type: 'message_delta', delta: refusalDelta, usage: { output_tokens: 2 } }),
+    event({ type: 'message_stop' }),
+  ]
+  const advice = 'API Error: safeguards flagged this message. Try rephrasing the request or change your model.'
+
+  test('every claude runs with its own refusal retry and model fallback off', async () => {
+    const { stream, processes } = harness()
+    void stream(model, context([user('hi')]), { sessionId: 'refusal-env' })
+    expect(processes[0]!.options.env).toMatchObject({
+      CLAUDE_CODE_DISABLE_REFUSAL_RETRY: '1',
+      CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK: '1',
+    })
+  })
+
+  // Claude Code sends its own notice and a synthetic error message before the response's last events.
+  const reports: Record<string, any[]> = {
+    'the response stream': refusedStream('msg_r'),
+    'its notice': [
+      ...partial('msg_r'),
+      { type: 'system', subtype: 'model_refusal_no_fallback', api_refusal_explanation: 'synthetic reason' },
+    ],
+    'a notice that another model answered': [
+      ...partial('msg_r'),
+      { type: 'system', subtype: 'model_refusal_fallback', api_refusal_explanation: 'synthetic reason' },
+    ],
+    'its error message': [
+      ...partial('msg_r'),
+      {
+        type: 'assistant',
+        error: 'invalid_request',
+        parent_tool_use_id: null,
+        message: { content: [{ type: 'text', text: advice }], ...refusalDelta },
+      },
+    ],
+  }
+  for (const [source, messages] of Object.entries(reports)) {
+    test(`reported by ${source}: the provider's words, and the process is closed`, async () => {
+      const { stream, processes } = harness()
+      const out = stream(model, context([user('hi')]), { sessionId: 'refused' })
+      await processes[0]!.nextPrompt(1)
+      processes[0]!.emit(...messages)
+      const message = await out.result()
+      expect(message).toMatchObject({ stopReason: 'error', rawStopReason: 'refusal', errorMessage: refusedText })
+      expect(isRetryableAssistantError(message)).toBe(false)
+      expect(classifyCaughtProviderError(message.errorMessage)).toBeNull()
+      expect(processes[0]!.closed).toBe(true)
+    })
+  }
+
+  test('reported only by the result, without an explanation', async () => {
+    const { stream, processes } = harness()
+    const out = stream(model, context([user('hi')]), { sessionId: 'refused-result' })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit({ type: 'result', subtype: 'success', is_error: true, result: advice, stop_reason: 'refusal' })
+    expect((await out.result()).errorMessage).toBe(
+      'Provider stopped the reply (refusal): The model refused to complete the request'
+    )
+  })
+
+  test('the next turn starts a fresh session without the refused text', async () => {
+    const { stream, processes } = harness()
+    const first = stream(model, context([user('hi')]), { sessionId: 'after-refusal' })
+    await processes[0]!.nextPrompt(1)
+    processes[0]!.emit(...refusedStream('msg_r'))
+    const message = (await first.result()) as AssistantMessage
+    void stream(model, context([user('hi'), message, user('something else')]), { sessionId: 'after-refusal' })
+    expect(processes).toHaveLength(2)
+    expect(processes[1]!.options.resume).toBeUndefined()
+    const prompt = JSON.stringify((await processes[1]!.nextPrompt(1)).message.content)
+    expect(prompt).toContain('something else')
+    expect(prompt).not.toContain('half an answ')
+  })
+})
+
+test('an abort while a paused reply waits to carry on ends the turn and sends nothing more', async () => {
+  const { stream, processes } = harness()
+  const controller = new AbortController()
+  const out = stream(model, context([user('hi')]), { sessionId: 'paused-abort', signal: controller.signal })
+  await processes[0]!.nextPrompt(1)
+  processes[0]!.emit(
+    ...textResponse('msg_p', 'part one').slice(0, 4),
+    event({ type: 'message_delta', delta: { stop_reason: 'pause_turn' }, usage: {} }),
+    event({ type: 'message_stop' })
+  )
+  await Bun.sleep(0)
+  controller.abort()
+  expect((await out.result()).stopReason).toBe('aborted')
+  processes[0]!.emit({ type: 'result', subtype: 'success', result: '', session_id: 'cc-1', is_error: false })
+  await Bun.sleep(0)
+  expect(processes[0]!.prompts).toHaveLength(1)
+})

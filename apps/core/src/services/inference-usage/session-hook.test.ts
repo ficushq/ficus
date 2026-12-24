@@ -79,6 +79,15 @@ describe('session usage hook', () => {
     expect(seen[0]!.source).toMatchObject({ stopReason: 'error' })
   })
 
+  test('keeps the provider’s raw stop reason, bounded, and never the error text', async () => {
+    const refused = { stopReason: 'error', rawStopReason: 'refusal', errorMessage: 'synthetic explanation' }
+    emit(assistant('anthropic', 'claude-sonnet-4-5', 30, refused))
+    emit(assistant('anthropic', 'claude-sonnet-4-5', 30, { rawStopReason: 'x'.repeat(200) }))
+    await flushInferenceUsage()
+    expect(seen[0]!.source).toEqual({ stopReason: 'error', rawStopReason: 'refusal' })
+    expect(seen[1]!.source).toMatchObject({ rawStopReason: 'x'.repeat(64) })
+  })
+
   test('an unpriced message (cost 0) leaves the list price to the ledger lookup', async () => {
     emit({
       type: 'message_end',

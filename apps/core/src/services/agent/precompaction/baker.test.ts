@@ -706,6 +706,20 @@ describe('createFitCompactionFallback', () => {
     expect(passedChars).toBeLessThan(800_000)
   })
 
+  it('a refused summary is thrown, and no other model is asked', async () => {
+    const callsBefore = compact.mock.calls.length
+    compact.mockRejectedValueOnce(
+      new Error('Summarization failed: Provider stopped the reply (refusal): 429 rate limit')
+    )
+    const fallback = createFitCompactionFallback(fakeSession(), {
+      modelFailover: { priorityList: 'anthropic:claude-sonnet-4-6,zai:glm-5.3' },
+    })
+    const event = fitEvent({ messagesToSummarize: [{ role: 'user', content: 'x'.repeat(1_200_000), timestamp: 1 }] })
+    await expect(fallback(event)).rejects.toThrow('Provider stopped the reply (refusal)')
+    expect(compact.mock.calls.length).toBe(callsBefore + 1)
+    expect(providerHealth.getRecord('zai')).toBeUndefined()
+  })
+
   it('runs prepareProviderSwitch rollback after a candidate summarize (success case)', async () => {
     const rollback = mock(() => {})
     compact.mockResolvedValueOnce(result)
