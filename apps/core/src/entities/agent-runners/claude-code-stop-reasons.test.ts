@@ -163,7 +163,12 @@ describe('how a Claude Code reply ends, recorded on the execution', () => {
       },
     })
     const faux = fauxProvider({ provider: 'anthropic', models: [{ id: 'claude-opus-5-5' }] })
-    const modelRuntime = await ModelRuntime.create({ allowModelNetwork: false })
+    // Its own empty store: pi's default is the developer's real login, read for this provider id.
+    const modelRuntime = await ModelRuntime.create({
+      allowModelNetwork: false,
+      authPath: join(root, 'auth.json'),
+      modelsPath: null,
+    })
     modelRuntime.registerNativeProvider({ ...faux.provider, stream, streamSimple: stream } as any)
     const note: ToolDefinition = {
       name: 'note',
