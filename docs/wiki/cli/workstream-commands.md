@@ -850,6 +850,7 @@ Tracking a PR this way never changes the work stream's primary delivery PR
 (`metadata.codeHost.changeRequest`); it adds a followed resource without
 affecting `reviewed-merge`/`auto-merge` completion, unless `--delivery` flags it,
 in which case `ficus workstream finish` additionally requires it to be merged.
+`--delivery` on a work stream that is already done is rejected with `409`.
 `--delivery` combined with `--issue` or `--event` is rejected — an issue is
 never a delivery change request, and an event's resource kind isn't known
 until the server resolves it. Likewise, `--connection` combined with `--url`

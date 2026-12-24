@@ -335,6 +335,11 @@ describe('delivery participant in the step handoff', () => {
       "Delivery: if you complete with outcome 'approved', no later agent step runs before this flow reaches completion-ready, so you are the delivery participant for this stream (delivery policy: auto-merge, through a pull request)."
     )
     expect(reviewer).toContain('including the delivery pull request’s merge and close events')
+    // The primary pull request may have merged already, so designating after approving can be too late.
+    expect(reviewer).toContain(
+      'designate each one with `ficus workstream track <ws-id> --pr <owner/repo#n> --delivery` before you submit that outcome'
+    )
+    expect(builder).not.toContain('before you submit that outcome')
     expect(reviewer).toContain('finish the stream yourself; do not wait for another agent to deliver it')
     // A return outcome never makes the reviewer the delivery participant.
     expect(reviewer).not.toContain("'changes-requested'")
@@ -353,6 +358,7 @@ describe('delivery participant in the step handoff', () => {
     const text = flowCapabilityInstructions(run, run.attempts[0]!, run.version, metadata)
     expect(text).toContain('(delivery policy: reviewed-merge, by local merge).')
     expect(text).not.toContain('delivery policy: local-merge')
+    expect(text).not.toContain('before you submit that outcome')
   })
 
   test('a Solo step delivers when it completes', () => {
