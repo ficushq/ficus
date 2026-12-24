@@ -56,6 +56,17 @@ describe('work-stream waits service', () => {
     expect(manual.resolutionNote).toBe('use the compliant alternative')
   })
 
+  it('accepts a manager wait that mentions SSH as a topic and refuses one that asks for a command', async () => {
+    const ws = await createStream('manager-wait-wording')
+    const open = (message: string) =>
+      openWait(db, { workStreamId: ws.id, type: 'manual', message, createdBy: 'manager' })
+    await expect(open('Which SSH key type should your hosts use? Please run sudo sshd -T.')).rejects.toThrow(
+      'Matched words: "'
+    )
+    const { wait } = await open('Start the upgrade now, or wait for your hybrid SSH PRs?')
+    expect(wait.closedAt).toBeNull()
+  })
+
   it('enforces at most ONE open review wait per stream at the database level', async () => {
     // The test DB is push-built and `drizzle-kit push` silently skips partial
     // indexes (see expected-schema.ts) — install the index exactly as the

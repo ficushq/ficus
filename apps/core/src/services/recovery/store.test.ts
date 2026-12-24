@@ -240,6 +240,15 @@ test('common wait and question writers reject free forensic asks, while typed ta
       { blocking: true }
     )
   ).rejects.toThrow('not valid')
+  const topicQuestion = await createAgentQuestion(
+    { agentId: worker.id, executionId: execution.id },
+    {
+      questions: [
+        { id: 'upgrade', type: 'text', question: 'Start the fleet upgrade now, or wait for your hybrid SSH PRs?' },
+      ],
+    }
+  )
+  expect(topicQuestion.status).toBe('open')
   // Approval for a restart the agent runs itself is valid, even quoting the command beside unrelated "you".
   const restartApproval = await createAgentQuestion(
     { agentId: worker.id, executionId: execution.id },
