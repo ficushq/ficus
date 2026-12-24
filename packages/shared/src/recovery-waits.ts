@@ -79,7 +79,7 @@ const ASKED_ABOUT_HOST = new RegExp(
   `\\b(?:please|(?:can|could|would|will) you)\\b[^.!?;\\n]*\\b(?:on|in|into)\\s+(?:the|your|that|this)\\s+${HOST_NOUN}\\b`
 )
 /** An imperative ("Check ...") or plain "you ..." statement, up to its verb. */
-const TELLS = `(?:${SENTENCE_START}(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${FILLER}`
+const TELLS = `(?:${SENTENCE_START}(?:(?:over|via|through|using|from|on)\\s[^,:.!?;\\n]{1,40}[,:]\\s*)?(?:you (?:can|could|may)\\s+)?|(?<!\\b(?:do|did)\\s)\\byou(?:'ll)?\\s+(?:(?:to|can|could|may|might|will|would)\\s+)*)${FILLER}`
 const PERSON_ASKED = new RegExp(ASKS_TO_ACT)
 const TOLD_TO_LOG_IN = new RegExp(`(?:${ASKS_TO_ACT}${FILLER}|${TELLS})${LOG_IN}\\b`)
 const TOLD_TO_ACT = new RegExp(`${TELLS}${HOST_ACTION}\\b`)
@@ -94,7 +94,7 @@ const COMMAND_BEFORE =
 const COMMAND_AFTER = new RegExp(
   `^(?:\\s+-\\S|\\s+\\S+@\\S|-(?:keygen|keyscan|copy-id|add)\\b|\\s+(?:into|onto)\\b|\\s+in\\s*(?:$|[^\\w\\s]|(?:and|to|then|with|via|from|there|yourself)\\b)|` +
     `\\s+to\\s+\\S+\\s+(?:and|then)\\s+${HOST_ACTION}\\b|\\s+to\\s+(?:(?:the|your|my|our|that|this|each)\\s+(?:[\\w.-]+\\s+){0,2})?(?:${HOST_NOUN}\\b|[a-z][\\w-]*[\\d.-]+\\w)|,?\\s+(?:and|then)\\s+${HOST_ACTION}\\b|\\s+to\\s+(?:restart|reboot|check|inspect|read)\\b|` +
-    `\\s+(?:start|stop|restart|reload|enable|disable|status|show|cat|edit|is-\\w+|list-\\w+|daemon-\\w+)\\b|[\`'"]?(?:(?:\\s+[\\w.-]+){0,3}\\s+(?:output|results?)|\\s+(?:says?|shows?|reports?|prints?|returns?))\\b)`
+    `\\s+(?:start|stop|restart|reload|enable|disable|status|show|cat|edit|is-\\w+|list-\\w+|daemon-\\w+)\\b|[\`'"]?(?:(?:\\s+[\\w.-]+){0,3}\\s+(?:output|results?)|\\s+(?:says?|shows?|reports?|prints?|returns?|saying|showing|reporting|printing))\\b)`
 )
 /** A noun the command word modifies ("SSH keys"), or grammar around a noun ("SSH or HTTPS"). */
 const TOPIC_NOUN =
