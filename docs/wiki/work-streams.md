@@ -392,6 +392,11 @@ retained, as are uncommitted or unpushed changes and every other cleanup refusal
   An unmerged one fails finish with
   `409 Delivery pull request <repo>#<n> must be merged before completion`.
   `direct-merge` ignores flagged delivery PRs entirely.
+- Designate additional PRs before the flow's last step completes: when every
+  designated PR has already merged, the server finishes the stream as soon as
+  the flow is completion-ready. Flagging a PR on a stream that is already
+  `done` is refused with `409`, because nothing waits for it any more; tracking
+  it without `delivery` still works.
 - What is observed about each delivery PR is recorded in
   `metadata.delivery.pullRequests[<key>]` as
   `{ state: "open" | "merged" | "closed", at, headSha?, eventId?, matchedBy?, headBranch? }`. Merge,

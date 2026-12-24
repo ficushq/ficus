@@ -528,6 +528,21 @@ test('a tracked pull request can be designated for delivery, and issues can neve
   ).rejects.toMatchObject({ status: 400 })
 })
 
+test('a finished stream refuses a new delivery pull request, and still accepts plain links', async () => {
+  const bound = { codeHost: { integration: 'github', repository: repo, changeRequest: { number: 2220 } } }
+  const id = await createStream({ metadata: bound, status: 'done' })
+  const pullRequest = { integration: 'github', repository: repo, kind: 'pull_request' as const, number: 2221 }
+  const refused = { status: 409, message: expect.stringContaining(`${repo}#2221 was not designated for delivery`) }
+  await expect(addTrackedResources(id, [{ ...pullRequest, delivery: true }])).rejects.toMatchObject(refused)
+  expect(await metadataOf(id)).not.toHaveProperty('tracked')
+  // A plain link gates nothing, so it is still recorded; flagging it afterwards is refused as well.
+  expect((await addTrackedResources(id, [pullRequest])).changed).toBe(true)
+  await expect(addTrackedResources(id, [{ ...pullRequest, delivery: true }])).rejects.toMatchObject(refused)
+  expect((await metadataOf(id)).tracked[0]).not.toHaveProperty('delivery')
+  // The pull request that delivered the stream is already designated: naming it again changes nothing.
+  expect((await addTrackedResources(id, [{ ...pullRequest, number: 2220, delivery: true }])).changed).toBe(false)
+})
+
 test('the view reports the observed merge state of each delivery pull request', async () => {
   const flagged = {
     integration: 'github',
