@@ -50,6 +50,7 @@ import { requestStructuredInput, resolveStructuredInput } from '../recovery/stru
 import { answerAgentQuestion, dismissAgentQuestion } from '../agents/questions'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { restsOnPullRequest } from '../work-streams/pull-request-rest'
+import { addTrackedResources } from '../work-streams/tracked-resources'
 
 const prefix = `merge-finish-${randomUUID()}`
 const agentTypeId = `${prefix}-worker`
@@ -944,6 +945,107 @@ describe('when verification refuses', () => {
     } finally {
       hold.mockRestore()
     }
+  })
+})
+
+describe('every designated delivery pull request must be merged', () => {
+  const docs = {
+    integration: 'github',
+    repository: 'example/docs',
+    kind: 'pull_request' as const,
+    number: 7,
+    delivery: true as const,
+  }
+  const docsKey = 'github:example/docs:pull_request:7'
+  const isPrimary = (path: string) => path.includes('example/repo/pulls/42')
+  /** The primary is merged; the docs pull request reads as `state` says. */
+  const hostWith = (state: () => 'open' | 'merged') =>
+    api.mockImplementation(((path: string) =>
+      Promise.resolve(path.includes('example/docs') ? pull(state()) : pull('merged'))) as never)
+
+  test('designated before the attempt: no trigger finishes until it merges, then one does', async () => {
+    let state: 'open' | 'merged' = 'open'
+    hostWith(() => state)
+    const id = await completionReady()
+    await addTrackedResources(id, [docs])
+    api.mockClear()
+    expect(await finishOnVerifiedMerge(id)).toBe('not-merged')
+    await reconcileMergeFinishes([id])
+    await finishMergedAfterHoldClosed([id])
+    expect(api).not.toHaveBeenCalled()
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    const run = (await getFlow(id))!
+    await expect(finishFlow(id, run.version, actor)).rejects.toThrow('example/docs#7 must be merged before completion')
+
+    state = 'merged'
+    await observe(id, docsKey, 'merged')
+    await reconcileMergeFinishes([id])
+    expect((await WorkStream.mustFind(id)).status).toBe('done')
+    expect(await mail(id)).toHaveLength(0)
+  })
+
+  test('designated while the code host is asked: the attempt in flight does not finish', async () => {
+    let state: 'open' | 'merged' = 'open'
+    let designated = false
+    const id = await completionReady()
+    api.mockImplementation((async (path: string) => {
+      if (isPrimary(path) && !designated) {
+        designated = true
+        await addTrackedResources(id, [docs])
+      }
+      return path.includes('example/docs') ? pull(state) : pull('merged')
+    }) as never)
+    expect(await finishOnVerifiedMerge(id)).toBe('retry')
+    expect(designated).toBe(true)
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+    // The next pass sees the open pull request locally: nobody is told, and no backoff is left behind.
+    expect(await finishOnVerifiedMerge(id)).toBe('not-merged')
+    expect(await mergeFinishRetryForTest(id)).toBeUndefined()
+    expect(await mail(id)).toHaveLength(0)
+
+    state = 'merged'
+    await observe(id, docsKey, 'merged')
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+  })
+
+  test('designated after verification, before the row lock: the attempt in flight does not finish', async () => {
+    const id = await completionReady()
+    hostWith(() => 'open')
+    const original = WorkStream.prototype.update
+    const update = spyOn(WorkStream.prototype, 'update').mockImplementation(async function (
+      this: WorkStream,
+      ...args: Parameters<typeof original>
+    ) {
+      await addTrackedResources(id, [docs])
+      return original.apply(this, args)
+    } as never)
+    try {
+      expect(await finishOnVerifiedMerge(id)).toBe('retry')
+      expect(update).toHaveBeenCalledTimes(1)
+    } finally {
+      update.mockRestore()
+    }
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+  })
+
+  test("designated during an agent's finish: the finish is refused and names the pull request", async () => {
+    const id = await completionReady()
+    const run = (await getFlow(id))!
+    api.mockImplementation((async (path: string) => {
+      if (isPrimary(path)) await addTrackedResources(id, [docs])
+      return path.includes('example/docs') ? pull('open') : pull('merged')
+    }) as never)
+    await expect(finishFlow(id, run.version, actor)).rejects.toThrow(
+      'Delivery pull request example/docs#7 was designated while this finish was being verified'
+    )
+    expect((await WorkStream.mustFind(id)).status).toBe('active')
+  })
+
+  test('designated on a stream the server just finished: the caller is told, and nothing is recorded', async () => {
+    const id = await completionReady()
+    expect(await finishOnVerifiedMerge(id)).toBe('finished')
+    await expect(addTrackedResources(id, [docs])).rejects.toMatchObject({ status: 409 })
+    expect((await WorkStream.mustFind(id)).metadata).not.toHaveProperty('tracked')
   })
 })
 

@@ -67,6 +67,9 @@ export function deliveryOwnershipInstructions(
       completion.mode === 'review-approval'
         ? 'Delivery is your job: follow the deliveryInstructions in the advance response (also shown by ficus workstream flow) and present the result and evidence; under review-approval a human approves and finishes delivery.'
         : `Ficus then routes the stream's delivery to you${pullRequest ? ', including the delivery pull request’s merge and close events and approvals of its current head' : ''}, and delivery is your job: follow the deliveryInstructions in the advance response (also shown by ficus workstream flow) and finish the stream yourself; do not wait for another agent to deliver it.${completion.mode === 'local-merge' && completion !== state.definition.completion ? ' For a reviewed-merge or auto-merge stream that merges locally, a person may first have to approve the exact commit: the deliveryInstructions say so, and you merge only after that approval.' : ''}`,
+      pullRequest
+        ? 'If other pull requests are part of this delivery, designate each one with `ficus workstream track <ws-id> --pr <owner/repo#n> --delivery` before you submit that outcome: once the flow is completion-ready, Ficus finishes the stream as soon as every designated pull request is merged, which can be immediately.'
+        : '',
       changeEventsElsewhere(completion, step.id).trim(),
       others
         ? 'Another branch of this flow is still running: if its agent completes after you, that agent delivers instead.'

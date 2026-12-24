@@ -1619,6 +1619,22 @@ async function headInBase(
   }
 }
 
+/**
+ * Refuse a finish when a delivery pull request was designated after verification read the stream.
+ * `metadata` is the copy the finish permit hashes. The completing transaction compares that hash under
+ * the stream's row lock, so with this check nothing designated before the stream is done goes unverified.
+ */
+function refuseUnverifiedDesignation(metadata: unknown, verified: ReadonlySet<string>) {
+  const missed = deliveryPullRequests(metadata).filter((resource) => !verified.has(resource.key))
+  if (!missed.length) return
+  const labels = missed.map((resource) => `${resource.repository}#${resource.number}`).join(', ')
+  throw new WorkflowError(
+    `Delivery pull request ${labels} was designated while this finish was being verified, so the stream was not finished. Finish again once every delivery pull request is merged.`,
+    409,
+    FINISH_NOT_READY
+  )
+}
+
 export async function finishFlow(id: string, version: number, identity: Identity) {
   const stream = await WorkStream.mustFind(id)
   if (
@@ -1800,6 +1816,8 @@ async function verifyAndFinishFlow(
       })
       .where(eq(workStreams.id, id))
     stream = await WorkStream.mustFind(id)
+    // A pull request designated meanwhile turns this back into pull request delivery.
+    if (isMergeCompletionMode(definitionMode)) refuseUnverifiedDesignation(stream.metadata, new Set())
   }
   // A merge review that opened before a pull request was bound still needs its person.
   const pullRequestReview =
@@ -1968,6 +1986,7 @@ async function verifyAndFinishFlow(
       // Record before the finish permit is computed, then re-read so the permit hashes stored metadata.
       await recordDeliveryVerification(id, verified)
       stream = await WorkStream.mustFind(id)
+      refuseUnverifiedDesignation(stream.metadata, new Set(verified.map((result) => result.key)))
     }
   }
   try {

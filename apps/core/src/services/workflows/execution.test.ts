@@ -4831,6 +4831,54 @@ describe('local merge delivery', () => {
     }
   })
 
+  test('a delivery pull request designated while a local merge is verified keeps the stream open', async () => {
+    const { rm } = await import('node:fs/promises')
+    const localMerge = await import('./local-merge')
+    const { addTrackedResources } = await import('../work-streams/tracked-resources')
+    const repo = await localRepository()
+    let designate: (() => Promise<unknown>) | undefined
+    const runtime = spyOn(localMerge, 'squadRepositoryExec').mockResolvedValue({
+      exec: async (args: string[]) => {
+        const run = designate
+        designate = undefined
+        await run?.()
+        return repo.exec(args)
+      },
+      workspace: repo.root,
+    })
+    const stop = spyOn(Agent.prototype, 'tryTerminate').mockResolvedValue(undefined)
+    try {
+      const definition = structuredClone(flow)
+      definition.completion.mode = 'reviewed-merge'
+      const id = await create('active', definition)
+      await advance(id, 'completed')
+      await advance(id, 'approved')
+      const merge = { method: 'local', reason: 'flow-selected-local-merge', resolvedAt: '2026-12-02T00:00:00.000Z' }
+      await db
+        .update(workStreams)
+        .set({
+          metadata: {
+            completion: { mode: 'reviewed-merge', merge },
+            git: { repository: repo.repository, branch: 'work/local', baseBranch: 'main', commit: repo.head },
+          },
+        })
+        .where(eq(workStreams.id, id))
+      await repo.git('merge', '-q', '--no-edit', 'work/local')
+      designate = () =>
+        addTrackedResources(id, [
+          { integration: 'github', repository: 'example/docs', kind: 'pull_request', number: 7, delivery: true },
+        ])
+      await expect(finishFlow(id, 2, actor)).rejects.toThrow(
+        'Delivery pull request example/docs#7 was designated while this finish was being verified'
+      )
+      expect((await WorkStream.mustFind(id)).status).toBe('active')
+    } finally {
+      runtime.mockRestore()
+      stop.mockRestore()
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  })
+
   test('finish verifies against the base recorded at setup, not the editable metadata base', async () => {
     const { rm } = await import('node:fs/promises')
     const { workStreamWorktrees } = await import('../../db')

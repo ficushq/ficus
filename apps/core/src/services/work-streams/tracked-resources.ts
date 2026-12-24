@@ -16,6 +16,7 @@ import {
   type TrackedResourceKind,
   type TrackedResourcesView,
   workflowFollowsChanges,
+  workStreamRef,
 } from '@ficus/shared'
 import { db, squads, workStreams, workStreamFlowRuns, integrationOutputEvents, type DbTx } from '../../db'
 import { eventEmitter } from '../../lib/infra/event-emitter'
@@ -364,6 +365,16 @@ export async function addTrackedResources(
     )
     if (!additions.length && !designate.size)
       return { value: { addedKeys: [] as string[], changed: false }, changed: false }
+    // The row lock orders this against a finish: a stream that is already done can no longer wait for a
+    // pull request, so the caller hears that instead of a success that gates nothing.
+    const gating = resources.filter(
+      (resource) => resource.delivery && (designate.has(trackedResourceKey(resource)) || additions.includes(resource))
+    )
+    if (locked.status === 'done' && gating.length)
+      throw new TrackedResourceError(
+        `Work stream ${workStreamRef(locked)} is already done, so ${gating.map(trackedResourceLabel).join(', ')} was not designated for delivery: a finished stream cannot wait for another pull request. Ask its owner to reopen it and designate the pull request then, or track it without --delivery as a plain link.`,
+        409
+      )
     // `delivery` is only ever valid on a pull request, so the kind is re-checked at the write
     // itself rather than trusted from the caller's request.
     const tracked = mergeTracked(metadata.tracked, additions).map((entry) =>
