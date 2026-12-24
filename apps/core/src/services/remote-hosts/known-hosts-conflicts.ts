@@ -64,8 +64,8 @@ export async function recordBoxKnownHostsConflicts(
             knownHostsConflicts.sandboxId,
             knownHostsConflicts.host,
             knownHostsConflicts.keyType,
-            knownHostsConflicts.boxKey,
-            knownHostsConflicts.coreKey,
+            knownHostsConflicts.boxFingerprint,
+            knownHostsConflicts.coreFingerprint,
           ],
           set: {
             squadId: squadId!,

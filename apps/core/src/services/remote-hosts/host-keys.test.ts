@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'bun:test'
 import { createHmac } from 'crypto'
+import { readFileSync } from 'fs'
+import { join } from 'path'
 import { eq } from 'drizzle-orm'
 import { db, remoteHosts } from '../../db'
 import {
   createHostKeyScanner,
   hostKeyState,
+  isWellFormedHostKey,
   listHostKeys,
   parseKeyscanOutput,
   recordPresentedKeys,
@@ -28,6 +31,9 @@ function syntheticKey(seed: string, keyType = 'ssh-ed25519'): string {
 const ED_A = syntheticKey('a')
 const ED_B = syntheticKey('b')
 const RSA = syntheticKey('rsa', 'ssh-rsa')
+const HYBRID = readFileSync(join(import.meta.dir, 'fixtures/hybrid.pub'), 'utf8')
+  .trim()
+  .split(/\s+/)[1]
 
 async function createHost(name: string, opts: { adopting?: boolean; port?: number } = {}) {
   return insertRemoteHost({
@@ -95,26 +101,76 @@ describe('createHostKeyScanner', () => {
 
   it('runs ssh-keyscan with an argument array, port and bounded timeout (no login, no shell)', async () => {
     const { spawn, calls } = fakeSpawn(`[box.example]:2222 ssh-ed25519 ${ED_A}\n`)
-    const keys = await createHostKeyScanner({ spawn })({ sshHost: 'box.example', sshPort: 2222 })
+    const keys = await createHostKeyScanner({ spawn, supportedKeyTypes: async () => ['ed25519'] })({
+      sshHost: 'box.example',
+      sshPort: 2222,
+    })
     expect(keys).toEqual([{ keyType: 'ssh-ed25519', publicKey: ED_A }])
     expect(calls).toEqual([['ssh-keyscan', '-T', '5', '-p', '2222', '-t', 'ed25519,ecdsa,rsa', 'box.example']])
   })
 
+  it('asks for the hybrid type too when this OpenSSH supports it', async () => {
+    const { spawn, calls } = fakeSpawn(`box.example ssh-mldsa44-ed25519 ${HYBRID}\n`)
+    const keys = await createHostKeyScanner({ spawn, supportedKeyTypes: async () => ['ed25519', 'mldsa44-ed25519'] })({
+      sshHost: 'box.example',
+      sshPort: 22,
+    })
+    expect(keys).toEqual([{ keyType: 'ssh-mldsa44-ed25519', publicKey: HYBRID }])
+    expect(calls[0][calls[0].indexOf('-t') + 1]).toBe('ed25519,ecdsa,rsa,mldsa44-ed25519')
+  })
+
   it('refuses a host name that would be read as an option', async () => {
     const { spawn, calls } = fakeSpawn('')
-    await expect(createHostKeyScanner({ spawn })({ sshHost: '-oProxyCommand=x', sshPort: 22 })).rejects.toThrow()
+    await expect(
+      createHostKeyScanner({ spawn, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: '-oProxyCommand=x',
+        sshPort: 22,
+      })
+    ).rejects.toThrow()
     expect(calls).toEqual([])
   })
 
   it('reports no key and a wall-clock timeout as errors', async () => {
     const empty = fakeSpawn('', 'connect to box.example port 22: Connection refused\n')
-    await expect(createHostKeyScanner({ spawn: empty.spawn })({ sshHost: 'box.example', sshPort: 22 })).rejects.toThrow(
-      'Connection refused'
-    )
+    await expect(
+      createHostKeyScanner({ spawn: empty.spawn, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: 'box.example',
+        sshPort: 22,
+      })
+    ).rejects.toThrow('Connection refused')
     const hang = fakeSpawn('', '', true)
     await expect(
-      createHostKeyScanner({ spawn: hang.spawn, timeoutMs: 20 })({ sshHost: 'box.example', sshPort: 22 })
+      createHostKeyScanner({ spawn: hang.spawn, timeoutMs: 20, supportedKeyTypes: async () => ['ed25519'] })({
+        sshHost: 'box.example',
+        sshPort: 22,
+      })
     ).rejects.toThrow('timed out')
+  })
+})
+
+describe('hybrid host keys', () => {
+  it('parses the hybrid fixture as a scanned key', () => {
+    expect(parseKeyscanOutput(`box.example ssh-mldsa44-ed25519 ${HYBRID}\n`)).toEqual([
+      { keyType: 'ssh-mldsa44-ed25519', publicKey: HYBRID },
+    ])
+  })
+
+  it('a hybrid key on a trusted host waits as a new key and does not block connections', async () => {
+    const host = await createHost('hybrid')
+    await recordPresentedKeys(host.id, [{ keyType: 'ssh-ed25519', publicKey: ED_A }])
+    const [ed] = await listHostKeys(host.id)
+    await trustHostKey(host.id, ed.id, 'user-1')
+    await refreshHostKeys(host, async () => [
+      { keyType: 'ssh-ed25519', publicKey: ED_A },
+      { keyType: 'ssh-mldsa44-ed25519', publicKey: HYBRID },
+    ])
+    expect(hostKeyState(host, await listHostKeys(host.id))).toBe('trusted')
+    expect((await listHostKeys(host.id)).find((k) => k.keyType === 'ssh-mldsa44-ed25519')?.status).toBe('pending')
+  })
+
+  it('refuses the experimental type', () => {
+    const t = 'ssh-mldsa44-ed25519@openssh.com'
+    expect(isWellFormedHostKey(t, syntheticKey('x', t))).toBe(false)
   })
 })
 

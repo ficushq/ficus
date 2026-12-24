@@ -19,12 +19,23 @@ in-agent usage guide this document backs.
    ficus remote-hosts add --name staging --host 10.1.2.3 --user deploy
    ```
 
-   This mints a fresh ficus-owned ed25519 keypair, inserts a `remote_hosts`
+   This mints a fresh ficus-owned keypair (ed25519 by default), inserts a `remote_hosts`
    row, grants the calling squad (`FICUS_SQUAD_ID`, or `--squad <id>`) access,
    fetches the host's own SSH host keys (see step 3), materializes the
    squad's SSH directory, and prints the **public** key plus install
    instructions. Use `--global` to register without granting any squad yet
    (needs global `remote-hosts:write`); grant squads later with `grant`.
+
+   The key is ed25519 unless asked otherwise. `--key-type mldsa44-ed25519`
+   (or the key type select in Settings > Remote Hosts, shown only when the
+   server supports it) mints a post-quantum hybrid key instead; its public key
+   starts `ssh-mldsa44-ed25519`. It needs OpenSSH 10.6 or later on the Ficus
+   server, on the host and in every box that connects, and `add` prints a
+   reminder. The server refuses the request with `ssh_key_type_unsupported`
+   when its own OpenSSH cannot make the key. The experimental
+   `ssh-mldsa44-ed25519@openssh.com` form (OpenSSH 10.4-10.5) is a different
+   type and is refused for keys Ficus fetches or is given; keys adopted from
+   lines a box already has in its known_hosts are not filtered this way.
 
 2. **Install the public key on the target** (human step, always). The
    printed block looks like:
@@ -148,7 +159,12 @@ presents is a `remote_host_keys` row: type, SHA256 fingerprint, status
   records it as pending; the host shows `changed` with the old and new
   fingerprints. Nothing auto-updates: connections keep being refused until
   a person trusts the new key (the old one becomes `replaced`) or rejects
-  it. A key of a new type is recorded as pending without blocking the host.
+  it. A key of a new type is recorded as pending without blocking the host:
+  a hybrid host key (`ssh-mldsa44-ed25519`) found on an already trusted host
+  shows up this way, as a new pending key, and does not interrupt connections.
+  If the hybrid is the only trusted host key, a box with OpenSSH older than 10.6
+  skips that known_hosts line and fails with `Host key verification failed`: keep a
+  classical host key trusted while any box is older than 10.6.
 - **Rejected keys stay rejected** across later fetches.
 - **Propagation.** A decision re-materializes every granted squad's SSH
   directory at once, which docker, k8s and host-runtime sandboxes see
@@ -223,7 +239,7 @@ entrypoint runs inside a pod are logged there and not yet recorded.
 ## Security Model
 
 - **Key minting, not upload.** Every remote host gets its own ficus-minted
-  ed25519 keypair (`generateRemoteHostKeypair`, sharing the mint/store
+  keypair, ed25519 unless the hybrid was asked for (`generateRemoteHostKeypair`, sharing the mint/store
   mechanism `apps/core/src/services/machines/keys.ts` uses for machines).
   ficus never accepts a user-supplied private key for a remote host.
 - **Custody.** The private key lives in the secret store at rest, under
@@ -355,21 +371,21 @@ the markers.
 
 ## CLI Reference
 
-| Command                                                                                                              | Surface                                             | Permission           | Notes                                                                                                                          |
-| -------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `ficus remote-hosts list [--all] [--squad <id>]`                                                                     | squad (default) / global (`--all`)                  | `remote-hosts:read`  | Squad defaults to `FICUS_SQUAD_ID`.                                                                                            |
-| `ficus remote-hosts show <name> [--all] [--squad <id>]`                                                              | squad / global                                      | `remote-hosts:read`  | Re-prints install instructions.                                                                                                |
-| `ficus remote-hosts add --name <n> --host <h> --user <u> [--port <p>] [--description <d>] [--squad <id>] [--global]` | squad add-and-grant (default) / global (`--global`) | `remote-hosts:write` | Prints the public key + install block.                                                                                         |
-| `ficus remote-hosts grant <name> --squad <id>`                                                                       | global                                              | `remote-hosts:write` | Grant a squad access to an existing host.                                                                                      |
-| `ficus remote-hosts revoke <name> [--squad <id>]`                                                                    | squad (default, own squad) / global (`--squad`)     | `remote-hosts:write` | Never deletes the host.                                                                                                        |
-| `ficus remote-hosts remove <name>`                                                                                   | global                                              | `remote-hosts:write` | Deletes the host + its secret entirely.                                                                                        |
-| `ficus remote-hosts check <name> [--all] [--squad <id>]`                                                             | squad (default) / global (`--all`)                  | `remote-hosts:write` | Server-side `ssh` reachability probe.                                                                                          |
-| `ficus remote-hosts host-keys <name> [--all] [--squad <id>]`                                                         | squad / global                                      | `remote-hosts:read`  | Host-key state and each key's fingerprint and decision.                                                                        |
-| `ficus remote-hosts fetch-key <name> [--all] [--squad <id>]`                                                         | squad / global                                      | `remote-hosts:write` | `ssh-keyscan` (no login); new keys are pending.                                                                                |
-| `ficus remote-hosts trust-key\|reject-key <name> <fingerprint> [--all] [--squad <id>]`                               | squad / global                                      | `remote-hosts:write` | **People only**; agents are refused. Shared hosts need global write.                                                           |
-| `ficus remote-hosts conflicts [--squad <id>]`                                                                        | squad                                               | `remote-hosts:read`  | Box known_hosts conflicts.                                                                                                     |
-| `ficus remote-hosts resolve-conflict <id> --keep-box\|--use-core [--squad <id>]`                                     | squad                                               | `ssh:write`          | **People only**; `--use-core` is refused for a wildcard line.                                                                  |
-| `ficus remote-hosts sync`                                                                                            | squad (own squad only)                              | `remote-hosts:read`  | Re-pushes SSH artifacts to the calling agent's VM box; no-op hint (`live-mount`) on docker/k8s, and on host (nothing to push). |
+| Command                                                                                                                               | Surface                                             | Permission           | Notes                                                                                                                          |
+| ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `ficus remote-hosts list [--all] [--squad <id>]`                                                                                      | squad (default) / global (`--all`)                  | `remote-hosts:read`  | Squad defaults to `FICUS_SQUAD_ID`.                                                                                            |
+| `ficus remote-hosts show <name> [--all] [--squad <id>]`                                                                               | squad / global                                      | `remote-hosts:read`  | Re-prints install instructions.                                                                                                |
+| `ficus remote-hosts add --name <n> --host <h> --user <u> [--port <p>] [--description <d>] [--key-type <t>] [--squad <id>] [--global]` | squad add-and-grant (default) / global (`--global`) | `remote-hosts:write` | Prints the public key + install block; `--key-type mldsa44-ed25519` asks for the hybrid.                                       |
+| `ficus remote-hosts grant <name> --squad <id>`                                                                                        | global                                              | `remote-hosts:write` | Grant a squad access to an existing host.                                                                                      |
+| `ficus remote-hosts revoke <name> [--squad <id>]`                                                                                     | squad (default, own squad) / global (`--squad`)     | `remote-hosts:write` | Never deletes the host.                                                                                                        |
+| `ficus remote-hosts remove <name>`                                                                                                    | global                                              | `remote-hosts:write` | Deletes the host + its secret entirely.                                                                                        |
+| `ficus remote-hosts check <name> [--all] [--squad <id>]`                                                                              | squad (default) / global (`--all`)                  | `remote-hosts:write` | Server-side `ssh` reachability probe.                                                                                          |
+| `ficus remote-hosts host-keys <name> [--all] [--squad <id>]`                                                                          | squad / global                                      | `remote-hosts:read`  | Host-key state and each key's fingerprint and decision.                                                                        |
+| `ficus remote-hosts fetch-key <name> [--all] [--squad <id>]`                                                                          | squad / global                                      | `remote-hosts:write` | `ssh-keyscan` (no login); new keys are pending.                                                                                |
+| `ficus remote-hosts trust-key\|reject-key <name> <fingerprint> [--all] [--squad <id>]`                                                | squad / global                                      | `remote-hosts:write` | **People only**; agents are refused. Shared hosts need global write.                                                           |
+| `ficus remote-hosts conflicts [--squad <id>]`                                                                                         | squad                                               | `remote-hosts:read`  | Box known_hosts conflicts.                                                                                                     |
+| `ficus remote-hosts resolve-conflict <id> --keep-box\|--use-core [--squad <id>]`                                                      | squad                                               | `ssh:write`          | **People only**; `--use-core` is refused for a wildcard line.                                                                  |
+| `ficus remote-hosts sync`                                                                                                             | squad (own squad only)                              | `remote-hosts:read`  | Re-pushes SSH artifacts to the calling agent's VM box; no-op hint (`live-mount`) on docker/k8s, and on host (nothing to push). |
 
 Underlying routes: `apps/core/src/routes/remote-hosts.ts`, mounted at
 `/api/remote-hosts` (global surface) and `/api/remote-hosts/squad/:squadId`

@@ -20,6 +20,8 @@ import { MigrateControl } from './MigrateControl'
 import { useLoadingShapeCount } from '../../hooks/useLoadingShapeCount'
 import { CollectionSkeleton, LoadingSurface, SkeletonBlock, SkeletonLine } from '../loading/Skeleton'
 import { MachineSshHostKeys } from './SshHostKeysList'
+import { SshKeyTypeSelect } from './SshKeyTypeSelect'
+import { sshKeyTypeField, type SshKeyType } from '../../api/ssh-host-keys'
 
 /**
  * Admin fleet view for the VM sandbox runtime: register BYO-SSH endpoints or
@@ -319,6 +321,7 @@ function RegisterMachineForm() {
   const [sshPort, setSshPort] = useState('22')
   const [sshUser, setSshUser] = useState('root')
   const [scope, setScope] = useState<'shared' | 'dedicated'>('shared')
+  const [sshKeyType, setSshKeyType] = useState<SshKeyType>('ed25519')
   const [registered, setRegistered] = useState<Machine | null>(null)
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: queryKeys.machines.all })
@@ -328,7 +331,7 @@ function RegisterMachineForm() {
       const body: RegisterMachineInput =
         provider === 'exe'
           ? { name, provider: 'exe', scope }
-          : { name, sshHost, sshPort: Number(sshPort) || undefined, sshUser, scope }
+          : { name, sshHost, sshPort: Number(sshPort) || undefined, sshUser, scope, ...sshKeyTypeField(sshKeyType) }
       return registerMachine(body)
     },
     onSuccess: (machine) => {
@@ -338,6 +341,7 @@ function RegisterMachineForm() {
       setSshHost('')
       setSshPort('22')
       setSshUser('root')
+      setSshKeyType('ed25519')
     },
   })
 
@@ -379,6 +383,9 @@ function RegisterMachineForm() {
             <option value="shared">shared</option>
             <option value="dedicated">dedicated</option>
           </select>
+          {provider === 'ssh' && (
+            <SshKeyTypeSelect value={sshKeyType} onChange={setSshKeyType} className={clsx(inputClass, 'w-auto')} />
+          )}
         </div>
 
         <div className="flex flex-col sm:flex-row flex-wrap gap-2">

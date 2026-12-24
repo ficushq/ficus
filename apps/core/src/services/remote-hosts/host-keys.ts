@@ -2,6 +2,7 @@ import { and, asc, eq, inArray, ne } from 'drizzle-orm'
 import { hostKeyFingerprint } from '@ficus/shared/known-hosts'
 import { db, remoteHostKeys, remoteHosts } from '../../db'
 import { createLogger } from '../../lib/infra/logger'
+import { supportedSshKeyTypes, type SshKeyType } from '../machines/ssh-key-types'
 import type { RemoteHost } from './queries'
 
 /**
@@ -127,9 +128,17 @@ function embeddedKeyType(publicKey: string): string | null {
   return blob.subarray(4, 4 + len).toString('latin1')
 }
 
+/** OpenSSH's experimental hybrid name: a different, unstable format that is never accepted as a host key. */
+const EXPERIMENTAL_HYBRID_TYPE = 'ssh-mldsa44-ed25519@openssh.com'
+
 /** Whether `keyType`/`publicKey` form a well-formed SSH public key whose blob carries the declared type. */
 export function isWellFormedHostKey(keyType: string, publicKey: string): boolean {
-  return KEY_TYPE.test(keyType) && BASE64_KEY.test(publicKey) && embeddedKeyType(publicKey) === keyType
+  return (
+    keyType !== EXPERIMENTAL_HYBRID_TYPE &&
+    KEY_TYPE.test(keyType) &&
+    BASE64_KEY.test(publicKey) &&
+    embeddedKeyType(publicKey) === keyType
+  )
 }
 
 /**
@@ -159,12 +168,20 @@ export type HostKeyScanner = (target: { sshHost: string; sshPort: number }) => P
 const KEYSCAN_CONNECT_TIMEOUT_SECONDS = 5
 const KEYSCAN_WALL_TIMEOUT_MS = 15_000
 
-export function createHostKeyScanner(deps: { spawn?: typeof Bun.spawn; timeoutMs?: number } = {}): HostKeyScanner {
+export function createHostKeyScanner(
+  deps: { spawn?: typeof Bun.spawn; timeoutMs?: number; supportedKeyTypes?: () => Promise<SshKeyType[]> } = {}
+): HostKeyScanner {
   const spawn = deps.spawn ?? Bun.spawn
+  const supportedKeyTypes = deps.supportedKeyTypes ?? (() => supportedSshKeyTypes())
   const timeoutMs = deps.timeoutMs ?? KEYSCAN_WALL_TIMEOUT_MS
   return async ({ sshHost, sshPort }) => {
     // Argument array (no shell). A leading '-' would be read as an option.
     if (!sshHost || sshHost.startsWith('-') || /\s/.test(sshHost)) throw new Error('invalid host name')
+    // An older ssh-keyscan fails outright on a type name it does not know, so
+    // the hybrid is only asked for when this OpenSSH lists it. Asked each scan:
+    // OpenSSH can be upgraded under a running Core.
+    const types = ['ed25519', 'ecdsa', 'rsa']
+    if ((await supportedKeyTypes()).includes('mldsa44-ed25519')) types.push('mldsa44-ed25519')
     const proc = spawn(
       [
         'ssh-keyscan',
@@ -173,7 +190,7 @@ export function createHostKeyScanner(deps: { spawn?: typeof Bun.spawn; timeoutMs
         '-p',
         String(sshPort),
         '-t',
-        'ed25519,ecdsa,rsa',
+        types.join(','),
         sshHost,
       ],
       { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' }

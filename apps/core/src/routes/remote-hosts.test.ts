@@ -7,6 +7,7 @@ import { readFileSync } from 'fs'
 import { db, agents, knownHostsConflicts, remoteHostGrants, remoteHosts, roles, squads } from '../db'
 import { recordBoxKnownHostsConflicts } from '../services/remote-hosts/known-hosts-conflicts'
 import { getSecretStore, resetSecretStore } from '../services/secrets'
+import { SshKeyTypeUnsupportedError, type SshKeyType } from '../services/machines/ssh-key-types'
 import * as onboardingEvents from '../services/onboarding/events'
 import {
   assignRole,
@@ -376,6 +377,38 @@ describe('remote-hosts routes', () => {
         expect(calls).toEqual([squadA.id, squadB.id])
       } finally {
         await db.delete(squads).where(inArray(squads.id, [squadA.id, squadB.id]))
+      }
+    })
+
+    it('rotation keeps the host key type: hybrid stays hybrid, ed25519 stays ed25519', async () => {
+      const requested: Array<{ hostId: string; keyType: SshKeyType | undefined }> = []
+      const generateKeypair = async (hostId: string, keyType?: SshKeyType) => {
+        requested.push({ hostId, keyType })
+        const wire = keyType === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519' : 'ssh-ed25519'
+        return { publicKey: `${wire} AAAA-${requested.length}`, secretKeyId: `remote-host-ssh:${hostId}` }
+      }
+      const router = authedRouter({ generateKeypair })
+      const squad = await createSquad('rotate-type')
+      try {
+        const hybrid = await createHost(router, {
+          name: `${prefix}-rotate-hybrid`,
+          squadIds: [squad.id],
+          sshKeyType: 'mldsa44-ed25519',
+        })
+        const classic = await createHost(router, { name: `${prefix}-rotate-classic`, squadIds: [squad.id] })
+        expect(hybrid.sshPublicKey).toStartWith('ssh-mldsa44-ed25519 ')
+        requested.length = 0
+
+        const hybridRes = await router.request(`/${hybrid.id}/grants/${squad.id}`, req('DELETE'))
+        expect((await hybridRes.json()).sshPublicKey).toStartWith('ssh-mldsa44-ed25519 ')
+        expect(requested).toEqual([{ hostId: hybrid.id, keyType: 'mldsa44-ed25519' }])
+
+        requested.length = 0
+        const classicRes = await router.request(`/${classic.id}/grants/${squad.id}`, req('DELETE'))
+        expect((await classicRes.json()).sshPublicKey).toStartWith('ssh-ed25519 ')
+        expect(requested).toEqual([{ hostId: classic.id, keyType: 'ed25519' }])
+      } finally {
+        await db.delete(squads).where(eq(squads.id, squad.id))
       }
     })
 
@@ -1197,6 +1230,96 @@ describe('remote-hosts routes', () => {
         expect(res.status).toBe(404)
       } finally {
         await db.delete(squads).where(inArray(squads.id, [squadA.id, squadB.id]))
+      }
+    })
+  })
+
+  describe('sshKeyType on create', () => {
+    const UNSUPPORTED_ERROR =
+      "This Ficus server's OpenSSH cannot create mldsa44-ed25519 keys (it needs OpenSSH 10.6 or later). Use ed25519."
+
+    function recordingGenerator() {
+      const requested: Array<SshKeyType | undefined> = []
+      const generateKeypair = async (hostId: string, keyType?: SshKeyType) => {
+        requested.push(keyType)
+        const wire = keyType === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519' : 'ssh-ed25519'
+        return { publicKey: `${wire} AAAAfake`, secretKeyId: `remote-host-ssh:${hostId}` }
+      }
+      return { requested, generateKeypair }
+    }
+
+    const unsupportedGenerator = async () => {
+      throw new SshKeyTypeUnsupportedError('mldsa44-ed25519')
+    }
+
+    it('mints ed25519 by default and the hybrid on request', async () => {
+      const gen = recordingGenerator()
+      const router = authedRouter({ generateKeypair: gen.generateKeypair })
+      const classic = await createHost(router, { name: `${prefix}-kt-default` })
+      const hybrid = await createHost(router, { name: `${prefix}-kt-hybrid`, sshKeyType: 'mldsa44-ed25519' })
+      expect(gen.requested).toEqual(['ed25519', 'mldsa44-ed25519'])
+      expect(classic.sshPublicKey).toStartWith('ssh-ed25519 ')
+      expect(hybrid.sshPublicKey).toStartWith('ssh-mldsa44-ed25519 ')
+    })
+
+    it('rejects an unknown sshKeyType with 400', async () => {
+      const gen = recordingGenerator()
+      const res = await authedRouter({ generateKeypair: gen.generateKeypair }).request(
+        '/',
+        req('POST', { name: `${prefix}-kt-unknown`, sshHost: 'h', sshUser: 'u', sshKeyType: 'rsa' })
+      )
+      expect(res.status).toBe(400)
+      expect(gen.requested).toEqual([])
+    })
+
+    it('an unsupported hybrid is 400 with the code and leaves no host behind', async () => {
+      let inserted = false
+      const router = authedRouter({
+        generateKeypair: unsupportedGenerator,
+        insert: async () => {
+          inserted = true
+          throw new Error('insert must not run')
+        },
+      })
+      const name = `${prefix}-kt-unsupported`
+      const res = await router.request(
+        '/',
+        req('POST', { name, sshHost: 'h', sshUser: 'u', sshKeyType: 'mldsa44-ed25519' })
+      )
+      expect(res.status).toBe(400)
+      expect(await res.json()).toEqual({ error: UNSUPPORTED_ERROR, code: 'ssh_key_type_unsupported' })
+      expect(inserted).toBe(false)
+      expect(await db.select().from(remoteHosts).where(eq(remoteHosts.name, name))).toEqual([])
+    })
+
+    it('the squad add-and-grant route honours sshKeyType and the unsupported 400', async () => {
+      const squad = await createSquad('kt-squad')
+      try {
+        const gen = recordingGenerator()
+        const ok = await authedRouter({ generateKeypair: gen.generateKeypair }).request(
+          `/squad/${squad.id}`,
+          req('POST', { name: `${prefix}-kt-squad-ok`, sshHost: 'h', sshUser: 'u', sshKeyType: 'mldsa44-ed25519' })
+        )
+        expect(ok.status).toBe(201)
+        expect((await ok.json()).sshPublicKey).toStartWith('ssh-mldsa44-ed25519 ')
+        expect(gen.requested).toEqual(['mldsa44-ed25519'])
+
+        const name = `${prefix}-kt-squad-no`
+        const refused = await authedRouter({ generateKeypair: unsupportedGenerator }).request(
+          `/squad/${squad.id}`,
+          req('POST', { name, sshHost: 'h', sshUser: 'u', sshKeyType: 'mldsa44-ed25519' })
+        )
+        expect(refused.status).toBe(400)
+        expect(await refused.json()).toEqual({ error: UNSUPPORTED_ERROR, code: 'ssh_key_type_unsupported' })
+        expect(await db.select().from(remoteHosts).where(eq(remoteHosts.name, name))).toEqual([])
+
+        const unknown = await authedRouter({ generateKeypair: gen.generateKeypair }).request(
+          `/squad/${squad.id}`,
+          req('POST', { name: `${prefix}-kt-squad-bad`, sshHost: 'h', sshUser: 'u', sshKeyType: 'rsa' })
+        )
+        expect(unknown.status).toBe(400)
+      } finally {
+        await db.delete(squads).where(eq(squads.id, squad.id))
       }
     })
   })

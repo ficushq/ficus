@@ -39,7 +39,10 @@ describe('ssh host keys routes', () => {
   app.use('*', authzSentinel)
   app.route(
     '/api/ssh-host-keys',
-    createSshHostKeysRouter({ scanner: async () => [{ keyType: 'ssh-ed25519', publicKey: syntheticKey(prefix) }] })
+    createSshHostKeysRouter({
+      scanner: async () => [{ keyType: 'ssh-ed25519', publicKey: syntheticKey(prefix) }],
+      supportedKeyTypes: async () => ['ed25519', 'mldsa44-ed25519'],
+    })
   )
 
   const api = (path: string, init: RequestInit) => app.request(`/api/ssh-host-keys${path === '/' ? '' : path}`, init)
@@ -83,6 +86,15 @@ describe('ssh host keys routes', () => {
     agentIds.push(agent.id)
     return createTestAgentToken({ agentId: agent.id, squadId: null, userId: admin.id })
   }
+
+  it('lists the SSH key types this server can create for any signed-in identity, and refuses anonymous callers', async () => {
+    for (const token of [admin.token, unprivileged.token]) {
+      const res = await api('/key-types', req('GET', token))
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ keyTypes: ['ed25519', 'mldsa44-ed25519'] })
+    }
+    expect((await api('/key-types', { method: 'GET' })).status).toBe(401)
+  })
 
   it('lists machine host keys for machines:read only', async () => {
     const target = await machineTarget()

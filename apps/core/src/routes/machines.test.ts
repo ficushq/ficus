@@ -23,6 +23,7 @@ import {
 import { getMachineProvider, registerMachineProvider, unregisterMachineProvider } from '../services/machines/provider'
 import type { MachineProvider, MachineSpec } from '../services/machines/provider'
 import { EXE_PROVIDER_SSH_KEY } from '../services/machines/provider-credentials'
+import { SshKeyTypeUnsupportedError, type SshKeyType } from '../services/machines/ssh-key-types'
 import { resolveMachineUnitCapacity, unitWeightForSandboxId } from '../services/machines/placement'
 import { claimMachineForBootstrap, insertMachine, stampArtifactVersion } from '../services/machines/queries'
 import { RebalanceInProgressError } from '../services/machines/rebalance'
@@ -186,6 +187,92 @@ describe('machines routes', () => {
     expect(getBody.sshKeyId).toBeUndefined()
     expect(getBody.boxes).toEqual([])
     expect(JSON.stringify(getBody)).not.toContain('PRIVATE KEY')
+  })
+
+  describe('sshKeyType', () => {
+    const UNSUPPORTED_ERROR =
+      "This Ficus server's OpenSSH cannot create mldsa44-ed25519 keys (it needs OpenSSH 10.6 or later). Use ed25519."
+
+    /** A generator that records the requested type and returns a public key of that type. */
+    function recordingGenerator() {
+      const requested: SshKeyType[] = []
+      const generateKeypair = async (machineId: string, keyType: SshKeyType = 'ed25519') => {
+        requested.push(keyType)
+        const wire = keyType === 'ed25519' ? 'ssh-ed25519' : 'ssh-mldsa44-ed25519'
+        return { publicKey: `${wire} AAAAfake-${keyType}`, secretKeyId: `machine-ssh:${machineId}` }
+      }
+      return { requested, generateKeypair }
+    }
+
+    it('mints ed25519 when no sshKeyType is sent', async () => {
+      const gen = recordingGenerator()
+      const created = await createMachine(authedRouter({ generateKeypair: gen.generateKeypair }), {
+        name: `${prefix}-kt-default`,
+      })
+      expect(gen.requested).toEqual(['ed25519'])
+      expect(created.sshPublicKey).toStartWith('ssh-ed25519 ')
+    })
+
+    it('passes mldsa44-ed25519 to the generator', async () => {
+      const gen = recordingGenerator()
+      const created = await createMachine(authedRouter({ generateKeypair: gen.generateKeypair }), {
+        name: `${prefix}-kt-hybrid`,
+        sshKeyType: 'mldsa44-ed25519',
+      })
+      expect(gen.requested).toEqual(['mldsa44-ed25519'])
+      expect(created.sshPublicKey).toStartWith('ssh-mldsa44-ed25519 ')
+    })
+
+    it('rejects an unknown sshKeyType with 400 before minting anything', async () => {
+      const gen = recordingGenerator()
+      const router = authedRouter({ generateKeypair: gen.generateKeypair })
+      const res = await router.request(
+        '/',
+        req('POST', { name: `${prefix}-kt-unknown`, sshHost: 'h', sshUser: 'u', sshKeyType: 'rsa' })
+      )
+      expect(res.status).toBe(400)
+      expect(gen.requested).toEqual([])
+    })
+
+    it('an unsupported hybrid is 400 with the code, and leaves no row, insert or secret behind', async () => {
+      let inserted = false
+      const router = authedRouter({
+        generateKeypair: async () => {
+          throw new SshKeyTypeUnsupportedError('mldsa44-ed25519')
+        },
+        insert: async () => {
+          inserted = true
+          throw new Error('insert must not run')
+        },
+      })
+      const name = `${prefix}-kt-unsupported`
+      const res = await router.request(
+        '/',
+        req('POST', { name, sshHost: 'h', sshUser: 'u', sshKeyType: 'mldsa44-ed25519' })
+      )
+      expect(res.status).toBe(400)
+      expect(await res.json()).toEqual({ error: UNSUPPORTED_ERROR, code: 'ssh_key_type_unsupported' })
+      expect(inserted).toBe(false)
+      expect(await db.select().from(machines).where(eq(machines.name, name))).toEqual([])
+    })
+
+    it('rejects sshKeyType on an exe.dev machine, which shares the account key', async () => {
+      let provisioned = false
+      const exeProvider = fakeProvider({
+        key: 'exe',
+        provision: async () => {
+          provisioned = true
+          return { sshHost: 'vm.exe.xyz', sshPort: 22, sshUser: 'exedev', providerRef: 'vm' }
+        },
+      })
+      const router = authedRouter({ getProvider: () => exeProvider, getSshKey: async () => 'exe-key' })
+      const res = await router.request(
+        '/',
+        req('POST', { name: `${prefix}-kt-exe`, provider: 'exe', sshKeyType: 'mldsa44-ed25519' })
+      )
+      expect(res.status).toBe(400)
+      expect(provisioned).toBe(false)
+    })
   })
 
   it('defaults egressPolicy to false and accepts an explicit opt-in', async () => {

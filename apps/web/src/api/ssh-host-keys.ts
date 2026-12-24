@@ -47,3 +47,17 @@ export function decideSshHostKey(
 ): Promise<SshTrustTarget> {
   return apiFetch<SshTrustTarget>(`/ssh-host-keys/${targetId}/keys/${keyId}/${decision}`, { method: 'POST' })
 }
+
+/** The key types a machine or remote host can be registered with; ed25519 is the default. */
+export type SshKeyType = 'ed25519' | 'mldsa44-ed25519'
+
+/** The key types this server's OpenSSH can create (`sshKeyType` on registration). */
+export async function listSshKeyTypes(): Promise<SshKeyType[]> {
+  const { keyTypes } = await apiFetch<{ keyTypes: SshKeyType[] }>('/ssh-host-keys/key-types')
+  return keyTypes
+}
+
+/** The request body field for a chosen type: omitted for the default, so requests stay as they were. */
+export function sshKeyTypeField(value: SshKeyType): { sshKeyType?: SshKeyType } {
+  return value === 'ed25519' ? {} : { sshKeyType: value }
+}

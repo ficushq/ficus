@@ -6,6 +6,7 @@ import {
   registerRemoteHostsCommands,
   renderConflicts,
   renderHostKeys,
+  keyTypeMismatchWarning,
   renderInstallInstructions,
   type PublicRemoteHost,
 } from './remote-hosts'
@@ -41,6 +42,35 @@ describe('renderInstallInstructions', () => {
       'Ask the owner of build.example.com to append the line above to ~/.ssh/authorized_keys for user ci.'
     )
     expect(lines).toHaveLength(3)
+  })
+
+  it('tells the reader a hybrid key needs OpenSSH 10.6 or later', () => {
+    const text = renderInstallInstructions({ ...HOST, sshPublicKey: 'ssh-mldsa44-ed25519 AAAA... ficus-remote-host' })
+    // The note comes after the instruction, so "the line above" is still the key.
+    expect(text.split('\n')).toEqual([
+      'ssh-mldsa44-ed25519 AAAA... ficus-remote-host',
+      'Ask the owner of build.example.com to append the line above to ~/.ssh/authorized_keys for user ci.',
+      'This key needs OpenSSH 10.6 or later on build.example.com and in the box that connects.',
+      'Then verify with: ficus remote-hosts check build-box.',
+    ])
+  })
+
+  it('leaves the output of an ed25519 key without the OpenSSH note', () => {
+    expect(renderInstallInstructions(HOST)).not.toContain('OpenSSH')
+  })
+})
+
+describe('keyTypeMismatchWarning', () => {
+  it('warns when a hybrid key was asked for and the server made another type', () => {
+    expect(keyTypeMismatchWarning('mldsa44-ed25519', 'ssh-ed25519 AAAA... ficus-remote-host')).toContain(
+      'the server made a different type'
+    )
+  })
+
+  it('is silent when the hybrid key was made, or the default or nothing was asked for', () => {
+    expect(keyTypeMismatchWarning('mldsa44-ed25519', 'ssh-mldsa44-ed25519 AAAA... c\n')).toBeNull()
+    expect(keyTypeMismatchWarning('ed25519', 'ssh-ed25519 AAAA...')).toBeNull()
+    expect(keyTypeMismatchWarning(undefined, 'ssh-ed25519 AAAA...')).toBeNull()
   })
 })
 
@@ -254,6 +284,54 @@ describe('ficus remote-hosts commands', () => {
       sshUser: 'ci',
       sshPort: 2222,
     })
+  })
+
+  it('add --key-type mldsa44-ed25519 posts sshKeyType', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run([
+      'remote-hosts',
+      'add',
+      '--name',
+      'build-box',
+      '--host',
+      'build.example.com',
+      '--user',
+      'ci',
+      '--key-type',
+      'mldsa44-ed25519',
+    ])
+    expect(apiPost).toHaveBeenCalledWith('/api/remote-hosts/squad/squad-1', {
+      name: 'build-box',
+      sshHost: 'build.example.com',
+      sshUser: 'ci',
+      sshKeyType: 'mldsa44-ed25519',
+    })
+  })
+
+  it('add without --key-type sends no sshKeyType', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run(['remote-hosts', 'add', '--name', 'build-box', '--host', 'build.example.com', '--user', 'ci'])
+    expect(Object.keys((apiPost as ReturnType<typeof mock>).mock.calls[0]![1] as object)).not.toContain('sshKeyType')
+  })
+
+  it('add rejects an unknown --key-type before making any API call', async () => {
+    process.env.FICUS_SQUAD_ID = 'squad-1'
+    await run([
+      'remote-hosts',
+      'add',
+      '--name',
+      'build-box',
+      '--host',
+      'build.example.com',
+      '--user',
+      'ci',
+      '--key-type',
+      'rsa',
+    ])
+    expect(apiPost).not.toHaveBeenCalled()
+    expect(outputError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: expect.stringContaining('Invalid --key-type "rsa"') })
+    )
   })
 
   it('add --global posts to the global registry without granting a squad', async () => {
