@@ -58,6 +58,8 @@ export const spendQueryKeys = {
   all: ['spend'] as const,
   summary: (query: object) => [...spendQueryKeys.all, 'summary', query] as const,
   breakdown: (query: object) => [...spendQueryKeys.all, 'breakdown', query] as const,
+  catalogPrices: () => [...spendQueryKeys.all, 'catalog-prices'] as const,
+  comparison: (query: object, scenarios: object) => [...spendQueryKeys.all, 'compare', query, scenarios] as const,
 }
 
 /** Decision model providers, routing and the OpenAI services key state: one settings read. */

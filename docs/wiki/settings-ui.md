@@ -198,12 +198,13 @@ Restart button for the API and worker processes. Shows a warning that active age
 
 Settings → Spend (Operations; needs `usage:read`, which only admins have by default) shows what model calls cost, from the inference cost ledger ([`inference-usage.md`](inference-usage.md)):
 
-- Two tabs, **Spend** and **Tokens** (`?section=spend&tab=tokens`). The period, filters and grouping are shared, so switching tabs keeps them. Everything below except the period picker and Tokens itself is on the Spend tab.
+- Three tabs, **Spend**, **Tokens** (`?section=spend&tab=tokens`) and **Compare models** (`&tab=compare`). The period and filters are shared, so switching tabs keeps them, as it does the grouping of the first two and what is being compared. Everything below except the period picker, Tokens and Compare models themselves is on the Spend tab.
 - A period picker (7, 30 or 90 days, this or last month, or a custom range of UTC days).
 - The total, made of what calls billed plus one line per subscription account (its monthly fee, counted by day for part of a month), and a projection for this month. A low-key "Preview without subscriptions" shows every call at list price with no fees instead; with it on, the chart and breakdown show list prices too.
 - A daily chart, the top work streams and agents, and a breakdown by any dimension (feature, provider, model, account, billing, squad, work stream, agent, person), optionally split by a second. Clicking a value narrows the whole view to it; filters show as removable chips.
 - Subscriptions: each account's plan ("Detected" or "Set by you"), a plan picker and a monthly price override (`provider-auth:write`). An unknown plan counts no fee until one is chosen.
 - Tokens: totals for uncached input, cache reads, cache writes and output, the cache hit rate, the effective list price per million tokens, a daily chart of the four, and the same breakdown with the split and hit rate, ordered by tokens. See [token counts and cache hit rate](inference-usage.md#token-counts-and-cache-hit-rate).
+- Compare models: the period's usage priced on other models, all of it on each of several models or model by model, from catalog prices or prices typed in by hand (saved in the browser), with a cache hit rate slider and a monthly projection beside what was paid. See [compare models](inference-usage.md#compare-models).
 - How long per-call rows are kept (`INFERENCE_USAGE_RETENTION_DAYS`, 180 days by default, at most 365; `settings:write`). Daily totals are kept indefinitely.
 
 AI Providers shows a subscription account's plan under its status and links here.

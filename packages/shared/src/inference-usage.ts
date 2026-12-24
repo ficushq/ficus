@@ -23,6 +23,8 @@ export interface InferenceFeatureInfo {
   description: string
   /** True for `<id>:<purpose>` families. */
   prefix?: boolean
+  /** Not a language model that bills by token, so another language model could not have served its calls. */
+  notLanguageModel?: true
 }
 
 /**
@@ -39,17 +41,32 @@ export const INFERENCE_FEATURES: readonly InferenceFeatureInfo[] = [
   },
   { id: 'decision', label: 'Decision models', description: 'Small yes/no and pick-one questions.', prefix: true },
   { id: 'lite', label: 'Lite tier', description: 'Short completions on the Lite model tier.', prefix: true },
-  { id: 'transcription', label: 'Transcription', description: 'Speech to text (voice messages, dictation).' },
+  {
+    id: 'transcription',
+    label: 'Transcription',
+    description: 'Speech to text (voice messages, dictation).',
+    notLanguageModel: true,
+  },
   { id: 'tts-reformat', label: 'Speech rewrite', description: 'Rewriting a message so it reads well aloud.' },
-  { id: 'tts', label: 'Text to speech', description: 'Reading messages aloud.' },
+  { id: 'tts', label: 'Text to speech', description: 'Reading messages aloud.', notLanguageModel: true },
   { id: 'ai-extract', label: 'AI extract', description: 'Pulling structured fields out of text.' },
   {
     id: 'public-voice-derive',
     label: 'Voice derivation',
     description: "Drafting a public voice from a GitHub user's writing.",
   },
-  { id: 'embedding:index', label: 'Memory indexing', description: 'Embeddings for indexed memory.' },
-  { id: 'embedding:search', label: 'Memory search', description: 'Embeddings for memory search queries.' },
+  {
+    id: 'embedding:index',
+    label: 'Memory indexing',
+    description: 'Embeddings for indexed memory.',
+    notLanguageModel: true,
+  },
+  {
+    id: 'embedding:search',
+    label: 'Memory search',
+    description: 'Embeddings for memory search queries.',
+    notLanguageModel: true,
+  },
 ]
 
 function titleCase(id: string): string {
@@ -276,4 +293,138 @@ export const SPEND_DIMENSION_FILTER: Record<SpendDimension, keyof SpendFilters> 
   workStream: 'workStreamId',
   agent: 'agentId',
   user: 'userId',
+}
+
+// ── Compare models ───────────────────────────────────────────────────────────
+
+/** USD per million tokens. A null cache price means those tokens cost the input price; 0 means they are free. */
+export interface SpendTokenPrices {
+  input: number
+  output: number
+  cacheRead: number | null
+  cacheWrite: number | null
+}
+
+/** A model to reprice usage as: one from the catalog, or prices typed in by hand. */
+export type SpendCompareTarget =
+  { kind: 'catalog'; provider: string; model: string } | { kind: 'custom'; prices: SpendTokenPrices }
+
+/** A provider's model as the ledger recorded it; null when not known. */
+export interface SpendModelRef {
+  provider: string | null
+  model: string | null
+}
+
+/** What to reprice: every call as one model, or chosen models each as another (the rest stay as they are). */
+export type SpendCompareScenario = { id: string } & (
+  { all: SpendCompareTarget } | { swaps: Array<SpendModelRef & { target: SpendCompareTarget }> }
+)
+
+export const SPEND_COMPARE_MAX_SCENARIOS = 12
+export const SPEND_COMPARE_MAX_SWAPS = 200
+
+export interface SpendCompareRequest extends SpendFilters {
+  from?: string
+  to?: string
+  scenarios: SpendCompareScenario[]
+}
+
+/**
+ * What to know about a scenario's cost. The first group makes it approximate; the second says how a missing
+ * catalog price was read.
+ */
+export const SPEND_COMPARE_APPROXIMATE_NOTES = [
+  /** Daily totals or imported executions may hold calls past a long-prompt tier: priced at base prices. */
+  'long-prompts-unknown',
+  /** Cache writes whose retention is unknown, on a target that charges more for one hour. */
+  'one-hour-unknown',
+  /** Calls that reported no tokens cost nothing here. */
+  'no-tokens',
+  /** Models left as they are include calls with an estimated cost or no known list price. */
+  'kept-approximate',
+] as const
+export type SpendCompareNote =
+  (typeof SPEND_COMPARE_APPROXIMATE_NOTES)[number] | 'cache-read-as-input' | 'cache-write-as-input'
+
+export interface SpendCompareCost {
+  /** At the actual cache hit rate: the recorded token counts, unchanged. */
+  actualUsd: number
+  /** With no prompt token read from cache, and with every one. */
+  noCacheUsd: number
+  allCacheUsd: number
+}
+
+export interface SpendCompareResult {
+  id: string
+  /** Null when a target has no price in the catalog. */
+  cost: SpendCompareCost | null
+  /** The share of the repriced calls' prompt tokens read from cache; null without prompt tokens. */
+  hitRate: number | null
+  notes: SpendCompareNote[]
+}
+
+export interface SpendCompareUsage extends SpendTokenSplit {
+  calls: number
+  billedUsd: number
+  listUsd: number
+  approximate: boolean
+}
+
+export interface SpendCompareModel extends SpendCompareUsage, SpendModelRef {
+  label: string
+  /** The catalog model with this model's list price, when there is one. */
+  catalog: { provider: string; model: string } | null
+}
+
+export interface SpendComparison {
+  from: string
+  to: string
+  /** Every compared call: language-model calls billed by token. */
+  usage: SpendCompareUsage
+  /** The compared calls by model, most tokens first. */
+  models: SpendCompareModel[]
+  /** Calls that are left out because no language model could serve them. */
+  excluded: Array<{ feature: string; label: string; calls: number; billedUsd: number }>
+  /**
+   * Days of the range with records, for a monthly projection: from the range's start (or the ledger's first
+   * record, if later) to its end (or now, if earlier), so today counts only up to now.
+   */
+  elapsedDays: number
+  scenarios: SpendCompareResult[]
+}
+
+/** One priced model for the target picker. */
+export interface SpendCatalogPrice {
+  provider: string
+  model: string
+  name: string
+  /** Null when the catalog has no price. A null cache price costs the input price. */
+  prices: SpendTokenPrices | null
+  /** Prompts above this many tokens cost more; null when they don't. */
+  longPromptAbove: number | null
+}
+
+/**
+ * A scenario's cost at a cache hit rate (0 to 1; null = the actual one). Moving the rate moves prompt tokens
+ * between cache reads and the rest, so the cost is a straight line on each side of the actual rate.
+ */
+export function spendCompareCostAt(
+  result: Pick<SpendCompareResult, 'cost' | 'hitRate'>,
+  rate: number | null
+): number | null {
+  const { cost, hitRate } = result
+  if (!cost) return null
+  if (rate === null || hitRate === null || rate === hitRate) return cost.actualUsd
+  const wanted = Math.min(1, Math.max(0, rate))
+  return wanted < hitRate
+    ? cost.noCacheUsd + (cost.actualUsd - cost.noCacheUsd) * (wanted / hitRate)
+    : cost.actualUsd + (cost.allCacheUsd - cost.actualUsd) * ((wanted - hitRate) / (1 - hitRate))
+}
+
+/** An average month. */
+export const SPEND_MONTH_DAYS = 365 / 12
+
+/** A period's cost as a month at the same daily rate; null for less than a day of records, too little to project. */
+export function spendPerMonth(usd: number, elapsedDays: number): number | null {
+  return elapsedDays >= 1 ? (usd / elapsedDays) * SPEND_MONTH_DAYS : null
 }

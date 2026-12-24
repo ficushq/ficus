@@ -1,6 +1,6 @@
 /**
  * Focused, DB-free Chromium check of Settings → Spend with the real components and stylesheet and made-up
- * data, on its Spend and Tokens tabs: at phone widths nothing may make the page wider than the viewport; wide
+ * data, on its Spend, Tokens and Compare models tabs: at phone widths nothing may make the page wider than the viewport; wide
  * tables scroll inside their own container, and an approximate amount ("≈ $x") never wraps.
  * From apps/web: CHROMIUM_PATH=/path/to/chromium bun scripts/check-spend-layout.ts
  * Optional SCREENSHOT_DIR saves full-page screenshots (phone and desktop, light and dark).
@@ -10,8 +10,19 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { mkdir } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import type { Browser } from 'playwright-core'
-import type { SpendBreakdown, SpendBreakdownRow, SpendDimension, SpendSummary, SpendTokenSplit } from '@ficus/shared'
+import type { Browser, Page } from 'playwright-core'
+import type {
+  SpendBreakdown,
+  SpendBreakdownRow,
+  SpendCatalogPrice,
+  SpendCompareModel,
+  SpendCompareRequest,
+  SpendCompareTarget,
+  SpendComparison,
+  SpendDimension,
+  SpendSummary,
+  SpendTokenSplit,
+} from '@ficus/shared'
 import { startFixtureServer } from './fixture-server'
 
 const root = resolve(import.meta.dir, '..')
@@ -137,6 +148,130 @@ const breakdowns: Partial<Record<SpendDimension, SpendBreakdownRow[]>> = {
   ],
 }
 
+const catalogPrices: SpendCatalogPrice[] = [
+  ['anthropic', 'claude-opus-5-6', 'Claude Opus 5.6', 4, 0.2, 5, 20, null],
+  ['anthropic', 'claude-sonnet-5-6', 'Claude Sonnet 5.6', 2, 0.1, 2.5, 10, null],
+  ['openai', 'gpt-6.2-sol', 'GPT-6.2 Sol', 2, 0.1, 2.5, 10, 272_000],
+  ['zai', 'glm-5.4', 'GLM-5.4', 1.4, 0.26, null, 4.4, null],
+].map(([provider, model, name, input, cacheRead, cacheWrite, output, longPromptAbove]) => ({
+  provider,
+  model,
+  name,
+  prices: { input, cacheRead, cacheWrite, output },
+  longPromptAbove,
+})) as SpendCatalogPrice[]
+const compareModel = (
+  provider: string | null,
+  model: string | null,
+  label: string,
+  share: number,
+  billedUsd: number
+): SpendCompareModel => {
+  const split = splitOf(Math.round(1_950_000_000 * share), 0.88)
+  const listed = catalogPrices.find((entry) => entry.provider === provider && entry.model === model)
+  const usage = { ...split, calls: Math.round(47_000 * share), billedUsd, approximate: !listed }
+  const listUsd = targetCost(listed ? { kind: 'catalog', provider: provider!, model: model! } : unlisted, split)
+  return { ...usage, provider, model, label, listUsd, catalog: listed ? { provider: provider!, model: model! } : null }
+}
+const unlisted: SpendCompareTarget = {
+  kind: 'custom',
+  prices: { input: 3, output: 12, cacheRead: 0.3, cacheWrite: null },
+}
+function targetCost(target: SpendCompareTarget, split: SpendTokenSplit): number {
+  const prices =
+    target.kind === 'custom'
+      ? target.prices
+      : catalogPrices.find((entry) => entry.provider === target.provider && entry.model === target.model)!.prices!
+  const { input, output, cacheRead, cacheWrite } = prices
+  return (
+    (split.inputTokens * input +
+      split.outputTokens * output +
+      split.cacheReadTokens * (cacheRead ?? input) +
+      split.cacheWriteTokens * (cacheWrite ?? input)) /
+    1e6
+  )
+}
+const compareModels = [
+  compareModel('anthropic', 'claude-opus-5-6', 'claude-opus-5-6 · Anthropic', 0.55, 160.2),
+  compareModel(
+    'openai-codex',
+    'gpt-6.2-sol-with-a-long-preview-name-2026-12-01',
+    'gpt-6.2-sol-with-a-long-preview-name-2026-12-01 · OpenAI Codex',
+    0.3,
+    0
+  ),
+  compareModel('zai', 'glm-5.4', 'glm-5.4 · Z.ai', 0.1, 51.36),
+  compareModel(null, null, 'Unknown model', 0.05, 0),
+]
+/** The server's part, on made-up usage: enough of its arithmetic for the figures to hang together. */
+function compare(request: SpendCompareRequest): SpendComparison {
+  const sum = (key: 'calls' | 'billedUsd' | 'listUsd' | keyof SpendTokenSplit) =>
+    compareModels.reduce((total, model) => total + model[key], 0)
+  return {
+    from: request.from!,
+    to: request.to!,
+    usage: {
+      calls: sum('calls'),
+      inputTokens: sum('inputTokens'),
+      outputTokens: sum('outputTokens'),
+      cacheReadTokens: sum('cacheReadTokens'),
+      cacheWriteTokens: sum('cacheWriteTokens'),
+      billedUsd: sum('billedUsd'),
+      listUsd: sum('listUsd'),
+      approximate: true,
+    },
+    models: compareModels,
+    excluded: [
+      { feature: 'transcription', label: 'Transcription', calls: 680, billedUsd: 2.81 },
+      { feature: 'embedding:index', label: 'Memory indexing', calls: 1_204, billedUsd: 0.12 },
+    ],
+    elapsedDays: 29.6,
+    scenarios: request.scenarios.map((scenario) => {
+      const cost = (moved: (model: SpendCompareModel) => SpendTokenSplit) =>
+        compareModels.reduce((total, model) => {
+          const target =
+            'all' in scenario
+              ? scenario.all
+              : scenario.swaps.find((swap) => swap.provider === model.provider && swap.model === model.model)?.target
+          return total + (target ? targetCost(target, moved(model)) : model.listUsd)
+        }, 0)
+      const prompt = (model: SpendTokenSplit) => model.inputTokens + model.cacheReadTokens + model.cacheWriteTokens
+      const writes = sum('cacheWriteTokens') / (sum('cacheWriteTokens') + sum('inputTokens'))
+      return {
+        id: scenario.id,
+        hitRate: sum('cacheReadTokens') / (sum('cacheReadTokens') + sum('cacheWriteTokens') + sum('inputTokens')),
+        notes: scenario.id.includes('claude') ? ['one-hour-unknown'] : [],
+        cost: {
+          actualUsd: cost((model) => model),
+          noCacheUsd: cost((model) => ({
+            ...model,
+            inputTokens: prompt(model) * (1 - writes),
+            cacheWriteTokens: prompt(model) * writes,
+            cacheReadTokens: 0,
+          })),
+          allCacheUsd: cost((model) => ({
+            ...model,
+            inputTokens: 0,
+            cacheWriteTokens: 0,
+            cacheReadTokens: prompt(model),
+          })),
+        },
+      }
+    }),
+  }
+}
+
+/** Types in a model the catalog does not have, unless an earlier page already saved it. */
+async function addCustomPrices(page: Page) {
+  if (await page.locator('[data-option^="custom:"]').count()) return
+  await page.getByRole('button', { name: 'Add custom prices' }).click()
+  await page.getByLabel('Name').fill('In-house GPU cluster')
+  await page.getByLabel('Uncached input').fill('0.9')
+  await page.getByLabel('Cache read').fill('0.09')
+  await page.getByLabel('Output').fill('3.6')
+  await page.getByRole('button', { name: 'Save prices' }).click()
+}
+
 const server = await startFixtureServer({ path: '/spend-fixture', entry: '/scripts/fixtures/spend.tsx' })
 let browser: Browser | undefined
 try {
@@ -169,23 +304,32 @@ try {
         } satisfies SpendBreakdown,
       })
     }
+    if (url.pathname === '/api/spend/catalog-prices') return route.fulfill({ json: catalogPrices })
+    if (url.pathname === '/api/spend/compare')
+      return route.fulfill({ json: compare(route.request().postDataJSON() as SpendCompareRequest) })
     errors.push(`Unexpected API request: ${url.pathname}`)
     return route.abort()
   })
   page.on('pageerror', (error) => errors.push(error.message))
 
   const measurements: unknown[] = []
-  const cases = (['spend', 'tokens'] as const).flatMap((tab) =>
+  const cases = (['spend', 'tokens', 'compare'] as const).flatMap((tab) =>
     [375, 390, 430, 1280].flatMap((width) => ['light', 'dark'].map((appearance) => ({ tab, width, appearance })))
   )
   for (const { tab, width, appearance } of cases) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto(`${server.resolvedUrls!.local[0]!}spend-fixture?appearance=${appearance}&tab=${tab}`)
-    await page.getByText(tab === 'tokens' ? 'Tokens for 30 days' : 'Total for 30 days').waitFor()
+    const heading = { spend: 'Total for 30 days', tokens: 'Tokens for 30 days', compare: 'Cost for 30 days' }[tab]
+    await page.getByText(heading).waitFor()
     await page
       .getByRole('table')
-      .nth(tab === 'tokens' ? 0 : 2)
+      .nth(tab === 'spend' ? 2 : 0)
       .waitFor()
+    if (tab === 'compare') {
+      await addCustomPrices(page)
+      await page.locator('[data-option]').getByText('In-house GPU cluster').waitFor()
+      await page.locator('table[aria-busy="false"]').waitFor()
+    }
     const result = await page.evaluate(() => {
       const scroller = document.querySelector<HTMLElement>('[data-fixture-scroller]')!
       const section = document.querySelector<HTMLElement>('[aria-labelledby="spend-heading"]')!
@@ -268,9 +412,37 @@ try {
       .locator('[aria-labelledby="token-breakdown"]')
       .screenshot({ path: resolve(screenshotDir, 'tokens-390-split-breakdown.png') })
 
+  // Individual swaps and the price form on a phone; typed-in prices are still there after a reload.
+  await page.goto(`${server.resolvedUrls!.local[0]!}spend-fixture?appearance=light&tab=compare`)
+  await page.locator('[data-option]').getByText('In-house GPU cluster').waitFor()
+  await page.getByRole('radio', { name: 'Swap individual models' }).click()
+  for (const [model, target] of [
+    ['claude-opus-5-6 · Anthropic', 'In-house GPU cluster'],
+    ['Unknown model', 'Claude Sonnet 5.6'],
+  ] as const) {
+    await page.getByRole('button', { name: `Swap ${model} for` }).click()
+    await page.getByRole('searchbox', { name: 'Search models' }).fill(target)
+    await page.getByRole('option', { name: target }).click()
+  }
+  await page.locator('[data-option="swaps"]').waitFor()
+  await page.locator('table[aria-busy="false"]').waitFor()
+  const swapsPage = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>('[data-fixture-scroller]')!
+    return { client: scroller.clientWidth, scroll: scroller.scrollWidth, height: scroller.scrollHeight }
+  })
+  assert.ok(swapsPage.scroll <= swapsPage.client, `the swaps widen the page (${swapsPage.scroll}px)`)
+  if (screenshotDir) {
+    await page.setViewportSize({ width: 390, height: swapsPage.height })
+    await page.screenshot({ path: resolve(screenshotDir, 'compare-390-swaps.png') })
+    await page.setViewportSize({ width: 390, height: 900 })
+  }
+  await page.getByRole('button', { name: 'Edit prices for In-house GPU cluster' }).click()
+  await page.getByRole('button', { name: 'Save prices' }).waitFor()
+  if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, 'compare-390-custom-prices.png') })
+
   assert.deepEqual(errors, [], 'No browser runtime errors')
   console.log(JSON.stringify(measurements, null, 2))
-  console.log('Passed: no horizontal page overflow on either tab at 375, 390, 430 and 1280px, light and dark.')
+  console.log('Passed: no horizontal page overflow on any tab at 375, 390, 430 and 1280px, light and dark.')
 } finally {
   await browser?.close()
   await server.close()

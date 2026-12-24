@@ -66,7 +66,7 @@ const popover = usePopover({ kind: 'menu' }) // 'menu' | 'listbox' | 'dialog' | 
   returns focus (`initialFocus` `first` or `none` instead, as for a hover-open). Options take `label`,
   `description`, `ariaLabel`, `icon`, `disabled`, and `keywords` (extra text `search` matches). Two
   opt-ins: `multiple` (`value` and `onChange` take arrays; activation toggles and the list stays open;
-  `aria-multiselectable`) and `search` (`{ label, placeholder?, empty? }`): a filter field leads the list
+  `aria-multiselectable`) and `search` (`{ label, placeholder?, empty?, limit? }`; `limit` caps the rows shown for a list of hundreds): a filter field leads the list
   and takes focus on open, ArrowDown moves into the options, Enter in the field picks the first match,
   and typing on an option returns to the field. With `search` the surface is a `dialog` holding the field
   and the `listbox`, so its trigger uses `usePopover({ kind: 'dialog' })` (the Linear team pickers).

@@ -1,4 +1,13 @@
-import type { SpendBreakdown, SpendDimension, SpendFilters, SpendSort, SpendSummary } from '@ficus/shared'
+import type {
+  SpendBreakdown,
+  SpendCatalogPrice,
+  SpendCompareScenario,
+  SpendComparison,
+  SpendDimension,
+  SpendFilters,
+  SpendSort,
+  SpendSummary,
+} from '@ficus/shared'
 import { apiFetch } from './client'
 
 export interface SpendQuery {
@@ -27,4 +36,17 @@ export function getSpendBreakdown(
   return apiFetch<SpendBreakdown>(
     `/spend/breakdown?${params(query, { by: query.by, by2: query.by2, limit: query.limit, sort: query.sort })}`
   )
+}
+
+/** The catalog's models with their token prices (needs usage:read). */
+export function getSpendCatalogPrices(): Promise<SpendCatalogPrice[]> {
+  return apiFetch<SpendCatalogPrice[]>('/spend/catalog-prices')
+}
+
+/** The period's language-model calls and what each scenario would make them cost (needs usage:read). */
+export function getSpendComparison(query: SpendQuery, scenarios: SpendCompareScenario[]): Promise<SpendComparison> {
+  return apiFetch<SpendComparison>('/spend/compare', {
+    method: 'POST',
+    body: JSON.stringify({ from: query.from, to: query.to, ...query.filters, scenarios }),
+  })
 }
