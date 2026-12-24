@@ -44,15 +44,16 @@ const series = Array.from({ length: 30 }, (_, index) => {
     ...splitOf(tokens, 0.45 + (index % 5) * 0.06),
   }
 })
+const seriesTotal = (key: keyof SpendTokenSplit) => series.reduce((sum, point) => sum + point[key], 0)
 const summary: SpendSummary = {
   from: new Date(today - 29 * DAY_MS).toISOString(),
   to: new Date(today + DAY_MS).toISOString(),
   totals: {
     calls: 48_210,
-    inputTokens: 912_000_000,
-    outputTokens: 7_400_000,
-    cacheReadTokens: 2_100_000_000,
-    cacheWriteTokens: 12_000_000,
+    inputTokens: seriesTotal('inputTokens'),
+    outputTokens: seriesTotal('outputTokens'),
+    cacheReadTokens: seriesTotal('cacheReadTokens'),
+    cacheWriteTokens: seriesTotal('cacheWriteTokens'),
     cacheWrite1hTokens: 0,
     cacheWriteUnsplitTokens: 0,
     billedUsd: 214.37,

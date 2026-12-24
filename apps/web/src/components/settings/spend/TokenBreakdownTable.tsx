@@ -1,3 +1,4 @@
+import { Fragment } from 'react'
 import type { SpendBreakdown, SpendDimension } from '@ficus/shared'
 import { BreakdownPickers } from './BreakdownPickers'
 import {
@@ -9,6 +10,9 @@ import {
   WIDE_ONLY,
   type SpendGrouping,
 } from './spendUi'
+
+/** Over its figures: `ficus-table` aligns headings left, which strands them in a table this wide. */
+const FIGURE_HEADING = `${FIGURE} text-right!`
 
 /**
  * Tokens by kind, grouped by one dimension (and optionally split by a second), most tokens first. Each row
@@ -56,14 +60,14 @@ export function TokenBreakdownTable({
                   </th>
                 )}
                 {TOKEN_KINDS.map((kind) => (
-                  <th key={kind.key} scope="col" className={`${FIGURE} ${WIDE_ONLY}`}>
+                  <th key={kind.key} scope="col" className={`${FIGURE_HEADING} ${WIDE_ONLY}`}>
                     {kind.label}
                   </th>
                 ))}
-                <th scope="col" className={FIGURE}>
+                <th scope="col" className={FIGURE_HEADING}>
                   Total
                 </th>
-                <th scope="col" className={FIGURE}>
+                <th scope="col" className={FIGURE_HEADING}>
                   Hit rate
                 </th>
               </tr>
@@ -81,7 +85,15 @@ export function TokenBreakdownTable({
                       {row.label}
                     </button>
                     <span className="block pl-1.5 text-xs text-muted sm:hidden">
-                      {TOKEN_KINDS.map((kind) => `${formatTokens(row[kind.key])} ${kind.short}`).join(' · ')}
+                      {/* A count stays with its name and the "·" after it; lines break between them. */}
+                      {TOKEN_KINDS.map((kind, index) => (
+                        <Fragment key={kind.key}>
+                          {index > 0 && ' '}
+                          <span className="whitespace-nowrap">
+                            {`${formatTokens(row[kind.key])} ${kind.short}${index < TOKEN_KINDS.length - 1 ? ' ·' : ''}`}
+                          </span>
+                        </Fragment>
+                      ))}
                     </span>
                   </td>
                   {second && (

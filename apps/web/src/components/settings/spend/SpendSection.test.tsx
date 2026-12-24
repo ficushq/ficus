@@ -419,8 +419,9 @@ describe('Tokens tab', () => {
     expect(html).toContain('Showing the 2 with the most tokens.')
     for (const heading of ['>Uncached input<', '>Cache read<', '>Cache write<', '>Output<'])
       expect(classesOf(html, heading)).toEqual(expect.arrayContaining(['hidden', 'sm:table-cell']))
-    const folded = '2.0M uncached · 7.0M read · 1.0M write · 500.0k output'
-    expect(classesOf(html, folded)).toEqual(expect.arrayContaining(['block', 'sm:hidden']))
+    expect(html.replace(/<[^>]+>/g, '')).toContain('2.0M uncached · 7.0M read · 1.0M write · 500.0k output')
+    expect(classesOf(html, 'class="block pl-1.5')).toEqual(expect.arrayContaining(['block', 'sm:hidden']))
+    expect(classesOf(html, '>7.0M read ·<')).toContain('whitespace-nowrap')
     expect(classesOf(html, 'class="max-w-full overflow-x-auto')).toContain('overflow-x-auto')
     expect(classesOf(html, 'aria-labelledby="token-breakdown"')).toContain('min-w-0')
     expect(table({ by: 'model', rows: [], truncated: false })).toContain('No tokens in this period.')
