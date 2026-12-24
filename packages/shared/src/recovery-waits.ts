@@ -87,6 +87,24 @@ const TOLD_TO_USE = new RegExp(
   `${TELLS}use\\b[^.!?;\\n]*\\b(?:(?:to|and|then)\\s+${HOST_ACTION}|(?:on|against)\\s+(?:\\w+\\s+){0,3}${HOST_NOUN})\\b|${TELLS}use\\s+(?:sudo|systemctl|journalctl)\\b(?!\\s*(?:or|vs|,|/))`
 )
 
+const CLAUSE_START = `(?:[,:;.!?\\n]|\\s[-–]|—)\\s*(?:so\\s+)?${FILLER}`
+/** An instruction after another clause: "If so, log in ...", "..., so reboot the box". */
+const CLAUSE_INSTRUCTION = new RegExp(
+  `(?:${CLAUSE_START}|\\b(?:and|so|then)\\s+)${LOG_IN}\\b|` +
+    `${CLAUSE_START}${HOST_ACTION}\\b[^.!?;\\n]*?(?:\\b(?:the|your|that|this|my|on)\\s+(?:\\w+\\s+){0,2}${HOST_NOUN}|\\bsshd)\\b`
+)
+/** The agent is the one acting, so a list of its own steps is not an instruction. */
+const AGENT_ACTS =
+  /\b(?:i will|i'll|i can|may i|can i|should i|we will|shall we|me to)\b(?!\s+(?:wait|hold|continue|proceed)\b)/
+
+function instructsAfterClause(folded: string): boolean {
+  return folded
+    .split(/[.!?;]\s+|\n/)
+    .some(
+      (sentence, index) => !AGENT_ACTS.test(sentence) && CLAUSE_INSTRUCTION.test(index ? `. ${sentence}` : sentence)
+    )
+}
+
 /** What precedes a command being run or handed over: "run `", "I will", "give me", "~/." */
 const COMMAND_BEFORE =
   /(?:\b(?:run|execute|invoke|type|enter|try|send|share|paste|upload|check|inspect|query|review|(?:give|send|show) (?:me|us))\s+(?:(?:an?|the|your|quick)\s+)*[`'"]?|(?:\byou|\b(?:i|we|you|they|agent|team|user)(?:'ll|\s+(?:will|can|could|should|must|may|need to|have to)))\s+(?:(?:just|then|now|also|first)\s+)?[`'"]?|[/~]\.?)$/
@@ -122,8 +140,8 @@ function isCommandUse(word: string, before: string, after: string): boolean {
 const CONTEXT = 300
 
 function maskCommandTopics(folded: string): string {
-  // "Log in to the box first" gives every mention in the text its meaning.
-  if (TOLD_TO_LOG_IN.test(folded)) return folded
+  // An instruction to log in or act on a host gives every mention in the text its meaning.
+  if (TOLD_TO_LOG_IN.test(folded) || instructsAfterClause(folded)) return folded
   return folded.replace(COMMAND_WORD, (word, index: number) => {
     const end = index + word.length
     return isCommandUse(word, folded.slice(Math.max(0, index - CONTEXT), index), folded.slice(end, end + CONTEXT))
@@ -154,7 +172,10 @@ const PERSON_DIRECTION = [
  */
 function directsPerson(normalized: string): boolean {
   if (PERSON_DIRECTION.some((pattern) => pattern.test(normalized))) return true
-  return /\byour\b/.test(normalized) && (IMPERATIVE.test(normalized) || PERSON_ASKED.test(normalized))
+  return (
+    /\byour\b/.test(normalized) &&
+    ([IMPERATIVE, PERSON_ASKED].some((pattern) => pattern.test(normalized)) || instructsAfterClause(normalized))
+  )
 }
 
 /** The first pattern's match, so a refusal can quote the words that caused it. */
@@ -166,13 +187,15 @@ function firstMatch(text: string, ...patterns: RegExp[]): string | undefined {
   return undefined
 }
 
-const ONE_QUESTION = /^(?:which|what|where|when|how|should|can|does|do|is|are|would)\b[^.!?;\n]*\??$/
+/** One question about what to build. "Is", "does" and "which ... running" ask for live state instead. */
+const DESIGN_QUESTION =
+  /^(?:(?:which|what|where|when|how)\b[^.!?;\n]*\b)?(?:should|do you want|would you like)\b[^.!?;\n]*\??$/
 /** One question about what the product itself does: "Should your app collect logs?" */
 const PRODUCT_SUBJECT =
-  /\b(?:should|can|does|do you want|would you like|do you need)\s+(?:a|the|your|our|this)\s+(?:\w+\s+){0,3}(?:app|product|ui|cli|dashboard|feature|parser|page|panel|badge)\b/
+  /\b(?:should|do you want|would you like)\s+(?:a|the|your|our|this)\s+(?:\w+\s+){0,3}(?:app|product|ui|cli|dashboard|feature|parser|page|panel|badge)\b/
 /** Any subject that is not a person: "Should we ...", "Should your scheduler ...". */
 const SYSTEM_SUBJECT =
-  /\bshould we\b|\b(?:should|does|do you want|would you like)\s+(?:the|your|our|this)\s+(?!(?:\w+\s+)?(?:teams?|admins?|operators?|users?|persons?|people|colleagues?|engineers?|owners?)\b)\w+/
+  /\bshould we\b|\b(?:should|do you want|would you like)\s+(?:the|your|our|this)\s+(?!(?:\w+\s+)?(?:teams?|admins?|operators?|users?|persons?|people|colleagues?|engineers?|owners?)\b)\w+/
 
 /**
  * The words that make a text a forbidden evidence request, or undefined when it is allowed.
@@ -185,15 +208,15 @@ export function forbiddenEvidenceMatch(text: string, proposedAction = false): st
   const normalized = normalizedWording(commandText)
   const agentProposal = /\b(?:i will|i'll|i can|may i|can i|should i|we will|shall we)\b/.test(normalized)
   const personDirected = directsPerson(normalized)
-  const undirectedQuestion = !personDirected && ONE_QUESTION.test(normalized)
+  const designQuestion = !personDirected && DESIGN_QUESTION.test(normalized)
   // "Should your app show me the host logs?" still wants the logs for the asking agent.
   const forAgent = /\b(?:me|us|you to)\b/.test(normalized)
-  const productQuestion = undirectedQuestion && !forAgent && PRODUCT_SUBJECT.test(normalized)
+  const productQuestion = designQuestion && !forAgent && PRODUCT_SUBJECT.test(normalized)
   const hostTarget =
     /\b(?:on|from|against|into)\s+(?:\w+\s+){0,4}(?:host|server|box|platform|system|production|cluster)\b/
   // Docker is also something to deploy with; kubectl and operating Docker itself are not choices.
   const dockerTopic =
-    undirectedQuestion &&
+    designQuestion &&
     !/\bkubectl\b|\b(?:run|execute|invoke|restart|start|stop|reload|check|inspect)\s+docker\b/.test(normalized)
   // A service lifecycle command (systemctl restart, ...) is valid only as the
   // agent's own proposal: the field must say the agent will do it and must not
@@ -229,7 +252,7 @@ export function forbiddenEvidenceMatch(text: string, proposedAction = false): st
     return undefined
   let evidence = normalized.replace(/\blog in\b|\blog (?:format|level)s?\b/g, 'product setting')
   // "a system status page" is something to build, unless the person is asked for it.
-  if (undirectedQuestion)
+  if (designQuestion)
     evidence = evidence.replace(
       /\b(?:(?:host|platform|server|system|sandbox)\s+)?(?:status|state|logs?)\s+(?:pages?|panels?|views?|viewers?|badges?|tabs?|endpoints?|retention|rotation)\b/g,
       'product setting'
@@ -239,7 +262,7 @@ export function forbiddenEvidenceMatch(text: string, proposedAction = false): st
     /\b(?:(?:host|platform|executor|server|box|system|sandbox)\s+(?:state|status|identity|evidence|diagnostics|forensics|logs?)|(?:invocation\s+)?registry\s+(?:records?|dump|state)|journal(?:ctl)?\s+output)\b/
   )
   // "Should we collect logs for 30 days?" asks what the system does, not for the logs.
-  const systemQuestion = undirectedQuestion && !forAgent && SYSTEM_SUBJECT.test(normalized)
+  const systemQuestion = designQuestion && !forAgent && SYSTEM_SUBJECT.test(normalized)
   const requested = systemQuestion
     ? undefined
     : firstMatch(evidence, /\b(?:send|share|paste|upload|provide|supply|collect|gather|give)\b|\bshow me\b/)

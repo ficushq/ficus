@@ -467,7 +467,11 @@ describe('command words used as topics', () => {
     'Should your CLI ship a systemctl wrapper or a plain script?',
     'Do you want the journalctl viewer in the first release?',
     'You approved the SSH work yesterday. Should it ship with the upgrade?',
+    'Should users log in with SSH or a password?',
+    'Do you want your team to log in with SSH keys or passwords?',
+    'Merge your SSH PRs, then start the upgrade',
     // "your" alone does not direct the person to act.
+    'May I merge your SSH PRs, then restart the server?',
     'May I run systemctl restart xion on your node once?',
     'Should I share the release logs with your team?',
     // The same false positive in the other word lists.
@@ -500,6 +504,26 @@ describe('command words used as topics', () => {
     'Please send a screenshot of the system status page',
     'Should your dashboard show me the host logs?',
     'Please restart docker on the server',
+    // Questions about live state are evidence requests, unlike questions about what to build.
+    'Which docker containers are running on your server?',
+    'Which containers does docker show on your server?',
+    'Is docker healthy on the production server?',
+    'Does your app show errors in the server logs?',
+    'Which errors does your app print in the system logs?',
+    'What does your dashboard show for server status?',
+    // An instruction that follows another clause.
+    'Do you want SSH support? If so, log in to the box and enable it.',
+    'Which SSH key type should your hosts use? To find out, log in to the box and look.',
+    'With your SSH key, log in to the box.',
+    'You have SSH access, so log in and check the disk.',
+    'Your SSH keys are on the box: log in and restart ficus.',
+    'Before I continue, log in with your SSH key.',
+    'After the SSH PRs merge, log in to your box and restart ficus.',
+    'Grab your SSH keys and log in to the box',
+    'Do you want SSH support? If yes, restart sshd on your box.',
+    'Do you want SSH support? If so, check the version on your box.',
+    'You have sudo rights, so reboot the box',
+    'May I start the upgrade without your SSH PRs? Once it is done, log in to the box and look.',
     // A legitimate question that also tells the person to run something.
     'Do you want SSH support? If so, ssh into the box and check the version.',
     'Which SSH key type should your hosts use? Run sudo sshd -T on your box.',
