@@ -1554,6 +1554,54 @@ describe('Claude Code asks the model again after an empty reply', () => {
     await carriesOn(turn, [user('hi'), message])
   })
 
+  test('one-hour cache writes add up over both responses, and are unknown when one does not report them', async () => {
+    const wrote = (id: string, cacheWrite: number, oneHour?: number) =>
+      event({
+        type: 'message_start',
+        message: {
+          id,
+          usage: {
+            input_tokens: 1,
+            cache_creation_input_tokens: cacheWrite,
+            ...(oneHour === undefined
+              ? {}
+              : {
+                  cache_creation: {
+                    ephemeral_1h_input_tokens: oneHour,
+                    ephemeral_5m_input_tokens: cacheWrite - oneHour,
+                  },
+                }),
+          },
+        },
+      })
+    // Like the API, the closing delta repeats the cache-write count without the split.
+    const delta = (stop_reason: string, cacheWrite: number) =>
+      event({
+        type: 'message_delta',
+        delta: { stop_reason },
+        usage: { output_tokens: 1, cache_creation_input_tokens: cacheWrite },
+      })
+    const usageOf = async (first: [number, number?], second: [number, number?]) => {
+      const turn = await begin(crypto.randomUUID())
+      turn.claude.emit(wrote('msg_1', ...first), delta('end_turn', first[0]), event({ type: 'message_stop' }), reAsk)
+      turn.claude.emit(
+        wrote('msg_2', ...second),
+        event({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+        event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done' } }),
+        event({ type: 'content_block_stop', index: 0 }),
+        delta('end_turn', second[0]),
+        event({ type: 'message_stop' })
+      )
+      const { usage } = (await turn.out.result()) as AssistantMessage
+      return [usage.cacheWrite, usage.cacheWrite1h]
+    }
+    expect(await usageOf([100, 70], [10, 10])).toEqual([110, 80])
+    expect(await usageOf([100, 0], [10, 0])).toEqual([110, 0])
+    expect(await usageOf([100, 70], [10])).toEqual([110, undefined])
+    expect(await usageOf([100], [10, 10])).toEqual([110, undefined])
+    expect(await usageOf([100, 70], [0])).toEqual([100, 70])
+  })
+
   test('a tool call in it reaches pi once, and its result goes back to the same process', async () => {
     const turn = await begin('empty')
     turn.claude.emit(...thinkingOnly('msg_1'), reAsk, ...toolResponse('msg_2', 'toolu_1', { command: 'ls' }))

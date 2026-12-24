@@ -1,8 +1,18 @@
 diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
-index 0f5d987..6a41ed8 100644
+index 0f5d987..6535223 100644
 --- a/dist/api/anthropic-messages.js
 +++ b/dist/api/anthropic-messages.js
-@@ -901,8 +901,10 @@ function streamSimpleWith(model, context, settings, options) {
+@@ -613,7 +613,8 @@ export const stream = (model, context, options) => {
+                     output.usage.output = event.message.usage.output_tokens || 0;
+                     output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
+                     output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
+-                    output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
++                    // Ficus: leave an unreported split undefined, so it is not read as a known zero.
++                    output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens ?? undefined;
+                     // Anthropic doesn't provide total_tokens, compute from components
+                     output.usage.totalTokens =
+                         output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
+@@ -901,8 +902,10 @@ function streamSimpleWith(model, context, settings, options) {
          thinkingBudgetTokens: Math.min(adjusted.thinkingBudget, Math.max(0, maxTokens - 1024)),
      });
  }
@@ -15,7 +25,7 @@ index 0f5d987..6a41ed8 100644
  }
  function createClient(model, apiKey, optionsHeaders, fetch, dynamicHeaders, sessionId, federation, identity) {
      // Copilot: Bearer auth.
-@@ -1479,14 +1481,15 @@ function mapStopReason(reason, stopDetails) {
+@@ -1479,14 +1482,15 @@ function mapStopReason(reason, stopDetails) {
          case "refusal":
              return {
                  stopReason: "error",

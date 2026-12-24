@@ -139,6 +139,7 @@ export function recordLightCompletionUsage(
       output: message.usage.output,
       cacheRead: message.usage.cacheRead,
       cacheWrite: message.usage.cacheWrite,
+      cacheWrite1h: message.usage.cacheWrite1h,
     },
     listCostUsd: typeof total === 'number' && total > 0 ? total : undefined,
     attribution: attributionFromSource(call.source),

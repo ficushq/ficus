@@ -66,6 +66,22 @@ describe('buildInferenceUsageRow', () => {
     expect(row.inputTokens).toBe(1_000_000)
   })
 
+  test('keeps the one-hour part of cache writes, and an unreported split apart from a known zero', () => {
+    const built = (cacheWrite1h?: number) => {
+      const tokens = { cacheWrite: 100, cacheWrite1h }
+      const row = buildInferenceUsageRow(
+        { feature: 'agent-turn', provider: 'anthropic', model: sonnet.id, tokens },
+        deps
+      )
+      return [row.cacheWriteTokens, row.cacheWrite1hTokens]
+    }
+    expect(built(70)).toEqual([100, 70])
+    expect(built(0)).toEqual([100, 0])
+    expect(built(undefined)).toEqual([100, null])
+    expect(built(Number.NaN)).toEqual([100, null])
+    expect(built(500)).toEqual([100, 100])
+  })
+
   test('an environment key with a known price bills api', () => {
     const row = buildInferenceUsageRow(
       { feature: 'agent-turn', provider: 'anthropic', model: sonnet.id, tokens: { input: 1_000_000 } },
@@ -102,13 +118,14 @@ describe('recordInferenceUsage', () => {
       feature: 'agent-turn',
       provider: 'anthropic',
       model: sonnet.id,
-      tokens: { input: 1000 },
+      tokens: { input: 1000, cacheWrite: 100, cacheWrite1h: 100 },
       attribution: { agentId },
       dedupeKey,
     })
     await flushInferenceUsage()
     const [row] = await db.select().from(inferenceUsage).where(eq(inferenceUsage.dedupeKey, dedupeKey))
-    expect(row).toMatchObject({ feature: 'agent-turn', billing: 'api', costNanodollars: 3_000_000, agentId })
+    expect(row).toMatchObject({ feature: 'agent-turn', billing: 'api', costNanodollars: 3_600_000, agentId })
+    expect(row).toMatchObject({ cacheWriteTokens: 100, cacheWrite1hTokens: 100 })
   })
 
   test('a dedupe key is written at most once', async () => {

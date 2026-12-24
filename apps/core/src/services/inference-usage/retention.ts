@@ -42,10 +42,13 @@ function totalsSelect(day: string, source: SQL): SQL {
     INSERT INTO inference_usage_daily (
       day, feature, provider, model, account_id, billing, squad_id, work_stream_id, agent_id, user_id,
       calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+      cache_write_1h_tokens, cache_write_split_tokens,
       cost_nanodollars, list_cost_nanodollars, list_unknown_calls, estimated_calls
     )
     SELECT ${day}::date, ${DIMENSIONS},
       count(*), sum(input_tokens), sum(output_tokens), sum(cache_read_tokens), sum(cache_write_tokens),
+      coalesce(sum(cache_write_1h_tokens), 0),
+      coalesce(sum(cache_write_tokens) FILTER (WHERE cache_write_1h_tokens IS NOT NULL), 0),
       sum(cost_nanodollars), coalesce(sum(list_cost_nanodollars), 0),
       count(*) FILTER (WHERE list_cost_nanodollars IS NULL), count(*) FILTER (WHERE cost_estimated)
     FROM ${source}

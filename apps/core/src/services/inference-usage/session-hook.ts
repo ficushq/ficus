@@ -34,7 +34,13 @@ function listCost(usage: Usage): number | undefined {
 }
 
 function tokensOf(usage: Usage) {
-  return { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite }
+  return {
+    input: usage.input,
+    output: usage.output,
+    cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite,
+    cacheWrite1h: usage.cacheWrite1h,
+  }
 }
 
 function safeAttribution(context: Pick<SessionUsageContext, 'attribution'>): InferenceAttribution | undefined {

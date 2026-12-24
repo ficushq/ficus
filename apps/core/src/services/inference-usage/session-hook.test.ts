@@ -117,6 +117,33 @@ describe('session usage hook', () => {
     ])
   })
 
+  test('turns and summaries carry the one-hour cache writes, and leave an unreported split out', async () => {
+    const written = (cacheWrite1h?: number) => ({ ...usage(10), cacheWrite: 100, cacheWrite1h })
+    emit(assistant('anthropic', 'claude-sonnet-4-5', 1, { usage: written(70) }))
+    emit(assistant('anthropic', 'claude-sonnet-4-5', 1, { usage: written(0) }))
+    emit(assistant('anthropic', 'claude-sonnet-4-5', 1, { usage: written() }))
+    emit({
+      type: 'compaction_end',
+      reason: 'threshold',
+      result: { summary: 's', firstKeptEntryId: 'e', tokensBefore: 1, usage: written(60) },
+      aborted: false,
+      willRetry: false,
+    } as AgentSessionEvent)
+    recordCompactionSummary(context, {
+      kind: 'precompaction',
+      model: { provider: 'anthropic', id: 'claude-haiku-4-5' },
+      usage: written(50),
+    })
+    await flushInferenceUsage()
+    expect(seen.map((event) => [event.feature, event.tokens?.cacheWrite, event.tokens?.cacheWrite1h])).toEqual([
+      ['agent-turn', 100, 70],
+      ['agent-turn', 100, 0],
+      ['agent-turn', 100, undefined],
+      ['compaction', 100, 60],
+      ['precompaction', 100, 50],
+    ])
+  })
+
   test('a summary already recorded as a bake is not counted again when pi uses it', async () => {
     const baked = usage(900, 40)
     recordCompactionSummary(context, {

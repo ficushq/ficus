@@ -117,6 +117,22 @@ describe('completeOnceWithClaudeCode', () => {
     expect(reported).toEqual([{ input: 40, output: 6, cacheRead: 3, cacheWrite: 2 }])
   })
 
+  test('reports one-hour cache writes only when the split covers every cache write', async () => {
+    const reportedFor = async (cache_creation: unknown) => {
+      const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 100, cache_creation }
+      const reported: { cacheWrite: number; cacheWrite1h?: number }[] = []
+      const fake = new FakeQuery([{ ...success('yes'), usage }])
+      await completeOnceWithClaudeCode(request({ onUsage: (seen) => reported.push(seen) }), deps(fake))
+      expect(reported[0]!.cacheWrite).toBe(100)
+      return reported[0]!.cacheWrite1h
+    }
+    expect(await reportedFor({ ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 70 })).toBe(70)
+    expect(await reportedFor({ ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 0 })).toBe(0)
+    // Claude Code's result fills in zeros when the API reported no split.
+    expect(await reportedFor({ ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 })).toBeUndefined()
+    expect(await reportedFor(undefined)).toBeUndefined()
+  })
+
   test('keeps the answer within the output cap', async () => {
     const fake = new FakeQuery([success('x'.repeat(10_000))])
     const answer = await completeOnceWithClaudeCode(request({ maxTokens: 10 }), deps(fake))

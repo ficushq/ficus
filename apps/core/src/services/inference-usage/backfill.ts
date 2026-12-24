@@ -97,6 +97,8 @@ function baseRow(): Omit<InferenceUsageRow, 'occurredAt' | 'feature' | 'dedupeKe
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
+    // Pre-ledger usage never recorded the split.
+    cacheWrite1hTokens: null,
     units: null,
     costNanodollars: 0,
     listCostNanodollars: null,

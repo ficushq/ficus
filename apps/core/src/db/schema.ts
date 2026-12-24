@@ -5831,6 +5831,11 @@ export const inferenceUsage = pgTable(
     outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
     cacheReadTokens: bigint('cache_read_tokens', { mode: 'number' }).notNull().default(0),
     cacheWriteTokens: bigint('cache_write_tokens', { mode: 'number' }).notNull().default(0),
+    /**
+     * The part of `cache_write_tokens` written with one-hour retention (a subset, never added to it).
+     * Null when the split is not known: the provider did not report it, or the row predates the column.
+     */
+    cacheWrite1hTokens: bigint('cache_write_1h_tokens', { mode: 'number' }),
     /** Non-token quantities: `{ audioSeconds, characters, images }`. */
     units: jsonb('units').$type<import('@ficus/shared').InferenceUnits>(),
     /** What was actually billed, in billionths of a dollar. 0 for subscription and self-hosted calls. */
@@ -5891,6 +5896,13 @@ export const inferenceUsageDaily = pgTable(
     outputTokens: bigint('output_tokens', { mode: 'number' }).notNull().default(0),
     cacheReadTokens: bigint('cache_read_tokens', { mode: 'number' }).notNull().default(0),
     cacheWriteTokens: bigint('cache_write_tokens', { mode: 'number' }).notNull().default(0),
+    /** Sum of the known one-hour parts of `cache_write_tokens`. */
+    cacheWrite1hTokens: bigint('cache_write_1h_tokens', { mode: 'number' }).notNull().default(0),
+    /**
+     * The `cache_write_tokens` of calls whose one-hour part is known. The rest have an unknown split, so
+     * the default of 0 is right for days rolled up before the split was recorded.
+     */
+    cacheWriteSplitTokens: bigint('cache_write_split_tokens', { mode: 'number' }).notNull().default(0),
     costNanodollars: bigint('cost_nanodollars', { mode: 'number' }).notNull().default(0),
     /** Sum of the known list costs. */
     listCostNanodollars: bigint('list_cost_nanodollars', { mode: 'number' }).notNull().default(0),
