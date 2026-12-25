@@ -1408,7 +1408,7 @@ jobs:
           version=$(dpkg-query -W -f='${Version}' docker-ce)
           sudo timeout --kill-after=15s 180s apt-get update -qq
           sudo env DEBIAN_FRONTEND=noninteractive timeout --kill-after=15s 180s \
-            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session
+            apt-get install -y -qq --no-install-recommends "docker-ce-rootless-extras=$version" uidmap slirp4netns dbus-user-session openssh-server postgresql
       - name: Prove real daemon, shim and payload ancestry across recreation
         run: |
           set -euo pipefail

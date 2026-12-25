@@ -110,6 +110,7 @@ cleanup() {
     fi
     if [ -n "$uid" ]; then timeout --kill-after=5s 10s userdel --remove "$BOX" || rc=1; fi
     rm -rf -- /opt/ficus /var/lib/ficus/box-tmp
+    rm -f -- /etc/systemd/system/ficus-box-tmp@.service
     rm -f /etc/sysctl.d/90-ficus-box-ports.conf
     printf '%s\n' "$reserved" >/proc/sys/net/ipv4/ip_local_reserved_ports
     timeout --kill-after=5s 10s systemctl daemon-reload || rc=1
@@ -131,7 +132,8 @@ caller="$(mktemp -d /root/ficus-cgroup-caller.XXXXXX)"
 export XDG_CONFIG_HOME="$caller/config" XDG_DATA_HOME="$caller/data" XDG_CACHE_HOME="$caller/cache"
 export DOCKER_CONFIG="$caller/docker" DOCKER_HOST="unix://$caller/docker.sock" DOCKER_CONTEXT=caller-context
 
-provision() {
+provision() { # [SCRIPT]
+  local TARGET="${1:-$TARGET}"
   # Small bounded fixture: 1 CPU and 512 MiB for the entire box, no load test.
   # Own a bounded full stdout+stderr record and publish it with the original
   # exit code before teardown can obscure it. The unprivileged workflow also
@@ -376,15 +378,21 @@ in_other() { # SCRIPT: as OTHER, inside the namespaces of its running unit
   timeout --kill-after=5s 60s nsenter --mount --ipc --target "$(systemctl show -p MainPID --value "ficus-box-$OTHER.service")" \
     runuser -u "$OTHER" -- /bin/bash -c "$1" </dev/null
 }
-assert_private_tmp() {
-  local dir manager out old=/tmp/ficus-ci-old-file kept
-  manager="$(systemctl show -p MainPID --value "user@$uid.service")"
+provision_other() { # [SCRIPT]
+  local TARGET="${1:-$TARGET}"
   bash "$CAPTURE" 150s bash "$TRACE" "$TARGET" --sandbox-id agent_tmp_ci --unix-user "$OTHER" \
     --unit-mode system --port 50124 --nproc 2 --memtotal-kb 1048576
+}
+# The state line one provision printed.
+tmp_state() { sed -n 's/^box-provision.sh: FICUS_BOX_TMP box=[^ ]* state=//p' <<<"$1"; }
+assert_private_tmp() {
+  local dir manager out old=/tmp/ficus-ci-old-file kept broken since backing=/var/lib/ficus/box-tmp
+  manager="$(systemctl show -p MainPID --value "user@$uid.service")"
+  provision_other
   # No server bundle here: keep the installed unit, with a sleeping main process.
   # Type=exec: start returns only once that process is inside its namespaces.
   install -d "/etc/systemd/system/ficus-box-$OTHER.service.d"
-  printf '[Service]\nType=exec\nExecStartPre=\nExecStart=\nExecStart=/bin/sleep 600\n' \
+  printf '[Service]\nType=exec\nExecStart=\nExecStart=/bin/sleep 600\n' \
     >"/etc/systemd/system/ficus-box-$OTHER.service.d/ci.conf"
   systemctl daemon-reload
   systemctl start "ficus-box-$OTHER.service"
@@ -402,7 +410,27 @@ assert_private_tmp() {
   for out in "/var/lib/ficus/box-tmp" "/var/lib/ficus/box-tmp/$BOX/tmp" "/proc/$manager/root/tmp"; do
     check "the other box cannot reach $out" "$(in_other "ls $out >/dev/null 2>&1 && echo reached || echo refused")" refused
   done
-  check 'IPC namespaces differ' "$([ "$(in_box 'readlink /proc/self/ns/ipc')" != "$(in_other 'readlink /proc/self/ns/ipc')" ] && echo yes)" yes
+  # System V shared memory and POSIX message queues.
+  in_box 'ipcmk --shmem 4096 >/dev/null && : >/dev/mqueue/ficus-ci-queue'
+  check 'the box sees its own IPC objects' "$(in_box 'ipcs -m | grep -c "$(whoami | cut -c1-10)"; ls /dev/mqueue' | paste -sd' ' -)" '1 ficus-ci-queue'
+  check 'the other box sees none' "$(in_other 'ipcs -m | grep -c 4096; ls /dev/mqueue' | paste -sd' ' -)" 0
+
+  # Sockets in /tmp, each used by a second command of the same box.
+  # shellcheck disable=SC2016
+  in_box 'cd && pg=$(ls -d /usr/lib/postgresql/*/bin | tail -n 1) && "$pg/initdb" -D ci-pg -A trust >/dev/null &&
+    "$pg/pg_ctl" -D ci-pg -w -l ci-pg.log -o "-k /tmp -c listen_addresses=" start >/dev/null'
+  check 'Postgres over its /tmp socket' "$(in_box 'psql -h /tmp -d postgres -Atc "select 41 + 1"')" 42
+  check 'which the other box does not see' "$(in_other '[ -e /tmp/.s.PGSQL.5432 ] && echo seen || echo no')" no
+  # shellcheck disable=SC2016
+  in_box '"$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)/pg_ctl" -D ~/ci-pg -w -m fast stop >/dev/null'
+  in_box 'mkdir -m 700 ~/ci-ssh && cd ~/ci-ssh && ssh-keygen -q -t ed25519 -N "" -f host && ssh-keygen -q -t ed25519 -N "" -f user &&
+    cp user.pub authorized && printf "%s\n" "ListenAddress 127.0.0.1" "Port 50222" "HostKey $PWD/host" "PidFile $PWD/pid" \
+      "AuthorizedKeysFile $PWD/authorized" "UsePAM no" "StrictModes no" >config && /usr/sbin/sshd -f "$PWD/config" &&
+    ssh -F none -o ControlMaster=yes -S /tmp/ficus-ci-ssh -fN -p 50222 -i user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o LogLevel=ERROR 127.0.0.1 >/dev/null 2>&1'
+  check 'SSH reuses a control path in /tmp' "$(in_box 'ssh -F none -S /tmp/ficus-ci-ssh ci true && echo reused')" reused
+  check 'which the other box does not see' "$(in_other '[ -e /tmp/ficus-ci-ssh ] && echo seen || echo no')" no
+  in_box 'ssh -F none -S /tmp/ficus-ci-ssh -O exit ci 2>/dev/null; kill "$(cat ~/ci-ssh/pid)"'
 
   # Docker resolves a /tmp path to the files the box's commands see.
   check 'Docker bind mount of a /tmp path' "$(in_box 'mkdir -p /tmp/ficus-ci-mount && echo in >/tmp/ficus-ci-mount/in &&
@@ -420,8 +448,28 @@ assert_private_tmp() {
   check 'boot empties /tmp and keeps /var/tmp' \
     "$(in_other 'ls -A /tmp; stat -c %a /tmp; cat /var/tmp/ficus-ci-name' | paste -sd' ' -)" '1777 from-other'
 
+  # A missing directory: the box does not start, its unit says which path, and
+  # the ordinary provision repairs it. Both unit modes.
+  systemctl stop "ficus-box-$OTHER.service"
+  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
+  rm -rf -- "$backing/$OTHER/tmp" "$backing/$BOX/tmp"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  for out in "$OTHER ficus-box-$OTHER.service" "$BOX user@$uid.service"; do
+    check "$out does not start without its directory" \
+      "$(timeout --kill-after=5s 60s systemctl start "${out#* }" >/dev/null 2>&1 && echo started || echo refused)" refused
+    check "$out: the log names the missing directory and the repair" \
+      "$(journalctl --no-pager --output=cat --since "$since" | grep -cF "$backing/${out% *}/tmp is missing, so ${out% *} cannot start. The next Ficus provision" | sed 's/^[1-9].*/named/')" named
+    check "$out: so does the failed unit" \
+      "$(journalctl --no-pager --output=cat --since "$since" -u "ficus-box-tmp@${out% *}.service" | grep -c "^Failed to start .*$backing/${out% *}/tmp" | sed 's/^[1-9].*/named/')" named
+    systemctl stop "${out#* }"
+  done
+  provision_other
+  systemctl start "ficus-box-$OTHER.service"
+  provision
+  check 'a provision repairs both' "$(in_other 'echo ok >/tmp/x && cat /tmp/x') $(in_box 'echo ok >/tmp/x && cat /tmp/x')" 'ok ok'
+
   # A box from before this: its manager runs on the host's /tmp, and one
-  # provision must not stop its container for a private one.
+  # provision must not stop its container or its own service for a private one.
   rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
   systemctl daemon-reload
   timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
@@ -433,10 +481,33 @@ assert_private_tmp() {
   kept="$(docker_box run -d --name tmp-kept --network=none --restart=no busybox:1.37.0 sleep 300)"
   out="$(provision)"
   printf '%s\n' "$out"
-  check 'a running container postpones the change' "$(grep -c "FICUS_BOX_TMP_SHARED box=$BOX running_containers=1:" <<<"$out")" 1
+  check 'a running container and a user service postpone the change' \
+    "$(tmp_state "$out" | sed "s/docker-[0-9a-f]*/docker-ID/; s/running=//" | tr ' ,' '\n\n' | LC_ALL=C sort | paste -sd' ' -)" \
+    'count=2 docker-ID.scope ficus-ci-tmp.service waiting'
   check 'and keeps the manager' "$(systemctl show -p MainPID --value "user@$uid.service")" "$manager"
   check 'and the container' "$(docker_box inspect -f '{{.State.Running}}' "$kept")" true
   docker_box rm --force "$kept" >/dev/null
+  userctl stop ficus-ci-tmp.service
+
+  # Settings systemd refuses (a doubled percent sign, a real mistake once):
+  # found before any box unit uses them, and both boxes keep working as before.
+  broken="$(mktemp /root/ficus-broken-provision.XXXXXX)"
+  sed 's/size=50%/size=50%%/' "$TARGET" >"$broken"
+  check 'fixture: the copy is broken' "$(grep -c 'size=50%%' "$broken")" 1
+  out="$(provision "$broken")"
+  printf '%s\n' "$out"
+  check 'refused settings: reported' "$(tmp_state "$out" | cut -d' ' -f1)" failed
+  check 'refused settings: the manager was not restarted' "$(systemctl show -p MainPID --value "user@$uid.service")" "$manager"
+  out="$(provision_other "$broken")"
+  printf '%s\n' "$out"
+  check 'refused settings: reported in system mode' "$(tmp_state "$out" | cut -d' ' -f1)" failed
+  systemctl restart "ficus-box-$OTHER.service"
+  check 'refused settings: the box starts, on the shared /tmp' "$(in_other "cat $old")" old
+  provision_other
+  systemctl restart "ficus-box-$OTHER.service"
+  check 'good settings are tried at once' "$(in_other "[ -e $old ] && echo shared || echo private")" private
+  rm -f -- "$broken"
+
   provision
   check 'without one the box gets its private /tmp' "$(in_box "[ -e $old ] && echo shared || echo private")" private
   check 'its old file stays, closed to other boxes' "$(stat -c '%U %a' "$old")" "$BOX 600"

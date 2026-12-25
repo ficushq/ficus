@@ -2922,6 +2922,8 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
         'Description=Ficus sandbox server',
         'After=network-online.target',
         'Wants=network-online.target',
+        'Requires=ficus-box-tmp@box_abc123abc123.service',
+        'After=ficus-box-tmp@box_abc123abc123.service',
         '',
         '[Service]',
         'Type=simple',

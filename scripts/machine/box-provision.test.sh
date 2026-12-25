@@ -280,12 +280,26 @@ mv "$STUB_R/fakedb/group.new" "$STUB_R/fakedb/group"'
     shim git 'for a in "$@"; do d=$a; done; case " $* " in *" init "*) mkdir -p "$d/objects" ;; esac; exit 0'
     # Starting the box manager (PID 4001) fixes the /tmp it sees until it is
     # stopped: the bind source of its drop-in, else the shared directory.
-    mkdir -p "${R}/tmp"
+    mkdir -p "${R}/tmp" "${R}/dev/shm" "${R}/run/lock" "${R}/proc/1/ns" "${R}/proc/sys/kernel/random"
+    ln -s 'ipc:[1]' "${R}/proc/1/ns/ipc"
+    echo boot-1 >"${R}/proc/sys/kernel/random/boot_id"
+    # The throwaway unit gets every setting its file names, unless a
+    # test makes systemd refuse them (it does not start) or ignore them.
+    # Its PID is its own, as boxes provision at the same time.
+    shim fake-check-pid 'echo "$((5000 + $(cksum <<<"$1" | cut -d" " -f1) % 1000000))"'
+    shim fake-check-start '
+unit="$STUB_R/run/systemd/system/$1"
+[ -f "$unit" ] && [ ! -f "$STUB_R/fakedb/refuse-box-tmp" ] || exit 1
+p="$STUB_R/proc/$(fake-check-pid "$1")"; rm -rf "$p"; mkdir -p "$p/root/var" "$p/root/dev/shm" "$p/root/run/lock" "$p/ns"
+ln -s "ipc:[2]" "$p/ns/ipc"
+ln -s "$STUB_R$(sed -n "s|^BindPaths=\(.*\):/tmp$|\1|p" "$unit")" "$p/root/tmp"
+ln -s "$STUB_R$(sed -n "s|^BindPaths=\(.*\):/var/tmp$|\1|p" "$unit")" "$p/root/var/tmp"
+[ ! -f "$STUB_R/fakedb/ignore-shm" ] || { rmdir "$p/root/dev/shm"; ln -s "$STUB_R/dev/shm" "$p/root/dev/shm"; }'
     shim fake-manager-start '
+[ ! -f "$STUB_R/fakedb/manager-refuses" ] || ! ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1 || exit 1
 id -nG "$1" >"$STUB_R/fakedb/manager-groups"
 echo "manager started" >>"$STUB_R/calls.log"
 src=$(sed -n "s|^BindPaths=\(.*\):/tmp$|\1|p" "$STUB_R/etc/systemd/system/user@1001.service.d/"*.conf 2>/dev/null)
-[ ! -f "$STUB_R/fakedb/ignore-dropin" ] || src=""
 mkdir -p "$STUB_R/proc/4001/root"
 ln -sfn "$STUB_R${src:-/tmp}" "$STUB_R/proc/4001/root/tmp"'
     shim loginctl '
@@ -390,6 +404,7 @@ case "$verb" in
     fi
     case " $* " in
       *" MainPID "*" user@1001.service "*) echo 4001; exit 0 ;;
+      *" MainPID "*" ficus-box-tmp-check-"*) fake-check-pid "${!#}"; exit 0 ;;
       *" ControlGroup "*)
         unit="${!#}"
         case "$unit" in
@@ -416,6 +431,7 @@ case "$verb" in
       *" --state=active "*) cat "$STUB_R/fakedb/active-slices" 2>/dev/null ;;
       *) cat "$STUB_R/fakedb/not-found-units" 2>/dev/null ;;
     esac ;;
+  is-failed) exit 1 ;;
   is-active)
     case "$units" in *" user@1001.service"*) [ -f "$STUB_R/fakedb/manager-groups" ]; exit $? ;; esac ;;
   stop)
@@ -441,7 +457,8 @@ case "$verb" in
     case "$units" in " user@1001.service")
       [ -n "${manager_args[*]}" ] && exit 1
       [ -f "$STUB_R/fakedb/manager-groups" ] || fake-manager-start "$(grep -m1 ":x:1001:" "$STUB_R/fakedb/passwd" | cut -d: -f1)"
-      exit 0 ;;
+      exit $? ;;
+      " ficus-box-tmp-check-"*) fake-check-start "${units# }"; exit $? ;;
     esac
     case "$units" in *" docker.service"*) [ ! -f "$STUB_R/fakedb/fail-docker-start" ] || exit 93 ;; esac
     [ ! -f "$STUB_R/fakedb/fail-start" ] || exit 86
@@ -482,7 +499,7 @@ printf "%s\n" "$HOME" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" "${XDG_CACHE_H
 printf "[Service]\nExecStart=%s\n[Install]\nWantedBy=default.target\n" "$(cat "$STUB_R/fakedb/docker-exec")" >"$d/docker.service"'
     shim pgrep 'echo "pgrep $*" >>"$STUB_R/calls.log"; [ -f "$STUB_R/fakedb/stale-dockerd" ]'
     local cg=/user.slice/user-1001.slice manager=/user.slice/user-1001.slice/user@1001.service
-    mkdir -p "${R}/sys/fs/cgroup${cg}"
+    mkdir -p "${R}/sys/fs/cgroup${manager}"
     echo 'cpu memory pids' >"${R}/sys/fs/cgroup/cgroup.controllers"
     echo max >"${R}/sys/fs/cgroup${cg}/memory.max"
     echo max >"${R}/sys/fs/cgroup${cg}/memory.high"
@@ -547,7 +564,8 @@ printf "[Service]\nExecStart=%s\n[Install]\nWantedBy=default.target\n" "$(cat "$
   start_locked_provision holder
   holder=$CHILD
   wait_holder
-  start_locked_provision waiter
+  # Longer than one whole provision on a loaded host; this case is about waiting.
+  start_locked_provision waiter 20
   waiter=$CHILD
   sleep .15
   expect_eq 'full-run lock: waiter cannot reach systemctl while holder runs' \
@@ -2130,7 +2148,10 @@ exec "$0.real" "$@"'
   docker_shims
   user_provision
   expect_eq 'private tmp: a new user-mode box provisions' "$PROV_RC" 0
-  expect_eq 'private tmp: the manager drop-in' "$(cat "$(manager_dropins)/50-ficus-box-tmp.conf")" "[Service]
+  expect_eq 'private tmp: the manager drop-in' "$(cat "$(manager_dropins)/50-ficus-box-tmp.conf")" "[Unit]
+Requires=ficus-box-tmp@${BOX}.service
+After=ficus-box-tmp@${BOX}.service
+[Service]
 BindPaths=/var/lib/ficus/box-tmp/${BOX}/tmp:/tmp
 BindPaths=/var/lib/ficus/box-tmp/${BOX}/var-tmp:/var/tmp
 TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=50%
@@ -2159,23 +2180,110 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
     'systemctl daemon-reload|systemctl stop user@1001.service|manager started'
   rm -rf "${R}"
 
-  # A running container is never stopped for this; the box converts later.
+  # Nothing a reprovision leaves running is stopped for this: a container, or a
+  # unit the box user started in this manager. The box converts later.
+  tmp_state() { sed -n 's/^box-provision.sh: FICUS_BOX_TMP box=[^ ]* state=//p' "${R}/stderr.log"; }
+  MANAGER_CG=sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service
+  for work in ficus.slice/ficus-docker.slice/docker-c1.scope app.slice/my-app.service; do
+    legacy_box
+    UNIT_CG="${R}/${MANAGER_CG}/${work}"
+    mkdir -p "${UNIT_CG}"
+    printf 'populated 1\nfrozen 0\n' >"${UNIT_CG}/cgroup.events"
+    user_provision
+    expect_eq "existing box with ${work##*/}: provisions without touching the manager" \
+      "$PROV_RC $(manager_starts) $(manager_tmp)" "0 0 ${R}/tmp"
+    expect_eq "existing box with ${work##*/}: says what it waits for, in one line" \
+      "$(tmp_state)" "waiting running=${work##*/} count=1"
+    rm "${UNIT_CG}/cgroup.events"
+    user_provision
+    expect_eq "existing box: an unreadable ${work##*/} counts as running" "$PROV_RC $(manager_starts)" '0 0'
+    printf 'populated 0\nfrozen 0\n' >"${UNIT_CG}/cgroup.events"
+    user_provision
+    expect_eq "existing box: converts once ${work##*/} is gone" \
+      "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp private"
+    rm -rf "${R}"
+  done
+  # What a reprovision stops anyway, or starts on demand, is no reason to wait.
   legacy_box
-  SCOPE="${R}/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/ficus.slice/ficus-docker.slice/docker-c1.scope"
-  mkdir -p "${SCOPE}"
-  printf 'populated 1\nfrozen 0\n' >"${SCOPE}/cgroup.events"
+  for work in init.scope app.slice/ficus-sandbox-server.service/workload/inv-1/x.scope session.slice/dbus.service \
+    ficus.slice/ficus-docker.slice/docker.service app.slice/gpg-agent.service; do
+    mkdir -p "${R}/${MANAGER_CG}/${work}"
+    printf 'populated 1\n' >"${R}/${MANAGER_CG}/${work}/cgroup.events"
+  done
   user_provision
-  expect_eq 'existing box with a container: provisions without touching the manager' \
-    "$PROV_RC $(manager_starts) $(manager_tmp)" "0 0 ${R}/tmp"
-  expect_eq 'existing box with a container: says so' \
-    "$(grep -c "FICUS_BOX_TMP_SHARED box=${BOX} running_containers=1:" "${R}/stderr.log")" 1
-  rm "${SCOPE}/cgroup.events"
+  expect_eq 'existing box: its server, idle Docker and on-demand services do not delay it' \
+    "$PROV_RC $(manager_starts) $(tmp_state)" '0 1 private'
+  rm -rf "${R}"
+  legacy_box
+  mkdir -p "${R}/run/user/1001/systemd/transient"
+  : >"${R}/run/user/1001/systemd/transient/run-1.timer"
   user_provision
-  expect_eq 'existing box: an unreadable container scope counts as running' "$PROV_RC $(manager_starts)" '0 0'
-  printf 'populated 0\nfrozen 0\n' >"${SCOPE}/cgroup.events"
+  expect_eq 'existing box: a transient timer, which a restart would lose, delays it' \
+    "$PROV_RC $(manager_starts) $(tmp_state)" '0 0 waiting running=run-1.timer count=1'
+  rm -rf "${R}"
+
+  # Settings this host refuses, or ignores with a warning, are found on the
+  # throwaway unit: no box unit keeps them, and the running manager is not
+  # restarted for them. The attempt is repeated only once something changed.
+  for fault in refuse-box-tmp ignore-shm; do
+    legacy_box
+    touch "${R}/fakedb/${fault}"
+    user_provision
+    expect_eq "${fault}: an existing user-mode box keeps running as before" \
+      "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state | cut -d' ' -f1)" "0 0 ${R}/tmp failed"
+    expect_eq "${fault}: and its manager keeps no trace of the settings" \
+      "$([ -e "$(manager_dropins)" ] && echo present || echo gone)" gone
+    user_provision
+    expect_eq "${fault}: the same attempt is not repeated" \
+      "$PROV_RC $(grep -c 'start ficus-box-tmp-check' "${R}/calls.log" || true) $(tmp_state | cut -d' ' -f1)" '0 0 failed'
+    rm "${R}/fakedb/${fault}"
+    echo boot-2 >"${R}/proc/sys/kernel/random/boot_id"
+    user_provision
+    expect_eq "${fault}: after a reboot it is tried again, and converts" \
+      "$PROV_RC $(manager_starts) $(tmp_state)" '0 1 private'
+    rm -rf "${R}"
+
+    make_host
+    touch "${R}/fakedb/${fault}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: a system-mode box gets a unit without them, loaded before its socket starts" \
+      "$PROV_RC $(tmp_state | cut -d' ' -f1) $(grep -cE 'ficus-box-tmp@|BindPaths|TemporaryFileSystem|PrivateIPC' "${R}/etc/systemd/system/ficus-box-${BOX}.service" || true) $(grep -E '^systemctl (daemon-reload|start ficus-box-box)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd, -)" \
+      '0 failed 0 daemon-reload,daemon-reload,start'
+    rm -rf "${R}"
+  done
+
+  # The test unit passes but the manager itself does not start with them.
+  legacy_box
+  touch "${R}/fakedb/manager-refuses"
   user_provision
-  expect_eq 'existing box: converts once the container is gone' \
-    "$PROV_RC $(manager_starts) $(manager_tmp)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp"
+  expect_eq 'manager refuses: the box runs again on the shared /tmp' \
+    "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state | cut -d' ' -f1)" "0 1 ${R}/tmp failed"
+  user_provision
+  expect_eq 'manager refuses: later provisions do not restart it again' "$PROV_RC $(manager_starts)" '0 0'
+  rm -rf "${R}"
+
+  # A missing directory stops the box from starting; a provision repairs it.
+  make_host
+  docker_shims
+  user_provision
+  rm -rf "${R}/var/lib/ficus/box-tmp/${BOX}/tmp"
+  user_provision
+  expect_eq 'missing directory: a provision names and recreates it' \
+    "$PROV_RC $(grep -c "NOTE /var/lib/ficus/box-tmp/${BOX}/tmp was missing" "${R}/stderr.log") $(tmp_mode "/${BOX}/tmp")" '0 1 1777'
+  rm -rf "${R}"
+
+  # An older Core removes a box without its manager drop-in, and a new box can
+  # get the same uid. The directory it still starts from must stay.
+  make_host
+  OTHER_DROPIN="${R}/etc/systemd/system/user@1002.service.d/50-ficus-box-tmp.conf"
+  mkdir -p "${R}/var/lib/ficus/box-tmp/box_dead00000000/tmp" "${OTHER_DROPIN%/*}"
+  echo 'BindPaths=/var/lib/ficus/box-tmp/box_dead00000000/tmp:/tmp' >"${OTHER_DROPIN}"
+  printf 'box_bbbbbbbbbbbb:x:1002:1002::%s/home/box_bbbbbbbbbbbb:/bin/bash\n' "${R}" >>"${R}/fakedb/passwd"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'reused uid: a directory a live manager still names is kept' "$(tmp_mode /box_dead00000000/tmp | wc -l)" 1
+  rm "${OTHER_DROPIN}"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'reused uid: and goes once nothing names it' "$(ls "${R}/var/lib/ficus/box-tmp")" "${BOX}"
   rm -rf "${R}"
 
   # Core holds the socket closed during idle adoption: the restarted manager
@@ -2188,12 +2296,6 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
   user_provision --defer-socket-start
   expect_eq 'deferred socket: disabled while the manager restarts, enabled after' \
     "$PROV_RC $(head -n 1 "${R}/link-at-start") $([[ -L ${SOCKET_LINK} ]] && echo enabled)" '0 disabled enabled'
-  rm -rf "${R}"
-
-  legacy_box
-  touch "${R}/fakedb/ignore-dropin"
-  user_provision
-  expect_eq 'existing box: a restart that does not give the private /tmp fails the provision' "$PROV_RC" 1
   rm -rf "${R}"
 
   # Changing to system mode drops the manager's drop-in; removal drops the rest.

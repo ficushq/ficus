@@ -248,6 +248,23 @@ export async function clearBoxSyncedHashes(sandboxId: string): Promise<void> {
 }
 
 /**
+ * Record what a provision on `machineId` reported about the box's private /tmp.
+ * A migration provisions the target while the row still points at the source,
+ * so for any other machine the state becomes unknown (null) rather than a claim
+ * about the wrong host; the next provision fills it in.
+ */
+export async function recordBoxTmpIsolation(
+  sandboxId: string,
+  machineId: string,
+  state: 'private' | 'waiting' | 'failed'
+): Promise<void> {
+  await db
+    .update(machineBoxes)
+    .set({ tmpIsolation: sql`CASE WHEN ${machineBoxes.machineId} = ${machineId} THEN ${state} ELSE NULL END` })
+    .where(eq(machineBoxes.sandboxId, sandboxId))
+}
+
+/**
  * Bind a sandbox to a box on a machine, allocating its port atomically.
  *
  * Semantics:

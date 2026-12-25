@@ -558,8 +558,17 @@ enter. `/dev/shm` and `/run/lock` are fresh tmpfs mounts.
   and box users must not get logind sessions (see Machine prerequisites).
 - The directories are not in the box's home. systemd follows symlinks in a bind
   source, so a source the box can change could point at another box's files.
-- If a source directory is missing, the unit fails instead of using the shared
-  `/tmp`. Every provision and every boot recreates it.
+- If a source directory is missing, the box does not start, rather than falling
+  back to the shared `/tmp`. Each unit requires `ficus-box-tmp@<user>.service`,
+  which checks the directories before every start and logs the missing path. The
+  next provision, or a reboot, recreates them.
+
+**When the settings do not work.** Every provision first tries the settings on a
+throwaway unit and checks that the mounts and the IPC namespace are really
+private (systemd only warns about a directive it does not know). If that fails,
+or an existing box's manager does not come up with them, provisioning removes
+them again and the box keeps running on the shared `/tmp`. The attempt is not
+repeated until the settings, systemd or the boot change.
 
 **Cleanup.** `/etc/tmpfiles.d/ficus-box-<user>.conf` applies Ubuntu's rules:
 `/tmp` is emptied at boot and loses entries older than 30 days, `/var/tmp` is
@@ -568,12 +577,40 @@ migrated, and storage reports, which measure box homes, do not include them.
 
 **Existing boxes.** A running unit keeps the mounts it started with. A
 system-mode box changes when its server restarts, which a reprovision does
-anyway. A user-mode box needs its user manager restarted, which stops its
-containers. Provisioning therefore restarts the manager only while no container
-runs in the box. Otherwise it leaves the box as it is and prints
-`FICUS_BOX_TMP_SHARED`, which Core logs as a warning; the next provision
-without running containers, or a machine reboot, completes the change. Any
-other service the box user runs in that manager restarts with it.
+anyway. A user-mode box needs its user manager restarted once. Provisioning does
+that only when it would stop nothing a reprovision leaves running today:
+
+- It waits for running containers, for any other service or scope the box user
+  started in that manager, and for transient timers, paths and sockets.
+- It does not wait for commands, monitors, tmux or local apps. They run in the
+  server's own unit, which a reprovision restarts anyway. Docker without
+  containers, D-Bus and the GnuPG and SSH agents start again on demand.
+
+Until then the box stays on the shared `/tmp`. The next provision tries again,
+and a machine reboot also converts it.
+
+**Finding boxes still on the shared `/tmp`.** Each provision prints one
+`FICUS_BOX_TMP box=<user> state=<state>` line with the reason. Core records the
+state on the box's row as `tmpIsolation`, which `GET /api/machines/:id` returns
+for each box, and logs a warning unless it is `private`:
+
+| `tmpIsolation` | Meaning                                                                       |
+| -------------- | ----------------------------------------------------------------------------- |
+| `private`      | The box has its own directories.                                              |
+| `waiting`      | Still shared, until its manager can restart.                                  |
+| `failed`       | Still shared, because the settings did not work on this machine.              |
+| `null`         | No provision has reported it since this was added, or the box has just moved. |
+
+The value is from the last provision, so a box that a reboot converted keeps
+showing `waiting` until its next one.
+
+**Moving Core back to an older version.** Older provisioning does not know these
+settings, and boxes keep starting. A system-mode box returns to the shared
+`/tmp` at its next provision, because its unit is rewritten. A user-mode box
+stays private, because its drop-in and directories remain. An older Core also
+leaves them behind when it removes a box: a new box that is given the same uid
+then uses the removed box's `/tmp`, including files left there, until a newer
+Core provisions it. Cleanup keeps a directory while a manager still names it.
 
 Files a box left in the machine's shared directories stay there until the
 machine's own cleanup. The box no longer sees them, and provisioning removes
