@@ -9,7 +9,7 @@ import { acquireAgentQueueLock } from '../execution/agent-admission'
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
 
-/** An operator's own CI notice (`ficus workstream ci-notification`). Integration CI is sent per commit instead. */
+/** An operator's own CI notice (`ficus workstream notify-ci`). Integration CI is sent per commit instead. */
 export async function settleCiNotification(workStreamId: string, input: Notification) {
   const afterCommit: Array<() => void> = []
   const result = await db.transaction(async (tx) => {
