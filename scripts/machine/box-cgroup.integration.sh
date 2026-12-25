@@ -424,7 +424,7 @@ assert_private_tmp() {
   # shellcheck disable=SC2016
   in_box '"$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)/pg_ctl" -D ~/ci-pg -w -m fast stop >/dev/null'
   in_box 'mkdir -m 700 ~/ci-ssh && cd ~/ci-ssh && ssh-keygen -q -t ed25519 -N "" -f host && ssh-keygen -q -t ed25519 -N "" -f user &&
-    cp user.pub authorized && printf "%s\n" "ListenAddress 127.0.0.1" "Port 50222" "HostKey $PWD/host" "PidFile $PWD/pid" \
+    chmod 600 host user && cp user.pub authorized && printf "%s\n" "ListenAddress 127.0.0.1" "Port 50222" "HostKey $PWD/host" "PidFile $PWD/pid" \
       "AuthorizedKeysFile $PWD/authorized" "UsePAM no" "StrictModes no" >config && /usr/sbin/sshd -f "$PWD/config" &&
     ssh -F none -o ControlMaster=yes -S /tmp/ficus-ci-ssh -fN -p 50222 -i user -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o LogLevel=ERROR 127.0.0.1 >/dev/null 2>&1'
