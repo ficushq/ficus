@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm'
 import type { ProviderRoute } from '@ficus/shared/provider-health'
 import { createLogger } from '../../lib/infra/logger'
 import { db } from '../../db'
-import { agentTypes, modelTiers } from '../../db/schema'
+import { agentTypes, modelTiers, type FleetIncidentKind } from '../../db/schema'
 import { tryGetModelRuntime } from '../agent'
 import { readAccountStore } from '../agent/account-store'
 import { providerHealth } from '../provider-health/registry'
@@ -14,6 +14,7 @@ import { FleetIncidentNotifier } from './notifier'
 import { reconcileProviderHealthRecords } from './provider-health-reconciler'
 import { reconcileSandboxOverload } from './sandbox-overload'
 import { reconcileSlotCapacityWaits } from './slot-capacity'
+import { SnapshotTimeLimitError } from './snapshot-time-limit'
 import type { ProviderHealthRecord } from '@ficus/shared/provider-health'
 
 const log = createLogger('fleet-alert-runtime')
@@ -31,7 +32,7 @@ interface FleetAlertRuntimeDeps {
   reconcileDeadFleet?: typeof reconcileDeadFleet
   reconcileSandboxOverload?: (input: { now: Date }) => Promise<void>
   reconcileSlotCapacity?: (input: { now: Date }) => Promise<void>
-  drainNotifications?: (input: { now: Date }) => Promise<void>
+  drainNotifications?: (input: { now: Date; holdAlertsOf?: FleetIncidentKind }) => Promise<void>
   setIntervalFn?: (callback: () => void, intervalMs: number) => IntervalHandle
   clearIntervalFn?: (handle: IntervalHandle) => void
 }
@@ -63,7 +64,7 @@ export class FleetAlertRuntime {
   private readonly reconcileDeadFleetFn: typeof reconcileDeadFleet
   private readonly reconcileSandboxOverloadFn: (input: { now: Date }) => Promise<void>
   private readonly reconcileSlotCapacityFn: (input: { now: Date }) => Promise<void>
-  private readonly drainNotifications: (input: { now: Date }) => Promise<void>
+  private readonly drainNotifications: (input: { now: Date; holdAlertsOf?: FleetIncidentKind }) => Promise<void>
   private readonly setIntervalFn: (callback: () => void, intervalMs: number) => IntervalHandle
   private readonly clearIntervalFn: (handle: IntervalHandle) => void
   private readonly startedAt: Date
@@ -110,18 +111,30 @@ export class FleetAlertRuntime {
 
   private async runOnce(): Promise<void> {
     const now = this.now()
-    const [enabledChains, demand] = await Promise.all([this.getEnabledChains(), this.getDemand({ now })])
+    const [enabledChains, demand] = await Promise.all([this.getEnabledChains(), this.readDemand(now)])
     const health = this.getHealth()
     await Promise.all([
       this.reconcileProvider({ ...health, enabledChains, now }),
-      this.reconcileDeadFleetFn({ demand, records: health.records, now, coldStartAt: this.startedAt }),
+      demand && this.reconcileDeadFleetFn({ demand, records: health.records, now, coldStartAt: this.startedAt }),
       // Box probes must never hold back provider/dead-fleet alerts or delivery.
       this.reconcileSandboxOverloadFn({ now }).catch((error) =>
         log.warn('Sandbox overload reconciliation failed:', error)
       ),
       this.reconcileSlotCapacityFn({ now }).catch((error) => log.warn('Slot capacity reconciliation failed:', error)),
     ])
-    await this.drainNotifications({ now })
+    // Without a snapshot nobody knows whether an open stall is over, so its alerts wait for the next one.
+    await this.drainNotifications(demand ? { now } : { now, holdAlertsOf: 'squad_dead_fleet' })
+  }
+
+  /** Undefined when the snapshot hit its time limit: this round then skips the stall check only. */
+  private async readDemand(now: Date) {
+    try {
+      return await this.getDemand({ now })
+    } catch (error) {
+      if (!(error instanceof SnapshotTimeLimitError)) throw error
+      log.warn(`Squad stall check skipped this round: ${error.message}`)
+      return undefined
+    }
   }
 }
 
