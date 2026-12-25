@@ -69,6 +69,11 @@ export function checkPoolUseInTransaction(wanted: string): void {
   poolActivity.checkNestedUse(() => wanted)
 }
 
+/** Test seam: start `work` outside the open transaction of this async context (test-utils/another-caller.ts). */
+export function runAsAnotherCallerForTest<T>(work: () => T): T {
+  return poolActivity.runOutsideTransaction(work)
+}
+
 /** The transaction handle type of the main `db` (and of dedicated clones). */
 export type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
 

@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../../test-utils/another-caller'
 import { afterEach, describe, expect, setSystemTime, test } from 'bun:test'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { agents, db, slotClaims, slotNotifications, slotPools, slotWaiters, squads } from '../../db'
@@ -458,7 +459,7 @@ test('projection keeps exactly one caller state when promotion commits between l
   setSlotProjectionAfterClaimsHookForTest(async () => {
     if (transitioned) return
     transitioned = true
-    await releaseSlot(squad.id, 'tests', holder, held.claim.id!)
+    await asAnotherCaller(() => releaseSlot(squad.id, 'tests', holder, held.claim.id!))
   })
 
   const duringPromotion = await getPool(squad.id, 'tests', { agentId: waiter, diagnostics: false })

@@ -1,3 +1,4 @@
+import { asAnotherCaller } from './another-caller'
 import { workStreamTargetForExecution } from '../services/workflows/current-routing'
 import { maintenanceStore } from '../services/maintenance/store'
 import { listActiveSlotWaits } from '../services/slots/active-waits'
@@ -1384,7 +1385,8 @@ export async function reconcileWorkStreamContinuationsOnce(
           return
         }
 
-        await options.testHooks?.beforeDispatchQueue?.()
+        // The hook plays a rival that acts while this transaction is open.
+        await asAnotherCaller(async () => options.testHooks?.beforeDispatchQueue?.())
         // claim/subscribe acquire this same lock before enqueueing a waiter.
         // Keep it through inbox persistence AND execution queueing: an earlier
         // idle scan (or a pending continuation from a prior scan) is not a fence.

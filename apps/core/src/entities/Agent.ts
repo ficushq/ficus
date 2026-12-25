@@ -553,7 +553,7 @@ export class Agent extends BaseEntity<AgentJson, UpdateAgentInput> implements Ag
    * @returns The agent.
    * @throws An error if the agent is not found.
    */
-  static async mustFind(id: string, options: { eager?: boolean } = {}): Promise<Agent> {
+  static async mustFind(id: string, options: { eager?: boolean; tx?: DbTransaction } = {}): Promise<Agent> {
     const agent = await this.find(id, options)
     if (!agent) throw new Error(`Agent ${id} not found`)
     return agent

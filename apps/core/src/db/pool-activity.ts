@@ -116,6 +116,11 @@ export class PoolActivity {
     return context.operation
   }
 
+  /** Run `work`, and all it starts, as a caller that has no transaction open. */
+  runOutsideTransaction<T>(work: () => T): T {
+    return this.#open.exit(work)
+  }
+
   /** @internal */
   startQuery(text: string, sent: () => boolean): PoolOperation {
     const inside = this.checkNestedUse(() => queryLabel(text))
@@ -297,13 +302,16 @@ export function logNestedPoolUse(warn: (message: string) => void): (use: NestedP
 
 type Callable = (...args: unknown[]) => unknown
 
-function observe(value: unknown, settled: (error?: unknown) => void): void {
-  const promise = value as Promise<unknown> & { watch?: Promise<unknown>['then'] }
-  // postgres.js's own `watch` leaves the error's stack alone; `then` rewrites it for the awaiting caller.
-  void (promise.watch ? promise.watch(() => settled(), failed) : promise.then(() => settled(), failed))
-  function failed(error: unknown) {
-    settled(error ?? new Error('failed'))
-  }
+/**
+ * Learn when a query settles, without starting it. A postgres.js query runs when its own `then` is
+ * called, so this uses the native one, which only listens.
+ */
+function observe(query: unknown, settled: (error?: unknown) => void): void {
+  void Promise.prototype.then.call(
+    query,
+    () => settled(),
+    (error: unknown) => settled(error ?? new Error('failed'))
+  )
 }
 
 /** The `sql` a transaction or savepoint callback receives, with its statements recorded. */

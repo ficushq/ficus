@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../../test-utils/another-caller'
 import {
   ensureLegacyWorkStreamFixtureSchema,
   workStreamContinuations,
@@ -1116,9 +1117,10 @@ describe('async agent questions', () => {
         await answerAgentQuestion(answerQuestion.id, 'revoked answer', user.id, {
           expectedAgentScope: oldScope,
           testHooks: {
-            beforeAgentScopeLock: async () => {
-              await db.update(agents).set({ ownerUserId: null, squadId: null }).where(eq(agents.id, agent.id))
-            },
+            beforeAgentScopeLock: () =>
+              asAnotherCaller(async () => {
+                await db.update(agents).set({ ownerUserId: null, squadId: null }).where(eq(agents.id, agent.id))
+              }),
           },
         })
       ).toBeNull()
@@ -1142,9 +1144,10 @@ describe('async agent questions', () => {
         await retryAgentQuestionAnswerDelivery(retryQuestion.id, {
           expectedAgentScope: oldScope,
           testHooks: {
-            beforeAgentScopeLock: async () => {
-              await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
-            },
+            beforeAgentScopeLock: () =>
+              asAnotherCaller(async () => {
+                await db.update(agents).set({ pendingDormancyAt: new Date() }).where(eq(agents.id, agent.id))
+              }),
           },
         })
       ).toBeNull()
@@ -1159,7 +1162,8 @@ describe('async agent questions', () => {
         await answerAgentQuestion(answerQuestion.id, 'too late', user.id, {
           expectedAgentScope: { ownerUserId: user.id, squadId: squad.id },
           testHooks: {
-            beforeAgentScopeLock: async () => void (await answerAgent.update({ terminatedAt: new Date() })),
+            beforeAgentScopeLock: () =>
+              asAnotherCaller(async () => void (await answerAgent.update({ terminatedAt: new Date() }))),
           },
         })
       ).toBeNull()
@@ -1179,7 +1183,10 @@ describe('async agent questions', () => {
       expect(
         await retryAgentQuestionAnswerDelivery(retryQuestion.id, {
           expectedAgentScope: { ownerUserId: user.id, squadId: squad.id },
-          testHooks: { beforeAgentScopeLock: async () => void (await retryAgent.update({ terminatedAt: new Date() })) },
+          testHooks: {
+            beforeAgentScopeLock: () =>
+              asAnotherCaller(async () => void (await retryAgent.update({ terminatedAt: new Date() }))),
+          },
         })
       ).toBeNull()
     })
@@ -1764,11 +1771,9 @@ describe('async agent questions', () => {
         expectedAgentScope: { ownerUserId: user.id, squadId: null },
         testHooks: {
           beforeAgentScopeLock: () =>
-            db
-              .update(agents)
-              .set({ ownerUserId: nextOwner.id })
-              .where(eq(agents.id, agent.id))
-              .then(() => undefined),
+            asAnotherCaller(async () => {
+              await db.update(agents).set({ ownerUserId: nextOwner.id }).where(eq(agents.id, agent.id))
+            }),
         },
       })
 

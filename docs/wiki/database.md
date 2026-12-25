@@ -23,6 +23,38 @@ connection budget. Migrations, the update run-lock and the CLI build lock also t
 a gate slot while they run. A pooled host (next section) changes the budget to ~11
 peak and ~1–2 steady.
 
+### One connection per transaction
+
+Work inside a `db.transaction` must use that transaction. If it asks the pool for a second
+connection (an entity static such as `Agent.find`, `hasPermission` without its executor, a nested
+`db.transaction`), it holds one connection while it waits for another. A few of those at once, or one
+that holds a lock the others wait for, freeze the pool, and Postgres does not see a deadlock.
+
+- Pass the transaction down. Callbacks that run inside a transaction must take it as an argument.
+- Or do the work before the transaction opens or after it commits.
+- Use `withDedicatedDbTransaction` when a lock must be held across work that needs the pool.
+
+`db/pool-activity.ts` checks this through the async context. In tests such a query is refused, and the
+test fails even when the code swallowed the error. In a running instance the query still runs, and the
+place is logged once. Work a transaction starts without awaiting it counts too while the
+transaction is open: start it after the commit.
+
+### When the pool stops answering
+
+A watchdog sends `select 1` through the main pool every 10 seconds. After three failures in a row it
+decides by what the pool answered meanwhile:
+
+| State                                                | What happens                                                                  |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Nothing answered for 20 s                            | The pool is dead or deadlocked: it is destroyed and rebuilt at once           |
+| Answers keep arriving                                | The pool is only full: it is kept, and reported at most once a minute         |
+| Answers arrive, but one connection has none for 30 s | New work goes to a new pool; the old one gets 60 s to finish what it is doing |
+
+Each of these logs what every connection is doing: the query's keyword and table, or the functions that
+opened the transaction, its age, and how many callers wait. It never logs parameters or results. Behind
+a pooler, a caller that waits for one of the pooler's server connections counts as waiting when it
+opens a transaction, and as a query on a connection otherwise.
+
 ### `createPostgresConnection(url, options)`
 
 Every postgres connection in the codebase goes through this function. It wraps the `postgres` (postgres.js) driver and automatically configures SSL for AWS RDS:
@@ -290,7 +322,6 @@ or depend on an earlier test file having initialized the database.
 ## Production
 
 Production uses **AWS RDS PostgreSQL** with SSL. The connection string is provided via the `DATABASE_URL` environment variable. SSL certificate verification is handled automatically by the connection layer (see [Connection](#connection) above).
-
 
 ## Work stream assignment migration: roll forward only
 
