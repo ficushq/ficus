@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../test-utils/another-caller'
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
@@ -96,7 +97,9 @@ describe('POST /api/agents/continue-halted', () => {
     setResumeHaltedBeforeAuthoritativeLockHookForTests(async (agentId) => {
       if (agentId !== submitted.id) return
       setResumeHaltedBeforeAuthoritativeLockHookForTests(undefined)
-      await db.update(agents).set({ squadId: null, ownerUserId: null }).where(eq(agents.id, agentId))
+      await asAnotherCaller(async () => {
+        await db.update(agents).set({ squadId: null, ownerUserId: null }).where(eq(agents.id, agentId))
+      })
     })
     const response = await post({ actionIds: [`agent-error:${submitted.id}`] })
 
@@ -112,7 +115,9 @@ describe('POST /api/agents/continue-halted', () => {
     setResumeHaltedBeforeAuthoritativeLockHookForTests(async (agentId) => {
       if (agentId !== submitted.id) return
       setResumeHaltedBeforeAuthoritativeLockHookForTests(undefined)
-      await db.update(agents).set({ status: 'terminated', terminatedAt: new Date() }).where(eq(agents.id, agentId))
+      await asAnotherCaller(async () => {
+        await db.update(agents).set({ status: 'terminated', terminatedAt: new Date() }).where(eq(agents.id, agentId))
+      })
     })
     const actionId = `agent-error:${submitted.id}`
     const response = await post({ actionIds: [actionId] })
@@ -129,7 +134,9 @@ describe('POST /api/agents/continue-halted', () => {
     setResumeHaltedBeforeAuthoritativeLockHookForTests(async (agentId) => {
       if (agentId !== submitted.id) return
       setResumeHaltedBeforeAuthoritativeLockHookForTests(undefined)
-      await db.update(agents).set({ squadId: null, ownerUserId: null }).where(eq(agents.id, agentId))
+      await asAnotherCaller(async () => {
+        await db.update(agents).set({ squadId: null, ownerUserId: null }).where(eq(agents.id, agentId))
+      })
     })
 
     const response = await app.request(`/api/agents/${submitted.id}/continue`, {

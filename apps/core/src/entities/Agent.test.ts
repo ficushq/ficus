@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../test-utils/another-caller'
 import { describe, it, expect, beforeEach, afterEach, setSystemTime, spyOn } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { and, eq, inArray, sql } from 'drizzle-orm'
@@ -3305,7 +3306,10 @@ describe('agents service', () => {
 
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT CURRENT_TIMESTAMP`)
-        const pending = await agent.recordMessage({ role: 'human', content: 'same tick', pending: true })
+        // Recorded by someone else, after this transaction's clock stopped.
+        const pending = await asAnotherCaller(() =>
+          agent.recordMessage({ role: 'human', content: 'same tick', pending: true })
+        )
         const confirmed = await confirmPendingMessage(agent.id, pending.id, tx)
 
         expect(confirmed?.id).toBe(pending.id)
@@ -3751,9 +3755,11 @@ describe('agents service', () => {
     const agent = await Agent.create({ agentTypeId: testAgentTypeId })
     let competingLock: boolean | undefined
     setSendMessageLockedHookForTests(async (_tx, agentId) => {
-      const [probe] = (await db.execute(
-        sql`select pg_try_advisory_xact_lock(${AGENT_QUEUE_LOCK_NAMESPACE}, hashtext(${agentId})) as locked`
-      )) as unknown as Array<{ locked: boolean }>
+      const [probe] = await asAnotherCaller(async () =>
+        db.execute<{ locked: boolean }>(
+          sql`select pg_try_advisory_xact_lock(${AGENT_QUEUE_LOCK_NAMESPACE}, hashtext(${agentId})) as locked`
+        )
+      )
       competingLock = probe?.locked
     })
     try {

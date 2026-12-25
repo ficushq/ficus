@@ -969,7 +969,10 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
           throw new WorkflowError('This step requires its designated human approver', 403)
       } else if (identity.type === 'agent' && !isAttemptAgent(run, command.attemptId, identity))
         throw new WorkflowError('Only the active participant can advance this attempt', 403)
-      else if (identity.type !== 'agent' && !(await hasPermission(identity, 'workstreams:revise-flow', stream.squadId)))
+      else if (
+        identity.type !== 'agent' &&
+        !(await hasPermission(identity, 'workstreams:revise-flow', stream.squadId, tx))
+      )
         throw new WorkflowError('Flow intervention requires management permission', 403)
     }
     // Holds block decisions, not a refinement the reviewer asked for, so amend skips this check.

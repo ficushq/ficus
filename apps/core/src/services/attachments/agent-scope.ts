@@ -1,3 +1,4 @@
+import type { DbTx } from '../../db'
 import { Agent } from '../../entities/Agent'
 import {
   ATTACHMENTS_TOO_LARGE_CODE,
@@ -42,19 +43,20 @@ export interface AttachmentScope {
   ownerAgentIds: string[]
 }
 
-export async function resolveAttachmentScope(target: Agent): Promise<AttachmentScope> {
+/** Inside a transaction pass it as `tx`: this reads the agent and every parent. */
+export async function resolveAttachmentScope(target: Agent, tx?: DbTx): Promise<AttachmentScope> {
   try {
-    const sandboxId = await target.getSandboxId()
+    const sandboxId = await target.getSandboxId(tx)
     const ownerAgentIds: string[] = []
     const seen = new Set<string>()
     let current: Agent | null = target
 
     while (current && !seen.has(current.id)) {
       seen.add(current.id)
-      if ((await current.getSandboxId()) !== sandboxId) break
+      if ((await current.getSandboxId(tx)) !== sandboxId) break
       ownerAgentIds.push(current.id)
       if (!current.parentAgentId) break
-      current = await Agent.find(current.parentAgentId)
+      current = await Agent.find(current.parentAgentId, { tx })
       if (!current) throw new InvalidAttachmentError()
     }
     return { sandboxId, ownerAgentIds }

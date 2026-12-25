@@ -26,7 +26,7 @@ import {
 import { githubDismissalTarget, type GitHubDismissalTarget } from './feedback-dismissal'
 import { readCurrentGitHubFeedback } from './feedback-provider'
 import { GitHubApiUnavailableError } from '../../github/api-client'
-import { lockGitHubTrustAuthority } from './trust-authority-lock'
+import { gitHubAuthorityTransaction, lockGitHubTrustAuthority } from './trust-authority-lock'
 import { isTrustedGitHubFeedbackContent, resolveGitHubAuthorTrust } from './feedback-trust'
 import {
   githubEditHistoryTarget,
@@ -221,7 +221,7 @@ export async function captureGitHubFeedback(eventId: string, deps: FeedbackCaptu
   // The callback's authorization is fresh immediately before entering the transaction.
   if (!(await deps.authorizeSource(event))) throw new Error('feedback_source_unavailable')
   const afterCommit: Array<() => void> = []
-  const result = await db.transaction(async (tx) => {
+  const result = await gitHubAuthorityTransaction(async (tx) => {
     // Even storage-only captures must fence every final acceptance of an older revision.
     await lockGitHubTrustAuthority(tx)
     // The relevance read happened before provider I/O; a human may have turned the filter OFF
@@ -463,7 +463,7 @@ export async function recordCanonicalGitHubFeedback(
     !(await authorizeSource(source))
   )
     throw new Error('feedback_source_unavailable')
-  return db.transaction(async (tx) => {
+  return gitHubAuthorityTransaction(async (tx) => {
     const { lockGitHubOutputAuthority } = await import('./feedback-routing')
     await lockGitHubOutputAuthority(tx, source)
     // The callback is LOCAL-only; native preparation belongs outside this transaction.

@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from 'drizzle-orm'
 import {
   db,
+  integrationConnections,
   integrationOutputEvents,
   linearActivityOutbox,
   linearAgentSessions,
@@ -152,7 +153,7 @@ export async function releaseLinearSessionsForIssue(
       () => now
     )
     if (!key) continue
-    if (await linearConnectionLacksScope(session.connectionId)) {
+    if (await linearConnectionLacksScope(tx, session.connectionId)) {
       await tx
         .update(linearActivityOutbox)
         .set({ status: 'skipped', lastErrorCode: LINEAR_INSUFFICIENT_SCOPE_CODE, updatedAt: now })
@@ -172,17 +173,14 @@ export async function releaseLinearSessionsForIssue(
 }
 
 /** Whether a connection is marked for reconnect because Linear refused it for a missing scope. */
-async function linearConnectionLacksScope(connectionId: string): Promise<boolean> {
-  try {
-    const { integrationConnectionRepository } = await import('../runtime')
-    const connection = await integrationConnectionRepository.get(connectionId)
-    return (
-      connection?.authState === 'reauthorization_required' &&
-      connection.lastErrorCode === LINEAR_INSUFFICIENT_SCOPE_CODE
-    )
-  } catch {
-    return false
-  }
+async function linearConnectionLacksScope(tx: Store, connectionId: string): Promise<boolean> {
+  const [connection] = await tx
+    .select({ authState: integrationConnections.authState, lastErrorCode: integrationConnections.lastErrorCode })
+    .from(integrationConnections)
+    .where(eq(integrationConnections.id, connectionId))
+  return (
+    connection?.authState === 'reauthorization_required' && connection.lastErrorCode === LINEAR_INSUFFICIENT_SCOPE_CODE
+  )
 }
 
 /**

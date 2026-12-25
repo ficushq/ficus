@@ -13,7 +13,7 @@ import { createLogger } from '../../../lib/infra/logger'
 import { decide as defaultDecide, type DecisionOutcome } from '../../decisions/service'
 import { buildScreenState, evaluateScreen, SCREEN_QUESTIONS, type ScreenEvaluation } from './feedback-screen-policy'
 import { hasCurrentSourceAccess } from './feedback-source-access'
-import { lockGitHubTrustAuthority } from './trust-authority-lock'
+import { gitHubAuthorityTransaction, lockGitHubTrustAuthority } from './trust-authority-lock'
 
 /*
  * Decision-model screening of held GitHub feedback, for squads whose author filter is ON and whose
@@ -276,7 +276,7 @@ async function settle(
   leaseToken: string,
   evaluation: ScreenEvaluation
 ): Promise<ScreenRunResult> {
-  const result = await db.transaction(async (tx) => {
+  const result = await gitHubAuthorityTransaction(async (tx) => {
     // Same order as the author filter toggle and moderation: trust authority, squad, revision.
     await lockGitHubTrustAuthority(tx)
     const [squad] = await tx

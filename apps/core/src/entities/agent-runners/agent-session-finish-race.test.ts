@@ -135,7 +135,8 @@ describe('agent-session phase finish vs self-settled lease race', () => {
       async () => {
         // The runner's own terminal teardown settles the exact lease while the
         // phase is open — the finish CAS below will miss.
-        await db.transaction(async (tx) => settleExactAdmissionLease(tx, await currentLease(), 'released'))
+        const settled = await currentLease()
+        await db.transaction((tx) => settleExactAdmissionLease(tx, settled, 'released'))
         return 'turn-completed'
       },
       'running'
@@ -229,7 +230,8 @@ describe('agent-session phase finish vs self-settled lease race', () => {
           // lease AND the maintenance fence closed. The fence check runs
           // FIRST, so this must surface as a pause — the terminal-lease
           // idempotence can never mask an acquired pause.
-          await db.transaction(async (tx) => settleExactAdmissionLease(tx, await currentLease(), 'released'))
+          const settled = await currentLease()
+          await db.transaction((tx) => settleExactAdmissionLease(tx, settled, 'released'))
           await new MaintenanceStore().setAdminHold({ active: true, actor: 'test' })
           return 'turn-completed'
         },

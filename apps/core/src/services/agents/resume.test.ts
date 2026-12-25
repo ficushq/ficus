@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../../test-utils/another-caller'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { eq, inArray, like } from 'drizzle-orm'
 import { db } from '../../db'
@@ -101,7 +102,9 @@ describe('error-halt resume + Action Center', () => {
     const terminated = await makeHalted('rate_limit')
     setResumeHaltedBeforeAuthoritativeLockHookForTests(async (agentId) => {
       setResumeHaltedBeforeAuthoritativeLockHookForTests(undefined)
-      await db.update(agents).set({ status: 'terminated', terminatedAt: new Date() }).where(eq(agents.id, agentId))
+      await asAnotherCaller(async () => {
+        await db.update(agents).set({ status: 'terminated', terminatedAt: new Date() }).where(eq(agents.id, agentId))
+      })
     })
     expect(await resumeHaltedAgentAuthoritatively(terminated.id)).toBe('stale')
     expect(await db.select().from(executions).where(eq(executions.agentId, terminated.id))).toHaveLength(0)

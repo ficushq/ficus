@@ -1460,7 +1460,7 @@ test('expired retained inactive consumer deliberately activates its slot', async
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id))
       const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
       const definition = run!.state.definition
-      definition.participants.worker!.agentTypeId = (await Agent.mustFind(h.managerId)).agentTypeId
+      definition.participants.worker!.agentTypeId = (await Agent.mustFind(h.managerId, { tx })).agentTypeId
       await tx.delete(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
       await attachFlow(tx, stream!, { kind: 'inline', definition })
       await tx.update(workStreams).set({ status: 'queued' }).where(eq(workStreams.id, id))
@@ -1529,7 +1529,7 @@ test('a parked crew holds GitHub feedback for its worker; an independent owner g
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id))
       const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
       const definition = run!.state.definition
-      definition.participants.worker!.agentTypeId = (await Agent.mustFind(h.managerId)).agentTypeId
+      definition.participants.worker!.agentTypeId = (await Agent.mustFind(h.managerId, { tx })).agentTypeId
       await tx.delete(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, id))
       const attached = await attachFlow(tx, stream!, { kind: 'inline', definition })
       await dispatchFlow(tx, stream!, attached, [])
@@ -4975,7 +4975,7 @@ describe('delivery readiness with the author filter ON', () => {
 // 2026-12-25: a holder of the authority lock asked the global pool for a second connection while
 // every other connection belonged to a transaction waiting for that lock. Nothing could move.
 describe('the authority lock never waits for a second pool connection', () => {
-  test('more concurrent unfiltered captures than the pool has connections all finish', async () => {
+  test('concurrent captures wait for the lock with one connection, and all finish', async () => {
     const h = await fixture()
     const outside = createPostgresConnection(getConnectionString(), { max: 2, onnotice: () => {} })
     const waiters = () =>
@@ -4990,14 +4990,19 @@ describe('the authority lock never waits for a second pool connection', () => {
         events.push(await recordIntegrationOutput('github', h.fact(), h.authority))
       }
       let captures: Promise<PromiseSettledResult<boolean>[]> | undefined
-      // Another process holds the lock until our whole pool is waiting for it.
+      // Another process holds the lock. One capture waits for it in the database, the others in this process.
       await outside.begin(async (tx) => {
         await tx`select pg_advisory_xact_lock(438, 5)`
         captures = Promise.allSettled(events.map((event) => observeUnfilteredGitHubFeedback(event)))
         const deadline = Date.now() + 10_000
-        while ((await waiters()).length < getPoolMax()) {
-          if (Date.now() > deadline) throw new Error('the captures never filled the pool')
+        while (!(await waiters()).length) {
+          if (Date.now() > deadline) throw new Error('no capture ever waited for the lock')
           await Bun.sleep(20)
+        }
+        // The other captures had the same time to get here; the rest of the pool still answers.
+        for (let index = 0; index < 10; index++) {
+          await Promise.all(Array.from({ length: getPoolMax() - 1 }, () => db.execute(sql`select pg_sleep(0.02)`)))
+          expect(await waiters()).toHaveLength(1)
         }
       })
       const outcome = await Promise.race([captures!, Bun.sleep(8_000).then(() => 'stuck' as const)])

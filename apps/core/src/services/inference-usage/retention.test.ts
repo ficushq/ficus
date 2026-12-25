@@ -1,3 +1,4 @@
+import { asAnotherCaller } from '../../test-utils/another-caller'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { eq } from 'drizzle-orm'
 import { db, inferenceUsage, inferenceUsageDaily, settings } from '../../db'
@@ -176,7 +177,10 @@ describe('inference usage rollups and retention', () => {
     await db.insert(inferenceUsage).values([row('2026-09-18T10:00:00Z'), row('2026-09-20T09:00:00Z')])
     // Another writer (a backfill batch) commits a row for the day inside the prune's transaction.
     setRetentionFlushHookForTest(async (day) => {
-      if (day === '2026-09-18') await db.insert(inferenceUsage).values(row('2026-09-18T12:00:00Z'))
+      if (day !== '2026-09-18') return
+      await asAnotherCaller(async () => {
+        await db.insert(inferenceUsage).values(row('2026-09-18T12:00:00Z'))
+      })
     })
     await pruneInferenceUsage({ now, retentionDays: 1 })
     setRetentionFlushHookForTest(undefined)

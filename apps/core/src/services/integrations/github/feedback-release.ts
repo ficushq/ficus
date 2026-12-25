@@ -17,7 +17,7 @@ import { withGitHubOutputPass, withGitHubCandidate, reserveGitHubLookahead } fro
 import { githubContentHash } from './feedback-envelope'
 import { recordCanonicalGitHubFeedback } from './feedback-store'
 import { isGitHubFeedbackAdmitted } from './feedback-admission'
-import { lockGitHubTrustAuthority } from './trust-authority-lock'
+import { gitHubAuthorityTransaction, lockGitHubTrustAuthority } from './trust-authority-lock'
 import { isTrustedGitHubFeedbackContent } from './feedback-trust'
 import { settleStaleGitHubParentText, supersedeGitHubParentText } from './feedback-parent'
 
@@ -296,7 +296,7 @@ async function releaseInPass(
         }
       }
       let settledSquadId: string | null = null
-      await db.transaction(async (tx) => {
+      await gitHubAuthorityTransaction(async (tx) => {
         await lockGitHubTrustAuthority(tx)
         const current = await readFeedbackRevision(tx, id, true)
         if (!current || current.leaseToken !== leaseToken) return // The lease was authoritatively taken over; a stale worker cannot settle it.

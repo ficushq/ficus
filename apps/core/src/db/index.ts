@@ -1,4 +1,4 @@
-import { ensureTestDatabase } from './test-readiness'
+import { ensureTestDatabase, nestedPoolUseCheck } from './test-readiness'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import { sql } from 'drizzle-orm'
 import { join } from 'path'
@@ -12,6 +12,7 @@ import {
   withDedicatedConnectionSlot,
 } from './connection'
 import { waitForDb } from './wait'
+import { logNestedPoolUse, PoolActivity, withPoolActivity } from './pool-activity'
 import { withQueryCancellation } from './query-cancellation'
 import { createLogger } from '../lib/infra/logger'
 import { MONOREPO_ROOT } from '../lib/paths'
@@ -44,18 +45,42 @@ const queryObserverLogger = {
 // A read whose client stopped waiting (its deadline passed or it hung up) cancels the
 // queries it started on this pool, so the connection returns to the pool instead of
 // finishing work nobody will read (db/query-cancellation.ts).
+const poolActivity = new PoolActivity({
+  onNestedUse: nestedPoolUseCheck() ?? logNestedPoolUse((message) => log.warn(message)),
+})
 const client = withQueryCancellation(
-  createPostgresConnection(
-    connectionString,
-    { onnotice: () => {} },
-    // The main pool is the ONE connection that opts into the liveness watchdog —
-    // it heals a wedged Bun+postgres.js+TLS pool. Special single-connection
-    // clients (process-liveness, migrations, locks) deliberately do not; see
-    // createPostgresConnection's `resilience` docs.
-    { healthWatchdog: true }
+  withPoolActivity(
+    createPostgresConnection(
+      connectionString,
+      { onnotice: () => {} },
+      // The main pool is the ONE connection that opts into the liveness watchdog —
+      // it heals a wedged Bun+postgres.js+TLS pool. Special single-connection
+      // clients (process-liveness, migrations, locks) deliberately do not; see
+      // createPostgresConnection's `resilience` docs.
+      { healthWatchdog: true, activity: poolActivity }
+    ),
+    poolActivity
   )
 )
 export const db = drizzle(client, { schema, logger: queryObserverLogger })
+
+/** For work that only sometimes needs the pool, such as a cached read: apply the same check every time. */
+export function checkPoolUseInTransaction(wanted: string): void {
+  poolActivity.checkNestedUse(() => wanted)
+}
+
+/**
+ * Run a transaction after every earlier one of the same queue, waiting without a connection. For
+ * transactions that a database lock lets run only one at a time anyway.
+ */
+export function transactionInTurn<T>(queue: string, run: (tx: DbTx) => Promise<T>): Promise<T> {
+  return poolActivity.inTurn(queue, () => db.transaction(run))
+}
+
+/** Test seam: start `work` outside the open transaction of this async context (test-utils/another-caller.ts). */
+export function runAsAnotherCallerForTest<T>(work: () => T): T {
+  return poolActivity.runOutsideTransaction(work)
+}
 
 /** The transaction handle type of the main `db` (and of dedicated clones). */
 export type DbTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
@@ -80,6 +105,8 @@ export async function withDedicatedDbTransaction<T>(
   // Test seam: lets a unit test observe connection lifecycle (end on throw).
   createConnection: typeof createPostgresConnection = createPostgresConnection
 ): Promise<T> {
+  // Few of these connections exist, and their holders may be waiting for the pool.
+  poolActivity.checkNestedUse(() => 'a dedicated transaction')
   return withDedicatedConnectionSlot(async () => {
     // Direct, never through a transaction pooler: the transaction's lock must
     // stay on one backend for the whole callback.
