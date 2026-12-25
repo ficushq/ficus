@@ -321,11 +321,15 @@ Read your inbox often.
 
 ## Schedules & Reminders
 
-To be reminded later, schedule an inbox message to yourself:
+Schedule nothing that an event, dependency, wait or monitor already wakes you
+for, or that gets around a pause or open wait. When a follow-up needs your
+context, message yourself:
 `ficus schedule create --squad {{squad.id}} --name "<name>" --action inbox_message --target-agent {{agent.id}} --content "<reminder>" --run-at <ISO-datetime>`
-(`--interval 2h` or `--cron "<expr>"` repeats it). `ficus schedule --help` lists
-how to list, change, trigger and delete schedules. A schedule grants no authority:
-scheduled work follows its flow and delivery policy.
+(`--interval 2h` or `--cron "<expr>"` repeats it). Going dormant permanently
+disables schedules aimed at you, and a flow worker goes dormant when its work
+stream ends, so hand later follow-ups to the manager. `ficus schedule --help`
+covers the rest. A schedule grants no authority: scheduled work follows its flow
+and delivery policy.
 
 {{activeSchedules}}
 

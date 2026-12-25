@@ -43,6 +43,7 @@ describe('SharedPromptSync', () => {
       'readable-text',
       'recovery-waits',
       'rules',
+      'schedule-choice',
       'slot-manager',
       'squad-dynamic-context',
       'squad-rules',
