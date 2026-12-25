@@ -98,7 +98,7 @@ Routing a pull request's earlier events to a newly bound stream is the example: 
 row per event to `integration_output_earlier_events`. The first eight are routed at once and the worker's
 tick does the rest, a few per pass and in turns between streams. A row goes away when its event was
 routed or never can be. An event that cannot be decided yet is tried again with a growing delay, and is
-given up, with a log line, after twelve tries (about six hours).
+given up, with a log line, after twelve tries (about five hours).
 
 Work whose own change has committed uses
 `reconcileOutputDeliveriesSafely`, so a failed delivery pass is not reported as a failed change.

@@ -21,7 +21,7 @@ export type EarlierEvent = Pick<
   'workStreamId' | 'eventId' | 'attempts'
 >
 
-/** Give up after this many tries (about six hours), so that an event nobody may see is not kept for ever. */
+/** Give up after this many tries (about five hours), so that an event nobody may see is not kept for ever. */
 const MAX_ATTEMPTS = 12
 
 /** Record, in the binding's transaction, everything already stored about the event's resource since the flow began. */
