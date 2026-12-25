@@ -2683,8 +2683,10 @@ test('production poll runner/plugin/durable cursor publisher holds feedback then
       init?: RequestInit
     ) => {
       const path = new URL(String(input)).pathname
-      paths.push(path)
       expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer test-access-${connection!.id}`)
+      // The checks watch of the same pull request reads GraphQL; this test follows its feedback.
+      if (path === '/graphql') return Response.json({ data: { repository: null } })
+      paths.push(path)
       const repo = { id: 10, full_name: 'acme/project' }
       const body =
         path === '/repositories/10' || path === '/repos/acme/project'
