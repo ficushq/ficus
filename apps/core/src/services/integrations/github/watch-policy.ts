@@ -2,7 +2,6 @@ import {
   effectiveSquadEventRules,
   deliveryPullRequests,
   resolveCodeHostReference,
-  workStreamCiPullRequest,
   resolveTrackedResources,
   integrationValueAt,
   type IntegrationSubscription,
@@ -11,8 +10,20 @@ import type { EventPollingWatch } from '../event-polling-runner'
 import type { GitHubPrPollingConfig } from './event-poller'
 import { prChecksResourceKey, type GitHubPrChecksConfig } from './pr-checks'
 import type { GitHubCatchUpConfig } from './catch-up-poller'
+import { CHECKS_OUTPUT } from './feedback-status'
 import { isRepositoryPattern } from './repository-enumeration'
 import type { GitHubWebhookGap } from './webhook-gap'
+
+/**
+ * Alternate two kinds of watches. A tick polls only the first few that are due, so with either kind
+ * listed last a busy squad would starve it: both now carry events that agents wait for.
+ */
+function interleave(first: EventPollingWatch[], second: EventPollingWatch[]): EventPollingWatch[] {
+  return Array.from({ length: Math.max(first.length, second.length) }, (_, index) => [
+    first[index],
+    second[index],
+  ]).flatMap((pair) => pair.filter((watch): watch is EventPollingWatch => !!watch))
+}
 
 export interface GitHubPrReference {
   owner: string
@@ -70,7 +81,8 @@ export function findGitHubPrUrl(value: unknown): GitHubPrReference | null {
 
 export interface WorkStreamCandidate {
   deliveryPresentation?: boolean
-  pendingPrChecks?: boolean
+  /** Observe the checks on every pull request this stream follows, for its CI notices. */
+  watchChecks?: boolean
   squadId: string
   status: 'active' | 'queued' | 'done' | 'canceled' | string
   metadata: unknown
@@ -166,32 +178,32 @@ export class GitHubPrWatchPolicy {
 
     for (const stream of candidates) {
       if (stream.status === 'done' || stream.status === 'canceled') continue
-      const ownPr = stream.pendingPrChecks ? workStreamCiPullRequest(stream.metadata) : undefined
-      if (ownPr) {
-        const connection = await resolve(stream.squadId, ownPr.connectionId)
-        if (connection?.materialRevision) {
-          const [owner, repo] = ownPr.repository.toLowerCase().split('/')
-          const key = prChecksResourceKey(stream.squadId, connection.id, `${owner}/${repo}`, ownPr.number)
-          const configuration: GitHubPrChecksConfig = {
-            kind: 'pr-checks',
-            owner,
-            repo,
-            number: ownPr.number,
-            connectionRevision: connection.materialRevision,
-          }
-          checksWatches.set(key, {
-            providerKey: 'github',
-            resourceKey: key,
-            active: true,
-            connection: {
-              id: connection.id,
-              squadId: stream.squadId,
-              providerKey: 'github',
-              adapterVersion: 1,
-              configuration,
-            },
-          })
+      // Webhooks name one workflow run at a time, so checks are observed even where webhooks are live.
+      const watchChecks = async (repository: string, number: number, connectionId?: string) => {
+        if (!stream.watchChecks) return
+        const connection = await resolve(stream.squadId, connectionId)
+        if (!connection?.materialRevision) return
+        const [owner, repo] = repository.toLowerCase().split('/')
+        const key = prChecksResourceKey(stream.squadId, connection.id, `${owner}/${repo}`, number)
+        const configuration: GitHubPrChecksConfig = {
+          kind: 'pr-checks',
+          owner: owner!,
+          repo: repo!,
+          number,
+          connectionRevision: connection.materialRevision,
         }
+        checksWatches.set(key, {
+          providerKey: 'github',
+          resourceKey: key,
+          active: true,
+          connection: {
+            id: connection.id,
+            squadId: stream.squadId,
+            providerKey: 'github',
+            adapterVersion: 1,
+            configuration,
+          },
+        })
       }
       const refs: (GitHubPrReference & { connectionId?: string })[] = []
       const legacy = findGitHubPrUrl(stream.metadata)
@@ -209,6 +221,7 @@ export class GitHubPrWatchPolicy {
         if (resource.kind === 'pull_request') {
           const [owner, repo] = resource.repository.split('/')
           refs.push({ owner: owner!, repo: repo!, number: resource.number, connectionId: resource.connectionId })
+          await watchChecks(resource.repository, resource.number, resource.connectionId)
         } else if (resource.kind === 'issue')
           await watchRepositoryInterest(stream.squadId, resource.repository, resource.connectionId)
       }
@@ -236,6 +249,8 @@ export class GitHubPrWatchPolicy {
           continue
         const [owner, repo] = repository.split('/')
         refs.push({ owner, repo, number, connectionId: subscription.source.connectionId })
+        if (subscription.source.output === CHECKS_OUTPUT)
+          await watchChecks(repository, number, subscription.source.connectionId)
       }
       for (const pr of refs) {
         const connection = await resolve(stream.squadId, pr.connectionId)
@@ -315,7 +330,7 @@ export class GitHubPrWatchPolicy {
     const interests = gap ? ((await this.#options.listRepositoryInterests?.()) ?? []) : []
     if (repositories.length === 0 && interests.length === 0) {
       if (gap) this.#options.gap!.settle(gap.round, 0)
-      return [...repositoryWatches.values(), ...checksWatches.values()]
+      return interleave([...repositoryWatches.values()], [...checksWatches.values()])
     }
     const deliveries = await this.#options.lastRealDeliveries('github', [
       ...new Set([...repositories, ...interests.map((interest) => interest.repository.toLowerCase())]),
@@ -371,12 +386,7 @@ export class GitHubPrWatchPolicy {
         gap.round,
         catchUpWatches.size + pullRequestWatches.filter((watch) => watch.catchUpRound !== undefined).length
       )
-    return [
-      ...catchUpWatches.values(),
-      ...repositoryWatches.values(),
-      ...pullRequestWatches,
-      // Presentation is opportunistic; leave existing delivery and feedback watches first.
-      ...checksWatches.values(),
-    ]
+    const events = [...catchUpWatches.values(), ...repositoryWatches.values(), ...pullRequestWatches]
+    return interleave(events, [...checksWatches.values()])
   }
 }

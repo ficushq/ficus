@@ -1,3 +1,4 @@
+import { nudgeGitHubChecks } from '../github/checks-nudge'
 import { canObserveGitHubDependabot } from '../github/ingress'
 import { isLateGitHubEvent } from '../github/late'
 import { isPlatformManaged } from '../../secrets/managed'
@@ -70,6 +71,7 @@ export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, inte
       ...(isLateGitHubEvent(native) ? { late: true } : {}),
     },
   }
+  await nudgeGitHubChecks(event)
   // Live webhook evidence for poll suppression: recorded once, only for a delivery a live
   // connection at the delivered revision accepted.
   let liveness = githubRelayLivenessRepository(delivery)

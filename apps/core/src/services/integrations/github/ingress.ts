@@ -1,4 +1,5 @@
 import { githubNativeId } from './feedback-envelope'
+import { nudgeGitHubChecks } from './checks-nudge'
 import { normalizeDependabot } from './dependabot-output'
 import { dependabotRepositoryInterest } from './dependabot-authority'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './database-watch-source'
@@ -7,6 +8,7 @@ import { and, eq } from 'drizzle-orm'
 import { db, integrationConnectionAssignments, integrationConnections } from '../../../db'
 import { githubApiGet } from '../../github/api-client'
 import { githubOutputAdapter } from '../outputs/github'
+import { isMissedGitHubEvent, oneAtATime, wasReadBack } from './webhook-catch-up'
 import { publishIntegrationOutputs } from '../outputs/runtime'
 import type { VerifiedIngressEvent } from '../types'
 
@@ -14,6 +16,8 @@ import type { VerifiedIngressEvent } from '../types'
 export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): Promise<string[]> {
   const repository = (event.payload as { repository?: { full_name?: unknown } } | null)?.repository?.full_name
   if (typeof repository !== 'string' || !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(repository)) return []
+  // First: a run that names no pull request publishes nothing, but its commit still has a checks watch.
+  await nudgeGitHubChecks(event)
   // Nothing to publish (a push, a ping): do not make its handlers depend on reading GitHub.
   if (!githubOutputAdapter.normalize(event).length) return []
   const assignments = await db
@@ -66,8 +70,12 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
         payload: { ...payload, repository: { ...(payload.repository as object), id: access.id } },
       }
     }
-    for (const squadId of await publishIntegrationOutputs('github', observation, { kind: 'connection', ...assignment }))
-      handled.add(squadId)
+    const published = await oneAtATime(assignment.squadId, observation, async () =>
+      (await wasReadBack(observation, assignment.squadId))
+        ? []
+        : publishIntegrationOutputs('github', observation, { kind: 'connection', ...assignment })
+    )
+    for (const squadId of published) handled.add(squadId)
   }
   // One squad's failure does not hold back the others; repeating the ones that worked changes nothing.
   const errors: unknown[] = []
@@ -80,6 +88,22 @@ export async function publishGitHubWebhookOutputs(event: VerifiedIngressEvent): 
   }
   if (errors.length) throw errors[0]
   return [...handled]
+}
+
+/** Publish an event read back after a gap in webhook deliveries, unless a delivery had brought it. */
+export async function publishReadBackGitHubEvent(
+  event: VerifiedIngressEvent,
+  assignment: { squadId: string; connectionId: string }
+): Promise<string[]> {
+  return oneAtATime(assignment.squadId, event, async () =>
+    (await isMissedGitHubEvent(event, assignment.squadId))
+      ? publishIntegrationOutputs(
+          'github',
+          { ...event, githubObservation: { kind: 'poll', late: true } },
+          { kind: 'connection', ...assignment }
+        )
+      : []
+  )
 }
 
 /** Common direct / hosted ingress gate; a Platform envelope is not squad security authorization. */

@@ -161,7 +161,7 @@ Webhooks, the managed relay, and polling share event identities and routing:
 - **Squad settings → Integrations → Event rules** selects event filters and one action: notify manager, notify new consultant, start work stream with a chosen workflow, or ignore. The first matching enabled rule applies. Existing repository/team routing supplies editable defaults.
 - The default review-request rule creates or reuses a work stream with the squad's workflow. It can be changed to a different workflow or action. Creation is recorded transactionally by resource, so retries do not create duplicate work.
 - Existing workflow work streams use their configured code-host destination or explicit subscriptions. Inactive consumers retain events; disabled routing does not fall back to another agent.
-- Pre-flow work streams retain native assignee/reviewer/manager notifications for their linked resources. CI ordering still uses durable per-workflow run/attempt watermarks. Finished streams do not notify.
+- Pre-flow work streams retain native assignee/reviewer/manager notifications for their linked resources. They get the same [CI notices](workflows.md#ci-notices), one per commit. Finished streams do not notify.
 - Review line comments include the file, line, and thread URL. Their durable event identities prevent duplicate deliveries; they no longer depend on the shell review batcher.
 
 The integration layer verifies the squad's assigned account and resource access before routing. A repository metadata match alone grants no access. Removing routing entries disables rules limited to those entries. Removing every event rule disables squad actions; existing work-stream subscriptions stay independent.
@@ -195,6 +195,10 @@ GitHub gives up on a delivery after one attempt, so Ficus recovers what it misse
 - once per repository the squads follow: pull requests that were opened, review requests that still stand, and comments on issues.
 
 Only repositories whose webhooks reach this instance directly are read, once per gap, within the poller's budget of 40 requests per 30 seconds. A pull request costs about five requests and a repository about four. The mark only moves on when everything was read, so a crash in the middle starts over. What was already read is remembered only in the API process, which both receives webhooks and runs the poller; running a second API process would need that state to be shared. A gap reaches at most seven days back, and reading stops after three hours if something stays unreadable. Events that a delivery did bring are recognized by their content and dropped.
+
+CI is recovered by the checks poll, which reads every check on the pull requests that live work streams follow, webhooks or not, and sends one [CI notice](workflows.md#ci-notices) per commit. A lost `workflow_run` delivery only makes that notice wait for the next poll. Single workflow runs are not read back, so a flow that subscribes to them explicitly misses the ones that were lost, and a commit first observed more than an hour after its checks finished gets no notice.
+
+A delivery can be stored and still be unfinished when its gap is read back. Whichever of the two is published first stands, and the other is dropped, so nobody is told twice. With the author filter on, both are recorded and become one reviewed revision.
 
 Not read back: pushes, Dependabot alerts, labels and assignments on pull requests, deleted comments, and a pull request that was reopened. Issue assignments, labels and state are polled at all times (see [Automatic GitHub watches](#automatic-github-watches)).
 
@@ -330,7 +334,7 @@ What ficus does with each event:
 - **Pull request reviews** and **pull request comments** — the PR feedback loop
 - **Issues** — notify squads of issue assignments
 - **Issue comments** — PR feedback loop (PRs are issues to GitHub)
-- **Workflow runs** — CI failure feedback loop
+- **Workflow runs** — recorded as evidence, and bring forward the check that sends one [CI notice](workflows.md#ci-notices) per commit
 
 ## Linear Provider
 

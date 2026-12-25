@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'util'
 import { z } from 'zod'
 import { isJsonObject } from '../middleware/json-body-errors'
 import { workflowSourceSchema } from '@ficus/shared'
@@ -9,10 +10,11 @@ import { Schedule } from '../entities/Schedule'
 import { Agent } from '../entities/Agent'
 import { inArray } from 'drizzle-orm'
 import { agents, db } from '../db'
-import type { ScheduleScopeType } from '@ficus/shared'
+import type { ScheduleAction, ScheduleScopeType } from '@ficus/shared'
 import { filterToAccessibleSquads, requireEntityPermission } from '../middleware/require-entity-permission'
 import { hasPermission } from '../services/rbac'
 import type { Identity } from '../services/rbac'
+import { scheduleActionRefusal, scheduleRunRefusal } from '../services/scheduling/action-access'
 import { ScheduleExecutionError } from '../services/scheduling/failure-classifier'
 import { routeParam } from '../lib/route-param'
 import { publicAppUrlForRequest } from '../lib/request-app-url'
@@ -110,6 +112,11 @@ async function canAccessScheduleScope(
   return hasPermission(identity, permission)
 }
 
+/** Whether an update carries a different action; edit forms send the stored one back unchanged. */
+function changesAction(schedule: Schedule, action: ScheduleAction): boolean {
+  return !isDeepStrictEqual(JSON.parse(JSON.stringify(action)), schedule.action)
+}
+
 // GET /api/schedules
 schedulesRouter.get('/', async (c) => {
   const identity: Identity | undefined = c.get('identity')
@@ -172,7 +179,7 @@ schedulesRouter.post('/', async (c) => {
     const body = await c.req.json()
     const identity: Identity | undefined = c.get('identity')
     if (!identity) return c.json({ error: 'Unauthorized' }, 401)
-    const { scopeType, scopeId, action } = isJsonObject(body) ? body : {}
+    const { scopeType, scopeId } = isJsonObject(body) ? body : {}
     const scope = scopeTypeSchema.safeParse(scopeType)
     if (
       !scope.success ||
@@ -183,9 +190,12 @@ schedulesRouter.post('/', async (c) => {
       return c.json({ error: 'Forbidden' }, 403)
     }
     c.set('authzChecked', true)
-    if (isJsonObject(action) && action.type === 'create_work_stream' && action.workflow)
-      await authorizeWorkflowSource(identity, workflowSourceSchema.parse(action.workflow), scopeId)
-    const schedule = await Schedule.create(createScheduleInputSchema.parse(body))
+    const input = createScheduleInputSchema.parse(body)
+    const refusal = await scheduleActionRefusal(identity, input, input.action)
+    if (refusal) return c.json({ error: refusal }, 403)
+    if (input.action.type === 'create_work_stream' && input.action.workflow)
+      await authorizeWorkflowSource(identity, input.action.workflow, scopeId)
+    const schedule = await Schedule.create(input)
     return c.json(schedule.toJson(), 201)
   } catch (error) {
     if (error instanceof WorkflowError) return c.json({ error: error.message }, error.status)
@@ -201,12 +211,11 @@ schedulesRouter.patch('/:id', requireEntityPermission('schedules:update', loadSc
   try {
     const body = await c.req.json()
     if (!isJsonObject(body)) return c.json({ error: 'Invalid schedule request.' }, 400)
-    const nextScopeId = body.scopeId ?? schedule.scopeId
+    const identity: Identity = c.get('identity')!
     if (body.scopeType !== undefined || body.scopeId !== undefined) {
       const nextScope = scopeTypeSchema.safeParse(body.scopeType ?? schedule.scopeType)
-      const identity: Identity | undefined = c.get('identity')
+      const nextScopeId = body.scopeId ?? schedule.scopeId
       if (
-        !identity ||
         !nextScope.success ||
         typeof nextScopeId !== 'string' ||
         !(await canAccessScheduleScope(identity, 'schedules:update', nextScope.data, nextScopeId))
@@ -214,15 +223,18 @@ schedulesRouter.patch('/:id', requireEntityPermission('schedules:update', loadSc
         return c.json({ error: 'Forbidden' }, 403)
       }
     }
-    const action = body.action ?? schedule.action
-    if (
-      isJsonObject(action) &&
-      action.type === 'create_work_stream' &&
-      action.workflow &&
-      typeof nextScopeId === 'string'
-    )
-      await authorizeWorkflowSource(c.get('identity')!, workflowSourceSchema.parse(action.workflow), nextScopeId)
-    await schedule.update(updateScheduleInputSchema.parse(body))
+    const input = updateScheduleInputSchema.parse(body)
+    // An update never moves a schedule, so its action is authorized where it will run: the stored scope.
+    if (input.action && changesAction(schedule, input.action)) {
+      const refusal = await scheduleActionRefusal(identity, schedule, input.action)
+      if (refusal) return c.json({ error: refusal }, 403)
+      if (input.action.type === 'create_work_stream' && input.action.workflow)
+        await authorizeWorkflowSource(identity, input.action.workflow, schedule.scopeId)
+    } else if (input.schedule || input.enabled) {
+      const refusal = await scheduleRunRefusal(identity, schedule, schedule.action)
+      if (refusal) return c.json({ error: refusal }, 403)
+    }
+    await schedule.update(input)
     return c.json(schedule.toJson())
   } catch (error) {
     if (error instanceof WorkflowError) return c.json({ error: error.message }, error.status)
@@ -242,6 +254,8 @@ schedulesRouter.post('/:id/trigger', requireEntityPermission('schedules:trigger'
   if (!schedule) return c.json({ error: 'Not found' }, 404)
 
   try {
+    const refusal = await scheduleRunRefusal(c.get('identity')!, schedule, schedule.action)
+    if (refusal) return c.json({ error: refusal }, 403)
     await schedule.trigger()
     return c.json({ triggered: true, schedule: schedule.toJson() })
   } catch (error) {
@@ -255,6 +269,8 @@ schedulesRouter.post('/:id/enable', requireEntityPermission('schedules:update', 
   if (!schedule) return c.json({ error: 'Not found' }, 404)
 
   try {
+    const refusal = await scheduleRunRefusal(c.get('identity')!, schedule, schedule.action)
+    if (refusal) return c.json({ error: refusal }, 403)
     await schedule.enable()
     return c.json(schedule.toJson())
   } catch (error) {
@@ -283,6 +299,9 @@ schedulesRouter.post(
     const baseUrl = publicAppUrlForRequest(c)
 
     try {
+      // The token lets its holder run the action with added text, so this counts as writing it.
+      const refusal = await scheduleActionRefusal(c.get('identity')!, schedule, schedule.action)
+      if (refusal) return c.json({ error: refusal }, 403)
       const result = await schedule.enableWebhook(baseUrl)
       return c.json(result)
     } catch (error) {
@@ -317,6 +336,8 @@ schedulesRouter.post(
     const baseUrl = publicAppUrlForRequest(c)
 
     try {
+      const refusal = await scheduleActionRefusal(c.get('identity')!, schedule, schedule.action)
+      if (refusal) return c.json({ error: refusal }, 403)
       const result = await schedule.regenerateWebhookToken(baseUrl)
       return c.json(result)
     } catch (error) {

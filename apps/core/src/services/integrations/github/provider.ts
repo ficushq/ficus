@@ -33,7 +33,8 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
               { ...connection, configuration },
               await resolveCredential(parsed),
               fetchImpl ?? fetch,
-              signal
+              signal,
+              cursor
             )
           if ('kind' in configuration && configuration.kind === 'webhook-catch-up')
             return catchUp.poll({ ...connection, configuration }, cursor, signal)

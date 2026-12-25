@@ -200,10 +200,10 @@ describe('role-independent delivery guidance', () => {
         // instructions: the composed prompt carries each exactly once, and the static rules
         // keep only the invariant.
         expect(base).not.toContain('Rework at completion-ready')
-        expect(base).not.toContain('Each CI notification reports one workflow run')
+        expect(base).not.toContain('one CI notice per commit')
         expect(base.replace(/\s+/g, ' ')).toContain('Never edit against a completed attempt')
         if (mode !== 'review-approval' && mode !== 'deliverable' && mode !== 'direct-merge')
-          expect(composed.split('Each CI notification reports one workflow run')).toHaveLength(2)
+          expect(composed.split('one CI notice per commit')).toHaveLength(2)
         expect(composed.split('Rework at completion-ready')).toHaveLength(2)
         if (mode === 'auto-merge') {
           expect(composed).toContain('enable native auto-merge now')

@@ -20,6 +20,7 @@ const PULL_REQUEST_EVENTS = [
   'comment',
   'review_comment',
   'ci_completed',
+  'checks_reported',
 ]
 /** Terminal pull request events: they route to the delivery owner, never to `changeEventsTo`. */
 const PULL_REQUEST_DELIVERY_EVENTS = ['merged', 'closed']

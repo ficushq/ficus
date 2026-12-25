@@ -44,6 +44,7 @@ export class GitHubWebhookGap {
   #loading: Promise<void> | null = null
   #open: { since: Date; round: number; startedAt: number; done: Set<string> } | null = null
   #round = 0
+  #tickedAt: number | null = null
 
   constructor(
     private readonly store: GitHubWebhookGapStore,
@@ -65,7 +66,11 @@ export class GitHubWebhookGap {
   async tick(): Promise<void> {
     await this.#load()
     const now = this.now()
+    const silent = this.#tickedAt !== null && now.getTime() - this.#tickedAt > MAX_SILENCE_MS
+    this.#tickedAt = now.getTime()
     if (this.#open) {
+      // Suspended while reading back: what was read before that does not cover it.
+      if (silent) return this.reportLostDelivery()
       if (now.getTime() - this.#open.startedAt < MAX_CATCH_UP_MS) return
       log.warn(`Stopped reading back GitHub activity since ${this.#open.since.toISOString()}: some of it is unreadable`)
       this.#close()

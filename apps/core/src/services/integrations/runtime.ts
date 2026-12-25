@@ -108,9 +108,10 @@ import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
 import { githubWebhookGap } from './github/webhook-gap'
-import { isMissedGitHubEvent } from './github/webhook-catch-up'
+import { publishReadBackGitHubEvent } from './github/ingress'
 import { discoverGitHubRelayInterests } from './relay/github-interests'
 import { webhookDeliveryHealth, webhookDeliveryIssues } from '../webhooks/retry'
+import { nudgeGitHubChecks } from './github/checks-nudge'
 import { notifyPendingPrChecksChanged } from './github/pr-checks-store'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './github/database-watch-source'
 import { expandGitHubRepositories } from './github/repository-enumeration-runtime'
@@ -543,23 +544,18 @@ export const integrationEventPollingRuntime = new EventPollingRunner({
   resolveCapability: (watch) =>
     integrationRegistry.capability(watch.providerKey, watch.connection.adapterVersion, 'event_polling'),
   observe: async (event, watch) => {
-    const catchUp = watch.providerKey === 'github' && watch.catchUpRound !== undefined
-    if (catchUp && !(await isMissedGitHubEvent(event, watch.connection.squadId))) {
-      observedPollingSquads.set(event, [])
-      return
-    }
-    const handled = await publishIntegrationOutputs(
-      watch.providerKey,
-      watch.providerKey === 'github'
-        ? { ...event, githubObservation: { kind: 'poll', ...(catchUp ? { late: true } : {}) } }
-        : event,
-      {
-        kind: 'connection',
-        connectionId: watch.connection.id,
-        squadId: watch.connection.squadId,
-      }
-    )
+    const assignment = { connectionId: watch.connection.id, squadId: watch.connection.squadId }
+    const handled =
+      watch.providerKey === 'github' && watch.catchUpRound !== undefined
+        ? await publishReadBackGitHubEvent(event, assignment)
+        : await publishIntegrationOutputs(
+            watch.providerKey,
+            watch.providerKey === 'github' ? { ...event, githubObservation: { kind: 'poll' } } : event,
+            { kind: 'connection', ...assignment }
+          )
     observedPollingSquads.set(event, handled)
+    // Without webhooks, a polled push is what says that the commit's checks start over.
+    if (watch.providerKey === 'github') await nudgeGitHubChecks(event)
   },
   dispatch: (event, watch) =>
     dispatchVerifiedWebhookEvent(watch.providerKey, event, {

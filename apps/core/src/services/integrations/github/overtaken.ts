@@ -13,8 +13,12 @@ export interface ObservedChange {
   assignee: string
   reviewer: string
   team: string
+  label: string
   headSha: string
   nativeId: string
+  eventKey: string
+  /** Read back from GitHub after a gap, not delivered by it. */
+  readBack: boolean
 }
 
 const text = (value: unknown) => (typeof value === 'string' ? value : '')
@@ -33,6 +37,8 @@ const WRITTEN = ['opened', 'edited']
 const OPPOSITE: Record<string, string> = {
   assigned: 'unassigned',
   unassigned: 'assigned',
+  labeled: 'unlabeled',
+  unlabeled: 'labeled',
   ready_for_review: 'converted_to_draft',
   converted_to_draft: 'ready_for_review',
 }
@@ -47,8 +53,11 @@ export function observedChange(fact: IntegrationOutputFact): ObservedChange {
     assignee: text(data.assignee),
     reviewer: text(data.requestedReviewer),
     team: text(data.requestedTeam),
+    label: text(data.label),
     headSha: text((data.pullRequest as { headSha?: unknown } | undefined)?.headSha),
     nativeId: fact.github?.content?.nativeId ?? '',
+    eventKey: fact.eventKey,
+    readBack: fact.late === true && fact.github?.observation?.kind === 'poll',
   }
 }
 
@@ -86,7 +95,12 @@ export function isOvertaken(change: ObservedChange, others: readonly ObservedCha
           other.team === change.team) ||
         (other.output === 'pull_request.reviewed' && !!change.reviewer && other.actor === change.reviewer)
     )
-  return later.some((other) => other.action === OPPOSITE[change.action] && other.assignee === change.assignee)
+  // Events recorded before the label name was kept say nothing about which label it was.
+  if (['labeled', 'unlabeled'].includes(change.action) && !change.label) return false
+  return later.some(
+    (other) =>
+      other.action === OPPOSITE[change.action] && other.assignee === change.assignee && other.label === change.label
+  )
 }
 
 /** The squad's raw observations of one pull request or issue, newest first. */
@@ -101,8 +115,12 @@ export async function observedChanges(squadId: string, resourceKey: string): Pro
       assignee: field('{data,assignee}'),
       reviewer: field('{data,requestedReviewer}'),
       team: field('{data,requestedTeam}'),
+      label: field('{data,label}'),
       headSha: field('{data,pullRequest,headSha}'),
       nativeId: field('{github,content,nativeId}'),
+      eventKey: field('{eventKey}'),
+      late: field('{late}'),
+      transport: field('{github,observation,kind}'),
     })
     .from(integrationOutputEvents)
     .where(
@@ -123,8 +141,11 @@ export async function observedChanges(squadId: string, resourceKey: string): Pro
     assignee: row.assignee ?? '',
     reviewer: row.reviewer ?? '',
     team: row.team ?? '',
+    label: row.label ?? '',
     headSha: row.headSha ?? '',
     nativeId: row.nativeId ?? '',
+    eventKey: row.eventKey ?? '',
+    readBack: row.late === 'true' && row.transport === 'poll',
   }))
 }
 

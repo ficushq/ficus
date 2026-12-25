@@ -203,7 +203,9 @@ export class EventPollingRunner {
       const result = await deadline(capability.poll(watch.connection, claimed.cursor, watchSignal))
       for (const event of result.events) await deadline(this.#dispatchOnce(event, watch))
       const completedAt = this.#options.now?.() ?? new Date()
-      const nextPollAt = new Date(completedAt.getTime() + this.#interval(watch.active, result.suggestedIntervalMs))
+      const nextPollAt = new Date(
+        completedAt.getTime() + this.#interval(watch.active && !result.idle, result.suggestedIntervalMs)
+      )
       await deadline(
         this.#options.cursorStore.save(
           watch.providerKey,

@@ -9,6 +9,9 @@ const change = (output: string, action: string, at: number, extra: Partial<Obser
   assignee: '',
   reviewer: '',
   team: '',
+  label: '',
+  eventKey: '',
+  readBack: false,
   headSha: '',
   nativeId: '',
   ...extra,
@@ -18,6 +21,7 @@ const merged = (at: number) => change('pull_request.merged', 'closed', at)
 const reopened = (at: number) => change('pull_request.updated', 'reopened', at)
 const push = (at: number, headSha: string) => change('pull_request.updated', 'synchronize', at, { headSha })
 const ci = (at: number, headSha: string) => change('pull_request.ci_completed', 'completed', at, { headSha })
+const label = (at: number, action: string, name: string) => change('issue.updated', action, at, { label: name })
 const request = (at: number, reviewer: string) =>
   change('pull_request.review_requested', 'review_requested', at, { reviewer })
 
@@ -76,6 +80,10 @@ describe('isOvertaken', () => {
       [change('issue.updated', 'closed', 2)],
       true,
     ],
+    ['a label that was removed', label(1, 'labeled', 'bug'), [label(2, 'unlabeled', 'bug')], true],
+    ['a removed label that was added again', label(1, 'unlabeled', 'bug'), [label(2, 'labeled', 'bug')], true],
+    ['a label when another one was removed', label(1, 'labeled', 'bug'), [label(2, 'unlabeled', 'docs')], false],
+    ['a label recorded without its name', label(1, 'labeled', ''), [label(2, 'unlabeled', '')], false],
   ] as Array<[string, ObservedChange, ObservedChange[], boolean]>)('%s', (_name, event, others, expected) => {
     expect(isOvertaken(event, others)).toBe(expected)
   })

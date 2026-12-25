@@ -97,11 +97,17 @@ export function deliveryEventsForReference(reference: CodeHostReference, events:
 }
 
 /**
+ * CI outputs. Neither a workflow run nor the notice about all checks on a commit establishes the
+ * current head, and neither one reads as merge readiness: only a provider snapshot does.
+ */
+const CI_OUTPUTS = ['pull_request.ci_completed', 'pull_request.checks_reported']
+
+/**
  * The pull request's current head: the newest non-CI evidence naming one. Late CI on an old
  * commit cannot change the head. Undefined when no well-formed head has been observed.
  */
 export function deliveryCurrentHead(matching: DeliveryEvent[]): { snapshot: DeliveryEvent; head: string } | undefined {
-  const snapshot = matching.find((event) => event.output !== 'pull_request.ci_completed' && deliveryEventHead(event))
+  const snapshot = matching.find((event) => !CI_OUTPUTS.includes(event.output) && deliveryEventHead(event))
   const head = snapshot && deliveryEventHead(snapshot)
   return snapshot && head && /^[a-f0-9]{40}$/.test(head) ? { snapshot, head } : undefined
 }

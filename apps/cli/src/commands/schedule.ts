@@ -96,6 +96,8 @@ Find ids with list --squad <squad-id>, and check there before adding a duplicate
 Pause with disable <id>, resume with enable <id>, remove with delete <id>.
 trigger <id> runs it now in place of its next run, so a --run-at schedule is then finished.
 When an agent goes dormant, schedules aimed at it are disabled; waking it does not restore them.
+You need the permission for what a schedule does: workstreams:create, agents:create or inbox:write.
+Without it, ask your manager. Reminders to yourself are always allowed.
 Scheduled work follows its flow and delivery policy; a schedule grants no authority,
 and never use one to get around a pause or an open wait.
 `

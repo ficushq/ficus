@@ -101,6 +101,19 @@ describe('GitHubWebhookGap', () => {
     expect(await current.current()).toMatchObject({ since: at(-8).toISOString() })
   })
 
+  test('a host suspended while reading back starts over', async () => {
+    const { clock, gap } = fixture(at(-3))
+    const current = gap()
+    await current.tick()
+    const { round } = (await current.current())!
+    current.markDone('a', round)
+    clock.now = at(60)
+    await current.tick()
+    expect(current.isDone('a')).toBe(false)
+    current.settle(round, 0)
+    expect(await current.current()).toMatchObject({ since: at(-8).toISOString() })
+  })
+
   test('is bounded: at most seven days back, and it does not stay open for ever', async () => {
     const { clock, store, gap } = fixture(at(-60 * 24 * 30))
     const current = gap()

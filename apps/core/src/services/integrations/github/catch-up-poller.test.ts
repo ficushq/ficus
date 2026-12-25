@@ -196,6 +196,9 @@ test('isNews drops what was already recorded', () => {
     assignee: '',
     reviewer: '',
     team: '',
+    label: '',
+    eventKey: '',
+    readBack: false,
     headSha: '',
     nativeId: '',
     ...extra,
@@ -206,6 +209,9 @@ test('isNews drops what was already recorded', () => {
   expect(isNews(change('synchronize', { headSha: 'b' }), [change('opened', { headSha: 'a' })])).toBe(true)
   expect(isNews(change('synchronize', { headSha: 'a' }), [change('labeled', { headSha: 'a' })])).toBe(false)
   expect(isNews(change('synchronize', { headSha: 'a' }), [])).toBe(false)
+  // A CI notice names the commit although its push was never received.
+  const notice = change('finished', { output: 'pull_request.checks_reported', headSha: 'b' })
+  expect(isNews(change('synchronize', { headSha: 'b' }), [notice, change('opened', { headSha: 'a' })])).toBe(true)
   const request = (at: number, reviewer = 'me') => change('review_requested', { at, reviewer })
   expect(isNews(request(1_000_000), [request(1_002_000)])).toBe(false)
   expect(isNews(request(1_000_000), [request(100), request(1_000_000, 'you')])).toBe(true)
