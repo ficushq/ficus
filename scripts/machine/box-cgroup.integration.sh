@@ -30,6 +30,8 @@ TRACE="${TARGET%/*}/box-provision-ci-trace.sh"
 CAPTURE="${TARGET%/*}/box-provision-ci-capture.sh"
 BOX="box_$(printf '%s' "${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}-${RANDOM}" | sha256sum | cut -c1-12)"
 if id -u "$BOX" >/dev/null 2>&1; then exit 2; fi
+OTHER="box_$(printf '%s' "$BOX-other" | sha256sum | cut -c1-12)"
+if id -u "$OTHER" >/dev/null 2>&1 || [ -e /var/lib/ficus ]; then exit 2; fi
 reserved="$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)"
 uid='' owned=false caller=''
 
@@ -63,6 +65,10 @@ cleanup() {
   local rc=$?
   trap - EXIT
   if [ "$owned" = true ]; then
+    if id -u "$OTHER" >/dev/null 2>&1; then
+      timeout --kill-after=5s 60s bash "$TARGET" --unix-user "$OTHER" --remove || rc=1
+    fi
+    rm -rf -- "/etc/systemd/system/ficus-box-$OTHER.service.d"
     # A failed provision may already have created the user/manager.
     uid="$(id -u "$BOX" 2>/dev/null)" || uid=''
     if [ -n "$uid" ]; then
@@ -77,6 +83,8 @@ cleanup() {
       rm -f -- "/etc/systemd/system/user-$uid.slice.d/50-ficus-box.conf" \
         "/etc/systemd/system/user-$uid.slice.d/60-ficus-box-ports.conf"
       rmdir -- "/etc/systemd/system/user-$uid.slice.d" || rc=1
+      rm -f -- "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf" "/etc/tmpfiles.d/ficus-box-$BOX.conf"
+      rmdir -- "/etc/systemd/system/user@$uid.service.d" 2>/dev/null || true
       for slice in system.slice user.slice user-0.slice ficus.slice ficus-box.slice; do
         rm -f -- "/etc/systemd/system/$slice.d/50-ficus-memory-floor.conf"
         rmdir -- "/etc/systemd/system/$slice.d" 2>/dev/null || true
@@ -85,7 +93,7 @@ cleanup() {
       rmdir -- /etc/systemd/user/ficus-docker.slice.d 2>/dev/null || true
     fi
     if [ -n "$uid" ]; then timeout --kill-after=5s 10s userdel --remove "$BOX" || rc=1; fi
-    rm -rf -- /opt/ficus
+    rm -rf -- /opt/ficus /var/lib/ficus/box-tmp
     rm -f /etc/sysctl.d/90-ficus-box-ports.conf
     printf '%s\n' "$reserved" >/proc/sys/net/ipv4/ip_local_reserved_ports
     timeout --kill-after=5s 10s systemctl daemon-reload || rc=1
@@ -326,12 +334,97 @@ assert_killed_daemon_recovery() {
   echo 'PASS killed-daemon recovery'
 }
 
+# Two real boxes on one host, one per unit mode: neither can list, read or
+# replace what the other keeps in the world-writable directories, by the
+# literal path. BOX runs in its user manager, OTHER in its own system unit.
+SHARED_DIRS='/tmp /var/tmp /dev/shm /run/lock'
+in_box() { # SCRIPT: a command of BOX, started by its manager like its server
+  timeout --kill-after=5s 60s runuser -u "$BOX" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" \
+    systemd-run --user --quiet --pipe --wait --collect -E "DOCKER_HOST=unix:///run/user/$uid/docker.sock" \
+    -E "HOME=/home/$BOX" -E "DOCKER_CONFIG=/home/$BOX/.docker" -E DOCKER_CONTEXT= /bin/bash -c "$1"
+}
+in_other() { # SCRIPT: as OTHER, inside the namespaces of its running unit
+  timeout --kill-after=5s 60s nsenter --mount --ipc --target "$(systemctl show -p MainPID --value "ficus-box-$OTHER.service")" \
+    runuser -u "$OTHER" -- /bin/bash -c "$1"
+}
+assert_private_tmp() {
+  local dir manager out old=/tmp/ficus-ci-old-file kept
+  manager="$(systemctl show -p MainPID --value "user@$uid.service")"
+  bash "$CAPTURE" 150s bash "$TRACE" "$TARGET" --sandbox-id agent_tmp_ci --unix-user "$OTHER" \
+    --unit-mode system --port 50124 --nproc 2 --memtotal-kb 1048576
+  # No server bundle here: keep the installed unit, with a sleeping main process.
+  # Type=exec: start returns only once that process is inside its namespaces.
+  install -d "/etc/systemd/system/ficus-box-$OTHER.service.d"
+  printf '[Service]\nType=exec\nExecStartPre=\nExecStart=\nExecStart=/bin/sleep 600\n' \
+    >"/etc/systemd/system/ficus-box-$OTHER.service.d/ci.conf"
+  systemctl daemon-reload
+  systemctl start "ficus-box-$OTHER.service"
+  for dir in $SHARED_DIRS; do
+    in_box "umask 022; echo from-box >$dir/ficus-ci-name"
+    # shellcheck disable=SC2016
+    check "$dir: the other box cannot list it" "$(in_other "ls -A $dir")" ''
+    check "$dir: nor read it" "$(in_other "cat $dir/ficus-ci-name 2>/dev/null || echo refused")" refused
+    in_other "umask 022; echo from-other >$dir/ficus-ci-name; echo x >$dir/ficus-ci-other"
+    check "$dir: writing the same name replaces nothing" "$(in_box "cat $dir/ficus-ci-name")" from-box
+    check "$dir: and the first box sees nothing of the other" \
+      "$(in_box "ls -A $dir | grep -c ficus-ci-other || true")" 0
+    check "$dir: nothing reached the host's own directory" "$([ -e "$dir/ficus-ci-name" ] && echo yes || echo no)" no
+  done
+  for out in "/var/lib/ficus/box-tmp" "/var/lib/ficus/box-tmp/$BOX/tmp" "/proc/$manager/root/tmp"; do
+    check "the other box cannot reach $out" "$(in_other "ls $out >/dev/null 2>&1 && echo reached || echo refused")" refused
+  done
+  check 'IPC namespaces differ' "$([ "$(in_box 'readlink /proc/self/ns/ipc')" != "$(in_other 'readlink /proc/self/ns/ipc')" ] && echo yes)" yes
+
+  # Docker resolves a /tmp path to the files the box's commands see.
+  check 'Docker bind mount of a /tmp path' "$(in_box 'mkdir -p /tmp/ficus-ci-mount && echo in >/tmp/ficus-ci-mount/in &&
+    docker run --rm --network=none -v /tmp/ficus-ci-mount:/m busybox:1.37.0 sh -c "cat /m/in; echo out >/m/out" &&
+    cat /tmp/ficus-ci-mount/out' | paste -sd' ' -)" 'in out'
+
+  # An agent box's server stops when idle: its files must still be there after.
+  systemctl restart "ficus-box-$OTHER.service"
+  check 'files survive a restart of the unit' "$(in_other 'cat /tmp/ficus-ci-name /var/tmp/ficus-ci-name' | paste -sd' ' -)" \
+    'from-other from-other'
+  # The boot-time cleanup, for this box's rule only.
+  systemctl stop "ficus-box-$OTHER.service"
+  systemd-tmpfiles --create --remove --boot "/etc/tmpfiles.d/ficus-box-$OTHER.conf"
+  systemctl start "ficus-box-$OTHER.service"
+  check 'boot empties /tmp and keeps /var/tmp' \
+    "$(in_other 'ls -A /tmp; stat -c %a /tmp; cat /var/tmp/ficus-ci-name' | paste -sd' ' -)" '1777 from-other'
+
+  # A box from before this: its manager runs on the host's /tmp, and one
+  # provision must not stop its container for a private one.
+  rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
+  systemctl daemon-reload
+  timeout --kill-after=5s 60s systemctl restart "user@$uid.service"
+  userctl start docker.service
+  in_box "umask 022; echo old >$old"
+  check 'fixture: the old manager uses the host /tmp' "$(stat -c '%U %a' "$old")" "$BOX 644"
+  manager="$(systemctl show -p MainPID --value "user@$uid.service")"
+  kept="$(docker_box run -d --name tmp-kept --network=none --restart=no busybox:1.37.0 sleep 300)"
+  out="$(provision)"
+  printf '%s\n' "$out"
+  check 'a running container postpones the change' "$(grep -c "FICUS_BOX_TMP_SHARED box=$BOX running_containers=1:" <<<"$out")" 1
+  check 'and keeps the manager' "$(systemctl show -p MainPID --value "user@$uid.service")" "$manager"
+  check 'and the container' "$(docker_box inspect -f '{{.State.Running}}' "$kept")" true
+  docker_box rm --force "$kept" >/dev/null
+  provision
+  check 'without one the box gets its private /tmp' "$(in_box "[ -e $old ] && echo shared || echo private")" private
+  check 'its old file stays, closed to other boxes' "$(stat -c '%U %a' "$old")" "$BOX 600"
+  rm -f "$old"
+
+  bash "$TARGET" --unix-user "$OTHER" --remove
+  check 'removal deletes only that box' "$(ls /var/lib/ficus/box-tmp)" "$BOX"
+  rm -rf -- "/etc/systemd/system/ficus-box-$OTHER.service.d"
+  echo 'PASS private tmp'
+}
+
 provision
 assert_delegated_workloads system
 assert_delegated_workloads user
 # One small public fixture image; no workload/build/test DB images or host daemon.
 docker_box pull busybox:1.37.0 >/dev/null
 assert_workload first-provision
+assert_private_tmp
 # systemd launches the daemon independently of the provisioning shell. Poison
 # this fixture's own manager too; the Docker unit must override these paths.
 userctl set-environment "HOME=$caller" "XDG_RUNTIME_DIR=$caller/run" \
@@ -356,4 +449,5 @@ assert_workload manager-recreation
 assert_killed_daemon_recovery
 printf '2 delegated workload phases passed\n'
 printf '1 killed-daemon recovery phase passed\n'
+printf '1 private tmp phase passed\n'
 printf '5 real rootless containment phases passed\n'

@@ -727,6 +727,172 @@ slice_dropin_dir() {
   fi
 }
 
+# --- Private /tmp per box -----------------------------------------------------
+#
+# Every box is a unix user on a shared host, so the host's world-writable
+# directories would be shared between boxes: names collide, and files written
+# with the default umask are readable by the others. Each box therefore gets
+# its own view of them, in the mount namespace of the unit that starts all of
+# its processes:
+#   system mode  ficus-box-<user>.service itself
+#   user mode    user@<uid>.service, through a root-owned drop-in: the box's
+#                manager, its server, every command and rootless Docker all
+#                descend from it, so Docker bind mounts of /tmp paths resolve
+#                to the same files the box's commands see
+#
+# /tmp and /var/tmp are bind mounts of directories under BOX_TMP_ROOT, not
+# PrivateTmp=, because systemd deletes a PrivateTmp when the unit stops and an
+# agent box's server stops after every idle window. BOX_TMP_ROOT and the box's
+# directory in it are root-only, and only the two leaves are writable (1777,
+# owned by root, like the real /tmp). They are deliberately NOT in the box's
+# home: systemd follows symlinks in a bind source, so a source path the box can
+# change could be pointed at another box's directory.
+#
+# A missing source directory fails the unit rather than falling back to the
+# shared /tmp. The tmpfiles rule recreates it at boot, and every provision does.
+#
+# Not covered: a box user's cron jobs, which start from cron.service, and
+# /var/crash and /run/screen (docs/wiki/machines/runtime-provisioning.md).
+BOX_TMP_ROOT="/var/lib/ficus/box-tmp"
+BOX_TMP_DROPIN=50-ficus-box-tmp.conf
+
+render_box_tmp_directives() {
+  local dir="${BOX_TMP_ROOT}/${UNIX_USER}"
+  # The options are passed to the kernel as written: systemd expands specifiers
+  # only in the path, so the percent sign must NOT be doubled.
+  printf '%s\n' \
+    "BindPaths=${dir}/tmp:/tmp" \
+    "BindPaths=${dir}/var-tmp:/var/tmp" \
+    'TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=50%' \
+    'TemporaryFileSystem=/run/lock:mode=1777,nosuid,nodev,noexec,size=5M' \
+    'PrivateIPC=yes'
+}
+
+# The cleanup Ubuntu applies to the real directories: /tmp is emptied at boot
+# and loses entries older than 30 days, /var/tmp is left alone.
+render_box_tmpfiles() {
+  local dir="${BOX_TMP_ROOT}/${UNIX_USER}"
+  printf '%s\n' \
+    "d ${BOX_TMP_ROOT} 0700 root root -" \
+    "d ${dir} 0700 root root -" \
+    "D ${dir}/tmp 1777 root root 30d" \
+    "d ${dir}/var-tmp 1777 root root -"
+}
+
+box_tmpfiles_path() { # BOX_USER
+  printf '%s/etc/tmpfiles.d/ficus-box-%s.conf' "${FICUS_HOST_ROOT}" "$1"
+}
+
+user_manager_dropin_dir() {
+  printf '%s/user@%s.service.d' "${SYSTEMD_SYSTEM_DIR}" "$(box_uid)"
+}
+
+# The directories, their cleanup rule and, for a user-mode box, the manager's
+# drop-in. Runs before the provision's reload, which loads the drop-in, and so
+# before linger can start a new box's manager.
+install_box_tmp() {
+  local root="${FICUS_HOST_ROOT}${BOX_TMP_ROOT}" dropin
+  "${SUDO[@]}" mkdir -p "${root%/*}" "${FICUS_HOST_ROOT}/etc/tmpfiles.d" || return 1
+  "${SUDO[@]}" install -d -o root -g root -m 0700 "${root}" "${root}/${UNIX_USER}" || return 1
+  "${SUDO[@]}" install -d -o root -g root -m 1777 "${root}/${UNIX_USER}/tmp" "${root}/${UNIX_USER}/var-tmp" || return 1
+  render_box_tmpfiles | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(box_tmpfiles_path "${UNIX_USER}")" || return 1
+  [ "${UNIT_MODE}" = user ] || return 0
+  dropin="$(user_manager_dropin_dir)" || return 1
+  "${SUDO[@]}" install -d -m 0755 "${dropin}" || return 1
+  { echo '[Service]'; render_box_tmp_directives; } \
+    | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${dropin}/${BOX_TMP_DROPIN}"
+}
+
+# $1 = a user@<uid>.service.d directory. Only our file: the directory may hold
+# an operator's own drop-in.
+remove_user_manager_dropin() {
+  "${SUDO[@]}" rm -f "$1/${BOX_TMP_DROPIN}"
+  "${SUDO[@]}" rmdir "$1" 2>/dev/null || true
+}
+
+# A removed box's private directories. $1 = box user; its processes are gone.
+remove_box_tmp() {
+  [[ "$1" =~ ^box_[0-9a-f]{12}$ ]] || return 1
+  "${SUDO[@]}" rm -f "$(box_tmpfiles_path "$1")"
+  "${SUDO[@]}" rm -rf --one-file-system "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1"
+}
+
+# Whether the box's RUNNING user manager sees the private /tmp: 0 yes, 1 no (or
+# it cannot be told), 2 when no manager runs.
+user_manager_tmp_private() {
+  local uid pid seen own
+  uid="$(box_uid)" || return 1
+  "${SUDO[@]}" systemctl is-active --quiet "user@${uid}.service" || return 2
+  pid="$("${SUDO[@]}" timeout --kill-after=5s 20s systemctl show -p MainPID --value "user@${uid}.service")" || return 1
+  [[ "${pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  seen="$("${SUDO[@]}" stat -L -c '%d:%i' "${FICUS_HOST_ROOT}/proc/${pid}/root/tmp" 2>/dev/null)" || return 1
+  own="$("${SUDO[@]}" stat -L -c '%d:%i' "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/${UNIX_USER}/tmp")" || return 1
+  [ "${seen}" = "${own}" ]
+}
+
+# How many Docker containers run in the box, from the cgroups its slice holds
+# (every payload scope is in it, see verify_docker_cgroup). Fails when that
+# cannot be read, so an unreadable slice never counts as "none".
+box_running_containers() {
+  local slice scopes scope n=0
+  slice="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-$(box_uid).slice"
+  [ -d "${slice}" ] || return 1
+  scopes="$("${SUDO[@]}" find "${slice}" -type d -name 'docker-*.scope' 2>/dev/null)" || return 1
+  while IFS= read -r scope; do
+    [ -n "${scope}" ] || continue
+    grep -qx 'populated 0' "${scope}/cgroup.events" 2>/dev/null || n=$((n + 1))
+  done <<<"${scopes}"
+  printf '%s' "${n}"
+}
+
+# A manager that was already running keeps the mounts it started with, so a box
+# provisioned before this existed needs its manager restarted ONCE. That stops
+# the box's containers, and one without a restart policy does not come back, so
+# it only happens while no container runs. Otherwise the box stays on the
+# shared directories, says so on stderr (Core logs it), and the next provision
+# or a reboot converts it. The box's own commands are not a reason to wait:
+# this provision restarts its server anyway.
+adopt_private_tmp() {
+  local rc=0 uid containers
+  user_manager_tmp_private || rc=$?
+  if [ "${rc}" = 1 ]; then
+    if ! containers="$(box_running_containers)"; then containers=unknown; fi
+    if [ "${containers}" != 0 ]; then
+      echo "box-provision.sh: FICUS_BOX_TMP_SHARED box=${UNIX_USER} running_containers=${containers}: its user manager still uses the host's shared /tmp; the next provision without running containers, or a reboot, gives it a private one" >&2
+      return 0
+    fi
+    uid="$(box_uid)" || return 1
+    echo "box-provision.sh: restarting ${UNIX_USER}'s user manager to give it a private /tmp" >&2
+    if [ "${DEFER_SOCKET_START}" = true ]; then
+      # Core holds this socket closed: the new manager must not start it at
+      # boot. provision_box enables it again, without starting it.
+      run_as_box rm -f "$(user_home)/.config/systemd/user/sockets.target.wants/${USER_SOCKET_NAME}" || return 1
+    fi
+    "${SUDO[@]}" timeout --kill-after=5s 60s systemctl stop "user@${uid}.service" || return 1
+    "${SUDO[@]}" timeout --kill-after=5s 60s systemctl start "user@${uid}.service" || return 1
+    if ! user_manager_tmp_private; then
+      echo "box-provision.sh: ${UNIX_USER}'s user manager restarted without its private /tmp" >&2
+      return 1
+    fi
+  fi
+  close_shared_tmp_entries
+}
+
+# What the box left in the host's shared directories stays there (it no longer
+# sees it, and the host's own cleanup removes it), but closed to boxes that
+# still use them. Only top-level entries this user owns, and run AS the box
+# user, so nothing of another box can be touched. Never fatal.
+close_shared_tmp_entries() {
+  local dir uid
+  local -a dirs=()
+  for dir in /tmp /var/tmp /dev/shm /run/lock; do
+    [ -d "${FICUS_HOST_ROOT}${dir}" ] && dirs+=("${FICUS_HOST_ROOT}${dir}")
+  done
+  [ "${#dirs[@]}" -gt 0 ] && uid="$(box_uid)" || return 0
+  run_as_box find "${dirs[@]}" -mindepth 1 -maxdepth 1 -uid "${uid}" \
+    ! -type l -perm /077 -exec chmod go-rwx -- {} + >/dev/null 2>&1 || true
+}
+
 # --- systemd-oomd backstop ----------------------------------------------------
 #
 # Floors and swap slow a runaway box down; systemd-oomd ends it. Under
@@ -928,10 +1094,11 @@ install_slice_limits() {
   "${SUDO[@]}" install -d -m 0755 "${dir}" || return 1
   printf '[Slice]\n%s\n' "${limits}" \
     | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "${dir}/50-ficus-box.conf" || return 1
-  # The port guard, the host floors and the user managers' Docker oomd policy
-  # reach systemd with the same daemon-reload.
+  # The port guard, the host floors, the private /tmp and the user managers'
+  # Docker oomd policy reach systemd with the same daemon-reload.
   install_port_guard || return 1
   install_host_memory_floors || return 1
+  install_box_tmp || return 1
   if [ "${WITH_DOCKER}" = true ]; then
     install_docker_oomd_dropin || return 1
   fi
@@ -945,6 +1112,7 @@ install_slice_limits() {
 # caller's single reload applies the deletion.
 remove_slice_limits() {
   "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)" "$(system_slice_dropin_dir)"
+  remove_user_manager_dropin "$(user_manager_dropin_dir)"
 }
 
 # --- Box port guard ----------------------------------------------------------
@@ -2045,6 +2213,7 @@ remove_box() {
     if box_slice_empty "${UNIX_USER}"; then
       stop_box_slice "${UNIX_USER}"
     fi
+    remove_box_tmp "${UNIX_USER}" || true
     release_box_lock_file
     return 0
   fi
@@ -2121,6 +2290,9 @@ remove_box() {
   "${SUDO[@]}" userdel -r "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel -rf "${UNIX_USER}" >/dev/null 2>&1 ||
     "${SUDO[@]}" userdel "${UNIX_USER}"
+  # Not archived, like the shared /tmp before it. Never fatal: a later
+  # provision's leftover cleanup retries it.
+  remove_box_tmp "${UNIX_USER}" || true
   # The one PID1 reload of this removal: it forgets the deleted units, links
   # and drop-ins. Never fatal: the account is already gone, and the next
   # provision's reload on this host applies the same deletions.
@@ -2278,9 +2450,10 @@ cleanup_removed_box_leftovers() {
   local -a candidates=()
   for path in "${lock_dir}"/ficus-box-box_*.lock "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.socket \
     "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.service "${SYSTEMD_SYSTEM_DIR}"/ficus-box-box_*.slice.d \
-    "${SYSTEMD_SYSTEM_DIR}"/*.wants/ficus-box-box_*; do
-    [[ "${path##*/}" =~ ^ficus-box-(box_[0-9a-f]{12})(\.lock|\.socket|\.service|-proxy\.service|\.slice\.d)$ ]] || continue
-    box="${BASH_REMATCH[1]}"
+    "${SYSTEMD_SYSTEM_DIR}"/*.wants/ficus-box-box_* "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}"/box_* \
+    "${FICUS_HOST_ROOT}"/etc/tmpfiles.d/ficus-box-box_*.conf; do
+    [[ "${path##*/}" =~ ^(ficus-box-)?(box_[0-9a-f]{12})(\.lock|\.socket|\.service|-proxy\.service|\.slice\.d|\.conf)?$ ]] || continue
+    box="${BASH_REMATCH[2]}"
     [ -n "${live[${box}]:-}" ] || [ -n "${seen[${box}]:-}" ] && continue
     seen["${box}"]=1
     candidates+=("${box}")
@@ -2309,6 +2482,18 @@ cleanup_removed_box_leftovers() {
     [ -z "$(find "${dir}" -maxdepth 1 -name '*-ficus-box*.conf' -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
     "${SUDO[@]}" rm -f "${dir}/50-ficus-box.conf" "${dir}/60-ficus-box-ports.conf"
     "${SUDO[@]}" rmdir "${dir}" 2>/dev/null || true
+    user_dropins=$((user_dropins + 1))
+    LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + 1))
+    [ "${user_dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
+  done
+  # And their user@<uid>.service.d drop-ins, under the same age rule.
+  for dir in "${SYSTEMD_SYSTEM_DIR}"/user@*.service.d; do
+    [[ "${dir##*/}" =~ ^user@([0-9]+)\.service\.d$ ]] || continue
+    uid="${BASH_REMATCH[1]}"
+    [ "${uid}" -ge 1000 ] && [ -f "${dir}/${BOX_TMP_DROPIN}" ] || continue
+    box_uid_exists "${uid}" && continue
+    [ -z "$(find "${dir}/${BOX_TMP_DROPIN}" -mmin "-${BOX_LEFTOVER_MIN_AGE_MINUTES}" 2>/dev/null)" ] || continue
+    remove_user_manager_dropin "${dir}"
     user_dropins=$((user_dropins + 1))
     LEFTOVER_DROPINS=$((LEFTOVER_DROPINS + 1))
     [ "${user_dropins}" -ge "${BOX_LEFTOVER_CLEANUP_LIMIT}" ] && break
@@ -2441,6 +2626,7 @@ cleanup_removed_box() (
   remove_system_unit_files "${box}"
   [ -e "${prefix}.slice.d" ] && dropins=1
   "${SUDO[@]}" rm -rf "${prefix}.slice.d"
+  remove_box_tmp "${box}"
   rm -f "${path}"
   printf '%s %s %s\n' "${units}" "${dropins}" "${had_lock}"
 )
@@ -2882,8 +3068,9 @@ ensure_dirs() {
 # without its env. The user unit keeps `%h` byte-for-byte as it always was.
 render_unit() {
   local home="$1"
-  local -a unit
+  local -a unit box_tmp
   if [ "${UNIT_MODE}" = "system" ]; then
+    mapfile -t box_tmp < <(render_box_tmp_directives)
     unit=(
       '[Unit]'
       'Description=Ficus sandbox server'
@@ -2896,6 +3083,7 @@ render_unit() {
       "Group=${UNIX_USER}"
       "WorkingDirectory=${home}"
       "RuntimeDirectory=$(runtime_dir_name)"
+      "${box_tmp[@]}"
       "Environment=FICUS_BOX_PORT=${PORT}"
       'Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock'
       "Environment=EXECUTOR_SOCKET=$(box_socket_file)"
@@ -3057,6 +3245,7 @@ reconcile_unit_mode() {
       "${SUDO[@]}" rm -f "${old_unit}" "$(user_socket_path "${home}")" "$(user_proxy_path "${home}")"
       sysu daemon-reload >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)"
+      remove_user_manager_dropin "$(user_manager_dropin_dir)"
       "${SUDO[@]}" loginctl disable-linger "${UNIX_USER}" >/dev/null 2>&1 || true
       # sysu starts the manager through PID1 when it is down, and no logind
       # session owns a manager started that way, so stop it explicitly rather
@@ -3184,7 +3373,11 @@ provision_box() {
     # is what keeps the service up; sysu reaches that manager without a session.
     # System mode deliberately has NO linger: skipping the per-box
     # `systemd --user` + dbus pair is the entire point (~13 MB each).
+    adopt_private_tmp || return 1
     "${SUDO[@]}" loginctl enable-linger "${UNIX_USER}"
+  else
+    # Its next server start has the private directories; the caller restarts it.
+    close_shared_tmp_entries
   fi
 
   # Converge hosts bootstrapped before the reservation existed: every

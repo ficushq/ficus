@@ -44,6 +44,7 @@ import {
   parseListeningLoopbackPorts,
   parseBoxUid,
   parseLeftoverCleanup,
+  parseSharedTmpContainers,
   parseMachineSnapshotOutput,
   parseStateDirFacts,
   pullPrivateArchive,
@@ -314,6 +315,15 @@ describe('output markers', () => {
     ).toBe(line)
     expect(parseLeftoverCleanup('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
     expect(parseLeftoverCleanup(`echo ${line}\n`)).toBeNull()
+  })
+
+  it('parses why a box still uses the shared /tmp from the script stderr', () => {
+    const notice = 'FICUS_BOX_TMP_SHARED box=box_aaaaaaaaaaaa running_containers='
+    expect(parseSharedTmpContainers(`box-provision.sh: NOTE x\nbox-provision.sh: ${notice}2: its user manager\n`)).toBe(
+      '2'
+    )
+    expect(parseSharedTmpContainers(`box-provision.sh: ${notice}unknown: its user manager\n`)).toBe('unknown')
+    expect(parseSharedTmpContainers('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
   })
 
   it('parses machine snapshot liveness and sections from the FICUS_ markers only', () => {

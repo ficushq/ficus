@@ -536,6 +536,56 @@ is set on k8s/docker, which keep the legacy no-enforcement path.
 (Ubuntu `useradd` leaves 0755), closing sibling reads of `~/memory`,
 `~/.ficus/skills`, `~/bin`; re-provisioning an existing box tightens it too.
 
+### Private /tmp per box
+
+Boxes share one machine, so its world-writable directories would otherwise be
+shared between squads. Each box has its own `/tmp`, `/var/tmp`, `/dev/shm`,
+`/run/lock` and IPC namespace. Programs keep using the literal paths, and no
+`TMPDIR` is needed.
+
+**How.** `box-provision.sh` sets the mounts on the unit that starts every
+process of the box: the box's own `ficus-box-<user>.service` in system mode,
+and a root-owned drop-in, `user@<uid>.service.d/50-ficus-box-tmp.conf`, in user
+mode. Commands, monitors, tmux, local apps and rootless Docker all descend from
+that unit, so they share one `/tmp`, and a Docker bind mount of a `/tmp` path
+resolves to the box's own files. `/tmp` and `/var/tmp` are bind mounts of
+`/var/lib/ficus/box-tmp/<user>/{tmp,var-tmp}`, whose parents only root can
+enter. `/dev/shm` and `/run/lock` are fresh tmpfs mounts.
+
+- `PrivateTmp=` is not used because systemd deletes that directory when the
+  unit stops, and an agent box's server stops whenever it is idle.
+- `pam_namespace` is not used because system-mode units open no PAM session,
+  and box users must not get logind sessions (see Machine prerequisites).
+- The directories are not in the box's home. systemd follows symlinks in a bind
+  source, so a source the box can change could point at another box's files.
+- If a source directory is missing, the unit fails instead of using the shared
+  `/tmp`. Every provision and every boot recreates it.
+
+**Cleanup.** `/etc/tmpfiles.d/ficus-box-<user>.conf` applies Ubuntu's rules:
+`/tmp` is emptied at boot and loses entries older than 30 days, `/var/tmp` is
+kept. Removing a box deletes its directories. They are not archived or
+migrated, and storage reports, which measure box homes, do not include them.
+
+**Existing boxes.** A running unit keeps the mounts it started with. A
+system-mode box changes when its server restarts, which a reprovision does
+anyway. A user-mode box needs its user manager restarted, which stops its
+containers. Provisioning therefore restarts the manager only while no container
+runs in the box. Otherwise it leaves the box as it is and prints
+`FICUS_BOX_TMP_SHARED`, which Core logs as a warning; the next provision
+without running containers, or a machine reboot, completes the change. Any
+other service the box user runs in that manager restarts with it.
+
+Files a box left in the machine's shared directories stay there until the
+machine's own cleanup. The box no longer sees them, and provisioning removes
+group and other access from the top-level entries that box user owns.
+
+**Not covered.** Cron starts a box user's jobs outside these units, so they use
+the machine's shared `/tmp`. `/var/crash`, `/run/screen` and
+`/run/cloud-init/tmp` also stay shared.
+
+The other sandbox runtimes are unaffected: this runtime requires Ubuntu 24.04
+and root, so there is no weaker fallback.
+
 ### Box ports: reservation, guard, and busy-port retry
 
 Every box socket and Core's reverse-tunnel callback share the machine's one

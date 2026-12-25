@@ -278,13 +278,23 @@ mv "$STUB_R/fakedb/group.new" "$STUB_R/fakedb/group"'
     shim journalctl 'echo "journalctl $*" >>"$STUB_R/calls.log"; cat "$STUB_R/fakedb/journal" 2>/dev/null; exit 0'
     shim install 'a=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done; exec /usr/bin/install "${a[@]}"'
     shim git 'for a in "$@"; do d=$a; done; case " $* " in *" init "*) mkdir -p "$d/objects" ;; esac; exit 0'
+    # Starting the box manager (PID 4001) fixes the /tmp it sees until it is
+    # stopped: the bind source of its drop-in, else the shared directory.
+    mkdir -p "${R}/tmp"
+    shim fake-manager-start '
+id -nG "$1" >"$STUB_R/fakedb/manager-groups"
+echo "manager started" >>"$STUB_R/calls.log"
+src=$(sed -n "s|^BindPaths=\(.*\):/tmp$|\1|p" "$STUB_R/etc/systemd/system/user@1001.service.d/"*.conf 2>/dev/null)
+[ ! -f "$STUB_R/fakedb/ignore-dropin" ] || src=""
+mkdir -p "$STUB_R/proc/4001/root"
+ln -sfn "$STUB_R${src:-/tmp}" "$STUB_R/proc/4001/root/tmp"'
     shim loginctl '
 echo "loginctl $*" >>"$STUB_R/calls.log"
 case "$1" in
   enable-linger)
     touch "$STUB_R/var/lib/systemd/linger/$2"
     # A running manager retains its old supplementary groups until stopped.
-    [ -f "$STUB_R/fakedb/manager-groups" ] || id -nG "$2" >"$STUB_R/fakedb/manager-groups" ;;
+    [ -f "$STUB_R/fakedb/manager-groups" ] || fake-manager-start "$2" ;;
   disable-linger) rm -f "$STUB_R/var/lib/systemd/linger/$2" ;;
 esac
 exit 0'
@@ -379,6 +389,7 @@ case "$verb" in
       exit 1
     fi
     case " $* " in
+      *" MainPID "*" user@1001.service "*) echo 4001; exit 0 ;;
       *" ControlGroup "*)
         unit="${!#}"
         case "$unit" in
@@ -429,7 +440,7 @@ case "$verb" in
     # up with the current supplementary groups of the account.
     case "$units" in " user@1001.service")
       [ -n "${manager_args[*]}" ] && exit 1
-      [ -f "$STUB_R/fakedb/manager-groups" ] || id -nG "$(grep -m1 ":x:1001:" "$STUB_R/fakedb/passwd" | cut -d: -f1)" >"$STUB_R/fakedb/manager-groups"
+      [ -f "$STUB_R/fakedb/manager-groups" ] || fake-manager-start "$(grep -m1 ":x:1001:" "$STUB_R/fakedb/passwd" | cut -d: -f1)"
       exit 0 ;;
     esac
     case "$units" in *" docker.service"*) [ ! -f "$STUB_R/fakedb/fail-docker-start" ] || exit 93 ;; esac
@@ -1949,6 +1960,12 @@ exec "$0.real" "$@"'
   # gone but was written a moment ago, as a box being created right now would.
   for u in 1500 1002 1600; do printf '[Slice]\n' >"${S}/user-${u}.slice.d/50-ficus-box.conf"; done
   touch -d '1 hour ago' "${S}/user-1500.slice.d/50-ficus-box.conf" "${S}/user-1002.slice.d/50-ficus-box.conf"
+  # Private directories: a removed box's go, the live neighbor's stay.
+  mkdir -p "${R}/var/lib/ficus/box-tmp/box_dead00000000/tmp" "${R}/var/lib/ficus/box-tmp/box_bbbbbbbbbbbb/tmp" \
+    "${R}/etc/tmpfiles.d" "${S}/user@1500.service.d" "${S}/user@1002.service.d" "${S}/user@1600.service.d"
+  : >"${R}/etc/tmpfiles.d/ficus-box-box_dead00000000.conf"
+  for u in 1500 1002 1600; do printf '[Service]\n' >"${S}/user@${u}.service.d/50-ficus-box-tmp.conf"; done
+  touch -d '1 hour ago' "${S}/user@1500.service.d/50-ficus-box-tmp.conf" "${S}/user@1002.service.d/50-ficus-box-tmp.conf"
   # A removed box whose provision or removal is running right now.
   : >"${L}/ficus-box-box_bee000000000.lock"
   exec 7<>"${L}/ficus-box-box_bee000000000.lock"
@@ -1989,13 +2006,16 @@ exec "$0.real" "$@"'
     "$(grep -c '^systemctl stop ficus-box-box_dead00000000.socket ficus-box-box_dead00000000-proxy.service ficus-box-box_dead00000000.service$' "${R}/calls.log")" 1
   expect_eq 'leftovers: only stale user-slice drop-ins are removed' \
     "$(cd "${S}" && ls -d user-*.slice.d | sort | paste -sd' ' -)" 'user-0.slice.d user-1002.slice.d user-1600.slice.d'
+  expect_eq 'leftovers: private directories and manager drop-ins of removed boxes go the same way' \
+    "$(ls "${R}/var/lib/ficus/box-tmp" | paste -sd' ' -)|$(ls "${R}/etc/tmpfiles.d")|$(cd "${S}" && ls -d user@*.service.d | paste -sd' ' -)" \
+    "${BOX} box_bbbbbbbbbbbb|ficus-box-${BOX}.conf|user@1002.service.d user@1600.service.d"
   expect_eq 'leftovers: not-found units of removed boxes are reset, live ones are not' \
     "$(grep -c '^systemctl reset-failed ficus-box-box_dead00000000.service ficus-box-box_000000000001-proxy.service$' "${R}/calls.log")" 1
   expect_eq 'leftovers: the deletions ride the one reload' "$(pid1_reloads)" 1
   expect_eq 'leftovers: PID1 is asked about slices and not-found units only after the reload' \
     "$(grep -E '^systemctl (list-units|reset-failed ficus-box-|stop ficus-box-box_0fa0|daemon-reload)' "${R}/calls.log" | cut -d' ' -f2 | paste -sd'|' -)" \
     'daemon-reload|list-units|stop|list-units|reset-failed'
-  summary='FICUS_BOX_LEFTOVER_CLEANUP box=box_aaaaaaaaaaaa removed_boxes=4 slices_stopped=1 units_reset=2 unit_files_removed=3 dropins_removed=2 locks_removed=3'
+  summary='FICUS_BOX_LEFTOVER_CLEANUP box=box_aaaaaaaaaaaa removed_boxes=4 slices_stopped=1 units_reset=2 unit_files_removed=3 dropins_removed=3 locks_removed=3'
   expect_eq 'leftovers: the run reports what it cleared in one stderr line' \
     "$(grep -c "^box-provision.sh: ${summary}$" "${R}/stderr.log")" 1
   expect_eq 'leftovers: and in the host journal' \
@@ -2084,6 +2104,110 @@ exec "$0.real" "$@"'
   )
   expect_eq 'leftovers: no cleanup when this box is missing from the account list' \
     "$([[ -e ${R}/run/ficus-box-locks/ficus-box-box_000000000001.lock ]] && echo kept || echo deleted)" kept
+  rm -rf "${R}"
+
+  # -- private /tmp per box ---------------------------------------------------------
+  # Isolation itself is proven with two real boxes by box-cgroup.integration.sh;
+  # this covers what gets installed, when an existing manager is restarted, and
+  # what removal and the leftover cleanup delete.
+  tmp_mode() { stat -c %a "${R}/var/lib/ficus/box-tmp$1"; }
+  manager_dropins() { printf '%s/etc/systemd/system/user@1001.service.d' "${R}"; }
+  manager_tmp() { readlink "${R}/proc/4001/root/tmp"; }
+  manager_starts() { grep -c '^manager started$' "${R}/calls.log" || true; }
+  user_provision() {
+    : >"${R}/calls.log"
+    provision --sandbox-id squad_tmp --with-docker --subuid-file "${R}/subuid" --subgid-file "${R}/subgid" --memtotal-kb 8131584 --nproc 8 "$@"
+  }
+  # A box from before private directories: its manager runs on the shared /tmp.
+  legacy_box() {
+    make_host
+    docker_shims
+    user_provision
+    rm -rf "${R}/var/lib/ficus" "$(manager_dropins)" "${R}/etc/tmpfiles.d"
+    ln -sfn "${R}/tmp" "${R}/proc/4001/root/tmp"
+  }
+  make_host
+  docker_shims
+  user_provision
+  expect_eq 'private tmp: a new user-mode box provisions' "$PROV_RC" 0
+  expect_eq 'private tmp: the manager drop-in' "$(cat "$(manager_dropins)/50-ficus-box-tmp.conf")" "[Service]
+BindPaths=/var/lib/ficus/box-tmp/${BOX}/tmp:/tmp
+BindPaths=/var/lib/ficus/box-tmp/${BOX}/var-tmp:/var/tmp
+TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=50%
+TemporaryFileSystem=/run/lock:mode=1777,nosuid,nodev,noexec,size=5M
+PrivateIPC=yes"
+  expect_eq 'private tmp: its parents are closed, its leaves behave like /tmp' \
+    "$(tmp_mode '') $(tmp_mode "/${BOX}") $(tmp_mode "/${BOX}/tmp") $(tmp_mode "/${BOX}/var-tmp")" '700 700 1777 1777'
+  expect_eq 'private tmp: cleaned like the real directories' \
+    "$(tail -n 2 "${R}/etc/tmpfiles.d/ficus-box-${BOX}.conf")" \
+    "D /var/lib/ficus/box-tmp/${BOX}/tmp 1777 root root 30d
+d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
+  expect_eq 'private tmp: a new manager starts with it, once' \
+    "$(manager_starts) $(manager_tmp)" "1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp"
+  touch "${R}/var/lib/ficus/box-tmp/${BOX}/tmp/kept"
+  user_provision
+  expect_eq 'private tmp: a converted box keeps its manager and files on reprovision' \
+    "$PROV_RC $(manager_starts) $(ls "${R}/var/lib/ficus/box-tmp/${BOX}/tmp")" '0 0 kept'
+  rm -rf "${R}"
+
+  legacy_box
+  user_provision
+  expect_eq 'existing box, no containers: its manager is restarted once, onto the private /tmp' \
+    "$PROV_RC $(manager_starts) $(manager_tmp)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp"
+  expect_eq 'existing box, no containers: the drop-in is loaded before the restart' \
+    "$(grep -E '^(systemctl daemon-reload|systemctl stop user@1001\.service|manager started)$' "${R}/calls.log" | paste -sd'|' -)" \
+    'systemctl daemon-reload|systemctl stop user@1001.service|manager started'
+  rm -rf "${R}"
+
+  # A running container is never stopped for this; the box converts later.
+  legacy_box
+  SCOPE="${R}/sys/fs/cgroup/user.slice/user-1001.slice/user@1001.service/ficus.slice/ficus-docker.slice/docker-c1.scope"
+  mkdir -p "${SCOPE}"
+  printf 'populated 1\nfrozen 0\n' >"${SCOPE}/cgroup.events"
+  user_provision
+  expect_eq 'existing box with a container: provisions without touching the manager' \
+    "$PROV_RC $(manager_starts) $(manager_tmp)" "0 0 ${R}/tmp"
+  expect_eq 'existing box with a container: says so' \
+    "$(grep -c "FICUS_BOX_TMP_SHARED box=${BOX} running_containers=1:" "${R}/stderr.log")" 1
+  rm "${SCOPE}/cgroup.events"
+  user_provision
+  expect_eq 'existing box: an unreadable container scope counts as running' "$PROV_RC $(manager_starts)" '0 0'
+  printf 'populated 0\nfrozen 0\n' >"${SCOPE}/cgroup.events"
+  user_provision
+  expect_eq 'existing box: converts once the container is gone' \
+    "$PROV_RC $(manager_starts) $(manager_tmp)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp"
+  rm -rf "${R}"
+
+  # Core holds the socket closed during idle adoption: the restarted manager
+  # must not find it enabled, or it would open it before the box is ready.
+  legacy_box
+  SOCKET_LINK="${R}/home/${BOX}/.config/systemd/user/sockets.target.wants/ficus-sandbox-server.socket"
+  rm -f "${R}/fakedb/active-ficus-sandbox-server.socket"
+  shim observe-link "[ -L '${SOCKET_LINK}' ] && echo enabled || echo disabled"
+  sed -i "2i observe-link >>'${R}/link-at-start'" "${R}/.shims/fake-manager-start"
+  user_provision --defer-socket-start
+  expect_eq 'deferred socket: disabled while the manager restarts, enabled after' \
+    "$PROV_RC $(head -n 1 "${R}/link-at-start") $([[ -L ${SOCKET_LINK} ]] && echo enabled)" '0 disabled enabled'
+  rm -rf "${R}"
+
+  legacy_box
+  touch "${R}/fakedb/ignore-dropin"
+  user_provision
+  expect_eq 'existing box: a restart that does not give the private /tmp fails the provision' "$PROV_RC" 1
+  rm -rf "${R}"
+
+  # Changing to system mode drops the manager's drop-in; removal drops the rest.
+  make_host
+  docker_shims
+  user_provision
+  printf '[Service]\n' >"$(manager_dropins)/operator.conf"
+  provision --sandbox-id agent_x --unit-mode system
+  expect_eq 'mode change: only our manager drop-in goes' "$PROV_RC $(ls "$(manager_dropins)")" '0 operator.conf'
+  expect_eq 'mode change: the directories stay' "$(tmp_mode "/${BOX}/tmp")" 1777
+  mkdir -p "${R}/var/lib/ficus/box-tmp/box_bbbbbbbbbbbb/tmp"
+  remove_run
+  expect_eq 'removal: deletes only its own private directories and cleanup rule' \
+    "$PROV_RC $(ls "${R}/var/lib/ficus/box-tmp") $(ls "${R}/etc/tmpfiles.d")" '0 box_bbbbbbbbbbbb '
   rm -rf "${R}"
 
   # -- reserved box ports ---------------------------------------------------------

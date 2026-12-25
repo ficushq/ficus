@@ -685,6 +685,16 @@ export function parseLeftoverCleanup(stderr: string): string | null {
   return match ? `FICUS_BOX_LEFTOVER_CLEANUP${match[1]}` : null
 }
 
+/**
+ * How many containers kept an existing box on the machine's shared /tmp (a
+ * count, or `unknown`), from box-provision.sh's stderr. Null when it has its own.
+ */
+export function parseSharedTmpContainers(stderr: string): string | null {
+  return (
+    stderr.match(/^box-provision\.sh: FICUS_BOX_TMP_SHARED box=\S+ running_containers=(\d+|unknown):/m)?.[1] ?? null
+  )
+}
+
 /** Serialize `env` to `KEY=value\n` lines, validating every entry. */
 function buildServerEnvContent(env: BoxEnv): string {
   const lines: string[] = []
@@ -1279,6 +1289,16 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
     log.warn(
       `machine ${machine.name} does not reserve the Ficus port range from its ephemeral ports; ` +
         `box sockets there can collide with outgoing connections (provisioning ${sandboxId} continued)`
+    )
+  }
+
+  // An existing box keeps the machine's shared /tmp until its user manager can
+  // restart without stopping a container (box-provision.sh's adopt_private_tmp).
+  const sharedTmpContainers = parseSharedTmpContainers(provRes.stderr)
+  if (sharedTmpContainers !== null) {
+    log.warn(
+      `machine ${machine.name}: box ${sandboxId} still uses the machine's shared /tmp because containers are running ` +
+        `(${sharedTmpContainers}); a later provision without running containers, or a machine reboot, gives it a private one`
     )
   }
 

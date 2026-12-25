@@ -19,6 +19,7 @@ test('rootless box runtime proof runs on a disposable systemd VM in normal PR CI
   expect(run).toContain('timeout --kill-after=90s 10m')
   expect(run).toContain("grep -Fxq '5 real rootless containment phases passed'")
   expect(run).toContain("grep -Fxq '1 killed-daemon recovery phase passed'")
+  expect(run).toContain("grep -Fxq '1 private tmp phase passed'")
   expect(run.slice(run.indexOf('out=$(sudo'), run.indexOf('|| status=$?'))).not.toContain('GITHUB_STEP_SUMMARY')
   expect(run).not.toMatch(/sysctl.*(?:unprivileged_userns|apparmor)|continue-on-error|workflow_dispatch/)
 })

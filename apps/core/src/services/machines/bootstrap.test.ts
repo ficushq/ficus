@@ -2929,6 +2929,12 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
         'Group=box_abc123abc123',
         'WorkingDirectory=/home/box_abc123abc123',
         'RuntimeDirectory=ficus-box-box_abc123abc123',
+        // The box's own /tmp, /var/tmp, /dev/shm, /run/lock and IPC.
+        'BindPaths=/var/lib/ficus/box-tmp/box_abc123abc123/tmp:/tmp',
+        'BindPaths=/var/lib/ficus/box-tmp/box_abc123abc123/var-tmp:/var/tmp',
+        'TemporaryFileSystem=/dev/shm:mode=1777,nosuid,nodev,size=50%',
+        'TemporaryFileSystem=/run/lock:mode=1777,nosuid,nodev,noexec,size=5M',
+        'PrivateIPC=yes',
         'Environment=FICUS_BOX_PORT=50100',
         'Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock',
         'Environment=EXECUTOR_SOCKET=/run/ficus-box-box_abc123abc123/server.sock',
