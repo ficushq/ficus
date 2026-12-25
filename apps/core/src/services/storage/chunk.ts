@@ -13,7 +13,11 @@ import { parseDfOutput } from '../machines/machine-health'
  *
  * Traversal rules match the previous whole-machine scan: -x (du) and the device
  * check (listing) stay on one filesystem; du's default -P and find's default -P
- * never follow symlinks; stderr is discarded (never exposed). Every chunk runs
+ * never follow symlinks. That covers only what is below a path, not the path
+ * itself, whose directories the box user can rename while the scan runs. So the
+ * command enters the directory first, confirms from the kernel's answer that it
+ * is the one that was asked for, and measures from there. stderr is discarded
+ * (never exposed). Every chunk runs
  * at the lowest CPU and I/O priority, and `timeout` kills the whole remote
  * process group (with SIGKILL 5s later) even if the SSH connection drops.
  */
@@ -38,6 +42,11 @@ const prefix = (seconds: number) => `sudo -n timeout -k 5s ${seconds}s nice -n 1
 const PREFIX = prefix(CHUNK_TIMEOUT_SECONDS)
 const DF = "export LC_ALL=C; df -B1 --output=used,size /home; printf '\\0';"
 
+/** Enters "$1", and fails unless that is where the kernel says it is (/home itself may be a link). */
+const ENTER =
+  'cd -P -- "$1" 2>/dev/null && here="$(/bin/pwd -P; echo x)" && ' +
+  '[ "${here%?x}" = "$(cd -P /home && /bin/pwd -P)${1#/home}" ]'
+
 /** Path segments: /home/box_x is 2. */
 export const segments = (path: string) => path.split('/').length - 1
 
@@ -56,17 +65,17 @@ export const detailDepth = (path: string) => Math.max(0, DETAIL_SEGMENTS - segme
 /** Measure each stdin path with du (hardlinks are counted once per path). */
 export function measureCommand(maxDepth: number): string {
   if (!Number.isInteger(maxDepth) || maxDepth < 0 || maxDepth > DETAIL_SEGMENTS) throw new Error('invalid depth')
-  return `${DF} ${PREFIX} 'du -x -B1 --null --max-depth=${maxDepth} -- "$1" 2>/dev/null; printf "#%s\\0" "$?"' sh`
+  return `${DF} ${PREFIX} '${ENTER} && du -x -B1 --null --max-depth=${maxDepth} . 2>/dev/null; printf "#%s\\0" "$?"' sh`
 }
 
 /**
  * Measure only each stdin path's total, with one du for the whole path: a file hard-linked into
  * several of its subdirectories is counted once (separate du runs over the parts count it in each).
  */
-export const TOTAL_COMMAND = `${DF} ${prefix(TOTAL_TIMEOUT_SECONDS)} 'du -x -s -B1 --null -- "$1" 2>/dev/null; printf "#%s\\0" "$?"' sh`
+export const TOTAL_COMMAND = `${DF} ${prefix(TOTAL_TIMEOUT_SECONDS)} '${ENTER} && du -x -s -B1 --null . 2>/dev/null; printf "#%s\\0" "$?"' sh`
 
 /** List each stdin path's immediate entries: device, type, inode, link count, 512-byte blocks, name. */
-export const LIST_COMMAND = `${DF} ${PREFIX} 'find "$1" -maxdepth 1 -printf "%D\\t%y\\t%i\\t%n\\t%b\\t%P\\0" 2>/dev/null; printf "#%s\\0" "$?"' sh`
+export const LIST_COMMAND = `${DF} ${PREFIX} '${ENTER} && find . -maxdepth 1 -printf "%D\\t%y\\t%i\\t%n\\t%b\\t%P\\0" 2>/dev/null; printf "#%s\\0" "$?"' sh`
 
 /** The stdin for a chunk. Paths are validated again here, right before they leave the process. */
 export function chunkInput(paths: string[]): string {
@@ -110,16 +119,18 @@ export function parseChunkOutput(stdout: string, count: number): ChunkOutput {
   return { disk, paths }
 }
 
-/** du records for `root` and its descendants (anything else is ignored). */
+/** du records, relative to the measured `root` (`.` and `./x`). Anything else is ignored. */
 export function parseDuRecords(records: string[], root: string): Map<string, number> {
   const entries = new Map<string, number>()
   for (const record of records) {
     const tab = record.indexOf('\t')
     if (tab < 1) continue
     const size = record.slice(0, tab)
-    const path = record.slice(tab + 1)
+    const name = record.slice(tab + 1)
+    if (name !== '.' && !name.startsWith('./')) continue
+    const path = `${root}${name.slice(1)}`
     if (!/^\d+$/.test(size) || !Number.isSafeInteger(Number(size))) continue
-    if ((path !== root && !path.startsWith(`${root}/`)) || !isScanPath(path)) continue
+    if (!isScanPath(path)) continue
     entries.set(path, Number(size))
   }
   return entries

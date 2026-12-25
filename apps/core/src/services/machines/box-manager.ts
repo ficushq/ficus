@@ -93,14 +93,15 @@ const log = createLogger('box-manager')
  *      restart/health) falls through to step 6.
  *   6. ensureMachineArtifacts (box-provision.sh + server bundle + Ficus cli,
  *      all required) → bindMachineBox → stamp `ensuring` → box-provision.sh
- *      → push server.env (0600 + chown to the box user) → restart the unit →
+ *      → send server.env (box-provision.sh --write-server-env) → restart the unit →
  *      tunnel forward → poll /healthz → mark the box row `ready` (stamping
  *      `provisionedSpecHash` with the fresh provisioning marker)
  *
  * ## secrets contract
  * `server.env` is a systemd EnvironmentFile of `KEY=value` lines that carries
- * the box's credentials. It is pushed with an explicit `0600` mode and chowned
- * to the box user (install runs as root; the box user must be able to read it).
+ * the box's credentials. It travels on stdin, never in argv, and
+ * `box-provision.sh --write-server-env` stores it 0600 as the box user: root
+ * never writes by path into a directory the box user controls.
  * Every value is validated to contain no newline and every key to match a strict
  * charset, so a hostile value can never inject additional unit/env directives —
  * the same injection class the slice-1 `--port` guard closes in box-provision.sh.
@@ -497,6 +498,8 @@ const BROWSER_TOKENS_DIR = `${MACHINE_ROOT}/browser-tokens`
  *  Bounds ONLY that one SSH run (see {@link installBoxOnMachine}); it does NOT
  *  wrap the later /healthz poll, whose own budget is {@link resolveBoxHealthBudgetMs}. */
 const BOX_PROVISION_RUN_TIMEOUT_MS = 5 * 60_000
+/** The `--write-server-env` run: a few small files, plus a bounded wait for the box lock. */
+const BOX_ENV_WRITE_TIMEOUT_MS = 2 * 60_000
 
 /**
  * How long a FRESH box (just provisioned/started) may take to first answer
@@ -1228,7 +1231,7 @@ export interface InstallBoxOpts {
 /**
  * Provision a box user on an EXPLICIT machine and push its server.env — the
  * box-provision.sh run (user + linger + unit [+ rootless docker]) followed by
- * the 0600 env push. Deliberately does NOT start the unit: box-provision.sh
+ * its `--write-server-env` run. Deliberately does NOT start the unit: box-provision.sh
  * defers the first activation to {@link startBoxAndAwaitHealth}'s restart so a
  * unit never boots before its fail-closed env lands — and so a migrate can
  * restore `~/.private` BETWEEN install and first start (a running box user
@@ -1327,18 +1330,20 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
     throw new Error(`box-provision did not report FICUS_BOX_UID for ${sandboxId}; cannot derive rootless DOCKER_HOST`)
   }
 
-  // Push server.env: 0600 (secret-bearing) + chown to the box user. `install`
-  // runs as root, so it lands root-owned 0600; the chown hands read to the box
-  // user without widening the mode.
+  // Send server.env on stdin. The script writes it 0600 as the box user (and, for
+  // a system unit, a root-only copy for PID1): the box controls ~/.ficus, so root
+  // must not create or chown a file there by path.
   const envContent = buildServerEnvContent({
     ...opts.env,
     ...derivedBoxEnv(port, role, home, authToken, uid ?? undefined),
   })
-  const envPath = `${boxDotDir(home)}/server.env`
-  // Reuse ssh.ts's push-file builder (0600, single-quoted path) and append the
-  // chown that hands read to the box user. `install` runs as root under sudo.
-  const envCmd = `sudo ${buildPushFileCommand(envPath, '0600')} && sudo chown ${unixUser}:${unixUser} ${shellQuote(envPath)}`
-  const envRes = await runner.run(machine, envCmd, { stdin: envContent })
+  const envCmd =
+    `sudo bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} --unit-mode ${unitMode} ` +
+    `--write-server-env ${boxProvisionLockArgs(BOX_ENV_WRITE_TIMEOUT_MS)}`
+  const envRes = await runner.run(machine, envCmd, { stdin: envContent, timeoutMs: BOX_ENV_WRITE_TIMEOUT_MS })
+  if (envRes.exitCode === BOX_LOCK_TIMEOUT_EXIT_CODE) {
+    throw new BoxLockTimeoutError(sandboxId, machine.name, envRes.stderr)
+  }
   if (envRes.exitCode !== 0) {
     throw new Error(`server.env push failed for ${sandboxId} (exit ${envRes.exitCode}): ${envRes.stderr.trim()}`)
   }

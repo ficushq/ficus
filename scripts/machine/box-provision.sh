@@ -31,9 +31,9 @@
 # Idempotent: safe to re-run — user creation, dirs, unit install, and linger all
 #             check-then-act; --remove on an absent user is a no-op success.
 # No secrets: embeds NO credentials. The server config/secrets arrive out-of-band
-#             in %h/.ficus/server.env, pushed by the slice-2 manager AFTER this
-#             runs; the unit tolerates that file's (and the server bundle's)
-#             absence and simply starts once they appear.
+#             on the stdin of a later --write-server-env run by the slice-2
+#             manager; the unit tolerates the absence of that file (and of the
+#             server bundle) and simply starts once they appear.
 #
 # Box user naming convention (informational — the user is passed in as --unix-user,
 # this script does NOT derive it): the manager names box users `box_<hash>`, where
@@ -54,6 +54,9 @@
 #     box-provision.sh --unix-user <user> --restore <tar>
 #     box-provision.sh --unix-user <user> --restore-stream \
 #                      --codec <gzip|zstd> --state-dirs "<dirs>"
+#
+#   Server environment (port unused, KEY=value lines on stdin):
+#     box-provision.sh --unix-user <user> --unit-mode system|user --write-server-env
 #
 #   Cache maintenance (port unused):
 #     box-provision.sh --unix-user <user> --prepare-nix-cache [--keep-private-nix-objects]
@@ -102,6 +105,14 @@
 #            drop-in, drop linger when leaving user mode) before installing the
 #            new one.
 #
+# --write-server-env
+#            Read the box server's environment from stdin (never argv, which every
+#            user on the host can read) and store it 0600 in ~/.ficus/server.env,
+#            written AS the box user (see "Files in a box's home"). A system-mode
+#            unit is read by PID1, which is root, so that unit gets its own
+#            root-only copy instead of a path in the home (see unit_env_path).
+#            Like removal, only ever acts on box_<12 hex> users.
+#
 # --with-docker  Provision a per-box ROOTLESS dockerd as the box user's own
 #            systemd --user service (default OFF). Squad + system-manager boxes
 #            pass it; agent (light) boxes do NOT (they never run containers),
@@ -138,10 +149,9 @@
 #            SQUAD box — pushed to <tar> by a core-side caller holding an
 #            at-rest archive; box MIGRATION does not use this mode, it streams
 #            host→host via --restore-stream below)
-#            into the box user's HOME, then re-own EVERY extracted member to the
-#            box user and lock it (workspace 0755, private trees 0700; extraction
-#            runs as root and would otherwise keep the archived ownership,
-#            leaving a squad ~/workspace unwritable). Idempotent — overwriting an
+#            into the box user's HOME, then lock every member (workspace 0755,
+#            private trees 0700). The extraction runs AS the box user, so
+#            everything it creates belongs to the box. Idempotent — overwriting an
 #            existing tree is fine. A missing/empty <tar> is a successful no-op
 #            (mirrors the pull side, which emits an EMPTY archive for a box that
 #            had nothing to archive). Like removal, restore only ever acts on
@@ -157,10 +167,10 @@
 #            --codec must equal the codec the SOURCE wrote with: a stream can
 #            only be read once, so unlike --restore this mode cannot re-read the
 #            archive to learn anything about it. For the same reason the members
-#            to re-own are supplied as --state-dirs (the role-derived set) rather
-#            than listed from the tar. Ownership/modes are applied by the SAME
-#            helper --restore uses (workspace 0755, private trees 0700), so the
-#            two paths cannot drift. Like removal, only ever acts on
+#            to lock are supplied as --state-dirs (the role-derived set) rather
+#            than listed from the tar. Modes are applied by the SAME helper
+#            --restore uses (workspace 0755, private trees 0700), so the two
+#            paths cannot drift. Like removal, only ever acts on
 #            box_<12 hex> users.
 
 set -euo pipefail
@@ -189,6 +199,7 @@ PREPARE_NIX_CACHE=false
 RECOVER_DOCKER_STATE=false
 KEEP_PRIVATE_NIX_OBJECTS=false
 PUBLISH_NIX_CACHE=false
+WRITE_SERVER_ENV=false
 MEMTOTAL_KB_OVERRIDE=""
 SWAPTOTAL_KB_OVERRIDE=""
 BOX_COUNT_OVERRIDE=""
@@ -282,6 +293,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --publish-nix-cache)
       PUBLISH_NIX_CACHE=true
+      shift
+      ;;
+    --write-server-env)
+      WRITE_SERVER_ENV=true
       shift
       ;;
     --remove)
@@ -700,10 +715,74 @@ install_shared_root_file() { # PATH
 # ~/.ficus/host.env: per-box facts the HOST decides (Core never sees nproc). The
 # unit loads it BEFORE server.env, so anything Core pushes still wins.
 write_host_env() {
-  local home="$1" cpus
+  local cpus
   cpus="$(box_cpus)" || return 1
-  printf 'FICUS_BOX_CPUS=%s\n' "${cpus}" \
-    | "${SUDO[@]}" install -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0644 /dev/stdin "${home}/.ficus/host.env"
+  printf 'FICUS_BOX_CPUS=%s\n' "${cpus}" | box_home write "${HOME_DOT_DIR}/host.env" 0644 || return 1
+  if [ "${UNIT_MODE}" = system ]; then
+    printf 'FICUS_BOX_CPUS=%s\n' "${cpus}" | install_unit_env host.env
+  fi
+}
+
+# A system-mode unit's EnvironmentFile= is opened by PID1, as root, on every
+# start, so it must not be a path the box user can change. The unit reads
+# root-only copies kept beside the box's other root-only records; removal and
+# the leftover cleanup delete them with that directory. ~/.ficus keeps its own
+# files: a Core that predates the copies installs a unit that reads those.
+unit_env_path() { # NAME
+  printf '%s/%s/%s' "${BOX_TMP_ROOT}" "${UNIX_USER}" "$1"
+}
+
+# Atomic, so that a start never reads half a file.
+install_unit_env() { # NAME, content on stdin
+  local path
+  path="${FICUS_HOST_ROOT}$(unit_env_path "$1")"
+  if "${SUDO[@]}" install -o root -g root -m 0600 /dev/stdin "${path}.tmp.$$" &&
+    "${SUDO[@]}" mv -fT "${path}.tmp.$$" "${path}"; then
+    return 0
+  fi
+  "${SUDO[@]}" rm -f "${path}.tmp.$$"
+  return 1
+}
+
+# A box whose installed unit still reads ~/.ficus/server.env (provisioned by an
+# older Core) keeps that environment until Core sends the new one: without it,
+# a request in between would start a server that has no token and exits. Read as
+# the box user. Never fatal, because Core's push follows either way.
+seed_unit_server_env() {
+  local env
+  [ "${UNIT_MODE}" = system ] || return 0
+  if "${SUDO[@]}" test -s "${FICUS_HOST_ROOT}$(unit_env_path server.env)" &&
+    grep -qsF "$(unit_env_path server.env)" "$(system_unit_path)"; then
+    return 0
+  fi
+  env="$(BOX_COMMAND_TIMEOUT=15 box_home read "${HOME_DOT_DIR}/server.env" 2>/dev/null)" || return 0
+  [ -z "${env}" ] || printf '%s\n' "${env}" | install_unit_env server.env || true
+}
+
+# --write-server-env. The content stays in this shell's memory and in pipes.
+write_server_env() {
+  validate_box_target 'write the environment of' || return $?
+  if ! id -u "${UNIX_USER}" >/dev/null 2>&1; then
+    echo "box-provision.sh: user ${UNIX_USER} does not exist; cannot write its environment" >&2
+    return 1
+  fi
+  local home content
+  home="$(user_home)"
+  if [ -z "${home}" ]; then
+    echo "box-provision.sh: could not resolve home for ${UNIX_USER}" >&2
+    return 1
+  fi
+  content="$(cat)"
+  if [ -z "${content}" ]; then
+    echo "box-provision.sh: --write-server-env received nothing on stdin; keeping the current environment" >&2
+    return 1
+  fi
+  if [ "${UNIT_MODE}" = system ]; then
+    printf '%s\n' "${content}" | install_unit_env server.env || return 1
+  fi
+  claim_box_home "${home}" || return 1
+  box_home dirs "${HOME_DOT_DIR}" 0700 || return 1
+  printf '%s\n' "${content}" | box_home write "${HOME_DOT_DIR}/server.env" 0600
 }
 
 # Where the limits land depends on WHICH slice the box's server runs under:
@@ -1675,7 +1754,7 @@ fi
 # `Environment=FICUS_BOX_PORT=` into the unit. Removal and restore modes do not
 # use a port, so omission is safe there. If a caller does supply --port in any
 # mode, validate it consistently rather than silently accepting malformed input.
-if [ "${REMOVE}" != true ] && [ "${RESTORE}" != true ] && [ "${RESTORE_STREAM}" != true ] && [ "${PORT_SUPPLIED}" != true ] && [ "${PREPARE_NIX_CACHE}" != true ] && [ "${PUBLISH_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; then
+if [ "${REMOVE}" != true ] && [ "${RESTORE}" != true ] && [ "${RESTORE_STREAM}" != true ] && [ "${PORT_SUPPLIED}" != true ] && [ "${PREPARE_NIX_CACHE}" != true ] && [ "${PUBLISH_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ] && [ "${WRITE_SERVER_ENV}" != true ]; then
   echo "box-provision.sh: --port is required for provisioning" >&2
   exit 2
 fi
@@ -1688,8 +1767,8 @@ fi
 
 # Validate the stream-restore inputs BEFORE any privileged call, for the same
 # reason --port is validated above: both values are interpolated into commands
-# that run as root. --codec selects a tar flag; --state-dirs names the HOME
-# members that get chown -R'd, so each must be a plain path segment (no `..`, no
+# that run as root or as the box user. --codec selects a tar flag; --state-dirs names the HOME
+# members whose modes are set, so each must be a plain path segment (no `..`, no
 # separators, no shell metacharacters) — the caller only ever sends the fixed
 # role-derived literals, and this re-asserts that independently.
 if [ "${RESTORE_STREAM}" = true ]; then
@@ -1983,16 +2062,21 @@ box_uid() {
 # would expand to a bare `-u …` and try to exec `-u` as a command. Select the
 # drop tool by privilege: `runuser -u` when already root (util-linux, always
 # present, needs no sudo), `sudo -u` when a passwordless sudoer.
+#
+# The box user can stop or trace any process that runs as it. So `timeout` runs
+# outside the drop, where the box cannot reach it (BOX_COMMAND_TIMEOUT seconds),
+# and the lock descriptors stay with root: a box that held one open would keep
+# this box, or every reload on the host, locked after this run is gone.
 run_as_box() {
   local uid runtime_dir home
   uid="$(box_uid)"
   runtime_dir="/run/user/${uid}"
   home="$(user_home)"
-  local -a as_box
+  local -a as_box=(timeout --kill-after=5s "${BOX_COMMAND_TIMEOUT:-1800}")
   if [ "$(id -u)" -eq 0 ]; then
-    as_box=(runuser -u "${UNIX_USER}" --)
+    as_box+=(runuser -u "${UNIX_USER}" --)
   else
-    as_box=(sudo -u "${UNIX_USER}")
+    as_box+=(sudo -u "${UNIX_USER}")
   fi
   "${as_box[@]}" \
     env -u DOCKER_CONTEXT -u DOCKER_TLS -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
@@ -2005,8 +2089,159 @@ run_as_box() {
       "XDG_RUNTIME_DIR=${runtime_dir}" \
       "DBUS_SESSION_BUS_ADDRESS=unix:path=${runtime_dir}/bus" \
       "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
-      "$@"
+      "$@" 200>&- 203>&-
 }
+
+# --- Files in a box's home ----------------------------------------------------
+#
+# The box user controls every name below its home, at any moment, so root never
+# acts there by path: the name may stand for another file by the time root uses
+# it. Everything that writes, deletes, changes a mode or unpacks below a home
+# goes through box_home (or run_as_box), which runs AS the box user. Whatever a
+# name stands for by then, the box's own rights decide what happens to it.
+#
+# Root itself touches only
+#   - the home directory entry, whose parent /home belongs to root
+#     (claim_box_home), and
+#   - a state directory that belongs to another account, through the directory
+#     root has already entered and located, never by its name
+#     (reclaim_box_dir).
+# The archive of a removal is read by root without following links, after every
+# process of the box has ended.
+# box-home-paths.test.ts fails on a new root command that names a path in a home.
+#
+# A box must not lock itself out either. Whatever stands where a needed file or
+# directory belongs is renamed to <name>.replaced-<random> and reported, never
+# deleted and never followed out of the home.
+#
+# Paths are relative to the home. Actions:
+#   dirs (NAME MODE)...  make each a usable directory with that mode, in order.
+#                        A link to a directory of the box inside its home stays,
+#                        except for .ficus, which must be a real directory
+#   write NAME MODE      replace the file with stdin, atomically
+#   read NAME            print a regular file, at most 1 MiB
+#   exists NAME          whether anything has that name
+#   remove NAME...       delete files
+#   plain NAME...        move away what is not a regular file
+#   aside NAME...        move away whatever is there
+#   clear NAME           delete a tree
+#   open NAME...         give the box access to its own directories below
+#   foreign NAME...      whether something below belongs to another account
+#   lock BASE MEMBER...  the modes of restored trees below BASE
+# shellcheck disable=SC2016 # expanded by the box user's bash
+BOX_HOME_PROGRAM='set -euo pipefail
+umask 077
+cd /
+home=$1 action=$2
+shift 2
+real_home=$(cd -P -- "$home" && pwd -P)
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+set_aside() {
+  local kept
+  kept=$(mktemp -u -- "$1.replaced-XXXXXXXX")
+  mv -nT -- "$1" "$kept"
+  ! present "$1" || return 1
+  echo "box-provision.sh: NOTE $1 was not usable as it was; kept as $kept" >&2
+}
+usable_dir() { # NAME
+  local path="$home/$1" target
+  [ -d "$path" ] && [ -O "$path" ] || return 1
+  [ -L "$path" ] || return 0
+  [ "$1" != .ficus ] || return 1
+  target=$(cd -P -- "$path" 2>/dev/null && pwd -P) || return 1
+  case "$target" in "$real_home"/*) return 0 ;; esac
+  return 1
+}
+make_dir() { # NAME MODE
+  if present "$home/$1" && ! usable_dir "$1"; then set_aside "$home/$1"; fi
+  [ -d "$home/$1" ] || mkdir -- "$home/$1"
+  chmod -- "$2" "$home/$1"
+}
+case "$action" in
+  dirs)
+    while [ "$#" -gt 0 ]; do
+      make_dir "$1" "$2"
+      shift 2
+    done ;;
+  write)
+    path="$home/$1"
+    temp=$(mktemp -- "${path%/*}/.ficus-write.XXXXXXXX")
+    trap "rm -f -- \"\$temp\"" EXIT
+    cat >"$temp"
+    chmod -- "$2" "$temp"
+    if [ -d "$path" ] && [ ! -L "$path" ]; then set_aside "$path"; fi
+    mv -fT -- "$temp" "$path" ;;
+  read)
+    [ -f "$home/$1" ] && [ ! -L "$home/$1" ] && head -c 1048576 -- "$home/$1" ;;
+  exists)
+    present "$home/$1" ;;
+  remove)
+    for name in "$@"; do
+      if [ -d "$home/$name" ] && [ ! -L "$home/$name" ]; then set_aside "$home/$name"; else rm -f -- "$home/$name"; fi
+    done ;;
+  plain)
+    for name in "$@"; do
+      ! present "$home/$name" || { [ -f "$home/$name" ] && [ ! -L "$home/$name" ]; } || set_aside "$home/$name"
+    done ;;
+  aside)
+    for name in "$@"; do
+      ! present "$home/$name" || set_aside "$home/$name"
+    done ;;
+  clear)
+    rm -rf -- "$home/$1" ;;
+  open)
+    for name in "$@"; do
+      [ ! -d "$home/$name" ] || find "$home/$name" -type d -uid "$(id -u)" ! -perm -700 -exec chmod u+rwx -- {} +
+    done ;;
+  foreign)
+    for name in "$@"; do
+      [ -z "$(find "$home/$name" ! -uid "$(id -u)" -print -quit 2>/dev/null)" ] || exit 0
+    done
+    exit 1 ;;
+  lock)
+    base="$home${1:+/$1}"
+    shift
+    [ -d "$base/.private" ] || mkdir -- "$base/.private"
+    for name in "$@" .private; do
+      case "$name" in "" | . | ..) continue ;; esac
+      # A mode change follows a link, so a restored link keeps its target as is.
+      [ -e "$base/$name" ] && [ ! -L "$base/$name" ] || continue
+      if [ "$name" = workspace ]; then chmod 755 -- "$base/$name"; else chmod 700 -- "$base/$name"; fi
+    done ;;
+  *) exit 2 ;;
+esac'
+
+box_home() { # ACTION ARGS...
+  BOX_COMMAND_TIMEOUT="${BOX_COMMAND_TIMEOUT:-60}" run_as_box bash -c "${BOX_HOME_PROGRAM}" box-home "$(user_home)" "$@"
+}
+
+# The home itself: owned by the box and closed to every other user. Ubuntu's
+# useradd leaves 0755 (login.defs sets no HOME_MODE), which would let every
+# co-located box user on the shared machine read this box's ~/memory,
+# ~/.ficus/skills, ~/bin, ... Runs on every provision, so an EXISTING box is
+# tightened too, and one whose home changed hands gets it back.
+claim_box_home() { # HOME
+  local home="$1"
+  if [ "$(stat -c %u -- "${home}")" != "$(box_uid)" ]; then
+    "${SUDO[@]}" chown "${UNIX_USER}:${UNIX_USER}" "${home}" || return 1
+  fi
+  "${SUDO[@]}" chmod 700 "${home}"
+}
+
+# Gives a directory directly below the home back to the box when another account
+# owns it (an interrupted restore of an older Core left them to root). A name
+# could change between a check and a chown, so root enters the directory first,
+# confirms from the kernel's answer where it is, and only then changes the
+# directory it stands in. A directory has no hard links, and one that stands in
+# the home can only have been made there.
+reclaim_box_dir() ( # HOME NAME
+  cd -P -- "$1" 2>/dev/null || exit 0
+  parent="$(/bin/pwd -P)" || exit 0
+  cd -P -- "./$2" 2>/dev/null || exit 0
+  [ "$(/bin/pwd -P)" = "${parent}/$2" ] || exit 0
+  [ "$(stat -c %u .)" != "$(box_uid)" ] || exit 0
+  "${SUDO[@]}" chown "${UNIX_USER}:${UNIX_USER}" . && "${SUDO[@]}" chmod u+rwx .
+)
 
 # Rootless docker needs a /etc/subuid + /etc/subgid subordinate-id range for the
 # box user. useradd on Ubuntu 24.04 auto-allocates one; when it is missing we
@@ -2047,12 +2282,11 @@ ensure_subid_range() {
 # so adding or changing the recovery hook must not bounce a running daemon and
 # every container on it.
 docker_unit_fingerprint() {
-  local unit_dir
-  unit_dir="$(user_home)/.config/systemd/user"
+  local unit_dir=.config/systemd/user
   {
-    run_as_box cat "${unit_dir}/docker.service" 2>/dev/null || true
+    box_home read "${unit_dir}/docker.service" 2>/dev/null || true
     printf '\n--drop-in--\n'
-    { run_as_box cat "${unit_dir}/docker.service.d/override.conf" 2>/dev/null || true; } | grep -v '^ExecStartPre=' || true
+    { box_home read "${unit_dir}/docker.service.d/override.conf" 2>/dev/null || true; } | grep -v '^ExecStartPre=' || true
   } | sha256sum | cut -d' ' -f1
 }
 
@@ -2483,6 +2717,12 @@ provision_docker() {
   fi
   ensure_subid_range
 
+  # The setuptool writes through whatever has these names.
+  if ! box_home plain .config/systemd/user/docker.service; then
+    docker_containment_failure 'the rootless Docker unit path could not be cleared'
+    return 1
+  fi
+
   local config_before
   config_before="$(docker_unit_fingerprint)"
 
@@ -2512,20 +2752,20 @@ provision_docker() {
   # drop-in reproduces the stock ExecStart verbatim — a harmless no-op.
   local home exec_line launcher_cmd override_dir
   home="$(user_home)"
-  exec_line="$(run_as_box sed -n 's/^ExecStart=//p' \
-    "${home}/.config/systemd/user/docker.service" 2>/dev/null | head -n1)" || exec_line=""
+  exec_line="$(box_home read .config/systemd/user/docker.service 2>/dev/null \
+    | sed -n 's/^ExecStart=//p' | head -n1)" || exec_line=""
   launcher_cmd="${exec_line// --iptables=false/}"
   if [ -z "${launcher_cmd}" ]; then
     docker_containment_failure 'rootless Docker unit has no ExecStart'
     return 1
   fi
-  override_dir="${home}/.config/systemd/user/docker.service.d"
+  override_dir=.config/systemd/user/docker.service.d
   # Pin both daemon and systemd payload scopes below the owning user manager.
   # Flags intentionally fail startup on conflicting daemon.json settings rather
   # than silently accepting an unverified cgroup driver or parent.
-  if ! run_as_box mkdir -p "${override_dir}" \
+  if ! box_home dirs "${override_dir}" 0700 \
     || ! render_docker_override "${launcher_cmd}" "${home}" "$(box_uid)" \
-      | run_as_box tee "${override_dir}/override.conf" >/dev/null \
+      | box_home write "${override_dir}/override.conf" 0600 \
     || ! reload_docker_dropin; then
     docker_containment_failure 'could not install/reload Docker containment drop-in'
     return 1
@@ -3058,44 +3298,27 @@ tar_codec_flag() {
   fi
 }
 
-# Re-own + lock a restored box HOME. Extraction runs as ROOT and keeps the
-# ARCHIVED (source-side) ownership, so every restored tree must be handed back
-# to the box user — a squad box whose ~/workspace stayed root-owned would be
-# unwritable (a functionally dead box). Modes mirror ensure_dirs: ~/workspace
-# 0755, every private tree 0700.
+# Extraction can take as long as the archive is large; Core's own SSH budget ends
+# the transfer long before this does.
+BOX_RESTORE_TIMEOUT=21600
+
+# Locks the trees a restore unpacked. The extraction runs as the box user, so
+# they already belong to it. Modes mirror ensure_dirs: ~/workspace 0755, every
+# private tree 0700. An EMPTY archive carries no member, so ~/.private is
+# created: a restore never fails a box that had nothing to restore.
 #
 # Shared by BOTH restore modes (--restore reads its members from the tar,
 # --restore-stream is told them, since a stream can only be read once) so the
-# streamed path can never drift from the file path's ownership guarantee.
+# streamed path can never drift from the file path.
 #
-# $1 = home; remaining args = member names (each arg may itself be a
-# newline-separated list, which is how --restore passes its `tar tzf` output).
-reown_members() {
-  local home="$1"
-  shift
-  # Tolerate an EMPTY archive (no members): make sure ~/.private exists and is
-  # locked so restore never fails a box that had nothing to restore.
-  "${SUDO[@]}" install -d "${home}/.private"
-  local members m
-  members="$(printf '%s\n' "$@" .private | grep -v '^$' | sort -u)"
-  for m in ${members}; do
-    # Only touch members that actually landed under HOME (defense-in-depth
-    # against a member name that resolves elsewhere; extraction already confines
-    # to `-C ${home}`).
-    [ -e "${home}/${m}" ] || continue
-    "${SUDO[@]}" chown -R "${UNIX_USER}:${UNIX_USER}" "${home}/${m}"
-    if [ "${m}" = "workspace" ]; then
-      "${SUDO[@]}" chmod 755 "${home}/${m}"
-    else
-      "${SUDO[@]}" chmod 700 "${home}/${m}"
-    fi
-  done
-  printf '%s' "${members//$'\n'/ }"
+# $1 = the directory below the home ("" for the home); then the member names.
+lock_members() {
+  box_home lock "$@"
 }
 
 restore_stream() {
-  # SAFETY: this extracts + `chown -R`s inside a user's HOME as root — the same
-  # guard --restore carries, for the same reason.
+  # SAFETY: only ever a box this tooling created — the same guard --restore
+  # carries, for the same reason.
   validate_box_target 'restore into' || return $?
 
   if ! id -u "${UNIX_USER}" >/dev/null 2>&1; then
@@ -3114,9 +3337,12 @@ restore_stream() {
     echo "box-provision.sh: --restore-stream requires a UUID --staging-id" >&2
     exit 2
   fi
-  local staging="${home}/.ficus-migrate/${STAGING_ID}"
-  "${SUDO[@]}" rm -rf -- "${staging}"
-  "${SUDO[@]}" install -d -m 0700 -o "${UNIX_USER}" -g "${UNIX_USER}" "${staging}"
+  local staging_name=".ficus-migrate/${STAGING_ID}"
+  local staging="${home}/${staging_name}"
+  claim_box_home "${home}"
+  box_home dirs .ficus-migrate 0700
+  box_home clear "${staging_name}"
+  box_home dirs "${staging_name}" 0700
 
   # The tar arrives on STDIN and extracts into fresh operation staging.
   #
@@ -3126,20 +3352,20 @@ restore_stream() {
   # runs on a failed extraction.
   # migrateBox sanitizes managed plaintext before its immutable source scan.
   # Do not filter here: staged/final manifests must match that source exactly.
-  "${SUDO[@]}" tar -x "$(tar_codec_flag)" --no-same-owner --no-overwrite-dir -f - -C "${staging}"
+  # --same-permissions is root's default only, and this runs as the box user.
+  BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" run_as_box tar -x "$(tar_codec_flag)" --no-same-owner --same-permissions --no-overwrite-dir -f - -C "${staging}"
 
   # Unquoted on purpose: STATE_DIRS is a space-separated list, and arg
   # validation has already proved it non-empty and made every entry a plain path
   # segment. Non-emptiness is load-bearing HERE: with an empty list this would
-  # re-own only `.private` (reown_members' fallback) and still exit 0, leaving a
-  # streamed ~/workspace root-owned on a box that reports success.
-  local members
-  members="$(reown_members "${staging}" ${STATE_DIRS})"
-  echo "box-provision.sh: restored streamed archive -> staging (codec ${CODEC}, members ${members})" >&2
+  # lock only `.private` and still exit 0, leaving a streamed ~/workspace with
+  # its archived mode on a box that reports success.
+  lock_members "${staging_name}" ${STATE_DIRS}
+  echo "box-provision.sh: restored streamed archive -> staging (codec ${CODEC}, members ${STATE_DIRS})" >&2
 }
 
 restore_box() {
-  # SAFETY: restore extracts + `chown -R`s inside a user's HOME as root. Like
+  # SAFETY: restore overwrites files in a user's HOME. Like
   # removal, only ever act on `box_<12 hex>` users this tooling created (this
   # refuses `root`, `ubuntu`, and any other host account that passes the
   # general provisioning charset). Checked before any destructive effect.
@@ -3172,17 +3398,41 @@ restore_box() {
   # The tar's top members are the box's state dirs (box-manager's pull creates
   # it via `tar czf - -C <home> <dir>...`): `.private` for agent/system-manager
   # boxes, and `workspace` alongside `.private` for a SQUAD box (its
-  # authoritative working tree). They extract straight into the HOME;
-  # overwrite-in-place keeps this idempotent.
-  "${SUDO[@]}" tar xzf "${RESTORE_TAR}" --exclude='*/.ficus/agent-secrets.env' --anchored --exclude='workspace/.ficus/.env' --no-anchored -C "${home}"
+  # authoritative working tree). Read them from the tar itself rather than
+  # assuming `.private`. This also reads the archive to its end, so a damaged one
+  # is refused before anything in the home changes.
+  local listing member
+  local -a members=()
+  if ! listing="$("${SUDO[@]}" tar tzf "${RESTORE_TAR}")"; then
+    echo "box-provision.sh: restore tar '${RESTORE_TAR}' cannot be read; nothing was restored" >&2
+    return 1
+  fi
+  while IFS= read -r member; do
+    [ -z "${member}" ] || members+=("${member}")
+  done < <(printf '%s\n' "${listing}" | sed 's#/.*##' | sort -u)
 
-  # Re-own EVERY top-level member the archive carried (see reown_members). Read
-  # the members from the tar itself rather than assuming `.private`, so a squad
-  # ~/workspace is never left root-owned.
-  local members
-  members="$("${SUDO[@]}" tar tzf "${RESTORE_TAR}" 2>/dev/null | sed 's#/.*##' | grep -v '^$' | sort -u)"
-  members="$(reown_members "${home}" "${members}")"
-  echo "box-provision.sh: restored ${RESTORE_TAR} -> ${home} (${members})" >&2
+  ensure_dirs "${home}"
+  # The box, unlike root, cannot replace files in its own read-only directories.
+  # The archive's modes are set again at the end of the extraction.
+  BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" box_home open ${members[@]+"${members[@]}"} || true
+  if ! extract_restore_tar "${home}"; then
+    # An older Core unpacked as root and could be interrupted before it handed
+    # the tree to the box, which then cannot overwrite it. Any other failure is
+    # not repaired by moving the tree away.
+    BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" box_home foreign ${members[@]+"${members[@]}"} || return 1
+    box_home aside ${members[@]+"${members[@]}"}
+    extract_restore_tar "${home}" || return 1
+  fi
+  lock_members "" ${members[@]+"${members[@]}"}
+  echo "box-provision.sh: restored ${RESTORE_TAR} -> ${home} (${members[*]-})" >&2
+}
+
+# Extracts straight into the HOME; overwrite-in-place keeps this idempotent. Root
+# opens the tar, which the box user cannot read, and hands over only the stream.
+extract_restore_tar() { # HOME
+  local home="$1"
+  "${SUDO[@]}" cat "${RESTORE_TAR}" |
+    BOX_COMMAND_TIMEOUT="${BOX_RESTORE_TIMEOUT}" run_as_box tar xzf - --no-same-owner --same-permissions --exclude='*/.ficus/agent-secrets.env' --anchored --exclude='workspace/.ficus/.env' --no-anchored -C "${home}"
 }
 
 # useradd, usermod and friends lock the host account files (/etc/passwd,
@@ -3394,19 +3644,15 @@ publish_nix_cache() (
   done
 )
 
+# ~/.private (0700) private scratch, ~/.ficus (0700) holds server.env secrets,
+# ~/workspace the box's working tree.
 ensure_dirs() {
-  local home="$1"
-  # The HOME itself is 0700: Ubuntu useradd leaves 0755 (via /etc/login.defs
-  # HOME_MODE not being set), which would let every co-located box user on the
-  # shared machine read this box's ~/memory, ~/.ficus/skills, ~/bin, ... —
-  # cross-tenant data exposure. chmod (not install -d) so re-provisioning an
-  # EXISTING box tightens it too; idempotent by nature.
-  "${SUDO[@]}" chmod 700 "${home}"
-  # ~/.private (0700) private scratch, ~/.ficus (0700) holds server.env secrets,
-  # ~/workspace the box's working tree.
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0700 "${home}/.private"
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0700 "${home}/${HOME_DOT_DIR}"
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0755 "${home}/workspace"
+  local home="$1" name
+  claim_box_home "${home}" || return 1
+  for name in .private "${HOME_DOT_DIR}" workspace; do
+    reclaim_box_dir "${home}" "${name}" || return 1
+  done
+  box_home dirs .private 0700 "${HOME_DOT_DIR}" 0700 workspace 0755
 }
 
 # The unit file body for --unit-mode, printed to stdout ($1 = the box HOME).
@@ -3434,10 +3680,9 @@ ensure_dirs() {
 # service exit. argv belongs to this root-installed unit, so the
 # `--service-cgroup` switch is the one channel those files cannot override.
 #
-# The system unit spells the HOME out instead of using `%h`: in a SYSTEM unit
-# `%h` resolves against the service manager (root), NOT against `User=`, so
-# `%h/.ficus/server.env` would silently read /root's files and the box would boot
-# without its env. The user unit keeps `%h` byte-for-byte as it always was.
+# The system unit names root-only copies of both files (see unit_env_path),
+# because PID1 opens them as root. The user unit is read by the box's own
+# manager, with the box's own rights, and keeps `%h`.
 render_unit() {
   local home="$1"
   local -a unit box_tmp=() box_tmp_unit=()
@@ -3464,8 +3709,8 @@ render_unit() {
       'Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock'
       "Environment=EXECUTOR_SOCKET=$(box_socket_file)"
       "Environment=EXECUTOR_IDLE_EXIT_MS=${IDLE_EXIT_MS}"
-      "EnvironmentFile=-${home}/${HOME_DOT_DIR}/host.env"
-      "EnvironmentFile=-${home}/${HOME_DOT_DIR}/server.env"
+      "EnvironmentFile=-$(unit_env_path host.env)"
+      "EnvironmentFile=-$(unit_env_path server.env)"
       "ExecStartPre=-/bin/bash ${FICUS_ROOT}/bin/box-provision.sh --unix-user ${UNIX_USER} --prepare-nix-cache"
       "ExecStart=${FICUS_ROOT}/bin/bun ${FICUS_ROOT}/server/server.js --service-cgroup"
       "${SERVER_OOM_DIRECTIVES[@]}"
@@ -3568,23 +3813,18 @@ install_unit() {
     # Root-owned 0644 under /etc/systemd/system: the box user must not be able
     # to rewrite the units that run as it.
     render_unit "${home}" \
-      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(unit_path "${home}")"
+      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(system_unit_path)"
     render_socket_unit \
-      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(socket_path "${home}")"
+      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(system_socket_path)"
     render_proxy_unit \
-      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(proxy_path "${home}")"
+      | "${SUDO[@]}" install -o root -g root -m 0644 /dev/stdin "$(system_proxy_path)"
     return
   fi
 
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0700 "${home}/.config"
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0700 "${home}/.config/systemd"
-  "${SUDO[@]}" install -d -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0700 "$(dirname "$(unit_path "${home}")")"
-  render_unit "${home}" \
-    | "${SUDO[@]}" install -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0644 /dev/stdin "$(unit_path "${home}")"
-  render_socket_unit \
-    | "${SUDO[@]}" install -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0644 /dev/stdin "$(socket_path "${home}")"
-  render_proxy_unit \
-    | "${SUDO[@]}" install -o "${UNIX_USER}" -g "${UNIX_USER}" -m 0644 /dev/stdin "$(proxy_path "${home}")"
+  box_home dirs .config 0700 .config/systemd 0700 .config/systemd/user 0700 || return 1
+  render_unit "${home}" | box_home write ".config/systemd/user/${USER_UNIT_NAME}" 0644 || return 1
+  render_socket_unit | box_home write ".config/systemd/user/${USER_SOCKET_NAME}" 0644 || return 1
+  render_proxy_unit | box_home write ".config/systemd/user/${USER_PROXY_NAME}" 0644
 }
 
 # The socket layout is not optional: without systemd-socket-proxyd the socket
@@ -3610,15 +3850,13 @@ assert_socket_proxyd() {
 # unit only after this returns — but a lingering manager would otherwise
 # survive indefinitely.
 reconcile_unit_mode() {
-  local home="$1"
   if [ "${UNIT_MODE}" = "system" ]; then
-    local old_unit
-    old_unit="$(user_unit_path "${home}")"
-    if "${SUDO[@]}" test -e "${old_unit}" || "${SUDO[@]}" test -e "${LINGER_DIR}/${UNIX_USER}"; then
+    local units=.config/systemd/user
+    if box_home exists "${units}/${USER_UNIT_NAME}" || "${SUDO[@]}" test -e "${LINGER_DIR}/${UNIX_USER}"; then
       echo "box-provision.sh: converting ${UNIX_USER} from the user unit to the system unit" >&2
       sysu stop "${USER_SOCKET_NAME}" "${USER_PROXY_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
       sysu disable --no-reload "${USER_SOCKET_NAME}" "${USER_UNIT_NAME}" >/dev/null 2>&1 || true
-      "${SUDO[@]}" rm -f "${old_unit}" "$(user_socket_path "${home}")" "$(user_proxy_path "${home}")"
+      box_home remove "${units}/${USER_UNIT_NAME}" "${units}/${USER_SOCKET_NAME}" "${units}/${USER_PROXY_NAME}"
       sysu daemon-reload >/dev/null 2>&1 || true
       "${SUDO[@]}" rm -rf "$(user_slice_dropin_dir)"
       remove_user_manager_dropin "$(user_manager_dropin_dir)"
@@ -3637,21 +3875,13 @@ reconcile_unit_mode() {
       echo "box-provision.sh: converting ${UNIX_USER} from the system unit to the user unit" >&2
       "${SUDO[@]}" systemctl stop "$(system_socket_name)" "$(system_proxy_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
       system_links disable "$(system_socket_name)" "$(system_unit_name)" >/dev/null 2>&1 || true
-      "${SUDO[@]}" rm -f "${old_unit}" "$(system_socket_path)" "$(system_proxy_path)"
+      "${SUDO[@]}" rm -f "${old_unit}" "$(system_socket_path)" "$(system_proxy_path)" \
+        "${FICUS_HOST_ROOT}$(unit_env_path host.env)" "${FICUS_HOST_ROOT}$(unit_env_path server.env)"
       "${SUDO[@]}" rm -rf "$(system_slice_dropin_dir)"
       # PID1 learns about the removed units from install_slice_limits' reload.
     fi
   fi
 }
-
-# Canonical box homes are prepared as the box user.
-prepare_box_home() {
-  run_as_box bash -c 'set -eu
-new="$1/.ficus"
-[ ! -L "$new" ] && { [ ! -e "$new" ] || [ -d "$new" ]; } || exit 3
-mkdir -p -- "$new"' box-home-prepare "$1"
-}
-
 
 # Exit status for "the box socket could not bind because something else holds
 # its port". Core treats exactly this status as transient and retries the run
@@ -3716,15 +3946,15 @@ provision_box() {
     exit 1
   fi
 
+  # Everything below acts in the home as the box user, who must be able to.
+  claim_box_home "${home}"
   # Reconcile the other canonical unit mode. Pre-rename layouts were refused
   # before any effects.
-  reconcile_unit_mode "${home}"
+  reconcile_unit_mode
   # Removed boxes' host leftovers go with this run's reload. Never fatal.
   trap report_leftover_cleanup EXIT
   cleanup_removed_box_leftovers || true
 
-  # Preserve the canonical home data.
-  prepare_box_home "${home}"
   ensure_dirs "${home}"
   init_shared_nix_cache
   local limits_rc=0
@@ -3758,7 +3988,8 @@ provision_box() {
   # host where it cannot be set still provisions, with a loud warning.
   ensure_box_port_reservation ||
     echo "box-provision.sh: WARNING could not reserve the Ficus port range (${FICUS_BOX_RESERVED_PORTS}); box sockets can still collide with ephemeral ports on this host" >&2
-  write_host_env "${home}"
+  write_host_env
+  seed_unit_server_env
   install_unit "${home}"
 
   # Only the SOCKET is enabled+started. It costs nothing (a listening fd) and
@@ -3952,6 +4183,8 @@ acquire_box_lock() {
 if [ "${PREPARE_NIX_CACHE}" != true ] && [ "${RECOVER_DOCKER_STATE}" != true ]; then
   if [ "${REMOVE}" = true ]; then
     validate_box_target remove || exit $?
+  elif [ "${WRITE_SERVER_ENV}" = true ]; then
+    validate_box_target 'write the environment of' || exit $?
   elif [ "${RESTORE}" = true ] || [ "${RESTORE_STREAM}" = true ]; then
     validate_box_target 'restore into' || exit $?
     if [ "${RESTORE_STREAM}" = true ] && [[ ! "${STAGING_ID}" =~ ^[0-9a-f-]{36}$ ]]; then
@@ -3990,6 +4223,8 @@ elif [ "${RESTORE}" = true ]; then
   restore_box
 elif [ "${RESTORE_STREAM}" = true ]; then
   restore_stream
+elif [ "${WRITE_SERVER_ENV}" = true ]; then
+  write_server_env
 else
   provision_box
 fi

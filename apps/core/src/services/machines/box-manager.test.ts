@@ -139,8 +139,8 @@ function makeFakeRunner(
       const stdin = opts?.stdin === undefined ? undefined : String(opts.stdin)
       calls.push({ command, stdin, timeoutMs: opts?.timeoutMs })
       if (command.includes('box-provision.sh') && command.includes('--remove')) events.push('remove')
+      else if (command.includes('--write-server-env')) events.push('env')
       else if (command.includes('box-provision.sh')) events.push('provision')
-      else if (command.includes('server.env')) events.push('env')
       else if (command.includes('systemctl') && command.includes('restart')) events.push('restart')
       else if (command.includes('systemctl') && command.includes('stop')) events.push('stop')
       else if (command.includes('tar czf')) events.push('archive')
@@ -448,13 +448,12 @@ describe('ensureBox', () => {
     expect(result.endpoint).toBe('http://127.0.0.1:59999')
     expect(upserts.at(-1)?.status).toBe('ready')
 
-    // The env push is built via ssh.ts's buildPushFileCommand + a chown suffix;
-    // its final command string must be byte-identical to the prior inline form.
+    // Root never names a path in the box's home: the script writes the file as
+    // the box user.
     const user = boxUnixUser('sb-1')
-    const envPath = `/home/${user}/.ficus/server.env`
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     expect(envCall.command).toBe(
-      `sudo install -m 0600 /dev/stdin '${envPath}' && sudo chown ${user}:${user} '${envPath}'`
+      `sudo bash /opt/ficus/bin/box-provision.sh --unix-user '${user}' --unit-mode user --write-server-env --lock-wait-seconds 30`
     )
   })
 
@@ -937,7 +936,7 @@ describe('ensureBox', () => {
     expect(result.priorBoxesOnMachine).toBeUndefined()
   })
 
-  it('pushes server.env with mode 0600 and chowns it to the box user', async () => {
+  it('sends server.env on stdin only, and never writes below the box home as root', async () => {
     const events: string[] = []
     const machine = makeMachine()
     const box = makeBox()
@@ -945,12 +944,14 @@ describe('ensureBox', () => {
 
     await ensureBox({ sandboxId: 'sb-1', machineId: machine.id, env: { FOO: 'bar' }, role: 'squad' }, deps)
 
-    const envCall = calls.find((c) => c.command.includes('server.env'))
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))
     expect(envCall).toBeDefined()
-    expect(envCall!.command).toContain('install -m 0600 /dev/stdin')
     const user = boxUnixUser('sb-1')
-    expect(envCall!.command).toContain(`chown ${user}:${user}`)
-    expect(envCall!.command).toContain(`/home/${user}/.ficus/server.env`)
+    for (const { command } of calls) {
+      expect(command).not.toContain('FOO=bar')
+      expect(command).not.toContain('EXECUTOR_AUTH_TOKEN')
+      expect(command).not.toContain(`/home/${user}/`)
+    }
     // Caller env + the baked runtime vars are all present in the pushed content.
     expect(envCall!.stdin).toContain('FOO=bar')
     expect(envCall!.stdin).toContain('EXECUTOR_PORT=50100')
@@ -977,7 +978,7 @@ describe('ensureBox', () => {
       deps
     )
 
-    const envCall = calls.find((call) => call.command.includes('server.env'))!
+    const envCall = calls.find((call) => call.command.includes('--write-server-env'))!
     expect(envCall.stdin!.match(/^EXECUTOR_SERVICE_CGROUP=.*$/gm)).toEqual(['EXECUTOR_SERVICE_CGROUP=1'])
   })
 
@@ -990,7 +991,7 @@ describe('ensureBox', () => {
 
     await ensureBox({ sandboxId: 'sb-1', machineId: machine.id, env: {}, role: 'squad' }, deps)
 
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     // Loopback bind: the box is only ever reached via the machine-local SSH -L
     // forward, so nothing off-loopback may connect.
     expect(envCall.stdin).toContain('EXECUTOR_BIND=127.0.0.1')
@@ -1008,7 +1009,7 @@ describe('ensureBox', () => {
 
     await ensureBox({ sandboxId: 'sb-1', machineId: machine.id, env: {}, role: 'squad' }, deps)
 
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     const minted = envCall.stdin!.match(/^EXECUTOR_AUTH_TOKEN=([0-9a-f]+)$/m)?.[1]
     // Cryptographically random 32 bytes, hex-encoded — the bind-minted token.
     expect(minted).toMatch(/^[0-9a-f]{64}$/)
@@ -1051,7 +1052,7 @@ describe('ensureBox', () => {
     expect(events).toContain('provision')
     expect(events).toContain('env')
     expect(events).toContain('restart')
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     expect(envCall.stdin).toMatch(/^EXECUTOR_AUTH_TOKEN=[0-9a-f]{64}$/m)
     expect(envCall.stdin).toContain('EXECUTOR_BIND=127.0.0.1')
   })
@@ -1064,7 +1065,7 @@ describe('ensureBox', () => {
 
     await ensureBox({ sandboxId: 'sb-1', machineId: machine.id, env: {}, role: 'agent' }, deps)
 
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     const user = boxUnixUser('sb-1')
     expect(envCall.stdin).toContain(`WORKSPACE_PATH=/home/${user}/.private`)
   })
@@ -1087,8 +1088,8 @@ describe('ensureBox', () => {
     const machine = makeMachine()
     const runner: SshRunner = {
       async run(_m, command) {
-        if (command.includes('box-provision.sh')) order.push('provision')
-        else if (command.includes('server.env')) order.push('env')
+        if (command.includes('--write-server-env')) order.push('env')
+        else if (command.includes('box-provision.sh')) order.push('provision')
         return { exitCode: 0, stdout: 'FICUS_BOX_UID=4321\n', stderr: '' }
       },
     }
@@ -1272,9 +1273,9 @@ describe('ensureBox', () => {
     expect(tokenCall!.command).toContain('mkdir -p')
     expect(tokenCall!.command).toContain('chown root:ficus-browser')
     expect(tokenCall!.command).toContain('0640')
-    // The bytes ride stdin (install -m /dev/stdin), the SAME non-argv channel server.env uses.
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
-    expect(envCall.command).toContain('/dev/stdin')
+    // The bytes ride stdin, the SAME non-argv channel server.env uses.
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
+    expect(envCall.stdin).toContain('EXECUTOR_AUTH_TOKEN=')
     expect(tokenCall!.command).toContain('/dev/stdin')
     // The file CONTENT is the sha256 hex digest of the token — a raw token would 401 the fleet.
     const expectedDigest = createHash('sha256').update(authToken).digest('hex')
@@ -1341,7 +1342,7 @@ describe('ensureBox', () => {
     const provCall = calls.find((c) => c.command.includes('box-provision.sh'))!
     expect(provCall.command).toContain('--with-docker')
 
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     // The uid comes from box-provision's FICUS_BOX_UID marker (fake runner → 4321).
     expect(envCall.stdin).toContain('DOCKER_HOST=unix:///run/user/4321/docker.sock')
   })
@@ -1356,7 +1357,7 @@ describe('ensureBox', () => {
 
     const provCall = calls.find((c) => c.command.includes('box-provision.sh'))!
     expect(provCall.command).toContain('--with-docker')
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     expect(envCall.stdin).toContain('DOCKER_HOST=unix:///run/user/4321/docker.sock')
   })
 
@@ -1370,7 +1371,7 @@ describe('ensureBox', () => {
 
     const provCall = calls.find((c) => c.command.includes('box-provision.sh'))!
     expect(provCall.command).not.toContain('--with-docker')
-    const envCall = calls.find((c) => c.command.includes('server.env'))!
+    const envCall = calls.find((c) => c.command.includes('--write-server-env'))!
     expect(envCall.stdin).not.toContain('DOCKER_HOST')
   })
 

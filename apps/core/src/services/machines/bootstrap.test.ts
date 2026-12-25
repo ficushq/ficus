@@ -275,27 +275,25 @@ describe('machine script docker contract', () => {
     expect(boxProvisionSh).toContain('runuser -u')
   })
 
-  it('box-provision.sh --restore extracts the archive and re-owns/locks EVERY member (workspace 0755, private 0700)', () => {
+  it('box-provision.sh --restore extracts the archive as the box user and locks EVERY member (workspace 0755, private 0700)', () => {
     // The restorePrivateArchive <-> box-provision.sh seam (reverse of the state
     // archive pull): the pushed tar's top members are the box's state dirs
     // (`.private` for agent/system-manager boxes, `workspace` alongside
-    // `.private` for a SQUAD box), so it extracts with -C into the HOME, then
-    // ownership/mode are re-stamped per member — root extracted it, so without
-    // the chown the box user could not read (or, for ~/workspace, write) its own
-    // restored tree. Modes mirror ensure_dirs: ~/workspace 0755, private 0700.
+    // `.private` for a SQUAD box), so it extracts with -C into the HOME. The box
+    // user runs the extraction, so the tree is its own, and root never acts on a
+    // path below the home. Modes mirror ensure_dirs: ~/workspace 0755, private 0700.
     expect(boxProvisionSh).toContain('--restore')
     const restore = boxProvisionSh.split('\n').find((line) => line.includes('tar xzf'))!
-    expect(restore).toContain('tar xzf "${RESTORE_TAR}"')
+    expect(restore).toContain('run_as_box tar xzf -')
     expect(restore).toContain('--exclude=')
     expect(restore).toContain('-C "${home}"')
-    // Members are read from the tar itself (not hardcoded to .private) and
-    // re-owned in a loop, so a squad ~/workspace is never left root-owned.
+    // Members are read from the tar itself (not hardcoded to .private).
     expect(boxProvisionSh).toContain('tar tzf "${RESTORE_TAR}"')
-    expect(boxProvisionSh).toContain('chown -R "${UNIX_USER}:${UNIX_USER}" "${home}/${m}"')
-    expect(boxProvisionSh).toContain('chmod 755 "${home}/${m}"')
-    expect(boxProvisionSh).toContain('chmod 700 "${home}/${m}"')
+    expect(boxProvisionSh).not.toContain('chown -R')
+    expect(boxProvisionSh).toContain('chmod 755 -- "$base/$name"')
+    expect(boxProvisionSh).toContain('chmod 700 -- "$base/$name"')
     // ~/.private is always ensured to exist (an EMPTY archive carries no member).
-    expect(boxProvisionSh).toContain('install -d "${home}/.private"')
+    expect(boxProvisionSh).toContain('[ -d "$base/.private" ] || mkdir -- "$base/.private"')
   })
 
   it('documents that restore-only modes omit --port', () => {
@@ -309,7 +307,7 @@ describe('machine script docker contract', () => {
     expect(restoreStreamUsage?.[0]).not.toContain('--port')
   })
 
-  it('box-provision.sh --restore-stream extracts from STDIN into operation staging and shares the re-own logic', () => {
+  it('box-provision.sh --restore-stream extracts from STDIN into operation staging and shares the mode logic', () => {
     // The migration transport pipes the source machine's `tar c` straight into
     // this mode's stdin (`-f -`), so no archive FILE is ever staged on the
     // destination's disk. The extracted TREE lands in per-operation staging
@@ -319,15 +317,14 @@ describe('machine script docker contract', () => {
     expect(boxProvisionSh).toContain('--restore-stream')
     expect(boxProvisionSh).toContain('--restore-stream requires a UUID --staging-id')
     expect(boxProvisionSh).toContain(
-      'tar -x "$(tar_codec_flag)" --no-same-owner --no-overwrite-dir -f - -C "${staging}"'
+      'run_as_box tar -x "$(tar_codec_flag)" --no-same-owner --same-permissions --no-overwrite-dir -f - -C "${staging}"'
     )
-    // Ownership/modes are NOT re-implemented for the streaming path: both
-    // restore modes call the SAME re-own helper, so a streamed restore can
-    // never drift from the file restore's `workspace 0755 / private 0700`
-    // guarantee (a root-owned ~/workspace is a dead squad box).
-    expect(boxProvisionSh).toContain('reown_members()')
-    expect(boxProvisionSh).toContain('reown_members "${staging}" ${STATE_DIRS}')
-    expect(boxProvisionSh).toContain('reown_members "${home}" "${members}"')
+    // Modes are NOT re-implemented for the streaming path: both restore modes
+    // call the SAME helper, so a streamed restore can never drift from the file
+    // restore's `workspace 0755 / private 0700` guarantee.
+    expect(boxProvisionSh).toContain('lock_members()')
+    expect(boxProvisionSh).toContain('lock_members "${staging_name}" ${STATE_DIRS}')
+    expect(boxProvisionSh).toContain('lock_members "" ${members[@]+"${members[@]}"}')
     // The READ codec comes from the caller (--codec), which is the SAME value
     // the source wrote with — a stream can only be read once, so it cannot be
     // sniffed from the archive the way the file path re-reads its members.
@@ -2276,9 +2273,9 @@ describe('waitForSshReady', () => {
 //
 // The script's privileged calls are satisfied by a PATH shim (`sudo` re-execs
 // as simulated root, `id`/`getent` answer for a fake box user, `chown` records and
-// no-ops) so no root is needed. Extraction, member selection, and the 0755/0700
-// locks are therefore exercised for real; only the chown's EFFECT is simulated
-// (its arguments are asserted instead) — that part needs a live smoke.
+// no-ops, `runuser` records who runs what) so no root is needed. Extraction,
+// member selection, and the 0755/0700 locks are therefore exercised for real;
+// the switch of user is simulated, and box-home.root.test.sh does it for real.
 // ---------------------------------------------------------------------------
 // box-provision.sh's restore-stream extraction uses GNU-tar-only flags
 // (--no-overwrite-dir); production box hosts are Linux (GNU tar) and so is CI,
@@ -2305,11 +2302,12 @@ describe.skipIf(!GNU_TAR)('box-provision.sh --restore-stream (real tar, shimmed 
   const boxProvisionPath = join(repoRoot, 'scripts/machine/box-provision.sh')
   const BOX_USER = 'box_0123456789ab'
 
-  function makeFixture(): { root: string; home: string; shim: string; chownLog: string } {
+  function makeFixture(): { root: string; home: string; shim: string; chownLog: string; runuserLog: string } {
     const root = join(tmpdir(), `ficus-restore-stream-${randomUUID()}`)
     const home = join(root, 'home')
     const shim = join(root, 'shim')
     const chownLog = join(root, 'chown.log')
+    const runuserLog = join(root, 'runuser.log')
     mkdirSync(join(home, 'workspace'), { recursive: true })
     mkdirSync(join(home, '.private'), { recursive: true })
     mkdirSync(shim, { recursive: true })
@@ -2330,13 +2328,19 @@ describe.skipIf(!GNU_TAR)('box-provision.sh --restore-stream (real tar, shimmed 
     write('getent', `echo "${BOX_USER}:x:1000:1000::${home}:/bin/bash"`)
     write('chown', `echo "$@" >> ${chownLog}`)
     write(
+      'runuser',
+      `[ "$1" = -u ] && [ "$3" = -- ] || exit 97; user=$2; shift 3; ` +
+        `for a in "$@"; do case "$a" in *=*|env|-u|DOCKER_*) ;; *) echo "$user $a" >> ${runuserLog}; break ;; esac; done; ` +
+        `a=(); for x in "$@"; do case "$x" in PATH=*) x="PATH=${shim}:\${x#PATH=}" ;; esac; a+=("$x"); done; exec "\${a[@]}"`
+    )
+    write(
       'install',
       'mode=755; while [ "$#" -gt 1 ]; do if [ "$1" = -m ]; then mode="$2"; shift; fi; shift; done; mkdir -p "$1"; chmod "$mode" "$1"'
     )
     // The script calls bare `tar`, whose extract needs GNU-tar flags. Pin it to
     // the GNU tar this block gated on so a macOS bsdtar can't reach the script.
     write('tar', `exec ${GNU_TAR} "$@"`)
-    return { root, home, shim, chownLog }
+    return { root, home, shim, chownLog, runuserLog }
   }
 
   async function runRestoreStream(
@@ -2569,15 +2573,12 @@ exec "$@"
       expect(
         statSync(join(fixture.home, '.ficus-migrate', '11111111-1111-4111-8111-111111111111', '.private')).mode & 0o777
       ).toBe(0o700)
-      // Every restored member is handed back to the box user recursively — the
-      // trap this path exists to avoid is a root-owned ~/workspace.
-      const chowns = readFileSync(fixture.chownLog, 'utf8')
-      expect(chowns).toContain(
-        `-R ${BOX_USER}:${BOX_USER} ${join(fixture.home, '.ficus-migrate', '11111111-1111-4111-8111-111111111111', 'workspace')}`
-      )
-      expect(chowns).toContain(
-        `-R ${BOX_USER}:${BOX_USER} ${join(fixture.home, '.ficus-migrate', '11111111-1111-4111-8111-111111111111', '.private')}`
-      )
+      // The box user unpacked it, so the tree is its own: root changes the owner
+      // of nothing below the home.
+      expect(readFileSync(fixture.runuserLog, 'utf8').split('\n')).toContain(`${BOX_USER} tar`)
+      const chowns = existsSync(fixture.chownLog) ? readFileSync(fixture.chownLog, 'utf8') : ''
+      expect(chowns).not.toContain(`${fixture.home}/`)
+      expect(chowns).not.toContain('-R')
       expect(stderr).toContain('restored streamed archive')
     } finally {
       rmSync(fixture.root, { recursive: true, force: true })
@@ -2615,9 +2616,10 @@ exec "$@"
 
       expect(exitCode).not.toBe(0)
       expect(stderr).not.toContain('restored streamed archive')
-      // And nothing past the failed extraction ran: no ownership was stamped, so
-      // the caller can never mistake a half-extracted home for a restored one.
-      expect(existsSync(fixture.chownLog)).toBe(false)
+      // And nothing past the failed extraction ran: the live roots are untouched,
+      // so the caller can never mistake a half-extracted home for a restored one.
+      expect(existsSync(join(fixture.home, 'workspace', 'authoritative.txt'))).toBe(false)
+      expect(readFileSync(fixture.runuserLog, 'utf8').trim().split('\n').at(-1)).toBe(`${BOX_USER} tar`)
     } finally {
       rmSync(fixture.root, { recursive: true, force: true })
     }
@@ -2634,10 +2636,6 @@ exec "$@"
       expect(
         statSync(join(fixture.home, '.ficus-migrate', '11111111-1111-4111-8111-111111111111', '.private')).mode & 0o777
       ).toBe(0o700)
-      const chowns = readFileSync(fixture.chownLog, 'utf8')
-      expect(chowns).toContain(
-        `-R ${BOX_USER}:${BOX_USER} ${join(fixture.home, '.ficus-migrate', '11111111-1111-4111-8111-111111111111', '.private')}`
-      )
     } finally {
       rmSync(fixture.root, { recursive: true, force: true })
     }
@@ -2941,8 +2939,8 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
         'Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock',
         'Environment=EXECUTOR_SOCKET=/run/ficus-box-box_abc123abc123/server.sock',
         'Environment=EXECUTOR_IDLE_EXIT_MS=600000',
-        'EnvironmentFile=-/home/box_abc123abc123/.ficus/host.env',
-        'EnvironmentFile=-/home/box_abc123abc123/.ficus/server.env',
+        'EnvironmentFile=-/var/lib/ficus/box-tmp/box_abc123abc123/host.env',
+        'EnvironmentFile=-/var/lib/ficus/box-tmp/box_abc123abc123/server.env',
         'ExecStartPre=-/bin/bash /opt/ficus/bin/box-provision.sh --unix-user box_abc123abc123 --prepare-nix-cache',
         'ExecStart=/opt/ficus/bin/bun /opt/ficus/server/server.js --service-cgroup',
         'Delegate=yes',
@@ -3149,8 +3147,8 @@ describe('box-provision.sh unit modes (--print-units dry run)', () => {
       expect(service).toContain('ManagedOOMMemoryPressure=kill')
       expect(service).toContain('ExitType=main')
       expect(service).toContain('KillMode=control-group')
-      expect(service).toMatch(/^EnvironmentFile=-.*\.ficus\/host\.env$/m)
-      expect(service).toMatch(/^EnvironmentFile=-.*\.ficus\/server\.env$/m)
+      expect(service).toMatch(/^EnvironmentFile=-.*\/host\.env$/m)
+      expect(service).toMatch(/^EnvironmentFile=-.*\/server\.env$/m)
     }
   })
 })

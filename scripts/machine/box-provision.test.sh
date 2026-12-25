@@ -717,9 +717,9 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
     "$(grep -c '^Alias=' "${S}/ficus-box-${BOX}.service" || true)" '0'
   expect_eq 'fresh system box: the socket unit has no legacy Alias' \
     "$(grep -c '^Alias=' "${S}/ficus-box-${BOX}.socket" || true)" '0'
-  expect_eq 'fresh system box: the unit runs from /opt/ficus with the .ficus env files' \
+  expect_eq 'fresh system box: the unit runs from /opt/ficus with the root-only env copies' \
     "$(grep -c -e '^ExecStart=/opt/ficus/bin/bun /opt/ficus/server/server.js --service-cgroup$' \
-      -e "^EnvironmentFile=-${H}/.ficus/server.env$" -e '^Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock$' \
+      -e "^EnvironmentFile=-/var/lib/ficus/box-tmp/${BOX}/server.env$" -e '^Environment=FICUS_BROWSER_SOCK=/run/ficus-browser/sock$' \
       "${S}/ficus-box-${BOX}.service")" '3'
   expect_eq 'fresh system box: slice limits under the Ficus slice' \
     "$([[ -f ${S}/ficus-box-${BOX}.slice.d/50-ficus-box.conf ]] && echo yes || echo no)" 'yes'

@@ -57,7 +57,8 @@ looking to let a squad reach an existing box the team already owns, see
   │    │     └─ <prefix>-proxy.service (systemd-socket-proxyd, 30s idle)     │
   │    │           └─ <prefix>.service  (see "unit modes")                   │
   │    │                 └─ bun /opt/ficus/server/server.js → unix socket    │
-  │    ├─ ~/.ficus/server.env   (0600, systemd EnvironmentFile — secrets)    │
+  │    ├─ ~/.ficus/server.env   (0600, secrets; systemd EnvironmentFile,     │
+  │    │                         system units read a root-only copy)          │
   │    ├─ ~/workspace         (squad box work root)                          │
   │    ├─ ~/.private          (0700; agent/system-manager work root)         │
   │    └─ ~/bin/ficus, ~/.ficus/skills, ~/memory  (pushed over /write)       │

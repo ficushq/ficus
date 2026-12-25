@@ -5,7 +5,7 @@ import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { isVmRuntime as isVmRuntimeReal } from '../sandbox/runtime'
 import { resolveBoxApiUrl as resolveBoxApiUrlReal } from '../sandbox/vm/file-sync'
-import { boxDotDir, boxHomeForUser, boxUnitControl, boxUnixUser } from './box-paths'
+import { boxHomeForUser, boxUnitControl, boxUnixUser, boxUserShell, readBoxServerEnvCommand } from './box-paths'
 import {
   BoxArchiveStreamError,
   durableStateDirsForRole,
@@ -56,6 +56,20 @@ import {
 } from './force-migration-audit'
 
 const log = createLogger('box-migrate')
+
+/** Moves the verified staged roots ($2) into the home ($1). Runs as the box user: both are below its home. */
+export const PROMOTE_STAGED_ROOTS_PROGRAM = `set -eu
+for root in workspace .private; do
+  rm -rf -- "$1/$root.next"
+  if [ -e "$2/$root" ]; then
+    mv -T -- "$2/$root" "$1/$root.next"
+    rmdir -- "$1/$root"
+    mv -T -- "$1/$root.next" "$1/$root"
+  else
+    rm -rf -- "$1/$root"
+  fi
+done
+rm -rf -- "$2"`
 
 /**
  * Manual-rebalance primitive: move ONE sandbox box (a per-sandbox unix user)
@@ -339,12 +353,6 @@ export interface MigrateDeps extends BoxManagerDeps {
   /** Restart a squad box's managed/restartable local deployments on the TARGET
    *  after the move is proven; defaults to restartManagedLocalDeploymentsForSandbox. */
   restartLocalDeploymentsForBox?: (sandboxId: string) => Promise<void>
-}
-
-/** Single-quote a value for safe interpolation into a remote shell command
- *  (same shape as box-manager's local helper). */
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
 /** Box role from the sandboxId prefix — the vm manager's convention
@@ -754,7 +762,7 @@ export async function migrateBox(
     progress('provision')
     try {
       // Finalized sources keep the environment only in the canonical box home.
-      const envRes = await runner.run(oldMachine, `sudo cat ${shellQuote(`${boxDotDir(home)}/server.env`)}`)
+      const envRes = await runner.run(oldMachine, readBoxServerEnvCommand(unixUser))
       if (envRes.exitCode !== 0) {
         throw new Error(`server.env read failed (exit ${envRes.exitCode}): ${envRes.stderr.trim()}`)
       }
@@ -921,7 +929,7 @@ export async function migrateBox(
         })
       const promote = await runner.run(
         target,
-        `set -e; for root in workspace .private; do sudo rm -rf -- ${home}/$root.next; if sudo test -e ${stagingHome}/$root; then sudo mv -- ${stagingHome}/$root ${home}/$root.next; sudo rmdir -- ${home}/$root; sudo mv -T -- ${home}/$root.next ${home}/$root; else sudo rm -rf -- ${home}/$root; fi; done; sudo rm -rf -- ${stagingHome}`
+        boxUserShell(unixUser, PROMOTE_STAGED_ROOTS_PROGRAM, [home, stagingHome], 25)
       )
       if (promote.exitCode !== 0) throw new Error('transfer-incomplete')
       const targetManifest = await scanManifest(runner, target, home, unixUser, manifestIdentity)

@@ -104,8 +104,8 @@ describe('reprovision remote commands', () => {
     for (const sandboxId of ['agent_fixture', 'squad_fixture']) {
       const command = verifyInstalledCommand({ ...box, sandboxId, unixUser: boxUnixUser(sandboxId) })
       expect(command).toContain('^Alias=')
-      expect(command).toContain('[ ! -L "$home/.ficus" ]')
-      expect(command).toContain('$owner:644')
+      expect(command).toContain('[ ! -L "$1/.ficus" ]')
+      expect(command).toContain('= "$2:644" ]')
       expect(command).toContain(sandboxId.startsWith('agent_') ? 'owner=0' : 'owner=$uid')
     }
   })
