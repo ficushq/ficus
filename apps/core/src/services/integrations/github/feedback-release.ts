@@ -9,6 +9,7 @@ import {
   integrationOutputTriggerRuns,
   inbox,
   chatSendReceipts,
+  type DbTx,
 } from '../../../db'
 import { eventEmitter } from '../../../lib/infra/event-emitter'
 import { readOutputEvent, readFeedbackRevision } from './feedback-pass-read'
@@ -34,7 +35,7 @@ const reasons = [
 ] as const
 export interface GitHubFeedbackReleaseDependencies {
   /** Live material revision AND exact native resource. No I/O while holding moderation/claim locks. */
-  authorizeSource(event: Event, store?: typeof db | import('../../../db').DbTx): Promise<boolean>
+  authorizeSource(event: Event, store?: typeof db | DbTx): Promise<boolean>
   /** Optional for primitive callers; production must prepare native witnesses OUTSIDE all locks. */
   prepareSource?(event: Event): Promise<boolean | { state: 'retained' | 'obsolete'; reason: (typeof reasons)[number] }>
   /** Normal output routing at release time: current recipients, every effect/acceptance seam rechecked. */
@@ -46,14 +47,17 @@ export interface GitHubFeedbackReleaseDependencies {
  * non-owner target. This also closes the crash after acceptance / before release settlement gap.
  * Routing must use these stable client IDs for default mail, and the existing output ID for flow mail.
  */
-export async function hasAcceptedGitHubFeedbackReceipts(eventId: string): Promise<boolean> {
-  const [event] = await db
+export async function hasAcceptedGitHubFeedbackReceipts(
+  eventId: string,
+  store: typeof db | DbTx = db
+): Promise<boolean> {
+  const [event] = await store
     .select({ matchedAt: integrationOutputEvents.matchedAt })
     .from(integrationOutputEvents)
     .where(eq(integrationOutputEvents.id, eventId))
   // A first successful target cannot settle a partially failed routing pass with other unseen targets.
   if (!event?.matchedAt) return false
-  const notices = await db
+  const notices = await store
     .select({ id: inbox.id, recipientId: inbox.recipientId, metadata: inbox.metadata })
     .from(inbox)
     .where(
@@ -65,7 +69,7 @@ export async function hasAcceptedGitHubFeedbackReceipts(eventId: string): Promis
       )
     )
   if (!notices.length) return false
-  const deliveries = await db
+  const deliveries = await store
     .select({ status: integrationOutputDeliveries.status, targets: integrationOutputDeliveries.targets })
     .from(integrationOutputDeliveries)
     .where(eq(integrationOutputDeliveries.eventId, eventId))
@@ -86,7 +90,7 @@ export async function hasAcceptedGitHubFeedbackReceipts(eventId: string): Promis
       typeof deliveryId === 'string'
         ? `integration-output:${deliveryId}:${notice.id}`
         : `github-feedback:${eventId}:${notice.id}`
-    const [receipt] = await db
+    const [receipt] = await store
       .select({
         messageId: chatSendReceipts.messageId,
         executionId: chatSendReceipts.executionId,

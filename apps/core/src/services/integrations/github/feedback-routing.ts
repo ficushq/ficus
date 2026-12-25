@@ -227,9 +227,9 @@ async function prepareGitHubOutputInPass(
     if (!access.repositoryAuthorized) return settle('github_repository_unauthorized')
     if (!access.nativeAuthorized) return settle('github_source_unverified')
     const captured = await captureGitHubFeedback(input.id, {
-      authorizeSource: (source) =>
+      authorizeSource: (source, store = db) =>
         source.authority.kind === 'connection'
-          ? authorized(db, 'github', source.authority, source.authority.squadId)
+          ? authorized(store, 'github', source.authority, source.authority.squadId)
           : Promise.resolve(false),
     })
     if (captured.obsoleteCount) eventEmitter.emit('githubFeedback.updated', { squadId: captured.revision.squadId })
@@ -277,9 +277,9 @@ async function prepareGitHubOutputInPass(
   const factual = !!envelope.status
   if (factual && !statusFact(source)) return settle('github_status_invalid')
   const relevanceEvent = factual ? { ...source, fact: envelope.status! } : source
-  const local = (event: Event) =>
+  const local = (event: Event, store: Store = db) =>
     event.authority.kind === 'connection' && sourceHash(event) === sourceHash(source)
-      ? authorized(db, 'github', event.authority, event.authority.squadId)
+      ? authorized(store, 'github', event.authority, event.authority.squadId)
       : Promise.resolve(false)
   // Raw branch equality is internal factual discovery, not a content binding or title source.
   const plan = await planOutputRouting(
