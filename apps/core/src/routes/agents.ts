@@ -42,6 +42,7 @@ import { db, agentExtraScopes, sandboxProvisionRecoveries, recoveryEpisodes } fr
 import { AmbiguousPrefixError } from '../db/prefix-match'
 import { InvalidMessageCursorError } from '../services/agent/message-cursor'
 import { searchAgentMessages } from '../services/agent/message-search'
+import { withMessageSearchLimit } from '../services/agent/message-search-limit'
 import {
   getSandboxManager,
   isHostRuntime,
@@ -1047,9 +1048,13 @@ export const agentsRouter = new Hono()
     if (role === 'human' || role === 'assistant') options.role = role
 
     try {
-      const result = await agent.listMessages(options)
-      const visible = withVisibleReplySuggestions(result.messages, replySuggestionsEnabled())
-      return c.json({ ...result, messages: await withChatQueueState(agent.id, visible) })
+      const list = async () => {
+        const result = await agent.listMessages(options)
+        const visible = withVisibleReplySuggestions(result.messages, replySuggestionsEnabled())
+        return c.json({ ...result, messages: await withChatQueueState(agent.id, visible) })
+      }
+      // A search filter costs what a search does, so it counts against the same limit.
+      return options.search ? await withMessageSearchLimit(c, list) : await list()
     } catch (error) {
       if (error instanceof InvalidMessageCursorError)
         return c.json({ error: 'Invalid cursor', code: 'MESSAGES_CURSOR_INVALID' }, 400)
@@ -1063,7 +1068,9 @@ export const agentsRouter = new Hono()
     const agent = await Agent.find(c.req.param('id'))
     if (!agent) return c.json({ error: 'Agent not found' }, 404)
     try {
-      return c.json(await searchAgentMessages(agent.id, c.req.valid('query')))
+      return await withMessageSearchLimit(c, async () =>
+        c.json(await searchAgentMessages(agent.id, c.req.valid('query')))
+      )
     } catch (error) {
       if (error instanceof InvalidMessageCursorError)
         return c.json({ error: 'Invalid cursor', code: 'MESSAGES_CURSOR_INVALID' }, 400)

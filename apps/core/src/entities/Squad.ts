@@ -1,16 +1,6 @@
 import { consultantSandboxId } from '../services/sandbox/consultant-sandbox'
-import { and, asc, desc, eq, ilike, inArray, InferSelectModel, isNull, or, sql, type SQL } from 'drizzle-orm'
-import {
-  db,
-  squads,
-  agents,
-  squadRelationships,
-  messages,
-  schedules,
-  agentTokens,
-  channelInstances,
-  memoryChunks,
-} from '../db'
+import { and, asc, desc, eq, inArray, InferSelectModel, isNull, or } from 'drizzle-orm'
+import { db, squads, squadRelationships, schedules, agentTokens, channelInstances, memoryChunks } from '../db'
 import { uuidPrefixCondition, AmbiguousPrefixError } from '../db/prefix-match'
 import {
   hasReservedGitHubAuthorityMetadata,
@@ -21,7 +11,6 @@ import {
   SquadRelationship,
   SquadRelationshipType,
   SquadWithRelationships,
-  Message,
   type SquadPublicVoice,
 } from '@ficus/shared'
 import { eventEmitter } from '../lib/infra/event-emitter'
@@ -36,9 +25,6 @@ import * as squadSsh from '../services/squad/ssh'
 
 // Forward declaration to avoid circular import at module load time
 import type { Agent } from './Agent'
-import { mapMessage } from './message-mapper'
-import { notReplacedMessageSql } from './message-time'
-import { escapeLike } from '../services/agent/message-search'
 import { deepMergeMetadata } from './metadata'
 import { setHostWorkspaceOverride } from '../services/sandbox/host/workspace-overrides'
 
@@ -166,16 +152,6 @@ export interface CleanupFlexAgentsResult {
   /** Accepted dormancy requests still waiting for an execution to settle. */
   deferred: number
   deferredAgents: FlexAgentInfo[]
-}
-
-export interface SearchMessagesOptions {
-  limit?: number
-  role?: 'human' | 'assistant'
-}
-
-export interface SearchMessagesResult extends Message {
-  agentTypeId?: string
-  agentName?: string
 }
 
 const log = createLogger('squad-entity')
@@ -981,59 +957,6 @@ export class Squad extends BaseEntity<SquadJson, UpdateSquadInput> implements Sq
    */
   async removeRelationship(targetSquadId: string, relationshipType?: SquadRelationshipType): Promise<void> {
     return squadGraph.removeRelationship(this, targetSquadId, relationshipType)
-  }
-
-  // ---------------------------------------------------------------------------
-  // Messages
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Search messages across all active agents in this squad.
-   * Returns messages matching the search term, annotated with agent info.
-   *
-   * @param search - The search term to match against message content.
-   * @param options - Optional filters (limit, role).
-   */
-  async searchMessages(search: string, options?: SearchMessagesOptions): Promise<SearchMessagesResult[]> {
-    const activeAgents = await this.getActiveAgents()
-    const agentIds = activeAgents.map((a) => a.id)
-
-    if (agentIds.length === 0) return []
-
-    const conditions: SQL[] = [
-      inArray(messages.agentId, agentIds),
-      ilike(messages.content, `%${escapeLike(search)}%`),
-      // An edit's replaced rows are hidden from history, so search does not surface them either.
-      notReplacedMessageSql,
-    ]
-
-    if (options?.role) {
-      conditions.push(eq(messages.role, options.role))
-    }
-
-    const results = await db
-      .select({
-        id: messages.id,
-        agentId: messages.agentId,
-        role: messages.role,
-        content: messages.content,
-        metadata: messages.metadata,
-        pending: messages.pending,
-        createdAt: messages.createdAt,
-        agentTypeId: agents.agentTypeId,
-        agentName: sql<string>`${agents.metadata}->>'name'`,
-      })
-      .from(messages)
-      .innerJoin(agents, eq(messages.agentId, agents.id))
-      .where(and(...conditions))
-      .orderBy(desc(messages.createdAt))
-      .limit(options?.limit ?? 20)
-
-    return results.map((row) => ({
-      ...mapMessage(row as any),
-      agentTypeId: row.agentTypeId,
-      agentName: row.agentName ?? undefined,
-    }))
   }
 
   // ---------------------------------------------------------------------------

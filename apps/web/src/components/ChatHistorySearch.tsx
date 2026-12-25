@@ -84,6 +84,13 @@ export function ChatHistorySearch({ agentId, onSelect, onClose }: ChatHistorySea
   const showingQuery = search.isPlaceholderData ? null : query
   const results = useMemo(() => search.data?.pages.flatMap((page) => page.results) ?? [], [search.data])
 
+  // A very long history is searched in several requests; an empty page with a cursor is not the end of it.
+  const { hasNextPage, isFetching, isError, isPlaceholderData, fetchNextPage } = search
+  const searchingOlder = hasNextPage && results.length === 0 && !isPlaceholderData
+  useEffect(() => {
+    if (searchingOlder && !isFetching && !isError) void fetchNextPage()
+  }, [searchingOlder, isFetching, isError, fetchNextPage])
+
   // A new query starts at its first result, without the previous query's jump.
   useAdjustOnChange([query], () => {
     setActiveIndex(0)
@@ -126,7 +133,7 @@ export function ChatHistorySearch({ agentId, onSelect, onClose }: ChatHistorySea
     ? null
     : search.isError
       ? 'Search failed. Try again.'
-      : (search.isPending || typing || showingQuery === null) && results.length === 0
+      : (search.isPending || typing || showingQuery === null || searchingOlder) && results.length === 0
         ? 'Searching…'
         : results.length === 0
           ? 'No messages match.'
