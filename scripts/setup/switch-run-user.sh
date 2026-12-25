@@ -704,7 +704,7 @@ API_USER=$(unit_user "${HL_UNIT_API}")
 WORKER_USER=$(unit_user "${HL_UNIT_WORKER}")
 OLD=$(current_home)
 NEW=$(goal_home "${GOAL}")
-SWITCH_SET=$(mktemp -d)
+SWITCH_SET=$(toolkit_mktemp -d)
 trap 'rm -rf -- "${SWITCH_SET}"' EXIT
 
 # P3: either already there (only the checks run), or exactly where it starts.

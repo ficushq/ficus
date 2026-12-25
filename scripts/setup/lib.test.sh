@@ -70,6 +70,43 @@ else
 fi
 rm -rf "${ROOT_INSTALL_PROBE_DIR}"
 
+# --- toolkit temp files ------------------------------------------------------
+# A privileged run's files stay out of the world-writable temp directory; an
+# unprivileged one (provision.sh on a workstation) keeps its platform default.
+TS_T=$(mktemp -d)
+expect_eq 'toolkit_mktemp: an initialized run gets a file in its own directory' \
+  "$(TOOLKIT_SCRATCH=${TS_T}; f=$(toolkit_mktemp); [[ -f ${f} ]] && dirname "${f}")" "${TS_T}"
+expect_eq 'toolkit_mktemp -d: ...and a directory' \
+  "$(TOOLKIT_SCRATCH=${TS_T}; d=$(toolkit_mktemp -d); [[ -d ${d} ]] && dirname "${d}")" "${TS_T}"
+if [[ ${EUID} -ne 0 ]]; then
+  expect_eq 'toolkit_mktemp: an unprivileged run keeps the platform default' \
+    "$(export TMPDIR=${TS_T}; f=$(toolkit_mktemp); dirname "${f}")" "${TS_T}"
+fi
+expect_eq 'toolkit_scratch_init: a run gets a directory, removed on exit after a failure' \
+  "$( (
+    as_root() { if [[ $1 == sh ]]; then mkdir "${TS_T}/run" && printf '%s\n' "${TS_T}/run"; else "$@"; fi; }
+    cleanup_git_askpass() { :; }
+    host_migrate_on_exit() { [[ -d ${TS_T}/run ]] && printf 'present until settled '; }
+    trap 'toolkit_exit_trap $?' EXIT
+    toolkit_scratch_init
+    f=$(toolkit_mktemp)
+    printf '%s ' "$(dirname "${f}")"
+    exit 9
+  ) || true; [[ -e ${TS_T}/run ]] && printf 'left behind' || printf 'removed')" "${TS_T}/run present until settled removed"
+expect_match 'toolkit_scratch_init: fails closed, never back to the shared directory' \
+  "$( (as_root() { return 1; }; toolkit_scratch_init; echo continued) 2>&1 || true)" '^[^\n]*could not create a private directory under /var/lib/ficus/provision$'
+if [[ ${FICUS_TEST_ROOT_INSTALL} -eq 1 && ${EUID} -eq 0 ]]; then
+  ts_out=$(PROVISION_SCRATCH_ROOT=${TS_T}/ficus/provision; f=$(toolkit_mktemp); d=$(toolkit_mktemp -d)
+    stat -c '%U %a' "${PROVISION_SCRATCH_ROOT%/*}" "${PROVISION_SCRATCH_ROOT}" "${f}" "${d}" | paste -sd, -)
+  expect_eq 'toolkit_mktemp: root gets private files in a closed root-owned directory' "${ts_out}" 'root 755,root 710,root 600,root 700'
+  mkdir "${TS_T}/elsewhere" "${TS_T}/linked"
+  ln -s "${TS_T}/elsewhere" "${TS_T}/linked/provision"
+  expect_match 'toolkit_mktemp: root refuses a linked directory' \
+    "$( (PROVISION_SCRATCH_ROOT=${TS_T}/linked/provision; toolkit_mktemp) 2>&1 || true)" '^refusing linked provisioning directory'
+  expect_eq 'toolkit_mktemp: ...and writes nothing through it' "$(ls -A "${TS_T}/elsewhere")" ''
+fi
+rm -rf "${TS_T}"
+
 # --- gen_hex_secret ---------------------------------------------------------
 expect_match 'gen_hex_secret default is 64 hex chars' "$(gen_hex_secret)" '^[0-9a-f]{64}$'
 expect_match 'gen_hex_secret 16 is 32 hex chars' "$(gen_hex_secret 16)" '^[0-9a-f]{32}$'
