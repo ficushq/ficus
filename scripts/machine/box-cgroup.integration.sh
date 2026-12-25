@@ -60,6 +60,13 @@ diagnose_runtime_failure() {
   timeout --kill-after=2s 5s systemctl show -p TimeoutStopUSec -p DropInPaths "user@$uid.service" || true
   timeout --kill-after=2s 5s systemctl list-jobs --no-pager || true
   manager_ctl 5s "$uid" list-jobs --no-pager || true
+  # What each of the box's processes is waiting for.
+  local pid
+  for pid in $(pgrep -u "$uid" | head -n 20); do
+    echo "pid $pid: $(tr '\\0' ' ' <"/proc/$pid/cmdline" | cut -c1-160) wchan=$(cat "/proc/$pid/wchan")"
+    head -n 6 "/proc/$pid/stack"
+  done 2>/dev/null || true
+  timeout --kill-after=2s 5s ss -xanp 2>/dev/null | grep "/run/user/$uid/" | cut -c1-200 | head -n 40 || true
   timeout --kill-after=2s 5s journalctl --no-pager --boot --lines=60 --output=short-monotonic \
     "_UID=$uid" _COMM=systemd + "_PID=1" "UNIT=user@$uid.service" + "_PID=1" "UNIT=user-runtime-dir@$uid.service" || true
   manager_running "$uid" && manager_ctl 5s "$uid" \
@@ -417,7 +424,8 @@ assert_private_tmp() {
   # provision must not stop its container for a private one.
   rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
   systemctl daemon-reload
-  timeout --kill-after=5s 60s systemctl restart "user@$uid.service"
+  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
+  timeout --kill-after=5s 60s systemctl start "user@$uid.service"
   userctl start docker.service
   in_box "umask 022; echo old >$old"
   check 'fixture: the old manager uses the host /tmp' "$(stat -c '%U %a' "$old")" "$BOX 644"
