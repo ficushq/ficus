@@ -3082,6 +3082,47 @@ describe('ChatView event inline actions', () => {
   })
 })
 
+describe('ChatView live tool call cut off mid-args', () => {
+  test('keeps the formatted command once the call is aborted, without looking like it still runs', async () => {
+    const toolCall = {
+      toolCallId: 'tc-cut',
+      toolName: 'squad_bash',
+      args: '{"command": "set -e; cd /repo\\nls -la',
+      isError: false,
+    }
+    const items = (done: boolean): RenderItem[] => [
+      {
+        kind: 'streaming',
+        id: 'S',
+        agentId: 'a',
+        status: 'streaming',
+        blocks: [{ type: 'tool_use', id: 'tc-cut', _done: done, toolCall }],
+      },
+    ]
+    const { dom, root, window } = await renderChatView(<ChatView items={items(false)} onSend={() => {}} hideComposer />)
+    const row = () => window.document.querySelector<HTMLElement>('[data-tool-call-row="tc-cut"]')!
+    const text = () => window.document.body.textContent ?? ''
+    expect(row().textContent).toContain('set -e; cd /repo')
+    expect(row().querySelector('.animate-spin')).toBeTruthy()
+
+    await dom.act(async () =>
+      root.render(
+        <MemoryRouter>
+          <ChatView dependencies={chatViewDependencies} items={items(true)} onSend={() => {}} hideComposer />
+        </MemoryRouter>
+      )
+    )
+    if (!text().includes('Command aborted')) await dom.act(async () => row().querySelector('button')!.click())
+    expect(row().textContent).toContain('set -e; cd /repo')
+    expect(row().textContent).toContain('ERROR')
+    expect(row().querySelector('.animate-spin')).toBeNull()
+    expect(text()).toContain('$ set -e; cd /repo\nls -la')
+    expect(text()).not.toContain('{"command"')
+    expect(text()).toContain('Command aborted')
+    expect(text()).not.toContain('Running...')
+  })
+})
+
 describe('ChatView streaming tool images', () => {
   const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
   const read = (result?: string) => ({
