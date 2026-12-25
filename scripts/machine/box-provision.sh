@@ -1074,11 +1074,11 @@ try_box_tmp() {
 
 # What a manager restart would stop although a reprovision leaves it running:
 # containers, and any service or scope the box user started in this manager
-# itself. Prints their names. Everything the sandbox server started (commands,
-# monitors, tmux, local apps) is in the server's own unit, which a reprovision
-# restarts anyway. Docker without containers, D-Bus and the GnuPG services
-# start again on demand. Fails when this cannot be read, so an unreadable slice
-# never counts as idle.
+# itself. Prints their names. What the sandbox server started is in the server's
+# own unit, which a reprovision restarts anyway, except for the tmux scopes
+# below. Docker without containers, D-Bus and the GnuPG services start again on
+# demand. Fails when this cannot be read, so an unreadable slice never counts
+# as idle.
 box_manager_work() {
   local uid manager units unit name
   uid="$(box_uid)" || return 1
@@ -1100,6 +1100,52 @@ box_manager_work() {
     [ -e "${unit}" ] && printf '%s\n' "${unit##*/}"
   done
   return 0
+}
+
+# tmux built with systemd support moves each new pane into a scope of its own,
+# outside the server's unit. Ficus moves the pane's first process back, but what
+# that had already started stays: a monitor's launcher leaves its log writer and
+# its deadline watchdog there for as long as the monitor runs.
+#
+# The name does not say whose scope it is, or whether a reprovision ends it: the
+# box user can run tmux too. So it only marks the scopes worth asking about, and
+# the answer is what happens. The server's unit is stopped first, exactly as the
+# restart that ends every reprovision does. Helpers and panes of a tmux server in
+# that unit end with it. Whatever is still in a scope then is work a reprovision
+# leaves running, and the box waits for it.
+#
+# Stopping the unit first also keeps a monitor's end what it always is, a loss.
+# If systemd ended the scope first, the launcher could record an exit code, and
+# a monitor that should restart would count as finished.
+without_tmux_scopes() {
+  sed -E '/^tmux-spawn-[0-9a-f-]+\.scope$/d'
+}
+
+# How long the server's unit may take to stop, and then the scopes to empty: a
+# monitor's watchdog notices within 10 seconds that its launcher is gone.
+BOX_SERVER_STOP_SECONDS=30
+BOX_TMUX_SCOPE_SECONDS=12
+
+# Prints what box_manager_work still finds once the server's unit has stopped.
+# The socket stops too, so that no connection starts the server again meanwhile.
+box_work_without_server() {
+  local uid events work end
+  uid="$(box_uid)" || return 1
+  events="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice/${USER_UNIT_NAME}/cgroup.events"
+  echo "box-provision.sh: stopping ${UNIX_USER}'s sandbox server to see which tmux scopes end with it" >&2
+  sysu stop --no-block "${USER_SOCKET_NAME}" "${USER_PROXY_NAME}" "${USER_UNIT_NAME}" >&2 || return 1
+  end=$((SECONDS + BOX_SERVER_STOP_SECONDS))
+  while grep -qsx 'populated 1' "${events}"; do
+    [ "${SECONDS}" -lt "${end}" ] || return 1
+    sleep 1
+  done
+  end=$((SECONDS + BOX_TMUX_SCOPE_SECONDS))
+  while :; do
+    work="$(box_manager_work)" || return 1
+    [ -n "${work}" ] && [ "${SECONDS}" -lt "${end}" ] || break
+    sleep 1
+  done
+  printf '%s' "${work}"
 }
 
 # stop and start, not restart: in CI a restart hung while the new manager came
@@ -1169,7 +1215,7 @@ convert_user_manager() { # MANAGER UNIT
 # that waits until it would stop nothing a reprovision leaves running (see
 # box_manager_work). The next provision, or a reboot, converts it.
 adopt_private_tmp() {
-  local uid work unit_manager rc=0
+  local uid work other unit_manager rc=0
   uid="$(box_uid)" || return 1
   unit_manager="user@${uid}.service"
   if [ "${BOX_TMP_STATE}" = failed ]; then
@@ -1207,6 +1253,17 @@ adopt_private_tmp() {
     unclear:*) BOX_TMP_STATE=waiting ;;
     works:1)
       if ! work="$(box_manager_work)"; then work=unknown; fi
+      other="$(without_tmux_scopes <<<"${work}")"
+      if [ -n "${other}" ]; then
+        # The box waits in any case, so its server and tmux are left alone.
+        work="${other}"
+      elif [ -n "${work}" ]; then
+        if ! work="$(box_work_without_server)"; then work=unknown; fi
+        # Still shared: reachable again until Core restarts the server.
+        if [ -n "${work}" ] && [ "${DEFER_SOCKET_START}" != true ]; then
+          sysu start "${USER_SOCKET_NAME}" >&2 || true
+        fi
+      fi
       if [ -n "${work}" ]; then
         BOX_TMP_STATE=waiting
         # Unit names are the box user's text: one line, plain characters, bounded.

@@ -22,8 +22,12 @@ fi
 . /etc/os-release
 [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 24.04 ]
 [ -e /sys/fs/cgroup/cgroup.controllers ]
-for tool in dockerd-rootless-setuptool.sh docker rootlesskit newuidmap slirp4netns python3; do command -v "$tool"; done
+for tool in dockerd-rootless-setuptool.sh docker rootlesskit newuidmap slirp4netns python3 tmux; do command -v "$tool"; done
 [ -x /usr/lib/systemd/systemd-socket-proxyd ]
+# Core's own monitor commands, written by box-cgroup-monitor.ts.
+MONITOR_COMMANDS="${FICUS_CI_MONITOR_DIR:?}"
+[ -s "$MONITOR_COMMANDS/launch.sh" ] && [ -s "$MONITOR_COMMANDS/probe.sh" ]
+MONITOR_DIR_NAME="$(cat "$MONITOR_COMMANDS/dir")"
 
 TARGET="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/box-provision.sh"
 TRACE="${TARGET%/*}/box-provision-ci-trace.sh"
@@ -553,6 +557,147 @@ assert_private_tmp() {
   echo 'PASS private tmp'
 }
 
+# A box that runs a real tmux with systemd support and a real monitor. The
+# monitor's helpers are in a tmux scope outside the server's unit. That must not
+# keep the box on the shared /tmp, and what a reprovision leaves running must.
+#
+# There is no server bundle here, so the installed unit runs this instead: it
+# sets up the unit's workload cgroups as the server does, and runs each command
+# file in a leaf of its own.
+CI_SERVER='
+import glob, os, subprocess, time
+own = open("/proc/self/cgroup").read().strip().split("::", 1)[1]
+assert own.endswith("/supervisor"), own
+unit = os.path.dirname("/sys/fs/cgroup" + own)
+with open(unit + "/cgroup.subtree_control", "w") as f: f.write("+memory +pids")
+os.makedirs(unit + "/workload", exist_ok=True)
+with open(unit + "/workload/cgroup.subtree_control", "w") as f: f.write("+memory +pids")
+while True:
+    for path in glob.glob(os.path.expanduser("~/ci-server/*.sh")):
+        name = path[:-3]
+        leaf = unit + "/workload/inv-" + os.path.basename(name)
+        os.makedirs(leaf, exist_ok=True)
+        with open(name + ".out", "w") as out:
+            rc = subprocess.call(["bash", "-c", "echo $$ >\"$0/cgroup.procs\" && exec bash \"$1\"", leaf, path],
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+        os.unlink(path)
+        with open(name + ".tmp", "w") as f: f.write(str(rc))
+        os.rename(name + ".tmp", name + ".rc")
+    time.sleep(0.1)
+'
+CI_COMMANDS=0
+in_server() { # SCRIPT: as a command the box's server runs
+  local base rc
+  CI_COMMANDS=$((CI_COMMANDS + 1))
+  base="/home/$BOX/ci-server/$CI_COMMANDS-$RANDOM"
+  printf '%s\n' "$1" | as_box tee "$base.new" >/dev/null
+  as_box mv "$base.new" "$base.sh"
+  for _ in $(seq 1 300); do [ -e "$base.rc" ] && break; sleep 0.1; done
+  cat "$base.out"
+  rc="$(cat "$base.rc")"
+  [ "$rc" = 0 ] || { echo "server command failed: $rc" >&2; return 1; }
+}
+monitor_command() { sed "s|@HOME@|/home/$BOX|g" "$MONITOR_COMMANDS/$1"; }
+# Prints nothing while the monitor runs, and otherwise what Core would read.
+probe_monitor() { in_server "$(monitor_command probe.sh)"; }
+# The processes in tmux's scopes, as "SCOPE COMMAND" lines.
+tmux_scopes() {
+  local scope pid
+  for scope in "/sys/fs/cgroup$parent/user@$uid.service/app.slice"/tmux-spawn-*.scope; do
+    [ -d "$scope" ] || continue
+    while read -r pid; do
+      echo "${scope##*/} $(tr '\0' ' ' <"/proc/$pid/cmdline")"
+    done <"$scope/cgroup.procs"
+  done 2>/dev/null
+}
+# As Core starts one, again until tmux moved the launcher before it had started
+# its helpers: which of the two comes first is a race.
+start_monitor() {
+  for _ in $(seq 1 20); do
+    in_server "$(monitor_command launch.sh)" >/dev/null
+    sleep 1
+    if tmux_scopes | grep '/monitors/.*/run\.sh' >/dev/null; then
+      check 'the monitor runs' "$(probe_monitor)" ''
+      return 0
+    fi
+  done
+  echo 'CHECK FAILED: no monitor left a process in a tmux scope' >&2
+  tmux_scopes >&2
+  return 1
+}
+restart_server() { userctl restart ficus-sandbox-server.service; } # as Core does after each provision
+manager_pid() { systemctl show -p MainPID --value "user@$uid.service"; }
+assert_tmux_scopes() {
+  local dropin="/home/$BOX/.config/systemd/user/ficus-sandbox-server.service.d" monitor manager server out survivor kept ticks
+  monitor="/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}"
+  as_box mkdir -p "$dropin" "/home/$BOX/ci-server"
+  printf '%s' "$CI_SERVER" | as_box tee "/home/$BOX/ci-server.py" >/dev/null
+  printf '[Service]\nExecStartPre=\nExecStart=\nExecStart=/usr/bin/python3 %%h/ci-server.py\n' | as_box tee "$dropin/ci.conf" >/dev/null
+  # A box from before private directories.
+  rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
+  systemctl daemon-reload
+  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
+  timeout --kill-after=5s 60s systemctl start "user@$uid.service"
+  manager="$(manager_pid)"
+  restart_server
+
+  # A process a person started in tmux that survives its tmux server, as it
+  # survives a reprovision: the box waits for it, and for nothing else.
+  start_monitor
+  in_server "tmux -L person new-session -d \"bash -c 'sleep 1; setsid sleep 900 & sleep 1'\"; sleep 3"
+  survivor="$(pgrep -u "$uid" -xf 'sleep 900')"
+  check 'fixture: the survivor is in a tmux scope' "$(tmux_scopes | grep -c 'sleep 900')" 1
+  out="$(provision)"
+  printf '%s\n' "$out"
+  check 'a surviving process in a tmux scope postpones the change, the monitor does not' \
+    "$(tmp_state "$out" | sed 's/tmux-spawn-[0-9a-f-]*/tmux-ID/')" 'waiting running=tmux-ID.scope count=1'
+  check 'the survivor runs on, in the same manager' "$(pgrep -u "$uid" -xf 'sleep 900') $(manager_pid)" "$survivor $manager"
+  check 'the box can be reached' "$(userctl show -p ActiveState --value ficus-sandbox-server.socket)" active
+  kill "$survivor"
+  restart_server
+  check 'the stopped monitor is a loss, not an exit' "$(probe_monitor)" __MONITOR_PROCESS_GONE__
+
+  # Beside a container the box waits in any case, so its monitor is left alone.
+  start_monitor
+  in_server "tmux new-session -d 'sleep 901'"
+  server="$(userctl show -p MainPID --value ficus-sandbox-server.service)"
+  userctl start docker.service
+  kept="$(docker_box run -d --name tmux-kept --network=none --restart=no busybox:1.37.0 sleep 300)"
+  out="$(provision)"
+  printf '%s\n' "$out"
+  check 'a container is what the box waits for' "$(tmp_state "$out" | sed 's/docker-[0-9a-f]*/docker-ID/')" \
+    'waiting running=docker-ID.scope count=1'
+  check 'the container runs on' "$(docker_box inspect -f '{{.State.Running}}' "$kept")" true
+  check 'so do the server and the monitor' \
+    "$(userctl show -p MainPID --value ficus-sandbox-server.service) $(probe_monitor)" "$server "
+  docker_box rm --force "$kept" >/dev/null
+
+  # A monitor and a person's tmux, both under the box's server: a reprovision
+  # ends both, so neither keeps the box on the shared /tmp.
+  check 'fixture: both are in tmux scopes' \
+    "$(tmux_scopes | grep -c 'sleep 901') $(tmux_scopes | grep '/run\.sh' >/dev/null && echo monitor)" '1 monitor'
+  out="$(provision)"
+  printf '%s\n' "$out"
+  check 'a box with a monitor gets its private /tmp' "$(tmp_state "$out")" private
+  check 'from a new manager' "$([ "$(manager_pid)" != "$manager" ] && echo new)" new
+  ticks="$(grep -c tick "$monitor/logs/current.log")"
+  restart_server
+  check 'the monitor ended as a loss, which restarts it or fails it with the usual reason' \
+    "$(probe_monitor) $([ -e "$monitor/exitCode" ] && echo exited)" '__MONITOR_PROCESS_GONE__ '
+  # What the supervisor does for a monitor that restarts on loss.
+  start_monitor
+  sleep 2
+  check 'relaunched, it goes on in the same log' \
+    "$([ "$(grep -c tick "$monitor/logs/current.log")" -gt "$ticks" ] && echo more)" more
+  check 'and writes to the private /tmp' "$([ -e "/var/lib/ficus/box-tmp/$BOX/tmp/ficus-ci-monitor" ] && echo private)" private
+
+  userctl stop ficus-sandbox-server.service
+  rm -f /tmp/ficus-ci-monitor
+  rm -rf -- "$dropin" "/home/$BOX/ci-server" "/home/$BOX/ci-server.py"
+  userctl daemon-reload
+  echo 'PASS tmux scopes'
+}
+
 provision
 assert_delegated_workloads system
 assert_delegated_workloads user
@@ -560,6 +705,7 @@ assert_delegated_workloads user
 docker_box pull busybox:1.37.0 >/dev/null
 assert_workload first-provision
 assert_private_tmp
+assert_tmux_scopes
 # systemd launches the daemon independently of the provisioning shell. Poison
 # this fixture's own manager too; the Docker unit must override these paths.
 userctl set-environment "HOME=$caller" "XDG_RUNTIME_DIR=$caller/run" \
@@ -585,4 +731,5 @@ assert_killed_daemon_recovery
 printf '2 delegated workload phases passed\n'
 printf '1 killed-daemon recovery phase passed\n'
 printf '1 private tmp phase passed\n'
+printf '1 tmux scope phase passed\n'
 printf '5 real rootless containment phases passed\n'

@@ -162,8 +162,9 @@ prioritized; nothing in the backend design blocks it.
   dockerd/containerd/shim/payload cgroups, ancestor CPU/memory caps and accounting,
   inability to raise ancestor limits, unchanged reprovision, daemon restart, a
   caller-selected container parent, and reprovision after stopping the user
-  manager. Commands, job runtime and the single sleeping container's lifetime are
-  bounded. The fixture refuses non-disposable hosts and missing prerequisites;
+  manager. It also covers private `/tmp` directories, and a box with a real tmux
+  and the real monitor launcher. Commands, job runtime and the single sleeping
+  container's lifetime are bounded. The fixture refuses non-disposable hosts and missing prerequisites;
   it never skips to green or disables security restrictions. All five runtime
   phases and cleanup passed for commit
   [751f4949](https://github.com/ficushq/ficus/commit/751f4949681385ea3d8d4d81120401f3e385bf7b)

@@ -596,9 +596,38 @@ that only when it would stop nothing a reprovision leaves running today:
 
 - It waits for running containers, for any other service or scope the box user
   started in that manager, and for transient timers, paths and sockets.
-- It does not wait for commands, monitors, tmux or local apps. They run in the
-  server's own unit, which a reprovision restarts anyway. Docker without
-  containers, D-Bus and the GnuPG services start again on demand.
+- It does not wait for commands, monitors or local apps. A reprovision restarts
+  the server's unit and ends them anyway. Docker without containers, D-Bus and
+  the GnuPG services start again on demand.
+- It asks about tmux scopes. See below.
+
+**tmux scopes.** The tmux on these boxes moves every new pane into a
+`tmux-spawn-<uuid>.scope`, outside the server's unit. What each feature leaves
+there, and what a reprovision's restart of the server does to it:
+
+| Started by                    | In a tmux scope                                                                                                  | At a reprovision                                                                                    |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Monitors                      | The log writer and the deadline watchdog, as long as the monitor runs. Its launcher and command are in the unit. | All end. An `on-loss` monitor is relaunched, a `never` monitor fails with its usual loss reason.    |
+| Local apps                    | Nothing lasting. The launcher and the app are in the unit.                                                       | They end, and Core handles them as after any restart of the box server.                             |
+| Agent commands, terminals     | Nothing. They do not use tmux, and what they leave in the background stays in the unit.                          | They end. For a planned reprovision Core first refuses new commands and drains running ones.        |
+| A person's or an agent's tmux | The whole pane.                                                                                                  | A pane ends with its tmux server if that runs in the unit. A process that detached from it runs on. |
+
+The scope's name does not tell these apart, so provisioning looks at what really
+happens. When tmux scopes are all that is left to wait for, it stops the
+server's unit and its socket first, as the restart after every provision would,
+and gives the scopes 12 seconds to empty. If they do, the box switches. If one
+still holds a process, a reprovision would have left that running, so the box
+waits, and the socket is opened again. When a container or another unit makes the
+box wait in any case, the server is not stopped early.
+
+Stopping the unit before the user manager also keeps a monitor's end a loss. If
+systemd ended the scope first, the launcher could still record an exit code, and
+a monitor that should restart would count as finished.
+
+Ficus's own tmux could instead be kept from making scopes, by hiding the user bus
+from the tmux server and giving it back to each pane. That was not done: it would
+change nothing for scopes that already exist or that a person's tmux makes, and
+would depend on how each tmux version talks to systemd.
 
 Until then the box stays on the shared `/tmp`. The next provision tries again,
 and a machine reboot also converts it.
@@ -739,5 +768,6 @@ box's own `/write` + `/bash`, never root):
   manager writes after seeding, which activates the box devbox from its fixed
   `~/.ficus/devbox` dir. Both the boot self-cache and the bashrc `devboxDir` mode are
   gated so k8s/docker behavior is byte-identical.
+
 
 [VM runtime overview](runtime.md)
