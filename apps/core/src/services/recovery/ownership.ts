@@ -81,13 +81,13 @@ export function recoveryIsAdoptable({ state }: RecoveryRecord): boolean {
 }
 
 /**
- * Whether a current attempt will take over this exhausted hold when it runs: one of the same agent or
- * of the same participant. Clearing it instead would hand that attempt a fresh budget unasked.
+ * The current attempts that will take over this exhausted hold when they run: one of the same agent, or
+ * those of the same participant. Clearing it instead would hand them a fresh budget unasked.
  */
-export async function recoveryAwaitsSuccessor(tx: DbHandle, record: RecoveryRecord): Promise<boolean> {
-  if (!record.workStreamId || record.flowAttemptId == null || !recoveryIsAdoptable(record)) return false
+export async function recoverySuccessors(tx: DbHandle, record: RecoveryRecord): Promise<number[]> {
+  if (!record.workStreamId || record.flowAttemptId == null || !recoveryIsAdoptable(record)) return []
   const target = await agentTarget(tx, record)
-  if (target) return target.attemptId !== record.flowAttemptId
+  if (target) return target.attemptId === record.flowAttemptId ? [] : [target.attemptId]
   const [run] = await tx
     .select({ state: workStreamFlowRuns.state })
     .from(workStreamFlowRuns)
@@ -97,11 +97,13 @@ export async function recoveryAwaitsSuccessor(tx: DbHandle, record: RecoveryReco
     return step?.kind === 'agent' ? step.participant : undefined
   }
   const participant = participantOf(record.flowAttemptId)
+  if (!participant) return []
   const routing = await currentRoutingFor(record.workStreamId, tx)
-  return (
-    !!participant &&
-    !!routing?.attempts.some(
-      ({ attemptId }) => attemptId !== record.flowAttemptId && participantOf(attemptId) === participant
-    )
-  )
+  return (routing?.attempts ?? [])
+    .map(({ attemptId }) => attemptId)
+    .filter((attemptId) => attemptId !== record.flowAttemptId && participantOf(attemptId) === participant)
+}
+
+export async function recoveryAwaitsSuccessor(tx: DbHandle, record: RecoveryRecord): Promise<boolean> {
+  return (await recoverySuccessors(tx, record)).length > 0
 }

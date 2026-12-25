@@ -20,6 +20,7 @@ import { AgentType } from '../../entities/AgentType'
 import { Squad } from '../../entities/Squad'
 import { storedLegacyWorkStream } from '../../test-utils/stored-legacy-work-stream'
 import { createTestAdmin, cleanupTestRbac } from '../../test-utils'
+import { holdRowLock } from '../../test-utils/db-lock'
 import type { WorkStream } from '../../entities/WorkStream'
 
 const prefix = `cleared-holds-${crypto.randomUUID()}`
@@ -172,8 +173,8 @@ async function assigned(attemptId: number, agent: Agent) {
     .onConflictDoNothing()
 }
 
-async function reread(id: string) {
-  const [record] = await db.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, id))
+async function reread(id: string, tx: Pick<typeof db, 'select'> = db) {
+  const [record] = await tx.select().from(recoveryEpisodes).where(eq(recoveryEpisodes.id, id))
   return record!
 }
 
@@ -478,8 +479,16 @@ test('an exhausted hold waits for the next attempt of the same agent instead of 
     const { recoveryRetryDelay, decideRecovery, RecoveryHeldError } = await import('./store')
     const { record } = await supersededDeliveryHold({ cardOpen: true, sameAgent: true })
     await reconcileUnownedHolds()
-    // Its old card is gone, the hold is not.
+    await reconcileUnownedHolds()
+    // Its old card is gone, the hold is not, and the next attempt is woken once to take it over.
     expect(await openWaits()).toHaveLength(0)
+    const [wake, ...more] = await wakes(worker.id)
+    expect(more).toHaveLength(0)
+    expect(wake!.content).toContain('This attempt takes over the recovery hold')
+    expect(wake!.content).not.toContain('Nobody has to decide')
+    expect(wake!.metadata).toMatchObject({ attemptId: 2, heldRecoveryId: record.id, wakeEligible: true })
+    const { isCurrentFlowMessage } = await import('../workflows/execution')
+    expect(await isCurrentFlowMessage(wake!)).toBe(true)
     const kept = await reread(record.id)
     expect(kept.state).toMatchObject({ state: 'waiting-manager', failures: 3 })
     expect(await decisions(record.id)).toHaveLength(0)
@@ -504,6 +513,225 @@ test('an exhausted hold waits for the next attempt of the same agent instead of 
       { agentId: squad.managerAgentId! }
     )
     expect(continued.state).toMatchObject({ state: 'recovering', managerCycles: 1 })
+  } finally {
+    send.mockRestore()
+  }
+})
+
+test('a wake for the next attempt waits for its gate, and then comes once', async () => {
+  const send = withoutRuns()
+  try {
+    const { reconcileUnownedHolds } = await import('./cleared-holds')
+    // As the flow runtime leaves it: superseding the attempt already closed the card.
+    const { record } = await supersededDeliveryHold({ sameAgent: true })
+    expect(record.waitId).toBeNull()
+    await db.update(agents).set({ status: 'waiting-input' }).where(eq(agents.id, worker.id))
+    await reconcileUnownedHolds()
+    expect(await wakes(worker.id)).toHaveLength(0)
+    await db.update(agents).set({ status: 'idle' }).where(eq(agents.id, worker.id))
+    await reconcileUnownedHolds()
+    await reconcileUnownedHolds()
+    expect(await wakes(worker.id)).toHaveLength(1)
+    expect((await reread(record.id)).state).toEqual(record.state)
+  } finally {
+    send.mockRestore()
+  }
+})
+
+test.each(['continue', 'stop'] as const)(
+  'a late %s on a hold that the next attempt takes over is refused, and never reported as done',
+  async (action) => {
+    const send = withoutRuns()
+    try {
+      const { resolveStructuredInput } = await import('./structured-input')
+      const { finishClearedHolds, RecoveryTakenOverError } = await import('./cleared-holds')
+      const { recoveryRetryDelay, RecoveryHeldError } = await import('./store')
+      const { record } = await supersededDeliveryHold({ cardOpen: true, sameAgent: true })
+      const manager = { agentId: squad.managerAgentId! }
+      const press = () =>
+        resolveStructuredInput(stream.id, record.waitId!, { action, expectedVersion: record.version }, manager)
+      // The first press meets the open card, the second one the closed card.
+      for (let n = 0; n < 2; n++) {
+        await expect(press()).rejects.toBeInstanceOf(RecoveryTakenOverError)
+        expect(await openWaits()).toHaveLength(0)
+        expect(await decisions(record.id)).toHaveLength(0)
+        expect((await reread(record.id)).state).toEqual(record.state)
+      }
+      const [closed] = await db.select().from(workStreamWaits).where(eq(workStreamWaits.id, record.waitId!))
+      expect(closed).toMatchObject({ resolvedByAgentId: null, resolvedByUserId: null })
+      expect(await wakes(worker.id)).toHaveLength(1)
+
+      // The next attempt runs, and the manager is asked again. The old card still says what happened.
+      const [run] = await db.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+      const [next] = await db
+        .insert(executions)
+        .values({
+          agentId: worker.id,
+          status: 'running',
+          flowContext: { workStreamId: stream.id, attemptId: 2, stepId: run!.state.attempts[1]!.stepId },
+        })
+        .returning()
+      await expect(
+        recoveryRetryDelay({ agentId: worker.id, executionId: next!.id }, 'execution:run')
+      ).rejects.toBeInstanceOf(RecoveryHeldError)
+      await expect(press()).rejects.toBeInstanceOf(RecoveryTakenOverError)
+      // Late cleanup of the old card leaves the new request alone.
+      const asked = async () =>
+        (await mail(manager.agentId, 'recovery-decision-required')).filter((row) => !row.readAt).length
+      expect(await asked()).toBe(1)
+      await finishClearedHolds([record])
+      expect(await asked()).toBe(1)
+    } finally {
+      send.mockRestore()
+    }
+  }
+)
+
+test('the wait endpoint says that the next attempt takes the hold over', async () => {
+  const send = withoutRuns()
+  try {
+    const { record } = await supersededDeliveryHold({ cardOpen: true, sameAgent: true })
+    await db
+      .update(recoveryEpisodes)
+      .set({ state: { ...record.state, state: 'waiting-owner', ownerEscalated: true } })
+      .where(eq(recoveryEpisodes.id, record.id))
+    const { Hono } = await import('hono')
+    const { identityMiddleware } = await import('../../middleware/identity')
+    const { workStreamsRouter } = await import('../../routes/work-streams')
+    const { authHeaders } = await import('../../test-utils')
+    const app = new Hono().use('*', identityMiddleware).route('/api/work-streams', workStreamsRouter)
+    const response = await app.fetch(
+      new Request(`http://test/api/work-streams/${stream.id}/waits/${record.waitId}/input`, {
+        method: 'POST',
+        headers: { ...authHeaders(ownerToken), 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'stop', expectedVersion: record.version }),
+      })
+    )
+    expect(response.status).toBe(409)
+    expect(await response.json()).toMatchObject({
+      code: 'recovery_taken_over',
+      error: expect.stringContaining('Nothing was decided'),
+    })
+  } finally {
+    send.mockRestore()
+  }
+})
+
+test('a hold is clearable exactly when clearing resolves it', async () => {
+  const send = withoutRuns()
+  const { recoveryIsClearable, clearUnownedHold } = await import('./cleared-holds')
+  class Undo extends Error {}
+  /** What the retry loop asks, and what clearing then does; nothing is kept. */
+  const both = async (id: string) => {
+    let result: { clearable: boolean; resolved: boolean } | undefined
+    await db
+      .transaction(async (tx) => {
+        const record = await reread(id, tx)
+        const clearable = await recoveryIsClearable(tx, record)
+        result = { clearable, resolved: (await clearUnownedHold(tx, record, [])).resolved }
+        throw new Undo()
+      })
+      .catch((error) => {
+        if (!(error instanceof Undo)) throw error
+      })
+    return result!
+  }
+  const cleared = { clearable: true, resolved: true }
+  const kept = { clearable: false, resolved: false }
+  try {
+    const { record } = await supersededDeliveryHold({ sameAgent: true })
+    const flow = eq(workStreamFlowRuns.workStreamId, stream.id)
+    const set = (state: Partial<typeof record.state>) =>
+      db
+        .update(recoveryEpisodes)
+        .set({ state: { ...record.state, ...state } })
+        .where(eq(recoveryEpisodes.id, record.id))
+    // The same agent's next attempt.
+    expect(await both(record.id)).toEqual(kept)
+    await set({ state: 'stopped' })
+    expect(await both(record.id)).toEqual(kept)
+    // Holds that no attempt may take over.
+    await set({ cycleFailures: 1 })
+    expect(await both(record.id)).toEqual(cleared)
+    await set({ legacyImportUnbound: true })
+    expect(await both(record.id)).toEqual(cleared)
+    await set({})
+    // The same participant with a new agent, then another participant.
+    await db
+      .update(workStreamFlowRuns)
+      .set({ attemptAgents: { '1': worker.id, '2': engineer.id } })
+      .where(flow)
+    expect(await both(record.id)).toEqual(kept)
+    const [run] = await db.select().from(workStreamFlowRuns).where(flow)
+    const state = structuredClone(run!.state)
+    Object.assign(state.attempts[1]!.step!, { participant: 'another' })
+    await db.update(workStreamFlowRuns).set({ state }).where(flow)
+    expect(await both(record.id)).toEqual(cleared)
+  } finally {
+    send.mockRestore()
+  }
+})
+
+test('the retry loop ends when a hold it meant to clear was not resolved', async () => {
+  const send = withoutRuns()
+  const ownership = await import('./ownership')
+  const { recoveryRetryDelay, RecoveryHeldError } = await import('./store')
+  const { record, origin } = await supersededDeliveryHold()
+  // The condition and the clearing drift apart: one says that nothing takes the hold over, the other that
+  // something does. Bounded, so that a loop which does not end fails here instead of hanging.
+  let asked = 0
+  const drift = spyOn(ownership, 'recoveryAwaitsSuccessor').mockImplementation(async () => {
+    if (++asked > 20) throw new Error('The retry loop does not end')
+    return asked % 2 === 0
+  })
+  try {
+    await expect(recoveryRetryDelay(origin, 'execution:run')).rejects.toBeInstanceOf(RecoveryHeldError)
+    expect(asked).toBe(2)
+    expect((await reread(record.id)).state.state).not.toBe('resolved')
+    expect(await decisions(record.id)).toHaveLength(0)
+  } finally {
+    drift.mockRestore()
+    send.mockRestore()
+  }
+})
+
+test('the reconciler does not lock a stream whose hold stays', async () => {
+  const send = withoutRuns()
+  try {
+    const { reconcileUnownedHolds } = await import('./cleared-holds')
+    /** Whether a pass finishes while another transaction has the stream row. */
+    const passesLockedStream = async () => {
+      const lock = await holdRowLock(sql`SELECT id FROM work_streams WHERE id = ${stream.id} FOR UPDATE`)
+      let finished = false
+      const pass = reconcileUnownedHolds().finally(() => (finished = true))
+      try {
+        // Until the pass ends or waits for that lock.
+        while (!finished) {
+          const [row] = await db.execute<{ blocked: boolean }>(
+            sql`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE ${lock.pid}::int = ANY(pg_blocking_pids(pid))) AS blocked`
+          )
+          if (row!.blocked) return false
+          await Bun.sleep(10)
+        }
+        return true
+      } finally {
+        await lock.release()
+        await pass
+      }
+    }
+    // Its step is current.
+    const { hold } = await deliveryHold()
+    expect(await passesLockedStream()).toBe(true)
+    expect((await reread(hold.id)).waitId).toBe(hold.waitId)
+    await db.delete(workflowBindings).where(eq(workflowBindings.workStreamId, stream.id))
+    await db.delete(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, stream.id))
+    await db.delete(recoveryEpisodes).where(eq(recoveryEpisodes.workStreamId, stream.id))
+
+    // Its next attempt takes it over: one pass closes the card and wakes that attempt, later ones do nothing.
+    await supersededDeliveryHold({ cardOpen: true, sameAgent: true })
+    expect(await passesLockedStream()).toBe(false)
+    expect(await wakes(worker.id)).toHaveLength(1)
+    expect(await passesLockedStream()).toBe(true)
   } finally {
     send.mockRestore()
   }

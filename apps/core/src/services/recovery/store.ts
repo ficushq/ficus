@@ -13,15 +13,11 @@ import {
   closedRecoveryWaitError,
   finishClearedHolds,
   RecoveryClearedError,
+  recoveryIsClearable,
+  RecoveryTakenOverError,
   tellCurrentStep,
 } from './cleared-holds'
-import {
-  agentTarget,
-  recoveryAttemptIsCurrent,
-  recoveryAwaitsSuccessor,
-  recoveryIsAdoptable,
-  recoveryStreamEnded,
-} from './ownership'
+import { agentTarget, recoveryAttemptIsCurrent, recoveryAwaitsSuccessor, recoveryIsAdoptable } from './ownership'
 import { EXECUTION_RECOVERY_OPERATION } from './executions'
 import { recoveryDecisionText, recoveryDecisionView, sendRecoveryHoldNotices } from './decision'
 import { z } from 'zod'
@@ -373,7 +369,7 @@ export async function recoveryRetryDelay(
   try {
     const held = await db.transaction(async (tx) => {
       const latestSource = await trustedOrigin(tx, origin)
-      // Each pass resolves one hold that nothing owns any more, so this ends.
+      // Each further pass follows a hold that was resolved, so this ends.
       for (;;) {
         let current =
           (await pendingRecoveryRecord(tx, origin.agentId, latestSource.workStreamId, true, true)) ??
@@ -383,8 +379,13 @@ export async function recoveryRetryDelay(
         if (current.state.state === 'recovering')
           return Math.max(0, (current.state.nextRetryAt ?? 0) - (await databaseNow(tx)))
         if (await recoveryIsClearable(tx, current)) {
-          cleared.push(await clearUnownedHold(tx, current, afterCommit))
-          continue
+          const outcome = await clearUnownedHold(tx, current, afterCommit)
+          if (outcome.resolved) {
+            cleared.push(outcome.record)
+            continue
+          }
+          // Still held after all: refuse the run instead of looking at the same hold again.
+          current = outcome.record
         }
         return ensureRecoveryHold(tx, current)
       }
@@ -535,16 +536,6 @@ export function recoveryWaitSnapshot(record: RecoveryRecord): StructuredManualWa
     version: record.version,
     ...(record.state.state === 'stopped' ? { stopped: true } : {}),
   }
-}
-
-/** A stream hold nothing current owns or will take over. Nobody can decide it, so Ficus clears it. */
-async function recoveryIsClearable(tx: Tx, record: RecoveryRecord): Promise<boolean> {
-  return (
-    record.workStreamId !== null &&
-    !(await recoveryStreamEnded(tx, record)) &&
-    !(await recoveryAttemptIsCurrent(tx, record)) &&
-    !(await recoveryAwaitsSuccessor(tx, record))
-  )
 }
 
 async function ensureRecoveryHold(tx: Tx, record: RecoveryRecord): Promise<RecoveryRecord> {
@@ -976,7 +967,8 @@ export async function openRecoveryWait(recoveryId: string, version: number, agen
       throw new Error('Recovery reference is not authorized for this scope')
     if (record.version !== version) throw new Error('Recovery version changed; refresh before deciding')
     // The next refused run or the flow reconciler clears it.
-    if (!(await recoveryAttemptIsCurrent(tx, record))) throw new RecoveryClearedError()
+    if (!(await recoveryAttemptIsCurrent(tx, record)))
+      throw (await recoveryAwaitsSuccessor(tx, record)) ? new RecoveryTakenOverError() : new RecoveryClearedError()
     return ensureRecoveryHold(tx, record)
   })
   await publish(record)
@@ -991,11 +983,13 @@ export async function decideRecovery(
 ): Promise<RecoveryRecord> {
   const parsed = manualWaitDecisionSchema.parse(decision)
   const afterCommit: Array<() => void> = []
-  const { record, cleared } = await db.transaction(async (tx) => {
+  const { record, ended } = await db.transaction(async (tx) => {
     const current = await lockRecord(tx, recoveryId)
     if (expectedWait && (current.waitId !== expectedWait.id || current.workStreamId !== expectedWait.workStreamId)) {
       const [wait] = await tx.select().from(workStreamWaits).where(eq(workStreamWaits.id, expectedWait.id))
-      throw wait?.closedAt ? closedRecoveryWaitError(wait) : new Error('Recovery wait changed; refresh before deciding')
+      throw wait?.closedAt
+        ? await closedRecoveryWaitError(tx, wait)
+        : new Error('Recovery wait changed; refresh before deciding')
     }
     if (current.version !== parsed.expectedVersion) throw new Error('Recovery version changed; refresh before deciding')
     const [stream] = current.workStreamId
@@ -1011,9 +1005,10 @@ export async function decideRecovery(
     if (!authorized) throw new Error(`Only the authorized ${target} may decide this recovery`)
     if (!(await recoveryAttemptIsCurrent(tx, current))) {
       if (!current.workStreamId) throw new Error('This recovery has no current run to continue')
-      // The step ended just before the decision. The hold is cleared either way.
+      // The step ended just before the decision. The hold is cleared either way, or the next attempt takes it over.
       const stoppedBy = parsed.action === 'stop' ? actor : undefined
-      return { record: await clearUnownedHold(tx, current, afterCommit, stoppedBy), cleared: true }
+      const { record, resolved } = await clearUnownedHold(tx, current, afterCommit, stoppedBy)
+      return { record, ended: resolved ? ('cleared' as const) : ('taken-over' as const) }
     }
     let state =
       target === 'owner'
@@ -1095,11 +1090,12 @@ export async function decideRecovery(
       }
       await persistRecoveryContinuation(tx, updated!, afterCommit)
     }
-    return { record: updated!, cleared: false }
+    return { record: updated!, ended: null }
   })
   afterCommit.forEach((callback) => callback())
-  if (cleared) {
+  if (ended) {
     await finishClearedHolds([record])
+    if (ended === 'taken-over') throw new RecoveryTakenOverError()
     if (parsed.action !== 'stop') throw new RecoveryClearedError()
     return record
   }
