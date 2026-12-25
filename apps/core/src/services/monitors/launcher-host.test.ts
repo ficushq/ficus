@@ -10,7 +10,18 @@
  * supervisor depends on: log lines stream, and `exitCode` lands.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { HostSandboxManager } from '../sandbox/host/manager'
@@ -43,6 +54,8 @@ describe('monitor launcher on the host runtime', () => {
   let prevHome: string | undefined
   let prevRuntime: string | undefined
   let manager: HostSandboxManager
+  /** The test's end of the clock `launchOnTestClock` hands the launcher. */
+  let clockFd: number | undefined
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), 'ficus-monitor-host-'))
@@ -57,24 +70,36 @@ describe('monitor launcher on the host runtime', () => {
 
   afterEach(async () => {
     await manager.cleanup()
+    // A failed test must not leave its launcher, watchdog or command running.
+    // Each is in a process group with a member that names this test's own home.
+    await waitFor(() => {
+      const groups = processGroupsNaming(home)
+      groups.forEach(killGroup)
+      return groups.length === 0
+    }, 4000)
+    const survivors = processGroupsNaming(home)
+    if (clockFd !== undefined) closeSync(clockFd)
+    clockFd = undefined
     clearHostWorkspaceOverrides()
     if (prevHome === undefined) delete process.env.HOME_DIR
     else process.env.HOME_DIR = prevHome
     if (prevRuntime === undefined) delete process.env.FICUS_SANDBOX_RUNTIME
     else process.env.FICUS_SANDBOX_RUNTIME = prevRuntime
     rmSync(home, { recursive: true, force: true })
+    expect(survivors).toEqual([])
   })
 
   /**
    * Byte-for-byte the launch command MonitorSupervisor.launch() builds, minus
    * tmux. `toolDir` goes on the caller's PATH only, and the launcher then runs
    * with a bare environment — what a tmux server started without it hands a
-   * new session.
+   * new session. `clockDir` goes on the launcher's own PATH (see
+   * `launchOnTestClock`).
    */
   function launchCommand(
     monitorId: string,
     command: string,
-    opts: { toolDir?: string; timeoutSeconds?: number } = {}
+    opts: { toolDir?: string; clockDir?: string; timeoutSeconds?: number } = {}
   ): { command: string; dir: string } {
     const workRoot = monitorWorkRoot({ squadId: SQUAD, sandboxId: SANDBOX })
     const dir = monitorDir(workRoot, monitorId)
@@ -85,6 +110,7 @@ describe('monitor launcher on the host runtime', () => {
       `FICUS_MONITOR_DIR=${shellQuote(dir)}`,
       `FICUS_MONITOR_COMMAND=${shellQuote(command)}`,
       `FICUS_MONITOR_TIMEOUT_SECONDS=${opts.timeoutSeconds ?? 3600}`,
+      ...(opts.clockDir ? [`PATH=${shellQuote(opts.clockDir)}:"$PATH"`] : []),
       `bash ${shellQuote(script)}`,
     ].join(' ')
     const launcherEnv = opts.toolDir ? `env -i PATH=/usr/bin:/bin HOME=${shellQuote(home)} ` : ''
@@ -109,9 +135,10 @@ describe('monitor launcher on the host runtime', () => {
     const monitorId = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff'
     const { command, dir } = launchCommand(monitorId, 'echo watched-line; exit 7')
 
-    // The supervisor's own streamLogs command, verbatim.
+    // The supervisor's own openStream command, verbatim. It reads from the first
+    // byte, so it does not matter whether tail or the launcher starts first.
     const logFile = `${dir}/logs/current.log`
-    const streamCommand = `mkdir -p ${shellQuote(`${dir}/logs`)} && touch ${shellQuote(logFile)} && tail -n 0 -F ${shellQuote(logFile)}`
+    const streamCommand = `mkdir -p ${shellQuote(`${dir}/logs`)} && touch ${shellQuote(logFile)} && exec tail -c +1 -F ${shellQuote(logFile)}`
     const lines: string[] = []
     const stderr: string[] = []
     const sub = manager.streamExec!(
@@ -122,7 +149,6 @@ describe('monitor launcher on the host runtime', () => {
     )
 
     try {
-      await Bun.sleep(300) // let tail attach before the launcher writes
       await manager.exec(SANDBOX, ['bash', '-lc', command])
       await waitFor(() => lines.includes('watched-line'))
       expect(lines).toContain('watched-line')
@@ -179,20 +205,64 @@ describe('monitor launcher on the host runtime', () => {
   }, 20000)
 
   describe('in-sandbox deadline watchdog (no Core involved)', () => {
+    const CLOCK_START = 1000
+
     /** Start the launcher; returns its pid and the monitor dir. Nothing supervises it afterwards. */
     async function launch(monitorId: string, command: string, timeoutSeconds: number) {
       const { command: start, dir } = launchCommand(monitorId, command, { timeoutSeconds })
+      return { dir, launcherPid: await runLauncher(start) }
+    }
+
+    async function runLauncher(start: string): Promise<number> {
       const out = (await manager.exec(SANDBOX, ['bash', '-lc', start])).toString()
       const pid = Number(out.split(LAUNCHER_PID_MARKER)[1])
       expect(pid).toBeGreaterThan(0)
-      return { dir, launcherPid: pid }
+      return pid
+    }
+
+    /**
+     * `launch`, with the launcher's `date +%s` answered by the test, so that the
+     * deadline passes when the test says so and never because the command was
+     * slow to start. Each read takes the next `tick`, and waits while there is
+     * none. The launcher (fixing the deadline) and the watchdog's first check
+     * both get CLOCK_START; the watchdog then sleeps as usual and waits here.
+     */
+    async function launchOnTestClock(monitorId: string, command: string, timeoutSeconds: number) {
+      const clockDir = join(home, 'clock')
+      const ticks = join(clockDir, 'ticks')
+      const reads = join(clockDir, 'reads')
+      mkdirSync(clockDir)
+      expect(Bun.spawnSync(['mkfifo', ticks]).exitCode).toBe(0)
+      writeFileSync(
+        join(clockDir, 'date'),
+        [
+          '#!/bin/sh',
+          `[ "$*" = +%s ] || exec ${shellQuote(Bun.which('date')!)} "$@"`,
+          `echo read >> ${shellQuote(reads)}`,
+          `read -r now < ${shellQuote(ticks)}`,
+          'echo "$now"',
+          '',
+        ].join('\n')
+      )
+      chmodSync(join(clockDir, 'date'), 0o755)
+      // Open for reading too: opening or writing then never waits for a reader.
+      clockFd = openSync(ticks, 'r+')
+      const tick = (now: number) => void writeSync(clockFd!, `${now}\n`)
+      tick(CLOCK_START)
+      tick(CLOCK_START)
+      const { command: start, dir } = launchCommand(monitorId, command, { timeoutSeconds, clockDir })
+      const launcherPid = await runLauncher(start)
+      /** Wait until the launcher and its watchdog have asked for the time `count` times in total. */
+      const clockReads = async (count: number) => {
+        await waitFor(() => lineCount(reads) >= count)
+        expect(lineCount(reads)).toBeGreaterThanOrEqual(count)
+      }
+      return { dir, launcherPid, tick, clockReads }
     }
 
     /** Pids the monitored command recorded (one per line) in `<dir>/pids`. */
     async function recordedPids(dir: string, count: number): Promise<number[]> {
-      await waitFor(
-        () => existsSync(`${dir}/pids`) && readFileSync(`${dir}/pids`, 'utf8').trim().split('\n').length >= count
-      )
+      await waitFor(() => lineCount(`${dir}/pids`) >= count)
       return readFileSync(`${dir}/pids`, 'utf8').trim().split('\n').map(Number)
     }
 
@@ -205,10 +275,11 @@ describe('monitor launcher on the host runtime', () => {
       `sh -c 'echo $$ >> "$FICUS_MONITOR_DIR/pids"; exec grep --line-buffered NEVER-MATCHES'`
 
     test('kills the whole process group at the deadline and records a timed-out exit', async () => {
-      const { dir } = await launch('cccccccc-cccc-4ddd-8eee-000000000001', PIPELINE, 1)
+      const { dir, tick } = await launchOnTestClock('cccccccc-cccc-4ddd-8eee-000000000001', PIPELINE, 1)
       const pids = await recordedPids(dir, 3)
       expect(pids.every(isAlive)).toBe(true)
 
+      tick(CLOCK_START + 1)
       await waitFor(() => existsSync(`${dir}/exitCode`))
       expect(readFileSync(`${dir}/exitCode`, 'utf8').trim()).toBe(String(MONITOR_TIMEOUT_EXIT_CODE))
       expect(existsSync(`${dir}/${MONITOR_TIMED_OUT_FILE}`)).toBe(true)
@@ -217,21 +288,37 @@ describe('monitor launcher on the host runtime', () => {
     }, 20000)
 
     test('SIGKILLs a command that ignores SIGTERM after the grace period', async () => {
-      const { dir } = await launch(
+      // The monitor directory is an argument only so that afterEach can find the
+      // command if nothing stopped it.
+      const { dir, tick } = await launchOnTestClock(
         'cccccccc-cccc-4ddd-8eee-000000000002',
-        'trap "" TERM; echo $$ >> "$FICUS_MONITOR_DIR/pids"; while :; do sleep 1; done',
+        `exec sh -c 'trap "" TERM; echo $$ >> "$1/pids"; while :; do sleep 1; done' ignores-term "$FICUS_MONITOR_DIR"`,
         1
       )
       const [pid] = await recordedPids(dir, 1)
+      expect(isAlive(pid)).toBe(true)
+
+      tick(CLOCK_START + 1)
       await waitFor(() => existsSync(`${dir}/exitCode`), (MONITOR_KILL_GRACE_SECONDS + 6) * 1000)
       expect(readFileSync(`${dir}/exitCode`, 'utf8').trim()).toBe(String(MONITOR_TIMEOUT_EXIT_CODE))
       expect(isAlive(pid)).toBe(false)
     }, 30000)
 
     test('still enforces the deadline when the launcher itself is killed', async () => {
-      const { dir, launcherPid } = await launch('cccccccc-cccc-4ddd-8eee-000000000003', PIPELINE, 2)
+      const { dir, launcherPid, tick, clockReads } = await launchOnTestClock(
+        'cccccccc-cccc-4ddd-8eee-000000000003',
+        PIPELINE,
+        1
+      )
       const pids = await recordedPids(dir, 3)
+      // The watchdog is past its first check that the launcher is alive, and now
+      // waits for the time: the next thing it learns is that the deadline passed.
+      await clockReads(3)
       process.kill(launcherPid, 'SIGKILL')
+      await waitFor(() => !isAlive(launcherPid))
+      expect(pids.every(isAlive)).toBe(true)
+
+      tick(CLOCK_START + 1)
       await waitFor(() => existsSync(`${dir}/${MONITOR_TIMED_OUT_FILE}`))
       expect(existsSync(`${dir}/${MONITOR_TIMED_OUT_FILE}`)).toBe(true)
       await waitFor(() => !pids.some(isAlive))
@@ -239,8 +326,15 @@ describe('monitor launcher on the host runtime', () => {
     }, 20000)
 
     test('stops the command (as a loss, no marker) when the launcher is killed before the deadline', async () => {
-      const { dir, launcherPid } = await launch('cccccccc-cccc-4ddd-8eee-000000000006', PIPELINE, 3600)
+      const { dir, launcherPid, tick, clockReads } = await launchOnTestClock(
+        'cccccccc-cccc-4ddd-8eee-000000000006',
+        PIPELINE,
+        3600
+      )
       const pids = await recordedPids(dir, 3)
+      // The command can be up before the launcher has started its watchdog.
+      await clockReads(2)
+      tick(CLOCK_START + 1)
       process.kill(launcherPid, 'SIGKILL')
       // The watchdog rechecks at least every 10s.
       await waitFor(() => !pids.some(isAlive), 15000)
@@ -250,8 +344,14 @@ describe('monitor launcher on the host runtime', () => {
     }, 30000)
 
     test('a session kill (SIGHUP) stops the command group without recording an exit', async () => {
-      const { dir, launcherPid } = await launch('cccccccc-cccc-4ddd-8eee-000000000004', PIPELINE, 3600)
+      const { dir, launcherPid, clockReads } = await launchOnTestClock(
+        'cccccccc-cccc-4ddd-8eee-000000000004',
+        PIPELINE,
+        3600
+      )
       const pids = await recordedPids(dir, 3)
+      // The watchdog starts after the launcher has noted which group to stop.
+      await clockReads(2)
       process.kill(launcherPid, 'SIGHUP')
       await waitFor(() => !pids.some(isAlive) && !isAlive(launcherPid))
       expect(pids.filter(isAlive)).toEqual([])
@@ -277,10 +377,30 @@ describe('monitor launcher on the host runtime', () => {
   })
 })
 
+/** Complete lines in a file: 0 before it exists, and while its first line is still being written. */
+function lineCount(path: string): number {
+  return existsSync(path) ? readFileSync(path, 'utf8').split('\n').length - 1 : 0
+}
+
 /** Live processes whose command line mentions `needle`. */
 function processesRunning(needle: string): string[] {
   const out = Bun.spawnSync(['ps', '-eo', 'pid=,args=']).stdout.toString()
   return out.split('\n').filter((line) => line.includes(needle))
+}
+
+/** Process groups with a live member whose command line mentions `needle`. */
+function processGroupsNaming(needle: string): number[] {
+  const out = Bun.spawnSync(['ps', '-eo', 'pgid=,args=']).stdout.toString()
+  const lines = out.split('\n').filter((line) => line.includes(needle))
+  return [...new Set(lines.map((line) => parseInt(line, 10)))]
+}
+
+function killGroup(pgid: number): void {
+  try {
+    process.kill(-pgid, 'SIGKILL')
+  } catch {
+    // Already gone.
+  }
 }
 
 /** Running (a zombie awaiting its reaper counts as gone: it has already exited). */
