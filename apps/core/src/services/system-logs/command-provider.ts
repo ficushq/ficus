@@ -15,6 +15,8 @@ export interface CommandTarget {
   component: SystemLogComponent
   kind: 'process' | 'unit' | 'container' | 'file'
   argv: string[]
+  /** Left out by commands that print the whole log on stdout and only their own errors on stderr. */
+  read?: ReadCommand
 }
 
 export interface SpawnedCommand {
@@ -23,6 +25,12 @@ export interface SpawnedCommand {
   exited: Promise<number>
   kill: () => void
 }
+
+/**
+ * Reads a command until its output ends. Log lines go to `emit`; what the
+ * command says about itself is returned, for the server log if it fails.
+ */
+export type ReadCommand = (proc: SpawnedCommand, emit: (chunk: Buffer) => void) => Promise<string>
 
 export type SpawnCommand = (argv: string[]) => SpawnedCommand
 
@@ -44,6 +52,11 @@ async function readStderr(stream: ReadableStream<Uint8Array> | null): Promise<st
     }
   }
   return output
+}
+
+const readStdout: ReadCommand = async (proc, emit) => {
+  const [stderr] = await Promise.all([readStderr(proc.stderr), readStream(proc.stdout, emit)])
+  return stderr
 }
 
 /** Shared lifecycle for fixed-argv system log commands. */
@@ -101,9 +114,10 @@ export class CommandLogProvider implements SystemLogProvider {
       void Promise.all(
         components.map(async (component) => {
           if (canceled || failed) return
+          let target: CommandTarget
           let proc: SpawnedCommand
           try {
-            const target = this.targetFor(component, { ...opts, tailLines: clampTailLines(opts.tailLines) })
+            target = this.targetFor(component, { ...opts, tailLines: clampTailLines(opts.tailLines) })
             proc = this.spawn(target.argv)
             processes.push(proc)
           } catch (error) {
@@ -113,14 +127,13 @@ export class CommandLogProvider implements SystemLogProvider {
 
           const prefix = components.length > 1 ? createLinePrefixer(`[${component}] `) : undefined
           try {
-            const [stderr, _stdoutComplete, exitCode] = await Promise.all([
-              readStderr(proc.stderr),
-              readStream(proc.stdout, (chunk) => {
+            const [diagnostic, exitCode] = await Promise.all([
+              (target.read ?? readStdout)(proc, (chunk) => {
                 if (!canceled && !failed) onData(prefix ? prefix(chunk) : chunk)
               }),
               proc.exited,
             ])
-            if (!canceled && exitCode !== 0) fatal(stderr || `Command exited with ${exitCode}`)
+            if (!canceled && exitCode !== 0) fatal(diagnostic || `Command exited with ${exitCode}`)
           } catch (error) {
             fatal(error)
           }

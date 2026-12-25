@@ -207,12 +207,12 @@ export function openCommandLog(argv: string[], options: CommandLogOptions): Read
  * to leave it out, or 'stop' to end the stream.
  */
 export async function* selectLines(
-  stream: AsyncIterable<Buffer>,
+  stream: AsyncIterable<Uint8Array>,
   select: (line: Buffer) => Buffer | null | 'stop'
 ): AsyncGenerator<Buffer> {
   let rest = Buffer.alloc(0)
   for await (const chunk of stream) {
-    const data = rest.length ? Buffer.concat([rest, chunk]) : chunk
+    const data = rest.length ? Buffer.concat([rest, chunk]) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.length)
     const kept: Buffer[] = []
     let from = 0
     let stopped = false
