@@ -20,7 +20,9 @@ import { WorkStream } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { createLogger } from '../../lib/infra/logger'
 import { decide, type DecideOptions } from '../decisions/service'
-import { closeOpenWaits, listOpenWaits } from '../work-streams/waits'
+import { closeOpenWaits, listOpenWaits, WAIT_SUPERSEDED_NOTE } from '../work-streams/waits'
+import { clearUnownedStreamHolds, finishClearedHolds } from '../recovery/cleared-holds'
+import type { RecoveryRecord } from '../recovery/store'
 import { waitsForAttempt } from '../work-streams/wait-scope'
 import { workflowFingerprint } from './catalog'
 import { finishesDeliverableAutomatically } from './completion-prompt'
@@ -110,6 +112,7 @@ async function pendingDecisions(id: string) {
  */
 export async function applyDecision(id: string, attemptId: number, reply: WorkflowDecisionReply): Promise<boolean> {
   const callbacks: Array<() => void> = []
+  let clearedHolds: RecoveryRecord[] = []
   const { dispatchFlow } = await import('./execution')
   const applied = await db.transaction(async (tx) => {
     const [owner] = await tx.select({ squadId: workStreams.squadId }).from(workStreams).where(eq(workStreams.id, id))
@@ -183,10 +186,11 @@ export async function applyDecision(id: string, attemptId: number, reply: Workfl
     for (const wait of await listOpenWaits(tx, id))
       if (wait.flowAttemptId != null && !activeIds.has(wait.flowAttemptId))
         await closeOpenWaits(tx, { waitId: wait.id }, 'cleared', {
-          note: 'Flow attempt superseded; this wait no longer blocks work.',
+          note: WAIT_SUPERSEDED_NOTE,
           allowStructured: true,
         })
     await dispatchFlow(tx, stream, { ...run, state, version: state.version }, callbacks)
+    clearedHolds = await clearUnownedStreamHolds(tx, id, callbacks)
     await tx.insert(workStreamFlowTransitions).values({
       workStreamId: id,
       requestId,
@@ -200,6 +204,7 @@ export async function applyDecision(id: string, attemptId: number, reply: Workfl
     return { stream, state, version: state.version }
   })
   callbacks.forEach((callback) => callback())
+  if (clearedHolds.length) await finishClearedHolds(clearedHolds)
   if (!applied) return false
   await finishDecidedDeliverable(id, applied.state, applied.version)
   const { deliverFlow } = await import('./execution')

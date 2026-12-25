@@ -2357,6 +2357,8 @@ export const recoveryDecisions = pgTable(
     action: text('action').notNull(),
     agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'set null' }),
     userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    /** Why Ficus itself decided (`system-clear`), or why a Stop cleared the hold; null otherwise. */
+    reason: text('reason'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

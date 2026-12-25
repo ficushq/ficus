@@ -1,0 +1,1 @@
+ALTER TABLE "recovery_decisions" ADD COLUMN "reason" text;

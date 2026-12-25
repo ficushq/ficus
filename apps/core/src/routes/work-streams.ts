@@ -1679,6 +1679,8 @@ export const workStreamsRouter = new Hono()
         await existing.reload()
         return c.json({ ...(await existing.toWireJson()), wait: toWaitJson(wait) })
       } catch (error) {
+        const { RecoveryClearedError } = await import('../services/recovery/cleared-holds')
+        if (error instanceof RecoveryClearedError) return c.json({ error: error.message, code: error.code }, 409)
         return c.json({ error: publicErrorMessage(error) }, 400)
       }
     }

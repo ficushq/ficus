@@ -104,7 +104,9 @@ import { InboxMessage } from '../../entities/InboxMessage'
 import { WorkStream, WorkStreamOpenWaitsError } from '../../entities/WorkStream'
 import { eventEmitter } from '../../lib/infra/event-emitter'
 import { hasPermission, type Identity } from '../rbac'
-import { openWait, closeOpenWaits, listOpenWaits } from '../work-streams/waits'
+import { openWait, closeOpenWaits, listOpenWaits, WAIT_SUPERSEDED_NOTE } from '../work-streams/waits'
+import { clearUnownedStreamHolds, finishClearedHolds, reconcileUnownedHolds } from '../recovery/cleared-holds'
+import type { RecoveryRecord } from '../recovery/store'
 import { resolveStoredWorkflow, validateWorkflowParticipants, WorkflowError, workflowFingerprint } from './catalog'
 import { codeHostingRegistry } from '../integrations/code-hosting'
 import type { CodeHostingAdapter } from '../integrations/code-hosting/registry'
@@ -851,6 +853,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
   const callbacks: Array<() => void> = []
   // Agent attempts this transition ends; set only by a committed, non-replayed transition.
   let endedAttempts: Array<{ attemptId: number; agentId: string }> = []
+  let clearedHolds: RecoveryRecord[] = []
   const result = await db.transaction(async (tx) => {
     await tx.select({ id: squads.id }).from(squads).where(eq(squads.id, streamBefore.squadId)).for('update')
     const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
@@ -1137,7 +1140,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     for (const wait of await listOpenWaits(tx, id)) {
       if (wait.flowAttemptId != null && !activeIds.has(wait.flowAttemptId))
         await closeOpenWaits(tx, { waitId: wait.id }, 'cleared', {
-          note: 'Flow attempt superseded; this wait no longer blocks work.',
+          note: WAIT_SUPERSEDED_NOTE,
           allowStructured: true,
         })
     }
@@ -1178,6 +1181,8 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
           }
         : undefined
     )
+    // After dispatch, so that the step that starts now is known: it may take a hold over, or go on without it.
+    clearedHolds = await clearUnownedStreamHolds(tx, id, callbacks)
     const receipt = { version: state.version, stateStatus: state.status, activeAttemptId: state.activeAttemptId }
     await tx
       .insert(workStreamFlowTransitions)
@@ -1204,6 +1209,7 @@ export async function advanceFlow(id: string, input: unknown, requestId: string,
     }
   })
   callbacks.forEach((callback) => callback())
+  if (clearedHolds.length) await finishClearedHolds(clearedHolds)
   // A gate or delivery review this command opened, or an amend, gets a current Changes snapshot.
   ensureReviewChangesInBackground(id)
   // Attempt-end trigger: stop what the ended attempts' commands left running.
@@ -2049,6 +2055,7 @@ async function reconcileFlowsInPass() {
     .innerJoin(workStreams, eq(workStreams.id, workStreamFlowRuns.workStreamId))
     .where(and(eq(workStreamFlowRuns.activated, true), eq(workStreams.status, 'active')))
   const { evaluateFlowDecisions } = await import('./decision-steps')
+  await reconcileUnownedHolds()
   for (const row of rows) {
     try {
       await ensureFlowDispatch(row.id)

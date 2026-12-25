@@ -10,6 +10,7 @@ import {
 import { resolveAgentRecovery } from '../api/agents'
 import { resolveStructuredWorkStreamInput } from '../api/squads'
 import { actionErrorMessage } from '../lib/actionError'
+import { noticeClearedRecovery } from '../lib/recoveryClearedNotice'
 import { queryKeys } from '../queryKeys'
 
 /** New waits never use the legacy free-text response path. */
@@ -78,14 +79,21 @@ function StructuredDecisionActions({
 }) {
   const [value, setValue] = useState('')
   const client = useQueryClient()
+  const refresh = () =>
+    Promise.all([
+      client.invalidateQueries({ queryKey: queryKeys.actions.pending() }),
+      client.invalidateQueries({ queryKey: queryKeys.squads.all }),
+    ])
   const mutation = useMutation({
     mutationFn: resolve,
     onSuccess: async () => {
-      await Promise.all([
-        client.invalidateQueries({ queryKey: queryKeys.actions.pending() }),
-        client.invalidateQueries({ queryKey: queryKeys.squads.all }),
-      ])
+      await refresh()
       await onComplete?.()
+    },
+    // The refusal can mean that this card is out of date: its step ended, or someone else decided.
+    onError: (error) => {
+      noticeClearedRecovery(error)
+      void refresh()
     },
   })
   const { request, summary, version } = structured
@@ -98,16 +106,13 @@ function StructuredDecisionActions({
         <p className="text-sm text-secondary">Recovery stopped. Authorized replanning is required.</p>
       ) : request.kind === 'continue' ? (
         <div className="flex flex-wrap gap-2">
-          {/* A hold no current attempt owns always refuses Continue; Stop retires it. */}
-          {!structured.unbound && (
-            <button
-              className="ficus-button ficus-button-primary min-h-10 px-3 py-2 text-sm disabled:opacity-50"
-              disabled={locked}
-              onClick={() => mutation.mutate({ action: 'continue', expectedVersion: version })}
-            >
-              Continue
-            </button>
-          )}
+          <button
+            className="ficus-button ficus-button-primary min-h-10 px-3 py-2 text-sm disabled:opacity-50"
+            disabled={locked}
+            onClick={() => mutation.mutate({ action: 'continue', expectedVersion: version })}
+          >
+            Continue
+          </button>
           <button
             className={buttonClass}
             disabled={locked}
