@@ -29,7 +29,9 @@ import {
   decisionLog,
   integrationEventPollingCursors,
 } from '../../../db'
+import { createPostgresConnection, getConnectionString, getPoolMax } from '../../../db/connection'
 import { useEnabledIntegrationFixtures } from '../../../test-utils/enabled-integrations'
+import { withOnePoolConnection } from '../../../test-utils/one-pool-connection'
 import { InboxMessage } from '../../../entities/InboxMessage'
 import { Agent, setSendMessageLockedHookForTests } from '../../../entities/Agent'
 import { lockGitHubTrustAuthority } from './trust-authority-lock'
@@ -44,6 +46,7 @@ import {
 } from '../outputs/runtime'
 import * as renewal from './feedback-renewal'
 import { prepareGitHubOutputOutcome } from './feedback-routing'
+import { observeUnfilteredGitHubFeedback } from './feedback-unfiltered'
 import { captureGitHubFeedback, recordCanonicalGitHubFeedback } from './feedback-store'
 import { githubContentHash } from './feedback-envelope'
 import { deliverInboxMessagesToAgent } from '../../inbox/inboxDelivery'
@@ -5072,4 +5075,81 @@ describe('notices that arrived late together', () => {
       await h.close()
     }
   })
+})
+
+// 2026-12-25: a holder of the authority lock asked the global pool for a second connection while
+// every other connection belonged to a transaction waiting for that lock. Nothing could move.
+describe('the authority lock never waits for a second pool connection', () => {
+  test('more concurrent unfiltered captures than the pool has connections all finish', async () => {
+    const h = await fixture()
+    const outside = createPostgresConnection(getConnectionString(), { max: 2, onnotice: () => {} })
+    const waiters = () =>
+      outside<{ pid: number }[]>`
+        select l.pid from pg_locks l join pg_database d on d.oid = l.database
+        where d.datname = current_database() and l.locktype = 'advisory' and l.classid = 438 and l.objid = 5 and not l.granted`
+    try {
+      await db.update(squads).set({ githubAuthorFilter: false }).where(eq(squads.id, h.squadId))
+      const events: Awaited<ReturnType<typeof recordIntegrationOutput>>[] = []
+      for (let index = 0; index < getPoolMax() * 2; index++) {
+        h.native.id = 1_000 + index
+        events.push(await recordIntegrationOutput('github', h.fact(), h.authority))
+      }
+      let captures: Promise<PromiseSettledResult<boolean>[]> | undefined
+      // Another process holds the lock until our whole pool is waiting for it.
+      await outside.begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(438, 5)`
+        captures = Promise.allSettled(events.map((event) => observeUnfilteredGitHubFeedback(event)))
+        const deadline = Date.now() + 10_000
+        while ((await waiters()).length < getPoolMax()) {
+          if (Date.now() > deadline) throw new Error('the captures never filled the pool')
+          await Bun.sleep(20)
+        }
+      })
+      const outcome = await Promise.race([captures!, Bun.sleep(8_000).then(() => 'stuck' as const)])
+      if (outcome === 'stuck') {
+        // Free the pool so the failure is this assertion, not every later test.
+        while ((await waiters()).length) {
+          await outside`
+            select pg_terminate_backend(l.pid) from pg_locks l join pg_database d on d.oid = l.database
+            where d.datname = current_database() and l.locktype = 'advisory' and l.classid = 438 and l.objid = 5 and not l.granted`
+          await Bun.sleep(50)
+        }
+        await captures
+      }
+      expect(outcome).not.toBe('stuck')
+      expect(outcome).toEqual(events.map(() => ({ status: 'fulfilled', value: true })))
+    } finally {
+      await outside.end({ timeout: 5 })
+      await h.close()
+    }
+  }, 40_000)
+
+  for (const action of ['notify-manager', 'notify-consultant', 'start-workstream'] as const)
+    for (const filter of ['off', 'on'] as const)
+      test(`${action} feedback with the author filter ${filter} needs one connection at a time`, async () => {
+        const h = await fixture(action)
+        try {
+          if (filter === 'off')
+            await db.update(squads).set({ githubAuthorFilter: false }).where(eq(squads.id, h.squadId))
+          else await h.trust()
+          const before = await h.effects()
+          await withOnePoolConnection(() => publishIntegrationOutput('github', h.fact(), h.authority))
+          expect(await h.effects()).not.toEqual(before)
+        } finally {
+          await h.close()
+        }
+      }, 20_000)
+
+  test('withholding feedback whose author lost trust needs one connection at a time', async () => {
+    const h = await fixture()
+    try {
+      await h.trust()
+      const eventId = await publishIntegrationOutput('github', h.fact(), h.authority)
+      await db.delete(githubTrustedAuthors).where(eq(githubTrustedAuthors.squadId, h.squadId))
+      const result = await withOnePoolConnection(() => renewal.renewKnownGitHubOutputs([eventId!]))
+      expect(result.withheld).toEqual([eventId!])
+    } finally {
+      await h.close()
+    }
+  }, 20_000)
 })

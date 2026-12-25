@@ -25,6 +25,10 @@ function validate(candidate: Workflow): string[] {
     ['test-core', 'Run tests', 'bun run test'],
     ['test-gates', 'Run sandbox executor tests', 'bun run test'],
     ['test-gates', 'Run CLI tests', 'bun run test', 'apps/cli'],
+    ['test-gates', 'Run shared package tests', 'bun run test', 'packages/shared'],
+    ['test-gates', 'Run client-core package tests', 'bun run test', 'packages/client-core'],
+    ['test-gates', 'Run client-react package tests', 'bun run test', 'packages/client-react'],
+    ['test-gates', 'Validate that every test file has a lane', 'bun test ./test-lanes.test.ts', '.github'],
     ['subprocess-shards', 'Run real-subprocess tests', 'bun ../../scripts/run-core-tests.ts --subprocess'],
   ]) {
     const steps = candidate.jobs[job!]!.steps.filter((step) => step.name === name)
@@ -48,6 +52,8 @@ test('every split suite uses completion-checked execution', () => {
   // CI's CLI lane runs this script. One process per file: the files share module mocks, and a
   // single shared run fails on cross-file pollution.
   expect(JSON.parse(read('apps/cli/package.json')).scripts.test).toBe('bun ../../scripts/test-runner.ts --isolated src')
+  for (const name of ['shared', 'client-core', 'client-react'])
+    expect(JSON.parse(read(`packages/${name}/package.json`)).scripts.test).toBe('bun ../../scripts/test-runner.ts src')
   expect(JSON.parse(read('apps/core/package.json')).scripts.test).toBe('bun ../../scripts/run-core-tests.ts')
   expect(read('scripts/run-core-tests.ts')).toContain("import { discoverTests, runTests } from './test-runner'")
   // The preload's local no-database fallback is for focused `bun test` only.

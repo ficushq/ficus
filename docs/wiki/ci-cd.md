@@ -18,6 +18,32 @@ step and the package script. The Desktop verification fixtures in
 `apps/cli/src/desktop-verify.test.ts` need `/usr/bin/ditto`, so they skip on
 Linux and run in the macOS portability suite, which fails if they skip there.
 
+The same job runs `bun run test` in `packages/shared`, `packages/client-core`,
+`packages/client-react`, `packages/sandbox-server` and `apps/docs`. The
+[Documentation workflow](../../.github/workflows/docs.yml) also runs the
+`apps/docs` tests, but only for changes to docs paths, and it is not a required
+check.
+
+### Every test file has a lane
+
+`.github/test-lanes.test.ts` fails when a test file in the repository
+(`*.test.*`, `*.spec.*`, `*_test.*` or `*_spec.*` for Bun, plus `*.test.sh` and
+`*.test.py`) is run by no job in `ci.yml`. It reads the workflow's commands and
+works out the files each one runs, so there is no list to maintain. A step
+counts only when its failure fails the job: not with `if`, `continue-on-error`
+or `|| true`, and not with a test name pattern. The job must be one the required
+`test` check needs, or one of the few named in `LANES_OUTSIDE_REQUIRED_CHECK`
+with a reason (the subprocess shards, local setup and the macOS suite).
+
+When it fails, add the file to a step in a job `test` needs. A new file inside a
+package suite, `apps/web/src`, `apps/web/scripts` or `apps/core/src` is picked
+up on its own; one in `.github` or `scripts` has to be named in a step. To see what
+each step covers:
+
+```sh
+bun .github/test-lanes.ts
+```
+
 The [CLA workflow](../../.github/workflows/cla.yml) checks contributor agreements.
 See [CONTRIBUTING.md](../../CONTRIBUTING.md) for the signing process.
 
