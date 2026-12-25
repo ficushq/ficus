@@ -380,7 +380,7 @@ describe('binding a delivery pull request when it is observed', () => {
       .where(eq(workStreams.id, dependent))
     const observed = async () => {
       const [row] = await db.select().from(workStreams).where(eq(workStreams.id, dependent))
-      return row!.dependencyEdges![dependency]!.stack!.observedHeadSha
+      return (row!.dependencyEdges![dependency]!.stack as { observedHeadSha?: string }).observedHeadSha
     }
     const pushed = (sha: string) => {
       const pr = pull(132, { head: 'work/stacked-base' })
