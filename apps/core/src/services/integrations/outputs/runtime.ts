@@ -453,9 +453,10 @@ async function routeEarlierOutput(row: EarlierEvent): Promise<'done' | 'later' |
       if (githubPassUsedUp()) return 'no-room'
       // With the author filter on, a raw event that was settled is never prepared again. Its reviewed copy
       // has a record of its own.
-      const settledRaw =
-        event.matchedAt && !event.sourceKey.startsWith('github-') && event.authority.kind === 'connection'
-      return settledRaw && (await isGitHubAuthorFilterEnabled(db, event.authority.squadId)) ? 'done' : 'later'
+      const settledRaw = !!event.matchedAt && !event.sourceKey.startsWith('github-')
+      if (settledRaw && event.authority.kind === 'connection')
+        return (await isGitHubAuthorFilterEnabled(db, event.authority.squadId)) ? 'done' : 'later'
+      return 'later'
     }
     if (!(await shouldNotifyEvent(db, outcome.event))) return 'done'
     return (await routeOutputEvent(outcome.event, [row.workStreamId])) ? 'done' : refused()
