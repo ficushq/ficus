@@ -10,6 +10,7 @@ import { queryKeys } from '../../queryKeys'
 import { PermissionsProvider } from '../../hooks/usePermissions'
 import { WebSocketContext, type WebSocketContextValue } from '../../hooks/useWebSocket'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { SquadActivityTab } from './SquadActivityTab'
 import {
   ACTIVITY_SMALL_TEXT_CLASS,
@@ -637,13 +638,15 @@ describe('SquadActivityTab direct live activity', () => {
             </QueryClientProvider>
           </MemoryRouter>
         )
-        await Bun.sleep(20)
       })
+      await untilSettled(dom, () =>
+        expect(dom.window.document.body.textContent).toContain('No activity matches these filters.')
+      )
       const baseline = calls
-      await dom.act(async () => {
-        setConnected(true)
-        await Bun.sleep(70)
-      })
+      await dom.act(async () => setConnected(true))
+      await untilSettled(dom, () => expect(calls).toBe(baseline + 1))
+      // Only one: a second reconcile would be sent within the 50 ms debounce of the first.
+      await dom.act(async () => void (await Bun.sleep(70)))
       expect(calls).toBe(baseline + 1)
     } finally {
       globalThis.fetch = originalFetch

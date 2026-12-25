@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import type { PendingAction } from '@ficus/shared'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { afterAnimationFrames } from '../test/animationFrames'
 import { ActionCenterContent } from './ActionCenterContent'
 import { queryKeys } from '../queryKeys'
@@ -118,12 +119,11 @@ describe('ActionCenterContent bulk continuation', () => {
     const button = [...document.querySelectorAll('button')].find((candidate) =>
       candidate.textContent?.includes('Continue all')
     )
-    await dom.act(async () => {
-      button?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    })
+    await dom.act(async () => button?.click())
+    await untilSettled(dom, () =>
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
+    )
     expect(queryClient.getQueryData(queryKeys.actions.pending())).toEqual(actions)
-    expect(document.querySelector('[role="alert"]')?.textContent).toBe('Action failed. Try again.')
     expect(document.body.textContent).not.toContain('unsafe')
   })
 

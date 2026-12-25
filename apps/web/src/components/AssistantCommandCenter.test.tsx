@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
 import { notifyManager, QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { acquireDomHarness } from '../test/domHarness'
+import { untilSettled } from '../test/untilRendered'
 import { apiUnavailable, type ApiRequest } from '../test/apiMock'
 import { queries, integrationQueries } from '../queryOptions'
 import { PermissionsProvider } from '../hooks/usePermissions'
@@ -570,8 +571,10 @@ test('squad completed work starts collapsed and preserves its period after openi
     )
     expect(f.container.querySelector('#command-completed-work') === null).toBe(true)
     await f.click('[aria-controls="command-completed-work"]')
-    expect(f.container.querySelector('#command-completed-work')?.textContent).toContain(
-      'No work streams completed in the last 7 days.'
+    await untilSettled(f.dom, () =>
+      expect(f.container.querySelector('#command-completed-work')?.textContent).toContain(
+        'No work streams completed in the last 7 days.'
+      )
     )
     await f.click('[aria-label="Completed work period"] button:last-child')
     for (

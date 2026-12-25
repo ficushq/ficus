@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, getByRole, queryByRole } from '@testing-library/dom'
 import { acquireDomHarness } from '../../test/domHarness'
+import { untilSettled } from '../../test/untilRendered'
 import { MemoryRouter } from 'react-router'
 import { integrationQueryKeys, queryKeys } from '../../queryKeys'
 
@@ -96,11 +97,10 @@ test('failed OAuth settings query shows a safe retry action', async () => {
       </QueryClientProvider>
     )
   )
-  await harness.act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0))
-  })
-  expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-    'Notion integration settings could not be loaded'
+  await untilSettled(harness, () =>
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Notion integration settings could not be loaded'
+    )
   )
   const alert = container.querySelector('[role="alert"]')
   expect(alert?.tagName).toBe('P')
@@ -286,6 +286,6 @@ test('requires explicit capability acknowledgement and clears the client-secret 
   await harness.act(async () => fireEvent.click(checkbox))
   expect(submit.disabled).toBe(false)
   await harness.act(async () => fireEvent.click(submit))
+  await untilSettled(harness, () => expect(secret.value).toBe(''))
   expect(submitted).toEqual({ clientId: 'client-id', clientSecret: 'client-secret', capabilitiesAcknowledged: true })
-  expect(secret.value).toBe('')
 })
