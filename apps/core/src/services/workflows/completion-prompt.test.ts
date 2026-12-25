@@ -417,8 +417,9 @@ describe('completion-ready rework and CI reading arrive with the delivery instru
     for (const mode of ['reviewed-merge', 'auto-merge'] as const)
       expect(flowCompletionInstructions(mode).split(CI_NOTIFICATION_GUIDANCE)).toHaveLength(2)
     for (const mode of ['deliverable', 'review-approval', 'direct-merge', 'pr-review'] as const)
-      expect(flowCompletionInstructions(mode)).not.toContain('Each CI notification reports one workflow run')
-    expect(CI_NOTIFICATION_GUIDANCE).toContain('check the current head and every remaining required check')
+      expect(flowCompletionInstructions(mode)).not.toContain('one CI notice per commit')
+    expect(CI_NOTIFICATION_GUIDANCE).toContain('A notice covers only the commit it names')
+    expect(CI_NOTIFICATION_GUIDANCE).toContain('when Ficus cannot confirm that CI is complete')
   })
 
   test('the agent reading completion-ready instructions receives the rework procedure', () => {
@@ -457,7 +458,7 @@ describe('local merge delivery', () => {
     expect(text).toContain('status --porcelain')
     expect(text).toContain('git merge --abort')
     expect(text.split(COMPLETION_READY_REWORK_GUIDANCE)).toHaveLength(2)
-    expect(text).not.toContain('Each CI notification reports one workflow run')
+    expect(text).not.toContain('one CI notice per commit')
     expect(text).not.toContain('Open the delivery PR')
     expect(text).not.toContain('Merge authority: by default, do not use --admin')
   })

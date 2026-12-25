@@ -55,7 +55,7 @@ use a custom App or a repository webhook for that instance.
 | `pull_request`                | PR review requests and merge/conflict detection → notifies work stream agent |
 | `pull_request_review`         | Submitted PR review → routed to the PR's work stream agent                   |
 | `pull_request_review_comment` | PR line comment → routed to the PR's work stream agent                       |
-| `workflow_run`                | Terminal CI conclusion → notifies work stream agent                          |
+| `workflow_run`                | Finished CI run → brings forward the one CI notice per commit                |
 
 Comments, reviews and line comments go through the squad's GitHub author filter.
 When it is ON (the default for new squads), feedback from authors the squad does

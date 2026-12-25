@@ -160,7 +160,7 @@ Webhooks, the managed relay, and polling share event identities and routing:
 - **Squad settings → Integrations → Event rules** selects event filters and one action: notify manager, notify new consultant, start work stream with a chosen workflow, or ignore. The first matching enabled rule applies. Existing repository/team routing supplies editable defaults.
 - The default review-request rule creates or reuses a work stream with the squad's workflow. It can be changed to a different workflow or action. Creation is recorded transactionally by resource, so retries do not create duplicate work.
 - Existing workflow work streams use their configured code-host destination or explicit subscriptions. Inactive consumers retain events; disabled routing does not fall back to another agent.
-- Pre-flow work streams retain native assignee/reviewer/manager notifications for their linked resources. CI ordering still uses durable per-workflow run/attempt watermarks. Finished streams do not notify.
+- Pre-flow work streams retain native assignee/reviewer/manager notifications for their linked resources. They get the same [CI notices](workflows.md#ci-notices), one per commit. Finished streams do not notify.
 - Review line comments include the file, line, and thread URL. Their durable event identities prevent duplicate deliveries; they no longer depend on the shell review batcher.
 
 The integration layer verifies the squad's assigned account and resource access before routing. A repository metadata match alone grants no access. Removing routing entries disables rules limited to those entries. Removing every event rule disables squad actions; existing work-stream subscriptions stay independent.
@@ -302,7 +302,7 @@ What ficus does with each event:
 - **Pull request reviews** and **pull request comments** — the PR feedback loop
 - **Issues** — notify squads of issue assignments
 - **Issue comments** — PR feedback loop (PRs are issues to GitHub)
-- **Workflow runs** — CI failure feedback loop
+- **Workflow runs** — recorded as evidence, and bring forward the check that sends one [CI notice](workflows.md#ci-notices) per commit
 
 ## Linear Provider
 
