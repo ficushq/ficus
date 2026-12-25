@@ -51,7 +51,7 @@ stem=\${unit%.service}
 socket=$stem.socket
 proxy=$stem-proxy.service
 # The box manager without a logind session (see boxUserSystemctl in box-paths).
-userctl() { systemctl start "user@$uid.service" && runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
+userctl() { systemctl start "user@$uid.service" && timeout --kill-after=5s 60s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"; }
 boxctl() { if [ "$mode" = system ]; then systemctl "$@"; else userctl "$@"; fi; }
 active() {
   local value controller=$1 target=$2

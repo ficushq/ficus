@@ -723,6 +723,7 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
       "${S}/ficus-box-${BOX}.service")" '3'
   expect_eq 'fresh system box: slice limits under the Ficus slice' \
     "$([[ -f ${S}/ficus-box-${BOX}.slice.d/50-ficus-box.conf ]] && echo yes || echo no)" 'yes'
+  expect_eq 'fresh system box: root records the layout' "$(cat "${R}/var/lib/ficus/box-tmp/${BOX}/layout")" 'ficus'
   expect_eq 'fresh system box: host.env lands in ~/.ficus' "$([[ -f ${H}/.ficus/host.env ]] && echo yes || echo no)" 'yes'
   before=$(host_snapshot)
   provision --sandbox-id agent_x --unit-mode system
@@ -743,6 +744,20 @@ exec env -i PATH="$PATH" STUB_R="$STUB_R" "$@"'
       esac
       provision --sandbox-id "$sandbox_id" --unit-mode "$mode"
       expect_eq "$mode provision: $failure failure is not success" "$([[ $PROV_RC != 0 ]] && echo failed || echo success)" failed
+      # Everything the box's own manager refuses names the box, the unit and why.
+      case "$mode:$failure" in
+        user:disable | user:start | user:readback)
+          expect_eq "$mode provision: $failure failure names box, unit and reason" \
+            "$(grep -cE "box ${BOX}: 'systemctl --user .*ficus-sandbox-server\\.(service|socket)' .* failed: exit [0-9]+: " "${R}/stderr.log" | sed 's/^[1-9][0-9]*$/yes/')" yes ;;
+        user:enable)
+          expect_eq "$mode provision: $failure failure names box, units and states" \
+            "$(grep -c "readback failed for ${BOX}: .*\\.socket is 'disabled' (expected enabled)" "${R}/stderr.log")" 1 ;;
+        *:empty-readback)
+          expect_eq "$mode provision: $failure failure names box, units and states" \
+            "$(grep -c "readback failed for ${BOX}: .*\\.service is '' (expected disabled), .*\\.socket is '' (expected enabled) and ''" "${R}/stderr.log")" 1 ;;
+      esac
+      # A box whose own manager fails still does not hold back the machine.
+      expect_eq "$mode provision: $failure failure comes after the layout record" "$(cat "${R}/var/lib/ficus/box-tmp/${BOX}/layout" 2>&1)" ficus
       expect_eq "$mode provision: $failure failure emits no UID marker" "$(grep -c '^FICUS_BOX_UID=' "${R}/stdout.log" || true)" 0
       rm -rf "${R}"
     done

@@ -7,6 +7,8 @@
 # Creates and deletes accounts, so it needs root on a DISPOSABLE Linux host or
 # container. Never run it on a shared or live machine:
 #   sudo FICUS_TEST_DISPOSABLE_ROOT=1 bash scripts/machine/box-home.root.test.sh
+# In a container, start it with an init process (docker run --init): without one,
+# ended processes stay behind as zombies and the removal cases fail.
 set -euo pipefail
 
 if [ "${FICUS_TEST_DISPOSABLE_ROOT:-}" != 1 ] || [ "$(id -u)" != 0 ]; then
@@ -327,10 +329,74 @@ done
 expect_eq 'a process that pauses commands: the runs stay within the time Core allows' "$((SECONDS - started < 300))" 1
 step user "$STEPS"
 expect_eq 'a process that pauses commands: every home step succeeds' "$RC" 0
+rm -f "$H/$units/sockets.target.wants/ficus-sandbox-server.socket"
+as_box_quiet() { setpriv --reuid "$BOX" --regid "$BOX" --init-groups "$@" >/dev/null 2>&1; }
+cat >"$W/deferred.sh" <<'DEFERRED'
+DEFER_SOCKET_START=true
+restart_user_manager() { :; }
+process_tmp_private() { :; }
+unit_main_pid() { echo 1; }
+convert_user_manager x
+DEFERRED
+mkdir -p "$H/$units/sockets.target.wants"
+ln -s ../ficus-sandbox-server.socket "$H/$units/sockets.target.wants/ficus-sandbox-server.socket"
+chown -hR "$BOX:$BOX" "$H/$units/sockets.target.wants"
+step user "source $W/deferred.sh"
+expect_eq 'a process that pauses commands: a deferred start clears its link' \
+  "$RC $(ls -A "$H/$units/sockets.target.wants")" '0 '
+# The setup tool takes a second, like the real one. Everything around it that
+# needs a real systemd or Docker is left out.
+printf '#!/bin/bash\nsleep 1\nmkdir -p ~/.config/systemd/user\nprintf "[Service]\\nExecStart=/usr/bin/dockerd-rootless.sh\\n" >~/.config/systemd/user/docker.service\n' \
+  >/usr/local/bin/dockerd-rootless-setuptool.sh
+chmod 755 /usr/local/bin/dockerd-rootless-setuptool.sh
+cat >"$W/docker.sh" <<'DOCKER'
+verify_box_cgroup() { :; }
+ensure_subid_range() { :; }
+docker_containment_failure() { echo "containment: $1"; }
+reload_docker_dropin() { :; }
+sysu() { :; }
+verify_docker_cgroup() { :; }
+docker_running_with_stale_flags() { return 1; }
+unit_main_pid() { echo 0; }
+provision_docker
+DOCKER
+for run in 1 2; do
+  rm -f "$H/$units/docker.service"
+  started=$SECONDS
+  step user "source $W/docker.sh"
+  expect_eq "a process that pauses commands, run $run: the Docker unit is installed" "$RC $(describe "$H/$units/docker.service")" "0 regular file $BOX 644 1"
+  expect_eq "a process that pauses commands, run $run: Docker leaves time for the rest" "$((SECONDS - started < 120))" 1
+done
+# The same when it starts only after the home steps, so that the tool itself is
+# the first command to fail.
+rm -f "$H/$units/docker.service"
+step user "INSTALLS=0; $(printf '%s' 'install_docker_unit() { INSTALLS=$((INSTALLS + 1)); [ -e "$(box_pause_file disturbed)" ] || return 124; BOX_COMMAND_TIMEOUT=75 run_as_box dockerd-rootless-setuptool.sh; }'); source $W/docker.sh"
+expect_eq 'a setup tool that failed and left no unit is repeated' "$RC $(describe "$H/$units/docker.service")" "0 regular file $BOX 644 1"
+rm -f /usr/local/bin/dockerd-rootless-setuptool.sh
 sleep 0.2
 expect_eq 'what was running runs again, and so does its parent' "$(state_of "$work") $(state_of "$(ps -o ppid= -p "$work" | tr -d ' ')")" 'S S'
 expect_eq 'what the box had paused itself stays paused' "$(state_of "$own_pause")" T
 expect_eq 'no record of a pause stays' "$(find "$W/host/run/ficus-box-paused" -name '*.paused' | wc -l)" 0
+pkill -KILL -u "$BOX" || true
+wait 2>/dev/null || true
+
+# Pausing does not take longer for each process of the box.
+as_box_quiet bash -c 'for i in $(seq 700); do sleep 7779 & done; wait' &
+sleep 3
+expect_eq 'many processes: the case is real' "$(($(pgrep -u "$BOX" -fc 'sleep 7779') >= 700))" 1
+started=$(date +%s%N)
+step user 'undisturbed files bash -c "cat /proc/[0-9]*/stat 2>/dev/null | grep -c \"^[0-9]* (sleep) T\""'
+took=$((($(date +%s%N) - started) / 1000000))
+expect_eq 'many processes: all are paused' "$RC $(($(cat "$W/out") >= 700))" '0 1'
+expect_eq "many processes: one pause takes less than 5 seconds (${took} ms)" "$((took < 5000))" 1
+sleep 0.3
+expect_eq 'many processes: all run again' "$(cat /proc/[0-9]*/stat 2>/dev/null | grep -c '^[0-9]* (sleep) T' || true)" 0
+# A process name cannot pass for another process.
+cp /bin/sleep "$W/"$'x) T 1\n'"$$ (y) S"
+as_box_quiet "$W/"$'x) T 1\n'"$$ (y) S" 7780 &
+sleep 0.3
+step user "undisturbed files true; ! grep -q '^$$ ' \$(box_pause_file paused) 2>/dev/null"
+expect_eq 'an odd process name confuses nothing' "$RC $(cat /proc/[0-9]*/stat 2>/dev/null | grep -c ') T ' || true)" '0 1'
 pkill -KILL -u "$BOX" || true
 wait 2>/dev/null || true
 
@@ -369,8 +435,16 @@ sysu show && echo done
 MANAGER
 step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=124; source $W/manager.sh"
 expect_eq "a call to the box's manager that ran out of time" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
+cat >"$W/silent.sh" <<'SILENT'
+unit_main_pid() { echo 0; }
+sysu_once() { return 124; }
+sysu start ficus-sandbox-server.socket
+SILENT
+step user "source $W/silent.sh"
+expect_eq 'a call that never answers names the box, the unit and the reason' \
+  "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket'.* failed: .*did not answer in time" "$W/out")" '124 1'
 step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=5; source $W/manager.sh"
-expect_eq "a call to the box's manager that failed" "$RC $(paste -sd, "$W/out")" '5 show S S'
+expect_eq "a call to the box's manager that failed" "$RC $(head -n 1 "$W/out") $(grep -c "box $BOX: 'systemctl --user show' .* failed: exit 5: systemctl gave no message" "$W/out")" '5 show S S 1'
 kill -KILL "$other" "$inner" "$manager"
 wait 2>/dev/null || true
 
@@ -425,6 +499,10 @@ else
   # Removal, for real: the archive, the account and the home.
   fresh
   as_box 'echo keep >~/work'
+  prepare_copies
+  step user 'record_box_layout'
+  expect_eq 'the layout record belongs to root, in a directory closed to the box' \
+    "$(stat -c '%U %a' "${COPY%/*}/layout" "${COPY%/*}" | paste -sd' ') $(as_box "rm -f '${COPY%/*}/layout' 2>&1 | grep -c 'Permission denied'")" 'root 600 root 700 1'
   mount_at .ficus
   mount_at data
   end_box
@@ -432,6 +510,7 @@ else
   FICUS_HOST_ROOT="$W/host" bash "$TARGET" --unix-user "$BOX" --remove >"$W/out" 2>&1 || RC=$?
   expect_eq 'removal with mounts left behind: succeeds' "$RC" 0
   expect_eq 'removal with mounts left behind: account and home are gone' "$(id -u "$BOX" 2>/dev/null; ls -d "$H" 2>/dev/null)" ''
+  expect_eq 'removal deletes the layout record' "$(ls -A "$W/host/var/lib/ficus/box-tmp")" ''
   expect_eq 'removal with mounts left behind: the archive holds the work' "$(tar xzOf "$W/host/opt/ficus/archive/$BOX"-*.tar.gz "$BOX/work")" keep
 fi
 

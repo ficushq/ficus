@@ -571,6 +571,13 @@ the script with real accounts.
   process that served it, and then refuses root too. Such mounts are detached
   when a step fails and they cover a path the script needs, and before a removal
   archives the home. Mounts made by an administrator are never touched.
+- **Failures name the cause.** Every failed call to a box's user manager ends with
+  one line: the box, the call with its unit, and the reason, also when it ran out
+  of time.
+- **The machine does not depend on a box.** Each provision records the layout in
+  the root-only `/var/lib/ficus/box-tmp/<user>/layout`, before it asks the box's
+  own manager anything. The layout check before a machine bootstrap accepts a box
+  with that record and looks into the home only without it. A removal deletes it.
 - **Not covered:** what a user-mode box configures in its own systemd user manager
   or Docker daemon (drop-ins, `daemon.json`) can still keep its own services from
   starting.

@@ -38,7 +38,7 @@ import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { BOX_LOCK_TIMEOUT_EXIT_CODE, BoxLockTimeoutError } from './box-lock-timeout'
 import { BOX_SESSIONS_REMAIN_EXIT_CODE, BoxSessionsRemainError } from './box-sessions-remain'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
-import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer } from './ssh'
+import { buildPushFileCommand, defaultSshRunner, defaultSshStreamer, SshTimeoutError } from './ssh'
 import type { SshRunner, SshStreamer } from './ssh'
 import { machineTunnels } from './tunnel-manager'
 import {
@@ -1464,17 +1464,30 @@ export async function startBoxAndAwaitHealth(
       (opts.activationSocketHeld ? `${ctl.systemctl} restart ${u.unit} && ` : '') +
       `if ! ${enableAndStart(u)}; then ${socketStartFailureReport(ctl, u.socket, unixUser, port)}; fi && ` +
       (opts.activationSocketHeld ? '' : `${ctl.systemctl} restart ${u.unit} && `) +
-      `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && [ "$enabled" = enabled ] && ` +
-      `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && [ "$active" = active ] )`
+      `enabled=$(${ctl.systemctl} show -p UnitFileState --value ${u.socket}) && ` +
+      `active=$(${ctl.systemctl} show -p ActiveState --value ${u.socket}) && ` +
+      `{ [ "$enabled/$active" = enabled/active ] || ` +
+      `{ echo "${u.socket} is '$enabled' and '$active', expected enabled and active" >&2; false; }; } )`
   )
   const timeoutMs = opts.timeoutMs ?? DEFAULT_BOX_SSH_TIMEOUT_MS
-  const restartRes = await runner.run(machine, withBoxHostLock(unixUser, restartCmd, timeoutMs), { timeoutMs })
+  const restartRes = await runner
+    .run(machine, withBoxHostLock(unixUser, restartCmd, timeoutMs), { timeoutMs })
+    .catch((error: unknown) => {
+      if (!(error instanceof SshTimeoutError)) throw error
+      // Same class, so that the start is still retried; the runner's own
+      // message names neither the box nor what it was waiting for.
+      throw new SshTimeoutError(
+        `starting ${ctl.unit} of box ${sandboxId} (${unixUser}) did not finish: ${error.message}`,
+        error.timeoutMs
+      )
+    })
   if (restartRes.exitCode === BOX_PORT_BUSY_EXIT_CODE) {
     throw new BoxPortBusyError(sandboxId, machine.name, port, restartRes.stderr, 'resume')
   }
   if (restartRes.exitCode !== 0) {
     throw new Error(
-      `sandbox-server restart failed for ${sandboxId} (exit ${restartRes.exitCode}): ${restartRes.stderr.trim()}`
+      `sandbox-server restart failed for ${sandboxId} (exit ${restartRes.exitCode}): ` +
+        `${ctl.unit} of ${unixUser}: ${restartRes.stderr.trim() || 'no message from systemd'}`
     )
   }
 
@@ -3423,6 +3436,12 @@ export async function stopBox(sandboxId: string, deps: BoxManagerDeps = {}): Pro
       timeoutMs: DEFAULT_BOX_SSH_TIMEOUT_MS,
     })
     verified = result.exitCode === 0
+    if (!verified) {
+      log.warn(
+        `box ${box.sandboxId} (${box.unixUser}): could not confirm that ${ctl.allUnits} stopped ` +
+          `(exit ${result.exitCode}): ${result.stderr.trim() || 'no message from systemd'}`
+      )
+    }
     await tunnels.removeForward(machine, box.port)
   } catch (error) {
     // SSH/tunnel exceptions must not leave an old stopped row claiming proof.

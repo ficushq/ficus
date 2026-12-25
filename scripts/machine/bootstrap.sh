@@ -2431,12 +2431,16 @@ fi
 for home in "$root"/home/box_*; do
   [ -e "$home" ] || [ -L "$home" ] || continue
   [ -d "$home" ] && [ ! -L "$home" ] || needs_operator
+  name=$(basename "$home")
+  # Root's record that box-provision.sh set this box up with the current layout.
+  # Without it, look into the home, which the box user controls.
+  proof="$root/var/lib/ficus/box-tmp/$name/layout"
+  if [ -f "$proof" ] && [ ! -L "$proof" ]; then continue; fi
   if [ -e "$home/.tau" ] && [ ! -L "$home/.tau" ]; then needs_operator; fi
   for old_unit in "$home/.config/systemd/user/tau-sandbox-server.service" "$home/.config/systemd/user/tau-sandbox-server.socket" "$home/.config/systemd/user/tau-sandbox-server-proxy.service"; do
     if [ -f "$old_unit" ] && [ ! -L "$old_unit" ]; then needs_operator; fi
   done
   [ -d "$home/.ficus" ] && [ ! -L "$home/.ficus" ] || needs_operator
-  name=$(basename "$home")
   system="$root/etc/systemd/system/ficus-box-$name.service"
   user="$home/.config/systemd/user/ficus-sandbox-server.service"
   if [ -f "$system" ] && [ ! -L "$system" ]; then continue; fi

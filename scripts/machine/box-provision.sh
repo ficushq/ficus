@@ -1013,12 +1013,23 @@ remove_user_manager_dropin() {
   "${SUDO[@]}" rmdir "$1" 2>/dev/null || true
 }
 
+# Root's own record that this box was provisioned with the current layout. The
+# machine layout preflight (bootstrap.sh, machine-layout-preflight.ts) accepts
+# the box on it and does not look into its home, where the box could change what
+# it finds. Beside the other root-only records, so no box can create, change or
+# remove it, and a removal deletes it with them. Written once the home and the
+# units are in place, before anything asks the box's own manager.
+record_box_layout() {
+  [ "$("${SUDO[@]}" cat "$(box_tmp_record layout)" 2>/dev/null)" = ficus ] || echo ficus | write_box_tmp_record layout
+}
+
 # A removed box's private directories. $1 = box user; its processes are gone.
 # Kept while a manager drop-in still names them: a Core older than this feature
 # removes a box without its drop-in, and a new box with the same uid then starts
 # through it until its next provision rewrites it.
 remove_box_tmp() {
   [[ "$1" =~ ^box_[0-9a-f]{12}$ ]] || return 1
+  "${SUDO[@]}" rm -f "${FICUS_HOST_ROOT}${BOX_TMP_ROOT}/$1/layout"
   if grep -qsF -- "${BOX_TMP_ROOT}/$1/" "${SYSTEMD_SYSTEM_DIR}"/user@*.service.d/"${BOX_TMP_DROPIN}"; then
     return 0
   fi
@@ -1204,7 +1215,7 @@ convert_user_manager() { # MANAGER UNIT
   if [ "${DEFER_SOCKET_START}" = true ]; then
     # Core holds this socket closed: the new manager must not start it at
     # boot. provision_box enables it again, without starting it.
-    run_as_box rm -f "$(user_home)/.config/systemd/user/sockets.target.wants/${USER_SOCKET_NAME}" || return 1
+    box_home remove ".config/systemd/user/sockets.target.wants/${USER_SOCKET_NAME}" || return 1
   fi
   restart_user_manager || started=$?
   process_tmp_private "$(unit_main_pid "$1")" || rc=$?
@@ -1983,14 +1994,30 @@ proxy_wait_command() {
 #
 # The client runs as the box, so a process of the box can stop it. A call that
 # ran out of time is repeated with the box paused, except for its manager.
+# Every failure ends with one line that names the box, the call with its unit,
+# and the reason; systemctl alone says nothing when it is stopped at the limit.
 sysu() {
-  local rc=0 kind=manager
+  local rc=0 kind=manager err="" reason
   case " $* " in *" docker.service "*) kind=docker ;; esac
-  if [ ! -e "$(box_pause_file disturbed)" ]; then
-    sysu_once "$@" || rc=$?
-    { [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; } || return "${rc}"
-  fi
-  undisturbed "${kind}" sysu_once "$@"
+  {
+    if [ ! -e "$(box_pause_file disturbed)" ]; then
+      err="$(sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?
+    else
+      rc=124
+    fi
+    if [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; then
+      rc=0
+      err="$(undisturbed "${kind}" sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?
+    fi
+  } 3>&1
+  [ -z "${err}" ] || printf '%s\n' "${err}" >&2
+  [ "${rc}" != 0 ] || return 0
+  case "${rc}" in
+    124 | 137) reason='the user manager or the unit did not answer in time, also with the other processes of the box paused' ;;
+    *) reason="exit ${rc}: $(printf '%s\n' "${err:-systemctl gave no message}" | tail -n 1)" ;;
+  esac
+  echo "box-provision.sh: box ${UNIX_USER}: 'systemctl --user $*' (user@$(box_uid).service) failed: ${reason}" >&2
+  return "${rc}"
 }
 
 sysu_once() {
@@ -2077,7 +2104,8 @@ box_uid() {
 # present, needs no sudo), `sudo -u` when a passwordless sudoer.
 #
 # The box user can stop or trace any process that runs as it. So `timeout` runs
-# outside the drop, where the box cannot reach it (BOX_COMMAND_TIMEOUT seconds),
+# outside the drop, where the box cannot reach it (BOX_COMMAND_TIMEOUT seconds;
+# the default is short, because this run holds the box lock meanwhile),
 # and the lock descriptors stay with root: a box that held one open would keep
 # this box, or every reload on the host, locked after this run is gone.
 run_as_box() {
@@ -2085,7 +2113,7 @@ run_as_box() {
   uid="$(box_uid)"
   runtime_dir="/run/user/${uid}"
   home="$(user_home)"
-  local -a as_box=(timeout --kill-after=5s "${BOX_COMMAND_TIMEOUT:-1800}")
+  local -a as_box=(timeout --kill-after=5s "${BOX_COMMAND_TIMEOUT:-60}")
   if [ "$(id -u)" -eq 0 ]; then
     as_box+=(runuser -u "${UNIX_USER}" --)
   else
@@ -2297,68 +2325,104 @@ box_pause_file() { # paused|disturbed
   printf '%s/%s.%s' "${BOX_PAUSE_DIR}" "${UNIX_USER}" "$1"
 }
 
-# Prints "PID STATE PARENT" of each process of the box, except the descendants of
-# process $1 (this run's own commands). /proc/PID/status escapes a newline in a
-# process name, so a name cannot forge a field.
-box_processes() {
+# Every line of /proc/PID/stat behind its file name, so that a process name,
+# which may hold a newline, cannot pass for another process.
+process_stats() {
+  grep -asH '' "${FICUS_HOST_ROOT}/proc/"[0-9]*/stat 2>/dev/null || true
+}
+
+# What one pass has to do, from one look at all processes (a box may have
+# thousands, so nothing here starts a command for each). $1 is this run's own
+# process: its descendants are left out, and resumed when the box stopped them.
+# $2 lists other PIDs to leave alone. Prints
+#   record PID START   what to resume later
+#   stop PID           what to pause; "running" when one of them was not waiting
+#                      for the disk (that one stops as soon as it is back)
+#   wake PID           an own command that was stopped
+box_pause_plan() {
   local uid ranges
   uid="$(box_uid)" || return 1
   [ "${uid}" -ge 1000 ] || return 1
   ranges="$(sed -n "s/^${UNIX_USER}:\([0-9]*\):\([0-9]*\)$/\1 \2/p" "${SUBUID_FILE}" 2>/dev/null | paste -sd' ' -)" || ranges=""
-  cat "${FICUS_HOST_ROOT}/proc/"[0-9]*/status 2>/dev/null | awk -v uid="${uid}" -v ranges="${ranges}" -v own="$1" '
-    BEGIN { n = split(ranges, r, " ") }
+  {
+    grep -asH '^Uid:' "${FICUS_HOST_ROOT}/proc/"[0-9]*/status 2>/dev/null || true
+    process_stats
+  } | awk -v uid="${uid}" -v ranges="${ranges}" -v own="$1" -v keep="$2" -v skip="${#FICUS_HOST_ROOT}" '
+    BEGIN {
+      n = split(ranges, r, " ")
+      count = split(keep, k, " ")
+      for (i = 1; i <= count; i++) kept[k[i]] = 1
+    }
     function boxed(id,  i) {
       if (id == uid) return 1
       for (i = 1; i < n; i += 2) if (id >= r[i] && id < r[i] + r[i + 1]) return 1
       return 0
     }
-    $1 == "State:" { state = $2 }
-    $1 == "Pid:" { pid = $2 }
-    $1 == "PPid:" { parent[pid] = $2 }
-    $1 == "Uid:" && (boxed($2) || boxed($3) || boxed($4) || boxed($5)) { found[pid] = state }
-    END {
-      for (pid in found) {
-        for (up = pid; up in parent && up != own && up > 1; up = parent[up]);
-        if (up != own) print pid, found[pid], parent[pid]
+    {
+      line = substr($0, skip + 7)
+      pid = line + 0
+      line = substr(line, index(line, "/") + 1)
+      if (line ~ /^status:/) {
+        split(line, ids, /[ \t]+/)
+        if (boxed(ids[2]) || boxed(ids[3]) || boxed(ids[4]) || boxed(ids[5])) box[pid] = 1
+      } else if (sub(/^.*\) /, "", line)) {
+        split(line, f, " ")
+        state[pid] = f[1]; parent[pid] = f[2]; start[pid] = f[20]
       }
+    }
+    END {
+      for (pid in state) {
+        for (up = pid; up in parent && up != own && up > 1; up = parent[up]);
+        if (up == own) {
+          if (pid != own && state[pid] == "T") print "wake", pid
+          continue
+        }
+        if (!(pid in box) || pid in kept || state[pid] ~ /^[TtZX]$/) continue
+        print "record", pid, start[pid]
+        # sudo and runuser stop themselves when their child stops. Resuming a
+        # process that runs does nothing.
+        up = parent[pid]
+        if (up > 1 && up in state && state[up] != "T" && !(up in noted)) { noted[up] = 1; print "record", up, start[up] }
+        print "stop", pid
+        if (state[pid] != "D") running = 1
+      }
+      if (running) print "running"
     }'
 }
 
 # One pass: pauses what runs. Returns 0 when nothing of the box ran any more.
-# A process waiting for the disk stops as soon as it is back. $1 as above;
-# then the PIDs to leave alone.
-pause_box_pass() {
-  local own="$1" pid state parent start running=1
-  shift
-  while read -r pid state parent; do
-    case "${state}" in T | t | Z | X) continue ;; esac
-    case " $* " in *" ${pid} "*) continue ;; esac
-    start="$(proc_start_time "${pid}")" || continue
-    # Recorded first, so that no interruption leaves it paused for good.
-    printf '%s %s\n' "${pid}" "${start}" >>"$(box_pause_file paused)" || return 1
-    # The parent too: sudo and runuser stop themselves when their child stops.
-    # Resuming a process that runs does nothing.
-    if [ "${parent}" -gt 1 ] && start="$(proc_start_time "${parent}")" && ! process_paused "${parent}"; then
-      printf '%s %s\n' "${parent}" "${start}" >>"$(box_pause_file paused)" || return 1
-    fi
-    kill -s STOP "${pid}" 2>/dev/null || true
-    [ "${state}" = D ] || running=0
-  done < <(box_processes "${own}")
-  [ "${running}" = 1 ]
-}
-
-process_paused() { # PID
-  grep -qs '^State:[[:space:]]*T' "${FICUS_HOST_ROOT}/proc/$1/status"
+pause_box_pass() { # OWN PID, PIDS TO LEAVE ALONE
+  local plan stop wake
+  plan="$(box_pause_plan "$1" "$2")" || return 1
+  [ -n "${plan}" ] || return 0
+  # Recorded first, so that no interruption leaves a process paused for good.
+  printf '%s\n' "${plan}" | sed -n 's/^record //p' >>"$(box_pause_file paused)" || return 1
+  stop="$(printf '%s\n' "${plan}" | sed -n 's/^stop //p')"
+  wake="$(printf '%s\n' "${plan}" | sed -n 's/^wake //p')"
+  # shellcheck disable=SC2086 # one argument for each PID; kill goes on after one that is gone
+  [ -z "${stop}" ] || kill -s STOP ${stop} 2>/dev/null || true
+  # shellcheck disable=SC2086
+  [ -z "${wake}" ] || kill -s CONT ${wake} 2>/dev/null || true
+  case "${plan}" in *running) return 1 ;; esac
 }
 
 resume_box_processes() {
-  local record pid start
+  local record pids
   record="$(box_pause_file paused)"
   [ -f "${record}" ] || return 0
-  while read -r pid start; do
-    [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ] || continue
-    [ "$(proc_start_time "${pid}")" != "${start}" ] || kill -s CONT "${pid}" 2>/dev/null || true
-  done <"${record}"
+  # Only a process that is still the recorded one: same PID and start time.
+  pids="$({
+    sed 's/^/record /' "${record}"
+    process_stats
+  } | awk -v skip="${#FICUS_HOST_ROOT}" '
+    $1 == "record" { if (!(($2, $3) in seen)) { seen[$2, $3] = 1; pid[++n] = $2; want[n] = $3 }; next }
+    {
+      line = substr($0, skip + 7); id = line + 0
+      if (sub(/^.*\) /, "", line)) { split(line, f, " "); start[id] = f[20] }
+    }
+    END { for (i = 1; i <= n; i++) if (pid[i] > 1 && want[i] != "" && start[pid[i]] == want[i]) print pid[i] }')"
+  # shellcheck disable=SC2086
+  [ -z "${pids}" ] || kill -s CONT ${pids} 2>/dev/null || true
   rm -f "${record}"
 }
 
@@ -2370,6 +2434,10 @@ settle_box_pause() {
   rm -f "$(box_pause_file disturbed)"
 }
 
+cgroup_processes() { # DIRECTORY
+  find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | paste -sd' ' -
+}
+
 # Runs a command with the box paused. Its stdin and status pass through.
 #   files    pauses everything, and also what starts meanwhile (a cron job)
 #   manager  for a command to the box's user manager: leaves that process
@@ -2379,8 +2447,7 @@ settle_box_pause() {
 undisturbed() ( # files|manager|docker COMMAND...
   kind="$1"
   shift
-  own="${BASHPID}" keeper="" pass=0
-  local -a keep=()
+  own="${BASHPID}" keeper="" pass=0 keep="" needed="" docker=""
   # The status of the command stays the status of this subshell.
   trap 'set +e; [ -z "${keeper}" ] || { kill "${keeper}"; wait "${keeper}"; } 2>/dev/null; resume_box_processes; true' EXIT
   trap 'exit 129' HUP
@@ -2390,24 +2457,26 @@ undisturbed() ( # files|manager|docker COMMAND...
   if [ "${kind}" != files ]; then
     uid="$(box_uid)"
     pid="$(unit_main_pid "user@${uid}.service")" || pid=""
-    if [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ]; then keep+=("${pid}"); fi
+    if [[ "${pid}" =~ ^[0-9]+$ ]] && [ "${pid}" -gt 1 ]; then needed="${pid}"; fi
   fi
   if [ "${kind}" = docker ]; then
-    while read -r pid; do keep+=("${pid}"); done < <(find \
-      "${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/ficus.slice/ficus-docker.slice" \
-      -name cgroup.procs -exec cat {} + 2>/dev/null)
+    docker="${FICUS_HOST_ROOT}/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/ficus.slice/ficus-docker.slice"
+    needed="${needed} $(cgroup_processes "${docker}/docker.service")"
+    keep="$(cgroup_processes "${docker}")"
   fi
-  until pause_box_pass "${own}" ${keep[@]+"${keep[@]}"} || [ "${pass}" -ge 40 ]; do
+  until pause_box_pass "${own}" "${needed} ${keep}" || [ "${pass}" -ge 40 ]; do
     pass=$((pass + 1))
     sleep 0.05
   done
-  # The box may have paused these itself, and the command needs them.
-  for pid in ${keep[@]+"${keep[@]}"}; do kill -s CONT "${pid}" 2>/dev/null || true; done
+  # The box may have paused its manager or Docker's daemon itself, and the
+  # command needs them. Its containers stay as they are.
+  # shellcheck disable=SC2086
+  [ -z "${needed// /}" ] || kill -s CONT ${needed} 2>/dev/null || true
   if [ "${kind}" = files ]; then
     # Not the lock descriptors: they belong to the run, not to this helper.
     (
       trap - EXIT HUP INT TERM
-      while sleep 0.5; do pause_box_pass "${own}" || true; done
+      while sleep 0.5; do pause_box_pass "${own}" "" || true; done
     ) </dev/null >/dev/null 2>&1 200>&- 203>&- &
     keeper=$!
   fi
@@ -2581,9 +2650,9 @@ docker_running_with_stale_flags() {
 docker_containment_failure() {
   echo "box-provision.sh: Docker containment failed for ${UNIX_USER}: $1" >&2
   # Includes existing boxes: don't leave an unverified daemon running or enabled.
-  sysu stop docker.service >/dev/null 2>&1 \
+  sysu stop docker.service >/dev/null \
     || echo "box-provision.sh: WARNING ${UNIX_USER} Docker may still be running; bounded stop failed" >&2
-  sysu disable docker.service >/dev/null 2>&1 \
+  sysu disable docker.service >/dev/null \
     || echo "box-provision.sh: WARNING ${UNIX_USER} Docker disable failed" >&2
   return 1
 }
@@ -2592,7 +2661,7 @@ docker_containment_failure() {
 # among the unit's drop-ins and reports no pending reload.
 docker_dropin_loaded() {
   local props
-  props="$(sysu show -p DropInPaths -p NeedDaemonReload docker.service 2>/dev/null)" || return 1
+  props="$(sysu show -p DropInPaths -p NeedDaemonReload docker.service)" || return 1
   case "${props}" in
     *"docker.service.d/override.conf"*) ;;
     *) return 1 ;;
@@ -2669,7 +2738,10 @@ verify_docker_cgroup() {
   [ "${slice}" = "${manager}/ficus.slice/ficus-docker.slice" ] || return 1
   daemon="$(sysu show -p ControlGroup --value docker.service)" || return 1
   [ "${daemon}" = "${slice}/docker.service" ] || return 1
-  info="$(docker_cgroup_info "${uid}")" || info="$(undisturbed docker docker_cgroup_info "${uid}")" || return 1
+  if ! info="$(docker_cgroup_info "${uid}")" && ! info="$(undisturbed docker docker_cgroup_info "${uid}")"; then
+    echo "box-provision.sh: box ${UNIX_USER}: docker.service did not answer 'docker info'" >&2
+    return 1
+  fi
   [ "${info}" = 'systemd 2' ]
 }
 
@@ -2989,6 +3061,14 @@ recover_docker_state() (
 # the multi-box root hole (spec §5). Idempotent: setuptool tolerates an existing
 # install; failed containment or startup is fatal. A re-provision with unchanged
 # config leaves a running daemon (and its containers) alone.
+install_docker_unit() {
+  BOX_COMMAND_TIMEOUT=75 run_as_box timeout --kill-after=5s 60s dockerd-rootless-setuptool.sh install --skip-iptables
+}
+
+docker_unit_exec() {
+  box_home read .config/systemd/user/docker.service 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n1 || true
+}
+
 provision_docker() {
   if ! verify_box_cgroup; then
     docker_containment_failure 'owning user slice/controller limits or user-manager ancestry could not be verified'
@@ -3016,8 +3096,20 @@ provision_docker() {
   # FATALs ("Module nf_tables not found"). Without the flag that false-negative
   # check aborts install ("Missing system requirements"), no unit is written,
   # and the box's docker.service never exists (observed live on exe 2026-07-14).
-  BOX_COMMAND_TIMEOUT=75 run_as_box timeout --kill-after=5s 60s dockerd-rootless-setuptool.sh install --skip-iptables >&2 \
-    || echo "box-provision.sh: dockerd-rootless-setuptool.sh returned non-zero (may already be installed)" >&2
+  #
+  # Repeated with the box paused when it failed and left no unit to work with.
+  local installed=0
+  if [ -e "$(box_pause_file disturbed)" ]; then
+    undisturbed docker install_docker_unit >&2 || installed=$?
+  else
+    install_docker_unit >&2 || installed=$?
+    if [ "${installed}" != 0 ] && [ -z "$(docker_unit_exec)" ]; then
+      installed=0
+      undisturbed docker install_docker_unit >&2 || installed=$?
+    fi
+  fi
+  [ "${installed}" = 0 ] ||
+    echo "box-provision.sh: dockerd-rootless-setuptool.sh returned ${installed} for ${UNIX_USER} (may already be installed)" >&2
 
   # The flag's catch: when (and only when) that pre-flight check tripped, the
   # setuptool bakes `--iptables=false` into the unit's ExecStart — which disables
@@ -3031,8 +3123,7 @@ provision_docker() {
   # drop-in reproduces the stock ExecStart verbatim — a harmless no-op.
   local home exec_line launcher_cmd override_dir
   home="$(user_home)"
-  exec_line="$(box_home read .config/systemd/user/docker.service 2>/dev/null \
-    | sed -n 's/^ExecStart=//p' | head -n1)" || exec_line=""
+  exec_line="$(docker_unit_exec)"
   launcher_cmd="${exec_line// --iptables=false/}"
   if [ -z "${launcher_cmd}" ]; then
     docker_containment_failure 'rootless Docker unit has no ExecStart'
@@ -3882,7 +3973,7 @@ prepare_nix_cache() {
   # ExecStartPre runs unprivileged. Operator invocations drop privileges too,
   # so poisoned cache paths cannot escape the box UID.
   if [ "$(id -un)" != "${UNIX_USER}" ]; then
-    run_as_box bash "${FICUS_ROOT}/bin/box-provision.sh" --unix-user "${UNIX_USER}" --prepare-nix-cache "${keep[@]}"
+    BOX_COMMAND_TIMEOUT=600 run_as_box bash "${FICUS_ROOT}/bin/box-provision.sh" --unix-user "${UNIX_USER}" --prepare-nix-cache "${keep[@]}"
     return
   fi
   for name in tarball-cache tarball-cache-v2; do
@@ -3917,11 +4008,11 @@ publish_nix_cache() (
     [ -d "${cache}/objects" ] || continue
     # Run all reads of the prewarmer's repository AS that user. Git object IDs
     # include content hashes; index-pack --strict verifies the incoming pack.
-    run_as_box git --git-dir="${cache}" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u >"${staging}/source"
+    BOX_COMMAND_TIMEOUT=1800 run_as_box git --git-dir="${cache}" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u >"${staging}/source"
     git --git-dir="${shared}" cat-file --batch-all-objects --batch-check='%(objectname)' | LC_ALL=C sort -u >"${staging}/shared"
     LC_ALL=C comm -23 "${staging}/source" "${staging}/shared" >"${staging}/new"
     [ -s "${staging}/new" ] || continue
-    run_as_box nice -n 19 git --git-dir="${cache}" pack-objects --stdout --threads=1 --window=0 <"${staging}/new" \
+    BOX_COMMAND_TIMEOUT=1800 run_as_box nice -n 19 git --git-dir="${cache}" pack-objects --stdout --threads=1 --window=0 <"${staging}/new" \
       | git --git-dir="${shared}" index-pack --stdin --strict >"${staging}/result"
     pack="$(awk '{print $2}' "${staging}/result")"
     [[ "${pack}" =~ ^[0-9a-f]{40}$ ]] || exit 1
@@ -4276,6 +4367,7 @@ provision_box() {
   write_host_env
   seed_unit_server_env
   install_unit "${home}"
+  record_box_layout
 
   # Only the SOCKET is enabled+started. It costs nothing (a listening fd) and
   # is what makes an idle box reachable with no server process at all: the first
@@ -4310,7 +4402,8 @@ provision_box() {
   if [ "${UNIT_MODE}" = "user" ]; then
     # The box's own manager, not PID1: it holds only this box's units. A
     # reload that fails leaves the units unloaded, and the start below fails.
-    sysu daemon-reload >/dev/null 2>&1 || true
+    # Its message stays, as the reason for that.
+    sysu daemon-reload >/dev/null || true
   else
     reload_system_manager 'installing the units and limits' || return $?
     settle_system_box_tmp || return $?
@@ -4336,7 +4429,7 @@ provision_box() {
   socket_enabled="$(sysbox show -p UnitFileState --value "$(socket_name)")" || return $?
   socket_active="$(sysbox show -p ActiveState --value "$(socket_name)")" || return $?
   if [ "${server_enabled}" != disabled ] || [ "${socket_enabled}" != enabled ] || [ "${socket_active}" != "${expected_socket_state}" ]; then
-    echo "box-provision.sh: socket activation readback failed for ${UNIX_USER}" >&2
+    echo "box-provision.sh: socket activation readback failed for ${UNIX_USER}: $(unit_name) is '${server_enabled}' (expected disabled), $(socket_name) is '${socket_enabled}' (expected enabled) and '${socket_active}' (expected ${expected_socket_state})" >&2
     return 1
   fi
   # The SERVER is deliberately NOT started here. server.env — which carries the box's
@@ -4497,7 +4590,7 @@ elif [ "${RECOVER_DOCKER_STATE}" = true ]; then
   # An operator run drops to the box user, like cache preparation: the
   # recovery never needs, and must never use, more than the box's own rights.
   if [ "$(id -un)" != "${UNIX_USER}" ]; then
-    run_as_box bash "${FICUS_ROOT}/bin/box-provision.sh" --unix-user "${UNIX_USER}" --recover-docker-state
+    BOX_COMMAND_TIMEOUT=600 run_as_box bash "${FICUS_ROOT}/bin/box-provision.sh" --unix-user "${UNIX_USER}" --recover-docker-state
   else
     recover_docker_state
   fi

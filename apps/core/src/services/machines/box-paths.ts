@@ -166,11 +166,15 @@ export function boxUnitControl(input: { sandboxId: string; unixUser: string }): 
  * `--machine` transport started it too, through its login session).
  * `systemctl --user` with XDG_RUNTIME_DIR set connects straight to the
  * manager's own `$XDG_RUNTIME_DIR/systemd/private` socket, so no session bus
- * is involved. box-provision.sh's `sysu` reaches the manager the same way.
+ * is involved. The client runs as the box, which can stop it, and callers hold
+ * the box lock: `timeout`, as root, ends it. systemctl says nothing then, so the
+ * script names the box and the call. box-provision.sh's `sysu` reaches the manager the same way.
  */
 export const BOX_USER_SYSTEMCTL_SCRIPT =
   'u=$1; shift; uid=$(id -u -- "$u") && systemctl start "user@$uid.service" && ' +
-  'exec runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@"'
+  '{ rc=0; timeout -k 5s 120s runuser -u "$u" -- env -u DBUS_SESSION_BUS_ADDRESS ' +
+  '"XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user "$@" || rc=$?; ' +
+  'case $rc in 124|137) echo "box $u: systemctl --user $* did not answer within 120s" >&2 ;; esac; exit $rc; }'
 
 /**
  * A complete `systemctl` command prefix for the box user's own `--user`

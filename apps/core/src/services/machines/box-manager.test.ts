@@ -70,6 +70,7 @@ import {
 } from './queries'
 import type { Machine, MachineBox } from './queries'
 import type { SshResult, SshRunner, SshStreamer } from './ssh'
+import { SshTimeoutError } from './ssh'
 import { BOX_PORT_BUSY_EXIT_CODE, BoxPortBusyError } from './box-port-busy'
 import { startupRetryCode, startupRetryNotice } from '../execution/startup-retry'
 import { BOX_HOST_MEMORY_PRESSURE_EXIT_CODE, BoxHostMemoryPressureError } from './box-host-memory-pressure'
@@ -5815,4 +5816,36 @@ it('a healthy mismatch with unproven listener cleanup projects readiness pending
     },
   })
   expect(result.status).toBe('starting')
+})
+
+describe('a start that fails names the box, the unit and the reason', () => {
+  const unixUser = boxUnixUser('squad_names')
+  const start = (reply: SshResult | Error) =>
+    startBoxAndAwaitHealth(
+      { machine: makeMachine(), sandboxId: 'squad_names', unixUser, port: 50100 },
+      { runner: makeFakeRunner([], () => reply).runner }
+    ).then(
+      () => {
+        throw new Error('started')
+      },
+      (error: Error) => error
+    )
+
+  it('when systemd refuses, and when it says nothing', async () => {
+    const refused = await start({ exitCode: 1, stdout: '', stderr: 'Unit is masked.\n' })
+    expect(refused.message).toContain(
+      `squad_names (exit 1): ficus-sandbox-server.service of ${unixUser}: Unit is masked.`
+    )
+    const silent = await start({ exitCode: 1, stdout: '', stderr: '' })
+    expect(silent.message).toContain(`ficus-sandbox-server.service of ${unixUser}: no message from systemd`)
+  })
+
+  it('when it runs out of time, and is still retried as an SSH timeout', async () => {
+    const error = await start(new SshTimeoutError('ssh command timed out after 30000ms', 30_000))
+    expect(error).toBeInstanceOf(SshTimeoutError)
+    expect((error as SshTimeoutError).timeoutMs).toBe(30_000)
+    expect(error.message).toBe(
+      `starting ficus-sandbox-server.service of box squad_names (${unixUser}) did not finish: ssh command timed out after 30000ms`
+    )
+  })
 })

@@ -840,9 +840,9 @@ export async function migrateBox(
     // running box user could swap a restored dir for a symlink and race the
     // restore's chmod). The source's `tar c` is piped straight into the
     // destination's `box-provision.sh --restore-stream`, which extracts from
-    // stdin into per-operation staging (~/.ficus-migrate/<operationId>) and
-    // as the box user, and locks the members (workspace 0755, private 0700) with the SAME
-    // helper the file-restore path uses. No archive is buffered on core or
+    // stdin, as the box user, into per-operation staging
+    // (~/.ficus-migrate/<operationId>) and locks the members (workspace 0755,
+    // private 0700) with the SAME helper the file-restore path uses. No archive is buffered on core or
     // written as a file on either machine; the staged tree lives on the
     // destination's home filesystem only until step 8.5 verifies it against the
     // manifest and promotes it into place (an mv/rename within that same
