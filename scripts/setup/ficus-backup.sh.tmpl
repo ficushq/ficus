@@ -22,7 +22,8 @@
 #                                  on disk under FICUS_BACKUP_WORKDIR (or the
 #                                  script's own mktemp dir) for inspection.
 #                                  This is the ONLY case where WORKDIR survives
-#                                  the script's exit.
+#                                  the script's exit. In the default location a
+#                                  later run removes it after a day.
 #   FICUS_BACKUP_PG_DUMP_CMD=<cmd>  replaces the real pg_dump invocation; <cmd>
 #                                  is run as `"$FICUS_BACKUP_PG_DUMP_CMD" <output
 #                                  file path>` and must write a dump to that
@@ -86,6 +87,9 @@ if [[ -z ${WORKDIR} ]]; then
   [[ ! -L ${SCRATCH_ROOT%/*} && ! -L ${SCRATCH_ROOT} ]] || die "refusing linked directory ${SCRATCH_ROOT}"
   [[ -d ${SCRATCH_ROOT%/*} ]] || install -d -m 0755 -o root -g root "${SCRATCH_ROOT%/*}"
   [[ -d ${SCRATCH_ROOT} ]] || install -d -m 0700 -o root -g root "${SCRATCH_ROOT}"
+  # What a killed run left there, after a day: nothing empties it at boot.
+  find "${SCRATCH_ROOT}" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf -- {} + ||
+    log_info "could not remove old files in ${SCRATCH_ROOT}"
   WORKDIR=$(mktemp -d "${SCRATCH_ROOT}/backup.XXXXXXXX")
 fi
 mkdir -p "${WORKDIR}"

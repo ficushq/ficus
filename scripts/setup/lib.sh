@@ -102,10 +102,10 @@ chown "$uid:$gid" "$dir"
 printf "%s\n" "$dir"'
 TOOLKIT_SCRATCH=''
 
-# Give a run its own directory. require_root_capability calls it, in the
-# entrypoint's main shell, and toolkit_exit_trap removes it with whatever a
-# failed step left in it. The root-only scripts that do not call it get their
-# files from toolkit_mktemp in the root-owned directory itself.
+# Give a run its own directory. Every entrypoint that changes the host calls it
+# in its main shell, directly or through require_root_capability, and removes it
+# in its EXIT trap (toolkit_exit_trap or toolkit_scratch_cleanup) with whatever
+# a failed step left in it. world-writable-paths.test.ts checks that.
 toolkit_scratch_init() {
   [[ -z ${TOOLKIT_SCRATCH} ]] || return 0
   TOOLKIT_SCRATCH=$(as_root sh -c "${PROVISION_SCRATCH_PROGRAM}" sh "${PROVISION_SCRATCH_ROOT}" "$(id -u)" "${SUDO_GID:-$(id -g)}") ||
@@ -118,9 +118,10 @@ toolkit_scratch_cleanup() {
   TOOLKIT_SCRATCH=''
 }
 
-# mktemp for everything the toolkit writes. A caller that is neither root nor
-# initialized is not privileged (provision.sh on a workstation, seed.sh's HTTP
-# responses) and gets its platform's default directory.
+# mktemp for everything the toolkit writes. Only provision.sh and seed.sh have
+# no run directory: they change nothing on this host, and as an ordinary user
+# they get the platform's default directory. Without one, root's files still go
+# in the root-owned directory.
 # shellcheck disable=SC2120 # the entrypoints pass -d
 toolkit_mktemp() { # [-d]
   if [[ -n ${TOOLKIT_SCRATCH} ]]; then

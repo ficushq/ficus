@@ -2396,9 +2396,8 @@ export async function restorePrivateArchive(
       `bash ${BOX_PROVISION_PATH} --unix-user ${shellQuote(unixUser)} ` +
       `--restore "$file" ${boxProvisionLockArgs(timeoutMs)} </dev/null`,
   })
-  // A multi-GB workspace tar must not die on the runner's 30s default, so
-  // callers pass a larger budget. The transfer and the extraction both scale
-  // with the archive and share this one command, hence twice the budget.
+  // The transfer and the extraction used to be two commands with this budget
+  // each. They share one now, hence twice the budget.
   const res = await runner.run(machine, `sudo bash -c ${shellQuote(command)}`, {
     stdin: bytes,
     timeoutMs: 2 * timeoutMs,

@@ -656,7 +656,8 @@ randomly named 0700 directory in it, owned by the user that runs it.
 - **The setup toolkit** uses `toolkit_mktemp` in `scripts/setup/lib.sh`, and the
   nightly backup stages in the same place.
 - **After a kill or power loss** a directory can stay behind. The next run
-  removes anything older than a day.
+  of any of these, the nightly backup included, removes anything older than a
+  day.
 - **Old files.** Older Cores used fixed names in `/tmp`. Each `bootstrap.sh` run
   removes what is at those names without following links, except restore
   archives newer than an hour, which an older Core may still be using.

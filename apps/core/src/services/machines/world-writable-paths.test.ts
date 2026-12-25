@@ -28,6 +28,7 @@ const SCANNED: Array<{ dir: string; include: RegExp; exclude: RegExp }> = [
     include: /\.ts$/,
     exclude: /\.test\.ts$|test-fixtures\/|test-host-key-pin\.ts$/,
   },
+  { dir: 'apps/cli/src/local-server', include: /\.ts$/, exclude: /\.test\.ts$/ },
   { dir: 'apps/core/src/services/sandbox/vm', include: /\.ts$/, exclude: /\.test\.ts$/ },
 ]
 
@@ -128,9 +129,14 @@ const ALLOWED: Array<{ why: string; file: string; lines: string[] }> = [
     lines: [`for (const path of ['/tmp', '/var/tmp']) {`],
   },
   {
-    why: 'toolkit_mktemp for a caller that is neither root nor using sudo',
+    why: 'toolkit_mktemp for provision.sh and seed.sh run by an ordinary user; the entrypoint check below covers the rest',
     file: 'scripts/setup/lib.sh',
     lines: ['mktemp "$@"'],
+  },
+  {
+    why: 'a new 0700 directory of the user who then installs the checked file from it with sudo',
+    file: 'apps/cli/src/local-server/sysbox.ts',
+    lines: [`const dir = await mkdtemp(join(tmpdir(), 'ficus-sysbox-'))`],
   },
   // On Core's own host, not on a machine: a new 0700 directory with a random name.
   {
@@ -222,5 +228,74 @@ describe('privileged paths stay out of world-writable directories', () => {
       `${MACHINES}/box-manager.ts`,
     ])
       expect(names).toContain(file)
+  })
+})
+
+/**
+ * toolkit_mktemp only stays out of the shared temp directory, and only cleans up
+ * after a failed step, when the entrypoint gave its run a private directory. So
+ * every script that changes the host as root and can reach toolkit_mktemp has to
+ * create that directory and remove it on exit.
+ */
+describe('setup entrypoints give their run a private directory', () => {
+  const setup = join(repoRoot, 'scripts/setup')
+  const code = (text: string) =>
+    text
+      .split('\n')
+      .filter((line) => !COMMENT.test(line))
+      .join('\n')
+  const lib = code(readFileSync(join(setup, 'lib.sh'), 'utf8'))
+  const functions = new Map(
+    [...lib.matchAll(/^([a-zA-Z_]\w*)\(\) (?:\{|\()[^\n]*\n([\s\S]*?)^[})]/gm)].map((m) => [m[1], m[2]] as const)
+  )
+
+  /** Every lib.sh function the text names, directly or through another one. */
+  function reached(text: string): Set<string> {
+    const seen = new Set<string>()
+    const queue = [text]
+    for (let next = queue.pop(); next !== undefined; next = queue.pop()) {
+      for (const [word] of next.matchAll(/[a-zA-Z_]\w*/g)) {
+        const body = functions.get(word)
+        if (body === undefined || seen.has(word)) continue
+        seen.add(word)
+        queue.push(body)
+      }
+    }
+    return seen
+  }
+
+  function problem(text: string): string | null {
+    const script = code(text)
+    const names = reached(script)
+    if (!names.has('as_root') || !names.has('toolkit_mktemp')) return null
+    if (!/^\s*(?:toolkit_scratch_init|require_root_capability)$/m.test(script)) return 'creates no private directory'
+    if (!/^\s*(?:trap toolkit_scratch_cleanup EXIT|host_migrate_install_traps)$/m.test(script))
+      return 'does not remove it'
+    return null
+  }
+
+  /** They change nothing on this host but a missing yq (ensure_yq), which needs no temporary file. */
+  const NOT_PRIVILEGED = ['provision.sh', 'seed.sh']
+
+  const entrypoints = readdirSync(setup).filter(
+    (name) => name.endsWith('.sh') && !/^lib\.sh$|\.test\.sh$|-e2e\.sh$/.test(name)
+  )
+
+  it('in every script that can stage a file and change the host', () => {
+    const found = entrypoints.flatMap((name) => {
+      const why = problem(readFileSync(join(setup, name), 'utf8'))
+      return why && !NOT_PRIVILEGED.includes(name) ? [`${name}: ${why}`] : []
+    })
+    expect(found).toEqual([])
+  })
+
+  it('sees through lib.sh to what each script does', () => {
+    for (const name of ['require_root_capability', 'install_rendered', 'install_pooler', 'toolkit_mktemp'])
+      expect(functions.has(name)).toBe(true)
+    expect(reached('install_pooler x').has('toolkit_mktemp')).toBe(true)
+    expect(problem('install_pooler x')).toBe('creates no private directory')
+    expect(problem('toolkit_scratch_init\ninstall_pooler x')).toBe('does not remove it')
+    expect(problem('trap toolkit_scratch_cleanup EXIT\nrequire_root_capability\ninstall_pooler x')).toBeNull()
+    expect(problem('# install_pooler x\nlog_info hello')).toBeNull()
   })
 })

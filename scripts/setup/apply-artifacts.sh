@@ -60,6 +60,10 @@ done
 
 require_host_layout_ready
 
+# The run's private directory for staged files, removed on every exit.
+trap toolkit_scratch_cleanup EXIT
+require_root_capability
+
 if [[ -n ${CONFIG} ]]; then
   [[ -f ${CONFIG} ]] || die "config file '${CONFIG}' not found"
   ensure_yq
