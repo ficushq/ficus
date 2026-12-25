@@ -66,7 +66,12 @@ export interface VerifiedIngressEvent {
   /** Issue-poller-owned API snapshot clock, retained before lifecycle retiming; null is genuinely unknown. */
   githubIssueSnapshotVersion?: string | null
   /** Set only by authenticated ingress composition, not native payload/observability metadata. */
-  githubObservation?: { kind: 'webhook' | 'poll'; deliveryId?: string }
+  githubObservation?: {
+    kind: 'webhook' | 'poll'
+    deliveryId?: string
+    /** Retried, read back after a gap, or queued for a while: see `github/late.ts`. */
+    late?: boolean
+  }
 }
 
 /**

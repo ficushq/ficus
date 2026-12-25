@@ -10,6 +10,7 @@ import {
 } from '@ficus/shared'
 import type { IntegrationOutputAdapter } from './types'
 import { isFicusGitHubAppClientId } from '../github/ficus-app'
+import { markLate } from '../github/late'
 
 const outputTitles = Object.fromEntries(githubOutputCatalog.map((event) => [event.output, event.title]))
 
@@ -449,7 +450,7 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
         if (parent) fact.github.rawParent = parent
       }
       if (contentObject && fact.github.content) fact.eventKey = digest([fact.eventKey, fact.github.content.contentHash])
-      return [fact]
+      return [event.githubObservation?.late ? markLate(event, fact) : fact]
     })
   },
 }

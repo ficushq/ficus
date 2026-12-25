@@ -60,7 +60,7 @@ const security = z.strictObject({
 
 /** One allowlisted factual renderer shared by normalization and stored-proof validation. */
 export function buildGitHubStatus(
-  input: Pick<IntegrationOutputFact, 'output' | 'version' | 'eventKey' | 'occurredAt' | 'data' | 'ordering'>
+  input: Pick<IntegrationOutputFact, 'output' | 'version' | 'eventKey' | 'occurredAt' | 'data' | 'ordering' | 'late'>
 ): IntegrationOutputFact | null {
   if (input.version !== 1 || !Number.isFinite(Date.parse(input.occurredAt))) return null
   const identity = {
@@ -68,6 +68,7 @@ export function buildGitHubStatus(
     version: input.version,
     eventKey: input.eventKey,
     occurredAt: input.occurredAt,
+    ...(input.late ? { late: true as const } : {}),
   }
   if (input.output === 'dependabot_alert.updated') {
     const parsed = security.safeParse(input.data)

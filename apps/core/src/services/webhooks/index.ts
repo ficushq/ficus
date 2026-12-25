@@ -19,6 +19,13 @@ export {
   getLastRealWebhookDeliveriesForRepos,
 } from './store'
 
+export {
+  retryDueWebhooks,
+  runWebhookAttempt,
+  webhookDeliveryHealth,
+  webhookDeliveryIssues,
+  type WebhookDeliveryHealth,
+} from './retry'
 export { setGithubActionConfig, setLinearActionConfig } from './processors'
 export { loadWebhookActionConfig, getBatcherConfig } from './action-config'
 export { webhookBatcher, WebhookBatcher } from './batcher'

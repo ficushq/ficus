@@ -11,6 +11,7 @@ import {
 import { githubOutputPass, withGitHubOutputPass, withGitHubCandidate } from '../integrations/github/feedback-pass'
 import { readOutputCandidate, readOutputInbox } from '../integrations/github/feedback-pass-read'
 import { selectGitHubInboxPage } from '../integrations/github/feedback-inbox'
+import { fitOneTurn } from '../integrations/outputs/late-delivery'
 import { Agent, ReceiptAliasTakenError } from '../../entities/Agent'
 import type { PreparedOutputDelivery } from '../integrations/outputs/runtime'
 import {
@@ -66,6 +67,7 @@ async function deliverInboxInPass(
   const ids = [...new Set([...selected, ...githubMessageIds.filter((id) => z.uuid().safeParse(id).success)])]
   cohort?.delete(agent.id)
   const { renewKnownGitHubOutputs } = await import('../integrations/github/feedback-renewal')
+  const late: Array<{ message: InboxMessage; eventId: string }> = []
   for (const id of ids) {
     await withGitHubCandidate(async () => {
       if (paused) return
@@ -92,10 +94,15 @@ async function deliverInboxInPass(
         const event = await readOutputCandidate(db, eventId)
         if (!event || event.integration !== 'github') return
         await renewKnownGitHubOutputs([eventId])
+        if (row.metadata?.late) {
+          late.push({ message: new InboxMessage(row), eventId })
+          return
+        }
       }
       await acceptGitHubNotification(agent, new InboxMessage(row), eventId)
     }, undefined)
   }
+  await acceptLateGitHubNotifications(agent, late)
   // Ordinary non-GitHub mail keeps its existing batching/lifecycle behavior. GitHub bodies
   // must never be materialized by this unbounded legacy mailbox query.
   const pending = await InboxMessage.listUndeliveredUnread('agent', agent.id, true)
@@ -489,6 +496,25 @@ export function questionAnswerSummary(message: InboxMessage): { questionAnswer?:
   return {
     questionAnswer: { ...data, ...(typeof senderName === 'string' && senderName ? { answeredBy: senderName } : {}) },
   }
+}
+
+/** Notices that arrived late together are read in one turn, each settled by its own receipt. */
+async function acceptLateGitHubNotifications(agent: Agent, late: Array<{ message: InboxMessage; eventId: string }>) {
+  const first = late[0]
+  if (!first) return
+  if (late.length === 1) return acceptGitHubNotification(agent, first.message, first.eventId)
+  if (agent.status === 'terminated') return
+  const { isCurrentFlowMessage } = await import('../workflows/execution')
+  const current: typeof late = []
+  for (const item of late) if (await isCurrentFlowMessage(item.message)) current.push(item)
+  const batch = fitOneTurn(current, (item) => item.message.content.length)
+  await deliverInboxBatch(
+    agent,
+    'steer',
+    batch.map((item) => item.message),
+    'steer',
+    new Map(batch.map((item) => [item.message.id, `github-feedback:${item.eventId}:${item.message.id}`]))
+  )
 }
 
 async function acceptGitHubNotification(agent: Agent, message: InboxMessage, eventId: string): Promise<void> {

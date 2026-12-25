@@ -741,6 +741,17 @@ const subsystems: Subsystem[] = [
     }
   ),
   subsystem(
+    'webhook-recovery',
+    async () => {
+      const { startWebhookRecovery } = await import('./services/integrations/github/webhook-gap')
+      startWebhookRecovery()
+    },
+    async () => {
+      const { stopWebhookRecovery } = await import('./services/integrations/github/webhook-gap')
+      await stopWebhookRecovery()
+    }
+  ),
+  subsystem(
     'linear-agent-session-polling',
     async () => {
       const { linearAgentSessionPollingRuntime } = await import('./services/integrations/linear/polling-runtime')

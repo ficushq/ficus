@@ -107,6 +107,10 @@ import { EventPollingRunner } from './event-polling-runner'
 import { DbEventPollingCursorStore } from './db-event-polling-cursor-store'
 import { DbEventPollingDispatchStore } from './db-event-polling-dispatch-store'
 import { GitHubPrWatchPolicy } from './github/watch-policy'
+import { githubWebhookGap } from './github/webhook-gap'
+import { isMissedGitHubEvent } from './github/webhook-catch-up'
+import { discoverGitHubRelayInterests } from './relay/github-interests'
+import { webhookDeliveryHealth, webhookDeliveryIssues } from '../webhooks/retry'
 import { notifyPendingPrChecksChanged } from './github/pr-checks-store'
 import { listGitHubPrWorkStreamCandidates, listGitHubTriggerSquads } from './github/database-watch-source'
 import { expandGitHubRepositories } from './github/repository-enumeration-runtime'
@@ -514,6 +518,15 @@ const githubPrWatchPolicy = new GitHubPrWatchPolicy({
   lastRealDeliveries: getLastRealWebhookDeliveriesForRepos,
   lastRelayDeliveries: getLastGitHubRelayDeliveries,
   expandRepositories: expandGitHubRepositories,
+  gap: githubWebhookGap,
+  listRepositoryInterests: () =>
+    discoverGitHubRelayInterests({
+      listWorkStreams: listGitHubPrWorkStreamCandidates,
+      listSquads: listGitHubTriggerSquads,
+      resolveConnection: async (squadId, connectionId) =>
+        (await resolveGitHubConnection(squadId, connectionId))?.connection,
+      expandRepositories: expandGitHubRepositories,
+    }),
 })
 const observedPollingSquads = new WeakMap<object, string[]>()
 export const integrationEventPollingRuntime = new EventPollingRunner({
@@ -522,14 +535,24 @@ export const integrationEventPollingRuntime = new EventPollingRunner({
   onCursorSaved: async (watch, previous, next) => {
     notifyPendingPrChecksChanged(watch, previous, next)
     await notifyDeliverySnapshotChanged(watch, previous, next)
+    // A scan that ran out of budget continues in the next tick.
+    if (watch.catchUpRound !== undefined && !next.pendingScan)
+      githubWebhookGap.markDone(watch.resourceKey, watch.catchUpRound)
   },
   dispatchStore: new DbEventPollingDispatchStore(),
   resolveCapability: (watch) =>
     integrationRegistry.capability(watch.providerKey, watch.connection.adapterVersion, 'event_polling'),
   observe: async (event, watch) => {
+    const catchUp = watch.providerKey === 'github' && watch.catchUpRound !== undefined
+    if (catchUp && !(await isMissedGitHubEvent(event, watch.connection.squadId))) {
+      observedPollingSquads.set(event, [])
+      return
+    }
     const handled = await publishIntegrationOutputs(
       watch.providerKey,
-      watch.providerKey === 'github' ? { ...event, githubObservation: { kind: 'poll' } } : event,
+      watch.providerKey === 'github'
+        ? { ...event, githubObservation: { kind: 'poll', ...(catchUp ? { late: true } : {}) } }
+        : event,
       {
         kind: 'connection',
         connectionId: watch.connection.id,
@@ -717,7 +740,9 @@ export const integrationRoutesService = Object.assign(integrationConnectionServi
                       ),
                       entry.key === 'linear'
                         ? await (await import('./linear/team-access')).linearTeamAccessSetupIssues()
-                        : []
+                        : entry.key === 'github'
+                          ? webhookDeliveryIssues(await webhookDeliveryHealth('github'))
+                          : []
                     ),
       }))
     ),

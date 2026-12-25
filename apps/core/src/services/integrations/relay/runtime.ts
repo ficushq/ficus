@@ -1,4 +1,5 @@
 import { canObserveGitHubDependabot } from '../github/ingress'
+import { isLateGitHubEvent } from '../github/late'
 import { isPlatformManaged } from '../../secrets/managed'
 import { platformRequest, PlatformRequestError } from '../../platform/instance-client'
 import { relayPullResponse } from '@ficus/shared/integration-relay'
@@ -58,11 +59,16 @@ export const hostedIntegrationRelayRuntime = new HostedIntegrationRelayRunner(gi
 })
 
 export async function dispatchHostedGitHubDelivery(delivery: RelayDelivery, interests: RepositoryInterest[]) {
+  const native = { type: delivery.eventType, payload: delivery.payload }
   const event = {
-    type: delivery.eventType,
-    payload: delivery.payload,
+    ...native,
     metadata: { providerDeliveryId: delivery.deliveryId },
-    githubObservation: { kind: 'webhook' as const, deliveryId: delivery.deliveryId },
+    githubObservation: {
+      kind: 'webhook' as const,
+      deliveryId: delivery.deliveryId,
+      // Platform keeps deliveries while this instance is away; the envelope does not say for how long.
+      ...(isLateGitHubEvent(native) ? { late: true } : {}),
+    },
   }
   // Live webhook evidence for poll suppression: recorded once, only for a delivery a live
   // connection at the delivered revision accepted.

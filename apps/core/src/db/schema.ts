@@ -887,6 +887,12 @@ export const webhookEvents = pgTable(
     error: text('error'),
     // Provider delivery ID for providers that deduplicate verified deliveries (Linear app: `Linear-Delivery`).
     deliveryId: varchar('delivery_id', { length: 200 }),
+    // Retried deliveries only (GitHub, see services/webhooks/retry.ts). `attempts` is also the fence:
+    // an attempt settles the row only while it is still the latest one.
+    attempts: integer('attempts').notNull().default(0),
+    // When the delivery is processed again: the running attempt's lease, or the backoff after a failure.
+    // Null: finished, given up, never retried, or stored before retries existed.
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
     createdAt: timestamp('created_at').notNull().defaultNow(),
   },
   (table) => [
@@ -906,6 +912,11 @@ export const webhookEvents = pgTable(
     index('idx_webhook_events_verified_created_id')
       .on(table.provider, table.createdAt, table.id)
       .where(sql`${table.verified} = true`)
+      .concurrently(),
+    // The retry pass runs twice a minute; only unfinished deliveries are in this index.
+    index('idx_webhook_events_next_attempt')
+      .on(table.nextAttemptAt)
+      .where(sql`${table.nextAttemptAt} IS NOT NULL`)
       .concurrently(),
   ]
 )

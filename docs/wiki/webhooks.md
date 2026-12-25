@@ -28,7 +28,7 @@ WebhookRegistry         (lookup handlers by provider:eventType)
      └─► Wildcard *     (e.g., logging all events)
      │
      ▼
-markWebhookProcessed()  (or markWebhookError on failure)
+markWebhookProcessed()  (or markWebhookError on failure; GitHub deliveries are retried)
 ```
 
 Handlers run asynchronously after the HTTP response is sent (GitHub enforces a 10-second timeout). Webhooks can notify squads or trigger other system actions.
@@ -40,6 +40,7 @@ Handlers run asynchronously after the HTTP response is sent (GitHub enforces a 1
 | `apps/core/src/services/webhooks/types.ts`             | Core interfaces: `WebhookProcessor`, `WebhookHandler`, `WebhookContext`, `WebhookRegistry` |
 | `apps/core/src/services/webhooks/registry.ts`          | Singleton registry mapping providers to processors and handlers                            |
 | `apps/core/src/services/webhooks/store.ts`             | Database CRUD for webhook events (audit trail)                                             |
+| `apps/core/src/services/webhooks/retry.ts`             | Retries of stored GitHub deliveries that failed or were interrupted                        |
 | `apps/core/src/services/webhooks/index.ts`             | Entry point, `initializeWebhooks()` wires up all processors/handlers                       |
 | `apps/core/src/services/webhooks/processors/github.ts` | GitHub processor + push/ping handlers                                                      |
 | `apps/core/src/routes/webhooks.ts`                     | HTTP route: `POST /api/webhooks/:provider`, `GET /api/webhooks/:provider/status`           |
@@ -182,6 +183,33 @@ GitHub issue and PR threads indexed into squad memory follow the same filter. Wi
 
 Bundled notification scripts have been retired. The default `actions.yaml` contains no notification rules. On upgrade, references to the old bundled notification commands are ignored, including their review batch. Custom GitHub commands remain intact only for `push`; custom commands and batches for GitHub feedback events (comments, reviews, issues, pull requests, workflow runs) are retired as described above, and a config that still names them logs one startup warning. Native notifications need neither a CLI subprocess nor a host-user login. Custom webhook commands that invoke Ficus still receive the instance-bound identity described above.
 
+### Deliveries during an outage, a restart or an upgrade
+
+GitHub gives up on a delivery after one attempt, so Ficus recovers what it misses. Nothing has to be configured.
+
+**Stored, but not processed.** A delivery is stored with its first attempt already leased for five minutes, before GitHub gets its 200. If the handler fails, it is retried after 30 seconds, then 1, 2, 5, 15, 30, 60 and 120 minutes. If the process stops, or cannot even record the failure, the lease ends and the delivery is retried then. After nine attempts it is given up: the Core log says so, `GET /api/webhooks/github/status` counts it, and the GitHub card under **Settings → Integrations** shows it for three days. An account that GitHub temporarily cannot answer for (a 5xx, a rate limit, a token that is just being validated) fails the attempt; only a definite denial skips the account. `push` commands run at most once per delivery: they are retried only when the failure came before they started, and not when a newer push to the branch was received.
+
+**Never stored.** Ficus keeps a mark of when deliveries were last known to be stored (`webhooks:healthy-through` in `integration_event_polling_cursors`). The mark stops moving when a verified delivery cannot be stored or the process is not running, and everything after it, less a margin of five minutes, is a gap that is read back through the polling below:
+
+- every pull request a live work stream follows: comments, reviews, dismissals, closing, merging and a new head;
+- once per repository the squads follow: pull requests that were opened, review requests that still stand, and comments on issues.
+
+Only repositories whose webhooks reach this instance directly are read, once per gap, within the poller's budget of 40 requests per 30 seconds. A pull request costs about five requests and a repository about four. The mark only moves on when everything was read, so a crash in the middle starts over. A gap reaches at most seven days back, and reading stops after three hours if something stays unreadable. Events that a delivery did bring are recognized by their content and dropped.
+
+Not read back: pushes, Dependabot alerts, labels and assignments on pull requests, deleted comments, and a pull request that was reopened. Issue assignments, labels and state are polled at all times (see [Automatic GitHub watches](#automatic-github-watches)).
+
+Instances that get their events through the hosted relay need none of this second part: the platform keeps a delivery for 72 hours until Ficus acknowledges it, which it does after processing.
+
+GitHub's own redelivery API was not used. It needs to manage webhooks: the _Webhooks_ permission or `admin:repo_hook` for each repository, or the private key of a GitHub App for the App's webhook. Ficus has neither, and asking every account for them is a larger grant than reading pull requests, which it can already do.
+
+**Arriving late.** Such an event is recorded like any other, with these differences:
+
+- A state notice (CI, push, close, reopen, draft, labels, assignment, review request) that newer state has overtaken is recorded with the reason "Newer state was already received" and wakes nobody. See `overtaken.ts`.
+- What a person wrote is always delivered, whatever happened since. A review or comment starts with a note that says it arrived late, when it was written and which commit it was about. The author filter applies as usual.
+- Late events for a work stream are held until none has arrived for a minute, or for five minutes at most, and are then delivered in one turn. See `late-delivery.ts`.
+
+**Other providers.** Linear retries a delivery that was not answered with a 200 (after 1 minute, 1 hour and 6 hours) and Slack does so three times within minutes, so a short outage of the database loses nothing there. A Linear delivery that was stored and whose handler then failed is not retried; agent sessions and prompts are also polled, but issue and comment changes are lost. A Slack event whose processing is interrupted by a restart can be lost, because Slack's retry is answered while the first attempt still holds its two-minute lease.
+
 ### GitHub webhook setup
 
 GitHub delivers events over the internet, so the API needs a **public URL**
@@ -312,7 +340,7 @@ What ficus does with each event:
 - **Event type:** Extracted from `Linear-Event` header
 - **Secret:** managed by integration settings (`GET`/`PUT /api/integrations/providers/linear/webhook`), not an env var — see [Linear integrations](linear-integrations.md) and `apps/core/src/services/integrations/linear/webhook-settings.ts`. The legacy `LINEAR_WEBHOOK_SECRET` env var is imported once on startup into that encrypted setting and is not read again afterward. `LINEAR_USER_ID` is retired: identity comes from each squad's connected account, checked live per event (see Stages below), not a single configured user.
 
-**Handled events:** `Issue` (assignment, unassignment, state/title/label/other updates) and `Comment` (created and edited). Issue creation and removal are received but produce no output or Activity row. There is no polling fallback for Linear — a missed or failed webhook delivery is not recovered.
+**Handled events:** `Issue` (assignment, unassignment, state/title/label/other updates) and `Comment` (created and edited). Issue creation and removal are received but produce no output or Activity row. There is no polling fallback for these events: Linear retries a delivery it could not make, but one that was stored and whose handler failed is not recovered.
 
 ### Stages
 
@@ -461,25 +489,29 @@ Error responses:
 Health check for debugging:
 
 ```json
-{ "provider": "github", "registered": true, "secretConfigured": true }
+{ "provider": "github", "registered": true, "secretConfigured": true, "deliveries": { "retrying": 0, "failed": 0 } }
 ```
+
+`deliveries` is reported for GitHub: deliveries waiting for another attempt, and those given up in the last three days.
 
 ## Database Schema
 
 All webhook events are persisted in `webhook_events` for audit:
 
-| Column        | Type         | Description                        |
-| ------------- | ------------ | ---------------------------------- |
-| `id`          | UUID         | Primary key                        |
-| `provider`    | varchar(50)  | Provider name                      |
-| `eventType`   | varchar(100) | Event type (e.g., `push`)          |
-| `payload`     | JSONB        | Full webhook payload               |
-| `headers`     | JSONB        | Request headers                    |
-| `signature`   | text         | Raw signature header value         |
-| `verified`    | boolean      | Whether signature was valid        |
-| `processedAt` | timestamp    | When processing completed          |
-| `error`       | text         | Error message if processing failed |
-| `createdAt`   | timestamp    | When event was received            |
+| Column          | Type         | Description                                                |
+| --------------- | ------------ | ---------------------------------------------------------- |
+| `id`            | UUID         | Primary key                                                |
+| `provider`      | varchar(50)  | Provider name                                              |
+| `eventType`     | varchar(100) | Event type (e.g., `push`)                                  |
+| `payload`       | JSONB        | Full webhook payload                                       |
+| `headers`       | JSONB        | Request headers                                            |
+| `signature`     | text         | Raw signature header value                                 |
+| `verified`      | boolean      | Whether signature was valid                                |
+| `processedAt`   | timestamp    | When processing completed                                  |
+| `error`         | text         | Error message if processing failed                         |
+| `attempts`      | integer      | Processing attempts (GitHub only)                          |
+| `nextAttemptAt` | timestamptz  | When it is processed again; null when finished or given up |
+| `createdAt`     | timestamp    | When event was received                                    |
 
 ## Debugging
 

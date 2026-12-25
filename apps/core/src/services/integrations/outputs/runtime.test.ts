@@ -4589,3 +4589,201 @@ describe('an approval of the delivery pull request at completion-ready', () => {
     }
   })
 })
+
+describe('events that arrive late', () => {
+  const repository = { id: 10, full_name: `${prefix}/repo` }
+  const person = { id: 2, login: 'external-fixture', type: 'User' }
+  const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
+  const pull = (number: number, at: string, sha: string, extra: object = {}) => ({
+    id: number,
+    number,
+    title: 'Fixture',
+    body: '',
+    user: person,
+    state: 'open',
+    merged: false,
+    head: { sha: sha.repeat(40) },
+    created_at: minutesAgo(600),
+    updated_at: at,
+    ...extra,
+  })
+  const native = (type: string, payload: object, late: boolean) =>
+    githubOutputAdapter.normalize({
+      type,
+      payload: { repository, sender: person, ...payload },
+      githubObservation: { kind: 'webhook', deliveryId: randomUUID(), late },
+    })[0]!
+  const review = (number: number, id: number, at: string, late: boolean, sha = 'a') =>
+    native(
+      'pull_request_review',
+      {
+        action: 'submitted',
+        pull_request: pull(number, at, sha),
+        review: {
+          id,
+          user: person,
+          state: 'changes_requested',
+          body: `Finding ${id}`,
+          commit_id: sha.repeat(40),
+          submitted_at: at,
+        },
+      },
+      late
+    )
+  /** Time passes for the held backlog. */
+  const quiet = (id: string) =>
+    db
+      .update(integrationOutputDeliveries)
+      .set({ createdAt: new Date(Date.now() - 120_000) })
+      .where(eq(integrationOutputDeliveries.workStreamId, id))
+  const contents = async (id: string) => {
+    const ids = (await deliveries(id)).flatMap((row) => row.targets.map((target) => target.inboxId))
+    return ids.length ? (await db.select().from(inbox).where(inArray(inbox.id, ids))).map((row) => row.content) : []
+  }
+
+  test('a state notice that newer state has overtaken is recorded and wakes nobody', async () => {
+    const id = await create(41, { codeHost: true })
+    const reopened = native(
+      'pull_request',
+      { action: 'reopened', number: 41, pull_request: pull(41, minutesAgo(1), 'b') },
+      false
+    )
+    await publish(reopened)
+    const before = await deliveries(id)
+    const closedAt = minutesAgo(5)
+    const closed = native(
+      'pull_request',
+      { action: 'closed', number: 41, pull_request: pull(41, closedAt, 'b', { state: 'closed', closed_at: closedAt }) },
+      true
+    )
+    const eventId = await publish(closed)
+    const added = (await deliveries(id)).filter((row) => !before.some((other) => other.id === row.id))
+    expect(added).toMatchObject([
+      { eventId, status: 'superseded', reason: 'Newer state was already received', targets: [] },
+    ])
+    const [event] = await db.select().from(integrationOutputEvents).where(eq(integrationOutputEvents.id, eventId))
+    expect(event!.matchedAt).not.toBeNull()
+    // The pull request is still open for the stream.
+    const [stream] = await db.select().from(workStreams).where(eq(workStreams.id, id))
+    expect(JSON.stringify(stream!.metadata)).not.toContain('"closed"')
+    // Processing it once more changes nothing.
+    await publish(closed)
+    expect(await deliveries(id)).toHaveLength(before.length + 1)
+  })
+
+  test('a late review is delivered although the branch has moved on, and says so', async () => {
+    const id = await create(42, { codeHost: true })
+    await publish(
+      native('pull_request', { action: 'synchronize', number: 42, pull_request: pull(42, minutesAgo(1), 'b') }, false)
+    )
+    const event = await publish(review(42, 420, minutesAgo(30), true))
+    await quiet(id)
+    await reconcileOutputDeliveries(id)
+    const row = (await deliveries(id)).find((value) => value.eventId === event)!
+    expect(row.targets).toHaveLength(1)
+    const [message] = await db.select().from(inbox).where(eq(inbox.id, row.targets[0]!.inboxId))
+    expect(message!.content).toContain('Ficus note: this review arrived late.')
+    expect(message!.content).toContain(`about commit ${'a'.repeat(12)}`)
+    expect(message!.content).toContain('Finding 420')
+  })
+
+  test('a backlog is held while it grows and then read in one turn', async () => {
+    const id = await create(43, { codeHost: true })
+    send.mockClear()
+    for (const number of [1, 2, 3]) {
+      await publish(review(43, 430 + number, minutesAgo(40 - number), true))
+      await reconcileOutputDeliveries(id)
+    }
+    expect(send).not.toHaveBeenCalled()
+    // Something on time is not held back by it.
+    await publish(review(43, 439, new Date().toISOString(), false))
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(String(send.mock.calls[0]![0])).toContain('Finding 439')
+    send.mockClear()
+    await quiet(id)
+    await reconcileOutputDeliveries(id)
+    expect(send).toHaveBeenCalledTimes(1)
+    const [prompt, options] = send.mock.calls[0]! as unknown as [string, { receiptAliases?: string[] }]
+    for (const number of [1, 2, 3]) expect(prompt).toContain(`Finding 43${number}`)
+    // Each event keeps its own receipt, so the ordinary recovery never repeats one.
+    expect(options.receiptAliases).toHaveLength(3)
+    expect(await contents(id)).toHaveLength(4)
+  })
+
+  test('an event read back after a gap is dropped when a delivery had brought it', async () => {
+    const { isMissedGitHubEvent } = await import('../github/webhook-catch-up')
+    const id = await create(44, { codeHost: true })
+    const at = minutesAgo(3)
+    await publish(review(44, 440, at, false))
+    const polled = (reviewId: number, body: string) => ({
+      type: 'pull_request_review',
+      payload: {
+        action: 'submitted',
+        repository,
+        sender: person,
+        pull_request: pull(44, minutesAgo(1), 'b'),
+        review: {
+          id: reviewId,
+          user: person,
+          state: 'changes_requested',
+          body,
+          commit_id: 'a'.repeat(40),
+          submitted_at: at,
+        },
+      },
+    })
+    expect(await isMissedGitHubEvent(polled(440, 'Finding 440'), squadId)).toBe(false)
+    expect(await isMissedGitHubEvent(polled(441, 'Finding 441'), squadId)).toBe(true)
+    // Another squad has not received it.
+    expect(await isMissedGitHubEvent(polled(440, 'Finding 440'), randomUUID())).toBe(true)
+    expect(await deliveries(id)).toHaveLength(1)
+  })
+})
+
+test('GitHub being unavailable fails the delivery for a retry; a denial skips the account', async () => {
+  const { publishGitHubWebhookOutputs } = await import('../github/ingress')
+  const id = await create(45, { codeHost: true })
+  const event = {
+    type: 'pull_request_review',
+    payload: {
+      action: 'submitted',
+      repository: { id: 10, full_name: `${prefix}/repo` },
+      pull_request: { id: 45, number: 45, state: 'open', updated_at: new Date().toISOString() },
+      review: {
+        id: 450,
+        user: { id: 2, login: 'a', type: 'User' },
+        state: 'commented',
+        body: 'x',
+        submitted_at: new Date().toISOString(),
+      },
+    },
+    githubObservation: { kind: 'webhook' as const, deliveryId: randomUUID() },
+  }
+  const own = (squad: string) => squad === squadId
+  const read = spyOn(githubApi, 'githubApiGet')
+  try {
+    read.mockImplementation(async (_path, squad, _connection, options) => {
+      if (own(squad) && options?.distinguishUnavailable) throw new githubApi.GitHubApiUnavailableError('http_502')
+      return null
+    })
+    await expect(publishGitHubWebhookOutputs(event)).rejects.toThrow('http_502')
+    read.mockImplementation(async () => null)
+    expect(await publishGitHubWebhookOutputs(event)).toEqual([])
+    expect(await deliveries(id)).toHaveLength(0)
+    read.mockImplementation(
+      async <T>(_path: string, squad: string): Promise<T | null> =>
+        (own(squad) ? { id: 10, full_name: `${prefix}/repo` } : null) as T
+    )
+    expect(await publishGitHubWebhookOutputs(event)).toEqual([squadId])
+    expect(await deliveries(id)).toHaveLength(1)
+    // A push has nothing to publish, so its commands do not wait for GitHub.
+    read.mockClear()
+    await publishGitHubWebhookOutputs({
+      type: 'push',
+      payload: { ref: 'refs/heads/main', repository: event.payload.repository },
+    })
+    expect(read).not.toHaveBeenCalled()
+  } finally {
+    read.mockRestore()
+  }
+})

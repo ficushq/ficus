@@ -127,7 +127,12 @@ function headApproval(
         typeof event.data.actor === 'string' &&
         event.data.actor !== ''
     )
-    .sort((a, b) => deliveryEventTime(b) - deliveryEventTime(a))) {
+    .sort(
+      (a, b) =>
+        deliveryEventTime(b) - deliveryEventTime(a) ||
+        // A dismissal repeats its review's time, whichever of the two arrived first.
+        Number(b.data.state === 'dismissed') - Number(a.data.state === 'dismissed')
+    )) {
     const reviewer = String(event.data.actor)
     if (!latest.has(reviewer)) latest.set(reviewer, event)
   }

@@ -8,7 +8,7 @@ import { codeHostingRegistry } from '../code-hosting'
 import { isDeliveryFeedbackSubscription } from '../code-hosting/registry'
 import { isIntegrationEnabled } from '../provider-state'
 import { authorized, isUntrustedOutputActor, outputAccount } from './authority'
-import { and, eq, gte, inArray, isNull, lte, ne, desc, sql, or, gt, asc } from 'drizzle-orm'
+import { and, eq, gte, inArray, isNull, lte, ne, not, desc, sql, or, gt, asc } from 'drizzle-orm'
 import {
   integrationValueAt,
   integrationSubscriptionMatches,
@@ -83,6 +83,8 @@ import { getSecretStore } from '../../secrets/store'
 
 import { isInferredCIObservation, currentOutputRecipients } from './routing-audience'
 import { routeDeliveryApproval } from './approval-routing'
+import { deliverLateOutputs, lateDeliveryHeld } from './late-delivery'
+import { isOvertakenGitHubEvent } from '../github/overtaken'
 export { outputRecipients } from './routing-audience'
 
 const log = createLogger('integration-outputs')
@@ -106,12 +108,16 @@ export async function isOutputEventAuthorizedForSquad(event: Event, squadId: str
 }
 /** Delivery reason when an integration's notification policy suppresses an event for another reason. */
 const SUPPRESSED_DELIVERY_REASON = 'Event suppressed by integration notification policy'
+/** Delivery reason, and settle code, of a state notice that newer state had overtaken when it arrived. */
+export const OVERTAKEN_DELIVERY_REASON = 'Newer state was already received'
+const GITHUB_OUTPUT_OVERTAKEN = 'github_overtaken'
 /** Reasons of deliveries recorded only to show that a tracked event was received and skipped. */
 const SKIPPED_DELIVERY_REASONS = [
   GITHUB_SELF_COMMENT_APP_REASON,
   GITHUB_SELF_COMMENT_OTHER_APP_REASON,
   GITHUB_SELF_COMMENT_ACCOUNT_REASON,
   SUPPRESSED_DELIVERY_REASON,
+  OVERTAKEN_DELIVERY_REASON,
 ]
 
 async function shouldNotifyEvent(store: Store, event: Event): Promise<boolean> {
@@ -296,6 +302,10 @@ export async function publishIntegrationOutput(
   authority: IntegrationOutputAuthority
 ) {
   const source = await recordIntegrationOutput(integration, fact, authority)
+  if (await isOvertakenGitHubEvent(source)) {
+    await settleUnroutableOutput(source, GITHUB_OUTPUT_OVERTAKEN)
+    return source.id
+  }
   const outcome = await prepareGitHubOutputOutcome(source)
   if (outcome.kind === 'settle') await settleUnroutableOutput(source, outcome.reason)
   if (outcome.kind !== 'ready') return source.id
@@ -509,7 +519,8 @@ async function routeOutputEvent(event: Event, only?: string[]) {
     // A new original intent may join this pass only AFTER commit and within its global row cap.
     // Otherwise it remains pending for the next fair selection, never accepted with stale evidence.
     const cohort = githubOutputPass()?.deliveries
-    if (event.integration === 'github' && cohort && reserveGitHubEvent(event.id)) {
+    // A late one is held for the rest of its backlog instead.
+    if (event.integration === 'github' && cohort && !event.fact.late && reserveGitHubEvent(event.id)) {
       let count = [...cohort.values()].reduce((total, rows) => total + rows.length, 0)
       for (const deliveryId of committedIntents) {
         if (count >= 25) break
@@ -542,6 +553,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
  */
 async function settleUnroutableOutput(source: Event, reason: string) {
   if (reason === GITHUB_OUTPUT_SUPPRESSED) await recordSkippedOutputDeliveries(source)
+  if (reason === GITHUB_OUTPUT_OVERTAKEN) await recordSkippedOutputDeliveries(source, OVERTAKEN_DELIVERY_REASON)
   await db
     .update(integrationOutputEvents)
     .set({ matchedAt: new Date(), lastErrorCode: reason })
@@ -554,7 +566,7 @@ async function settleUnroutableOutput(source: Event, reason: string) {
  * (`superseded`) delivery with a stable reason, so the stream's delivery history shows it arrived.
  * Only the observing squad's streams, under its live connection authority; nothing is dispatched.
  */
-async function recordSkippedOutputDeliveries(event: Event) {
+async function recordSkippedOutputDeliveries(event: Event, because?: string) {
   if (event.authority.kind !== 'connection') return
   const squadId = event.authority.squadId
   const matching = await githubMatchingEvent(db, event)
@@ -570,7 +582,8 @@ async function recordSkippedOutputDeliveries(event: Event) {
       )
     )
   if (!rows.length || !(await authorized(db, event.integration, event.authority, squadId))) return
-  const reason = githubSelfCommentReason(matching.fact, await eventLogin(db, event)) ?? SUPPRESSED_DELIVERY_REASON
+  const reason =
+    because ?? githubSelfCommentReason(matching.fact, await eventLogin(db, event)) ?? SUPPRESSED_DELIVERY_REASON
   for (const { stream, run } of rows) {
     for (const subscription of codeHostingRegistry.subscriptions(run.state.definition, stream.metadata)) {
       const descriptor = integrationOutputRegistry.descriptor(subscription.source)
@@ -687,7 +700,9 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
           and(
             eq(integrationOutputDeliveries.workStreamId, workStreamId),
             inArray(integrationOutputDeliveries.status, ['pending', 'queued']),
-            cohort ? ne(integrationOutputEvents.integration, 'github') : undefined
+            cohort ? ne(integrationOutputEvents.integration, 'github') : undefined,
+            // Everything held for an admitted stream travels in its admission turn anyway.
+            prepared ? undefined : not(lateDeliveryHeld())
           )
         )
         .orderBy(integrationOutputDeliveries.updatedAt, integrationOutputDeliveries.id)
@@ -697,15 +712,21 @@ async function reconcileOutputDeliveriesInPass(workStreamId: string, prepared?: 
   // cannot evaluate the same selected effects again for free.
   const selected = cohort?.get(workStreamId) ?? []
   cohort?.delete(workStreamId)
+  const late: PreparedOutputDelivery[] = []
   for (const row of [...selected.map((row) => ({ ...row, integration: 'github' })), ...queried]) {
     const process = async () => {
       const event = await readOutputCandidate(db, row.eventId)
       if (event)
-        await reconcileOutputDeliveryCandidates(workStreamId, [{ event, deliveryId: row.deliveryId }], prepared)
+        await reconcileOutputDeliveryCandidates(
+          workStreamId,
+          [{ event, deliveryId: row.deliveryId }],
+          prepared ?? (event.fact.late ? late : undefined)
+        )
     }
     if (row.integration === 'github') await withGitHubCandidate(process, undefined)
     else await process()
   }
+  await deliverLateOutputs(workStreamId, late)
 }
 
 async function reconcileOutputDeliveryCandidates(
@@ -1291,6 +1312,7 @@ async function reconcileUnmatchedOutputsInPass() {
       const source = await readOutputEvent(db, id)
       if (!source) return
       try {
+        if (await isOvertakenGitHubEvent(source)) return settleUnroutableOutput(source, GITHUB_OUTPUT_OVERTAKEN)
         const outcome = await prepareGitHubOutputOutcome(source)
         if (outcome.kind === 'settle') return settleUnroutableOutput(source, outcome.reason)
         if (outcome.kind !== 'ready') return
@@ -1831,7 +1853,8 @@ export async function prepareOutputDeliveryPass() {
     .where(
       and(
         eq(integrationOutputEvents.integration, 'github'),
-        inArray(integrationOutputDeliveries.status, ['pending', 'queued'])
+        inArray(integrationOutputDeliveries.status, ['pending', 'queued']),
+        not(lateDeliveryHeld())
       )
     )
     .orderBy(integrationOutputDeliveries.updatedAt, integrationOutputDeliveries.id)
