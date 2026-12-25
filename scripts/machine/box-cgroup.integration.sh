@@ -55,6 +55,13 @@ manager_running() { systemctl is-active --quiet "user@$1.service"; }
 diagnose_runtime_failure() {
   local uid="$1"
   echo "Rootless runtime failure diagnostics for $BOX (uid=$uid)"
+  # The manager itself: what it still holds, pending jobs, and what it logged.
+  timeout --kill-after=2s 5s systemctl status --no-pager --lines=0 "user@$uid.service" || true
+  timeout --kill-after=2s 5s systemctl show -p TimeoutStopUSec -p DropInPaths "user@$uid.service" || true
+  timeout --kill-after=2s 5s systemctl list-jobs --no-pager || true
+  manager_ctl 5s "$uid" list-jobs --no-pager || true
+  timeout --kill-after=2s 5s journalctl --no-pager --boot --lines=60 --output=short-monotonic \
+    "_UID=$uid" _COMM=systemd + "_PID=1" "UNIT=user@$uid.service" + "_PID=1" "UNIT=user-runtime-dir@$uid.service" || true
   manager_running "$uid" && manager_ctl 5s "$uid" \
     show docker.service -p ActiveState -p SubState -p Result -p ExecMainStatus -p ControlGroup || true
   timeout --kill-after=2s 5s journalctl --no-pager --boot --lines=80 --output=short-monotonic \
@@ -67,14 +74,14 @@ cleanup() {
   local rc=$?
   trap - EXIT
   if [ "$owned" = true ]; then
-    if id -u "$OTHER" >/dev/null 2>&1; then
-      timeout --kill-after=5s 60s bash "$TARGET" --unix-user "$OTHER" --remove || rc=1
-    fi
-    rm -rf -- "/etc/systemd/system/ficus-box-$OTHER.service.d"
     # A failed provision may already have created the user/manager.
     uid="$(id -u "$BOX" 2>/dev/null)" || uid=''
     if [ -n "$uid" ]; then
       if [ "$rc" -ne 0 ]; then diagnose_runtime_failure "$uid"; fi
+      if id -u "$OTHER" >/dev/null 2>&1; then
+        timeout --kill-after=5s 60s bash "$TARGET" --unix-user "$OTHER" --remove || rc=1
+      fi
+      rm -rf -- "/etc/systemd/system/ficus-box-$OTHER.service.d"
       # A manager that is not running has nothing to stop; do not start one.
       if manager_running "$uid"; then
         manager_ctl 10s "$uid" stop \
