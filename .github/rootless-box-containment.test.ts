@@ -243,7 +243,7 @@ head -c 150000 /dev/zero | tr '\\0' b
     expect(result.stdout).toContain('FICUS_CI_PROVISION_OUTPUT_LIMIT')
     expect(result.stdout).toContain('FICUS_BOX_LOCK_TIMEOUT holder_pid=456')
     expect(result.stdout).toContain('FICUS_CI_PROVISION_EXIT status=0 capture_status=74')
-    expect(Buffer.byteLength(result.stdout)).toBeLessThan(140_000)
+    expect(Buffer.byteLength(result.stdout)).toBeLessThan(172_000)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

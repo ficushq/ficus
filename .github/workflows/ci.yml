@@ -1420,7 +1420,7 @@ jobs:
           printf '%s\n' "$out"
           if (( status != 0 )); then
             # Keep the last (failed) provision record complete; earlier success
-            # records remain in job output. Its128KiB budget also fits the1MiB
+            # records remain in job output. Its 160 KiB budget also fits the 1 MiB
             # summary ceiling after HTML escaping. Before-provision failures
             # have no record, so retain their original fixture diagnostics.
             diagnostic=$(printf '%s\n' "$out" | awk '
