@@ -107,7 +107,7 @@ const createStream: ScheduleAction = {
 const presetStream: ScheduleAction = {
   type: 'create_work_stream',
   title: 'Scheduled work',
-  workflow: { kind: 'preset', id: 'solo' },
+  workflow: { kind: 'preset', id: 'solo', customizations: [] },
 }
 const spawnAgent = (): ScheduleAction => ({ type: 'spawn_agent', agentTypeId, prompt: 'Do it' })
 const message = (agentId: string): ScheduleAction => ({
