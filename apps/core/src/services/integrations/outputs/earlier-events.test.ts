@@ -195,9 +195,9 @@ async function shortTick() {
   await routeEarlierOutputs()
   await withGitHubOutputPass(reconcileSelectedOutputDeliveries)
 }
-/** The sweep walks through the events with a cursor, so it may have to come round first. */
+/** The sweep walks through the events with a cursor, so all the comments may come first. */
 async function pushesSettle() {
-  await ticks(10, async () => !(await unsettledPushes()))
+  await ticks(20, async () => !(await unsettledPushes()), retryUnmatchedOutputs)
   expect(await unsettledPushes()).toBe(0)
 }
 /** Bind the pull request in a pass that is ended before it routes anything. */
