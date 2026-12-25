@@ -7,5 +7,10 @@
     "sourceMap": false,
     "types": ["bun"]
   },
-  "files": ["scripts/upgrade-pi.ts", ".github/pi-upgrade.test.ts"]
+  "files": [
+    "scripts/test-value-matching.ts",
+    "scripts/upgrade-pi.ts",
+    ".github/pi-upgrade.test.ts",
+    ".github/test-value-matching.test.ts"
+  ]
 }
