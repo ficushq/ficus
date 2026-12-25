@@ -20,6 +20,10 @@ if getent passwd | grep -q '^box_'; then
   exit 2
 fi
 
+for tool in systemctl dockerd-rootless-setuptool.sh; do
+  [ ! -e "/usr/local/bin/$tool" ] || { echo "/usr/local/bin/$tool exists: refusing host" >&2; exit 2; }
+done
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
 BOX=box_0123456789ab
 OTHER=box_ba9876543210
@@ -51,6 +55,7 @@ cleanup() {
   sleep 0.2
   userdel -r "$BOX" >/dev/null 2>&1 || true
   userdel -r "$OTHER" >/dev/null 2>&1 || true
+  rm -f /usr/local/bin/systemctl /usr/local/bin/dockerd-rootless-setuptool.sh
   rm -rf -- "$W"
 }
 trap cleanup EXIT
@@ -435,6 +440,14 @@ sysu show && echo done
 MANAGER
 step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=124; source $W/manager.sh"
 expect_eq "a call to the box's manager that ran out of time" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
+cat >"$W/ended.sh" <<'ENDED'
+unit_main_pid() { echo 0; }
+sysu_once() { return 143; }
+sysu start ficus-sandbox-server.socket
+ENDED
+step user "source $W/ended.sh"
+expect_eq 'a call that a signal ends twice names the box, the unit and the reason' \
+  "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket'.* failed: signal 15 ended the call" "$W/out")" '143 1'
 cat >"$W/silent.sh" <<'SILENT'
 unit_main_pid() { echo 0; }
 sysu_once() { return 124; }
@@ -443,9 +456,30 @@ SILENT
 step user "source $W/silent.sh"
 expect_eq 'a call that never answers names the box, the unit and the reason' \
   "$RC $(grep -c "box $BOX: 'systemctl --user start ficus-sandbox-server.socket'.* failed: .*did not answer in time" "$W/out")" '124 1'
+for signal in 143 129 137; do
+  step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=$signal; source $W/manager.sh"
+  expect_eq "a call to the box's manager that a signal ended (exit $signal)" "$RC $(paste -sd, "$W/out")" '0 show S S,show S T,done'
+done
 step user "SUBUID_FILE=$W/subuid MANAGER_PID=$manager INNER_PID=$inner FIRST=5; source $W/manager.sh"
 expect_eq "a call to the box's manager that failed" "$RC $(head -n 1 "$W/out") $(grep -c "box $BOX: 'systemctl --user show' .* failed: exit 5: systemctl gave no message" "$W/out")" '5 show S S 1'
 kill -KILL "$other" "$inner" "$manager"
+cat >/usr/local/bin/systemctl <<'SYSTEMCTL'
+#!/bin/bash
+[ "$1" = --user ] || exit 0
+sleep 0.5
+echo "answered $2"
+SYSTEMCTL
+chmod 755 /usr/local/bin/systemctl
+runuser -u "$BOX" -- bash -c 'cd /; while :; do for d in /proc/[0-9]*; do
+  [ "$d" != "/proc/$$" ] && [ -O "$d" ] && kill -TERM "${d#/proc/}"
+done; done' >/dev/null 2>&1 &
+sleep 0.5
+for run in 1 2; do
+  step user 'unit_main_pid() { echo 0; }; sysu start ficus-sandbox-server.socket'
+  expect_eq "a process that ends commands, run $run: the call to the manager succeeds" "$RC $(grep -c '^answered start$' "$W/out")" '0 1'
+done
+pkill -KILL -u "$BOX" || true
+rm -f /usr/local/bin/systemctl
 wait 2>/dev/null || true
 
 # --- mounts of the box in its home -------------------------------------------------

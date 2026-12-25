@@ -2049,8 +2049,8 @@ proxy_wait_command() {
 # failed the whole ensure). That error is about the connection, not the verb:
 # retry it briefly. Every other failure, and stdout, pass through unchanged.
 #
-# The client runs as the box, so a process of the box can stop it. A call that
-# ran out of time is repeated with the box paused, except for its manager.
+# The client runs as the box, so a process of the box can stop or end it. A call
+# that ran out of time or was ended by a signal is repeated with the box paused, except for its manager.
 # Every failure ends with one line that names the box, the call with its unit,
 # and the reason; systemctl alone says nothing when it is stopped at the limit.
 sysu() {
@@ -2062,7 +2062,9 @@ sysu() {
     else
       rc=124
     fi
-    if [ "${rc}" = 124 ] || [ "${rc}" = 137 ]; then
+    # 124: stopped at the limit. Above 128: ended by a signal. Any other status
+    # is systemctl's own answer, which a repeat would not change.
+    if [ "${rc}" = 124 ] || { [ "${rc}" -gt 128 ] && [ "${rc}" -le 192 ]; }; then
       rc=0
       err="$(undisturbed "${kind}" sysu_once "$@" 2>&1 >&3 3>&-)" || rc=$?
     fi
@@ -2071,6 +2073,7 @@ sysu() {
   [ "${rc}" != 0 ] || return 0
   case "${rc}" in
     124 | 137) reason='the user manager or the unit did not answer in time, also with the other processes of the box paused' ;;
+    129 | 1[3-8]? | 19[0-2]) reason="signal $((rc - 128)) ended the call, also with the other processes of the box paused" ;;
     *) reason="exit ${rc}: $(printf '%s\n' "${err:-systemctl gave no message}" | tail -n 1)" ;;
   esac
   echo "box-provision.sh: box ${UNIX_USER}: 'systemctl --user $*' (user@$(box_uid).service) failed: ${reason}" >&2
@@ -3113,11 +3116,6 @@ recover_docker_state() (
   exit 0
 )
 
-# Provision the box user's OWN rootless dockerd (a systemd --user service). NEVER
-# starts a shared rootful daemon (bootstrap.sh masks the system one) — closing
-# the multi-box root hole (spec §5). Idempotent: setuptool tolerates an existing
-# install; failed containment or startup is fatal. A re-provision with unchanged
-# config leaves a running daemon (and its containers) alone.
 install_docker_unit() {
   BOX_COMMAND_TIMEOUT=75 run_as_box timeout --kill-after=5s 60s dockerd-rootless-setuptool.sh install --skip-iptables
 }
@@ -3126,6 +3124,11 @@ docker_unit_exec() {
   box_home read .config/systemd/user/docker.service 2>/dev/null | sed -n 's/^ExecStart=//p' | head -n1 || true
 }
 
+# Provision the box user's OWN rootless dockerd (a systemd --user service). NEVER
+# starts a shared rootful daemon (bootstrap.sh masks the system one) — closing
+# the multi-box root hole (spec §5). Idempotent: setuptool tolerates an existing
+# install; failed containment or startup is fatal. A re-provision with unchanged
+# config leaves a running daemon (and its containers) alone.
 provision_docker() {
   if ! verify_box_cgroup; then
     docker_containment_failure 'owning user slice/controller limits or user-manager ancestry could not be verified'
