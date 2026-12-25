@@ -77,6 +77,11 @@ export function transactionInTurn<T>(queue: string, run: (tx: DbTx) => Promise<T
   return poolActivity.inTurn(queue, () => db.transaction(run))
 }
 
+/** Test seam: end the transaction in front of each queue as the watchdog does, without its 25 s of silence. */
+export function endStalledTurnsForTest(): number {
+  return poolActivity.stalledTurns(0).filter((stalled) => stalled.end()).length
+}
+
 /** Test seam: start `work` outside the open transaction of this async context (test-utils/another-caller.ts). */
 export function runAsAnotherCallerForTest<T>(work: () => T): T {
   return poolActivity.runOutsideTransaction(work)

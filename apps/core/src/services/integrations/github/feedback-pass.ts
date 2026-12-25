@@ -24,7 +24,7 @@ export interface GitHubOutputPass {
   editHistory?: Map<string, Promise<GitHubEditorVerification | null>>
   dismissals?: Map<string, Promise<GitHubReviewDismissal | null>>
   resources: number
-  deliveries?: Map<string, Array<{ eventId: string; deliveryId: string }>>
+  deliveries?: Map<string, Array<{ eventId: string; deliveryId: string; together: boolean }>>
   native: Map<
     string,
     Promise<{ repositoryAuthorized: boolean; nativeAuthorized: boolean; unavailable?: true; checkedAt: Date }>
@@ -56,6 +56,26 @@ export async function withGitHubOutputPass<T>(work: () => Promise<T>): Promise<T
 export const GITHUB_PASS_READ_LIMIT = 25
 export const GITHUB_PASS_RESOURCE_LIMIT = 8
 export const GITHUB_PASS_PROVIDER_CALL_LIMIT = 24
+
+/** Full images this pass may still read. Unlimited outside a pass. */
+export function githubBodiesLeft(): number {
+  const pass = githubOutputPass()
+  return pass ? GITHUB_PASS_READ_LIMIT - pass.bodyRows : Number.POSITIVE_INFINITY
+}
+
+/**
+ * Whether the pass may have refused a candidate for lack of room rather than because of the candidate.
+ * One candidate reads up to three images (itself, its source and its revision).
+ */
+export function githubPassUsedUp(): boolean {
+  const pass = githubOutputPass()
+  return (
+    !!pass &&
+    (githubBodiesLeft() < 3 ||
+      pass.resources >= GITHUB_PASS_RESOURCE_LIMIT ||
+      pass.events.size >= GITHUB_PASS_READ_LIMIT)
+  )
+}
 
 /** Reserve before reading/preparing; exhausted work waits for the next pass, never stale proof. */
 export function reserveGitHubEvent(id: string): boolean {

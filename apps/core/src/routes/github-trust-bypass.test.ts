@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { Hono } from 'hono'
-import { and, eq, inArray, or } from 'drizzle-orm'
+import { and, eq, inArray, or, sql } from 'drizzle-orm'
 import { createSquadSchema, updateSquadSchema } from '@ficus/shared'
 import { db } from '../db'
 import {
@@ -18,6 +18,7 @@ import { rolesRouter } from './roles'
 import { resolveGitHubAuthorTrust } from '../services/integrations/github/feedback-trust'
 import type { Identity } from '../services/rbac/permissions'
 import { cleanupTestRbac, createTestAdmin } from '../test-utils/rbac'
+import { endTurnWaitingForRow } from '../test-utils/end-stalled-turn'
 
 async function fixture() {
   const adminId = crypto.randomUUID()
@@ -558,6 +559,24 @@ test('automation cannot mint a person who arrives able to update squads, nor gra
     await db.delete(integrationAuditEvents).where(inArray(integrationAuditEvents.targetId, [email, freshId]))
     await db.delete(roleAssignments).where(eq(roleAssignments.subjectId, freshId))
     await db.delete(users).where(eq(users.id, freshId))
+    await h.close()
+  }
+})
+
+test('a person is told when their change was ended, and can make it again', async () => {
+  const h = await fixture()
+  try {
+    const disable = () => h.request(h.human, `/users/${h.targetId}/disable`, 'PATCH')
+    const disabledAt = async () => (await db.select().from(users).where(eq(users.id, h.targetId)))[0]!.disabledAt
+    const ended = await endTurnWaitingForRow(
+      sql`select 1 from users where id = ${h.targetId} for update`,
+      async () => (await disable()).status
+    )
+    expect(ended).toEqual({ status: 'fulfilled', value: 500 })
+    expect(await disabledAt()).toBeNull()
+    expect((await disable()).status).toBe(200)
+    expect(await disabledAt()).not.toBeNull()
+  } finally {
     await h.close()
   }
 })

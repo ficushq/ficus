@@ -1901,12 +1901,36 @@ export const integrationOutputDeliveries = pgTable(
       .notNull()
       .default([]),
     reason: text('reason'),
+    /** Caught up after the stream was bound to the pull request: handed over together with the others. */
+    backlog: boolean('backlog').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     unique('integration_output_subscription_delivery').on(table.eventId, table.workStreamId, table.subscriptionId),
     index('integration_output_delivery_stream').on(table.workStreamId, table.status),
+  ]
+)
+
+/**
+ * Events recorded before their pull request was bound to a stream, which still have to be routed to it.
+ * Written in the binding's transaction and removed one by one (services/integrations/outputs/earlier-events.ts).
+ */
+export const integrationOutputEarlierEvents = pgTable(
+  'integration_output_earlier_events',
+  {
+    workStreamId: uuid('work_stream_id')
+      .notNull()
+      .references(() => workStreamFlowRuns.workStreamId, { onDelete: 'cascade' }),
+    eventId: uuid('event_id')
+      .notNull()
+      .references(() => integrationOutputEvents.id, { onDelete: 'cascade' }),
+    attempts: integer('attempts').notNull().default(0),
+    nextAttemptAt: timestamp('next_attempt_at', { withTimezone: true }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.workStreamId, table.eventId] }),
+    index('integration_output_earlier_event').on(table.eventId),
   ]
 )
 

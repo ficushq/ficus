@@ -169,7 +169,9 @@ export async function bindChangeRequestFromEvent(
   integration: string,
   fact: IntegrationOutputFact,
   authorize: (squadId: string) => Promise<boolean>,
-  admit?: (tx: DbTx) => Promise<boolean>
+  admit?: (tx: DbTx) => Promise<boolean>,
+  /** Runs in the binding's transaction, so what it records exists exactly when the binding does. */
+  onBound?: (tx: DbTx, workStreamId: string) => Promise<void>
 ): Promise<string[]> {
   const plan = await planChangeRequestBinding(integration, fact, authorize)
   if (!plan) return []
@@ -181,6 +183,7 @@ export async function bindChangeRequestFromEvent(
         : match.kind === 'bound' && match.number === plan.replaces
     },
     admit,
+    onBound: onBound && ((tx) => onBound(tx, plan.workStreamId)),
     replaceSettled: plan.replaces !== undefined,
   })
   if (bound)

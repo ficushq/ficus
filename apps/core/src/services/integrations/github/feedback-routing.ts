@@ -146,8 +146,16 @@ export type GitHubOutputPreparation =
   { kind: 'ready'; event: Event } | { kind: 'settle'; reason: string } | { kind: 'defer' }
 
 const DEFER: GitHubOutputPreparation = { kind: 'defer' }
+
+interface PreparationOptions {
+  reverifyAdopted?: boolean
+  /** The event is owed to a stream that was bound to its pull request after it arrived. */
+  owed?: boolean
+}
 /** Settle code of a raw event its integration's notification policy suppresses. */
 export const GITHUB_OUTPUT_SUPPRESSED = 'github_suppressed'
+/** Settle code of a raw event about something nobody follows. */
+const GITHUB_IRRELEVANT = 'github_irrelevant'
 /** Settle code of a review dismissal GitHub made because a commit was pushed (informational only). */
 export const GITHUB_DISMISSED_BY_PUSH = 'github_dismissed_by_push'
 
@@ -180,10 +188,7 @@ async function prepareUnfilteredGitHubOutput(
  * is short-lived, content/authority bound and rechecked under final locks; a transported status flag
  * or canonical marker has no authority. Existing decisions are never upgraded on retry.
  */
-export async function prepareGitHubOutput(
-  input: Event,
-  options: { reverifyAdopted?: boolean } = {}
-): Promise<Event | null> {
+export async function prepareGitHubOutput(input: Event, options: PreparationOptions = {}): Promise<Event | null> {
   const outcome = await prepareGitHubOutputOutcome(input, options)
   return outcome.kind === 'ready' ? outcome.event : null
 }
@@ -191,7 +196,7 @@ export async function prepareGitHubOutput(
 /** Like {@link prepareGitHubOutput}, but tells the caller whether a null result is final. */
 export async function prepareGitHubOutputOutcome(
   input: Event,
-  options: { reverifyAdopted?: boolean } = {}
+  options: PreparationOptions = {}
 ): Promise<GitHubOutputPreparation> {
   return withGitHubOutputPass(() =>
     input.integration === 'github'
@@ -200,10 +205,7 @@ export async function prepareGitHubOutputOutcome(
   )
 }
 
-async function prepareGitHubOutputInPass(
-  input: Event,
-  options: { reverifyAdopted?: boolean }
-): Promise<GitHubOutputPreparation> {
+async function prepareGitHubOutputInPass(input: Event, options: PreparationOptions): Promise<GitHubOutputPreparation> {
   const ready = (event: Event): GitHubOutputPreparation => ({ kind: 'ready', event })
   // Only a raw provider source is ever settled. Canonical (`github-feedback:`) and status
   // (`github-status:`) effects keep `matchedAt` as their own routing record, which the release
@@ -272,7 +274,9 @@ async function prepareGitHubOutputInPass(
   } else if (input.sourceKey.startsWith('github-status:')) return DEFER
   // A raw event already routed (before rollout, or while the filter was OFF) is never re-delivered
   // as a new capture; only a refinement that resets matchedAt is evaluated again.
-  else if (input.matchedAt) return DEFER
+  // One that was settled only because nothing followed its pull request was never captured or routed. It
+  // is evaluated like a new one when a stream that was bound since is still owed it.
+  else if (input.matchedAt && !(options.owed && input.lastErrorCode === GITHUB_IRRELEVANT)) return DEFER
   const envelope = source.fact.github
   if (!envelope || (!envelope.content && !envelope.status)) return settle('github_no_content')
   const factual = !!envelope.status
@@ -294,7 +298,7 @@ async function prepareGitHubOutputInPass(
   // A suppressed event (Ficus's own comment) is settled under its own code: the caller still records a
   // skipped delivery for each tracked work stream it would have reached, so the skip stays visible.
   if (!plan.relevant && !prior && !input.fact.github?.revisionId)
-    return settle(plan.suppressed ? GITHUB_OUTPUT_SUPPRESSED : 'github_irrelevant')
+    return settle(plan.suppressed ? GITHUB_OUTPUT_SUPPRESSED : GITHUB_IRRELEVANT)
   if (!factual && !input.fact.github?.revisionId) {
     const [known] = await db
       .select({ decision: githubFeedbackRevisions.decision, releaseState: githubFeedbackRevisions.releaseState })
@@ -438,6 +442,57 @@ async function prepareGitHubOutputInPass(
       .onConflictDoUpdate({ target: githubOutputProofs.eventId, set: proof })
     return ready(effect)
   })
+}
+
+/**
+ * Whether a deferred event needs no further try for a stream that is owed it: what becomes of it is
+ * decided, or is up to a person or the release of its reviewed copy, which routes to every stream.
+ */
+export async function isEarlierGitHubEventDecided(event: Event): Promise<boolean> {
+  if (event.integration !== 'github' || event.authority.kind !== 'connection') return false
+  const revisionId = event.fact.github?.revisionId
+  if (revisionId) {
+    const [revision] = await db
+      .select({ decision: githubFeedbackRevisions.decision, releaseState: githubFeedbackRevisions.releaseState })
+      .from(githubFeedbackRevisions)
+      .where(eq(githubFeedbackRevisions.id, revisionId))
+    // One that is held again after its first routing keeps its place: nothing else would route it here.
+    return !revision || revision.releaseState === 'obsolete' || ['deny', 'historical'].includes(revision.decision)
+  }
+  if (event.sourceKey.startsWith('github-') || !(await isGitHubAuthorFilterEnabled(db, event.authority.squadId)))
+    return false
+  const [captured] = await db
+    .select({ id: githubFeedbackSources.revisionId })
+    .from(githubFeedbackSources)
+    .where(eq(githubFeedbackSources.eventId, event.id))
+    .limit(1)
+  // Settled for any other reason than nobody following it: it was routed, or it was refused for good.
+  return !!captured || (!!event.matchedAt && event.lastErrorCode !== GITHUB_IRRELEVANT)
+}
+
+/**
+ * Put feedback that GitHub could not confirm for hours where a person can review it. Storage only, as
+ * for any source that could not be verified: approving it still needs access to the source.
+ */
+export async function holdUnconfirmedGitHubFeedback(event: Event): Promise<boolean> {
+  if (
+    event.integration !== 'github' ||
+    event.authority.kind !== 'connection' ||
+    event.sourceKey.startsWith('github-') ||
+    !event.fact.github?.content ||
+    !(await isGitHubAuthorFilterEnabled(db, event.authority.squadId))
+  )
+    return false
+  const captured = await captureGitHubFeedback(event.id, {
+    authorizeSource: (source, store = db) =>
+      source.authority.kind === 'connection'
+        ? authorized(store, 'github', source.authority, source.authority.squadId)
+        : Promise.resolve(false),
+    readCurrent: async () => null,
+    holdReason: 'source_unverified',
+  })
+  eventEmitter.emit('githubFeedback.updated', { squadId: captured.revision.squadId })
+  return true
 }
 
 export class GitHubOutputNotAdmittedError extends Error {

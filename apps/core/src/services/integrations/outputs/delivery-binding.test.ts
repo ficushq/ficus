@@ -26,6 +26,7 @@ import * as githubConnection from '../github/resolve-connection'
 import type { VerifiedIngressEvent } from '../types'
 import type { IntegrationOutputAuthority } from './types'
 import { publishIntegrationOutputs } from './runtime'
+import { endTurnWaitingForRow, retryUnmatchedOutputs } from '../../../test-utils/end-stalled-turn'
 import { githubOutputAdapter } from './github'
 import { changeRequestHeadFromFact, matchStreamBranch } from './delivery-binding'
 import { recordChangeRequestBinding } from '../../work-streams/change-request-binding'
@@ -330,6 +331,75 @@ describe('binding a delivery pull request when it is observed', () => {
     expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
   })
 
+  test('a comment that arrived before the binding is still routed when the pass that bound it was ended', async () => {
+    const id = await create('work/comment-then-ended')
+    const other = await create('work/comment-then-ended-other')
+    await publish(commented(131))
+    const event = opened(pull(131, { head: 'work/comment-then-ended' }))
+    // Routing visits every followed stream, so a busy row of an unrelated one stops it after the binding.
+    const ended = await endTurnWaitingForRow(sql`select 1 from work_streams where id = ${other} for update`, () =>
+      publish(event)
+    )
+    expect(ended.status).toBe('rejected')
+    expect(await boundNumber(id)).toBe(131)
+    expect(await routed(id)).not.toContain('code-host-comment')
+    await retryUnmatchedOutputs()
+    expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
+    await retryUnmatchedOutputs()
+    expect(await routed(id)).toEqual(['code-host-comment', 'code-host-updated'])
+    expect(
+      await db
+        .select({ id: integrationOutputEvents.id })
+        .from(integrationOutputEvents)
+        .where(
+          sql`${integrationOutputEvents.fact}->>'resourceKey' = ${`${repository}#131`} and (${integrationOutputEvents.matchedAt} is null or ${integrationOutputEvents.lastErrorCode} is not null)`
+        )
+    ).toEqual([])
+  })
+
+  test('a new head reaches the streams stacked on it when the first pass was ended, never an older one', async () => {
+    const dependency = await create('work/stacked-base', { changeRequest: 132 })
+    const dependent = await create('work/stacked-top')
+    await db
+      .update(workStreams)
+      .set({
+        dependsOn: [dependency],
+        dependencyEdges: {
+          [dependency]: {
+            condition: 'ready',
+            readyUnlockedAt: new Date().toISOString(),
+            stack: {
+              mode: 'stacked',
+              decidedAt: new Date().toISOString(),
+              branch: 'work/stacked-base',
+              headSha: 'a'.repeat(40),
+            },
+          },
+        },
+      })
+      .where(eq(workStreams.id, dependent))
+    const observed = async () => {
+      const [row] = await db.select().from(workStreams).where(eq(workStreams.id, dependent))
+      return (row!.dependencyEdges![dependency]!.stack as { observedHeadSha?: string }).observedHeadSha
+    }
+    const pushed = (sha: string) => {
+      const pr = pull(132, { head: 'work/stacked-base' })
+      return opened({ ...pr, head: { ...pr.head, sha } }, 'synchronize')
+    }
+    const endPublishing = (sha: string) =>
+      endTurnWaitingForRow(sql`select 1 from squads where id = ${squadId} for update`, () => publish(pushed(sha)))
+
+    expect((await endPublishing('b'.repeat(40))).status).toBe('rejected')
+    expect(await observed()).toBeUndefined()
+    await retryUnmatchedOutputs()
+    expect(await observed()).toBe('b'.repeat(40))
+
+    expect((await endPublishing('c'.repeat(40))).status).toBe('rejected')
+    await publish(pushed('d'.repeat(40)))
+    await retryUnmatchedOutputs()
+    expect(await observed()).toBe('d'.repeat(40))
+  })
+
   test('an existing binding is never overwritten by another pull request from the branch', async () => {
     const id = await create('work/manual', { changeRequest: 104 })
     await publish(opened(pull(105, { head: 'work/manual' })))
@@ -542,6 +612,85 @@ describe('binding a delivery pull request when it is observed', () => {
         .delete(integrationOutputEvents)
         .where(sql`${integrationOutputEvents.authority}->>'connectionId' = ${connection!.id}`)
       await db.delete(integrationConnections).where(eq(integrationConnections.id, connection!.id))
+    }
+  })
+
+  test('a webhook reaches the other squads when publishing it for one of them was ended', async () => {
+    const { publishGitHubWebhookOutputs } = await import('../github/ingress')
+    // Every pass visits each live stream; those of the tests above would only make this one slow.
+    await db.update(workStreams).set({ status: 'done' }).where(inArray(workStreams.squadId, squadIds))
+    const revision = randomUUID()
+    const [connection] = await db
+      .insert(integrationConnections)
+      .values({
+        providerKey: 'github',
+        adapterVersion: 1,
+        displayName: `${prefix}-second-squad`,
+        configuration: {},
+        credentialRef: `fixture:${prefix}:second-squad`,
+        enabled: true,
+        authState: 'authenticated',
+        healthState: 'healthy',
+        materialRevision: revision,
+        validatedRevision: revision,
+        validationExpiresAt: new Date(Date.now() + 60_000),
+      })
+      .returning()
+    await db
+      .insert(integrationConnectionAssignments)
+      .values({ squadId: squadIds[1]!, providerKey: 'github', connectionId: connection!.id })
+    const api = spyOn(githubApi, 'githubApiGet').mockImplementation((async () => ({
+      id: 10,
+      full_name: repository,
+    })) as unknown as typeof githubApi.githubApiGet)
+    try {
+      // The squads are published to one after the other, in no fixed order: end each one in turn.
+      for (const [index, ended] of squadIds.entries()) {
+        const number = 170 + index
+        const branch = `work/two-squads-${index}`
+        const streams = [await create(branch), await create(branch, { squad: squadIds[1] })]
+        const result = await endTurnWaitingForRow(sql`select 1 from squads where id = ${ended} for update`, () =>
+          publishGitHubWebhookOutputs(opened(pull(number, { head: branch })))
+        )
+        expect(result.status).toBe('rejected')
+        expect(await boundNumber(streams[1 - index]!)).toBe(number)
+        await retryUnmatchedOutputs()
+        for (const id of streams) {
+          expect(await boundNumber(id)).toBe(number)
+          expect(await routed(id)).toEqual(['code-host-updated'])
+        }
+      }
+    } finally {
+      api.mockRestore()
+      await db
+        .delete(integrationConnectionAssignments)
+        .where(eq(integrationConnectionAssignments.connectionId, connection!.id))
+      await db
+        .delete(integrationOutputEvents)
+        .where(sql`${integrationOutputEvents.authority}->>'connectionId' = ${connection!.id}`)
+      await db.delete(integrationConnections).where(eq(integrationConnections.id, connection!.id))
+    }
+  })
+
+  test('a failure to record a new head keeps the event for a retry', async () => {
+    const stacking = await import('../../work-streams/dependency-stacking')
+    const record = spyOn(stacking, 'recordDependencyHeadFromEvent').mockRejectedValueOnce(new Error('head not stored'))
+    const settled = async () => {
+      const rows = await db
+        .select({ matchedAt: integrationOutputEvents.matchedAt })
+        .from(integrationOutputEvents)
+        .where(sql`${integrationOutputEvents.fact}->>'resourceKey' = ${`${repository}#233`}`)
+      return rows.every((row) => row.matchedAt)
+    }
+    try {
+      await expect(publish(opened(pull(233, { head: 'work/head-233' }), 'synchronize'))).rejects.toThrow(
+        'head not stored'
+      )
+      expect(await settled()).toBe(false)
+      await retryUnmatchedOutputs()
+      expect(await settled()).toBe(true)
+    } finally {
+      record.mockRestore()
     }
   })
 })
