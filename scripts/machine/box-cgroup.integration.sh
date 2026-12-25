@@ -641,9 +641,17 @@ assert_tmux_scopes() {
   manager="$(manager_pid)"
   restart_server
 
-  in_server "tmux -L probe new-session -d 'sleep 902'; sleep 1"
-  check 'fixture: this tmux puts panes into scopes' "$(tmux_scopes | grep -c 'sleep 902')" 1
-  in_server 'tmux -L probe kill-server'
+  in_server "cd && tmux -vv -L probe new-session -d 'sleep 902'; sleep 1"
+  if ! tmux_scopes | grep 'sleep 902' >/dev/null; then
+    echo 'CHECK FAILED: fixture: this tmux puts no pane into a scope' >&2
+    {
+      in_server 'type -a tmux; env | grep -E "^(DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR)="; busctl --user --no-pager list | head -n 5' || true
+      grep -hiE 'cgroup|scope|bus' "/home/$BOX"/tmux-server-*.log | head -n 20 || true
+      userctl status --no-pager --lines=5 dbus.socket dbus.service || true
+    } >&2
+    return 1
+  fi
+  in_server 'tmux -L probe kill-server; rm -f ~/tmux-*.log'
 
   # A process a person started in tmux that survives its tmux server, as it
   # survives a reprovision: the box waits for it, and for nothing else.
