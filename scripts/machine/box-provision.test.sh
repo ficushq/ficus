@@ -289,13 +289,16 @@ mv "$STUB_R/fakedb/group.new" "$STUB_R/fakedb/group"'
     shim fake-check-pid 'echo "$((5000 + $(cksum <<<"$1" | cut -d" " -f1) % 1000000))"'
     shim fake-check-start '
 unit="$STUB_R/run/systemd/system/$1"
-[ -f "$unit" ] && [ ! -f "$STUB_R/fakedb/refuse-box-tmp" ] || exit 1
+[ -f "$unit" ] && [ ! -f "$STUB_R/fakedb/refuse-box-tmp" ] && [ ! -f "$STUB_R/fakedb/trial-breaks" ] || exit 1
+[ ! -f "$STUB_R/fakedb/trial-timeout" ] || exit 124
 p="$STUB_R/proc/$(fake-check-pid "$1")"; rm -rf "$p"; mkdir -p "$p/root/var" "$p/root/dev/shm" "$p/root/run/lock" "$p/ns"
 ln -s "ipc:[2]" "$p/ns/ipc"
 ln -s "$STUB_R$(sed -n "s|^BindPaths=\(.*\):/tmp$|\1|p" "$unit")" "$p/root/tmp"
 ln -s "$STUB_R$(sed -n "s|^BindPaths=\(.*\):/var/tmp$|\1|p" "$unit")" "$p/root/var/tmp"
-[ ! -f "$STUB_R/fakedb/ignore-shm" ] || { rmdir "$p/root/dev/shm"; ln -s "$STUB_R/dev/shm" "$p/root/dev/shm"; }'
+[ ! -f "$STUB_R/fakedb/ignore-shm" ] || { rmdir "$p/root/dev/shm"; ln -s "$STUB_R/dev/shm" "$p/root/dev/shm"; }
+[ ! -f "$STUB_R/fakedb/trial-dies" ] || rm -rf "$p"'
     shim fake-manager-start '
+if [ -f "$STUB_R/fakedb/manager-slow" ] && ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1; then exit 124; fi
 [ ! -f "$STUB_R/fakedb/manager-refuses" ] || ! ls "$STUB_R/etc/systemd/system/user@1001.service.d/50-ficus-box-tmp.conf" >/dev/null 2>&1 || exit 1
 id -nG "$1" >"$STUB_R/fakedb/manager-groups"
 echo "manager started" >>"$STUB_R/calls.log"
@@ -403,7 +406,15 @@ case "$verb" in
       exit 1
     fi
     case " $* " in
-      *" MainPID "*" user@1001.service "*) echo 4001; exit 0 ;;
+      *" MainPID "*" user@1001.service "*) if [ -f "$STUB_R/fakedb/manager-groups" ]; then echo 4001; else echo 0; fi; exit 0 ;;
+      # 226 is systemd saying it could not apply the mounts or namespaces.
+      *" ExecMainStatus "*)
+        code=0
+        case "${!#}" in
+          user@*) [ ! -f "$STUB_R/fakedb/manager-refuses" ] || code=226 ;;
+          *) [ ! -f "$STUB_R/fakedb/refuse-box-tmp" ] || code=226; [ ! -f "$STUB_R/fakedb/trial-breaks" ] || code=1 ;;
+        esac
+        printf "ExecMainStatus=%s\nLoadState=loaded\n" "$code"; exit 0 ;;
       *" MainPID "*" ficus-box-tmp-check-"*) fake-check-pid "${!#}"; exit 0 ;;
       *" ControlGroup "*)
         unit="${!#}"
@@ -2251,6 +2262,108 @@ d /var/lib/ficus/box-tmp/${BOX}/var-tmp 1777 root root -"
       '0 failed 0 daemon-reload,daemon-reload,start'
     rm -rf "${R}"
   done
+
+  # An unclear trial (a timeout, a killed test process, a start that failed for
+  # another reason) says nothing about the settings. A box that has them keeps
+  # them, one that has none stays shared, and the next provision tries again,
+  # in the same boot.
+  settings_in() { grep -cE 'ficus-box-tmp@|BindPaths|TemporaryFileSystem|PrivateIPC' "$1" 2>/dev/null || true; }
+  for fault in trial-timeout trial-dies trial-breaks; do
+    make_host
+    UNIT="${R}/etc/systemd/system/ficus-box-${BOX}.service"
+    touch "${R}/fakedb/${fault}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: a new system-mode box starts without the settings and is to be retried" \
+      "$PROV_RC $(settings_in "${UNIT}") $(tmp_state | cut -d' ' -f1)" '0 0 waiting'
+    rm "${R}/fakedb/${fault}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: and gets them at the next provision" "$PROV_RC $(settings_in "${UNIT}") $(tmp_state)" '0 7 private'
+    touch "${R}/fakedb/${fault}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: a converted system-mode box keeps them" "$PROV_RC $(settings_in "${UNIT}") $(tmp_state)" '0 7 private'
+    # Proven settings also return after an older Core rewrote the unit.
+    sed -i -E '/ficus-box-tmp@|BindPaths|TemporaryFileSystem|PrivateIPC/d' "${UNIT}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: and gets the proven ones back" "$PROV_RC $(settings_in "${UNIT}") $(tmp_state)" '0 7 private'
+    rm "${R}/fakedb/${fault}"
+    provision --sandbox-id agent_x --unit-mode system
+    expect_eq "${fault}: the next provision of a converted box is private" "$PROV_RC $(settings_in "${UNIT}") $(tmp_state)" '0 7 private'
+    rm -rf "${R}"
+
+    legacy_box
+    touch "${R}/fakedb/${fault}"
+    user_provision
+    expect_eq "${fault}: an existing user-mode box stays shared, with the reason, and its manager runs on" \
+      "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state | grep -c '^waiting the test unit ') $([ -e "$(manager_dropins)" ] && echo dropin)" "0 0 ${R}/tmp 1 "
+    rm "${R}/fakedb/${fault}"
+    user_provision
+    expect_eq "${fault}: and converts at the next provision, without a reboot" \
+      "$PROV_RC $(manager_starts) $(manager_tmp) $(tmp_state)" "0 1 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp private"
+    DROPIN_BEFORE="$(cat "$(manager_dropins)/50-ficus-box-tmp.conf")"
+    touch "${R}/fakedb/${fault}"
+    user_provision
+    expect_eq "${fault}: a converted user-mode box keeps its settings and manager" \
+      "$PROV_RC $(manager_starts) $(tmp_state) $([ "$(cat "$(manager_dropins)/50-ficus-box-tmp.conf")" = "${DROPIN_BEFORE}" ] && echo same)" '0 0 private same'
+    rm "${R}/fakedb/${fault}"
+    user_provision
+    expect_eq "${fault}: and the next provision reports private" "$PROV_RC $(manager_starts) $(tmp_state)" '0 0 private'
+    rm -rf "${R}"
+  done
+
+  # A release with other settings and an unclear trial: the box keeps the ones
+  # that worked for it, never the untried ones.
+  make_host
+  docker_shims
+  user_provision
+  PROVEN="${R}/var/lib/ficus/box-tmp/${BOX}/proven"
+  sed -i 's/size=5M/size=4M/' "${PROVEN}"
+  touch "${R}/fakedb/trial-timeout"
+  user_provision
+  expect_eq 'changed settings, unclear trial: the proven ones stay' \
+    "$PROV_RC $(grep -c size=4M "$(manager_dropins)/50-ficus-box-tmp.conf") $(tmp_state)" '0 1 private'
+  rm "${R}/fakedb/trial-timeout"
+  user_provision
+  expect_eq 'changed settings: the new ones follow once they work' \
+    "$PROV_RC $(grep -c size=5M "$(manager_dropins)/50-ficus-box-tmp.conf") $(grep -c size=5M "${PROVEN}") $(tmp_state)" '0 1 1 private'
+
+  # A clear refusal while the running manager still has them: say both what the
+  # box uses now and what comes next.
+  touch "${R}/fakedb/refuse-box-tmp"
+  for again in first next; do
+    user_provision
+    expect_eq "refused on a converted box, ${again} provision: private until its manager restarts" \
+      "$PROV_RC $(manager_starts) $(tmp_state | cut -d' ' -f1) $([ -e "$(manager_dropins)" ] && echo dropin)" '0 0 private_until_restart '
+  done
+  PATH="${R}/.shims:${PATH}" STUB_R="${R}" systemctl stop user@1001.service
+  user_provision
+  expect_eq 'refused on a converted box: shared and reported so after the restart' \
+    "$PROV_RC $(manager_tmp) $(tmp_state | cut -d' ' -f1)" "0 ${R}/tmp failed"
+  rm -rf "${R}"
+
+  # A manager that is only slow to come up is not refused: the box goes back to
+  # the shared /tmp and is tried again, but not forever.
+  legacy_box
+  touch "${R}/fakedb/manager-slow"
+  for n in 1 2; do
+    user_provision
+    expect_eq "slow manager, attempt ${n}: the box runs on the shared /tmp and waits" \
+      "$PROV_RC $(manager_tmp) $(tmp_state)" \
+      "0 ${R}/tmp waiting the user manager did not come up in time with the settings (${n} of 3)"
+  done
+  user_provision
+  expect_eq 'slow manager, attempt 3: recorded as failed' "$PROV_RC $(manager_tmp) $(tmp_state | cut -d' ' -f1)" "0 ${R}/tmp failed"
+  user_provision
+  expect_eq 'slow manager: and not restarted for it again' "$PROV_RC $(manager_starts) $(tmp_state | cut -d' ' -f1)" '0 0 failed'
+  rm -rf "${R}"
+  legacy_box
+  touch "${R}/fakedb/manager-slow"
+  user_provision
+  rm "${R}/fakedb/manager-slow"
+  user_provision
+  expect_eq 'slow manager once: converts at the next provision' \
+    "$PROV_RC $(manager_tmp) $(tmp_state) $([ -e "${R}/var/lib/ficus/box-tmp/${BOX}/restarts" ] && echo counted)" \
+    "0 ${R}/var/lib/ficus/box-tmp/${BOX}/tmp private "
+  rm -rf "${R}"
 
   # The test unit passes but the manager itself does not start with them.
   legacy_box

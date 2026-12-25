@@ -565,15 +565,24 @@ enter. `/dev/shm` and `/run/lock` are fresh tmpfs mounts.
 
 **When the settings do not work.** Every provision first tries the settings on a
 throwaway unit and checks that the mounts and the IPC namespace are really
-private (systemd only warns about a directive it does not know). If that fails,
-or an existing box's manager does not come up with them, provisioning removes
-them again and the box keeps running on the shared `/tmp`. The attempt is not
-repeated until the settings, systemd or the boot change.
+private (systemd only warns about a directive it does not know). There are three
+answers:
 
-**Cleanup.** `/etc/tmpfiles.d/ficus-box-<user>.conf` applies Ubuntu's rules:
-`/tmp` is emptied at boot and loses entries older than 30 days, `/var/tmp` is
-kept. Removing a box deletes its directories. They are not archived or
-migrated, and storage reports, which measure box homes, do not include them.
+- **They work.** The settings are kept as the box's proven ones, in
+  `/var/lib/ficus/box-tmp/<user>/proven`.
+- **This machine refuses them:** systemd could not apply them, or the unit ran
+  without some of them. Provisioning takes them out of the box's unit, so the
+  box always starts, on the shared `/tmp`. It does not try again until the
+  settings, systemd or the boot change. A user-mode box whose manager is already
+  running with them keeps its private `/tmp` until that manager restarts, and is
+  on the shared one afterwards.
+- **It is unclear:** the trial timed out, was killed, or could not be read, as
+  on a host under memory pressure. The box keeps its proven settings, or stays
+  shared if it has none, and the next provision tries again.
+
+An existing box's manager that does not come up with the settings in time is
+started again without them, and the next provision tries again. After three such
+provisions in a row it counts as refused.
 
 **Existing boxes.** A running unit keeps the mounts it started with. A
 system-mode box changes when its server restarts, which a reprovision does
@@ -594,12 +603,13 @@ and a machine reboot also converts it.
 state on the box's row as `tmpIsolation`, which `GET /api/machines/:id` returns
 for each box, and logs a warning unless it is `private`:
 
-| `tmpIsolation` | Meaning                                                                       |
-| -------------- | ----------------------------------------------------------------------------- |
-| `private`      | The box has its own directories.                                              |
-| `waiting`      | Still shared, until its manager can restart.                                  |
-| `failed`       | Still shared, because the settings did not work on this machine.              |
-| `null`         | No provision has reported it since this was added, or the box has just moved. |
+| `tmpIsolation`          | Meaning                                                                                             |
+| ----------------------- | --------------------------------------------------------------------------------------------------- |
+| `private`               | The box has its own directories.                                                                    |
+| `waiting`               | Still shared. The next provision tries again; the log line says what it waits for.                  |
+| `failed`                | Still shared, because this machine refused the settings.                                            |
+| `private_until_restart` | Private now, but this machine refused the settings, so shared once the box's user manager restarts. |
+| `null`                  | No provision has reported it since this was added, or the box has just moved.                       |
 
 The value is from the last provision, so a box that a reboot converted keeps
 showing `waiting` until its next one.

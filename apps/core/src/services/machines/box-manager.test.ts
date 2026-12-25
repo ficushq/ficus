@@ -327,6 +327,10 @@ describe('output markers', () => {
       state: 'waiting',
       detail: 'running=docker-1.scope count=1',
     })
+    expect(parseBoxTmpIsolation(`${line}private_until_restart why\n`)).toEqual({
+      state: 'private_until_restart',
+      detail: 'why',
+    })
     expect(parseBoxTmpIsolation(`x ${line}private\n`)).toBeNull()
     expect(parseBoxTmpIsolation('box-provision.sh: provisioned box box_aaaaaaaaaaaa\n')).toBeNull()
   })

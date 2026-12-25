@@ -688,7 +688,7 @@ export function parseLeftoverCleanup(stderr: string): string | null {
   return match ? `FICUS_BOX_LEFTOVER_CLEANUP${match[1]}` : null
 }
 
-export type BoxTmpIsolation = 'private' | 'waiting' | 'failed'
+export type BoxTmpIsolation = 'private' | 'private_until_restart' | 'waiting' | 'failed'
 
 /**
  * Whether the box has its own /tmp, from the one line box-provision.sh prints on
@@ -696,7 +696,9 @@ export type BoxTmpIsolation = 'private' | 'waiting' | 'failed'
  * script printed none.
  */
 export function parseBoxTmpIsolation(stderr: string): { state: BoxTmpIsolation; detail: string } | null {
-  const match = stderr.match(/^box-provision\.sh: FICUS_BOX_TMP box=\S+ state=(private|waiting|failed)(?: (.*))?$/m)
+  const match = stderr.match(
+    /^box-provision\.sh: FICUS_BOX_TMP box=\S+ state=(private|private_until_restart|waiting|failed)(?: (.*))?$/m
+  )
   return match ? { state: match[1] as BoxTmpIsolation, detail: match[2] ?? '' } : null
 }
 
@@ -1303,8 +1305,11 @@ export async function installBoxOnMachine(opts: InstallBoxOpts, deps: BoxManager
   if (tmpIsolation) {
     if (tmpIsolation.state !== 'private') {
       log.warn(
-        `machine ${machine.name}: box ${sandboxId} still uses the machine's shared /tmp ` +
-          `(${tmpIsolation.state}: ${tmpIsolation.detail})`
+        `machine ${machine.name}: box ${sandboxId} ${
+          tmpIsolation.state === 'private_until_restart'
+            ? "goes back to the machine's shared /tmp when its user manager restarts "
+            : "still uses the machine's shared /tmp "
+        }` + `(${tmpIsolation.state}: ${tmpIsolation.detail})`
       )
     }
     try {

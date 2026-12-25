@@ -256,7 +256,7 @@ export async function clearBoxSyncedHashes(sandboxId: string): Promise<void> {
 export async function recordBoxTmpIsolation(
   sandboxId: string,
   machineId: string,
-  state: 'private' | 'waiting' | 'failed'
+  state: 'private' | 'private_until_restart' | 'waiting' | 'failed'
 ): Promise<void> {
   await db
     .update(machineBoxes)

@@ -386,7 +386,7 @@ provision_other() { # [SCRIPT]
 # The state line one provision printed.
 tmp_state() { sed -n 's/^box-provision.sh: FICUS_BOX_TMP box=[^ ]* state=//p' <<<"$1"; }
 assert_private_tmp() {
-  local dir manager out old=/tmp/ficus-ci-old-file kept broken since backing=/var/lib/ficus/box-tmp
+  local dir manager out old=/tmp/ficus-ci-old-file kept broken unclear since backing=/var/lib/ficus/box-tmp
   manager="$(systemctl show -p MainPID --value "user@$uid.service")"
   provision_other
   # No server bundle here: keep the installed unit, with a sleeping main process.
@@ -506,12 +506,45 @@ assert_private_tmp() {
   provision_other
   systemctl restart "ficus-box-$OTHER.service"
   check 'good settings are tried at once' "$(in_other "[ -e $old ] && echo shared || echo private")" private
-  rm -f -- "$broken"
+
+  # A trial that only times out says nothing about the settings: a box that has
+  # them keeps them, and one that has none is tried again.
+  unclear="$(mktemp /root/ficus-unclear-provision.XXXXXX)"
+  sed 's/20s systemctl start "${unit}"/0.001s systemctl start "${unit}"/' "$TARGET" >"$unclear"
+  check 'fixture: the copy times out' "$(grep -c '0.001s systemctl start "${unit}"' "$unclear")" 1
+  out="$(provision_other "$unclear")"
+  printf '%s\n' "$out"
+  systemctl restart "ficus-box-$OTHER.service"
+  check 'unclear trial: a private box in system mode stays private' \
+    "$(tmp_state "$out") $(in_other "[ -e $old ] && echo shared || echo private")" 'private private'
+  out="$(provision "$unclear")"
+  printf '%s\n' "$out"
+  check 'unclear trial: a shared box waits, and its manager runs on' \
+    "$(tmp_state "$out" | cut -d' ' -f1) $(systemctl show -p MainPID --value "user@$uid.service")" "waiting $manager"
 
   provision
   check 'without one the box gets its private /tmp' "$(in_box "[ -e $old ] && echo shared || echo private")" private
   check 'its old file stays, closed to other boxes' "$(stat -c '%U %a' "$old")" "$BOX 600"
-  rm -f "$old"
+
+  # The same two answers for a user-mode box that is private already.
+  manager="$(systemctl show -p MainPID --value "user@$uid.service")"
+  userctl stop ficus-ci-tmp.service
+  out="$(provision "$unclear")"
+  printf '%s\n' "$out"
+  check 'unclear trial: a private box in user mode stays private' \
+    "$(tmp_state "$out") $(systemctl show -p MainPID --value "user@$uid.service")" "private $manager"
+  out="$(provision "$broken")"
+  printf '%s\n' "$out"
+  check 'refused settings: a private box says it is private until its manager restarts' \
+    "$(tmp_state "$out" | cut -d' ' -f1) $(in_box "[ -e $old ] && echo shared || echo private")" 'private_until_restart private'
+  userctl stop ficus-ci-tmp.service
+  timeout --kill-after=5s 60s systemctl stop "user@$uid.service"
+  timeout --kill-after=5s 60s systemctl start "user@$uid.service"
+  check 'and shared after it, but running' "$(in_box "[ -e $old ] && echo shared || echo private")" shared
+  userctl stop ficus-ci-tmp.service
+  provision
+  check 'good settings bring it back' "$(in_box "[ -e $old ] && echo shared || echo private")" private
+  rm -f -- "$old" "$broken" "$unclear"
 
   bash "$TARGET" --unix-user "$OTHER" --remove
   check 'removal deletes only that box' "$(ls /var/lib/ficus/box-tmp)" "$BOX"

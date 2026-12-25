@@ -4138,11 +4138,11 @@ export const machineBoxes = pgTable(
     // the pre-socket probing behavior.
     lastListeningAt: timestamp('last_listening_at', { withTimezone: true }),
     // Whether the box has its own /tmp, as its last provision reported it:
-    // 'private', 'waiting' (still on the machine's shared /tmp until its user
-    // manager can restart without stopping anything) or 'failed' (the settings
-    // did not work on this machine, so it stays shared). A reboot also converts
-    // a waiting box; the row then says so after its next provision. Null until
-    // a provision reports it.
+    // 'private', 'waiting' (still on the machine's shared /tmp; the next
+    // provision tries again), 'failed' (this machine refused the settings, so it
+    // stays shared) or 'private_until_restart' (refused, but its running user
+    // manager still has them). A reboot can change what the box uses; the row
+    // says so after its next provision. Null until a provision reports it.
     tmpIsolation: text('tmp_isolation'),
     // Migration fence: true while a manual rebalance is moving this box to
     // another machine. Set via fenceBoxForMigration's set-then-recheck (under
