@@ -33,6 +33,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Give up on a git download that stays under 1,000 bytes a second for 30 seconds.
+  # actions/checkout and .github/fetch-with-retry.sh then try again (docs/wiki/ci-cd.md).
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '30'
+
 jobs:
   macos-paths:
     name: Classify macOS portability paths
@@ -40,9 +46,8 @@ jobs:
     outputs:
       run_macos: ${{ steps.classify.outputs.run_macos }}
     steps:
+      # One commit; the gate fetches the history its diff needs (changedPaths).
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - name: Use Node.js 24
         uses: actions/setup-node@v7
         with:
@@ -155,9 +160,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          # History is used by changed-path and Git-backed test fixtures.
-          fetch-depth: 0
 
       - name: Use Node.js 24
         uses: actions/setup-node@v7
@@ -622,6 +624,10 @@ jobs:
         run: bun test ./ci-web-test-gate.test.ts
         working-directory: .github
 
+      - name: Validate checkouts and changed-path history
+        run: bun test ./checkout.test.ts
+        working-directory: .github
+
       - name: Validate rendered web check mapping and gate
         run: bun test ./rendered-checks-gate.test.ts ../apps/web/scripts/rendered-checks.test.ts
         working-directory: .github
@@ -667,9 +673,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          # History is used by changed-path and Git-backed test fixtures.
-          fetch-depth: 0
 
       - name: Use Node.js 24
         uses: actions/setup-node@v7
@@ -788,9 +791,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          # History is used by changed-path and Git-backed test fixtures.
-          fetch-depth: 0
+
+      - name: Fetch the commits a test reads from git
+        # agent-evals/chat-message.test.ts renders with the sources of this commit and its parent.
+        run: bash .github/fetch-with-retry.sh --no-tags --depth=2 origin 767d79ed1b3e7a00502ac7611d00bd97231168e5
 
       - name: Use Node.js 24
         uses: actions/setup-node@v7
@@ -956,9 +960,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          # History is used by changed-path and Git-backed test fixtures.
-          fetch-depth: 0
 
       - name: Use Node.js 24
         uses: actions/setup-node@v7
@@ -1017,9 +1018,8 @@ jobs:
       run: ${{ steps.plan.outputs.run }}
       shards: ${{ steps.plan.outputs.shards }}
     steps:
+      # One commit; the gate fetches the history its diff needs (changedPaths).
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
       - name: Use Node.js 24
         uses: actions/setup-node@v7
         with:
@@ -1164,10 +1164,6 @@ jobs:
           echo "FICUS_TEST_DEADLINE_MS=$(( (started + 540) * 1000 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         timeout-minutes: 3
-        with:
-          # cli-bundle.test.ts stamps real commit info from git, which needs
-          # full history — see the `test` job's identical checkout step.
-          fetch-depth: 0
 
       # Same Node the `test` job pins. The AMTP node-conformance suite is this
       # repo's canary for the Node version (see that job's step comment), and it
@@ -1482,8 +1478,6 @@ jobs:
           sudo ss -Htlnpe 'sport = :443' | tee "$RUNNER_TEMP/https-before.txt"
 
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
 
       - name: Use Node.js 24
         uses: actions/setup-node@v7
@@ -1547,6 +1541,7 @@ jobs:
           PREVIOUS_RELEASE_COMMIT: ed8d3333bbe4f5b593dcff35bac32291d4009ed3
         run: |
           set -euo pipefail
+          bash .github/fetch-with-retry.sh --no-tags --depth=1 origin "$PREVIOUS_RELEASE_COMMIT"
           git worktree add --detach "$RUNNER_TEMP/previous-src" "$PREVIOUS_RELEASE_COMMIT"
           cd "$RUNNER_TEMP/previous-src"
           bun install --frozen-lockfile
@@ -1989,7 +1984,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          # The commit under test and its parent.
+          fetch-depth: 2
       - name: Use Node.js 24
         uses: actions/setup-node@v7
         with:

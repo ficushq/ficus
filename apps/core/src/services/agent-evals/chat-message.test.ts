@@ -106,7 +106,7 @@ function repository() {
   return { root, write, commit }
 }
 
-/** Source of a repository file at a commit of this repository (CI checks out full history). */
+/** Source of a repository file at a commit of this repository (`test / core` in ci.yml fetches the two it reads). */
 function sourceAt(commit: string, path: string): string | undefined {
   try {
     return execFileSync('git', ['-C', workingTreeVariant().root, 'show', `${commit}:${path}`], {
