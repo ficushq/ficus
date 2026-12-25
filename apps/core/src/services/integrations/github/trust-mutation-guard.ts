@@ -16,7 +16,7 @@ import {
   type PermissionAssignment,
 } from '../../rbac/permissions'
 import { GitHubFeedbackError, requireGitHubHuman, githubAuthorityActor } from './feedback-trust'
-import { lockGitHubTrustAuthority } from './trust-authority-lock'
+import { gitHubAuthorityTransaction, lockGitHubTrustAuthority } from './trust-authority-lock'
 
 const DEFAULT_SQUAD = 'github:future-squad'
 
@@ -125,7 +125,7 @@ export async function withGitHubTrustMutation<T>(
   options: { credentials?: boolean } = {}
 ): Promise<T> {
   try {
-    const { result, affected } = await db.transaction(async (tx) => {
+    const { result, affected } = await gitHubAuthorityTransaction(async (tx) => {
       await lockGitHubTrustAuthority(tx)
       const before = await snapshot(tx, identity?.type === 'user' ? identity.userId : undefined)
       // Capture authority before the write: self-demotion must not invent new authority.

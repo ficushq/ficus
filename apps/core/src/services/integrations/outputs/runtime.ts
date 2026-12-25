@@ -64,6 +64,7 @@ import {
   lockGitHubOutputAuthority,
   GITHUB_OUTPUT_SUPPRESSED,
 } from '../github/feedback-routing'
+import { outputAuthorityTransaction } from '../github/trust-authority-lock'
 import { isGitHubAuthorFilterEnabled } from '../github/author-filter'
 import {
   withGitHubOutputPass,
@@ -446,7 +447,7 @@ async function routeOutputEvent(event: Event, only?: string[]) {
   for (const { id } of runs) {
     const committedIntents: string[] = []
     const arrivals: Array<import('../../work-streams/arrivals').ArrivalsChanged | null> = []
-    const result = await db.transaction(async (tx) => {
+    const result = await outputAuthorityTransaction(event.integration, async (tx) => {
       if (event.integration === 'github') await lockGitHubOutputAuthority(tx, event)
       if (!(await isGitHubOutputAdmitted(tx, event))) return false
       const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, id)).for('update')
@@ -725,9 +726,9 @@ async function reconcileOutputDeliveryCandidates(
   const afterCommit: Array<() => void> = []
   const wake = new Map<string, { deliveryId: string; target: Delivery['targets'][number] }>()
   let superseded = false
-  await db.transaction(async (tx) => {
-    for (const { event } of candidates.filter(({ event }) => event.integration === 'github'))
-      await lockGitHubOutputAuthority(tx, event)
+  const githubCandidates = candidates.filter(({ event }) => event.integration === 'github')
+  await outputAuthorityTransaction(githubCandidates[0]?.event.integration, async (tx) => {
+    for (const { event } of githubCandidates) await lockGitHubOutputAuthority(tx, event)
     const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId)).for('update')
     const [run] = await tx.select().from(workStreamFlowRuns).where(eq(workStreamFlowRuns.workStreamId, workStreamId))
     if (!stream || !run) return
@@ -1566,7 +1567,7 @@ async function applyOutputTriggers(event: Event) {
       // A Linear session this event came from binds to at most one stream; announced after commit.
       const sessionId = linearSessionIdOf(event.integration, event.fact)
       let boundSession: { sessionId: string; workStreamId: string } | undefined
-      const created = await db.transaction(async (tx) => {
+      const created = await outputAuthorityTransaction(event.integration, async (tx) => {
         boundSession = undefined
         if (event.integration === 'github') await lockGitHubOutputAuthority(tx, event)
         if (!(await isGitHubOutputAdmitted(tx, event))) return []

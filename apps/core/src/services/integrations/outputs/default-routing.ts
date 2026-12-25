@@ -38,6 +38,7 @@ import {
   lockAdmittedGitHubOutput,
   GitHubOutputNotAdmittedError,
 } from '../github/feedback-routing'
+import { gitHubAuthorityTransaction } from '../github/trust-authority-lock'
 import { ciNotificationSchema, settleCiNotification } from '../../work-streams/ci-notifications'
 import { readOutputInbox } from '../github/feedback-pass-read'
 import { completedReviewRequest } from './trigger-receipts'
@@ -320,52 +321,50 @@ async function send(
     const afterCommit: Array<() => void> = []
     const key = `integration-notification:${logicalEventKey(event, `${workStreamId ?? 'squad'}:${recipientId}`)}${rawGitHubFactsSourceId(event) ? ':raw-facts' : ''}`
     let refused = false
-    const message = await db
-      .transaction(async (tx) => {
-        await lockAdmittedGitHubOutput(tx, event)
-        if (!(await mayReceiveRawGitHubFacts(tx, event, recipientId))) return null
-        // Another assigned account may already have sent this logical notice (same provider event,
-        // same recipient). Its winner stands; this observation adds no second action.
-        const [winner] = await tx
-          .select({ id: inbox.id, recipientId: inbox.recipientId })
-          .from(inbox)
-          .where(eq(inbox.idempotencyKey, key))
-          .limit(1)
-        if (winner?.recipientId === recipientId) {
-          const row = await readOutputInbox(tx, winner.id)
-          return row ? new InboxMessage(row) : null
-        }
-        return InboxMessage.persistSystemAgentOnceInTransaction(
-          tx,
-          {
-            recipientId,
-            subject: event.fact.subject,
-            content: defaultNotificationContent(
-              event,
-              workStreamId,
-              rawGitHubFactsSourceId(event) ? undefined : additionalContext,
-              rawGitHubFactsSourceId(event) && event.authority.kind === 'connection' ? event.authority.squadId : squadId
-            ),
-            metadata: {
-              source: 'integration-notification',
-              integrationEventId: event.id,
-              ...(rawGitHubFactsSourceId(event) ? { integrationFactualReason: GITHUB_FACTUAL_PARENT_OBSOLETE } : {}),
-              ...(workStreamId ? { workStreamId } : {}),
-            },
-            wakeEligible: true,
-            recordOnly: true,
+    const message = await gitHubAuthorityTransaction(async (tx) => {
+      await lockAdmittedGitHubOutput(tx, event)
+      if (!(await mayReceiveRawGitHubFacts(tx, event, recipientId))) return null
+      // Another assigned account may already have sent this logical notice (same provider event,
+      // same recipient). Its winner stands; this observation adds no second action.
+      const [winner] = await tx
+        .select({ id: inbox.id, recipientId: inbox.recipientId })
+        .from(inbox)
+        .where(eq(inbox.idempotencyKey, key))
+        .limit(1)
+      if (winner?.recipientId === recipientId) {
+        const row = await readOutputInbox(tx, winner.id)
+        return row ? new InboxMessage(row) : null
+      }
+      return InboxMessage.persistSystemAgentOnceInTransaction(
+        tx,
+        {
+          recipientId,
+          subject: event.fact.subject,
+          content: defaultNotificationContent(
+            event,
+            workStreamId,
+            rawGitHubFactsSourceId(event) ? undefined : additionalContext,
+            rawGitHubFactsSourceId(event) && event.authority.kind === 'connection' ? event.authority.squadId : squadId
+          ),
+          metadata: {
+            source: 'integration-notification',
+            integrationEventId: event.id,
+            ...(rawGitHubFactsSourceId(event) ? { integrationFactualReason: GITHUB_FACTUAL_PARENT_OBSOLETE } : {}),
+            ...(workStreamId ? { workStreamId } : {}),
           },
-          key,
-          afterCommit
-        )
-      })
-      .catch((error) => {
-        if (error instanceof GitHubOutputNotAdmittedError) {
-          refused = true
-          return null
-        }
-        throw error
-      })
+          wakeEligible: true,
+          recordOnly: true,
+        },
+        key,
+        afterCommit
+      )
+    }).catch((error) => {
+      if (error instanceof GitHubOutputNotAdmittedError) {
+        refused = true
+        return null
+      }
+      throw error
+    })
     afterCommit.forEach((callback) => callback())
     if (message && !message.deliveredAt) {
       // Acceptance is recorded only by the agent queue receipt, never by this insert.
@@ -445,52 +444,50 @@ export function creationNotificationContent(event: Event, stream: { id: string; 
 }
 export async function notifyGitHubCreatedStream(event: Event, workStreamId: string) {
   const afterCommit: Array<() => void> = []
-  const message = await db
-    .transaction(async (tx) => {
-      await lockAdmittedGitHubOutput(tx, event)
-      const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId)).for('update')
-      if (
-        !stream?.ownerAgentId ||
-        !['active', 'queued'].includes(stream.status) ||
-        integrationValueAt(stream.metadata, 'integrationSource.eventId') !== event.id
-      )
-        return null
-      // The stream's current owner receives the notice; the creating rule is its durable receipt.
-      const [run] = await tx
-        .select({ triggerId: integrationOutputTriggerRuns.triggerId })
-        .from(integrationOutputTriggerRuns)
-        .where(
-          and(
-            eq(integrationOutputTriggerRuns.eventId, event.id),
-            eq(integrationOutputTriggerRuns.workStreamId, stream.id)
-          )
+  const message = await gitHubAuthorityTransaction(async (tx) => {
+    await lockAdmittedGitHubOutput(tx, event)
+    const [stream] = await tx.select().from(workStreams).where(eq(workStreams.id, workStreamId)).for('update')
+    if (
+      !stream?.ownerAgentId ||
+      !['active', 'queued'].includes(stream.status) ||
+      integrationValueAt(stream.metadata, 'integrationSource.eventId') !== event.id
+    )
+      return null
+    // The stream's current owner receives the notice; the creating rule is its durable receipt.
+    const [run] = await tx
+      .select({ triggerId: integrationOutputTriggerRuns.triggerId })
+      .from(integrationOutputTriggerRuns)
+      .where(
+        and(
+          eq(integrationOutputTriggerRuns.eventId, event.id),
+          eq(integrationOutputTriggerRuns.workStreamId, stream.id)
         )
-        .limit(1)
-      if (!run) return null
-      return InboxMessage.persistSystemAgentOnceInTransaction(
-        tx,
-        {
-          recipientId: stream.ownerAgentId,
-          subject: `New work stream you own: ${event.fact.subject}`,
-          content: creationNotificationContent(event, stream),
-          wakeEligible: true,
-          recordOnly: true,
-          metadata: {
-            source: 'integration-notification',
-            integrationEventId: event.id,
-            integrationCreationNotice: true,
-            workStreamId: stream.id,
-            integrationRuleId: run.triggerId,
-          },
-        },
-        `github-feedback-creation:${event.id}:${stream.id}:${stream.ownerAgentId}`,
-        afterCommit
       )
-    })
-    .catch((error) => {
-      if (error instanceof GitHubOutputNotAdmittedError) return null
-      throw error
-    })
+      .limit(1)
+    if (!run) return null
+    return InboxMessage.persistSystemAgentOnceInTransaction(
+      tx,
+      {
+        recipientId: stream.ownerAgentId,
+        subject: `New work stream you own: ${event.fact.subject}`,
+        content: creationNotificationContent(event, stream),
+        wakeEligible: true,
+        recordOnly: true,
+        metadata: {
+          source: 'integration-notification',
+          integrationEventId: event.id,
+          integrationCreationNotice: true,
+          workStreamId: stream.id,
+          integrationRuleId: run.triggerId,
+        },
+      },
+      `github-feedback-creation:${event.id}:${stream.id}:${stream.ownerAgentId}`,
+      afterCommit
+    )
+  }).catch((error) => {
+    if (error instanceof GitHubOutputNotAdmittedError) return null
+    throw error
+  })
   afterCommit.forEach((callback) => callback())
   if (message && !message.deliveredAt) {
     const { deliverInboxMessagesToAgent } = await import('../../inbox/inboxDelivery')

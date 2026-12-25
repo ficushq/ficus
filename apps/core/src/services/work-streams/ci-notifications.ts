@@ -2,9 +2,10 @@ import { resolveCodeHostReference } from '@ficus/shared'
 import { eq } from 'drizzle-orm'
 import { advanceWorkflowState, type Notification } from './ci-notification-state'
 export { ciNotificationSchema } from './ci-notification-state'
-import { agents, db, workStreams, type integrationOutputEvents } from '../../db'
+import { agents, workStreams, type integrationOutputEvents } from '../../db'
 import { InboxMessage } from '../../entities/InboxMessage'
 import { isGitHubOutputAdmitted, lockGitHubOutputAuthority } from '../integrations/github/feedback-routing'
+import { outputAuthorityTransaction } from '../integrations/github/trust-authority-lock'
 import { acquireAgentQueueLock } from '../execution/agent-admission'
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -16,7 +17,7 @@ export async function settleCiNotification(
   event?: typeof integrationOutputEvents.$inferSelect
 ) {
   const afterCommit: Array<() => void> = []
-  const result = await db.transaction(async (tx) => {
+  const result = await outputAuthorityTransaction(event?.integration, async (tx) => {
     if (event) {
       await lockGitHubOutputAuthority(tx, event)
       if (!(await isGitHubOutputAdmitted(tx, event))) return { accepted: false, reason: 'event no longer admitted' }
