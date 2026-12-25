@@ -17,6 +17,7 @@ import type {
   IntegrationOutputDescriptor,
   IntegrationDeliveryView,
   WorkflowMergeReview,
+  WorkflowRecoveryHold,
 } from '@ficus/shared'
 
 export interface WorkflowCatalogEntry extends WorkflowPreset {
@@ -74,6 +75,8 @@ export interface WorkflowRestoreImpact {
 }
 export interface WorkflowRunDetail {
   workStreamId: string
+  /** Recovery holds stopping work now; a held attempt still reads `running`. Absent while nothing is held. */
+  recoveryHolds?: WorkflowRecoveryHold[]
   source: unknown
   state: WorkflowRun
   version: number

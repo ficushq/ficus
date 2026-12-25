@@ -3,6 +3,25 @@ import type { QuestionItem } from './types'
 
 export const RECOVERY_ATTEMPT_BUDGET = 3
 export const RECOVERY_MANAGER_CYCLES = 1
+
+export type RecoveryAction = 'continue' | 'stop' | 'forward'
+
+/** A recovery hold that stops work in a stream now, as the flow output reports it. */
+export interface WorkflowRecoveryHold {
+  recoveryId: string
+  /** The `expectedVersion` a decision needs. */
+  version: number
+  /** The held agent. */
+  agentId: string
+  /** The wait to decide; null until the agent's next call or run is refused. */
+  waitId: string | null
+  flowAttemptId: number | null
+  /** The wait holds every participant, not one attempt. */
+  wholeStream: boolean
+  decidedBy: 'manager' | 'owner'
+  actions: RecoveryAction[]
+  message: string
+}
 /** Existing server-owned work-stream settings; never arbitrary platform evidence. */
 export const WORK_STREAM_CONFIG_DECLARATION = 'ficus:work-stream' as const
 export const WORK_STREAM_CONFIG_INPUT_KEYS: readonly string[] = ['git.worktree', 'git.branch', 'git.baseBranch']
