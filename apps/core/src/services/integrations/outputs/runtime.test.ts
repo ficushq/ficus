@@ -5108,3 +5108,87 @@ describe('CI and events that arrive late', () => {
     expect(message!.content).toContain(current)
   })
 })
+
+test('one squad whose account GitHub cannot answer for does not hold back the others, and is retried', async () => {
+  const { publishGitHubWebhookOutputs } = await import('../github/ingress')
+  const revision = randomUUID()
+  const [other] = await db
+    .insert(squads)
+    .values({ name: `${prefix}-other`, purpose: 'Second squad', githubAuthorFilter: false })
+    .returning()
+  const [connection] = await db
+    .insert(integrationConnections)
+    .values({
+      providerKey: 'github',
+      adapterVersion: 1,
+      displayName: `${prefix}-other`,
+      configuration: {},
+      credentialRef: `fixture:${prefix}:other`,
+      enabled: true,
+      authState: 'authenticated',
+      healthState: 'healthy',
+      materialRevision: revision,
+      validatedRevision: revision,
+      validationExpiresAt: new Date(Date.now() + 3_600_000),
+    })
+    .returning()
+  await db
+    .insert(integrationConnectionAssignments)
+    .values({ squadId: other!.id, providerKey: 'github', connectionId: connection!.id })
+  const repository = { id: 10, full_name: `${prefix}/repo` }
+  const recorded = async (squad: string, number: number) =>
+    (
+      await db
+        .select({ id: integrationOutputEvents.id })
+        .from(integrationOutputEvents)
+        .where(
+          sql`${integrationOutputEvents.authority}->>'squadId' = ${squad}
+            AND ${integrationOutputEvents.fact}->>'resourceKey' = ${`${prefix}/repo#${number}`}`
+        )
+    ).length
+  const read = spyOn(githubApi, 'githubApiGet')
+  try {
+    // Whichever of the two is processed first, so the order of the accounts does not matter.
+    for (const [number, failing, working] of [
+      [47, other!.id, squadId],
+      [48, squadId, other!.id],
+    ] as const) {
+      const at = new Date().toISOString()
+      const event = {
+        type: 'pull_request_review',
+        payload: {
+          action: 'submitted',
+          repository,
+          pull_request: { id: number, number, state: 'open', updated_at: at },
+          review: {
+            id: number * 10,
+            user: { id: 2, login: 'a', type: 'User' },
+            state: 'commented',
+            body: 'x',
+            submitted_at: at,
+          },
+        },
+        githubObservation: { kind: 'webhook' as const, deliveryId: randomUUID() },
+      }
+      let down = true
+      read.mockImplementation(async <T>(_path: string, squad: string): Promise<T | null> => {
+        if (squad === failing && down) throw new githubApi.GitHubApiUnavailableError('http_502')
+        return ([failing, working].includes(squad) ? repository : null) as T
+      })
+      await expect(publishGitHubWebhookOutputs(event)).rejects.toThrow('http_502')
+      expect([await recorded(working, number), await recorded(failing, number)]).toEqual([1, 0])
+      // The retry reaches the squad that failed and repeats nothing for the other.
+      down = false
+      await publishGitHubWebhookOutputs(event)
+      expect([await recorded(working, number), await recorded(failing, number)]).toEqual([1, 1])
+    }
+  } finally {
+    read.mockRestore()
+    await db.delete(integrationOutputEvents).where(sql`${integrationOutputEvents.authority}->>'squadId' = ${other!.id}`)
+    await db
+      .delete(integrationConnectionAssignments)
+      .where(eq(integrationConnectionAssignments.connectionId, connection!.id))
+    await db.delete(integrationConnections).where(eq(integrationConnections.id, connection!.id))
+    await db.delete(squads).where(eq(squads.id, other!.id))
+  }
+})
