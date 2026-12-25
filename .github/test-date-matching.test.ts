@@ -69,6 +69,15 @@ test('only a date matches an expected date', () => {
   expect({}).not.toMatchObject({ at: early() })
 })
 
+test('a matched object keeps its dates, and a failure shows both', () => {
+  const received = { at: early(), rows: [{ at: early() }] }
+  expect(received).toMatchObject({ at: early(), rows: [{ at: early() }] })
+  expect(received).toStrictEqual({ at: early(), rows: [{ at: early() }] })
+  expect(received.at.getTime()).toBe(early().getTime())
+  expect(() => expect(received).toMatchObject({ at: late() })).toThrow(late().toISOString())
+  expect(() => expect(received).toMatchObject({ at: late() })).toThrow(early().toISOString())
+})
+
 test('the rest of the assertion is as partial and as strict as before', () => {
   expect.assertions(8)
   const expected = { at: early(), row: { id: 1 }, name: expect.stringContaining('a') }

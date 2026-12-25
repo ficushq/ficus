@@ -6,27 +6,32 @@
  * open in Bun 1.5.0). Every other matcher, including `toEqual`, `toHaveBeenCalledWith` and
  * `expect.objectContaining`, compares dates by value.
  *
- * Each `Date` in the expected value is replaced with an asymmetric matcher for the same time before
- * Bun's own matcher runs, so partial matching, `.not`, `.resolves`, `.rejects`, `expect.assertions` and
- * failure locations stay Bun's. A `Date` inside an expected `Map`, `Set` or `Error` is not reached:
- * Bun does not compare those by value in `toMatchObject` either.
+ * Bun's own matcher still does all the work. It is given a copy of the expected value whose dates carry
+ * their time as an own property, and every received `Date` answers that property through its prototype.
+ * Replacing the dates with asymmetric matchers instead would not do: after a match, `toMatchObject`
+ * writes those into the received object, and a test that reads the date next would get a matcher.
  *
- * Every bunfig.toml with a `[test]` section preloads this file (.github/test-date-matching.test.ts
- * checks that). Remove it once the pinned Bun compares dates itself.
+ * Limits: a received `Date` from another realm (`node:vm`) never matches, and a `Date` inside an expected
+ * `Map`, `Set` or `Error` is not reached, because `toMatchObject` does not compare those by value either.
+ *
+ * Every bunfig.toml preloads this file (.github/test-date-matching.test.ts checks that). Remove it once
+ * the pinned Bun compares dates itself.
  */
 import { expect } from 'bun:test'
 import { types } from 'node:util'
 
-expect.extend({
-  toEqualDate(received: unknown, expected: Date) {
-    return {
-      pass: types.isDate(received) && Object.is(received.getTime(), expected.getTime()),
-      message: () => `Expected date: ${String(expected)}\nReceived: ${String(received)}`,
-    }
+const time = Symbol('time')
+Object.defineProperty(Date.prototype, time, {
+  configurable: true,
+  get(this: Date) {
+    return this.getTime()
   },
 })
-const dateMatcher = (date: Date) =>
-  (expect as unknown as { toEqualDate(expected: Date): unknown }).toEqualDate(new Date(date.getTime()))
+
+function dateWithTime(date: Date): Date {
+  const value = date.getTime()
+  return Object.defineProperty(new Date(value), time, { value, enumerable: true })
+}
 
 /** Arrays and objects whose own properties Bun compares; not Bun's matchers, maps, sets, errors, ... */
 function isWalked(value: unknown): value is object {
@@ -45,8 +50,8 @@ function containsDate(value: unknown, seen = new Set<object>()): boolean {
   return ownValues(value).some((entry) => containsDate(entry, seen))
 }
 
-function withDateMatchers(value: unknown, copies = new Map<object, object>()): unknown {
-  if (types.isDate(value)) return dateMatcher(value)
+function withDateTimes(value: unknown, copies = new Map<object, object>()): unknown {
+  if (types.isDate(value)) return dateWithTime(value)
   if (!isWalked(value)) return value
   const existing = copies.get(value)
   if (existing) return existing
@@ -55,18 +60,16 @@ function withDateMatchers(value: unknown, copies = new Map<object, object>()): u
   for (const key of Reflect.ownKeys(value)) {
     if (Array.isArray(value) && key === 'length') continue
     const descriptor = Object.getOwnPropertyDescriptor(value, key)!
-    if ('value' in descriptor) descriptor.value = withDateMatchers(descriptor.value, copies)
+    if ('value' in descriptor) descriptor.value = withDateTimes(descriptor.value, copies)
     Object.defineProperty(copy, key, descriptor)
   }
   return copy
 }
 
-type Matchers = { toEqual(expected: unknown): unknown; toMatchObject(expected: unknown): unknown }
+type Matchers = { toMatchObject(expected: unknown): unknown }
 const matchers = Object.getPrototypeOf(expect(undefined)) as Matchers
 const bunToMatchObject = matchers.toMatchObject
 
 matchers.toMatchObject = function toMatchObject(this: Matchers, expected: unknown) {
-  // Bun only accepts a plain expected value at the top level, not a matcher.
-  if (types.isDate(expected)) return this.toEqual(expected)
-  return bunToMatchObject.call(this, containsDate(expected) ? withDateMatchers(expected) : expected)
+  return bunToMatchObject.call(this, containsDate(expected) ? withDateTimes(expected) : expected)
 }
