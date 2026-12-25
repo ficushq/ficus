@@ -18,7 +18,7 @@ import { db } from '../../db'
 import { agents, agentTypes, executions, inbox, messages } from '../../db/schema'
 import { createClaudeCodeStream } from '../../services/agent/claude-code/bridge'
 import { FicusResourceLoader } from '../../services/agent/resource-loader'
-import { removeSession } from '../../services/execution/session-state'
+import { isSessionHeldFor, removeSession } from '../../services/execution/session-state'
 import { flushInferenceUsage, setInferenceUsageSinkForTest } from '../../services/inference-usage'
 import { attachInferenceUsageRecorder } from '../../services/inference-usage/session-hook'
 import type { InferenceUsageEvent } from '../../services/inference-usage/types'
@@ -206,13 +206,16 @@ describe('how a Claude Code reply ends, recorded on the execution', () => {
     // Started here rather than by pickup, so there is no admission reservation for the runner to claim.
     execution.runnerClaimToken = null
     await new StopReasonRunner(execution, agent, await AgentType.mustFind(typeId), pi).run()
+    // The statuses commit before a failure's note is written. The runner holds the execution until its
+    // ending is fully handled, so once it lets go the notes are final, also when there are none.
+    const held = () => isSessionHeldFor(agent.id, execution.id)
     for (let i = 0; i < 300; i++) {
       await execution.reload()
       await agent.reload()
-      if (execution.status !== 'running' && agent.status !== 'active') break
+      if (execution.status !== 'running' && agent.status !== 'active' && !held()) break
       await Bun.sleep(10)
     }
-    await Bun.sleep(20)
+    expect(held()).toBe(false)
     await flushInferenceUsage()
     const rows = await db.select().from(messages).where(eq(messages.agentId, agent.id))
     const queued = await db.select().from(executions).where(eq(executions.agentId, agent.id))

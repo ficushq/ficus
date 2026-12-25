@@ -59,7 +59,7 @@ import {
 } from '../services/execution/startup-retry'
 import { describeErrorCauseChain, describeSetupPhaseFailure } from '../services/execution/setup-failure-cause'
 import { acquireAgentQueueLock, restoreQueueOwnedAdmission } from '../services/execution/agent-admission'
-import { describeDatabaseError, isDeadlockError } from '../db/errors'
+import { describeDatabaseError, describeFailure, isDeadlockError } from '../db/errors'
 import { maintenanceStore } from '../services/maintenance/store'
 import {
   computeProvisionRecoveryTiming,
@@ -1098,7 +1098,9 @@ export class Execution extends BaseEntity<ExecutionJson, UpdateExecutionInput> i
     // was always recorded before the agent status write completed).
     if (outcome.kind === 'failed' && route!.systemMessage) {
       const agent = await this.mustGetAgent()
-      await agent.recordMessage({ role: 'assistant', content: route!.systemMessage }).catch(() => {})
+      await agent
+        .recordMessage({ role: 'assistant', content: route!.systemMessage })
+        .catch((error) => log.error(`Could not note the failure of execution ${this.id}: ${describeFailure(error)}`))
     }
 
     if (disposition) {
