@@ -366,9 +366,10 @@ export function createResilientClient(opts: ResilientClientOptions): postgres.Sq
       const detail = report()
       if (stalled.end()) {
         log.error(`${stalled.message} — closing its connection${detail}`)
-      } else if (consecutiveFailures === 0 && now() >= nextSwapAllowedAt) {
+      } else if (stalled.onCurrentPool && consecutiveFailures === 0 && now() >= nextSwapAllowedAt) {
         // It never got an answer to its first statement, so its connection is not known. Probes got
         // one meanwhile, so it is not waiting its turn for a full pool: only a new pool frees it.
+        // One that waits in a replaced pool is left to that pool's grace period instead.
         log.error(`${stalled.message} — recreating the pool${detail}`)
         swap(0)
       }

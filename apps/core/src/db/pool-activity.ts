@@ -34,6 +34,8 @@ type TurnQueue = { waiting: Set<{ since: number }>; current?: Turn }
 /** A transaction that has had no answer while callers queue behind it. */
 export type StalledTurn = {
   message: string
+  /** False when it was opened on a pool that has been replaced since: the current one has no part in it. */
+  onCurrentPool: boolean
   /** Close its connection, which fails it and lets the next caller run. False when it has none that is known. */
   end(): boolean
 }
@@ -182,6 +184,7 @@ export class PoolActivity {
         message:
           `${operation.label} has had no answer for ${((now - operation.silentSince) / 1000).toFixed(1)}s ` +
           `while ${waiting.size} waited in the ${name} queue`,
+        onCurrentPool: operation.generation === this.#generation,
         end: () => {
           const [statement] = operation.statements
           const connection = statement?.query.connection ?? operation.connection

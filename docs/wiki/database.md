@@ -60,7 +60,10 @@ wait their turn in the process without a connection (`transactionInTurn`). A han
 would never fill the pool, so the watchdog also looks at the queue: when that transaction has had no
 answer for 25 s while others wait, its connection is closed, it fails, and the next one runs. That is
 at most 35 s after the last answer. The rest of the pool is not touched, unless even its `begin` got no
-answer: then the pool is rebuilt. Keep such transactions free of provider calls and long statements.
+answer: then the current pool is rebuilt. A transaction that still waits for a connection of a pool
+that is being replaced gradually is left alone. It runs when that pool frees a connection, or fails when
+the 60 s are over, and the queue waits for it until then. Keep such transactions free of provider
+calls and long statements.
 
 Each of these logs what every connection is doing: the query's keyword and table, or the functions that
 opened the transaction, its age, and how many callers wait. It never logs parameters or results. Behind

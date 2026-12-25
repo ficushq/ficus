@@ -319,7 +319,7 @@ describe('a transaction that hangs while others wait for their turn', () => {
         inTurn: (run) => activity.inTurn('test', () => pool.transaction(run)),
         hangOn: (text) => (trigger = text),
         watchUntil: async (done) => {
-          const deadline = Date.now() + 4_000
+          const deadline = Date.now() + 8_000
           while (!done()) {
             if (Date.now() > deadline) throw new Error('the queue never moved on')
             await (client as unknown as { __probeOnce(): Promise<void> }).__probeOnce()
@@ -405,6 +405,42 @@ describe('a transaction that hangs while others wait for their turn', () => {
       expect(await inTurn((tx) => tx.execute(lock))).toBeDefined()
     })
   }, 15_000)
+
+  test('does not cost the new pool anything while it still waits for the replaced one', async () => {
+    await withHangingPool(async ({ db: pool, activity, inTurn, watchUntil, builds }) => {
+      const gate = Promise.withResolvers<void>()
+      // A full pool with silent connections and one that keeps answering is replaced gradually.
+      const silent = [1, 2, 3].map(() =>
+        pool.transaction(async (tx) => {
+          await tx.execute(sql`select 1`)
+          await gate.promise
+        })
+      )
+      let working = true
+      const busy = pool.transaction(async (tx) => {
+        while (working) await tx.execute(sql`select pg_sleep(0.005)`)
+      })
+      while (!activity.describe().startsWith('4 on a connection')) await Bun.sleep(1)
+      // The first of these waits for a connection of that pool, the second one for its turn.
+      const queued = [1, 2].map(() => inTurn((tx) => tx.execute(lock)).then(() => 'finished'))
+      await watchUntil(() => builds() === 2)
+
+      const inFlight = pool.execute(sql`select pg_sleep(0.6)`).then(
+        () => 'finished',
+        () => 'failed'
+      )
+      const start = Date.now()
+      await watchUntil(() => Date.now() - start > 500)
+      expect(activity.stalledTurns(1_000)).toHaveLength(1)
+      expect(await inFlight).toBe('finished')
+      expect(builds()).toBe(2)
+
+      working = false
+      gate.resolve()
+      await Promise.all([...silent, busy])
+      expect(await Promise.all(queued)).toEqual(['finished', 'finished'])
+    })
+  }, 20_000)
 
   test('is left alone when nobody waits, or when it keeps getting answers', async () => {
     await withHangingPool(async ({ activity, inTurn, watchUntil }) => {
