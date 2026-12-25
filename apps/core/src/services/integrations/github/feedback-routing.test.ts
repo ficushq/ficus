@@ -4992,7 +4992,7 @@ describe('the authority lock never waits for a second pool connection', () => {
         where d.datname = current_database() and l.locktype = 'advisory' and l.classid = 438 and l.objid = 5 and not l.granted`
     try {
       await db.update(squads).set({ githubAuthorFilter: false }).where(eq(squads.id, h.squadId))
-      const events = []
+      const events: Awaited<ReturnType<typeof recordIntegrationOutput>>[] = []
       for (let index = 0; index < getPoolMax() * 2; index++) {
         h.native.id = 1_000 + index
         events.push(await recordIntegrationOutput('github', h.fact(), h.authority))
