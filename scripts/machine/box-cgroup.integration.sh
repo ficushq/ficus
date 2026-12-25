@@ -632,7 +632,10 @@ assert_tmux_scopes() {
   monitor="/home/$BOX/${MONITOR_DIR_NAME#@HOME@/}"
   as_box mkdir -p "$dropin" "/home/$BOX/ci-server"
   printf '%s' "$CI_SERVER" | as_box tee "/home/$BOX/ci-server.py" >/dev/null
-  printf '[Service]\nExecStartPre=\nExecStart=\nExecStart=/usr/bin/python3 %%h/ci-server.py\n' | as_box tee "$dropin/ci.conf" >/dev/null
+  # GitHub's image sets the runner's own XDG_RUNTIME_DIR for every account. With
+  # that, this box's tmux does not reach the box's bus and makes no scopes.
+  printf '%s\n' '[Service]' "Environment=XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+    'ExecStartPre=' 'ExecStart=' 'ExecStart=/usr/bin/python3 %h/ci-server.py' | as_box tee "$dropin/ci.conf" >/dev/null
   # A box from before private directories.
   rm -f "/etc/systemd/system/user@$uid.service.d/50-ficus-box-tmp.conf"
   systemctl daemon-reload
