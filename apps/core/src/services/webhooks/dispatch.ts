@@ -20,7 +20,7 @@ export async function dispatchVerifiedWebhookContext(
       type: ctx.eventType,
       payload: ctx.payload,
       githubObservation: ctx.headers['x-github-delivery']
-        ? { kind: 'webhook', deliveryId: ctx.headers['x-github-delivery'] }
+        ? { kind: 'webhook', deliveryId: ctx.headers['x-github-delivery'], ...(ctx.late ? { late: true } : {}) }
         : undefined,
     })
   } else if (ctx.provider === 'linear' || ctx.provider === 'linear-app') {

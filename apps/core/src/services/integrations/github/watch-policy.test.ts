@@ -346,3 +346,100 @@ test('completion-ready delivery watches refresh presentation even while webhooks
   expect(watches).toHaveLength(1)
   expect(watches[0]?.connection.configuration).toMatchObject({ deliveryPresentation: true })
 })
+
+describe('reading back a gap in webhook deliveries', () => {
+  const since = '2026-08-25T22:00:00.000Z'
+  function fixture(deliveries: Map<string, Date>, relayed = new Map<string, Date>()) {
+    const done = new Set<string>()
+    const settled: number[] = []
+    const gap = {
+      open: true,
+      current: async () => (gap.open ? { since, round: 4 } : null),
+      isDone: (key: string) => done.has(key),
+      settle: (_round: number, remaining: number) => void settled.push(remaining),
+    }
+    const policy = new GitHubPrWatchPolicy({
+      resolveConnection: async () => ({ id: 'account' }),
+      listWorkStreams: async () => [
+        { squadId: 's1', status: 'active', metadata: { github: { repo: 'Acme/Widgets', pr: { number: 42 } } } },
+      ],
+      listRepositoryInterests: async () => [{ squadId: 's1', connectionId: 'account', repository: 'acme/widgets' }],
+      lastRealDeliveries: async () => deliveries,
+      lastRelayDeliveries: async () => relayed,
+      gap,
+      now: () => new Date('2026-08-26T00:00:00Z'),
+      realDeliveryLookbackDays: 7,
+    })
+    return { policy, gap, done, settled }
+  }
+
+  test('polls webhook-served pull requests and their repository once, then stops again', async () => {
+    const { policy, gap, done, settled } = fixture(new Map([['acme/widgets', new Date('2026-08-25T23:00:00Z')]]))
+    const watches = await policy.listWatches()
+    expect(watches).toMatchObject([
+      {
+        resourceKey: 's1:account:acme/widgets:webhook-catch-up',
+        catchUpRound: 4,
+        connection: { configuration: { kind: 'webhook-catch-up', owner: 'acme', repo: 'widgets', since } },
+      },
+      {
+        resourceKey: 's1:account:acme/widgets#42',
+        catchUpRound: 4,
+        connection: { configuration: { number: 42, catchUpSince: since } },
+      },
+    ])
+    for (const watch of watches) done.add(watch.resourceKey)
+    expect(await policy.listWatches()).toEqual([])
+    expect(settled).toEqual([2, 0])
+    done.clear()
+    gap.open = false
+    expect(await policy.listWatches()).toEqual([])
+  })
+
+  test('alternates with the CI checks, which neither wait for the gap nor keep it open', async () => {
+    const settled: number[] = []
+    const done = new Set<string>()
+    const policy = new GitHubPrWatchPolicy({
+      resolveConnection: async () => ({ id: 'account', materialRevision: 'revision' }),
+      listWorkStreams: async () => [
+        {
+          squadId: 's1',
+          status: 'active',
+          watchChecks: true,
+          metadata: {
+            codeHost: { integration: 'github', repository: 'acme/widgets', changeRequest: { number: 42 } },
+          },
+        },
+      ],
+      listRepositoryInterests: async () => [{ squadId: 's1', connectionId: 'account', repository: 'acme/widgets' }],
+      lastRealDeliveries: async () => new Map([['acme/widgets', new Date('2026-08-25T23:00:00Z')]]),
+      gap: {
+        current: async () => ({ since, round: 4 }),
+        isDone: (key) => done.has(key),
+        settle: (_round, remaining) => void settled.push(remaining),
+      },
+      now: () => new Date('2026-08-26T00:00:00Z'),
+    })
+    const watches = await policy.listWatches()
+    expect(watches.map((watch) => watch.resourceKey)).toEqual([
+      's1:account:acme/widgets:webhook-catch-up',
+      's1:account:acme/widgets#42:pr-checks',
+      's1:account:acme/widgets#42',
+    ])
+    for (const watch of watches) if (watch.catchUpRound !== undefined) done.add(watch.resourceKey)
+    expect((await policy.listWatches()).map((watch) => watch.resourceKey)).toEqual([
+      's1:account:acme/widgets#42:pr-checks',
+    ])
+    expect(settled).toEqual([2, 0])
+  })
+
+  test('leaves polled and relayed repositories alone: neither can lose a delivery here', async () => {
+    const polled = fixture(new Map())
+    expect(await polled.policy.listWatches()).toMatchObject([{ resourceKey: 's1:account:acme/widgets#42' }])
+    expect((await polled.policy.listWatches())[0]!.catchUpRound).toBeUndefined()
+    expect(polled.settled).toEqual([0, 0])
+    const relayed = fixture(new Map(), new Map([['account:acme/widgets', new Date('2026-08-25T23:00:00Z')]]))
+    expect(await relayed.policy.listWatches()).toEqual([])
+    expect(relayed.settled).toEqual([0])
+  })
+})

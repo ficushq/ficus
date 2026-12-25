@@ -9,6 +9,7 @@ import { squads, squadSourceConfigs, webhookEvents, workStreams } from '../../db
 import { eq, sql } from 'drizzle-orm'
 import { extractGitHubIssueDispatchFact } from '../squad-activity/github-issue-fact'
 import { extractGitHubPrDispatchFact } from '../squad-activity/github-pr-fact'
+import { WEBHOOK_ATTEMPT_LEASE_MS } from './retry'
 import type { StoreWebhookEventInput, WebhookEvent } from './types'
 
 const object = (value: unknown): Record<string, unknown> | null =>
@@ -101,6 +102,12 @@ export async function storeWebhookEvent(input: StoreWebhookEventInput): Promise<
       activitySquadIds: owners.map((owner) => owner.squadId),
       error: input.error ?? null,
       deliveryId: input.deliveryId ?? null,
+      ...(input.retry
+        ? {
+            attempts: 1,
+            nextAttemptAt: sql`clock_timestamp() + (${WEBHOOK_ATTEMPT_LEASE_MS} * interval '1 millisecond')`,
+          }
+        : {}),
     })
     // A delivery ID seen before is a provider retry of a stored delivery: it is not stored or processed again.
     const [result] = input.deliveryId

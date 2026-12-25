@@ -2,9 +2,11 @@ import { GitHubIssueEventPoller, type GitHubIssueEventPollingConfig } from './is
 import { githubOutputAdapter } from '../outputs/github'
 import type { IntegrationProvider, RuntimeConnection } from '../types'
 import { GitHubPrEventPoller, type GitHubPollingFetch, type GitHubPrPollingConfig } from './event-poller'
+import { GitHubCatchUpPoller, type GitHubCatchUpConfig } from './catch-up-poller'
 import { pollGitHubPrChecks, type GitHubPrChecksConfig } from './pr-checks'
 
-export type GitHubPollingConfig = GitHubPrPollingConfig | GitHubIssueEventPollingConfig | GitHubPrChecksConfig
+export type GitHubPollingConfig =
+  GitHubPrPollingConfig | GitHubIssueEventPollingConfig | GitHubPrChecksConfig | GitHubCatchUpConfig
 
 export type GitHubPollingCredentialResolver = (
   connection: RuntimeConnection<GitHubPollingConfig>
@@ -19,6 +21,7 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
   constructor(resolveCredential: GitHubPollingCredentialResolver, fetchImpl?: GitHubPollingFetch) {
     const pr = new GitHubPrEventPoller({ resolveCredential, fetch: fetchImpl })
     const issues = new GitHubIssueEventPoller(resolveCredential, fetchImpl)
+    const catchUp = new GitHubCatchUpPoller(resolveCredential, fetchImpl)
     this.capabilities = {
       event_polling: {
         poll: async (connection, cursor, signal) => {
@@ -33,6 +36,8 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
               signal,
               cursor
             )
+          if ('kind' in configuration && configuration.kind === 'webhook-catch-up')
+            return catchUp.poll({ ...connection, configuration }, cursor, signal)
           return 'kind' in configuration
             ? issues.poll(parsed as RuntimeConnection<GitHubIssueEventPollingConfig>, cursor, signal)
             : pr.poll(parsed as RuntimeConnection<GitHubPrPollingConfig>, cursor, signal)
@@ -70,6 +75,20 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
         throw new Error('Invalid GitHub polling configuration')
       return { kind: 'pr-checks', owner, repo, number, connectionRevision }
     }
+    const catchUp = value as Partial<GitHubCatchUpConfig> | null
+    if (catchUp?.kind === 'webhook-catch-up') {
+      const { owner, repo, since } = catchUp
+      if (
+        typeof owner !== 'string' ||
+        !/^[\w.-]+$/.test(owner) ||
+        typeof repo !== 'string' ||
+        !/^[\w.-]+$/.test(repo) ||
+        typeof since !== 'string' ||
+        !Number.isFinite(Date.parse(since))
+      )
+        throw new Error('Invalid GitHub polling configuration')
+      return { kind: 'webhook-catch-up', owner, repo, since }
+    }
     // Retired/unknown kinds cannot fall through to a PR even if they contain a number.
     if (issueConfig && typeof issueConfig === 'object' && 'kind' in issueConfig)
       throw new Error('Invalid GitHub polling configuration')
@@ -97,6 +116,7 @@ export class GitHubPollingProvider implements IntegrationProvider<GitHubPollingC
       ...(typeof config.lastVerifiedWebhookDeliveryAt === 'string'
         ? { lastVerifiedWebhookDeliveryAt: config.lastVerifiedWebhookDeliveryAt }
         : {}),
+      ...(typeof config.catchUpSince === 'string' ? { catchUpSince: config.catchUpSince } : {}),
     }
   }
 

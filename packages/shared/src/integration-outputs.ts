@@ -76,6 +76,8 @@ export interface IntegrationOutputFact {
   github?: import('./github-feedback').GitHubFeedbackEnvelope
   /** Lexicographic monotonic position, e.g. CI run number then attempt. */
   ordering?: { key: string; position: number[] }
+  /** Arrived well after it happened (retried, read back after an outage, or queued meanwhile). */
+  late?: true
 }
 
 export function integrationValueAt(value: unknown, path: string): unknown {

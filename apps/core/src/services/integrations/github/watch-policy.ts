@@ -9,8 +9,10 @@ import {
 import type { EventPollingWatch } from '../event-polling-runner'
 import type { GitHubPrPollingConfig } from './event-poller'
 import { prChecksResourceKey, type GitHubPrChecksConfig } from './pr-checks'
+import type { GitHubCatchUpConfig } from './catch-up-poller'
 import { CHECKS_OUTPUT } from './feedback-status'
 import { isRepositoryPattern } from './repository-enumeration'
+import type { GitHubWebhookGap } from './webhook-gap'
 
 /**
  * Alternate two kinds of watches. A tick polls only the first few that are due, so with either kind
@@ -106,6 +108,10 @@ export interface GitHubPrWatchPolicyOptions {
    * selectors establish no watches (they still match events that arrive).
    */
   expandRepositories?: (connectionId: string, selectors: readonly string[]) => Promise<string[]>
+  /** A period whose direct webhook deliveries may have been lost, read back once per resource. */
+  gap?: Pick<GitHubWebhookGap, 'current' | 'isDone' | 'settle'>
+  /** Repositories the squads follow in any way, for the part of a gap no known pull request shows. */
+  listRepositoryInterests?: () => Promise<readonly { squadId: string; connectionId: string; repository: string }[]>
   realDeliveryLookbackDays?: number
   now?: () => Date
 }
@@ -320,8 +326,40 @@ export class GitHubPrWatchPolicy {
         })
       ),
     ]
-    if (repositories.length === 0) return interleave([...repositoryWatches.values()], [...checksWatches.values()])
-    const deliveries = await this.#options.lastRealDeliveries('github', repositories)
+    const gap = await this.#options.gap?.current()
+    const interests = gap ? ((await this.#options.listRepositoryInterests?.()) ?? []) : []
+    if (repositories.length === 0 && interests.length === 0) {
+      if (gap) this.#options.gap!.settle(gap.round, 0)
+      return interleave([...repositoryWatches.values()], [...checksWatches.values()])
+    }
+    const deliveries = await this.#options.lastRealDeliveries('github', [
+      ...new Set([...repositories, ...interests.map((interest) => interest.repository.toLowerCase())]),
+    ])
+    // Only repositories whose webhooks reached this instance directly when the gap began. The hosted
+    // relay keeps its deliveries until they are acknowledged, and polled repositories have cursors.
+    const lostDeliveries = (repository: string) => {
+      const direct = deliveries.get(repository)
+      return !!gap && !!direct && direct.getTime() > Date.parse(gap.since) - (now.getTime() - cutoff.getTime())
+    }
+    const catchUpWatches = new Map<string, EventPollingWatch>()
+    for (const { squadId, connectionId, repository } of interests) {
+      const [owner, repo] = repository.toLowerCase().split('/')
+      const key = `${squadId}:${connectionId}:${owner}/${repo}:webhook-catch-up`
+      if (!lostDeliveries(`${owner}/${repo}`) || this.#options.gap!.isDone(key)) continue
+      const configuration: GitHubCatchUpConfig = {
+        kind: 'webhook-catch-up',
+        owner: owner!,
+        repo: repo!,
+        since: gap!.since,
+      }
+      catchUpWatches.set(key, {
+        providerKey: 'github',
+        resourceKey: key,
+        active: true,
+        catchUpRound: gap!.round,
+        connection: { id: connectionId, squadId, providerKey: 'github', adapterVersion: 1, configuration },
+      })
+    }
     const relayed =
       (await this.#options.lastRelayDeliveries?.(
         [...drafts.values()].map((watch) => {
@@ -329,18 +367,26 @@ export class GitHubPrWatchPolicy {
           return { connectionId: watch.connection.id, repository: `${config.owner}/${config.repo}` }
         })
       )) ?? new Map<string, Date>()
-    const events = [
-      ...repositoryWatches.values(),
-      ...[...drafts.values()].filter((watch) => {
-        const config = watch.connection.configuration as GitHubPrPollingConfig
-        const direct = deliveries.get(`${config.owner}/${config.repo}`)
-        const relay = relayed.get(`${watch.connection.id}:${config.owner}/${config.repo}`)
-        // Either transport proves events arrive live; the newer one is the replay baseline.
-        const deliveredAt = direct && relay ? (direct > relay ? direct : relay) : (direct ?? relay)
-        if (deliveredAt) config.lastVerifiedWebhookDeliveryAt = deliveredAt.toISOString()
-        return config.deliveryPresentation === true || !deliveredAt || deliveredAt < cutoff
-      }),
-    ]
+    const pullRequestWatches = [...drafts.values()].filter((watch) => {
+      const config = watch.connection.configuration as GitHubPrPollingConfig
+      if (lostDeliveries(`${config.owner}/${config.repo}`) && !this.#options.gap!.isDone(watch.resourceKey)) {
+        config.catchUpSince = gap!.since
+        watch.catchUpRound = gap!.round
+        return true
+      }
+      const direct = deliveries.get(`${config.owner}/${config.repo}`)
+      const relay = relayed.get(`${watch.connection.id}:${config.owner}/${config.repo}`)
+      // Either transport proves events arrive live; the newer one is the replay baseline.
+      const deliveredAt = direct && relay ? (direct > relay ? direct : relay) : (direct ?? relay)
+      if (deliveredAt) config.lastVerifiedWebhookDeliveryAt = deliveredAt.toISOString()
+      return config.deliveryPresentation === true || !deliveredAt || deliveredAt < cutoff
+    })
+    if (gap)
+      this.#options.gap!.settle(
+        gap.round,
+        catchUpWatches.size + pullRequestWatches.filter((watch) => watch.catchUpRound !== undefined).length
+      )
+    const events = [...catchUpWatches.values(), ...repositoryWatches.values(), ...pullRequestWatches]
     return interleave(events, [...checksWatches.values()])
   }
 }

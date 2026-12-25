@@ -10,6 +10,7 @@ import {
 } from '@ficus/shared'
 import type { IntegrationOutputAdapter } from './types'
 import { isFicusGitHubAppClientId } from '../github/ficus-app'
+import { markLate } from '../github/late'
 import { asksToMarkReady, normalizeGitHubChecks } from '../github/checks-output'
 import { PULL_REQUEST_CHECKS_EVENT } from '../github/pr-checks'
 
@@ -323,6 +324,8 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
               },
             }),
         assignee: String(payload!.assignee?.login ?? ''),
+        // The label an event added or removed; `labels` below are the ones there are now.
+        ...(typeof payload!.label?.name === 'string' ? { label: payload!.label.name.slice(0, 100) } : {}),
         action,
         actor: String(actor),
         state: String(item!.conclusion ?? item!.state ?? ''),
@@ -461,7 +464,7 @@ export const githubOutputAdapter: IntegrationOutputAdapter = {
         if (parent) fact.github.rawParent = parent
       }
       if (contentObject && fact.github.content) fact.eventKey = digest([fact.eventKey, fact.github.content.contentHash])
-      return [fact]
+      return [event.githubObservation?.late ? markLate(event, fact) : fact]
     })
   },
 }
